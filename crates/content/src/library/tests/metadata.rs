@@ -67,7 +67,7 @@ crate::scenarios! {
         );
         f.write("late/media/animations/water/ripples.glb", b"unopened");
         let library = f.open(&["mod", "late"])?;
-        let bank = &library.catalogue::<Animation>()?.entry(0)?.1;
+        let bank = library.catalogue::<Animation>()?.entry(0)?.1;
     } => [bank.scenery[&ScenerySection::Main].motion => "animations/water#ripples"];
 
     named_recordings_use_the_selected_member_and_the_playback_role {
@@ -201,12 +201,12 @@ crate::scenarios! {
         let entries = library.catalogue::<items::Entry>()?;
         assert_eq!(entries.len(), 2);
         assert_eq!(entries.get(&key)?.price, 250);
-        assert_eq!(entries.get(&key)?.text["name"], "Appelgel");
+        assert_eq!(entries.get(&key)?.text.as_ref().unwrap().name, "Appelgel");
         let path = key.entry_path();
         let mut snapshot = library.snapshot();
         let selected = snapshot.read(&path, JSON_LIMIT)?;
         let original = f.snapshot(&[])?.read(&path, JSON_LIMIT)?;
-        let reader = snapshot.reader(&|| false);
+        let reader = &mut snapshot;
         crate::observe!("reader selection and alternate inputs";
             decode_selected::<items::Entry>(&reader, &path, &selected)?.price => 250;
             decode_selected::<items::Entry>(&reader, &path, &original)?.price => 100;
@@ -214,7 +214,7 @@ crate::scenarios! {
         );
         fs::remove_dir_all(f.path("translation"))?;
         fs::remove_dir_all(f.path("base"))?;
-    } => [library.snapshot().capture_resource(&key)?.text["name"] => "Appelgel"];
+    } => [library.snapshot().capture_resource(&key)?.text.as_ref().unwrap().name => "Appelgel"];
 
     learning_registrations_compose_with_explicit_order_and_removal {
         let learning = "characters/hero/learning.patch.sym";
@@ -257,10 +257,8 @@ crate::scenarios! {
             r#"return std::map::remove(original, "battle/artes/demon-fang");"#,
         );
         let library = f.open(&["first", "second", "removal"])?;
-        let prepared = crate::arte::document::load_namespace(&library)?;
-        let entries = prepared
-            .catalogue
-            .learned_by(&crate::characters::Key::new("characters/hero")?)?;
+        let prepared = library.artes()?;
+        let entries = prepared.learned_by(&crate::characters::Key::new("characters/hero")?)?;
         assert_eq!(
             entries.iter().map(|key| key.as_str()).collect::<Vec<_>>(),
             [
@@ -295,7 +293,7 @@ crate::scenarios! {
         let library = f.open(&[])?;
         for (name, text) in cases {
             let key = items::Key::new(format!("items/{name}"))?;
-            assert_eq!(library.entry(&key)?.text, text);
+            assert_eq!(serde_json::to_value(&library.entry(&key)?.text)?, text);
             assert!(f.path("base").join(key.entry_path()).is_file());
         }
         for path in ["items/..", "items/../outside", "items/\0"] {

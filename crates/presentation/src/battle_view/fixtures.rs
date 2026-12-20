@@ -1,16 +1,10 @@
 //! One simulator-backed source of particle IDs, poses and atlas data for rendering tests.
 use super::*;
+use crate::test_support::prelude::*;
 use resonance_battle::{EffectModelFrame, ParticleFrame, ResourceId};
-use resonance_content::{
-    animation::pose::Palette,
-    battle_effect::{declaration::Declaration, visual::ParticleVisual},
-};
+use resonance_content::battle_effect::{declaration::Declaration, visual::ParticleVisual};
 
-pub(crate) fn bones<const N: usize>(transforms: [Mat4; N]) -> Arc<Palette> {
-    Arc::new(Palette::independent(
-        transforms.map(|m| m.to_cols_array_2d()).into(),
-    ))
-}
+pub(crate) use crate::battle_frame::bones;
 
 pub(crate) fn particle_model(resource: u32, bone: Vec3) -> EffectModelFrame {
     EffectModelFrame {
@@ -45,7 +39,7 @@ pub(crate) fn particles(count: usize) -> Result<Vec<ParticleFrame>> {
             particle: 0,
             blend: None,
             palette: None,
-            birth: Box::default(),
+            birth: Default::default(),
         },
     };
     let source = Arc::new(SourceBank {
@@ -73,6 +67,6 @@ pub(crate) fn particles(count: usize) -> Result<Vec<ParticleFrame>> {
     effects.advance(&frame, false)?;
     effects.advance(&frame, false)?;
     let particles = effects.frames();
-    ensure!(particles.len() == count, "expected every fixture particle");
+    (particles.len() == count).require("expected every fixture particle")?;
     Ok(particles)
 }

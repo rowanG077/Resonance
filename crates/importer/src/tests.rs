@@ -3,17 +3,17 @@
 use super::*;
 use crate::prelude::read_table;
 use resonance_content::battle_action::Command as Op;
-use resonance_content::observe;
-use resonance_content::{cooking::Recipe, items::Entry as Item, movie};
+use resonance_content::{Required, cooking::Recipe, items::Entry as Item, movie};
 use resonance_content::{
     library::Library,
     resources::{Catalogue, Key, NativeBindings, Resource},
 };
+use resonance_content::{matching_values, observe};
 use resonance_formats::{gpu, texture};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::LazyLock,
+    sync::OnceLock,
 };
 
 /// An independently damaged copy for each operand. Native value types
@@ -71,25 +71,21 @@ fn catalogue<T: Resource>(root: &Path, path: &str) -> Result<Catalogue<T>> {
 
 // Share the immutable executable and archive index. Each test cooks into its own directory.
 pub(crate) fn english_source() -> Result<&'static source::Source> {
-    static SOURCE: LazyLock<Result<source::Source>> = LazyLock::new(|| {
+    static SOURCE: source::Cached<source::Source> = OnceLock::new();
+    source::cached(&SOURCE, || {
         let root = std::env::var_os("RESONANCE_TEST_STEAM").context("set RESONANCE_TEST_STEAM")?;
         source::Source::open(Path::new(&root))
-    });
-    SOURCE
-        .as_ref()
-        .map_err(|error| anyhow::anyhow!("{error:#}"))
+    })
 }
 
 // Admit the read-only library once. Each consumer takes its own media snapshots.
 pub(crate) fn cooked_library() -> Result<&'static Library> {
-    static LIBRARY: LazyLock<Result<Library>> = LazyLock::new(|| {
+    static LIBRARY: source::Cached<Library> = OnceLock::new();
+    source::cached(&LIBRARY, || {
         let root = reference_root()?;
         Library::open(&root, &[])
             .with_context(|| format!("open cooked test library {}", root.display()))
-    });
-    LIBRARY
-        .as_ref()
-        .map_err(|error| anyhow::anyhow!("{error:#}"))
+    })
 }
 
 #[test]
@@ -104,19 +100,20 @@ fn installed_ui_preserves_menu_and_font_texels_at_authored_size() -> Result<()> 
     let source = english_source()?;
     let output = tempfile::tempdir()?;
     let root = output.path();
-    dialogue::cook(source, root)?;
+    let job = source.stage(root);
+    dialogue::cook(job)?;
     let dialogue: DialogueArt = root.load(DialogueArt::PATH)?;
     observe!(dialogue.selection.row_offsets => [0, 5, 9, 12, 14, 12, 9, 5, 0]);
 
     let atlas = menu_art::sprites(source)?;
-    items::cook(source, root, &atlas)?;
-    cooking::cook(source, root, &atlas)?;
+    items::cook(job, &atlas)?;
+    cooking::cook(job, &atlas)?;
     // The empty inventory slot has artwork but no item document.
     let empty_slot = atlas.icon(Sprite::ItemImages, 0)?;
     // Compare source pixels before lossy BC7 encoding and then check the published bytes.
     let expected = encode(&atlas.pixels)?;
     let pixels = atlas.pixels.clone();
-    menu_art::cook(source, root, atlas)?;
+    menu_art::cook(job, atlas)?;
     let menu: MenuArt = root.load("ui/menu.jsonc")?;
     let ornate = &menu.windows[&1];
     let blade = menu.texture(ornate.cursor.context("missing ornate blade")?)?;
@@ -192,7 +189,7 @@ fn installed_ui_preserves_menu_and_font_texels_at_authored_size() -> Result<()> 
         matches(icon.rect, &source_image, key.as_str())?;
     }
 
-    dialogue_font::cook(source, root)?;
+    dialogue_font::cook(job)?;
     let font: resonance_content::font::BitmapFont = root.load(dialogue_font::PATH)?;
     let (_, atlas) = dialogue_font::atlas(source)?;
     let texture = crate::output::read(&root.join(&font.texture))?;
@@ -248,7 +245,7 @@ fn cooked_fields_prepare_audio_movies_and_event_bindings() -> Result<()> {
         let mut snapshot = library.snapshot();
         let key = library.native_key::<Definition>(id)?;
         let (definition, field) =
-            capture_scene(&mut snapshot, &key, || false).with_context(|| format!("field {id}"))?;
+            capture_scene(&mut snapshot, &key).with_context(|| format!("field {id}"))?;
         observe!(key; !field.actors.is_empty(); !definition.audio.is_empty(););
         definition.audio.resolve(&mut snapshot)?;
         for movie in &definition.movies {
@@ -309,9 +306,9 @@ fn cooked_gameplay_definitions_initialize_and_save_party() -> Result<()> {
     use resonance_content::{figurine::Figurine, monster::Monster};
     let library = cooked_library()?;
     let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
-    let mut snapshot = library.snapshot();
-    resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
-    let files = resonance_content::prepared::Files::from_snapshot(snapshot, || false, diagnostics)?;
+    let mut snapshot = library.prepare(diagnostics, &|| false);
+    resonance_content::preparation::gameplay(&mut snapshot)?;
+    let files = resonance_content::prepared::Files::from_snapshot(snapshot)?;
     let session = resonance_content::session::SessionData::load(&files)?;
     let monsters = session.catalogue::<Monster>()?;
     let figurines = session.catalogue::<Figurine>()?;
@@ -364,8 +361,7 @@ fn cooked_gameplay_definitions_initialize_and_save_party() -> Result<()> {
         }"#,
     )?;
     let resources = resonance_events::ResourceLibrary {
-        library: Some(library.clone()),
-        session_data: Some(std::sync::Arc::new(session)),
+        content: std::sync::Arc::new(session).into(),
         ..Default::default()
     };
     let mut world = resonance_events::GameWorld::default();
@@ -396,9 +392,12 @@ fn steam_audio_languages_share_one_voice_catalogue() -> Result<()> {
     let source = english_source()?;
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("audio-library");
-    crate::publication::cook_library(&source.root, &root, |stage| {
+    crate::publication::cook_library(source.root(), &root, |stage| {
         crate::descriptor::cook(stage)?;
-        cook_audio(source, stage, &mut pass_logger(5))
+        audio_fields::publish(
+            stage,
+            &cook_audio(source.stage(stage), &mut pass_logger(5))?,
+        )
     })?;
     check_audio(&Library::open(&root, &[])?, &root)
 }
@@ -425,7 +424,7 @@ fn check_audio(library: &Library, root: &Path) -> Result<()> {
     let mut looping = 0;
     for key in recording_keys(&bindings.music) {
         let path = &library.catalogue()?.get(key)?.file;
-        let stream = resonance_content::music::capture(&mut snapshot, path, &|| false)?;
+        let stream = resonance_content::music::capture(&mut snapshot, path)?;
         let recording = Prepared::from_source(stream)?;
         looping += usize::from(recording.repeat().is_some());
         let mut player = recording.start(32000)?;
@@ -517,7 +516,7 @@ fn cooked_party_battle_models_load_through_shared_reader() -> Result<()> {
     let field_models = library.catalogue::<field::Model>()?;
     let mut body_meshes = BTreeSet::new();
     let diagnostics = Diagnostics::new(true);
-    let mut snapshot = library.snapshot();
+    let mut snapshot = library.prepare(diagnostics.clone(), &|| false);
     let mut count = 0;
     for character in 1..=9 {
         let owner = library.native_key::<characters::Entry>(character)?;
@@ -544,11 +543,9 @@ fn cooked_party_battle_models_load_through_shared_reader() -> Result<()> {
                     .context("missing Raine appearance")?;
                 assert!(face.eyes.is_some() && face.mouth.is_some());
             }
-            let key = bindings
-                .get(&owner)
-                .context("missing party models")?
+            let key = crate::prelude::lookup!(bindings[&owner] => "missing party models")?
                 .target(u32::from(costume))?;
-            let model = document::capture_party(&mut snapshot, key, &diagnostics, &|| false)?;
+            let model = document::capture_party(&mut snapshot, key)?;
             observe!(model.parts.len() => 2, model.parts[1].outline_color.is_some());
             let clips = &model.parts[0].clips;
             for slot in [0].into_iter().chain((character == 1).then_some(100)) {
@@ -581,13 +578,13 @@ fn enemy_portrait_is_cooked_without_a_particle_reference() -> Result<()> {
     use resonance_content::battle_effect::document::Definition;
     let source = english_source()?;
     let output = tempfile::tempdir()?;
-    battle_effects::cook_enemies(source, output.path(), output.path(), Some(&[21]))?;
+    battle_effects::cook_enemies(source.stage(output.path()), Some(&[21]))?;
     let name = monsters::symbol(21);
     let effects: Definition = output
         .path()
         .load(&format!("battle/enemies/{name}/effects/effects.jsonc"))?;
     let icon = &effects.art.context("missing enemy artwork")?.textures[&14][0].images[0];
-    let bytes = crate::authoring::read_document(output.path(), &icon.path)?;
+    let bytes = output.path().bytes(&icon.path)?;
     let mut visuals = effects
         .actors
         .iter()
@@ -629,15 +626,15 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
     };
     use symphonia_constants::{BattleStream, PartyCharacterId, ResidentSpellId};
     let english = english_source()?;
-    let image = &english.executable;
+    let image = english.image();
     let base = tempfile::tempdir()?;
     let root = base.path();
-    techniques::cook(english, root, &technique_sound)?;
+    techniques::cook(english.stage(root), &technique_sound)?;
     let resident = tempfile::tempdir()?;
-    let focused = techniques::casts(english, resident.path(), None)?;
+    let focused = techniques::casts(english.stage(resident.path()), None)?;
     let bindings: NativeBindings<Entry> = root.load(BINDINGS)?;
     // Genis and the knights have Fire Ball. Enemy rows use the first matching arte.
-    let spells = techniques::spell_actions(image)?;
+    let spells = &english.artes()?.spells;
     observe!(&spells[&ResidentSpellId::FireBall.raw()] => bindings.target(66)?);
 
     let mut attacks = BTreeMap::new();
@@ -760,6 +757,18 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
         );
     }
 
+    // Grand Chariot keeps the opening pair's forward offset on the delayed burst.
+    let [pair, burst] = track(50).shots.as_slice() else {
+        anyhow::bail!("missing Grand Chariot volley or burst")
+    };
+    let forward = image.float(0x8830a0)?;
+    observe!("Grand Chariot";
+        pair.launches.len() => 2;
+        burst.launches.len() => 1;
+        pair.launches.iter().chain(&burst.launches).all(|row| row.offset == [0.,0.,forward]);
+        burst.launches[0].at > pair.launches[1].at;
+    );
+
     // Pow, Ice and Toss Hammer each emit a single shot with shared impact feedback.
     let (pow, _, alternates) = &attacks[&40];
     let choice = pow.lucky_alternate.context("missing Toss Hammer roll")?;
@@ -775,18 +784,13 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
     let birth = image.byte(0x4085b7)?;
     let mut impact = None;
     for (index, row) in [(0, pow), (1, ice), (2, toss)] {
-        let mut throws = row.events.iter().filter_map(|(_, event)| match event {
-            Event::EmitProjectile {
-                definition,
-                hit,
-                feedback,
-            } => Some((definition, hit, feedback)),
-            _ => None,
-        });
+        let mut throws = matching_values!(row.events,
+            (_, Event::EmitProjectile { definition, hit, feedback }) => (definition, hit, feedback)
+        );
         let (definition, hit, feedback) = throws.next().context("missing hammer throw")?;
         observe!(format_args!("hammer variant {index}");
             row.hammer.is_none();
-            row.callbacks.launches.is_empty();
+            row.shots.is_empty() && row.callbacks.seal.is_none() && row.callbacks.contact_burst.is_none();
             throws.next().is_none();
             definition.bindings.birth_effect.member => birth.wrapping_add(index);
             index != 1 || hit.element == HitElement::Element(Element::Ice);
@@ -805,7 +809,7 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
         let birth = image.byte(operand)?;
         observe!(id;
             row.lucky_alternate.is_none();
-            row.callbacks.launches.len() >= 2;
+            hammer.times.len() >= 2;
             matches!((id, &hammer.pattern),
                 (41, HammerPattern::Volley { .. }) | (42, HammerPattern::Ring { .. }));
             matches!(toss.when, ProjectileCondition::Luck { .. });
@@ -820,7 +824,11 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
     for id in [4, 209, 255, 256] {
         let (main, variants, _) = &attacks[&id];
         for row in std::iter::once(main).chain(variants.values()) {
-            assert!(row.callbacks.launches.is_empty());
+            assert!(
+                row.shots.is_empty()
+                    && row.callbacks.seal.is_none()
+                    && row.callbacks.contact_burst.is_none()
+            );
             if matches!(id, 4 | 209) {
                 let pulses = &row.callbacks.shockwaves;
                 assert!(!pulses.is_empty());
@@ -830,14 +838,11 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
                     assert_eq!(pulse.hit.recoil.0, image.byte(operand)?);
                 }
             } else {
-                let events = || row.events.iter().map(|(_, event)| event);
-                let contacts = events().filter_map(|event| match event {
-                    Event::Contact(contact) => Some(contact.hit.element),
-                    _ => None,
-                });
+                let contacts =
+                    matching_values!(row.events, (_, Event::Contact(c)) => c.hit.element);
                 observe!(id;
                     row.callbacks.shockwaves.is_empty();
-                    events().any(|e| matches!(e, Event::Projectile { hit: Some(_), .. }));
+                    row.events.iter().any(|(_, e)| matches!(e, Event::Projectile { hit: Some(_), .. }));
                     contacts.eq([HitElement::Element(Element::Earth)]);
                 );
             }
@@ -869,20 +874,18 @@ fn installed_focused_arte_patches_match_all_languages() -> Result<()> {
     let reference = reference_root()?;
     let stage = tempfile::tempdir()?;
     let root = stage.path();
-    let (_, martial) = techniques::cook(english, root, &technique_sound)?;
-    localization::category(english, root, Category::MartialAttacks)?;
+    let job = english.stage(root);
+    techniques::cook(job, &technique_sound)?;
+    localization::category(job, Category::MartialAttacks)?;
     // The six enemy owners include both Holy Binds callbacks and a boss
     // with two finishers. The focused stage has no other enemy resources.
     let owners = [215, 226, 234, 235, 239, 241];
     battle_enemies::cook(
-        english,
-        &reference,
-        root,
+        job.with_inputs(reference.as_path()),
         Some(&owners),
-        martial,
         &technique_sound,
     )?;
-    let files = translations::files(root)?;
+    let files = root.files()?;
     for language in Language::ALL.into_iter().skip(1) {
         let prefix = path(language, "battle/artes/");
         let mut expected: BTreeMap<String, Value> =
@@ -908,22 +911,45 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
     };
     let base = tempfile::tempdir()?;
     let english = english_source()?;
-    let font = dialogue_font::cook(english, base.path())?;
+    let font = dialogue_font::cook(english.stage(base.path()))?;
+    let installed = tempfile::tempdir()?;
+    let scripts = script::definitions()?;
+    scripts.cook(installed.path())?;
+    script::treasure(english.stage(installed.path()))?;
+    let menu = "scripts/menu/main.sym";
+    let original = std::fs::read_to_string(installed.path().join(menu))?;
+    let edited = original.replacen("ui::cue(3)", "ui::cue(2)", 1);
+    assert_ne!(original, edited);
+    installed.path().save_bytes(menu, edited.as_bytes())?;
+    scripts.check_definitions(installed.path())?;
     let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
     let mut journal_keys = None;
     for language in Language::ALL {
         let source = &english.localized(language);
         let stage;
         let (output, atlas) = if language == Language::English {
-            let (atlas, _) = cook_tables(english, base.path(), &technique_sound, &mut |_| {})?;
+            let job = english.stage(base.path()).with_inputs(installed.path());
+            let atlas = cook_tables(job, &technique_sound, &mut |_| {})?;
+            // Staged files replace installed ones, including screens in a collection.
+            observe!(
+                !job.output.join("scripts").exists(),
+                !job.output.join("menus").exists(),
+                job.inputs().bytes(menu)? => edited.as_bytes(),
+            );
             (base.path(), atlas)
         } else {
             stage = tempfile::tempdir()?;
             (
                 stage.path(),
-                localization::tables(source, base.path(), stage.path())?,
+                localization::tables(source.stage(stage.path()))?,
             )
         };
+        let notices =
+            resonance_content::localization::path(language, "scripts/field/treasure.messages");
+        assert_eq!(
+            base.path().bytes(&notices)?,
+            installed.path().bytes(&notices)?
+        );
         // These are the only regional cells in the shared icon sheet.
         for index in [1, 3] {
             let name = format!("TSGAGETEX_PIC{index:03}.TOTEXB_D");
@@ -939,9 +965,8 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
         let ui = menu_labels::read(source)?;
         assert_eq!(ui["blackjack_help_6"].split("{page}").count(), 3);
         assert!(ui["slots_help"].contains("{spin}"));
-        menu_settings::cook(source, output)?;
-        cook_menu_text(source, output, &font, &mut |_| {})?;
-        world_landmarks::cook(source, output)?;
+        menu_settings::cook(source.stage(output))?;
+        cook_menu_text(source.stage(output), &font, &mut |_| {})?;
         let rename: menu_data::RenameData = output.load(menu_data::RENAME_PATH)?;
         rename.validate()?;
         let strategy: orders::Document = output.load(orders::PATH)?;
@@ -985,7 +1010,8 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
         assert_eq!(places.filter(|e| e.guidepost.is_some()).count(), 12);
         let world_map: menu_data::world_map::document::Document =
             output.load(menu_data::WORLD_MAP_PATH)?;
-        let fields = field_directory::bindings(output)?;
+        let fields: NativeBindings<resonance_content::field::document::Definition> =
+            base.path().load(resonance_content::library::FIELDS)?;
         for (field, location) in world_map.field_locations {
             fields.original(&field)?;
             locations.get(&location)?;
@@ -1005,10 +1031,10 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
         let labels: BTreeMap<String, String> =
             serde_json::from_value(presentation["labels"].clone())?;
         for (key, label) in &labels {
-            ensure!(
-                !label.is_empty() && label.chars().all(|ch| !ch.is_control() || ch == '\n'),
-                "invalid {language:?} shared menu caption {key}: {label:?}"
-            );
+            (!label.is_empty() && label.chars().all(|ch| !ch.is_control() || ch == '\n'))
+                .require_with(|| {
+                    format!("invalid {language:?} shared menu caption {key}: {label:?}")
+                })?;
         }
         let captions: menu_data::ItemCaptions =
             serde_json::from_value(presentation["items"].clone())?;
@@ -1036,7 +1062,7 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
             ] {
                 let key = techniques::logical_key(id.raw().into())?;
                 let entry = output.entry(&key)?;
-                assert_eq!(entry.text["name"], name);
+                assert_eq!(entry.text.as_ref().unwrap().name, name);
             }
         }
         if language == Language::English {
@@ -1045,7 +1071,7 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
                 .values()
                 .flat_map(|vendor| vendor.recipes.keys())
                 .collect();
-            ensure!(!recipes.is_empty(), "missing crafting recipes");
+            (!recipes.is_empty()).require("missing crafting recipes")?;
             for key in recipes {
                 let recipe = output.entry(key)?;
                 items.get(&recipe.result)?;

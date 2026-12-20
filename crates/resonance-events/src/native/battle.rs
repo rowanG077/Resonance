@@ -29,10 +29,12 @@ impl NativeHost<'_> {
             music: None,
             route: [0; 5],
         };
-        let request = self
+        let operation = self
             .world
-            .request_symbol_battle(self.resources, symbol, setup)?;
-        self.suspend(Wait::Battle(request.operation))
+            .request_symbol_battle(self.resources, symbol, setup)?
+            .operation
+            .clone();
+        self.suspend(Wait::Battle(operation))
     }
 
     pub(super) fn request_battle(&mut self, op: NativeCall, args: &[NativeValue]) -> Reply {
@@ -65,7 +67,7 @@ impl NativeHost<'_> {
             route,
             music,
         };
-        let request = self.world.request_battle(setup)?;
-        self.suspend(Wait::Battle(request.operation))
+        let operation = self.world.request_battle(setup)?.operation.clone();
+        self.suspend(Wait::Battle(operation))
     }
 }

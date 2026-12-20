@@ -12,6 +12,9 @@ use symphonia_constants::SorcerersRingMode as RingMode;
 pub const NEUTRAL_TINT: u8 = 64;
 pub const NEUTRAL_PALETTE: u8 = 0;
 pub(crate) use resonance_content::effect::sprite::*;
+// The order of each native choice is part of the seeded effect sequence.
+pub(crate) const TRAIL_SPRITES: [u16; 3] = [ORB_SPRITE, SEAL_SPARK_SPRITE, TRAIL_GLOW_SPRITE];
+pub(crate) const MOTE_SPRITES: [u16; 3] = [ORB_SPRITE, TRAIL_GLOW_SPRITE, SEAL_SPARK_SPRITE];
 
 #[derive(Clone, Debug)]
 pub struct Palette(pub Vec<[u8; 4]>);
@@ -255,7 +258,7 @@ impl crate::GameWorld {
         }
         let mut transfers = std::mem::take(&mut self.station_transfers);
         let mut slots = self.effects.batch(self.tick);
-        let rng = &mut self.random_state;
+        let rng = &mut self.story.random_state;
         for transfer in &mut transfers {
             transfer.update(&self.actors, self.effect_tick, rng, &mut slots)?;
         }
@@ -331,60 +334,90 @@ struct Slots {
     cursor: usize,
     available: usize,
 }
+
+impl Pool {
+    fn slots(&self, tick: u32) -> Slots {
+        let sprites = self
+            .billboards
+            .values()
+            .filter_map(|p| p.alive(tick).then_some(p.draw_order));
+        let pulses = self
+            .refractions
+            .values()
+            .filter_map(|p| p.alive(tick).then_some(p.draw_order));
+        let mut free = [u64::MAX; BILLBOARD_LIMIT / 64];
+        let mut available = BILLBOARD_LIMIT;
+        for order in sprites.chain(pulses) {
+            free[order / 64] &= !(1 << (order % 64));
+            available = available.saturating_sub(1);
+        }
+        Slots {
+            free,
+            available,
+            cursor: 0,
+        }
+    }
+}
+
 impl Batch<'_> {
-    fn scan(&mut self, head: usize) -> &mut Slots {
-        self.slots.get_or_insert_with(|| {
-            let mut free = [u64::MAX; BILLBOARD_LIMIT / 64];
-            let mut available = BILLBOARD_LIMIT;
-            // A deferred trail can reuse a finished slot once that slot has drawn.
-            let at = |i| self.tick + u32::from(i < head);
-            let sprites = self
-                .pool
-                .billboards
-                .values()
-                .filter(|p| p.alive(at(p.draw_order)))
-                .map(|p| p.draw_order);
-            let pulses = self
-                .pool
-                .refractions
-                .values()
-                .filter(|p| p.alive(at(p.draw_order)))
-                .map(|p| p.draw_order);
-            for order in sprites.chain(pulses) {
-                free[order / 64] &= !(1 << (order % 64));
-                available = available.saturating_sub(1);
-            }
-            Slots {
-                free,
-                available,
-                cursor: 0,
-            }
-        })
+    fn slots(&mut self) -> &mut Slots {
+        self.slots.get_or_insert_with(|| self.pool.slots(self.tick))
     }
 
     fn available(&mut self) -> usize {
-        self.scan(0).available
+        self.slots().available
     }
 
     fn reserve(&mut self, alive: bool) -> Result<(i32, usize), String> {
-        let Slots {
-            free,
-            cursor,
-            available,
-        } = self.scan(0);
-        while free.get(*cursor) == Some(&0) {
-            *cursor += 1;
+        let slots = self.slots();
+        while slots.free.get(slots.cursor) == Some(&0) {
+            slots.cursor += 1;
         }
-        let word = free
-            .get_mut(*cursor)
+        let word = slots
+            .free
+            .get_mut(slots.cursor)
             .ok_or("billboard effect limit exceeded")?;
-        let order = *cursor * 64 + word.trailing_zeros() as usize;
+        let order = slots.cursor * 64 + word.trailing_zeros() as usize;
         if alive {
             *word &= *word - 1;
-            *available = available.saturating_sub(1);
+            slots.available = slots.available.saturating_sub(1);
         }
         Ok((self.pool.allocate_effect()?, order))
     }
+
+    fn trails(mut self, trails: Vec<(BillboardEffect, usize)>) -> Result<(), String> {
+        if trails.is_empty() {
+            return Ok(());
+        }
+        // Traverse the draw list once. A slot behind the draw head can be
+        // reused if it will be free at the next presentation, including
+        // afterimages submitted in this pass.
+        let next = self.tick.wrapping_add(1);
+        let mut future = self.pool.slots(next).free;
+        let mut drawn = 0;
+        for (trail, head) in trails {
+            let slots = self.slots();
+            for order in drawn..head {
+                let i = order / 64;
+                let bit = 1 << (order % 64);
+                if future[i] & bit != 0 {
+                    slots.free[i] |= bit;
+                    slots.cursor = slots.cursor.min(i);
+                } else {
+                    slots.free[i] &= !bit;
+                }
+            }
+            drawn = head;
+            let handle = self.emit(trail)?;
+            let trail = self.pool.billboards.get_mut(&handle).unwrap();
+            trail.born += u32::from(trail.draw_order <= head);
+            if trail.alive(next) {
+                future[trail.draw_order / 64] &= !(1 << (trail.draw_order % 64));
+            }
+        }
+        Ok(())
+    }
+
     pub fn emit(&mut self, p: BillboardEffect) -> Result<i32, String> {
         self.sprite(p, [0; 3])
     }
@@ -439,7 +472,7 @@ impl Batch<'_> {
     }
     pub fn push_tinted(&mut self, mut sprite: BillboardEffect, tint: [u8; 3]) {
         if self.error.is_none() {
-            sprite.place(0, self.direction);
+            sprite.pose(0, self.direction);
             self.error = self.sprite(sprite, tint).err();
         }
     }
@@ -504,32 +537,23 @@ impl Flutter {
             turn_after: 0.,
         }
     }
-    fn initialize(&mut self, rotation: &mut [f32; 3], random: &mut impl FnMut() -> u32) {
+    fn initialize(&mut self, rotation: &mut [f32; 3], rng: &mut u32) {
         let Some(variation) = self.initial_variation.take() else {
             return;
         };
-        let mut turn_after = (random() & 31) as i32 + 5;
-        if random() & 1 != 0 {
-            turn_after = -turn_after;
-        }
-        self.turn_after = turn_after as f32;
-        self.fall_speed -= (random() & 31) as f32 * variation;
-        *rotation = std::array::from_fn(|_| random() as f32);
+        let duration = rng.sample(32) + 5.;
+        self.turn_after = -rng.signed(duration);
+        self.fall_speed -= rng.sample(32) * variation;
+        *rotation = std::array::from_fn(|_| crate::world::random(rng) as f32);
     }
-    pub(crate) fn step(
-        &mut self,
-        position: &mut [f32; 3],
-        rotation: &mut [f32; 3],
-        tick: u32,
-        random: &mut impl FnMut() -> u32,
-    ) {
-        self.initialize(rotation, random);
+    fn step(&mut self, position: &mut [f32; 3], rotation: &mut [f32; 3], tick: u32, rng: &mut u32) {
+        self.initialize(rotation, rng);
         self.turn_after -= 1.;
         if self.turn_after < 0. {
-            self.turn_after = (random() & 63) as f32 + 5.;
-            self.heading += (random() as i32 % 90 - 45) as f32;
-            rotation[1] -= (random() & 3) as f32;
-            rotation[0] += (random() & 3) as f32;
+            self.turn_after = rng.sample(64) + 5.;
+            self.heading += rng.sample(90) - 45.;
+            rotation[1] -= rng.sample(4);
+            rotation[0] += rng.sample(4);
         }
         rotation[2] += self.spin;
         // Integrate wind over the interval beginning at the preceding update.
@@ -587,10 +611,14 @@ mod flutter_tests {
                 world.step_billboards(tick);
             }
             let poses = |world: &crate::GameWorld| {
-                draw_order(world.effects.billboards.values())
-                    .into_iter()
+                let mut poses = world
+                    .effects
+                    .billboards
+                    .values()
                     .map(|p| (p.draw_order, p.position, p.rotation))
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                poses.sort_by_key(|p| p.0);
+                poses
             };
             assert_eq!(poses(&ordered), poses(&reused), "tick {tick}");
         }
@@ -602,15 +630,14 @@ mod flutter_tests {
         let mut position = [0., 0., 100.];
         let mut rotation = [0.; 3];
         let mut seed = 1;
-        let mut random = || crate::world::random(&mut seed);
         for tick in 1..=30 {
-            motion.step(&mut position, &mut rotation, tick, &mut random);
+            motion.step(&mut position, &mut rotation, tick, &mut seed);
         }
         assert!(position[2] < 100.);
         assert!(position[0].hypot(position[1]) > 0.);
         assert!(rotation[2] > 0.);
         rotation = [90.; 3];
-        motion.step(&mut position, &mut rotation, 31, &mut random);
+        motion.step(&mut position, &mut rotation, 31, &mut seed);
         assert!(
             rotation[2] > 90.,
             "flutter continues from the changed rotation"
@@ -822,26 +849,64 @@ pub struct Paralysis {
 }
 
 impl BillboardEffect {
-    /// Stretch, orbit and view offsets already affect the first draw. The
-    /// caller supplies the camera direction at the appropriate sampling time.
-    pub(crate) fn place(&mut self, age: u32, direction: [f32; 3]) {
-        match &self.controller {
-            Some(BillboardController::Stretch(growth)) => {
+    /// The first pose and later updates share one controller. A stretch or
+    /// guide moves at birth, while an orbit or aura only sets its origin.
+    fn pose(&mut self, age: u32, direction: [f32; 3]) {
+        use BillboardController::*;
+        match &mut self.controller {
+            Some(Stretch(growth)) => {
                 for (size, growth) in self.size.iter_mut().zip(growth) {
                     *size += *growth;
                 }
-                if age == 0 {
-                    self.step();
+            }
+            Some(Guided(guide)) => {
+                if let Some((velocity, lifetime)) = guide.step(&mut self.position) {
+                    self.controller = None;
+                    self.velocity = velocity;
+                    self.born += age;
+                    self.lifetime = lifetime;
+                    self.fade = Fade::tail(lifetime);
                 }
             }
-            Some(BillboardController::Orbit(orbit)) => self.position = orbit.position(age),
-            Some(BillboardController::CameraOffset {
-                center, distance, ..
+            Some(Orbit(orbit)) => {
+                self.position = orbit.position(age);
+                if age == 0 {
+                    return;
+                }
+            }
+            Some(CameraOffset {
+                center,
+                distance,
+                emitter,
             }) => {
-                self.position = std::array::from_fn(|i| center[i] - direction[i] * distance);
+                let position = std::array::from_fn(|i| center[i] - direction[i] * *distance);
+                if age == 0 && emitter.is_some() {
+                    self.step();
+                }
+                self.position = position;
+                if age == 0 {
+                    return;
+                }
+            }
+            _ if age == 0 => return,
+            Some(TextureStrip { columns, ticks }) => {
+                let left = age / *ticks % *columns;
+                let width = 1. / *columns as f32;
+                self.uv = Some([
+                    left as f32 * width,
+                    0.,
+                    (left + 1) as f32 * width - 1. / 256.,
+                    254. / 256.,
+                ]);
+            }
+            Some(Accelerate { multiplier, delta }) => {
+                for (velocity, delta) in self.velocity.iter_mut().zip(delta) {
+                    *velocity = *velocity * *multiplier + *delta;
+                }
             }
             _ => {}
         }
+        self.step();
     }
 
     pub fn poison(position: [f32; 3], size: f32, speed: f32, born: u32) -> Self {
@@ -914,34 +979,45 @@ fn motion_delta(velocity: [f32; 3], speed: f32, normalized: bool) -> [f32; 3] {
 }
 
 // Motion and trail sampling must consume random draws in visual slot order.
-fn draw_order<T: std::ops::Deref<Target = BillboardEffect>>(
-    effects: impl Iterator<Item = T>,
-) -> Vec<T> {
-    let mut effects: Vec<_> = effects.collect();
-    effects.sort_unstable_by_key(|e| e.draw_order);
-    effects
+fn draw_order<T>(items: impl Iterator<Item = (usize, T)>) -> impl Iterator<Item = T> {
+    let mut effects: Vec<_> = items.collect();
+    effects.sort_unstable_by_key(|e| e.0);
+    effects.into_iter().map(|(_, item)| item)
 }
 
 impl crate::GameWorld {
     pub(crate) fn initialize_billboards(&mut self) {
-        let pending = self
-            .effects.billboards
-            .values_mut()
-            .filter(|effect| {
-                effect.born <= self.tick
-                    && matches!(&effect.controller, Some(BillboardController::Flutter(f)) if f.initial_variation.is_some())
-            });
-        for effect in draw_order(pending) {
-            if let Some(BillboardController::Flutter(flutter)) = &mut effect.controller {
-                flutter.initialize(&mut effect.rotation, &mut || {
-                    crate::world::random(&mut self.random_state)
-                });
+        self.flutter(None);
+    }
+
+    /// Only flutter needs a random draw during ordinary motion. Late births
+    /// take their first sample after the scripts have run.
+    fn flutter(&mut self, clock: Option<u32>) {
+        let leaves = self.effects.billboards.values_mut().filter_map(|p| {
+            let BillboardController::Flutter(f) = p.controller.as_mut()? else {
+                return None;
+            };
+            let due = match clock {
+                Some(_) => p.born < self.tick,
+                None => p.born <= self.tick && f.initial_variation.is_some(),
+            };
+            due.then_some((p.draw_order, (f, &mut p.position, &mut p.rotation)))
+        });
+        let rng = &mut self.story.random_state;
+        for (f, position, rotation) in draw_order(leaves) {
+            match clock {
+                Some(tick) => f.step(position, rotation, tick, rng),
+                None => f.initialize(rotation, rng),
             }
         }
     }
 
     pub(crate) fn step_wandering_billboards(&mut self) {
-        for effect in draw_order(self.effects.billboards.values_mut()) {
+        let wandering = self.effects.billboards.values_mut().filter_map(|p| {
+            matches!(p.controller, Some(BillboardController::Drift { .. }))
+                .then_some((p.draw_order, p))
+        });
+        for effect in draw_order(wandering) {
             let Some(BillboardController::Drift {
                 direction,
                 speed,
@@ -956,14 +1032,14 @@ impl crate::GameWorld {
             let velocity = |v| emission::normalized(v).map(|v| v * *speed);
             // Wandering particles take one extra step before presentation.
             if born && turns {
-                motion.turn(direction, &mut self.random_state);
+                motion.turn(direction, &mut self.story.random_state);
                 for (p, v) in effect.position.iter_mut().zip(velocity(*direction)) {
                     *p += v;
                 }
             }
             if !born || turns {
                 direction[2] += *rise;
-                motion.turn(direction, &mut self.random_state);
+                motion.turn(direction, &mut self.story.random_state);
             }
             effect.velocity = velocity(*direction);
         }
@@ -979,12 +1055,12 @@ impl crate::GameWorld {
             let length = delta[0].hypot(delta[1]);
             delta.map(|v| if length == 0. { 0. } else { v / length })
         });
-        self.effects
-            .billboards
-            .retain(|_, effect| effect.alive(self.tick));
-        for effect in draw_order(self.effects.billboards.values_mut()) {
+        self.effects.billboards.retain(|_, effect| {
+            if !effect.alive(self.tick) {
+                return false;
+            }
             if self.tick <= effect.born {
-                continue;
+                return true;
             }
             if matches!(effect.fade, Fade::Proportional) {
                 let remaining = effect.lifetime.saturating_sub(self.tick - effect.born);
@@ -992,72 +1068,37 @@ impl crate::GameWorld {
                     effect.rgba[3] -= (u32::from(effect.rgba[3]) / remaining) as u8;
                 }
             }
-            effect.place(self.tick - effect.born, direction);
-            match &mut effect.controller {
-                Some(BillboardController::Guided(guided)) => {
-                    if let Some((velocity, lifetime)) = guided.step(&mut effect.position) {
-                        effect.velocity = velocity;
-                        effect.born = self.tick;
-                        effect.lifetime = lifetime;
-                        effect.fade = Fade::tail(lifetime);
-                    }
-                }
-                Some(BillboardController::Flutter(flutter)) => {
-                    flutter.step(
-                        &mut effect.position,
-                        &mut effect.rotation,
-                        effect_tick,
-                        &mut || crate::world::random(&mut self.random_state),
-                    );
-                    continue;
-                }
-                Some(BillboardController::TextureStrip { columns, ticks }) => {
-                    let left = (self.tick - effect.born) / *ticks % *columns;
-                    let width = 1. / *columns as f32;
-                    effect.uv = Some([
-                        left as f32 * width,
-                        0.,
-                        (left + 1) as f32 * width - 1. / 256.,
-                        254. / 256.,
-                    ]);
-                }
-                Some(BillboardController::CameraOffset {
-                    emitter: Some((id, instance)),
-                    distance,
-                    ..
-                }) => {
-                    if let Some(offset) = self
-                        .actors
-                        .get(id)
-                        .filter(|a| a.instance == *instance)
-                        .and_then(|a| a.emitter.as_ref()?.camera_offset())
-                    {
-                        *distance = offset;
-                    }
-                }
-                Some(BillboardController::Accelerate { multiplier, delta }) => {
-                    for (velocity, delta) in effect.velocity.iter_mut().zip(delta) {
-                        *velocity = *velocity * *multiplier + *delta;
-                    }
-                }
-                _ => {}
+            if matches!(effect.controller, Some(BillboardController::Flutter(_))) {
+                return true;
             }
-            effect.step();
-        }
-        self.effects
-            .billboards
-            .retain(|_, effect| effect.size_alive(self.tick));
+            effect.pose(self.tick - effect.born, direction);
+            // Attached trails use the offset captured on the preceding visit.
+            if let Some(BillboardController::CameraOffset {
+                emitter: Some((id, instance)),
+                distance,
+                ..
+            }) = &mut effect.controller
+                && let Some(actor) = self.actors.get(id)
+                && actor.instance == *instance
+                && let Some(offset) = actor.emitter.as_ref().and_then(|e| e.camera_offset())
+            {
+                *distance = offset;
+            }
+            effect.size_alive(self.tick)
+        });
+        self.flutter(Some(effect_tick));
     }
 
     pub(crate) fn emit_orbit_trails(&mut self) -> Result<(), String> {
+        let sources = self.effects.billboards.values().filter_map(|p| {
+            let BillboardController::Orbit(orbit) = p.controller.as_ref()? else {
+                return None;
+            };
+            Some((p.draw_order, (p, orbit, orbit.trail_palette?)))
+        });
+        // Sample every afterimage before allocation, even if the pool fills.
         let mut trails = Vec::new();
-        for effect in draw_order(self.effects.billboards.values()) {
-            let Some(BillboardController::Orbit(orbit)) = &effect.controller else {
-                continue;
-            };
-            let Some(palette) = orbit.trail_palette else {
-                continue;
-            };
+        for (effect, orbit, palette) in draw_order(sources) {
             for batch in 0..if self.tick == effect.born { 2 } else { 1 } {
                 let mut trail = effect.clone();
                 trail.controller = None;
@@ -1065,28 +1106,17 @@ impl crate::GameWorld {
                 if self.tick == effect.born && batch == 0 {
                     trail.position = orbit.trail_origin();
                 }
-                trail.recipe = [ORB_SPRITE, SEAL_SPARK_SPRITE, TRAIL_GLOW_SPRITE]
-                    [crate::world::random(&mut self.random_state) as usize % 3];
-                trail.palette = Some(self.random_state.palette(palette));
+                trail.recipe = self.story.random_state.pick(TRAIL_SPRITES);
+                trail.palette = Some(self.story.random_state.palette(palette));
                 trail.rgba[..3].fill(NEUTRAL_TINT);
-                trail.born = self.tick;
                 trail.lifetime = 61;
                 trail.rgba[3] = 255;
                 trail.rotation = [0.; 3];
-                trail.angular_velocity[2] = self.random_state.signed(3.);
+                trail.angular_velocity[2] = self.story.random_state.signed(3.);
                 trail.fade = Fade::Linear(-10.);
                 trails.push((trail, effect.draw_order));
             }
         }
-        for (trail, head) in trails {
-            // Reuse finished slots as drawing advances. A slot already drawn
-            // this frame presents its new afterimage on the next frame.
-            let mut batch = self.effects.batch(self.tick);
-            batch.scan(head);
-            let handle = batch.emit(trail)?;
-            let trail = self.effects.billboards.get_mut(&handle).unwrap();
-            trail.born += u32::from(trail.draw_order <= head);
-        }
-        Ok(())
+        self.effects.batch(self.tick).trails(trails)
     }
 }

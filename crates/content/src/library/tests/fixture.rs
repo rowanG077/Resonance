@@ -33,7 +33,7 @@ pub(crate) fn observe_error<T, E: fmt::Display>(
 }
 
 pub(crate) fn prepare(snapshot: Snapshot, strict: bool) -> Result<Files> {
-    Files::from_snapshot(snapshot, || false, Diagnostics::new(strict))
+    Ok(Files::from_snapshot(snapshot)?.with_diagnostics(Diagnostics::new(strict)))
 }
 
 pub(in crate::library) fn read_all(mut stream: impl Read) -> Result<Vec<u8>> {
@@ -50,7 +50,7 @@ pub(in crate::library) enum Destination<'a> {
     Conflict(&'a Path, &'a str),
 }
 
-impl Snapshot {
+impl Snapshot<'_> {
     #[track_caller]
     pub(crate) fn verify(
         &mut self,
@@ -146,7 +146,7 @@ impl Fixture {
         Library::open_paths_with_languages(&self.path("base"), packages, text, audio)
     }
 
-    pub(crate) fn snapshot(&self, mods: &[&str]) -> Result<Snapshot> {
+    pub(crate) fn snapshot(&self, mods: &[&str]) -> Result<Snapshot<'static>> {
         Ok(self.open(mods)?.snapshot())
     }
 
@@ -277,7 +277,7 @@ impl Fixture {
     }
 
     pub(crate) fn files(&self, diagnostics: Diagnostics) -> Result<Files> {
-        Files::from_snapshot(self.open(&[])?.metadata_snapshot()?, || false, diagnostics)
+        Ok(Files::from_snapshot(self.open(&[])?.snapshot())?.with_diagnostics(diagnostics))
     }
 
     pub(super) fn field_bindings(&self, layer: &str, ids: &[(u32, &str)]) {

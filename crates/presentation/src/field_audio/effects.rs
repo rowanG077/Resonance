@@ -29,17 +29,14 @@ mod tests {
         library: &Library,
         reverbs: [[f32; 5]; 2],
     ) -> Result<(Arc<PreparedEffect>, Files)> {
-        let mut snapshot = library.snapshot();
+        let mut snapshot = library.prepare(Diagnostics::new(true), &|| false);
         cache.samples = Default::default();
         let key = resonance_content::sound::Key::new("audio/sounds/test-cue")?;
         let sound = snapshot.capture_resource(&key)?;
         let effect = cache.prepare_effect(&sound, reverbs, &mut |path, limit| {
             snapshot.read(path, limit)
         })?;
-        Ok((
-            effect,
-            Files::from_snapshot(snapshot, || false, Diagnostics::new(true))?,
-        ))
+        Ok((effect, Files::from_snapshot(snapshot)?))
     }
 
     #[test]
@@ -111,7 +108,7 @@ mod tests {
         )?;
         library = root.library()?;
         let (_, files) = prepare(&mut cache, &library, REVERBS)?;
-        assert_eq!(files.keys().map(String::as_str).collect::<Vec<_>>(), [PATH]);
+        assert_eq!(files.keys().collect::<Vec<_>>(), [PATH]);
         Ok(())
     }
 }

@@ -4,13 +4,14 @@ use bevy::{
         BlendComponent, BlendFactor, BlendOperation, BlendState, CompareFunction, Face, ShaderType,
     },
 };
+use resonance_content::Required;
 use resonance_events::effect::Blend;
 mod geometry;
 mod record_buffer;
 mod stream;
 pub(super) mod vertex;
 mod world;
-pub(crate) use geometry::{GeometryData, GeometryFrame, GeometryMesh, GeometryVertex};
+pub(crate) use geometry::{GeometryFrame, GeometryVertex, geometry_revision};
 pub(crate) use record_buffer::RecordStats as SurfaceRecordStats;
 pub(crate) use stream::Records as SurfaceRecords;
 pub(crate) use stream::SurfacePublication;
@@ -33,29 +34,15 @@ pub(crate) fn scene_blend(
     }
 }
 
-pub(crate) fn embed_effect_color(app: &mut App) {
-    bevy::shader::load_shader_library!(app, "effect_color.wesl");
-}
-
-fn embed_shaders(app: &mut App) {
-    bevy::asset::embedded_asset!(app, "title_surface.wesl");
-    bevy::shader::load_shader_library!(app, "surface_bindings.wesl");
-    bevy::shader::load_shader_library!(app, "surface_vertex.wesl");
-    embed_effect_color(app);
-}
-
 /// Each geometry mesh has one authored draw recipe, bound per scene instance.
-#[derive(Component, Reflect, Clone, Copy, Debug, PartialEq, Eq)]
-#[reflect(Component)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct MaterialSlot(pub usize);
 
 impl MaterialSlot {
     pub fn index(self, count: usize) -> anyhow::Result<usize> {
         let index = self.0;
-        anyhow::ensure!(
-            index < count,
-            "undeclared material slot {index} (count {count})"
-        );
+        (index < count)
+            .require_with(|| format!("undeclared material slot {index} (count {count})"))?;
         Ok(index)
     }
 }
@@ -63,7 +50,6 @@ impl MaterialSlot {
 pub(super) fn install(app: &mut App) {
     super::model_asset::install(app);
     super::gpu_prepare::install(app);
-    app.register_type::<MaterialSlot>();
 }
 
 #[derive(Asset, TypePath, Debug, Clone)]
@@ -98,25 +84,17 @@ pub struct TitleText {
     pub opacity_pulse: Vec4,
 }
 
-/// Register the movie/UI image pass and the final output conversion.
-pub fn install_output_materials(app: &mut App) {
-    crate::native::init_material::<TitleOutput>(app);
-    crate::native::init_material::<TitleText>(app);
-}
-
-/// Register the scene material and its embedded production shaders.
+/// Register scene, movie and output materials for the native renderer.
 pub fn install_surface_material(app: &mut App) {
     crate::renderer::install_uploads(app);
     crate::scene::install_sampled_images(app);
-    embed_shaders(app);
-    crate::native::init_material::<TitleSurface>(app);
-    crate::native::init_material::<WorldSurface>(app);
     stream::install(app);
     crate::native::install(app);
 }
 
 /// Shared scenery illumination from up to two independently moving sources.
-#[derive(Debug, Clone, Copy, Default, PartialEq, ShaderType)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, ShaderType, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct SceneryLighting {
     pub ambient: Vec4,
     pub color: Vec4,
@@ -269,7 +247,8 @@ impl TitleSurface {
 }
 
 /// One packed row in the native field and battle material table.
-#[derive(Clone, Debug, PartialEq, ShaderType)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct SurfaceUniform {
     uv_offsets: Vec4,
     uv_scales: Vec4,
@@ -282,6 +261,7 @@ pub struct SurfaceUniform {
     fog_range: Vec4,
     alpha_cutoff: f32,
     flags: u32,
+    padding: [u32; 2],
     ambient_scale: Vec4,
 }
 impl From<&TitleSurface> for SurfaceUniform {
@@ -305,6 +285,7 @@ impl From<&TitleSurface> for SurfaceUniform {
                 | (u32::from(value.vertex_color) << 2)
                 | (u32::from(value.toon_ramp.is_some()) << 3)
                 | (u32::from(value.additive_light) << 6),
+            padding: [0; 2],
             ambient_scale: value.ambient_scale.extend(if value.ambient_modulation {
                 1.
             } else {
@@ -326,48 +307,81 @@ impl From<&TitleSurface> for SurfaceUniform {
     }
 }
 
+/// Winding is decided after animation and attachment, including reflected
+/// parents. Preparation must cover the same outcomes before a pose exists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Facing {
+    Authored,
+    Mirrored,
+    Both,
+}
+
+impl Facing {
+    pub fn cull(self, authored: resonance_content::CullFace) -> resonance_content::CullFace {
+        use resonance_content::CullFace::*;
+        match (self, authored) {
+            (Self::Both, _) => None,
+            (Self::Mirrored, Back) => Front,
+            (Self::Mirrored, Front) => Back,
+            _ => authored,
+        }
+    }
+}
+
 impl SurfaceKey {
-    /// Scripts can draw any loaded model as an actor or a particle. Enumerate
-    /// pipeline variations directly without cloning texture or uniform state.
-    pub(crate) fn field_variants(
-        constant_color: bool,
-        cull: resonance_content::CullFace,
-        blended: bool,
-    ) -> Vec<Self> {
-        let mut variants = Vec::new();
-        let base = Self {
-            constant_color,
-            cull,
-            ..Self::from(&TitleSurface::default())
-        };
-        for depth_write in [false, true] {
-            let actor = Self {
-                depth_write,
-                ..base
-            };
-            if !blended {
-                variants.push(actor);
+    /// Ring stations and model particles use clamped vertex alpha and draw
+    /// both sides. Other actors keep the winding from their final transform.
+    pub fn field(self, blend: Option<Blend>, depth_write: bool, vertex_alpha: bool) -> Self {
+        Self {
+            blend,
+            depth_write,
+            cull: if vertex_alpha {
+                resonance_content::CullFace::None
+            } else {
+                self.cull
+            },
+            clamp_color: vertex_alpha,
+            vertex_alpha,
+            ..self
+        }
+    }
+
+    /// A fading body still uses its ordinary images, tint and GPU row.
+    pub fn faded(mut self) -> Self {
+        self.blend = self.blend.or(Some(Blend::Alpha));
+        self.depth_write = false;
+        self.depth_equal = true;
+        self
+    }
+    pub fn apply(self, mut surface: impl std::ops::DerefMut<Target = TitleSurface>) {
+        update_surface!(surface,
+            blend: self.blend, depth_write: self.depth_write, depth_equal:self.depth_equal, cull: self.cull,
+            clamp_color: self.clamp_color, vertex_alpha: self.vertex_alpha,
+        );
+    }
+
+    /// Expand per uploaded layout. Actor modes include all model particle
+    /// blends, which use the non-writing, two-sided vertex alpha pass.
+    pub(crate) fn field_variants(self, mut emit: impl FnMut(Self)) {
+        for depth in [false, true] {
+            if depth && !self.depth_write {
+                continue;
             }
-            for blend in Blend::ACTOR_MODES {
-                for cull in [cull, resonance_content::CullFace::None] {
-                    variants.push(Self {
-                        blend: Some(blend),
-                        cull,
-                        ..actor
-                    });
+            let opaque = self.blend.is_none().then_some(None);
+            for blend in opaque.into_iter().chain(Blend::ACTOR_MODES.map(Some)) {
+                let actor = self.field(blend, depth, false);
+                emit(actor);
+                if self.cull != resonance_content::CullFace::None {
+                    for facing in [Facing::Mirrored, Facing::Both] {
+                        emit(Self {
+                            cull: facing.cull(self.cull),
+                            ..actor
+                        });
+                    }
                 }
-            }
-            for blend in [Blend::Alpha, Blend::Additive, Blend::Subtractive] {
-                variants.push(Self {
-                    blend: Some(blend),
-                    cull: resonance_content::CullFace::None,
-                    clamp_color: true,
-                    vertex_alpha: true,
-                    ..actor
-                });
+                emit(self.field(blend, depth, true));
             }
         }
-        variants
     }
 
     pub(crate) fn for_composite(mut self) -> Self {

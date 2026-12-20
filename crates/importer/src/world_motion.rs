@@ -23,7 +23,7 @@ fn values<const N: usize>(bytes: &[u8], at: usize, width: usize, scale: f32) -> 
         } else {
             f32::from(dol::signed(bytes, offset)?)
         } * scale;
-        ensure!(value.is_finite(), "nonfinite motion value");
+        value.is_finite().require("nonfinite motion value")?;
         Ok(value)
     })
 }
@@ -70,12 +70,12 @@ impl TrackKeys<'_> {
         let bytes = self.bytes;
         let size = N * width;
         for &(source, control_at) in &self.keys {
-            ensure!(source != 0, "missing native motion key");
+            (source != 0).require("missing native motion key")?;
             result
                 .value
                 .push(values(bytes, source + self.value_offset, width, scale)?);
             if controls {
-                ensure!(control_at != 0, "missing native motion controls");
+                (control_at != 0).require("missing native motion controls")?;
                 let at = control_at + self.tangent_offset;
                 result.incoming.push(values(bytes, at, width, scale)?);
                 result
@@ -139,12 +139,11 @@ impl Decoded {
         let magic = word(bytes, 0)?;
         let header = word(bytes, 4)?;
         let kind = half(bytes, 10)?;
-        requirements! {
-            "unsupported animation header: magic={magic:#x}, header={header}, kind={kind}, tracks={track_count}" =>
-                magic == MAGIC, header == 24, kind == 1, (1..=512).contains(&track_count);
-            "unsupported animation descriptor" =>
-                word(bytes, 28)? == 36, usize::from(half(bytes, 32)?) == track_count, half(bytes, 34)? == 0;
-        }
+        (magic == MAGIC && header == 24 && kind == 1 && (1..=512).contains(&track_count)).require_with(|| format!("unsupported animation header: magic={magic:#x}, header={header}, kind={kind}, tracks={track_count}"))?;
+        (word(bytes, 28)? == 36
+            && usize::from(half(bytes, 32)?) == track_count
+            && half(bytes, 34)? == 0)
+            .require("unsupported animation descriptor")?;
         let first_key = 36 + track_count * 16;
         let rows = lookup!(bytes[36..first_key] => "truncated animation track table")?;
         let key_end = first_key + usize::from(half(bytes, 14)?) * 12;
@@ -155,10 +154,8 @@ impl Decoded {
             for row in table.as_chunks::<12>().0 {
                 for at in [4, 8] {
                     let pointer = word(row, at)? as usize;
-                    ensure!(
-                        pointer == 0 || (key_end..bytes.len()).contains(&pointer),
-                        "retained key overlaps tables or exceeds source"
-                    );
+                    (pointer == 0 || (key_end..bytes.len()).contains(&pointer))
+                        .require("retained key overlaps tables or exceeds source")?;
                 }
             }
         }
@@ -196,27 +193,31 @@ impl Decoded {
             let node = half(row, 10)?;
             let [format, flags, mode] = [row[12], row[13], row[14]];
             if retained {
-                requirements!("retained track exceeds key table" =>
-                    table >= first_key, (table - first_key).is_multiple_of(12),
-                    table.checked_add(count * 12).is_some_and(|end| end <= key_end));
+                (table >= first_key
+                    && (table - first_key).is_multiple_of(12)
+                    && table
+                        .checked_add(count * 12)
+                        .is_some_and(|end| end <= key_end))
+                .require("retained track exceeds key table")?;
             }
             duration = duration.max(period);
             let has_rotation = flags & 8 != 0;
             let rotation_mode = mode >> 4;
             let scale_mode = (mode >> 2) & 3;
             let translation_mode = mode & 3;
-            requirements!("unsupported animation track {index}" =>
-                period.is_finite(), period > 0.,
-                count >= 1,
-                (if has_rotation {
+            (period.is_finite()
+                && period > 0.
+                && count >= 1
+                && (if has_rotation {
                     matches!(rotation_mode, 0 | 4 | 5 | 6)
                 } else {
                     rotation_mode == 0
-                }),
-                row[15] == 1,
-                flags & !0x0b == 0, flags & 0x0b != 0,
-                matches!(format >> 4, 3 | 4)
-            );
+                })
+                && row[15] == 1
+                && flags & !0x0b == 0
+                && flags & 0x0b != 0
+                && matches!(format >> 4, 3 | 4))
+            .require_with(|| format!("unsupported animation track {index}"))?;
             let width = if format >> 4 == 4 { 4 } else { 2 };
             let scale = if width == 4 {
                 1.
@@ -233,10 +234,10 @@ impl Decoded {
                     (word(bytes, at + 4)? as usize, word(bytes, at + 8)? as usize),
                 ))
             })?;
-            requirements!("invalid animation key times" =>
-                times.first() == Some(&0.), times.last().is_some_and(|&last| last <= period),
-                times.windows(2).all(|pair| pair[0] <= pair[1])
-            );
+            (times.first() == Some(&0.)
+                && times.last().is_some_and(|&last| last <= period)
+                && times.windows(2).all(|pair| pair[0] <= pair[1]))
+            .require("invalid animation key times")?;
             let mut reader = TrackKeys {
                 bytes,
                 keys,
@@ -331,7 +332,7 @@ impl Decoded {
             Ok((u16::try_from(id)?, source.clone()))
         })?;
 
-        let friendly = map_rows(&skeleton.bones, |b| b.name.clone());
+        let friendly = skeleton.names().cloned().collect::<Vec<_>>();
         let chains = self.pose_chains(&bindings, &friendly, dynamics);
         Ok((self.bind(skeleton, &bindings)?, chains))
     }
@@ -463,7 +464,7 @@ fn subdivide<const N: usize>(
     keys: &mut Vec<Key<N>>,
     depth: u8,
 ) -> Result<()> {
-    ensure!(keys.len() < 100_000, "portal motion has too many keys");
+    (keys.len() < 100_000).require("portal motion has too many keys")?;
     let span = b.0 - a.0;
     let mid = a.0 + span * 0.5;
     // Bound pathological native discontinuities while resolving each frame
@@ -477,7 +478,7 @@ fn subdivide<const N: usize>(
             })
     };
     if can_split && needs_split() {
-        ensure!(depth < 40, "portal curve exceeds float precision");
+        (depth < 40).require("portal curve exceeds float precision")?;
         let center = (mid, sample(mid));
         subdivide(a, center, sample, keys, depth + 1)?;
         subdivide(center, b, sample, keys, depth + 1)?;
@@ -532,12 +533,13 @@ fn bake<const N: usize>(
     value: impl Fn(usize, usize, f32) -> [f32; N],
 ) -> Result<Channel<N>> {
     let sample_frame = |frame| sample_source(source, frame, &value);
+    use resonance_content::animation::keys;
     if let Some(times) = half_frame_times {
-        return Ok(Channel {
-            interpolation: Interpolation::Linear,
-            times: times.to_vec(),
-            values: map_rows(0..times.len(), |age| sample_frame(age as f32 * 0.5)),
-        });
+        return Ok(keys(
+            Interpolation::Linear,
+            times.iter().copied(),
+            (0..times.len()).map(|age| sample_frame(age as f32 * 0.5)),
+        ));
     }
     let sample = |seconds: f32| sample_frame(seconds * FRAME_HZ);
     let mut keys = vec![(0., sample(0.))];
@@ -565,8 +567,8 @@ fn bake<const N: usize>(
     }
     let mut channel = Channel {
         interpolation: Interpolation::Linear,
-        times: vec![keys[0].0],
-        values: vec![keys[0].1],
+        times: [keys[0].0].into(),
+        values: [keys[0].1].into(),
     };
     reduce(&keys, &mut channel);
     Ok(channel)
@@ -579,11 +581,7 @@ impl SourceTrack {
         bone: usize,
         half_frame_times: Option<&[f32]>,
     ) -> Result<Track> {
-        let bind = skeleton
-            .bones
-            .get(bone)
-            .context("motion joint exceeds model")?
-            .bind;
+        let bind = lookup!(skeleton.bones[bone] => "motion joint exceeds model")?.bind;
         let mut node = NodeTrack::new(bind);
         let bake_vector = |curve| bake(self, half_frame_times, |a, b, t| vector(curve, a, b, t));
         node.scale = self.scale.as_ref().map(bake_vector).transpose()?;
@@ -593,10 +591,7 @@ impl SourceTrack {
             })?);
         }
         node.translation = self.translation.as_ref().map(bake_vector).transpose()?;
-        Ok(Track {
-            bone: bone as u16,
-            nodes: vec![node.into()],
-        })
+        Ok(Track::single(bone as u16, node))
     }
 }
 
@@ -612,7 +607,7 @@ pub(crate) fn sample_bound_points(
 ) -> Result<Vec<Vec<[f32; 3]>>> {
     let motion = Decoded::read(bytes)?;
     let duration = motion.duration;
-    requirements!("native motion rig differs from model" => bindings.len() == skeleton.bones.len());
+    (bindings.len() == skeleton.bones.len()).require("native motion rig differs from model")?;
     let final_age = lifetime.min((duration * 2.).ceil() as u32);
     let times = map_rows(0..=final_age, |age| age as f32 * 0.5 / FRAME_HZ);
     let tracks = read_rows(
@@ -643,14 +638,10 @@ fn unbound_bone(name: String) -> Bone {
     }
 }
 
-pub(crate) fn encode_bound(
-    bytes: &[u8],
-    model_glb: &[u8],
-    bindings: &[(u16, String)],
-) -> Result<Vec<u8>> {
-    let mut skeleton = Skeleton::from_glb(model_glb)?;
+pub(crate) fn encode_bound(bytes: &[u8], model: &crate::world_gpl::Model) -> Result<Vec<u8>> {
+    let mut skeleton = model.geometry.skeleton()?;
     Decoded::read(bytes)?
-        .bind(&mut skeleton, bindings)?
+        .bind(&mut skeleton, &model.bindings)?
         .encode(&skeleton)
 }
 
@@ -658,9 +649,8 @@ impl Decoded {
     /// Bind every native track. Joints absent from this body become additional
     /// named GLB nodes, so only clips with the same resulting rig can share a bank.
     pub fn bind(&self, skeleton: &mut Skeleton, bindings: &[(u16, String)]) -> Result<Motion> {
-        requirements!("native model and GLB bone counts differ" =>
-            bindings.len() == skeleton.bones.len()
-        );
+        (bindings.len() == skeleton.bones.len())
+            .require("native model and GLB bone counts differ")?;
         let targets: Vec<_> = self.targets(bindings, &self.names).collect();
         let readable = crate::world_gpl::animation_target_bindings(
             targets
@@ -699,7 +689,7 @@ impl Decoded {
                 }
             }
             let bone = skeleton.bones.len();
-            skeleton.bones.push(unbound_bone(name));
+            skeleton.bones_mut().push(unbound_bone(name));
             tracks.push(track.bake(skeleton, bone, None)?);
         }
         Ok(Motion {

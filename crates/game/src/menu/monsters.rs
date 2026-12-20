@@ -9,13 +9,14 @@ impl Menu {
         let book = self
             .resources
             .as_ref()
-            .and_then(|resources| resources.session.rules.presentation.monsters.as_ref());
+            .map(|r| &r.session.rules)
+            .filter(|data| data.presentation.monsters.is_some());
         self.checkpoint
             .iter()
             .flat_map(|_| &self.party().monsters)
             .filter(|(_, knowledge)| knowledge.seen)
             .filter_map(move |(key, knowledge)| {
-                let record = book?.records.get(key)?;
+                let record = book?.monsters.get(key).ok()?;
                 assert!(
                     usize::from(knowledge.variant) < record.statistics.len(),
                     "monster knowledge references an uncooked variant"

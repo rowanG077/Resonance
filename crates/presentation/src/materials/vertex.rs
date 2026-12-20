@@ -2,11 +2,12 @@
 //! data instead of specializing a new shader for every glTF attribute subset.
 use bevy::{
     asset::RenderAssetUsages,
-    gltf::gltf::{self, mesh::util::ReadIndices},
     mesh::{Indices, MeshVertexAttribute, PrimitiveTopology, VertexAttributeValues},
     prelude::*,
     render::render_resource::VertexFormat,
 };
+
+use gltf::mesh::util::ReadIndices;
 
 pub(crate) const FLAGS: MeshVertexAttribute =
     MeshVertexAttribute::new("SurfaceChannels", 0x7265736f6e616e63, VertexFormat::Uint32);
@@ -31,12 +32,9 @@ pub(crate) fn has_uv(mesh: &Mesh, channel: usize) -> bool {
 
 pub(crate) fn load(
     primitive: &gltf::Primitive<'_>,
-    buffers: &[Vec<u8>],
-    usage: RenderAssetUsages,
-    rotate: bool,
+    buffers: &[impl AsRef<[u8]>],
     skinned: bool,
 ) -> Option<Mesh> {
-    // Leave unsupported topologies and morph processing to the original loader.
     let topology = match primitive.mode() {
         gltf::mesh::Mode::Points => PrimitiveTopology::PointList,
         gltf::mesh::Mode::Lines => PrimitiveTopology::LineList,
@@ -45,21 +43,16 @@ pub(crate) fn load(
         gltf::mesh::Mode::TriangleStrip => PrimitiveTopology::TriangleStrip,
         _ => return None,
     };
-    if primitive.morph_targets().len() != 0 {
-        return None;
-    }
-    let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
+    let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(AsRef::as_ref));
     // Authored surfaces use these channels and optional skinning. They have no
     // tangent/normal-map stage; unused glTF attributes do not vary this layout.
-    let convert = |[x, y, z]: [f32; 3]| if rotate { [-x, y, -z] } else { [x, y, z] };
-    let positions: Vec<_> = reader.read_positions()?.map(convert).collect();
-    let mut mesh = Mesh::new(topology, usage);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    let mut mesh = Mesh::new(topology, RenderAssetUsages::default());
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        reader.read_positions()?.collect::<Vec<_>>(),
+    );
     if let Some(normals) = reader.read_normals() {
-        mesh.insert_attribute(
-            Mesh::ATTRIBUTE_NORMAL,
-            normals.map(convert).collect::<Vec<_>>(),
-        );
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals.collect::<Vec<_>>());
     }
     if let Some(uv) = reader.read_tex_coords(0) {
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv.into_f32().collect::<Vec<_>>());
@@ -163,8 +156,6 @@ mod tests {
             let mesh = load(
                 &source.meshes().next().unwrap().primitives().next().unwrap(),
                 &[data],
-                RenderAssetUsages::default(),
-                false,
                 false,
             )
             .unwrap();

@@ -55,13 +55,13 @@ fn has_defeat_hold(image: &PeImage, update: u32) -> Result<bool> {
 
 pub(super) fn read_package(
     image: &PeImage,
-    package: &[u8],
+    package: &Enemy<'_>,
     durations: Durations<'_>,
     defeat_role: u32,
     profile: &mut Profile,
     callbacks: rules::Callbacks,
 ) -> Result<(Option<Presentation>, bool)> {
-    let metadata = crate::monsters::metadata(package)?;
+    let metadata = package.metadata;
     let entrance = entrances::callback(image, callbacks.selector)?;
     let hold = has_defeat_hold(image, callbacks.update)?;
     if entrance == 0 && !hold {
@@ -79,7 +79,7 @@ pub(super) fn read_package(
         sound: profile.voices.as_ref().and_then(|voices| voices.defeat),
         ticks: if hold { durations.ticks(defeat_id)? } else { 0 },
     };
-    let opening = entrances::read(image, entrance, package, metadata, durations, profile)?;
+    let opening = entrances::read(image, entrance, package, durations, profile)?;
     let deferred = entrance != 0 && opening.is_none();
     Ok((
         Some(Presentation {

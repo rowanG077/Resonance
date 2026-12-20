@@ -1,9 +1,8 @@
 //! Party HUD composed on bitmap UI surfaces.
 use super::*;
 use crate::battle::Notice;
-use anyhow::ensure;
 use resonance_battle::{Activity, ActorId, BattleFrame, Side};
-use resonance_content::{battle_ui::Art, input::StandardAction};
+use resonance_content::{Required, battle_ui::Art, input::StandardAction};
 use std::collections::BTreeMap;
 use symphonia_constants::PartyCharacterId as Character;
 
@@ -106,7 +105,7 @@ impl EnemyIcon {
     ) -> Result<Self> {
         page.validate()?;
         let [w, h] = page.size;
-        ensure!(w >= 32 && h >= 32, "enemy HUD icon is too small");
+        (w >= 32 && h >= 32).require("enemy HUD icon is too small")?;
         // The roster uses the first 32×32 logical units. Action notices use
         // the entire page, even when a replacement changes its resolution.
         let [width, height] = if page.region.is_some() {
@@ -200,7 +199,7 @@ impl<'a> HudInput<'a> {
 
 fn manual_target(frame: &BattleFrame) -> Option<(ActorId, ActorId)> {
     let owner = frame.target_selector?;
-    Some((owner, (*frame.targets.get(owner.index())?)?))
+    Some((owner, frame.actors.get(owner.index())?.target?))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -212,33 +211,12 @@ pub(crate) struct ActorMarkers {
     pub effect_tick: u16,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct GraphicsKey(
-    AssetId<Image>,
-    [u32; 2],
-    u32,
-    bool,
-    TextureEffect,
-    UiInterpolation,
-);
-impl GraphicsKey {
-    fn of(d: &HudLayer) -> Self {
-        Self(
-            d.image.id(),
-            d.size,
-            d.depth.to_bits(),
-            d.nearest,
-            d.texture_effect,
-            d.interpolation,
-        )
-    }
-}
-
 #[derive(Resource)]
 pub(crate) struct Artwork {
     resolution: crate::Resolution,
     art: Art,
     ui: UiLayers,
+    canvas: Option<DrawList>,
     font: std::sync::Arc<BitmapFont>,
     dialogue: std::sync::Arc<DialogueArt>,
     session: std::sync::Arc<resonance_content::session::SessionData>,
@@ -294,28 +272,32 @@ impl HudTime<'_> {
     }
 }
 
+fn prompt(
+    windows: &menu::MenuArtwork,
+    keymap: &resonance_content::input::Keymap,
+    action: StandardAction,
+    pressed: bool,
+) -> [f32; 4] {
+    glyph_uv(crate::input_icons::action_rect_state(
+        windows.input_atlas(),
+        keymap,
+        action,
+        pressed,
+        windows.prompt_device(),
+    ))
+}
+
+fn character_role(
+    session: &resonance_content::session::SessionData,
+    key: &resonance_content::characters::Key,
+) -> Result<Option<Character>> {
+    Ok(session
+        .catalogue::<resonance_content::characters::Entry>()?
+        .get(key)?
+        .native_role)
+}
+
 impl Artwork {
-    fn prompt(&self, action: StandardAction, pressed: bool) -> [f32; 4] {
-        glyph_uv(crate::input_icons::action_rect_state(
-            self.windows.input_atlas(),
-            &self.settings.keymap,
-            action,
-            pressed,
-            self.windows.prompt_device(),
-        ))
-    }
-
-    fn character_role(
-        &self,
-        key: &resonance_content::characters::Key,
-    ) -> Result<Option<Character>> {
-        Ok(self
-            .session
-            .catalogue::<resonance_content::characters::Entry>()?
-            .get(key)?
-            .native_role)
-    }
-
     pub(crate) fn displayed_vitals(&self, actor: usize) -> Option<[i32; 2]> {
         self.numbers
             .actors
@@ -349,7 +331,6 @@ impl Artwork {
         enemies: &[EnemyHud],
         stack_enemies: bool,
         server: &AssetServer,
-        materials: &mut Assets<Surface>,
         image_assets: &mut Assets<Image>,
         diagnostics: &resonance_content::diagnostics::Diagnostics,
         resident: &Resident,
@@ -379,23 +360,19 @@ impl Artwork {
         };
         let mut font_layer = |font: &BitmapFont| {
             let image = load_image(font.texture.clone(), false, true);
-            HudLayer::new(image, [font.width, font.height], Depth::Background).pixel_center()
+            // Bitmap glyphs retain pixel-center lookups under MSAA.
+            Surface::new(image, [font.width, font.height])
         };
         let mut palette = Palette {
-            solid: HudLayer::new(white, [1; 2], Depth::Background),
+            nearest,
+            solid: Surface::sprite(white, [1; 2]),
             font: font_layer(&art.font),
             main_font: font_layer(&font),
-            prompt: HudLayer::new(inputs.image.clone(), inputs.atlas.size, Depth::Vitals),
+            prompt: Surface::sprite(inputs.image.clone(), inputs.atlas.size),
             load: &mut load_image,
         };
-        let mut ui = UiLayers::load(&mut palette, &art, enemies);
-        let mut combat = combat::Hud::load(&art, enemies, stack_enemies, &mut palette)?;
-        {
-            let inventory = resident.0.lock().unwrap();
-            for layer in ui.iter_mut().chain(&mut combat.layers) {
-                layer.bind(&nearest, materials, &inventory);
-            }
-        }
+        let ui = UiLayers::load(&mut palette, &art, enemies);
+        let combat = combat::Hud::load(&art, enemies, stack_enemies, &mut palette)?;
         let mut pending_images: Vec<_> = textures.into_values().collect();
         pending_images.push(PendingImage {
             image: inputs.image.clone(),
@@ -406,12 +383,13 @@ impl Artwork {
             library,
             diagnostics,
             (skin, Some(&ui.results[1].material)),
-            (server, materials, resident),
+            (server, resident),
         )?;
         Ok(Self {
             resolution: Default::default(),
             art,
             ui,
+            canvas: None,
             font,
             dialogue,
             session,
@@ -440,7 +418,6 @@ impl Artwork {
         &mut self,
         server: &AssetServer,
         images: &mut Assets<Image>,
-        materials: &mut Assets<Surface>,
         diagnostics: &resonance_content::diagnostics::Diagnostics,
     ) -> Result<bool> {
         let mut pending = Vec::new();
@@ -462,33 +439,14 @@ impl Artwork {
             // encounter still requires its selected portrait.
             self.cutin
                 .layers
-                .retain(|_, layer| !omitted.contains(&layer.image));
+                .retain(|_, layer| !omitted.contains(&layer.material.source));
             for (portrait, layer) in self.art.portraits.iter_mut().zip(&self.ui.portraits) {
-                if omitted.contains(&layer.image) {
+                if omitted.contains(&layer.material.source) {
                     *portrait = None;
                 }
             }
-            for layer in &mut self.combat.layers {
-                layer.omitted |= omitted.contains(&layer.image);
-            }
-            // Omitted layers emit no geometry. Reuse the resident solid texture
-            // so their preparation draws still have a valid material binding.
-            let [_, gauges, ..] = &self.ui.vitals;
-            let fallback = gauges.image.clone();
-            for layer in self
-                .layers_mut()
-                .filter(|layer| omitted.contains(&layer.image))
-            {
-                let mut surface = materials
-                    .get_mut(&layer.material)
-                    .context("battle HUD surface unavailable")?;
-                let sampling = if layer.nearest {
-                    surface.sampling.clone()
-                } else {
-                    fallback.clone()
-                };
-                surface.rebind(&fallback, &sampling);
-                layer.image.clone_from(&fallback);
+            for layer in self.layers_mut() {
+                layer.omitted |= omitted.contains(&layer.material.source);
             }
         }
         Ok(self.pending_images.is_empty())
@@ -497,38 +455,29 @@ impl Artwork {
     /// Call before activation; the scene loader owns GPU readiness and warmup.
     pub fn prepare(&mut self, commands: &mut Commands, resolution: crate::Resolution) {
         self.resolution = resolution;
-        let resident = self.windows.resident();
-        let inventory = resident.as_ref().map(|r| r.0.lock().unwrap());
-        let mut used = std::collections::HashMap::new();
-        for layer in self.layers_mut() {
-            let key = GraphicsKey::of(layer);
-            let index = used.entry(key).or_insert(0usize);
-            if layer.rendered.is_none()
-                && let Some(common) = inventory
-                    .as_ref()
-                    .and_then(|i| i.hud.get(&key)?.get(*index))
-            {
-                layer.restore(common, commands);
-            } else {
-                layer.prepare(commands);
-            }
-            *index += 1;
-        }
-        drop(inventory);
+        self.canvas.get_or_insert_with(|| {
+            self.windows
+                .resident()
+                .and_then(|r| r.0.lock().unwrap().hud_canvas.clone())
+                .unwrap_or_else(|| DrawList::new(commands, menu::DepthBand::Battle.layers()))
+        });
         self.windows.prepare_windows(resolution);
     }
 
-    pub(super) fn remember_graphics(&self, resident: &Resident) {
-        let mut inventory = resident.0.lock().unwrap();
-        for layer in self.layers() {
-            if let Some(rendered) = &layer.rendered {
-                inventory
-                    .hud
-                    .entry(GraphicsKey::of(layer))
-                    .or_default()
-                    .push(rendered.clone());
-            }
-        }
+    pub(super) fn surfaces(&self) -> impl Iterator<Item = &Surface> {
+        self.layers().map(|layer| &layer.material)
+    }
+
+    pub(crate) fn publish(&self, commands: &mut Commands) -> Result<()> {
+        self.canvas
+            .as_ref()
+            .context("battle HUD was not prepared")?
+            .paint(commands, |draw| {
+                for layer in self.layers() {
+                    draw(layer.depth, &layer.material, layer);
+                }
+            });
+        Ok(())
     }
 
     fn layers(&self) -> impl Iterator<Item = &HudLayer> {
@@ -536,6 +485,7 @@ impl Artwork {
             .iter()
             .chain(&self.combat.layers)
             .chain(self.cutin.layers.values())
+            .filter(|layer| !layer.omitted)
     }
     fn layers_mut(&mut self) -> impl Iterator<Item = &mut HudLayer> {
         self.ui
@@ -544,9 +494,10 @@ impl Artwork {
             .chain(self.cutin.layers.values_mut())
     }
     pub fn entities(&self) -> impl Iterator<Item = Entity> + '_ {
-        self.layers()
-            .filter_map(|layer| layer.rendered.as_ref().map(|layer| layer.entity))
-            .chain(self.windows.layers.values().map(|layer| layer.entity))
+        self.canvas
+            .iter()
+            .map(|pass| pass.entity)
+            .chain(self.windows.entities())
     }
 
     /// Model visibility intentionally does not hide this separate HUD pass.
@@ -562,10 +513,6 @@ impl Artwork {
             time,
             ..
         } = input;
-        ensure!(
-            self.layers().all(|layer| layer.rendered.is_some()),
-            "battle HUD was not prepared"
-        );
         if hide_hud(frame) {
             self.hide_for_event(commands);
             // Boss introductions hide the combat HUD, but keep the spoken line.
@@ -575,77 +522,64 @@ impl Artwork {
             }
             return Ok(());
         }
-        self.render_party(input, commands)?;
+        self.render_party(input)?;
         self.render_results(time.feedback, commands)?;
-        self.render_overlays((committed, frame), time, commands)?;
+        self.render_overlays((committed, frame), time)?;
         if self.results.is_some() {
-            for layer in &mut self.ui.numbers {
-                layer.show(false, commands);
-            }
+            layers::clear(&mut self.ui.numbers);
         } else {
-            self.render_numbers(input, commands)?;
+            self.render_numbers(input)?;
         }
-        self.render_notices(frame, input.characters, time.feedback, commands)?;
-        self.render_combat(input, commands)?;
+        self.render_notices(frame, input.characters, time.feedback)?;
+        self.combat.draw(input, &self.art)?;
         self.render_scan(input, inspection, commands)?;
-        self.render_unison_attack(input, commands)?;
-        self.cutin.render(time.update, commands)?;
+        self.render_unison_attack(input)?;
+        self.cutin.render(time.update);
         Ok(())
     }
 
     pub(crate) fn render_command_page(
         &mut self,
-        editor: Option<(
-            &resonance_game::battle::results::Candidate,
-            &resonance_battle::Battle,
-            &resonance_game::battle::command::Frame,
-        )>,
+        page: resonance_game::battle::command::Page<'_>,
+        core: &resonance_battle::Battle,
         time: HudTime,
-        script: &resonance_game::menu::script::Frame,
         commands: &mut Commands,
     ) -> Result<()> {
-        let Some((candidate, core, command)) = editor else {
+        if !page.themed_editor() {
             return self.windows.render_commands(
-                Some(script),
+                Some(page.script),
                 Some(&self.settings),
                 time.tick,
                 commands,
             );
         };
-        use resonance_game::{battle::command::View, menu::Page};
+        use resonance_game::battle::command::View;
+        let candidate = page.candidate;
         let future = time
             .next
             .and_then(|n| n.menu.as_deref())
-            .filter(|n| n.actor == command.actor);
-        let [current, next] = [Some(command), future].map(|command| -> Result<_> {
-            let Some(command) = command else {
-                return Ok(None);
-            };
-            let page = match &command.view {
-                View::Inventory(list, _) => {
-                    return Ok(Some(menu::BattlePage::Items(list, &self.session.rules)));
-                }
-                View::Strip => Page::Main,
-                View::Editor(page) => *page,
-                _ => return Ok(None),
-            };
-            let Some(menu) = candidate.editor().filter(|m| m.page() == page) else {
-                return Ok(None);
-            };
-            Ok(Some(menu::BattlePage::Editor(
-                menu,
-                candidate.editor_roster(&command.connected, core)?,
-            )))
-        });
-        // A suspended strip cannot publish an overlay. Its called editor
-        // supplies the full frame, just like inventory or a strip link.
-        let (command, editor) = if candidate.awaiting_editor()
-            || matches!(command.view, View::Inventory(..) | View::Strip)
-        {
-            (None, Some(script))
-        } else {
-            (Some(script), candidate.editor_frame())
-        };
+            .filter(|n| n.command.actor == page.frame.actor);
+        let [current, next] =
+            [Some(page.frame), future.map(|n| &n.command)].map(|command| -> Result<_> {
+                let Some(command) = command else {
+                    return Ok(None);
+                };
+                let page = match &command.view {
+                    View::Inventory(list, _) => {
+                        return Ok(Some(menu::BattlePage::Items(list, &self.session.rules)));
+                    }
+                    View::Editor(page) => *page,
+                    _ => return Ok(None),
+                };
+                let Some(menu) = candidate.editor().filter(|m| m.page() == page) else {
+                    return Ok(None);
+                };
+                Ok(Some(menu::BattlePage::Editor(
+                    menu,
+                    candidate.editor_roster(&command.connected, core)?,
+                )))
+            });
+        let (command, editor) = page.layers();
         self.windows.render_battle_page_with_script(
             current?.context("missing shared battle page")?,
             next?.map(|p| (p, time.visit)),
@@ -655,7 +589,7 @@ impl Artwork {
                 viewer: time.viewer,
                 command,
                 editor,
-                next_editor: time.next.and_then(|n| n.editor.as_deref()),
+                next_editor: future.and_then(|n| n.editor.as_ref()),
             },
             commands,
         )
@@ -666,12 +600,11 @@ impl Artwork {
         frame: &BattleFrame,
         input: RibbonInput,
         preset_name: Option<&str>,
-        commands: &mut Commands,
     ) -> Result<()> {
-        let batches = self.ui.ribbons.each_mut().map(HudLayer::begin);
-        let batches = if hide_hud(frame) {
-            batches
-        } else {
+        layers::paint(&mut self.ui.ribbons, |ribbons| {
+            if hide_hud(frame) {
+                return Ok(());
+            }
             self.ribbon_motion.draw(
                 input,
                 &self.font,
@@ -679,16 +612,14 @@ impl Artwork {
                 frame,
                 preset_name.unwrap_or(&self.art.captions.cancel_orders),
                 self.resolution.ui_rect(),
-                batches,
-            )?
-        };
-        layers::upload(&mut self.ui.ribbons, batches, commands)
+                ribbons,
+            )
+        })
     }
 
     pub(crate) fn load_event_dialogue(
         &self,
         files: &resonance_content::prepared::Files,
-        materials: &mut Assets<Surface>,
         images: &mut Assets<Image>,
         formats: bevy::image::CompressedImageFormats,
     ) -> Result<DialogueOverlay> {
@@ -697,14 +628,7 @@ impl Artwork {
         {
             return Ok(dialogue.clone());
         }
-        DialogueOverlay::load(
-            &self.dialogue,
-            &self.font,
-            files,
-            materials,
-            images,
-            formats,
-        )
+        DialogueOverlay::load(&self.dialogue, &self.font, files, images, formats)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -717,7 +641,6 @@ impl Artwork {
         next: Option<(&crate::battle::prediction::Endpoint, f32)>,
         resolution: crate::Resolution,
         commands: &mut Commands,
-        materials: &mut Assets<Surface>,
     ) -> Result<()> {
         let future = if let Some((endpoint, alpha)) = next
             && let Some(event) = &endpoint.event
@@ -744,13 +667,12 @@ impl Artwork {
             // Battle dialogue uses a fixed attachment height plus scripted offsets.
             &BTreeMap::new(),
             commands,
-            materials,
         )
     }
 
     pub(crate) fn hide_for_event(&mut self, commands: &mut Commands) {
         for layer in self.layers_mut() {
-            layer.show(false, commands);
+            layer.clear();
         }
         self.windows.clear_page(commands);
     }
@@ -774,7 +696,6 @@ impl Artwork {
         victory_fade: bool,
         letterbox: u16,
         prediction: Option<TransitionPrediction<'_>>,
-        commands: &mut Commands,
     ) -> Result<()> {
         let flash_at = |age| {
             let peak_end = HOURGLASS_FLASH_RISE + HOURGLASS_FLASH_PEAK;
@@ -833,8 +754,8 @@ impl Artwork {
         } else {
             Depth::Transition
         };
-        layer.set_depth(depth.value(), commands);
-        let mut batch = layer.begin();
+        layer.depth = depth.value();
+        layer.clear();
         if letterbox != 0. {
             let [left, top, right, bottom] = self.resolution.ui_rect();
             let height = letterbox.min((bottom - top) * 0.5);
@@ -842,7 +763,7 @@ impl Artwork {
                 [left, top, right, top + height],
                 [left, bottom - height, right, bottom],
             ] {
-                batch.quad(bounds, [0.5; 4], [0., 0., 0., 1.]);
+                layer.quad(bounds, [0.5; 4], [0., 0., 0., 1.]);
             }
         }
         if let Some(wipe) = frame
@@ -858,7 +779,7 @@ impl Artwork {
                     // Rows fade to clear at the moving endpoint, even offscreen.
                     let end = left + width / 640. * (right - left);
                     let solid = [0., 0., 0., 1.];
-                    batch.gradient(
+                    layer.gradient(
                         [left, y, end, y + row_height],
                         [0.5; 4],
                         [solid, [0.; 4], [0.; 4], solid],
@@ -868,9 +789,9 @@ impl Artwork {
             }
         }
         if let Some(color) = cover.filter(|color| color.w > 0.) {
-            batch.quad(self.resolution.ui_rect(), [0.5; 4], color.to_array());
+            layer.quad(self.resolution.ui_rect(), [0.5; 4], color.to_array());
         }
-        layer.upload(batch, commands)
+        Ok(())
     }
 
     pub fn despawn(self, world: &mut World) {
@@ -926,48 +847,46 @@ impl Artwork {
         &mut self,
         frames: (&BattleFrame, &BattleFrame),
         time: HudTime,
-        commands: &mut Commands,
     ) -> Result<()> {
-        let [mut panel, mut text] = self.ui.labels.each_mut().map(HudLayer::begin);
-        let next = time.next.map(|n| (&n.frame, time.visit));
-        for (&owner, label) in &self.labels {
-            let Some(projected) = overlays::project_anchor(frames, next, |_| Some(label.position))
-            else {
-                continue;
-            };
-            label.draw(
-                &self.art,
-                if time
-                    .next
-                    .is_some_and(|n| label.runs_during_hold(owner, n.frame.clock))
-                {
-                    time.visit
-                } else {
-                    time.feedback
-                },
-                projected,
-                &mut panel,
-                &mut text,
-            )?;
-        }
-        for (&actor, warning) in &self.tp_warnings {
-            let Some(projected) = overlays::project_anchor(frames, next, |frame| {
-                Some(frame.actors.get(actor.index())?.condition_label_origin())
-            }) else {
-                continue;
-            };
-            warning.draw(&self.art.font, &self.art.captions.tp, projected, &mut text)?;
-        }
-        layers::upload(&mut self.ui.labels, [panel, text], commands)
+        layers::paint(&mut self.ui.labels, |[panel, text]| {
+            let next = time.next.map(|n| (&n.frame, time.visit));
+            for (&owner, label) in &self.labels {
+                let Some(projected) =
+                    overlays::project_anchor(frames, next, |_| Some(label.position))
+                else {
+                    continue;
+                };
+                label.draw(
+                    &self.art,
+                    if time
+                        .next
+                        .is_some_and(|n| label.runs_during_hold(owner, n.frame.clock))
+                    {
+                        time.visit
+                    } else {
+                        time.feedback
+                    },
+                    projected,
+                    panel,
+                    text,
+                )?;
+            }
+            for (&actor, warning) in &self.tp_warnings {
+                let Some(projected) = overlays::project_anchor(frames, next, |frame| {
+                    Some(frame.actors.get(actor.index())?.condition_label_origin())
+                }) else {
+                    continue;
+                };
+                warning.draw(&self.art.font, &self.art.captions.tp, projected, text)?;
+            }
+            Ok(())
+        })
     }
 }
 
 #[cfg(test)]
 pub(super) fn test_tiled_surface(image: Handle<Image>, size: [u32; 2]) -> Surface {
-    let mut materials = Assets::default();
-    let mut layer = HudLayer::new(image.clone(), size, Depth::Notice);
-    layer.bind(&image, &mut materials, &default());
-    materials.get(&layer.material).unwrap().clone()
+    Surface::sprite(image, size)
 }
 
 #[cfg(test)]

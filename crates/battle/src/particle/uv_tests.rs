@@ -4,20 +4,17 @@ use resonance_content::battle_effect::{UvAnimation, UvChange, UvFrame};
 use resonance_content::observe;
 
 fn template() -> ParticleTemplate {
-    crate::tests::particle_definition(19).data
+    crate::tests::particle_definition(19).template().clone()
 }
 
 fn particle(data: ParticleTemplate) -> Particle {
     data.validate().unwrap();
     let mut effects = Effects::new(vec![], None, 1, Default::default()).unwrap();
-    let definition = ParticleDefinition {
-        model: None,
-        member: 19,
-        data,
-    };
+    let mut definition = crate::tests::particle_definition(19);
+    *definition.template_mut() = data;
     let request = EffectRequest::fixture(crate::ResourceId(1), [0.; 3]);
     effects
-        .prepare_particle(definition.into(), &request, true)
+        .prepare_particle(definition, &request, true)
         .unwrap()
         .unwrap()
 }
@@ -29,9 +26,7 @@ impl Effects {
         definition: ParticleDefinition,
     ) -> Result<ParticleId> {
         let request = EffectRequest::fixture(resource, [0.; 3]);
-        let particle = self
-            .prepare_particle(definition.into(), &request, true)?
-            .unwrap();
+        let particle = self.prepare_particle(definition, &request, true)?.unwrap();
         Ok(particle.publish(self))
     }
 }
@@ -274,7 +269,7 @@ fn scrolling_wraps_both_directions_within_the_rectangle() {
 #[test]
 fn model_scroll_keeps_signed_offsets_across_a_texture_repeat() {
     let mut p = scrolling([0, 0, 2500, 2500], [0; 2], [1, -15], 1);
-    Arc::make_mut(&mut p.definition).model = Some(model_binding(1, None));
+    p.definition.model = Some(model_binding(1, None));
     p.advance_uv(true).unwrap();
     assert_eq!(p.frame.state.uv, [0, 0, 2500, 2500]);
     let start = p.frame.clone();

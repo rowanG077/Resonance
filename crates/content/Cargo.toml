@@ -10,8 +10,9 @@ serde_json.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 glam.workspace = true
-gltf = { version = "=1.4.1", default-features = false, features = ["utils", "names", "extras"] }
+gltf.workspace = true
 indexmap = { version = "2", features = ["serde"] }
+smallvec = { version = "1", features = ["serde", "union"] }
 resonance-formats = { workspace = true, features = ["media"] }
 resonance-audio.workspace = true
 symphonia-script = { workspace = true, features = ["compiler"] }

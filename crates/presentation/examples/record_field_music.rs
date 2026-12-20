@@ -1,5 +1,6 @@
 //! Record background music through the actual field source without a device.
-use anyhow::{Context as ContextExt, Result, ensure};
+use anyhow::{Context as ContextExt, Result};
+use resonance_content::Required;
 use resonance_events::AudioCommand;
 use std::path::Path;
 
@@ -19,12 +20,11 @@ fn main() -> Result<()> {
         _ => anyhow::bail!("mode must be stereo or mono"),
     };
     let map = args.next().map(|s| s.parse()).transpose()?.unwrap_or(340);
-    ensure!(args.next().is_none(), "unexpected arguments");
-    ensure!(
-        (1..=300).contains(&seconds),
-        "duration must be 1..=300 seconds"
-    );
-    ensure!(volume <= 127, "volume must be 0..=127");
+    args.next().is_none().require("unexpected arguments")?;
+    (1..=300)
+        .contains(&seconds)
+        .require("duration must be 1..=300 seconds")?;
+    (volume <= 127).require("volume must be 0..=127")?;
     let frames = seconds * 32028;
     resonance_presentation::record_field_audio(
         Path::new(&root),

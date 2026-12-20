@@ -1,12 +1,10 @@
 //! Named menu options and reset defaults; saved preferences keep their own values.
 use crate::input::{Keymap, StandardAction};
 use crate::menu_data::{
-    AUDIO_LANGUAGE_OPTION, AntiAliasing, CUSTOMIZE_OPTIONS, CustomizeOption, CustomizeSettings,
-    DisplayMode, GraphicsBackend, TEXT_LANGUAGE_OPTION, Volumes, WindowColors,
+    AUDIO_LANGUAGE_OPTION, AntiAliasing, CustomizeOption, CustomizeSettings, DisplayMode,
+    GraphicsBackend, TEXT_LANGUAGE_OPTION, Volumes, WindowColors,
 };
-use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
-use std::{collections::BTreeMap, sync::Arc};
+use crate::prelude::*;
 
 pub const PATH: &str = "game/options.jsonc";
 
@@ -29,32 +27,7 @@ pub fn engine() -> &'static EngineOptions {
     &ENGINE
 }
 
-/// Fixed engine meanings and menu order.
-pub const OPTIONS: [&str; CUSTOMIZE_OPTIONS] = [
-    "message_speed",
-    "difficulty",
-    "window",
-    "background",
-    "colors",
-    "volume",
-    "controls",
-    "battle_voiceover",
-    "event_voiceover",
-    "skit_notifications",
-    "movie_subtitles",
-    "battle_auto_zoom",
-    "rumble",
-    "display_mode",
-    "resolution",
-    "anti_aliasing",
-    "graphics_backend",
-    "vsync",
-    "experimental_high_fps",
-    "flexible_battle_party",
-    "combined_battles",
-    "learn_elemental_artes",
-    "learn_both_arte_paths",
-];
+pub use crate::menu_data::OPTION_NAMES as OPTIONS;
 pub const DIFFICULTIES: [&str; 3] = ["normal", "hard", "mania"];
 pub const WINDOWS: [&str; 3] = ["plain", "ornate", "gold"];
 pub const BACKGROUNDS: [&str; 6] = [
@@ -89,14 +62,11 @@ pub struct Document {
 
 fn require_names<T, const N: usize>(rows: &BTreeMap<String, T>, names: [&str; N]) -> Result<()> {
     for name in names {
-        ensure!(rows.contains_key(name), "missing option entry {name}");
+        rows.contains_key(name)
+            .require_with(|| format!("missing option entry {name}"))?;
     }
-    ensure!(
-        rows.len() == N,
-        "expected {N} named option entries, got {}",
-        rows.len()
-    );
-    Ok(())
+    (rows.len() == N)
+        .require_with(|| format!("expected {N} named option entries, got {}", rows.len()))
 }
 fn index(name: &str, names: &[&str]) -> Result<u8> {
     names
@@ -108,20 +78,21 @@ fn index(name: &str, names: &[&str]) -> Result<u8> {
 fn keymap(controls: &BTreeMap<String, String>) -> Result<Keymap> {
     require_names(controls, BUTTONS)?;
     let mut keymap = Keymap::default();
-    let defaults =
-        StandardAction::BATTLE.map(|action| std::mem::take(&mut keymap.bindings[action as usize]));
+    let rows = keymap.bindings_mut();
+    let defaults = StandardAction::BATTLE.map(|action| std::mem::take(&mut rows[action as usize]));
     for (name, bindings) in BUTTONS.into_iter().zip(defaults) {
         let action = &controls[name];
         let target = StandardAction::BATTLE[usize::from(index(action, &ACTIONS)?)];
-        let slot = &mut keymap.bindings[target as usize];
-        ensure!(slot.is_empty(), "duplicate control action {action}");
+        let slot = &mut rows[target as usize];
+        slot.is_empty()
+            .require_with(|| format!("duplicate control action {action}"))?;
         *slot = bindings;
     }
     Ok(keymap)
 }
 
 macro_rules! document_defaults {
-    ($($field:ident: $ty:ty = $default:expr;)+) => {
+    (rows $_rows:tt switches $_switches:tt $($field:ident: $ty:ty = $default:expr;)+) => {
         #[symphonia_script::asset(omit_none, strict)]
         pub struct Defaults {
             #[serde(
@@ -233,10 +204,9 @@ impl Prepared {
 impl Document {
     pub fn validated_defaults(&self) -> Result<CustomizeSettings> {
         for (key, text) in &self.confirmations {
-            requirements!("invalid option confirmation {key}" =>
-                (key == "display" || CONFIRMATIONS.contains(&key.as_str())),
-                !text.trim().is_empty()
-            );
+            ((key == "display" || CONFIRMATIONS.contains(&key.as_str()))
+                && !text.trim().is_empty())
+            .require_with(|| format!("invalid option confirmation {key}"))?;
         }
         require_names(&self.options, OPTIONS)?;
         require_names(&self.difficulties, DIFFICULTIES)?;
@@ -246,10 +216,9 @@ impl Document {
         require_names(&self.themes, WINDOWS)?;
         let defaults = self.defaults.prepare(&self.themes)?;
         for key in CONFIRMATIONS {
-            ensure!(
-                self.confirmations.contains_key(key),
-                "missing option confirmation {key}"
-            );
+            self.confirmations
+                .contains_key(key)
+                .require_with(|| format!("missing option confirmation {key}"))?;
         }
         for key in [
             "cancel",
@@ -263,10 +232,10 @@ impl Document {
             "color",
             "volume",
         ] {
-            ensure!(
-                self.labels.get(key).is_some_and(|s| !s.is_empty()),
-                "missing customization label {key}"
-            );
+            self.labels
+                .get(key)
+                .is_some_and(|s| !s.is_empty())
+                .require_with(|| format!("missing customization label {key}"))?;
         }
         Ok(defaults)
     }
@@ -306,8 +275,8 @@ impl Document {
 }
 
 pub fn load(files: &crate::prepared::Files) -> Result<Prepared> {
-    let document = if files.library().is_some() {
-        files.document_arc::<Document>(PATH)?
+    let document = if let Some(library) = files.library() {
+        library.document_arc::<Document>(PATH)?
     } else {
         Arc::new(files.json(PATH)?)
     };

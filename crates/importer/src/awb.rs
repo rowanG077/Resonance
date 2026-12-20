@@ -13,7 +13,7 @@ pub struct Entry {
 
 impl Entry {
     pub fn read(&self, input: &mut (impl Read + Seek)) -> Result<Vec<u8>> {
-        requirements!("AWB stream exceeds read budget" => self.size <= MAX_STREAM_BYTES);
+        (self.size <= MAX_STREAM_BYTES).require("AWB stream exceeds read budget")?;
         input.seek(SeekFrom::Start(self.offset))?;
         let mut bytes = vec![0; self.size];
         input.read_exact(&mut bytes)?;
@@ -26,16 +26,16 @@ pub fn index(input: &mut (impl Read + Seek)) -> Result<Vec<Entry>> {
     input.seek(SeekFrom::Start(0))?;
     let mut header = [0; 16];
     input.read_exact(&mut header)?;
-    requirements!("unsupported AWB header" => &header[..4] == b"AFS2", header[4] == 1);
+    (&header[..4] == b"AFS2" && header[4] == 1).require("unsupported AWB header")?;
     let width = usize::from(header[5]);
     let id_width = usize::from(u16::from_le_bytes(header[6..8].try_into()?));
     let count = u32::from_le_bytes(header[8..12].try_into()?) as usize;
     native!(alignment = u64::from(u16::from_le_bytes(header[12..14].try_into()?)) =>
         matches!(width, 2 | 4) && id_width == 2 && count <= 65536 && alignment > 0,
         "unsupported AWB table dimensions");
-    requirements!("encrypted AWB subkeys are unsupported" => header[14..16] == [0, 0]);
+    (header[14..16] == [0, 0]).require("encrypted AWB subkeys are unsupported")?;
     let table_size = count * id_width + (count + 1) * width;
-    ensure!(16 + table_size as u64 <= size, "truncated AWB index");
+    (16 + table_size as u64 <= size).require("truncated AWB index")?;
     let mut table = vec![0; table_size];
     input.read_exact(&mut table)?;
     let (ids, offsets) = table.split_at(count * id_width);
@@ -50,17 +50,17 @@ pub fn index(input: &mut (impl Read + Seek)) -> Result<Vec<Entry>> {
             return Ok(size);
         }
         let aligned = offset.div_ceil(alignment) * alignment;
-        ensure!(aligned <= size, "AWB aligned offset exceeds file length");
+        (aligned <= size).require("AWB aligned offset exceeds file length")?;
         Ok(aligned)
     };
     let mut start = offsets.next().context("missing AWB start offset")?;
-    ensure!(start >= 16 + table_size as u64, "AWB data overlaps index");
+    (start >= 16 + table_size as u64).require("AWB data overlaps index")?;
     let mut offset = align(start)?;
     let mut entries = Vec::with_capacity(count);
     let mut seen = BTreeSet::new();
     for (bytes, end) in ids.as_chunks::<2>().0.iter().zip(offsets) {
         native!(id = u16::from_le_bytes(*bytes) => seen.insert(id), "duplicate AWB wave ID {id}");
-        ensure!(start <= end, "reversed AWB offsets");
+        (start <= end).require("reversed AWB offsets")?;
         let next = align(end)?;
         native!(length = next.checked_sub(offset).context("invalid AWB stream range")? =>
             length <= MAX_STREAM_BYTES as u64, "AWB stream exceeds read budget");
@@ -72,7 +72,7 @@ pub fn index(input: &mut (impl Read + Seek)) -> Result<Vec<Entry>> {
         start = end;
         offset = next;
     }
-    ensure!(start == size, "AWB final offset differs from file length");
+    (start == size).require("AWB final offset differs from file length")?;
     Ok(entries)
 }
 

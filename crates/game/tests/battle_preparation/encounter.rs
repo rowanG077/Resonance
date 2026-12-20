@@ -1,7 +1,8 @@
 use super::{ColdEncounter, native_key, opening_options, opening_setup};
 use anyhow::{Context, Result};
+use resonance_content::Required;
 use resonance_content::menu_data::{
-    CUSTOMIZE_PATH, FIGURINES_PATH, MANUAL_PATH, MenuData, RENAME_PATH, SYNOPSIS_PATH,
+    CUSTOMIZE_PATH, FIGURINES_PATH, MANUAL_PATH, RENAME_PATH, SYNOPSIS_PATH,
 };
 
 #[test]
@@ -25,11 +26,11 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
     library.document::<Lineups>(LINEUPS)?.validate()?;
     let mut fixture = ColdEncounter::from_library(&library)?;
     let retained = &fixture.files;
-    let mut menus = MenuData::load(retained)?;
+    let menus = Arc::make_mut(&mut Arc::make_mut(&mut fixture.session).rules);
     menus.presentation.world_map = None;
+    menus.presentation.monsters = None;
     assert!(menus.validate().is_err());
     menus.validate_gameplay()?;
-    Arc::make_mut(&mut fixture.session).rules = Arc::new(menus);
     let mut party = fixture.party(&[1, 2, 3])?;
     for (index, level) in [(0, 3), (1, 1), (2, 2)] {
         party
@@ -40,11 +41,7 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
     let mut invalid = fixture.session.as_ref().clone();
     let zombie = native_key::<resonance_content::monster::Monster>(retained, 36)?;
     Arc::make_mut(&mut invalid.rules)
-        .presentation
         .monsters
-        .as_mut()
-        .unwrap()
-        .records
         .get_mut(&zombie)
         .context("missing Zombie")?
         .statistics
@@ -99,11 +96,11 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
                 Sound::Stream(_) => source.voice().is_some(),
                 Sound::Named(_) => source.is_effect() || source.voice().is_some(),
             };
-            anyhow::ensure!(valid, "unpublished battle sound {request:?} ({key})");
+            valid.require_with(|| format!("unpublished battle sound {request:?} ({key})"))?;
             Ok(Some(request))
         };
         if formation == 1 {
-            Arc::make_mut(&mut assets.menus).items.clear();
+            Arc::make_mut(&mut assets.menus).items = Default::default();
             let error = assets
                 .prepare(options()?, sound)
                 .err()

@@ -1,21 +1,18 @@
 //! Typed field services for authored source, using the ordinary event dispatcher.
-use crate::ScriptResult;
+use crate::prelude::*;
+mod task;
 use crate::{
-    GameWorld, ResourceLibrary,
     dialogue::ResolvedMessage,
     native::{DONE, Reply, answer},
     scheduler::NativeHost,
     wait::Wait,
 };
+use symphonia_script::authored::Type::{Bool, I32};
 use symphonia_script::authored::{
     AssetReference, MessagePart, NativeDeclaration, ScreenRequest, TextReferenceKind, Type,
 };
-use symphonia_script::vm::Memory;
-use symphonia_script::vm::{AuthoredBindings, Host, NativeBindings, NativeResult, NativeValue};
-use symphonia_script::{
-    NativeCall,
-    authored::Type::{Bool, I32},
-};
+use symphonia_script::vm::{AuthoredBindings, Host, NativeBindings, NativeResult};
+pub use task::{EntryKind, FieldScripts, PreparedEvent, bind_entry, bind_landmark, check_skit};
 
 const ACTOR: Type = Type::Handle("game::actors::Actor");
 const CHARACTER: Type = Type::Asset("game::characters::Character");
@@ -75,15 +72,16 @@ macro_rules! field_api {
     };
     // Keep historical positional signatures unnamed, including their scalar ABI.
     (@register $api:ident, [scalar $($suspends:ident)?], $name:expr, ($($ty:expr),*), $result:expr; $body:expr) => {
-        $api.function($name, &[$($ty),*], $result, field_api!(@suspends $($suspends)?), $body)
+        $api.function($name, None, &[$($ty),*], $result, field_api!(@suspends $($suspends)?), symphonia_script::vm::NativeHandler::Scalar($body))
     };
     (@register $api:ident, [values $($suspends:ident)?], $name:expr, ($($ty:expr),*), $result:expr; $body:expr) => {
-        $api.function_values($name, &[$($ty),*], $result, field_api!(@suspends $($suspends)?), $body)
+        $api.function($name, None, &[$($ty),*], $result, field_api!(@suspends $($suspends)?), symphonia_script::vm::NativeHandler::Values($body))
     };
     (@register $api:ident, [$($suspends:ident)?], $name:expr, ($($param:ident : $ty:expr),* $(,)?), $result:expr; $($binding:tt)*) => {
-        $api.named_function_values(
-            $name, &[$(stringify!($param)),*], &[$($ty),*], $result,
-            field_api!(@suspends $($suspends)?), field_api!(@bind [$($ty),*] $result; $($binding)*),
+        $api.function(
+            $name, Some(&[$(stringify!($param)),*]), &[$($ty),*], $result,
+            field_api!(@suspends $($suspends)?),
+            symphonia_script::vm::NativeHandler::Values(field_api!(@bind [$($ty),*] $result; $($binding)*)),
         )
     };
     ($($(#[$($attr:ident),+])? $module:ident :: $name:ident $params:tt
@@ -112,11 +110,7 @@ mod services;
 mod world;
 
 pub fn native_declarations() -> Vec<NativeDeclaration> {
-    native_signatures().map(|(decl, _)| decl).collect()
-}
-
-pub fn native_signatures() -> impl Iterator<Item = (NativeDeclaration, &'static [&'static str])> {
-    NativeHost::AUTHORED_NATIVES.signatures()
+    NativeHost::AUTHORED_NATIVES.declarations().collect()
 }
 
 impl<'a> NativeHost<'a> {
@@ -161,8 +155,10 @@ impl<'a> NativeHost<'a> {
 
     fn forward(&mut self, call: NativeCall, args: &[NativeValue], memory: &mut Memory) -> Reply {
         let mut values = std::borrow::Cow::Borrowed(args);
-        for &index in call.procedure().actors {
-            values.to_mut()[index] = self.actor_id(args[index].as_scalar()?)?.into();
+        for (index, operand) in call.procedure().arguments.iter().enumerate() {
+            if operand.actor {
+                values.to_mut()[index] = self.actor_id(args[index].as_scalar()?)?.into();
+            }
         }
         self.scenario(call, &values, memory)
     }
@@ -186,10 +182,13 @@ impl Host for NativeHost<'_> {
         screen: &AssetReference,
         request: ScreenRequest,
     ) -> Result<(), String> {
-        let key = self
-            .key::<resonance_content::menu_screen::Screen>(&NativeValue::Asset(screen.clone()))?;
         self.queue_menu(crate::menu::Target::Script {
-            key,
+            key: self
+                .resources
+                .namespace()?
+                .resource_key(screen)
+                .script()?
+                .clone(),
             input: Some(request.into()),
         })?;
         Ok(())
@@ -271,18 +270,15 @@ impl NativeHost<'_> {
                 let key = self.key::<resonance_content::characters::Entry>(value)?;
                 self.resources
                     .names(self.world)
-                    .characters
-                    .get(&key)
-                    .cloned()
+                    .character(self.resources, &key)
+                    .map(str::to_owned)
                     .ok_or_else(|| format!("character name {key} is unavailable"))
             }
             TextReferenceKind::Item => {
                 let key = self.key::<resonance_content::items::Entry>(value)?;
                 self.resources
-                    .text
-                    .items
-                    .get(&key)
-                    .cloned()
+                    .caption_name(&key)
+                    .map(str::to_owned)
                     .ok_or_else(|| format!("item name {key} is unavailable"))
             }
         }

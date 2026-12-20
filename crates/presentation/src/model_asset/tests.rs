@@ -1,17 +1,12 @@
 use super::*;
-use crate::test_support::{Install, TestApp};
+use crate::test_support::prelude::*;
 use bevy::{
     gltf::{Gltf, GltfPlugin},
+    mesh::skinning::SkinnedMesh,
     world_serialization::WorldSerializationPlugin,
 };
-use resonance_content::observe;
-use std::{
-    collections::BTreeSet,
-    path::Path,
-    time::{Duration, Instant},
-};
 
-fn app(root: &Path, configure: impl FnOnce(&mut App)) -> App {
+fn app(root: &Path, stock: bool) -> App {
     let mut app = App::new();
     app.add_plugins((
         MinimalPlugins,
@@ -22,80 +17,99 @@ fn app(root: &Path, configure: impl FnOnce(&mut App)) -> App {
         WorldSerializationPlugin,
         bevy::image::ImagePlugin::default(),
         bevy::mesh::MeshPlugin,
-        GltfPlugin::default(),
     ));
-    configure(&mut app);
+    if stock {
+        app.add_plugins(GltfPlugin::default());
+    } else {
+        crate::materials::install(&mut app);
+    }
     app.finish();
     app.cleanup();
     app
 }
 
-fn load(app: &mut App, path: &str) -> Result<Handle<Gltf>> {
+fn load<A: Asset>(app: &mut App, path: &str) -> Result<Handle<A>> {
     let server = app.read_resource::<AssetServer>().clone();
-    let original: Handle<Gltf> = server.load(path.to_owned());
+    let original: Handle<A> = server.load(path.to_owned());
     let since = Instant::now();
     while !asset_ready(&server, original.id().untyped()).with_context(|| path.to_owned())? {
         app.update();
-        ensure!(
-            since.elapsed() < Duration::from_secs(30),
-            "{path}: loading timed out"
-        );
+        (since.elapsed() < Duration::from_secs(30))
+            .require_with(|| format!("{path}: loading timed out"))?;
         std::thread::sleep(Duration::from_millis(1));
     }
     Ok(original)
 }
 
-// The stock loader owns every mesh. Compare the prepared projection with the
-// very same scene; return the validated layout for the vertex/skin checks.
-fn compare(app: &mut App, path: &str) -> Result<Arc<Data>> {
-    let handle = load(app, path)?;
-    let original = app.asset(&handle);
-    let scene = app.asset(&original.scenes[0]);
-    let model = prepared(scene)?;
-    let source = &scene.world;
-    let mut transforms = source.try_query::<&Transform>().unwrap();
+// Separate asset servers prevent either implementation from satisfying the
+// other's request from cache, even when mesh labels agree.
+fn compare(stock: &mut App, app: &mut App, path: &str) -> Result<Arc<Data>> {
+    let original = load::<Gltf>(stock, path)?;
+    let handle = load::<Model>(app, path)?;
+    let original = stock.asset(&original);
+    let source = &stock.asset(&original.scenes[0]).world;
+    let model = app.asset(&handle).0.clone();
+    let mut transforms = source.try_query::<(Entity, &Transform)>().unwrap();
+    let mut entities: Vec<_> = transforms.iter(source).map(|(entity, _)| entity).collect();
+    entities.sort_unstable();
     observe! {path;
-        transforms.iter(source).count() => model.nodes.len();
+        entities.len() => model.nodes.len();
         model.nodes.iter().filter(|node| node.parent.is_none()).count() => 1;
         model.meshes.len() => original.meshes.len();
     }
+    let mut meshes = std::collections::HashMap::new();
     for handle in &original.meshes {
-        let mesh = app.asset(handle);
-        let draws = mesh.primitives.iter().map(|p| &p.mesh);
-        assert!(
-            draws.eq(&model.meshes[mesh.index]),
-            "{path}: GPU geometry was duplicated at mesh {}",
-            mesh.index
-        );
+        let mesh = stock.asset(handle);
+        let actual = &model.meshes[mesh.index];
+        assert_eq!(mesh.primitives.len(), actual.len());
+        for (primitive, handle) in mesh.primitives.iter().zip(actual) {
+            meshes.insert(primitive.mesh.id(), (MaterialSlot(mesh.index), handle.id()));
+            let reference = stock.asset(&primitive.mesh);
+            let loaded = app.asset(handle);
+            observe! { path;
+                loaded.primitive_topology() => reference.primitive_topology();
+                loaded.indices() => reference.indices();
+                loaded.count_vertices() => reference.count_vertices();
+            }
+            for (attribute, values) in reference.attributes() {
+                assert_eq!(
+                    loaded.attribute(attribute.id),
+                    Some(values),
+                    "{path} {}",
+                    attribute.name
+                );
+            }
+        }
     }
     let draws: BTreeMap<_, _> = model.draws.iter().map(|draw| (draw.node, draw)).collect();
     assert_eq!(draws.len(), model.draws.len(), "{path}: repeated draw node");
     for (index, node) in model.nodes.iter().enumerate() {
-        let entity = source.entity(node.source);
+        let entity = source.entity(entities[index]);
         let draw = draws.get(&index);
-        observe! { format_args!("{path} node {index}");
+        observe! {format_args!("{path} node {index}");
             entity.get::<Name>() => node.name.as_ref();
             entity.get::<Transform>() => Some(&node.transform);
-            entity.get::<ChildOf>().map(ChildOf::parent) =>
-                node.parent.map(|i| model.nodes[i].source);
-            entity.get::<Mesh3d>().map(|m| m.0.id()) => draw.map(|d| d.mesh.id());
+            entity.get::<ChildOf>().map(ChildOf::parent) => node.parent.map(|i| entities[i]);
+            entity.get::<Mesh3d>().map(|m|meshes[&m.0.id()]) => draw.map(|d|(d.slot,d.mesh.id()));
             node.parent != Some(index);
         }
         let Some(draw) = draw else { continue };
         let skin = entity.get::<SkinnedMesh>();
-        observe! { path;
-            entity.get::<MaterialSlot>() => Some(&draw.slot);
-            skin.is_some() => draw.skin.is_some();
-        }
+        assert_eq!(skin.is_some(), draw.skin.is_some(), "{path}");
+        assert_eq!(
+            entity.get::<bevy::camera::primitives::Aabb>().copied(),
+            draw.bounds,
+            "{path}"
+        );
         if let Some(prepared) = &draw.skin {
             let skin = skin.unwrap();
             let joints = prepared
                 .joints
                 .iter()
-                .map(|&i| model.nodes[i].source)
+                .map(|&i| entities[i])
                 .collect::<Vec<_>>();
-            observe! { path;
-                prepared.inverse_bindposes => skin.inverse_bindposes;
+            observe! {path;
+                &*prepared.inverse_bindposes => &**stock.asset(&skin.inverse_bindposes);
                 joints => skin.joints;
             }
         }
@@ -154,40 +168,18 @@ fn prepared_model_preserves_skin_palette_and_matches_stock_vertices() -> Result<
         root.path().join("body.glb"),
         resonance_formats::gltf::pack_glb(&json, &binary)?,
     )?;
-    // A separate app leaves Bevy's glTF loader unmodified for the reference.
-    let mut stock = app(root.path(), |_| {});
-    let original = load(&mut stock, "body.glb")?;
-    let mut app = app(root.path(), crate::materials::install);
-    let model = compare(&mut app, "body.glb")?;
+    let mut stock = app(root.path(), true);
+    let mut app = app(root.path(), false);
+    let model = compare(&mut stock, &mut app, "body.glb")?;
     let skin = model
         .draws
         .iter()
         .find_map(|draw| draw.skin.as_ref())
         .unwrap();
-    let original = stock.asset(&stock.asset(&original).meshes[0]);
-    observe! { "body.glb";
+    observe! {"body.glb";
         skin.joints.len() => 137;
         model.bones.len() => 137;
-        original.primitives.len() => model.meshes[0].len();
-    }
-    for (expected, actual) in original.primitives.iter().zip(&model.meshes[0]) {
-        let expected = stock.asset(&expected.mesh);
-        let actual = app.asset(actual);
-        observe! { "stock glTF";
-            actual.primitive_topology() => expected.primitive_topology();
-            actual.indices() => expected.indices();
-            actual.count_vertices() => expected.count_vertices();
-        }
-        // Canonical padding may add channels, but every authored channel and
-        // Bevy's generated fallback normals must retain their original values.
-        for (attribute, values) in expected.attributes() {
-            assert_eq!(
-                actual.attribute(attribute.id),
-                Some(values),
-                "{}",
-                attribute.name
-            );
-        }
+        model.meshes[0].len()=>2;
     }
     Ok(())
 }
@@ -199,12 +191,11 @@ fn installed_models_match_gltf_assets() -> Result<()> {
     let install = Install::new()?;
     let root = install.root.as_path();
     let library = &install.base;
-    let mut snapshot = library.snapshot();
+    let mut snapshot = library.prepare(Diagnostics::new(true), &|| false);
     let mut paths = BTreeSet::new();
     for id in [332, 340, 341, 376, 520, 374, 464] {
         let key = library.native_key::<resonance_content::field::document::Definition>(id)?;
-        let (_, field) =
-            resonance_content::field::document::capture_scene(&mut snapshot, &key, || false)?;
+        let (_, field) = resonance_content::field::document::capture_scene(&mut snapshot, &key)?;
         paths.extend(field.all_parts().map(|part| part.mesh.clone()));
     }
     for id in 1..=9 {
@@ -222,12 +213,7 @@ fn installed_models_match_gltf_assets() -> Result<()> {
             .battle
             .as_ref()
             .context("native default battle model")?;
-        let party = resonance_content::battle_model::document::capture_party(
-            &mut snapshot,
-            model,
-            &Diagnostics::new(true),
-            &|| false,
-        )?;
+        let party = resonance_content::battle_model::document::capture_party(&mut snapshot, model)?;
         paths.extend(
             party
                 .parts
@@ -236,9 +222,10 @@ fn installed_models_match_gltf_assets() -> Result<()> {
                 .map(|part| part.mesh.clone()),
         );
     }
-    let mut app = app(root, crate::materials::install);
+    let mut stock = app(root, true);
+    let mut app = app(root, false);
     for path in &paths {
-        compare(&mut app, path)?;
+        compare(&mut stock, &mut app, path)?;
     }
     println!(
         "Prepared model equivalence: {} distinct field/default-character meshes",
@@ -247,46 +234,47 @@ fn installed_models_match_gltf_assets() -> Result<()> {
     Ok(())
 }
 
-fn bone(index: u16) -> bevy::gltf::GltfExtras {
-    bevy::gltf::GltfExtras {
-        value: serde_json::json!({"resonance_bone":index}).to_string(),
-    }
-}
-
-fn fixture() -> (WorldAsset, Entity, Mat4, Mat4) {
-    let mut world = World::new();
-    let root = world.spawn_node(Transform::from_xyz(12., 3., -4.));
-    let first = world.spawn_node((Transform::from_xyz(1., 2., 3.), ChildOf(root), bone(0)));
+fn fixture() -> (Data, Mat4, Mat4) {
     let suffix = Transform::from_xyz(4., 5., 6.)
         .with_scale(Vec3::new(-2., 3., 1.))
         .with_rotation(Quat::from_rotation_z(0.3));
-    let wrapper = world.spawn_node((suffix, ChildOf(first)));
-    let second = world.spawn_node((Transform::from_xyz(7., 8., 9.), ChildOf(wrapper), bone(1)));
     let local = Transform::from_xyz(10., 11., 12.).with_rotation(Quat::from_rotation_x(0.5));
-    world.spawn((
-        local,
-        ChildOf(second),
-        Mesh3d::default(),
-        crate::materials::MaterialSlot(0),
-        SkinnedMesh {
-            inverse_bindposes: Handle::default(),
-            joints: vec![second, first],
-        },
-    ));
-    // Reuse mesh 0 on the parent. Hiding joint 1 must leave this copy visible.
-    for slot in [0, 1] {
-        world.spawn((
-            local,
-            ChildOf(wrapper),
-            Mesh3d::default(),
-            crate::materials::MaterialSlot(slot),
-        ));
+    let mut data = Data {
+        meshes: vec![vec![default()]; 2],
+        ..default()
+    };
+    let joint = |parent, transform, bone| Node {
+        parent,
+        transform,
+        bone,
+        ..default()
+    };
+    data.nodes = vec![
+        joint(None, Transform::from_xyz(12., 3., -4.), None),
+        joint(Some(0), Transform::from_xyz(1., 2., 3.), Some(0)),
+        joint(Some(1), suffix, None),
+        joint(Some(2), Transform::from_xyz(7., 8., 9.), Some(1)),
+        joint(Some(0), Transform::from_xyz(99., 0., 0.), None),
+    ];
+    // A shared mesh remains visible on the parent when the child is hidden.
+    for (parent, slot) in [(3, 0), (2, 0), (2, 1)] {
+        data.draws.push(Draw {
+            node: data.nodes.len(),
+            mesh: default(),
+            slot: MaterialSlot(slot),
+            skin: (parent == 3).then(|| {
+                Arc::new(Skin {
+                    joints: vec![3, 1],
+                    inverse_bindposes: default(),
+                })
+            }),
+            bounds: None,
+            morphed: false,
+        });
+        data.nodes.push(joint(Some(parent), local, None));
     }
-    // Neither this branch nor non-joint wrappers need live entities.
-    world.spawn((Transform::from_xyz(99., 0., 0.), ChildOf(root)));
     (
-        WorldAsset::new(world),
-        root,
+        data,
         local.to_matrix(),
         suffix.to_matrix() * local.to_matrix(),
     )
@@ -294,9 +282,8 @@ fn fixture() -> (WorldAsset, Entity, Mat4, Mat4) {
 
 #[test]
 fn prepared_layout_preserves_affine_suffixes_and_validates_ancestry() -> Result<()> {
-    let (mut scene, root, local, nested) = fixture();
-    let capture = |scene: &WorldAsset, root| Data::capture(&scene.world, root, vec![vec![]; 2]);
-    let data = capture(&scene, root)?;
+    let (layout, local, nested) = fixture();
+    let data = layout.finish()?;
     data.check_bones(2)?;
     assert!(data.check_bones(1).is_err());
     assert!(data.check_bones(3).is_err());
@@ -330,76 +317,64 @@ fn prepared_layout_preserves_affine_suffixes_and_validates_ancestry() -> Result<
             assert!(node.suffix.abs_diff_eq(nested, 0.00001));
         }
     }
-    let entity = data.nodes[data.draws[0].node].source;
     let data = Arc::new(data);
     let weak = Arc::downgrade(&data);
-    scene.world.entity_mut(root).insert(Model(Ok(data.clone())));
-    assert!(Arc::ptr_eq(&data, &prepared(&scene)?));
+    let model = Model(data.clone());
+    assert!(Arc::ptr_eq(&data, &model.0));
     drop(data);
-    assert!(weak.upgrade().is_some(), "scene owns its layout");
-    let parent = scene.world.spawn_node(Transform::default());
-    scene.world.entity_mut(entity).insert(ChildOf(parent));
-    scene.world.entity_mut(parent).insert(ChildOf(entity));
-    assert!(capture(&scene, root).is_err(), "cyclic ancestry accepted");
-    drop(scene);
+    assert!(weak.upgrade().is_some(), "model owns its layout");
+    drop(model);
     assert!(
         weak.upgrade().is_none(),
-        "no global layout owner may retain a retired scene"
+        "no global owner may retain a retired model"
     );
-    let (mut scene, root, _, _) = fixture();
-    scene.world.spawn((Transform::default(), bone(0)));
+    let (mut cyclic, _, _) = fixture();
+    cyclic.nodes[1].parent = Some(3);
+    assert!(cyclic.finish().is_err(), "cyclic ancestry accepted");
+    let (mut duplicate, _, _) = fixture();
+    duplicate.nodes[3].bone = Some(0);
     assert!(
-        capture(&scene, root).is_err(),
+        duplicate.finish().is_err(),
         "duplicate cooked bone accepted"
     );
-    let mut world = World::new();
-    let root = world
-        .spawn((Transform::default(), crate::materials::MaterialSlot(0)))
-        .id();
+    let (mut missing, _, _) = fixture();
+    missing.meshes.pop();
     assert!(
-        Data::capture(&world, root, vec![vec![]]).is_err(),
+        missing.finish().is_err(),
         "material slot without mesh accepted"
     );
-    world.entity_mut(root).insert(Mesh3d::default());
-    assert_eq!(Data::capture(&world, root, vec![vec![]])?.render.len(), 1);
     Ok(())
 }
 
 #[test]
 fn prepared_scene_is_available_in_its_birth_update() {
-    use crate::materials::MaterialSlot;
-    let mut app = App::new();
-    app.init_resource::<Assets<WorldAsset>>()
-        .register_type::<Transform>()
-        .register_type::<GlobalTransform>()
-        .register_type::<ChildOf>()
-        .register_type::<Children>()
-        .register_type::<MaterialSlot>()
-        .register_type::<Mesh3d>();
-    let mut scene = World::new();
-    let parent = scene.spawn(Transform::from_xyz(3., 0., 0.)).id();
-    scene.spawn((
-        ChildOf(parent),
-        Transform::IDENTITY,
-        MaterialSlot(0),
-        Mesh3d::default(),
-    ));
-    let data = Arc::new(Data::capture(&scene, parent, vec![vec![]]).unwrap());
-    scene.entity_mut(parent).insert(Model(Ok(data.clone())));
-    let scene = app.add_asset(WorldAsset::new(scene));
-    let root = app.world_mut().spawn_empty().id();
-    let reserved = app.run_once(move |mut commands: Commands| {
-        let live = instantiate(&mut commands, root, scene.clone(), data.clone());
-        let (_, mesh, _) = live.draws().next().unwrap();
-        mesh
+    let mut app = crate::sparse_animation::affine::transform_app();
+    let world = app.world_mut();
+    let mut data = Data::fixture([0]);
+    data.nodes[0].transform = Transform::from_xyz(3., 0., 0.);
+    data.nodes[0].global = data.nodes[0].transform.to_matrix();
+    let data = Arc::new(data);
+    let root = world.spawn_node(Transform::IDENTITY);
+    world.run_once(move |mut commands: Commands| {
+        let mut part = Part::fixture(ScenePart::default());
+        part.plan = Some(Plan {
+            layout: data.clone(),
+            ..default()
+        });
+        let live = part.instantiate(&mut commands, root, false);
+        commands
+            .entity(root)
+            .insert(live.batch(vec![Slot::<TitleSurface>::new(default())]));
     });
-    let parent = app.component::<Children>(root)[0];
-    let mesh = app.component::<Children>(parent)[0];
+    world.run_schedule(PostUpdate);
+    let batch = world.component::<Batch>(root);
+    let draw = &batch.data.draws[0];
     observe! { "live scene";
-        mesh => reserved, "Bevy remapped a reserved draw entity";
-        app.component::<MaterialSlot>(mesh) => &MaterialSlot(0);
-        app.component::<Transform>(parent).translation.x => 3.;
+        batch.transforms[draw.node].translation().x => 3.;
+        draw.slot => MaterialSlot(0);
+        world.get::<Children>(root).is_none();
     }
-    app.world_mut().despawn(root);
-    assert!(app.world().get_entity(mesh).is_err());
+    let retired = Arc::downgrade(&batch.data);
+    world.despawn(root);
+    assert!(retired.upgrade().is_none());
 }

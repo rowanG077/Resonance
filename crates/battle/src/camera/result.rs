@@ -2,8 +2,8 @@
 use super::{
     Camera, CameraPose, MAXIMUM_FOCUS_SPEED, ZOOM_RESPONSE, add, approach_position, scale, sub,
 };
-use crate::{Actor, ActorId, Battle, BattlePhase, Control, Side, project_screen_x};
-use anyhow::{Result, ensure};
+use crate::prelude::*;
+use crate::{BattlePhase, project_screen_x};
 
 const GROUP_CAMERA_HEADING: f32 = -3.;
 const CAMERA_HOLD_TICKS: u32 = 20;
@@ -56,15 +56,13 @@ impl Battle {
             })
             .map(|(index, actor)| (actor.control_slot.index(), ActorId(index as u8)))
             .collect();
-        ensure!(
-            self.phase() == BattlePhase::Results
-                && order.len() <= crate::PARTY_CAPACITY
-                && !foreground.is_empty()
-                && foreground.iter().enumerate().all(|(i, id)| {
-                    order.iter().any(|(_, actor)| actor == id) && !foreground[..i].contains(id)
-                }),
-            "invalid result formation"
-        );
+        (self.phase() == BattlePhase::Results
+            && order.len() <= crate::PARTY_CAPACITY
+            && !foreground.is_empty()
+            && foreground.iter().enumerate().all(|(i, id)| {
+                order.iter().any(|(_, actor)| actor == id) && !foreground[..i].contains(id)
+            }))
+        .require("invalid result formation")?;
         order.sort_by_key(|(slot, id)| {
             foreground
                 .iter()

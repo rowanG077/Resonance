@@ -1,6 +1,7 @@
 use super::{ColdEncounter, formation_index, native_arte, native_slots, technique_id};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use resonance_battle::Cue;
+use resonance_content::Required;
 
 /// A saved EX29 gem/skill row must retain Fire Ball's spell-charge definition
 /// even when the spell is dormant. The real learning owner activates the
@@ -9,17 +10,17 @@ use resonance_battle::Cue;
 #[test]
 #[ignore = "requires current party EX29/common50/Fire Ball publications; CPU preparation and store execution"]
 fn cooked_dormant_ex29_fire_ball_acquires_and_stores_with_prepared_charge() -> Result<()> {
+    let fixture = ColdEncounter::load()?;
     for (character, catalogue) in [(3, 66), (6, 213), (9, 213)] {
-        stores_dormant_fire_ball(character, catalogue)
+        stores_dormant_fire_ball(&fixture, character, catalogue)
             .with_context(|| format!("Spell Charge for character {character}"))?;
     }
     Ok(())
 }
 
-fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
+fn stores_dormant_fire_ball(fixture: &ColdEncounter, character: u8, catalogue: u16) -> Result<()> {
     use resonance_battle::{BattleInput, ControlInput, Element};
 
-    let fixture = ColdEncounter::load()?;
     let mut party = fixture.party(&[character])?;
     let arte = native_arte(&fixture.files, catalogue)?;
     let catalogue_id = technique_id(&fixture.files, catalogue)?;
@@ -28,13 +29,13 @@ fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
     party.settings.battle_controls[0] = 0;
     party.items.clear();
     for member in &mut party.members {
-        member.arte_bindings.clear();
+        member.training.arte_bindings.clear();
     }
     let member_index = formation_index(&party, 0)?;
     let member = &mut party.members[member_index];
-    member.ex_gems = [0, 0, 0, 4];
-    member.ex_skills = native_slots(&fixture.files, [0, 0, 0, 29])?;
-    member.techniques.clear();
+    member.training.ex_gems = [0, 0, 0, 4];
+    member.training.ex_skills = native_slots(&fixture.files, [0, 0, 0, 29])?;
+    member.training.techniques.clear();
     member.disabled_techniques.clear();
     let (assets, prepared) = fixture.prepare_formation(&party, 1)?;
     assert_eq!(
@@ -50,15 +51,7 @@ fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
 
     // Dormant spells must retain their storage artwork and elemental palette,
     // even before learning activates the action.
-    let common = prepared
-        .effects
-        .iter()
-        .find(|effect| {
-            effect.source.document.as_deref()
-                == Some(resonance_content::battle_effect::document::COMMON)
-        })
-        .context("prepared common effect bank")?;
-    super::assert_stored_spell_art(common, 9)?;
+    let common = super::stored_spell_art(&prepared.effects, 9)?;
 
     // record_technique_acquisition is the sole live membership transition;
     // no saved-party mutation or synthetic action handle is used here.
@@ -82,11 +75,14 @@ fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
         .technique_acquisitions()
         .last()
         .context("acquisition event")?;
-    ensure!(
-        (event.actor, event.catalogue, event.action) == (actor, catalogue_id, action),
-        "live acquisition published the wrong dormant action"
+    ((event.actor, event.catalogue, event.action) == (actor, catalogue_id, action))
+        .require("live acquisition published the wrong dormant action")?;
+    assert!(
+        !party.members[member_index]
+            .training
+            .techniques
+            .contains(&arte)
     );
-    assert!(!party.members[member_index].techniques.contains(&arte));
     assert!(!active.is_diagnostic());
 
     // Entry setup already supplies a retained movement direction. Exercise
@@ -94,14 +90,12 @@ fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
     let mut orient = ControlInput::neutral(actor);
     orient.stick = [30, 0];
     active.step(BattleInput::from(orient))?;
-    ensure!(
-        active.actors()[actor]
-            .movement
-            .direction
-            .iter()
-            .any(|value| value.abs() > 0.01),
-        "public movement input did not establish a retained cast direction"
-    );
+    active.actors()[actor]
+        .movement
+        .direction
+        .iter()
+        .any(|value| value.abs() > 0.01)
+        .require("public movement input did not establish a retained cast direction")?;
 
     // Issue the acquired spell through the resolved assignment used by gameplay.
     // Keep Technique held until the delayed callback reads a fresh Attack edge.
@@ -117,25 +111,22 @@ fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
         control.attack.held = ready;
         control.attack.pressed = ready;
         let frame = active.step(BattleInput::from(control))?;
-        ensure!(
-            !active.is_diagnostic(),
-            "fault-tolerant battle hid a cast failure"
-        );
+        (!active.is_diagnostic()).require("fault-tolerant battle hid a cast failure")?;
         if active.actors()[actor].stored_spell.is_some() {
-            ensure!(
-                frame.cues.iter().any(|cue| matches!(
-                    cue,
-                    Cue::ExSkillLabel { actor: owner, .. } if *owner == actor
-                )),
-                "stored Fire Ball omitted its EX skill label cue"
-            );
-            ensure!(
-                frame.cues.iter().any(|cue| matches!(cue,
+            frame
+                .cues
+                .iter()
+                .any(|cue| {
+                    matches!(
+                        cue,
+                        Cue::ExSkillLabel { actor: owner, .. } if *owner == actor
+                    )
+                })
+                .require("stored Fire Ball omitted its EX skill label cue")?;
+            frame.cues.iter().any(|cue| matches!(cue,
                     Cue::Casting { actor: owner, action: stored, phase: resonance_battle::CastPhase::Stored, .. }
                         if *owner == actor && *stored == action
-                )),
-                "stored spell omitted its presentation event"
-            );
+                )).require("stored spell omitted its presentation event")?;
             let feedback = prepared
                 .feedback
                 .cast(action)
@@ -149,9 +140,6 @@ fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
             resonance_battle::Activity::Casting { held: true }
         ) || active.casting_remaining(actor) == Some(0);
     }
-    ensure!(
-        active.actors()[actor].stored_spell == Some(action),
-        "dormant EX29 Fire Ball never reached the retained-spell store callback"
-    );
-    Ok(())
+    (active.actors()[actor].stored_spell == Some(action))
+        .require("dormant EX29 Fire Ball never reached the retained-spell store callback")
 }

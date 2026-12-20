@@ -1,15 +1,14 @@
 //! Check each rain drop and its floor callback before comparing stochastic splashes.
+use super::observation::{Emitter, Schedule};
 use super::{
     Observation, Trace, Witness,
     compare::{axes, near},
 };
-use anyhow::{Context as ContextExt, Result, ensure};
+use crate::battle::prelude::*;
+use anyhow::{Context as ContextExt, Result};
 use resonance_content::battle_effect::{
     EffectOperation, ParticleBirth, ScheduledEvent, SourceBank, declaration::Declaration,
 };
-use resonance_content::requirements;
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
 
 const RAIN_BANK: &str = "7fd0598c911b5fe5467c822140897fe8d65108592ade8a89dc65b40230bd5e82";
 const RAIN_PROGRAM: u64 = 1;
@@ -18,26 +17,20 @@ type Clock = (u64, u64);
 
 /// Only independently validated floor callbacks are removed. The parent program,
 /// drop declarations, debuffs, actor state, payment and action completion remain.
-pub(super) fn retain_gameplay(
-    source: &Trace,
-    native: &Trace,
-    events: &mut [Vec<Value>; 2],
-) -> Result<()> {
+pub(super) fn validate(source: &Trace, native: &Trace) -> Result<Option<Emitter<'static>>> {
     let Some(registrations) = source.setup["stored_scenes"]["registrations"].as_array() else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(registration) = select!(registrations, bank_sha256 = RAIN_BANK)
         .unique()
         .context("ambiguous rain registration")?
     else {
-        return Ok(());
+        return Ok(None);
     };
-    ensure!(
-        native.setup["stored_scenes"]["registrations"]
-            .as_array()
-            .is_some_and(|entries| entries.contains(registration)),
-        "rain registration differs"
-    );
+    native.setup["stored_scenes"]["registrations"]
+        .as_array()
+        .is_some_and(|entries| entries.contains(registration))
+        .require("rain registration differs")?;
     let (_, bank) = super::content_evidence::registered_scene(registration)?;
     let evidence = super::content_evidence::Evidence::parse(&registration["effects"])?;
     let contract = Contract::read(
@@ -46,22 +39,11 @@ pub(super) fn retain_gameplay(
         evidence.current_template(0)?,
     )?;
     let owner = source.setup.uint("owner")?;
-    ensure!(native.setup["owner"] == owner, "rain owner differs");
+    (native.setup["owner"] == owner).require("rain owner differs")?;
     for trace in [source, native] {
         validate_run(trace, owner, &contract)?;
     }
-    for events in events {
-        events.retain(|event| {
-            !(observes!(event, owner, bank = RAIN_BANK)
-                && (observes!(event, kind = "program_started", program = FLOOR_PROGRAM)
-                    || observes!(
-                        event,
-                        kind = "declaration_started",
-                        member = contract.splash
-                    )))
-        });
-    }
-    Ok(())
+    Ok(Some(contract.floor(owner)))
 }
 
 struct Contract {
@@ -76,6 +58,15 @@ struct Contract {
 }
 
 impl Contract {
+    fn floor(&self, owner: u64) -> Emitter<'static> {
+        Emitter {
+            owner,
+            bank: RAIN_BANK,
+            program: FLOOR_PROGRAM,
+            member: self.splash,
+        }
+    }
+
     fn read(bank: &SourceBank, drop_member: u64, splash_member: u64) -> Result<Self> {
         let particle = |id: u64| {
             let Some(Declaration::Particle { template, .. }) = bank.actors.get(id as usize) else {
@@ -89,21 +80,24 @@ impl Contract {
             .programs
             .get(FLOOR_PROGRAM as usize)
             .context("missing rain splash")?;
-        requirements!("unsupported rain callback recipe" =>
-            drop.floor_effect == Some(FLOOR_PROGRAM as u16), !drop.follow_origin,
-            !drop.follow_orientation, drop.state.acceleration == [0.; 3], drop.jerk == [0.; 3],
-            splash.state.velocity == [0.; 3], splash.state.acceleration == [0.; 3],
-            floor
-            == &[ScheduledEvent {
-                at: 0,
-                operation: EffectOperation::Spawn {
-                    particle: splash_member as u8,
-                    blend: None,
-                    palette: None,
-                    birth: Box::new(ParticleBirth::default())
-                }
-            }]
-        );
+        (drop.floor_effect == Some(FLOOR_PROGRAM as u16)
+            && !drop.follow_origin
+            && !drop.follow_orientation
+            && drop.state.acceleration == [0.; 3]
+            && drop.jerk == [0.; 3]
+            && splash.state.velocity == [0.; 3]
+            && splash.state.acceleration == [0.; 3]
+            && floor
+                == &[ScheduledEvent {
+                    at: 0,
+                    operation: EffectOperation::Spawn {
+                        particle: splash_member as u8,
+                        blend: None,
+                        palette: None,
+                        birth: Default::default(),
+                    },
+                }])
+            .require("unsupported rain callback recipe")?;
         let program = bank
             .programs
             .get(RAIN_PROGRAM as usize)
@@ -117,10 +111,14 @@ impl Contract {
             else {
                 anyhow::bail!("unsupported rain emission");
             };
-            requirements!("unsupported rain emission" =>
-                u64::from(*particle) == drop_member,
-                **birth == ParticleBirth {random_draws:3,offset:birth.offset.clone(),..Default::default()}
-            );
+            (u64::from(*particle) == drop_member
+                && **birth
+                    == ParticleBirth {
+                        random_draws: 3,
+                        offset: birth.offset.clone(),
+                        ..Default::default()
+                    })
+            .require("unsupported rain emission")?;
             let mut observed = [[0.; 3]; 3];
             for (bound, range) in observed.iter_mut().zip(&birth.offset) {
                 let range = range
@@ -128,20 +126,17 @@ impl Contract {
                     .and_then(|field| field.as_range())
                     .context("missing or compound rain offset")?;
                 *bound = [range.min, range.max, range.step].map(f64::from);
-                requirements!("invalid rain birth range" =>
-                    bound.iter().all(|x| x.is_finite()), bound[0] <= bound[1], bound[2] > 0.
-                );
+                (bound.iter().all(|x| x.is_finite()) && bound[0] <= bound[1] && bound[2] > 0.)
+                    .require("invalid rain birth range")?;
             }
-            ensure!(
-                *bounds.get_or_insert(observed) == observed,
-                "rain birth ranges change within program"
-            );
+            (*bounds.get_or_insert(observed) == observed)
+                .require("rain birth ranges change within program")?;
             // The first scheduler visit executes declarations at both ages 0 and 1.
             *emissions.entry(u64::from(event.at).max(1)).or_default() += 1;
         }
         let bounds = bounds.context("empty rain program")?;
         let velocity = drop.state.velocity.map(f64::from);
-        ensure!(velocity[1] < 0., "rain does not fall");
+        (velocity[1] < 0.).require("rain does not fall")?;
         Ok(Self {
             drop: drop_member,
             splash: splash_member,
@@ -156,15 +151,12 @@ impl Contract {
 }
 
 fn validate_run(trace: &Trace, owner: u64, contract: &Contract) -> Result<()> {
-    let start = trace.onset()?;
     let parent = trace
         .program_starts(owner, RAIN_BANK, RAIN_PROGRAM)
         .witness("rain must have one observed parent program")?
         .event_clock()?;
     let admission = trace
-        .frames
-        .iter()
-        .find(|frame| frame["combat_tick"] == start.combat + parent.0)
+        .combat_frame(parent.0)
         .context("rain parent frame is missing")?;
     let actor = admission.actor(owner).context("missing rain owner")?;
     let (sin, cos) = actor.number("heading")?.to_radians().sin_cos();
@@ -178,37 +170,26 @@ fn validate_run(trace: &Trace, owner: u64, contract: &Contract) -> Result<()> {
     let mut crossings = BTreeMap::<Clock, Vec<[f64; 3]>>::new();
     let mut splashes = Vec::new();
     for life in lives.values() {
-        let life = &life.samples;
-        requirements!("unexpected rain particle binding" =>
-            life.iter().all(|sample| {
-                let particle = sample.row;
-                particle["owner"] == owner
-                    && (particle["member"] == contract.drop || particle["member"] == contract.splash)
-                    && particle["model"].is_null() && particle["owner_bone"].is_null()
-            })
-        );
-        let initialized: Vec<_> = life
-            .iter()
-            .filter(|sample| sample.row["initialized"] == true)
-            .collect();
-        let first = initialized
-            .first()
-            .context("rain particle never initialized")?;
+        let initialized = life
+            .initialized(false)
+            .context("rain particle admission or clock differs")?;
+        let first = &initialized[0];
         let member = first.row.uint("member")?;
-        requirements!("rain particle admission differs" =>
-            life.len() - initialized.len() <= 1,
-            life.iter().all(|sample| sample.row["member"] == member
-                && (sample.row["initialized"] == true
-                    || sample.row["age"] == 0 && sample.clock.0 + 1 == first.clock.0))
-        );
+        ((member == contract.drop || member == contract.splash)
+            && life.samples.iter().all(|sample| {
+                let particle = sample.row;
+                observes!(particle, owner, member)
+                    && particle["model"].is_null()
+                    && particle["owner_bone"].is_null()
+            }))
+        .require("unexpected rain particle binding")?;
         let lifetime = if member == contract.drop {
             contract.drop_lifetime
         } else {
             contract.splash_lifetime
         };
-        requirements!("rain particle lifetime differs" =>
-            lifetime > 0, initialized.len() == lifetime
-        );
+        (lifetime > 0 && initialized.len() == lifetime)
+            .require("rain particle lifetime differs")?;
         let origin = first.row.vector("origin")?;
         let offset = first.row.vector("offset")?;
         if member == contract.drop {
@@ -237,22 +218,14 @@ fn validate_run(trace: &Trace, owner: u64, contract: &Contract) -> Result<()> {
         }
         let mut crossed = false;
         for (age, sample) in initialized.iter().enumerate() {
-            requirements!("rain particle clock differs" =>
-                sample.clock == (first.clock.0 + age as u64, first.clock.1 + age as u64),
-                sample.row["age"] == age + 1
-            );
             axes(sample.row.vector("origin")?, origin, "rain particle origin")?;
             let expected = if member == contract.drop {
                 std::array::from_fn(|axis| offset[axis] + velocity[axis] * age as f64)
             } else {
                 contract.splash_offset
             };
-            axes(
-                sample.row.vector("offset")?,
-                expected,
-                "rain particle motion",
-            )?;
             let position = sample.row.vector("offset")?;
+            axes(position, expected, "rain particle motion")?;
             if member == contract.drop && !crossed && origin[1] + position[1] < 0. {
                 crossings
                     .entry(sample.clock)
@@ -267,33 +240,15 @@ fn validate_run(trace: &Trace, owner: u64, contract: &Contract) -> Result<()> {
         .iter()
         .map(|(age, count)| ((parent.0 + age, parent.1 + age), *count))
         .collect();
-    ensure!(births == expected_births, "rain drop emissions differ");
-    let mut programs = BTreeMap::<Clock, usize>::new();
-    let mut declarations = BTreeSet::new();
-    let mut declaration_count = 0;
-    for event in &trace.events {
-        if event["bank"] != RAIN_BANK || event["owner"] != owner {
-            continue;
-        }
-        if event["kind"] == "program_started" && event["program"] == FLOOR_PROGRAM {
-            *programs.entry(event.event_clock()?).or_default() += 1;
-        }
-        if event["kind"] == "declaration_started" && event["member"] == contract.splash {
-            declarations.insert(event.event_clock()?);
-            declaration_count += 1;
-        }
+    (births == expected_births).require("rain drop emissions differ")?;
+    let floor = contract.floor(owner);
+    let mut expected = Schedule::default();
+    for (&at, points) in &crossings {
+        expected.expect(floor, at, points.len());
     }
-    requirements! {
-        "rain floor callbacks differ from strict crossings" =>
-            programs
-                == crossings
-                    .iter()
-                    .map(|(clock, points)| (*clock, points.len()))
-                    .collect();
-        "rain splash declarations differ" =>
-            declarations == programs.keys().copied().collect(),
-            declaration_count == declarations.len();
-    }
+    expected
+        .observed(trace, Some(floor))
+        .require("rain floor callbacks or splash declarations differ from strict crossings")?;
     for (clock, origin) in splashes {
         let candidates = crossings
             .get_mut(&clock)
@@ -304,8 +259,10 @@ fn validate_run(trace: &Trace, owner: u64, contract: &Contract) -> Result<()> {
             .context("rain splash origin differs from floor crossing")?;
         candidates.swap_remove(index);
     }
-    requirements!("rain crossing has no splash" => crossings.values().all(Vec::is_empty));
-    Ok(())
+    crossings
+        .values()
+        .all(Vec::is_empty)
+        .require("rain crossing has no splash")
 }
 
 #[cfg(test)]

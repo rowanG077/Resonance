@@ -23,23 +23,19 @@ impl Tick<'_> {
 
 const SCREEN: &str = "menus/title";
 
-impl External {
+impl Menu {
     pub fn open_title(
         catalog: Arc<Catalog>,
         session: TitleSession,
         ui: UiState,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<Box<Self>> {
         Self::prepare(catalog, SCREEN, ui, Tick::title(session, None), |_| {})
     }
 
     /// A returned selector has no parent. Re-enter with neutral input, keeping
     /// the scene clock and any authored state shared across program instances.
     pub fn restart(&mut self, session: TitleSession) -> anyhow::Result<()> {
-        *self = Self::open_title(
-            self.0.scripts.catalog()?.clone(),
-            session,
-            self.ui().clone(),
-        )?;
+        *self = *Self::open_title(self.scripts.catalog()?.clone(), session, self.ui.clone())?;
         Ok(())
     }
 
@@ -55,7 +51,7 @@ impl External {
             ..*session
         };
         let tick = Tick::title(next, Some(input));
-        let result = self.0.external(sample, Some(action), tick)?;
+        let result = self.external(sample, Some(action), tick)?;
         let cue = result.raw_cue();
         let state = result.title.context("missing title sample")?;
         if result.closed {

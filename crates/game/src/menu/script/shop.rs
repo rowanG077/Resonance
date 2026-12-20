@@ -6,19 +6,17 @@ use resonance_content::menu_data::ShopTrade;
 use resonance_events::party::Party;
 use service::{Request, number};
 
-impl<'a> ServiceView<'a> {
-    fn shop(self) -> Reply<(&'a Shop, &'a Party)> {
-        match self {
-            Self::Shop(s, p) => Ok((s, p)),
-            _ => Err("not in a shop".into()),
-        }
+impl<'a> Vendor<'a> {
+    fn shop(self) -> Reply<(&'a Shop, &'a crate::menu::Resources, &'a Party)> {
+        let shop = self.activity.shop().ok_or("not in a shop")?;
+        Ok((shop, &self.activity.resources, self.party))
     }
 }
 
 impl Host<'_> {
     fn shop_order(&mut self, order: Order) -> Reply {
         self.writable()?;
-        self.service_view()?.shop()?;
+        self.vendor()?.shop()?;
         reject!(
             matches!(self.effects.order, Request::Shop(_)),
             "only one shop order per update"
@@ -28,12 +26,12 @@ impl Host<'_> {
     }
 
     fn shop_offering(&mut self, browse: Option<ShopTrade>, category: i32) -> Reply {
-        let (shop, party) = self.service_view()?.shop()?;
+        let (shop, resources, party) = self.vendor()?.shop()?;
         let trade = browse.unwrap_or(shop.trade());
         let ids = shop
-            .offering(party, trade, category as usize, browse.is_none())
+            .offering(resources, party, trade, category as usize, browse.is_none())
             .script()?;
-        let first = items::optional_id(&shop.resources.session.rules, ids.first())?;
+        let first = items::optional_id(&resources.session.rules, ids.first())?;
         self.shop_order(match browse {
             Some(trade) => Order::Browse(trade, ids),
             None => Order::Checkout(ids),
@@ -45,21 +43,21 @@ impl Host<'_> {
 // Keep the full u32 bit pattern of modded prices and totals for
 // std::format::unsigned_decimal. Affordability is already reflected in limit.
 menu_reads! {
-    shop::line(row: usize) => |(shop, party) = service_view().shop()| {
+    shop::line(row: usize) => |(shop, resources, party) = vendor().shop()| {
         let row = shop.rows.get(row).ok_or("invalid shop row")?;
-        let id = shop.resources.session.rules.item_ui_handle(&row.id).script()?;
+        let id = resources.session.rules.item_ui_handle(&row.id).script()?;
     } -> Line {
         item = id,
-        limit = shop.quantity_limit(party, row),
+        limit = shop.quantity_limit(resources, party, row),
         quantity = row.quantity,
-        price = shop.unit_price(&row.id, party) as i32,
+        price = shop.unit_price(resources, &row.id, party) as i32,
     };
-    shop::basket() => |(shop, party) = service_view().shop()| {
+    shop::basket() => |(shop, resources, party) = vendor().shop()| {
     } -> Basket {
         selling: Bool = shop.trade() == ShopTrade::Sell,
         empty: Bool = shop.basket_empty(),
         members = number(party.formation.len())?,
-        total = shop.total(party) as i32,
+        total = shop.total(resources, party) as i32,
         gald = number(party.gald)?,
     };
 }

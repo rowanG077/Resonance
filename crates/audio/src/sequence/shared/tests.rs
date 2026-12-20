@@ -70,7 +70,7 @@ fn sound_velocity_scales_dry_and_prefader_sends_before_macros() {
     let render = |sound: bool, level: u8, controls| {
         let mut case = prefader();
         case.tables.mix.volume = case.tables.mix.volume.map(|v| v.powi(2));
-        let volume = Step::SetVolume(90, 0, None, true).build();
+        let volume = Step::SetVolume(90, 0, None, true);
         case.opening().insert(1, volume);
         if sound {
             case = case.sound(54, u16::MAX, FIRST_NOTE);
@@ -222,21 +222,21 @@ scenarios! {
         let heard = synth.next(&stream).unwrap();
         assert!(heard[0][0] > 0);
         drop(stream);
-        assert_eq!(synth.unread_frame(), SILENCE, "already read PCM was mixed twice");
+        assert_eq!(synth.mixed_frame(), heard, "one contribution even after inspection and drop");
         for frame in 1..BLOCK_FRAMES {
             synth.advance()?;
-            assert_eq!(synth.unread_frame(), heard, "dropped source, frame {frame}");
+            assert_eq!(synth.mixed_frame(), heard, "dropped source, frame {frame}");
         }
         let mut previous = heard[0][0];
         for _ in 0..BLOCK_FRAMES {
             synth.advance()?;
-            let tail = synth.unread_frame()[0][0];
+            let tail = synth.mixed_frame()[0][0];
             assert!((0..=previous).contains(&tail));
             previous = tail;
         }
         for _ in 0..2 * BLOCK_FRAMES {
             synth.advance()?;
-            assert_eq!(synth.unread_frame(), SILENCE);
+            assert_eq!(synth.mixed_frame(), SILENCE);
         }
     }
 
@@ -272,9 +272,9 @@ fn external_release_is_finite_and_preserves_tiny_stereo_values() -> Result<()> {
     let samples = [[159, -159], [31, -47], [1, -1]];
     synth.release(samples, 0);
     synth.advance()?;
-    assert_eq!(synth.unread_frame(), samples);
+    assert_eq!(synth.mixed_frame(), samples);
     synth.advance_by(160);
-    assert_eq!(synth.unread_frame(), SILENCE);
+    assert_eq!(synth.mixed_frame(), SILENCE);
     Ok(())
 }
 
@@ -418,7 +418,7 @@ scenarios! {
         assert!(first.iter().any(|frame| frame[0][0] > 0));
     } => [
         synth.block(&stream)[0][0][0] > 0, stream.shared_frame().is_some(),
-        synth.next(&stream) => None, synth.unread_frame() => SILENCE,
+        synth.next(&stream) => None, synth.mixed_frame() => SILENCE,
     ];
 
     admitting_a_cue_preserves_a_dropped_cues_final_submitted_block {
@@ -428,10 +428,10 @@ scenarios! {
         let new = synth.play(instrument([End], false));
         for frame in 1..BLOCK_FRAMES {
             synth.advance()?;
-            assert!(synth.unread_frame()[0][0] > 0, "queued PCM lost on admission at frame {frame}");
+            assert!(synth.mixed_frame()[0][0] > 0, "queued PCM lost on admission at frame {frame}");
         }
         let _ = synth.next(&new);
-    } => [synth.unread_frame() => SILENCE];
+    } => [synth.mixed_frame() => SILENCE];
 }
 
 #[test]
@@ -443,7 +443,7 @@ fn ended_looping_sample_releases_its_envelope_and_completes() {
     for _ in 0..2 {
         synth.block(&stream);
     }
-    observe!(stream.shared_frame() => None, synth.unread_frame() => SILENCE);
+    observe!(stream.shared_frame() => None, synth.mixed_frame() => SILENCE);
 }
 
 #[test]
@@ -503,17 +503,16 @@ fn faulty(commands: Vec<Command>) -> Scenario {
 #[test]
 fn instruction_fuel_spans_host_yields_and_a_failed_entry_does_not_stop_healthy_audio() {
     let budget = crate::music_voice::INSTRUCTION_BUDGET;
-    let restart = jump(1, 0);
     let spin = |last| {
         let mut commands = vec![Noop; budget - 2];
-        commands.extend([last, restart]);
+        commands.extend([last, jump(1, 0)]);
         faulty(commands)
     };
     let mut batch = vec![send(1); MESSAGE_BUDGET / 2 + 1];
-    batch.extend([wait_ms(1), restart]);
+    batch.extend([wait_ms(1), jump(1, 0)]);
     let mut siblings = faulty(batch);
     siblings.layers(FIRST_NOTE, [1, 1]);
-    let mut tremolo = faulty(vec![Step::Tremolo(1, 0).build(), WAIT_FOREVER]);
+    let mut tremolo = faulty(vec![Step::Tremolo(1, 0), WAIT_FOREVER]);
     tremolo.tables.modulation.tremolo = [f32::MAX; 5];
     let exhausted = "music program 1 instruction budget exhausted";
     for (name, case, expected_error) in [

@@ -48,10 +48,10 @@ field_api! {
     #[values]
     treasure::reward(CHEST) -> REWARD => |h, a, _| {
         let (tag, reward) = match &chest(h, a[0].as_scalar()?)?.reward {
-            TreasureReward::Item(item) => (RewardTag::Item, ResourceLibrary::asset(item)),
+            TreasureReward::Item(item) => (RewardTag::Item, item.script_value()),
             TreasureReward::Gald(amount) => (RewardTag::Gald, i32::from(*amount).into()),
         };
-        Ok(NativeResult::TypedValues(vec![(tag as i32).into(), reward]))
+        Ok(NativeResult::Values(vec![(tag as i32).into(), reward]))
     };
     #[scalar]
     treasure::mark_opened(CHEST) => |h, a, _| {

@@ -75,7 +75,10 @@ impl Menu {
         let mut equipped = None;
         let mut seen = std::collections::BTreeSet::new();
         for key in ordered {
-            if let Some(costume) = titles.get(key).and_then(|title| title.costume.as_ref())
+            if let Some(costume) = titles
+                .get(key)
+                .ok()
+                .and_then(|title| title.costume.as_ref())
                 && seen.insert(costume)
             {
                 let choice = Choice::Title(key.clone());
@@ -103,7 +106,7 @@ impl Menu {
                 Choice::Default => self.default_costume(self.member())?.clone(),
                 Choice::Title(key) => {
                     let titles = &self.resources.as_ref()?.session.rules.titles;
-                    titles.get(key)?.costume.clone()?
+                    titles.get(key).ok()?.costume.clone()?
                 }
             };
             self.checkpoint.as_mut()?.progress_mut().party.members[index].costume = costume;

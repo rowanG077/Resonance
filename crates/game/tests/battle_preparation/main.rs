@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail};
 use common::{
     battle::{
-        self as source, Source as ColdEncounter, capture_fixture, namespace, opening_setup,
-        request, step_and_animate,
+        self as source, Source as ColdEncounter, capture_fixture, enter_battle, formation_index,
+        namespace, opening_setup, request, step_and_animate,
     },
     field_menu as menu_fixture,
 };
@@ -14,8 +14,10 @@ use resonance_events::{
     battle::{DefeatPolicy, Setup as EncounterSetup},
     party::Party,
 };
-use resonance_game::battle::encounter::{Assets, PrepareOptions, Prepared, RenderModel};
-use resonance_game::battle::{self, ActionDefinition, ActionResources, EffectResource};
+use resonance_game::battle::encounter::{
+    Assets, PrepareOptions, Prepared, RenderEffect, RenderModel,
+};
+use resonance_game::battle::{self, EffectBanks};
 use std::sync::Arc;
 #[macro_use]
 #[path = "../common/mod.rs"]
@@ -99,24 +101,13 @@ fn trace_arte(
     )
 }
 
-fn enter_battle(battle: &mut Battle) -> Result<()> {
-    wait_for_control(battle, Battle::step)
-}
+fn stored_spell_art(effects: &[RenderEffect], palette: u8) -> Result<&RenderEffect> {
+    use resonance_content::battle_effect::document::COMMON;
+    let effect = effects
+        .iter()
+        .find(|row| row.source.document.as_deref() == Some(COMMON))
+        .context("missing prepared common effect bank")?;
 
-fn wait_for_control(
-    battle: &mut Battle,
-    step: impl Fn(&mut Battle, BattleInput) -> Result<resonance_battle::BattleFrame>,
-) -> Result<()> {
-    for _ in 0..600 {
-        let frame = step(battle, BattleInput::default())?;
-        if source::running(battle, &frame) && !battle.is_paused() {
-            return Ok(());
-        }
-    }
-    bail!("battle entry did not enable actor control")
-}
-
-fn assert_stored_spell_art(effect: &battle::encounter::RenderEffect, palette: u8) -> Result<()> {
     let mut tinted = false;
     for event in effect.source.program(50)? {
         if let resonance_content::battle_effect::EffectOperation::Spawn {
@@ -141,7 +132,7 @@ fn assert_stored_spell_art(effect: &battle::encounter::RenderEffect, palette: u8
         }
     }
     assert!(tinted, "stored-spell program has no elemental particle");
-    Ok(())
+    Ok(effect)
 }
 
 fn render_model(prepared: &Prepared, resource: ResourceId) -> Result<&RenderModel> {
@@ -183,14 +174,6 @@ fn technique_id(files: &Files, original: u16) -> Result<resonance_battle::Techni
     common::battle::technique(namespace(files)?, &native_arte(files, original)?)
 }
 
-fn formation_index(party: &Party, slot: usize) -> Result<usize> {
-    let owner = party
-        .formation
-        .get(slot)
-        .with_context(|| format!("missing party slot {slot}"))?;
-    party.member_index(owner).map_err(anyhow::Error::msg)
-}
-
 fn compound_recipe<'a>(
     menus: &'a MenuData,
     owner: &resonance_content::characters::Key,
@@ -224,92 +207,14 @@ fn opening_options(files: &Files, random_seed: u64) -> Result<PrepareOptions> {
     source::fixture_options(namespace(files)?, random_seed)
 }
 
-use battle::party::Setup as PartySetup;
-
-fn prepare_party_fixture(
-    files: &Files,
-    session: &SessionData,
-    party: &Party,
-    setups: Vec<battle::party::Setup>,
-) -> Result<Vec<battle::encounter::PreparedPartyMember>> {
-    let mut party = party.clone();
-    party.bind_rules(session);
-    let setup = opening_setup(files, 1, DefeatPolicy::ResumeEvent)?;
-    let inputs = capture_fixture(files, session, &party, setup)?;
-    inputs.prepare_party_members(setups, ResourceId(1000))
+// Query the actual activated model, including action and victory bindings.
+fn model_for(core: &Battle, slot: usize) -> Result<&Arc<resonance_battle::ModelDefinition>> {
+    core.models()
+        .and_then(|models| models.definition(ActorId::from_index(slot).ok()?))
+        .with_context(|| format!("missing prepared model in slot {slot}"))
 }
-
-fn single_party_fixture(
-    files: &Files,
-    owner: &resonance_content::characters::Key,
-    costume: resonance_content::costumes::Key,
-    weapon: u16,
-    setup: battle::party::Setup,
-) -> Result<battle::encounter::PreparedPartyMember> {
-    let data = SessionData::load(files)?;
-    let mut party = Party::new(&data, Default::default())?;
-    party.formation = vec![owner.clone()];
-    party.field_leader = Some(owner.clone());
-    let index = party.member_index(owner).map_err(anyhow::Error::msg)?;
-    let member = party
-        .members
-        .get_mut(index)
-        .context("missing fixture character")?;
-    // The story can start a member in a different outfit from the captured model.
-    member.costume = costume;
-    member.equipment = Default::default();
-    member.equipment[0] = (weapon != 0)
-        .then(|| native_key::<resonance_content::items::Entry>(files, u32::from(weapon)))
-        .transpose()?;
-    member.ex_skills = Default::default();
-    member.compound_ex_skills.clear();
-    Ok(prepare_party_fixture(files, &data, &party, vec![setup])?.remove(0))
-}
-
-fn prepare_enemy_fixture(
-    files: &Files,
-    enemy: u16,
-    variant: usize,
-    resource: u32,
-) -> Result<battle::encounter::PreparedEnemyMember> {
-    let data = SessionData::load(files)?;
-    let party = source::fixture_party(&data, &[1])?;
-    let enemy =
-        native_key::<resonance_content::battle_enemy::document::Entry>(files, u32::from(enemy))?;
-    let (encounter, spawn) = files
-        .catalogue::<resonance_content::battle_rules::Formation>()?
-        .iter()
-        .find_map(|(encounter, row)| {
-            row.actors
-                .iter()
-                .flat_map(|actor| std::iter::repeat_n(actor, usize::from(actor.count)))
-                .position(|spawn| {
-                    spawn.enemy == enemy
-                        && usize::from(spawn.variant) == variant
-                        && spawn.unsupported_reason.is_none()
-                })
-                .map(|spawn| (encounter, spawn))
-        })
-        .context("no authored formation contains fixture enemy variant")?;
-    let setup = EncounterSetup {
-        encounter: resonance_events::battle::Encounter::Formation(encounter.clone()),
-        ..opening_setup(files, 1, DefeatPolicy::ResumeEvent)?
-    };
-    let inputs = capture_fixture(files, &data, &party, setup)?;
-    inputs.prepare_enemy_member(
-        spawn,
-        ResourceId(resource),
-        ResourceId(2000),
-        &mut resonance_battle::Random::new(1),
-    )
-}
-
 fn stage(actors: impl IntoIterator<Item = Actor>) -> Result<resonance_battle::PreparedBattle> {
-    let roster = actors
-        .into_iter()
-        .map(|actor| (actor, Default::default()))
-        .collect();
-    resonance_battle::PreparedBattle::new(roster, Default::default(), 1)
+    resonance_battle::PreparedBattle::from_actors(actors, 1)
 }
 
 fn actor() -> Actor {
@@ -365,31 +270,26 @@ fn files() -> Files {
         }))
     })
     .unwrap();
-    let mut snapshot = library.metadata_snapshot().unwrap();
+    let mut snapshot = library.snapshot();
     snapshot
         .read(
             resonance_content::battle_effect::document::COMMON,
             resonance_content::preparation::JSON_LIMIT,
         )
         .unwrap();
-    Files::from_snapshot(
-        snapshot,
-        || false,
-        resonance_content::diagnostics::Diagnostics::new(true),
-    )
-    .unwrap()
+    Files::from_snapshot(snapshot)
+        .unwrap()
+        .with_diagnostics(resonance_content::diagnostics::Diagnostics::new(true))
 }
 
-fn fixture_effect(files: &Files) -> Result<EffectResource> {
-    Ok(EffectResource {
-        bank: battle::effect_program::load(
-            files,
-            resonance_content::battle_effect::document::COMMON,
-        )?,
-        resource: ResourceId(37),
-        members: Vec::new(),
-        models: Default::default(),
-    })
+fn fixture_banks(files: &Files) -> Result<EffectBanks> {
+    let source =
+        battle::effect_program::load(files, resonance_content::battle_effect::document::COMMON)?;
+    let mut effects = EffectBanks::default();
+    for id in [37, 9] {
+        effects.bind(ResourceId(id), source.clone())?;
+    }
+    Ok(effects)
 }
 
 fn fixture_hit() -> resonance_battle::HitRule {

@@ -5,7 +5,7 @@ use resonance_content::animation::Skeleton;
 pub(super) fn rig(skeleton: &Skeleton) -> Rig {
     let mut world = World::new();
     let root = world.spawn_empty().id();
-    Rig::new(crate::sparse_animation::Binding::spawn(&mut world, root, skeleton, None).0)
+    Rig::new(Instance::spawn(&mut world, root, skeleton, None))
 }
 
 #[test]
@@ -21,9 +21,9 @@ fn triet_barrier_stays_raised_between_its_open_and_close_animations() -> anyhow:
         .find(|a| a.resource == barrier)
         .unwrap()
         .parts[0];
-    let skeleton = Skeleton::from_glb(&package.menu.files.read(&spec.mesh)?)?;
+    let skeleton = Skeleton::from_glb(&package.menu().files.read(&spec.mesh)?)?;
     let model = Part::fixture(spec.clone());
-    assert_eq!(model.motions.len(), spec.clips.len());
+    assert!(model.spec.has_motions());
     let mut rig = rig(&skeleton);
     let tube = usize::from(skeleton.bone("TUBE25").unwrap());
     let cylinder = usize::from(skeleton.bone("CYLINDER02").unwrap());
@@ -40,9 +40,9 @@ fn triet_barrier_stays_raised_between_its_open_and_close_animations() -> anyhow:
         let Some(animation) = actor.field_model_animation() else {
             return Ok(false);
         };
-        let part = ActorPart::new(1005, actor, 0, 0, vec![]);
+        let part = ActorPart::new(1005, actor, 0, 0);
         assert_eq!(part.resource, barrier);
-        rig.sample_pose(&part, &model, actor, world, None, &mut output, |_| {});
+        rig.sample_pose(&part, &model, (actor, world), None, &mut output, |_| {});
         rig.presented.clone_from(&output.poses);
         let height = rig.presented[tube].pose.global().translation().z;
         let scale = rig.presented[cylinder]
@@ -57,7 +57,7 @@ fn triet_barrier_stays_raised_between_its_open_and_close_animations() -> anyhow:
                 let orbit = world.field_model_actor(1006).unwrap();
                 if orbit.field_model_animation().is_some_and(|a| a.slot == 84) {
                     assert_eq!(orbit.model_resource(), Some(barrier));
-                    assert!(height > rig.bones[tube].1.translation.z);
+                    assert!(height > rig.model.rest(tube).translation.z);
                     assert_eq!(height, *raised.get_or_insert(height));
                     assert!((scale - 1.).abs() < 0.001);
                 }

@@ -1,18 +1,19 @@
 //! Live controller, command and item support for menu replay cases.
 use super::*;
 use resonance_battle::{
-    ActionDefinition, ActionDefinitions, ActionExecution, ActionKey, Activity, ActorSetup,
-    CompanionDefinition, ControlDefinition, ControllerPort, NormalAttack, NormalControl,
-    PreparedAttack, PreparedTechnique, TechniqueTarget, item,
+    ActionDefinition, ActionDefinitions, ActionKey, Activity, ActorSetup, CompanionDefinition,
+    ControlDefinition, ControllerPort, NormalAttack, NormalControl, PreparedAttack,
+    PreparedTechnique, TechniqueTarget, item,
 };
 use resonance_content::battle_profile::{CompanionNormalSelection, CompanionPositioning};
 
 fn attack(actions: &mut ActionDefinitions, normal: Option<NormalAttack>) -> ActionKey {
-    actions.insert(ActionDefinition {
-        normal,
-        execution: ActionExecution::Attack(PreparedAttack::new(1)),
-        tp_cost: u16::from(normal.is_none()),
-    })
+    let mut attack = PreparedAttack::new(1);
+    attack.normal = normal;
+    actions.insert(ActionDefinition::attack(
+        attack,
+        u16::from(normal.is_none()),
+    ))
 }
 
 pub(in crate::battle::results) fn fixture_technique(
@@ -122,9 +123,11 @@ impl Scenario {
     pub(in crate::battle::results) fn reserve_item(&mut self, casting: bool) -> Result<ActorId> {
         let user = self.leader();
         if casting {
-            let fire_ball = technique(&self.candidate.session, 66)?;
+            let fire_ball = technique(&self.live().session, 66)?;
             let request = self.cast_request(user, fire_ball)?;
-            self.candidate.world_update(&mut self.battle, request)?;
+            self.lifecycle
+                .live_mut()
+                .world_update(&mut self.battle, request)?;
             for _ in 0..4 {
                 self.step()?;
             }
@@ -133,7 +136,7 @@ impl Scenario {
                 Activity::Casting { held: false }
             ));
         }
-        let item = native_item_id(&self.candidate.session, 1)?;
+        let item = native_item_id(&self.live().session, 1)?;
         self.battle.queue_item(use_on_self(user, item))?;
         if !casting {
             self.step()?;
@@ -147,9 +150,9 @@ impl Scenario {
         self.finish_release(600)?;
         assert!(self.battle.pending_item().is_none());
 
-        let item: ItemKey = native_key(&self.candidate.session, 1)?;
-        assert_eq!(self.candidate.party.items[&item], 1);
-        assert_eq!(self.battle.ledger().items[user.index()], 1);
+        let item: ItemKey = native_key(&self.live().session, 1)?;
+        assert_eq!(self.live().party.items[&item], 1);
+        assert_eq!(self.battle.ledger().achievements[user].items, 1);
         assert!(!self.battle.is_diagnostic());
         Ok(item)
     }

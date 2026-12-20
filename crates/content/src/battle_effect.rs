@@ -1,4 +1,5 @@
 //! Effect recipes and timeline inputs prepared for battle loading.
+use crate::prelude::*;
 pub mod declaration;
 pub mod document;
 mod labels;
@@ -63,7 +64,7 @@ impl Tints {
 /// The source bank shares its schedule and particle representation with
 /// import and editing. Only its artwork has been resolved for playback.
 pub type SourceBank = document::Definition<u16, Art>;
-pub type Art = document::Artwork<crate::battle_model::ModelPart>;
+pub type Art = document::Artwork<crate::battle_model::SharedPart>;
 
 #[symphonia_script::asset(sparse(origin, step), kind, omit_none, PartialEq, Eq)]
 pub enum UvAnimation {
@@ -115,9 +116,6 @@ pub struct ModelAttachment {
     pub retained: u8,
     pub joint: u8,
 }
-
-use anyhow::{Context, Result, ensure};
-use std::collections::BTreeMap;
 
 #[symphonia_script::asset(
     sparse(
@@ -353,97 +351,92 @@ impl<Child> ParticleTemplate<Child> {
 
     pub fn validate(&self) -> Result<()> {
         if let ParticleGeometry::MotionTrail { width, .. } = self.state.geometry {
-            requirements!("motion trail needs positive dimensions and world-space positions" =>
-                width > 0., self.state.geometry_count > 0, self.owner_bone.is_none()
-            );
+            (width > 0. && self.state.geometry_count > 0 && self.owner_bone.is_none())
+                .require("motion trail needs positive dimensions and world-space positions")?;
         }
-        requirements! {
-            "periodic effect requires a positive interval without floor emission" =>
-                self.periodic_effect
-                    .as_ref()
-                    .is_none_or(|effect| effect.interval > 0
-                        && self.bounce_effect.is_none()
-                        && self.floor_effect.is_none());
-            "bone position follow conflicts with another particle attachment" =>
-                self.follow_bone.is_none()
-                    || (self.owner_bone.is_none()
-                        && !self.follow_origin
-                        && !self.follow_orientation
-                        && !self.origin_motion
-                        && self.ground_restitution.is_none()
-                        && !self.ground_clamp
-                        && self.floor_effect.is_none());
-            "floor clamp requires independent motion without restitution" =>
-                !self.ground_clamp || (self.ground_restitution.is_none() && !self.follow_origin);
-            "bounce effect requires independent floor motion" =>
-                self.bounce_effect.is_none()
-                    || (self.ground_restitution.is_some()
-                        && !self.follow_origin
-                        && self.owner_bone.is_none());
-            "floor effect requires independent motion without reflection" =>
-                self.floor_effect.is_none()
-                    || (!self.follow_origin
-                        && self.owner_bone.is_none()
-                        && self.ground_restitution.is_none()
-                        && !self.ground_clamp);
-            "conflicting particle orientation" =>
-                !(self.fixed_orientation && self.follow_orientation);
-            "invalid particle effect group" =>
-                self.state.effect_group.is_none_or(|group| group < 16),
-                (self.state.effect_group.is_none() || self.owner_bone.is_none());
-            "bone particle has incompatible world motion" =>
-                self.owner_bone.is_none()
-                    || (!self.follow_origin
-                        && !self.follow_orientation
-                        && self.model_elevation.is_none()
-                        && !self.ground_clamp
-                        && self.ground_restitution.is_none());
-            "zero particle duration" =>
-                [
-                        self.lifetime,
-                        self.geometry_acceleration_until,
-                        self.state.brighten_until
-                    ]
-                    .into_iter()
-                    .all(|duration| duration.is_none_or(|duration| duration > 0));
-            "particle blend override is not prepared" =>
-                self.state.blend != Some(ParticleBlend::Subtractive);
-            "invalid particle transform" =>
-                self.state.finite(), self.model_elevation.is_none_or(f32::is_finite),
-                (!self.follow_orientation || self.follow_origin),
-                self
-                    .ground_restitution
-                    .is_none_or(|v| v.is_finite() && v >= 0.),
-                self
-                    .jerk
-                    .iter()
-                    .chain(&self.orbit_velocity)
-                    .all(|v| v.is_finite());
-        }
+        self.periodic_effect
+            .as_ref()
+            .is_none_or(|effect| {
+                effect.interval > 0 && self.bounce_effect.is_none() && self.floor_effect.is_none()
+            })
+            .require("periodic effect requires a positive interval without floor emission")?;
+        (self.follow_bone.is_none()
+            || (self.owner_bone.is_none()
+                && !self.follow_origin
+                && !self.follow_orientation
+                && !self.origin_motion
+                && self.ground_restitution.is_none()
+                && !self.ground_clamp
+                && self.floor_effect.is_none()))
+        .require("bone position follow conflicts with another particle attachment")?;
+        (!self.ground_clamp || (self.ground_restitution.is_none() && !self.follow_origin))
+            .require("floor clamp requires independent motion without restitution")?;
+        (self.bounce_effect.is_none()
+            || (self.ground_restitution.is_some()
+                && !self.follow_origin
+                && self.owner_bone.is_none()))
+        .require("bounce effect requires independent floor motion")?;
+        (self.floor_effect.is_none()
+            || (!self.follow_origin
+                && self.owner_bone.is_none()
+                && self.ground_restitution.is_none()
+                && !self.ground_clamp))
+            .require("floor effect requires independent motion without reflection")?;
+        (!(self.fixed_orientation && self.follow_orientation))
+            .require("conflicting particle orientation")?;
+        (self.state.effect_group.is_none_or(|group| group < 16)
+            && (self.state.effect_group.is_none() || self.owner_bone.is_none()))
+        .require("invalid particle effect group")?;
+        (self.owner_bone.is_none()
+            || (!self.follow_origin
+                && !self.follow_orientation
+                && self.model_elevation.is_none()
+                && !self.ground_clamp
+                && self.ground_restitution.is_none()))
+        .require("bone particle has incompatible world motion")?;
+        [
+            self.lifetime,
+            self.geometry_acceleration_until,
+            self.state.brighten_until,
+        ]
+        .into_iter()
+        .all(|duration| duration.is_none_or(|duration| duration > 0))
+        .require("zero particle duration")?;
+        (self.state.blend != Some(ParticleBlend::Subtractive))
+            .require("particle blend override is not prepared")?;
+        (self.state.finite()
+            && self.model_elevation.is_none_or(f32::is_finite)
+            && (!self.follow_orientation || self.follow_origin)
+            && self
+                .ground_restitution
+                .is_none_or(|v| v.is_finite() && v >= 0.)
+            && self
+                .jerk
+                .iter()
+                .chain(&self.orbit_velocity)
+                .all(|v| v.is_finite()))
+        .require("invalid particle transform")?;
         match &self.uv_animation {
             Some(UvAnimation::Frames { frames, loop_start }) => {
-                requirements! {
-                    "empty particle UV animation" => !frames.is_empty();
-                    "particle UV loop outside animation" =>
-                        loop_start.is_none_or(|start| start < frames.len());
-                }
+                (!frames.is_empty()).require("empty particle UV animation")?;
+                loop_start
+                    .is_none_or(|start| start < frames.len())
+                    .require("particle UV loop outside animation")?;
                 for frame in frames {
-                    ensure!(frame.duration > 0, "zero particle UV frame duration");
+                    (frame.duration > 0).require("zero particle UV frame duration")?;
                     if let UvChange::Rectangle { rect } = frame.change {
-                        ensure!(rect[2] >= 0 && rect[3] >= 0, "negative particle UV extent");
+                        (rect[2] >= 0 && rect[3] >= 0).require("negative particle UV extent")?;
                     }
                 }
             }
             Some(UvAnimation::Scroll {
                 origin, interval, ..
             }) => {
-                ensure!(*interval > 0, "zero particle UV scroll interval");
+                (*interval > 0).require("zero particle UV scroll interval")?;
                 for (&origin, &extent) in origin.iter().zip(&self.state.uv[2..]) {
-                    requirements! {
-                        "nonpositive particle UV scroll extent" => extent > 0;
-                        "particle UV scroll exceeds coordinate range" =>
-                            i32::from(origin) + i32::from(extent) - 1 <= i32::from(i16::MAX);
-                    }
+                    (extent > 0).require("nonpositive particle UV scroll extent")?;
+                    (i32::from(origin) + i32::from(extent) - 1 <= i32::from(i16::MAX))
+                        .require("particle UV scroll exceeds coordinate range")?;
                 }
             }
             None => {}

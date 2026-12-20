@@ -1,7 +1,7 @@
 //! Convert the world controller's actor setup and per-frame UV updates to tracks.
 use super::*;
 use resonance_content::{
-    TextureAnimation, TextureInterpolation, TextureSequence,
+    Required, TextureAnimation, TextureInterpolation, TextureSequence,
     overworld::{
         CinematicActor as Actor, CinematicBlend as Blend, CinematicClock as Clock,
         CinematicUv as Uv,
@@ -119,7 +119,7 @@ fn ranch(image: &pe::Image, id: u16, windows: &[(u32, u32)]) -> Result<BTreeMap<
             3 * bursts + index * pulses + (i - bursts)
         };
         let (begin, end) = windows[window];
-        requirements!("invalid cinematic atlas window" => begin <= end, end < 36000);
+        (begin <= end && end < 36000).require("invalid cinematic atlas window")?;
         let mut offsets = vec![[0.; 2]; begin as usize];
         for elapsed in 0..=end - begin {
             let row = if i < bursts {

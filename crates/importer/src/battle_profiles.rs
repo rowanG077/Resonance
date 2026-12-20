@@ -4,21 +4,19 @@ use resonance_content::battle_profile::Profile;
 
 pub(crate) fn party(image: &PeImage) -> Result<Vec<Profile>> {
     use symphonia_constants::PartyCharacterId::{Kratos, Raine, Regal, Zelos};
-    ensure!(
-        image.matches(
+    image
+        .matches(
             0x442ad3,
             &[
-                0xc1, 0xe6, 9, 0x8d, 0xb6, 0x18, 0x1d, 0x8e, 0, 0xb9, 0x80, 0, 0, 0
-            ]
-        )?,
-        "party profile layout changed"
-    );
+                0xc1, 0xe6, 9, 0x8d, 0xb6, 0x18, 0x1d, 0x8e, 0, 0xb9, 0x80, 0, 0, 0,
+            ],
+        )?
+        .require("party profile layout changed")?;
     let selectors = battle_voices::selectors(image)?;
     let request = |at| battle_voices::requested_role(image, &selectors, at);
     let aid_received = request(0x466fc2)?;
-    requirements!("party aid roles disagree" =>
-        aid_received == request(0x46709a)?, aid_received == request(0x413bc3)?
-    );
+    (aid_received == request(0x46709a)? && aid_received == request(0x413bc3)?)
+        .require("party aid roles disagree")?;
     let item_for_ally = request(0x466f57)?;
     let healing_target_lost = request(0x42674c)?;
     let mut profiles = read_rows(

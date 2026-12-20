@@ -55,7 +55,7 @@ macro_rules! commands {
     (@run $id:expr, [party], ($h:tt, $party:tt, $args:tt $(, $op:tt $(, $mem:tt)?)?), $body:expr) => {
         |$h, values, _memory| {
             let $args = $h.party_args(values)?;
-            let $party = $h.world.party.as_mut().ok_or("party is not initialized")?;
+            let $party = $h.world.story.party.as_mut().ok_or("party is not initialized")?;
             $(let $op = $id; $(let $mem = _memory;)?)?
             $body
         }
@@ -91,7 +91,7 @@ macro_rules! commands {
 impl NativeHost<'_> {
     commands! { register_services: typed;
         SpawnActor | SpawnCollisionActor | SpawnSceneryActor(h, args, op) => h.spawn_actor(op, args);
-        GetActorProperty | SetActorProperty(h, args, op) => h.actor_property_values(op, args);
+        GetActorProperty | SetActorProperty(h, args, op) => h.actor_property(op, args, false);
         FindPartyMember(h, args) => h.find_party_member(&args[0]);
         SetCharacterName(h, args, _, m) => h.name_character(args, m);
         YieldCommand(h, args) => h.yield_values(args);
@@ -134,7 +134,9 @@ impl NativeHost<'_> {
             true,
             Self::battle_party_check,
         )
-        .register_values(super::SET_FROM_SHADE, 3, true, Self::set_from_shade)
+        .register_values(super::SET_FROM_SHADE, 3, true, |host, args, _| {
+            host.actor_property(NativeCall::SetActorProperty, args, true)
+        })
     };
 }
 

@@ -15,7 +15,7 @@ pub(super) struct Batch {
     uploads: Arc<Mutex<gpu::Report>>,
     parts: Vec<Model>,
     images: Vec<Handle<Image>>,
-    loads: LoadTasks,
+    loads: LoadProgress,
     since: Instant,
     diagnostics: Option<resonance_content::diagnostics::Diagnostics>,
 }
@@ -42,7 +42,7 @@ pub(super) fn begin(world: &mut World, common: &startup::Common) -> Result<()> {
     if let Some(overworld) = overworld {
         parts.extend(crate::overworld::terrain_parts(overworld));
         let visuals = &overworld.definition.visuals;
-        parts.extend(visuals.models.values().flatten());
+        parts.extend(visuals.models.values().flat_map(|parts| parts.iter()));
         parts.extend(
             visuals
                 .cinematics
@@ -57,7 +57,7 @@ pub(super) fn begin(world: &mut World, common: &startup::Common) -> Result<()> {
             .into_iter()
             .map(|part| (part, false, CommonModelKind::Body)),
         textures,
-        common.files.clone(),
+        common.menu.files.clone(),
         crate::overworld::model_paths(overworld),
     )?;
     let battle = Batch::optional(
@@ -71,7 +71,7 @@ pub(super) fn begin(world: &mut World, common: &startup::Common) -> Result<()> {
             .iter()
             .flat_map(|battle| battle.render_images())
             .map(str::to_owned),
-        common.files.clone(),
+        common.menu.files.clone(),
         crate::texture::model_path,
     )?;
     world.insert_resource(Graphics { shared, battle });
@@ -103,35 +103,27 @@ impl Batch {
         files: Arc<Files>,
         model_path: impl Fn(&str) -> bevy::asset::AssetPath<'static>,
     ) -> Self {
-        let loads = world.resource::<Resident>().scope(files);
-        let server = world.resource::<AssetServer>();
+        let loader = crate::model_asset::Loader::new(
+            world.resource(),
+            world.resource::<Resident>().scope(files),
+        )
+        .paths(&model_path);
         let parts = parts
             .into_iter()
             .map(|(part, additive, kind)| Model {
-                part: Some(Part::load_in(
-                    geometry_only(part),
-                    server,
-                    &loads,
-                    &model_path,
-                )),
+                part: Some(loader.part(geometry_only(part))),
                 additive,
                 kind,
             })
             .collect();
         let images = textures
             .into_iter()
-            .map(|path| {
-                server
-                    .load_builder()
-                    .with_guard(loads.ticket())
-                    .load(model_path(&path))
-            })
+            .map(|path| loader.asset(&path))
             .collect();
-
         Self {
             parts,
             images,
-            loads,
+            loads: loader.tasks.progress,
             since: Instant::now(),
             uploads: gpu::track(world, |report, observer| observer.uploaded(report)),
             diagnostics: None,
@@ -222,9 +214,6 @@ impl Batch {
         if !ready {
             return Ok(false);
         }
-        // All guarded reads finished. Only the GPU handles need to survive
-        // a language change, not the snapshot used to load them.
-        self.loads = LoadTasks::default();
         let mut uploads = self.uploads.lock().unwrap();
         for part in self.parts.iter().filter_map(|model| model.part.as_ref()) {
             uploads.meshes.extend(
@@ -266,27 +255,27 @@ pub(super) fn prepare_battle(
 
 #[cfg(test)]
 pub(crate) fn check(world: &World) -> Result<()> {
+    use resonance_content::Required;
     let graphics = world.resource::<Graphics>();
-    anyhow::ensure!(
-        !graphics.shared.parts.is_empty(),
-        "common GPU inventory is empty"
-    );
+    (!graphics.shared.parts.is_empty()).require("common GPU inventory is empty")?;
     let meshes = world.resource::<Assets<Mesh>>();
     let images = world.resource::<Assets<Image>>();
     for batch in [&graphics.shared, &graphics.battle] {
         let report = batch.uploads.lock().unwrap();
-        anyhow::ensure!(
-            report.completed.load(Ordering::Acquire),
-            "common GPU assets were not uploaded at startup"
-        );
-        anyhow::ensure!(
-            report.meshes.iter().all(|id| meshes.contains(*id)),
-            "common mesh retired"
-        );
-        anyhow::ensure!(
-            report.images.iter().all(|id| images.contains(*id)),
-            "common image retired"
-        );
+        report
+            .completed
+            .load(Ordering::Acquire)
+            .require("common GPU assets were not uploaded at startup")?;
+        report
+            .meshes
+            .iter()
+            .all(|id| meshes.contains(*id))
+            .require("common mesh retired")?;
+        report
+            .images
+            .iter()
+            .all(|id| images.contains(*id))
+            .require("common image retired")?;
     }
     Ok(())
 }
@@ -294,8 +283,7 @@ pub(crate) fn check(world: &World) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TestApp;
-    use resonance_content::diagnostics::Diagnostics;
+    use crate::test_support::prelude::*;
 
     #[test]
     fn optional_warmup_skips_missing_and_broken_images_but_keeps_strict_errors() -> Result<()> {
@@ -316,8 +304,7 @@ mod tests {
             },
             bevy::image::ImagePlugin::default(),
         ))
-        .init_asset::<bevy::gltf::Gltf>()
-        .init_asset::<WorldAsset>()
+        .init_asset::<crate::model_asset::Model>()
         .init_resource::<crate::scene::SampledImages>()
         .init_resource::<Resident>()
         .init_resource::<crate::gpu_prepare::Registry>()

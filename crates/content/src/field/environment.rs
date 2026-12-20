@@ -1,9 +1,7 @@
 //! Automatic field atmosphere and scenery lighting, independent of scenario emitters.
 use super::RenderValue;
 use crate::effect::SpriteRecipe;
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use crate::prelude::*;
 mod document;
 pub use document::{EnvironmentDefaults, EnvironmentDocument};
 
@@ -46,24 +44,22 @@ impl FieldEnvironment {
                     velocity_per_tick,
                     size,
                     ..
-                } => ensure!(
-                    *interval_ticks > 0
-                        && *lifetime_ticks > 0
-                        && *lifetime_ticks <= 65_536
-                        && spawn_counts.iter().all(|n| *n > 0)
-                        && spawn_position
-                            .iter()
-                            .chain(spawn_step)
-                            .chain(velocity_per_tick)
-                            .chain(size)
-                            .all(|v| v.is_finite())
-                        && size.iter().all(|v| *v > 0.),
-                    "invalid drifting field particles"
-                ),
-                AmbientEmission::Fire { position, size } => ensure!(
-                    position.iter().all(|v| v.is_finite()) && size.is_finite() && *size > 0.,
-                    "invalid ambient fire"
-                ),
+                } => (*interval_ticks > 0
+                    && *lifetime_ticks > 0
+                    && *lifetime_ticks <= 65_536
+                    && spawn_counts.iter().all(|n| *n > 0)
+                    && spawn_position
+                        .iter()
+                        .chain(spawn_step)
+                        .chain(velocity_per_tick)
+                        .chain(size)
+                        .all(|v| v.is_finite())
+                    && size.iter().all(|v| *v > 0.))
+                .require("invalid drifting field particles")?,
+                AmbientEmission::Fire { position, size } => {
+                    (position.iter().all(|v| v.is_finite()) && size.is_finite() && *size > 0.)
+                        .require("invalid ambient fire")?
+                }
                 AmbientEmission::Snow {
                     count,
                     horizontal_offsets,
@@ -72,51 +68,48 @@ impl FieldEnvironment {
                     size,
                     fog_range,
                     ..
-                } => ensure!(
-                    *count > 0
-                        && *count <= 4096
-                        && horizontal_offsets[0] <= horizontal_offsets[1]
-                        && i64::from(horizontal_offsets[1]) - i64::from(horizontal_offsets[0])
-                            < i64::from(u32::MAX)
-                        && spawn_height.is_finite()
-                        && *spawn_height > 0.
-                        && fall_speed_per_tick[0] > 0
-                        && fall_speed_per_tick[0] <= fall_speed_per_tick[1]
-                        && size.is_finite()
-                        && *size > 0.
-                        && fog_range.iter().all(|v| v.is_finite())
-                        && fog_range[0] < fog_range[1],
-                    "invalid field snow"
-                ),
+                } => (*count > 0
+                    && *count <= 4096
+                    && horizontal_offsets[0] <= horizontal_offsets[1]
+                    && i64::from(horizontal_offsets[1]) - i64::from(horizontal_offsets[0])
+                        < i64::from(u32::MAX)
+                    && spawn_height.is_finite()
+                    && *spawn_height > 0.
+                    && fall_speed_per_tick[0] > 0
+                    && fall_speed_per_tick[0] <= fall_speed_per_tick[1]
+                    && size.is_finite()
+                    && *size > 0.
+                    && fog_range.iter().all(|v| v.is_finite())
+                    && fog_range[0] < fog_range[1])
+                    .require("invalid field snow")?,
             }
         }
         if let Some(wind) = &self.wind {
             wind.gate.validate()?;
-            requirements!("invalid field wind" =>
-                wind.count > 0, wind.first.iter().chain(&wind.step).all(|v| v.is_finite())
-            );
+            (wind.count > 0 && wind.first.iter().chain(&wind.step).all(|v| v.is_finite()))
+                .require("invalid field wind")?;
         }
         if let Some(haze) = &self.heat_haze {
             haze.gate.validate()?;
             haze.sprite.validate()?;
-            requirements!("invalid field heat haze" =>
-                haze.scroll_per_tick.is_finite(), haze.rotation_degrees.is_finite(),
-                haze.scale.is_finite(), haze.scale > 0.
-            );
+            (haze.scroll_per_tick.is_finite()
+                && haze.rotation_degrees.is_finite()
+                && haze.scale.is_finite()
+                && haze.scale > 0.)
+                .require("invalid field heat haze")?;
         }
         if let Some(lights) = &self.lights {
             lights.gate.validate()?;
             lights.target.validate()?;
-            requirements!("invalid scenery lighting" =>
-                !lights.lights.is_empty(), lights.lights.len() <= 2,
-                lights.attenuation.iter().all(|v| v.is_finite() && *v >= 0.),
-                lights.attenuation.iter().any(|v| *v > 0.)
-            );
+            (!lights.lights.is_empty()
+                && lights.lights.len() <= 2
+                && lights.attenuation.iter().all(|v| v.is_finite() && *v >= 0.)
+                && lights.attenuation.iter().any(|v| *v > 0.))
+            .require("invalid scenery lighting")?;
             for light in &lights.lights {
                 light.actor.validate()?;
-                requirements!("invalid scenery light" =>
-                    light.height.is_finite(), light.intensity.is_finite(), light.intensity > 0.
-                );
+                (light.height.is_finite() && light.intensity.is_finite() && light.intensity > 0.)
+                    .require("invalid scenery light")?;
             }
         }
         Ok(())
@@ -149,7 +142,9 @@ impl EnvironmentGate {
     }
     fn validate(&self) -> Result<()> {
         match self {
-            Self::SettingNonzero(slot) => ensure!(*slot < 8, "invalid environment setting slot"),
+            Self::SettingNonzero(slot) => {
+                (*slot < 8).require("invalid environment setting slot")?
+            }
             Self::ActorExists(actor) => actor.validate()?,
             _ => {}
         }
@@ -161,7 +156,7 @@ impl RenderValue {
         match self {
             Self::Fixed(_) => {}
             Self::Setting(slot) | Self::SettingOffset { slot, .. } => {
-                ensure!(*slot < 8, "invalid rendering setting slot")
+                (*slot < 8).require("invalid rendering setting slot")?
             }
         }
         Ok(())

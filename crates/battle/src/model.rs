@@ -3,23 +3,22 @@ mod player;
 pub(crate) use player::UpdatePhase;
 pub use player::{CommonPose, ModelRequest, Models, Pose};
 mod effect;
+use crate::prelude::*;
 pub use effect::{
     EffectModelAttachment, EffectModelDefinition, EffectModelFrame, EffectModelParent,
     PreparedEffectModel,
 };
 use resonance_content::animation::pose;
 use resonance_content::battle_action::valid_animation_rate;
-use resonance_content::requirements;
 mod secondary;
 mod weapon;
 use crate::{
-    Activity, Actor, ActorAvailability, ActorId, MeleeAnchor, ResourceId,
+    ActorAvailability, MeleeAnchor, ResourceId,
     action::{finite, nonnegative},
 };
-use anyhow::{Context, Result, ensure};
 use resonance_content::animation::{Bone, Matrix, Motion, Skeleton};
+use resonance_content::battle_profile::ProfileBody;
 use resonance_content::secondary_motion::{Chain, Simulation};
-use std::{collections::BTreeMap, sync::Arc};
 use weapon::Tracks;
 pub use weapon::{
     WeaponAttachment, WeaponDefinition, WeaponFrame, WeaponLayerDefinition, WeaponPlayback,
@@ -62,6 +61,22 @@ fn bone_center(world: Matrix, bone: Matrix) -> [f32; 3] {
 }
 
 impl Models {
+    /// An empty player has no roster bindings. Individual slots may still
+    /// be absent in a bound roster after a failed optional asset load.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.models.is_empty()
+    }
+
+    pub(crate) fn require(&self, message: &'static str) -> Result<&Self> {
+        (!self.is_empty()).require(message)?;
+        Ok(self)
+    }
+
+    pub(crate) fn require_mut(&mut self, message: &'static str) -> Result<&mut Self> {
+        self.require(message)?;
+        Ok(self)
+    }
+
     fn get(&self, actor: ActorId) -> Option<&Model> {
         self.models.get(actor.index())?.as_ref()
     }
@@ -93,7 +108,7 @@ impl Models {
 
     /// Secondary motion drives contact anchors, so it always uses the unadjusted mark.
     pub(crate) fn set_unison_start(&mut self, actor: ActorId, mark: [f32; 3], draw_resolved: bool) {
-        if let Some(model) = &mut self.models[actor] {
+        if let Some(model) = self.get_mut(actor) {
             model.next_draw_origin = Some((mark, draw_resolved));
         }
     }
@@ -411,7 +426,20 @@ pub enum DefeatAppearance {
     Fade,
 }
 
+impl DefeatAppearance {
+    pub fn for_profile(profile: &ProfileBody, side: crate::Side) -> Self {
+        match (profile.death_motion, profile.traits.retain_defeated_body) {
+            (0, false) => Self::Fade,
+            (0, true) if side == crate::Side::Enemy => Self::Darken,
+            _ => Self::Retain,
+        }
+    }
+}
+
 type SolePoint = (u16, [f32; 3]);
+
+/// Clip keys are local to the model that owns them.
+pub type Motions = BTreeMap<u16, Arc<Motion>>;
 
 state_record! {
     #[derive(Debug, Clone)]
@@ -430,7 +458,7 @@ state_record! {
         pub sole_points: Option<Arc<[SolePoint]>>,
         /// Authored reception markers. None retains the collider for unprepared bodies.
         pub reception_spheres: Option<Vec<BodySphere>>,
-        pub motions: BTreeMap<u16, Arc<Motion>>,
+        pub motions: Motions,
         pub secondary_motion: Vec<Chain>,
         /// Motion slots select indices in this costume's prepared chain list.
         pub pose_attractions: BTreeMap<u16, Vec<usize>>,
@@ -448,6 +476,8 @@ state_record! {
         pub weapon_motion_slots: BTreeMap<u16, u16>,
         /// Body attachment joints for slots that can equip a nonvisual weapon.
         pub weapon_fallbacks: BTreeMap<u8, u16>,
+        /// Fitted alternatives, indexed by the same keys as the party inventory.
+        pub equipment: BTreeMap<resonance_content::items::Key, Vec<Arc<WeaponDefinition>>>,
         pub weapons: Vec<Arc<WeaponDefinition>>,
         pub shadow: Option<ShadowDefinition>,
         /// Observe root translation independently of drawn-root movement.
@@ -502,26 +532,53 @@ reaction_slots! {
     returning, chant, cast_recovery, get_up, defeated,
 }
 
+/// An explicit override is required on the body and every mapped layer.
+/// The implicit alternate-hurt slot can be missing on any of them.
+fn aerial_guard(profile: &ProfileBody, bank: &Motions, offset: u16) -> Result<Option<u16>> {
+    let Some(guard) = profile.aerial_guard_motion else {
+        return Ok(resonance_content::battle_motion::MotionRole::AlternateHurt
+            .id()
+            .checked_add(offset)
+            .filter(|id| bank.contains_key(id)));
+    };
+    let clip = guard
+        .checked_add(offset)
+        .context("aerial guard motion overflow")?;
+    let motion = bank
+        .get(&clip)
+        .with_context(|| format!("missing aerial guard motion {clip}"))?;
+    Playback::valid_duration(motion.duration_frames)
+        .require_with(|| format!("invalid duration for aerial guard motion {clip}"))?;
+    Ok(Some(clip))
+}
+
 impl ModelDefinition {
-    /// Bind common poses from the same named slots used by authored actions.
-    /// Unavailable clips stay absent. Disabled bodies keep only their blend policy.
-    pub fn bind_reactions(
-        &mut self,
-        profile: &resonance_content::battle_profile::ProfileBody,
+    /// Only a story body has no combat clips. Its poses come from the scene.
+    pub fn body(
+        resource: ResourceId,
+        skeleton: Skeleton,
+        initial: Playback,
+        profile: &ProfileBody,
         side: crate::Side,
-    ) {
+        motions: Option<Motions>,
+    ) -> Result<Self> {
         use resonance_content::battle_motion::MotionRole::{self, *};
         use resonance_content::battle_profile::RecoilWeight::{Grounded, Heavy};
+        let mut body = Self::new(resource, skeleton, initial);
+        let guard = match motions {
+            Some(bank) => {
+                body.motions = bank;
+                aerial_guard(profile, &body.motions, 0)?
+            }
+            None => None,
+        };
+        body.defeat_appearance = DefeatAppearance::for_profile(profile, side);
         if profile.traits.body_motion_disabled {
-            self.reactions = ReactionMotions {
-                blend_from_current_pose: profile.traits.blend_from_current_pose,
-                ..Default::default()
-            };
-            self.idle_motions = [None; 2];
-            return;
+            body.reactions.blend_from_current_pose = profile.traits.blend_from_current_pose;
+            return Ok(body);
         }
         let enemy = side == crate::Side::Enemy;
-        let clip = |id| self.motions.contains_key(&id).then_some(id);
+        let clip = |id| body.motions.contains_key(&id).then_some(id);
         let role = |slot: MotionRole| clip(slot.id());
         let hurt = role(Hurt);
         let casting = &profile.casting;
@@ -530,17 +587,14 @@ impl ModelDefinition {
         } else {
             Hurt
         };
-        self.idle_motions = [role(Idle), role(WeakIdle).filter(|_| !enemy)];
-        self.reactions = ReactionMotions {
+        body.idle_motions = [role(Idle), role(WeakIdle).filter(|_| !enemy)];
+        body.reactions = ReactionMotions {
             hurt: if profile.traits.suppress_hurt_motion {
                 [None; 2]
             } else {
                 [hurt, role(AlternateHurt).or(hurt)]
             },
-            guard: [
-                role(Guard),
-                clip(profile.aerial_guard_motion.unwrap_or(AlternateHurt.id())),
-            ],
+            guard: [role(Guard), guard],
             returning: role(if enemy { Walk } else { Run }),
             chant: role(Chant).or_else(|| role(Cast)),
             chant_once: casting.chant_once,
@@ -561,6 +615,7 @@ impl ModelDefinition {
             blend_from_current_pose: profile.traits.blend_from_current_pose,
             ..ReactionMotions::assigned(role)
         };
+        Ok(body)
     }
 
     pub fn binding(&self, clip: u16) -> MotionBinding {
@@ -656,10 +711,8 @@ impl ModelDefinition {
                 return Ok(vec![self.body_anchor(bone.try_into()?)]);
             }
             ContactAttachments::BodyBone(bone) => {
-                ensure!(
-                    usize::from(*bone) < self.skeleton.bones.len(),
-                    "missing melee body bone {bone}"
-                );
+                (usize::from(*bone) < self.skeleton.bones.len())
+                    .require_with(|| format!("missing melee body bone {bone}"))?;
                 return Ok(vec![self.body_anchor(*bone)]);
             }
             ContactAttachments::Groups(groups) => groups,
@@ -739,26 +792,29 @@ impl ModelDefinition {
             .body_spheres
             .iter()
             .chain(self.reception_spheres.iter().flatten());
-        requirements!("invalid battle body sphere" =>
-            spheres.all(|s| usize::from(s.bone) < bones && nonnegative(s.radius))
-        );
+        spheres
+            .all(|s| usize::from(s.bone) < bones && nonnegative(s.radius))
+            .require("invalid battle body sphere")?;
         for &(bone, point) in self.sole_points.as_deref().unwrap_or_default() {
-            requirements!("invalid sole point" => usize::from(bone) < bones, finite(point));
+            (usize::from(bone) < bones && finite(point)).require("invalid sole point")?;
         }
         for chain in &self.secondary_motion {
             chain.validate(bones)?;
         }
         let has_motion = |clip: &u16| self.motions.contains_key(clip);
         let mut reactions = self.reactions.slots().chain(self.idle_motions).flatten();
-        requirements! {
-            "invalid body pose attraction" =>
-                self.pose_attractions.iter().all(|(clip, indices)| {
-                    has_motion(clip) && indices.iter().all(|&i| i < self.secondary_motion.len())
-                });
-            "missing battle reaction motion" =>
-                reactions.all(|clip| has_motion(&clip));
-            "invalid actor shadow scale" => self.shadow.is_none_or(|s| s.scale.is_finite());
-        }
+        self.pose_attractions
+            .iter()
+            .all(|(clip, indices)| {
+                has_motion(clip) && indices.iter().all(|&i| i < self.secondary_motion.len())
+            })
+            .require("invalid body pose attraction")?;
+        reactions
+            .all(|clip| has_motion(&clip))
+            .require("missing battle reaction motion")?;
+        self.shadow
+            .is_none_or(|s| s.scale.is_finite())
+            .require("invalid actor shadow scale")?;
         WeaponDefinition::validate_slots(&self.weapons)?;
         let play = self.initial;
         let motion = self
@@ -783,8 +839,7 @@ impl crate::Battle {
         let a = &self.actors[first];
         let b = &self.actors[second];
         self.models
-            .as_ref()
-            .and_then(|models| models.gap((first, a), (second, b), approach))
+            .gap((first, a), (second, b), approach)
             .unwrap_or_else(|| crate::control::capsule_gap(a, b))
     }
 
@@ -794,7 +849,7 @@ impl crate::Battle {
                 .enemy_decision
                 .as_ref()
                 .and_then(|decision| decision.behavior.as_ref())
-                && let Some(model) = models.models[index].as_mut()
+                && let Some(model) = models.get_mut(ActorId(index as u8))
             {
                 // These contacts are already bound to each attack's own rig.
                 model.replacement_markers = None;
@@ -803,11 +858,11 @@ impl crate::Battle {
                 }
             }
         }
-        self.models = Some(models);
+        self.models = models;
     }
 
     pub fn models(&self) -> Option<&Models> {
-        self.models.as_ref()
+        (!self.models.is_empty()).then_some(&self.models)
     }
 
     /// Contact sampling and drawing share one player and one advance per update.
@@ -824,16 +879,14 @@ impl crate::Battle {
         } else {
             None
         };
-        if let Some(models) = &mut self.models {
-            models.advance_phase(
-                frame,
-                clock,
-                settle,
-                UpdatePhase::Complete(release_actor),
-                &self.prepared.hosted_participants,
-                None,
-            )?;
-        }
+        self.models.advance_phase(
+            frame,
+            clock,
+            settle,
+            UpdatePhase::Complete(release_actor),
+            &self.hosted_participants,
+            None,
+        )?;
         for model in &mut frame.models {
             model.visible &= !self.capture_hidden(model.actor);
             if let Some(host) = self.grounded_host(model.actor) {
@@ -858,8 +911,7 @@ impl crate::Battle {
     /// follow another actor and may be drawn before or after their victim.
     fn grounded_host(&self, actor: ActorId) -> Option<GroundedHost> {
         let parent = |actor| {
-            self.prepared
-                .hosted_participants
+            self.hosted_participants
                 .iter()
                 .find(|child| child.actor == actor)
                 .map(|child| (child.host, Some(child.anchor.bone)))
@@ -933,9 +985,7 @@ impl Playback {
         blend: u8,
         controls: &[(u16, f32)],
     ) -> Result<u16> {
-        requirements!("pose continuation requires a forward motion" =>
-            !self.repeat, self.rate >= 0.
-        );
+        (!self.repeat && self.rate >= 0.).require("pose continuation requires a forward motion")?;
         let mut clock = MotionClock::new(self, end, blend)?;
         let mut changes = controls
             .iter()
@@ -944,14 +994,12 @@ impl Playback {
         for at in start..u16::MAX {
             let tick = at + 1;
             while let Some(&(_, rate)) = changes.next_if(|(at, _)| *at == tick) {
-                requirements!("invalid pose continuation rate" =>
-                    rate >= 0., valid_animation_rate(rate)
-                );
+                (rate >= 0. && valid_animation_rate(rate))
+                    .require("invalid pose continuation rate")?;
                 clock.rate = rate;
             }
-            requirements!("continued pose remains held" =>
-                clock.rate != 0. || changes.peek().is_some()
-            );
+            (clock.rate != 0. || changes.peek().is_some())
+                .require("continued pose remains held")?;
             clock.step();
             if clock.finished {
                 return Ok(tick);
@@ -1087,12 +1135,9 @@ state_record! {
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct MotionClock {
         fn new(play: Playback, end: f32, blend: u8) -> Result<Self> {
-            ensure!(
-                Playback::valid_duration(end)
+            (Playback::valid_duration(end)
                     && (0. ..=end).contains(&play.frame)
-                    && valid_animation_rate(play.rate),
-                "invalid battle animation interval or rate"
-            );
+                    && valid_animation_rate(play.rate)).require("invalid battle animation interval or rate")?;
         }
 
         /// Requested slot remains observable when an alias supplies the artwork.
@@ -1120,15 +1165,14 @@ impl MotionClock {
             clock.end_at(end)?;
         }
         clock.loop_start = pose.loop_start.max(pose.frame);
-        requirements!("invalid battle animation loop start" => clock.loop_start <= clock.end);
+        (clock.loop_start <= clock.end).require("invalid battle animation loop start")?;
         Ok(clock)
     }
 
     fn end_at(&mut self, end: f32) -> Result<()> {
         // Playback intervals may span more than one cycle of their motion curves.
-        requirements!("invalid battle animation interval or rate" =>
-            Playback::valid_duration(end), self.frame <= end
-        );
+        (Playback::valid_duration(end) && self.frame <= end)
+            .require("invalid battle animation interval or rate")?;
         self.end = end;
         Ok(())
     }
@@ -1452,9 +1496,8 @@ state_record! {
         next_draw_origin: Option<([f32; 3], bool)>,
         released_hurt: Option<[Option<u16>; 2]>,
         idle_pose_delay: Option<u8> = Some(0),
-        /// The last composed body palette and the local values it came from. An
-        /// update presents the same pose in several passes; composition is pure.
-        palette: Option<(usize, Vec<pose::LocalPose>, Arc<pose::Palette>)>,
+        /// Immutable pre-dynamics result shared across draw passes and predictions.
+        palette: Option<Arc<pose::Palette>>,
     }
 }
 
@@ -1602,16 +1645,16 @@ impl Model {
         if self.motion_disabled(binding.clip) {
             return Ok(());
         }
-        requirements!("invalid partial-pose bone mask" =>
-            !bones.is_empty(), bones.windows(2).all(|pair| pair[0] < pair[1]),
-            bones
+        (!bones.is_empty()
+            && bones.windows(2).all(|pair| pair[0] < pair[1])
+            && bones
                 .iter()
-                .all(|&bone| usize::from(bone) < self.definition.skeleton.bones.len())
-        );
+                .all(|&bone| usize::from(bone) < self.definition.skeleton.bones.len()))
+        .require("invalid partial-pose bone mask")?;
         let (bound_clip, duration) = self.resolve_motion(binding, "empty partial motion")?;
-        requirements!("partial-pose end exceeds motion" =>
-            pose.end.is_none_or(|end| end <= duration)
-        );
+        pose.end
+            .is_none_or(|end| end <= duration)
+            .require("partial-pose end exceeds motion")?;
         let mut clock = MotionClock::selected(binding.clip, duration, pose)?;
         clock.bound = bound_clip;
         clock.advance_during_blend = true;
@@ -1656,12 +1699,13 @@ impl Model {
     }
 
     pub(crate) fn set_bone_scales(&mut self, scales: Vec<(u16, [f32; 3])>) -> Result<()> {
-        requirements!("invalid persistent bone scale" =>
-            scales.iter().all(|&(bone, scale)| {
+        scales
+            .iter()
+            .all(|&(bone, scale)| {
                 usize::from(bone) < self.definition.skeleton.bones.len()
                     && scale.into_iter().all(nonnegative)
             })
-        );
+            .require("invalid persistent bone scale")?;
         self.bone_scales = scales;
         Ok(())
     }
@@ -1722,9 +1766,8 @@ impl Model {
     }
 
     fn resolve_motion(&self, binding: MotionBinding, missing: &'static str) -> Result<(u16, f32)> {
-        requirements!("motion belongs to another battle model" =>
-            binding.model == self.definition.resource
-        );
+        (binding.model == self.definition.resource)
+            .require("motion belongs to another battle model")?;
         let clip = self.resolve_clip(binding.clip).context(missing)?;
         Ok((clip, self.definition.motion(clip)?.duration_frames))
     }
@@ -1768,10 +1811,8 @@ impl Model {
     pub(crate) fn weapon_visible(&mut self, slot: Option<WeaponSlot>, visible: bool) -> Result<()> {
         let owner_visible = self.shown.visible;
         let Some(weapon) = self.weapon_mut(slot) else {
-            ensure!(
-                slot.is_some_and(|slot| self.definition.weapon_fallbacks.contains_key(&slot.0)),
-                "unprepared weapon visibility slot"
-            );
+            slot.is_some_and(|slot| self.definition.weapon_fallbacks.contains_key(&slot.0))
+                .require("unprepared weapon visibility slot")?;
             return Ok(());
         };
         weapon.visible = visible;
@@ -1784,7 +1825,7 @@ impl Model {
         source: WeaponSlot,
         destination: WeaponSlot,
     ) -> Result<()> {
-        requirements!("weapon replacement uses the same slot" => source != destination);
+        (source != destination).require("weapon replacement uses the same slot")?;
         let from = self
             .weapon(Some(source))
             .context("unprepared replacement weapon")?;
@@ -1818,15 +1859,15 @@ impl Model {
         &self,
         definitions: &[Arc<WeaponDefinition>],
     ) -> Result<Vec<weapon::Weapon>> {
-        self.prepare_weapons_from(definitions, &self.weapons)
+        self.prepare_weapons_from(definitions.iter(), &self.weapons)
     }
 
-    fn prepare_weapons_from(
+    fn prepare_weapons_from<'a>(
         &self,
-        definitions: &[Arc<WeaponDefinition>],
+        definitions: impl Iterator<Item = &'a Arc<WeaponDefinition>> + Clone,
         previous: &[weapon::Weapon],
     ) -> Result<Vec<weapon::Weapon>> {
-        WeaponDefinition::validate_slots(definitions)?;
+        WeaponDefinition::validate_slots(definitions.clone())?;
         let mut body = self
             .animation
             .clock
@@ -1839,7 +1880,6 @@ impl Model {
             .motion(self.animation.clock.bound)?
             .duration_frames;
         definitions
-            .iter()
             .map(|definition| {
                 let previous = previous
                     .iter()
@@ -1925,12 +1965,11 @@ impl Model {
 
     #[cfg(feature = "test-support")]
     fn set_loop_start(&mut self, frame: f32) -> Result<()> {
-        requirements!("invalid battle animation loop start" =>
-            frame.is_finite(),
-            self
+        (frame.is_finite()
+            && self
                 .body_clocks()
-                .all(|clock| (0. ..=clock.end).contains(&frame))
-        );
+                .all(|clock| (0. ..=clock.end).contains(&frame)))
+        .require("invalid battle animation loop start")?;
         for clock in self.body_clocks() {
             clock.loop_start = frame;
         }
@@ -1947,7 +1986,7 @@ impl Model {
     }
 
     pub fn set_rate(&mut self, rate: f32) -> Result<()> {
-        ensure!(valid_animation_rate(rate), "invalid battle animation rate");
+        valid_animation_rate(rate).require("invalid battle animation rate")?;
         for clock in self.body_clocks() {
             clock.rate = rate;
         }
@@ -1961,10 +2000,7 @@ impl Model {
         {
             return Some(self.clip());
         }
-        let ready = !matches!(
-            actor.control,
-            crate::Control::Manual | crate::Control::SemiAuto
-        ) || self.idle_pose_delay == Some(0);
+        let ready = !actor.control.player() || self.idle_pose_delay == Some(0);
         let injured = actor.side == crate::Side::Party
             && ready
             && i64::from(actor.hp) * 4 < i64::from(actor.equipment.max_hp);
@@ -2181,22 +2217,12 @@ impl Model {
         (mut local, hidden): (Vec<pose::LocalPose>, Vec<usize>),
     ) -> Result<()> {
         let root = local[0].suppress_translation(self.definition.suppress_root_translation);
-        let definition = Arc::as_ptr(&self.definition) as usize;
-        let cached = self.palette.as_ref().and_then(|(owner, key, palette)| {
-            (*owner == definition
-                && palette.hidden == hidden
-                && key.len() == local.len()
-                && key.iter().zip(&local).all(|(a, b)| a.same_bits(b)))
-            .then(|| palette.clone())
-        });
-        let palette = match cached {
-            Some(palette) => palette,
-            None => {
-                let palette = Arc::new(
-                    pose::Palette::new(&self.definition.skeleton, local.clone())?
-                        .with_hidden(hidden),
-                );
-                self.palette = Some((definition, local, palette.clone()));
+        let skeleton = &self.definition.skeleton;
+        let palette = match &self.palette {
+            Some(previous) if previous.matches(skeleton, &local, &hidden) => previous.clone(),
+            _ => {
+                let palette = Arc::new(pose::Palette::new(skeleton, local)?.with_hidden(hidden));
+                self.palette = Some(palette.clone());
                 palette
             }
         };
@@ -2295,11 +2321,10 @@ impl ModelSampler {
             .resolve_clip(sample.clip)
             .context("empty scene motion")?;
         let motion = model.definition.motion(bound)?;
-        requirements!("invalid scene actor sample" =>
-            valid_animation_rate(sample.rate),
-            (0. ..=motion.duration_frames).contains(&sample.frame),
-            (0. ..=1.).contains(&sample.blend_weight)
-        );
+        (valid_animation_rate(sample.rate)
+            && (0. ..=motion.duration_frames).contains(&sample.frame)
+            && (0. ..=1.).contains(&sample.blend_weight))
+        .require("invalid scene actor sample")?;
         if sample.restart {
             let pose = Pose::new(sample.frame, sample.rate, sample.repeat, sample.blend_ticks);
             model.play(model.definition.binding(sample.clip), pose)?;
@@ -2322,7 +2347,7 @@ impl ModelSampler {
         for (index, (value, bone)) in local
             .0
             .iter_mut()
-            .zip(&model.definition.skeleton.bones)
+            .zip(model.definition.skeleton.bones.iter())
             .enumerate()
         {
             *value = adjust(index as u16, bone, *value);

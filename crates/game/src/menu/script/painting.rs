@@ -296,7 +296,7 @@ pub(super) trait Surface: read::Read {
                     menu_label(&data.document.labels, key)?
                 }
             }
-            "monster" => menu_label(&data()?.monsters()?.labels, key)?,
+            "monster" => menu_label(&data()?.monster_labels()?.labels, key)?,
             "status" if key == "technical_type" => &data()?.status_text()?.technical_type,
             "status" if key == "strike_type" => &data()?.status_text()?.strike_type,
             "ex_skill" => menu_label(&data()?.ex_skill_text()?.labels, key)?,

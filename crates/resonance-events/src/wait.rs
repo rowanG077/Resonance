@@ -1,12 +1,10 @@
 //! Scheduler conditions and their read-only oracle snapshots. Observing a wait
 //! must never poll it, mutate service state, or retain an operation token.
-use crate::{GameWorld, Operation, OperationFork, Outcome};
+use crate::operation::OperationScope;
+use crate::{Fork, GameWorld, Operation, OperationFork, Outcome, VoiceCompletion};
 use resonance_content::{characters, costumes, sound};
 use serde::Serialize;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::Ordering;
 use symphonia_script::vm::{NativeRegisters, NativeValue};
 
 #[derive(Debug, Serialize)]
@@ -47,7 +45,7 @@ fn operation(op: &Operation, world: &GameWorld) -> OperationObservation {
         dialogue_slots: world
             .dialogue
             .iter()
-            .filter_map(|(slot, dialogue)| (dialogue.operation.id() == op.id()).then_some(*slot))
+            .filter_map(|(slot, dialogue)| dialogue.operation.same_token(op).then_some(*slot))
             .collect(),
     }
 }
@@ -75,7 +73,7 @@ macro_rules! waits {
             ReturnZero(Operation),
             Result(Operation),
             Position(Operation, u32),
-            Signal { operation: Operation, signal: Arc<AtomicBool> },
+            Signal(VoiceCompletion),
             CostumeChange {
                 operation: Operation, character: characters::Key,
                 previous: costumes::Key, selected: costumes::Key,
@@ -119,8 +117,8 @@ macro_rules! waits {
                     Self::Position(op, target) => O::Position {
                         operation: snapshot(op), target: *target,
                     },
-                    Self::Signal { operation, signal } => O::Signal {
-                        operation: snapshot(operation), signalled: signal.load(Ordering::Acquire),
+                    Self::Signal(voice) => O::Signal {
+                        operation: snapshot(&voice.operation), signalled: voice.signal.load(Ordering::Acquire),
                     },
                     Self::CostumeChange { operation, character, previous, selected } => O::CostumeChange {
                         operation: snapshot(operation), character: character.clone(),
@@ -156,7 +154,7 @@ macro_rules! waits {
                     $(Self::$op(op) |)*
                     Self::Transfer(op) | Self::ReturnZero(op) | Self::Result(op)
                     | Self::Position(op, _) | Self::Choice { result: op, .. }
-                    | Self::Signal { operation: op, .. }
+                    | Self::Signal(VoiceCompletion { operation: op, .. })
                     | Self::CostumeChange { operation: op, .. } => Some(op),
                     $(Self::$kind { .. } |)*
                     $(Self::$record { .. } |)*
@@ -234,12 +232,10 @@ waits! {
     operations { Complete, Menu, Battle, Ready }
 }
 
-impl crate::Fork for Wait {
+impl Fork for Wait {
     fn fork(&self, fork: &mut OperationFork) -> Self {
         let mut branch = self.clone();
-        for operation in branch.operations_mut() {
-            *operation = fork.fork(operation);
-        }
+        branch.detach(fork);
         branch
     }
 }
@@ -253,30 +249,42 @@ impl Wait {
         }
     }
 
-    /// Prediction must detach exactly the tokens that cancellation owns.
-    /// A choice owns its result before any nested window operation.
-    pub(crate) fn operations_mut(&mut self) -> impl Iterator<Item = &mut Operation> {
-        let mut next = Some(self);
-        std::iter::from_fn(move || {
-            loop {
-                match next.take()? {
-                    Self::Service { condition, .. } => next = Some(condition),
-                    Self::Choice { result, window } => {
-                        next = Some(window);
-                        return Some(result);
-                    }
-                    condition => return condition.token(),
-                }
-            }
-        })
+    /// A choice owns its result before the nested window operation.
+    fn nested(&mut self) -> Option<&mut Self> {
+        match self {
+            Self::Service { condition, .. } => Some(condition),
+            Self::Choice { window, .. } => Some(window),
+            _ => None,
+        }
+    }
+
+    fn detach(&mut self, fork: &mut OperationFork) {
+        if let Self::Signal(voice) = self {
+            *voice = voice.fork(fork);
+        } else if let Some(operation) = self.token() {
+            *operation = fork.fork(operation);
+        }
+        if let Some(condition) = self.nested() {
+            condition.detach(fork);
+        }
+    }
+
+    pub(crate) fn track(&mut self, scope: &mut OperationScope) -> Result<(), String> {
+        if let Some(operation) = self.token() {
+            scope.track(operation)?;
+        }
+        if let Some(condition) = self.nested() {
+            condition.track(scope)?;
+        }
+        Ok(())
     }
 
     fn poll_operation(&mut self, world: &mut GameWorld) -> Result<bool, String> {
-        if let Self::Signal { operation, signal } = self
-            && operation.is_pending()
-            && signal.load(Ordering::Acquire)
+        if let Self::Signal(voice) = self
+            && voice.operation.is_pending()
+            && voice.signal.load(Ordering::Acquire)
         {
-            operation.complete(None)?;
+            voice.operation.complete(None)?;
         }
         let operation = self.token().expect("wait has no operation");
         let progress = operation.progress();

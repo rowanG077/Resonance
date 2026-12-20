@@ -3,14 +3,6 @@
 use super::fire_ball::Volley;
 use super::*;
 
-#[derive(Debug, PartialEq)]
-struct Trace {
-    shots: Vec<u32>,
-    completed: Option<u32>,
-    hits: usize,
-    random_state: u64,
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Cast {
     Normal,
@@ -18,9 +10,8 @@ enum Cast {
     CancelThenDodge,
 }
 
-fn run(plan: Cast) -> Result<Trace> {
+fn run(fixture: &ColdEncounter, plan: Cast) -> Result<(Volley, u64)> {
     use Cast::*;
-    let fixture = ColdEncounter::load()?;
     let mut party = fixture.party(&[4, 1])?;
     party.settings.battle_controls = [1; 4];
     let index = formation_index(&party, 0)?;
@@ -63,7 +54,13 @@ fn run(plan: Cast) -> Result<Trace> {
         {
             input.interrupt.extend(volley.parent);
         }
-        volley.record(battle.step(std::mem::take(&mut input))?, owner, tick, false);
+        volley.record(
+            &battle.step(std::mem::take(&mut input))?,
+            owner,
+            tick,
+            false,
+            None,
+        );
         let paid = if volley.release.is_some() { cost } else { 0 };
         assert_eq!(
             u32::from(battle.actors()[owner].tp),
@@ -73,42 +70,36 @@ fn run(plan: Cast) -> Result<Trace> {
             break;
         }
     }
-    let Volley {
-        parent,
-        release,
-        shots,
-        completed,
-        hits,
-        ..
-    } = volley;
     if plan == CancelBeforeRelease {
-        assert!(parent.is_some() && release.is_none() && shots.is_empty());
+        assert!(volley.parent.is_some() && volley.release.is_none() && volley.shots.is_empty());
     } else {
-        assert_eq!(shots, [123, 131, 139, 147, 155, 163, 171, 179, 187]);
-        assert_eq!(completed, Some(293));
-        assert_eq!(battle.action_age(release.unwrap()), None);
+        observe!("Ray release";
+            volley.shots => [123, 131, 139, 147, 155, 163, 171, 179, 187];
+            volley.completed => Some(293);
+            battle.action_age(volley.release.unwrap()) => None;
+        );
         if plan == CancelThenDodge {
-            assert_eq!(hits, 0);
+            assert_eq!(volley.hits, 0);
         } else {
-            assert!(hits > 0);
+            assert!(volley.hits > 0);
         }
     }
     assert!(!battle.is_diagnostic() && !assets.files.diagnostics().has_errors());
-    Ok(Trace {
-        shots,
-        completed,
-        hits,
-        random_state: battle.random_state(),
-    })
+    Ok((volley, battle.random_state()))
 }
 
 #[test]
 #[ignore = "requires a full current cook at RESONANCE_TEST_ASSETS; CPU only"]
 fn prepared_ray_pays_at_release_keeps_pattern_after_cancellation_and_repeats_rng() -> Result<()> {
+    let fixture = ColdEncounter::load()?;
+    let run = |plan| run(&fixture, plan);
     run(Cast::CancelBeforeRelease)?;
+    // A repeat must preserve the complete volley, including action and projectile
+    // identities, expirations, admission TP and the final random state.
     let normal = run(Cast::Normal)?;
     assert_eq!(normal, run(Cast::Normal)?);
-    let detached = run(Cast::CancelThenDodge)?;
+    let (normal, _) = normal;
+    let (detached, _) = run(Cast::CancelThenDodge)?;
     assert_eq!(detached.shots, normal.shots);
     assert_eq!(detached.completed, normal.completed);
     Ok(())

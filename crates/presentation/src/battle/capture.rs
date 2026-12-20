@@ -76,7 +76,7 @@ impl Owner {
         (scene.state == SceneState::Active).then_some((
             self.request.id(),
             frame.update,
-            self.input_tick,
+            scene.source.tick,
         ))
     }
 
@@ -88,7 +88,7 @@ impl Owner {
         }
         let frame = &scene.frame;
         let ledger = scene.sim.core.ledger();
-        let strategy_party = scene.sim.candidate.as_ref().map(|candidate| {
+        let strategy_party = scene.sim.lifecycle.candidate().map(|candidate| {
             let page = candidate.strategy_page();
             let presets = page.presets();
             json!({
@@ -100,20 +100,20 @@ impl Owner {
         let mut diagnostic = json!({
             "request": self.request.id(), "encounter": self.request.setup.encounter,
             "arena": self.request.setup.arena, "phase": scene.sim.core.phase(),
-            "update": frame.update, "input_tick": self.input_tick,
+            "update": frame.update, "input_tick": scene.source.tick,
             "gameplay_tick": ledger.elapsed_ticks, "combat_tick": ledger.combat_ticks,
             "random_state": {"entry_seed": scene.entry_seed, "state": scene.sim.core.random_state()},
             "recognized_result": frame.recognized_result,
             "item_cooldown": frame.item_cooldown,
-            "scanned_enemies": (0..frame.actors.len()).filter(|&index|
-                frame.scanned_enemies.contains(resonance_battle::ActorId::from_index(index).unwrap()))
+            "scanned_enemies": frame.actors.iter().enumerate()
+                .filter_map(|(index, actor)| actor.scanned.then_some(index))
                 .collect::<Vec<_>>(),
             "target_selector": frame.target_selector,
             "command": scene.sim.lifecycle.commands().frame().map(|command| json!({
-                "actor": command.actor, "state": scene.sim.candidate.as_ref().and_then(|c| c.command_script()).map(|frame| frame.snapshot()),
+                "actor": command.actor, "state": scene.sim.lifecycle.candidate().and_then(|c| c.command_script()).map(|frame| frame.snapshot()),
                 "enabled": command.enabled,
                 "controller": command.controller.index(),
-                "view": command_view(&command.view, scene.sim.candidate.as_ref().and_then(|c| c.editor_frame())),
+                "view": command_view(command.visible(), scene.sim.lifecycle.candidate().and_then(|c| c.editor_frame())),
             })),
             "strategy_party": strategy_party,
             "enemy_presentation": frame.enemy_presentation,
@@ -251,7 +251,7 @@ fn record_actors(diagnostic: &mut Value, scene: &Scene, frame: &BattleFrame) {
             "center": actor.effect_origin(), "center_offset": actor.body.center_offset,
             "target_center": actor.target_center(), "model_scale": actor.body.scale,
             "target_hold_ticks": target_hold_counts.get(index).copied().flatten(),
-            "target": frame.targets.get(index).copied().flatten(),
+            "target": actor.target,
             "hit_stop": actor.hit_stop, "overlimit_charge": actor.overlimit.charge(), "overlimit_remaining": actor.overlimit.remaining(), "hud": hud,
             "portrait_draw": portrait_draw,
         })
@@ -270,7 +270,7 @@ fn record_models(diagnostic: &mut Value, scene: &Scene, frame: &BattleFrame) {
             "root_translation": model.root_translation,
             "world": model.world, "bones": &model.bones.global,
             "tint": model.tint, "material": model.material,
-            "outline_tint": super::appearance::outline(
+            "outline_tint": resonance_game::battle::appearance::outline(
                 &frame.actors[model.actor.index()], frame.recognized_result.is_none() && !frame.clock.paused(),
                 frame.update, model.tint[3]),
             "texture_layers": model.texture_layers,
@@ -294,7 +294,7 @@ fn record_models(diagnostic: &mut Value, scene: &Scene, frame: &BattleFrame) {
             "recovery_remaining": scene.sim.core.action_recovery_remaining(*id),
         })
     });
-    diagnostic["particles"] = rows(&scene.sim.particles, |particle| {
+    diagnostic["particles"] = rows(&frame.particles, |particle| {
         json!({
             "handle": format!("{:?}", particle.id), "actor": particle.owner,
             "resource": particle.resource.0, "member": particle.member,
@@ -337,8 +337,8 @@ fn record_party(diagnostic: &mut Value, scene: &Scene) {
     // The release removes exhausted stacks; an absent item key is zero.
     let party = scene
         .sim
-        .candidate
-        .as_ref()
+        .lifecycle
+        .candidate()
         .map(|candidate| candidate.persistent_party());
     diagnostic["inventory"] = json!(party.map(|party| &party.items));
     // This is the candidate's actual persistent snapshot, not an export
@@ -358,11 +358,7 @@ fn record_party(diagnostic: &mut Value, scene: &Scene) {
     // Result callbacks may mutate vitals after frame sampling. Keep these
     // post-callback observations separate and leave combat sidecars intact.
     if scene.sim.core.phase() == BattlePhase::Results
-        && let Some(pending) = scene
-            .sim
-            .candidate
-            .as_ref()
-            .and_then(|c| c.pending_results())
+        && let Some(pending) = scene.sim.lifecycle.pending_results()
     {
         diagnostic["results"] = json!({
             "pending_party": pending.party,

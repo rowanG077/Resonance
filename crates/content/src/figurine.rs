@@ -1,15 +1,13 @@
 //! Named figurine records with lazily prepared preview models.
 use crate::model_preview::Key as PreviewKey;
-use anyhow::{Result, ensure};
-use std::sync::Arc;
+use crate::prelude::*;
 pub const FIGURINE_COUNT: usize = 288;
 pub const BINDINGS: &str = "bindings/figurines.jsonc";
 pub type Key = crate::resources::Key<Figurine>;
 impl crate::resources::Resource for Figurine {
     resource_paths!("figurine", "figurines");
     fn validate(&self) -> Result<()> {
-        ensure!(!self.name.is_empty(), "empty figurine name");
-        Ok(())
+        (!self.name.is_empty()).require("empty figurine name")
     }
 }
 #[symphonia_script::asset(strict)]
@@ -29,22 +27,13 @@ pub struct Figurine<P = PreviewKey> {
 }
 impl FigurineBook {
     pub fn load(files: &crate::prepared::Files) -> Result<Self> {
-        let labels = files.document_arc::<Labels>(crate::menu_data::FIGURINES_PATH)?;
-        ensure!(!labels.title.is_empty(), "empty figurine book title");
+        let labels = files
+            .namespace()?
+            .document_arc::<Labels>(crate::menu_data::FIGURINES_PATH)?;
+        (!labels.title.is_empty()).require("empty figurine book title")?;
         Ok(Self {
             labels,
             records: files.catalogue::<Figurine>()?.clone(),
         })
     }
-}
-pub fn capture(
-    snapshot: &mut crate::library::Snapshot,
-    cancelled: &impl Fn() -> bool,
-) -> Result<()> {
-    crate::model_preview::document::capture_catalogue::<Figurine>(
-        snapshot,
-        crate::menu_data::FIGURINES_PATH,
-        |entry| &entry.preview,
-        cancelled,
-    )
 }

@@ -15,49 +15,43 @@ impl Menu {
                 .formation
                 .iter()
                 .filter_map(|id| party.member(id))
-                .any(|m| *m.active_gems() != [0; 4])
+                .any(|m| m.active_training().ex_gems != [0; 4])
     }
 
-    /// The Max gem grants the entire board in level order.
     pub fn ex_choices(&self, level: u8) -> &[Skill] {
-        let ex = &self.data().ex_skills;
-        let Some(owner) = self.member().ex_board(ex) else {
-            return &[];
-        };
-        match level {
-            1..=4 => &owner.levels[usize::from(level - 1)],
-            5 => owner.levels.as_flattened(),
-            _ => &[],
-        }
+        self.member()
+            .ex_board(&self.data().ex_skills)
+            .map_or(&[], |board| board.choices(level))
     }
 
     pub(super) fn ex_skill(&self, slot: usize, row: usize) -> Option<&Skill> {
-        let level = *self.member().active_gems().get(slot)?;
+        let level = *self.member().active_training().ex_gems.get(slot)?;
         self.ex_choices(level).get(row)
     }
 
     /// Catalogue handles stay valid across changes in character, form and loadout.
     /// Zero means no skill.
     pub(super) fn ex_skill_handle(&self, skill: &Skill) -> Result<i32, String> {
-        let skills = &self.data().ex_skills.skills;
-        skills
-            .keys()
-            .position(|id| id == skill)
-            .and_then(|i| i32::try_from(i + 1).ok())
-            .ok_or_else(|| "unknown EX skill".into())
+        let index = self
+            .data()
+            .ex_skills
+            .skills
+            .resolve(skill)
+            .map_err(|_| "unknown EX skill")?;
+        i32::try_from(index + 1).map_err(|_| "EX catalogue exceeds handle capacity".into())
     }
 
     pub fn ex_skill_key(&self, handle: i32) -> Option<&Skill> {
         let index = usize::try_from(handle).ok()?.checked_sub(1)?;
         let skills = &self.resources.as_ref()?.session.rules.ex_skills.skills;
-        skills.keys().nth(index)
+        skills.key(index).ok()
     }
 
     /// The comparison may show a duplicate skill. Only a commit enforces uniqueness.
     pub fn ex_preview(&self, slot: usize, row: usize) -> Option<Member> {
         let skill = self.ex_skill(slot, row)?;
         let mut member = self.member().clone();
-        member.active_skills_mut()[slot] = Some(skill.clone());
+        member.active_training_mut().ex_skills[slot] = Some(skill.clone());
         Some(member)
     }
 
@@ -68,20 +62,12 @@ impl Menu {
     /// Consume the confirmed level, even if the inventory has since reordered.
     pub(super) fn apply_ex_gem(&mut self, slot: usize, level: u8) -> Result<bool, String> {
         let member = self.member_index();
-        let session = self.resources.as_ref().unwrap().session.clone();
-        let changed = self.party_mut().set_ex_gem(&session, member, slot, level)?;
-        self.party_changed |= changed;
-        Ok(changed)
+        self.edit_party(|party, session| party.set_ex_gem(session, member, slot, level))
     }
 
     pub(super) fn apply_ex_skill(&mut self, slot: usize, row: usize) -> Result<bool, String> {
         let skill = self.ex_skill(slot, row).ok_or("missing EX skill")?.clone();
         let member = self.member_index();
-        let session = self.resources.as_ref().unwrap().session.clone();
-        let changed = self
-            .party_mut()
-            .set_ex_skill(&session, member, slot, &skill)?;
-        self.party_changed |= changed;
-        Ok(changed)
+        self.edit_party(|party, session| party.set_ex_skill(session, member, slot, &skill))
     }
 }

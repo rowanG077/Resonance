@@ -1,7 +1,7 @@
 //! Soft sparks surround brighter motes whose paths wander as they fade.
 use super::{Orbit, ParticleRandom, Source, Visit, normalized};
 use crate::{
-    effect::{BillboardController, Blend, Fade, GLOW_SPRITE},
+    effect::{BillboardController, Blend, Fade, GLOW_SPRITE, ORB_SPRITE},
     world::random,
 };
 
@@ -9,82 +9,48 @@ const RISE_PER_TICK: f32 = 0.98;
 const PALETTE_SHADE_STRIDE: u16 = 7;
 const PALETTE_SHADES: u16 = 4;
 const CONTIGUOUS_SHADES_START: u16 = 65;
-pub(super) const MAX_PALETTE: i32 =
-    resonance_content::effect::FIELD_PALETTE_COLORS as i32 - PALETTE_SHADES as i32;
 
-/// A diffuse cloud uses fixed sizes, custom fades and owner cleanup. Both
-/// presets release five expanding spokes without replacing live particles.
-#[derive(Debug, Clone, Default)]
-pub(super) struct Cloud {
-    pub alpha: [u32; 2],
-    pub fade: [f32; 2],
-    pub cleanup: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(super) struct Scatter {
-    pub palette: u16,
-    pub size: [f32; 2],
-    pub variation: [u32; 2],
-    pub lifetime: [u32; 2],
-    pub cloud: Option<Cloud>,
-    turn: f32,
-}
-
-impl Scatter {
-    pub fn cloud() -> Self {
-        Self {
-            cloud: Some(Cloud::default()),
-            ..Self::default()
-        }
-    }
-
+impl super::Emitter {
+    // A diffuse cloud uses fixed sizes, custom fades and owner cleanup. At
+    // release the native cloud reuses its alpha slots for duration.
     fn layer(
         &self,
         src: Source,
-        phase: u8,
         slot: usize,
         color: u16,
         rng: &mut u32,
     ) -> crate::effect::BillboardEffect {
-        let release = phase == 2;
+        let released = self.phase == 2;
+        let image = [GLOW_SPRITE, ORB_SPRITE][slot];
         let alpha = if slot == 0 { 50 } else { 150 };
-        let Some(c) = &self.cloud else {
-            let mut p = src.particle(color, self.lifetime[slot]);
-            p.size = [self.size[slot] + rng.sample(self.variation[slot]); 2];
-            p.rgba[3] = if slot == 0 && !release { 125 } else { alpha };
-            return p;
-        };
-        // At release the native cloud reuses its alpha slots for duration.
-        let duration = if release {
-            c.alpha[slot]
-        } else {
-            self.lifetime[slot]
-        };
-        let mut p = src.particle(color, duration + 1);
-        p.owner = (phase == 0).then_some(src.owner);
-        p.field_fog = false;
-        let size = match (release, slot) {
-            (true, 0) => self.size[1],
-            (true, _) => self.lifetime[0] as f32,
-            _ => self.size[slot],
-        };
-        p.size = [size; 2];
-        p.rgba[3] = if release {
+        if self.recipe == super::EmitterRecipe::Scatter {
+            let size = self.vary(1 + 2 * slot, rng);
+            let alpha = if slot == 0 && !released { 125 } else { alpha };
+            let life = self.args[5 + slot] as u32 + 1;
+            return src.light(image, color, life, size, alpha);
+        }
+        let life = self.args[if released { 5 + slot } else { 3 + slot }] as u32 + 1;
+        let size = self.args[1 + slot + usize::from(released)] as f32;
+        let alpha = if released {
             alpha
         } else {
-            c.alpha[slot].min(255) as u8
+            self.args[5 + slot].min(255) as u8
         };
+        let mut p = src.light(image, color, life, size, alpha);
+        p.owner = (self.phase == 0).then_some(src.owner);
+        p.field_fog = false;
         p
     }
 
-    pub fn emit(&mut self, visit: Visit<'_, '_>, actor: &crate::Actor, phase: u8) {
+    pub(super) fn scatter(&mut self, visit: Visit<'_, '_>, actor: &crate::Actor) {
+        let phase = self.phase;
+        let palette = self.args[0] as u16;
         if phase > 2 {
             return;
         }
         let Visit { src, rng, out } = visit;
         let blend = actor.particle_blend();
-        let cloud = self.cloud.is_some();
+        let cloud = self.recipe == super::EmitterRecipe::Cloud;
         let planar = phase == 1;
         let release = phase == 2;
         let periodic = src.clock.is_multiple_of(3);
@@ -96,8 +62,7 @@ impl Scatter {
         };
         let sample = |rng: &mut u32| 90. - rng.sample(180);
         for spoke in 0..glows {
-            let mut spark = self.layer(src, phase, 0, self.palette, rng);
-            spark.recipe = GLOW_SPRITE;
+            let mut spark = self.layer(src, 0, palette, rng);
             spark.blend = Some(blend.unwrap_or(Blend::Additive));
             if release {
                 let mut orbit = Orbit::new(
@@ -105,11 +70,10 @@ impl Scatter {
                     [0., 1., 0.],
                     1.,
                     1.,
-                    1. - self.turn - spoke as f32 * 72.,
+                    1. - self.angle - spoke as f32 * 72.,
                     0.1,
                 );
                 orbit.radial = [1., 0., 0.];
-                spark.position = orbit.position(0);
                 spark.controller = Some(BillboardController::Orbit(orbit));
                 spark.size_delta = 0.25;
             } else {
@@ -127,9 +91,10 @@ impl Scatter {
                 if cloud || planar {
                     spark.controller = Some(Drift::Fixed.controller(direction, speed, planar));
                 }
-                if let Some(c) = &self.cloud {
-                    if c.fade[0] != 0. {
-                        spark.fade = Fade::Linear(c.fade[0]);
+                if cloud {
+                    let fade = self.args[7] as f32 / 16.;
+                    if fade != 0. {
+                        spark.fade = Fade::Linear(fade);
                     }
                 } else {
                     spark.velocity = normalized(direction).map(|v| v * speed);
@@ -143,7 +108,7 @@ impl Scatter {
             return;
         }
         if release {
-            self.turn += 4.;
+            self.angle += 4.;
         }
         let color = if blend.is_some() {
             if cloud || phase == 0 {
@@ -152,14 +117,14 @@ impl Scatter {
                 36
             }
         } else {
-            let stride = if !cloud && self.palette < CONTIGUOUS_SHADES_START {
+            let stride = if !cloud && palette < CONTIGUOUS_SHADES_START {
                 PALETTE_SHADE_STRIDE
             } else {
                 1
             };
-            self.palette + stride * (random(rng) % u32::from(PALETTE_SHADES)) as u16
+            palette + stride * (random(rng) % u32::from(PALETTE_SHADES)) as u16
         };
-        let mut mote = self.layer(src, phase, 1, color, rng);
+        let mut mote = self.layer(src, 1, color, rng);
         mote.blend = blend.map(|_| Blend::Subtractive);
         let direction = std::array::from_fn(|axis| {
             if !cloud && phase != 0 && axis == 1 {

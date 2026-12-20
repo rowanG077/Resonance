@@ -1,7 +1,7 @@
-//! Editable repetitions expand once during preparation. Runtime schedules keep
-//! their original order and absolute sample/particle references.
+//! Repetitions share the same birth settings. Draws and particle targets
+//! are relative to the emission, including when repetitions overlap.
 use crate::battle_effect::{EffectOperation, ScheduledEvent};
-use anyhow::{Context, Result};
+use crate::prelude::*;
 
 const MAX_EVENTS: usize = 65_536;
 #[symphonia_script::asset(sparse(at, every), strict, symphonia_script::TryMap)]
@@ -34,7 +34,8 @@ impl Programs {
     pub fn from_runtime(programs: &[Vec<ScheduledEvent>], names: &[String]) -> Result<Self> {
         let mut entries = Vec::with_capacity(programs.len());
         for program in programs {
-            entries.push(compact(&localize(program)?));
+            validate(program)?;
+            entries.push(compact(program));
         }
         Programs(entries).try_map(|id| {
             names
@@ -56,68 +57,57 @@ impl Programs {
     }
 }
 
-fn localize(program: &[ScheduledEvent]) -> Result<Vec<ScheduledEvent>> {
-    requirements! {
-        "effect program has too many events" => program.len() <= MAX_EVENTS;
-        "unordered effect program" => program.windows(2).all(|p| p[0].at <= p[1].at);
-    }
-    let mut events = program.to_vec();
-    let mut counters = Counters::default();
-    for event in &mut events {
-        counters.references(&mut event.operation, true)?;
-    }
-    Ok(events)
-}
-
-#[derive(Default)]
-struct Counters {
-    draws: u32,
-    spawns: usize,
-}
-
-impl Counters {
-    fn references(&mut self, operation: &mut EffectOperation, localize: bool) -> Result<()> {
-        let previous = |spawn: &mut usize| -> Result<()> {
-            requirements! {
-                "particle target is not an earlier birth" => !localize || *spawn < self.spawns;
-                "previous_spawn must be at least 1" => localize || *spawn != 0;
-            }
-            *spawn = self
-                .spawns
-                .checked_sub(*spawn)
-                .context("particle target precedes this program")?;
-            Ok(())
-        };
-        match operation {
+fn validate(program: &[ScheduledEvent]) -> Result<()> {
+    (program.len() <= MAX_EVENTS).require("effect program has too many events")?;
+    let (mut tick, mut draws, mut spawns) = (0, 0, 0);
+    for event in program {
+        (tick <= event.at).require("unordered effect program")?;
+        tick = event.at;
+        let prior = 1..=spawns;
+        let target = match &event.operation {
             EffectOperation::Spawn { birth, .. } => {
-                let end = self
-                    .draws
-                    .checked_add(birth.random_draws)
-                    .context("too many effect random samples")?;
-                let base = i64::from(self.draws);
-                birth.map_draws(|draw| {
-                    let absolute = if localize {
-                        draw
-                    } else {
-                        base.checked_add(draw)
-                            .context("effect random sample overflow")?
-                    };
-                    requirements!("unbound effect random sample" =>
-                        absolute >= 0, absolute < i64::from(end)
-                    );
-                    Ok(if localize { absolute - base } else { absolute })
-                })?;
-                if let Some(parent) = &mut birth.model_parent {
-                    previous(&mut parent.spawn)?;
-                }
-                self.draws = end;
-                self.spawns += 1;
+                draws = birth.next_draw(draws)?;
+                spawns += 1;
+                birth.model_parent.map(|parent| parent.previous_spawn)
             }
-            EffectOperation::SetMotion { spawn, .. } => previous(spawn)?,
+            EffectOperation::SetMotion { previous_spawn, .. } => Some(*previous_spawn),
+            _ => None,
+        };
+        target
+            .is_none_or(|n| prior.contains(&n))
+            .require("particle target is not an earlier birth")?;
+    }
+    Ok(())
+}
+
+/// Projections for comparing a capture with the original engine use absolute
+/// sample and particle numbers. Never schedule this diagnostic copy.
+pub(super) fn observed(program: &[ScheduledEvent]) -> Result<Vec<ScheduledEvent>> {
+    validate(program)?;
+    let (mut draws, mut spawns) = (0i64, 0);
+    let mut output = program.to_vec();
+    for event in &mut output {
+        match &mut event.operation {
+            EffectOperation::Spawn { birth, .. } => {
+                if birth.model_parent.is_some()
+                    || draws != 0 && birth.draw_references().next().is_some()
+                {
+                    let birth = std::sync::Arc::make_mut(birth);
+                    birth.map_draws(|d| Ok(draws + d))?;
+                    if let Some(parent) = &mut birth.model_parent {
+                        parent.previous_spawn = spawns - parent.previous_spawn;
+                    }
+                }
+                draws += i64::from(birth.random_draws);
+                spawns += 1;
+            }
+            EffectOperation::SetMotion { previous_spawn, .. } => {
+                *previous_spawn = spawns - *previous_spawn
+            }
             _ => {}
         }
-        Ok(())
     }
+    Ok(output)
 }
 
 fn tick(at: u32, iteration: u32, every: u32) -> Result<u32> {
@@ -139,19 +129,18 @@ fn expand(entries: Vec<Entry>) -> Result<Vec<ScheduledEvent>> {
                 events,
             } => (*at, *repeat, *every, events.as_slice()),
         };
-        requirements!("empty effect repetition" => repeat > 0, !events.is_empty());
+        (repeat > 0 && !events.is_empty()).require("empty effect repetition")?;
         // Bound each group before cloning any birth data, even for nested bursts.
         let width = events.iter().try_fold(0u64, |sum, event| {
-            requirements!("effect repeat must be positive" => event.repeat > 0);
+            (event.repeat > 0).require("effect repeat must be positive")?;
             sum.checked_add(u64::from(event.repeat))
                 .context("effect repetition is too large")
         })?;
         let total = width
             .checked_mul(u64::from(repeat))
             .context("effect repetition is too large")?;
-        requirements!("effect program has too many events" =>
-            total <= (MAX_EVENTS - output.len()) as u64
-        );
+        (total <= (MAX_EVENTS - output.len()) as u64)
+            .require("effect program has too many events")?;
         for iteration in 0..repeat {
             let base = tick(at, iteration, every)?;
             for event in events {
@@ -169,10 +158,7 @@ fn expand(entries: Vec<Entry>) -> Result<Vec<ScheduledEvent>> {
     // Stable sorting keeps authored order for simultaneous events, including
     // bursts and overlapping repetitions. References follow this final order.
     events.sort_by_key(|event| event.at);
-    let mut counters = Counters::default();
-    for event in &mut events {
-        counters.references(&mut event.operation, false)?;
-    }
+    validate(&events)?;
     Ok(events)
 }
 

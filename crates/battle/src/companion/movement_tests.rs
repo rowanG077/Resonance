@@ -3,7 +3,8 @@ use resonance_content::observe;
 
 #[test]
 fn cornered_healer_casts_after_retreat_times_out() -> Result<()> {
-    let mut prepared = prepared_with_spell(spell_capabilities(true))?.with_arena_boundary();
+    let mut prepared = prepared_with_spell(spell_capabilities(true))?;
+    prepared.settings.arena_boundary = true;
     let setup = &mut prepared.resources.actor_setup[2];
     setup.techniques[0].ai_range = [500., 800.];
     let policy = setup.companion.as_mut().unwrap();
@@ -40,8 +41,7 @@ fn idle_formation_occupancy_uses_size_and_a_strict_editable_boundary() -> Result
         prepared.actors[3].position = [enemy_x, 0., 0.];
         prepared.actors[3].movement.steering.positioning_radius = 1;
         if !available {
-            prepared.actors[3].availability = ActorAvailability::Dead;
-            prepared.actors[3].hp = 0;
+            prepared.actors[3].mark_dead();
         }
         let mut battle = prepared.finish()?;
         battle.actors[0].movement.steering.home = [300., 0., -300.];

@@ -1,5 +1,6 @@
 //! Decode native regions and dock rules into validated world encounter tables.
 use super::*;
+use resonance_content::Required;
 use symphonia_constants::ArenaId;
 use world::encounters::{Continent, Definition, Dock, Endpoint, Groups, Region, RegionGroups};
 use world::{AREA_COLUMNS, AREA_ROWS, TERRAINS, Terrain, TerrainSurface};
@@ -97,9 +98,8 @@ pub(super) fn read(image: &PeImage) -> Result<world::EncounterTables> {
     // Both story phases select an arena by continent and terrain.
     let arenas = image.rows::<TERRAINS>(0x9190fc, 2)?;
     const CELLS: usize = AREA_ROWS * AREA_COLUMNS;
-    requirements!("invalid world encounter table dimensions" =>
-        surfaces.len() == 2 * 16, grids.len() == 2 * CELLS
-    );
+    (surfaces.len() == 2 * 16 && grids.len() == 2 * CELLS)
+        .require("invalid world encounter table dimensions")?;
     let mut terrain = [[None; world::SURFACES]; 2];
     for (row, values) in surfaces.as_chunks::<16>().0.iter().zip(&mut terrain) {
         for (native, &id) in row.iter().enumerate() {
@@ -128,14 +128,8 @@ pub(super) fn read(image: &PeImage) -> Result<world::EncounterTables> {
                 .iter()
                 .all(|&id| areas[index].get(id as usize).is_some_and(Option::is_some))
         };
-        ensure!(
-            covered(world),
-            "world grid selects an absent encounter area"
-        );
-        ensure!(
-            world == 0 || covered(2),
-            "world grid selects an absent late encounter area"
-        );
+        covered(world).require("world grid selects an absent encounter area")?;
+        (world == 0 || covered(2)).require("world grid selects an absent late encounter area")?;
         let mut regions = BTreeMap::new();
         let mut owners = BTreeMap::<Area, String>::new();
         let mut later_owners = BTreeMap::new();
@@ -155,7 +149,7 @@ pub(super) fn read(image: &PeImage) -> Result<world::EncounterTables> {
                     .zip(area)
                     .filter(|(_, pair)| *pair != default);
                 let table = read_table(pairs, |(t, pair)| Ok((t, groups(pair)?)))?;
-                Ok(RegionGroups::Inline(std::sync::Arc::new(table)))
+                Ok(RegionGroups::Inline(table))
             };
             let groups = bind(&mut owners, area)?;
             let later = if world == 0 {

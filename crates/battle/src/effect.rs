@@ -1,15 +1,11 @@
 //! Independent cosmetic timelines; emitted particles may outlive their emitter.
 use crate::action::{finite, nonnegative};
-use crate::{ActionId, BattleClock, UnisonPhase};
-use crate::{ActorId, BattleFrame, Cue, EffectAppearance, ParticleId, Random, ResourceId};
-use anyhow::{Context as _, Result, ensure};
+use crate::prelude::*;
+use crate::{BattleClock, UnisonPhase};
+use crate::{BattleFrame, EffectAppearance, ParticleId, Random, ResourceId};
 pub use resonance_content::battle_effect::EffectTint;
 use resonance_content::diagnostics::Diagnostics;
-use resonance_content::requirements;
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-};
+use std::collections::VecDeque;
 const HOLY_SONG_INTERVAL: u16 = 180;
 const HOLY_SONG_PHASE: u16 = 120;
 const ACTOR_EFFECT_CYCLE: u16 = 360;
@@ -51,7 +47,8 @@ state_record! {
 
         source: Arc<SourceBank> = source.clone(),
         member: u16 = member,
-        particles: BTreeMap<u8, Arc<crate::ParticleDefinition>>,
+        particles: BTreeMap<u8, crate::ParticleDefinition>,
+        checked_models: BTreeMap<u8, Arc<crate::EffectModelDefinition>>,
         sounds: Vec<u16>,
         spawns: usize,
         draws: usize,
@@ -59,8 +56,15 @@ state_record! {
 }
 
 impl EffectDefinition {
-    /// Allocate slots in timeline order and return any particle to bind at this event.
-    fn index(&mut self, event: &ScheduledEvent) -> Option<u8> {
+    fn read(source: &Arc<SourceBank>, member: u16) -> Result<Self> {
+        let mut program = Self::new(source, member);
+        for event in source.program(usize::from(member))? {
+            program.index(event);
+        }
+        Ok(program)
+    }
+
+    fn index(&mut self, event: &ScheduledEvent) {
         use resonance_content::battle_effect::EffectOperation::*;
         match &event.operation {
             Sound { id, .. } if *id != 0 => self.sounds.push(*id),
@@ -70,18 +74,19 @@ impl EffectDefinition {
                 self.spawns += 1;
                 // Validation reports overflow in authored order.
                 self.draws = self.draws.saturating_add(birth.random_draws as usize);
-                return (!self.particles.contains_key(particle)).then_some(*particle);
+                self.particles
+                    .entry(*particle)
+                    .or_insert_with(|| crate::ParticleDefinition::bind(&self.source, *particle));
             }
             _ => {}
         }
-        None
     }
 
     pub fn events(&self) -> &[ScheduledEvent] {
         &self.source.programs[usize::from(self.member)]
     }
 
-    pub fn particles(&self) -> &BTreeMap<u8, Arc<crate::ParticleDefinition>> {
+    pub fn particles(&self) -> &BTreeMap<u8, crate::ParticleDefinition> {
         &self.particles
     }
 }
@@ -133,7 +138,7 @@ impl EffectBank {
                     program
                         .particles
                         .values()
-                        .flat_map(|particle| particle.data.children())
+                        .flat_map(|particle| particle.template().children())
                         .find(|child| !admitted.contains_key(child))
                         .map(|child| (member, child))
                 })
@@ -313,7 +318,7 @@ impl Active {
             // Finite bursts keep their last anchor after a projectile ends.
             if !matches!(follow, EffectFollow::Projectile(_))
                 || !self.definition.particles.values().all(|particle| {
-                    !particle.data.follow_origin && particle.data.lifetime.is_some()
+                    !particle.template().follow_origin && particle.template().lifetime.is_some()
                 })
             {
                 return false;
@@ -324,12 +329,7 @@ impl Active {
             .is_none_or(|id| frame.actions.iter().any(|(action, _, _)| *action == id))
     }
 
-    fn visit(
-        &mut self,
-        effects: &mut Effects,
-        frame: &BattleFrame,
-        cues: &mut Vec<Cue>,
-    ) -> Result<bool> {
+    fn visit(&mut self, effects: &mut Effects, frame: &BattleFrame) -> Result<bool> {
         let follow = self.request.follow;
         let origin = follow
             .and_then(|f| f.position(frame))
@@ -337,7 +337,7 @@ impl Active {
         self.direction = follow.and_then(|f| f.direction(frame));
         let Some(action) = self.action else {
             self.request.origin = origin;
-            return self.step(effects, frame, cues, None);
+            return self.step(effects, frame, None);
         };
         let paused = frame.clock == BattleClock::SpellTransition
             || frame.paused_actors.contains(self.request.owner)
@@ -345,7 +345,7 @@ impl Active {
         let result = if paused {
             Ok(true)
         } else {
-            self.step(effects, frame, cues, None)
+            self.step(effects, frame, None)
         };
         // Action effects emit before movement and sample the next root afterward.
         self.request.origin = origin;
@@ -366,10 +366,7 @@ state_record! {
         ) -> Result<Self> {
             let mut prepared = BTreeMap::new();
             for bank in banks {
-                ensure!(
-                    prepared.insert(bank.resource, bank).is_none(),
-                    "duplicate battle effect bank"
-                );
+                prepared.insert(bank.resource, bank).is_none().require("duplicate battle effect bank")?;
             }
         }
 
@@ -381,6 +378,8 @@ state_record! {
         overlimit_aura: Option<OverLimitAura>,
         actor_effect_ticks: Vec<u16>,
         emitters: VecDeque<Active>,
+        /// Events emitted during this scene visit, in emitter and particle order.
+        cues: Vec<Cue>,
         hold_remaining: u16,
         pub(crate) particles: BTreeMap<ParticleId, crate::particle::Particle>,
         pub(crate) random: Random = Random::new(seed),
@@ -439,6 +438,16 @@ struct Ambient {
     remaining: u16,
     origin: [f32; 3],
     heading: f32,
+}
+
+/// Only eligible visits consume the recurring emitter's countdown.
+fn due(remaining: &mut u16, interval: u16) -> bool {
+    if *remaining != 0 {
+        *remaining -= 1;
+        return false;
+    }
+    *remaining = interval - 1;
+    true
 }
 
 impl EffectFollow {
@@ -601,11 +610,12 @@ impl Effects {
     pub fn with_ambient(mut self, effect: Option<AmbientEffect>) -> Result<Self> {
         if let Some(effect) = effect {
             let appearance = effect.appearance;
-            ensure!(effect.interval > 0, "zero ambient effect interval");
+            (effect.interval > 0).require("zero ambient effect interval")?;
             let origin = crate::geometry::rotate(effect.translation, effect.yaw_degrees);
-            requirements!("invalid ambient effect transform" =>
-                origin.into_iter().all(f32::is_finite)
-            );
+            origin
+                .into_iter()
+                .all(f32::is_finite)
+                .require("invalid ambient effect transform")?;
             self.program(appearance)
                 .context("unprepared ambient effect")?;
             self.ambient = Some(Ambient {
@@ -627,11 +637,12 @@ impl Effects {
         elapsed_updates: u16,
         frame: &BattleFrame,
     ) -> Result<()> {
-        requirements!("ambient fixture is not an isolated prelude" =>
-            self.ambient.is_none(),
-            effect.interval > 0,
-            frame.clock == BattleClock::Running, frame.unison.is_none(), frame.cues.is_empty()
-        );
+        (self.ambient.is_none()
+            && effect.interval > 0
+            && frame.clock == BattleClock::Running
+            && frame.unison.is_none()
+            && frame.cues.is_empty())
+        .require("ambient fixture is not an isolated prelude")?;
         let bank = EffectBank::clone(
             self.banks
                 .get(&effect.appearance.resource)
@@ -646,10 +657,10 @@ impl Effects {
         .with_ambient(Some(effect))?;
         restored.next_particle = self.next_particle;
         for _ in 0..elapsed_updates {
-            ensure!(
-                restored.advance(frame, false)?.is_empty(),
-                "ambient prelude contains a non-particle outcome"
-            );
+            restored
+                .advance(frame, false)?
+                .is_empty()
+                .require("ambient prelude contains a non-particle outcome")?;
         }
         self.emitters.append(&mut restored.emitters);
         self.particles.append(&mut restored.particles);
@@ -687,10 +698,7 @@ impl Effects {
 
     #[cfg(feature = "test-support")]
     pub fn restore_fixture_actor_clock(&mut self, actor: ActorId, tick: u16) -> Result<()> {
-        ensure!(
-            tick < ACTOR_EFFECT_CYCLE,
-            "observed actor effect clock exceeds its cycle"
-        );
+        (tick < ACTOR_EFFECT_CYCLE).require("observed actor effect clock exceeds its cycle")?;
         let current = self
             .actor_effect_ticks
             .get_mut(actor.index())
@@ -765,12 +773,11 @@ impl Effects {
                 .filter(|_| interval > 0)
                 .context("unprepared passive effect")?;
             if weapon.is_some() {
-                requirements!("carried effect requires detached or position-following particles" =>
-                    program
-                        .particles
-                        .values()
-                        .all(|particle| particle.data.owner_bone.is_none())
-                );
+                program
+                    .particles
+                    .values()
+                    .all(|particle| particle.template().owner_bone.is_none())
+                    .require("carried effect requires detached or position-following particles")?;
             }
             self.passive.push(Passive {
                 remaining: if weapon.is_some() { interval } else { 0 },
@@ -803,11 +810,10 @@ impl Effects {
                     && passive.effect.appearance.member == program
             })
             .context("observed passive emitter is not prepared")?;
-        requirements!("observed passive effect clock differs from its declaration" =>
-            interval == passive.effect.interval,
-            counter <= interval,
-            (!initial_idle || passive.effect.idle_only && counter == 0)
-        );
+        (interval == passive.effect.interval
+            && counter <= interval
+            && (!initial_idle || passive.effect.idle_only && counter == 0))
+            .require("observed passive effect clock differs from its declaration")?;
         let appearance = passive.effect.appearance;
         let bank = &self.banks[&appearance.resource];
         let definition = &bank.members[&appearance.member];
@@ -828,14 +834,14 @@ impl Effects {
         // Before combat, idle emitters have no earlier particles to retire.
         for particle in definition.particles.values() {
             let lifetime = particle
-                .data
+                .template()
                 .lifetime
                 .context("passive prelude has an unbounded particle")?;
-            ensure!(
-                (initial_idle || final_birth + lifetime <= retirement_updates)
-                    && particle.data.children().next().is_none(),
-                "ready-to-comparison interval cannot retire all unobserved passive particles"
-            );
+            ((initial_idle || final_birth + lifetime <= retirement_updates)
+                && particle.template().children().next().is_none())
+            .require(
+                "ready-to-comparison interval cannot retire all unobserved passive particles",
+            )?;
         }
         passive.remaining = if weapon.is_some() {
             interval - counter
@@ -845,12 +851,7 @@ impl Effects {
         Ok(())
     }
 
-    fn advance_passive(
-        &mut self,
-        frame: &BattleFrame,
-        opening: Option<usize>,
-        cues: &mut Vec<Cue>,
-    ) -> Result<()> {
+    fn advance_passive(&mut self, frame: &BattleFrame, opening: Option<usize>) -> Result<()> {
         let mut requests = Vec::new();
         for passive in &mut self.passive {
             let effect = &passive.effect;
@@ -903,35 +904,31 @@ impl Effects {
             if effect.weapon.is_some() && frame.paused_actors.contains(effect.actor) {
                 continue;
             }
-            if passive.remaining == 0 {
+            if due(&mut passive.remaining, effect.interval) {
                 let id = effect.actor;
                 let request = effect.appearance.at(id, id, origin, actor.heading);
                 requests.push(request.tracked(follow, actor.body.scale));
-                passive.remaining = effect.interval;
             }
-            passive.remaining -= 1;
         }
-        // Passive creation executes age zero before the ordinary emitter
-        // visit. Particles still integrate only once below.
+        // Validate every actor before starting the first emitter. Age zero runs
+        // before the ordinary emitter visit, with only one particle integration.
         for request in requests {
-            self.emit_now(&request, frame, cues, Emission::Passive)?;
+            self.emit_now(&request, frame, Emission::Passive)?;
         }
         Ok(())
     }
 
-    fn advance_ambient(&mut self, frame: &BattleFrame, cues: &mut Vec<Cue>) -> Result<()> {
+    fn advance_ambient(&mut self, frame: &BattleFrame) -> Result<()> {
         let Some(mut ambient) = self.ambient.take() else {
             return Ok(());
         };
-        if ambient.remaining == 0 {
+        if due(&mut ambient.remaining, ambient.interval) {
             let request =
                 ambient
                     .appearance
                     .at(ActorId(0), ActorId(0), ambient.origin, ambient.heading);
-            self.emit_now(&request, frame, cues, Emission::Ambient)?;
-            ambient.remaining = ambient.interval;
+            self.emit_now(&request, frame, Emission::Ambient)?;
         }
-        ambient.remaining -= 1;
         self.ambient = Some(ambient);
         Ok(())
     }
@@ -992,13 +989,11 @@ impl Effects {
         frame: &BattleFrame,
         action: Option<ActionId>,
     ) -> Result<Option<Active>> {
-        requirements! {
-            "unknown effect actor" =>
-                frame.actors.get(spawn.owner.index()).is_some(),
-                frame.actors.get(spawn.target.index()).is_some();
-            "invalid effect placement" =>
-                finite(spawn.origin), spawn.heading.is_finite(), nonnegative(spawn.scale);
-        }
+        (frame.actors.get(spawn.owner.index()).is_some()
+            && frame.actors.get(spawn.target.index()).is_some())
+        .require("unknown effect actor")?;
+        (finite(spawn.origin) && spawn.heading.is_finite() && nonnegative(spawn.scale))
+            .require("invalid effect placement")?;
         // A projectile can finish during the same update that requested its effect.
         let anchor = spawn.follow.and_then(|follow| follow.position(frame));
         if spawn.follow.is_some() && anchor.is_none() {
@@ -1029,7 +1024,6 @@ impl Effects {
         &mut self,
         spawn: &EffectRequest,
         frame: &BattleFrame,
-        cues: &mut Vec<Cue>,
         emission: Emission,
     ) -> Result<()> {
         // Child failures belong to the calling particle or deferred cue.
@@ -1043,7 +1037,7 @@ impl Effects {
         #[cfg(feature = "test-support")]
         self.started_programs.push(spawn.clone());
         active.emission = emission;
-        let result = active.step(self, frame, cues, None);
+        let result = active.step(self, frame, None);
         let pending = match scope {
             Some(scope) => self.diagnostics.attempt(scope, result)? == Some(true),
             None => result?,
@@ -1083,7 +1077,7 @@ impl Effects {
         bank.models.get(&slot)
     }
 
-    fn apply_cues(&mut self, frame: &BattleFrame, cues: &mut Vec<Cue>, after: bool) -> Result<()> {
+    fn apply_cues(&mut self, frame: &BattleFrame, after: bool) -> Result<()> {
         use Cue::*;
         let attached = |id| {
             move |p: &&mut crate::particle::Particle| p.follow == Some(EffectFollow::Projectile(id))
@@ -1115,7 +1109,7 @@ impl Effects {
                 (false, HoldEffects(duration)) => {
                     self.hold_remaining = self.hold_remaining.max(*duration)
                 }
-                (false, PoisonPulse { actor }) => {
+                (false, PoisonPulse { actor, .. }) => {
                     let result = self.poison(*actor, frame);
                     self.diagnostics.attempt("battle poison feedback", result)?;
                 }
@@ -1174,7 +1168,7 @@ impl Effects {
                     } else {
                         Emission::Normal
                     };
-                    let result = self.emit_now(request, frame, cues, phase);
+                    let result = self.emit_now(request, frame, phase);
                     self.diagnostics.attempt("battle deferred effect", result)?;
                 }
                 (true, ActionEffect { request, action })
@@ -1212,7 +1206,7 @@ impl Effects {
                     }
                     // Initialized cues visit age zero now, before the ordinary emitter pass.
                     if action.is_some() || matches!(cue, InitializedEffect(_)) {
-                        let result = active.step(self, frame, cues, Some(spawn));
+                        let result = active.step(self, frame, Some(spawn));
                         if self.diagnostics.attempt("effect initialization", result)? != Some(true)
                         {
                             continue;
@@ -1259,8 +1253,8 @@ impl Effects {
                 .iter()
                 .filter_map(|w| Some((w.owner, w.slot?, w.resource))),
         );
-        let mut cues = Vec::new();
-        self.apply_cues(frame, &mut cues, false)?;
+        self.cues.clear();
+        self.apply_cues(frame, false)?;
         self.emitters
             .retain_mut(|active| active.retain_anchor(frame));
         self.particles
@@ -1285,15 +1279,11 @@ impl Effects {
             // cue order, whereas passive emitters run in actor order.
             if !only_pause_effects && frame.clock != BattleClock::SpellTransition {
                 self.advance_conditions(frame, opening)?;
-                self.advance_passive(
-                    frame,
-                    opening.map(|first| openings.fold(first, usize::min)),
-                    &mut cues,
-                )?;
+                self.advance_passive(frame, opening.map(|first| openings.fold(first, usize::min)))?;
             }
             for after_particles in [false, true] {
                 if after_particles {
-                    cues.extend(self.advance_particles_filtered(frame, only_pause_particles)?);
+                    self.advance_particles_filtered(frame, only_pause_particles)?;
                 }
                 // Requeue each live emitter once in its original order.
                 for remaining in (0..self.emitters.len()).rev() {
@@ -1307,7 +1297,7 @@ impl Effects {
                         self.emitters.push_back(active);
                         continue;
                     }
-                    let result = active.visit(self, frame, &mut cues);
+                    let result = active.visit(self, frame);
                     match self.diagnostics.attempt("battle effect", result) {
                         Ok(Some(true)) => self.emitters.push_back(active),
                         Ok(_) => {}
@@ -1323,12 +1313,12 @@ impl Effects {
             // Scenery births follow the particle visit, so their first frame
             // retains the authored offset, color and size at age zero.
             if !only_pause_particles {
-                self.advance_ambient(frame, &mut cues)?;
+                self.advance_ambient(frame)?;
             }
         }
         self.update_stun(frame, only_pause_particles, stun::StunPhase::Contacts)?;
-        self.apply_cues(frame, &mut cues, true)?;
-        Ok(cues)
+        self.apply_cues(frame, true)?;
+        Ok(std::mem::take(&mut self.cues))
     }
 }
 

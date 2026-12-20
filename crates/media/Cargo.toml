@@ -9,9 +9,9 @@ anyhow.workspace = true
 plmpeg = { path = "plmpeg" }
 resonance-audio = { workspace = true, features = ["playback"] }
 rubato = { version = "5.0.1", default-features = false }
-resonance-content.workspace = true
 
 [dev-dependencies]
+resonance-content.workspace = true
 resonance-audio = { workspace = true, features = ["device"] }
 serde_json.workspace = true
 hound = "3.5"

@@ -1,4 +1,6 @@
-use crate::scene::{self, Timeline, checkpoints, fixture, menu_fixture as source, scene, scenes};
+use crate::scene::{
+    self, Timeline, checkpoints, fixture, menu_fixture as source, scene, scenes, trace,
+};
 use resonance_content::{library::Library, session::SessionData, skit::document};
 use resonance_events::dialogue::{ChoiceExit, TextToken};
 use resonance_events::{EventRuntime, Outcome, ResourceLibrary};
@@ -6,19 +8,13 @@ use serde_json::json;
 use std::sync::Arc;
 use symphonia_script::Program;
 
-fn run_first_update(runtime: &mut EventRuntime, program: Arc<Program>) -> anyhow::Result<i32> {
-    let handle = runtime.start_authored(program, "test::main", &[])?;
-    runtime.step()?;
-    Ok(handle)
-}
-
 fn runtime() -> EventRuntime {
     runtime_with(ResourceLibrary::default())
 }
 
 fn linked_runtime(library: Library) -> EventRuntime {
     runtime_with(ResourceLibrary {
-        library: Some(library),
+        content: library.into(),
         ..Default::default()
     })
 }
@@ -54,15 +50,6 @@ fn actor_script(id: i32, position: [f32; 3], program: Arc<Program>) -> EventRunt
     scene
 }
 
-#[track_caller]
-fn fault(runtime: &mut EventRuntime, expected: &str) {
-    let error = runtime.step().unwrap_err();
-    assert!(
-        format!("{error:#}").contains(expected),
-        "expected {expected}: {error:#}"
-    );
-}
-
 #[test]
 fn typed_templates_expand_in_rust_and_wait_for_their_notice() {
     let program = field_script! { field, text, story, characters::Character, items::Item; r#"
@@ -77,18 +64,17 @@ fn typed_templates_expand_in_rust_and_wait_for_their_notice() {
             story::set_flag(42, true);
         }
     "# };
-    let (_root, library) = fixture::package(json!({})).unwrap();
+    let (_root, library) = fixture::package(json!({
+        (source::character(1).entry_path()): {"name":"Lloyd"},
+        (source::item(7).entry_path()): {"category":"article","text":{"name":"Apple Gels"}}
+    }))
+    .unwrap();
     let mut runtime = runtime_with(ResourceLibrary {
-        library: Some(library),
+        content: library.into(),
         actor_names: [(1, "Default Lloyd".into())].into(),
-        text: Arc::new(resonance_content::session::GameText {
-            characters: [(source::character(1), "Lloyd".into())].into(),
-            items: [(source::item(7), "Apple Gels".into())].into(),
-            ..Default::default()
-        }),
         ..Default::default()
     });
-    run_first_update(&mut runtime, program).unwrap();
+    runtime.invoke(program).unwrap();
     let notice = runtime.dialogue();
     let text = notice
         .body
@@ -165,12 +151,12 @@ fn authored_portraits_combine_imported_speech_named_blinks_and_manual_layers() -
             "repeat":[true,true,false]
         }}
     }))?;
-    let mut catalog = document::capture(&mut library.snapshot(), &|| false)?;
+    let mut catalog = document::capture(&mut library.snapshot())?;
     catalog
         .portrait_scales
         .insert(catalog.portrait_handle(&key)?, [1; 2]);
     let mut runtime = runtime_with(ResourceLibrary {
-        library: Some(library),
+        content: library.into(),
         skits: Some(Arc::new(catalog)),
         ..Default::default()
     });
@@ -189,27 +175,29 @@ fn authored_portraits_combine_imported_speech_named_blinks_and_manual_layers() -
             portraits::talking(left, false);
         }
     "# };
-    run_first_update(&mut runtime, program)?;
+    runtime.invoke(program)?;
     // The smile persists through the blink until talking releases the mouth.
-    for (eye, mouth, other) in [(2, 3, 2), (2, 3, 1), (1, 3, 2), (1, 1, 1), (1, 2, 2)] {
-        runtime.step()?;
-        let actors = &runtime.world.skit.as_ref().unwrap().portraits;
-        let left = &actors[&0].tiles;
-        assert_eq!((left[0].image, left[1].image), (eye, mouth));
-        assert_eq!(actors[&1].tiles[1].image, other);
-    }
+    trace(
+        &mut runtime,
+        [(2, 3, 2), (2, 3, 1), (1, 3, 2), (1, 1, 1), (1, 2, 2)],
+        |e| {
+            let actors = &e.world.skit.as_ref().unwrap().portraits;
+            let left = &actors[&0].tiles;
+            (left[0].image, left[1].image, actors[&1].tiles[1].image)
+        },
+    );
     Ok(())
 }
 
 scenes! {
     authored_story_flags_reject_ids_outside_save_storage(e; id in [-1, 65536]) {
         start start_main(field_script! { story; main format!("story::set_flag({id}, true);") });
-        run: fault(e, "invalid story flag ID");
+        run: e.expect_fault("invalid story flag ID");
     }
 
     authored_utf8_notice_uses_real_dialogue_and_cancels_late_completion(e) {
         start runtime();
-        let handle = run_first_update(e, field_script! { field, story; r#"
+        let handle = e.invoke(field_script! { field, story; r#"
             pub task main() {
                 let child = spawn nested();
                 await child;
@@ -310,7 +298,7 @@ fn a_child_fault_retires_its_parent_and_sibling_operations() -> anyhow::Result<(
         (1, "door actor has no prepared model"),
     ] {
         let mut runtime = runtime_with(ResourceLibrary {
-            library: Some(library.clone()),
+            content: library.clone().into(),
             doors: vec![resonance_content::field::Door {
                 bone: 1,
                 position: [0.; 3],
@@ -325,7 +313,7 @@ fn a_child_fault_retires_its_parent_and_sibling_operations() -> anyhow::Result<(
         runtime.start_authored(program.clone(), "test::main", &[travel.into()])?;
         runtime.after(1);
         let operation = runtime.dialogue().operation.clone();
-        fault(&mut runtime, expected);
+        runtime.expect_fault(expected);
         checkpoints! { runtime;
             now: operation.progress().outcome => Some(Outcome::Cancelled),
                 operation.complete(None).is_err(), runtime.world.dialogue.is_empty(),
@@ -346,7 +334,7 @@ scenes! {
             task done() {}
         "# });
         after(1);
-        run: fault(e, "already joined");
+        run: e.expect_fault("already joined");
         now: e.active_instances() => 1;
     }
 }
@@ -356,7 +344,7 @@ fn authored_state_survives_field_retirement_without_retaining_a_vm() {
     let script =
         crate::compile_field("state visits: i32 = 0; pub task main() { visits += 1; }").unwrap();
     let visit = |runtime: &mut EventRuntime| {
-        run_first_update(runtime, script.clone()).unwrap();
+        runtime.invoke(script.clone()).unwrap();
         runtime.world.script_state["test::visits"]
             .as_scalar()
             .unwrap()
@@ -382,7 +370,7 @@ scenes! {
         "# });
         after(1);
         run: e.world.insert_actor(1, resonance_events::Actor::new(1, [10.; 3])),
-            fault(e, "actor handle is stale");
+            e.expect_fault("actor handle is stale");
         now: e.actor(1).visible;
     }
 }
@@ -404,14 +392,12 @@ fn memory_circle_unlock_requires_confirmation_and_cancellation_releases_both_win
     let data = fixture::session(&library).unwrap();
     let party = resonance_events::party::Party::new(&data, Default::default()).unwrap();
     let mut runtime = runtime_with(ResourceLibrary {
-        library: Some(library),
-        session_data: Some(Arc::new(data)),
         memory_circle_text: resonance_content::field::settings::SavePointText {
             unlock: text("Unlock?\nYes\nNo"),
             no_gem: text("No memory gems."),
             ..Default::default()
         },
-        ..Default::default()
+        ..fixture::resources(data)
     });
     runtime.world.party = Some(party);
     runtime.world.save_points.push(resonance_events::SavePoint {
@@ -469,19 +455,15 @@ fn memory_circle_unlock_requires_confirmation_and_cancellation_releases_both_win
 fn party_with(files: serde_json::Value) -> anyhow::Result<(tempfile::TempDir, EventRuntime)> {
     let (root, library) = fixture::package(files)?;
     let data = fixture::session(&library)?;
-    Ok((root, party_runtime(library, data)?))
+    Ok((root, party_runtime(data)?))
 }
 
-fn party_runtime(library: Library, data: SessionData) -> anyhow::Result<EventRuntime> {
+fn party_runtime(data: SessionData) -> anyhow::Result<EventRuntime> {
     let party = resonance_events::party::Party::new(&data, Default::default())?;
+    let skits = document::capture(&mut data.namespace.snapshot())?;
     let mut runtime = runtime_with(ResourceLibrary {
-        skits: Some(Arc::new(document::capture(
-            &mut library.snapshot(),
-            &|| false,
-        )?)),
-        library: Some(library),
-        session_data: Some(Arc::new(data)),
-        ..Default::default()
+        skits: Some(Arc::new(skits)),
+        ..fixture::resources(data)
     });
     runtime.world.party = Some(party);
     Ok(runtime)
@@ -566,7 +548,7 @@ scenes! {
                 if party::add_member(Other) { party::raise_level(Other, -1); }
             }
         "# }, "test::main", &[])?,
-            fault(e, "invalid target level");
+            e.expect_fault("invalid target level");
         now: e.party().member(&source::character(1)).unwrap().level => 2,
             e.party().member(&source::character(2)).unwrap().level => 1;
     }
@@ -574,7 +556,7 @@ scenes! {
     replacing_the_last_member_requires_another_leader(e) {
         setup { let (_root, mut scene) = party_with(json!({}))?; }
         start scene;
-        run: run_first_update(e, field_script! { party, story; r#"
+        run: e.invoke(field_script! { party, story; r#"
             asset Other: game::characters::Character = "characters/test-2";
             pub task main() {
                 let hero = party::leader();
@@ -595,14 +577,14 @@ scenes! {
                 },
                 "cooking/recipes/soup/recipe.jsonc": {
                     "order":1, "text":{"name":"Soup","description":""},
-                    "effects":["hp_recovery"], "required":[source::item(3)],
-                    "cooks":{"characters/test-1":{"stars":2,"recovery":[5,10,15]}}
+                    "effects":["hp_recovery"], "required":[{"item":source::item(3)}],
+                    "cooks":{"characters/test-1":{"stars":2,"grades":[{"recovery":5},{"recovery":10},{"recovery":15}]}}
                 }
             }))?;
         }
         start scene;
         run: e.world.party.as_mut().unwrap().gald = 10;
-        run: run_first_update(e, field_script! { party, story, party::EquipmentSlot, party::EquippedItem;
+        run: e.invoke(field_script! { party, story, party::EquipmentSlot, party::EquippedItem;
             r#"
             asset Hero: game::characters::Character = "characters/test-1";
             asset Sword: game::items::Item = "items/test-001";
@@ -656,7 +638,7 @@ scenes! {
             }))?;
         }
         start scene;
-        run: run_first_update(e, field_script! { party, story, party::EquipmentSlot; r#"
+        run: e.invoke(field_script! { party, story, party::EquipmentSlot; r#"
             asset Hero: game::characters::Character = "characters/test-1";
             asset Other: game::characters::Character = "characters/test-2";
             asset Sword: game::items::Item = "items/test-001";
@@ -687,11 +669,11 @@ scenes! {
             let doll = source::item(4);
             let definition = &mut Arc::make_mut(&mut data.rules).items[&doll];
             definition.stack_limit = Some(1);
-            definition.properties.battle_form = Some(source::battle_form());
+            definition.properties.battle_form = Some(source::battle_form().into());
             data.initial.items.insert(doll.clone(), 1);
         }
-        start party_runtime(library, data)?;
-        run: run_first_update(e, field_script! { party, story, party::EquipmentSlot, party::EquippedItem;
+        start party_runtime(data)?;
+        run: e.invoke(field_script! { party, story, party::EquipmentSlot, party::EquippedItem;
             r#"
             asset Hero: game::characters::Character = "characters/test-1";
             asset Doll: game::items::Item = "items/test-004";
@@ -710,9 +692,7 @@ scenes! {
         "# })?;
         now: e.flag(1), e.party().stored_dolls.contains_key(&doll);
     }
-}
 
-scenes! {
     actor_motion_uses_the_live_handle_and_field_tick_clock(e) {
         start actor_script(71, [0.; 3], field_script! { actors, actors::Pace, actors::Emote, field; main r#"
             let actor = actors::controlled();
@@ -787,7 +767,7 @@ scenes! {
     ]) {
         start start_main(field_script! { field;
             main format!(r#"let line = await field::choose("{body}", {first}, {last});"#) });
-        run: fault(e, error);
+        run: e.expect_fault(error);
         now: e.world.choices.is_empty(), e.world.dialogue.is_empty();
     }
 }
@@ -841,210 +821,165 @@ fn sibling_tasks_cannot_start_a_skit_and_battle_in_the_same_update() -> anyhow::
     Ok(())
 }
 
-#[test]
-fn authored_timers_and_skit_replays_use_session_state() -> anyhow::Result<()> {
-    let program = field_script! { clock, field, skits, story; r#"
-        asset Scene: skits::Skit = "skits/test";
-        pub task main() {
-            clock::reset_field_ticks();
-            clock::reset_scenario_ticks();
-            clock::set_ring_timer(4ticks);
-            clock::set_field_countdown(2ticks);
-            await field::next_update();
-            story::set_flag(1, clock::scenario_ticks() == 1ticks && clock::field_ticks() == 1ticks
-                && clock::ring_timer() == 3ticks && clock::field_countdown() == 1ticks);
-            if !skits::set_prompts(false) || skits::set_prompts(false) { return; }
-            if skits::replay_count() != 1 { return; }
-            let replay = skits::replay_at(0);
-            if replay != Scene || !skits::viewed(replay) { return; }
-            await skits::play_once(replay, false);
-            await skits::preview(replay);
-            await skits::play(replay, false);
-            story::set_flag(2, true);
+scenes! {
+    authored_timers_and_skit_replays_use_session_state(e) {
+        setup {
+            let (_root, mut runtime) = scene_runtime()?;
+            let key = document::Key::new("skits/test")?;
         }
-    "# };
-    let (_root, mut runtime) = scene_runtime()?;
-    let key = document::Key::new("skits/test")?;
-    let party = runtime.world.party.as_mut().unwrap();
-    party.viewed_skits.insert(key.clone());
-    let handle = run_first_update(&mut runtime, program)?;
-    checkpoints! { runtime;
-        after(1): runtime.world.event_flags => [1].into(), runtime.party().travel.skit_prompts_disabled;
+        start runtime;
+        run: e.world.party.as_mut().unwrap().viewed_skits.insert(key.clone());
+        let program = field_script! { clock, field, skits, story; r#"
+            asset Scene: skits::Skit = "skits/test";
+            pub task main() {
+                clock::reset_field_ticks();
+                clock::reset_scenario_ticks();
+                clock::set_ring_timer(4ticks);
+                clock::set_field_countdown(2ticks);
+                await field::next_update();
+                story::set_flag(1, clock::scenario_ticks() == 1ticks && clock::field_ticks() == 1ticks
+                    && clock::ring_timer() == 3ticks && clock::field_countdown() == 1ticks);
+                if !skits::set_prompts(false) || skits::set_prompts(false) { return; }
+                if skits::replay_count() != 1 { return; }
+                let replay = skits::replay_at(0);
+                if replay != Scene || !skits::viewed(replay) { return; }
+                await skits::play_once(replay, false);
+                await skits::preview(replay);
+                await skits::play(replay, false);
+                story::set_flag(2, true);
+            }
+        "# };
+        let handle = e.invoke(program)?;
+        after(1): e.flags() => [1], e.party().travel.skit_prompts_disabled;
+        // The preview bypasses skip restrictions. Only ordinary replay remains live on cancellation.
+        let preview = e.world.skit_request.take().unwrap();
+        now: preview.key => key, preview.preview, preview.skippable;
+        run: preview.operation.complete(None).unwrap();
+        after(1);
+        let replay = e.world.skit_request.take().unwrap();
+        now: replay.key => key, !replay.preview, !replay.skippable;
+        run: e.cancel_authored(handle)?;
+        now: replay.operation.progress().outcome => Some(Outcome::Cancelled);
+        after(1): !e.flag(2);
     }
-    // The preview bypasses skip restrictions. Only the ordinary replay
-    // remains live when the caller is cancelled.
-    for preview in [true, false] {
-        let request = runtime.world.skit_request.take().unwrap();
-        checkpoints! { runtime;
-            now: request.key => key, request.preview => preview, request.skippable => preview;
-        }
-        if preview {
-            request
-                .operation
-                .complete(None)
-                .map_err(anyhow::Error::msg)?;
-        } else {
-            runtime.cancel_authored(handle)?;
-            assert_eq!(
-                request.operation.progress().outcome,
-                Some(Outcome::Cancelled)
-            );
-        }
-        runtime.step()?;
-    }
-    assert!(!runtime.flag(2));
-    Ok(())
-}
 
-#[test]
-fn authored_travel_applies_scene_effects_and_waits_for_the_field() -> anyhow::Result<()> {
-    use resonance_events::{AudioCommand, MusicCommand, NamedAudioCommand};
-    let program = field_script! { audio, audio::MusicControl, effects, effects::Transition, environment, field, story;
-        r#"
-        asset Map: field::Field = "fields/test";
-        asset Chime: audio::Sound = "audio/sounds/chime";
-        task delayed() {
-            await field::next_update();
-            story::set_flag(2, true);
+    authored_travel_applies_scene_effects_and_waits_for_the_field(e) {
+        setup {
+            use resonance_events::{AudioCommand, MusicCommand, NamedAudioCommand};
+            let (_root, library) = fixture::package(json!({
+                "audio/sounds/chime/sound.jsonc": {"kind":"effect","file":"audio/sounds/chime/sample.flac"}
+            }))?;
         }
-        pub task main() {
-            if field::is_current(Map) { return; }
-            environment::set_texture_animation(false);
-            environment::reset_texture_animation();
-            audio::control_music(MusicControl::Suspend);
-            audio::fade_music(64, 10ticks);
-            audio::sound_with_pan(Chime, -20, 72);
-            effects::transition(Transition::FadeToWhite, 12ticks);
-            effects::rumble(0, 3ticks, true);
-            let child = spawn delayed();
-            await field::change(Map, -4, 2, 1, -90);
-            await child;
-            story::set_flag(1, true);
-        }
-    "# };
-    let (_root, library) = fixture::package(json!({
-        "audio/sounds/chime/sound.jsonc": {"kind":"effect","file":"audio/sounds/chime/sample.flac"}
-    }))?;
-    let mut runtime = linked_runtime(library);
-    runtime.world.texture_animation_enabled = true;
-    let handle = run_first_update(&mut runtime, program.clone())?;
-    let world = &runtime.world;
-    checkpoints! { runtime;
+        start linked_runtime(library);
+        run: e.world.texture_animation_enabled = true;
+        let program = field_script! { audio, audio::MusicControl, effects, effects::Transition, environment, field, story;
+            r#"
+            asset Map: field::Field = "fields/test";
+            asset Chime: audio::Sound = "audio/sounds/chime";
+            task delayed() {
+                await field::next_update();
+                story::set_flag(2, true);
+            }
+            pub task main() {
+                if field::is_current(Map) { return; }
+                environment::set_texture_animation(false);
+                environment::reset_texture_animation();
+                audio::control_music(MusicControl::Suspend);
+                audio::fade_music(64, 10ticks);
+                audio::sound_with_pan(Chime, -20, 72);
+                effects::transition(Transition::FadeToWhite, 12ticks);
+                effects::rumble(0, 3ticks, true);
+                let child = spawn delayed();
+                await field::change(Map, -4, 2, 1, -90);
+                await child;
+                story::set_flag(1, true);
+            }
+        "# };
+        let handle = e.invoke(program.clone())?;
+        let world = &e.world;
         now: !world.texture_animation_enabled, world.texture_animation_tick => 0,
-            matches!(world.audio_commands.as_slice(), [
+            matches!(e.audio(), [
                 AudioCommand::Music(MusicCommand::Suspend),
                 AudioCommand::MusicVolume { volume: 64, duration_ticks: 10 },
-                AudioCommand::Named(NamedAudioCommand::Sound {
-                    pan: 54, volume: 72, slot: None, ..
-                }),
-            ]),
-            world.fade.as_ref().unwrap().white,
-            world.rumble.unwrap().remaining(world.tick) => Some(3);
-    }
-    checkpoints! { runtime;
-        let transfer = world.field_transition.as_ref().unwrap();
+                AudioCommand::Named(NamedAudioCommand::Sound { pan: 54, volume: 72, slot: None, .. }),
+            ]), e.fade().white, world.rumble.unwrap().remaining(world.tick) => Some(3);
+        let transfer = e.transfer();
         now: transfer.map.as_str() => "fields/test", transfer.position => [-4., 2., 1.],
             transfer.heading => 270., transfer.operation.is_pending();
         let operation = transfer.operation.clone();
-        after(1): runtime.world.event_flags.is_empty(); // The source scene is retiring.
-        run: runtime.cancel_authored(handle)?;
-        now: operation.progress().outcome => Some(Outcome::Cancelled), runtime.world.field_transition.is_none();
-        run: run_first_update(&mut runtime, program)?;
-        let retry = runtime.world.field_transition.as_ref().unwrap();
-        now: retry.operation.is_pending(), retry.operation.id() != operation.id();
+        after(1): e.world.event_flags.is_empty(); // The source scene is retiring.
+        run: e.cancel_authored(handle)?;
+        now: operation.progress().outcome => Some(Outcome::Cancelled), e.world.field_transition.is_none();
+        run: e.invoke(program)?;
+        let retry = &e.transfer().operation;
+        now: retry.is_pending(), retry.id() != operation.id();
     }
-    Ok(())
-}
 
-#[test]
-fn released_field_transfer_reclaims_only_available_control_until_cancelled() -> anyhow::Result<()> {
-    let program = field_script! { field; r#"
-        asset Map: field::Field = "fields/test";
-        pub task main() {
-            field::release_control();
-            await field::next_update();
-            await field::change(Map, 0, 0, 0, 0);
-        }
-        pub task other() { await field::wait_ticks(5ticks); }
-    "# };
-    let (_root, library) = fixture::package(json!({}))?;
-    let mut runtime = linked_runtime(library);
-    let transfer = |runtime: &EventRuntime| {
-        let request = runtime.world.field_transition.as_ref().unwrap();
-        request.operation.clone()
-    };
-    let handle = run_first_update(&mut runtime, program.clone())?;
-    checkpoints! { runtime;
-        now: runtime.player_has_control();
-        after(1): !runtime.player_has_control();
-    }
-    let operation = transfer(&runtime);
-    runtime.cancel_authored(handle)?;
-    checkpoints! { runtime;
+    released_field_transfer_reclaims_only_available_control_until_cancelled(e) {
+        setup { let (_root, library) = fixture::package(json!({}))?; }
+        start linked_runtime(library);
+        let program = field_script! { field; r#"
+            asset Map: field::Field = "fields/test";
+            pub task main() {
+                field::release_control();
+                await field::next_update();
+                await field::change(Map, 0, 0, 0, 0);
+            }
+            pub task other() { await field::wait_ticks(5ticks); }
+        "# };
+        let handle = e.invoke(program.clone())?;
+        now: e.player_has_control();
+        after(1): !e.player_has_control();
+        let operation = e.transfer().operation.clone();
+        run: e.cancel_authored(handle)?;
         now: operation.progress().outcome => Some(Outcome::Cancelled),
-            runtime.world.field_transition.is_none(), runtime.player_has_control();
-    }
-    run_first_update(&mut runtime, program.clone())?;
-    let other = runtime.start_authored(program, "test::other", &[])?;
-    for _ in 0..8 {
-        runtime.step()?;
-        if !runtime.is_active(other) {
-            break;
-        }
-        assert!(!runtime.world.input_enabled);
-        assert!(runtime.world.field_transition.is_none());
-    }
-    assert!(!runtime.is_active(other));
-    let operation = transfer(&runtime);
-    assert!(!runtime.player_has_control());
-    runtime.step()?;
-    assert_eq!(transfer(&runtime).id(), operation.id());
-    Ok(())
-}
-
-#[test]
-fn stock_menu_returns_to_the_field_and_releases_cancelled_requests() -> anyhow::Result<()> {
-    let program = field_script! { story, ui; r#"
-        pub task nested() {
-            let child = spawn main();
-            await child;
-        }
-        pub task main() {
-            await ui::main_menu();
-            story::set_synopsis(25, 2, 0);
-            story::set_flag(41, story::synopsis(25) == 2);
-        }
-    "# };
-    let (_root, mut runtime) = party_with(json!({}))?;
-    let handle = run_first_update(&mut runtime, program.clone())?;
-    assert!(runtime.world.menu_request.is_some());
-    runtime.cancel_authored(handle)?;
-    assert!(runtime.world.menu_request.is_none());
-
-    // A screen can fail to open, or close after cancelling its own operation.
-    for already_cancelled in [false, true] {
-        let handle = runtime.start_authored(program.clone(), "test::nested", &[])?;
-        runtime.step()?;
-        let menu = runtime.world.menu_request.take().unwrap();
-        if already_cancelled {
-            menu.operation.cancel();
-        }
-        runtime.cancel_screen(&menu.operation);
-        checkpoints! { runtime;
-            now: menu.operation.progress().outcome => Some(Outcome::Cancelled),
-                !runtime.is_active(handle), runtime.player_has_control();
-            after(1): !runtime.flag(41);
-        }
+            e.world.field_transition.is_none(), e.player_has_control();
+        run: e.invoke(program.clone())?;
+        let other = e.start_authored(program, "test::other", &[])?;
+        run: for _ in 0..8 {
+            if !e.after(1).is_active(other) { break; }
+            checkpoints! { e; now: !e.world.input_enabled, e.world.field_transition.is_none(); }
+        };
+        now: !e.is_active(other), !e.player_has_control();
+        let id = e.transfer().operation.id();
+        after(1): e.transfer().operation.id() => id;
     }
 
-    run_first_update(&mut runtime, program)?;
-    assert!(!runtime.flag(41));
-    let menu = runtime.world.menu_request.take().unwrap();
-    assert!(matches!(menu.target, resonance_events::menu::Target::Main));
-    menu.operation
-        .complete(Some(0))
-        .map_err(anyhow::Error::msg)?;
-    runtime.step()?;
-    assert!(runtime.flag(41));
-    Ok(())
+    stock_menu_returns_to_the_field_and_releases_cancelled_requests(e) {
+        setup { let (_root, mut runtime) = party_with(json!({}))?; }
+        start runtime;
+        let program = field_script! { story, ui; r#"
+            pub task nested() {
+                let child = spawn main();
+                await child;
+            }
+            pub task main() {
+                await ui::main_menu();
+                story::set_synopsis(25, 2, 0);
+                story::set_flag(41, story::synopsis(25) == 2);
+            }
+        "# };
+        let handle = e.invoke(program.clone())?;
+        now: e.world.menu_request.is_some();
+        run: e.cancel_authored(handle)?;
+        now: e.world.menu_request.is_none();
+        // A screen can fail to open, or close after cancelling its own operation.
+        run: for already_cancelled in [false, true] {
+            let handle = e.start_authored(program.clone(), "test::nested", &[])?;
+            let menu = e.after(1).world.menu_request.take().unwrap();
+            if already_cancelled { menu.operation.cancel(); }
+            e.cancel_screen(&menu.operation);
+            checkpoints! { e;
+                now: menu.operation.progress().outcome => Some(Outcome::Cancelled),
+                    !e.is_active(handle), e.player_has_control();
+                after(1): !e.flag(41);
+            }
+        };
+        run: e.invoke(program)?;
+        now: !e.flag(41);
+        let menu = e.world.menu_request.take().unwrap();
+        now: matches!(menu.target, resonance_events::menu::Target::Main);
+        run: menu.operation.complete(Some(0)).unwrap();
+        after(1): e.flag(41);
+    }
 }

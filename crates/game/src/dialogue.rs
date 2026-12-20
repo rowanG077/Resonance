@@ -1,19 +1,12 @@
 //! Page, text-reveal, and input behavior shared by live UI and silent records.
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 use resonance_content::random::Random;
-use resonance_content::requirements;
 use resonance_events::scene_state;
 use resonance_events::{
-    AudioCommand, GameWorld, Operation,
+    AudioCommand, Operation,
     dialogue::{Choice, Dialogue, DialogueStatus, ResolvedMessage, TextToken, flags},
 };
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 use symphonia_constants::MessageControl;
 
 const OPENING_STEPS: u8 = 5;
@@ -64,7 +57,7 @@ impl Page {
     pub fn set_number(&mut self, value: i32) -> Result<()> {
         if let Some(range) = &self.number {
             let text = format!("{value:0width$}", width = range.len());
-            requirements!("number exceeds dialogue digit field" => text.len() == range.len());
+            (text.len() == range.len()).require("number exceeds dialogue digit field")?;
             for (glyph, character) in self.glyphs[range.clone()].iter_mut().zip(text.chars()) {
                 glyph.character = character;
             }
@@ -103,7 +96,7 @@ pub struct DialoguePlayer {
     voice_durations: Arc<BTreeMap<u32, u32>> => clone,
     instant_glyphs: bool = instant => copy,
     // Text animation must not consume gameplay randomness.
-    color_random: Random = Random::new(dialogue.operation.id()) => clone,
+    color_random: Random = Random::new(dialogue.flash_seed) => clone,
 }
 fn begin(dialogue: &Dialogue, pages: Vec<Page>, instant: bool) -> Self;
 }
@@ -378,7 +371,7 @@ pub(crate) fn sync_requests(
             world
                 .dialogue
                 .get(slot)
-                .is_some_and(|request| request.operation.id() == player.operation.id())
+                .is_some_and(|request| request.operation.same_token(&player.operation))
         });
     }
     let mut audio = Vec::new();
@@ -388,7 +381,7 @@ pub(crate) fn sync_requests(
         .map_or(3, |p| u16::from(p.settings.preferences.message_speed));
     for (&slot, request) in &mut world.dialogue {
         if let Some(player) = players.get_mut(&slot)
-            && player.operation.id() == request.operation.id()
+            && player.operation.same_token(&request.operation)
         {
             if !instant {
                 player.sync_flags(request);
@@ -482,7 +475,7 @@ pub(crate) fn publish_field_audio(
 }
 
 pub fn pages(message: &ResolvedMessage, default_delay: u16) -> Result<Vec<Page>> {
-    ensure!(default_delay <= 120, "text delay exceeds supported range");
+    (default_delay <= 120).require("text delay exceeds supported range")?;
     let mut pages = vec![Page::default()];
     let mut style = Glyph {
         character: '0',
@@ -496,7 +489,7 @@ pub fn pages(message: &ResolvedMessage, default_delay: u16) -> Result<Vec<Page>>
     let mut count = 0;
     let mut push = |page: &mut Page, style: &Glyph, character, input_glyph| -> Result<()> {
         count += 1;
-        ensure!(count <= 8192, "dialogue is too long");
+        (count <= 8192).require("dialogue is too long")?;
         page.glyphs.push(Glyph {
             character,
             input_glyph,
@@ -515,7 +508,7 @@ pub fn pages(message: &ResolvedMessage, default_delay: u16) -> Result<Vec<Page>>
             TextToken::Text { text } => {
                 for character in text.chars() {
                     if character == '\u{c}' {
-                        ensure!(pages.len() < 80, "too many dialogue pages");
+                        (pages.len() < 80).require("too many dialogue pages")?;
                         pages.push(Page::default());
                     } else {
                         push(pages.last_mut().unwrap(), &style, character, None)?;
@@ -554,9 +547,13 @@ pub fn pages(message: &ResolvedMessage, default_delay: u16) -> Result<Vec<Page>>
                     page.voices.push((page.glyphs.len(), voice));
                 }
                 Ok(MessageControl::NumberInput) => {
-                    ensure!((1..=10).contains(value), "invalid number input width");
+                    (1..=10)
+                        .contains(value)
+                        .require("invalid number input width")?;
                     let page = pages.last_mut().unwrap();
-                    ensure!(page.number.is_none(), "multiple number inputs on one page");
+                    page.number
+                        .is_none()
+                        .require("multiple number inputs on one page")?;
                     let start = page.glyphs.len();
                     page.number = Some(start..start + *value as usize);
                     page.glyphs.resize(
@@ -570,10 +567,7 @@ pub fn pages(message: &ResolvedMessage, default_delay: u16) -> Result<Vec<Page>>
                 Ok(MessageControl::InputGlyph) => {
                     use resonance_content::input_prompts::{ControllerGlyph, controller_glyph};
                     let id = u8::try_from(*value)?;
-                    ensure!(
-                        matches!(controller_glyph(usize::from(id)), Some(glyph) if glyph != ControllerGlyph::Panel),
-                        "invalid dialogue input glyph {value}"
-                    );
+                    matches!(controller_glyph(usize::from(id)), Some(glyph) if glyph != ControllerGlyph::Panel).require_with(|| format!("invalid dialogue input glyph {value}"))?;
                     push(pages.last_mut().unwrap(), &style, '\u{fffc}', Some(id))?;
                 }
                 Ok(MessageControl::Control7) => {}
@@ -610,17 +604,15 @@ mod tests {
     impl DialoguePlayer {
         fn confirm_quietly(&mut self, accelerate: bool) -> Result<()> {
             let sound = self.step(true, accelerate)?;
-            anyhow::ensure!(sound.is_empty(), "unexpected audio {sound:?}");
-            Ok(())
+            sound
+                .is_empty()
+                .require_with(|| format!("unexpected audio {sound:?}"))
         }
 
         fn confirm_stops_voice(&mut self) -> Result<()> {
             let sound = self.step(true, false)?;
-            anyhow::ensure!(
-                matches!(sound.as_slice(), [AudioCommand::StopVoice]),
-                "expected StopVoice, got {sound:?}"
-            );
-            Ok(())
+            matches!(sound.as_slice(), [AudioCommand::StopVoice])
+                .require_with(|| format!("expected StopVoice, got {sound:?}"))
         }
     }
 
@@ -638,10 +630,25 @@ mod tests {
                 text: text.into(),
             }),
         );
-        let (mut player, _scope) = player("", flags::INSTANT);
-        player.pages = pages(&message, 0).unwrap();
+        use resonance_events::{Fork, OperationFork};
+
+        let open = |world: &mut GameWorld| {
+            world.show_notice(message.clone(), flags::INSTANT).unwrap();
+            DialoguePlayer::new(&world.dialogue[&0], 0).unwrap()
+        };
+        let mut live = GameWorld::default();
+        let mut sources = OperationFork::default();
+        let mut preview = live.fork(&mut sources);
+        let mut predicted = open(&mut preview);
+        predicted.step(false, false).unwrap();
+
+        // Another scene may issue operations between prediction and commit.
+        open(&mut GameWorld::default());
+        let mut player = open(&mut live);
         player.step(false, false).unwrap();
         let first_color = player.current().glyphs[5].color;
+        assert!(sources.sources_unchanged());
+        assert_eq!(predicted.current().glyphs[5].color, first_color);
         player.step(false, false).unwrap();
         assert_ne!(player.current().glyphs[5].color, first_color);
         let glyphs = &player.current().glyphs;
@@ -699,6 +706,7 @@ mod tests {
     }
     #[test]
     fn timed_notice_releases_shared_focus_on_its_revealed_final_page() {
+        use resonance_events::{Fork, OperationFork};
         let mut world = GameWorld::default();
         for (body, style) in [("A\u{c}B", flags::TIMED), ("C", 0)] {
             world
@@ -715,6 +723,17 @@ mod tests {
         step_requests(&mut world, &mut players, true, false).unwrap();
         assert_eq!(players[&0].page, 1);
         assert_eq!(players[&1].status(), DialogueStatus::Finished);
+
+        // A prediction keeps its own page. A player from another branch must restart.
+        let mut fork = OperationFork::default();
+        let mut branch = world.fork(&mut fork);
+        let mut predicted = players.fork(&mut fork);
+        sync_requests(&mut branch, &mut predicted, Sync::Scene(false)).unwrap();
+        assert_eq!(predicted[&0].page, 1);
+        let mut foreign = players.clone();
+        sync_requests(&mut branch, &mut foreign, Sync::Instant(false)).unwrap();
+        assert!(foreign[&0].operation.same_token(&predicted[&0].operation));
+        assert_eq!(foreign[&0].page, 0);
 
         step_requests(&mut world, &mut players, false, false).unwrap();
         step_requests(&mut world, &mut players, true, false).unwrap();

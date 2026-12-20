@@ -7,7 +7,7 @@ resonance_content::scenarios! {
     recorded_music_uses_the_shared_mix_without_synthesis_tables {
         fs::remove_file(root.path().join(resonance_audio::effect::recipe::TABLES))?;
         let capture =
-            |library: &Library| Recording::capture(&mut library.snapshot(), "music.flac", &|| false);
+            |library: &Library| Recording::capture(&mut library.snapshot(), "music.flac");
         let original = capture(&root.library()?)?;
         let modification = Overlay::new()?;
         let mut mix: serde_json::Value = root.read(MIX)?;
@@ -40,9 +40,9 @@ resonance_content::scenarios! {
     named_title_audio_preserves_cue_pcm_and_captures_current_mod_samples {
         let definition = root.read(startup::PATH)?;
         let base = root.library()?;
-        let mut first = base.snapshot();
+        let mut first = base.prepare(Diagnostics::new(true), &|| false);
         let capture = |snapshot: &mut resonance_content::library::Snapshot| {
-            PlaybackAssets::capture(snapshot, &definition, Diagnostics::new(true), &|| false)
+            PlaybackAssets::capture(snapshot, &definition)
         };
         let captured = capture(&mut first)?;
         let expected = captured.navigate()?;
@@ -50,19 +50,16 @@ resonance_content::scenarios! {
 
         let modification = Overlay::empty()?;
         modification.mono("sample.flac", &[-2000; 16], SOURCE_RATE)?;
-        let mut second = root.modded("instruments", &modification)?.snapshot();
+        let mut second = root.modded("instruments", &modification)?
+            .prepare(Diagnostics::new(true), &|| false);
         observe!("mod-selected cues";
             capture(&mut second)?.navigate()? != expected;
             captured.navigate()? => expected, "retained audio must keep admitted samples";
             root.title()?.navigate()? => expected;
             first.read("sample.flac", 1024)? != second.read("sample.flac", 1024)?;
         );
-        let cancelled = PlaybackAssets::capture(
-            &mut base.snapshot(),
-            &definition,
-            Diagnostics::default(),
-            &|| true,
-        );
+        let mut stopped = base.prepare(Diagnostics::default(), &|| true);
+        let cancelled = PlaybackAssets::capture(&mut stopped, &definition);
         assert!(cancelled.is_err());
     }
 
@@ -92,20 +89,10 @@ resonance_content::scenarios! {
                 root.write(path, &original)?;
             }
         }
-        let count = std::cell::Cell::new(0);
-        let cancelled = PlaybackAssets::capture(
-            &mut root.library()?.snapshot(),
-            &definition,
-            Diagnostics::default(),
-            &|| {
-                count.set(count.get() + 1);
-                count.get() > 3
-            },
-        );
-        assert!(
-            cancelled.is_err(),
-            "cancellation is never an optional audio diagnostic"
-        );
+        let library = root.library()?;
+        crate::test_support::check_cancellation(|stop| {
+            PlaybackAssets::capture(&mut library.prepare(Default::default(), stop), &definition)
+        })?;
     }
 
     named_title_music_streams_current_flac_with_fades_and_retained_replacements {

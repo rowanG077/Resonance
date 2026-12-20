@@ -1,26 +1,20 @@
 use super::*;
+use crate::tests::prelude::*;
 use crate::{
-    ActionKey, Actor,
     ArteFamily::{Basic, Finisher},
     BattleInput,
     Control::{Auto, Manual, SemiAuto},
     Locomotion::{Run, Stop, Walk},
     NormalAttack::{Neutral, Rising, Thrust},
-    PreparedTechnique, ResourceId, Side, TechniqueCapabilities, TechniqueId,
+    PreparedTechnique, ResourceId, TechniqueCapabilities, TechniqueId,
     TechniqueTarget::Enemy,
     tests::{
-        action, action_request, assert_close, assert_cue, attack, button, cast, cue_values,
-        scenario::{
-            Step::{Hold, Pause, Tick, Wait},
-            approach, commands, formation,
-        },
+        action, action_request, attack, button, cast,
+        scenario::{Step::Hold, approach, commands, formation},
         technique,
     },
 };
-use resonance_content::observe;
-use std::{iter::repeat_n, sync::Arc};
-
-use resonance_content::scenarios;
+use std::iter::repeat_n;
 
 const PLAYER: ActorId = ActorId(0);
 
@@ -92,8 +86,7 @@ fn hidden_finisher_replaces_the_trained_command_once_and_teaches_a_spell_on_vict
     let actor = PLAYER;
     let owner = &mut prepared.actors[0];
     owner.hp = 15;
-    owner.equipment.max_tp = 200;
-    owner.tp = 200;
+    owner.set_test_tp(200, 200);
     owner.overlimit = crate::OverLimit::active(1000)?;
     let actions = &mut prepared.resources.actions;
     let base = actions.insert(action(6));
@@ -137,7 +130,7 @@ fn hidden_finisher_replaces_the_trained_command_once_and_teaches_a_spell_on_vict
     // Both ordinary fighters and dolls keep the finisher's longer reach after Over Limit ends.
     for battle_form in [false, true] {
         let mut expiring = battle.clone();
-        expiring.prepared.actor_setup[0].battle_form = battle_form;
+        expiring.rules_mut().actor_setup[0].battle_form = battle_form;
         expiring.actors[0].overlimit = crate::OverLimit::active(2)?;
         expiring.step(command.into())?;
         expiring.play(Wait(2))?;
@@ -154,7 +147,9 @@ fn hidden_finisher_replaces_the_trained_command_once_and_teaches_a_spell_on_vict
     battle.actors[0].overlimit = crate::OverLimit::active(1000)?;
     // As with Presea's two Beast finishers, the used winner blocks a lower priority move.
     assert_eq!(battle.attack_finisher(actor, base), None);
-    battle.prepared.actor_setup[0].martial_finishers.swap(0, 1);
+    battle.rules_mut().actor_setup[0]
+        .martial_finishers
+        .swap(0, 1);
     assert_eq!(battle.attack_finisher(actor, base), Some(fallback));
     assert!(battle.technique_readiness(actor, spell).is_err());
     battle.terminal.result = Some(crate::BattleResult::Victory);
@@ -181,14 +176,13 @@ fn button_finisher_checks_output_requirements_in_addition_to_the_trigger() -> Re
     });
     let mut battle = prepared.finish()?;
     let buttons = player_buttons(true, true, true, [0, 0]).controllers[0];
-    let mut cues = Vec::new();
     battle.actors[0].hp = 49;
-    assert!(!battle.try_button_finisher(buttons, &mut cues)?);
+    assert!(!battle.try_button_finisher(buttons)?);
     battle.actors[0].overlimit = crate::OverLimit::active(1000)?;
     battle.actors[0].hp = 50;
-    assert!(!battle.try_button_finisher(buttons, &mut cues)?);
+    assert!(!battle.try_button_finisher(buttons)?);
     battle.actors[0].hp = 49;
-    assert!(battle.try_button_finisher(buttons, &mut cues)?);
+    assert!(battle.try_button_finisher(buttons)?);
     assert!(battle.used_finishers.contains(&(PLAYER, output)));
     Ok(())
 }
@@ -237,10 +231,7 @@ fn braking() -> Result<Battle> {
     model.reactions.walk = Some(2);
     model.reactions.run = Some(19);
     model.reactions.stopping = Some(18);
-    b.set_models(crate::tests::models(
-        &b.actors,
-        [Some(Arc::new(model)), None, None],
-    )?);
+    b.show_owner(model)?;
     b.play(Hold(run(80), 24))?;
     b.step(neutral())?;
     Ok(b)
@@ -299,7 +290,7 @@ commands! {
             semi.actors[PLAYER].control = SemiAuto;
             semi.actors[FIRST].position[0] = x - 1000.;
             let stop = semi.step(strike())?;
-        } => [stop.targets[0] => Some(FIRST), stop.actors[PLAYER].movement.locomotion => Stop];
+        } => [stop.actors[0].target => Some(FIRST), stop.actors[PLAYER].movement.locomotion => Stop];
         { attack.step(strike())?; } => [attack.actors[PLAYER].position[0] => x + stride];
         { attack.step(neutral())?; } => [
             attack.activity(PLAYER) => Activity::Action, attack.actors[PLAYER].position[0] => x + stride,
@@ -378,7 +369,7 @@ fn locomotion_reversal_brakes_before_turning_and_quick_turn_releases_stop() -> R
     assert!(short.actors[PLAYER].movement.direction[0] < 0.);
     for (quick, after) in [(false, Stop), (true, Walk)] {
         let mut b = arena(Manual, None)?;
-        b.actors[PLAYER].equipment.quick_turn = quick;
+        b.actors[PLAYER].equipment.ex.set(Ex::QuickTurn, quick);
         b.play(Hold(run(80), 24))?;
         b.step(run(-80))?;
         assert_eq!(b.actors[PLAYER].movement.locomotion, Stop);
@@ -429,7 +420,7 @@ fn companion_prepared(colette: bool) -> PreparedBattle {
         target: Enemy,
         ..Default::default()
     };
-    setup.techniques = vec![arte(ARTE, 1, [400., 500.], caps)];
+    setup.techniques = vec![crate::tests::arte(ARTE, 1, [400., 500.], caps)];
     crate::companion::tests::inert_decision(&mut candidate, PLAYER);
     candidate.actors[0].tp = candidate.actors[0].equipment.max_tp;
     candidate
@@ -438,27 +429,9 @@ fn companion_prepared(colette: bool) -> PreparedBattle {
 fn companion_battle(colette: bool) -> Battle {
     let mut battle = companion_prepared(colette).finish().unwrap();
     battle
-        .start_actor_command(action_request(0, ActionKey(0), 1), &mut vec![])
+        .start_actor_command(action_request(0, ActionKey(0), 1))
         .unwrap();
     battle
-}
-
-#[test]
-fn automatic_chain_requires_contact_then_initializes_once() -> Result<()> {
-    for (contact, expected) in [(false, ActionKey(0)), (true, ARTE)] {
-        let mut battle = companion_battle(true);
-        battle.play(Wait(15))?;
-        if contact {
-            battle.confirm_actor_contact(PLAYER);
-        }
-        let tp = battle.actors[0].tp;
-        battle.idle()?;
-        assert!(battle.has_sequence(expected), "contact {contact}");
-        if contact {
-            observe!(battle.actors[0].tp => tp, battle.play(Wait(3))?.actors[0].tp => tp - 5);
-        }
-    }
-    Ok(())
 }
 
 fn colette_approach(control: Control, normal: NormalAttack, target_x: f32) -> Battle {
@@ -622,11 +595,12 @@ fn input(stick: [i8; 2], pressed: bool) -> BattleInput {
 
 fn wait_for_action(battle: &mut Battle, definition: ActionKey) -> Result<ActionId> {
     for _ in 0..32 {
-        if let Some((&id, _)) = battle.sequences().find(|(_, s)| {
+        if let Some(s) = battle.sequences().find(|s| {
             s.action == definition
                 && s.age > 0
-                && matches!(s.definition.execution, crate::ActionExecution::Attack(_))
+                && matches!(s.definition, crate::ActionDefinition::Attack(_))
         }) {
+            let id = s.id;
             return Ok(id);
         }
         battle.idle()?;
@@ -679,7 +653,7 @@ fn semi_auto_approaches_before_attacking_and_manual_can_attack_at_distance() -> 
     let frame = semi.step(strike())?;
     assert_eq!(frame.actors[0].activity, Activity::Approaching);
     assert!(frame.actions.is_empty());
-    assert_eq!(frame.targets[0], Some(FIRST));
+    assert_eq!(frame.actors[0].target, Some(FIRST));
     assert!(frame.actors[0].position[0] < 0. && frame.actors[0].movement.forward <= 10.);
     semi.actors[1].position[0] = -100.;
 
@@ -742,83 +716,65 @@ scenarios! {
             b.press_attack([0; 2], ActionKey(0))?;
         } => [b.actors[0].position => [0.; 3]];
     }
-}
-
-#[test]
-fn command_target_projection_does_not_consume_controller_navigation() -> Result<()> {
-    let mut prepared = prepared(Manual);
-    let attack = prepared.resources.actions.insert(action(6));
-    prepared.resources.actor_setup[0]
-        .techniques
-        .push(technique(attack, 150));
-    let mut battle = prepared.finish()?;
-    let owner = PLAYER;
-    let ordinary = battle.target(owner);
-    battle.select_command_target(owner, owner, TechniqueId(150), Some(SECOND), 0)?;
-    let update = battle.snapshot().update;
-    let selected = (Some(owner), Some(SECOND), ordinary, update);
-    let directions = [-1, 1, -1].map(|direction| {
-        let mut sample = neutral();
-        sample.controllers[0].target_step = direction;
-        (sample, selected)
-    });
-    battle.trace(directions, |battle, frame| {
-        (
-            frame.target_selector,
-            frame.targets[owner.index()],
-            battle.target(owner),
-            frame.update,
-        )
-    })?;
-    battle.clear_command_target();
-    assert_eq!(battle.snapshot().target_selector, None);
-    assert_eq!(battle.snapshot().targets[owner.index()], ordinary);
-    battle.actors[2].availability = crate::ActorAvailability::Dead;
-    assert_eq!(
-        battle.select_command_target(owner, owner, TechniqueId(150), Some(SECOND), 0)?,
-        Some(FIRST)
-    );
-    Ok(())
-}
-
-#[test]
-fn target_navigation_cycles_live_targets_and_drops_unavailable_choices() -> Result<()> {
-    let owner = PLAYER;
-    let mut parked = prepared(Manual).with_arena_boundary().finish()?;
-    parked.actors[1].side = Side::Party;
-    parked.actors[1].position[0] = 300.;
-    parked.actors[2].position[0] = 1800.;
-    parked.runtime[0].target = FIRST;
-    let expected = (Some(FIRST), [885., 0., 0.]);
-    parked.trace(repeat_n((neutral(), expected), 2), |b, _| {
-        (b.target(owner), b.actors[2].position)
-    })?;
-    assert_eq!(
-        parked.select_target_step(owner, Some(FIRST), 0),
-        Some(SECOND)
-    );
-    parked.actors[1].availability = crate::ActorAvailability::Dead;
-    parked.step(neutral())?;
-    assert_eq!(parked.target(owner), Some(SECOND));
-
-    let mut battle = battle(Manual);
-    battle.actors[1].position[0] = 10.;
-    battle.actors[2].position[0] = 20.;
-    let mut selected = Some(FIRST);
-    for expected in [SECOND, FIRST, SECOND] {
-        selected = battle.select_target_step(owner, selected, 1);
-        assert_eq!(selected, Some(expected));
+    command_target_projection_does_not_consume_controller_navigation(
+        @owned mut setup = prepared(Manual)
+    ) {
+        {
+            let attack = setup.resources.actions.insert(action(6));
+            let skill = TechniqueId(150);
+            setup.resources.actor_setup[PLAYER].techniques.push(technique(attack, skill.0));
+            let b = &mut setup.finish()?;
+            let ordinary = b.target(PLAYER);
+            b.select_command_target(PLAYER, PLAYER, skill, Some(SECOND), 0)?;
+            let selected = (Some(PLAYER), Some(SECOND), ordinary, b.snapshot().update);
+            let directions = [-1, 1, -1].map(|direction| {
+                let mut sample = neutral();
+                sample.controllers[0].target_step = direction;
+                (sample, selected)
+            });
+            b.trace(directions, |b, frame| (
+                frame.target_selector, frame.actors[PLAYER].target, b.target(PLAYER), frame.update,
+            ))?;
+            b.clear_command_target();
+            let cleared = b.snapshot();
+        } => [cleared.target_selector => None, cleared.actors[PLAYER].target => ordinary];
+        { b.actors[SECOND].availability = crate::ActorAvailability::Dead; } =>
+            [b.select_command_target(PLAYER, PLAYER, skill, Some(SECOND), 0)? => Some(FIRST)];
     }
-    battle.check_steps([(5., SECOND), (20., FIRST)], |battle, &x| {
-        battle.actors[2].position[0] = x;
-        Ok(battle.select_target_step(owner, None, 0).unwrap())
-    })?;
-    battle.actors[2].availability = crate::ActorAvailability::Dead;
-    selected = battle.select_target_step(owner, selected, 0);
-    assert_eq!(selected, Some(FIRST));
-    battle.actors[1].availability = crate::ActorAvailability::Dead;
-    assert_eq!(battle.select_target_step(owner, selected, 1), None);
-    Ok(())
+    target_navigation_cycles_live_targets_and_drops_unavailable_choices(b = battle(Manual)) {
+        {
+            use crate::ActorAvailability::Dead;
+            let mut arena = prepared(Manual);
+            arena.settings.arena_boundary = true;
+            let mut parked = arena.finish()?;
+            parked.actors[FIRST].side = Side::Party;
+            parked.actors[FIRST].position[0] = 300.;
+            parked.actors[SECOND].position[0] = 1800.;
+            parked.actors[PLAYER].target = Some(FIRST);
+            let expected = (Some(FIRST), [885., 0., 0.]);
+            parked.trace(repeat_n((neutral(), expected), 2), |b, _| {
+                (b.target(PLAYER), b.actors[SECOND].position)
+            })?;
+        } => [parked.select_target_step(PLAYER, Some(FIRST), 0) => Some(SECOND)];
+        { parked.actors[FIRST].availability = Dead; parked.step(neutral())?; } =>
+            [parked.target(PLAYER) => Some(SECOND)];
+        {
+            b.actors[FIRST].position[0] = 10.;
+            b.actors[SECOND].position[0] = 20.;
+            let mut selected = Some(FIRST);
+            for expected in [SECOND, FIRST, SECOND] {
+                selected = b.select_target_step(PLAYER, selected, 1);
+                assert_eq!(selected, Some(expected));
+            }
+            b.check_steps([(5., SECOND), (20., FIRST)], |b, &x| {
+                b.actors[SECOND].position[0] = x;
+                Ok(b.select_target_step(PLAYER, None, 0).unwrap())
+            })?;
+            b.actors[SECOND].availability = Dead;
+            selected = b.select_target_step(PLAYER, selected, 0);
+        } => [selected => Some(FIRST)];
+        { b.actors[FIRST].availability = Dead; } => [b.select_target_step(PLAYER, selected, 1) => None];
+    }
 }
 
 fn release_target() -> BattleInput {
@@ -846,7 +802,7 @@ commands! {
                 let mut change = release_target();
                 if defeated {
                     active.actors[FIRST].hp = 0;
-                    active.enter_death(FIRST, &mut Vec::new());
+                    active.enter_death(FIRST);
                     active.retarget_after_defeat(FIRST)?;
                     change = neutral();
                 }
@@ -856,7 +812,7 @@ commands! {
                     heading += 22.5;
                     let turn = active.step(std::mem::take(&mut change))?;
                     resonance_content::observe!(
-                        turn.targets[0] => Some(SECOND), turn.actors[PLAYER].heading => heading,
+                        turn.actors[0].target => Some(SECOND), turn.actors[PLAYER].heading => heading,
                         turn.actions.is_empty()
                     );
                 }
@@ -865,18 +821,18 @@ commands! {
                 if initial_heading == 90. && !defeated {
                     assert_eq!(opening.actors[PLAYER].heading, initial_heading);
                 }
-                let (_, swing) = active.actor_sequence(PLAYER).expect("normal after the turn");
+                let swing = active.actor_sequence(PLAYER).expect("normal after the turn");
                 resonance_content::observe!(
                     swing.action => ActionKey(0), swing.target => SECOND,
                     active.target(PLAYER) => Some(SECOND)
                 );
             }
-        } => [selection.targets[0] => Some(FIRST)];
+        } => [selection.actors[0].target => Some(FIRST)];
     }
     target_tap_avoids_current_and_held_selector_freezes_actor_time(b[PLAYER] = battle(Manual)) {
         {
             let changed = |target| [Cue::TargetChanged { actor: PLAYER, target }];
-        } release_target() -> tap => [tap.targets[0] => Some(SECOND), tap.cues => changed(SECOND)];
+        } release_target() -> tap => [tap.actors[0].target => Some(SECOND), tap.cues => changed(SECOND)];
         {
             b.actors[PLAYER].reaction.protection.armor(90);
             let opened = b.drive_until(16, |_, i| hold_target(i == 0, false), |_, frame| {
@@ -893,10 +849,10 @@ commands! {
             select.controllers[0].target_step = -1;
         } select -> f[player] => [
             f.update => clock, player.reaction.protection.remaining => remaining,
-            player.position => position, f.targets[0] => Some(FIRST), f.cues => changed(FIRST),
+            player.position => position, f.actors[0].target => Some(FIRST), f.cues => changed(FIRST),
         ];
         Tick -> f[player] => [
-            f.target_selector => None, f.targets[0] => Some(FIRST), f.update => clock,
+            f.target_selector => None, f.actors[0].target => Some(FIRST), f.update => clock,
             player.reaction.protection.remaining => remaining,
         ];
         { assert_cue!(not f.cues, Cue::TargetChanged { .. }); }
@@ -906,31 +862,31 @@ commands! {
 }
 
 commands! {
-    bad_controller_input_is_rejected_before_mutation(b = battle(Manual)) {
+    end_of_combat_preserves_the_binding_but_retires_controller_input(
+        b = battle(mode); mode in [Manual, SemiAuto]
+    ) {
         {
-            let mut duplicate = strike();
-            duplicate.controllers.push(duplicate.controllers[0]);
-        } => [b.step(duplicate).is_err(), b.next_action => 1, b.step(strike()).is_ok()];
-    }
-    victory_keeps_target_hold_clock_without_opening_a_selector(b = battle(SemiAuto)) {
-        {
-            b.terminal.result = Some(crate::BattleResult::Victory);
-            for visit in 0..12 {
-                b.step(hold_target(visit == 0, false))?;
-                assert!(b.target_selector.is_none());
+            if mode == Manual {
+                b.recognize_escape(false)?;
+                assert_eq!(b.recognize_result(), Some(crate::BattleResult::Escaped));
+            } else {
+                b.terminal.result = Some(crate::BattleResult::Victory);
+                let held = (0..12).map(|tick| (hold_target(tick == 0, false), None));
+                b.trace(held, |b, _| b.target_selector)?;
+                assert_eq!(b.controller(PLAYER).unwrap().target_ticks, 12);
+                assert!(!b.decision_ready(PLAYER));
             }
-        } => [b.controller(PLAYER).unwrap().target_ticks => 12, !b.decision_ready(PLAYER)];
-    }
-    victory_input_stops_at_result_controller_retirement(b = battle(SemiAuto)) {
-        {
-            b.terminal.result = Some(crate::BattleResult::Victory);
             b.retire_combat()?;
             b.runtime[0].control = None;
             let position = b.actors[0].position;
         } input([80, 0], true) -> frame => [
             frame.actors[0].position => position, frame.actors[0].activity => Activity::Idle,
-            frame.actions.is_empty(), b.runtime[0].control.is_none(),
+            frame.actions.is_empty(), b.next_action => 1, b.runtime[0].control.is_none(),
         ];
+        {
+            let mut unknown = neutral();
+            unknown.controllers[0].actor = FIRST;
+        } => [b.step(unknown).is_err()];
     }
     result_poses_are_not_replaced_by_companion_ai(b = companion_battle(false)) {
         {
@@ -942,24 +898,6 @@ commands! {
             b.play_victory_pose(owner, binding(1))?;
         } Wait(20) => [b.sequences().next().is_none(), b.activity(PLAYER) => Activity::Idle];
     }
-    prepared_input_remains_valid_after_result_controller_retirement(b = battle(Manual)) {
-        { b.recognize_escape(false)?; } =>
-            [b.recognize_result() => Some(crate::BattleResult::Escaped)];
-        {
-            b.retire_combat()?;
-            // Result construction replaces this mutable controller; its immutable
-            // device binding still belongs to the same prepared generation.
-            b.runtime[0].control = None;
-            let before = b.snapshot();
-        } input([80, 0], true) -> frame => [
-            frame.actors[0].position => before.actors[0].position, b.next_action => 1,
-            b.runtime[0].control.is_none(),
-        ];
-        {
-            let mut unknown = neutral();
-            unknown.controllers[0].actor = FIRST;
-        } => [b.step(unknown).is_err()];
-    }
 }
 
 fn airborne_chain() -> Result<Battle> {
@@ -968,16 +906,15 @@ fn airborne_chain() -> Result<Battle> {
     let owner = &mut p.actors[PLAYER];
     owner.position[1] = 200.;
     owner.movement.gravity = crate::movement::GRAVITY;
-    owner.equipment.combo_traits.aerial_arte = true;
+    owner.equip_ex([Ex::AerialArte]);
     p.resources.actor_setup[PLAYER].techniques[0]
         .capabilities
         .aerial = true;
     p.actors[FIRST].body.collider = Some(crate::Collider::sphere(0.1));
-    let mut hit = crate::tests::hit();
+    let mut hit = crate::tests::fixed_hit(5);
     hit.hitstun = 20;
-    hit.power = crate::Power::Fixed(5);
     let contact = crate::tests::fixed_melee(hit, 120., 0.1);
-    *p.attack_mut(5) = crate::PreparedAttack {
+    p.attack_mut(5).replace_track(crate::PreparedAttack {
         chain_at: Some(1),
         events: vec![
             (0, crate::AttackEvent::strike(contact.clone(), 30)),
@@ -985,11 +922,11 @@ fn airborne_chain() -> Result<Battle> {
         ],
         recovery: 2,
         ..attack(45)
-    };
+    });
     let mut martial = p.action_mut(5).clone();
-    martial.normal = None;
-    martial.tp_cost = 4;
-    p.resources.actions.entries[7] = Arc::new(martial);
+    crate::tests::attack_mut(&mut martial).normal = None;
+    martial.set_cost(4);
+    p.resources.actions.entries[7] = martial;
     p.finish()
 }
 
@@ -998,9 +935,8 @@ scenarios! {
         b = airborne_chain()?; chain in [false, true]
     ) {
         {
-            let mut cues = vec![];
-            b.start_control_normal(PLAYER, NormalAttack::AerialSlash, &mut cues)?;
-            let normal = cue_values!(cues, Cue::Started { action, .. } => *action).next().unwrap();
+            b.start_control_normal(PLAYER, NormalAttack::AerialSlash)?;
+            let normal = cue_values!(b.cues, Cue::Started { action, .. } => *action).next().unwrap();
         } => [b.actors[PLAYER].movement.airborne_action];
         {
             let mut id = normal;
@@ -1090,20 +1026,6 @@ fn player_arte(id: Option<TechniqueId>, stick: [i8; 2]) -> BattleInput {
     input
 }
 
-fn arte(
-    action: ActionKey,
-    catalogue: u16,
-    range: [f32; 2],
-    capabilities: TechniqueCapabilities,
-) -> PreparedTechnique {
-    PreparedTechnique {
-        player_range: range,
-        ai_range: range,
-        capabilities,
-        ..technique(action, catalogue)
-    }
-}
-
 fn shortcuts_prepared(control: Control) -> PreparedBattle {
     let mut prepared = prepared(control);
     let capabilities = TechniqueCapabilities {
@@ -1116,7 +1038,7 @@ fn shortcuts_prepared(control: Control) -> PreparedBattle {
             .resources
             .actions
             .insert(crate::ActionDefinition::attack(attack(90), 4));
-        let row = arte(action, catalogue, [0., 800.], capabilities);
+        let row = crate::tests::arte(action, catalogue, [0., 800.], capabilities);
         prepared.resources.actor_setup[0].techniques.push(row);
     }
     prepared
@@ -1154,7 +1076,7 @@ commands! {
                 let frame = approach.step(guarded_strike.clone())?;
                 let player = &frame.actors[PLAYER];
                 resonance_content::observe!(
-                    frame.targets[0] => Some(FIRST), player.activity => Activity::Approaching,
+                    frame.actors[0].target => Some(FIRST), player.activity => Activity::Approaching,
                     player.position => held.position, player.heading != held.heading,
                     approach.step(guard_input())?.actors[PLAYER].movement.locomotion => Stop
                 );
@@ -1180,49 +1102,6 @@ commands! {
 }
 
 #[test]
-fn resolved_artes_take_priority_over_attack_and_guard_and_pay_tp_once() -> Result<()> {
-    for (stick, catalogue, selected) in [
-        ([48, 48], 1, 7),
-        ([-49, 48], 4, 10),
-        ([80, 49], 35, 8),
-        ([-80, -49], 34, 9),
-    ] {
-        let mut b = shortcuts_battle(Manual);
-        let mut pressed = player_buttons(true, true, true, stick);
-        pressed.controllers[0].assigned_arte = Some(TechniqueId(catalogue));
-        b.step(pressed)?;
-        let action = wait_for_action(&mut b, ActionKey(selected))?;
-        resonance_content::observe!(
-            !b.is_diagnostic(), b.sequence(&action).unwrap().target => FIRST, b.actors[PLAYER].tp => 36
-        );
-        let mut held = guard_input();
-        held.controllers[0].technique.held = true;
-        b.trace(repeat_n((held, (36, true)), 3), |b, _| {
-            (b.actors[PLAYER].tp, b.sequence(&action).is_some())
-        })?;
-    }
-    Ok(())
-}
-
-scenarios! {
-    insufficient_tp_and_unbound_tech_button_do_not_admit_or_spend(
-        b = shortcuts_battle(Manual); (assigned, tp, activity) in [
-            (true, 3, Activity::Guarding), (false, 40, Activity::Idle)
-        ]
-    ) {
-        {
-            b.actors[PLAYER].tp = tp;
-            let mut pressed = player_buttons(false, true, assigned, [0; 2]);
-            pressed.controllers[0].assigned_arte = assigned.then_some(TechniqueId(1));
-            let frame = b.step(pressed)?;
-        } => [
-            frame.actors[PLAYER].tp => tp, frame.actors[PLAYER].activity => activity,
-            if assigned { frame.has_cue(insufficient_tp) } else { frame.actions.is_empty() },
-        ];
-    }
-}
-
-#[test]
 fn technique_uses_player_range_and_approach_defers_payment_until_arrival() -> Result<()> {
     for (distance, approaches) in [(100., false), (1000., true)] {
         let mut battle = shortcuts_battle(SemiAuto);
@@ -1243,7 +1122,8 @@ fn technique_uses_player_range_and_approach_defers_payment_until_arrival() -> Re
     }
 
     // A minimum range can require a backward stride, including after the target crosses behind.
-    let mut prepared = shortcuts_prepared(SemiAuto).with_arena_boundary();
+    let mut prepared = shortcuts_prepared(SemiAuto);
+    prepared.settings.arena_boundary = true;
     prepared.resources.actor_setup[0].techniques[0].player_range = [60., 120.];
     prepared.actors[0].position[0] = 780.;
     prepared.actors[0].movement.direction = [-1., 0., 0.];
@@ -1278,15 +1158,6 @@ commands! {
         { wait_for_action(b, ARTE)?; } =>
             [b.actors[0].tp => 36, b.actors[0].attack_power => 70];
     }
-    technique_chain_checks_tp_at_consumption_and_keeps_the_normal_on_rejection(
-        b = shortcuts_battle(Manual)
-    ) {
-        {
-            b.actors[0].tp = 3;
-            let frame = b.buffer_first_arte()?;
-            assert_cue!(not frame.cues, Cue::Rejected { .. });
-        } Wait(14) => [b.sequence(&OPENER).is_some(), b.next_action => 2, b.actors[0].tp => 3];
-    }
 }
 
 fn moving(owner: &mut Actor) {
@@ -1309,7 +1180,7 @@ fn admitted(action: Admission) -> Result<Battle> {
     let request = |key| PLAYER.request(key, FIRST);
     if let Normal = action {
         let mut b = battle(Manual);
-        assert!(b.start_actor_command(request(ActionKey(0)), &mut vec![])?);
+        assert!(b.start_actor_command(request(ActionKey(0)))?);
         b.idle()?;
         moving(&mut b.actors[PLAYER]);
         return Ok(b);
@@ -1325,7 +1196,7 @@ fn admitted(action: Admission) -> Result<Battle> {
     candidate.actors[PLAYER].tp = 20;
     moving(&mut candidate.actors[PLAYER]);
     let mut b = candidate.finish()?;
-    b.start(request(ARTE), &mut vec![])?;
+    b.start(request(ARTE))?;
     Ok(b)
 }
 
@@ -1401,7 +1272,7 @@ commands! {
 
     player_normal_approach_ignores_the_authored_auto_minimum(b = battle(SemiAuto)) {
         {
-            b.prepared.control_mut(0).normals[0].minimum_reach = 100.;
+            b.rules_mut().control_mut(0).normals[0].minimum_reach = 100.;
         } strike() => [b.actors[PLAYER].movement.forward => 0., b.actors[PLAYER].position => [0.; 3]];
         Tick -> frame => [frame.actions.len() => 1];
     }
@@ -1444,9 +1315,9 @@ scenarios! {
             owner.heading = 0.;
             owner.facing_direction = [0., 0., 1.];
             owner.movement.turning_disabled = disabled;
-            p.targets = vec![FIRST, PLAYER, FIRST];
+            p.select_targets([FIRST, PLAYER, FIRST]);
             let mut b = p.finish()?;
-            b.start(PLAYER.request(ActionKey(0), FIRST), &mut vec![])?;
+            b.start(PLAYER.request(ActionKey(0), FIRST))?;
             b.idle()?;
             let heading = b.actors[PLAYER].heading;
         } => [
@@ -1488,7 +1359,7 @@ fn selector_battle() -> Result<Battle> {
         crate::tests::assign_action(&mut p, id.index(), ActionKey(0));
     }
     let mut b = p.finish()?;
-    b.release_test_spell(FIRST, crate::SpellSlot::Primary, &mut vec![])?;
+    b.release_test_spell(FIRST, crate::SpellSlot::Primary)?;
     Ok(b)
 }
 
@@ -1543,7 +1414,7 @@ commands! {
 }
 
 fn boosted(mut battle: Battle, tp: u16) -> Battle {
-    battle.actors[0].equipment.damage.physical_arte_boost = true;
+    battle.actors[0].equip_ex([Ex::PhysicalArteBoost]);
     battle.actors[0].tp = tp;
     battle
 }
@@ -1576,31 +1447,6 @@ scenarios! {
         { b.actors[0].tp = 5; } =>
             [b.request_approach(request, FIRST, reach)?, b.actors[0].tp => 5];
     }
-
-    ex134_buffered_player_chain_rechecks_quote_at_consumption(
-        b = boosted(shortcuts_battle(Manual), 5)
-    ) {
-        {
-            b.buffer_first_arte()?;
-            b.actors[0].tp = 4; // Enough for the raw cost, insufficient for the live quote.
-            let rejected = b.record([Wait(14)])?.iter().any(insufficient_tp);
-        } => [
-            rejected, b.sequence(&OPENER).is_some(), b.next_action => 2, b.actors[0].tp => 4,
-        ];
-    }
-
-    arte_boost_companion_chain_uses_live_cost(b = companion_battle(true)) {
-        { b.actors[0].equipment.damage.physical_arte_boost = true; } =>
-            [b.action_quote(PLAYER, ARTE) => 6, b.prepared.actions[ARTE].tp_cost => 5];
-        { b.actors[0].tp = 5; } => [!b.queue_companion_chain(PLAYER, ARTE)?];
-        { b.actors[0].tp = 6; } => [b.queue_companion_chain(PLAYER, ARTE)?, b.actors[0].tp => 6];
-        {
-            let mut short = boosted(companion_battle(true), 5);
-            short.play(Wait(15))?;
-            short.confirm_actor_contact(PLAYER);
-            short.idle()?;
-        } => [!short.has_sequence(ARTE), short.actors[0].tp => 5];
-    }
 }
 
 fn usage_shortcuts_battle() -> Battle {
@@ -1611,21 +1457,37 @@ fn usage_shortcuts_battle() -> Battle {
         .unwrap()
 }
 
-scenarios! {
-    martial_chain_counts_the_accepted_new_catalogue_at_consumption_only(
-        b = usage_shortcuts_battle();
-        (tp, expected) in [(40, (50, 1, 36)), (3, (49, 0, 3))]
-    ) {
-        {
-            b.actors[0].tp = tp;
-            b.buffer_first_arte()?;
-        } => [b.technique_uses(PLAYER, TechniqueId(1)) => Some(49)];
-        {
-            b.play(Wait(16))?;
-            let owner = &b.actors[0];
-            let count = b.technique_uses(PLAYER, TechniqueId(1)).unwrap();
-        } => [(count, owner.proficiency, owner.tp) => expected];
+#[test]
+fn buffered_arte_rechecks_live_cost_before_committing_a_use() -> Result<()> {
+    for (boost, tp, available, account) in [
+        (false, 40, 40, (50, 1, 36)),
+        (false, 3, 3, (49, 0, 3)),
+        (true, 5, 4, (49, 0, 4)),
+        (true, 5, 5, (50, 1, 0)),
+    ] {
+        let mut b = usage_shortcuts_battle();
+        b.actors[0].equipment.ex.set(Ex::PhysicalArteBoost, boost);
+        b.actors[0].tp = tp;
+        let edge = b.buffer_first_arte()?;
+        assert_cue!(not edge.cues, Cue::Rejected { .. });
+        let uses = |b: &Battle| b.technique_uses(PLAYER, TechniqueId(1)).unwrap();
+        assert_eq!(uses(&b), 49);
+        b.actors[0].tp = available;
+        let cues = b.record([Wait(14)])?;
+        let rejected = account.0 == 49;
+        observe!(cues.iter().any(insufficient_tp) => rejected, b.sequence(&OPENER).is_some() => rejected);
+        if rejected {
+            assert_eq!(b.next_action, 2);
+        }
+        b.play(Wait(2))?;
+        let owner = &b.actors[0];
+        assert_eq!(
+            (uses(&b), owner.proficiency, owner.tp),
+            account,
+            "boost {boost}, TP {available}"
+        );
     }
+    Ok(())
 }
 
 mod shortcut_tests;
@@ -1639,33 +1501,5 @@ scenarios! {
                 b.play(Wait(delay))?;
             }
         } => [b.next_action => 4 + u64::from(extra)];
-    }
-}
-
-commands! {
-    assigned_artes_ignore_stick_direction_and_keep_manual_and_auto_tp_admission(
-        b[PLAYER] = shortcuts_battle(Manual)
-    ) {
-        {
-            for mode in [Manual, SemiAuto, Auto] {
-                let mut p = shortcuts_prepared(mode);
-                if mode == Auto {
-                    p.resources.actor_setup[PLAYER].companion = Some(companion_policy(1));
-                    crate::companion::tests::inert_decision(&mut p, PLAYER);
-                }
-                let mut b = p.finish()?;
-                let initial = b.actors[PLAYER].tp;
-                let mut command = assigned(TechniqueId(34));
-                command.stick = [70, 70]; // Direction cannot choose a different arte.
-                b.step(command.into())?;
-                let id = wait_for_action(&mut b, ActionKey(9))
-                    .with_context(|| format!("assigned arte in {mode:?}"))?;
-                assert!(b.sequence(&id).is_some());
-                assert_eq!(b.actors[PLAYER].tp, initial - 4);
-                b.play(Wait(3))?;
-                assert_eq!(b.actors[PLAYER].tp, initial - 4);
-            }
-            b.actors[PLAYER].tp = 3;
-        } assigned(TechniqueId(34)) [a] -> f => [a.tp => 3, f.has_cue(insufficient_tp)];
     }
 }

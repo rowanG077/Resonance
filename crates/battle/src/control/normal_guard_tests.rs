@@ -1,6 +1,6 @@
 use super::*;
-use crate::ProtectionMode;
 use crate::tests::scenario::Step::Interrupt;
+use crate::{Ex, ProtectionMode};
 
 scenarios! {
     normal_guard_is_admitted_only_for_the_opening_attack(
@@ -8,14 +8,13 @@ scenarios! {
         (enabled, chained) in [(true, false), (false, false), (true, true)]
     ) {
         {
-            prepared.actors[0].equipment.normal_guard = enabled;
+            prepared.actors[0].equipment.ex.set(Ex::NormalGuard, enabled);
             let attack = prepared.attack_mut(0);
             attack.end_at = attack.chain_at.unwrap();
             let mut b = prepared.finish()?;
 
-            b.start_control_normal(PLAYER, NormalAttack::Neutral, &mut vec![])?;
-            let (id, _) = b.actor_sequence(ActorId(0)).unwrap();
-            let id = *id;
+            b.start_control_normal(PLAYER, NormalAttack::Neutral)?;
+            let id = b.actor_sequence(ActorId(0)).unwrap().id;
             if chained {
                 b.idle()?;
                 b.press_attack([80, 0], ActionKey(3))?;
@@ -36,7 +35,7 @@ scenarios! {
         {
             let protection = b.actors[0].reaction.protection;
             let mut replacement = b.actors[0].clone();
-            replacement.equipment.normal_guard = false;
+            replacement.equipment.ex.set(Ex::NormalGuard, false);
             crate::tests::equip(&mut b, PLAYER, replacement)?;
         } => [b.actors[0].reaction.protection => protection];
         { b.play(Interrupt(id))?; } =>

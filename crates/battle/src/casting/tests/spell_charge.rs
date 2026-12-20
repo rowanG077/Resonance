@@ -8,10 +8,12 @@ pub(super) fn charged(mode: Control, duration: u16) -> Battle {
 
 pub(super) fn charged_prepared(mode: Control, duration: u16) -> PreparedBattle {
     let mut prepared = delay::controlled_prepared(mode, duration, CASTER_TP);
-    *prepared.attack_mut(NORMAL.0) = crate::PreparedAttack {
-        recovery: 5,
-        ..tests::attack(0)
-    };
+    prepared
+        .attack_mut(NORMAL.0)
+        .replace_track(crate::PreparedAttack {
+            recovery: 5,
+            ..tests::attack(0)
+        });
     let cast = casting_definition(&mut prepared);
     cast.threat = Some(crate::CastingThreat {
         offensive: true,
@@ -56,7 +58,7 @@ fn automatic_storage_requires_enabled_policy_and_an_offensive_spell() {
         setup.spell_charge.as_mut().unwrap().automatic = automatic;
         let cast = casting_definition(&mut prepared);
         cast.threat.as_mut().unwrap().offensive = offensive;
-        prepared.technique_learning_members.clear();
+        prepared.resources.actor_setup[CASTER].repertoire = Default::default();
         let mut battle = prepared.finish().unwrap();
         let mut expected = battle.random;
         for _ in 0..8 {
@@ -112,12 +114,9 @@ fn learnable_charge() -> Battle {
     data.rules[66].learning.technical_successor = Some(tests::arte_key(67));
     data.rules[67].learning.parent = Some(tests::arte_key(66));
     data.rules[67].learning.parent_uses = 50;
-    let learner = data.member(CASTER, &[66], &[(66, 49)]).unwrap();
-    prepared
-        .with_technique_learning_members(vec![learner])
-        .unwrap()
-        .finish()
-        .unwrap()
+    let learner = data.member(&[66], &[(66, 49)]).unwrap();
+    prepared.resources.actor_setup[CASTER].repertoire = crate::learning::Repertoire::new(learner);
+    prepared.finish().unwrap()
 }
 
 fn released_shots(battle: &Battle, frame: &BattleFrame) -> Vec<usize> {
@@ -167,7 +166,7 @@ fn external_acquisition_during_chant_keeps_the_selected_spell() -> Result<()> {
 
 fn lucky(battle: &mut Battle) {
     let equipment = &mut battle.actors[CASTER].equipment;
-    equipment.casting.lucky_magic = true;
+    equipment.ex.insert(Ex::LuckyMagic);
     equipment.luck = 999;
 }
 
@@ -195,9 +194,9 @@ scenarios! {
     }
     storage_survives_interruption_death_and_revival(battle = stored()) {
         { super::targets::fall(battle, CASTER); } => [battle.actors[CASTER].stored_spell => Some(CAST)];
-        { tests::revive(battle, CASTER, 50, &mut vec![])?; } =>
+        { tests::revive(battle, CASTER, 50)?; } =>
             [battle.actors[CASTER].stored_spell => Some(CAST)];
-        { battle.discharge_stored_spell(ActionId(900), CASTER, &mut vec![])?; } =>
+        { battle.discharge_stored_spell(ActionId(900), CASTER)?; } =>
             [battle.actors[CASTER].stored_spell => None];
     }
 }
@@ -214,45 +213,45 @@ fn stored_release_uses_current_target_without_another_payment() {
     store(&mut battle);
     assert!(!battle.actors[0].overlimit.is_active());
     battle.actors[0].tp = 0;
-    battle.runtime[0].target = ActorId(2);
+    battle.actors[0].target = Some(ActorId(2));
     let frame = enter_recovery(&mut battle);
     assert_eq!(battle.actors[0].stored_spell, None);
     assert_eq!(battle.spell_account(), (0, 50));
     assert_cue!(frame.cues, Cue::Released { slot: Primary, .. });
-    assert_eq!(battle.volleys.values().next().unwrap().target, ActorId(2));
+    assert_eq!(battle.first_volley().target, ActorId(2));
 }
 
 #[test]
 fn occupied_primary_preserves_stored_charge_and_live_action_state() -> Result<()> {
     let mut battle = stored();
-    assert!(battle.dispatch_spell(CASTER, CAST, Primary, None, &mut vec![])?);
+    assert!(battle.dispatch_spell(CASTER, CAST, Primary, None)?);
     battle.actors[0].casting_state.power_percent = 147;
     let cost = battle.spell_account();
     for (stored, power, releases) in [(Some(CAST), 147, 0), (None, 100, 1)] {
-        let mut cues = vec![];
+        battle.cues.clear();
         if stored.is_none() {
             battle.volleys.clear();
         }
-        battle.discharge_stored_spell(ActionId(900), CASTER, &mut cues)?;
+        battle.discharge_stored_spell(ActionId(900), CASTER)?;
         let caster = &battle.actors[CASTER];
         observe!(
             caster.stored_spell => stored, caster.casting_state.power_percent => power,
-            battle.spell_account() => cost, count_cues!(cues, Cue::Released { .. }) => releases,
+            battle.spell_account() => cost, count_cues!(battle.cues, Cue::Released { .. }) => releases,
         );
-        assert!(stored.is_none() || cues.is_empty());
+        assert!(stored.is_none() || battle.cues.is_empty());
     }
     Ok(())
 }
 
 fn revenge() -> (Battle, ControlInput) {
     let mut prepared = charged_prepared(Manual, 0);
-    prepared.actors[0].equipment.spell_revenge = true;
+    prepared.actors[0].equip_ex([Ex::SpellRevenge]);
     let caps = cast_traits(&mut prepared, CASTER);
     caps.family = Some(crate::ArteFamily::Basic);
     caps.spell = true;
     caps.target = TechniqueTarget::Ally;
     let mut battle = prepared.finish().unwrap();
-    battle.begin_hurt(CASTER, 15, &mut vec![]);
+    battle.begin_hurt(CASTER, 15);
     battle.actors[0].reaction.recoil.kind = crate::RecoilKind::Down;
     let mut input = ControlInput::neutral(CASTER);
     input.assigned_arte = Some(BASE_TECHNIQUE);
@@ -266,19 +265,19 @@ resonance_content::scenarios! {
     }
 
     spell_revenge_checks_activation_before_using_the_counter {
-        let caps = &mut battle.prepared.actor_setup[0].techniques[0].capabilities;
+        let caps = &mut battle.rules_mut().actor_setup[0].techniques[0].capabilities;
         caps.hp_below_percent = Some(50);
         caps.requires_overlimit = true;
         let tp = battle.actors[0].tp;
-        let mut cues = vec![];
+        battle.cues.clear();
         for (activate, hp, spent) in [(false, 49, false), (true, 50, false), (false, 49, true)] {
             if activate {
                 battle.actors[CASTER].overlimit = OverLimit::active(100)?;
             }
             battle.actors[CASTER].hp = hp;
-            battle.try_spell_revenge(actor, &[input], &mut cues)?;
+            battle.try_spell_revenge(input)?;
             assert_eq!(battle.actors[CASTER].reaction.spell_revenge_used, spent);
-            assert!(spent || cues.is_empty());
+            assert!(spent || battle.cues.is_empty());
         }
         observe!(
             battle.spell_active(actor, Secondary), !battle.actors[CASTER].overlimit.is_active(),
@@ -287,21 +286,21 @@ resonance_content::scenarios! {
     }
 
     counter_release_has_an_independent_slot_and_commits_only_after_admission {
-        assert!(battle.dispatch_spell(actor, CAST, Primary, None, &mut vec![])?);
+        assert!(battle.dispatch_spell(actor, CAST, Primary, None)?);
         let tp = battle.actors[0].tp;
-        let mut cues = vec![];
-        battle.try_spell_revenge(actor, &[input], &mut cues)?;
+        battle.cues.clear();
+        battle.try_spell_revenge(input)?;
         assert!(battle.spell_active(actor, Primary));
         assert!(battle.spell_active(actor, Secondary));
         assert!(battle.actors[0].reaction.spell_revenge_used);
         assert_eq!(battle.spell_account(), (tp, 49));
         battle.actors[0].reaction.spell_revenge_used = false;
         battle.actors[0].casting_state.power_percent = 145;
-        cues.clear();
-        battle.try_spell_revenge(actor, &[input], &mut cues)?;
+        battle.cues.clear();
+        battle.try_spell_revenge(input)?;
         assert!(!battle.actors[0].reaction.spell_revenge_used);
         assert_eq!(battle.actors[0].casting_state.power_percent, 145);
-        assert!(cues.is_empty());
-        battle.interrupt_actor(actor, &mut cues);
+        assert!(battle.cues.is_empty());
+        battle.interrupt_actor(actor);
     } => [battle.spell_active(actor, Secondary)];
 }

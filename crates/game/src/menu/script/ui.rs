@@ -175,8 +175,8 @@ impl Link {
 
     pub(super) fn info(&self, enabled: bool, texts: &mut TextStore) -> Reply {
         let label = self.translation.as_ref().unwrap_or(&self.entry.label);
-        Ok(NativeResult::TypedValues(vec![
-            resonance_events::ResourceLibrary::asset(&self.key),
+        Ok(NativeResult::Values(vec![
+            self.key.script_value(),
             NativeValue::Scalar(enabled.into()),
             NativeValue::Scalar(self.entry.pick_character.into()),
             NativeValue::Scalar(self.entry.overlay.into()),

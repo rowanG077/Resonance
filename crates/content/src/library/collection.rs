@@ -1,6 +1,7 @@
 //! Collections publish ordinary documents and named media through the same
 //! layer and language selection as their loose counterparts.
 use super::*;
+use crate::Required;
 use crate::media::{self, Binding};
 use serde_json::Value;
 
@@ -28,25 +29,28 @@ pub(super) fn read(
     for (key, value) in rows {
         if key.contains('#') {
             media::validate_name(media::split_language(&key).1)?;
-            let entry: Binding =
+            let mut entry: Binding =
                 serde_json::from_value(value).with_context(|| format!("media member {key}"))?;
             entry
                 .validate()
                 .with_context(|| format!("media member {key}"))?;
-            ensure!(
-                entry.silence().is_some() || package.supplier(entry.source.as_str())?.is_some(),
-                "member {key} has missing source {}",
-                entry.source
-            );
+            if entry.silence().is_none() {
+                entry.source.path = package
+                    .supplier(entry.source.as_str())?
+                    .with_context(|| format!("member {key} has missing source {}", entry.source))?
+                    .clone();
+            }
             batch.push((key, Member::Media(entry)));
             continue;
         }
         validate_path(&key)?;
-        requirements!("invalid collection member {key:?}" =>
-            key.ends_with(".jsonc"), !key.ends_with(COLLECTION_SUFFIX), key != DESCRIPTOR,
-            key != MANIFEST, !key.ends_with("/language.jsonc"),
-            !key.split('/').any(|part| part.starts_with('.'))
-        );
+        (key.ends_with(".jsonc")
+            && !key.ends_with(COLLECTION_SUFFIX)
+            && key != DESCRIPTOR
+            && key != MANIFEST
+            && !key.ends_with("/language.jsonc")
+            && !key.split('/').any(|part| part.starts_with('.')))
+        .require_with(|| format!("invalid collection member {key:?}"))?;
         batch.push((key, Member::Document(value)));
     }
     Ok(batch)

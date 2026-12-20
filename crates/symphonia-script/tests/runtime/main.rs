@@ -30,12 +30,11 @@ impl TestHost {
         Ok(if self.suspend || opcode == 0x64 {
             NativeResult::Suspend
         } else {
-            NativeResult::Continue((opcode == 0x66).then_some(7))
+            NativeResult::Continue((opcode == 0x66).then(|| 7.into()))
         })
     }
 }
 
-mod authored;
 mod message;
 mod program;
 mod scenario;
@@ -83,14 +82,14 @@ fn native_query_keys_survive_exact_width_assignment_arguments_copy_and_alias_tes
         observed: bool,
     }
     fn key() -> NativeValue {
-        NativeValue::Asset(AssetReference {
+        NativeValue::from(AssetReference {
             family: "items".into(),
             key: "items/mod/blade".into(),
         })
     }
     impl Host for Keys {
         const NATIVES: NativeBindings<Self> = NativeBindings::<Self>::new()
-            .register_values(0x66, 1, true, |_, _, _| Ok(NativeResult::Resource(key())))
+            .register_values(0x66, 1, true, |_, _, _| Ok(NativeResult::value(key())))
             .register_values(0xcc, 2, false, |host, args, _| {
                 assert_eq!(args, &[key(), NativeValue::Scalar(4)]);
                 host.observed = true;
@@ -102,7 +101,7 @@ fn native_query_keys_survive_exact_width_assignment_arguments_copy_and_alias_tes
     }
     impl NativeAssetResolver for Keys {
         fn matches_native(&self, asset: &AssetReference, number: i32) -> Result<bool, String> {
-            assert_eq!(&key(), &NativeValue::Asset(asset.clone()));
+            assert_eq!(key().asset_ref(), Some(asset));
             Ok(matches!(number, 1 | 2))
         }
         fn project_native(&self, _: &AssetReference) -> Result<i32, String> {
@@ -315,11 +314,9 @@ fn registered_handlers_borrow_state_and_enforce_their_own_abi() {
                 memory
                     .write(0x100, Width::S32, args[0])
                     .map_err(|e| e.to_string())?;
-                Ok(NativeResult::Continue(Some(args[0] * 2)))
+                Ok(NativeResult::value(args[0] * 2))
             })
-            .register(0xcc, 0, false, |_, _, _| {
-                Ok(NativeResult::Continue(Some(1)))
-            });
+            .register(0xcc, 0, false, |_, _, _| Ok(NativeResult::value(1)));
     }
     struct PureExpression;
     impl Host for PureExpression {}

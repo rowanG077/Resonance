@@ -31,26 +31,26 @@ fn descriptor_binds_its_own_payload_and_requires_matching_image_dimensions() -> 
     bytes.extend(b"Own_Image.totexp_p\0");
     let descriptor = Descriptor::read(&bytes)?;
     assert_eq!(descriptor.payload, "Own_Image.totexp_p");
-    assert_eq!((descriptor.width, descriptor.height), (4, 4));
+    assert_eq!(descriptor.size, [4, 4]);
     let pixels = resource(4, 4, 1, b"DXT1", &color(0xf800, 0, 0));
-    descriptor.decode(&pixels)?;
+    let expected = dds::steam(&pixels, descriptor.size)?.collect::<Vec<_>>();
     let mut single = bytes.clone();
     single[16..18].copy_from_slice(&0x100u16.to_le_bytes());
     let single = Descriptor::read(&single)?;
     assert_eq!(single.payload, descriptor.payload);
-    let decoded = single.decode(&pixels)?;
-    observe!(decoded.levels.len() => 1, decoded.ktx2()? => descriptor.decode(&pixels)?.ktx2()?);
+    let decoded = dds::steam(&pixels, single.size)?.collect::<Vec<_>>();
+    observe!(decoded.len() => 1, lossless(&decoded)? => lossless(&expected)?);
     let wrong = resource(8, 4, 1, b"DXT1", &[0; 16]);
-    assert!(descriptor.decode(&wrong).is_err());
+    assert!(dds::steam(&wrong, descriptor.size).is_err());
     rejects_native!(bytes, Descriptor::read, [bytes.len()-1];
         8 => 2u32, 12 => 201u32, 16 => 0u32, 20 => 0x00020004u32, 24 => 1u32,
     );
     Ok(())
 }
 
-fn round_trip(decoded: &Decoded) -> Result<()> {
-    let encoded = decoded.ktx2()?;
-    assert_eq!(resonance_formats::texture::ktx2(&encoded)?, decoded.levels);
+fn round_trip(decoded: &[Pixels]) -> Result<()> {
+    let encoded = lossless(decoded)?;
+    assert_eq!(resonance_formats::texture::ktx2(&encoded)?, decoded);
     Ok(())
 }
 
@@ -60,15 +60,15 @@ fn bc1_keeps_transparency_block_order_and_authored_partial_mips() -> Result<()> 
     let transparent = color(0x001f, 0xf800, 0xe4e4e4e4);
     // Three distinct mip levels. The final 2x1 image still occupies one block.
     let pixels = [red.clone(), transparent.clone(), transparent, red].concat();
-    let decoded = decode(&resource(8, 4, 3, b"DXT1", &pixels))?;
-    observe!(map_rows(&decoded.levels, |p| (p.width, p.height)) => [(8, 4), (4, 2), (2, 1)]);
-    let base = &decoded.levels[0].rgba;
+    let decoded = dds::steam(&resource(8, 4, 3, b"DXT1", &pixels), [8, 4])?.collect::<Vec<_>>();
+    observe!(map_rows(&decoded, |p| (p.width, p.height)) => [(8, 4), (4, 2), (2, 1)]);
+    let base = &decoded[0].rgba;
     observe!(
         &base[..16] => &[ 255, 0, 0, 255, 0, 0, 255, 255, 170, 0, 85, 255, 85, 0, 170, 255 ],
         &base[16..32] => &[0, 0, 255, 255, 255, 0, 0, 255, 127, 0, 127, 255, 0, 0, 0, 0],
         &base[..32] => &base[32..64],
-        &decoded.levels[1].rgba[12..16] => &[0, 0, 0, 0],
-        decoded.levels[2].rgba => [255, 0, 0, 255, 0, 0, 255, 255],
+        &decoded[1].rgba[12..16] => &[0, 0, 0, 0],
+        decoded[2].rgba => [255, 0, 0, 255, 0, 0, 255, 255],
     );
     round_trip(&decoded)
 }
@@ -76,8 +76,8 @@ fn bc1_keeps_transparency_block_order_and_authored_partial_mips() -> Result<()> 
 fn alpha(format: &[u8; 4], mips: u32, mut block: Vec<u8>, values: [u8; 16]) -> Result<()> {
     // Ascending endpoints must still select four colors, even at zero alpha.
     block.extend(color(0x001f, 0xf800, u32::MAX));
-    let decoded = decode(&resource(4, 4, mips, format, &block))?;
-    for (i, pixel) in decoded.levels[0].rgba.chunks_exact(4).enumerate() {
+    let decoded = dds::steam(&resource(4, 4, mips, format, &block), [4, 4])?.collect::<Vec<_>>();
+    for (i, pixel) in decoded[0].rgba.chunks_exact(4).enumerate() {
         assert_eq!(pixel, [170, 0, 85, values[i]], "pixel {i} of {format:?}");
     }
     round_trip(&decoded)
@@ -107,6 +107,7 @@ fn bc3_keeps_both_alpha_interpolation_modes_and_pixel_positions() -> Result<()> 
 #[test]
 fn dds_rejects_bad_extents_formats_and_surface_counts_before_decode() -> Result<()> {
     let bytes = resource(4, 4, 1, b"DXT1", &color(0xf800, 0, 0));
+    let decode = |bytes: &[u8]| dds::steam(bytes, [4, 4]).map(drop);
     rejects_native!(bytes, decode, 0..bytes.len();
         0 => 1u32, 8 => 128u32, 12 => 0u32, 16 => 0u32,
         20 => u32::MAX, 28 => 1u32, 32 => 2u32, 80 => 0u32, 84 => 0u32,

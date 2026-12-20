@@ -2,8 +2,7 @@
 use super::*;
 use crate::battle_rules::PoolKey;
 use crate::battle_stage::document::Key as ArenaKey;
-use anyhow::{Context, bail};
-use std::{collections::BTreeMap, sync::Arc};
+use anyhow::bail;
 use symphonia_constants::StoryFlagBase;
 
 #[cfg(test)]
@@ -38,7 +37,7 @@ pub type SurfaceTerrain = BTreeMap<TerrainSurface, Option<Terrain>>;
 #[serde(untagged)]
 pub enum RegionGroups {
     Shared(String),
-    Inline(Arc<TerrainGroups>),
+    Inline(TerrainGroups),
 }
 #[symphonia_script::asset(omit_none, strict)]
 pub struct Region {
@@ -89,33 +88,35 @@ impl Definition {
     }
 }
 
-impl RegionGroups {
-    /// Only an explicit late alias can select a target's late replacement.
-    fn resolve(
-        &self,
-        continent: &Continent,
+impl Continent {
+    /// An early alias always selects its owner's original groups, even if the
+    /// owner has a separate late table. Only explicit late aliases follow it.
+    fn groups<'a>(
+        &'a self,
         name: &str,
+        region: &'a Region,
         later: bool,
-    ) -> Result<Arc<TerrainGroups>> {
-        match self {
-            Self::Inline(groups) => Ok(groups.clone()),
-            Self::Shared(owner) => {
-                ensure!(owner != name, "region {name} refers to itself");
-                let target = continent
-                    .regions
-                    .get(owner)
-                    .with_context(|| format!("region {name} refers to missing region {owner}"))?;
-                match target
-                    .later
-                    .as_ref()
-                    .filter(|_| later)
-                    .unwrap_or(&target.groups)
-                {
-                    Self::Inline(groups) => Ok(groups.clone()),
-                    Self::Shared(_) => {
-                        bail!("region {name} must refer directly to a region with inline groups")
-                    }
-                }
+    ) -> Result<&'a TerrainGroups> {
+        let late = region.later.as_ref().filter(|_| later);
+        let groups = late.unwrap_or(&region.groups);
+        let owner = match groups {
+            RegionGroups::Inline(table) => return Ok(table),
+            RegionGroups::Shared(owner) => owner,
+        };
+        (owner != name).require_with(|| format!("region {name} refers to itself"))?;
+        let target = self
+            .regions
+            .get(owner)
+            .with_context(|| format!("region {name} refers to missing region {owner}"))?;
+        match target
+            .later
+            .as_ref()
+            .filter(|_| late.is_some())
+            .unwrap_or(&target.groups)
+        {
+            RegionGroups::Inline(table) => Ok(table),
+            RegionGroups::Shared(_) => {
+                bail!("region {name} must refer directly to a region with inline groups")
             }
         }
     }
@@ -130,28 +131,16 @@ pub struct Encounter {
     pub area: u8,
 }
 
-/// The validated document retains authored aliases. Grid IDs index its named regions.
+/// Only encounter contacts resolve a region. The validated document owns
+/// its tables directly, including aliases preserved by an authoring round trip.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "Definition")]
-pub struct EncounterTables {
-    #[serde(flatten)]
-    definition: Definition,
-    #[serde(skip)]
-    regions: [Vec<Option<PreparedRegion>>; 2],
-    #[serde(skip)]
-    surfaces: [[Option<Terrain>; SURFACES]; 2],
-}
-
-#[derive(Debug, Clone)]
-struct PreparedRegion {
-    early: Arc<TerrainGroups>,
-    late: Arc<TerrainGroups>,
-}
+pub struct EncounterTables(Definition);
 
 impl EncounterTables {
     pub fn area(&self, world: World, position: Position) -> u8 {
         let [column, row] = position.area_cell();
-        self.definition.continent(world).grid[row][column]
+        self.0.continent(world).grid[row][column]
     }
 
     /// Guidepost flags unlock Noishe independently for each travel region.
@@ -186,7 +175,7 @@ impl EncounterTables {
         }
         let dock = self
             .last_dock(position, 2000, |dock| &dock.land)
-            .or_else(|| self.definition.docks.first())?;
+            .or_else(|| self.0.docks.first())?;
         Self::endpoint(&dock.sea)
     }
 
@@ -203,7 +192,7 @@ impl EncounterTables {
         endpoint: impl Fn(&Dock) -> &Endpoint,
     ) -> Option<&Dock> {
         let [x, z, _] = position.map();
-        self.definition.docks.iter().rfind(|dock| {
+        self.0.docks.iter().rfind(|dock| {
             let [dx, dz] = endpoint(dock).position;
             (dx - x as i32).abs() < radius && (dz - z as i32).abs() < radius
         })
@@ -229,7 +218,7 @@ impl EncounterTables {
         }
         let terrain = self.terrain(world, surface?)?;
         let area = self.area(world, position);
-        let definition = &self.definition;
+        let definition = &self.0;
         let later = world == World::TetheAlla && story >= definition.later_story;
         let groups = self.groups(world, later, area, terrain)?;
         Some(Encounter {
@@ -242,21 +231,24 @@ impl EncounterTables {
     }
 
     pub fn definition(&self) -> &Definition {
-        &self.definition
+        &self.0
     }
 
     pub fn terrain(&self, world: World, surface: TerrainSurface) -> Option<Terrain> {
-        self.surfaces[world.index()][surface.index()]
+        self.0
+            .continent(world)
+            .surface_terrain
+            .get(&surface)
+            .or_else(|| self.0.surface_terrain.get(&surface))
+            .copied()
+            .flatten()
     }
 
     pub fn groups(&self, world: World, later: bool, id: u8, terrain: Terrain) -> Option<&Groups> {
-        let region = self.regions[world.index()].get(usize::from(id))?.as_ref()?;
-        let groups = if later { &region.late } else { &region.early };
-        Some(
-            groups
-                .get(&terrain)
-                .unwrap_or(&self.definition.default_group),
-        )
+        let continent = self.0.continent(world);
+        let (name, region) = continent.regions.iter().find(|(_, r)| r.id == id)?;
+        let table = continent.groups(name, region, later).ok()?;
+        Some(table.get(&terrain).unwrap_or(&self.0.default_group))
     }
 }
 
@@ -264,58 +256,34 @@ impl TryFrom<Definition> for EncounterTables {
     type Error = anyhow::Error;
 
     fn try_from(definition: Definition) -> Result<Self> {
-        let worlds = [World::Sylvarant, World::TetheAlla];
-        let surfaces = worlds.map(|world| {
-            let overrides = &definition.continent(world).surface_terrain;
-            TerrainSurface::ALL.map(|surface| {
-                overrides
-                    .get(&surface)
-                    .or_else(|| definition.surface_terrain.get(&surface))
-                    .copied()
-                    .flatten()
-            })
-        });
-        let mut regions = [Vec::new(), Vec::new()];
-        for world in worlds {
+        let tables = Self(definition);
+        let definition = &tables.0;
+        for world in [World::Sylvarant, World::TetheAlla] {
             let continent = definition.continent(world);
-            let size = continent
-                .regions
-                .values()
-                .map(|region| usize::from(region.id) + 1)
-                .max()
-                .context("world has no encounter regions")?;
-            let by_id = &mut regions[world.index()];
-            by_id.resize(size, None);
+            (!continent.regions.is_empty()).require("world has no encounter regions")?;
+            let mut ids = BTreeSet::new();
             for (name, region) in &continent.regions {
-                let slot = &mut by_id[usize::from(region.id)];
-                requirements!("empty region name or duplicate region ID" =>
-                    !name.is_empty(), slot.is_none()
-                );
-                let early = region.groups.resolve(continent, name, false)?;
-                let late = if let Some(groups) = &region.later {
-                    requirements!("later encounters apply only to Tethe'alla" =>
-                        world == World::TetheAlla
-                    );
-                    groups.resolve(continent, name, true)?
-                } else {
-                    early.clone()
-                };
-                *slot = Some(PreparedRegion { early, late });
+                (!name.is_empty() && ids.insert(region.id))
+                    .require("empty region name or duplicate region ID")?;
+                continent.groups(name, region, false)?;
+                if region.later.is_some() {
+                    (world == World::TetheAlla)
+                        .require("later encounters apply only to Tethe'alla")?;
+                    continent.groups(name, region, true)?;
+                }
             }
-            requirements! {
-                "invalid world region grids" => continent.grid.len() == AREA_ROWS;
-                "world region references an absent encounter area" =>
-                    continent
-                        .grid
-                        .iter()
-                        .flatten()
-                        .all(|&id| by_id.get(usize::from(id)).is_some_and(Option::is_some));
-                "enabled encounter terrain has no arena" =>
-                    surfaces[world.index()]
-                        .iter()
-                        .flatten()
-                        .all(|terrain| continent.arenas.contains_key(terrain));
-            }
+            (continent.grid.len() == AREA_ROWS).require("invalid world region grids")?;
+            continent
+                .grid
+                .iter()
+                .flatten()
+                .all(|id| ids.contains(id))
+                .require("world region references an absent encounter area")?;
+            TerrainSurface::ALL
+                .into_iter()
+                .filter_map(|s| tables.terrain(world, s))
+                .all(|terrain| continent.arenas.contains_key(&terrain))
+                .require("enabled encounter terrain has no arena")?;
         }
         for endpoint in definition
             .docks
@@ -323,16 +291,11 @@ impl TryFrom<Definition> for EncounterTables {
             .flat_map(|dock| [&dock.land, &dock.sea])
         {
             let [x, z] = endpoint.position;
-            requirements!("invalid world travel endpoint" =>
-                (0..WORLD_WIDTH as i32).contains(&x),
-                (0..WORLD_DEPTH as i32).contains(&z),
-                endpoint.height.is_finite()
-            );
+            ((0..WORLD_WIDTH as i32).contains(&x)
+                && (0..WORLD_DEPTH as i32).contains(&z)
+                && endpoint.height.is_finite())
+            .require("invalid world travel endpoint")?;
         }
-        Ok(Self {
-            definition,
-            regions,
-            surfaces,
-        })
+        Ok(tables)
     }
 }

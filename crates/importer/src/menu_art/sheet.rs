@@ -1,7 +1,7 @@
 //! Row packing for menu and casino artwork in native texels.
 use super::{RgbaImage, Sprite};
 use anyhow::{Context, Result};
-use resonance_content::requirements;
+use resonance_content::Required;
 
 pub(super) struct Sheet {
     pixels: RgbaImage,
@@ -38,20 +38,17 @@ impl Sheet {
         let (width, height) = image.dimensions();
         let side = self.pixels.width();
         let pad = self.density;
-        requirements! {
-            "invalid menu sprite dimensions" =>
-                width > 0, height > 0, width <= side, height <= side;
-            "menu cell has fractional layout size" =>
-                pad > 0, width.is_multiple_of(pad), height.is_multiple_of(pad);
-        }
+        (width > 0 && height > 0 && width <= side && height <= side)
+            .require("invalid menu sprite dimensions")?;
+        (pad > 0 && width.is_multiple_of(pad) && height.is_multiple_of(pad))
+            .require("menu cell has fractional layout size")?;
         if self.x + width + pad > side {
             self.x = pad;
             self.y += self.row_height + 2 * pad;
             self.row_height = 0;
         }
-        requirements!("menu sprite atlas is full" =>
-            self.x + width + pad <= side, self.y + height + pad <= side
-        );
+        (self.x + width + pad <= side && self.y + height + pad <= side)
+            .require("menu sprite atlas is full")?;
         // Extend each edge by one layout pixel so filtering clamps at cell boundaries.
         for y in 0..height + 2 * pad {
             let v = y.saturating_sub(pad).min(height - 1);

@@ -1,4 +1,5 @@
 use super::*;
+use resonance_content::Required;
 #[cfg(test)]
 use resonance_content::observe;
 
@@ -85,9 +86,8 @@ fn decode(mesh: &mut Mesh, bytes: &[u8], payload: &[u8], palette: &[u16]) -> Res
             counts.iter().sum::<usize>() == vertices, "invalid Steam skin weight groups");
         stride = 4 + uv_count * 8;
         color_start = attributes;
-        requirements!("inconsistent Steam skin attribute stride" =>
-            attributes.checked_add(vertices * stride) == Some(indices)
-        );
+        (attributes.checked_add(vertices * stride) == Some(indices))
+            .require("inconsistent Steam skin attribute stride")?;
         let mut at = 28;
         let mut joints = Vec::new();
         let mut weights = Vec::new();
@@ -99,28 +99,27 @@ fn decode(mesh: &mut Mesh, bytes: &[u8], payload: &[u8], palette: &[u16]) -> Res
                 let mut joint = [0; 4];
                 let mut weight = [0.; 4];
                 for i in 0..=extra {
-                    joint[i] = *palette
-                        .get(usize::from(raw[i]))
-                        .context("Steam skin index exceeds palette")?;
+                    joint[i] = *crate::prelude::lookup!(palette[usize::from(raw[i])] => "Steam skin index exceeds palette")?;
                     weight[i] = if i < extra {
                         data.floats::<1>(at + 28 + i * 4)?[0]
                     } else {
                         1. - weight[..i].iter().sum::<f32>()
                     };
-                    ensure!((0. ..=1.).contains(&weight[i]), "invalid Steam skin weight");
+                    (0. ..=1.)
+                        .contains(&weight[i])
+                        .require("invalid Steam skin weight")?;
                 }
                 joints.push(joint);
                 weights.push(weight);
                 at += 28 + extra * 4;
             }
         }
-        ensure!(at == bytes.len(), "unexpected Steam skin data extent");
+        (at == bytes.len()).require("unexpected Steam skin data extent")?;
         mesh.joints = Some(joints);
         mesh.weights = Some(weights);
     } else {
-        requirements!("unsupported Steam rigid vertex header" =>
-            bytes.len() == 20, data.word(12)? == 0, data.word(16)? == 0
-        );
+        (bytes.len() == 20 && data.word(12)? == 0 && data.word(16)? == 0)
+            .require("unsupported Steam rigid vertex header")?;
         stride = 28 + uv_count * 8;
         color_start = attributes + 24;
         payload.slice(attributes, vertices * stride)?;
@@ -159,10 +158,7 @@ fn triangles(indices: impl IntoIterator<Item = u16>, vertices: usize) -> Result<
             count = 0;
             continue;
         }
-        ensure!(
-            usize::from(index) < vertices,
-            "Steam triangle index exceeds vertices"
-        );
+        (usize::from(index) < vertices).require("Steam triangle index exceeds vertices")?;
         if count >= 2 && previous[0] != previous[1] && !previous.contains(&index) {
             let mut triangle = [previous[0], previous[1], index];
             if count % 2 == 1 {

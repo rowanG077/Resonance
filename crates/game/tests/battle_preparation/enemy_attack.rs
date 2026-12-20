@@ -1,16 +1,17 @@
 //! Real-resource encounter coverage for mixed Ghoul, Pumpkin and Phantom groups.
+use super::fire_ball::Volley;
 use super::{
     ColdEncounter, enemy_actor, enter_battle, formation_index, opening_options, step_and_animate,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use resonance_battle::{
-    ActionRequest, Activity, ActorId, BattleInput, ButtonInput, ContactSource, ControlInput, Cue,
-    GuardResult,
+    ActionRequest, Activity, ActorId, BattleInput, ButtonInput, ControlInput, Cue, GuardResult,
 };
-use resonance_content::{battle_effect, diagnostics::Diagnostics, matching_values as cues};
+use resonance_content::{
+    Required, battle_effect, diagnostics::Diagnostics, matching_values as cues,
+};
 use resonance_events::{battle::DefeatPolicy, libc_random};
 use resonance_game::battle::encounter::{PrepareOptions, Prepared};
-use std::collections::BTreeSet;
 
 const SEED: u64 = 0x2345;
 const ENCOUNTER_COMPLETION_BUDGET: u32 = 600;
@@ -82,13 +83,11 @@ fn steam_enemy_casts_prepare_their_named_scenes() -> Result<()> {
             .effects
             .as_deref()
             .context("native scene has no effects")?;
-        ensure!(
-            prepared
-                .effects
-                .iter()
-                .any(|effect| effect.source.document.as_deref() == Some(expected)),
-            "{monster} lacks scene {scene} artwork"
-        );
+        prepared
+            .effects
+            .iter()
+            .any(|effect| effect.source.document.as_deref() == Some(expected))
+            .require_with(|| format!("{monster} lacks scene {scene} artwork"))?;
     }
     Ok(())
 }
@@ -153,15 +152,9 @@ fn prepare(formation: u16, solo_regal: bool) -> Result<Fixture> {
     if solo_regal {
         // Enemy-only Fire Ball must prepare its contact particles and cast palette
         // even when the party has no Fire Ball resource dependency.
-        let common = prepared
-            .effects
-            .iter()
-            .find(|effect| {
-                effect.source.document.as_deref() == Some(battle_effect::document::COMMON)
-            })
-            .context("missing common effect bank")?;
         let tints: battle_effect::Tints = assets.files.json(battle_effect::TINTS_PATH)?;
         let fire = 3;
+        let common = super::stored_spell_art(&prepared.effects, tints.palettes[fire])?;
         let contact = common
             .source
             .program(usize::from(tints.contact_effects[fire]))?;
@@ -171,7 +164,6 @@ fn prepare(formation: u16, solo_regal: bool) -> Result<Fixture> {
         }) {
             assert!(common.members.contains_key(&u16::from(member)));
         }
-        super::assert_stored_spell_art(common, tints.palettes[fire])?;
     }
     Ok(Fixture {
         library: fixture.session.namespace.clone(),
@@ -315,13 +307,7 @@ fn phantom_cast_releases_damaging_projectiles_and_cleans_up() -> Result<()> {
     let (phantom, cast_action) = fixture.phantom_cast.context("missing Phantom cast")?;
     let diagnostics = Diagnostics::new(false);
     fixture.prepared.core.set_diagnostics(diagnostics.clone());
-    let mut parent = None;
-    let mut release = None;
-    let mut admission_tp = None;
-    let mut projectiles = BTreeSet::new();
-    let mut expired = BTreeSet::new();
-    let mut completed = BTreeSet::new();
-    let mut hit = false;
+    let mut volley = Volley::default();
     let mut effect = false;
     let mut sound = false;
     let mut finished = false;
@@ -331,86 +317,31 @@ fn phantom_cast_releases_damaging_projectiles_and_cleans_up() -> Result<()> {
         let input = fixture.guard(update, ready.then_some((phantom, cast_action)));
         requested |= !input.actions.is_empty();
         let frame = fixture.prepared.core.step(input)?;
-        // A release and its first impact may share a frame. Establish each
-        // parent before checking the next generation of cues on that update.
-        if parent.is_none()
-            && matches!(frame.actors[phantom].activity, Activity::Casting { .. })
-            && let Some(action) = cues!(frame.cues, Cue::Started { actor, action, .. }
-                if *actor == phantom => *action)
-            .next()
-        {
-            parent = Some(action);
-            admission_tp = Some(frame.actors[phantom].tp);
-        }
-        for (actor, action) in cues!(frame.cues,
-            Cue::Released { parent: Some(owner), actor, action, .. }
-            if Some(*owner) == parent => (*actor, *action))
-        {
-            assert_eq!(actor, phantom);
-            assert!(release.replace(action).is_none(), "cast released twice");
-            assert!(frame.actors[actor].tp < admission_tp.unwrap());
-        }
-        for projectile in cues!(frame.cues, Cue::ProjectileStarted { projectile, action, .. }
-            if Some(*action) == release => *projectile)
-        {
-            assert!(projectiles.insert(projectile));
-            let shown = frame
-                .projectiles
+        volley.record(&frame, phantom, update, true, Some(&fixture.party));
+        sound |= volley.parent.is_some()
+            && frame
+                .cues
                 .iter()
-                .find(|row| row.id == projectile)
-                .context("emitted Fire Ball is absent")?;
-            assert_eq!(shown.owner, phantom);
-            assert!(fixture.party.contains(&shown.target));
-        }
-        for cue in &frame.cues {
-            match cue {
-                Cue::Hit {
-                    source: ContactSource::Projectile(projectile),
-                    actor,
-                    result,
-                    ..
-                } if projectiles.contains(projectile) => {
-                    assert!(fixture.party.contains(actor));
-                    hit |= result.hp_change < 0;
-                }
-                Cue::Completed { action } => {
-                    completed.insert(*action);
-                }
-                Cue::ProjectileExpired { projectile } if projectiles.contains(projectile) => {
-                    expired.insert(*projectile);
-                }
-                Cue::Sound { actor, .. } if *actor == phantom && parent.is_some() => {
-                    sound = true;
-                }
-                _ => {}
-            }
-        }
+                .any(|cue| matches!(cue, Cue::Sound { actor, .. } if *actor == phantom));
         effect |= crate::effects(&frame).any(|particle| particle.owner == phantom);
-        finished = parent.is_some_and(|id| completed.contains(&id))
-            && release.is_some_and(|id| completed.contains(&id))
-            && projectiles.len() == 3
-            && expired == projectiles
-            && hit
+        finished = volley.parent_done
+            && volley.completed.is_some()
+            && volley.damaging_triple()
+            && volley.expired == volley.projectiles
             && effect
             && sound;
         if finished {
             break;
         }
-        ensure!(
-            fixture
-                .party
-                .iter()
-                .any(|actor| frame.actors[actor].available()),
-            "party defeated before the Phantom spell completed"
-        );
+        fixture
+            .party
+            .iter()
+            .any(|actor| frame.actors[actor].available())
+            .require("party defeated before the Phantom spell completed")?;
     }
     assert!(
         finished,
-        "Phantom did not complete its spell within {SPELL_COMPLETION_BUDGET} updates: parent={parent:?} release={release:?} parent_done={} resident_done={} projectiles={} expired={} hit={hit} effect={effect} sound={sound}, actors(hp,tp,activity,position)={:?}",
-        parent.is_some_and(|id| completed.contains(&id)),
-        release.is_some_and(|id| completed.contains(&id)),
-        projectiles.len(),
-        expired.len(),
+        "Phantom did not complete its spell within {SPELL_COMPLETION_BUDGET} updates: {volley:?} effect={effect} sound={sound}, actors(hp,tp,activity,position)={:?}",
         fixture
             .prepared
             .core
@@ -420,6 +351,11 @@ fn phantom_cast_releases_damaging_projectiles_and_cleans_up() -> Result<()> {
             .map(|actor| (actor.hp, actor.tp, actor.activity, actor.position))
             .collect::<Vec<_>>()
     );
+    // GQSEAF trace fire50-2 (Phantom 50, row 2, combatant 7) occupies
+    // the primary slot from t199 through t289. It first clears at t290.
+    // Compare the lifetime since release, independent of formation and AI.
+    assert_eq!(volley.completed, Some(91), "Phantom Fire Ball");
+    assert_eq!(volley.slot, Some(resonance_battle::SpellSlot::Primary));
     assert!(!diagnostics.has_errors());
     Ok(())
 }

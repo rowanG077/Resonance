@@ -49,7 +49,7 @@ pub(super) fn reflow(body: &str, language: Language, slot: usize) -> Result<Stri
             chars.next_if_eq(&' ');
         }
     }
-    ensure!(chars.next().is_none(), "long Asgard book passage");
+    chars.next().is_none().require("long Asgard book passage")?;
     result.push_str(END);
     Ok(result)
 }
@@ -64,8 +64,7 @@ pub(super) fn finish_reply(body: &str, english: &str) -> Result<String> {
         .rfind("\\f\"")
         .context("missing English closing page")?;
     let closing = &english[page..];
-    requirements!("unexpected Mizuho closing cue" =>
-        !start.contains(", 326))"), closing.contains(", 326))"), closing.ends_with(END)
-    );
+    (!start.contains(", 326))") && closing.contains(", 326))") && closing.ends_with(END))
+        .require("unexpected Mizuho closing cue")?;
     Ok(format!("{start}{closing}"))
 }

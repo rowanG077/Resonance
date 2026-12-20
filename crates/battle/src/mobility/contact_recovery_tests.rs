@@ -1,11 +1,10 @@
 use super::*;
 use crate::Activity::{Hurt, KnockedDown};
-use crate::{ActionId, Cue, HitRule, Power, RecoilKind, RecoilRule};
+use crate::{ActionId, Cue, Ex, HitRule, RecoilKind, RecoilRule};
 
 fn recovery_actor(owner: &mut crate::Actor, mode: Control) {
     owner.control = mode;
-    owner.hp = 500;
-    owner.equipment.max_hp = 500;
+    owner.set_test_hp(500, 500);
     owner.guard.auto_disabled = true;
     owner.reaction.stagger.duration = 40;
     owner.body.collider = Some(crate::Collider::sphere(2.));
@@ -16,11 +15,12 @@ fn recovery_battle(mode: Control) -> Battle {
     let action = prepared.resources.actions.insert(crate::tests::action(90));
     let setup = &mut prepared.resources.actor_setup[0];
     setup.contact_recovery = true;
-    setup.techniques = vec![crate::PreparedTechnique {
-        player_range: [0., 1200.],
-        ai_range: [0., 1200.],
-        ..crate::tests::technique(action, 1)
-    }];
+    setup.techniques = vec![crate::tests::arte(
+        action,
+        1,
+        [0., 1200.],
+        Default::default(),
+    )];
     recovery_actor(&mut prepared.actors[0], mode);
     prepared.finish().unwrap()
 }
@@ -39,7 +39,6 @@ fn hit_recoil(b: &mut Battle, delay: u8, launch: bool) {
     let impulse = [16., if launch { 6. } else { 0. }];
     let rule = HitRule {
         arte: true,
-        power: Power::Fixed(9),
         hitstun: 45,
         stagger: 1,
         knock_down: !launch,
@@ -49,7 +48,7 @@ fn hit_recoil(b: &mut Battle, delay: u8, launch: bool) {
             impulse,
             ..Default::default()
         },
-        ..crate::tests::hit()
+        ..crate::tests::fixed_hit(9)
     };
     incoming_hit(b, ActionId(99), rule);
     let kind = if launch {
@@ -126,7 +125,7 @@ commands! {
             hit_recoil(b, 0, true);
             let hp = b.actors[PLAYER].hp;
             b.actors[PLAYER].reaction.contact_recovery_command = true;
-        } => [b.begin_contact_recovery(PLAYER, true, &mut vec![]), b.activity(PLAYER) => Jumping];
+        } => [b.begin_contact_recovery(PLAYER, true), b.activity(PLAYER) => Jumping];
         {
             let mut rose = false;
             let mut landed = false;
@@ -146,7 +145,7 @@ commands! {
 fn roll_reduces_landing_damage() {
     let [ordinary, rolled] = [false, true].map(|roll| {
         let mut b = recovery_battle(Manual);
-        b.actors[PLAYER].equipment.control_ex.roll = roll;
+        b.actors[PLAYER].equipment.ex.set(Ex::Roll, roll);
         hit_recoil(&mut b, 0, true);
         let hp = b.actors[PLAYER].hp;
         b.until_activity(PLAYER, Idle, 150).unwrap();
@@ -161,10 +160,8 @@ mod launch_tests;
 fn enemy_recovery_battle() -> Battle {
     let mut enemy = actor(Side::Enemy);
     recovery_actor(&mut enemy, Control::Enemy);
-    enemy.movement.direction = [1., 0., 0.];
-    enemy.facing_direction = [1., 0., 0.];
-    let mut attacker = actor(Side::Party);
-    attacker.position = [1000., 0., 0.];
+    enemy.move_and_face([1., 0., 0.]);
+    let attacker = actor(Side::Party).at([1000., 0., 0.]);
     let mut prepared = crate::tests::prepare_actors(vec![enemy, attacker], 1);
     prepared.resources.actor_setup[0].contact_recovery = true;
     prepared.finish().unwrap()
@@ -180,10 +177,8 @@ fn automatic_breakfall_tries_once_on_descent_and_retains_the_decision() {
         (Control::Enemy, 49, true),
         (Control::Enemy, 50, false),
     ] {
-        let mut owner = actor(Side::Enemy);
-        owner.control = control;
-        owner.hp = 50;
-        owner.equipment.max_hp = 100;
+        let mut owner = actor(Side::Enemy).controlled(control);
+        owner.set_test_hp(50, 100);
         owner.reaction.recoil.kind = RecoilKind::Launched;
         owner.position = [1000., 100., 0.];
         owner.movement.vertical = 1.;

@@ -5,15 +5,18 @@ use std::{fs, path::PathBuf};
 pub(crate) fn path(files: &Path, name: &str) -> Result<Option<PathBuf>> {
     let mut path = output::checked(files)?;
     for component in name.split('/') {
-        requirements!("invalid native resource path {name}" =>
-            !component.is_empty(), component != ".", component != "..",
-            !component.contains(char::from(92))
-        );
+        (!component.is_empty()
+            && component != "."
+            && component != ".."
+            && !component.contains(char::from(92)))
+        .require_with(|| format!("invalid native resource path {name}"))?;
         let mut found = None;
         for entry in fs::read_dir(&path)? {
             let entry = entry?;
             if component.eq_ignore_ascii_case(&entry.file_name().to_string_lossy()) {
-                ensure!(found.is_none(), "ambiguous native resource path {name}");
+                found
+                    .is_none()
+                    .require_with(|| format!("ambiguous native resource path {name}"))?;
                 found = Some(output::checked(&entry.path())?);
             }
         }
@@ -22,11 +25,9 @@ pub(crate) fn path(files: &Path, name: &str) -> Result<Option<PathBuf>> {
         };
         path = next;
     }
-    ensure!(
-        fs::metadata(&path)?.is_file(),
-        "native resource is not a file: {}",
-        path.display()
-    );
+    fs::metadata(&path)?
+        .is_file()
+        .require_with(|| format!("native resource is not a file: {}", path.display()))?;
     Ok(Some(path))
 }
 
@@ -41,7 +42,7 @@ pub(crate) fn group_member(bytes: &[u8], index: usize) -> Result<Option<&[u8]>> 
     if size == 0 {
         return Ok(None);
     }
-    ensure!(start >= directory_end, "resource member overlaps directory");
+    (start >= directory_end).require("resource member overlaps directory")?;
     let end = start
         .checked_add(size)
         .context("resource member size overflow")?;
@@ -78,7 +79,9 @@ pub(crate) fn battle_member<'a>(
     if start == 0 {
         return Ok(None);
     }
-    ensure!((directory.end..package.len()).contains(&start), invalid);
+    (directory.end..package.len())
+        .contains(&start)
+        .require(invalid)?;
     let end = next_offset(&package[directory], start, u32::from_be_bytes).unwrap_or(package.len());
     Ok(Some(&package[start..end.min(package.len())]))
 }
@@ -95,7 +98,7 @@ pub(crate) fn member(bytes: &[u8], index: usize, expected: usize) -> Result<Opti
     }
     let end =
         next_offset(&bytes[4..4 + count * 4], start, u32::from_be_bytes).unwrap_or(bytes.len());
-    ensure!(start >= 4 + count * 4, "archive member overlaps directory");
+    (start >= 4 + count * 4).require("archive member overlaps directory")?;
     Ok(Some(
         lookup!(bytes[start..end] => "archive member exceeds file")?,
     ))

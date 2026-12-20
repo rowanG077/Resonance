@@ -3,25 +3,19 @@ mod link;
 
 use super::{Page, Service, editor};
 use crate::authored::{self, Resources};
-use anyhow::{Context, Result, ensure};
-use resonance_content::requirements;
+use crate::prelude::*;
 use resonance_content::{
-    diagnostics::Diagnostics,
     font::{BitmapFont, DialogueArt, Spacing},
-    library::{DESCRIPTOR, Descriptor, GAME, Library, Source, VERSION},
+    library::{DESCRIPTOR, Descriptor, GAME, Source, VERSION},
     menu::MenuArt,
     menu_screen::{self, Key, Screen},
     preparation,
-    prepared::Files,
 };
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, LazyLock},
-};
+use std::sync::LazyLock;
 use symphonia_script::compiler::{ScriptKind, SourceResolver, Target};
 use symphonia_script::{
     Program,
-    authored::{SCREEN_KIND, ScreenInterface, TextReferenceKind, Type},
+    authored::{SCREEN_KIND, ScreenInterface, Type},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,7 +75,7 @@ impl Catalog {
     pub fn stock() -> Result<Arc<Self>> {
         static STOCK: LazyLock<Result<Arc<Catalog>>> = LazyLock::new(|| {
             let library = menu_library(stock_files())?;
-            let sources = preparation::scripts(&mut library.snapshot(), &|| false)?;
+            let sources = preparation::scripts(&mut library.snapshot())?;
             Catalog::from_sources(&library, &sources).map(Arc::new)
         });
         STOCK
@@ -92,11 +86,13 @@ impl Catalog {
 
     pub fn prepare(files: &Files) -> Result<Self> {
         let library = files.library().context("missing menu library")?;
-        require_screens(library)?;
         Self::from_sources(library, &files.script_sources()?)
     }
 
-    fn from_sources(library: &Library, sources: &impl SourceResolver) -> Result<Self> {
+    pub(crate) fn from_sources(library: &Library, sources: &impl SourceResolver) -> Result<Self> {
+        (!library.catalogue::<Screen>()?.is_empty()).require(
+            "no menu screens in this library. Import the game with the current version of Resonance",
+        )?;
         // A headless script fixture can omit UI artwork. If the dialogue
         // document is present its selected font must resolve, including mods.
         let font = if library.contains_key(DialogueArt::PATH) {
@@ -134,9 +130,8 @@ impl Catalog {
                     Target::Program(&natives)
                 };
                 let module = target.compile(name, sources)?;
-                requirements!("expected `script menu;` for {name}" =>
-                    module.kind == ScriptKind::Menu
-                );
+                (module.kind == ScriptKind::Menu)
+                    .require_with(|| format!("expected `script menu;` for {name}"))?;
                 authored::prepare_resources(&module.program, &mut resources)?;
                 let program = Arc::new(module.program);
                 compiled.insert(cache_key, program.clone());
@@ -189,11 +184,11 @@ impl Catalog {
         for (key, screen) in screens.iter() {
             let editor = Page::editor(screen.access).is_some();
             if let Some(access) = Page::required_access(key.as_str()) {
-                requirements!("stock editor {key} requires {access:?} access" =>
-                    screen.access == access
-                );
+                (screen.access == access)
+                    .require_with(|| format!("stock editor {key} requires {access:?} access"))?;
             } else if Page::ENGINE_ROOTS.contains(&key.as_str()) {
-                ensure!(!editor, "engine screen {key} cannot request editor access");
+                (!editor)
+                    .require_with(|| format!("engine screen {key} cannot request editor access"))?;
             } else if screen.access == Service::Script && screen.entries.is_empty() {
                 // Only explicit script callers determine this screen's interface.
                 continue;
@@ -218,6 +213,29 @@ impl Catalog {
         self.screens
             .get(key)
             .with_context(|| format!("unprepared menu screen {key}"))
+    }
+
+    pub(crate) fn event_resources(&self) -> Result<impl Resources + '_> {
+        Ok(ScreenResources {
+            library: self.library.as_ref().context("missing script library")?,
+            font: self.font.as_deref(),
+            spacing: Spacing::Font,
+        })
+    }
+
+    /// Minimal scenes may omit engine menus. A full installation must supply them.
+    pub(crate) fn check_installation(&self, snapshot: &mut Snapshot) -> Result<()> {
+        for &root in Page::ENGINE_ROOTS {
+            self.screens
+                .contains_key(root)
+                .require_with(|| format!("missing engine menu screen {root}"))?;
+        }
+        if let Some(font) = &self.font {
+            snapshot
+                .read(&font.texture, preparation::ASSET_LIMIT)
+                .with_context(|| format!("dialogue font refers to {}", font.texture))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn check_event_links(&self, program: &Program) -> Result<()> {
@@ -254,17 +272,15 @@ impl InstalledScreen {
         expected: Option<&ScreenInterface>,
     ) -> Result<()> {
         let actual = interface(&self.program);
-        ensure!(
-            expected == actual,
-            "screen interface mismatch for {key}: expected {}, installed {}",
-            describe(expected),
-            describe(actual)
-        );
+        (expected == actual).require_with(|| {
+            format!(
+                "screen interface mismatch for {key}: expected {}, installed {}",
+                describe(expected),
+                describe(actual)
+            )
+        })?;
         if caller == Caller::Event {
-            ensure!(
-                self.access != Service::Scene,
-                "screen {key} requires script access or a typed editor request when opened with ui::open"
-            );
+            (self.access != Service::Scene).require_with(|| format!("screen {key} requires script access or a typed editor request when opened with ui::open"))?;
         }
         Ok(())
     }
@@ -279,38 +295,6 @@ fn describe(signature: Option<&ScreenInterface>) -> String {
         || "ui::Screen".to_owned(),
         |ty| format!("ui::Screen<{}, {}>", ty.request.name, ty.result.name),
     )
-}
-
-fn require_screens(library: &Library) -> Result<()> {
-    ensure!(
-        !library.catalogue::<Screen>()?.is_empty(),
-        "no menu screens in this library. Import the game with the current version of Resonance"
-    );
-    Ok(())
-}
-
-/// Check the same composed sources as gameplay, including localized messages
-/// and script patches. This does not start a VM, scene, or graphics device.
-pub fn check(library: &Library) -> Result<()> {
-    require_screens(library)?;
-    let mut snapshot = library.snapshot();
-    menu_screen::capture_images(&mut snapshot, &Diagnostics::new(true), &|| false)?;
-    let sources = preparation::scripts(&mut snapshot, &|| false)?;
-    let catalog = Catalog::from_sources(library, &sources)?;
-    catalog.check_field_links(&sources, &mut snapshot)?;
-    // Only the game checker needs a complete library.
-    for &root in Page::ENGINE_ROOTS {
-        ensure!(
-            catalog.screens.contains_key(root),
-            "missing engine menu screen {root}"
-        );
-    }
-    if let Some(font) = catalog.font {
-        snapshot
-            .read(&font.texture, preparation::ASSET_LIMIT)
-            .with_context(|| format!("dialogue font refers to {}", font.texture))?;
-    }
-    Ok(())
 }
 
 struct ScreenResources<'a> {
@@ -336,34 +320,15 @@ impl Resources for ScreenResources<'_> {
     }
 
     fn substitution(&mut self, ty: Type) -> Result<()> {
-        use TextReferenceKind::*;
-        use resonance_content::{characters, items};
-        let library = self.library;
-        match ty {
-            Type::I32 => self.message("0123456789-")?,
-            Type::TextReference {
-                kind: Character, ..
-            } => {
-                for character in library.catalogue::<characters::Entry>()?.values() {
-                    self.message(&character.name)?;
-                }
-            }
-            Type::TextReference { kind: Item, .. } => {
-                for item in library.catalogue::<items::Entry>()?.values() {
-                    if let Some(name) = item.text["name"].as_str() {
-                        self.message(name)?;
-                    }
-                }
-            }
-            _ => anyhow::bail!("unsupported menu message parameter {ty:?}"),
-        }
-        Ok(())
+        authored::check_substitution(self.library, ty, |text| self.message(text))
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub(super) mod tests {
     use super::*;
+    #[cfg(test)]
+    use crate::check_library as check;
 
     pub(in super::super) fn library(entries: &[(&str, &str)]) -> Result<Library> {
         menu_library(
@@ -387,10 +352,10 @@ pub(super) mod tests {
     }
 
     fn prepare_with(library: &Library, diagnostics: Diagnostics) -> Result<Catalog> {
-        let mut snapshot = library.snapshot();
-        menu_screen::capture_images(&mut snapshot, &Diagnostics::new(true), &|| false)?;
-        preparation::scripts(&mut snapshot, &|| false)?;
-        Catalog::prepare(&Files::from_snapshot(snapshot, || false, diagnostics)?)
+        let mut snapshot = library.prepare(Diagnostics::new(true), &|| false);
+        menu_screen::capture_images(&mut snapshot)?;
+        preparation::scripts(&mut snapshot)?;
+        Catalog::prepare(&Files::from_snapshot(snapshot)?.with_diagnostics(diagnostics))
     }
 
     impl Catalog {

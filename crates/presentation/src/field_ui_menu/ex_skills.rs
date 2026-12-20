@@ -37,7 +37,11 @@ fn max_gem_confirmation_and_preview_crossfade() -> Result<()> {
 
     test_support::press(&mut menu, &[Accept], 0)?;
     assert_eq!(menu.ui.get("menu::ex_state::view.focus", -1), 4);
-    assert_eq!(menu.ex_choices(menu.member().active_gems()[2]).len(), 16);
+    assert_eq!(
+        menu.ex_choices(menu.member().active_training().ex_gems[2])
+            .len(),
+        16
+    );
     for tick in 1..=8 {
         menu.step(Default::default());
         let draw = fixture.paint_at(&menu, tick)?;

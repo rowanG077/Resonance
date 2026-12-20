@@ -1,9 +1,7 @@
 //! Shared mixer settings. Places own selections and optional local acoustics;
 //! the library owns its music and voice volume curves.
 use super::reverb::{Buses, Parameters};
-use crate::{library::Snapshot, preparation::JSON_LIMIT};
-use anyhow::{Context, Result, ensure};
-use std::collections::BTreeMap;
+use crate::prelude::*;
 
 pub const PATH: &str = "audio/mix.jsonc";
 
@@ -62,14 +60,16 @@ impl Mix {
             super::validate_gains(gains).context("battle voices")?;
         }
         for (name, preset) in &self.reverbs {
-            ensure!(!name.is_empty(), "empty reverb name");
+            (!name.is_empty()).require("empty reverb name")?;
             preset
                 .validate()
                 .with_context(|| format!("reverb {name}"))?;
         }
         for buses in [&self.field_reverbs, &self.battle_reverbs] {
             for name in [&buses.auxiliary_a, &buses.auxiliary_b] {
-                ensure!(self.reverbs.contains_key(name), "unknown reverb {name}");
+                self.reverbs
+                    .contains_key(name)
+                    .require_with(|| format!("unknown reverb {name}"))?;
             }
         }
         Ok(())

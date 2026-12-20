@@ -21,7 +21,7 @@ fn reset<const N: usize>(choices: &mut [u8; N], counts: [usize; N], defaults: [u
     }
 }
 
-impl Party {
+impl PartyData {
     pub(super) fn recover_selections(&mut self) {
         self.travel.opened_treasures.retain(|id| *id < 1024);
         self.battle_rules.modifiers &= crate::battle::Rules::SUPPORTED_MODIFIERS;

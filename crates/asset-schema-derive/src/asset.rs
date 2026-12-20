@@ -13,6 +13,7 @@ pub fn expand(args: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let mut sparse = false;
     let mut helpers = TokenStream::new();
     let mut checked = false;
+    let mut defaults = false;
     let mut optional = false;
     let mut selected = Vec::new();
     for arg in Punctuated::<Meta, Token![,]>::parse_terminated.parse2(args)? {
@@ -43,6 +44,8 @@ pub fn expand(args: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             // the field type. Keep serde(with) adapters on the chosen fields.
             policies.push(quote!(default));
             helpers.extend(overrides(&mut definition)?);
+        } else if path.is_ident("defaults") {
+            defaults = true;
         } else if path.is_ident("checked") {
             checked = true;
         } else if path.is_ident("array") {
@@ -57,6 +60,34 @@ pub fn expand(args: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     }
 
     let owner = &definition.ident;
+    if defaults {
+        let Data::Struct(body) = &definition.data else {
+            return Err(syn::Error::new_spanned(owner, "defaults requires a record"));
+        };
+        let (generics, args, bounds) = definition.generics.split_for_impl();
+        let mut fields = TokenStream::new();
+        for field in &body.fields {
+            let Some(name) = &field.ident else {
+                return Err(syn::Error::new_spanned(field, "expected a named field"));
+            };
+            let initial = field.attrs.iter().find(|a| a.path().is_ident("initial"));
+            if let Some(initial) = initial {
+                let value: syn::Expr = initial.parse_args()?;
+                fields.extend(quote!(#name: #value,));
+            } else {
+                let init = crate::attrs(&field.attrs)?
+                    .default
+                    .flatten()
+                    .unwrap_or_else(|| parse_quote!(::core::default::Default::default));
+                fields.extend(quote!(#name: #init(),));
+            }
+        }
+        helpers.extend(quote! {
+            impl #generics ::core::default::Default for #owner #args #bounds {
+                fn default() -> Self { Self { #fields } }
+            }
+        });
+    }
     match &mut definition.data {
         Data::Struct(record) => initial_values(&mut helpers, owner, &mut record.fields)?,
         Data::Enum(sum) => {
@@ -239,6 +270,9 @@ fn initial_values(
             return Err(syn::Error::new_spanned(field, "expected a named setting"));
         };
         let expr: syn::Expr = field.attrs.remove(i).parse_args()?;
+        if field.attrs.iter().any(|a| a.path().is_ident("required")) {
+            continue;
+        }
         let getter = format_ident!("__initial_{}_{}", owner.to_string().to_lowercase(), key);
         let predicate = format_ident!("{}_matches", getter);
         let initial = getter.to_string();

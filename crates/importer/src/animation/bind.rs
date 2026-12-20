@@ -1,5 +1,6 @@
 use super::super::{coordinates, model::Rig};
 use super::*;
+use resonance_content::Required;
 use resonance_content::animation::{Channel, FRAME_HZ, Motion, NodeTrack, Skeleton, Track};
 use std::collections::BTreeMap;
 
@@ -18,8 +19,8 @@ impl Curve {
     fn channel<const N: usize>(&self, values: Vec<[f32; N]>) -> Channel<N> {
         Channel {
             interpolation: self.interpolation,
-            times: map_rows(&self.times, |t| t / SOURCE_HZ),
-            values,
+            times: self.times.iter().map(|t| t / SOURCE_HZ).collect(),
+            values: values.into(),
         }
     }
 }
@@ -61,9 +62,7 @@ impl Animation {
     }
 
     fn bake(&self, source: &Rig, model: &Rig, skeleton: &Skeleton, sparse: bool) -> Result<Motion> {
-        requirements!("Steam animation rig count differs" =>
-            skeleton.bones.len() == model.nodes.len()
-        );
+        (skeleton.bones.len() == model.nodes.len()).require("Steam animation rig count differs")?;
         native!(names = model.joint_names() =>
             skeleton.bones.iter().zip(&names).all(|(bone, name)| bone.name == *name),
             "Steam animation rig names differ");
@@ -76,20 +75,13 @@ impl Animation {
         // Reset each declared channel before selecting curves.
         // Shared sparse playback can retain an outgoing pose, so make those
         // resets explicit standard channels in the cook, including absent bones.
-        fn constant<const N: usize>(value: [f32; N]) -> Option<Channel<N>> {
-            Some(Channel {
-                interpolation: Interpolation::Step,
-                times: vec![0.],
-                values: vec![value],
-            })
-        }
         let mut tracks = map_rows(&model.nodes, |node| {
             let rest = coordinates::transform(node.rest);
             let mut track = NodeTrack::new(rest);
             if !sparse {
-                track.translation = constant(rest.translation);
-                track.rotation = constant(rest.rotation);
-                track.scale = constant(rest.scale);
+                track.translation = Some(Channel::constant(rest.translation));
+                track.rotation = Some(Channel::constant(rest.rotation));
+                track.scale = Some(Channel::constant(rest.scale));
             }
             track
         });
@@ -100,9 +92,7 @@ impl Animation {
             if !declared.contains(&(target.kind, target.binding)) {
                 continue;
             }
-            let &bone = bindings
-                .get(&target.binding)
-                .context("declared animation channel has no skeleton node")?;
+            let &bone = lookup!(bindings[&target.binding] => "declared animation channel has no skeleton node")?;
             let rest = coordinates::transform(source.nodes[bone].rest);
             let node = lookup!(mut tracks[bone] => "missing bound Steam node")?;
             let curve = &self.curves[target.curve];
@@ -121,10 +111,8 @@ impl Animation {
                 0x10014 => {
                     let values = read_rows(&curve.values, |&value| {
                         let delta = glam::Quat::from_array(coordinates::rotation(value));
-                        ensure!(
-                            delta.length_squared() > 1e-12,
-                            "zero Steam animation quaternion"
-                        );
+                        (delta.length_squared() > 1e-12)
+                            .require("zero Steam animation quaternion")?;
                         Ok((glam::Quat::from_array(rest.rotation) * delta.normalize())
                             .normalize()
                             .to_array())
@@ -147,10 +135,7 @@ impl Animation {
                     .into_iter()
                     .enumerate()
                     .filter(|(_, node)| node.channels().any() || node.visibility.is_some()),
-                |(bone, node)| Track {
-                    bone: bone as u16,
-                    nodes: vec![node.into()],
-                },
+                |(bone, node)| Track::single(bone as u16, node),
             ),
         };
         motion.validate(skeleton)?;

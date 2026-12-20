@@ -1,13 +1,11 @@
 //! Party melee techniques with resolved gameplay timelines.
 use crate::battle_action::Command as Op;
+use crate::prelude::*;
 use crate::{
-    battle_action::{ActionHit, ActionPose},
+    battle_action::{ActionHit, ActionPose, AttackOrigin},
     battle_normal::Event,
     battle_voice::Sound,
 };
-use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
-use std::collections::BTreeMap;
 
 /// A pose waits for the full duration of every earlier blend.
 pub fn pose_tick(at: u16, holds: &[(u16, u8)]) -> Result<u16> {
@@ -106,32 +104,23 @@ pub struct Attack<E = Event, V = Sound> {
     pub presentation: Option<Vec<(u16, Presentation)>>,
     #[required]
     pub events: Vec<(u16, E)>,
-    pub shots: Option<Shots>,
+    pub shots: Vec<Salvo>,
+    pub hammer: Option<Hammer>,
     /// Only unconverted source clocks count blend holds against gameplay.
     pub blend_timing: bool,
     pub pose_sequence: Vec<PoseStep>,
     /// This pose waits for the floor at the end of the track. Gravity changes live in events.
     pub finish_pose: Option<ActionPose>,
     pub lucky_alternate: Option<LuckyAlternate>,
-    pub hammer: Option<Hammer>,
     pub steal: Option<Steal<E, V>>,
 }
 
-/// Physical artes on both sides use the same release schedule and hit tables.
+/// Party and enemy actions share the same contact and seal handlers.
 #[symphonia_script::asset(sparse, Default)]
 pub struct Callbacks {
     pub effect: Option<u16>,
     /// Resolve startup and melee contact effects from the selected stored skill.
     pub skill_effects: bool,
-    #[asset_schema(as = "BTreeMap<u8, crate::battle_action::ActionHit>")]
-    #[serde(
-        default,
-        skip_serializing_if = "BTreeMap::is_empty",
-        deserialize_with = "read_slots"
-    )]
-    pub callback_hits: BTreeMap<u8, crate::battle_action::ActionHit>,
-    /// Elapsed releases of projectiles constructed by the action callback.
-    pub launches: Vec<Launch>,
     pub landing: Option<Landing>,
     pub shockwaves: Vec<Shockwave>,
     pub contact_burst: Option<ContactBurst>,
@@ -139,9 +128,21 @@ pub struct Callbacks {
 }
 
 impl Callbacks {
+    /// A secondary contact can supply its own feedback and reaction.
     pub fn hit_rules(&self) -> impl Iterator<Item = &ActionHit> {
-        self.callback_hits
-            .values()
+        let landing = match self.landing.as_ref().map(|row| &row.kind) {
+            Some(LandingKind::Chain { projectile, .. }) => projectile.as_ref(),
+            _ => None,
+        };
+        let shots = match &self.seal {
+            Some(Seal::Stat { pinion, .. }) => pinion.as_slice(),
+            Some(Seal::Cyclone { projectiles, .. }) => projectiles,
+            _ => &[],
+        };
+        landing
+            .into_iter()
+            .chain(shots.iter().map(|(_, shot)| shot))
+            .map(|shot| &shot.hit)
             .chain(self.shockwaves.iter().map(|pulse| &pulse.hit))
             .chain(self.contact_burst.iter().map(|burst| &burst.hit))
     }
@@ -150,48 +151,66 @@ impl Callbacks {
         self.hit_rules().filter_map(|hit| hit.sound.map(Sound::Cue))
     }
 
-    pub(crate) fn validate(
-        &self,
-        path: &str,
-        shots: Option<Shots>,
-        hammer: Option<&Hammer>,
-    ) -> Result<()> {
-        validate_launches(
-            path,
-            &self.launches,
-            shots,
-            hammer.map(|weapon| &weapon.pattern),
-            self.seal,
-            self.contact_burst.is_some(),
-        )
+    /// A seal or burst is timed by its own callback. Shockwaves use the actor's clock.
+    pub fn releases_mut(&mut self) -> impl Iterator<Item = &mut u16> {
+        let bursts = self.contact_burst.iter_mut().map(|burst| &mut burst.at);
+        bursts.chain(self.seal.iter_mut().flat_map(Seal::times_mut))
+    }
+
+    pub fn validate_duration(&self, end: u16) -> Result<()> {
+        let check = |field, i, at| {
+            (at <= end)
+                .require_with(|| format!("{field}[{i}] at tick {at} exceeds final tick {end}"))
+        };
+        if let Some(burst) = &self.contact_burst {
+            check("contact_burst", 0, burst.at)?;
+        }
+        if let Some(mut seal) = self.seal {
+            for (i, &mut at) in seal.times_mut().enumerate() {
+                check("seal", i, at)?;
+            }
+        }
+        for (i, wave) in self.shockwaves.iter().enumerate() {
+            check("shockwaves", i, wave.at)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self, path: &str) -> Result<()> {
+        self.seal
+            .is_none_or(|mut seal| seal.times_mut().is_sorted())
+            .require_with(|| format!("{path}.seal follow-up precedes the first release"))
     }
 }
 
 /// Follow-ups on the same action clock as the martial attack's launches.
-#[symphonia_script::asset(kind, omit_none, Copy)]
+#[symphonia_script::asset(kind, strict, omit_none, Copy)]
 pub enum Seal {
     Stat {
+        at: u16,
         condition: crate::battle_conditions::Condition,
         percent: i16,
         duration: crate::battle_conditions::Duration,
         effect: u16,
         /// Absolute seals skip the luck comparison.
         chance: Option<SealChance>,
-        pinion: Option<CallbackProjectile>,
+        pinion: Option<(u16, CallbackProjectile)>,
     },
     Drain {
+        at: u16,
         vital: crate::battle_conditions::RecoveryKind,
         percent: u8,
         ex_bonus: u16,
     },
     RecoveryDown {
+        at: u16,
         effects: [u16; 2],
         duration: crate::battle_conditions::Duration,
     },
     Cyclone {
         marker: u16,
         capture: CycloneCapture,
-        projectiles: [CallbackProjectile; 2],
+        projectiles: [(u16, CallbackProjectile); 2],
         effects: [u16; 2],
     },
 }
@@ -202,22 +221,25 @@ pub struct SealChance {
     pub luck_divisor: u16,
 }
 
-/// A resident projectile and its hit slot in the track's `callback_hits`.
-#[symphonia_script::asset(Copy)]
-pub struct CallbackProjectile {
-    pub member: u16,
-    pub hit: u8,
+impl Seal {
+    fn times_mut(&mut self) -> impl Iterator<Item = &mut u16> {
+        let (at, next) = match self {
+            Self::Stat { at, pinion, .. } => (at, pinion.as_mut().map(|(next, _)| next)),
+            Self::Cyclone {
+                projectiles: [(at, _), (next, _)],
+                ..
+            } => (at, Some(next)),
+            Self::RecoveryDown { at, .. } | Self::Drain { at, .. } => (at, None),
+        };
+        std::iter::once(at).chain(next)
+    }
 }
 
-impl CallbackProjectile {
-    pub fn hit_rule(self, hits: &BTreeMap<u8, ActionHit>) -> Result<&ActionHit> {
-        hits.get(&self.hit).with_context(|| {
-            format!(
-                "missing callback hit {} for projectile {}",
-                self.hit, self.member
-            )
-        })
-    }
+/// A resident projectile with the hit selected by its release.
+#[symphonia_script::asset(strict, Copy)]
+pub struct CallbackProjectile {
+    pub member: u16,
+    pub hit: ActionHit,
 }
 
 #[symphonia_script::asset(Copy)]
@@ -284,6 +306,12 @@ impl crate::action::TechniqueTrack {
             self.callbacks.landing.map(|landing| landing.kind)
         {
             cues.push(sound);
+        }
+        for salvo in &self.shots {
+            cues.extend(salvo.projectile.hit.sound);
+            if let Fire::Rebound(burst) = salvo.fire {
+                cues.extend(burst.projectile.hit.sound);
+            }
         }
         if let Some(hammer) = &self.hammer {
             cues.push(hammer.impact_sound);
@@ -360,8 +388,9 @@ pub struct ChainDelay {
 
 /// A projectile released at the first connected hit. The impact effect
 /// is independent of the projectile's own birth effect.
-#[symphonia_script::asset(omit_none)]
+#[symphonia_script::asset(strict, omit_none)]
 pub struct ContactBurst {
+    pub at: u16,
     pub hit: crate::battle_action::ActionHit,
     pub effect: Option<u16>,
     pub projectile: BurstProjectile,
@@ -401,106 +430,63 @@ pub enum LandingKind {
     },
 }
 
-#[symphonia_script::asset(sparse(offset, heading, secondary), strict)]
+/// Aimed throws retain the attacker's heading at release.
+#[symphonia_script::asset(sparse(origin, offset, heading), strict, Copy)]
 pub struct Launch {
     pub at: u16,
-    /// Local placement for volleys and secondary rain shots.
+    pub origin: AttackOrigin,
     pub offset: [f32; 3],
-    /// Heading adjustment for volleys and secondary rain shots.
     pub heading: f32,
-    /// Select a timed volley burst or a scattered rain shot.
-    pub secondary: bool,
 }
 
-pub(crate) fn validate_launches(
-    path: &str,
-    launches: &[Launch],
-    shots: Option<Shots>,
-    hammer: Option<&HammerPattern>,
-    seal: Option<Seal>,
-    contact_burst: bool,
-) -> Result<()> {
-    // Seals and contact bursts share the first release. Only volleys,
-    // sweeps and rain consume a variable number of release times.
-    let fixed = match seal {
-        Some(
-            Seal::Stat {
-                pinion: Some(_), ..
-            }
-            | Seal::Cyclone { .. },
-        ) => 2,
-        Some(_) => 1,
-        None => usize::from(contact_burst),
-    };
-    requirements!("{path}: hammer cannot share launches with shots" =>
-        hammer.is_none() || shots.is_none()
-    );
-    if shots.is_some() || matches!(hammer, Some(HammerPattern::Volley { .. })) {
-        ensure!(
-            launches.len() >= fixed.max(1),
-            "{path}.launches needs at least {} release times",
-            fixed.max(1)
-        );
-    } else {
-        let count = if hammer.is_some() { 2 } else { fixed };
-        ensure!(
-            launches.len() == count,
-            "{path}.launches expected {count} release times, got {}",
-            launches.len()
-        );
-    }
-    let secondary = match shots {
-        Some(Shots::Volley { burst, .. }) => burst.is_some_and(|burst| !burst.rebound),
-        Some(Shots::Rain { .. }) => true,
-        Some(Shots::Sweep { .. }) | None => false,
-    };
-    for (index, launch) in launches.iter().enumerate() {
-        requirements! {
-            "{path}.launches[{index}] precedes the previous launch" =>
-                index == 0 || launches[index - 1].at <= launch.at;
-            "{path}.launches[{index}].secondary requires rain or a non-rebound volley burst" =>
-                !launch.secondary || secondary;
-        }
-        if !launch.secondary && !matches!(shots, Some(Shots::Volley { .. })) {
-            requirements! {
-                "{path}.launches[{index}].offset requires a volley or a secondary rain shot" =>
-                    launch.offset == [0.; 3];
-                "{path}.launches[{index}].heading requires a volley or a secondary rain shot" =>
-                    launch.heading == 0.;
-            }
-        }
-    }
-    Ok(())
+/// Bind the hit once per projectile, even when it fires many times.
+#[symphonia_script::asset(strict)]
+pub struct Salvo {
+    pub projectile: CallbackProjectile,
+    pub fire: Fire,
+    pub launches: Vec<Launch>,
 }
 
-/// Resident projectiles for a timed launch track. Hit zero belongs to the
-/// primary shot and hit one to its burst or the scattered rain.
-#[symphonia_script::asset(kind, omit_none, Copy)]
-pub enum Shots {
-    Volley {
-        member: u16,
-        burst: Option<ShotBurst>,
+#[symphonia_script::asset(snake_case, strict, Copy)]
+pub enum Fire {
+    Volley,
+    Rebound(ShotBurst),
+    Burst {
+        effect: u8,
+    },
+    Scatter {
+        position_range: std::num::NonZeroU16,
+        position_step: f32,
+    },
+    Opening {
+        lifetime: u32,
     },
     Sweep {
-        member: u16,
         forward: f32,
         ground: bool,
     },
-    Rain {
-        opening: u16,
-        opening_lifetime: u32,
-        member: u16,
-        position_range: u16,
-        position_step: f32,
-    },
 }
 
-/// A blockable burst released on a secondary launch or on each rebound.
-#[symphonia_script::asset(Copy)]
+impl Salvo {
+    pub(crate) fn validate(&self, path: &str, index: usize) -> Result<()> {
+        let path = || format!("{path}.shots[{index}].launches");
+        (!self.launches.is_empty() && self.launches.is_sorted_by_key(|row| row.at))
+            .require_with(|| format!("{} needs ordered release times", path()))?;
+        if matches!(self.fire, Fire::Opening { .. } | Fire::Sweep { .. })
+            && let Some(i) = self.launches.iter().position(|row| {
+                row.origin != AttackOrigin::ActorRoot || row.offset != [0.; 3] || row.heading != 0.
+            })
+        {
+            anyhow::bail!("{}[{i}] cannot aim an opening or sweep", path());
+        }
+        Ok(())
+    }
+}
+
+#[symphonia_script::asset(strict, Copy)]
 pub struct ShotBurst {
-    pub member: u16,
+    pub projectile: CallbackProjectile,
     pub effect: u8,
-    pub rebound: bool,
 }
 
 /// Roll once before elemental substitution. On success, play the alternate track.
@@ -515,6 +501,7 @@ pub struct LuckyAlternate {
 /// Repeated hammer contacts share one template. Each pattern owns its motion.
 #[symphonia_script::asset(sparse(variants), strict)]
 pub struct Hammer {
+    pub times: Vec<u16>,
     pub pattern: HammerPattern,
     pub member: u16,
     pub fallback: HammerShot,
@@ -558,7 +545,7 @@ pub enum HammerPattern {
     },
     Ring {
         count: u8,
-        jitter_range: u16,
+        jitter_range: std::num::NonZeroU16,
         offset: [f32; 3],
         step: f32,
         radians: f32,
@@ -626,12 +613,11 @@ mod tests {
     #[test]
     fn landing_ring_selects_its_own_callback_hit() -> anyhow::Result<()> {
         use super::{Attack, LandingKind};
-        let mut track: Attack = serde_json::from_value(serde_json::json!({
+        let track: Attack = serde_json::from_value(serde_json::json!({
             "duration":12,"recovery":3,"events":[],
-            "callback_hits":{"1":{"kind":"slash","power":"normal","sound":4},
-                             "3":{"kind":"slash","power":"normal","sound":8}},
             "landing":{"pose":{"clip":"landing"},"settle":3,
-                "kind":{"chain":{"effect":16,"projectile":{"member":7,"hit":3}}}}
+                "kind":{"chain":{"effect":16,"projectile":{"member":7,
+                    "hit":{"kind":"slash","power":"normal","sound":8}}}}}
         }))?;
         let LandingKind::Chain {
             projectile: Some(shot),
@@ -642,10 +628,14 @@ mod tests {
         };
         crate::observe!("landing projectile";
             shot.member => 7;
-            shot.hit_rule(&track.callbacks.callback_hits)?.sound => Some(8);
+            shot.hit.sound => Some(8);
         );
-        track.callbacks.callback_hits.remove(&3);
-        assert!(shot.hit_rule(&track.callbacks.callback_hits).is_err());
+        for invalid in [
+            serde_json::json!({"member":7}),
+            serde_json::json!({"member":7,"hit":3}),
+        ] {
+            crate::check::unreadable::<super::CallbackProjectile>(&invalid);
+        }
         Ok(())
     }
 
@@ -685,8 +675,9 @@ mod tests {
             "events":[[0,{"voice":"audio/sounds/call"}],
                 [0,{"weighted_voice":{"sounds":[null,"audio/sounds/chance"],"first_chance":25}}],
                 [1,{"projectile":{"member":0,"hit":hit(2),"feedback":{"effect":0,"sound":3,"on_guard":false}}}]],
-            "callback_hits":{"0":hit(4),"1":hit(5)},
-            "hammer":{"member":7,
+            "shots":[{"projectile":{"member":1,"hit":hit(4)},"launches":[{"at":0}],
+                "fire":{"rebound":{"projectile":{"member":2,"hit":hit(5)},"effect":2}}}],
+            "hammer":{"member":7,"times":[1,2],
                 "pattern":{"kind":"volley","offset":[0,0,0],"forward":1,"jitter":1},
                 "fallback":{"birth_effect":15,"hit":hit(6)},
                 "variants":[
@@ -706,7 +697,7 @@ mod tests {
                 {"at":1,"hit":hit(12),"offset":[0,20,40],"lifetime":2,"size":90.0},
                 {"at":3,"hit":hit(13),"offset":[0,20,80],"lifetime":1,"size":60.0}
             ],
-            "contact_burst":{"hit":hit(14),"projectile":{"cylinder":{"lifetime":2,"radius":100.0,"height":50.0}},"effect":108}
+            "contact_burst":{"at":1,"hit":hit(14),"projectile":{"cylinder":{"lifetime":2,"radius":100.0,"height":50.0}},"effect":108}
         }))?;
         let feedback: std::collections::BTreeSet<_> = attack.sounds().collect();
         let expected = (2..=9).chain(11..=14).chain([20]).map(Sound::Cue).collect();
@@ -716,7 +707,7 @@ mod tests {
         assert!(!attack.sounds().any(|sound| sound == Sound::Cue(11)));
         attack.hammer.as_mut().unwrap().pattern = HammerPattern::Ring {
             count: 10,
-            jitter_range: 50,
+            jitter_range: 50.try_into()?,
             offset: [0.; 3],
             step: 0.,
             radians: 0.,
@@ -837,9 +828,12 @@ mod authored_tests {
             ),
             (
                 "contact_burst",
-                json!({"hit":hit,"projectile":{"cylinder":{"lifetime":2,"radius":100.0,"height":50.0}},"effect":108}),
+                json!({"at":2,"hit":hit,"projectile":{"cylinder":{"lifetime":2,"radius":100.0,"height":50.0}},"effect":108}),
             ),
-            ("callback_hits", json!({"0": hit})),
+            (
+                "shots",
+                json!([{"projectile":{"member":1,"hit":hit},"fire":"volley","launches":[{"at":4}]}]),
+            ),
         ];
         for (field, value) in recipes {
             let mut native = json!({"duration":20,"recovery":4,"events":[]});
@@ -922,12 +916,12 @@ mod authored_tests {
             library.entry::<crate::characters::Learning>(&Key::new("characters/lloyd")?)?;
         let unison = library.document::<crate::battle_rules::Unison>("battle/unison.jsonc")?;
         crate::observe!("Ghost Wolf";
-            technique.text["name"] => "Ghost Wolf";
+            technique.text.as_ref().unwrap().name => "Ghost Wolf";
             learning[&key] => 260000;
             unison.ingredient(&key).unwrap().0 => &key;
         );
         let mut snapshot = library.snapshot();
-        let captured = action::capture(&mut snapshot, &technique.action, &|| false)?;
+        let captured = action::capture(&mut snapshot, &technique.action)?;
         let action = library.entry(&technique.action)?;
         let action::Execution::Martial(attack) = &action.execution else {
             anyhow::bail!("Ghost Wolf is not a martial action")
@@ -947,8 +941,12 @@ mod authored_tests {
                     && node.transform().matrix() == animation::Transform::default().matrix());
                 glb.buffers().all(|buffer| matches!(buffer.source(), gltf::buffer::Source::Bin));
             );
+            let joints = glb
+                .nodes()
+                .map(|n| n.name().unwrap().to_owned())
+                .collect::<Vec<_>>();
             let motion = animation::NamedMotion::decode(&bytes)?;
-            let bound = motion.bind(&motion.joints, &Default::default())?;
+            let bound = motion.bind(&joints, &Default::default())?;
             assert!(!bound.tracks.is_empty());
             let reference = action.motions[name]
                 .reference
@@ -958,21 +956,20 @@ mod authored_tests {
             let selected = snapshot.resolve(&reference.file)?.motion()?;
             assert_eq!(selected.clip.as_deref(), Some("Reference"));
             assert!(snapshot.contains_key(&reference.file));
-            let skeleton = Skeleton::roots(&motion.joints);
+            let skeleton = Skeleton::roots(&joints);
             let pose = animation::Bank::parse(
                 &snapshot.read(&reference.file, crate::preparation::ASSET_LIMIT)?,
             )?
             .named(selected.clip.as_deref())?
-            .bind(&motion.joints, &Default::default())?;
+            .bind(&joints, &Default::default())?;
             let restored = bound.resolve_reference(&skeleton, &pose, reference.frame)?;
-            let hips = motion
-                .joints
+            let hips = joints
                 .iter()
                 .position(|name| name == "mo6-hips")
                 .context("authored hips missing")?;
             for frame in [0., bound.duration_frames] {
-                let delta = skeleton.sample(&bound, frame)?.local[hips];
-                let actual = skeleton.sample(&restored, frame)?.local[hips];
+                let delta = skeleton.sample_trs(&bound, frame)?[hips];
+                let actual = skeleton.sample_trs(&restored, frame)?[hips];
                 for (restored, offset, base) in [
                     (actual.translation, delta.translation, translation),
                     (actual.scale, delta.scale, scale),
@@ -1017,7 +1014,7 @@ mod authored_tests {
         assert_eq!(pages.len(), imported_artwork.len());
         std::fs::remove_file(fixture.path(&format!("base/{reference_path}")))?;
         expect_failure(
-            action::capture(&mut library.snapshot(), &technique.action, &|| false),
+            action::capture(&mut library.snapshot(), &technique.action),
             &[reference_path],
         );
         for (_, effect) in library.catalogue::<action::Effect>()?.iter() {

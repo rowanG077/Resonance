@@ -1,18 +1,15 @@
 //! Steam stores wrapping but drops the sampling choice. Each scenery layer
 //! and each actor body numbers its textures independently.
-use crate::prelude::*;
+use crate::{corrections::Owner, prelude::*};
 use Filter::*;
-use resonance_content::{
-    ScenePart,
-    field::document::{Model, Scene},
-};
+use resonance_content::{ScenePart, field::document::Scene};
 
-enum Filter {
+pub(crate) enum Filter {
     Nearest(&'static [usize]),
     Mipmaps(&'static [usize]),
 }
 
-fn apply(part: &mut ScenePart, filter: Filter) {
+pub(crate) fn apply(part: &mut ScenePart, filter: Filter) {
     for material in &mut part.materials {
         // A prop may mix sharp decals and smooth textures on one mesh.
         for binding in material.color.iter_mut().chain(&mut material.multiply) {
@@ -75,55 +72,46 @@ pub(crate) fn scene(field: u32, scene: &mut Scene) {
     }
 }
 
-// Named selectors can share a source package. Apply the filters after all
-// copies have been made so an owner's settings cannot leak into its aliases.
-pub(super) fn actors(output: &Path) -> Result<()> {
-    let model = |name: &str, filter| -> Result<()> {
-        let path = format!("models/field/{name}/model.jsonc");
-        let mut actor: Model = read_json(output, &path)?;
-        apply(&mut actor.parts[0], filter);
-        output.save(path, &actor)
-    };
-    let prop = |field: &str, slot: u32, textures| {
-        model(
-            &format!("fields/{field}/unidentified-{slot}"),
-            Nearest(textures),
-        )
-    };
-    model("effects/white-energy-ring", Nearest(&[0]))?;
-    model("effects/yellow-energy-ring", Nearest(&[0]))?;
-    model("fields/thoda-geyser-0008/unidentified-2", Mipmaps(&[0]))?;
-    model("fields/thoda-geyser-0009/unidentified-1", Mipmaps(&[0]))?;
-    prop("tower-of-salvation-0180", 2, &[0])?;
-    prop("triet-ruins-0221", 11, &[0])?;
-    prop("triet-ruins-0221", 12, &[1, 2, 3])?;
-    prop("tower-of-mana-0365", 6, &[0])?;
-    prop("tower-of-mana-0366", 7, &[0])?;
-    prop("tower-of-mana-0369", 11, &[0, 2, 3])?;
-    prop("temple-of-lightning-0475", 6, &[0, 1])?;
-    prop("temple-of-lightning-0475", 7, &[0])?;
-    prop("temple-of-lightning-0475", 14, &[0])?;
-    prop("temple-of-lightning-0476", 3, &[0, 1])?;
-    prop("temple-of-lightning-0476", 6, &[0])?;
-    prop("temple-of-lightning-0477", 10, &[0, 1])?;
-    prop("ymir-forest-0519", 23, &[0])?;
-    prop("ymir-forest-0520", 23, &[0])?;
-    prop("ymir-forest-0521", 17, &[0])?;
+// Consume each required selector as its copy is published. A texture filter
+// belongs to that copy, even when several resources share the same package.
+pub(crate) fn actors() -> BTreeMap<Owner, Filter> {
+    use Owner::{Field, Local};
+    use symphonia_constants::FieldModelId::{WhiteEnergyRing, YellowEnergyRing};
+    let mut actors = BTreeMap::from([
+        (Field(WhiteEnergyRing.raw()), Nearest(&[0])),
+        (Field(YellowEnergyRing.raw()), Nearest(&[0])),
+        (Local(8, 2), Mipmaps(&[0])),
+        (Local(9, 1), Mipmaps(&[0])),
+        (Local(180, 2), Nearest(&[0])),
+        (Local(221, 11), Nearest(&[0])),
+        (Local(221, 12), Nearest(&[1, 2, 3])),
+        (Local(365, 6), Nearest(&[0])),
+        (Local(366, 7), Nearest(&[0])),
+        (Local(369, 11), Nearest(&[0, 2, 3])),
+        (Local(475, 6), Nearest(&[0, 1])),
+        (Local(475, 7), Nearest(&[0])),
+        (Local(475, 14), Nearest(&[0])),
+        (Local(476, 3), Nearest(&[0, 1])),
+        (Local(476, 6), Nearest(&[0])),
+        (Local(477, 10), Nearest(&[0, 1])),
+        (Local(519, 23), Nearest(&[0])),
+        (Local(520, 23), Nearest(&[0])),
+        (Local(521, 17), Nearest(&[0])),
+    ]);
     for slot in 4..=6 {
-        prop("derris-kharlan-0130", slot, &[0])?;
+        actors.insert(Local(130, slot), Nearest(&[0]));
     }
     for id in [362, 363, 365, 366] {
-        prop(&format!("tower-of-mana-{id:04}"), 4, &[0, 1, 2])?;
+        actors.insert(Local(id, 4), Nearest(&[0, 1, 2]));
     }
     for id in 511..=518 {
-        prop(&format!("gaoracchia-forest-{id:04}"), 6, &[0])?;
+        actors.insert(Local(id, 6), Nearest(&[0]));
     }
     for id in 519..=521 {
-        let field = format!("ymir-forest-{id:04}");
         for slot in [1, 2, 3, 4, 5, 6, 20] {
-            prop(&field, slot, &[0])?;
+            actors.insert(Local(id, slot), Nearest(&[0]));
         }
-        prop(&field, 9, &[2, 4])?;
+        actors.insert(Local(id, 9), Nearest(&[2, 4]));
     }
-    Ok(())
+    actors
 }

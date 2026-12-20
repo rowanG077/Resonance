@@ -4,9 +4,9 @@ use resonance_content::{
     movie,
     resources::NativeBindings,
 };
-use resonance_media::{MovieDecoder, MovieEvent, MovieStream, VideoFrame};
+mod common;
+use resonance_media::{MovieStream, VideoFrame};
 use std::{
-    collections::VecDeque,
     fs,
     path::Path,
     thread,
@@ -48,44 +48,34 @@ fn as_pcm(sample: f32) -> i16 {
     (sample * 32768.).round() as i16
 }
 
-fn check(decoder: MovieDecoder, frames: u32, value: u8, track: u8) -> Result<()> {
-    let expected = pcm(frames, decoder.format().sample_rate, value + track);
+fn check(decoder: MovieStream, frames: u32, value: u8, track: u8) -> Result<()> {
+    let expected = pcm(frames, decoder.format.sample_rate, value + track);
     let times = decoder.video_timestamps()?;
     assert_eq!(times.len(), frames as usize);
     let mut count = 0;
     let mut actual = Vec::new();
-    let start = Instant::now();
-    loop {
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "movie decoder stalled"
-        );
-        match decoder.try_next()? {
-            Some(MovieEvent::Video(frame)) => {
-                expect_frame(&frame, count);
-                assert_eq!(frame.rgba.len(), (frame.width * frame.height * 4) as usize);
-                assert_eq!(frame.timestamp, times[count as usize]);
-                // Luma increases in display order, including reordered B pictures.
-                // Fixed Cb/Cr of 144/112 also exercises clipping of the red channel.
-                let luma = f32::from(value + count as u8 - 16) * 1.164;
-                let rgb = [luma - 25.54, luma + 6.74, luma + 32.27].map(|v| v.round() as u8);
-                for pixel in frame.rgba.as_chunks::<4>().0 {
-                    assert_eq!(pixel[3], 255);
-                    assert!(
-                        pixel.iter().zip(rgb).all(|(&a, b)| a.abs_diff(b) <= 1),
-                        "{pixel:?} vs {rgb:?}"
-                    );
-                }
-                count += 1;
+    common::inspect(
+        &decoder,
+        Duration::from_secs(10),
+        |frame| {
+            expect_frame(&frame, count);
+            assert_eq!(frame.rgba.len(), (frame.width * frame.height * 4) as usize);
+            assert_eq!(frame.timestamp, times[count as usize]);
+            // Luma increases in display order, including reordered B pictures.
+            // Fixed Cb/Cr of 144/112 also exercises clipping of the red channel.
+            let luma = f32::from(value + count as u8 - 16) * 1.164;
+            let rgb = [luma - 25.54, luma + 6.74, luma + 32.27].map(|v| v.round() as u8);
+            for pixel in frame.rgba.as_chunks::<4>().0 {
+                assert_eq!(pixel[3], 255);
+                assert!(
+                    pixel.iter().zip(rgb).all(|(&a, b)| a.abs_diff(b) <= 1),
+                    "{pixel:?} vs {rgb:?}"
+                );
             }
-            Some(MovieEvent::Audio(chunk)) => {
-                assert_eq!(chunk.start_frame, actual.len() as u64 / 2);
-                actual.extend(chunk.samples.into_iter().map(as_pcm));
-            }
-            Some(MovieEvent::End) => break,
-            None => thread::sleep(Duration::from_millis(1)),
-        }
-    }
+            count += 1;
+        },
+        |sample| actual.extend(sample.map(as_pcm)),
+    )?;
     assert_eq!(count, frames);
     assert_eq!(actual, expected);
     Ok(())
@@ -129,22 +119,21 @@ fn named_movie_replacements_mods_and_retained_handles_use_current_media() -> Res
         fs::rename(&path, path.with_extension("previous"))?;
         fs::write(path, data)?;
     }
-    let decoder = MovieDecoder::from_source(selected.stream, selected.audio)?;
-    let format = decoder.format();
+    let decoder = MovieStream::from_source(selected.stream, selected.audio, None)?;
+    let format = decoder.format;
     assert_eq!(
         (format.width, format.sample_rate, format.audio_frames),
         (16, 32000, 61440)
     );
     check(decoder, 48, 23, 0)?;
-    let decoder = MovieDecoder::load(&mut library.snapshot(), alias)?;
+    let decoder = common::load(&library, alias)?;
     assert_eq!(
-        (decoder.format().width, decoder.format().sample_rate),
+        (decoder.format.width, decoder.format.sample_rate),
         (32, 48000)
     );
     check(decoder, 2, 71, 0)?;
-    let alternate = |lib: &Library, key: &movie::Key, track| {
-        check(MovieDecoder::load(&mut lib.snapshot(), key)?, 2, 71, track)
-    };
+    let alternate =
+        |lib: &Library, key: &movie::Key, track| check(common::load(lib, key)?, 2, 71, track);
     let path = "localization/japanese/movies/opening/audio.flac";
     write(root, path, include_bytes!("data/japanese.flac"))?;
     let undubbed = Library::open_with_languages(root, &[], "english", "japanese")?;
@@ -183,7 +172,7 @@ fn named_movie_replacements_mods_and_retained_handles_use_current_media() -> Res
     ] {
         fs::rename(modified.join(name), modified.join(moved))?;
     }
-    let decoder = MovieDecoder::from_source(selected.stream, selected.audio)?;
+    let decoder = MovieStream::from_source(selected.stream, selected.audio, None)?;
     check(decoder, 1, 199, 0)?;
     alternate(&library, opening, 0)?;
     let invalid = movie::Definition {
@@ -191,10 +180,10 @@ fn named_movie_replacements_mods_and_retained_handles_use_current_media() -> Res
         ..definition
     };
     write(root, &entry, &serde_json::to_vec(&invalid)?)?;
-    let retained = MovieDecoder::load(&mut library.snapshot(), opening)?;
-    assert_eq!(retained.format().width, 32);
+    let retained = common::load(&library, opening)?;
+    assert_eq!(retained.format.width, 32);
     let reopened = Library::open(root, &[])?;
-    assert!(MovieDecoder::load(&mut reopened.snapshot(), opening).is_err());
+    assert!(common::load(&reopened, opening).is_err());
     Ok(())
 }
 
@@ -209,16 +198,11 @@ fn rejects_mismatched_durations_and_truncated_soundtracks() -> Result<()> {
     truncated[25] += 1;
     for bytes in [SHORT_AUDIO, &truncated] {
         fs::write(&audio, bytes)?;
-        let decoder = MovieDecoder::open(&video, &audio)?;
-        let started = Instant::now();
-        while let Ok(event) = decoder.try_next() {
-            assert!(started.elapsed() < Duration::from_secs(5));
-            match event {
-                Some(MovieEvent::End) => panic!("accepted an inconsistent soundtrack"),
-                None => thread::sleep(Duration::from_millis(1)),
-                _ => {}
-            }
-        }
+        let decoder = MovieStream::open(&video, &audio, None)?;
+        assert!(
+            common::inspect(&decoder, Duration::from_secs(5), |_| {}, |_| {}).is_err(),
+            "accepted an inconsistent soundtrack"
+        );
     }
     Ok(())
 }
@@ -227,8 +211,7 @@ fn rejects_mismatched_durations_and_truncated_soundtracks() -> Result<()> {
 fn full_video_queues_do_not_block_audio_or_discard_future_frames() -> Result<()> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/motion.m1v");
     let expected = pcm(48, 32000, 23);
-    let decoder = MovieDecoder::open(&path, &path.with_extension("flac"))?;
-    let stream = MovieStream::start(decoder, VecDeque::new(), 32000)?;
+    let stream = MovieStream::open(&path, &path.with_extension("flac"), Some(32000))?;
     let pcm = stream.audio();
     let mut source = pcm.source(false, 1.);
     let mut actual = Vec::new();

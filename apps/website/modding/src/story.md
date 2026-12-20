@@ -92,8 +92,7 @@ use assets::Field;
 pub fn patch(original: Field) -> Field {
     let mut field = original;
     field.entry = Some(Field::EntryTask {
-        module: "orchard::delivery",
-        task: "start",
+        task: "orchard::delivery::start",
         arguments: [],
         on: Field::EntryWhen::Arrival,
     });
@@ -102,7 +101,7 @@ pub fn patch(original: Field) -> Field {
 ```
 
 Copy it to `workshop/cache/fields/ossa-trail-0351/field.patch.sym`. In
-that copy change `task: "start"` to `task: "finish"`. Notice how
+that copy change `orchard::delivery::start` to `orchard::delivery::finish`. Notice how
 `scripts/orchard/delivery.sym` becomes `orchard::delivery` relative to the
 script root. Both bindings point at the same module.
 

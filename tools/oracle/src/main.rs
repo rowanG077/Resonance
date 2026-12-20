@@ -5,10 +5,10 @@ mod dialogue;
 mod inventory_fixture;
 mod pair;
 mod video;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use image::{Rgb, RgbImage};
-use resonance_content::requirements;
+use resonance_content::Required;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -79,7 +79,7 @@ commands! {
     /// Decode an observer's JSONC input with the production duplicate-key checks.
     DecodeJson { path: PathBuf } => {
         use resonance_content::library::{DESCRIPTOR, Descriptor, decode};
-        ensure!(fs::symlink_metadata(&path)?.file_type().is_file(), "observer input must be a regular file");
+        fs::symlink_metadata(&path)?.file_type().is_file().require("observer input must be a regular file")?;
         let bytes = fs::read(&path)?;
         if path.file_name().is_some_and(|name| name == DESCRIPTOR) {
             decode::<Descriptor>(&bytes)?.validate()?;
@@ -120,8 +120,7 @@ commands! {
         write_output(&files.output, serde_json::to_vec_pretty(&report)?)?;
         println!("Matched {} of {} source frames; see {} for silent insertions and continuous-match status",
             report.matched_source_frames, window.frames, files.output.display());
-        ensure!(report.matched_source_frames == window.frames, "non-silent content difference remains");
-        Ok(())
+        (report.matched_source_frames == window.frames).require("non-silent content difference remains")
     };
     /// Compare explicit PCM windows offline; never opens an audio output device.
     CompareAudio {
@@ -132,8 +131,7 @@ commands! {
     } => {
         let report = audio::compare(&files.reference, &files.actual, reference_baseline.as_deref(), &window)?;
         write_report(&files.output, &report)?;
-        ensure!(report.passed, "audio comparison failed; see {}", files.output.display());
-        Ok(())
+        report.passed.require_with(|| format!("audio comparison failed; see {}", files.output.display()))
     };
     /// Generate a GameCube DTM from an explicit sequence of controller polls.
     Dtm {
@@ -167,8 +165,7 @@ commands! {
             &files.reference, &files.actual, tolerance, max_changed_fraction,
         )?;
         let passed = images.compare(&files.output, region, &[])?;
-        ensure!(passed, "oracle comparison failed; see {}", files.output.join("comparison.json").display());
-        Ok(())
+        passed.require_with(|| format!("oracle comparison failed; see {}", files.output.join("comparison.json").display()))
     };
 }
 
@@ -257,25 +254,27 @@ fn encode_dtm(case: &ReplayCase) -> Result<Vec<u8>> {
 }
 
 fn append_dtm(case: &ReplayCase, prefix: &[u8], start_poll: u32) -> Result<Vec<u8>> {
-    requirements!("checkpoint replay must be a GQSEAF GameCube DTM with only controller 1" =>
-        prefix.len() >= 256, &prefix[..10] == b"DTM\x1aGQSEAF", prefix[10] == 0, prefix[11] == 1
-    );
+    (prefix.len() >= 256
+        && &prefix[..10] == b"DTM\x1aGQSEAF"
+        && prefix[10] == 0
+        && prefix[11] == 1)
+        .require("checkpoint replay must be a GQSEAF GameCube DTM with only controller 1")?;
     let count = start_poll
         .checked_add(case.polls)
         .context("poll count overflow")?;
-    ensure!(count <= 1_000_000, "combined replay exceeds 1000000 polls");
+    (count <= 1_000_000).require("combined replay exceeds 1000000 polls")?;
     let end = 256 + start_poll as usize * 8;
-    requirements!("checkpoint exceeds recorded input history" => end <= prefix.len());
+    (end <= prefix.len()).require("checkpoint exceeds recorded input history")?;
     let mut bytes = prefix[..end].to_vec();
     bytes[12] = 1;
     write_polls(case, bytes, count)
 }
 
 fn write_polls(case: &ReplayCase, mut bytes: Vec<u8>, count: u32) -> Result<Vec<u8>> {
-    requirements! {
-        "only GQSEAF is supported by this oracle profile" => case.game_id == "GQSEAF";
-        "poll count must be 1..=1000000" => (1..=1_000_000).contains(&case.polls);
-    }
+    (case.game_id == "GQSEAF").require("only GQSEAF is supported by this oracle profile")?;
+    (1..=1_000_000)
+        .contains(&case.polls)
+        .require("poll count must be 1..=1000000")?;
     for offset in [13, 21] {
         bytes[offset..offset + 8].copy_from_slice(&u64::from(count).to_le_bytes());
     }
@@ -291,7 +290,7 @@ fn write_polls(case: &ReplayCase, mut bytes: Vec<u8>, count: u32) -> Result<Vec<
             .poll
             .checked_add(input.duration)
             .context("input range overflow")?;
-        requirements!("input exceeds replay" => input.duration > 0, end <= case.polls);
+        (input.duration > 0 && end <= case.polls).require("input exceeds replay")?;
         let bits = input
             .buttons
             .iter()
@@ -323,22 +322,16 @@ struct Images {
 
 impl Images {
     fn open(reference: &Path, actual: &Path, tolerance: u8, limit: f64) -> Result<Self> {
-        ensure!(
-            (0.0..=1.0).contains(&limit),
-            "changed fraction must be 0..=1"
-        );
+        (0.0..=1.0)
+            .contains(&limit)
+            .require("changed fraction must be 0..=1")?;
         let read = |path| -> Result<_> {
             let bytes = fs::read(path)?;
             Ok((sha256(&bytes), image::load_from_memory(&bytes)?.into_rgb8()))
         };
         let (reference_sha256, mut errors) = read(reference)?;
         let (actual_sha256, actual) = read(actual)?;
-        ensure!(
-            errors.dimensions() == actual.dimensions(),
-            "image dimensions differ: reference {:?}, actual {:?}; use the same capture profile",
-            errors.dimensions(),
-            actual.dimensions()
-        );
+        (errors.dimensions() == actual.dimensions()).require_with(|| format!("image dimensions differ: reference {:?}, actual {:?}; use the same capture profile", errors.dimensions(), actual.dimensions()))?;
         for (r, a) in errors.iter_mut().zip(actual.iter()) {
             *r = r.abs_diff(*a);
         }
@@ -365,12 +358,14 @@ impl Images {
                 && x.checked_add(w).is_some_and(|right| right <= width)
                 && y.checked_add(h).is_some_and(|bottom| bottom <= height)
         };
-        requirements! {
-            "excluded regions must be nonempty and inside both images" =>
-                excluded_regions.iter().copied().all(inside_image);
-            "comparison region must be nonempty and inside both images" =>
-                region.is_none_or(inside_image);
-        }
+        excluded_regions
+            .iter()
+            .copied()
+            .all(inside_image)
+            .require("excluded regions must be nonempty and inside both images")?;
+        region
+            .is_none_or(inside_image)
+            .require("comparison region must be nonempty and inside both images")?;
         let [origin_x, origin_y, w, h] = region.unwrap_or([0, 0, width, height]);
         let mut difference = RgbImage::new(w, h);
         let (mut changed, mut pixels, mut total, mut squared, mut maximum) =
@@ -393,7 +388,7 @@ impl Images {
                 maximum = maximum.max(error);
             }
         }
-        ensure!(pixels > 0, "exclusions leave no pixels to compare");
+        (pixels > 0).require("exclusions leave no pixels to compare")?;
         let fraction = changed as f64 / pixels as f64;
         let passed = fraction <= self.limit;
         let channels = (pixels * 3) as f64;

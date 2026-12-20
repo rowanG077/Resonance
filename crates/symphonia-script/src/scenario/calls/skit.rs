@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     NativeCall, Op,
-    message::{Expression, Message, Token},
+    message::{Message, Token},
     scenario,
     semantics::NativeProcedure,
 };
@@ -17,20 +17,6 @@ pub(super) struct Effects {
     pub calls: BTreeMap<u32, Writes>,
     subroutines: BTreeMap<u32, Option<Writes>>,
     pub entries: BTreeMap<u32, Memory>,
-}
-fn pure(expression: &Expression) -> bool {
-    match expression {
-        Expression::Constant(_) | Expression::State { .. } => true,
-        Expression::Calculate {
-            operator,
-            arguments,
-        } => {
-            crate::semantics::calculator(*operator).is_some_and(|spec| !spec.writes_reference)
-                && arguments.iter().all(pure)
-        }
-        // Even a read-only host query writes the VM return cache.
-        Expression::Call { .. } => false,
-    }
 }
 fn message_effect(op: u8, args: &[Option<i32>], messages: &[Message]) -> Option<Writes> {
     let positions: &[usize] = match op {
@@ -48,7 +34,7 @@ fn message_effect(op: u8, args: &[Option<i32>], messages: &[Message]) -> Option<
                 .and_then(|id| messages.get(id))
                 .is_some_and(|message| {
                     message.tokens.iter().all(|token| match token {
-                        Token::Control { expression, .. } => pure(expression),
+                        Token::Control { expression, .. } => expression.pure(),
                         _ => true,
                     })
                 })
@@ -57,11 +43,7 @@ fn message_effect(op: u8, args: &[Option<i32>], messages: &[Message]) -> Option<
 }
 
 impl Effects {
-    pub fn read(
-        analysis: &scenario::Analysis,
-        messages: &[Message],
-        blocks: &scenario::Blocks,
-    ) -> Result<Self, Error> {
+    pub fn read(analysis: &scenario::Analysis, messages: &[Message]) -> Result<Self, Error> {
         // No inferred memory value can establish a child target or message index.
         // Only the existing value/argument evaluator and literal expression copies do.
         let mut calls = BTreeMap::new();
@@ -69,11 +51,12 @@ impl Effects {
         let mut yields = Vec::new();
         let mut helpers = Vec::new();
         let mut state = Expressions::default();
-        let mut end = 0;
-        for (&pc, instruction) in analysis.instructions.iter() {
-            if let Some(block) = blocks.get(&pc) {
+        let mut active = false;
+        for instruction in analysis.instructions() {
+            let pc = instruction.pc;
+            if analysis.is_head(pc) {
                 state = Expressions::default();
-                end = block.instructions.last().unwrap().end_pc();
+                active = true;
             }
             // Retained instructions outside the executable blocks still count
             // as potential effects, with no established argument stack.
@@ -84,7 +67,7 @@ impl Effects {
             }
             if let Op::Native(opcode) = op {
                 let args = NativeProcedure::get(opcode)
-                    .filter(|_| pc < end)
+                    .filter(|_| active)
                     .and_then(|signature| state.arguments(signature.arguments.len()));
                 if let Some(writes) = args
                     .as_deref()
@@ -114,8 +97,10 @@ impl Effects {
                     );
                 }
             }
-            if pc < end {
+            if active {
                 state.step(op);
+                active = instruction.falls_through()
+                    && analysis.instruction(instruction.end_pc()).is_some();
             }
         }
         let summarize = |entry: u32| -> Option<Writes> {
@@ -126,10 +111,10 @@ impl Effects {
                 if !visited.insert(entry) {
                     continue;
                 }
-                let block = blocks.get(&entry)?;
-                pending.extend(&block.successors);
+                let mut last = None;
                 let mut state = Expressions::default();
-                for i in &block.instructions {
+                for i in analysis.block(entry) {
+                    last = Some(i);
                     let pc = i.pc;
                     // Address proofs cannot depend on values another task may change.
                     state.forget(None);
@@ -152,6 +137,7 @@ impl Effects {
                     };
                     state.step_with_effects(op, effect);
                 }
+                pending.extend(analysis.block_exits(last?));
                 writes.extend(state.writes()?);
             }
             Some(writes)
@@ -188,15 +174,14 @@ impl Effects {
             subroutines,
             entries: BTreeMap::new(),
         };
-        result.entries =
-            scenario::BasicBlock::memory_entries(blocks, &analysis.roots, |block, memory| {
-                let mut state = Expressions::with_memory(memory);
-                for i in &block.instructions {
-                    let pc = i.pc;
-                    result.step(&mut state, i.executable(), pc);
-                }
-                state.into_memory()
-            });
+        result.entries = analysis.memory_entries(|block, memory| {
+            let mut state = Expressions::with_memory(memory);
+            for i in block {
+                let pc = i.pc;
+                result.step(&mut state, i.executable(), pc);
+            }
+            state.into_memory()
+        });
         Ok(result)
     }
 

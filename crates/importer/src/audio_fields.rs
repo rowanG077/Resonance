@@ -1,60 +1,12 @@
 //! Bind a field's editable scenario to named music, effects, speech and movies.
 use crate::prelude::*;
-use crate::{
-    field_core::Field,
-    script::{Media, Script},
-};
+use crate::{field_core::Field, script::Media};
 use resonance_content::{
     field_audio::{FOOTSTEP_EFFECTS, ServiceCue, document as audio},
-    movie, music,
+    movie,
     resources::Key,
-    sound, startup,
+    startup,
 };
-use symphonia_constants::{CasinoCue, SessionCommand};
-use symphonia_script::{NativeCall, scenario};
-
-/// Keep selectors until the recording and movie bindings are available.
-pub(crate) struct Selectors {
-    audio: Media,
-    movies: Vec<Option<i32>>,
-    dynamic_voice_call: bool,
-}
-
-impl Selectors {
-    pub(crate) fn read(script: &Script) -> Result<Self> {
-        // Field PlayVoice ignores selectors without an archive in the high
-        // word. Dialogue controls can select any voice, including a bare ID.
-        let mut audio = script.media()?;
-        let dynamic_voice_call = audio.voices.contains(&None);
-        audio
-            .voices
-            .retain(|voice| voice.is_some_and(|id| id >= 1 << 16));
-        audio.voices.extend(&script.voices);
-        let mut movies = map_rows(
-            script.known(NativeCall::PlayMovieBlocking)?.into_values(),
-            |args| args[0],
-        );
-        let sessions =
-            scenario::calls::decoded_arguments(&script.analysis, NativeCall::ConfigureSession)?;
-        for args in sessions.into_values() {
-            if args[0].is_none_or(|command| command == SessionCommand::ReplayMovie.raw()) {
-                movies.push(args[1]);
-            }
-            if args[0].is_none_or(|command| command == SessionCommand::Casino.raw()) {
-                audio.effects.extend(
-                    CasinoCue::ALL
-                        .iter()
-                        .filter_map(|cue| u32::try_from(cue.raw()).ok()),
-                );
-            }
-        }
-        Ok(Self {
-            audio,
-            movies,
-            dynamic_voice_call,
-        })
-    }
-}
 
 /// Resolve native selectors against the staged bindings directly. A dynamic
 /// call includes every recording but does not excuse later invalid selectors.
@@ -88,59 +40,56 @@ pub(crate) fn services() -> impl Iterator<Item = u32> {
         .chain(ServiceCue::ALL.iter().map(|cue| *cue as u32))
 }
 
-pub(crate) struct Recordings {
-    pub music: NativeBindings<music::Definition>,
-    pub effects: NativeBindings<sound::Definition>,
-    pub speech: NativeBindings<sound::Definition>,
+/// Publish once after scripts and the ending have added their selectors.
+pub(crate) fn publish(library: &Path, banks: &AudioBindings) -> Result<()> {
+    library.save(audio::MUSIC, &banks.music)?;
+    library.save(audio::SPEECH, &banks.voices)?;
+    library.save(audio::EFFECTS, &banks.sounds)
 }
 
-impl Recordings {
-    /// Bind out-of-range selectors before expanding dynamic choices, so
-    /// silence aliases are independent of the order of scenes within a pass.
-    pub fn read(
-        source: &Source,
-        library: &Path,
-        requested: impl IntoIterator<Item = u32>,
-    ) -> Result<Self> {
-        Ok(Self {
-            music: library.load(audio::MUSIC)?,
-            speech: library.load(audio::SPEECH)?,
-            effects: crate::audio_effects::bind_unused(source, library, requested)?,
-        })
-    }
-
-    pub fn scene(&self, media: Media, field: Option<u32>) -> Result<audio::Definition> {
-        let context = |role, error: anyhow::Error| match field {
-            Some(id) => error.context(format!("field {id} {role}")),
-            None => error,
-        };
-        let music = select(media.music, &self.music).map_err(|e| context("music", e))?;
-        let speech = select(media.voices, &self.speech).map_err(|e| context("speech", e))?;
-        let effects = if media.dynamic_effects {
-            self.effects.iter().map(|(_, key)| key.clone()).collect()
-        } else {
-            read_table(media.effects, |id| self.effects.target(id).cloned())?
-        };
-        Ok(audio::Definition {
-            music,
-            speech,
-            effects,
-            ..Default::default()
-        })
-    }
+/// World and battle event scripts request their own effects before expanding a dynamic call.
+pub(crate) fn scripted(
+    job: Import<'_>,
+    banks: &mut AudioBindings,
+    media: Media,
+) -> Result<audio::Definition> {
+    crate::audio_effects::bind_unused(job, &mut banks.sounds, &media.effects)?;
+    scene(banks, media, None)
 }
 
-pub(crate) fn cook(source: &Source, library: &Path, fields: Vec<Field>) -> Result<()> {
-    let movies: NativeBindings<movie::Definition> = library.load(movie::BINDINGS)?;
-    let title: startup::Definition = library.load(startup::PATH)?;
-    let requested = fields
-        .iter()
-        .flat_map(|field| field.media.audio.effects.iter().copied());
-    let banks = Recordings::read(source, library, services().chain(requested))?;
+fn scene(banks: &AudioBindings, media: Media, field: Option<u32>) -> Result<audio::Definition> {
+    let context = |role, error: anyhow::Error| match field {
+        Some(id) => error.context(format!("field {id} {role}")),
+        None => error,
+    };
+    let music = select(media.music, &banks.music).map_err(|e| context("music", e))?;
+    let speech = select(media.voices, &banks.voices).map_err(|e| context("speech", e))?;
+    let effects = if media.dynamic_effects {
+        banks.sounds.iter().map(|(_, key)| key.clone()).collect()
+    } else {
+        read_table(media.effects, |id| banks.sounds.target(id).cloned())?
+    };
+    Ok(audio::Definition {
+        music,
+        speech,
+        effects,
+        ..Default::default()
+    })
+}
+
+pub(crate) fn cook(job: Import<'_>, fields: Vec<Field>, banks: &mut AudioBindings) -> Result<()> {
+    let movies: NativeBindings<movie::Definition> = job.output.load(movie::BINDINGS)?;
+    let title: startup::Definition = job.output.load(startup::PATH)?;
+    let mut requested = BTreeSet::from_iter(services());
+    for field in &fields {
+        requested.extend(&field.selectors.audio.effects);
+    }
+    // Resolve every selector before expanding dynamic choices, independent of field order.
+    crate::audio_effects::bind_unused(job, &mut banks.sounds, &requested)?;
     for Field {
         id,
         key,
-        mut media,
+        selectors: mut media,
         definition: mut field,
         ..
     } in fields
@@ -156,11 +105,11 @@ pub(crate) fn cook(source: &Source, library: &Path, fields: Vec<Field>) -> Resul
             field.battle_music = Some(banks.music.target(92)?.clone());
         }
         media.audio.effects.extend(services());
-        let mut selected = banks.scene(media.audio, Some(id))?;
+        let mut selected = scene(banks, media.audio, Some(id))?;
         if media.dynamic_voice_call {
             selected.speech.extend(
                 banks
-                    .speech
+                    .voices
                     .iter()
                     .filter(|(id, _)| *id >= 1 << 16)
                     .map(|(_, key)| key.clone()),
@@ -168,7 +117,7 @@ pub(crate) fn cook(source: &Source, library: &Path, fields: Vec<Field>) -> Resul
         }
         selected.reverbs = field.audio.reverbs;
         field.audio = selected;
-        library.publish(&key, &field)?;
+        job.output.publish(&key, &field)?;
     }
     Ok(())
 }

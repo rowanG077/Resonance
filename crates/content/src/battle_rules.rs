@@ -1,14 +1,11 @@
 //! Editable shared battle rules. Source provenance stays with the importer;
 //! gameplay IDs are translated to named owners during preparation.
+use crate::prelude::*;
 use crate::{
     battle_defense_system as defense, battle_profile as profile, battle_projectile as projectile,
-    battle_recoil as recoil, battle_unison as unison_runtime,
-    library::{Library, Snapshot},
-    preparation::JSON_LIMIT,
-    prepared::Files,
+    battle_recoil as recoil, battle_unison as unison_runtime, prepared::Files,
 };
-use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, sync::Arc};
+use crate::{library::Documents, media::Reader};
 
 pub const PARTY: &str = "battle/party/rules.jsonc";
 pub const ENEMY_AI: &str = "battle/enemy-ai.jsonc";
@@ -25,18 +22,17 @@ pub use party::{
     MartialTrigger, Normal, Party, ProfileKey, SpecialGuard, Strategy,
 };
 
-fn read_party(
-    namespace: &Library,
-    mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
-) -> Result<profile::Table> {
-    let common = rule(namespace, &mut read, PARTY)?;
+pub fn party(mut reader: impl Reader) -> Result<profile::Table> {
+    let namespace = reader.metadata()?;
+    reader.read_file(PARTY, JSON_LIMIT)?;
+    let common = namespace.document_arc(PARTY)?;
     let mut members = BTreeMap::new();
     for (owner, character) in namespace.catalogue::<crate::characters::Entry>()?.iter() {
         if let Some(key) = &character.battle {
-            read(&key.entry_path())?;
+            reader.read_file(&key.entry_path(), JSON_LIMIT)?;
             members.insert(
                 owner.clone(),
-                namespace.catalogue::<Character>()?.get(key)?.clone(),
+                namespace.catalogue::<Character>()?.shared(key)?,
             );
         }
     }
@@ -50,80 +46,42 @@ pub mod unison;
 pub use unison::{MATCHING as UNISON_MATCHING, Member as UnisonMember, NativeMatching, Unison};
 
 /// Encounters share the complete startup catalogues. A transformed fighter
-/// changes only its encounter's party, Unison and learning tables.
+/// replaces one profile reference and retains the shared learning and Unison rules.
 #[derive(Clone)]
 pub struct Captured {
     pub party: Arc<profile::Table>,
-    pub defense: DefenseSystem,
+    pub defense: Arc<DefenseSystem>,
     pub unison: Arc<unison_runtime::Catalogue>,
     pub projectiles: Arc<projectile::Table>,
     pub recoil: Arc<recoil::Table>,
     pub techniques: Arc<crate::arte::Catalogue>,
 }
 
-/// A rule read records the source bytes for replay, but always returns the
-/// already admitted document. Unused projectile templates stay cold until a
-/// particular actor and rig request them.
-fn rule<T: Clone + Send + Sync + 'static>(
-    namespace: &Library,
-    mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
-    path: &str,
-) -> Result<T> {
-    read(path)?;
-    namespace.document(path).cloned()
-}
-
-pub fn capture(snapshot: &mut Snapshot, cancelled: &impl Fn() -> bool) -> Result<Captured> {
+/// Record each rule document in the replay, sharing its admitted value.
+pub fn capture(snapshot: &mut Snapshot) -> Result<Captured> {
     let namespace = snapshot.library().clone();
-    let mut read = |path: &str| {
-        ensure!(!cancelled(), "battle rules preparation cancelled");
-        snapshot.read(path, JSON_LIMIT)
-    };
-    let techniques = Arc::new(crate::arte::Catalogue::from_library(&namespace)?);
-    read(ENEMY_AI)?;
-    let result = Captured {
-        party: Arc::new(read_party(&namespace, &mut read)?),
-        defense: rule(&namespace, &mut read, defense::PATH)?,
-        unison: {
-            read(unison_runtime::PATH)?;
-            namespace.document_arc(unison_runtime::PATH)?
-        },
-        projectiles: {
-            read(projectile::PATH)?;
-            namespace.document_arc(projectile::PATH)?
-        },
-        recoil: {
-            read(recoil::PATH)?;
-            namespace.document_arc(recoil::PATH)?
-        },
-        techniques,
-    };
-    ensure!(!cancelled(), "battle rules preparation cancelled");
-    Ok(result)
+    snapshot.read(ENEMY_AI, JSON_LIMIT)?;
+    Ok(Captured {
+        techniques: namespace.artes()?,
+        party: Arc::new(party(&mut *snapshot)?),
+        defense: snapshot.document_arc(defense::PATH)?,
+        unison: snapshot.document_arc(unison_runtime::PATH)?,
+        projectiles: snapshot.document_arc(projectile::PATH)?,
+        recoil: snapshot.document_arc(recoil::PATH)?,
+    })
 }
 
-fn library(files: &Files) -> Result<&Library> {
-    files.library().context("battle namespace is unavailable")
-}
-
-pub fn party(files: &Files) -> Result<profile::Table> {
-    read_party(library(files)?, |path| files.read(path))
-}
 pub fn defense(files: &Files) -> Result<DefenseSystem> {
-    rule(library(files)?, |path| files.read(path), defense::PATH)
+    files.document(defense::PATH).cloned()
 }
 pub fn unison(files: &Files) -> Result<unison_runtime::Catalogue> {
-    rule(
-        library(files)?,
-        |path| files.read(path),
-        unison_runtime::PATH,
-    )
+    files.document(unison_runtime::PATH).cloned()
 }
 pub fn projectiles(files: &Files) -> Result<projectile::Table> {
-    rule(library(files)?, |path| files.read(path), projectile::PATH)
+    files.document(projectile::PATH).cloned()
 }
 pub fn recoil(files: &Files) -> Result<recoil::Table> {
-    rule(library(files)?, |path| files.read(path), recoil::PATH)
+    files.document(recoil::PATH).cloned()
 }
 
 #[cfg(test)]

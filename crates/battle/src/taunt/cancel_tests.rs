@@ -1,9 +1,12 @@
 use super::*;
-use crate::{Control, GuardResult, HitProtection, Power, Protection};
+use crate::{Control, Ex, GuardResult, HitProtection, Protection};
 
 fn prepared_controlled(enabled: bool, mode: Control) -> PreparedBattle {
     let mut prepared = super::prepared(0, true);
-    prepared.actors[0].equipment.taunt_cancel = enabled;
+    prepared.actors[0]
+        .equipment
+        .ex
+        .set(Ex::TauntCancel, enabled);
     prepared.actors[0].control = mode;
     let mut policy = crate::tests::companion_profile([1; 3], [crate::PolicyLimits::default(); 8]);
     policy.initial_policy = [1; 3];
@@ -35,7 +38,7 @@ commands! {
         b[PLAYER] = controlled(true, mode); mode in [Control::Manual, Control::SemiAuto]
     ) {
         {
-            b.actors[PLAYER].equipment.taunt_guard = true;
+            b.actors[PLAYER].equip_ex([Ex::TauntGuard]);
             enter(b);
             let owner = &mut b.actors[PLAYER];
             owner.movement.direction = [0., 0., 1.];
@@ -78,7 +81,7 @@ commands! {
         b[PLAYER] = controlled(true, Control::Manual); hp in [50, 1]
     ) {
         {
-            b.actors[PLAYER].equipment.taunt_guard = true;
+            b.actors[PLAYER].equip_ex([Ex::TauntGuard]);
             enter(b);
         }
         guard() [p] => [p.guard.active];
@@ -88,8 +91,7 @@ commands! {
             b.actors[PLAYER].guard.break_pressure = 31;
             b.actors[PLAYER].facing_direction = [1., 0., 0.];
             b.actors[1].facing_direction = [-1., 0., 0.];
-            let mut rule = crate::tests::hit();
-            rule.power = Power::Fixed(9);
+            let mut rule = crate::tests::fixed_hit(9);
             rule.hitstun = 5;
             let hit = contact(b, rule);
         } => [

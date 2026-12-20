@@ -1,12 +1,10 @@
 use super::test_support::{Fixture, press, tap};
 use super::*;
-use resonance_content::diagnostics::Diagnostics;
+use crate::test_support::prelude::*;
 use resonance_content::menu_data::{PRESENTATION_PATH, document::Presentation};
-use resonance_content::observe;
 use resonance_events::input::Button;
 use resonance_game::field::FieldInput;
 use resonance_game::menu::{Mode, script::UiState};
-use std::sync::Arc;
 
 /// Optional art errors must be recorded once per page. Only strict mode propagates them.
 fn admission<T: Copy, const N: usize>(
@@ -357,9 +355,10 @@ fn optional_battle_menu_text_is_admitted_when_drawn() -> Result<()> {
         .unwrap()
         .description[0]
         .push('🙂');
-    for (id, tech) in data.presentation.techniques.as_mut().unwrap().iter_mut() {
+    let originals = data.techniques.clone();
+    for id in originals.keys() {
         if id != &selected
-            && let Some(tech) = tech
+            && let Some(tech) = data.techniques.get_mut(id)?.text.as_mut()
         {
             tech.description.push('🙂');
         }
@@ -417,7 +416,8 @@ fn optional_battle_menu_text_is_admitted_when_drawn() -> Result<()> {
 fn menu_submission_retires_layers_and_requires_a_new_draw() -> Result<()> {
     let fixture = Fixture::load()?;
     let mut stage = fixture.battle_stage()?;
-    let canvases = stage.art.canvas_bindings();
+    stage.warm()?;
+    let resident = stage.art.sheets.canvases().nth(1).unwrap().entity;
     assert!(stage.art.layers.is_empty());
     let mut menu = fixture.menu(Page::Strategy);
     let strategy = fixture.editor_frame(
@@ -430,25 +430,29 @@ fn menu_submission_retires_layers_and_requires_a_new_draw() -> Result<()> {
     )?;
     stage.editor(battle_editor(&menu), &strategy, 100, None)?;
     let battle_layer = RenderLayers::layer(crate::battle_view::LAYER);
-    for layer in stage.art.layers.values() {
-        assert_eq!(
-            stage.world.get::<RenderLayers>(layer.entity),
-            Some(&battle_layer)
-        );
+    for entity in stage.art.entities() {
+        assert_eq!(stage.world.get::<RenderLayers>(entity), Some(&battle_layer));
     }
     menu.start_at(Page::Tech);
     menu.character = 3;
     menu.at_save_point = true;
     menu.prime_page()?;
     stage.render(Some(&menu), 101, None)?;
-    let text = &stage.art.layers[&(1, DrawRole::Text, FONT)];
-    assert!(text.visible);
-    let transform = stage.world.get::<GlobalTransform>(text.entity).unwrap();
-    assert_eq!(
-        transform.translation().z,
-        DepthBand::Battle.at(1, DrawRole::Text.depth()),
-        "first text publication must have its menu depth before propagation"
-    );
+    {
+        let published = stage.world.get::<UiCanvas>(resident).unwrap().draws();
+        let text = stage
+            .art
+            .layers
+            .iter()
+            .zip(published.iter())
+            .find(|(key, _)| **key == (1, DrawRole::Text, FONT))
+            .unwrap()
+            .1;
+        observe!("first text publication before transform propagation";
+            stage.world.get::<Visibility>(resident) => Some(&Visibility::Inherited);
+            text.pose.translation.z => DepthBand::Battle.at(1, DrawRole::Text.depth());
+        );
+    }
     // The warm inventory must cover actual page draws, including every window
     // recipe and the portrait/map planes, without allocating unused text atlases.
     for &window in fixture.art.windows.keys() {
@@ -459,7 +463,12 @@ fn menu_submission_retires_layers_and_requires_a_new_draw() -> Result<()> {
             menu.prime_page()?;
             stage.render(Some(&menu), 101, None)?;
             assert!(
-                stage.art.layers.keys().all(|key| canvases.contains(key)),
+                stage.art.entities().eq([resident])
+                    && stage
+                        .art
+                        .layers
+                        .iter()
+                        .all(|key| stage.art.sheets.available(key.2)),
                 "unwarmed menu binding for {page:?}, window {window}"
             );
         }
@@ -498,7 +507,7 @@ fn menu_submission_retires_layers_and_requires_a_new_draw() -> Result<()> {
 #[test]
 #[ignore = "requires cooked item/menu artwork; CPU drawing only"]
 fn battle_inventory_matches_stock_when_field_items_has_no_paint_task() -> Result<()> {
-    use resonance_game::{battle::command, menu::script::External};
+    use resonance_game::battle::command;
     let layer = test_support::Mod::new()?;
     layer.write(
         "menus/items/screen.jsonc",
@@ -530,11 +539,13 @@ fn battle_inventory_matches_stock_when_field_items_has_no_paint_task() -> Result
         view: command::View::Inventory(list.into(), None),
         escape_requested: false,
     };
-    let mut command = External::open_battle(fixture.scripts(), &state, Default::default())?;
+    let mut command = Menu::open_battle(fixture.scripts(), &state, Default::default())?;
     for _ in 0..30 {
         command.advance_battle(Default::default())?;
     }
-    let frame = command.frame().context("missing battle inventory frame")?;
+    let frame = command
+        .script_frame()
+        .context("missing battle inventory frame")?;
     assert_eq!(frame.value("menu::items_state::page_fade"), Some(0));
     let page = BattlePage::Items(&list, fixture.rules());
     // The reference uses the stock Items paint task. The live command frame
@@ -586,7 +597,7 @@ fn battle_menu_cursors_stay_visible_and_repeatable() -> Result<()> {
 #[test]
 #[ignore = "requires locally cooked menus; serialized prompt admission, input and CPU drawing"]
 fn serialized_item_prompts_fail_on_selection_and_recover_without_panicking() -> Result<()> {
-    use resonance_content::menu_data::{ItemUse, MenuData};
+    use resonance_content::menu_data::ItemUse;
     const LIST: i32 = 1;
     const TARGET: i32 = 2;
     let mut fixture = Fixture::load()?;
@@ -635,11 +646,12 @@ fn serialized_item_prompts_fail_on_selection_and_recover_without_panicking() -> 
         layer.save(PRESENTATION_PATH, &document)?;
         let library = layer.open(&crate::test_support::asset_root())?;
         let diagnostics = Diagnostics::new(false);
-        let mut snapshot = library.snapshot();
-        resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
-        let files =
-            resonance_content::prepared::Files::from_snapshot(snapshot, || false, diagnostics)?;
-        let data = MenuData::load(&files)?;
+        let mut snapshot = library.prepare(diagnostics, &|| false);
+        resonance_content::preparation::gameplay(&mut snapshot)?;
+        resonance_content::preparation::scripts(&mut snapshot)?;
+        let files = resonance_content::prepared::Files::from_snapshot(snapshot)?;
+        fixture.resources = resonance_game::menu::Resources::prepare(files)?;
+        let data = fixture.rules();
         data.validate_gameplay()?;
         assert_eq!(data.item_text(&id)?.name, healthy.item_text(&id)?.name);
         let reason = data
@@ -647,9 +659,6 @@ fn serialized_item_prompts_fail_on_selection_and_recover_without_panicking() -> 
             .err()
             .context("accepted malformed group prompt")?
             .to_string();
-        let resources = Arc::make_mut(&mut fixture.resources);
-        Arc::make_mut(&mut resources.session).rules = Arc::new(data);
-        resources.files = Arc::new(files);
         let mut menu = fixture.inventory(&id)?;
         let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
         party.members[0].hp = 1;
@@ -665,7 +674,7 @@ fn serialized_item_prompts_fail_on_selection_and_recover_without_panicking() -> 
         admission([("item target prompt", ())], Some(&reason), |()| {
             fixture.drawing(0).paint_menu_test(&menu)
         })?;
-        Arc::make_mut(&mut Arc::make_mut(&mut fixture.resources).session).rules = healthy.clone();
+        *fixture.rules_mut() = (*healthy).clone();
         menu.resources = Some(fixture.resources.clone());
         menu.ui.set("menu::items_state::focus", LIST);
         menu.notice = None;
@@ -692,7 +701,6 @@ fn cooking_commits_before_optional_popup_drawing() -> Result<()> {
     let cooking = &fixture.resources.session.rules.cooking;
     for ingredient in &cooking.recipes[recipe].required {
         let id = match ingredient {
-            Ingredient::None => continue,
             Ingredient::Item(id) => id.clone(),
             Ingredient::Any(group) => cooking.groups[group].items[0].clone(),
         };
@@ -770,7 +778,7 @@ resonance_content::scenarios! {
         // must remain errors only for the page that actually selects them.
         stage.warm()?;
         let status = (1, Content, Texture(PORTRAITS));
-        assert!(stage.art.sheets.canvas(DepthBand::Field, status).is_none());
+        assert!(!stage.art.sheets.available(status.2));
         let mut slots = Menu::new(Page::Slots(Mode::Load), None, false);
         slots.prime_page()?;
         slots.take_command();
@@ -817,7 +825,7 @@ resonance_content::scenarios! {
         );
         stage.spec().windows.clear();
         stage.render(None, 1, None)?;
-        assert!(stage.art.layers.values().all(|layer| !layer.visible));
+        stage.art.assert_hidden(&stage.world);
         let frame = MenuFrame {
             tick: 1,
             ..default()
@@ -1002,7 +1010,7 @@ fn doll_badge_leaves_ailments_visible() -> Result<()> {
     let face = Texture(slot);
     let bindings = &stage.art.sheets.materials;
     assert_ne!(bindings[&status].size, bindings[&face].size);
-    assert_eq!(bindings[&status].image, bindings[&face].image);
+    assert_eq!(bindings[&status].source, bindings[&face].source);
     let original = stage.art.sheets.spec.as_ref().clone();
     let mut menu = fixture.menu(Page::ExSkills);
     menu.prime_page()?;
@@ -1051,11 +1059,11 @@ fn doll_badge_leaves_ailments_visible() -> Result<()> {
         if damaged {
             assert!(!bindings.contains_key(&status));
         } else {
-            assert_eq!(bindings[&status].image, bindings[&face].image);
+            assert_eq!(bindings[&status].source, bindings[&face].source);
         }
         let active = sheets.spec.sprites.doll_portraits[&doll].1;
         assert_eq!(sheets.spec.texture(active)?.path, selected);
-        let image = &bindings[&Texture(active)].image;
+        let image = &bindings[&Texture(active)].source;
         assert!(stage.world.resource::<Assets<Image>>().contains(image));
         fixture.art.clone_from(&sheets.spec);
         let key = (1, DrawRole::PortraitBadge, Texture(active));

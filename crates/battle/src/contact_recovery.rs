@@ -1,8 +1,6 @@
 //! A prepared retreat consumes the preceding contact after follow-up selection.
-use crate::{
-    ActionExecution, ActionId, AttackPose, Battle, Cue, Sound, action::Sequence, attack::PlayPose,
-};
-use anyhow::{Result, ensure};
+use crate::prelude::*;
+use crate::{ActionDefinition, AttackPose, action::Sequence, attack::PlayPose};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ContactRecovery {
@@ -16,18 +14,15 @@ pub struct ContactRecovery {
 
 impl ContactRecovery {
     pub(crate) fn validate(self) -> Result<()> {
-        ensure!(
-            self.movement.into_iter().flatten().all(f32::is_finite)
-                && self.braking.is_none_or(crate::action::nonnegative),
-            "invalid contact recovery movement"
-        );
-        Ok(())
+        (self.movement.into_iter().flatten().all(f32::is_finite)
+            && self.braking.is_none_or(crate::action::nonnegative))
+        .require("invalid contact recovery movement")
     }
 }
 
 impl Sequence {
     fn contact_recovery(&self) -> Option<(ContactRecovery, u32)> {
-        let ActionExecution::Attack(attack) = &self.definition.execution else {
+        let ActionDefinition::Attack(attack) = &self.definition else {
             return None;
         };
         Some((attack.contact_recovery?, u32::from(attack.recovery)))
@@ -39,16 +34,11 @@ impl Sequence {
 }
 
 impl Battle {
-    pub(crate) fn enter_contact_recovery(
-        &mut self,
-        id: ActionId,
-        sequence: &mut Sequence,
-        cues: &mut Vec<Cue>,
-    ) -> Result<()> {
+    pub(crate) fn enter_contact_recovery(&mut self, sequence: &mut Sequence) -> Result<()> {
         let (recovery, remaining) = sequence
             .contact_recovery()
             .expect("requested contact recovery");
-        sequence.recover(self, id, remaining, cues)?;
+        sequence.recover(self, remaining)?;
         sequence.combo = None;
         let actor = sequence.actor;
         let movement = &mut self.actors[actor].movement;
@@ -74,7 +64,7 @@ impl Battle {
             );
         }
         if let Some(sound) = recovery.voice {
-            cues.push(self.voice_cue(actor, sound, crate::VoicePriority::Action, None));
+            self.play_voice(actor, sound, crate::VoicePriority::Action, None, None);
         }
         self.restore_contact_recovery_expression(sequence);
         Ok(())
@@ -93,10 +83,8 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        ActionKey, ActorId, Control, Side,
-        tests::{actor, actor_with_collider, cue_values, prepared, scenario::Step::Start},
-    };
+    use crate::tests::prelude::*;
+    use crate::tests::prepared;
 
     #[test]
     fn contact_recovery_waits_for_hitstop_and_yields_to_followup() -> Result<()> {
@@ -109,8 +97,7 @@ mod tests {
         ] {
             let mut owner = actor(Side::Enemy);
             owner.movement.direction = owner.facing_direction;
-            let mut target = actor_with_collider(Side::Party, 1.);
-            target.control = Control::Manual;
+            let mut target = actor_with_collider(Side::Party, 1.).controlled(Control::Manual);
             target.position = [0., 0., if connects { 3. } else { 1000. }];
             target.heading = 180.;
             target.facing_direction = [0., 0., -1.];
@@ -137,11 +124,10 @@ mod tests {
             }
             let mut battle = prepared.finish()?;
             battle.play(Start(0, 0, 1))?;
-            let id = *battle.runtime[0].task().action().unwrap().0;
+            let id = battle.runtime[0].task().action().unwrap().id;
             battle.actors[1].guard.active = guarded;
             battle.actors[1].guard.break_pressure = 31;
-            let mut hit = crate::tests::hit();
-            hit.power = crate::Power::Fixed(5);
+            let hit = crate::tests::fixed_hit(5);
             let cues = battle.resolve_test_melee(ActorId(0), id, hit, 5.)?;
             let blocked = cue_values!(cues, Cue::Hit { result, .. } => result.blocked()).next();
             assert_eq!(blocked, connects.then_some(guarded), "{cues:?}");
@@ -159,7 +145,7 @@ mod tests {
             battle.idle()?;
             if followup {
                 resonance_content::observe!(
-                    battle.runtime[0].task().action().unwrap().1.action => ActionKey(1),
+                    battle.runtime[0].task().action().unwrap().action => ActionKey(1),
                     battle.runtime[0].body_bypass_ticks => 0,
                 );
             } else if connects {
@@ -167,7 +153,7 @@ mod tests {
                 assert_eq!(battle.actors[0].movement.forward, -3.);
                 assert_eq!(battle.actors[0].position[2] - before[2], -4.);
                 assert_eq!(battle.runtime[0].body_bypass_ticks, 3);
-                assert!(battle.runtime[0].task().action().unwrap().1.combo.is_none());
+                assert!(battle.runtime[0].task().action().unwrap().combo.is_none());
             } else {
                 assert_eq!(battle.activity(ActorId(0)), crate::Activity::Action);
                 assert_eq!(battle.runtime[0].body_bypass_ticks, 0);

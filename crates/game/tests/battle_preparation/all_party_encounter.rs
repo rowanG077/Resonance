@@ -1,6 +1,8 @@
 use super::*;
 use resonance_battle::{Activity, BattlePhase, ButtonInput, ContactSource, ControlInput, Cue};
-use resonance_content::{diagnostics::Diagnostics, menu_data::ex_effect};
+#[cfg(feature = "test-support")]
+use resonance_content::Required;
+use resonance_content::{diagnostics::Diagnostics, menu_data::ExEffect};
 
 use battle::encounter::{ModelAccessory, RenderModel};
 use resonance_content::{battle_model, costumes, library::Snapshot};
@@ -16,8 +18,7 @@ fn party_model<'a>(
         .battle
         .clone()
         .context("costume battle model missing")?;
-    let body =
-        battle_model::document::capture_party(snapshot, &key, &Diagnostics::new(true), &|| false)?;
+    let body = battle_model::document::capture_party(snapshot, &key)?;
     let rendered = prepared
         .models
         .iter()
@@ -69,7 +70,7 @@ fn check_animation(assets: &Assets, battle: Battle, ticks: usize) -> Result<()> 
 fn all_costumes_prepare_bodies_actions_and_celebrations() -> Result<()> {
     let fixture = ColdEncounter::load()?;
     let library = namespace(&fixture.files)?;
-    let mut snapshot = library.snapshot();
+    let mut snapshot = library.prepare(Diagnostics::new(true), &|| false);
     let definitions = library.catalogue::<resonance_content::costumes::Entry>()?;
     let costumes = fixture.files.document::<std::collections::BTreeMap<
         resonance_content::characters::Key,
@@ -395,7 +396,7 @@ resonance_content::scenarios! {
                 owned_key(&fixture.files, &party.members[1].character, 0)?
             );
             // Retaliation skills are native gameplay; neither needs a spell or artwork binding.
-            for (character, skill) in [(2, ex_effect::REFLECT_DAMAGE), (4, ex_effect::AID_REVENGE)] {
+            for (character, skill) in [(2, ExEffect::ReflectDamage), (4, ExEffect::AidRevenge)] {
                 if !formation.contains(&character) {
                     continue;
                 }
@@ -403,8 +404,8 @@ resonance_content::scenarios! {
                 let member = &mut party.members[index];
                 let catalogue = &fixture.session.rules.ex_skills.characters[&member.character];
                 let (_, recipe) = compound_recipe(&fixture.session.rules, &member.character, skill)?;
-                member.ex_skills = std::array::from_fn(|slot| recipe.required.get(slot).cloned());
-                member.ex_gems = member.ex_skills.each_ref().map(|skill| {
+                member.training.ex_skills = std::array::from_fn(|slot| recipe.required.get(slot).cloned());
+                member.training.ex_gems = member.training.ex_skills.each_ref().map(|skill| {
                     skill
                         .as_ref()
                         .and_then(|skill| {
@@ -418,12 +419,12 @@ resonance_content::scenarios! {
             }
             let (assets, prepared) = fixture.prepare(&party)?;
             for (index, character) in prepared.characters.iter().enumerate() {
-                let traits = prepared.core.actors()[index].equipment.reaction_ex;
+                let ex = prepared.core.actors()[index].equipment.ex;
                 if character == &native_key(&fixture.files, 2)? {
-                    assert!(traits.reflect_damage);
+                    assert!(ex.has(ExEffect::ReflectDamage));
                 }
                 if character == &native_key(&fixture.files, 4)? {
-                    assert!(traits.aid_revenge);
+                    assert!(ex.has(ExEffect::AidRevenge));
                 }
             }
             let audio = &assets.audio;
@@ -514,18 +515,17 @@ resonance_content::scenarios! {
         // Raine: Nurse -> Heal. Both keep the branch they already learned.
         for (character, base, known, missing, balance) in [(1_u8, 1, 4, 2, 50), (4, 98, 99, 100, -50)] {
             let mut party = fixture.party(&[character])?;
-            let owner_key = &party.formation[0];
             party.settings.battle_controls = [1; 4];
             party.settings.preferences.learn_both_arte_paths = true;
-            let index = party.member_index(owner_key).map_err(anyhow::Error::msg)?;
+            let index = party.member_index(&party.formation[0]).map_err(anyhow::Error::msg)?;
             let base_key = native_arte(&fixture.files, base)?;
             let known_key = native_arte(&fixture.files, known)?;
             let member = &mut party.members[index];
             member.level = 60;
-            member.techniques = [base_key.clone(), known_key.clone()].into();
-            member.technique_uses = [(base_key.clone(), 200), (known_key, 200)].into();
+            member.training.techniques = [base_key.clone(), known_key.clone()].into();
+            member.training.technique_uses = [(base_key.clone(), 200), (known_key, 200)].into();
             member.set_active_shortcuts([Some(base_key), None, None, None]);
-            member.technique_balance = balance;
+            member.training.technique_balance = balance;
             member.base_stats[1] = 999;
             member.tp = 999;
             let (_, prepared) = fixture.prepare_formation(&party, 1)?;
@@ -608,27 +608,26 @@ resonance_content::scenarios! {
                 variant.name
             );
             let mut party = fixture.party(&[character])?;
-            let owner_key = &party.formation[0];
             party.settings.battle_controls = [1; 4];
             party.settings.preferences.learn_elemental_artes = true;
-            let index = party.member_index(owner_key).map_err(anyhow::Error::msg)?;
+            let index = party.member_index(&party.formation[0]).map_err(anyhow::Error::msg)?;
             let member = &mut party.members[index];
             let original = if learned { variant.id } else { variant.base };
             let selected = native_arte(&fixture.files, original)?;
-            member.techniques.insert(selected.clone());
+            member.training.techniques.insert(selected.clone());
             member.set_active_shortcuts([Some(selected.clone()), None, None, None]);
-            member
+            member.training
                 .technique_uses
                 .insert(native_key(&fixture.files, u32::from(variant.base))?, 200);
             if airborne {
                 let (_, recipe) = compound_recipe(
                     &fixture.session.rules,
-                    owner_key,
-                    ex_effect::AERIAL_ARTE_COMPOUND,
+                    &member.character,
+                    ExEffect::AerialArteCompound,
                 )?;
                 for (slot, skill) in recipe.required.iter().enumerate() {
-                    member.ex_gems[slot] = 5;
-                    member.ex_skills[slot] = Some(skill.clone());
+                    member.training.ex_gems[slot] = 5;
+                    member.training.ex_skills[slot] = Some(skill.clone());
                 }
             }
             if !learned {
@@ -665,7 +664,7 @@ resonance_content::scenarios! {
             battle.restore_fixture_target(owner, enemy)?;
             if airborne {
                 let equipped = &battle.actors()[owner].equipment;
-                assert!(equipped.combo_traits.aerial_arte);
+                assert!(equipped.ex.has(ExEffect::AerialArte));
                 // Manual airborne arte inputs are accepted above 150 game units.
                 for _ in 0..60 {
                     if battle.actors()[owner].position[1] > 150. {
@@ -775,7 +774,7 @@ resonance_content::scenarios! {
             .catalogue::<resonance_content::action::Definition>()?;
         let mut owners = std::collections::BTreeMap::new();
         for (owner, character) in &fixture.session.characters {
-            for key in &character.allowed_techniques {
+            for key in character.allowed_techniques.iter() {
                 if !fixture.session.rules.can_assign_unison(owner, key) {
                     continue;
                 }
@@ -840,19 +839,15 @@ resonance_content::scenarios! {
                 } else {
                     false
                 };
-                anyhow::ensure!(
-                    cases > before || unused,
-                    "no legal owners for {} {recipe:?}",
-                    row.name
-                );
+                (cases > before || unused).require_with(|| format!("no legal owners for {} {recipe:?}", row.name))?;
             }
         }
         println!(
             "Executed {cases} combined Unison cases; {} failed",
             failures.len()
         );
-        anyhow::ensure!(cases > 0, "no combined Unison cases selected");
-        anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+        (cases > 0).require("no combined Unison cases selected")?;
+        failures.is_empty().require_with(|| format!("{}", failures.join("\n")))?;
     }
 
     #[cfg(feature = "test-support")]
@@ -922,9 +917,9 @@ fn execute_combination(
     for (character, arte) in &participants {
         let index = party.member_index(character).map_err(anyhow::Error::msg)?;
         let member = &mut party.members[index];
-        member.techniques = [arte.clone()].into();
+        member.training.techniques = [arte.clone()].into();
         member.set_active_shortcuts(std::array::from_fn(|_| Some(arte.clone())));
-        member.unison_arte = Some(arte.clone());
+        member.training.unison_arte = Some(arte.clone());
     }
     let slots = participants.each_ref().map(|(character, _)| {
         party
@@ -992,18 +987,14 @@ fn execute_combination(
             if row.name == "Cross Thrust" {
                 if !combined {
                     let target = model(enemy.index()).context("missing Cross Thrust target")?;
-                    anyhow::ensure!(
-                        Some(target.clip) == target_prelude_clip,
-                        "Cross Thrust replaced its target's pose before striking"
-                    );
+                    (Some(target.clip) == target_prelude_clip)
+                        .require("Cross Thrust replaced its target's pose before striking")?;
                     let [x, _, z] = target_start;
                     for owner in slots {
                         let model = model(owner).context("missing Cross Thrust participant")?;
                         let [px, _, pz, _] = model.world[3];
-                        anyhow::ensure!(
-                            ((px - x).hypot(pz - z) - 250.).abs() < 0.001,
-                            "Cross Thrust opening pose at {px}, {pz}"
-                        );
+                        (((px - x).hypot(pz - z) - 250.).abs() < 0.001)
+                            .require_with(|| format!("Cross Thrust opening pose at {px}, {pz}"))?;
                     }
                 }
                 cross_thrust_ribbons |= slots.iter().all(|owner| {
@@ -1041,26 +1032,18 @@ fn execute_combination(
             break;
         }
     }
-    anyhow::ensure!(
-        matches!(
-            battle.last_unison_completion(),
-            Some(UnisonCompletion::CombinationExecuted { id, actors })
-                if *id == resonance_battle::UnisonRecipeId(recipe_id)
-                    && actors.map(ActorId::index) == slots
-        ),
-        "completion {:?}",
-        battle.last_unison_completion()
-    );
-    anyhow::ensure!(
-        row.name != "Cross Thrust" || cross_thrust_ribbons,
-        "Cross Thrust must start both sword ribbons on the same update"
-    );
-    anyhow::ensure!(
-        damage && artwork && animated,
-        "damage={damage}, artwork={artwork}, animated={animated}"
-    );
-    anyhow::ensure!(!battle.is_diagnostic(), "battle diagnostics failed");
-    Ok(())
+    matches!(
+        battle.last_unison_completion(),
+        Some(UnisonCompletion::CombinationExecuted { id, actors })
+            if *id == resonance_battle::UnisonRecipeId(recipe_id)
+                && actors.map(ActorId::index) == slots
+    )
+    .require_with(|| format!("completion {:?}", battle.last_unison_completion()))?;
+    (row.name != "Cross Thrust" || cross_thrust_ribbons)
+        .require("Cross Thrust must start both sword ribbons on the same update")?;
+    (damage && artwork && animated)
+        .require_with(|| format!("damage={damage}, artwork={artwork}, animated={animated}"))?;
+    (!battle.is_diagnostic()).require("battle diagnostics failed")
 }
 
 resonance_content::scenarios! {
@@ -1131,12 +1114,10 @@ resonance_content::scenarios! {
         for (state, voiced) in [(301, false), (1001, true)] {
             fixture.colette_state = state;
             let (assets, prepared) = fixture.prepare_formation(&party, 399)?;
-            let mut selected = resonance_content::battle_audio::Selection::default();
-            let mut bind = |cue| {
-                assets
+            let mut selected = resonance_content::field_audio::Selection::default();
+            let mut bind = |cue| assets
                     .audio
-                    .collect(&mut selected, fixture.files.diagnostics(), cue)
-            };
+                    .collect(&mut selected, cue);
             let swing = bind(swing)?.context("missing bound chakram sound")?;
             let grunt = bind(voice)?.context("missing bound Colette voice")?;
             assert_eq!(prepared.feedback.actors[0].hurt[0].is_some(), voiced);
@@ -1272,7 +1253,7 @@ fn named_profile_edits_reach_prepared_party() -> Result<()> {
     common::write_mod(modifications.path(), profile_path, &rules)?;
     let (_, prepared, _) = inputs.prepare_named(opening_options(&fixture.files, 17)?)?;
     let (body, model) = party_model(
-        &mut library.snapshot(),
+        &mut library.prepare(Diagnostics::new(true), &|| false),
         &party.members[0].costume,
         &prepared,
     )?;

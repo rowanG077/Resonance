@@ -31,7 +31,7 @@ pub(super) const ENEMIES: &[(MonsterId, Sprite)] = &[
     (MonsterId::Spearman, Sprite(4, "alpha-shell")),
 ];
 
-pub(super) fn resident(assets: &Path, output: &Path, usual: &[u8]) -> Result<usize> {
+pub(super) fn resident(assets: output::Inputs<'_>, output: &Path, usual: &[u8]) -> Result<usize> {
     let member = |index| {
         native_archive::member(usual, index, dol::u32(usual, 0)? as usize)?
             .context("missing resident effect member")
@@ -60,7 +60,7 @@ impl Sprite {
         tpl: &[u8],
     ) -> Result<bool> {
         let Self(actor, name) = self;
-        let native = NativeBank::read(source)?;
+        let native = NativeBank::disc(source)?;
         let disc = native.simple_particle(actor)?;
         let state = &disc.template()?.state;
         let index = bank
@@ -99,12 +99,12 @@ impl Sprite {
         // independently from the second. Steam stores those in one image.
         let step = usize::from(native.actor(actor)?[6]);
         let layer = |index| -> Result<_> {
-            let capacity = world_texture::tpl_palette_capacity(tpl, index)?;
+            let texture = world_texture::Texture::read(tpl, index)?;
+            let capacity = texture.capacity();
             let stride = if step == 0 { capacity } else { step };
             let offset = stride * usize::from(state.palettes[index]);
-            let tail =
-                step != 0 && offset + capacity > world_texture::tpl_palette_entries(tpl, index)?;
-            Ok(world_texture::tpl_pixels(tpl, index, offset, tail, false)?.remove(0))
+            let tail = step != 0 && offset + capacity > texture.entries()?;
+            Ok(texture.pixels(offset, tail, false)?.remove(0))
         };
         let rgb = layer(0)?;
         native!(alpha = layer(1)? =>

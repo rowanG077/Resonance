@@ -9,11 +9,12 @@ fn companion_tactics_follow_a_custom_owner_profile() -> Result<()> {
     let member = &mut party.members[0];
     let mut profile = profiles.members.remove(&member.character).unwrap();
     member.character = resonance_content::characters::Key::new("characters/custom-fighter")?;
-    profile.companion_tactics = serde_json::from_value(serde_json::json!({
-        "normal_opening_min_hp_percent": 42,
-        "overlimit_summons_only": true,
-        "neutral_followup": "thrust"
-    }))?;
+    std::sync::Arc::make_mut(&mut profile).companion_tactics =
+        serde_json::from_value(serde_json::json!({
+            "normal_opening_min_hp_percent": 42,
+            "overlimit_summons_only": true,
+            "neutral_followup": "thrust"
+        }))?;
     let expected = profile.companion_tactics;
     profiles.members.insert(member.character.clone(), profile);
     profiles.validate()?;
@@ -21,11 +22,8 @@ fn companion_tactics_follow_a_custom_owner_profile() -> Result<()> {
         battle::companion::prepare(&profiles, member)?.tactics,
         expected
     );
-    let tactics = &mut profiles
-        .members
-        .get_mut(&member.character)
-        .unwrap()
-        .companion_tactics;
+    let profile = profiles.members.get_mut(&member.character).unwrap();
+    let tactics = &mut std::sync::Arc::make_mut(profile).companion_tactics;
     tactics.normal_opening_min_hp_percent = Some(101);
     assert!(profiles.validate().is_err());
     Ok(())
@@ -37,32 +35,50 @@ fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
     let fixture = ColdEncounter::load()?;
     let files = &fixture.files;
     let weapons = [135, 159, 175, 190, 205, 228, 242, 258, 228];
-    let mut party = Party::new(&fixture.session, Default::default())?;
+    // Use the same authored spawn as a stationary recipient in every replay.
+    let enemy = native_key::<resonance_content::battle_enemy::document::Entry>(files, 36)?;
+    let (encounter, spawn) = files
+        .catalogue::<resonance_content::battle_rules::Formation>()?
+        .iter()
+        .find_map(|(encounter, row)| {
+            row.actors
+                .iter()
+                .flat_map(|actor| std::iter::repeat_n(actor, usize::from(actor.count)))
+                .position(|spawn| {
+                    spawn.enemy == enemy && spawn.variant == 0 && spawn.unsupported_reason.is_none()
+                })
+                .map(|spawn| (encounter, spawn))
+        })
+        .context("no authored formation contains the normal attack recipient")?;
+    let setup = EncounterSetup {
+        encounter: resonance_events::battle::Encounter::Formation(encounter.clone()),
+        ..opening_setup(files, 1, DefeatPolicy::ResumeEvent)?
+    };
     let mut missed_contacts = Vec::new();
     for character in 1..=9 {
         let index = usize::from(character - 1);
         let name = format!("{:?}", battle::party::Character::try_from(character)?);
-        let key = native_key::<resonance_content::characters::Entry>(files, u32::from(character))?;
-        party.formation = vec![key.clone()];
-        party.field_leader = Some(key.clone());
+        let mut party = fixture.party(&[character])?;
         party.settings.battle_controls[0] = 0;
-        let member_index = party.member_index(&key).map_err(anyhow::Error::msg)?;
+        let member_index = formation_index(&party, 0)?;
         let member = &mut party.members[member_index];
         member.equipment = Default::default();
         member.equipment[0] = Some(native_key(files, weapons[index])?);
-        member.ex_skills = Default::default();
-        member.compound_ex_skills.clear();
+        member.training.ex_skills = Default::default();
+        member.training.compound_ex_skills.clear();
         member.hp = 1;
         member.tp = 0;
-        let prepared_owner = prepare_party_fixture(
-            files,
-            &fixture.session,
-            &party,
-            vec![PartySetup::stationary(1)],
-        )
-        .with_context(|| format!("prepare {name} normal timing owner"))?
-        .remove(0);
-        let (mut owner, model) = (prepared_owner.actor, prepared_owner.model.unwrap());
+        let prepared = capture_fixture(files, &fixture.session, &party, setup.clone())?
+            .prepare(fixture.options()?, |cue| Ok(Some(cue)))
+            .with_context(|| format!("prepare {name} normal timing owner"))?;
+        let core = &prepared.core;
+        let (bindings, control) = core.fixture_controls(ActorId::from_index(0)?);
+        let mut model = model_for(core, 0)?.clone();
+        let rig = Arc::make_mut(&mut model);
+        rig.initial = resonance_battle::Playback::new(0, 0., 0.5, true);
+        rig.suppress_root_translation = [true; 3];
+        let mut owner = core.actors()[0].clone();
+        owner.position = [0.; 3];
         owner.hp = owner.equipment.max_hp;
         owner.movement.direction = [0., 0., 1.];
         owner.movement.target_direction = owner.movement.direction;
@@ -71,11 +87,9 @@ fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
         if character == 5 {
             owner.equipment.base_element = Some(resonance_battle::Element::Fire);
         }
-        let (bindings, control) =
-            super::normal_attack::resources(files, &party.members[member_index], &model)?;
-        // Contacts require a recipient with complete reaction resources.
-        let enemy = prepare_enemy_fixture(files, 36, 0, 2)?;
-        let mut target = enemy.actor;
+        let enemy = prepared.results.enemies[spawn].actor;
+        let mut target = core.actors()[enemy].clone();
+        let recipient = model_for(core, enemy.index())?.clone();
         target.position = [0., 0., 100.];
         target.hp = 10000;
         target.equipment.max_hp = 10000;
@@ -115,7 +129,7 @@ fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
                     (
                         owner,
                         resonance_battle::ActorSetup {
-                            control: Some(control.clone()),
+                            control: Some(Arc::new(control.clone())),
                             ..Default::default()
                         },
                     ),
@@ -132,8 +146,7 @@ fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
             let mut active = prepared.finish()?;
             let models = resonance_battle::Models::new(
                 active.actors(),
-                vec![Some(model.clone()), enemy.model.clone()],
-                Default::default(),
+                vec![Some(model.clone()), Some(recipient.clone())],
                 resonance_content::diagnostics::Diagnostics::new(true),
             )?;
             active.set_models(models);
@@ -155,8 +168,8 @@ fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
                 (false, false, false, false);
             let (mut effect, mut hit) = (false, false);
             let key = control.normals[selection].action;
-            let opening_clip = match &bindings[key].execution {
-                resonance_battle::ActionExecution::Attack(attack) => {
+            let opening_clip = match &bindings[key] {
+                resonance_battle::ActionDefinition::Attack(attack) => {
                     attack.events.iter().find_map(|(_, event)| {
                         if let resonance_battle::AttackEvent::Pose(pose) = event {
                             Some(pose.clip.clip)

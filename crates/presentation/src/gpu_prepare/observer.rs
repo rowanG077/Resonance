@@ -1,3 +1,4 @@
+use crate::prelude::*;
 use bevy::{
     ecs::system::SystemParam,
     prelude::*,
@@ -14,7 +15,7 @@ use bevy::{
 use std::{
     collections::HashSet,
     sync::{
-        Arc, Mutex,
+        Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -107,7 +108,7 @@ impl Report {
         if self.ready(scope)? {
             return Ok(Some(true));
         }
-        anyhow::ensure!(since.elapsed().as_secs() < 120, "{scope} timed out");
+        (since.elapsed().as_secs() < 120).require_with(|| format!("{scope} timed out"))?;
         Ok(self.armed.then_some(false))
     }
     /// Keep prepared assets and pipelines, but wait for a fresh submission.

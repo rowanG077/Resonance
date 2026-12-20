@@ -2,16 +2,17 @@
 use std::collections::BTreeSet;
 
 asset_choices! {
+    mapped name -> &'static str;
     #[derive(PartialOrd, Ord)]
     #[serde(rename_all = "kebab-case")]
     pub enum Role {
-        Neutral,
-        Rising,
-        Thrust,
-        Low,
-        Finisher,
-        AerialSlash,
-        AerialThrust,
+        Neutral => "neutral",
+        Rising => "rising",
+        Thrust => "thrust",
+        Low => "low",
+        Finisher => "finisher",
+        AerialSlash => "aerial-slash",
+        AerialThrust => "aerial-thrust",
     }
 }
 
@@ -29,18 +30,6 @@ impl Role {
             (false, Direction::Up) => Self::Rising,
             (false, Direction::Down) => Self::Thrust,
             (false, Direction::Side) => Self::Low,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Neutral => "neutral",
-            Self::Rising => "rising",
-            Self::Thrust => "thrust",
-            Self::Low => "low",
-            Self::Finisher => "finisher",
-            Self::AerialSlash => "aerial-slash",
-            Self::AerialThrust => "aerial-thrust",
         }
     }
 }

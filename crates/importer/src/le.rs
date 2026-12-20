@@ -1,5 +1,6 @@
 //! Bounds-checked little-endian reads for Steam packages and executable tables.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
+use resonance_content::Required;
 
 /// An absolute byte offset and a record index are different units in Steam tables.
 pub fn chunk<const N: usize>(bytes: &[u8], offset: usize) -> Option<&[u8; N]> {
@@ -10,33 +11,22 @@ pub fn row<const N: usize>(table: &[u8], index: impl Into<usize>) -> Option<&[u8
     table.as_chunks::<N>().0.get(index.into())
 }
 
-fn field<const N: usize>(bytes: &[u8], at: usize, missing: &'static str) -> Result<[u8; N]> {
-    at.checked_add(N).context("Steam offset overflow")?;
-    chunk(bytes, at).copied().context(missing)
+// A typed load always checks address arithmetic before looking for the
+// complete field. Derive its width and byte conversion from one type.
+macro_rules! readers {
+    ($($name:ident: $ty:ty => $missing:literal),+ $(,)?) => {
+        $(pub fn $name(bytes: &[u8], at: usize) -> Result<$ty> {
+            at.checked_add(size_of::<$ty>()).context("Steam offset overflow")?;
+            Ok(<$ty>::from_le_bytes(*chunk(bytes, at).context($missing)?))
+        })+
+    };
 }
-
-pub fn half(bytes: &[u8], at: usize) -> Result<u16> {
-    Ok(u16::from_le_bytes(field(
-        bytes,
-        at,
-        "truncated Steam halfword",
-    )?))
-}
-
-pub fn word(bytes: &[u8], at: usize) -> Result<u32> {
-    Ok(u32::from_le_bytes(field(
-        bytes,
-        at,
-        "truncated Steam word",
-    )?))
-}
-
-pub fn signed(bytes: &[u8], at: usize) -> Result<i16> {
-    Ok(half(bytes, at)? as i16)
-}
-
-pub fn float(bytes: &[u8], at: usize) -> Result<f32> {
-    Ok(f32::from_bits(word(bytes, at)?))
+readers! {
+    half: u16 => "truncated Steam halfword",
+    word: u32 => "truncated Steam word",
+    double_word: u64 => "truncated Steam double word",
+    signed: i16 => "truncated Steam halfword",
+    float: f32 => "truncated Steam word",
 }
 
 /// Consecutive absolute pointers delimit an action's hit, contact and pose streams.
@@ -52,7 +42,9 @@ pub struct Floats<'a>(pub &'a [u8], pub &'static str);
 impl Floats<'_> {
     pub fn get(&self, at: usize) -> Result<f32> {
         let value = float(self.0, at)?;
-        ensure!(value.is_finite(), "non-finite {} at {at:#x}", self.1);
+        value
+            .is_finite()
+            .require_with(|| format!("non-finite {} at {at:#x}", self.1))?;
         Ok(value)
     }
 

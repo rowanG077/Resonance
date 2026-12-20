@@ -38,6 +38,10 @@ pub(in crate::overworld) fn terrain_tiles(
     height: f32,
     neighbors: bool,
 ) -> collision::Terrain {
+    terrain_grid(&tile(surface, height), neighbors)
+}
+
+pub(crate) fn tile(surface: TerrainSurface, height: f32) -> Vec<CollisionGroup> {
     let mut groups = Vec::new();
     for x in 0..16 {
         for z in 0..16 {
@@ -45,7 +49,7 @@ pub(in crate::overworld) fn terrain_tiles(
             groups.push(rectangle(surface, min, min.map(|v| v + 400.), height));
         }
     }
-    terrain_grid(&groups, neighbors)
+    groups
 }
 
 pub(in crate::overworld) fn terrain_grid(

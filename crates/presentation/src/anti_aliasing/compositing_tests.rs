@@ -12,7 +12,6 @@ fn output_overlay_preserves_translucency_and_draws_over_scene_fades() -> anyhow:
     use crate::materials::TitleOutput;
 
     let mut app = gpu::app(default());
-    app.add_plugins(crate::materials::install_output_materials);
     let mut image = Image::new_target_texture(32, 32, TextureFormat::Bgra8UnormSrgb, None);
     image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
     let target = app.add_asset(image);

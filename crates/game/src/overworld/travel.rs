@@ -1,14 +1,10 @@
 //! Player travel and mount lifetime, independent of scene and audio ownership.
 use super::{Position, collision};
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 use collision::Mode;
 use resonance_content::overworld::{EncounterTables, MovementParameters, TerrainSurface};
 pub use resonance_content::overworld::{Mount, TravelState as State};
-use std::{
-    collections::BTreeSet,
-    f32::consts::{FRAC_PI_2, PI, TAU},
-    sync::Arc,
-};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use symphonia_constants::StoryFlag;
 
 /// All riding modes use the longer view and enemy detection distances.
@@ -80,15 +76,12 @@ impl Input {
     }
 
     pub(super) fn validate(self) -> Result<()> {
-        ensure!(
-            self.stick
-                .into_iter()
-                .chain(self.secondary)
-                .chain([self.rotate_camera])
-                .all(|v| v.is_finite() && (-1.0..=1.0).contains(&v)),
-            "invalid world travel input"
-        );
-        Ok(())
+        self.stick
+            .into_iter()
+            .chain(self.secondary)
+            .chain([self.rotate_camera])
+            .all(|v| v.is_finite() && (-1.0..=1.0).contains(&v))
+            .require("invalid world travel input")
     }
 }
 
@@ -296,10 +289,9 @@ impl Travel {
         (self.speed / maximum).clamp(0., 1.)
     }
     pub fn checkpoint(&self) -> Result<State> {
-        ensure!(
-            self.transition.is_none(),
-            "cannot save during a mount transition"
-        );
+        self.transition
+            .is_none()
+            .require("cannot save during a mount transition")?;
         Ok(self.state.clone())
     }
     pub fn finish_animation(&mut self, token: u64) -> bool {

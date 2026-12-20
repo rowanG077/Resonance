@@ -78,7 +78,7 @@ impl crate::Battle {
                 AnimationRate { actor: id, rate } if *id == actor => Some(*rate),
                 _ => None,
             });
-        let active = || Some(self.models.as_ref()?.main_motion_observation(actor)?.rate);
+        let active = || Some(self.models.main_motion_observation(actor)?.rate);
         if let Some(rate) = pending.or_else(active) {
             self.model_requests.push(AnimationRate {
                 actor,

@@ -1,9 +1,7 @@
 //! Text drawn outside command and action banners. Keep the original defaults
 //! for libraries that predate the editable battle captions.
+use crate::prelude::*;
 use crate::{font::BitmapFont, sound};
-use anyhow::Result;
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 macro_rules! captions {
     (

@@ -1,11 +1,8 @@
 use super::tests::{binding, model_scene, play_request, pose, swing};
 use super::*;
 use crate::BattleClock;
-use crate::{
-    ActorAvailability, Battle, BattleFrame, BattleResult, EquipmentReplacement, ResourceId, Side,
-    tests::{actor, model_definition, models, prepare_actors, scenario::Step::Tick},
-};
-use resonance_content::observe;
+use crate::tests::prelude::*;
+use crate::{BattleFrame, BattleResult, EquipmentReplacement, ResourceId, tests::models};
 
 impl Models {
     pub(super) fn hold(&mut self, frame: &mut BattleFrame) -> Result<()> {
@@ -27,8 +24,7 @@ fn fixture_hidden_defeat_requires_death_and_ends_on_revival() -> Result<()> {
     };
     frame.model_requests.push(restore.clone());
     assert!(models.hold(&mut frame).is_err());
-    frame.actors[0].state.hp = 0;
-    frame.actors[0].state.availability = ActorAvailability::Dead;
+    frame.actors[0].state.mark_dead();
     frame.model_requests.push(play_request(1, pose(0., 0.5, 0)));
     frame.model_requests.push(restore);
     for _ in 0..10 {
@@ -162,24 +158,23 @@ fn hit_stop_resumes_actor_before_model_playback() -> Result<()> {
     Ok(())
 }
 
+fn item(id: u16) -> resonance_content::items::Key {
+    resonance_content::items::Key::new(format!("items/test-{id}")).unwrap()
+}
+
 fn wardrobe(
-    body: ModelDefinition,
+    mut body: ModelDefinition,
     strict: bool,
     parts: impl IntoIterator<Item = (u16, Arc<WeaponDefinition>)>,
 ) -> Result<(Battle, Models)> {
     let mut battle = prepare_actors([Side::Party], 1).finish()?;
     let diagnostics = resonance_content::diagnostics::Diagnostics::new(strict);
     battle.set_diagnostics(diagnostics.clone());
-    let by_slot = parts
+    body.equipment = parts
         .into_iter()
-        .map(|(item, part)| ((ActorId(0), item), vec![part]))
+        .map(|(id, part)| (item(id), vec![part]))
         .collect();
-    let models = Models::new(
-        battle.actors(),
-        vec![Some(body.into())],
-        by_slot,
-        diagnostics,
-    )?;
+    let models = Models::new(battle.actors(), vec![Some(body.into())], diagnostics)?;
     Ok((battle, models))
 }
 
@@ -195,10 +190,44 @@ fn equip(battle: &mut Battle, parts: [Option<u16>; 2], raise_defense: bool) -> R
         actor: ActorId(0),
         attributes: attributes.clone(),
         conditions,
-        equipment: Some(parts),
+        equipment: Some(parts.map(|id| id.map(item))),
     }])?;
     assert_eq!(battle.actors[0].equipment, attributes);
     Ok(battle.publish(Vec::new()))
+}
+
+#[test]
+fn action_visibility_survives_equipping_a_shield_and_replacing_the_sword() -> Result<()> {
+    let owner = ActorId(0);
+    let action = ActionId(7);
+    let body = model_definition(7, [(0, 100.)]);
+    let part = |slot, resource| {
+        let layer = body.rigid_layer(resource);
+        WeaponDefinition::new(WeaponSlot(slot), 0, vec![layer], vec![]).map(Arc::new)
+    };
+    let sword = part(0, 1)?;
+    let replacement = part(0, 3)?;
+    let original = sword.primary_resource();
+    let changed = replacement.primary_resource();
+    let parts = [(0, sword), (1, part(1, 2)?), (2, replacement)];
+    let (mut battle, mut models) = wardrobe(body, true, parts)?;
+    let mut frame = equip(&mut battle, [Some(0), None], false)?;
+    models.hold(&mut frame)?;
+    assert!(frame.weapons[0].visible);
+    models.override_action_weapons(owner, action, &[])?;
+    models.set_weapon_visibility(owner, Some(WeaponSlot(0)), false)?;
+    for (item, expected) in [(0, original), (2, changed)] {
+        frame = equip(&mut battle, [Some(item), Some(1)], false)?;
+        models.hold(&mut frame)?;
+        assert_eq!(frame.weapons[0].resource, expected);
+        assert!(!frame.weapons[0].visible);
+        assert!(frame.weapons[1].visible);
+    }
+    models.restore_action_weapons(owner, action);
+    models.hold(&mut frame)?;
+    assert_eq!(frame.weapons[0].resource, changed);
+    assert!(frame.weapons[0].visible);
+    Ok(())
 }
 
 #[test]
@@ -206,19 +235,19 @@ fn equipment_publication_composes_available_art_without_blocking_stats() -> anyh
     let owner = ActorId(0);
     let mut model = model_definition(7, [(0, 100.)]);
     model.weapon_fallbacks.insert(0, 0);
-    model.skeleton.bones[0].name = "at01_hand".into();
+    model.skeleton.bones_mut()[0].name = "at01_hand".into();
     use resonance_content::battle_action::ContactAttachments::{BodyBone, Groups};
     let mut anchors = model.contact_anchors(&Groups(vec![0, 1]))?;
     anchors.extend(model.contact_anchors(&BodyBone(0))?);
     let part = |slot, resource, offset| {
         let mut layer = model.rigid_layer(slot);
         let skeleton = &mut layer.skeleton;
-        skeleton.bones[0].name = "at0".into();
-        skeleton.bones[0].bind.translation[0] = offset;
+        skeleton.bones_mut()[0].name = "at0".into();
+        skeleton.bones_mut()[0].bind.translation[0] = offset;
         if slot == 0 {
             let mut tip = skeleton.bones[0].clone();
             tip.bind.translation[0] += 10.;
-            skeleton.bones.push(tip);
+            skeleton.bones_mut().push(tip);
         }
         layer.resource = ResourceId(resource);
         Arc::new(WeaponDefinition::new(WeaponSlot(slot), 0, vec![layer], vec![]).unwrap())
@@ -231,11 +260,11 @@ fn equipment_publication_composes_available_art_without_blocking_stats() -> anyh
     let contact = swing(anchors, 20, 1., 0., crate::tests::hit());
     let attack = crate::ActionDefinition::timeline(20, 0, [(0, contact)]);
     let mut probe = crate::tests::prepared_action([Side::Party], attack).finish()?;
-    probe.start_admitted_action(owner.request(crate::ActionKey(0), owner), &mut Vec::new())?;
+    probe.start_admitted_action(owner.request(crate::ActionKey(0), owner))?;
     let mut sampled = |models: &Models| -> Result<Vec<f32>> {
         probe.set_models(models.clone());
         probe.idle()?;
-        let (_, sequence) = probe.actor_sequence(owner).unwrap();
+        let sequence = probe.actor_sequence(owner).unwrap();
         let mut points = Vec::new();
         for origin in &sequence.melee.as_ref().unwrap().origins {
             let crate::contact::Origin::FrozenBone(point, _) = origin else {
@@ -309,7 +338,9 @@ fn equipment_publication_composes_available_art_without_blocking_stats() -> anyh
     assert_eq!(sampled(&models)?, [30., 40., 0., 20., 0.]);
     assert_eq!(models.subject().weapon_frames(), ordinary);
 
-    models.override_weapons(owner, &[temporary])?;
+    models.override_action_weapons(owner, crate::ActionId(8), &[temporary])?;
+    // Late retirement of the ingredient cannot strip the combined role's weapon.
+    models.restore_action_weapons(owner, action);
     let mut frame = equip(&mut battle, [None, Some(2)], false)?;
     models.hold(&mut frame)?;
     let resources = frame.weapons.iter().map(|weapon| weapon.resource.0);
@@ -464,13 +495,12 @@ fn retained_enemy_finishes_its_defeat_motion_before_darkening() -> Result<()> {
     definition.reactions.defeated = Some(1);
     definition.reactions.hurt[0] = Some(2);
     let mut enemy = actor(Side::Enemy);
-    enemy.position[1] = 12.;
-    enemy.movement.vertical = -1.;
+    enemy.set_vertical_motion(12., -1.);
     enemy.movement.gravity = 0.;
     let mut battle = prepare_actors([enemy, actor(Side::Party), actor(Side::Enemy)], 1).finish()?;
     let victim = ActorId(0);
     battle.show_owner(definition)?;
-    battle.enter_contact_death(victim, &mut Vec::new());
+    battle.enter_contact_death(victim);
     // An independent action can request a later pose on the fatal update.
     battle
         .model_requests

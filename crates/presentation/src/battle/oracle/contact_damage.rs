@@ -1,11 +1,12 @@
 //! Serialize native contact-time inputs for the shared independent Python envelope.
 use super::Observation;
-use anyhow::{Context as ContextExt, Result, ensure};
+use anyhow::{Context as ContextExt, Result};
 use resonance_battle::{
     Activity, Affinity, DamageKind, GuardResult, HitElement, HitResult, Power, ProtectionMode,
     Side, conditions::Condition, contact_observation::ContactObservation,
 };
-use resonance_content::requirements;
+use resonance_content::Required;
+use resonance_content::menu_data::ExEffect as Ex;
 use serde_json::{Value, json};
 
 /// Keep the independently recorded total envelope and both branches. Ordinary
@@ -22,9 +23,8 @@ impl<T: serde::de::DeserializeOwned + Copy + Default + PartialOrd + std::fmt::De
     fn parse(hit: &Value, valid: impl Fn(T) -> bool) -> Result<Self> {
         let range = |value: &Value| -> Result<[T; 2]> {
             let [lo, hi] = <[T; 2] as serde::Deserialize>::deserialize(value)?;
-            requirements!("invalid damage bounds {lo:?}..={hi:?}" =>
-                valid(lo), valid(hi), lo <= hi
-            );
+            (valid(lo) && valid(hi) && lo <= hi)
+                .require_with(|| format!("invalid damage bounds {lo:?}..={hi:?}"))?;
             Ok([lo, hi])
         };
         let branches = &hit["damage_branches"];
@@ -40,19 +40,16 @@ impl<T: serde::de::DeserializeOwned + Copy + Default + PartialOrd + std::fmt::De
     pub fn infer(self, amount: T, protected: bool) -> Result<Option<bool>> {
         let zero = T::default();
         if protected {
-            requirements!("protected contact lacks exact zero damage bounds" =>
-                self.total == [zero; 2], self.ordinary == [zero; 2], self.critical.is_none()
-            );
+            (self.total == [zero; 2] && self.ordinary == [zero; 2] && self.critical.is_none())
+                .require("protected contact lacks exact zero damage bounds")?;
         }
         let contains = |[lo, hi]: [T; 2]| (lo..=hi).contains(&amount);
-        ensure!(
-            contains(self.total) && (amount > zero || protected && amount == zero),
-            "contact damage {amount:?} outside {:?}",
-            self.total
-        );
+        (contains(self.total) && (amount > zero || protected && amount == zero))
+            .require_with(|| format!("contact damage {amount:?} outside {:?}", self.total))?;
         let ordinary = contains(self.ordinary);
         let critical = self.critical.is_some_and(contains);
-        requirements!("damage {amount:?} matches neither branch" => ordinary || critical);
+        (ordinary || critical)
+            .require_with(|| format!("damage {amount:?} matches neither branch"))?;
         Ok((ordinary != critical).then_some(critical))
     }
 }
@@ -75,13 +72,11 @@ pub(super) fn validate_projectile(hit: &Value) -> Result<()> {
     );
     let inferred = Bounds::parse(hit, |value| value >= 0)?.infer(damage, protected)?;
     let observed = &hit["critical"];
-    requirements!("projectile damage disagrees with its independent branch" =>
-        match inferred {
-            Some(critical) => observed == critical,
-            None => observed.is_null() || observed.is_boolean(),
-        }
-    );
-    Ok(())
+    (match inferred {
+        Some(critical) => observed == critical,
+        None => observed.is_null() || observed.is_boolean(),
+    })
+    .require("projectile damage disagrees with its independent branch")
 }
 
 fn forced_reaction_keeps_damage(
@@ -107,37 +102,39 @@ pub(super) fn observe(input: &ContactObservation, result: HitResult) -> Result<V
     use Condition::*;
     let owner = &input.owner;
     let target = &input.target;
-    ensure!(!target.one_damage_per_hit, "forced one-damage target");
+    (!target.one_damage_per_hit).require("forced one-damage target")?;
     let physical = input.rule.kind != DamageKind::Magic;
     let attack = &owner.equipment.damage;
     let defense = &target.equipment.damage;
-    requirements! {
-        "unsupported contact mode or global modifier" =>
-            input.ordinary_mode, !input.all_divide, !target.overlimit.is_active();
-        "forced contact has unobserved guard or avoided-damage semantics" =>
-            forced_reaction_keeps_damage(
-                input.rule.force_reaction,
-                input.rule.kind,
-                target.guard.active,
-                target.reaction.protection.mode,
-                result.hp_change,
-                result.guard
-            );
-        "unsupported live equipment damage modifier" =>
-            !attack.variable_attack, !attack.alone,
-            !defense.alone, !defense.damage_reduction, !defense.elemental_damage_reduction,
-            !defense.suppress_small_hits, !defense.nullify_damage, !defense.low_hp_special_guard,
-            !defense.special_guard_survival,
-            (!physical
-                || !attack.physical_damage_boost
-                    && !attack.physical_arte_boost
-                    && !attack.elemental_physical_boost
-                    && !defense.physical_damage_reduction
-                    && !owner.control_ex_state.charge.charged()
-                    && !(owner.side == Side::Party
-                        && owner.equipment.contact.technique_balance >= 100)),
-            (physical || !attack.magic_damage_boost && !owner.equipment.recovery.lucky);
-    }
+    (input.ordinary_mode && !input.all_divide && !target.overlimit.is_active())
+        .require("unsupported contact mode or global modifier")?;
+    forced_reaction_keeps_damage(
+        input.rule.force_reaction,
+        input.rule.kind,
+        target.guard.active,
+        target.reaction.protection.mode,
+        result.hp_change,
+        result.guard,
+    )
+    .require("forced contact has unobserved guard or avoided-damage semantics")?;
+    (!owner.has_ex(Ex::VariableAttack)
+        && !owner.has_ex(Ex::Alone)
+        && !target.has_ex(Ex::Alone)
+        && !target.has_ex(Ex::DamageReduction)
+        && !target.has_ex(Ex::ElementalDamageReduction)
+        && !target.has_ex(Ex::SuppressSmallHits)
+        && !target.has_ex(Ex::NullifyDamage)
+        && !target.has_ex(Ex::LowHpSpecialGuard)
+        && !target.has_ex(Ex::SpecialGuardSurvival)
+        && (!physical
+            || !attack.physical_damage_boost
+                && !owner.has_ex(Ex::PhysicalArteBoost)
+                && !owner.has_ex(Ex::ElementalPhysicalBoost)
+                && !defense.physical_damage_reduction
+                && !owner.control_ex_state.charge.charged()
+                && !(owner.side == Side::Party && owner.equipment.technique_balance >= 100))
+        && (physical || !attack.magic_damage_boost && !owner.has_ex(Ex::LuckyRecovery)))
+    .require("unsupported live equipment damage modifier")?;
     let mut adjustments = [0i16; 4];
     let mut accuracy_modifiers = Vec::new();
     // A hit can inherit a pair of protection conditions, but they describe one
@@ -217,20 +214,23 @@ pub(super) fn observe(input: &ContactObservation, result: HitResult) -> Result<V
     let (guard, guard_reduction) = match result.guard {
         GuardResult::None | GuardResult::Broken => (None, None),
         GuardResult::Blocked { special, .. } => {
-            requirements!("unsupported guard modifier" =>
-                physical, if special { !defense.special_guard_reduction } else { !attack.guard_damage_boost }
-            );
+            (physical
+                && (if special {
+                    !target.has_ex(Ex::SpecialGuardReduction)
+                } else {
+                    !owner.has_ex(Ex::GuardDamageBoost)
+                }))
+            .require("unsupported guard modifier")?;
             if special {
                 (Some("special"), None)
             } else {
-                ensure!(target.guard.reduction <= 100, "invalid guard reduction");
+                (target.guard.reduction <= 100).require("invalid guard reduction")?;
                 (Some("normal"), Some(target.guard.reduction))
             }
         }
     };
-    requirements!("combined protection and guard is unsupported" =>
-        guard.is_none() || guard_reduction==Some(0) || protection_shift == 0
-    );
+    (guard.is_none() || guard_reduction == Some(0) || protection_shift == 0)
+        .require("combined protection and guard is unsupported")?;
     let power_percent = match input.rule.power {
         Power::Normal | Power::AdjustAfterContact(_) => 100,
         Power::Percent(value) => value,

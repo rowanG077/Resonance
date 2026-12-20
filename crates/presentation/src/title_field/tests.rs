@@ -1,9 +1,8 @@
 use super::*;
-use crate::test_support::{Install, Overlay, TestApp};
+use crate::test_support::Overlay;
+use crate::test_support::prelude::*;
 use anyhow::Result;
-use resonance_content::observe;
 use resonance_content::{library::Mod, startup};
-use std::path::PathBuf;
 
 #[test]
 #[ignore = "requires a complete current named library; prepares day/night title and editable overrides"]
@@ -87,7 +86,6 @@ fn original_named_title_prepares_both_backgrounds_without_inventories() -> Resul
             .catalogue::<resonance_content::music::Definition>()?
             .get(&definition.music)?
             .file,
-        &|| false,
     )?;
     let recording = resonance_audio::recording::Prepared::from_source(song)?;
     let mut player = recording.start(resonance_audio::SOURCE_RATE)?;

@@ -1,6 +1,6 @@
 //! Pattern coverage and binding for authored word layouts and managed values.
 use super::*;
-use symphonia_script::{
+use crate::{
     schema::{Shape, TypeId},
     value::Value,
 };
@@ -61,7 +61,7 @@ impl<'source> Body<'_, 'source> {
                 wildcard = true;
                 None
             } else {
-                self.emit(Op::Read(Place::Local, temporary), at);
+                self.emit(Op::Read(Place::Local, temporary, 1), at);
                 let (key, bindings, project) = match pattern {
                     Pattern::Variant(name, names) => {
                         let (case, bindings, project) =
@@ -79,7 +79,7 @@ impl<'source> Body<'_, 'source> {
                         if name != "_" {
                             let local = self.local(name, binding.clone(), false, at)?;
                             if matches!(ty, Ty::Managed(_)) {
-                                self.emit(Op::Read(Place::Local, temporary), at);
+                                self.emit(Op::Read(Place::Local, temporary, 1), at);
                                 if let Some(id) = project {
                                     self.emit(ManagedOp::Project(id), at);
                                 }

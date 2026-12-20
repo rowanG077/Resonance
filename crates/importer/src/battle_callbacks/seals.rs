@@ -4,7 +4,7 @@ use super::{Attack, Callback, HitRules, projectile_hit, schedule};
 use crate::prelude::*;
 use resonance_content::{
     battle_conditions::{Duration, RecoveryKind},
-    battle_martial::{CallbackProjectile, CycloneCapture, Launch, Seal, SealChance},
+    battle_martial::{CallbackProjectile, CycloneCapture, Seal, SealChance},
     battle_profile::Size,
 };
 
@@ -17,32 +17,19 @@ pub(super) fn attach(
     let image = script.image;
     let member = script.member;
     let code = script.code;
-    let mut release = |age| {
-        attack.callbacks.launches.push(Launch {
-            at: age,
-            secondary: false,
-            heading: 0.,
-            offset: [0.; 3],
-        });
-    };
     // Only one of the three action members emits a Pinion.
     // All three apply the same melee effect.
     let pinion = member <= 71 && member == u16::from(code[0x16]);
-    if member != 80 {
-        release(script.age(code.len())?);
-    }
-    let mut projectile = |shot: &schedule::Launch| -> Result<_> {
+    let projectile = |shot: &schedule::Launch| -> Result<_> {
         let row =
             crate::le::chunk::<400>(projectiles, shot.offset).context("missing seal projectile")?;
-        attack
-            .callbacks
-            .callback_hits
-            .insert(shot.hit, projectile_hit(rules, shot.hit, row)?);
-        release(shot.age);
-        Ok(CallbackProjectile {
-            hit: shot.hit,
-            member: u16::try_from(shot.offset / 400)?,
-        })
+        Ok((
+            shot.age,
+            CallbackProjectile {
+                hit: projectile_hit(rules, shot.hit, row)?,
+                member: u16::try_from(shot.offset / 400)?,
+            },
+        ))
     };
     attack.callbacks.seal = Some(match member {
         63..=71 => {
@@ -53,6 +40,7 @@ pub(super) fn attach(
         }
         72 | 73 => drain(script)?,
         77 => Seal::RecoveryDown {
+            at: script.age(code.len())?,
             effects: [
                 script.initializer[0x42].into(),
                 script.initializer[0x89].into(),
@@ -84,7 +72,7 @@ pub(super) fn attach(
     Ok(())
 }
 
-fn stat(script: &Callback<'_>, pinion: Option<CallbackProjectile>) -> Result<Seal> {
+fn stat(script: &Callback<'_>, pinion: Option<(u16, CallbackProjectile)>) -> Result<Seal> {
     let code = script.code;
     // Melee and projectile contacts share the final status effect.
     // Read its stat, magnitude and timers from that shared definition.
@@ -114,6 +102,7 @@ fn stat(script: &Callback<'_>, pinion: Option<CallbackProjectile>) -> Result<Sea
         })
     };
     Ok(Seal::Stat {
+        at: script.age(code.len())?,
         condition: crate::battle_party_native::hit_condition(word(helper, call - 6)?)?,
         percent: i16::from(helper[call - 10] as i8),
         duration: Duration {
@@ -143,6 +132,7 @@ fn drain(script: &Callback<'_>) -> Result<Seal> {
         percent *= 2;
     }
     Ok(Seal::Drain {
+        at: script.age(code.len())?,
         vital: match code[vital - 3] {
             0 => RecoveryKind::Hp,
             1 => RecoveryKind::Tp,

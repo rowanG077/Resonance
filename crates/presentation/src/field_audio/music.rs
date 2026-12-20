@@ -77,10 +77,10 @@ mod tests {
             let second = root.field(&mut cache)?;
             assert!(Arc::ptr_eq(first.song(), second.song()));
             let mut snapshot = library.snapshot();
-            let cached = |cache: &mut Cache, snapshot: &mut Snapshot, cancel| {
-                crate::audio::Recording::cached(&mut cache.recordings, snapshot, SONG, &|| cancel)
+            let cached = |cache: &mut Cache, snapshot: &mut Snapshot| {
+                crate::audio::Recording::cached(&mut cache.recordings, snapshot, SONG)
             };
-            cached(&mut cache, &mut snapshot, false)?;
+            cached(&mut cache, &mut snapshot)?;
             assert!(!snapshot.contains_key(SONG), "shared playback cached the whole FLAC");
             let mut a = first.song().start()?;
             let mut b = second.song().start()?;
@@ -122,7 +122,7 @@ mod tests {
             observe!("retired scene";
                 old_owner.upgrade().is_none();
                 new_owner.upgrade().is_none(), "weak music lookups must not retain retired scenes";
-                cached(&mut cache, &mut library.snapshot(), true).is_err();
+                cached(&mut cache, &mut library.prepare(Default::default(), &|| true)).is_err();
             );
         }
 

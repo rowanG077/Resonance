@@ -24,24 +24,26 @@ fn shared_music_capture_pins_mod_streams_and_reads_only_small_playback_metadata(
     assert_eq!(first_key, other_key);
     let first = snapshot.capture_resource(first_key)?.file;
     let other = snapshot.capture_resource(other_key)?.file;
-    let captured = music::capture(&mut snapshot, &first, &|| false)?;
+    let captured = music::capture(&mut snapshot, &first)?;
     assert!(!snapshot.contains_key(&first));
     fixture.write("mod/replacement.flac", b"second mod recording");
     fs::rename(
         fixture.path("mod/replacement.flac"),
         fixture.path(&selected),
     )?;
-    let repeated = music::capture(&mut snapshot, &other, &|| false)?;
+    let repeated = music::capture(&mut snapshot, &other)?;
     for mut stream in [captured, repeated] {
         stream.seek(SeekFrom::Start(0))?;
         assert_eq!(read_all(stream)?, b"first mod recording");
     }
-    let fresh = music::capture(&mut library.snapshot(), &first, &|| false)?;
+    let fresh = music::capture(&mut library.snapshot(), &first)?;
     assert_eq!(read_all(fresh)?, b"second mod recording");
-    assert!(music::capture(&mut snapshot, &first, &|| true).is_err());
+    let mut stopped = snapshot.scoped(Default::default(), &|| true)?;
+    assert!(music::capture(&mut stopped, &first).is_err());
+    let mut snapshot = stopped.scoped(Default::default(), &|| false)?;
     let invalid = "audio/music/shared-song.json";
-    assert!(music::capture(&mut library.snapshot(), invalid, &|| false).is_err());
-    assert!(music::capture(&mut snapshot, &first, &|| false).is_ok());
+    assert!(music::capture(&mut library.snapshot(), invalid).is_err());
+    assert!(music::capture(&mut snapshot, &first).is_ok());
     Ok(())
 }
 
@@ -70,7 +72,7 @@ crate::scenarios! {
         let mut snapshot = library.snapshot();
         snapshot.read("battle/rules.bin", 128)?;
 
-        let first = Files::capture_snapshot(&snapshot, || false, Diagnostics::new(true))?;
+        let first = Files::capture_snapshot(&snapshot)?.with_diagnostics(Diagnostics::new(true));
         fixture.write("base/battle/rules.bin", b"next generation");
         snapshot.read("battle/cue.bin", 128)?;
         let final_view = prepare(snapshot, true)?;

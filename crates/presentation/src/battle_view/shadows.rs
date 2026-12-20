@@ -64,7 +64,7 @@ mod tests {
     fn bounds(names: &[&str], excluded: &[usize]) -> Bounds {
         let mut rig = Skeleton::roots(names.iter().copied());
         for &index in excluded {
-            rig.bones[index].shadow_bounds = false;
+            rig.bones_mut()[index].shadow_bounds = false;
         }
         Bounds::prepare(&rig)
     }

@@ -1,5 +1,6 @@
 //! Record a cue over fading music through the actual field source, silently.
-use anyhow::{Context as ContextExt, Result, ensure};
+use anyhow::{Context as ContextExt, Result};
+use resonance_content::Required;
 use resonance_events::AudioCommand;
 use std::path::Path;
 
@@ -13,7 +14,7 @@ fn main() -> Result<()> {
     let cue = args.next().context("CUE required")?.parse()?;
     let cue_frame = args.next().context("CUE_FRAME required")?.parse()?;
     let frames = args.next().context("FRAMES required")?.parse()?;
-    ensure!(args.next().is_none(), "unexpected arguments");
+    args.next().is_none().require("unexpected arguments")?;
     resonance_presentation::record_field_audio(
         Path::new(&root),
         340,

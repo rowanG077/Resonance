@@ -128,16 +128,16 @@ it. Give the variant its own action key for an independent attack.
 
 ## Change how the enemy fights
 
-Follow a row's `execution` key to `action.jsonc`. For an `enemy`
-action, edit `execution.track.attack` for a regular attack. Physical
-artes have their own `execution.track.physical.attack` timeline and
-`execution.track.physical.callbacks` for the arte key and extra hits.
-Set `callbacks.launches` on the same elapsed clock as the attack events.
+Follow a row's `execution` key to `action.jsonc`. Every enemy attack uses
+`execution.track.attack`. For a physical arte, set the arte key and extra
+hits in the attack's `physical` block. Give a contact burst its own
+`physical.contact_burst.at`. Put [seal and projectile times](artes.md#time-a-projectile)
+on the same elapsed clock as `events`.
 Changing an animation blend leaves those release times unchanged.
 When shortening a move, retime its events, launches and shockwaves to
 start by its last tick. Active contacts can finish later.
 The model supplies the motion slots. The physical track uses the artwork
-of `callbacks.arte` when `skill_effects` is enabled. An event's optional
+of `physical.arte` when `skill_effects` is enabled. An event's optional
 `skill` overrides the artwork for that event alone. A regular attack needs
 an explicit `skill` for a cut-in, a skill effect or a projectile callback
 using an effect from bank 2. Notices, camera changes, stage tints and
@@ -145,7 +145,9 @@ weapon visibility work without a skill scene. Only party attacks can use
 `equip_skill_weapon`. For projectile effects, bank 0 provides common
 artwork and bank 1 provides technique artwork. Bank 2 uses the enemy's
 own artwork for `projectile` and `ground_projectiles` events, or the
-linked skill's artwork for an authored projectile callback.
+linked skill's artwork for `skill_projectile`. Schedule `skill_voice` for
+a line that requires a voice profile. Place camera and movement commands
+directly in `events`.
 
 A `release_spell` event names the
 arte to release. To have an enemy chant a spell, give the row an arte

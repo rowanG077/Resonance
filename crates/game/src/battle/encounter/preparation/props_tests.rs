@@ -15,20 +15,16 @@ fn native_costume_props_change_only_selected_weapon_artwork() -> Result<()> {
         let mut baseline = None;
         for clears in [0, 1] {
             let mut party = source.party(&[character])?;
-            let owner = &party.formation[0];
             party.game_clears = clears;
+            let owner = &party.formation[0];
             let slot = party.member_index(owner).map_err(anyhow::Error::msg)?;
             party.members[slot].costume = costumes[owner].target(costume)?.clone();
+            // Weak idle has no randomized opening phase, keeping the prop draw first.
+            party.members[slot].hp = 1;
             let inputs = source.capture(&party, 1)?;
             let input = &inputs.party_actors[0];
-            let member = &party.members[slot];
-            let loadout = battle::party::loadout(member, &source.session)?;
-            let setup = inputs.fighter(0)?.entry_setup(
-                &loadout,
-                ResourceId(100),
-                &mut Random::default(),
-            )?;
             let prop = input
+                .body
                 .source
                 .weapon_prop
                 .as_ref()
@@ -50,15 +46,20 @@ fn native_costume_props_change_only_selected_weapon_artwork() -> Result<()> {
             } else {
                 &[(26, false), (8, true)]
             };
-            let rules = inputs.party_rules(false, None);
             for &(seed, selected) in trials {
                 let mut art = inputs.artwork(ResourceId(200));
-                let prepared = inputs.fighter(0)?.prepare(
-                    Placement::Fixed(setup.clone(), Some(&mut Random::new(seed))),
+                let roster = inputs.prepare_party(
+                    &source.options()?,
                     &mut art,
-                    &rules,
+                    &mut Random::new(seed),
+                    &mut |sound| Ok(Some(sound)),
                 )?;
-                let model = prepared.model.as_ref().context("missing party body")?;
+                let prepared = &roster.rows[0];
+                let model = prepared
+                    .setup
+                    .model
+                    .as_ref()
+                    .context("missing party body")?;
                 let active_prop = model.weapons.iter().any(|weapon| {
                     art.models
                         .iter()

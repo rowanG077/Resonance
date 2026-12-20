@@ -1,6 +1,6 @@
 //! Expression channels keep their artwork, poses and blink settings together.
 use super::ProfileBody;
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 
 #[symphonia_script::asset(sparse(idle, active, rescue), omit_none, strict, PartialEq, Eq)]
 pub struct Expression {
@@ -57,10 +57,7 @@ impl ExpressionTexture {
             FacialTexture::Mouth => appearance.mouth,
         }
         .context("body is missing the selected facial texture")?;
-        ensure!(
-            texture < primary.textures.len(),
-            "facial texture is outside the body palette"
-        );
+        (texture < primary.textures.len()).require("facial texture is outside the body palette")?;
         Ok(texture)
     }
 }
@@ -144,15 +141,16 @@ impl ProfileBody {
     }
 
     pub fn blinks(&self) -> Result<Vec<Blink>> {
-        ensure!(self.expressions.len() <= 4, "too many expression channels");
+        (self.expressions.len() <= 4).require("too many expression channels")?;
         self.expressions
             .iter()
             .enumerate()
             .filter_map(|(channel, expression)| {
                 expression.blink.map(|frames| {
-                    requirements!("blink frame is outside its expression atlas" =>
-                        frames.iter().all(|frame| *frame < expression.frames)
-                    );
+                    frames
+                        .iter()
+                        .all(|frame| *frame < expression.frames)
+                        .require("blink frame is outside its expression atlas")?;
                     Ok(Blink {
                         channel: channel as u8,
                         frames,

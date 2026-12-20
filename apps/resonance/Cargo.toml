@@ -3,34 +3,45 @@ name = "resonance"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[features]
+default = ["player"]
+# Asset and mod commands also build on machines without a graphics or audio stack.
+player = [
+    "dep:resonance-presentation", "dep:resonance-formats", "dep:bevy", "dep:time",
+    "dep:crash-handler", "dep:minidumper", "dep:libc", "dep:debugid",
+    "dep:minidump-writer", "dep:object", "dep:minidump-common", "dep:scroll",
+    "dep:procfs-core",
+]
+
 [dependencies]
 resonance-content = { workspace = true, features = ["media-export"] }
 resonance-game.workspace = true
-resonance-presentation.workspace = true
-resonance-formats = { workspace = true, features = ["saves"] }
+resonance-presentation = { workspace = true, optional = true }
+resonance-formats = { workspace = true, features = ["saves"], optional = true }
 clap.workspace = true
 anyhow.workspace = true
-bevy.workspace = true
+bevy = { workspace = true, optional = true }
 tempfile = "3"
-time.workspace = true
+time = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
-crash-handler = "0.8.1"
-minidumper = "0.11"
-libc = "0.2"
-debugid = "0.8"
+crash-handler = { version = "0.8.1", optional = true }
+minidumper = { version = "0.11", optional = true }
+libc = { version = "0.2", optional = true }
+debugid = { version = "0.8", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-object = { version = "0.40", default-features = false, features = ["read_core", "macho", "std"] }
+object = { version = "0.40", default-features = false, features = ["read_core", "macho", "std"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-minidump-writer = "0.13"
-object = { version = "0.40", default-features = false, features = ["read_core", "pe", "std"] }
-minidump-common = "0.26"
-scroll = "0.12"
+minidump-writer = { version = "0.13", optional = true }
+object = { version = "0.40", default-features = false, features = ["read_core", "pe", "std"], optional = true }
+minidump-common = { version = "0.26", optional = true }
+scroll = { version = "0.12", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-object = { version = "0.40", default-features = false, features = ["read_core", "elf", "std"] }
-minidump-common = "0.26"
-procfs-core = { version = "0.18", default-features = false }
-scroll = "0.12"
+object = { version = "0.40", default-features = false, features = ["read_core", "elf", "std"], optional = true }
+minidump-common = { version = "0.26", optional = true }
+procfs-core = { version = "0.18", default-features = false, optional = true }
+scroll = { version = "0.12", optional = true }

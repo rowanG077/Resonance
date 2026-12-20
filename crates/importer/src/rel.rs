@@ -10,7 +10,7 @@ pub(crate) struct Rel {
 impl Rel {
     pub fn read(bytes: Vec<u8>) -> Result<Self> {
         let count = dol::u32(&bytes, 12)? as usize;
-        ensure!(count <= 32, "invalid REL section count");
+        (count <= 32).require("invalid REL section count")?;
         let table = dol::u32(&bytes, 16)? as usize;
         let sections = read_rows(0..count, |id| {
             let row = table + id * 8;
@@ -63,15 +63,14 @@ impl Rel {
 
     pub fn slice(&self, section: usize, offset: usize, size: usize) -> Result<&[u8]> {
         let &(base, extent) = lookup!(self.sections[section] => "missing REL section")?;
-        requirements!("REL read outside stored section {section}:{offset:#x}" =>
-            base > 0, offset.checked_add(size).is_some_and(|end| end <= extent)
-        );
+        (base > 0 && offset.checked_add(size).is_some_and(|end| end <= extent))
+            .require_with(|| format!("REL read outside stored section {section}:{offset:#x}"))?;
         lookup!(self.bytes[base + offset..base + offset + size] => "truncated REL section")
     }
 
     pub fn tail(&self, section: usize, offset: usize) -> Result<&[u8]> {
         let &(_, extent) = lookup!(self.sections[section] => "missing REL section")?;
-        ensure!(offset < extent, "REL offset exceeds stored section");
+        (offset < extent).require("REL offset exceeds stored section")?;
         self.slice(section, offset, extent - offset)
     }
 

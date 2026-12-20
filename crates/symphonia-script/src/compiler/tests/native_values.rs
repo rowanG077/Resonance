@@ -1,9 +1,6 @@
 use super::support;
+use crate::authored::{NativeDeclaration as Native, NativeField, NativeVariant, Type};
 use crate::vm::{AuthoredBindings, Fault, Host, Memory, NativeResult};
-use crate::{
-    Op,
-    authored::{NativeDeclaration as Native, NativeField, NativeVariant, Type},
-};
 use std::sync::Arc;
 use support::{run, start};
 
@@ -100,9 +97,9 @@ impl Host for Data {
             Ok(host
                 .response
                 .take()
-                .unwrap_or_else(|| NativeResult::Values(settings())))
+                .unwrap_or_else(|| NativeResult::words(settings())))
         })
-        .register_typed(TABLE, |_, _, _| Ok(NativeResult::Values(rows())))
+        .register_typed(TABLE, |_, _, _| Ok(NativeResult::words(rows())))
         .register_typed(PUT, write);
 }
 fn program(source: &str) -> Arc<crate::Program> {
@@ -139,11 +136,12 @@ fn native_results_reject_wrong_shapes_domains_and_unexpected_suspension() {
     let malformed = |index: usize, value| {
         let mut words = settings();
         words[index] = value;
-        NativeResult::Values(words)
+        NativeResult::words(words)
     };
     for (response, expected) in [
-        (NativeResult::Values(vec![0]), Fault::NativeResult),
-        (NativeResult::Continue(Some(0)), Fault::NativeResult),
+        (NativeResult::words(vec![0]), Fault::NativeResult),
+        (NativeResult::value(0), Fault::NativeResult),
+        (NativeResult::NoStackValue, Fault::NativeResult),
         (malformed(1, 2), Fault::Type(Type::Bool)),
         (malformed(3, -1), Fault::Type(Type::Ticks)),
         (malformed(5, word(f32::NAN)), Fault::Type(Type::F32)),
@@ -166,20 +164,11 @@ fn native_results_reject_wrong_shapes_domains_and_unexpected_suspension() {
 fn flattened_native_inputs_are_checked_before_dispatch() {
     let base =
         program("script field; use data; pub fn main() { data::put(11, data::settings(), 13); }");
-    let mut module = base.authored().unwrap().clone();
     let mut words = vec![11];
     words.extend(settings());
     words.push(13);
     words[2] = 2; // bad Boolean in the first array element
-    module.code = words
-        .into_iter()
-        .flat_map(|word| [Op::Push(word), Op::ArgumentValues(1)])
-        .collect();
-    module
-        .code
-        .extend([Op::AuthoredNative(PUT.opcode), Op::ReturnValues(0)]);
-    module.locations.clear();
-    let program = Arc::new(crate::Program::from_authored(module).unwrap());
+    let program = support::bad_arguments(&base, PUT, &words);
     let mut host = Data::default();
     assert_eq!(run(&program, &mut host, 100), Err(Fault::Type(Type::Bool)));
     assert!(host.written.is_empty());
@@ -207,6 +196,23 @@ fn native_layouts_reject_duplicate_fields_oversize_and_suspendable_aggregate_res
     const REPEATED: &[NativeVariant] = &[variant("First", 4, &[]), variant("Second", 4, &[])];
     const DUPLICATE: &[NativeField] = &[field("same", Type::I32), field("same", Type::Bool)];
     const TEXT: &[NativeField] = &[field("text", Type::Message)];
+    const EMPTY: Type = Type::Record {
+        name: "Empty",
+        fields: &[],
+    };
+    for parameters in [
+        &[EMPTY],
+        &[Type::Array {
+            element: &EMPTY,
+            len: 1,
+        }],
+        &[Type::Array {
+            element: &Type::Bool,
+            len: 0,
+        }],
+    ] {
+        support::reject_abi(&[Native { parameters, ..PUT }], "1..=1024");
+    }
     for (native, expected) in [
         (enumeration("data::Empty", &[]), "is empty"),
         (
@@ -246,7 +252,7 @@ fn native_enums_round_trip_payloads_and_reject_invalid_tags_domains_and_padding(
     "#,
     );
     let round_trip = |words| {
-        let mut host = Data::returning(NativeResult::Values(words));
+        let mut host = Data::returning(NativeResult::words(words));
         let result = run(&program, &mut host, 1000);
         (result, host.written)
     };

@@ -2,10 +2,8 @@
 //! Stages: 0 prediction, 1 field/world poses, 2 title/UI, 3 hierarchy
 //! propagation (including affine poses), 4 committed battle update, 5 battle presentation,
 //! 6 display-list compile, 7 surface record sync.
-use std::{
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::Instant,
-};
+use crate::prelude::*;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static NANOS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];

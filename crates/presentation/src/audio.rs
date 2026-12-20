@@ -1,11 +1,10 @@
-use anyhow::{Context as ContextExt, Result, ensure};
+use crate::prelude::*;
+use anyhow::{Context as ContextExt, Result};
 use bevy::prelude::*;
 use resonance_audio::playback::Decodable;
 #[cfg(test)]
 use resonance_audio::sequence;
-use resonance_content::diagnostics::Diagnostics;
-use resonance_content::requirements;
-use std::{fs, path::Path};
+use std::fs;
 
 #[cfg(test)]
 pub(crate) mod fixtures;
@@ -13,15 +12,6 @@ mod playback;
 pub(crate) mod recording;
 pub(super) use playback::{GameAudio, PlaybackAssets};
 pub(crate) use recording::Recording;
-
-/// The decoder publishes its frame count and failure under one shared lifetime.
-/// Each output adds its own feedback (title controls or field completion clocks).
-#[derive(Default)]
-pub(super) struct Feedback<T> {
-    pub rendered: std::sync::atomic::AtomicU64,
-    pub error: std::sync::Mutex<Option<String>>,
-    pub state: T,
-}
 
 #[derive(Resource, Default)]
 pub(super) struct MenuSounds {
@@ -39,21 +29,17 @@ pub(super) fn check(sounds: Res<MenuSounds>, mut exit: crate::diagnostics::Fatal
 /// Capture mode must not own an audio device; silent mode cannot be overridden.
 pub(super) fn validate_startup(app: &App, silent: bool, capture: bool) -> Result<()> {
     if capture {
-        requirements! {
-            "audio device was enabled for a deterministic capture" =>
-                app.world()
-                    .get_non_send::<super::audio_output::Device>()
-                    .is_none();
-            "window event loop was enabled for a headless capture" =>
-                !app.is_plugin_added::<bevy::winit::WinitPlugin>();
-        }
+        (app.world()
+            .get_non_send::<super::audio_output::Device>()
+            .is_none())
+        .require("audio device was enabled for a deterministic capture")?;
+        (!app.is_plugin_added::<bevy::winit::WinitPlugin>())
+            .require("window event loop was enabled for a headless capture")?;
     } else if silent {
-        ensure!(
-            app.world()
-                .get_non_send::<super::audio_output::Device>()
-                .is_some_and(|device| device.silent),
-            "silent mode was overridden during startup; refusing to run"
-        );
+        (app.world()
+            .get_non_send::<super::audio_output::Device>()
+            .is_some_and(|device| device.silent))
+        .require("silent mode was overridden during startup; refusing to run")?;
     }
     Ok(())
 }
@@ -96,13 +82,13 @@ pub fn record_title_music(
     full_intro: bool,
     events: &[CueEvent],
 ) -> Result<()> {
-    requirements! {
-        "music recording exceeds 120 seconds" =>
-            (1..=resonance_audio::SOURCE_RATE * 120).contains(&frames);
-        "invalid cue recording schedule" =>
-            events.len() <= 1024, events.windows(2).all(|w| w[0].frame <= w[1].frame),
-            events.iter().all(|event| event.frame < frames);
-    }
+    (1..=resonance_audio::SOURCE_RATE * 120)
+        .contains(&frames)
+        .require("music recording exceeds 120 seconds")?;
+    (events.len() <= 1024
+        && events.windows(2).all(|w| w[0].frame <= w[1].frame)
+        && events.iter().all(|event| event.frame < frames))
+    .require("invalid cue recording schedule")?;
     let library = resonance_content::library::Library::open_paths(root, mods)?;
     let assets = PlaybackAssets::load_in(&library, Diagnostics::new(true))?;
     let (audio, control) = assets.session(full_intro);
@@ -127,10 +113,9 @@ pub fn record_title_music(
             writer.write_sample((sample * 32768.0) as i16)?;
         }
     }
-    requirements!("audio source frame accounting differs" =>
-        control.rendered_frames() == u64::from(frames)
-    );
-    decoder.stop();
+    (control.rendered_frames() == u64::from(frames))
+        .require("audio source frame accounting differs")?;
+    drop(decoder);
     writer.finalize()?;
     fs::rename(temporary, output)?;
     fs::write(
@@ -161,8 +146,7 @@ mod tests {
             sequence::LiveControls,
         };
         use resonance_content::observe;
-        let root = crate::test_support::installed_assets()?;
-        let mut snapshot = resonance_content::library::Library::open(&root, &[])?.snapshot();
+        let mut snapshot = crate::test_support::required_library()?.snapshot();
         let startup = snapshot.document_arc::<startup::Definition>(startup::PATH)?;
         let manifest: resonance_content::startup::Cues =
             snapshot.json(&startup.cues, resonance_content::preparation::JSON_LIMIT)?;
@@ -338,16 +322,15 @@ mod tests {
     #[test]
     #[ignore = "requires imported Steam title music; no audio device"]
     fn title_music_plays_to_the_end_of_the_recording() -> Result<()> {
-        let root = crate::test_support::asset_root();
-        let mut snapshot = resonance_content::library::Library::open(&root, &[])?.snapshot();
+        let mut snapshot = crate::test_support::installed_library()?.snapshot();
         let startup = snapshot.document_arc::<startup::Definition>(startup::PATH)?;
         let music = snapshot.capture_resource(&startup.music)?;
-        let song = resonance_content::music::capture(&mut snapshot, &music.file, &|| false)?;
+        let song = resonance_content::music::capture(&mut snapshot, &music.file)?;
         let source = resonance_audio::recording::Prepared::from_source(song)?;
         assert!(source.repeat().is_none());
         let second = u64::from(resonance_audio::SOURCE_RATE);
         let end = (u64::from(source.frames()) * second).div_ceil(u64::from(source.sample_rate()));
-        let title = Recording::capture(&mut snapshot, &music.file, &|| false)?;
+        let title = Recording::capture(&mut snapshot, &music.file)?;
         let mut music = title.test_playback();
         let mut audible_near_end = false;
         for frame in 0..end {

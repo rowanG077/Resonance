@@ -19,24 +19,10 @@ menu_enum! { FINISH = customize::Finish as Finish {
 } }
 menu_enum! { BINDING = customize::Binding as Binding { Record, Clear, Reset, Dismiss } }
 
-// Name each switch once for both directions of the settings transfer.
-macro_rules! switches {
-    ($($name:ident),+ $(,)?) => {
-        const SWITCHES: Type = record!("game::customize::Switches", $($name: Bool),+);
-        fn switches(d: &CustomizeSettings) -> [bool; SWITCHES.slots()] {
-            [$(d.$name),+]
-        }
-        fn set_switches(d: &mut CustomizeSettings, values: &[i32]) {
-            let [$($name),+] = values else { unreachable!() };
-            $(d.$name = *$name != 0;)+
-        }
-    };
-}
-switches! {
-    battle_voiceover, event_voiceover, skit_notifications, movie_subtitles, battle_auto_zoom,
-    rumble, vsync, experimental_high_fps, flexible_battle_party, combined_battles,
-    learn_elemental_artes, learn_both_arte_paths,
-}
+const SWITCHES: Type = Type::Record {
+    name: "game::customize::Switches",
+    fields: CustomizeSettings::SWITCHES,
+};
 
 const VOLUMES: Type = array(&I32, 5);
 const COLOR: Type = array(&I32, 4);
@@ -76,7 +62,7 @@ settings_io! {
         width = d.resolution[0] as i32, height = d.resolution[1] as i32,
         anti_aliasing = d.anti_aliasing as i32, graphics_backend = d.graphics_backend as i32,
         stereo: Bool = d.stereo, volumes: [VOLUMES] = d.volumes.channels(),
-        colors: [PALETTE] = d.colors.groups(), switches: [SWITCHES] = switches(d),
+        colors: [PALETTE] = d.colors.groups(), switches: [SWITCHES] = d.switches(),
     }
 
     // Validate the whole replacement before changing either the draft or its preview.
@@ -96,7 +82,7 @@ settings_io! {
         for (i, &v) in colors.iter().enumerate() {
             next.colors.group_mut(i / 4)[i % 4] = byte(v)?;
         }
-        set_switches(&mut next, switches);
+        next.set_switches(std::array::from_fn(|i| switches[i] != 0));
         let [texts, voices] = s.languages();
         for (choices, index, id) in [
             (texts, text_language, &mut next.text_language),
@@ -245,8 +231,10 @@ menu_reads! {
         // A language may supply its own font only after the switch.
         let language = if let Some((name, fallback)) = language {
             if h.font().is_some_and(|font| !name.chars().all(|ch| font.covers(ch))) {
-                static WARNING: std::sync::Once = std::sync::Once::new();
-                WARNING.call_once(|| eprintln!("Cannot draw language name {name:?} with the current font."));
+                resonance_content::diagnostics::warn_committed(|| {
+                    static WARNING: std::sync::Once = std::sync::Once::new();
+                    WARNING.call_once(|| eprintln!("Cannot draw language name {name:?} with the current font."));
+                });
                 t.insert(fallback)?
             } else {
                 t.insert(name)?

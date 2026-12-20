@@ -2,7 +2,7 @@
 use super::*;
 use crate::monsters;
 use resonance_content::{
-    AtlasChannel,
+    AtlasChannel, Required,
     animation::{Skeleton, Transform, euler_rotation},
     battle_enemy::{
         EntryRow,
@@ -26,36 +26,39 @@ mod rig_names;
 #[path = "stage.rs"]
 mod stage;
 
-fn body_nodes(library: &Path, preview: &ModelPreview) -> Result<Vec<String>> {
+/// Focused updates must recover names from the installed GLB. The full
+/// converter still owns the same indexed names from the freshly built scene.
+fn installed_preview(
+    library: output::Inputs<'_>,
+    key: &model_preview::Key,
+) -> Result<ModelPreview> {
+    let mut preview: ModelPreview = library.entry(key)?;
     preview.validate_definition()?;
-    let body = authoring::read_document(library, &preview.parts[0].scene.mesh)?;
-    Ok(Skeleton::from_glb(&body)?
-        .bones
-        .into_iter()
-        .map(|bone| bone.name)
-        .collect())
+    let scene = &mut preview.parts[0].scene;
+    let body = library.bytes(&scene.mesh)?;
+    scene.bone_names = Skeleton::from_glb(&body)?.names().cloned().collect();
+    Ok(preview)
 }
 
 fn artwork(
-    bytes: &[u8],
-    name: &str,
+    enemy: &Enemy<'_>,
     model: model_preview::Key,
-    preview: ModelPreview,
+    preview: &mut ModelPreview,
     nodes: &[String],
 ) -> Result<Artwork> {
-    let metadata = monsters::metadata(bytes)?;
-    let owner = format!("meshes/monsters/{name}");
+    let metadata = enemy.metadata;
+    let owner = format!("meshes/monsters/{}", enemy.name);
     let mut attachment_nodes = BTreeMap::new();
     for name in nodes {
         if let Some(slot) = attachment_slot(name) {
-            ensure!(slot < 8, "enemy carried anchor exceeds directory");
+            (slot < 8).require("enemy carried anchor exceeds directory")?;
             declare!(attachment_nodes, slot => name.clone(), "duplicate enemy carried anchor");
         }
     }
     use crate::battle_effect_media::layered;
     let mut secondary_layers = Vec::new();
     let mut attachments = BTreeMap::<u8, Model>::new();
-    for part in preview.parts.into_iter().skip(2) {
+    for part in preview.parts.drain(2.min(preview.parts.len())..) {
         if part.scene.mesh.starts_with(&format!("{owner}/secondary/")) {
             secondary_layers.push(part);
             continue;
@@ -84,10 +87,9 @@ fn artwork(
     });
     let mut attached_models = Vec::new();
     let model_scale = f32::from_bits(word(metadata, 0x84)?);
-    for row in monsters::attachments(bytes, metadata)? {
-        requirements!("unsupported attached-model controller" =>
-            matches!(row[3], 0 | 0x10 | 0x70 | 0x80), row[0] < 6, row[1] < 80
-        );
+    for row in enemy.attachments()? {
+        (matches!(row[3], 0 | 0x10 | 0x70 | 0x80) && row[0] < 6 && row[1] < 80)
+            .require("unsupported attached-model controller")?;
         let vector = |at| read_array(|i| float(row, at + i * 4));
         let mut transform = Transform {
             translation: vector(4)?,
@@ -95,9 +97,8 @@ fn artwork(
             scale: vector(28)?.map(|value| value * model_scale),
         };
         let placement = if row[3] & 0x80 != 0 {
-            requirements!("unsupported independent attached model" =>
-                byte(section(bytes, 12)?, 8)? == 16
-            );
+            (byte(enemy.section(12)?, 8)? == 16)
+                .require("unsupported independent attached model")?;
             transform.translation = [0.; 3];
             transform.rotation = euler_rotation([-90., 0., 0.]);
             AttachmentPlacement::Independent
@@ -134,9 +135,14 @@ fn artwork(
 
 /// A focused update merges staged documents into the enemy's collection.
 /// Retire only generated actions that vanished or became references to spells.
-fn retired_actions(inputs: &Path, stage: &Path, id: u16, retired: &mut Vec<String>) -> Result<()> {
+fn retired_actions(
+    inputs: output::Inputs<'_>,
+    stage: &Path,
+    id: u16,
+    retired: &mut Vec<String>,
+) -> Result<()> {
     let path = monsters::enemy_key(id)?.entry_path();
-    let Some(previous) = authoring::optional_json::<Entry>(inputs, &path)? else {
+    let Some(previous) = inputs.optional_json::<Entry>(&path)? else {
         return Ok(());
     };
     let name = monsters::symbol(id);
@@ -157,31 +163,30 @@ fn retired_actions(inputs: &Path, stage: &Path, id: u16, retired: &mut Vec<Strin
     Ok(())
 }
 
-/// `selected` is only for focused repairs; the full cook always visits all owners.
+/// Full imports build, bind and publish one enemy at a time. Only focused
+/// updates consult a prior library for models, effects and retired actions.
 pub(crate) fn cook(
-    source: &Source,
-    inputs: &Path,
-    library: &Path,
+    job: Import<'_>,
     selected: Option<&[u16]>,
-    martial: Catalogue,
     audio: &crate::battle_audio::Audio<'_>,
 ) -> Result<Vec<String>> {
-    let image = source.executable.as_ref();
+    let source = job.source;
+    let library = job.output;
+    let previous = job.previous();
+    let image = source.image();
     presentation::verify(image)?;
-    let selection =
-        monsters::Selection::new(source, selected, "enemy selection exceeds catalogue")?;
+    let inputs = job.inputs();
+    let atlases = previous
+        .is_none()
+        .then(|| crate::battle_effects::Atlases::read(job))
+        .transpose()?;
     let package = source.battle()?;
-    let common = package.nested(8, "missing common enemy actions")?;
     let mut bindings = ActionBindings {
-        source,
-        common,
+        job,
         banks: Default::default(),
-        martial,
-        keys: crate::techniques::primary_artes(image)?,
-        spells: crate::techniques::spell_actions(image)?,
+        martial: source.martial()?,
+        artes: source.artes()?,
         audio,
-        inputs,
-        output: library,
     };
     let durations = package.data(12, "missing enemy presentation durations")?;
     let durations = battle_voices::Durations::read(image, durations)?;
@@ -200,14 +205,25 @@ pub(crate) fn cook(
     let mut retired = Vec::new();
     let mut prepared = 0;
     let mut pending_presentation = Vec::new();
-    let palette = crate::battle_trails::Palette::read(inputs)?;
+    let palette = crate::battle_trails::Palette::read(&inputs)?;
     let mut carried_counts = [0usize; 3];
-    let failures = selection.visit("owner", |id, bytes| {
-        let name = monsters::symbol(id);
+    monsters::visit(source, selected, "owners", |enemy| {
+        let id = enemy.id;
+        let name = &enemy.name;
         let model = monsters::preview_key(id)?;
-        let preview: ModelPreview = inputs.entry(&model)?;
-        let metadata = monsters::metadata(bytes)?;
-        let nodes = body_nodes(inputs, &preview)?;
+        let metadata = enemy.metadata;
+        let mut preview = match previous {
+            Some(inputs) => installed_preview(inputs, &model)?,
+            None => enemy.model(job).context("enemy model")?,
+        };
+        let nodes = std::mem::take(&mut preview.parts[0].scene.bone_names);
+        let mut artwork = artwork(enemy, model, &mut preview, &nodes)?;
+        super::carried::bind(job, enemy, &mut artwork)?;
+        let effects = atlases
+            .as_ref()
+            .map(|atlases| atlases.enemy(enemy, Some((&nodes, &artwork))))
+            .transpose()
+            .context("enemy effects")?;
         let mut profile = battle_profiles::enemy(metadata, &nodes, enemy_roles)?;
         battle_profiles::bind_marker_radii(image, id, &nodes, &mut profile)?;
         // Duelist and Harpy retain older palette indices. Only replace a
@@ -215,19 +231,20 @@ pub(crate) fn cook(
         if let [eyes, mouth] = profile.expressions.as_mut_slice()
             && eyes.blink.is_some()
         {
-            let body = monsters::reference(bytes, 0x18)?.context("enemy has no body")?;
+            let body = enemy.body()?;
             if let Some([eye_slot, mouth_slot]) = crate::model::face_textures(source, body)? {
                 eyes.texture = ExpressionTexture::Slot(eye_slot);
                 mouth.texture = ExpressionTexture::Slot(mouth_slot);
             }
         }
-        let callbacks = rules::callbacks(image, bytes)?;
+        let callbacks = rules::callbacks(image, enemy)?;
         let rules::Decoded {
             mut actions,
             weapon_visibility,
-        } = rules::decode(bytes, id, &mut bindings, callbacks, &preview)?;
+        } = rules::decode(enemy, &mut bindings, callbacks, &preview, effects)?;
         rig_names::bind(&mut actions.policy, &nodes)?;
-        let strategy = section(bytes, 6)?
+        let strategy = enemy
+            .section(6)?
             .get(..3)
             .context("truncated enemy strategy")?;
         let entry_row = match strategy[2] {
@@ -242,23 +259,20 @@ pub(crate) fn cook(
         } else {
             strategy[2]
         };
-        let count = word(bytes, 0x14)?.max(31) as usize;
-        ensure!(count <= 80, "enemy motion count exceeds directory");
-        let null_motions = bytes[0x20..0x20 + count * 4]
-            .chunks_exact(4)
+        let null_motions = enemy
+            .motion_table()?
+            .iter()
             .enumerate()
-            .filter_map(|(slot, offset)| (offset == [0; 4]).then_some(slot as u16))
+            .filter_map(|(slot, offset)| (*offset == [0; 4]).then_some(slot as u16))
             .collect();
         let (presentation, deferred) = presentation::read_package(
             image,
-            bytes,
+            enemy,
             durations,
             defeat_role,
             &mut profile,
             callbacks,
         )?;
-        let mut artwork = artwork(bytes, &name, model, preview, &nodes)?;
-        super::carried::bind(source, inputs, library, bytes, id, &mut artwork)?;
         carried_counts[0] += artwork.trails.len();
         carried_counts[1] += artwork.uv_animation.len();
         carried_counts[2] += artwork.weapon_variants.len();
@@ -306,7 +320,7 @@ pub(crate) fn cook(
                 Vec::new()
             },
             periodic_spell: (callbacks.update == 0x401610)
-                .then(|| stage::periodic_spell(image, &bindings.spells))
+                .then(|| stage::periodic_spell(image, &bindings.artes.spells))
                 .transpose()?,
             body_collider: StandingCollider { radius, height },
             null_motions,
@@ -328,21 +342,17 @@ pub(crate) fn cook(
             effects: Some(bank),
         };
         library.publish(&monsters::enemy_key(id)?, &entry)?;
-        if inputs != library {
+        if previous.is_some() {
             retired_actions(inputs, library, id, &mut retired)?;
         }
         prepared += 1;
         Ok(())
-    });
+    })?;
     eprintln!("  Enemy owners: {prepared}");
     eprintln!("  Pending enemy entrance choreography: {pending_presentation:?}");
     eprintln!(
         "  Enemy carried artwork: {} trails, {} UV/effect controllers, {} alternate weapons",
         carried_counts[0], carried_counts[1], carried_counts[2]
-    );
-    ensure!(
-        failures.is_empty(),
-        "enemy owners remain unconverted: {failures:?}"
     );
     Ok(retired)
 }

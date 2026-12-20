@@ -2,7 +2,7 @@
 //! The suspended field commits Completed once.
 use super::{
     lifecycle::{
-        QuickOrder, Request,
+        QuickOrder,
         victory_selection::{self, ColetteState, VictoryGroupId},
     },
     party::Character,
@@ -11,31 +11,21 @@ use super::{
     victory,
     victory::Performance,
 };
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_battle::{
     Actor, ActorAvailability, ActorId, ActorSet, Battle, BattleOutcome, BattlePhase, BattleResult,
     Control, Cue, Sound, TechniqueId,
     conditions::{ConditionSet, POISON},
 };
-use resonance_content::requirements;
 use resonance_content::{
     arte::document::{Entry as ArteEntry, Key as ArteKey},
     characters::{Entry as CharacterEntry, Key as CharacterKey},
     cooking::Key as RecipeKey,
     items::Key as ItemKey,
-    menu_data::ex_effect as ex,
-    session::SessionData,
+    menu_data::ExEffect as Ex,
     titles::Key as TitleKey,
 };
-use resonance_events::{
-    battle::HuntingSymbol,
-    party::{Member, Party},
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
-use symphonia_constants::EquipmentSlot;
+use resonance_events::battle::HuntingSymbol;
 mod character;
 mod editor;
 use crate::menu::script::Visit;
@@ -183,18 +173,6 @@ pub struct Selection {
     pub voice: Option<Sound>,
 }
 
-/// Presentation owns result pages; the game owns rewards and confirmation.
-pub trait Presentation {
-    /// Consume the final frame once, after simulation and result transitions.
-    fn present(&mut self, _frame: &resonance_battle::BattleFrame) -> Result<()> {
-        Ok(())
-    }
-    fn results_on_last_page(&self) -> bool {
-        true
-    }
-    fn request(&mut self, kind: Request, results: Option<&Results>, battle: &Battle) -> Result<()>;
-}
-
 fn saved_control_mode(control: Control) -> Result<u8> {
     match control {
         Control::Manual => Ok(0),
@@ -210,9 +188,12 @@ resonance_events::scene_state! {
         menu_actors: Vec<(ActorId, CharacterKey)> = setup.actors.clone(),
         setup: Arc<Setup> = Arc::new(setup),
         party: Party = party,
+        /// A command can learn an arte between world ticks. Publish from the
+        /// combat ledger, independent of presentation cue delivery.
+        published_acquisitions: usize,
         active_order: QuickOrder,
         /// Shared menu pages see only actors currently present in battle.
-        menu_party: Option<Box<Party>>,
+        menu_party: Option<Party>,
         pub(super) script: super::command::Script,
         cosmetic_random: resonance_battle::Random = resonance_battle::Random::new(!random.state()),
         gameplay_random: resonance_events::GameplayRandom = random,
@@ -221,8 +202,6 @@ resonance_events::scene_state! {
         selection: Option<Selection>,
         performance: Option<victory::Playing>,
         results: Option<Results>,
-        accepted: bool,
-        recorded_escape: bool,
         recorded_ordinary_escape: bool,
         stolen_enemies: ActorSet,
     }
@@ -243,6 +222,7 @@ pub struct PendingResults<'a> {
     pub accepted: bool,
 }
 
+#[derive(Clone)]
 pub struct Completed {
     pub party: Party,
     pub gameplay_random: resonance_events::GameplayRandom,
@@ -258,18 +238,16 @@ impl Completed {
         request: &resonance_events::battle::Request,
     ) -> Result<()> {
         use resonance_events::battle::{DefeatPolicy, Outcome};
-        ensure!(
-            request.is_pending(),
-            "battle caller was cancelled before return"
-        );
+        request
+            .is_pending()
+            .require("battle caller was cancelled before return")?;
         let outcome = match self.result {
             BattleResult::Victory => Outcome::Victory,
             BattleResult::Defeat => Outcome::Defeat,
             BattleResult::Escaped => Outcome::Escaped,
         };
-        requirements!("fatal defeat cannot resume the field" =>
-            outcome != Outcome::Defeat || request.setup.defeat == DefeatPolicy::ResumeEvent
-        );
+        (outcome != Outcome::Defeat || request.setup.defeat == DefeatPolicy::ResumeEvent)
+            .require("fatal defeat cannot resume the field")?;
         // Scripted returns keep their requested cover until the caller reveals the field.
         let return_fade = if request.transition_white.is_none()
             && world
@@ -292,14 +270,13 @@ impl Completed {
             &mut party,
             world.party.as_ref().context("battle has no field party")?,
         );
-        let previous_party = world.party.replace(party);
-        let previous_gameplay_random =
-            std::mem::replace(&mut world.gameplay_random, self.gameplay_random);
-        if let Err(error) = world.complete_battle(request, outcome) {
-            world.party = previous_party;
-            world.gameplay_random = previous_gameplay_random;
-            anyhow::bail!(error);
-        }
+        // complete_battle validates the suspended operation before changing
+        // the field. Everything after that acceptance is an infallible move.
+        world
+            .complete_battle(request, outcome)
+            .map_err(anyhow::Error::msg)?;
+        world.party = Some(party);
+        world.gameplay_random = self.gameplay_random;
         if let Some(fade) = return_fade {
             world.fade = Some(fade);
         }
@@ -309,22 +286,19 @@ impl Completed {
 
 impl Setup {
     pub(super) fn validate_roster(&self, actors: &[Actor]) -> Result<ActorSet> {
-        ensure!(
-            (1..=resonance_battle::PARTY_CAPACITY).contains(&self.actors.len()),
-            "invalid result roster"
-        );
+        (1..=resonance_battle::PARTY_CAPACITY)
+            .contains(&self.actors.len())
+            .require("invalid result roster")?;
         let mut prepared = ActorSet::default();
         for &(id, ref key) in &self.actors {
-            requirements! {
-                "victory character is not prepared" =>
-                    prepared.insert(id), self.actor(key) == Some(id);
-                "result actor is not a party member" =>
-                    actors
-                        .get(id.index())
-                        .context("missing prepared result actor")?
-                        .side
-                        == resonance_battle::Side::Party;
-            }
+            (prepared.insert(id) && self.actor(key) == Some(id))
+                .require("victory character is not prepared")?;
+            (actors
+                .get(id.index())
+                .context("missing prepared result actor")?
+                .side
+                == resonance_battle::Side::Party)
+                .require("result actor is not a party member")?;
         }
         Ok(prepared)
     }
@@ -387,9 +361,7 @@ impl Candidate {
     }
 
     pub fn technique_handle(&self, key: &ArteKey) -> Result<TechniqueId> {
-        Ok(TechniqueId(u16::try_from(
-            self.session.catalogue::<ArteEntry>()?.resolve(key)?,
-        )?))
+        self.session.catalogue::<ArteEntry>()?.technique_id(key)
     }
 
     pub(super) fn command_frame(
@@ -407,8 +379,16 @@ impl Candidate {
         )
     }
 
-    /// The actual uncommitted persistent party. Observation never synchronizes
-    /// live battle vitals or poses, exports a member, or advances result owners.
+    pub fn session(&self) -> &Arc<SessionData> {
+        &self.session
+    }
+
+    pub fn setup(&self) -> &Setup {
+        &self.setup
+    }
+
+    /// Observation never synchronizes live combat. Once rewards are issued,
+    /// this party owns all subsequent cooking and progression changes.
     pub fn persistent_party(&self) -> &Party {
         &self.party
     }
@@ -420,7 +400,7 @@ impl Candidate {
 
     /// The editor can preview a pending loadout before it reaches the battle.
     pub fn menu_party(&self) -> &Party {
-        self.menu_party.as_deref().unwrap_or(&self.party)
+        self.menu_party.as_ref().unwrap_or(&self.party)
     }
 
     /// Controller and saved formation slots stay fixed as unavailable actors
@@ -430,7 +410,7 @@ impl Candidate {
         self.sync_party(battle)?;
         self.refresh_menu_roster(battle);
         let visible = self.menu_actors.len();
-        ensure!(visible != 0, "battle menu has no present party");
+        (visible != 0).require("battle menu has no present party")?;
         let mut draft = self.party.clone();
         draft.formation.clear();
         for (slot, (actor, key)) in self.menu_actors.iter().enumerate() {
@@ -447,7 +427,7 @@ impl Candidate {
                     .cloned(),
             );
         }
-        let party = self.menu_party.insert(Box::new(draft));
+        let party = self.menu_party.insert(draft);
         match page {
             Page::Unison => unison::validate_formation(party)?,
             Page::Tech => techniques::validate_formation(party)?,
@@ -469,7 +449,7 @@ impl Candidate {
     }
 
     fn publish_menu_edits(&mut self) {
-        if let Some(mut party) = self.menu_party.as_deref().cloned() {
+        if let Some(mut party) = self.menu_party.clone() {
             self.restore_menu_roster(&mut party);
             // A Tech or Strategy edit may share a screen with a pending
             // loadout. Keep inventory changes and clamped vitals with the
@@ -506,7 +486,7 @@ impl Candidate {
             .menu_party
             .take()
             .context("equipment page has no draft")?;
-        if let Err(error) = self.commit_equipment(battle, *next) {
+        if let Err(error) = self.commit_equipment(battle, next) {
             battle.diagnostics().report("battle equipment", error)?;
         }
         Ok(())
@@ -530,32 +510,18 @@ impl Candidate {
                 .get(actor.index())
                 .context("equipment actor is absent")?;
             let loadout = stats.battle_loadout(&self.session, member, &next.formation)?;
-            let (attributes, conditions) =
-                loadout.equipment_attributes(member, &live.conditions, false)?;
-            let current = &member.equipment;
-            let previous = &self.party.members[index].equipment;
-            let weapon = EquipmentSlot::Weapon.index();
-            let weapon_changed = previous[weapon] != current[weapon];
-            let equipment = if member.battle_form().is_none()
-                && (weapon_changed || previous[5] != current[5])
-            {
-                let handle = |slot: usize| {
-                    current[slot]
-                        .as_ref()
-                        .map(|key| self.session.rules.item_ui_handle(key))
-                        .transpose()
-                };
-                Some([handle(0)?, handle(5)?])
-            } else {
-                None
-            };
+            let (attributes, conditions) = loadout.refresh(&live.conditions);
+            let current = member.carried_items();
+            let previous = self.party.members[index].carried_items();
+            let equipment = (member.battle_form().is_none() && previous != current)
+                .then(|| current.map(|item| item.cloned()));
             replacements.push(resonance_battle::EquipmentReplacement {
                 actor,
                 attributes,
                 conditions,
                 equipment,
             });
-            if weapon_changed {
+            if previous[0] != current[0] {
                 used_blade |= member.lloyd_uses_non_wooden_blade(library)?;
                 weapon_changes.push(actor);
             }
@@ -587,11 +553,12 @@ impl Candidate {
             .items
             .get(key)
             .context("missing battle inventory descriptor")?;
-        ensure!(definition.battle_usable, "item is not battle usable");
+        definition
+            .battle_usable
+            .require("item is not battle usable")?;
         let count = self.party.items.get(key).copied().unwrap_or(0);
-        requirements!("invalid battle item quantity" =>
-            count > 0, count <= self.party.item_limit(definition)
-        );
+        (count > 0 && count <= self.party.item_limit(definition))
+            .require("invalid battle item quantity")?;
         Ok(key.clone())
     }
 
@@ -605,23 +572,22 @@ impl Candidate {
     ) -> Result<Self> {
         let roster = &setup.actors;
         let capacity = 1..=resonance_battle::PARTY_CAPACITY;
-        requirements!("invalid result roster" =>
-            setup.formation_count > 0, !setup.enemies.is_empty(),
-            (-8..=8).contains(&setup.level_difference),
-            setup.enemies.iter().all(|enemy| enemy.level != 0)
-        );
+        (setup.formation_count > 0
+            && !setup.enemies.is_empty()
+            && (-8..=8).contains(&setup.level_difference)
+            && setup.enemies.iter().all(|enemy| enemy.level != 0))
+        .require("invalid result roster")?;
         let mut ids = setup.validate_roster(actors)?;
         let keys = roster.iter().map(|(_, key)| key);
-        ensure!(
-            party
-                .formation
-                .iter()
-                .take(resonance_battle::PARTY_CAPACITY)
-                .eq(keys),
-            "result party differs from active roster"
-        );
+        party
+            .formation
+            .iter()
+            .take(resonance_battle::PARTY_CAPACITY)
+            .eq(keys)
+            .require("result party differs from active roster")?;
         for enemy in &setup.enemies {
-            ensure!(ids.insert(enemy.actor), "invalid battle monster identity");
+            ids.insert(enemy.actor)
+                .require("invalid battle monster identity")?;
         }
         party.validate(&session)?;
         let monsters = session.catalogue::<resonance_content::monster::Monster>()?;
@@ -630,21 +596,20 @@ impl Candidate {
         }
         let activation: Vec<_> = roster
             .iter()
-            .map(|(id, key)| (key.clone(), actors[id].equipment.contact.technique_balance))
+            .map(|(id, key)| (key.clone(), actors[id].equipment.technique_balance))
             .collect();
         let mut group_ids = BTreeSet::new();
         for group in &setup.groups {
             let party = &group.participants;
             let mut members = ActorSet::default();
-            requirements!("invalid prepared victory group" =>
-                (1..64).contains(&group.id),
-                group_ids.insert(group.id),
-                capacity.contains(&party.len()),
-                party.contains(&group.character),
-                party
+            ((1..64).contains(&group.id)
+                && group_ids.insert(group.id)
+                && capacity.contains(&party.len())
+                && party.contains(&group.character)
+                && party
                     .iter()
-                    .all(|key| setup.actor(key).is_some_and(|id| members.insert(id)))
-            );
+                    .all(|key| setup.actor(key).is_some_and(|id| members.insert(id))))
+            .require("invalid prepared victory group")?;
         }
         let library = &session.namespace;
         party.begin_battle(&activation, library)?;
@@ -673,12 +638,12 @@ impl Candidate {
     pub fn results(&self) -> Option<&Results> {
         self.results.as_ref()
     }
-    pub fn pending_results(&self) -> Option<PendingResults<'_>> {
+    pub(super) fn pending_results(&self, accepted: bool) -> Option<PendingResults<'_>> {
         Some(PendingResults {
             party: &self.party,
             gameplay_random: &self.gameplay_random,
             results: self.results.as_ref()?,
-            accepted: self.accepted,
+            accepted,
         })
     }
     pub fn selection(&self) -> Option<&Selection> {
@@ -706,19 +671,30 @@ impl Candidate {
             .map(|&(id, _)| battle.actors()[id].conditions.effective())
             .collect()
     }
+
     fn sync_party(&mut self, battle: &Battle) -> Result<()> {
-        let party = self.snapshot_party(battle)?;
-        self.party = party;
+        self.party = self.snapshot_party(battle)?;
+        self.published_acquisitions = battle.technique_acquisitions().len();
         Ok(())
     }
 
     fn snapshot_party(&self, battle: &Battle) -> Result<Party> {
-        let mut party = self.party.clone();
-        // Once rewards publish, Party owns level-up learning for the next battle.
-        if self.results.is_none() {
-            Self::project_techniques(&self.session, battle, &self.setup.actors, &mut party)?;
-        }
-        for &(id, ref character) in &self.setup.actors {
+        self.setup
+            .settle_party(self.party.clone(), &self.session, battle)
+    }
+}
+
+impl Setup {
+    /// Export combat to a menu, a reward transaction or a return without rewards.
+    /// The caller can discard a failed projection without modifying the live party.
+    fn settle_party(
+        &self,
+        mut party: Party,
+        session: &SessionData,
+        battle: &Battle,
+    ) -> Result<Party> {
+        Candidate::project_techniques(session, battle, &self.actors, &mut party)?;
+        for &(id, ref character) in &self.actors {
             let actor = battle
                 .actors()
                 .get(id.index())
@@ -728,8 +704,7 @@ impl Candidate {
             member.tp = actor.tp;
             member.overlimit = actor.overlimit.saved_percent();
             member.ailments = super::conditions::export_ailments(actor.conditions.base());
-            let rescues = actor.equipment.recovery.lethal.equipment;
-            for capability in rescues.into_iter().flatten() {
+            for capability in actor.equipment.rescue.into_iter().flatten() {
                 if let resonance_battle::RescueEquipment::Consumed(slot) = capability {
                     *member
                         .equipment
@@ -737,32 +712,41 @@ impl Candidate {
                         .context("consumed equipment slot is invalid")? = None;
                 }
             }
+            // Combat can retain a broken accessory's maxima even after a menu
+            // already cleared its slot. Clamp against the entire remaining loadout.
+            member.clamp_vitals();
         }
         party.unison_gauge = battle.saved_unison_gauge();
         let ledger = battle.ledger();
-        for enemy in &self.setup.enemies {
-            let weakness = ledger.discovered_weaknesses.contains(enemy.actor);
-            let resistance = ledger.discovered_resistances.contains(enemy.actor);
-            let scanned = ledger.discovered_scans.contains(enemy.actor);
-            let location = ledger.discovered_locations.contains(enemy.actor);
-            if weakness || resistance || scanned || location {
+        for enemy in &self.enemies {
+            let Some(facts) = ledger.achievements.get(enemy.actor.index()) else {
+                continue;
+            };
+            if facts.discovered_weakness
+                || facts.discovered_resistance
+                || facts.scanned
+                || facts.discovered_location
+            {
                 let knowledge = party
                     .monsters
                     .entry(enemy.reward.monster.clone())
                     .or_default();
-                knowledge.weakness_known |= weakness;
-                knowledge.resistance_known |= resistance;
-                knowledge.scanned |= scanned;
-                knowledge.location |= location;
+                knowledge.weakness_known |= facts.discovered_weakness;
+                knowledge.resistance_known |= facts.discovered_resistance;
+                knowledge.scanned |= facts.scanned;
+                knowledge.location |= facts.discovered_location;
             }
         }
         Ok(party)
     }
+}
+
+impl Candidate {
     fn roll_rewards(&self, battle: &Battle) -> Result<Awarded> {
-        requirements!("repeated or unselected victory rewards" =>
-            self.results.is_none(), self.selection.is_some(),
-            battle.phase() == BattlePhase::Results
-        );
+        (self.results.is_none()
+            && self.selection.is_some()
+            && battle.phase() == BattlePhase::Results)
+            .require("repeated or unselected victory rewards")?;
         let setup = &self.setup;
         let ledger = battle.ledger();
         let party = self.snapshot_party(battle)?;
@@ -778,7 +762,7 @@ impl Candidate {
             maximum_combo: ledger.maximum_combo,
             technical_smash_bonus: ledger.technical_smash_bonus,
             level_difference: setup.level_difference,
-            modifiers: self.reward_modifiers(battle.actors())?,
+            modifiers: setup.reward_modifiers(&party, &self.session, battle.actors())?,
         };
         rewards::award(party, &self.session, input, self.gameplay_random)
     }
@@ -796,10 +780,9 @@ impl Candidate {
             let loadout = super::party::loadout(member, &self.session)?;
             let max_hp = u16::try_from(loadout.attributes.max_hp)?;
             let max_tp = loadout.attributes.max_tp;
-            requirements!("invalid rewarded actor vitals" =>
-                max_hp > 0, member.hp <= max_hp, member.tp <= max_tp
-            );
-            let healer = if loadout.has(ex::SPIRIT_HEALER) { 5 } else { 0 };
+            (max_hp > 0 && member.hp <= max_hp && member.tp <= max_tp)
+                .require("invalid rewarded actor vitals")?;
+            let healer = if loadout.has(Ex::SpiritHealer) { 5 } else { 0 };
             let availability = battle.actors()[id].availability;
             let hp = i32::from(member.hp);
             if let Some(tp) =
@@ -920,53 +903,55 @@ impl Candidate {
         self.results = Some(results);
         Ok(())
     }
+}
+
+impl Setup {
     /// Equipment bonuses apply to admitted members; global skill bonuses require available actors.
-    fn reward_modifiers(&self, actors: &[Actor]) -> Result<RewardModifiers> {
+    fn reward_modifiers(
+        &self,
+        party: &Party,
+        session: &SessionData,
+        actors: &[Actor],
+    ) -> Result<RewardModifiers> {
         let mut modifiers = RewardModifiers {
-            happiness_recipient_luck: self
-                .party
+            happiness_recipient_luck: party
                 .members
                 .iter()
-                .filter(|member| member.has_ex_effect(ex::HAPPINESS))
-                .map(|member| member.stats(&self.session.rules).luck)
+                .filter(|member| member.has_ex_effect(Ex::Happiness))
+                .map(|member| member.stats(&session.rules).luck)
                 .max(),
             ..Default::default()
         };
         let mut experience_plus = false;
-        for &(actor_id, ref character) in &self.setup.actors {
-            let member = self
-                .party
+        for &(actor_id, ref character) in &self.actors {
+            let member = party
                 .member(character)
                 .with_context(|| format!("party has no character {character}"))?;
             // Committed gear contributes even when its admitted owner is knocked out.
-            let loadout = super::party::loadout(member, &self.session)?;
+            let loadout = super::party::loadout(member, session)?;
             let gear = &loadout.gear;
             let bonus = modifiers.members.entry(character.clone()).or_default();
-            bonus.happiness = loadout.has(ex::HAPPINESS);
+            bonus.happiness = loadout.has(Ex::Happiness);
             bonus.equipment_percent = gear.experience_percent;
             modifiers.gald_one_and_a_half |= gear.gald_one_and_a_half;
             modifiers.gald_double |= gear.gald_double;
-            let (available, hp, maximum_hp) =
-                actors.get(actor_id.index()).map_or((false, 0, 1), |actor| {
-                    (actor.available(), actor.hp, actor.equipment.max_hp)
-                });
-            if available {
+            if actors.get(actor_id.index()).is_some_and(Actor::available) {
                 if bonus.happiness {
-                    let luck = member.stats(&self.session.rules).luck;
+                    let luck = loadout.attributes.luck;
                     modifiers.happiness_luck = modifiers.happiness_luck.max(Some(luck));
                 }
-                bonus.vital_growth = [loadout.has(ex::HP_GROWTH), loadout.has(ex::TP_GROWTH)];
-                if loadout.has(ex::ITEM_FINDER) {
+                bonus.vital_growth = [loadout.has(Ex::HpGrowth), loadout.has(Ex::TpGrowth)];
+                if loadout.has(Ex::ItemFinder) {
                     modifiers.item_drop_bonus = 10;
                 }
-                modifiers.gald_finder |= loadout.has(ex::GALD_FINDER);
-                experience_plus |= loadout.has(ex::EXPERIENCE_PLUS);
+                modifiers.gald_finder |= loadout.has(Ex::GaldFinder);
+                experience_plus |= loadout.has(Ex::ExperiencePlus);
             }
             bonus.skill_percent = rewards::experience_bonus_percent(
-                loadout.has(ex::INCREASE_EXPERIENCE),
-                loadout.has(ex::TOUGH_EXPERIENCE),
-                hp,
-                maximum_hp,
+                loadout.has(Ex::IncreaseExperience),
+                loadout.has(Ex::ToughExperience),
+                i32::from(member.hp),
+                loadout.attributes.max_hp,
             );
         }
         if experience_plus {
@@ -975,7 +960,7 @@ impl Candidate {
             }
         }
         use resonance_events::battle::Rules;
-        let rules = self.party.battle_rules.modifiers;
+        let rules = party.battle_rules.modifiers;
         modifiers.floor_experience_double = rules & Rules::EXPERIENCE_DOUBLE != 0;
         modifiers.floor_gald_double = rules & Rules::GALD_DOUBLE != 0;
         if rules & Rules::ITEM_DROP_BONUS != 0 {
@@ -983,7 +968,9 @@ impl Candidate {
         }
         Ok(modifiers)
     }
+}
 
+impl Candidate {
     pub(super) fn start_victory_performance(&mut self, battle: &mut Battle) -> Result<()> {
         if !self.setup.style.celebrate || !self.setup.style.victory_performance {
             return Ok(());
@@ -1017,50 +1004,33 @@ impl Candidate {
 
     /// Consuming the candidate is the one persistent commit boundary. The
     /// lifecycle must already have returned the exact live core outcome.
-    pub fn finish(mut self, battle: &Battle, outcome: &BattleOutcome) -> Result<Completed> {
-        requirements! {
-            "diagnostic battle cannot commit its candidate" => !battle.is_diagnostic();
-            "result candidate does not match completed encounter" => battle.owns_outcome(outcome);
-        }
-        match outcome.result {
-            BattleResult::Victory => ensure!(
-                self.results.is_some() && self.accepted,
-                "victory lifecycle is incomplete"
-            ),
-            BattleResult::Escaped
-                if battle.departure_reason()
-                    != Some(resonance_battle::DepartureReason::EnemyRetreat) =>
-            {
-                ensure!(self.recorded_escape, "escape lifecycle is incomplete");
-                ensure!(
-                    battle.ledger().ordinary_escape.is_none() || self.recorded_ordinary_escape,
-                    "ordinary escape history is incomplete"
-                )
-            }
-            BattleResult::Escaped | BattleResult::Defeat => {}
-        }
-        self.sync_party(battle)?;
-        if outcome.result != BattleResult::Victory {
+    pub(super) fn finish(mut self, battle: &Battle, outcome: &BattleOutcome) -> Result<Completed> {
+        (!battle.is_diagnostic()).require("diagnostic battle cannot commit its candidate")?;
+        battle
+            .owns_outcome(outcome)
+            .require("result candidate does not match completed encounter")?;
+        if outcome.result == BattleResult::Victory {
+            // Rewards and any meal already own the final party. Retired actors
+            // cannot overwrite those changes during the closing transition.
+            self.results
+                .is_some()
+                .require("victory lifecycle is incomplete")?;
+        } else {
+            self.party = self.setup.settle_party(self.party, &self.session, battle)?;
             self.party.battles.record_hunt(None);
         }
         let ledger = battle.ledger();
-        let history = &mut self.party.battles;
+        let party = &mut *self.party;
+        let history = &mut party.battles;
         history.combat_ticks = ledger.combat_ticks;
         history.formation_count = u32::try_from(self.setup.formation_count)?;
         history.maximum_combo_damage = history
             .maximum_combo_damage
             .max(ledger.maximum_combo_damage);
-        // snapshot_party just validated every member in this roster.
         for (slot, &(id, ref character)) in self.setup.actors.iter().enumerate() {
-            self.party.settings.battle_controls[slot] =
-                saved_control_mode(battle.actors()[id].control)?;
-            let actor = id.index();
-            history.record_actor_result(
-                character,
-                ledger.kills[actor],
-                ledger.deaths[actor],
-                ledger.items[actor],
-            );
+            party.settings.battle_controls[slot] = saved_control_mode(battle.actors()[id].control)?;
+            let facts = &ledger.achievements[id];
+            history.record_actor_result(character, facts.kills, facts.deaths, facts.items);
         }
         Ok(Completed {
             party: self.party,
@@ -1081,7 +1051,7 @@ impl resonance_battle::item::Provider for Candidate {
             .setup
             .enemy(request.target)
             .context("steal target has no prepared monster")?;
-        ensure!(enemy.steal_chance <= 100, "invalid enemy steal chance");
+        (enemy.steal_chance <= 100).require("invalid enemy steal chance")?;
         if enemy.steal.is_none() && !request.gald {
             return Ok(None);
         }
@@ -1145,22 +1115,21 @@ impl resonance_battle::item::Provider for Candidate {
         };
         let item = self.validate_item_stack(request.item)?;
         let learns_location = if let Some(id) = &monster {
-            requirements!("invalid monster knowledge" =>
-                self.party
-                    .monsters
-                    .get(id)
-                    .is_none_or(|row| row.variant < 16)
-            );
+            self.party
+                .monsters
+                .get(id)
+                .is_none_or(|row| row.variant < 16)
+                .require("invalid monster knowledge")?;
             self.native_role(user)? == Some(Character::Raine)
         } else {
             false
         };
-        let Party {
+        let resonance_events::party::PartyData {
             items,
             monsters,
             battles,
             ..
-        } = &mut self.party;
+        } = &mut *self.party;
         let Entry::Occupied(stack) = items.entry(item) else {
             anyhow::bail!("battle item stack disappeared");
         };
@@ -1182,15 +1151,11 @@ impl Candidate {
         input: resonance_battle::BattleInput,
     ) -> Result<Vec<Cue>> {
         let advance_performance = !input.paused;
-        let acquired_before = battle.technique_acquisitions().len();
         let cues = battle.update(input, self)?;
-        if self.results.is_none()
-            && (battle.technique_acquisitions().len() != acquired_before
-                || cues
-                    .iter()
-                    .any(|cue| matches!(cue, Cue::TechniqueAcquired { .. })))
-        {
-            Self::project_learning(&self.session, battle, &self.setup.actors, &mut self.party)?;
+        let acquisitions = battle.technique_acquisitions().len();
+        if self.results.is_none() && self.published_acquisitions != acquisitions {
+            Self::project_learning(battle, &self.setup.actors, &mut self.party)?;
+            self.published_acquisitions = acquisitions;
         }
         if advance_performance
             && battle.phase() == BattlePhase::Results
@@ -1216,6 +1181,7 @@ impl Candidate {
     pub fn victory_context(&self, battle: &Battle) -> Result<victory_selection::Context<'_>> {
         use victory_selection::{Context, Participant};
         let setup = &self.setup;
+        let ledger = battle.ledger();
         let history = &self.party.battles;
         let (affinity, exchange) = affinity_orders(&self.party, &self.session)?;
         let mut party = Vec::with_capacity(setup.actors.len());
@@ -1240,7 +1206,7 @@ impl Candidate {
                 participation: u32::from(count),
                 poisoned: actor.conditions.effective().intersects(POISON),
                 control: actor.control,
-                kills: u32::from(battle.ledger().kills[id.index()]),
+                kills: u32::from(ledger.achievements[id].kills),
             });
         }
         Ok(Context {
@@ -1252,8 +1218,8 @@ impl Candidate {
             colette: setup.colette_state,
             presea_recovered: setup.victory_story_flags[1],
             regal_recovered: setup.victory_story_flags[0],
-            party_was_hit: battle.ledger().party_was_hit,
-            enemy_was_scanned: battle.ledger().enemy_was_scanned,
+            party_was_hit: ledger.party_was_hit,
+            enemy_was_scanned: ledger.achievements.iter().any(|facts| facts.scanned),
             level_difference: i16::from(setup.level_difference),
             enemy_count: setup.enemies.len(),
             prepared_groups: if setup.style.celebrate {
@@ -1268,10 +1234,9 @@ impl Candidate {
         battle: &Battle,
         choice: victory_selection::Selection,
     ) -> Result<()> {
-        ensure!(
-            self.selection.is_none(),
-            "invalid repeated victory selection"
-        );
+        self.selection
+            .is_none()
+            .require("invalid repeated victory selection")?;
         self.selection = Some(match choice {
             victory_selection::Selection::Solo(requested_pose) => {
                 let (actor, character) = self.leader(battle)?;
@@ -1402,11 +1367,6 @@ impl Candidate {
         (!actors.is_empty()).then_some(Cue::ResultAdvancement { actors, level_up })
     }
 
-    pub(super) fn update_cooking(&mut self, battle: &mut Battle) -> Result<bool> {
-        ensure!(self.results.is_some(), "cooking before rewards");
-        self.cook(battle)
-    }
-
     pub(super) fn first_victory_exchange_playing(&self, voice_busy: Option<ActorSet>) -> bool {
         let Some(Selection {
             actor,
@@ -1423,9 +1383,10 @@ impl Candidate {
             && voice_busy.is_some_and(|busy| busy.contains(actor))
     }
 
-    pub fn accept_victory(&mut self) -> Result<()> {
-        ensure!(!self.accepted, "victory confirmation already accepted");
-        ensure!(self.results.is_some(), "victory rewards are incomplete");
+    pub(super) fn accept_victory(&mut self) -> Result<()> {
+        self.results
+            .is_some()
+            .require("victory rewards are incomplete")?;
         if let Some(group) = self
             .selection
             .as_ref()
@@ -1434,16 +1395,11 @@ impl Candidate {
         {
             self.party.battles.victory_groups |= 1 << group.0;
         }
-        self.accepted = true;
         Ok(())
     }
 
-    pub(super) fn record_escape(&mut self, battle: &Battle) -> Result<()> {
-        ensure!(!self.recorded_escape, "escape already recorded");
-        self.sync_escape_history(battle)?;
+    pub(super) fn record_escape(&mut self) {
         self.party.battles.record_escape();
-        self.recorded_escape = true;
-        Ok(())
     }
 }
 
@@ -1509,7 +1465,7 @@ mod return_tests {
 
     #[test]
     fn successful_return_fades_on_field_visits_and_preserves_requested_fades() {
-        use resonance_events::{Fade, GameWorld};
+        use resonance_events::{Fade, Fork, GameWorld, OperationFork};
         for (retained, transition_white) in [
             None,
             Some((0., false)),
@@ -1553,6 +1509,23 @@ mod return_tests {
                     result: BattleResult::Victory,
                 }
             };
+            // The detached request and its field must be copied through the same fork.
+            let mut fork = OperationFork::default();
+            let mut branch = events.world.fork(&mut fork);
+            let predicted = request.fork(&mut fork);
+            assert_eq!(predicted.id(), request.id());
+            assert!(
+                completed(999)
+                    .commit(&mut events.world, &predicted)
+                    .is_err()
+            );
+            assert!(predicted.is_pending() && request.is_pending());
+            assert_eq!(events.world.party.as_ref().unwrap().gald, 500);
+            assert_eq!(events.world.gameplay_random, branch.gameplay_random);
+            assert_eq!(format!("{:?}", events.world.fade), old_fade);
+            completed(900).commit(&mut branch, &predicted).unwrap();
+            assert_eq!(branch.party.as_ref().unwrap().gald, 900);
+            assert!(request.is_pending());
             completed(510).commit(&mut events.world, &request).unwrap();
             assert_eq!(events.tick(), 12);
             assert!(!events.battle_pending());

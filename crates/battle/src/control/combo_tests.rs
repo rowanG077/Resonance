@@ -1,5 +1,4 @@
 use super::*;
-use crate::tests::scenario::Step::Interrupt;
 use crate::{
     ArteFamily::{Advanced, Arcane},
     AttackEvent,
@@ -10,6 +9,41 @@ use resonance_content::battle_action::Command;
 
 #[path = "combo_tests/aerial_spell.rs"]
 mod aerial_spell;
+
+#[test]
+fn normal_weapon_mask_follows_a_link_but_ends_before_a_same_tick_restart() -> Result<()> {
+    let mut setup = prepared(Manual);
+    let slot = Some(crate::WeaponSlot(0));
+    let hide = Command::WeaponVisibility(vec![(slot, false)]);
+    setup.attack_mut(0).events.push((0, hide.into()));
+    setup.attack_mut(3).recovery = 3;
+    let mut battle = setup.finish()?;
+    let mut body = model_definition(7, [(0, 100.)]);
+    crate::tests::attach_weapon(&mut body, slot, true);
+    battle.show_owner(body)?;
+    let first = battle.normal()?;
+    assert!(!battle.model_step(Tick, false)?.weapons[0].draw_visible());
+
+    let mut linked = battle.clone();
+    let next = linked.press_attack([80, 0], ActionKey(3))?;
+    assert!(!linked.model_step(Tick, false)?.weapons[0].draw_visible());
+    linked.idle_until(100, |b, _| b.action_recovery_remaining(next).is_some())?;
+    assert!(!linked.model_step(Tick, false)?.weapons[0].draw_visible());
+    linked.idle_until(16, |b, _| b.action_age(next).is_none())?;
+    assert!(linked.model_step(Tick, false)?.weapons[0].draw_visible());
+
+    let restart = battle.step(BattleInput {
+        interrupt: vec![first],
+        actions: vec![PLAYER.request(ActionKey(3), FIRST)],
+        ..Default::default()
+    })?;
+    assert_eq!(
+        battle.action_definition(restart.first_start(PLAYER)),
+        Some(ActionKey(3))
+    );
+    assert!(battle.model_step(Tick, false)?.weapons[0].draw_visible());
+    Ok(())
+}
 
 scenarios! {
     normal_combo_uses_the_actors_authored_direction_and_fallback(
@@ -35,8 +69,7 @@ scenarios! {
 fn shared_prepared(mode: Control) -> PreparedBattle {
     let mut prepared = shortcuts_prepared(mode);
     for row in &mut prepared.resources.actions.entries[7..] {
-        let row = Arc::make_mut(row);
-        row.execution = crate::ActionExecution::Attack(crate::PreparedAttack {
+        crate::tests::attack_mut(row).replace_track(crate::PreparedAttack {
             chain_at: Some(3),
             recovery: 4,
             ..crate::tests::attack(12)
@@ -70,11 +103,9 @@ fn shared_fixture(mode: Control) -> Battle {
 impl Battle {
     #[track_caller]
     fn swing(&self) -> (ActionId, &crate::action::Sequence) {
-        let (&id, seq) = self.actor_sequence(PLAYER).expect("active player action");
-        assert!(matches!(
-            seq.definition.execution,
-            crate::ActionExecution::Attack(_)
-        ));
+        let seq = self.actor_sequence(PLAYER).expect("active player action");
+        let id = seq.id;
+        assert!(matches!(seq.definition, crate::ActionDefinition::Attack(_)));
         (id, seq)
     }
 
@@ -98,15 +129,15 @@ impl Battle {
 
     fn normal(&mut self) -> Result<ActionId> {
         // Begin with an existing normal. Learning first becomes eligible for its successor.
-        let learning = std::mem::take(&mut self.learning_members);
-        let started = self.start_actor_command(PLAYER.request(ActionKey(0), FIRST), &mut vec![]);
-        self.learning_members = learning;
+        let learning = self.runtime[PLAYER].repertoire.training.take();
+        let started = self.start_actor_command(PLAYER.request(ActionKey(0), FIRST));
+        self.runtime[PLAYER].repertoire.training = learning;
         started?;
         self.first_pose()
     }
 
     fn martial(&mut self, action: ActionKey) -> Result<ActionId> {
-        self.start_actor_command(PLAYER.request(action, FIRST), &mut vec![])?;
+        self.start_actor_command(PLAYER.request(action, FIRST))?;
         self.first_pose()
     }
 
@@ -138,7 +169,7 @@ fn form_battle(
     });
     let substitution = (base.catalogue, crate::Element::Fire, variant.catalogue, 50);
     let artes = [*base, *variant, *output];
-    prepared.action_mut(artes[2].action.0).tp_cost = 20;
+    prepared.action_mut(artes[2].action.0).set_cost(20);
     let battle = prepared.with_elemental_variants([substitution])?.finish()?;
     Ok((battle, artes))
 }
@@ -152,7 +183,7 @@ resonance_content::scenarios! {
         )?;
         let command = assigned(base.catalogue);
         battle.step(command.into())?;
-        assert!(battle.approach_moving(0));
+        assert!(battle.approach_moving(crate::ActorId(0)));
         battle.actors[0].overlimit = crate::OverLimit::active(100)?;
 
         // An uninterrupted approach keeps its original short-range arte.
@@ -165,14 +196,14 @@ resonance_content::scenarios! {
         assert_eq!(ordinary.technique_tp_cost(actor, base.action), Some(4));
 
         // Neither a free arte nor a TP discount changes the price of a form finisher.
-        battle.actors[0].equipment.tp_cost_reduction = true;
+        battle.actors[0].equip_ex([Ex::TpCostReduction]);
         battle.runtime[0].free_arte_pending = true;
         for remaining in [20, 0] {
             battle.actors[0].overlimit = crate::OverLimit::active(100)?;
             assert!(!battle.technique_queue_admitted(actor, finisher.action));
             assert_eq!(battle.technique_tp_cost(actor, base.action), Some(20));
             battle.step(command.into())?;
-            assert!(battle.approach_within_range(0));
+            assert!(battle.approach_within_range(crate::ActorId(0)));
             wait_for_action(&mut battle, finisher.action)?;
             assert!(!battle.actors[0].overlimit.is_active());
             battle.play(Wait(20))?;
@@ -222,7 +253,7 @@ commands! {
     ) {
         {
             let old = b.normal()?;
-            b.actors[0].equipment.combo_traits.flash = true;
+            b.actors[0].equip_ex([Ex::Flash]);
             b.actors[0].hit_stop = 3;
             let age = b.swing().1.age;
         } player_arte(Some(TechniqueId(35)), [0, 80]) => [
@@ -396,18 +427,17 @@ commands! {
 
 fn final_contact(survives: bool, pause: bool) -> Result<Battle> {
     let mut setup = shared_prepared(Auto);
-    let mut hit = crate::tests::hit();
+    let mut hit = crate::tests::fixed_hit(5);
     hit.overlimit_pause = pause;
-    hit.power = crate::Power::Fixed(5);
     let mut contact = crate::tests::fixed_melee(hit, 10., 1.);
     Arc::make_mut(&mut contact).attachments = crate::MeleeVolume::Fixed([0., 0., 20.]);
-    *setup.attack_mut(0) = crate::PreparedAttack {
+    setup.attack_mut(0).replace_track(crate::PreparedAttack {
         chain_at: Some(15),
         recovery_pose: Some(crate::tests::attack_pose(0, 34, 0.4, 1)),
         recovery: 4,
         events: vec![(15, AttackEvent::Contact(contact))],
         ..attack(15)
-    };
+    });
     let opponent = &mut setup.actors[SECOND];
     opponent.body.collider = Some(crate::Collider::sphere(1.));
     opponent.hp = if survives { 50 } else { 5 };
@@ -437,7 +467,7 @@ scenarios! {
                 Airborne
             };
             attack_mut(action).entry = Some(crate::AttackEntry {
-                condition, alternate: Arc::new(alternate),
+                condition, alternate: alternate.track(),
             });
             let mut b = setup.finish()?;
             b.normal()?;
@@ -583,13 +613,9 @@ commands! {
     ) {
         {} => [b.queue_technique(PLAYER, ARTE)?];
         {
-            b
-                .controller_mut(PLAYER)
-                .unwrap()
-                .disabled_techniques
-                .insert(ARTE);
+            b.runtime[PLAYER].repertoire.set_enabled(ARTE, false);
             if !learned {
-                b.learning_members[0].forget(TechniqueId(176))?;
+                b.runtime[PLAYER].repertoire.training.as_mut().unwrap().forget(TechniqueId(176))?;
             }
 
             let selected = b.queue_pending_technique_chain(PLAYER)?;
@@ -610,11 +636,9 @@ commands! {
             b.until_age(3)?;
             let old = b.swing().0;
 
-            b
-                .controller_mut(PLAYER)
-                .unwrap()
-                .disabled_techniques
-                .extend((7..11).map(ActionKey));
+            for action in (7..11).map(ActionKey) {
+                b.runtime[PLAYER].repertoire.set_enabled(action, false);
+            }
             b.confirm_actor_contact(PLAYER);
         } Tick => [b.runtime[PLAYER].sequence(old).is_some()];
     }
@@ -627,10 +651,11 @@ fn learning(mut setup: PreparedBattle, seed: u64, current: &[u16]) -> Result<Pre
     table.rules[34].required_level = 1;
     table.rules[34].learning.parent = Some(crate::tests::arte_key(1));
     table.rules[34].learning.parent_uses = 50;
-    let learner = table.member(PLAYER, current, &[(1, 49), (34, 49)])?;
+    let learner = table.member(current, &[(1, 49), (34, 49)])?;
     setup.random_seed = seed;
     setup.resources.technique_mut(0, ARTE).catalogue = TechniqueId(1);
-    setup.with_technique_learning_members(vec![learner])
+    setup.resources.actor_setup[PLAYER].repertoire = crate::learning::Repertoire::new(learner);
+    Ok(setup)
 }
 
 fn dormant_arte() -> Result<Battle> {
@@ -651,7 +676,7 @@ scenarios! {
                 setup.resources.technique_mut(0, action).capabilities.family = Some(family);
             }
             let mut b = setup.finish()?;
-            b.actors[PLAYER].equipment.combo_traits.super_chain = true;
+            b.actors[PLAYER].equip_ex([Ex::SuperChain]);
             b.martial(ARTE)?;
         } => [b.chain_descriptor_available(PLAYER, upgrade, b.random, None) => allowed];
     }
@@ -671,16 +696,15 @@ scenarios! {
             issuer.position[0] = -200.;
             setup.actors[SECOND] = issuer;
             setup.resources.actor_setup[SECOND] = setup.resources.actor_setup[PLAYER].clone();
-            setup.targets[SECOND.index()] = FIRST;
+            setup.actors[SECOND].target = Some(FIRST);
             let mut b = learning(setup, 6, &[34])?.finish()?;
-            let mut cues = vec![];
-            b.consume_assist_input(SECOND, PLAYER, dormant, &mut cues)?;
+            b.consume_assist_input(SECOND, PLAYER, dormant)?;
         } => [
-            cues.is_empty(), b.pending_technique(PLAYER) => None,
+            b.cues.is_empty(), b.pending_technique(PLAYER) => None,
             b.ledger.achievements[SECOND].assist_commands => 0,
         ];
-        { b.consume_assist_input(SECOND, PLAYER, TechniqueId(34), &mut cues)?; } => [
-            cues.contains(&Cue::TechniqueQueued { actor: PLAYER }),
+        { b.consume_assist_input(SECOND, PLAYER, TechniqueId(34))?; } => [
+            b.cues.contains(&Cue::TechniqueQueued { actor: PLAYER }),
             b.ledger.achievements[SECOND].assist_commands => 1,
         ];
     }
@@ -763,7 +787,7 @@ scenarios! {
             profile.arte_chain_limit = Some(3);
             let gear = &mut setup.actors[PLAYER].equipment;
             gear.normal_combo_limit = 6;
-            gear.combo_traits.super_blast = super_blast;
+            gear.ex.set(Ex::SuperBlast, super_blast);
             let mut b = setup.finish()?;
             let normals = [(0, Neutral), (80, Low), (0, Neutral), (80, Low)];
             for (x, kind) in normals.into_iter().take(count) {
@@ -807,8 +831,7 @@ scenarios! {
             b.press_attack([0, 80], ActionKey(Rising as usize))?;
             b.until_age(15)?;
             let owner = &mut b.actors[0];
-            owner.position[1] = 37.;
-            owner.movement.vertical = -18.;
+            owner.set_vertical_motion(37., -18.);
             owner.movement.airborne_action = true;
 
             let parent = b.swing().0;
@@ -843,18 +866,17 @@ scenarios! {
         ]
     ) {
         {
-            let techniques = &b.prepared.actor_setup[PLAYER].techniques;
-            let disabled = techniques.iter().map(|t| t.action).collect();
-            b.controller_mut(PLAYER).unwrap().disabled_techniques = disabled;
-            b.actors[PLAYER].equipment.combo_traits.sky_combo = enabled;
-            let slash = &mut b.prepared.control_mut(0).normals[AerialSlash as usize];
+            for row in &b.prepared.actor_setup[PLAYER].techniques {
+                b.runtime[PLAYER].repertoire.set_enabled(row.action, false);
+            }
+            b.actors[PLAYER].equipment.ex.set(Ex::SkyCombo, enabled);
+            let slash = &mut b.rules_mut().control_mut(0).normals[AerialSlash as usize];
             slash.continuation.fallback = Some(AerialThrust);
             b.actors[PLAYER].position[1] = 400.;
-            b.start_control_normal(PLAYER, AerialSlash, &mut vec![])?;
+            b.start_control_normal(PLAYER, AerialSlash)?;
             let id = b.swing().0;
             b.until_age(contact_age)?;
-            b.actors[PLAYER].position[1] = 100.;
-            b.actors[PLAYER].movement.vertical = -9.;
+            b.actors[PLAYER].set_vertical_motion(100., -9.);
             b.confirm_actor_contact(PLAYER);
             b.step(strike())?;
             b.idle()?;
@@ -887,9 +909,9 @@ scenarios! {
             use crate::ProtectionMode;
             for boosted in [false, true] {
                 let mut b = shared_fixture(Manual);
-                let traits = &mut b.actors[PLAYER].equipment.combo_traits;
-                traits.flash = true;
-                traits.combo_force = boosted;
+                let ex = &mut b.actors[PLAYER].equipment.ex;
+                ex.insert(Ex::Flash);
+                ex.set(Ex::ComboForce, boosted);
                 let id = b.normal()?;
                 b.actors[PLAYER].attack_power = power;
                 b.step(strike())?;
@@ -911,7 +933,7 @@ scenarios! {
             b.press_for_link(strike(), 15)?;
         } => [b.runtime[PLAYER].sequence(id).is_some(), b.actors[0].attack_power => 100];
         {
-            b.actors[0].equipment.combo_traits.counter_combo = true;
+            b.actors[0].equip_ex([Ex::CounterCombo]);
             b.idle()?;
         } => [b.runtime[PLAYER].sequence(id).is_none(), b.actors[0].attack_power < 100];
     }
@@ -927,7 +949,7 @@ scenarios! {
     ) {
         {
             p.attack_mut(5).chain_at = Some(chain_at);
-            p.actors[PLAYER].equipment.combo_traits.jump_combo = jump_combo;
+            p.actors[PLAYER].equipment.ex.set(Ex::JumpCombo, jump_combo);
             let mut b = p.finish()?;
             b.drive_until(12, |_, _| input([0, 80], false), |b, _| {
                 b.activity(PLAYER) == Activity::Jumping && b.actors[PLAYER].position[1] > 0.1
@@ -968,7 +990,7 @@ scenarios! {
             let ice = crate::Element::Ice;
             let equipment = &mut p.actors[PLAYER].equipment;
             equipment.base_element = Some(ice);
-            equipment.combo_traits.ability_plus = ability_plus;
+            equipment.ex.set(Ex::AbilityPlus, ability_plus);
             let setup = &mut p.resources.actor_setup[PLAYER];
             setup.battle_form = form;
             setup.techniques[0].capabilities.family = Some(family);
@@ -1010,9 +1032,9 @@ fn committed_family_chains_obey_ability_plus_and_super_chain() -> Result<()> {
         (&[9, 10, 7], false, true, true),
     ] {
         let mut b = battle.clone();
-        let traits = &mut b.actors[PLAYER].equipment.combo_traits;
-        traits.ability_plus = ability_plus;
-        traits.super_chain = super_chain;
+        let ex = &mut b.actors[PLAYER].equipment.ex;
+        ex.set(Ex::AbilityPlus, ability_plus);
+        ex.set(Ex::SuperChain, super_chain);
         b.martial(ActionKey(actions[0]))?;
         for (index, &key) in actions.iter().enumerate().skip(1) {
             let old = b.swing().0;

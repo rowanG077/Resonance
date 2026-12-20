@@ -7,7 +7,7 @@ use crate::{
     sequence::BusFrame,
 };
 use anyhow::{Result, ensure};
-mod execute;
+pub(crate) mod execute;
 
 /// Maximum authored instructions a voice may execute in one control quantum.
 pub(crate) const INSTRUCTION_BUDGET: usize = 65_536;

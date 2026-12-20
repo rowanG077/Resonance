@@ -3,13 +3,16 @@
 //! Ordinary hurt poses and a pinned delayed vertical recoil are checked per run.
 //! Horizontal movement, heading, knockdown and the selected owner's pose remain
 //! exact comparisons; an unqualified trace gets no exemption.
-use super::{Observation, Trace, Witness, observation::TraceIndex};
-use anyhow::{Context as ContextExt, Result, ensure};
+use super::Event;
+use super::{
+    Observation, Trace, Witness,
+    observation::{Emission, Schedule},
+};
+use crate::battle::prelude::*;
+use anyhow::{Context as ContextExt, Result};
 use resonance_content::battle_action::{ActionHit, EnemyEvent, EnemyExecution};
 use resonance_content::battle_scene::{Scene, SpellRecipe};
-use resonance_content::requirements;
 use serde_json::Value;
-use std::collections::BTreeSet;
 
 pub(super) const STUN_BANK: &str =
     "2c72d54fcdf809b93f10d0c9213790710b4f0144a4f55253ebab415f4e69a48b";
@@ -18,12 +21,9 @@ const STUN_TICKS: usize = 180;
 
 #[derive(Default)]
 pub(super) struct QualifiedReactions {
-    stun_member: Option<u64>,
-    landing_member: Option<u64>,
     poses: BTreeSet<(usize, u64)>,
     heights: BTreeSet<(usize, u64)>,
-    declarations: [BTreeSet<(u64, u64, u64)>; 2],
-    landings: [BTreeSet<(u64, u64, u64)>; 2],
+    feedback: [BTreeSet<Emission>; 2],
 }
 
 impl QualifiedReactions {
@@ -37,25 +37,8 @@ impl QualifiedReactions {
 
     /// Conditional feedback is removed only after its complete own lifetime was checked.
     pub(super) fn retain_event(&self, side: usize, event: &Value) -> bool {
-        if event["bank"] != STUN_BANK {
-            return true;
-        }
-        let Some(key) = event["owner"]
-            .as_u64()
-            .zip(event["clock"].as_u64())
-            .zip(event["presentation_clock"].as_u64())
-            .map(|((owner, clock), presentation)| (owner, clock, presentation))
-        else {
-            return true;
-        };
-        let stun = event["kind"] == "declaration_started"
-            && event["member"].as_u64() == self.stun_member
-            && self.declarations[side].contains(&key);
-        let landing = self.landings[side].contains(&key)
-            && (observes!(event, kind = "program_started", program = 17)
-                || event["kind"] == "declaration_started"
-                    && event["member"].as_u64() == self.landing_member);
-        !(stun || landing)
+        self.feedback[side].is_empty()
+            || Emission::read(event).is_none_or(|stamp| !self.feedback[side].contains(&stamp))
     }
 }
 
@@ -83,9 +66,8 @@ fn authored_rule(source: &Trace, native: &Trace) -> Result<Option<Rule>> {
     if source.setup["catalogue"].is_null() {
         return Ok(None);
     }
-    requirements!("reaction catalogue differs" =>
-        source.setup["catalogue"] == native.setup["catalogue"]
-    );
+    (source.setup["catalogue"] == native.setup["catalogue"])
+        .require("reaction catalogue differs")?;
     let row: usize = source
         .case
         .rsplit(':')
@@ -158,7 +140,7 @@ fn scene_rule<W>(source: &Trace, native: &Trace, scene: &Scene<W>) -> Result<Opt
 
 fn attack_rule(track: &EnemyExecution) -> Option<Rule> {
     // A second source of contacts would make attribution to the attack's own rules ambiguous.
-    if let EnemyExecution::Physical { physical, .. } = track
+    if let Some(physical) = track.physical()
         && physical.callbacks.hit_rules().next().is_some()
     {
         return None;
@@ -172,15 +154,8 @@ fn attack_rule(track: &EnemyExecution) -> Option<Rule> {
             EnemyEvent::Projectile {
                 hit, definition, ..
             } if definition.bindings.unsupported_reason.is_none() => hits.push(hit),
-            EnemyEvent::AuthoredCallback { event, .. }
-                if matches!(
-                    event.as_ref(),
-                    resonance_content::battle_normal::Event::EmitProjectile { .. }
-                ) =>
-            {
-                return None;
-            }
-            EnemyEvent::Projectile { .. }
+            EnemyEvent::SkillProjectile { .. }
+            | EnemyEvent::Projectile { .. }
             | EnemyEvent::GroundProjectiles { .. }
             | EnemyEvent::ReleaseSpell { .. } => return None,
             _ => {}
@@ -231,17 +206,15 @@ fn recipient_rule(
     let Some(proof) = source.setup.get("reaction_recipients") else {
         return Ok(None);
     };
-    requirements!("reaction recipient proof differs" =>
-        native.setup.get("reaction_recipients") == Some(proof)
-    );
+    (native.setup.get("reaction_recipients") == Some(proof))
+        .require("reaction recipient proof differs")?;
     let Some(binding) = proof.actor(target) else {
         return Ok(None);
     };
     let formation_evidence = super::content_evidence::Evidence::parse(&proof["formation"])?;
-    requirements!("reaction formation source differs" =>
-        source.setup["detached_contacts"]["source"]["sha256"]
-            == formation_evidence.source_digest()?
-    );
+    (source.setup["detached_contacts"]["source"]["sha256"]
+        == formation_evidence.source_digest()?)
+    .require("reaction formation source differs")?;
     let formation =
         formation_evidence.formation(u16::try_from(source.setup.uint("formation")?)?)?;
     let slots = formation.slots()?;
@@ -265,22 +238,22 @@ fn recipient_rule(
         resonance_content::battle_enemy::document::Entry,
     > = formation_evidence.json(resonance_content::battle_enemy::document::MAPPINGS)?;
     let original_enemy = u32::try_from(binding.uint("enemy")?)?;
-    requirements!("reaction recipient differs from observed formation" =>
-        slots.actors.len() == enemies.len(),
-        enemies[index]["kind"] == resource,
-        &spawn.enemy == bindings.target(original_enemy)?
-    );
+    (slots.actors.len() == enemies.len()
+        && enemies[index]["kind"] == resource
+        && &spawn.enemy == bindings.target(original_enemy)?)
+    .require("reaction recipient differs from observed formation")?;
     let evidence = super::content_evidence::Evidence::parse(&binding["content"])?;
     let enemy = u16::try_from(original_enemy).context("invalid reaction enemy ID")?;
     let (definition, preview) = evidence.enemy(enemy)?;
     let package_digest = evidence.source_digest()?;
-    requirements!("reaction recipient package differs" =>
-        source.setup["detached_contacts"]["enemy_packages"]
+    source.setup["detached_contacts"]["enemy_packages"]
         .as_array()
-        .is_some_and(|packages| packages.iter().any(|package| {
-            package["enemy"] == enemy && package["package"]["sha256"] == package_digest
-        }))
-    );
+        .is_some_and(|packages| {
+            packages.iter().any(|package| {
+                package["enemy"] == enemy && package["package"]["sha256"] == package_digest
+            })
+        })
+        .require("reaction recipient package differs")?;
     let profile = &definition.rules.profile;
     if !profile.immunities.is_empty()
         || !profile.intrinsic_conditions.is_empty()
@@ -312,14 +285,11 @@ fn vertical_rule(
     let Some(pin) = source.setup.get("reaction_recoil") else {
         return Ok(None);
     };
-    requirements!("reaction recoil pin differs" =>
-        native.setup.get("reaction_recoil") == Some(pin)
-    );
+    (native.setup.get("reaction_recoil") == Some(pin)).require("reaction recoil pin differs")?;
     let evidence = super::content_evidence::Evidence::parse(pin)?;
     let recoil = evidence.recoil()?;
-    requirements!("reaction recoil module differs" =>
-        source.setup["stored_scenes"]["module"]["sha256"] == evidence.source_digest()?
-    );
+    (source.setup["stored_scenes"]["module"]["sha256"] == evidence.source_digest()?)
+        .require("reaction recoil module differs")?;
     // A complete, uniquely matching projectile lifetime binds the actual hit
     // table row. Short detached volumes must not borrow another row's impulse.
     let bind = || -> Option<Vertical> {
@@ -373,8 +343,8 @@ fn height(frame: &Value, id: u64) -> Option<f64> {
     frame.actor(id)?["position"][1].as_f64()
 }
 
-fn contacts(trace: &Trace) -> Vec<&Value> {
-    let mut hits: Vec<_> = trace.events_of("hit").collect();
+fn contacts<'a>(trace: &'a Trace) -> Vec<&'a Value> {
+    let mut hits: Vec<_> = trace.events_of(Event::Hit).collect();
     hits.sort_by_key(|hit| {
         (
             hit["presentation_clock"].as_u64(),
@@ -398,25 +368,20 @@ struct Stun {
     hit: usize,
     end: usize,
     pose_start: usize,
-    declaration: (u64, u64, u64),
+    declaration: Emission,
 }
 
 fn witnessed_stuns<'a>(
-    timeline: &TraceIndex,
+    trace: &Trace,
     contacts: &[&'a Value],
     target: u64,
     native: bool,
 ) -> Result<Recipient<'a>> {
-    let trace = timeline.trace;
     let stun_member = super::content_evidence::template_member(trace, STUN_BANK, 19)?;
     let hits: Vec<_> = select!(contacts, target).copied().collect();
     let hit_frames: Vec<_> = hits
         .iter()
-        .map(|hit| {
-            timeline
-                .when(hit)
-                .context("stun contact lacks observed clock")
-        })
+        .map(|hit| trace.when(hit).context("stun contact lacks observed clock"))
         .collect::<Result<_>>()?;
     let particles = trace.particles(|row| {
         observes!(
@@ -431,25 +396,26 @@ fn witnessed_stuns<'a>(
     for life in particles.values() {
         let first = life.first_frame;
         let last = life.samples.last().unwrap().index;
-        requirements! {
-            "stun particle age differs" =>
-                life.samples.iter().enumerate().all(|(i,s)| s.row["age"] == i+1);
-            "stun particle lifetime is discontinuous" =>
-                first > 0, life.samples.len() == last - first + 1;
-        }
+        life.samples
+            .iter()
+            .enumerate()
+            .all(|(i, s)| s.row["age"] == i + 1)
+            .require("stun particle age differs")?;
+        (first > 0 && life.samples.len() == last - first + 1)
+            .require("stun particle lifetime is discontinuous")?;
         let (hit_index, &hit) = hit_frames
             .iter()
             .enumerate()
             .filter(|(_, frame)| **frame + 1 == first)
             .witness("stun effect has no unique attributed contact")?;
         let event = hits[hit_index];
-        requirements!("stun contact is guarded, protected or defeated" =>
-            event["guard"].is_null(), event["protection"].is_null(),
-            trace.frames[hit]
+        (event["guard"].is_null()
+            && event["protection"].is_null()
+            && trace.frames[hit]
                 .actor(target)
                 .and_then(|actor| actor["hp"].as_u64())
-                .is_some_and(|hp| hp > 0)
-        );
+                .is_some_and(|hp| hp > 0))
+        .require("stun contact is guarded, protected or defeated")?;
         let next = hit_frames
             .iter()
             .copied()
@@ -469,10 +435,9 @@ fn witnessed_stuns<'a>(
             }
         }
         end = end.min(next);
-        ensure!(
-            last + 1 == end,
-            "stun effect retirement differs from contact interruption or 180 grounded updates"
-        );
+        (last + 1 == end).require(
+            "stun effect retirement differs from contact interruption or 180 grounded updates",
+        )?;
         let pose_start = pose_start.unwrap_or(end);
         // The retirement update preserves the last requested pose. A contact
         // instead interrupts it in that same update.
@@ -482,28 +447,23 @@ fn witnessed_stuns<'a>(
             end
         };
         for frame in pose_start..pose_end {
-            requirements!("stun recipient pose differs at frame {frame}" =>
-                clip(&trace.frames[frame], target) == Some(STUN_CLIP)
-            );
+            (clip(&trace.frames[frame], target) == Some(STUN_CLIP))
+                .require_with(|| format!("stun recipient pose differs at frame {frame}"))?;
         }
         let declaration = select!(
             trace.events,
-            kind = "declaration_started",
+            kind = Event::DeclarationStarted,
             owner = target,
             bank = STUN_BANK,
             member = stun_member
         )
-        .filter(|declaration| timeline.when(declaration) == Some(first))
+        .filter(|declaration| trace.when(declaration) == Some(first))
         .witness("stun effect lacks unique bound declaration")?;
         stuns.push(Stun {
             hit,
             end: pose_end,
             pose_start,
-            declaration: (
-                target,
-                declaration["clock"].as_u64().unwrap(),
-                declaration["presentation_clock"].as_u64().unwrap(),
-            ),
+            declaration: Emission::read(declaration).context("invalid stun declaration")?,
         });
     }
     if native {
@@ -511,9 +471,8 @@ fn witnessed_stuns<'a>(
         for (hit, frame) in hits.iter().zip(&hit_frames) {
             let outcome = select!(outcomes, target, clock = hit["clock"])
                 .witness("native stun outcome lacks unique contact")?;
-            requirements!("native stun cue and visible lifetime disagree" =>
-                outcome["stunned"].as_bool() == Some(stuns.iter().any(|stun| stun.hit == *frame))
-            );
+            (outcome["stunned"].as_bool() == Some(stuns.iter().any(|stun| stun.hit == *frame)))
+                .require("native stun cue and visible lifetime disagree")?;
         }
     }
     Ok(Recipient {
@@ -547,12 +506,9 @@ fn qualify(source: &Trace, native: &Trace, rule: Rule) -> Result<QualifiedReacti
     }
     let stun_member = super::content_evidence::template_member(source, STUN_BANK, 19)?;
     let landing_member = super::content_evidence::template_member(source, STUN_BANK, 25)?;
-    requirements!("reaction template bindings differ" =>
-        super::content_evidence::template_member(native, STUN_BANK, 19)? == stun_member,
-        super::content_evidence::template_member(native, STUN_BANK, 25)? == landing_member
-    );
-    result.stun_member = Some(stun_member);
-    result.landing_member = Some(landing_member);
+    (super::content_evidence::template_member(native, STUN_BANK, 19)? == stun_member
+        && super::content_evidence::template_member(native, STUN_BANK, 25)? == landing_member)
+        .require("reaction template bindings differ")?;
     let hits = [contacts(source), contacts(native)];
     let identity = [
         "owner",
@@ -576,7 +532,6 @@ fn qualify(source: &Trace, native: &Trace, rule: Rule) -> Result<QualifiedReacti
     // Time-stop and recipient directional input need their own clock proof.
     // These are trace-wide prerequisites, independent of the contact target.
     let uninterrupted = traces.iter().all(|trace| trace.uninterrupted());
-    let timelines = traces.map(Trace::index);
     // A neutral recipient must have a known reaction model and ordinary stun
     // duration. A visible clip alone does not establish either property.
     let Some(initial) = source.setup["actors"].as_array() else {
@@ -620,8 +575,8 @@ fn qualify(source: &Trace, native: &Trace, rule: Rule) -> Result<QualifiedReacti
             continue;
         }
         let recipients = [
-            witnessed_stuns(&timelines[0], &hits[0], target, false)?,
-            witnessed_stuns(&timelines[1], &hits[1], target, true)?,
+            witnessed_stuns(source, &hits[0], target, false)?,
+            witnessed_stuns(native, &hits[1], target, true)?,
         ];
         if !rule.ordinary {
             // A later launch or knockdown in the same action must not invalidate
@@ -635,8 +590,8 @@ fn qualify(source: &Trace, native: &Trace, rule: Rule) -> Result<QualifiedReacti
                     .all(|(a, b)| clip(a, target).is_some_and(|a| clip(b, target) == Some(a)))
             {
                 for (side, recipient) in recipients.iter().enumerate() {
-                    result.declarations[side]
-                        .extend(recipient.stuns.iter().map(|stun| stun.declaration));
+                    result.feedback[side]
+                        .extend(recipient.stuns.iter().map(|stun| stun.declaration.clone()));
                 }
             }
             continue;
@@ -645,8 +600,8 @@ fn qualify(source: &Trace, native: &Trace, rule: Rule) -> Result<QualifiedReacti
             if !vertical_motion(traces, target, rule, &recipients)? {
                 continue;
             }
-            for (side, trace) in timelines.iter().enumerate() {
-                result.landings[side].insert(landing_feedback(trace, target)?);
+            for (side, trace) in traces.iter().enumerate() {
+                result.feedback[side].extend(landing_feedback(trace, target)?);
             }
             for (index, (a, b)) in source.frames.iter().zip(&native.frames).enumerate() {
                 if height(a, target) != height(b, target) {
@@ -688,7 +643,7 @@ fn qualify(source: &Trace, native: &Trace, rule: Rule) -> Result<QualifiedReacti
                 });
                 if qualified {
                     result.poses.extend(poses);
-                    result.declarations[side].insert(stun.declaration);
+                    result.feedback[side].insert(stun.declaration.clone());
                 }
             }
         }
@@ -762,9 +717,8 @@ fn vertical_motion(
         }
         let mut expected = 0.;
         for (number, &hit) in hit_frames.iter().enumerate() {
-            requirements!("vertical reaction lost contact continuity" =>
-                height(&trace.frames[hit], target) == Some(expected)
-            );
+            (height(&trace.frames[hit], target) == Some(expected))
+                .require("vertical reaction lost contact continuity")?;
             let stunned = recipients[side].stuns.iter().any(|stun| stun.hit == hit);
             let next = hit_frames.get(number + 1).copied();
             let end = next.unwrap_or(trace.frames.len() - 1);
@@ -779,24 +733,20 @@ fn vertical_motion(
                 } as f64;
                 let speed = if stunned { 0. } else { vertical.impulse };
                 expected = (origin + count * speed - count * (count - 1.) / 2.).max(0.);
-                requirements!("vertical reaction recurrence differs at frame {index}" =>
-                    height(&trace.frames[index], target) == Some(expected)
-                );
+                (height(&trace.frames[index], target) == Some(expected)).require_with(|| {
+                    format!("vertical reaction recurrence differs at frame {index}")
+                })?;
                 if stunned {
-                    ensure!(
-                        expected > 0.,
-                        "vertical stun reached an unqualified grounded phase"
-                    );
+                    (expected > 0.)
+                        .require("vertical stun reached an unqualified grounded phase")?;
                 }
                 if next.is_none()
                     && elapsed >= vertical.delay
                     && expected == 0.
                     && landing.is_none()
                 {
-                    ensure!(
-                        elapsed > vertical.hitstun,
-                        "vertical landing precedes qualified hurt expiry"
-                    );
+                    (elapsed > vertical.hitstun)
+                        .require("vertical landing precedes qualified hurt expiry")?;
                     landing = Some(index);
                 }
                 let expected_clip = if landing.is_some_and(|landed| index > landed) {
@@ -804,15 +754,13 @@ fn vertical_motion(
                 } else {
                     rule.hurt_clip
                 };
-                requirements!("vertical reaction pose differs at frame {index}" =>
-                    clip(&trace.frames[index], target) == Some(expected_clip)
-                );
+                (clip(&trace.frames[index], target) == Some(expected_clip))
+                    .require_with(|| format!("vertical reaction pose differs at frame {index}"))?;
             }
             if next.is_none() {
-                ensure!(
-                    landing.is_some(),
-                    "vertical reaction lacks observed final landing"
-                );
+                landing
+                    .is_some()
+                    .require("vertical reaction lacks observed final landing")?;
             }
         }
     }
@@ -823,8 +771,7 @@ fn vertical_motion(
 // 13-update, nonfollowing ground-relative dust ring with offset[0,1,0]. Its
 // origin retains the pre-clamp landing height. The vertical proof above makes
 // that height independently recoverable from the preceding two gravity steps.
-fn landing_feedback(timeline: &TraceIndex, target: u64) -> Result<(u64, u64, u64)> {
-    let trace = timeline.trace;
+fn landing_feedback(trace: &Trace, target: u64) -> Result<[Emission; 2]> {
     let landing_member = super::content_evidence::template_member(trace, STUN_BANK, 25)?;
     let landing = (2..trace.frames.len())
         .filter(|&index| {
@@ -836,49 +783,45 @@ fn landing_feedback(timeline: &TraceIndex, target: u64) -> Result<(u64, u64, u64
     let unclamped = 2. * previous
         - height(&trace.frames[landing - 2], target).context("missing landing gravity sample")?
         - 1.;
-    requirements!("landing dust retirement not observed" =>
-        unclamped <= 0., landing + 13 < trace.frames.len()
-    );
+    (unclamped <= 0. && landing + 13 < trace.frames.len())
+        .require("landing dust retirement not observed")?;
     let [x, _, z] = trace.frames[landing]
         .actor(target)
         .context("missing landing recipient")?
         .vector("position")?;
     let origin = [x, unclamped, z];
-    let feedback: Vec<_> = select!(trace.events, owner = target, bank = STUN_BANK)
-        .filter(|event| {
-            (observes!(event, kind = "program_started", program = 17)
-                || observes!(event, kind = "declaration_started", member = landing_member))
-        })
-        .collect();
-    requirements!("landing dust lacks its exact own program and declaration clocks" =>
-        feedback.len() == 2,
-        feedback
-            .iter()
-            .all(|event| timeline.when(event) == Some(landing)),
-        select!(feedback, kind = "program_started").count() == 1
-    );
+    let emitter = super::observation::Emitter {
+        owner: target,
+        bank: STUN_BANK,
+        program: 17,
+        member: landing_member,
+    };
+    let clock = trace.frames[landing]
+        .frame_clock()?
+        .elapsed(trace.onset()?)?;
+    let stamps = emitter.starts((clock.combat, clock.presentation));
+    (trace.at((clock.combat, clock.presentation)) == Some(landing)
+        && Schedule::from_iter(stamps.clone()).observed(trace, Some(emitter)))
+    .require("landing dust lacks its exact own program and declaration clocks")?;
     let lives = trace
         .particles(|p| observes!(p, owner = target, bank = STUN_BANK, member = landing_member))?;
     let dust = lives
         .values()
         .witness("missing or ambiguous landing dust")?;
-    ensure!(
-        dust.samples.len() == 13,
-        "landing dust must retain its complete authored 13-update lifetime"
-    );
+    (dust.samples.len() == 13)
+        .require("landing dust must retain its complete authored 13-update lifetime")?;
     for (age, sample) in dust.samples.iter().enumerate() {
         let particle = sample.row;
-        requirements!("landing dust lifetime or geometry differs" =>
-            sample.index == landing+age, particle["age"] == age+1, particle["initialized"] == true,
-            particle["model"].is_null(), particle["owner_bone"].is_null(),
-            particle.vector("origin")? == origin, particle.vector("offset")? == [0.,1.,0.]
-        );
+        (sample.index == landing + age
+            && particle["age"] == age + 1
+            && particle["initialized"] == true
+            && particle["model"].is_null()
+            && particle["owner_bone"].is_null()
+            && particle.vector("origin")? == origin
+            && particle.vector("offset")? == [0., 1., 0.])
+        .require("landing dust lifetime or geometry differs")?;
     }
-    Ok((
-        target,
-        feedback[0]["clock"].as_u64().unwrap(),
-        feedback[0]["presentation_clock"].as_u64().unwrap(),
-    ))
+    Ok(stamps)
 }
 
 #[cfg(test)]
@@ -1029,14 +972,14 @@ mod tests {
             "particles":if (3..182).contains(&index) {vec![json!({"id":1,"owner":0,"bank":STUN_BANK,"member":19,"initialized":true,"age":index-2})]} else {vec![]}
         })).collect();
         assert_eq!(
-            witnessed_stuns(&source.index(), &contacts(&source), 0, false)
+            witnessed_stuns(&source, &contacts(&source), 0, false)
                 .unwrap()
                 .stuns[0]
                 .end,
             183
         );
         source.frames[181]["particles"] = json!([]);
-        assert!(witnessed_stuns(&source.index(), &contacts(&source), 0, false).is_err());
+        assert!(witnessed_stuns(&source, &contacts(&source), 0, false).is_err());
     }
 
     fn delayed_rule() -> Rule {
@@ -1145,7 +1088,7 @@ mod tests {
                 assert!(qualified.retain_event(side, &trace.events[0]));
             }
             let last = native.events.len() - 1;
-            let landing = landing_feedback(&native.index(), 0).unwrap().1 as usize;
+            let landing = landing_feedback(&native, 0).unwrap()[0].at.0 as usize;
             rejects!(
                 native,
                 wrong,

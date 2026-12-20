@@ -1,4 +1,5 @@
 use super::*;
+use resonance_content::field::CollisionGroup;
 
 use TerrainSurface::{Barrier, DeepForest, Grassland, Road, Water};
 
@@ -22,7 +23,7 @@ pub(crate) fn rectangle(
 }
 fn query(groups: &[CollisionGroup], x: f32) -> Query<'static> {
     Query {
-        faces: Mesh::new(groups).unwrap().faces,
+        faces: Mesh::new(groups).unwrap().faces().to_vec(),
         settings: &SETTINGS,
         origin: [x, 0., 0.],
     }

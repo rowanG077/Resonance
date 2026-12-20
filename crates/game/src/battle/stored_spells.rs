@@ -1,9 +1,11 @@
 //! Stored spells share scene preparation and independent release timing.
-use super::{ActionResources, EffectResource, encounter::EncounterScene};
-use anyhow::{Context, Result};
-use resonance_battle::{PreparedSpell, Sound, SpellCamera, SpellOrigin, StageTint};
-use resonance_content::{battle_scene, prepared::Files};
-use std::{collections::BTreeMap, sync::Arc};
+use super::{EffectBanks, encounter::EncounterScene};
+use crate::prelude::*;
+use resonance_battle::{
+    PreparedSpell, ProjectileDefinition, ResourceId, Sound, SpellCamera, SpellOrigin,
+    SpellProjectile, StageTint,
+};
+use resonance_content::battle_scene;
 
 pub const TRANSITION_TICKS: u16 = 60;
 // Initialization follows the transition; active age zero follows initialization.
@@ -61,10 +63,10 @@ pub(super) fn framed_spell(
 pub struct SpellResources<'a> {
     pub files: &'a Files,
     pub recoil: &'a resonance_content::battle_recoil::Table,
-    pub effects: &'a mut ActionResources,
+    pub effects: &'a mut EffectBanks,
     pub sound: &'a mut dyn FnMut(Sound) -> Result<Option<Sound>>,
-    pub common: &'a EffectResource,
-    pub techniques: &'a EffectResource,
+    pub common: ResourceId,
+    pub techniques: ResourceId,
 }
 
 impl SpellResources<'_> {
@@ -73,9 +75,9 @@ impl SpellResources<'_> {
         &mut self,
         source: &resonance_content::battle_projectile::Projectile,
         rule: &resonance_content::battle_action::ActionHit,
-        bank: &EffectResource,
-        banks: &[(u8, &EffectResource)],
-    ) -> Result<Arc<resonance_battle::ProjectileDefinition>> {
+        bank: ResourceId,
+        banks: &[(u8, ResourceId)],
+    ) -> Result<Arc<ProjectileDefinition>> {
         let hit = self
             .effects
             .native_hit(rule, self.recoil, self.sound, Some(bank))?;
@@ -83,69 +85,63 @@ impl SpellResources<'_> {
     }
 }
 
-/// A spell or summon can launch the same projectile repeatedly.
-/// Resolve each row and hit variant once, retaining each launch's own timing.
-pub(super) fn schedule(
+/// Bind a selected hit once per row and variant in first-use order.
+/// A launch visits collision on the update after its callback.
+pub(super) fn launches(
     active: u16,
-    contacts: impl Iterator<Item = (u16, usize, Option<usize>)>,
-    mut resolve: impl FnMut(usize, Option<usize>) -> Result<Arc<resonance_battle::ProjectileDefinition>>,
-) -> Result<Vec<resonance_battle::SpellProjectile>> {
+    mut resolve: impl FnMut(u16, Option<usize>) -> Result<Arc<ProjectileDefinition>>,
+) -> impl FnMut(u16, u16, Option<u8>) -> Result<SpellProjectile> {
     use std::collections::btree_map::Entry;
     let mut definitions = BTreeMap::new();
-    contacts
-        .map(|(tick, row, variant)| {
-            let at = active
-                .checked_add(tick)
-                .and_then(|at| at.checked_add(CONTACT_INITIALIZATION_TICKS))
-                .context("spell contact tick overflow")?;
-            let definition = match definitions.entry((row, variant)) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(resolve(row, variant)?),
-            };
-            Ok(resonance_battle::SpellProjectile::new(
-                at,
-                Arc::clone(definition),
-            ))
-        })
-        .collect()
+    move |tick, row, variant| {
+        let at = active
+            .checked_add(tick)
+            .and_then(|at| at.checked_add(CONTACT_INITIALIZATION_TICKS))
+            .context("spell contact tick overflow")?;
+        let definition = match definitions.entry((row, variant)) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(resolve(row, variant.map(usize::from))?),
+        };
+        Ok(SpellProjectile::new(at, Arc::clone(definition)))
+    }
 }
 
-pub type SpellScene = EncounterScene<Arc<EffectResource>>;
+pub type SpellScene = EncounterScene<ResourceId>;
 
 impl SpellScene {
-    pub(super) fn scheduled_projectiles(
+    pub(super) fn launches(
         &self,
         resources: &mut SpellResources<'_>,
         active: u16,
-        contacts: impl Iterator<Item = (u16, usize, Option<usize>)>,
-        banks: &[(u8, &EffectResource)],
-    ) -> Result<Vec<resonance_battle::SpellProjectile>> {
-        schedule(active, contacts, |row, variant| {
+        resident_banks: bool,
+    ) -> impl FnMut(u16, u16, Option<u8>) -> Result<SpellProjectile> {
+        let bank = self.bank;
+        let (common, techniques) = (resources.common, resources.techniques);
+        launches(active, move |row, variant| {
             let source = self
                 .choreography
                 .projectiles
-                .get(row)
+                .get(usize::from(row))
                 .with_context(|| format!("missing spell projectile {row}"))?;
-            let hit = source.hit(variant)?;
-            resources.projectile(&source.projectile, hit, &self.bank, banks)
+            let banks = if resident_banks {
+                &[(0, common), (1, techniques), (2, bank), (6, bank)][..]
+            } else {
+                &[(0, bank), (2, bank), (6, bank)][..]
+            };
+            resources.projectile(&source.projectile, source.hit(variant)?, bank, banks)
         })
     }
 }
 
 pub fn prepare(selected: &SpellScene, bindings: &mut SpellResources<'_>) -> Result<PreparedSpell> {
     let scene = selected.choreography.as_ref();
-    let bank = selected.bank.as_ref();
+    let bank = selected.bank;
     let (common, techniques) = (bindings.common, bindings.techniques);
     scene.validate()?;
     use battle_scene::SpellRecipe;
     let mut spell = match &scene.spell_recipe {
         Some(SpellRecipe::FixedPattern(pattern)) => {
-            let banks = if pattern.resident_banks {
-                &[(0, common), (1, techniques), (2, bank), (6, bank)][..]
-            } else {
-                &[(0, bank), (2, bank), (6, bank)][..]
-            };
-            super::pattern_spells::prepare(selected, pattern, banks, bindings)?
+            super::pattern_spells::prepare(selected, pattern, bindings)?
         }
         Some(SpellRecipe::Summon(_)) => anyhow::bail!("summon requires its arrival sequence"),
         None => {

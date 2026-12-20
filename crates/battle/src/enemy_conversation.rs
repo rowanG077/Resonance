@@ -1,10 +1,7 @@
 //! Health-triggered speech retains combat while ducking other actors' voices.
-use crate::{
-    Actor, ActorId, ActorSet, Battle, BattlePhase, Cue, PreparedBattle, Side, Sound, VoicePriority,
-};
-use anyhow::Result;
+use crate::prelude::*;
+use crate::{ActorSet, BattlePhase, PreparedBattle, VoicePriority};
 use resonance_content::battle_enemy::ConversationTiming;
-use resonance_content::requirements;
 
 const LINE_TAIL: u32 = 30;
 const DUCK_PERCENT: u8 = 60;
@@ -66,24 +63,21 @@ impl PreparedBattle {
         for definition in &definitions {
             let owner = self.actors.get(definition.actor.index());
             let known = |line: &EnemyConversationLine| line.speaker.index() < self.actors.len();
-            requirements!("invalid enemy conversation owner, health or speaker" =>
-                owner.is_some_and(|a| a.side == Side::Enemy), !owners.contains(definition.actor),
-                definition.hp_percent <= 100, !definition.lines.is_empty(),
-                definition.lines.iter().all(known)
-            );
+            (owner.is_some_and(|a| a.side == Side::Enemy)
+                && !owners.contains(definition.actor)
+                && definition.hp_percent <= 100
+                && !definition.lines.is_empty()
+                && definition.lines.iter().all(known))
+            .require("invalid enemy conversation owner, health or speaker")?;
             owners.insert(definition.actor);
         }
-        self.resources.enemy_conversations = definitions;
+        self.enemy_conversations = definitions;
         Ok(self)
     }
 }
 
 impl Battle {
-    pub(crate) fn advance_enemy_conversations(
-        &mut self,
-        voice_busy: Option<ActorSet>,
-        cues: &mut Vec<Cue>,
-    ) {
+    pub(crate) fn advance_enemy_conversations(&mut self, voice_busy: Option<ActorSet>) {
         if self.phase() != BattlePhase::Combat || self.unison.active() {
             return;
         }
@@ -107,7 +101,7 @@ impl Battle {
                     remaining: 0,
                     auto_disabled: std::mem::replace(&mut guard.auto_disabled, true),
                 };
-                p.duck(actors.len(), (!spaced).then_some(owner), cues);
+                p.duck(actors.len(), (!spaced).then_some(owner), &mut self.cues);
                 state.playing = Some(p);
             }
             return;
@@ -119,7 +113,7 @@ impl Battle {
         // Continuous speech releases combat on the update after the final request,
         // while its audio continues independently.
         if p.lines.as_slice().is_empty() {
-            state.finish(actors, cues);
+            state.finish(actors, &mut self.cues);
             return;
         }
         if !p.spaced
@@ -133,7 +127,7 @@ impl Battle {
         let id = line.speaker;
         let previous = p.previous.replace(id).unwrap_or(p.owner);
         if p.spaced || previous != id {
-            p.duck(actors.len(), Some(id), cues);
+            p.duck(actors.len(), Some(id), &mut self.cues);
         }
         p.remaining = match (p.spaced, voice_busy, p.lines.len()) {
             (true, ..) => u32::from(line.ticks) + LINE_TAIL,
@@ -152,7 +146,7 @@ impl Battle {
                 Default::default(),
             );
             self.record_voice(id);
-            cues.push(cue);
+            self.cues.push(cue);
         }
     }
 }
@@ -177,11 +171,11 @@ impl Playing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::prelude::*;
     use crate::{
         ActorAvailability::Dead,
         BattleInput,
         Side::{Enemy, Party},
-        tests::{assert_cue, cue_values, prepare_actors},
     };
     use ConversationTiming::{Continuous, Spaced};
 
@@ -223,11 +217,7 @@ mod tests {
             .finish()
     }
 
-    use crate::{
-        BattleResult::{Defeat, Escaped, Victory},
-        tests::scenario::Step::{Pause, Wait},
-    };
-    use resonance_content::scenarios;
+    use crate::BattleResult::{Defeat, Escaped, Victory};
     use std::iter::repeat_n;
 
     fn voices(b: &mut Battle, speaker: Option<ActorId>) -> Result<Vec<Cue>> {
@@ -236,7 +226,10 @@ mod tests {
             busy.insert(id);
         }
         let input = BattleInput {
-            voice_busy: Some(busy),
+            voices: Some(crate::VoiceActivity {
+                announcements: busy,
+                occupied: busy,
+            }),
             ..Default::default()
         };
         Ok(b.step(input)?.cues)
@@ -321,8 +314,7 @@ mod tests {
             hear(&b.idle()?.cues);
             assert!(b.actors[OTHER].guard.auto_disabled);
             assert!(b.record(repeat_n(Pause, 3))?.is_empty());
-            b.actors[BOSS].hp = 0;
-            b.actors[BOSS].availability = Dead;
+            b.actors[BOSS].mark_dead();
             let mut heard = Vec::new();
             for tick in 0..150 {
                 let frame = b.idle()?;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure the Rust tree, including untracked work, using rustfmt item boundaries."""
+"""Check production dependencies and measure the Rust tree using rustfmt item boundaries."""
 import argparse
 from collections import Counter, deque
 import json
@@ -18,8 +18,8 @@ LAYERS = [
     "symphonia-constants",
     "symphonia-script",
     "resonance-script-content resonance-audio",
-    "resonance-content",
-    "resonance-battle resonance-events resonance-media resonance-importer",
+    "resonance-content resonance-media",
+    "resonance-battle resonance-events resonance-importer",
     "resonance-game",
     "resonance-presentation",
     "resonance resonance-script resonance-oracle",
@@ -48,6 +48,48 @@ def check_dependencies(packages):
                 continue
             if ranks[owner] <= ranks[target] or (target in TOOLS and owner not in TOOLS):
                 yield f"Unexpected dependency {owner} -> {target}"
+
+
+def check_features(role, crates):
+    active = set()
+    for name, features in crates:
+        active.add(name)
+        active.update(f"{name}/{feature}" for feature in features)
+    if role in ("player", "mod check", "scenario tools") and "symphonia-script/compiler" not in active:
+        sys.exit(f"{role} requires symphonia-script/compiler")
+    if role == "player" and "resonance/player" not in active:
+        sys.exit("The desktop build requires resonance/player")
+    forbidden = set()
+    if role != "player":
+        forbidden.update(("resonance-presentation", "bevy", "wgpu", "cpal", "resonance-audio/device"))
+    if role != "importer":
+        forbidden.update(("resonance-audio/cook", "resonance-formats/encode", "texture-compressor"))
+    if forbidden & active:
+        sys.exit(f"{role} unexpectedly includes {', '.join(sorted(forbidden & active))}")
+
+
+def normal_dependencies(package, *flags):
+    # Resolve each entry point on its own. Tests deliberately use extra features.
+    output = subprocess.check_output([
+        "cargo", "tree", "--locked", "--offline", "--edges", "normal,no-proc-macro",
+        "--color", "never", "--prefix", "none", "--format", "{f}|{p}", "-p", package, *flags,
+    ], encoding="utf-8")
+    for line in output.splitlines():
+        if line:
+            features, identity = line.split("|", 1)
+            yield identity.split()[0], features.split(",")
+
+
+def build_dependencies():
+    # Cargo also reports artifacts it reused from the cache.
+    success = False
+    for message in map(json.loads, sys.stdin.buffer):
+        if message["reason"] == "compiler-artifact":
+            yield message["target"]["name"].replace("_", "-"), message["features"]
+        elif message["reason"] == "build-finished":
+            success = message["success"]
+    if not success:
+        sys.exit("Cargo did not finish the build successfully")
 
 
 def sources():
@@ -136,7 +178,10 @@ def test_ranges(path, lines, modules):
     return flags
 
 
-def measure(files, details):
+def measure(files, details, packages=()):
+    # Attribute nested members to their own manifest. Keep paths outside the
+    # workspace (currently the website) in the repository-wide line totals.
+    roots = {Path(os.path.relpath(p["manifest_path"])).parent for p in packages}
     modules = set()
     rows = [(path, lines, test_ranges(path, lines, modules)) for path, lines in files]
     sizes = Counter()
@@ -146,7 +191,8 @@ def measure(files, details):
         stem = path.with_suffix("")
         if TEST_PATH.search(path.as_posix()) or stem in modules or modules.intersection(stem.parents):
             flags = b"\1" * len(lines)
-        group = "/".join(path.parts[:2])
+        group = next((str(parent) for parent in path.parents if parent in roots),
+                     "/".join(path.parts[:2]))
         sizes[group, "prod"] += len(lines) - sum(flags)
         sizes[group, "test"] += sum(flags)
         if len(lines) > 1000:
@@ -203,33 +249,49 @@ def package_counts(lock, members=None):
     return {"Workspace packages": members, "Locked packages": len(packages)}
 
 
-def report(current, base):
-    previous = {}
-    if base:
-        commit = subprocess.check_output(
-            ["git", "rev-parse", "--verify", "--end-of-options", base + "^{commit}"], text=True
-        ).strip()
-        previous, _ = measure(revision_sources(commit), False)
-        lock = subprocess.check_output(["git", "show", commit + ":Cargo.lock"], text=True)
-        previous.update(package_counts(lock))
-    targets = {"Production Rust lines": 320000, "Testing Rust lines": 150000,
-               "Production functions over 500": 0}
-    left = f"{base:>12} {'Change':>10} " if previous else ""
-    print(f"{'Metric':32} {left}{'Current':>12} {'Target':>10}")
+def revision(base):
+    commit = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options", base + "^{commit}"], text=True
+    ).strip()
+    sizes, _ = measure(revision_sources(commit), False)
+    lock = subprocess.check_output(["git", "show", commit + ":Cargo.lock"], text=True)
+    return sizes | package_counts(lock)
+
+
+def report(current, bases):
+    history = [revision(base) for base in bases]
+    columns = "".join(f"{base:>12} " for base in bases)
+    if bases:
+        columns += f"{'Change':>10} "
+    print(f"{'Metric':32} {columns}{'Current':>12}")
     for name, count in current.items():
-        delta = f"{previous[name]:12,} {count - previous[name]:+10,} " if previous else ""
-        target = f"{targets[name]:10,}" if name in targets else ""
-        print(f"{name:32} {delta}{count:12,} {target}".rstrip())
+        previous = "".join(f"{stage[name]:12,} " for stage in history)
+        if history:
+            previous += f"{count - history[-1][name]:+10,} "
+        print(f"{name:32} {previous}{count:12,}")
 
 
 if __name__ == "__main__":
     os.chdir(Path(__file__).absolute().parents[1])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--details", action="store_true", help="show directories and review locations")
-    parser.add_argument("--base", help="also report sizes at a Git revision, e.g. HEAD")
+    parser.add_argument("--base", action="append", default=[],
+                        help="include a Git revision, repeat to compare checkpoints in order")
+    parser.add_argument("--features", action="store_true", help="check resolved production features offline")
+    parser.add_argument("--artifacts", choices=["player", "importer"], help="check Cargo build JSON on stdin")
     args = parser.parse_args()
+    if args.artifacts:
+        check_features(args.artifacts, build_dependencies())
+        sys.exit()
+    if args.features:
+        check_features("player", normal_dependencies("resonance"))
+        check_features("importer", normal_dependencies("resonance-importer"))
+        check_features("mod check", normal_dependencies("resonance", "--no-default-features"))
+        check_features("scenario tools", normal_dependencies("resonance-script", "--no-default-features"))
+        check_features("oracle", normal_dependencies("resonance-oracle"))
+        sys.exit()
     packages = workspace()
-    current, errors = measure(sources(), args.details)
+    current, errors = measure(sources(), args.details, packages)
     lock = Path("Cargo.lock")
     if lock.is_symlink():
         sys.exit(f"Refusing symbolic link {lock}")

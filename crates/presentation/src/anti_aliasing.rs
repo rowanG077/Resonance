@@ -201,7 +201,7 @@ fn configure_cameras(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TestApp;
+    use crate::test_support::prelude::*;
     #[test]
     fn unsupported_gpu_modes_are_hidden_and_fall_back_safely() {
         let caps = AntiAliasingCapabilities(
@@ -232,10 +232,8 @@ mod tests {
     #[ignore = "requires current cooked assets and a GPU; renders the production field/refraction pipeline"]
     fn spatial_aa_renders_a_cooked_field_with_refraction_depth() -> anyhow::Result<()> {
         let install = crate::test_support::Install::new()?;
-        let (files, _) = crate::test_support::capture(&install.base, |snapshot, diagnostics| {
-            resonance_content::preparation::gameplay(snapshot, diagnostics, &|| false)
-        })?;
-        let checkpoint = crate::test_support::field_checkpoint(&files)?;
+        let game = crate::test_support::gameplay(&install.base)?;
+        let checkpoint = crate::test_support::field_checkpoint(&game.session)?;
         let output = std::env::var_os("RESONANCE_AA_CAPTURE")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| install.path("msaa-field.png"));
@@ -248,11 +246,11 @@ mod tests {
             .unwrap_or(AntiAliasing::Msaa4);
         app.edit_resource::<AntiAliasingSettings>().0 = selected;
         crate::test_support::gpu::warm_field(&mut app, 1)?;
-        anyhow::ensure!(
-            app.read_resource::<AntiAliasingCapabilities>()
-                .supports(selected),
-            "requested AA mode {selected:?} is not supported by the selected adapter"
-        );
+        (app.read_resource::<AntiAliasingCapabilities>()
+            .supports(selected))
+        .require_with(|| {
+            format!("requested AA mode {selected:?} is not supported by the selected adapter")
+        })?;
         crate::test_support::gpu::capture_held(&mut app, &output)?;
         assert!(output.is_file());
         Ok(())

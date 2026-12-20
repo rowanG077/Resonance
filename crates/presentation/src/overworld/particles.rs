@@ -1,8 +1,9 @@
 //! Small travel effects share five draw batches; no entity per particle.
 use super::*;
 use crate::{
-    field_effects::{ParticleDraw, ParticleMesh, merge_pairs},
-    native::MeshMaterial3d,
+    field_effects::merge_pairs,
+    native::{GeometryStream, StreamMaterial},
+    weapon_geometry::Vertices,
 };
 use resonance_content::overworld::TerrainSurface;
 
@@ -242,41 +243,28 @@ impl Particles {
 
 pub(super) struct Artwork {
     images: Vec<Handle<Image>>,
-    draws: [Option<ParticleDraw>; 5],
+    materials: [Option<Handle<WorldSurface>>; 5],
+    stream: GeometryStream,
 }
 impl Artwork {
-    pub(super) fn load(
-        paths: &[String; 4],
-        server: &AssetServer,
-        loads: &super::super::loading::LoadTasks,
-    ) -> Self {
+    pub(super) fn load(paths: &[String; 4], loader: &crate::model_asset::Loader) -> Self {
         Self {
-            images: paths
-                .iter()
-                .map(|p| {
-                    server
-                        .load_builder()
-                        .with_guard(loads.ticket())
-                        .load(p.clone())
-                })
-                .collect(),
-            draws: std::array::from_fn(|_| None),
+            images: paths.iter().map(|p| loader.asset(p)).collect(),
+            materials: default(),
+            stream: default(),
         }
     }
     pub(super) fn ready(&self, images: &Assets<Image>) -> bool {
         self.images.iter().all(|h| images.contains(h))
     }
     pub(super) fn hide(&self, world: &mut World) {
-        for draw in self.draws.iter().flatten() {
-            world.entity_mut(draw.entity).insert(Visibility::Hidden);
+        if let Some(root) = self.stream.root {
+            world.entity_mut(root).insert(Visibility::Hidden);
         }
     }
-    pub(super) fn entities(&self) -> impl Iterator<Item = Entity> + '_ {
-        self.draws.iter().flatten().map(|draw| draw.entity)
-    }
     pub(super) fn despawn(self, world: &mut World) {
-        for draw in self.draws.into_iter().flatten() {
-            world.despawn(draw.entity);
+        if let Some(root) = self.stream.root {
+            world.despawn(root);
         }
     }
 }
@@ -287,7 +275,7 @@ pub(super) fn render(
     prediction: Res<crate::field_view::Prediction>,
     mut art: Option<ResMut<Art>>,
     camera: Query<&Transform, With<super::super::FieldCamera>>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    mut batches: Local<[Vertices; 5]>,
     (mut materials, mut records): (ResMut<Assets<WorldSurface>>, ResMut<SurfaceRecords>),
 ) {
     let Some(scene) = owner.get() else {
@@ -299,7 +287,9 @@ pub(super) fn render(
     let Ok(camera) = camera.single() else {
         return;
     };
-    let mut batches: [ParticleMesh; 5] = Default::default();
+    for batch in &mut *batches {
+        batch.clear();
+    }
     let origin = scene.session.travel.state().position;
     let render_origin = super::render_origin(scene);
     let future = prediction
@@ -360,7 +350,7 @@ pub(super) fn render(
                     let point = (Vec2::from_array(xy) * (100. - life)).extend(0.);
                     (center + camera.rotation * point).to_array()
                 });
-                batches[texture + 1].quad(positions, [0., 0., 1., 1.], tint);
+                batches[texture + 1].billboard(positions, [0., 0., 1., 1.], tint);
                 continue;
             }
             Kind::Snow => (
@@ -395,18 +385,15 @@ pub(super) fn render(
             center + rotation * (point * size).extend(0.)
         });
     }
-    for (i, batch) in batches.into_iter().enumerate() {
+    let art = &mut art.particles;
+    let mut stream = art.stream.record();
+    for (i, batch) in batches.iter_mut().enumerate() {
         if batch.is_empty() {
-            if let Some(draw) = &mut art.particles.draws[i] {
-                draw.hide(&mut commands);
-            }
             continue;
         }
-        if let Some(draw) = &mut art.particles.draws[i] {
-            draw.replace(&mut commands, &mut meshes, batch.mesh(), ());
-        } else {
-            let color = i.checked_sub(1).map(|i| art.particles.images[i].clone());
-            let material = records.add_world(
+        let material = art.materials[i].get_or_insert_with(|| {
+            let color = i.checked_sub(1).map(|i| art.images[i].clone());
+            records.add_world(
                 WorldSurface::new(
                     TitleSurface {
                         color,
@@ -421,18 +408,15 @@ pub(super) fn render(
                     true,
                 ),
                 &mut materials,
-            );
-            art.particles.draws[i] = Some(ParticleDraw::spawn(
-                &mut commands,
-                &mut meshes,
-                batch.mesh(),
-                (
-                    MeshMaterial3d(material),
-                    DrawOrder(Layer::Scene(4 << 20), 0, 0),
-                ),
-            ));
-        }
+            )
+        });
+        std::mem::swap(batch, stream.vertices());
+        stream.draw(
+            DrawOrder(Layer::Scene(4 << 20), 0, 0),
+            StreamMaterial::World(material.clone()),
+        );
     }
+    stream.submit(&mut commands, GlobalTransform::IDENTITY, ());
 }
 
 #[test]
@@ -440,7 +424,8 @@ pub(super) fn render(
 fn world_movement_emits_footsteps_and_stops_when_idle() -> Result<()> {
     use resonance_content::overworld::{TravelState, World as WorldKind};
     let package = crate::test_support::capture_world(&crate::test_support::Install::new()?.base)?;
-    let mut persistent = crate::new_game::story_progress(&package.world.menu.session, 14_000_000)?;
+    let mut persistent =
+        crate::new_game::story_progress(&package.world.menu().session, 14_000_000)?;
     persistent
         .event_flags
         .insert(symphonia_constants::StoryFlag::LongRangeIseliaRegionUnlocked.raw());

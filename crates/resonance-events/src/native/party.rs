@@ -2,8 +2,8 @@
 use super::{
     DONE, NativeHost, NativeResult, Reply, ResourceLibrary, Wait, answer, exchange, require,
 };
-use crate::ScriptResult;
 use crate::party::{EquipSource, Member, Party};
+use crate::prelude::*;
 use resonance_content::field::document::{ModelKey, ResourceSelection};
 use resonance_content::resources::{Key, Resource};
 use resonance_content::session::SessionData;
@@ -15,8 +15,6 @@ use symphonia_constants::{
     FigurineOperation, PartyCharacterId, PartySnapshotOperation, PartyVitalsMode, SessionCommand,
     SessionToggle, SorcerersRingMode, TitleLookup, TitleSelection,
 };
-use symphonia_script::NativeCall;
-use symphonia_script::vm::NativeValue;
 use symphonia_script::vm::NativeValue::Scalar;
 
 pub(super) fn is_party_property(property: ActorProperty) -> bool {
@@ -25,7 +23,7 @@ pub(super) fn is_party_property(property: ActorProperty) -> bool {
 }
 
 pub(super) fn resource<T: Resource>(key: Option<&Key<T>>) -> NativeResult {
-    NativeResult::Resource(key.map_or(Scalar(0), ResourceLibrary::asset))
+    NativeResult::value(key.map_or(Scalar(0), |key| key.script_value()))
 }
 
 /// Character operands can name the current leader. Raw keys (for example
@@ -66,8 +64,8 @@ fn update_flag<T: Ord>(flags: &mut std::collections::BTreeSet<T>, key: T, mode: 
 
 impl ResourceLibrary {
     fn script_data(&self) -> Result<&SessionData, &'static str> {
-        self.session_data
-            .as_deref()
+        self.session()
+            .map(AsRef::as_ref)
             .ok_or("session definitions are missing")
     }
 }
@@ -110,6 +108,7 @@ impl NativeHost<'_> {
         }
         let Some(member) = self
             .world
+            .story
             .party
             .as_mut()
             .and_then(|p| p.members.iter_mut().find(|m| &m.character == owner))
@@ -133,7 +132,8 @@ impl NativeHost<'_> {
                 i32::from(member.stats(menu).luck)
             }
             RerollLuck if value.is_some() && live => {
-                member.luck = (crate::world::random(&mut self.world.random_state) % 100) as u8;
+                member.luck =
+                    (crate::world::random(&mut self.world.story.random_state) % 100) as u8;
                 i32::from(member.luck) * 10
             }
             Level | RerollLuck => 0,
@@ -243,10 +243,10 @@ impl NativeHost<'_> {
             let level = a.scalar(2)?;
             if level < ExGemUpdate::Clear.raw() {
                 let target = &p.members[index];
-                h.registers[0] = Scalar(i32::from(target.ex_gems[slot]));
-                h.registers[1] = target.ex_skills[slot]
+                h.registers[0] = Scalar(i32::from(target.training.ex_gems[slot]));
+                h.registers[1] = target.training.ex_skills[slot]
                     .as_ref()
-                    .map_or(Scalar(0), ResourceLibrary::asset);
+                    .map_or(Scalar(0), |key|key.script_value());
             } else {
                 require(level <= 5, "invalid EX gem level")?;
                 let skill = (level > ExGemUpdate::Clear.raw() && a.values[3] != Scalar(0))
@@ -339,7 +339,7 @@ impl NativeHost<'_> {
         SnapshotParty(h, p, a) {
             match PartySnapshotOperation::try_from(a.scalar(0)?) {
                 Ok(PartySnapshotOperation::Capture) => {
-                    p.travel.saved_formation.clone_from(&p.formation)
+                    p.travel.saved_formation = p.formation.clone()
                 }
                 Ok(PartySnapshotOperation::Clear) => p.travel.saved_formation.clear(),
                 _ => {}
@@ -444,10 +444,10 @@ impl NativeHost<'_> {
                 "technique is not available to this member",
             )?;
             match op {
-                NativeCall::LearnTechnique if member.techniques.insert(key.clone()) => {
+                NativeCall::LearnTechnique if member.training.techniques.insert(key.clone()) => {
                     member.disabled_techniques.remove(&key);
                 }
-                NativeCall::HasTechnique => return answer(member.techniques.contains(&key)),
+                NativeCall::HasTechnique => return answer(member.training.techniques.contains(&key)),
                 NativeCall::ForgetTechnique => p.remove_technique(index, &key),
                 _ => {}
             }
@@ -457,7 +457,7 @@ impl NativeHost<'_> {
             let mode = PartyVitalsMode::try_from(a.scalar(0)?)
                 .map_err(|_| "unsupported party recovery mode")?;
             match mode {
-                Rest => p.heal(|| h.world.gameplay_random.next_u32()),
+                Rest => p.heal(|| h.world.story.gameplay_random.next_u32()),
                 ReviveIncapacitated => p.revive_incapacitated(),
                 _ => {
                     // Four consecutive five-entry banks encode recovery or
@@ -506,9 +506,9 @@ impl NativeHost<'_> {
                 }
                 n => u8::try_from(n).map_err(|_| "invalid target level")?,
             };
-            let growth = a.data.rules.titles.get(&member.title).map(|title| title.growth);
+            let growth = a.data.rules.titles.get(&member.title).ok().map(|title| title.growth);
             p.raise_level(a.data, index, level, growth, || {
-                h.world.gameplay_random.next_u32()
+                h.world.story.gameplay_random.next_u32()
             })?;
         }
         ConfigureBattleRules(h, p, a) => {

@@ -1,17 +1,18 @@
 //! Source-declared layered wings share the GC color-scroll texture slot.
 use super::*;
+use resonance_content::Required;
 
 pub(super) fn wing_color_slot(scene: &mut resonance_content::ScenePart) -> Result<()> {
-    requirements!("layered wing does not have one unambiguous color atlas" =>
-        scene.textures.len() == 1, !scene.materials.is_empty(),
-        scene.materials.iter().all(|material| {
+    (scene.textures.len() == 1
+        && !scene.materials.is_empty()
+        && scene.materials.iter().all(|material| {
             material
                 .color
                 .as_ref()
                 .is_some_and(|binding| binding.texture == 0)
                 && material.multiply.is_none()
-        })
-    );
+        }))
+    .require("layered wing does not have one unambiguous color atlas")?;
     // EnemyWings scrolls the color atlas in semantic slot1. Steam combines
     // its feather geometry and palette into one image; duplicate the path so
     // the ordinary shared wing renderer retains that slot without new pixels,

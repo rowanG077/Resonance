@@ -1,7 +1,6 @@
 use crate::conditions::Condition::Petrified;
-use crate::conditions::{Buff, Conditions, Cure, Layers};
-use crate::{Actor, ActorId, Battle, Side};
-use anyhow::Result;
+use crate::conditions::{Buff, Cure, Layers};
+use crate::tests::prelude::*;
 
 fn stone() -> Actor {
     let mut actor = crate::tests::actor(Side::Party);
@@ -47,8 +46,7 @@ resonance_content::scenarios! {
         assert_eq!(actor.conditions, conditions);
         assert_eq!(battle.random.state(), seed);
 
-        battle.actors[0].position[1] = 0.;
-        battle.actors[0].movement.vertical = -1.;
+        battle.actors[0].set_vertical_motion(0., -1.);
         battle.idle()?;
         assert_eq!(battle.actors[0].position[1], 0.);
         assert_eq!(battle.actors[0].movement.forward, 1.25);
@@ -61,7 +59,7 @@ resonance_content::scenarios! {
             intrinsic: Petrified.into(),
             ..Default::default()
         });
-        battle.apply_cure(ActorId(0), Cure::All, &mut vec![]);
+        battle.apply_cure(ActorId(0), Cure::All);
         assert!(battle.actors[0].available());
         assert!(battle.actors[0].conditions.base().is_empty());
         assert_eq!(battle.actors[0].conditions.effective(), Petrified.into());
@@ -91,8 +89,7 @@ fn self_cure_restores_availability_and_idle_recovery_during_updates() -> Result<
     let mut battle = battle();
 
     let actor = &mut battle.actors[0];
-    actor.equipment.recovery.common.self_cure = true;
-    actor.equipment.recovery.common.idle_hp_tp = true;
+    actor.equip_ex([Ex::SelfCure, Ex::IdleHpTp]);
     actor.hp = actor.equipment.max_hp - 2;
     actor.tp = actor.equipment.max_tp - 1;
     battle.runtime[0].recovery.self_cure_updates = 299;

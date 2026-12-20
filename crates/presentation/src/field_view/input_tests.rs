@@ -19,7 +19,7 @@ impl InputApp {
         let mut app = App::new();
         app.init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<Controls>()
-            .add_systems(Update, gather_controls);
+            .add_systems(Update, crate::input::gather);
         let pad = app.spawn_node(Gamepad::default());
         Self { app, pad }
     }
@@ -31,7 +31,7 @@ impl InputApp {
     }
     fn gather(&mut self) -> FieldInput {
         self.app.update();
-        self.app.read_resource::<Controls>().current()
+        self.app.read_resource::<Controls>().field
     }
     fn tick(&mut self) -> FieldInput {
         self.app.edit_resource::<Controls>().consume()

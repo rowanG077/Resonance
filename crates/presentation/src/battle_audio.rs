@@ -1,7 +1,6 @@
 //! Battle cue adapter on the existing field mixer and audible-frame feedback.
 //! Owns voice priority, replacement, and completion independently of gameplay.
 use super::*;
-use resonance_content::requirements;
 #[path = "battle_audio/gains.rs"]
 mod gains;
 #[cfg(test)]
@@ -9,12 +8,14 @@ mod gains;
 mod named_tests;
 #[path = "battle_audio/pcm.rs"]
 mod pcm;
-use resonance_battle::{ActionId, ActorId, ActorSet, Cue, Sound, VoicePriority, VoiceTiming};
+use resonance_battle::{
+    ActionId, ActorId, ActorSet, Cue, Sound, VoiceActivity, VoicePriority, VoiceTiming,
+};
 use resonance_content::battle_audio::document::SceneMix;
+use resonance_game::battle::Recordings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VoiceId(u64);
-use resonance_content::diagnostics::Diagnostics;
 
 #[cfg(test)]
 const DEFAULT_EFFECT_SPATIAL: [f32; 5] = [320., 5., 64., 0., 127.];
@@ -30,27 +31,21 @@ pub(crate) struct Assets {
     voice_spatial: [f32; 5],
     scene_mix: Option<SceneMix>,
 }
-impl Assets {
-    pub(crate) fn capture_named(
+
+impl Recordings for Assets {
+    type Cache = Cache;
+    fn capture_named(
         catalogue: &resonance_content::battle_audio::document::Catalogue,
-        selected: &resonance_content::battle_audio::Selection,
+        selected: &resonance_content::field_audio::Selection,
         snapshot: &mut resonance_content::library::Snapshot,
-        diagnostics: Diagnostics,
         cache: &mut Cache,
-        cancelled: &impl Fn() -> bool,
     ) -> Result<Arc<Self>> {
-        ensure!(!cancelled(), "battle audio preparation cancelled");
+        snapshot.check()?;
         let resolved = catalogue.select(selected, snapshot)?;
-        let mixer = cache.capture_resolved(
-            &catalogue.audio,
-            resolved,
-            snapshot,
-            diagnostics.clone(),
-            cancelled,
-        )?;
-        ensure!(!cancelled(), "battle audio preparation cancelled");
+        let mixer = cache.capture_resolved(&catalogue.audio, resolved, snapshot)?;
+        snapshot.check()?;
         Ok(Arc::new(Self {
-            diagnostics,
+            diagnostics: snapshot.diagnostics().clone(),
             mixer,
             sounds: catalogue.sounds.clone(),
             effect_spatial: catalogue.definition.effect_spatial,
@@ -59,21 +54,14 @@ impl Assets {
         }))
     }
 
-    /// The two dubs share an authored hold table. Use the same prepared
-    /// recording that the defeated actor's contact cue will play.
-    pub(crate) fn install_defeat_voice_clocks(
-        &self,
-        prepared: &mut resonance_game::battle::encounter::Prepared,
-    ) {
-        let actors = &prepared.feedback.actors;
-        prepared.core.extend_enemy_defeat_holds(|actor| {
-            let line = actors.get(actor.index())?.defeat?;
-            let source = self.sound(line).ok()?;
-            let clip = source.clip().filter(|clip| !clip.page.pcm.is_empty())?;
-            Some(clip.duration_ticks())
-        });
+    fn duration(&self, sound: Sound) -> Option<u32> {
+        let source = self.sound(sound).ok()?;
+        let clip = source.clip().filter(|clip| !clip.page.pcm.is_empty())?;
+        Some(clip.duration_ticks())
     }
+}
 
+impl Assets {
     pub(crate) fn recording(&self, key: &music_resource::Key) -> Result<&crate::audio::Recording> {
         self.mixer
             .named_music
@@ -135,11 +123,10 @@ impl From<&CustomizeSettings> for Settings {
 }
 impl Settings {
     fn validate(self) -> Result<Self> {
-        requirements!("invalid battle volume setting" =>
-            [self.music, self.effects, self.battle_effects, self.voice]
-                .iter()
-                .all(|&v| v < 128)
-        );
+        [self.music, self.effects, self.battle_effects, self.voice]
+            .iter()
+            .all(|&v| v < 128)
+            .require("invalid battle volume setting")?;
         Ok(self)
     }
 }
@@ -155,23 +142,17 @@ pub(crate) struct Preview {
 impl Preview {
     pub(crate) fn prepare(
         common: &resonance_game::battle::encounter::Common,
-        selected: &resonance_content::battle_audio::Selection,
+        selected: &resonance_content::field_audio::Selection,
         cache: &mut Cache,
-        cancelled: &impl Fn() -> bool,
+        cancelled: crate::loading::Cancelled<'_>,
     ) -> Result<Self> {
         let files = &common.files;
         let mut snapshot = files
             .library()
             .context("missing preview library")?
-            .snapshot_with(files)?;
-        let assets = Assets::capture_named(
-            &common.audio,
-            selected,
-            &mut snapshot,
-            files.diagnostics().clone(),
-            cache,
-            cancelled,
-        )?;
+            .prepare(files.diagnostics().clone(), cancelled)
+            .with_common(files)?;
+        let assets = Assets::capture_named(&common.audio, selected, &mut snapshot, cache)?;
         Ok(Self {
             assets: Some(assets),
             playing: None,
@@ -221,7 +202,7 @@ impl Preview {
 /// device-free sinks both acknowledge completion through field_audio::acknowledge.
 #[derive(Resource)]
 pub(crate) struct Playback {
-    control: Control,
+    control: Arc<Feedback>,
     assets: Arc<Assets>,
     voices: Vec<PlayingVoice>,
     started_lines: Vec<(VoiceId, Sound)>,
@@ -229,7 +210,6 @@ pub(crate) struct Playback {
     voice_streams_paused: bool,
     scene_owners: ActorSet,
     next_voice: u64,
-    handoff: Handoff,
 }
 #[derive(Clone, Copy)]
 struct VoiceRequest {
@@ -297,7 +277,7 @@ impl Playback {
             .rev()
             .filter_map(move |(id, sound)| {
                 let key = match sound {
-                    Sound::Named(handle) => &assets.sounds.entry(handle as usize).ok()?.0,
+                    Sound::Named(handle) => assets.sounds.entry(handle as usize).ok()?.0,
                     Sound::Stream(index) => assets.mixer.bindings.voices.find(index.into())?,
                     Sound::Cue(index) => assets.mixer.bindings.sounds.find(index.into())?,
                 };
@@ -324,31 +304,20 @@ impl Playback {
             .cloned()
     }
 
-    pub(crate) fn busy_voices(&self) -> ActorSet {
-        self.active_voices()
-            .filter(|voice| voice.priority >= VoicePriority::Announcement)
-            .map(|voice| voice.actor)
-            .collect()
+    /// Read each completion flag once, so an announcement always occupies its channel.
+    pub(crate) fn voice_activity(&self) -> VoiceActivity {
+        let mut activity = VoiceActivity::default();
+        for voice in self.active_voices() {
+            activity.occupied.insert(voice.actor);
+            if voice.priority >= VoicePriority::Announcement {
+                activity.announcements.insert(voice.actor);
+            }
+        }
+        for voice in &self.pending_voices {
+            activity.occupied.insert(voice.actor);
+        }
+        activity
     }
-
-    /// Idle-only cast responses also wait for reactions, chants and queued speech.
-    pub(crate) fn occupied_voices(&self) -> ActorSet {
-        self.active_voices()
-            .map(|voice| voice.actor)
-            .chain(self.pending_voices.iter().map(|voice| voice.actor))
-            .collect()
-    }
-}
-#[derive(Clone)]
-enum Handoff {
-    Beginning {
-        settings: Settings,
-        music: Option<music_resource::Key>,
-    },
-    Active,
-    Ending {
-        resume_field: bool,
-    },
 }
 // Diagnostic correlation only. IDs count attempts, not queue order; failed sends
 // leave gaps. The mixer receive records define the actual application ordinal.
@@ -357,7 +326,7 @@ static NEXT_COMMAND_ID: AtomicU64 = AtomicU64::new(1);
 impl Control {
     pub(crate) fn battle_entry(&self) -> Result<()> {
         let index = resonance_content::field_audio::ServiceCue::BattleEntry as i16;
-        self.diagnostics.attempt(
+        self.assets.diagnostics.attempt(
             "battle entry sound",
             (|| {
                 if self.in_field {
@@ -382,7 +351,9 @@ impl Control {
         )?;
         Ok(())
     }
+}
 
+impl Feedback {
     fn enqueue_battle(&self, command: Command) -> Result<()> {
         let command_id = NEXT_COMMAND_ID.fetch_add(1, Ordering::Relaxed);
         debug!(
@@ -418,8 +389,10 @@ impl Playback {
         if let Some(key) = &music {
             assets.recording(key)?;
         }
-        let mut playback = Self {
-            control: control.clone(),
+        control.enqueue_battle(Command::Begin(assets.clone(), settings, music))?;
+        control.in_field = false;
+        Ok(Self {
+            control: control.feedback.clone(),
             assets,
             voices: vec![],
             started_lines: vec![],
@@ -427,47 +400,11 @@ impl Playback {
             voice_streams_paused: false,
             scene_owners: ActorSet::default(),
             next_voice: 0,
-            handoff: Handoff::Beginning { settings, music },
-        };
-        playback.retry(control)?;
-        Ok(playback)
-    }
-    pub(crate) fn returning(&self) -> bool {
-        matches!(self.handoff, Handoff::Ending { .. })
-    }
-    /// Retry full queues; a stopped decoder cannot accept another handoff.
-    /// True means End was admitted or abandoned and the owner can retire.
-    pub(crate) fn retry(&mut self, control: &mut Control) -> Result<bool> {
-        let (command, in_field) = match &self.handoff {
-            Handoff::Beginning { settings, music } => (
-                Command::Begin(self.assets.clone(), *settings, music.clone()),
-                false,
-            ),
-            Handoff::Active => return Ok(false),
-            // End always returns mixer ownership to the field. The argument
-            // controls whether its music resumes, not where later cues route.
-            Handoff::Ending { resume_field } => (Command::End(*resume_field), true),
-        };
-        if let Err(error) = control
-            .check()
-            .and_then(|()| control.enqueue_battle(command))
-        {
-            return control.wait_for_queue(error);
-        }
-        control.in_field = in_field;
-        if self.returning() {
-            return Ok(true);
-        }
-        self.handoff = Handoff::Active;
-        Ok(false)
-    }
-    fn active(&self) -> Result<&Control> {
-        requirements!("battle audio handoff is pending" => matches!(self.handoff, Handoff::Active));
-        Ok(&self.control)
+        })
     }
 
     fn enqueue(&self, command: Command) -> Result<()> {
-        self.active()?.enqueue_battle(command)
+        self.control.enqueue_battle(command)
     }
 
     fn apply(&self, label: &'static str, command: Command) -> Result<bool> {
@@ -491,10 +428,9 @@ impl Playback {
     }
     /// Authored battle dialogue uses the existing spoken-line channel and its audible completion.
     pub(crate) fn event_audio(&self, commands: Vec<AudioCommand>) -> Result<()> {
-        let control = self.active()?;
         commands
             .into_iter()
-            .try_for_each(|command| control.send(command))
+            .try_for_each(|command| self.control.send(command))
     }
 
     pub(crate) fn dispatch(
@@ -735,14 +671,13 @@ impl Playback {
         })
     }
 
-    pub(crate) fn finish(&mut self, control: &mut Control, resume_field: bool) -> Result<bool> {
-        self.pending_voices.clear();
-        if resume_field && matches!(self.handoff, Handoff::Beginning { .. }) {
-            // Begin never entered the queue, so the field can keep playing.
-            return Ok(true);
-        }
-        self.handoff = Handoff::Ending { resume_field };
-        self.retry(control)
+    /// The reserved return slot follows every admitted battle cue.
+    pub(crate) fn finish(self, control: &mut Control, resume_field: bool) -> Result<()> {
+        Arc::ptr_eq(&self.control, &control.feedback)
+            .require("battle return lost its original field mixer")?;
+        self.enqueue(Command::End(resume_field))?;
+        control.in_field = true;
+        Ok(())
     }
 }
 
@@ -958,7 +893,9 @@ impl Frames {
         settings: Settings,
         music: Option<music_resource::Key>,
     ) -> Result<()> {
-        ensure!(self.battle.is_none(), "battle audio already active");
+        self.battle
+            .is_none()
+            .require("battle audio already active")?;
         self.initialize_studio(&assets.mixer)?;
         if let Some(music) = &mut self.music {
             music.player.pause(true);
@@ -982,7 +919,7 @@ impl Frames {
                 })
             })
             .collect();
-        self.stop_voice()?;
+        self.stop_voice();
         self.assets = assets.mixer.clone();
         self.levels = [settings.music, 127, 127];
         self.stereo = settings.stereo;
@@ -1019,16 +956,9 @@ impl Frames {
             self.background_music = None;
             self.sound_bindings.fill(None);
         }
-        if !resume && self.battle.is_none() {
-            // A cancelled pending Begin still needs to retire the field
-            // sources when its destination will not resume that field.
-            self.music = None;
-            self.sounds.clear();
-            return self.stop_voice();
-        }
         let mut state = self.battle.take().context("battle audio is not active")?;
         self.sounds.clear();
-        self.stop_voice()?;
+        self.stop_voice();
         for voice in &mut state.voices {
             voice.source.break_stream(
                 &self.synth,
@@ -1086,7 +1016,7 @@ mixer_commands! {
     #[derive(Debug)]
     pub(super) enum Command;
     fn apply_battle_command(&mut self) {
-        let completions = &self.feedback.state.completions;
+        let completions = &self.feedback;
         let active = self.battle.as_mut().context("battle audio is not active");
         let source_frame = self.frame;
     }
@@ -1123,7 +1053,7 @@ mixer_commands! {
         let level = cue.level(state.settings.voice);
         let source = VoiceSource::prepare(cue.source, &self.synth, pan, level, timing)?;
         if let Some(index) = state.voices.iter().position(|v| v.channel.actor == actor) {
-            state.stop_voice(index, &self.synth, source_frame, completions)?;
+            state.stop_voice(index, &self.synth, source_frame, completions);
         }
         state.voices.push(Voice {
             channel, pan, spatial_percent: cue.percent, source, submitted_until: 0,
@@ -1162,7 +1092,7 @@ mixer_commands! {
     Stop(playback: VoiceId) => {
         let state = active?;
         if let Some(index) = state.voices.iter().position(|v| v.channel.playback == playback) {
-            state.stop_voice(index, &self.synth, source_frame, completions)?;
+            state.stop_voice(index, &self.synth, source_frame, completions);
             debug!(source_frame, ?playback, "Battle voice stop applied");
         } else {
             debug!(source_frame, ?playback, "Battle voice stop absent");
@@ -1209,24 +1139,13 @@ impl State {
         }
     }
 
-    fn stop_voice(
-        &mut self,
-        index: usize,
-        synth: &Synthesizer,
-        frame: u64,
-        completions: &Completions,
-    ) -> Result<()> {
+    fn stop_voice(&mut self, index: usize, synth: &Synthesizer, frame: u64, feedback: &Feedback) {
         let mut voice = self.voices.remove(index);
         let submitted_until = voice.submitted_until();
         voice
             .source
             .break_stream(synth, submitted_until.saturating_sub(frame));
-        complete(
-            completions,
-            frame.max(submitted_until),
-            voice.channel.complete,
-            &self.assets.diagnostics,
-        )
+        feedback.complete(frame.max(submitted_until), voice.channel.complete);
     }
 
     /// Prepare only the PCM that this mixer block will actually submit.
@@ -1287,14 +1206,8 @@ impl State {
             Ok(true)
         })
     }
-    pub(super) fn frame(
-        &mut self,
-        buses: &mut BusFrame,
-        frame: u64,
-        completions: &Completions,
-    ) -> Result<()> {
+    pub(super) fn frame(&mut self, buses: &mut BusFrame, frame: u64, feedback: &Feedback) {
         self.scene_fade.advance(1);
-        let diagnostics = &self.assets.diagnostics;
         self.effects.retain_mut(|player| player.mix(buses));
         for voice in self.voices.extract_if(.., |voice| match &mut voice.source {
             VoiceSource::Stream { sampler, .. } => {
@@ -1304,25 +1217,9 @@ impl State {
         }) {
             debug!(source_frame = frame, actor = voice.channel.actor.index(),
                    playback = ?voice.channel.playback, "Battle voice source completed");
-            complete(completions, frame, voice.channel.complete, diagnostics)?;
+            feedback.complete(frame, voice.channel.complete);
         }
-        Ok(())
     }
-}
-fn complete(
-    queue: &Completions,
-    frame: u64,
-    token: Arc<AtomicBool>,
-    diagnostics: &Diagnostics,
-) -> Result<()> {
-    let result = queue.schedule(frame, token.clone());
-    if diagnostics
-        .attempt("battle voice completion", result)?
-        .is_none()
-    {
-        token.store(true, Ordering::Release);
-    }
-    Ok(())
 }
 
 fn spatial(x: Option<f32>, [origin, divisor, center, low, high]: [f32; 5]) -> Result<(u8, u8)> {
@@ -1331,7 +1228,8 @@ fn spatial(x: Option<f32>, [origin, divisor, center, low, high]: [f32; 5]) -> Re
         // positioned sounds.
         return Ok((64, 100));
     };
-    ensure!(x.is_finite(), "invalid battle audio screen position");
+    x.is_finite()
+        .require("invalid battle audio screen position")?;
     let percent = (100 - (divisor * ((x - origin).abs() / origin)) as i32).max(90) as u8;
     Ok((
         ((x - origin) / divisor + center).clamp(low, high) as u8,

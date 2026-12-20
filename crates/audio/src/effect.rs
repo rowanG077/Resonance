@@ -14,7 +14,6 @@ use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 use symphonia_script::asset;
 
-pub mod bake;
 pub mod recipe;
 pub use recipe::Recipe;
 pub const MAX_FLAC_BYTES: usize = 65 * 1024 * 1024;
@@ -332,15 +331,21 @@ impl Stream {
         }
         Ok(())
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn shared_frame(&mut self) -> Option<BusFrame> {
         match self {
             Self::Synthesized(stream) => stream.shared_frame(),
             Self::Wave(stream) => stream.frame(),
         }
     }
-    /// Both score and sample cues accumulate on the same wide buses.
+    /// Scores are already in the transport block. Resident recordings react
+    /// to live controls at the exact sample where they change.
     pub fn mix(&mut self, buses: &mut BusFrame) -> bool {
-        let Some(frame) = self.shared_frame() else {
+        let frame = match self {
+            Self::Synthesized(stream) => return stream.playing(),
+            Self::Wave(stream) => stream.frame(),
+        };
+        let Some(frame) = frame else {
             return false;
         };
         crate::sequence::add_frame(buses, frame);

@@ -9,25 +9,6 @@ use symphonia_script::{Program, message::TextEncoding::ShiftJis, scenario as bin
 
 use Context::*;
 
-// A projection pairs an original argument with the spelling the decompiler
-// must give it. Compile the sequence as a unit: an earlier operation may
-// change the meaning of later operands. Check the reassembled bytes as well.
-macro_rules! projections {
-    ($context:expr, $statement:literal, $tail:literal; $($input:literal => $expected:literal;)+) => {{
-        let mut body = String::new();
-        $(body.push_str(&format!($statement, $input));)+
-        body.push_str($tail);
-        let bytes = compile_body(&body);
-        let result = render($context, &bytes);
-        let mut remaining = result.source.as_str();
-        for (input, expected) in [$(($input, $expected)),+] {
-            (_, remaining) = remaining.split_once(expected).unwrap_or_else(||
-                panic!("missing {expected} for {input} in order in {}", result.source));
-        }
-        (bytes, result)
-    }};
-}
-
 #[cfg(feature = "hosts")]
 mod constants;
 mod corpus;
@@ -103,8 +84,12 @@ fn enum_declaration(source: &str, domain: &str) -> std::ops::Range<usize> {
 }
 
 fn source(body: &str) -> String {
+    source_with(body, "")
+}
+
+fn source_with(body: &str, imports: &str) -> String {
     format!(
-        "script scenario;\nuse std::story;\nuse std::items;\nuse std::characters;\nuse std::monsters;\ncode_base = 4;\ndata {{ word(4); pc(entry); offset(auxiliary); word(0); }}\npub task entry() {{ {body} end; }}\nauxiliary:\ndata {{ hex(\"00112233AB\"); }}\n"
+        "script scenario;\nuse std::story;\n{imports}use std::items;\nuse std::characters;\nuse std::monsters;\ncode_base = 4;\ndata {{ word(4); pc(entry); offset(auxiliary); word(0); }}\npub task entry() {{ {body} end; }}\nauxiliary:\ndata {{ hex(\"00112233AB\"); }}\n"
     )
 }
 
@@ -132,6 +117,82 @@ fn compile_body(body: &str) -> Vec<u8> {
 #[track_caller]
 fn assemble(name: &str, text: &str) -> Vec<u8> {
     scenario::compile(name, text, definitions()).unwrap()
+}
+
+/// Each TSV row contains a scenario, a script statement and the fragments
+/// expected in *that statement*. Keep the complete program for data flow and
+/// byte-for-byte round trips. These fixtures have one semicolon per row.
+struct Projections {
+    name: &'static str,
+    rows: Vec<(usize, &'static str, &'static str)>,
+    bytes: Vec<u8>,
+}
+
+fn projections(table: &'static str, name: &'static str, count: usize) -> Projections {
+    projections_with(table, name, count, "")
+}
+
+fn projections_with(
+    table: &'static str,
+    name: &'static str,
+    count: usize,
+    imports: &str,
+) -> Projections {
+    let mut rows = Vec::new();
+    let mut body = String::new();
+    for (line, row) in table.lines().enumerate() {
+        let line = line + 1;
+        let (case, row) = row
+            .split_once('\t')
+            .unwrap_or_else(|| panic!("row {line} needs a scenario"));
+        if case == name {
+            let (statement, expected) = row
+                .split_once('\t')
+                .unwrap_or_else(|| panic!("{name}:{line} needs observations"));
+            assert_eq!(statement.matches(';').count(), 1, "{name}:{line}");
+            body.push_str(statement);
+            body.push('\n');
+            rows.push((line, statement, expected));
+        }
+    }
+    // A typo in the first column must not silently drop a case.
+    assert_eq!(rows.len(), count, "{name}");
+    let bytes = assemble(name, &source_with(&body, imports));
+    Projections { name, rows, bytes }
+}
+
+impl Projections {
+    #[track_caller]
+    fn check(&self, text: &str) {
+        let (_, body) = text
+            .split_once("pub task entry() {")
+            .unwrap_or_else(|| panic!("{} missing entry", self.name));
+        let mut statements = body.split_inclusive(';');
+        for &(line, input, expected) in &self.rows {
+            let actual = statements
+                .next()
+                .unwrap_or_else(|| panic!("{}:{line} missing {input}", self.name));
+            for fragment in expected.split('\t') {
+                assert!(
+                    !fragment.is_empty() && actual.contains(fragment),
+                    "{}:{line} {input} expected {fragment:?} in {actual}",
+                    self.name
+                );
+            }
+        }
+        assert!(
+            statements.next().is_some_and(|s| s.ends_with("end;")),
+            "{}",
+            self.name
+        );
+    }
+
+    #[track_caller]
+    fn render(&self, context: Context) -> Rendering {
+        let result = render(context, &self.bytes);
+        self.check(&result.source);
+        result
+    }
 }
 
 /// Every rendering checks the same two paths. The decompiler verifies the

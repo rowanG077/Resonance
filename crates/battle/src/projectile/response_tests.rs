@@ -1,15 +1,11 @@
 use super::tests::assert_vector_within;
 use super::*;
+use crate::tests::prelude::*;
 use crate::{
     Control::Manual,
     Side::{Enemy, Party},
-    tests::{
-        assert_cue, contact_projectile,
-        scenario::Step::{Pause, Tick},
-        scenario::formation,
-    },
+    tests::{contact_projectile, scenario::formation},
 };
-use resonance_content::observe;
 
 fn definition(bounce: bool, ricochet: bool) -> Arc<ProjectileDefinition> {
     let mut contact = contact_projectile(false, true).contact.unwrap();
@@ -208,7 +204,7 @@ resonance_content::scenarios! {
             );
             // A pending conditional response protects even a non-piercing shot.
             let definition = Arc::make_mut(&mut projectile.definition);
-            definition.contact.as_mut().unwrap().survives_contact = false;
+            definition.volume().survives_contact = false;
         } else {
             projectile.assert_disarmed();
             let child = projectile.take_rebound_projectile();

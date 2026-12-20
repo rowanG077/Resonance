@@ -48,18 +48,16 @@ impl Builtin {
         ) || Self::resolve(name).is_some()
     }
 }
-#[derive(Clone, Debug)]
-pub enum PathStep<K> {
-    Member(K),
-    /// Enter a constructor payload for indexing, and rebuild its wire representation on write.
+/// Keep the field key or the already evaluated index beside the access.
+/// Projection enters a constructor payload and rebuilds it on write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathStep {
+    Field(Value),
+    Index(u16),
     Project(TypeId),
 }
-#[derive(Clone, Debug)]
-pub enum Selector {
-    Field(Arc<str>),
-    Index(u16),
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Instruction {
     NumericUnary {
         op: crate::authored::UnaryOp,
@@ -69,9 +67,9 @@ pub enum Instruction {
         op: crate::authored::BinaryOp,
         ty: TypeId,
     },
-    Literal(u32),
+    Literal(Value),
     List(u16),
-    Record(u32),
+    Record(Arc<[String]>),
     Index,
     Project(TypeId),
     Construct(TypeId),
@@ -91,45 +89,10 @@ impl From<Instruction> for crate::Op {
 pub struct Module {
     pub graph: Arc<Graph>,
     pub result: TypeId,
-    pub literals: Vec<Value>,
-    pub records: Vec<Vec<String>>,
-    pub paths: Vec<Vec<PathStep<Selector>>>,
 }
 
 impl crate::Program {
     pub fn managed_module(&self) -> Option<&Module> {
         self.authored()?.managed.as_ref()
-    }
-}
-
-impl Module {
-    pub(crate) fn valid_path(&self, local: u16, path: u32) -> bool {
-        let local_slot = |slot: u16| usize::from(slot) < crate::authored::LOCAL_SLOT_LIMIT;
-        local_slot(local)
-            && self.paths.get(path as usize).is_some_and(|path| {
-                path.iter().all(|step| match step {
-                    PathStep::Project(ty) => self.graph.contains(*ty),
-                    PathStep::Member(Selector::Index(slot)) => local_slot(*slot),
-                    PathStep::Member(Selector::Field(_)) => true,
-                })
-            })
-    }
-
-    /// Check every index that will be dereferenced at execution, including
-    /// selectors that read dynamic member keys from a local.
-    pub(crate) fn accepts(&self, op: Instruction) -> bool {
-        use Instruction::*;
-        match op {
-            Literal(index) => (index as usize) < self.literals.len(),
-            Record(index) => (index as usize) < self.records.len(),
-            NumericUnary { ty, .. }
-            | NumericBinary { ty, .. }
-            | Project(ty)
-            | Construct(ty)
-            | Check(ty)
-            | Keys(ty)
-            | VariantTag(ty) => self.graph.contains(ty),
-            _ => true,
-        }
     }
 }

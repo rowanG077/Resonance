@@ -1,20 +1,20 @@
 //! Weak voice views; active scenes, recent encounters and startup own the PCM.
 use super::{Cache, Clip};
-use anyhow::{Context, Result};
+use crate::prelude::*;
+use anyhow::Result;
 use resonance_content::{
     field_audio::{Voice as Metadata, speech::Source},
     media::Reader,
-    sound::Definition as Sound,
 };
-use std::sync::{Arc, Weak};
+use std::sync::Weak;
 
 impl Cache {
     pub(super) fn prepare_voice(
         &mut self,
-        voice: &Sound,
+        source: &Source,
+        sample_rate: Option<u32>,
         mut reader: impl Reader,
     ) -> Result<Arc<Clip>> {
-        let (source, sample_rate) = voice.voice().context("sound is not a recorded voice")?;
         let path = match source.resolve(&mut reader)? {
             Source::Silence { silence } => {
                 return Ok(Arc::new(Clip::silence(silence, sample_rate)?));
@@ -37,11 +37,8 @@ impl Cache {
         let size = bytes.len();
         let clip = Arc::new(Clip::decode(bytes, |spec| {
             let metadata = Metadata::from_format(&key.0, sample_rate, spec)?;
-            anyhow::ensure!(
-                size <= spec.samples()? * 2 + 1024 * 1024,
-                "voice exceeds size limit: {}",
-                key.0
-            );
+            (size <= spec.samples()? * 2 + 1024 * 1024)
+                .require_with(|| format!("voice exceeds size limit: {}", key.0))?;
             Ok(metadata.sample_rate)
         })?);
         self.voices.insert(key, Arc::downgrade(&clip));
@@ -61,18 +58,9 @@ mod tests {
         library: &Library,
         rate: Option<u32>,
     ) -> Result<(Arc<Clip>, Files)> {
-        let mut snapshot = library.snapshot();
-        let clip = cache.prepare_voice(
-            &Sound::Voice {
-                source: Source::Wave(PATH.into()),
-                sample_rate: rate,
-            },
-            &mut snapshot,
-        )?;
-        Ok((
-            clip,
-            Files::from_snapshot(snapshot, || false, Diagnostics::new(true))?,
-        ))
+        let mut snapshot = library.prepare(Diagnostics::new(true), &|| false);
+        let clip = cache.prepare_voice(&Source::Wave(PATH.into()), rate, &mut snapshot)?;
+        Ok((clip, Files::from_snapshot(snapshot)?))
     }
 
     #[test]

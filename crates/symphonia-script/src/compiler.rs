@@ -2,18 +2,19 @@
 //! world; native signatures are supplied by the same declarations used by hosts.
 mod compile;
 mod format;
+mod native;
 mod reference;
 pub mod scenario;
 mod syntax;
 #[cfg(test)]
 mod tests;
 
+use crate::Program;
 use std::collections::BTreeMap;
-use symphonia_script::Program;
 
-pub use compile::{Target, compile, selected_sources};
+pub use compile::{Exports, Hook, SlotType, Target, compile, compile_functions, selected_sources};
 pub use format::{format, format_modules};
-pub use reference::{native_reference, native_reference_with_parameters};
+pub use reference::native_reference;
 
 type Checked<T = ()> = Result<T, Diagnostic>;
 
@@ -76,11 +77,20 @@ pub fn script_kind(module: &str, source: &str) -> Checked<ScriptKind> {
         .map_or(ScriptKind::Scenario, |module| module.kind))
 }
 
-pub use symphonia_script::authored::{Diagnostic, SourceLocation as Location};
+pub use crate::authored::{Diagnostic, SourceLocation as Location};
+
+/// Syntax only. Host capabilities and emitted programs are always entry-specific.
+#[derive(Default)]
+pub struct Import(std::sync::OnceLock<Checked<std::sync::Arc<syntax::Module>>>);
 
 /// Logical module IDs use `::`; callers choose their own filesystem or archive.
 pub trait SourceResolver {
     fn source(&self, module: &str) -> Option<&str>;
+
+    /// Immutable snapshots may keep a distinct import slot per module.
+    fn import(&self, _module: &str) -> Option<&Import> {
+        None
+    }
 
     /// The editable file, before any separately stored translations were joined.
     fn original_source(&self, module: &str) -> Option<&str> {
@@ -90,6 +100,18 @@ pub trait SourceResolver {
 impl SourceResolver for BTreeMap<String, String> {
     fn source(&self, module: &str) -> Option<&str> {
         self.get(module).map(String::as_str)
+    }
+}
+
+/// Prefer the first selection, e.g. a scene entry layered over shared modules.
+impl<A: SourceResolver, B: SourceResolver> SourceResolver for (&A, &B) {
+    fn source(&self, name: &str) -> Option<&str> {
+        self.0.source(name).or_else(|| self.1.source(name))
+    }
+    fn original_source(&self, name: &str) -> Option<&str> {
+        self.0
+            .original_source(name)
+            .or_else(|| self.1.original_source(name))
     }
 }
 
@@ -103,7 +125,6 @@ impl<T: AsRef<str>, const N: usize> SourceResolver for [(&str, T); N] {
     }
 }
 
-pub use symphonia_script::authored::AssetDeclaration as AssetReference;
 #[derive(Debug)]
 pub struct Compilation {
     pub kind: ScriptKind,

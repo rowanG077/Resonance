@@ -109,15 +109,15 @@ impl State {
         frame: &BattleFrame,
         order_label: &str,
         bounds: [f32; 4],
-        [mut panels, mut labels, mut arrows]: [Batch; 3],
-    ) -> Result<[Batch; 3]> {
+        [panels, labels, arrows]: &mut [HudLayer; 3],
+    ) -> Result<()> {
         if frame.recognized_result.is_some() {
             *self = Self::default();
-            return Ok([panels, labels, arrows]);
+            return Ok(());
         }
         opening_roster(
-            &mut panels,
-            &mut labels,
+            panels,
+            labels,
             font,
             enemies,
             frame,
@@ -140,9 +140,9 @@ impl State {
             } else {
                 PRESET_BACKDROP
             };
-            backdrop(&mut panels, [x, 348., width + 20., 14.], [color; 4], 4., 0.);
+            backdrop(panels, [x, 348., width + 20., 14.], [color; 4], 4., 0.);
             label(
-                &mut labels,
+                labels,
                 font,
                 order_label,
                 [x + 22., 334.],
@@ -188,7 +188,7 @@ impl State {
                 / 4;
             for enemy in living.skip(page * 4).take(4) {
                 backdrop(
-                    &mut panels,
+                    panels,
                     [enemies_x - 8., y, 256., 12.],
                     ENEMY_BACKDROP,
                     3.,
@@ -204,7 +204,7 @@ impl State {
                     WHITE
                 };
                 label(
-                    &mut labels,
+                    labels,
                     font,
                     &enemy.name,
                     [enemies_x + 8., y - 10.],
@@ -214,7 +214,7 @@ impl State {
                 y -= 24.;
             }
         }
-        Ok([panels, labels, arrows])
+        Ok(())
     }
 }
 

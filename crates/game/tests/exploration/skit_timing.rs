@@ -10,9 +10,9 @@ use resonance_game::skit::{Input, Playback, Prepared};
 fn original_skit_media_requests_match_resident_playback_timing() -> Result<()> {
     let library = common::library();
     let mut snapshot = library.snapshot();
-    let catalog = Arc::new(skit::document::capture(&mut snapshot, &|| false)?);
+    let catalog = Arc::new(skit::document::capture(&mut snapshot)?);
     let resources = Arc::new(ResourceLibrary {
-        library: Some(library.clone()),
+        content: library.clone().into(),
         ..Default::default()
     });
     let program = common::empty_program();

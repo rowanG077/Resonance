@@ -1,4 +1,5 @@
 use super::*;
+use resonance_content::Required;
 
 #[test]
 #[ignore = "requires current source-cooked enemy226, martial and skill200 owners"]
@@ -29,13 +30,13 @@ fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Re
     // must still capture and prepare the skill bank, even with the spell edit.
     let path = "battle/artes/enemies/convict-0226/action-7/action.jsonc";
     let mut action = read(path)?;
-    let physical = &mut action["execution"]["track"]["physical"];
-    assert_eq!(physical["callbacks"]["skill_effects"], true);
-    physical["attack"]["events"]
+    let attack = &mut action["execution"]["track"]["attack"];
+    assert_eq!(attack["physical"]["skill_effects"], true);
+    attack["events"]
         .as_array_mut()
         .context("missing Convict timeline")?
         .retain(|event| {
-            event[1].get("authored_callback").is_none()
+            event[1].get("skill_projectile").is_none()
                 && event[1].get("skill_presentation").is_none()
         });
     write(path, action)?;
@@ -119,14 +120,9 @@ fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Re
         .enemy_choices(resonance_battle::ActorId::from_index(actor)?)
         .context("missing Convict choices")?;
     let action = choices[6].action;
-    anyhow::ensure!(
-        prepared.feedback.actions[&action].catalogue == resonance_battle::TechniqueId(final_fury),
-        "Final Fury lost its action catalogue"
-    );
-    anyhow::ensure!(
-        !diagnostics.has_errors(),
-        "Final Fury enemy preparation produced diagnostics"
-    );
+    (prepared.feedback.actions[&action].catalogue == resonance_battle::TechniqueId(final_fury))
+        .require("Final Fury lost its action catalogue")?;
+    (!diagnostics.has_errors()).require("Final Fury enemy preparation produced diagnostics")?;
     use resonance_battle::{ActionRequest, ActorId, BattleInput, BattlePhase, Cue};
     let request = ActionRequest {
         actor: ActorId::from_index(actor)?,

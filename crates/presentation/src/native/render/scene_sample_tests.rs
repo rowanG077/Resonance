@@ -1,11 +1,12 @@
 //! Restore the captured-mesh regression against native draw compilation and encoding.
-use super::super::SceneSample;
+use super::super::{SceneSample, Stream, StreamDraw, StreamMaterial};
 use super::*;
-use crate::test_support::TestApp;
+use crate::test_support::prelude::*;
 use crate::{
-    materials::{GeometryData, GeometryVertex},
-    test_support::gpu,
+    draw_order::{DrawOrder, Layer},
+    model_asset::{Batch, Data},
 };
+use crate::{materials::GeometryVertex, test_support::gpu};
 use bevy::{
     asset::RenderAssetUsages,
     camera::{RenderTarget, visibility::NoFrustumCulling},
@@ -64,7 +65,7 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
         .with_inserted_indices(Indices::U16(vec![0, 1, 2])),
     );
     let preparation = gpu::requests(&app, |report| {
-        report.capture_mesh(mesh.id());
+        report.capture_mesh(mesh.id(), &crate::native::SceneSample::default());
     });
     app.world_mut().spawn((
         Camera3d::default(),
@@ -76,12 +77,10 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
     assert_eq!(warmed.len(), 2);
     // No draw entity existed during preparation. Its first use, including
     // after an AA change, must select one of those completed pipelines.
-    let entity = app.spawn_node((
-        Mesh3d(mesh.clone()),
-        SceneSample::default(),
-        Transform::IDENTITY,
-        NoFrustumCulling,
-    ));
+    let entity = app.spawn_node((Visibility::Inherited, NoFrustumCulling));
+    let mut layout = Data::fixture([0]);
+    layout.draws[0].mesh = mesh.clone();
+    let layout = std::sync::Arc::new(layout);
     let modes = gpu::modes(&app);
     for mode in modes {
         app.edit_resource::<AntiAliasingSettings>().0 = mode;
@@ -92,9 +91,7 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
                 .resource::<PipelineCache>()
                 .queue_render_pipeline(RenderPipelineDescriptor {
                     label: Some("captured-mesh test depth".into()),
-                    vertex: world
-                        .resource::<bevy::core_pipeline::FullscreenShader>()
-                        .to_vertex_state(),
+                    vertex: world.resource::<crate::FrameShaders>().fullscreen_vertex(),
                     fragment: Some(FragmentState {
                         shader: shader.clone(),
                         entry_point: Some("fragment".into()),
@@ -122,7 +119,7 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
             (Some(&white), None, false, false),
         ] {
             let masked = mask.is_some();
-            *app.edit_component::<SceneSample>(entity) = SceneSample {
+            let sample = SceneSample {
                 mask: mask.cloned(),
                 mask_region,
                 depth_test,
@@ -134,7 +131,11 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
                 .insert_indices(Indices::U16(winding.to_vec()));
             if masked {
                 app.edit_asset(&mesh).remove_indices();
-                let geometry = GeometryData::default();
+                let mut geometry = StreamDraw::new(
+                    DrawOrder(Layer::Effects, 0, 0),
+                    StreamMaterial::Sample(sample),
+                );
+
                 // The stream owns its draw count: the mesh has only three vertices,
                 // while the visible triangle follows three degenerate ones here.
                 geometry.replace(
@@ -150,9 +151,17 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
                             color: [1.; 4],
                         }),
                 );
-                app.world_mut().entity_mut(entity).insert(geometry);
+                app.world_mut()
+                    .entity_mut(entity)
+                    .remove::<Batch>()
+                    .insert(Stream::single(geometry));
             } else {
-                app.world_mut().entity_mut(entity).remove::<GeometryData>();
+                let mut batch = Batch::<crate::TitleSurface>::fixture(layout.clone(), &[default()]);
+                batch.slots[0].sample = Some(Box::new(sample));
+                app.world_mut()
+                    .entity_mut(entity)
+                    .remove::<Stream>()
+                    .insert(batch);
             }
             gpu::render_until(
                 &mut app,
@@ -281,33 +290,27 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
             ] {
                 let expected = if culled { 255 } else { expected };
                 let color = &pixels[4 * 256 + x * 4..4 * 256 + x * 4 + 4];
-                anyhow::ensure!(
-                    color[..3]
+                color[..3]
                         .iter()
-                        .all(|channel| channel.abs_diff(expected) <= 1),
-                    "{mode:?} masked={masked} depth={depth_test} reversed={reversed}, pixel {x}: {color:?}, expected {expected}"
-                );
+                        .all(|channel| channel.abs_diff(expected) <= 1).require_with(|| format!("{mode:?} masked={masked} depth={depth_test} reversed={reversed}, pixel {x}: {color:?}, expected {expected}"))?;
             }
             let equal = if masked { 0 } else { 255 };
-            anyhow::ensure!(
-                pixels[10 * 4..10 * 4 + 3]
+            pixels[10 * 4..10 * 4 + 3]
                     .iter()
-                    .all(|channel| *channel == equal),
-                "{mode:?} equal depth: field captures require Greater, battle samples GreaterEqual"
-            );
+                    .all(|channel| *channel == equal).require_with(|| format!("{mode:?} equal depth: field captures require Greater, battle samples GreaterEqual"))?;
             if mode == resonance_content::menu_data::AntiAliasing::Off && masked && !depth_test {
                 // Both reusable CPU frames and the GPU stream must stay current.
                 // Use real draws and pixel readback through edits and visibility,
                 // with the upload counters guarding the steady-frame cost.
                 assert_steady(&mut app, 6);
-                let geometry = app.component::<GeometryData>(entity).clone();
+                let stream = app.component::<Stream>(entity).clone();
                 let vertex = |position: [f32; 3]| GeometryVertex {
                     position: Vec3::from_array(position).extend(1.).to_array(),
                     normal: [0.; 4],
                     uv: [0.5; 4],
                     color: [1.; 4],
                 };
-                geometry.replace(std::iter::repeat_n(vertex([2., 2., 0.5]), 6));
+                stream.draws()[0].replace(std::iter::repeat_n(vertex([2., 2., 0.5]), 6));
                 gpu::render_until(&mut app, "edited stream was not uploaded", |app| {
                     gpu::drawn(app).geometry.surface_upload_bytes == 6 * 64
                 })?;
@@ -318,7 +321,7 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
                     gpu::drawn(app).draws.is_empty()
                 })?;
                 assert_eq!(gpu::drawn(&app).geometry.surface_vertices, 0);
-                geometry.replace(positions.into_iter().map(vertex));
+                stream.draws()[0].replace(positions.into_iter().map(vertex));
                 *app.edit_component::<Visibility>(entity) = Visibility::Inherited;
                 gpu::render_until(&mut app, "restored stream was not uploaded", |app| {
                     gpu::drawn(app).geometry.surface_upload_bytes == 3 * 64

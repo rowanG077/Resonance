@@ -201,16 +201,22 @@ pub fn calculator_name(opcode: u8) -> Option<&'static str> {
     Some(CALCULATORS.get(opcode as usize)?.as_ref()?.0)
 }
 
+/// One original VM word. An unknown type is distinct from an audited i32.
+#[derive(Debug, Clone, Copy)]
+pub struct NativeOperand {
+    pub name: &'static str,
+    pub ty: Option<&'static str>,
+    pub actor: bool,
+    /// The content schema disambiguates inline paths on multi-family slots.
+    pub families: &'static [&'static str],
+}
+
 /// The same static declaration describes decoding, authoring and host dispatch.
 #[derive(Debug, Clone, Copy)]
 pub struct NativeProcedure {
     pub opcode: u8,
     pub name: &'static str,
-    pub arguments: &'static [&'static str],
-    pub argument_types: &'static [&'static str],
-    /// Allowed resource families per argument. The content schema disambiguates inline paths.
-    pub asset_families: &'static [&'static [&'static str]],
-    pub actors: &'static [usize],
+    pub arguments: &'static [NativeOperand],
     pub result_type: Option<&'static str>,
     pub authoring_available: bool,
     pub returns_value: Option<bool>,

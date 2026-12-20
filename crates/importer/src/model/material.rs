@@ -1,5 +1,6 @@
 //! Material/image bindings needed by the common GC material pass.
 use super::*;
+use resonance_content::Required;
 
 #[derive(Default)]
 pub struct Materials {
@@ -111,7 +112,7 @@ pub(super) fn read(source: &Reader<'_>, section: usize) -> Result<Materials> {
     let records = read_rows(records, |[at, state]| {
         let count = source.half(at + 8)? as usize;
         let first = source.half(at + 12)? as usize;
-        ensure!(count <= 8, "too many material texture stages");
+        (count <= 8).require("too many material texture stages")?;
         let shader = source.signed(at + 18)?;
         let parameter = if shader == 0 {
             None
@@ -143,9 +144,7 @@ pub(super) fn read(source: &Reader<'_>, section: usize) -> Result<Materials> {
             alpha_test: [4, 0],
             separate_alpha: count == 2 && pixel_key == Some([0, 2, 0, 0]),
             additive_light: count <= 1 && pixel_key == Some([1, 0, 0, 0]),
-            textures: slots
-                .get(first..first + count)
-                .context("material textures exceed directory")?
+            textures: crate::prelude::lookup!(slots[first..first + count] => "material textures exceed directory")?
                 .to_vec(),
             ..Default::default()
         })

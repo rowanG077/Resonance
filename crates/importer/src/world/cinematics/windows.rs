@@ -1,13 +1,13 @@
 //! Read the atlas timing windows for cinematic bursts and pulses.
 use super::*;
+use resonance_content::Required;
 
 pub(super) fn read(image: &pe::Image) -> Result<Vec<(u32, u32)>> {
     // Each scene selects a three-row bank of burst windows and a
     // four-row bank of pulse windows.
-    requirements!("unknown cinematic atlas bank selection" =>
-        image.matches(0x4b0028, &[0x8d, 0x9c, 0xdd, 0x34, 0xff, 0xff, 0xff])?,
-        image.matches(0x4b0081, &[0xc1, 0xe7, 0x05])?
-    );
+    (image.matches(0x4b0028, &[0x8d, 0x9c, 0xdd, 0x34, 0xff, 0xff, 0xff])?
+        && image.matches(0x4b0081, &[0xc1, 0xe7, 0x05])?)
+    .require("unknown cinematic atlas bank selection")?;
     let words = decode(image.slice(0x4afee5, (0x4b0022 - 0x4afee5) as usize)?)?;
     Ok(words
         .chunks_exact(2)
@@ -44,7 +44,7 @@ fn decode(code: &[u8]) -> Result<Vec<u32>> {
                 };
                 let register = usize::from((mode >> 3) & 7);
                 let (value, size) = if opcode == 0xc7 {
-                    ensure!(register == 0, "unexpected window store opcode");
+                    (register == 0).require("unexpected window store opcode")?;
                     (pe::word(bytes, prefix)?, prefix + 4)
                 } else {
                     (
@@ -52,17 +52,16 @@ fn decode(code: &[u8]) -> Result<Vec<u32>> {
                         prefix,
                     )
                 };
-                requirements!("window store exceeds its array" =>
-                    (-0xd0..=-0x2c).contains(&displacement), (displacement + 0xd0) % 4 == 0
-                );
+                ((-0xd0..=-0x2c).contains(&displacement) && (displacement + 0xd0) % 4 == 0)
+                    .require("window store exceeds its array")?;
                 declare!(rows, displacement => value, "duplicate window store");
                 size
             }
             _ => anyhow::bail!("unexpected atlas initializer opcode {opcode:#x} at {at:#x}"),
         };
         at += size;
-        ensure!(at <= code.len(), "truncated atlas initializer");
+        (at <= code.len()).require("truncated atlas initializer")?;
     }
-    ensure!(rows.len() == 42, "incomplete cinematic atlas window array");
+    (rows.len() == 42).require("incomplete cinematic atlas window array")?;
     Ok(rows.into_values().collect())
 }

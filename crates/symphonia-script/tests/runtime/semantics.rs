@@ -30,7 +30,7 @@ fn retail_native_catalogue_matches_the_original_dispatch_table() {
     assert_eq!(call(0x40).arguments.len(), 5);
     let camera = call(0xd7);
     assert_eq!(camera.name, "camera_path_command");
-    assert_eq!(camera.arguments[0], "operation");
+    assert_eq!(camera.arguments[0].name, "operation");
     assert_eq!(
         NativeProcedure::get_by_name(camera.name).unwrap().opcode,
         0xd7
@@ -93,7 +93,12 @@ fn recovered_native_names_keep_the_original_stack_contracts() {
         assert_eq!(definition.arguments.len(), arity);
     }
     let cooking = NativeProcedure::get(0xc9).unwrap();
-    assert_eq!(cooking.arguments, ["character_id", "recipe_id"]);
+    let names: Vec<_> = cooking
+        .arguments
+        .iter()
+        .map(|operand| operand.name)
+        .collect();
+    assert_eq!(names, ["character_id", "recipe_id"]);
     assert_eq!(cooking.returns_value, Some(true));
     assert!(NativeProcedure::get(0x91).unwrap().yields);
     assert!(NativeProcedure::get(0xf3).unwrap().yields);

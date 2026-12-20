@@ -3,120 +3,82 @@ use super::*;
 use resonance_content::overworld::{WORLD_DEPTH, WORLD_WIDTH};
 use std::f32::consts::{FRAC_PI_2, PI};
 
-#[derive(Clone)]
-pub(super) struct Artwork {
-    maps: [Layer; 2],
-    decorations: Layer,
-}
-impl Artwork {
-    pub fn prepare(menu: &menu::MenuArtwork, commands: &mut Commands) -> Result<Self> {
-        // Validate the complete recipe before allocating any optional canvases.
-        let art = [menu.world_map_art(0)?, menu.world_map_art(1)?];
-        let (material, _, _) = menu.world_hud_art()?;
-        Ok(Self {
-            maps: art.map(|(material, _)| Layer::new(material.clone(), 2., commands)),
-            decorations: Layer::new(material.clone(), 3.1, commands),
-        })
-    }
-    pub(super) fn layers(&self) -> impl Iterator<Item = &Layer> {
-        self.maps.iter().chain(std::iter::once(&self.decorations))
-    }
-    pub fn despawn(self, world: &mut World) {
-        for layer in self.maps.into_iter().chain([self.decorations]) {
-            resident::retire(world, layer.entity);
-        }
-    }
-    pub fn render(
-        &mut self,
-        menu: &menu::MenuArtwork,
-        session: &resonance_game::overworld::Session,
-        future: Option<(&resonance_game::overworld::Session, f32)>,
-        overlay: &mut Batch,
-        commands: &mut Commands,
-    ) -> Result<()> {
-        let state = session.travel.state();
-        let world = state.world.index();
-        // A language switch keeps the canvases but can change the atlas layout.
-        let (_, map_size) = menu.world_map_art(world)?;
-        let (_, atlas_size, sprites) = menu.world_hud_art()?;
-        let future = future.filter(|(next, _)| {
-            next.travel.state().world == state.world
-                && next.cinematic.is_none() == session.cinematic.is_none()
-        });
-        let blend = |from: f32, to: f32| from + (to - from) * future.map_or(0., |(_, alpha)| alpha);
-        let position = future.map_or(state.position, |(next, alpha)| {
-            crate::overworld::travel_center(state.position, next.travel.state().position, alpha)
-        });
+pub(super) fn draw(
+    session: &resonance_game::overworld::Session,
+    future: Option<(&resonance_game::overworld::Session, f32)>,
+    overlay: &mut Batch,
+    map_size: [u32; 2],
+    sprites: &[[u32; 4]; 7],
+) -> (Batch, Batch) {
+    let state = session.travel.state();
+    let future = future.filter(|(next, _)| {
+        next.travel.state().world == state.world
+            && next.cinematic.is_none() == session.cinematic.is_none()
+    });
+    let blend = |from: f32, to: f32| from + (to - from) * future.map_or(0., |(_, alpha)| alpha);
+    let position = future.map_or(state.position, |(next, alpha)| {
+        crate::overworld::travel_center(state.position, next.travel.state().position, alpha)
+    });
 
-        let overlay_start = overlay.len();
-        let mut map = Batch::default();
-        let mut decoration = Batch::default();
-        // Skits, menus and location prompts draw over the existing world HUD.
-        if session.cinematic.is_none() {
-            let compass = |session: &resonance_game::overworld::Session| {
-                Compass::at(
-                    session.travel.state().camera_yaw,
-                    session.travel.camera_turn_input(),
+    let overlay_start = overlay.len();
+    let mut map = Batch::default();
+    let mut decoration = Batch::default();
+    // Skits, menus and location prompts draw over the existing world HUD.
+    if session.cinematic.is_none() {
+        let compass = |session: &resonance_game::overworld::Session| {
+            Compass::at(
+                session.travel.state().camera_yaw,
+                session.travel.camera_turn_input(),
+            )
+        };
+        let mut heading = compass(session);
+        if let Some((next, alpha)) = future {
+            heading = heading.interpolate(compass(next), alpha);
+        }
+        heading.draw(&mut decoration, sprites);
+        let [x, y, _] = position.map();
+        for (index, opacity) in session.travel.map_opacity().into_iter().enumerate() {
+            let opacity = future.map_or(f32::from(opacity), |(next, _)| {
+                blend(
+                    f32::from(opacity),
+                    f32::from(next.travel.map_opacity()[index]),
                 )
-            };
-            let mut heading = compass(session);
-            if let Some((next, alpha)) = future {
-                heading = heading.interpolate(compass(next), alpha);
+            });
+            if opacity <= 0. {
+                continue;
             }
-            heading.draw(&mut decoration, sprites);
-            let [x, y, _] = position.map();
-            for (index, opacity) in session.travel.map_opacity().into_iter().enumerate() {
-                let opacity = future.map_or(f32::from(opacity), |(next, _)| {
-                    blend(
-                        f32::from(opacity),
-                        f32::from(next.travel.map_opacity()[index]),
-                    )
-                });
-                if opacity <= 0. {
-                    continue;
-                }
-                let alpha = opacity / 255.;
-                let slide = (255. - opacity) / 2.;
-                let layout = Layout::new(index == 0, [x, y], slide);
-                layout.map(&mut map, map_size, alpha);
-                if let Some(party) = &session.events.world.party {
-                    for (landmark, _) in session.locations.visible(state.world) {
-                        let point = layout.point(landmark.position);
-                        if !layout.contains(point) {
-                            continue;
-                        }
-                        let color = if party.travel.visited_locations.contains(&landmark.key) {
-                            [1., 0.5, 0.5, alpha]
-                        } else {
-                            [0.5, 0.5, 0.5, alpha]
-                        };
-                        overlay.quad(centered(point, [3.; 2]), [0.5; 4], color);
+            let alpha = opacity / 255.;
+            let slide = (255. - opacity) / 2.;
+            let layout = Layout::new(index == 0, [x, y], slide);
+            layout.map(&mut map, map_size, alpha);
+            if let Some(party) = &session.events.world.party {
+                for (landmark, _) in session.locations.visible(state.world) {
+                    let point = layout.point(landmark.position);
+                    if !layout.contains(point) {
+                        continue;
                     }
-                }
-                draw_direction(overlay, layout.point([x, y]), heading.yaw, alpha);
-                if index == 0 {
-                    sprite(&mut decoration, sprites[0], [460. + slide, 281.], alpha);
+                    let color = if party.travel.visited_locations.contains(&landmark.key) {
+                        [1., 0.5, 0.5, alpha]
+                    } else {
+                        [0.5, 0.5, 0.5, alpha]
+                    };
+                    overlay.quad(centered(point, [3.; 2]), [0.5; 4], color);
                 }
             }
-        }
-        // World HUD artwork spans the full 448-line scene viewport.
-        for p in positions_mut(&mut map)
-            .chain(positions_mut(&mut decoration))
-            .chain(positions_mut(&mut overlay[overlay_start..]))
-        {
-            p[1] = 240. - (240. - p[1]) * 480. / 448.;
-        }
-        for (index, layer) in self.maps.iter_mut().enumerate() {
-            if index == world {
-                layer.publish_ref(&map, map_size, commands);
-            } else {
-                layer.show(false, commands);
+            draw_direction(overlay, layout.point([x, y]), heading.yaw, alpha);
+            if index == 0 {
+                sprite(&mut decoration, sprites[0], [460. + slide, 281.], alpha);
             }
         }
-        self.decorations
-            .publish_ref(&decoration, atlas_size, commands);
-        Ok(())
     }
+    // World HUD artwork spans the full 448-line scene viewport.
+    for p in positions_mut(&mut map)
+        .chain(positions_mut(&mut decoration))
+        .chain(positions_mut(&mut overlay[overlay_start..]))
+    {
+        p[1] = 240. - (240. - p[1]) * 480. / 448.;
+    }
+    (map, decoration)
 }
 
 struct Compass {

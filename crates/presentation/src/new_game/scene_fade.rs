@@ -122,7 +122,9 @@ pub(crate) fn update(
         })
         || world.contains_resource::<crate::battle::Owner>()
         || world.contains_resource::<super::TransitionFailure>()
-        || world.contains_resource::<crate::loading::Pending>();
+        || world
+            .get_resource::<super::Request>()
+            .is_some_and(super::Request::starting);
     if cancelled {
         return;
     }

@@ -21,7 +21,7 @@ pub struct Probe {
 }
 
 impl Probe {
-    pub fn open(field: Option<&Key>, selection: &[u32]) -> Result<(Self, Snapshot)> {
+    pub fn open(field: Option<&Key>, selection: &[u32]) -> Result<(Self, Snapshot<'static>)> {
         let library = Library::open(std::path::Path::new("local/cooked"), &[])?;
         let key = match field {
             Some(key) => key.clone(),
@@ -37,11 +37,10 @@ impl Probe {
                 .collect::<Result<Vec<_>>>()?;
             catalogue.select(keys)?
         };
-        let mut snapshot = library.snapshot();
-        let (_, assets) = document::capture_scene(&mut snapshot, &key, || false)?;
-        let diagnostics = Diagnostics::new(true);
-        resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
-        let files = Files::capture_snapshot(&snapshot, || false, diagnostics)?;
+        let mut snapshot = library.prepare(Diagnostics::new(true), &|| false);
+        let (_, assets) = document::capture_scene(&mut snapshot, &key)?;
+        resonance_content::preparation::gameplay(&mut snapshot)?;
+        let files = Files::capture_snapshot(&snapshot)?;
         Ok((
             Self {
                 fields,
@@ -57,15 +56,17 @@ impl Probe {
         data: Arc<SessionData>,
         saved: Option<FieldCheckpoint>,
     ) -> Result<FieldSession> {
+        let content = resonance_game::menu::Resources::probe(self.files.clone(), data)?;
+        let prepared = resonance_game::field::Prepared::captured(self.assets.clone(), content)?;
         let entry = if let Some(saved) = saved {
-            saved.entry(&self.assets, &data, self.fields.clone())?
+            saved.entry(&prepared, self.fields.clone())?
         } else {
             let mut entry = FieldEntry::default();
-            entry.persistent.party = Some(Party::new(&data, Default::default())?);
+            entry.persistent.party =
+                Some(Party::new(&prepared.menu().session, Default::default())?);
             entry.available_fields = self.fields.clone();
             entry
         };
-        let content = resonance_game::menu::Resources::prepared(self.files.clone(), data, None);
-        FieldSession::enter_captured(&self.assets, content, entry)
+        prepared.enter(entry)
     }
 }

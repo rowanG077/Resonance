@@ -11,9 +11,7 @@ mod tests;
 
 pub(super) struct Kernel<'a> {
     loaded: &'a Loaded,
-    /// Quanta write directly into the next transport block. Keep the published
-    /// block separate so a failed entry can release its last audible frame.
-    block: Block,
+    pub(super) block: Block,
     looping: bool,
     frame: u64,
     ended: bool,
@@ -341,12 +339,10 @@ impl<'a> Kernel<'a> {
         self.publish_priorities();
         Ok(())
     }
-    pub(super) fn finish_block(&mut self, block: &mut Block) -> usize {
+    pub(super) fn finish_block(&mut self) -> usize {
         if self.ended {
-            block.fill([[0; 2]; 3]);
             return 0;
         }
-        std::mem::swap(block, &mut self.block);
         self.voices.retain(Active::audible);
         // Completion follows the last queued sample or release tail.
         self.ended = self.output_complete();

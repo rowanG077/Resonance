@@ -1,9 +1,8 @@
-use crate::Actor;
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 use glam::{Mat4, Quat, Vec3};
 use resonance_content::{
     animation::{Matrix, pose::Palette},
-    secondary_motion::{Chain, Environment, Forces, SegmentRotation, Simulation, UpAxis},
+    secondary_motion::{Chain, Environment, Forces, Simulation, UpAxis},
 };
 
 /// Fighter and equipment channels turn on each joint's local axes. Animated
@@ -57,7 +56,9 @@ pub(super) fn apply(
         return Ok(());
     }
     let world = Mat4::from_cols_array_2d(&placement.world);
-    ensure!(world.is_finite(), "invalid secondary model placement");
+    world
+        .is_finite()
+        .require("invalid secondary model placement")?;
     let Some(inverse) = (world.determinant() != 0.)
         .then(|| world.inverse())
         .filter(|inverse| inverse.is_finite())
@@ -113,7 +114,7 @@ pub(super) fn apply(
         deform(
             chain,
             &authored,
-            simulation.deformation(),
+            (&simulation.positions, &mut simulation.rotations),
             pose,
             placement,
             inverse,
@@ -125,7 +126,7 @@ pub(super) fn apply(
 fn deform(
     chain: &resonance_content::secondary_motion::Chain,
     authored: &[Mat4],
-    (positions, rotations): (&[Vec3], &mut [SegmentRotation]),
+    (positions, rotations): (&[Vec3], &mut [Quat]),
     pose: &mut Palette,
     placement: Placement,
     inverse: Mat4,
@@ -133,10 +134,9 @@ fn deform(
     for (index, joint) in chain.joints.iter().enumerate().take(chain.joints.len() - 1) {
         let bone = usize::from(joint.node);
         let matrix = authored[bone];
-        ensure!(
-            matrix.is_finite(),
-            "secondary bone {bone} has an invalid transform"
-        );
+        matrix
+            .is_finite()
+            .require_with(|| format!("secondary bone {bone} has an invalid transform"))?;
         let mut driven = matrix;
         if !chain.preserve_rotation {
             let target = authored[usize::from(chain.joints[index + 1].node)]
@@ -151,7 +151,8 @@ fn deform(
             let from_world = frame.inverse();
             let (from, to) = (from_world * target, from_world * simulated);
             if matches!(placement.rotation, Rotation::Transported(_)) {
-                let correction = rotations[index].update(chain, from, to);
+                let correction = chain.rotation(rotations[index], from, to);
+                rotations[index] = correction;
                 driven = Mat4::from_quat(frame * correction * from_world) * driven;
             } else {
                 driven *= Mat4::from_quat(joint_rotation(chain.rotation_locks, from, to));
@@ -228,7 +229,7 @@ mod tests {
             true,
             None,
         )?;
-        let positions = simulation[0].positions();
+        let positions = &simulation[0].positions;
         let delta = positions[1] - positions[0];
         assert!(delta.z < -0.9 && delta.y.abs() < 1e-5);
         let yaw = delta.x.atan2(delta.z) - std::f32::consts::FRAC_PI_2;
@@ -286,8 +287,8 @@ mod tests {
                 true,
                 Some(&|_, _| gain),
             )?;
-            assert_eq!(simulations[0].positions(), expected.positions());
-            assert_eq!(bones[0][3][..3], expected.positions()[0].to_array());
+            assert_eq!(simulations[0].positions, expected.positions);
+            assert_eq!(bones[0][3][..3], expected.positions[0].to_array());
             assert_eq!(bones[2], guide);
             assert!(bones.iter().flatten().flatten().all(|v| v.is_finite()));
         }
@@ -296,8 +297,7 @@ mod tests {
 
     #[test]
     fn deformed_joints_follow_simulation_without_moving_guides_or_unrelated_bones() -> Result<()> {
-        let mut actor = crate::tests::actor(crate::Side::Party);
-        actor.position = [12., 5., -3.];
+        let mut actor = crate::tests::actor(crate::Side::Party).at([12., 5., -3.]);
         actor.heading = 30.;
         actor.body.scale = 2.;
         let placement = Placement::actor(&actor);
@@ -328,7 +328,7 @@ mod tests {
                 deform(
                     &chain,
                     &authored,
-                    (&positions, &mut [SegmentRotation::default(); 3]),
+                    (&positions, &mut [Quat::IDENTITY; 3]),
                     &mut bones,
                     Placement {
                         rotation: Rotation::Transported(Quat::from_rotation_y(0.5)),

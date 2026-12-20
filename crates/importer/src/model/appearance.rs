@@ -1,7 +1,7 @@
 //! Native material atlas roles lower to the existing character selectors.
 use super::*;
 use crate::{source::Source, texture};
-use resonance_content::{AppearanceTextures, AtlasChannel};
+use resonance_content::{AppearanceTextures, AtlasChannel, Required};
 
 pub(crate) fn party_appearance(materials: &Materials) -> Result<AppearanceTextures> {
     let mut roles = atlas_roles(materials)?;
@@ -15,7 +15,7 @@ pub(crate) fn party_appearance(materials: &Materials) -> Result<AppearanceTextur
                 .enumerate()
                 .filter_map(|(index, texture)| (texture.size == size).then_some(index))
                 .collect::<Vec<_>>();
-            ensure!(matches.len() == 1, "missing or ambiguous party face atlas");
+            (matches.len() == 1).require("missing or ambiguous party face atlas")?;
             *role = Some(matches[0]);
         }
     }
@@ -41,17 +41,15 @@ pub(crate) fn npc_appearance(
         _ => return untagged_appearance(package, materials),
     };
     let mut tagged = write::read_materials(source, peer)?;
-    requirements!("{package} and {peer} have different texture counts" =>
-        materials.textures.len() == tagged.textures.len()
-    );
+    (materials.textures.len() == tagged.textures.len())
+        .require_with(|| format!("{package} and {peer} have different texture counts"))?;
     let payload = |name: &str| {
         let descriptor = source.require(&format!("{name}.totexb_d"))?;
         source.require(&texture::Descriptor::read(&descriptor)?.payload)
     };
     for (local, other) in materials.textures.iter().zip(&mut tagged.textures) {
-        requirements!("{package} and {peer} have different textures" =>
-            payload(&local.name)? == payload(&other.name)?
-        );
+        (payload(&local.name)? == payload(&other.name)?)
+            .require_with(|| format!("{package} and {peer} have different textures"))?;
         other.size = local.size;
     }
     tagged_appearance(&tagged)
@@ -70,17 +68,16 @@ fn tagged_appearance(materials: &Materials) -> Result<Option<AppearanceTextures>
 // Only restore those known slots, including the body palettes where present.
 fn untagged_appearance(package: &str, materials: &Materials) -> Result<Option<AppearanceTextures>> {
     let atlas = |index: usize, size: [u32; 2]| -> Result<Option<usize>> {
-        requirements!("{package} missing expected atlas at texture {index}" =>
-            materials
-                .textures
-                .get(index)
-                .is_some_and(|t| t.size == size),
-            materials
+        (materials
+            .textures
+            .get(index)
+            .is_some_and(|t| t.size == size)
+            && materials
                 .records
                 .iter()
                 .flat_map(|m| &m.textures)
-                .any(|slot| usize::from(slot.texture) == index)
-        );
+                .any(|slot| usize::from(slot.texture) == index))
+        .require_with(|| format!("{package} missing expected atlas at texture {index}"))?;
         Ok(Some(index))
     };
     let eyes = |index| atlas(index, [64, 512]);

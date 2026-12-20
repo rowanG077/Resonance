@@ -1,12 +1,11 @@
 use super::*;
-use crate::test_support::TestApp;
+use crate::test_support::prelude::*;
 use resonance_content::menu_data::ItemView;
 use resonance_events::input::Button;
 use resonance_game::menu::{
     Resources,
     script::{Catalog, Draw, UiState, paint},
 };
-use std::sync::Arc;
 
 pub(super) use crate::menu_fixture::{inputs, tap};
 
@@ -90,10 +89,7 @@ impl paint::query::View for Probe<'_> {
         Ok(Default::default())
     }
     fn rich_text(&mut self, source: paint::query::RichText) -> Result<i32> {
-        anyhow::ensure!(
-            matches!(source, paint::query::RichText::GroupPrompt),
-            "unexpected rich text"
-        );
+        matches!(source, paint::query::RichText::GroupPrompt).require("unexpected rich text")?;
         Ok(0)
     }
     fn sprite_size(&mut self, _: i32, _: i32) -> Result<paint::query::SpriteSize> {
@@ -195,9 +191,9 @@ impl Mod {
 pub(super) struct Fixture {
     pub(super) art: MenuArt,
     pub(super) skin: Skin,
-    pub(super) resources: Arc<Resources>,
+    pub(super) resources: Resources,
     pub(super) party: resonance_events::party::Party,
-    field: resonance_content::field::document::Key,
+    pub(super) field: resonance_content::field::document::Key,
 }
 impl Fixture {
     pub(super) fn load() -> Result<Self> {
@@ -227,8 +223,8 @@ impl Fixture {
         )?
         .spec;
         let (dialogue, font) = dialogue_art(&library, &|path| files.read(path))?;
-        let scripts = Arc::new(Catalog::prepare(&files)?);
-        let session = Arc::new(resonance_content::session::SessionData::load(&files)?);
+        let resources = Resources::prepare(files)?;
+        let session = &resources.session;
         let data = &session.rules;
         art.validate(
             data.items.len(),
@@ -237,21 +233,21 @@ impl Fixture {
                 .catalogue::<resonance_content::characters::Entry>()?
                 .len(),
         )?;
-        let mut party = crate::menu_fixture::formation(&session, 4)?;
+        let mut party = crate::menu_fixture::formation(session, 4)?;
         party.members[0].name = Some("Aster".into());
         for member in party.members.iter_mut().take(4) {
             let definition = &session.characters[&member.character];
-            member.techniques = definition.allowed_techniques.iter().cloned().collect();
+            member.training.techniques = definition.allowed_techniques.iter().cloned().collect();
             member.set_active_shortcuts(std::array::from_fn(|slot| {
                 Some(definition.allowed_techniques[slot].clone())
             }));
-            member.unison_arte = definition
+            member.training.unison_arte = definition
                 .allowed_techniques
                 .iter()
-                .find(|key| data.techniques[*key].unison_usable)
+                .find(|key| data.unison_artes.contains_key(*key))
                 .cloned();
             for technique in member.active_shortcuts().into_iter().flatten() {
-                member.technique_uses.insert(technique, 17);
+                member.training.technique_uses.insert(technique, 17);
             }
         }
         Ok(Self {
@@ -264,7 +260,7 @@ impl Fixture {
                     image: default(),
                 },
             },
-            resources: Resources::prepared(Arc::new(files), session, Some(scripts)),
+            resources,
             party,
             field,
         })
@@ -274,7 +270,7 @@ impl Fixture {
         &self.resources.session.rules
     }
     pub(super) fn rules_mut(&mut self) -> &mut resonance_content::menu_data::MenuData {
-        crate::menu_fixture::rules_mut(&mut Arc::make_mut(&mut self.resources).session)
+        self.resources.rules_mut()
     }
     pub(super) fn scripts(&self) -> Arc<Catalog> {
         self.resources.scripts.clone().unwrap()
@@ -301,7 +297,6 @@ impl Fixture {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default()))
             .init_asset::<Image>();
-        let mut materials = Assets::<Surface>::default();
         let artwork = MenuOverlay::load_with(
             |path| {
                 if path == "ui/menu.jsonc"
@@ -313,14 +308,12 @@ impl Fixture {
             },
             self.library(),
             app.read_resource::<AssetServer>(),
-            &mut materials,
             self.resources.files.diagnostics(),
             &Resident::default(),
         )?;
         // Flush the AssetServer's queued in-memory images before rendering.
         app.update();
-        let mut world = std::mem::take(app.world_mut());
-        world.insert_resource(materials);
+        let world = std::mem::take(app.world_mut());
         Ok(Stage {
             art: artwork,
             world,
@@ -376,7 +369,7 @@ impl Fixture {
                 draw.plane = 0;
                 page.kind().screen()
             }
-            Owner::Service(FieldService::Casino(_), _) => "menus/casino",
+            Owner::Service(service, _) if service.activity.casino().is_some() => "menus/casino",
             _ => anyhow::bail!("expected a casino or battle page"),
         };
         let mut frame = ScriptFrame::default();
@@ -532,7 +525,7 @@ impl Stage {
             .values()
             .filter(|m| !m.size.contains(&0))
         {
-            for image in [&material.image, &material.sampling] {
+            for image in material.images() {
                 images.insert(image.id(), Image::default())?;
             }
         }
@@ -583,15 +576,16 @@ impl Stage {
         Ok(())
     }
 
-    pub fn visible(&self) -> impl Iterator<Item = (DrawKey, &Batch)> {
+    pub fn visible(&self) -> impl Iterator<Item = (DrawKey, Batch)> {
+        let canvas = self.art.canvas.as_ref().map(|pass| pass.data.draws());
         self.art
             .layers
             .iter()
-            .filter(|(_, l)| l.visible)
-            .map(|(&key, layer)| (key, layer.batch()))
+            .enumerate()
+            .map(move |(i, &key)| (key, canvas.as_ref().unwrap()[i].batch.clone()))
     }
     pub fn alpha(&self, plane: usize, role: DrawRole) -> f32 {
-        self.art.layers[&(plane, role, FONT)].batch()[0].colors[0][3]
+        self.art.layer((plane, role, FONT)).unwrap()[0].colors[0][3]
     }
 
     pub fn editor(
@@ -605,15 +599,13 @@ impl Stage {
     }
 
     pub fn cursor(&self) -> Result<Batch> {
-        self.art
-            .layers
-            .iter()
-            .find_map(|((_, role, _), layer)| {
-                (*role == DrawRole::Cursor
-                    && layer.visible
-                    && *self.world.component::<Visibility>(layer.entity) != Visibility::Hidden)
-                    .then(|| layer.batch().clone())
-            })
+        assert!(
+            self.art
+                .entities()
+                .all(|entity| *self.world.component::<Visibility>(entity) != Visibility::Hidden)
+        );
+        self.visible()
+            .find_map(|((_, role, _), batch)| (role == DrawRole::Cursor).then_some(batch))
             .context("missing rendered cursor")
     }
 

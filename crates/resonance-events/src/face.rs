@@ -1,6 +1,5 @@
-use crate::ScriptResult;
-use crate::{Actor, EventRuntime, Face, GameWorld, ResourceLibrary};
-use anyhow::{Context, Result};
+use crate::prelude::*;
+use crate::{EventRuntime, Face};
 use resonance_content::{appearance, effect::BlinkCycle};
 
 impl ResourceLibrary {
@@ -85,12 +84,14 @@ impl GameWorld {
         previous: &resonance_content::costumes::Key,
         selected: resonance_content::costumes::Key,
     ) -> Result<()> {
-        let party = self.party.as_mut().context("costume party is missing")?;
+        let party = self
+            .story
+            .party
+            .as_mut()
+            .context("costume party is missing")?;
         let index = party.member_index(owner).runtime()?;
-        anyhow::ensure!(
-            &party.members[index].costume == previous,
-            "costume changed while its preparation was pending"
-        );
+        (&party.members[index].costume == previous)
+            .require("costume changed while its preparation was pending")?;
         party.members[index].costume = selected;
         for actor in self.actors.values_mut() {
             if actor.party_member
@@ -109,7 +110,7 @@ impl GameWorld {
                 && let Some(member) = actor
                     .character
                     .as_ref()
-                    .and_then(|key| self.party.as_ref()?.member(key))
+                    .and_then(|key| self.story.party.as_ref()?.member(key))
             {
                 let selected = resources.costume_model(&member.costume).runtime()?;
                 let previous_model = actor.model_resource();
@@ -138,11 +139,11 @@ impl GameWorld {
             }
             let role = resources.appearance_role(actor)?;
             actor.appearance.costume_frame = role.map_or(0, |resource| {
-                appearance::costume_frame(resource, &self.event_flags)
+                appearance::costume_frame(resource, &self.story.event_flags)
             });
-            if let Some(name) =
-                role.and_then(|resource| appearance::hidden_accessory(resource, &self.event_flags))
-                && let Some(model) = resources.actor_model(actor)
+            if let Some(name) = role.and_then(|resource| {
+                appearance::hidden_accessory(resource, &self.story.event_flags)
+            }) && let Some(model) = resources.actor_model(actor)
                 && let Some(index) = model.names.iter().position(|node| node == name)
                 && !actor.appearance.hidden_nodes.contains(&(index as u16))
             {
@@ -179,7 +180,7 @@ impl GameWorld {
                     .as_ref()
                     .context("eye blink animation is not cooked")?;
                 let eyes = actor.appearance.eyes.get_or_insert_with(|| {
-                    EyeBlink::new(cycle, crate::world::random(&mut self.random_state))
+                    EyeBlink::new(cycle, crate::world::random(&mut self.story.random_state))
                 });
                 eyes.step(cycle);
                 // A bone or accessory edit retains the model through this render.

@@ -71,6 +71,9 @@ struct Span {
     source_end: u64,
     rate: u64,
 }
+// Even if playback changes rate every block, retain the span covering the
+// audible cursor and every later span the output worker can have rendered.
+const TIMELINE_SPANS: usize = super::output::HISTORY_FRAMES.div_ceil(super::SOURCE_BLOCK) + 1;
 // Source and transport pauses are independent. Snapshot all reasons a source
 // cannot run with a single load, including the two terminal conditions.
 const PAUSED: u8 = 1;
@@ -157,9 +160,6 @@ struct Playing {
 impl Playing {
     fn read(&mut self) -> Result<Option<[f32; 2]>> {
         let Some([left, right]) = self.source.next() else {
-            if !self.source.is_pending() {
-                self.state.set(ENDED, true);
-            }
             return Ok(None);
         };
         ensure!(
@@ -221,7 +221,7 @@ impl Control {
                 flags: AtomicU8::new(if paused { PAUSED } else { 0 }),
                 rate: AtomicU64::new(Speed::Normal.tenths()),
                 rendered_units: AtomicU64::new(0),
-                timeline: Mutex::new(VecDeque::with_capacity(512)),
+                timeline: Mutex::new(VecDeque::with_capacity(TIMELINE_SPANS)),
             }),
         };
         self.send
@@ -308,17 +308,23 @@ impl Mixer {
             let offset = (start - self.frame).min(output.len() as u64) as usize;
             let rate = state.rate.load(Acquire);
             let mut consumed = 0;
+            let mut ended = false;
             for frame in &mut output[offset..] {
                 let (samples, read) = playing.sample(rate)?;
-                if read == 0 {
-                    break;
-                }
                 frame[0] += samples[0];
                 frame[1] += samples[1];
                 consumed += read;
+                if read < rate {
+                    ended = !playing.source.is_pending();
+                    break;
+                }
             }
             if consumed != 0 {
                 playing.state.publish(start, rate, consumed);
+            }
+            // An observer of ENDED must also see the final source endpoint.
+            if ended {
+                playing.state.set(ENDED, true);
             }
         }
         // All source destruction happens here, never in the device callback.
@@ -359,7 +365,7 @@ impl Shared {
         {
             last.source_end = source_end;
         } else {
-            if spans.len() == 512 {
+            if spans.len() == TIMELINE_SPANS {
                 spans.pop_front();
             }
             spans.push_back(Span {

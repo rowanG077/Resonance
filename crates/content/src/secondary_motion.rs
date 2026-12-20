@@ -1,13 +1,14 @@
 //! Cooked bone chains for hair and cloth, ready for the shared native solver.
+use crate::prelude::*;
 mod simulation;
 pub use simulation::{Environment, Forces, Simulation, UpAxis};
 
-use anyhow::Result;
 use glam::{Quat, Vec3};
 
 mod document;
 pub use document::Definition;
 
+const MAX_JOINTS: usize = 128;
 const POSE_ATTRACTION: f32 = 0.2;
 
 /// Editing and simulation use the same chain. Only the joint identifiers change
@@ -53,20 +54,6 @@ pub struct CollisionPlane<Node = u16> {
     pub strength: f32,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SegmentRotation(Quat);
-
-impl SegmentRotation {
-    pub fn orientation(self) -> Quat {
-        self.0
-    }
-
-    pub fn update(&mut self, chain: &Chain, authored: Vec3, simulated: Vec3) -> Quat {
-        self.0 = chain.rotation(self.0, authored, simulated);
-        self.0
-    }
-}
-
 /// Shortest rotation between unit directions, including an exactly reversed segment.
 fn swing(from: Vec3, to: Vec3) -> (Quat, f32) {
     let cross = from.cross(to);
@@ -108,7 +95,7 @@ impl Chain {
 
     /// Rigid correction between segment directions in actor coordinates. Taking
     /// the rotation directly avoids the azimuth jump at an Euler pitch pole.
-    fn rotation(&self, previous: Quat, authored: Vec3, simulated: Vec3) -> Quat {
+    pub fn rotation(&self, previous: Quat, authored: Vec3, simulated: Vec3) -> Quat {
         if self.preserve_rotation {
             return Quat::IDENTITY;
         }
@@ -148,34 +135,34 @@ impl Chain {
     }
 
     pub fn validate(&self, bone_count: usize) -> Result<()> {
-        requirements! {
-            "invalid secondary chain length" => (2..=128).contains(&self.joints.len());
-            "invalid pose attraction" => (0. ..=1.).contains(&self.pose_attraction);
-            "invalid chain attraction" =>
-                self.attraction.is_finite(), (0. ..=1.).contains(&self.attraction);
-        }
+        (2..=MAX_JOINTS)
+            .contains(&self.joints.len())
+            .require("invalid secondary chain length")?;
+        (0. ..=1.)
+            .contains(&self.pose_attraction)
+            .require("invalid pose attraction")?;
+        (self.attraction.is_finite() && (0. ..=1.).contains(&self.attraction))
+            .require("invalid chain attraction")?;
         let mut seen = std::collections::BTreeSet::new();
         for joint in &self.joints {
-            requirements! {
-                "invalid secondary chain joint" =>
-                    usize::from(joint.node) < bone_count, seen.insert(joint.node);
-                "invalid secondary chain dynamics" =>
-                    joint.gravity.is_finite(), joint.gravity.abs() <= 100.,
-                    joint.damping.is_finite(),
-                    (-2. ..=2.).contains(&joint.damping);
-            }
+            (usize::from(joint.node) < bone_count && seen.insert(joint.node))
+                .require("invalid secondary chain joint")?;
+            (joint.gravity.is_finite()
+                && joint.gravity.abs() <= 100.
+                && joint.damping.is_finite()
+                && (-2. ..=2.).contains(&joint.damping))
+            .require("invalid secondary chain dynamics")?;
         }
         if let Some(plane) = &self.collision_plane {
-            requirements! {
-                "invalid chain collision plane" =>
-                    usize::from(plane.anchor) < bone_count,
-                    plane.normal.iter().all(|v| v.is_finite()),
-                    (plane.normal.iter().map(|v| v * v).sum::<f32>() - 1.).abs() < 0.001;
-                "invalid chain collision response" =>
-                    plane.offset.is_finite(), plane.offset.abs() <= 100.,
-                    plane.strength.is_finite(),
-                    (0. ..=1.).contains(&plane.strength);
-            }
+            (usize::from(plane.anchor) < bone_count
+                && plane.normal.iter().all(|v| v.is_finite())
+                && (plane.normal.iter().map(|v| v * v).sum::<f32>() - 1.).abs() < 0.001)
+                .require("invalid chain collision plane")?;
+            (plane.offset.is_finite()
+                && plane.offset.abs() <= 100.
+                && plane.strength.is_finite()
+                && (0. ..=1.).contains(&plane.strength))
+            .require("invalid chain collision response")?;
         }
         Ok(())
     }

@@ -4,12 +4,12 @@ use super::*;
 #[ignore = "requires current cooking library; metadata-only mod"]
 fn named_recipe_group_and_starting_mastery_mods_are_used_without_recooking() -> Result<()> {
     use resonance_content::{
-        cooking::{Group, Ingredient, Recipe, Selection},
+        cooking::{Grade, Group, Ingredient, Recipe},
         menu_data::MealEffect,
         resources::Key,
     };
-    let retained = gameplay(&common::library(), true)?;
-    let original = SessionData::load(&retained)?;
+    let retained = common::library();
+    let original = common::rules(&retained)?;
     let sandwich = Key::<Recipe>::new("cooking/recipes/sandwich")?;
     let bread = Key::<Group>::new("cooking/groups/bread")?;
     let lloyd = common::original::<resonance_content::characters::Entry>(1);
@@ -24,26 +24,22 @@ fn named_recipe_group_and_starting_mastery_mods_are_used_without_recooking() -> 
     let mut group = retained.catalogue()?.get(&bread)?.clone();
     group.items = vec![beef.clone()];
     let mut recipe = retained.catalogue()?.get(&sandwich)?.clone();
-    recipe.text["name"] = "Modded Sandwich".into();
+    recipe.text.as_mut().unwrap().name = "Modded Sandwich".into();
     recipe.effects = vec![MealEffect::TpRecovery];
     let cook = recipe.cooks.get_mut(&lloyd).unwrap();
-    cook.recovery = [10, 20, 30];
-    cook.extras = vec![Ingredient::Selection(Selection {
-        item: Some(lemon.clone()),
-        any: None,
-        from_mastery: 6,
-        through_mastery: 8,
-    })];
+    cook.grades = [10, 20, 30].map(|recovery| Grade {
+        recovery,
+        extras: vec![],
+    });
+    cook.grades[2].extras.push(Ingredient::Item(lemon.clone()));
     let output = tempfile::tempdir()?;
     common::write_mod(output.path(), &sandwich.entry_path(), &recipe)?;
     common::write_mod(output.path(), &bread.entry_path(), &group)?;
     common::write_mod(output.path(), &lloyd.entry_path(), &character)?;
-    let files = gameplay(&common::mod_library("cooking edits", output.path())?, true)?;
-    let data = SessionData::load(&files)?;
+    let data = common::rules(&common::mod_library("cooking edits", output.path())?)?;
     let menu = data.rules.as_ref();
-    let title = |menu: &MenuData| -> Result<String> {
-        Ok(menu.cooking_text()?.recipe(&sandwich)?.name.clone())
-    };
+    let title =
+        |menu: &MenuData| -> Result<String> { Ok(menu.recipe_text(&sandwich)?.name.clone()) };
     assert_eq!(title(menu)?, "Modded Sandwich");
     let mut party = Party::new(&data, Default::default())?;
     assert_eq!(party.members[0].cooking[&sandwich], 6);
@@ -58,7 +54,7 @@ fn named_recipe_group_and_starting_mastery_mods_are_used_without_recooking() -> 
         saved.cooking.recipe => Some(sandwich.clone());
         saved.members[0].cooking.get(&sandwich).copied().unwrap_or(0) => 0;
     );
-    assert_eq!(title(&SessionData::load(&retained)?.rules)?, "Sandwich");
+    assert_eq!(title(&common::rules(&retained)?.rules)?, "Sandwich");
     Ok(())
 }
 
@@ -94,7 +90,7 @@ fn added_recipe_beyond_the_native_bitset_keeps_its_mastery_after_reordering() ->
     let open = || -> Result<Menu> {
         let library = common::mod_library("added meals", edits.path())?;
         let mut menu = Menu::new(Page::Cooking, None, false);
-        menu.resources = Some(common::menu_resources(gameplay(&library, true)?)?);
+        menu.resources = Some(Resources::prepare(gameplay(&library, true)?)?);
         Ok(menu)
     };
     let menu = open()?;

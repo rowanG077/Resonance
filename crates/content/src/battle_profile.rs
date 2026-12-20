@@ -1,8 +1,6 @@
 //! Actor templates. Session statistics and equipment are applied on loading.
+use crate::prelude::*;
 use crate::{battle_conditions::ConditionSet, battle_normal::document::Role, battle_voice::Sound};
-use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
-use std::collections::BTreeMap;
 
 mod casting;
 pub use casting::Casting;
@@ -18,8 +16,8 @@ pub use shadow::Shadow;
 /// The canonical character namespace determines ownership, never native party order.
 #[derive(Debug, Clone)]
 pub struct Table {
-    pub members: BTreeMap<crate::characters::Key, crate::battle_rules::Character>,
-    pub common: crate::battle_rules::Party,
+    pub members: BTreeMap<crate::characters::Key, Arc<crate::battle_rules::Character>>,
+    pub common: Arc<crate::battle_rules::Party>,
 }
 impl std::ops::Deref for Table {
     type Target = crate::battle_rules::Party;
@@ -31,14 +29,14 @@ impl Table {
     pub fn validate(&self) -> Result<()> {
         self.common.validate()?;
         for member in self.members.values() {
-            crate::resources::Resource::validate(member)?;
+            crate::resources::Resource::validate(member.as_ref())?;
         }
         Ok(())
     }
     pub fn member(
         &self,
         owner: &crate::characters::Key,
-    ) -> Result<&crate::battle_rules::Character> {
+    ) -> Result<&Arc<crate::battle_rules::Character>> {
         self.members
             .get(owner)
             .ok_or_else(|| anyhow::anyhow!("character {owner} has no battle profile"))
@@ -86,19 +84,21 @@ pub struct CompanionThrows {
 
 impl CompanionTactics {
     pub fn validate(self) -> Result<()> {
-        requirements!("invalid companion opening or continuation" =>
-            self.normal_opening_min_hp_percent
-                .is_none_or(|hp| hp <= 100),
-            self.neutral_followup.is_none_or(|role| !role.airborne()),
-            self
+        (self
+            .normal_opening_min_hp_percent
+            .is_none_or(|hp| hp <= 100)
+            && self.neutral_followup.is_none_or(|role| !role.airborne())
+            && self
                 .neutral_finisher_fallback
-                .is_none_or(|role| !role.airborne())
-        );
+                .is_none_or(|role| !role.airborne()))
+        .require("invalid companion opening or continuation")?;
         if let Some(throws) = self.throws {
-            requirements!("invalid companion throw selection" =>
-                !throws.ground.airborne(), !throws.flying.airborne(), throws.melee_gap.is_finite(),
-                throws.melee_gap > 0., throws.melee_min_hp_percent <= 100
-            );
+            (!throws.ground.airborne()
+                && !throws.flying.airborne()
+                && throws.melee_gap.is_finite()
+                && throws.melee_gap > 0.
+                && throws.melee_min_hp_percent <= 100)
+                .require("invalid companion throw selection")?;
         }
         Ok(())
     }
@@ -112,10 +112,8 @@ pub struct CompanionNormalSelection {
 
 impl CompanionNormalSelection {
     pub fn validate(self) -> Result<()> {
-        requirements!("invalid companion normal selection limits" =>
-            self.airborne_target_height.is_finite(), self.airborne_target_height > 0.
-        );
-        Ok(())
+        (self.airborne_target_height.is_finite() && self.airborne_target_height > 0.)
+            .require("invalid companion normal selection limits")
     }
 }
 
@@ -130,13 +128,14 @@ pub struct CompanionPositioning {
 
 impl CompanionPositioning {
     pub fn validate(self) -> Result<()> {
-        requirements!("invalid companion positioning limits" =>
-            self.idle_arrival_distance.is_finite(), self.idle_arrival_distance > 0.,
-            self.formation_radius.is_finite(), self.formation_radius > self.idle_arrival_distance,
-            self.formation_occupancy_unit.is_finite(), self.formation_occupancy_unit > 0.,
-            self.approach_timeout_ticks > 0
-        );
-        Ok(())
+        (self.idle_arrival_distance.is_finite()
+            && self.idle_arrival_distance > 0.
+            && self.formation_radius.is_finite()
+            && self.formation_radius > self.idle_arrival_distance
+            && self.formation_occupancy_unit.is_finite()
+            && self.formation_occupancy_unit > 0.
+            && self.approach_timeout_ticks > 0)
+            .require("invalid companion positioning limits")
     }
 }
 
@@ -158,7 +157,9 @@ pub fn marker_units(name: &str, prefixes: &[&[u8; 2]]) -> Result<Option<u8>> {
     let units: u8 = name[2..2 + digits]
         .parse()
         .with_context(|| format!("invalid body marker {name}"))?;
-    ensure!((1..=15).contains(&units), "unsupported body marker {name}");
+    (1..=15)
+        .contains(&units)
+        .require_with(|| format!("unsupported body marker {name}"))?;
     Ok(Some(units))
 }
 
@@ -171,11 +172,11 @@ pub struct StandingCollider {
 
 impl StandingCollider {
     pub fn validate(self) -> Result<()> {
-        requirements!("invalid standing body collider" =>
-            self.radius.is_finite(), self.radius > 0., self.height.is_finite(),
-            self.height / 2. >= self.radius
-        );
-        Ok(())
+        (self.radius.is_finite()
+            && self.radius > 0.
+            && self.height.is_finite()
+            && self.height / 2. >= self.radius)
+            .require("invalid standing body collider")
     }
 }
 
@@ -215,11 +216,10 @@ pub struct CompanionLimits {
 
 impl CompanionLimits {
     pub fn validate(self) -> Result<()> {
-        requirements!("invalid companion strategy percentage" =>
-            self.tp_reserve_percent <= 100, self.healing_threshold_percent <= 100,
-            self.idle_tp_reserve_percent <= 100
-        );
-        Ok(())
+        (self.tp_reserve_percent <= 100
+            && self.healing_threshold_percent <= 100
+            && self.idle_tp_reserve_percent <= 100)
+            .require("invalid companion strategy percentage")
     }
 }
 
@@ -231,7 +231,7 @@ pub struct Entry {
     pub fade_color: [u8; 3],
 }
 
-#[symphonia_script::asset(sparse(techniques), PartialEq, Eq)]
+#[symphonia_script::asset(sparse(techniques), PartialEq, Eq, defaults)]
 #[serde(bound(deserialize = "A:Deserialize<'de>,K:Deserialize<'de>"))]
 pub struct VoicePolicy<A = Sound, K: Ord = u16> {
     pub default: VoiceSequence<A>,
@@ -241,7 +241,7 @@ pub struct VoicePolicy<A = Sound, K: Ord = u16> {
 /// Quiet time between an incantation and the end of the cast, in battle ticks.
 pub const INCANTATION_TAIL_TICKS: u16 = 20;
 
-#[symphonia_script::asset(Copy, PartialEq, Eq)]
+#[symphonia_script::asset(Copy, PartialEq, Eq, defaults)]
 #[serde(bound(deserialize = "A:Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct VoiceSequence<A = Sound> {
@@ -257,27 +257,6 @@ pub struct VoiceSequence<A = Sound> {
     pub fallback_ticks: u16,
 }
 
-impl<A, K: Ord> Default for VoicePolicy<A, K> {
-    fn default() -> Self {
-        Self {
-            default: VoiceSequence::default(),
-            techniques: BTreeMap::new(),
-        }
-    }
-}
-impl<A> Default for VoiceSequence<A> {
-    fn default() -> Self {
-        Self {
-            chant: None,
-            chant_ticks: 0,
-            self_chant: None,
-            release: None,
-            fallback: None,
-            fallback_ticks: 0,
-        }
-    }
-}
-
 impl VoicePolicy {
     /// Expand native magic groups through the admitted arte namespace once.
     pub fn map_native<B: Clone, K: Clone + Ord + std::fmt::Display>(
@@ -289,16 +268,15 @@ impl VoicePolicy {
         let mut overrides = BTreeMap::new();
         for (magic, voice) in self.techniques {
             let keys = techniques(magic)?;
-            ensure!(
-                !keys.is_empty(),
-                "native casting policy {owner}/{magic} has no declared arte"
-            );
+            (!keys.is_empty()).require_with(|| {
+                format!("native casting policy {owner}/{magic} has no declared arte")
+            })?;
             let voice = voice.try_map(&mut *audio)?;
             for key in keys {
-                ensure!(
-                    overrides.insert(key.clone(), voice.clone()).is_none(),
-                    "duplicate casting policy for {key}"
-                );
+                overrides
+                    .insert(key.clone(), voice.clone())
+                    .is_none()
+                    .require_with(|| format!("duplicate casting policy for {key}"))?;
             }
         }
         Ok(VoicePolicy {
@@ -508,6 +486,16 @@ pub struct ProfileBody {
     pub ground_offset: f32,
     /// Casting defaults are shared by the format; each actor only stores overrides.
     pub casting: Casting,
+}
+
+impl ProfileBody {
+    /// An override names an absolute clip, even on an offset secondary body.
+    pub fn entry_idle(&self, secondary: Option<u16>) -> u16 {
+        match self.initial_motion_override {
+            0 => secondary.unwrap_or(u16::from(self.initial_motion)),
+            clip => u16::from(clip),
+        }
+    }
 }
 
 #[symphonia_script::asset(Copy)]

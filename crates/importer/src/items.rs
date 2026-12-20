@@ -4,6 +4,7 @@ use crate::prelude::*;
 use crate::text::decode;
 use resonance_content::{
     items::{self, Action, Category, Characters, Description, EncounterAura, Entry, GrowthStat},
+    menu::Caption,
     menu::Sprite,
     menu_data::{EquipmentProperties, ItemAttention, ItemText, ItemView},
 };
@@ -22,21 +23,21 @@ pub(crate) fn source_key(id: u32) -> Result<items::Key> {
     }
 }
 
-pub(crate) fn cook(source: &Source, library: &Path, atlas: &Atlas) -> Result<()> {
-    let menu = source.menu()?;
+pub(crate) fn cook(job: Import<'_>, atlas: &Atlas) -> Result<()> {
+    let menu = job.source.menu()?;
     let image = menu.image;
     let captions = menu.directory(0x8b7200)?;
     let rows = image.rows::<STRIDE>(ITEMS, COUNT)?;
     let wing_pack = word(&rows[usize::from(ItemId::WingPack.raw())], 0x34)?;
     let bindings =
         NativeBindings::new(read_rows(1..COUNT as u32, |id| Ok((id, source_key(id)?)))?)?;
-    let models = crate::equipment::source_bindings(source)?;
+    let models = crate::equipment::source_bindings(job.source)?;
     let caption = |row: &[u8], at| -> Result<_> {
         let index = word(row, at)?;
         if at == 0x38 && index == 0 {
             return Ok(String::new());
         }
-        ensure!(index < 1064, "item caption index {index} exceeds directory");
+        (index < 1064).require_with(|| format!("item caption index {index} exceeds directory"))?;
         let text = menu.caption(captions, index)?;
         // Steam shows A for the Wing Pack. The shared travel controls
         // use Cancel (B) to board or land and Confirm (A) to accelerate.
@@ -93,17 +94,18 @@ pub(crate) fn cook(source: &Source, library: &Path, atlas: &Atlas) -> Result<()>
             battle_use: battle_use(image, index)?,
             icon: Some(atlas.icon(Sprite::ItemImages, index)?),
             model: models.get(&(index as u32)).cloned().flatten(),
-            text: serde_json::to_value(ItemText {
+            text: Caption::Ready(ItemText {
                 name: caption(row, 0)?,
                 description: decode(&caption(row, 0x34)?, 9)?,
                 details: decode(&caption(row, 0x38)?, 9)?,
-            })?,
+            }),
         };
         declare!(entries, key.clone() => entry, "duplicate item name");
     }
-    output::family(library, entries)?;
-    output::family(library, descriptions(&menu, &used_descriptions)?)?;
-    library.save("bindings/items.jsonc", &bindings)
+    job.output.family(entries)?;
+    job.output
+        .family(descriptions(&menu, &used_descriptions)?)?;
+    job.output.save("bindings/items.jsonc", &bindings)
 }
 
 fn descriptions(
@@ -228,9 +230,8 @@ fn field_use(image: &PeImage, index: usize, flags: u8) -> Result<Option<Action>>
                 _ => bail!("unknown Steam field item handler {handler:#x}"),
             };
             let helper = |call: usize| -> Result<u32> {
-                requirements!("missing Steam field item call at {handler:#x}" =>
-                    code[call] == 0xe8
-                );
+                (code[call] == 0xe8)
+                    .require_with(|| format!("missing Steam field item call at {handler:#x}"))?;
                 Ok((handler + call as u32 + 5).wrapping_add(word(code, call + 1)?))
             };
             let herb = |stat| Action::Herb {
@@ -240,7 +241,7 @@ fn field_use(image: &PeImage, index: usize, flags: u8) -> Result<Option<Action>>
             };
             match helper(call)? {
                 0x5300c0 if code[9] == 0x6a => {
-                    ensure!(helper(13)? == 0x5301e0, "unknown Steam mixed recovery call");
+                    (helper(13)? == 0x5301e0).require("unknown Steam mixed recovery call")?;
                     recover(amount, code[10], false)
                 }
                 0x5300c0 => recover(amount, 0, false),
@@ -328,7 +329,7 @@ fn properties(
         battle_profile::Species,
         menu_data::{Element, EquipmentRescue, ExStat, ExStatBonus, TpDiscount},
     };
-    ensure!(row[0x13] <= 8, "invalid weapon element");
+    (row[0x13] <= 8).require("invalid weapon element")?;
     let primary = E::try_from(row[0x14])?;
     let effects = [
         E::try_from(row[0x26])?,

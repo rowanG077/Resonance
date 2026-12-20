@@ -1,6 +1,5 @@
 //! GPU-composited portrait canvases and bitmap text for the separate skit scene.
 use super::*;
-use anyhow::ensure;
 use bevy::image::ToExtents;
 use bevy::render::render_resource::TextureId;
 use bevy::render::{
@@ -11,7 +10,7 @@ use bevy::render::{
     renderer::{RenderDevice, RenderQueue},
     texture::GpuImage,
 };
-use resonance_content::requirements;
+use resonance_content::Required;
 use resonance_content::skit::document::portraits::{PixelRun as Run, pixel_runs};
 use resonance_content::skit::{MAX_PORTRAITS, PortraitTile, SkitCatalog};
 use resonance_events::skit::{Portrait, Scene};
@@ -31,14 +30,14 @@ pub(super) fn install(app: &mut App) {
 /// on the GPU, so compressed artwork is combined without decoding or filtering.
 #[derive(Component, Clone, ExtractComponent, Deref)]
 #[extract_app(RenderApp)]
-struct Composition(Arc<PortraitMap>);
+struct Composition(Vec<Arc<PortraitMap>>);
 
 struct PortraitMap {
     slot: u8,
     resource: u32,
     tiles: Vec<PortraitTile>,
     sources: Arc<[Handle<Image>]>,
-    target: AssetId<Image>,
+    surface: Surface,
     size: [u32; 2],
     format: TextureFormat,
     runs: Vec<Run>,
@@ -62,8 +61,8 @@ fn composite(
     queue: Res<RenderQueue>,
 ) {
     let mut encoder = None;
-    for composition in &compositions {
-        let Some(target) = images.get(composition.target) else {
+    for composition in compositions.iter().flat_map(|group| &group.0) {
+        let Some(target) = images.get(composition.surface.source.id()) else {
             continue;
         };
         let mut copied = composition.copied.lock().unwrap();
@@ -106,33 +105,22 @@ fn composite(
 #[derive(Clone)]
 pub(super) struct Artwork {
     images: BTreeMap<u32, Arc<[Handle<Image>]>>,
-    shown: Option<Vec<Composition>>,
-    canvases: [Handle<Surface>; MAX_PORTRAITS],
-    font: Handle<Surface>,
-    pub layers: Vec<Layer>,
+    shown: Option<Composition>,
+    pub(super) portrait: Surface,
+    pub(super) canvas: Option<DrawList>,
 }
 impl Artwork {
-    pub fn new(
-        materials: &mut Assets<Surface>,
-        font: &Handle<Surface>,
-        image_assets: &mut Assets<Image>,
-    ) -> Self {
-        // Each slot keeps one canvas and material. A canvas takes the size and
-        // format of the portrait it shows, so its sampler clamps at the portrait's
-        // own edges and no other material pipeline appears during playback.
-        let canvases = from_fn(|_| {
-            let image = image_assets.add(canvas_image([4; 2], TextureFormat::Rgba8Unorm));
-            materials.add(Surface {
-                texture_effect: TextureEffect::SkitPortrait,
-                ..Surface::plain(image)
-            })
-        });
+    /// Warm one portrait pipeline using an existing texture. Allocate a
+    /// compositing target only when we know its actual dimensions and format.
+    pub fn new(image: Handle<Image>) -> Self {
         Self {
             images: default(),
             shown: None,
-            canvases,
-            font: font.clone(),
-            layers: default(),
+            portrait: Surface {
+                texture_effect: TextureEffect::SkitPortrait,
+                ..Surface::plain(image)
+            },
+            canvas: None,
         }
     }
 
@@ -178,11 +166,11 @@ impl Artwork {
     /// otherwise retain the departed skit's source images indefinitely.
     pub(super) fn retire(&mut self, world: &mut World) {
         self.reset();
-        for layer in self.layers.drain(..) {
-            if let Ok(mut canvas) = world.get_entity_mut(layer.entity) {
-                canvas.remove::<Composition>();
-                resident::retire(world, layer.entity);
-            }
+        if let Some(pass) = self.canvas.take()
+            && let Ok(mut canvas) = world.get_entity_mut(pass.entity)
+        {
+            canvas.remove::<Composition>();
+            resident::retire(world, pass.entity);
         }
     }
 
@@ -213,17 +201,8 @@ impl Artwork {
         }))
     }
     pub fn prepare(&mut self, commands: &mut Commands) {
-        if !self.layers.is_empty() {
-            return;
-        }
-        self.shown = None;
-        let mut allocate = |material, depth| Layer::new(material, depth, commands);
-        self.layers.push(allocate(self.font.clone(), 4.));
-        self.layers.push(allocate(self.font.clone(), 9.));
-        for (index, canvas) in self.canvases.iter().enumerate() {
-            self.layers
-                .push(allocate(canvas.clone(), 5. + index as f32 * 0.1));
-        }
+        self.canvas
+            .get_or_insert_with(|| DrawList::new(commands, default()));
     }
     #[allow(clippy::too_many_arguments)] // Scene, layout and the drawing resources it updates.
     pub fn render(
@@ -234,24 +213,25 @@ impl Artwork {
         resolution: crate::Resolution,
         commands: &mut Commands,
         images: &mut Assets<Image>,
-        materials: &mut Assets<Surface>,
+        letters: &Surface,
         server: &AssetServer,
     ) -> Result<bool> {
         let Some(playback) = playback else {
             self.reset();
-            for layer in &mut self.layers {
-                commands.entity(layer.entity).remove::<Composition>();
-                layer.show(false, commands);
+            if let Some(canvas) = &self.canvas {
+                commands.entity(canvas.entity).remove::<Composition>();
+                canvas.clear(commands);
             }
             return Ok(true);
         };
         let Some((scene, catalog)) = self.selection(playback, images, server)? else {
             return Ok(false);
         };
-        requirements! {
-            "skit rendering was not prepared" => self.layers.len() == MAX_PORTRAITS + 2;
-            "too many skit portraits to render" => scene.portraits.len() <= MAX_PORTRAITS;
-        }
+        let canvas = self
+            .canvas
+            .as_ref()
+            .context("skit rendering was not prepared")?;
+        (scene.portraits.len() <= MAX_PORTRAITS).require("too many skit portraits to render")?;
         let tick = playback.events.tick();
         let future = future.filter(|(p, _)| p.key == playback.key);
         let next_scene =
@@ -263,7 +243,6 @@ impl Artwork {
         };
         let rect @ [left, _, right, _] = resolution.ui_rect();
         let background = Batch::single(rect, [0.5; 4], [0., 0., 0., 0.5]);
-        self.layers[0].publish_ref(&background, [font.width, font.height], commands);
         let mut text = Batch::default();
         if let Some(start) = scene.panel_started {
             let opacity = fade(start, 4, 144);
@@ -291,103 +270,103 @@ impl Artwork {
             }
             fit_subtitle_line(line, left - 320., right - 320.);
         }
-        self.layers[1].publish_ref(&text, [font.width, font.height], commands);
         let shown = self
             .shown
-            .get_or_insert_with(|| Vec::with_capacity(MAX_PORTRAITS));
-        for (i, (&slot, portrait)) in scene.portraits.iter().enumerate() {
-            let layer = &mut self.layers[2 + i];
-            let resource = portrait.resource;
-            let sources = &self.images[&resource];
-            if !shown
-                .get(i)
-                .is_some_and(|c| c.shows(slot, portrait, sources))
-            {
-                let asset = catalog
-                    .portrait(resource)
-                    .context("portrait is not prepared")?;
-                let mut handles = sources.iter();
-                let (scale, format) = asset.layout(|_| {
-                    let handle = handles.next().context("missing portrait source")?;
-                    let image = images.get(handle).context("portrait image not loaded")?;
-                    Ok((image.size().to_array(), image.texture_descriptor.format))
-                })?;
-                requirements!("portrait {resource} differs from its prepared layout" =>
-                    handles.len() == 0, scale == catalog.portrait_scales[&resource]
-                );
-                let size = from_fn(|axis| asset.size()[axis] * scale[axis]);
-                let runs = tile_runs(
-                    asset.size(),
-                    scale,
-                    |i| asset.images.get(i).map(|p| p.size),
-                    &portrait.tiles,
-                    format,
-                )?;
-                let surface = materials
-                    .get(&layer.material)
-                    .context("portrait material is absent")?;
-                let target = if images.get(&surface.source).is_some_and(|img| {
-                    img.size().to_array() == size && img.texture_descriptor.format == format
-                }) {
-                    surface.source.id()
-                } else {
-                    // A new layout needs a new binding, even at the same slot.
-                    let image = images.add(canvas_image(size, format));
-                    materials
-                        .get_mut(&layer.material)
-                        .unwrap()
-                        .rebind(&image, &image);
-                    image.id()
-                };
-                let map = Composition(Arc::new(PortraitMap {
-                    slot,
-                    resource,
-                    tiles: portrait.tiles.clone(),
-                    sources: sources.clone(),
-                    target,
-                    size,
-                    format,
-                    runs,
-                    copied: default(),
-                }));
-                commands.entity(layer.entity).insert(map.clone());
-                if i < shown.len() {
-                    shown[i] = map;
-                } else {
-                    shown.push(map);
+            .get_or_insert_with(|| Composition(Vec::with_capacity(MAX_PORTRAITS)));
+        let mut changed = shown.len() != scene.portraits.len();
+        canvas.paint(commands, |draw| -> Result<()> {
+            draw(4., letters, &background);
+            draw(9., letters, &text);
+            for (i, (&slot, portrait)) in scene.portraits.iter().enumerate() {
+                let resource = portrait.resource;
+                let sources = &self.images[&resource];
+                if !shown
+                    .get(i)
+                    .is_some_and(|c| c.shows(slot, portrait, sources))
+                {
+                    let asset = catalog
+                        .portrait(resource)
+                        .context("portrait is not prepared")?;
+                    let mut handles = sources.iter();
+                    let (scale, format) = asset.layout(|_| {
+                        let handle = handles.next().context("missing portrait source")?;
+                        let image = images.get(handle).context("portrait image not loaded")?;
+                        Ok((image.size().to_array(), image.texture_descriptor.format))
+                    })?;
+                    (handles.len() == 0 && scale == catalog.portrait_scales[&resource])
+                        .require_with(|| {
+                            format!("portrait {resource} differs from its prepared layout")
+                        })?;
+                    let size = from_fn(|axis| asset.size()[axis] * scale[axis]);
+                    let runs = tile_runs(
+                        asset.size(),
+                        scale,
+                        |i| asset.images.get(i).map(|p| p.size),
+                        &portrait.tiles,
+                        format,
+                    )?;
+                    // Each portrait owns its clamped image until the next pose.
+                    let surface = shown
+                        .get(i)
+                        .filter(|old| old.size == size && old.format == format)
+                        .map_or_else(
+                            || Surface {
+                                source: images.add(canvas_image(size, format)),
+                                ..self.portrait.clone()
+                            },
+                            |old| old.surface.clone(),
+                        );
+                    let map = Arc::new(PortraitMap {
+                        slot,
+                        resource,
+                        tiles: portrait.tiles.clone(),
+                        sources: sources.clone(),
+                        surface,
+                        size,
+                        format,
+                        runs,
+                        copied: default(),
+                    });
+                    changed = true;
+                    if i < shown.len() {
+                        shown.0[i] = map;
+                    } else {
+                        shown.0.push(map);
+                    }
                 }
+                let next = next_scene.and_then(|(s, _, a)| {
+                    s.portraits
+                        .get(&slot)
+                        .filter(|p| p.resource == portrait.resource)
+                        .map(|p| (p, a))
+                });
+                let smooth = |sample: &dyn Fn(&Portrait) -> f32| {
+                    let v = sample(portrait);
+                    next.map_or(v, |(p, a)| v + (sample(p) - v) * a)
+                };
+                let position @ [x, y] = from_fn(|i| smooth(&|p| p.drawn_position[i]));
+                let size = from_fn(|i| smooth(&|p| p.size[i] * p.scale));
+                let mut color = from_fn(|i| smooth(&|p| p.color[i]));
+                color[3] = smooth(&|p| p.opacity);
+                let mut batch =
+                    Batch::single(super::centered(position, size), [0., 0., 1., 1.], color);
+                let angle = next.map_or(portrait.angle, |(p, a)| {
+                    portrait.angle + ((p.angle - portrait.angle + 180.).rem_euclid(360.) - 180.) * a
+                });
+                let (sin, cos) = angle.to_radians().sin_cos();
+                for p in &mut batch[0].positions {
+                    let dx = p[0] - (x - 320.);
+                    let dy = p[1] - (240. - y);
+                    p[0] = x - 320. + dx * cos + dy * sin;
+                    p[1] = 240. - y - dx * sin + dy * cos;
+                }
+                draw(5. + i as f32 * 0.1, &shown[i].surface, &batch);
             }
-            let next = next_scene.and_then(|(s, _, a)| {
-                s.portraits
-                    .get(&slot)
-                    .filter(|p| p.resource == portrait.resource)
-                    .map(|p| (p, a))
-            });
-            let smooth = |sample: &dyn Fn(&Portrait) -> f32| {
-                let v = sample(portrait);
-                next.map_or(v, |(p, a)| v + (sample(p) - v) * a)
-            };
-            let position @ [x, y] = from_fn(|i| smooth(&|p| p.drawn_position[i]));
-            let size = from_fn(|i| smooth(&|p| p.size[i] * p.scale));
-            let mut color = from_fn(|i| smooth(&|p| p.color[i]));
-            color[3] = smooth(&|p| p.opacity);
-            let mut batch = Batch::single(super::centered(position, size), [0., 0., 1., 1.], color);
-            let angle = next.map_or(portrait.angle, |(p, a)| {
-                portrait.angle + ((p.angle - portrait.angle + 180.).rem_euclid(360.) - 180.) * a
-            });
-            let (sin, cos) = angle.to_radians().sin_cos();
-            for p in &mut batch[0].positions {
-                let dx = p[0] - (x - 320.);
-                let dy = p[1] - (240. - y);
-                p[0] = x - 320. + dx * cos + dy * sin;
-                p[1] = 240. - y - dx * sin + dy * cos;
-            }
-            layer.publish_ref(&batch, [1, 1], commands);
-        }
-        shown.truncate(scene.portraits.len());
-        for layer in &mut self.layers[2 + shown.len()..] {
-            commands.entity(layer.entity).remove::<Composition>();
-            layer.show(false, commands);
+            Ok(())
+        })?;
+        if changed {
+            shown.0.truncate(scene.portraits.len());
+            commands.entity(canvas.entity).insert(shown.clone());
         }
         Ok(true)
     }
@@ -542,17 +521,18 @@ mod tests {
             to,
             size: [8 - image as u32 * 4, 4],
         };
-        app.world_mut().spawn(Composition(Arc::new(PortraitMap {
-            slot: 0,
-            resource: 1,
-            tiles: default(),
-            copied: default(),
-            target: canvas.id(),
-            size: [8, 4],
-            format,
-            sources: [base, patch].into(),
-            runs: vec![run(0, [0, 0]), run(1, [4, 0])],
-        })));
+        app.world_mut()
+            .spawn(Composition(vec![Arc::new(PortraitMap {
+                slot: 0,
+                resource: 1,
+                tiles: default(),
+                copied: default(),
+                surface: Surface::plain(canvas.clone()),
+                size: [8, 4],
+                format,
+                sources: [base, patch].into(),
+                runs: vec![run(0, [0, 0]), run(1, [4, 0])],
+            })]));
         app.update();
         app.update();
         let render = app.sub_app(RenderApp).world();

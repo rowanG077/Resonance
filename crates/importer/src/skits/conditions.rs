@@ -54,7 +54,7 @@ impl Notifications {
                 max: Some(end),
             });
         }
-        ensure!(mask & !0x3fe == 0, "invalid skit party mask");
+        (mask & !0x3fe == 0).require("invalid skit party mask")?;
         if mask != 0 {
             terms.push(Condition::Party(read_table(
                 (1..=9).filter(|member| mask & (1 << member) != 0),
@@ -150,7 +150,7 @@ impl Notifications {
         if let Some(at) = map_at {
             terms.insert(at, self.maps(all, &maps));
         }
-        ensure!(!terms.is_empty(), "empty skit condition group");
+        (!terms.is_empty()).require("empty skit condition group")?;
         Ok(group(all, terms))
     }
 
@@ -161,10 +161,8 @@ impl Notifications {
             let at = offset
                 .checked_sub(first)
                 .context("invalid skit character offset")?;
-            ensure!(
-                at.is_multiple_of(CHARACTER_STRIDE),
-                "invalid skit character stride"
-            );
+            at.is_multiple_of(CHARACTER_STRIDE)
+                .require("invalid skit character stride")?;
             character(1 + at / CHARACTER_STRIDE)
         };
         let boolean = |condition| selected(condition, test.accepts(1));
@@ -196,10 +194,7 @@ impl Notifications {
                 native!(character = owner(offset, 0x376)? =>
                     &character == self.characters.target((number >> 8) + 1)?,
                     "inconsistent skit title owner");
-                let title = self
-                    .titles
-                    .get(&character)
-                    .context("missing title owner")?
+                let title = lookup!(self.titles[&character] => "missing title owner")?
                     .target(number & 255)?
                     .clone();
                 return Ok(equal(Condition::Title { character, title }));
@@ -231,10 +226,9 @@ impl Notifications {
         };
         let n = i64::from(
             if matches!(value, Value::PlayedSeconds | Value::ExplorationSeconds) {
-                ensure!(
-                    number.is_multiple_of(60),
-                    "skit timer has subsecond duration"
-                );
+                number
+                    .is_multiple_of(60)
+                    .require("skit timer has subsecond duration")?;
                 number / 60
             } else {
                 number

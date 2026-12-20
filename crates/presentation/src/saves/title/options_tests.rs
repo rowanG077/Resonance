@@ -1,16 +1,13 @@
 use super::*;
-use crate::{
-    test_support::installed_assets,
-    test_support::{Install, observe, scenarios, write_layer},
-};
+use crate::test_support::prelude::*;
+use crate::test_support::write_layer;
 use resonance_content::{
-    diagnostics::Diagnostics,
     options::{self, Document},
     prepared::Files,
 };
 use resonance_events::input::Button::{self, Accept, Cancel, Down, Left, NextPage, Right};
 use resonance_game::{field::FieldInput, menu::Command};
-use std::{fs, sync::Arc};
+use std::fs;
 use symphonia_constants::ServiceCue::{self, Cancel as Decline, Error, Navigate, Page as TurnPage};
 
 /// Observe every tick, including the opening and closing animation frames.
@@ -33,7 +30,7 @@ fn tick(menu: &mut Menu, action: Option<(Button, ServiceCue)>) -> Result<()> {
 }
 
 fn title_world() -> Result<World> {
-    let library = Library::open(&installed_assets()?, &[])?;
+    let library = crate::test_support::required_library()?;
     let title = crate::title_field::prepare(&library, false, Diagnostics::new(true))?;
     let mut world = World::new();
     world.insert_resource(crate::session_screen::Title {
@@ -112,9 +109,8 @@ scenarios! {
             resonance_content::library::init_mod(i.work.path())?;
             write_layer(i.work.path(), options::PATH, serde_json::to_vec_pretty(&doc)?)?;
             let library = i.open(&[i.work.path().to_owned()])?;
-            let mut snapshot = library.snapshot();
-            snapshot.read(options::PATH, JSON_LIMIT)?;
-            let files = Arc::new(Files::from_snapshot(snapshot, || false, Diagnostics::new(true))?);
+            let snapshot = library.prepare(Diagnostics::new(true), &|| false);
+            let files = Arc::new(Files::from_snapshot(snapshot)?);
             let resident = crate::loading::Resident::default();
             resident.files.install(files.clone());
             let mut preferences = CustomizeSettings::default();

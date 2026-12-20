@@ -3,20 +3,20 @@ use crate::prelude::*;
 use crate::ui_images;
 use resonance_content::{font::UiTexture, game_over};
 
-pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
-    let pixels = ui_images::read(source, "TITLE_PIC014.TOTEXB_D")?;
+pub(crate) fn cook(job: Import<'_>) -> Result<()> {
+    let pixels = ui_images::read(job.source, "TITLE_PIC014.TOTEXB_D")?;
     let path = "ui/game-over/background.ktx2";
-    let background = ui_images::write_sized(output, path, &pixels, (640, 480))?;
-    publish(source, output, background)
+    let background = ui_images::write_sized(job.output, path, &pixels, (640, 480))?;
+    publish(job, background)
 }
 
-pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result<()> {
-    let art: game_over::Art = english.load(game_over::document::PATH)?;
-    publish(source, stage, art.background)
+pub(crate) fn localized(job: Import<'_>) -> Result<()> {
+    let art: game_over::Art = job.inputs().load(game_over::document::PATH)?;
+    publish(job, art.background)
 }
 
-fn publish(source: &Source, output: &Path, background: UiTexture) -> Result<()> {
-    let menu = source.menu()?;
+fn publish(job: Import<'_>, background: UiTexture) -> Result<()> {
+    let menu = job.source.menu()?;
     let text = |address| menu.caption(address, menu.slot);
     let definition = game_over::Art {
         background,
@@ -25,5 +25,5 @@ fn publish(source: &Source, output: &Path, background: UiTexture) -> Result<()> 
         choices: [text(0x8d8140)?, text(0x8d8170)?],
     };
     definition.validate()?;
-    output.save(game_over::document::PATH, &definition)
+    job.output.save(game_over::document::PATH, &definition)
 }

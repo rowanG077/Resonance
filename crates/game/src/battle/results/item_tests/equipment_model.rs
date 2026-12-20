@@ -8,7 +8,9 @@ impl Scenario {
     fn open_equipment(&mut self) -> Result<()> {
         self.open(Page::Equip, 0)?;
         for _ in 0..12 {
-            self.candidate.update_editor(&mut self.battle, None)?;
+            self.lifecycle
+                .live_mut()
+                .update_editor(&mut self.battle, None)?;
         }
         Ok(())
     }
@@ -28,36 +30,32 @@ fn equipped_arm_item_transfers_between_members_and_commits_without_inventory_sto
     party.members[lloyd].equipment[5] = Some(native_item(session, 367)?);
     party.members[presea].equipment[5] = None;
     let mut f = installed.start()?;
-    let arm = native_item(&f.candidate.session, 367)?;
-    let members =
-        [1, 7].map(|id| native_member(&f.candidate.party, &f.candidate.session, id).unwrap());
+    let arm = native_item(&f.live().session, 367)?;
+    let members = [1, 7].map(|id| native_member(&f.live().party, &f.live().session, id).unwrap());
     let arms = |party: &Party| members.map(|member| party.members[member].equipment[5].clone());
-    assert!(!f.candidate.party.items.contains_key(&arm));
+    assert!(!f.live().party.items.contains_key(&arm));
     f.enter()?;
     let before = f.battle.snapshot();
     f.open_equipment()?;
     // Arm row, unequip Lloyd, page to Presea, open its list and choose the returned item.
     f.edit_all(&[Down, Down, Down, Alternate, PageDown, Confirm, Confirm])?;
-    assert_eq!(f.candidate.editor_character(), Some(1));
-    let draft = f.candidate.menu_party.as_ref().unwrap();
+    assert_eq!(f.live().editor_character(), Some(1));
+    let draft = f.live().menu_party.as_ref().unwrap();
     assert_eq!(arms(draft), [None, Some(arm.clone())]);
     assert!(!draft.items.contains_key(&arm));
-    assert_eq!(arms(&f.candidate.party), [Some(arm.clone()), None]);
+    assert_eq!(arms(&f.live().party), [Some(arm.clone()), None]);
     assert_eq!(f.battle.snapshot().actors, before.actors);
-    let expected_defense = members.map(|member| {
-        draft.members[member]
-            .stats(&f.candidate.session.rules)
-            .defense
-    });
-    close_equipment(&mut f.candidate, &mut f.battle)?;
-    assert_eq!(arms(&f.candidate.party), [None, Some(arm.clone())]);
-    assert!(!f.candidate.party.items.contains_key(&arm));
+    let expected_defense =
+        members.map(|member| draft.members[member].stats(&f.live().session.rules).defense);
+    cancel_editor(f.lifecycle.live_mut(), &mut f.battle)?;
+    assert_eq!(arms(&f.live().party), [None, Some(arm.clone())]);
+    assert!(!f.live().party.items.contains_key(&arm));
     for (slot, defense) in expected_defense.into_iter().enumerate() {
-        let actor = f.candidate.setup.actors[slot].0;
+        let actor = f.live().setup.actors[slot].0;
         assert_eq!(f.actor(actor).equipment.stats.defense, i32::from(defense));
     }
     assert!(!f.battle.is_diagnostic());
-    let completed = f.candidate.escape_save(&mut f.battle)?;
+    let completed = f.escape_save()?;
     assert_eq!(arms(&completed), [None, Some(arm.clone())]);
     assert!(!completed.items.contains_key(&arm));
     assert_eq!(arms(&f.field), [Some(arm.clone()), None]);
@@ -137,21 +135,21 @@ fn weapon_swap_preserves_active_contacts_and_native_state() -> Result<()> {
     }
     let mut f = installed.start()?;
     let member = f.member_index(1)?;
-    let enchant = native_item_id(&f.candidate.session, 44)?;
-    let replacement = native_item(&f.candidate.session, 136)?;
+    let enchant = native_item_id(&f.live().session, 44)?;
+    let replacement = native_item(&f.live().session, 136)?;
     f.enter()?;
 
-    let actor = f.candidate.actor_for(1)?;
+    let actor = f.live().actor_for(1)?;
     f.use_item(actor, enchant)?;
     let enchantment = f.actor(actor).elements.enchantment;
     assert_eq!(enchantment, Some(resonance_battle::Element::Water));
     let conditions = f.actor(actor).conditions.clone();
-    refresh_equipment(&mut f.candidate, &mut f.battle)?;
+    refresh_equipment(f.lifecycle.live_mut(), &mut f.battle)?;
     assert_eq!(f.actor(actor).elements.enchantment, enchantment);
     assert_eq!(f.actor(actor).conditions, conditions);
     // Reach a real contact through SemiAuto approach and the prepared normal action.
     // Swap while that admitted action still owns its contact window.
-    let (admitted, definition) = strike(&mut f.candidate, &mut f.battle, actor, None)?;
+    let (admitted, definition) = strike(f.lifecycle.live_mut(), &mut f.battle, actor, None)?;
     f.open_equipment()?;
     let age_before = f
         .battle
@@ -159,23 +157,19 @@ fn weapon_swap_preserves_active_contacts_and_native_state() -> Result<()> {
         .context("normal ended before equipment page")?;
     let elements_before = f.actor(actor).elements;
     let conditions_before = f.actor(actor).conditions.clone();
-    assert!(f.candidate.menu_party.as_mut().unwrap().equip_slot(
-        &f.candidate.session,
-        member,
-        0,
-        Some(&replacement)
-    )?);
-    close_equipment(&mut f.candidate, &mut f.battle)?;
+    let candidate = f.lifecycle.live_mut();
+    candidate.stage_weapon(member, &replacement)?;
+    cancel_editor(f.lifecycle.live_mut(), &mut f.battle)?;
     observe!("equipped action";
         f.battle.action_definition(admitted) => Some(definition);
         f.battle.action_age(admitted) => Some(age_before);
         f.actor(actor).elements.action => elements_before.action;
         f.actor(actor).elements.enchantment => enchantment;
         f.actor(actor).conditions => conditions_before;
-        f.candidate.party.members[member].equipment[0] => Some(replacement);
+        f.live().party.members[member].equipment[0] => Some(replacement);
     );
 
-    let (next, _) = strike(&mut f.candidate, &mut f.battle, actor, Some(admitted))?;
+    let (next, _) = strike(f.lifecycle.live_mut(), &mut f.battle, actor, Some(admitted))?;
     assert_ne!(next, admitted);
     assert!(!f.battle.is_diagnostic());
 
@@ -299,8 +293,8 @@ fn magic_mist_equipment_page_refresh_preserves_all_divide_and_rng() -> Result<()
         give_item(party, session, item, 1)?;
     }
     let mut f = installed.start()?;
-    let magic_mist = native_item(&f.candidate.session, MAGIC_MIST)?;
-    let all_divide = native_item_id(&f.candidate.session, ALL_DIVIDE)?;
+    let magic_mist = native_item(&f.live().session, MAGIC_MIST)?;
+    let all_divide = native_item_id(&f.live().session, ALL_DIVIDE)?;
     let lloyd = f.member_index(1)?;
     f.enter()?;
     let user = f.leader();
@@ -311,8 +305,8 @@ fn magic_mist_equipment_page_refresh_preserves_all_divide_and_rng() -> Result<()
 
     for equipped in [true, false, true] {
         let random = f.battle.random_state();
-        let committed_equipment = f.candidate.party.members[lloyd].equipment.clone();
-        let committed_inventory = f.candidate.party.items.clone();
+        let committed_equipment = f.live().party.members[lloyd].equipment.clone();
+        let committed_inventory = f.live().party.items.clone();
         f.open_equipment()?;
         // Accessory1 is overview row4, backed by saved equipment slot3.
         f.edit_all(&[Down; 4])?;
@@ -322,18 +316,18 @@ fn magic_mist_equipment_page_refresh_preserves_all_divide_and_rng() -> Result<()
         } else {
             &[Alternate]
         })?;
-        let draft = f.candidate.menu_party.as_ref().unwrap();
+        let draft = f.live().menu_party.as_ref().unwrap();
         observe!("draft loadout";
             draft.members[lloyd].equipment[3].as_ref() => equipped.then_some(&magic_mist);
             draft.items.get(&magic_mist).copied().unwrap_or(0) => u8::from(!equipped);
-            f.candidate.party.members[lloyd].equipment => committed_equipment;
-            f.candidate.party.items => committed_inventory;
-            f.candidate.menu_party.is_some();
+            f.live().party.members[lloyd].equipment => committed_equipment;
+            f.live().party.items => committed_inventory;
+            f.live().menu_party.is_some();
         );
-        close_equipment(&mut f.candidate, &mut f.battle)?;
+        cancel_editor(f.lifecycle.live_mut(), &mut f.battle)?;
         assert!(f.battle.all_divide_active());
         assert_eq!(f.battle.random_state(), random);
-        assert!(f.candidate.menu_party.is_none());
+        assert!(f.live().menu_party.is_none());
         let before = f.step()?.escape.unwrap().gauge;
         let after = f.step()?.escape.unwrap().gauge;
         growth.push(after - before);

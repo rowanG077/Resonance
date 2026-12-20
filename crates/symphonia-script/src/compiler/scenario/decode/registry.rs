@@ -1,8 +1,9 @@
 //! Recover task and branch targets and decide how to represent the original event registry.
 use super::{Checked, Labels, Rendering};
 use crate::compiler::scenario::{Label, auxiliary::Data};
+use crate::scenario::{Analysis, Encoding};
 use std::{collections::BTreeSet, fmt::Write};
-use symphonia_script::scenario::Analysis;
+use symphonia_constants::{CharacterId, EventKind};
 
 pub(super) fn targets(analysis: &mut Analysis) -> Labels {
     let header = analysis.header;
@@ -29,18 +30,28 @@ pub(super) fn targets(analysis: &mut Analysis) -> Labels {
     for &pc in &retained {
         // An unreachable jump after an early return often closes the true
         // arm of an if/else. Splitting it into a task hides the enclosing branch.
-        if analysis.instructions[&pc].encoding.mnemonic != "jump"
-            && let Some((&previous, before)) = analysis.instructions.range(..pc).next_back()
-            && !retained.contains(&previous)
-            && before.end_pc() == pc
-            && matches!(before.encoding.mnemonic, "ret" | "end")
+        if analysis.instruction(pc).unwrap().encoding != Encoding::Jump
+            && let Some(before) = analysis.code.previous(pc)
+            && !retained.contains(&before.pc)
+            && matches!(before.encoding, Encoding::Return | Encoding::End)
         {
             target(pc, true, format!("unused_{pc:04X}"));
+            analysis.roots.insert(pc);
         }
     }
-    for i in analysis.instructions.values() {
+    // Every task starts with unknown memory. Retained runs with no incoming
+    // edge are independent roots too, only in this private source view.
+    let mut next = None;
+    for i in analysis.code.iter() {
+        if next != Some(i.pc) && !analysis.targets.contains_key(&i.pc) {
+            analysis.roots.insert(i.pc);
+        }
+        next = i.falls_through().then(|| i.end_pc());
         if let Some(pc) = i.target() {
-            let call = i.encoding.mnemonic == "call";
+            let call = i.encoding == Encoding::Call;
+            if call {
+                analysis.roots.insert(pc);
+            }
             let prefix = if call { "sub" } else { "L" };
             target(pc, call, format!("{prefix}_{pc:04X}"));
         }
@@ -111,10 +122,10 @@ impl Rendering<'_> {
             scalar(6, 2, format!("word({count}); // event registry count"));
         }
         for record in &analysis.records {
-            let kind = self.symbol("scenario::EventKind", record.kind)?;
+            let kind = self.symbol(EventKind::SCRIPT_DOMAIN, record.kind)?;
             let key =
                 if self.context.is_field() && record.kind == 0 && (1..=10).contains(&record.key) {
-                    self.symbol("characters::CharacterId", record.key)?
+                    self.symbol(CharacterId::SCRIPT_DOMAIN, record.key)?
                 } else {
                     record.key.to_string()
                 };

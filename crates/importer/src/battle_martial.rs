@@ -2,7 +2,6 @@
 use crate::{
     battle_party_native::{HitRules, Streams},
     prelude::*,
-    techniques,
 };
 use resonance_content::{
     action::{Execution, TechniqueTrack, WeaponModel},
@@ -26,86 +25,117 @@ const STEAM_ACTIONS: std::ops::RangeInclusive<u16> = 146..=152;
 const ICE_HAMMER_TRACK: u8 = 1;
 const RISING_PHOENIX_TRACK: u8 = 2;
 
-/// Temporary Steam selectors shared by the party and enemy converters.
+/// Keep the native member layout. One slot supplies the attack, its optional
+/// elemental branch and the exact recovery used by enemy callbacks.
 pub(crate) struct Catalogue {
-    tracks: BTreeMap<Binding, Attack>,
-    pub(crate) bindings: BTreeMap<u16, BTreeMap<PartyCharacterId, Binding>>,
-    pub(crate) elemental: Vec<techniques::elemental::Variant>,
+    members: Vec<Option<Member>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Binding {
-    pub(crate) member: u16,
-    variant: u8,
-    /// The callback can supply a second timeline for the same pose track.
-    elemental: bool,
+struct Member {
+    tracks: BTreeMap<u8, Track>,
+    hits: Vec<[u8; 28]>,
 }
 
-impl Binding {
-    fn new(member: u16, variant: u8) -> Self {
-        Self {
-            member,
-            variant,
-            elemental: false,
-        }
-    }
+struct Track {
+    attack: Attack,
+    alternate: Option<Box<Attack>>,
+}
 
-    pub(crate) fn enemy(member: u16) -> Self {
+impl Catalogue {
+    pub(crate) fn enemy(&self, member: u16) -> Result<(&Attack, HitRules<'_>, u8)> {
         use MartialActionId::*;
         let knight = matches!(
             MartialActionId::try_from(member),
             Ok(DemonFang | DoubleDemonFang | FierceDemonFang)
         );
-        Self::new(member, u8::from(knight))
-    }
-}
-
-impl Catalogue {
-    pub(crate) fn variant(&self, binding: Binding) -> Result<&Attack> {
-        self.tracks.get(&binding).with_context(|| {
-            format!(
-                "missing common action {} variant {}",
-                binding.member, binding.variant
-            )
-        })
+        let record = lookup!(self.members[usize::from(member)] => "missing physical enemy arte")?
+            .as_ref()
+            .context("missing physical enemy arte")?;
+        let track = lookup!(record.tracks[&u8::from(knight)] => "missing physical enemy variant")?;
+        Ok((
+            &track.attack,
+            HitRules {
+                rows: &record.hits,
+                martial: true,
+            },
+            u8::try_from(track.attack.recovery)?,
+        ))
     }
 }
 
 pub(crate) fn publish(
-    source: &Source,
-    library: &Path,
+    job: Import<'_>,
     key: &resonance_content::action::Key,
     catalogue: &Catalogue,
     id: u16,
     audio: &crate::battle_audio::Audio<'_>,
 ) -> Result<()> {
-    let Some(owners) = catalogue.bindings.get(&id) else {
-        return output::action(library, key, Execution::Unavailable);
+    let artes = job.source.artes()?;
+    let key_id = artes.keys.target(id.into())?;
+    let mut owners = artes
+        .lessons
+        .iter()
+        .filter_map(|(&owner, list)| list.contains_key(key_id).then_some(owner));
+    let Some(first) = owners.next() else {
+        return job.output.action(key, Execution::Unavailable);
     };
-    // The first owner supplies the default. The two knights sometimes use
-    // different choreography, while all owners of Guardian share one track.
-    let &binding = owners.values().next().context("missing technique owner")?;
-    let publish = |binding| -> Result<TechniqueTrack> {
-        catalogue.variant(binding)?.clone().try_map(
+    let member = artes.members[&id];
+    // Unused prototypes can be learned but have no resident action.
+    let Some(record) = catalogue
+        .members
+        .get(usize::from(member))
+        .and_then(Option::as_ref)
+    else {
+        (member >= FIRST_SPELL_ACTION || usize::from(member) < catalogue.members.len())
+            .require("Steam package member index exceeds directory")?;
+        return job.output.action(key, Execution::Unavailable);
+    };
+    let elemental = artes.elemental.iter().find(|v| v.id == id);
+    let branch = elemental.is_some() && member == MartialActionId::FierceDemonFang.raw();
+    let select = |owner| {
+        if STEAM_ACTIONS.contains(&member) || member == MartialActionId::Guardian.raw() {
+            return 0;
+        }
+        let base = elemental.map_or(id, |v| v.base);
+        match id {
+            elemental::ICE_HAMMER => ICE_HAMMER_TRACK,
+            elemental::RISING_PHOENIX => RISING_PHOENIX_TRACK,
+            _ => elemental
+                .and_then(|v| v.track)
+                .unwrap_or_else(|| owner_variant(owner, artes.first[&member] != base)),
+        }
+    };
+    let publish = |variant| -> Result<TechniqueTrack> {
+        let attack = record
+            .tracks
+            .get(&variant)
+            .and_then(|row| {
+                if branch {
+                    row.alternate.as_deref()
+                } else {
+                    Some(&row.attack)
+                }
+            })
+            .with_context(|| format!("missing common action {member} variant {variant}"))?;
+        attack.clone().try_map(
             |event| event.try_map(Ok, Ok, |cue| audio(Sound::Cue(cue)), audio, Ok, Ok, Ok),
             audio,
         )
     };
-    let track = publish(binding)?;
+    // Only the two knights can override the first owner's track.
+    let primary = select(first);
+    let track = publish(primary)?;
     let mut variants = BTreeMap::new();
-    for (&owner, &other) in owners {
-        if other != binding {
+    for owner in owners {
+        let other = select(owner);
+        if other != primary {
             variants.insert(authoring::source_key(owner)?, publish(other)?);
         }
     }
-
-    // Only callback-selected siblings belong to this action. Other tracks
-    // in the same source member can belong to entirely different artes.
     let mut alternates = BTreeMap::new();
-    let alternate = |variant| publish(Binding { variant, ..binding });
     if let Some(choice) = track.lucky_alternate {
-        let mut attack = alternate(choice.alternate)?;
-        let text = crate::battle_callbacks::toss_hammer(&source.menu()?)?;
+        let mut attack = publish(choice.alternate)?;
+        let text = crate::battle_callbacks::toss_hammer(&job.source.menu()?)?;
         attack
             .presentation
             .get_or_insert_default()
@@ -115,7 +145,7 @@ pub(crate) fn publish(
     if let Some(LandingKind::Dive { airborne, .. }) =
         track.callbacks.landing.map(|landing| landing.kind)
     {
-        alternates.insert(airborne, alternate(airborne)?);
+        alternates.insert(airborne, publish(airborne)?);
     }
     let weapon_model = match id {
         // Ray Thrust, Ray Satellite and Grand Chariot launch projectiles
@@ -130,26 +160,24 @@ pub(crate) fn publish(
         alternates,
         weapon_model,
     };
-    crate::battle_callbacks::publish_action(source, library, key, binding.member, execution)
+    crate::battle_callbacks::publish_action(job, key, member, execution)
 }
 
 pub(crate) fn read(source: &Source) -> Result<Catalogue> {
-    let image = source.executable.as_ref();
+    let image = source.image();
     let package = source.battle()?;
     let directory = package.nested(8, "missing martial directory")?;
-    let primary = techniques::primary_actions(image)?;
-    let variants = techniques::elemental::read(image)?;
+    let artes = source.artes()?;
     let input = actions::Recipes {
-        elemental: &variants,
+        elemental: &artes.elemental,
         projectiles: package.data(7, "missing projectiles")?,
         source,
         reset_scale: image.double_as_float(0x882b38)?,
     };
-    let mut prepared = BTreeMap::new();
-    for index in 0..directory.len() {
+    let members = read_rows(0..directory.len(), |index| {
         let id = u16::try_from(index)?;
         let Some(bytes) = directory.member(index)? else {
-            continue;
+            return Ok(None);
         };
         // These unregistered members retain the original big-endian
         // directory. The PC action table has no dispatch entry for them.
@@ -157,13 +185,14 @@ pub(crate) fn read(source: &Source) -> Result<Catalogue> {
             && image.word(0x8e98d0 + u32::from(id) * 4)? == 0
             && bytes.starts_with(&128u32.to_be_bytes())
         {
-            continue;
+            return Ok(None);
         }
         let streams = Streams::read(bytes, true).with_context(|| format!("martial action {id}"))?;
         let technique = if STEAM_ACTIONS.contains(&id) {
             None
         } else {
-            primary
+            artes
+                .first
                 .get(&id)
                 .copied()
                 .map(TechniqueId::try_from)
@@ -175,6 +204,7 @@ pub(crate) fn read(source: &Source) -> Result<Catalogue> {
             technique,
             recipes: &input,
         };
+        let mut prepared = BTreeMap::new();
         for (variant, row) in tracks.streams.variants.iter().enumerate() {
             if half(row, 0)? == 0 {
                 continue;
@@ -182,77 +212,20 @@ pub(crate) fn read(source: &Source) -> Result<Catalogue> {
             let (attack, alternate) = tracks
                 .prepare(variant)
                 .with_context(|| format!("martial action {id} variant {variant}"))?;
-            let binding = Binding::new(id, variant.try_into()?);
-            if let Some(alternate) = alternate {
-                prepared.insert(
-                    Binding {
-                        elemental: true,
-                        ..binding
-                    },
-                    alternate,
-                );
-            }
-            prepared.insert(binding, attack);
+            prepared.insert(
+                variant.try_into()?,
+                Track {
+                    attack,
+                    alternate: alternate.map(Box::new),
+                },
+            );
         }
-    }
-    let selectors =
-        read_table::<_, _, BTreeMap<_, _>>(techniques::technique_rows(image)?, |(native, row)| {
-            Ok((native, half(row, 0)?))
-        })?;
-    let mut bindings = BTreeMap::<u16, BTreeMap<PartyCharacterId, Binding>>::new();
-    for list in techniques::learning_lists(image)? {
-        let (owner, rows) = list?;
-        for &native in rows {
-            let member = *lookup!(selectors[&u16::from(native)] => "missing martial selector")?;
-            // Some unused prototypes occur in the learning lists but have
-            // no action data. Never suppress errors on a populated track.
-            if member >= FIRST_SPELL_ACTION || directory.member(usize::from(member))?.is_none() {
-                continue;
-            }
-            let id = u16::try_from(techniques::logical_id(u32::from(native)))?;
-            let variant =
-                if STEAM_ACTIONS.contains(&member) || member == MartialActionId::Guardian.raw() {
-                    0
-                } else {
-                    owner_variant(owner, primary[&member] != id)
-                };
-            let base = Binding::new(member, variant);
-            bindings.entry(id).or_default().insert(owner, base);
-            for alternate in variants.iter().filter(|v| v.base == id && v.allows(owner)) {
-                let binding = Binding {
-                    member,
-                    variant: match alternate.id {
-                        elemental::ICE_HAMMER => ICE_HAMMER_TRACK,
-                        elemental::RISING_PHOENIX => RISING_PHOENIX_TRACK,
-                        _ => alternate.track.unwrap_or(variant),
-                    },
-                    elemental: member == MartialActionId::FierceDemonFang.raw(),
-                };
-                bindings
-                    .entry(alternate.id)
-                    .or_default()
-                    .insert(owner, binding);
-            }
-        }
-    }
-    Ok(Catalogue {
-        tracks: prepared,
-        bindings,
-        elemental: variants,
-    })
-}
-
-/// Enemy physical artes use the same member's hit table and recovery.
-pub(crate) fn enemy_rules<'a>(
-    member: u16,
-    directory: &'a Package<'_>,
-) -> Result<(HitRules<'a>, u8)> {
-    let bytes = directory.data(usize::from(member), "missing physical enemy arte")?;
-    let tracks = Streams::read(bytes, true)?;
-    let variant = usize::from(Binding::enemy(member).variant);
-    let row = lookup!(tracks.variants[variant] => "missing physical enemy variant")?;
-    let recovery = u8::try_from(half(row, 2)?)?;
-    Ok((tracks.rules, recovery))
+        Ok(Some(Member {
+            tracks: prepared,
+            hits: tracks.streams.rules.rows.to_vec(),
+        }))
+    })?;
+    Ok(Catalogue { members })
 }
 
 /// Tracks shared with Lloyd put his variant before both knights.

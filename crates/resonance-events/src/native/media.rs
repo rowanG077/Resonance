@@ -1,6 +1,6 @@
 //! Original media selectors are resolved before a scene-scoped request is published.
 use super::{DONE, NativeHost, NativeValue, Reply, require};
-use crate::ScriptResult;
+use crate::prelude::*;
 use crate::{AudioCommand, MusicCommand, MusicMode, NamedAudioCommand};
 use resonance_content::{
     movie, music,
@@ -11,7 +11,6 @@ use symphonia_constants::{
     AmbientSoundControl, MusicId, SoundBinding, SoundControl, SoundSlotOperation, SoundVolume,
     SpatialSoundVolume, VoiceControl,
 };
-use symphonia_script::NativeCall;
 
 impl NativeHost<'_> {
     fn media_key<T: Resource>(&self, value: &NativeValue, domain: &str) -> Result<Key<T>, String> {
@@ -138,9 +137,7 @@ impl NativeHost<'_> {
             let is_jingle = match a[0] {
                 NativeValue::Scalar(id) => id == i32::from(jingle),
                 NativeValue::Asset(_) => h.resources.namespace()?
-                    .native_asset_if_bound("music", jingle.into())
-                    .script()?
-                    .is_some_and(|theme| theme.key == music.as_str()),
+                    .native_binding("music", jingle.into()).script()? == Some(&music),
             };
             let mode = if is_jingle { MusicMode::Jingle } else { MusicMode::Background };
             h.audio(NamedAudioCommand::Music { music, mode })
@@ -215,10 +212,7 @@ mod tests {
         for (voiceover, expected) in [(true, &[35, 60][..]), (false, &[60][..])] {
             let mut party = party::Party::new(&party::tests::data(), Default::default())?;
             party.settings.preferences.event_voiceover = voiceover;
-            let world = GameWorld {
-                party: Some(party),
-                ..Default::default()
-            };
+            let world = GameWorld::with_party(party);
             let events = EventRuntime::with_state(
                 program.clone(),
                 Default::default(),

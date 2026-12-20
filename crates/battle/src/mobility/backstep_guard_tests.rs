@@ -1,15 +1,16 @@
 use super::*;
-use crate::{ActionId, HitProtection, HitResult, HitRule, Power, Protection, ProtectionMode};
 use crate::{
     Activity::{Defeated, Evading, Hurt},
     ActorAvailability::Dead,
-    tests::count_cues,
 };
-use resonance_content::observe;
+use crate::{HitProtection, HitResult, HitRule, Protection, ProtectionMode};
 
 fn guarding(enabled: bool) -> Battle {
     let mut battle = battle();
-    battle.actors[0].equipment.backstep_guard = enabled;
+    battle.actors[0]
+        .equipment
+        .ex
+        .set(Ex::BackstepGuard, enabled);
     battle.actors[0].control = Manual;
     battle.step(input([0, 0], true, 0)).unwrap();
     observe!(!battle.is_diagnostic(), battle.activity(PLAYER) => Activity::Guarding);
@@ -26,11 +27,10 @@ fn contact(b: &mut Battle, stun_chance: u8) -> HitResult {
     b.actors[0].body.collider = Some(crate::Collider::sphere(2.));
     let rule = HitRule {
         overlimit_pause: true,
-        power: Power::Fixed(9),
         hitstun: 60,
         stagger: if stun_chance == 0 { 0 } else { 200 },
         stun_chance,
-        ..crate::tests::hit()
+        ..crate::tests::fixed_hit(9)
     };
     let hit = incoming_hit(b, ActionId(1), rule);
     assert!(!b.is_diagnostic());
@@ -39,9 +39,9 @@ fn contact(b: &mut Battle, stun_chance: u8) -> HitResult {
 
 fn equip_guard(b: &mut Battle, enabled: bool) -> Result<()> {
     let mut gear = b.actors[PLAYER].clone();
-    gear.equipment.backstep_guard = enabled;
+    gear.equipment.ex.set(Ex::BackstepGuard, enabled);
     crate::tests::equip(b, PLAYER, gear)?;
-    assert_eq!(b.actors[PLAYER].equipment.backstep_guard, enabled);
+    assert_eq!(b.actors[PLAYER].has_ex(Ex::BackstepGuard), enabled);
     Ok(())
 }
 
@@ -52,7 +52,7 @@ commands! {
         {
             let mut model = crate::tests::model_definition(1, [(0, 30.), (1, 30.)]);
             model.reactions.backstep = Some(1);
-            set_model(b, model);
+            b.show_models_with([(PLAYER, model)], Default::default())?;
             let position = b.actors[PLAYER].position;
             let frame = begin(b);
         } [p] => [
@@ -149,12 +149,14 @@ fn backstep_forms_use_distinct_movement_and_recovery() {
         [(false, 11., 12.5, 2, 17), (true, 14.3, 0., 0, 12)]
     {
         let mut battle = guarding(true);
-        battle.prepared.actor_setup[0].floating_backstep = floating;
+        battle.rules_mut().actor_setup[0].floating_backstep = floating;
         let mut model = crate::tests::model_definition(1, [(0, 60.), (1, 60.), (2, 60.)]);
         model.reactions.backstep = Some(1);
         model.reactions.landing = Some(2);
         model.idle_motions[0] = Some(0);
-        set_model(&mut battle, model);
+        battle
+            .show_models_with([(PLAYER, model)], Default::default())
+            .unwrap();
         let origin = battle.actors[0].position;
         assert_eq!(step(&mut battle, input([-70, 0], true, -1)), 1);
         assert_close(origin[0] - battle.actors[0].position[0], speed, 0.0001);
@@ -204,7 +206,7 @@ fn backstep_guard_requires_the_actual_guard_away_edge_and_excludes_jump() {
         unprotected(&battle, expected);
     }
     let mut idle = battle();
-    idle.actors[0].equipment.backstep_guard = true;
+    idle.actors[0].equip_ex([Ex::BackstepGuard]);
     idle.step(input([-70, 0], true, -1)).unwrap();
     unprotected(&idle, Activity::Guarding);
 

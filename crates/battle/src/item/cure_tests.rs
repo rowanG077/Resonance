@@ -35,7 +35,7 @@ fn release(battle: &mut Battle, order: Release, before: impl FnOnce(&mut Actor))
     storage.assert_spent(order.item, 1);
     observe!(format_args!("cure {order:?}");
         battle.actors[order.target].vitals() => vitals;
-        battle.ledger.items[order.user.index()] => 1;
+        battle.ledger.achievements[order.user].items => 1;
         battle.item_cooldown() => 120;
         battle.pending_item().is_none();
     );
@@ -59,7 +59,7 @@ scenarios! {
             let hp = b.actors[PARTNER].hp;
             storage.advance(b, 300);
             storage.assert_spent(item, 1);
-        } => [b.actors[PARTNER].hp => hp, b.ledger.items[0] => 1, !b.is_diagnostic()];
+        } => [b.actors[PARTNER].hp => hp, b.ledger.achievements[0].items => 1, !b.is_diagnostic()];
     }
     cures_require_mutable_ailments_and_a_present_living_party_target(b = battle()) {
         {
@@ -95,8 +95,7 @@ scenarios! {
             let mut storage = stage(b, request(item, 1), 2);
             let target = &mut b.actors[PARTNER];
             if dead {
-                target.availability = Dead;
-                target.hp = 0;
+                target.mark_dead();
             } else {
                 target.conditions = layers(EMPTY, stone, stone);
             }
@@ -107,7 +106,7 @@ scenarios! {
             storage.assert_cancelled(b, item, 2);
             assert_cue!(not frame.cues, Cue::ItemReleased { .. } | Cue::ItemNotice { .. });
         } => [b.actors[PARTNER].conditions.base() => base, b.ledger.grade() => grade,
-              !b.ledger.party_item_effect_used, b.item_cooldown() => 0,
+              b.ledger.items() => [0; 3], b.item_cooldown() => 0,
               b.random_state() => random, !b.is_diagnostic()];
         { storage.advance(b, 3); } => [storage.acquisitions => 0];
     }
@@ -158,6 +157,6 @@ scenarios! {
         {
             storage.advance(b, 12);
             storage.assert_spent(item, 1);
-        } => [b.actor_command_ready(target), b.ledger.items[user.index()] => 1, !b.is_diagnostic()];
+        } => [b.actor_command_ready(target), b.ledger.achievements[user].items => 1, !b.is_diagnostic()];
     }
 }

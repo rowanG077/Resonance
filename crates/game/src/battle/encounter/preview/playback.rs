@@ -3,16 +3,13 @@
 //! without access to the encounter, inventory, sound mixer or save data.
 use super::{ARTE_HEIGHT, Arte, ArteFrame, Common, action::PreparedAction};
 use crate::battle::{contact_audio::ContactAudio, feedback::CastingFeedback};
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 use resonance_battle::{
-    ActionDefinition, ActionDefinitions, ActionExecution, ActionRequest, Actor, ActorId,
-    ActorSetup, AttackEvent, Battle, BattleClock, BattleFrame, Collider, Control, Cue, Effects,
-    EquipmentAttributes, ModelDefinition, Models, OverLimit, PreparedBattle, PreparedSpell,
-    PreparedTechnique, RegalArteFamily, Side, Sound, TechniqueId, TechniqueTarget,
+    ActionDefinition, ActionRequest, Actor, ActorId, ActorSetup, AttackEvent, Battle, BattleClock,
+    BattleFrame, Collider, Control, Cue, Effects, EquipmentAttributes, ModelDefinition, OverLimit,
+    PreparedBattle, PreparedSpell, RegalArteFamily, Side, TechniqueId, TechniqueTarget,
     VERTICAL_FOV_DEGREES,
 };
-use resonance_content::battle_audio;
-use std::sync::Arc;
 
 const TARGET_DISTANCE: f32 = 220.;
 const CHANT_TICKS: u32 = 45;
@@ -65,23 +62,12 @@ impl Timeline {
         arte: Arte<'_>,
         prepared: PreparedAction,
         opponent: Option<(Actor, Arc<ModelDefinition>)>,
-        cancelled: &impl Fn() -> bool,
-    ) -> Result<(Self, battle_audio::Selection)> {
+        cancelled: resonance_content::library::Cancelled<'_>,
+    ) -> Result<Self> {
         let diagnostics = common.files.diagnostics();
-        let mut audio = prepared.audio;
-        let banks = prepared.resources.prepare_effects(
-            &common.effect_programs,
-            &mut |id| {
-                common
-                    .audio
-                    .collect(&mut audio, diagnostics, Sound::Cue(id))
-            },
-            diagnostics,
-        )?;
-        let effects = Effects::new(banks, None, 1, diagnostics.clone())?;
         let rule = &arte.entry.rules;
         let capabilities = rule.capabilities;
-        let mut execution = prepared.execution;
+        let mut selected = prepared.definition;
         let show_target = opponent.is_some();
         let (mut target, mut target_model) = if let Some((actor, model)) = opponent {
             (actor, Some(model))
@@ -95,7 +81,10 @@ impl Timeline {
             target.body.collider = Some(Collider::standing(30., 140.));
             (target, None)
         };
-        if let ActionExecution::Attack(attack) = &mut execution {
+        if let ActionDefinition::Attack(attack) = &mut selected {
+            let attack = Arc::make_mut(attack);
+            attack.normal = None;
+            attack.tp_cost = 0;
             // These callbacks require a learned guard or the inventory. Their
             // gesture and effect cues are separate events on the same timeline.
             attack.events.retain(|(_, event)| {
@@ -103,8 +92,9 @@ impl Timeline {
             });
         }
         let mut height = None;
-        if let ActionExecution::Casting(cast) = &mut execution {
+        if let ActionDefinition::Casting(cast) = &mut selected {
             let cast = Arc::make_mut(cast);
+            cast.tp_cost = 0;
             if capabilities.target == TechniqueTarget::Enemy {
                 height = Some(spell_height(&cast.release));
             }
@@ -160,57 +150,50 @@ impl Timeline {
         target.one_damage_per_hit = true;
         target.movement.steering.push_immovable = true;
 
-        let mut actions = ActionDefinitions::default();
-        let action = actions.insert(ActionDefinition {
-            normal: None,
-            execution,
-            tp_cost: 0,
-        });
-        let setup = ActorSetup {
-            techniques: vec![PreparedTechnique {
-                action,
-                catalogue: TechniqueId(arte.id),
-                capabilities,
-                element: rule.element,
-                player_range: [0., range],
-                ai_range: [0., range],
-            }],
-            ..Default::default()
-        };
+        let mut roster = PreparedBattle::new(
+            [(actor, Some(definition)), (target, target_model)].map(|(actor, model)| {
+                (
+                    actor,
+                    ActorSetup {
+                        model,
+                        ..Default::default()
+                    },
+                )
+            }),
+            Default::default(),
+            1,
+        )?;
+        let owner = ActorId::from_index(0)?;
+        let technique = roster.bind_technique(owner, TechniqueId(arte.id), selected)?;
+        technique.capabilities = capabilities;
+        technique.element = rule.element;
+        technique.player_range = [0., range];
+        technique.ai_range = [0., range];
         let start = ActionRequest {
-            action,
-            actor: ActorId::from_index(0)?,
+            action: technique.action,
+            actor: owner,
             target: ActorId::from_index(usize::from(
                 capabilities.target == TechniqueTarget::Enemy,
             ))?,
         };
-        let mut battle = PreparedBattle::new(
-            vec![(actor, setup), (target, ActorSetup::default())],
-            actions,
-            1,
-        )?
-        .finish()?;
-        battle.set_diagnostics(diagnostics.clone());
-        battle.set_models(Models::new(
-            battle.actors(),
-            vec![Some(definition), target_model],
-            Default::default(),
-            diagnostics.clone(),
-        )?);
+        let battle = roster.finish_with_models(diagnostics.clone())?;
         // Measure the isolated action on the loader, before its first draw.
         // This includes hit-stop, landings and summon transitions. Sprite and
         // particle simulation has no effect on the action clock.
         let mut probe = battle.clone();
         let mut duration = 0;
         while duration < MAX_LOOP_TICKS {
-            ensure!(!cancelled(), "menu preview cancelled");
+            (!cancelled()).require("menu preview cancelled")?;
             let frame = step(&mut probe, start, duration)?;
             duration += 1;
             if frame.actions.is_empty() {
                 break;
             }
         }
-        let playing = Stage { battle, effects };
+        let playing = Stage {
+            battle,
+            effects: prepared.effects,
+        };
         let timeline = Self {
             initial: Arc::new(playing.clone()),
             spell_framing,
@@ -223,7 +206,7 @@ impl Timeline {
             elapsed: 0,
             frame: BattleFrame::default(),
         };
-        Ok((timeline, audio))
+        Ok(timeline)
     }
 
     pub(super) fn sample(
@@ -291,13 +274,11 @@ fn step(battle: &mut Battle, start: ActionRequest, elapsed: u32) -> Result<Battl
         Default::default()
     };
     let mut frame = battle.step(input)?;
-    ensure!(
-        !frame
-            .cues
-            .iter()
-            .any(|cue| matches!(cue, Cue::Rejected { .. })),
-        "selected menu arte could not start"
-    );
+    (!frame
+        .cues
+        .iter()
+        .any(|cue| matches!(cue, Cue::Rejected { .. })))
+    .require("selected menu arte could not start")?;
     let clock = frame.clock;
     battle.advance_models(&mut frame, clock, clock == BattleClock::Running)?;
     Ok(frame)

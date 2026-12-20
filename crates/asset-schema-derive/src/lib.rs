@@ -359,6 +359,8 @@ mod asset;
 /// Serde annotations. For settings structs, `overrides` uses each field's
 /// value in the default struct for both missing input and output omission.
 /// Use `#[initial(value)]` to give an individual field a nonzero default.
+/// `defaults` implements Rust Default from those same field initializers,
+/// without requiring Default for unused generic parameters.
 #[proc_macro_attribute]
 pub fn asset(attr: TokenStream, input: TokenStream) -> TokenStream {
     asset::expand(attr.into(), input.into())
@@ -371,26 +373,6 @@ mod try_map;
 #[proc_macro_derive(TryMap)]
 pub fn try_map(input: TokenStream) -> TokenStream {
     try_map::expand(parse_macro_input!(input as DeriveInput))
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-mod native_abi;
-
-/// Define the retail native dispatch IDs and script-visible procedure signatures together.
-#[proc_macro_attribute]
-pub fn native_abi(attr: TokenStream, input: TokenStream) -> TokenStream {
-    parse_macro_input!(attr as syn::parse::Nothing);
-    native_abi::expand(parse_macro_input!(input as syn::ItemTrait))
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-mod known_id;
-
-#[proc_macro_derive(KnownId, attributes(resource, index_base, index_lookup))]
-pub fn known_id(input: TokenStream) -> TokenStream {
-    known_id::expand(parse_macro_input!(input as DeriveInput))
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

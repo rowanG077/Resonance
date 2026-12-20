@@ -321,7 +321,8 @@ impl Artwork {
         }
     }
 
-    fn draw_spoken_line(&self, background: &mut Batch, lettering: &mut Batch) -> Result<()> {
+    fn draw_spoken_line(&mut self) -> Result<()> {
+        let [background, lettering, ..] = &mut self.ui.results;
         let Some(line) = self.spoken_line.as_ref().filter(|line| !line.hidden) else {
             return Ok(());
         };
@@ -461,7 +462,7 @@ impl Artwork {
                     } else {
                         &captions.cooking_failed
                     };
-                    let recipe = &menu.cooking_text()?.recipe(recipe)?.name;
+                    let recipe = &menu.recipe_text(recipe)?.name;
                     (
                         Heading::Cook { success: *success },
                         pattern.replace("%s", recipe),
@@ -535,12 +536,12 @@ impl Artwork {
             state.advance(elapsed);
         }
     }
-    fn draw_results(&mut self, fraction: f32) -> Result<[Batch; 5]> {
-        let mut batches = self.ui.results.each_mut().map(HudLayer::begin);
-        let [bars, dialogue, lettering, prompt, shine] = &mut batches;
-        self.draw_spoken_line(bars, dialogue)?;
+    fn draw_results(&mut self, fraction: f32) -> Result<()> {
+        layers::clear(&mut self.ui.results);
+        self.draw_spoken_line()?;
+        let [bars, dialogue, lettering, button, shine] = &mut self.ui.results;
         let Some(state) = &self.results else {
-            return Ok(batches);
+            return Ok(());
         };
         stats::draw(
             state,
@@ -580,8 +581,13 @@ impl Artwork {
             }
         }
         if state.model.cook_prompt.is_some() {
-            let uv = self.prompt(StandardAction::Alternate, false);
-            prompt.quad([512., 420., 536., 444.], uv, [1.; 4]);
+            let uv = prompt(
+                &self.windows,
+                &self.settings.keymap,
+                StandardAction::Alternate,
+                false,
+            );
+            button.quad([512., 420., 536., 444.], uv, [1.; 4]);
             text::fit(
                 dialogue,
                 &self.font,
@@ -590,11 +596,11 @@ impl Artwork {
                 [128, 128, 128, 255],
             )?;
         }
-        Ok(batches)
+        Ok(())
     }
     pub(super) fn render_results(&mut self, fraction: f32, commands: &mut Commands) -> Result<()> {
         let result = (|| {
-            let batches = self.draw_results(fraction)?;
+            self.draw_results(fraction)?;
             if let Some(state) = &self.results {
                 self.windows.render_battle_results_panel(
                     state
@@ -604,14 +610,12 @@ impl Artwork {
                     commands,
                 )?;
             }
-            layers::upload(&mut self.ui.results, batches, commands)
+            Ok(())
         })();
         if result.is_err() {
             self.results = None;
             self.windows.clear_page(commands);
-            for layer in &mut self.ui.results {
-                layer.show(false, commands);
-            }
+            layers::clear(&mut self.ui.results);
         }
         result
     }
@@ -782,7 +786,7 @@ mod tests {
     fn result_pages_fit_literal_names_and_cooking_and_failed_displays_can_finish() -> Result<()> {
         use resonance_content::diagnostics::Diagnostics;
         use resonance_game::battle::rewards::MaximumVital;
-        let (mut hud, materials, _app) = test_artwork()?;
+        let (mut hud, _app) = test_artwork()?;
         let namespace = hud.session.namespace.clone();
         use Character::{Genis, Kratos, Lloyd, Raine, Regal};
         let [lloyd, regal, genis, raine, kratos]: [CharacterKey; 5] =
@@ -849,16 +853,17 @@ mod tests {
         assert_eq!(rows.len(), 7);
         assert!(rows[0].overflow);
         assert!(!hud.results_on_last_page());
-        let default_prompts = hud.draw_results(0.)?;
-        assert_eq!(default_prompts[3].len(), 1);
+        hud.draw_results(0.)?;
+        let original = hud.ui.results[3].uv();
+        assert_eq!(hud.ui.results[3].len(), 1);
         use resonance_content::input::{PhysicalInput::*, StandardAction::Alternate};
         for input in [Key("F11".into()), Button("RightTrigger2".into())] {
             hud.settings.keymap.assign(Alternate, input);
         }
-        let remapped_prompts = hud.draw_results(0.)?;
+        hud.draw_results(0.)?;
         assert_ne!(
-            default_prompts[3].uv(),
-            remapped_prompts[3].uv(),
+            original,
+            hud.ui.results[3].uv(),
             "Cook must follow the configured input"
         );
         let mut two_items = model.clone();
@@ -910,7 +915,8 @@ mod tests {
         hud.synchronize_results(&model, &diagnostics)?;
         for page in 0..hud.results.as_ref().unwrap().pages() {
             hud.results.as_mut().unwrap().page = page;
-            let draw = hud.draw_results(0.)?;
+            hud.draw_results(0.)?;
+            let draw = &hud.ui.results;
             assert!(draw[..3].iter().all(|b| !b.is_empty()));
             assert!(
                 draw[2]
@@ -919,7 +925,10 @@ mod tests {
                     .all(|uv| !(uv[0] >= 384. && uv[0] < 512. && uv[1] >= 64. && uv[1] < 128.)),
                 "no native face-button UVs in result font batch"
             );
-            fixtures::assert_bounds(&draw[1..3], [-320., -240., 320., 240.]);
+            fixtures::assert_bounds(
+                draw[1..3].iter().map(|layer| &layer.batch),
+                [-320., -240., 320., 240.],
+            );
         }
         let mut haul = model.clone();
         haul.rewards.items = (1..=37)
@@ -946,7 +955,6 @@ mod tests {
         observe!(hud.results_on_last_page(), hud.results.as_ref().unwrap().page => 4);
         hud.results = None;
         let mut world = hud.prepare_world();
-        world.insert_resource(materials);
 
         for paranoid in [false, true] {
             let diagnostics = Diagnostics::new(paranoid);
@@ -973,10 +981,10 @@ mod tests {
                 diagnostics.attempt("battle HUD", rendered).is_err() => paranoid,
                 hud.results.is_none() && hud.results_on_last_page(),
             );
-            assert!(hud.ui.results.iter().all(|layer| {
-                world.get::<Visibility>(layer.rendered.as_ref().unwrap().entity)
-                    == Some(&Visibility::Hidden)
-            }));
+            hud.publish(&mut world.commands())?;
+            world.flush();
+            assert!(hud.ui.results.iter().all(|layer| layer.is_empty()));
+            assert!(hud.canvas.as_ref().unwrap().data.draws().is_empty());
             std::sync::Arc::make_mut(&mut hud.font)
                 .glyphs
                 .insert('C', glyph);

@@ -1,7 +1,7 @@
 //! The schema records media fields during admission, so patches keep their
 //! usual string semantics. File-only fields use readers without selectors.
 use super::Binding;
-use anyhow::Result;
+use crate::prelude::*;
 pub(crate) use resonance_audio::package::RecordingReference as Recording;
 use symphonia_script::schema::{AssetSchema, Graph, Shape, TypeId};
 
@@ -16,7 +16,7 @@ macro_rules! media_fields {
                 fn register(graph: &mut Graph) -> TypeId {
                     graph.declare::<Self>(|graph| Shape::StringReference {
                         string: graph.register::<String>(),
-                        family: concat!("media:", $family).into(),
+                        family: concat!("media:", $family),
                     })
                 }
             }
@@ -78,16 +78,18 @@ pub(crate) fn check(kind: &str, name: &str, entry: Option<&Binding>) -> Result<R
         (role, Some(ext)) => (role, ext),
     };
     let actual = entry.map_or_else(|| super::extension(name), Binding::extension);
-    requirements!("expected {expected} {kind} for {name}, found extension {actual:?}" =>
-        actual == expected
-    );
+    (actual == expected).require_with(|| {
+        format!("expected {expected} {kind} for {name}, found extension {actual:?}")
+    })?;
     if let Some(entry) = entry {
-        requirements! {
-            "expected a whole texture for {name}, found a sprite region in {}", entry.source =>
-                role != Texture || entry.region().is_none();
-            "expected a recording for {name}, found a silence clock" =>
-                role != Recording || entry.silence().is_none();
-        }
+        (role != Texture || entry.region().is_none()).require_with(|| {
+            format!(
+                "expected a whole texture for {name}, found a sprite region in {}",
+                entry.source
+            )
+        })?;
+        (role != Recording || entry.silence().is_none())
+            .require_with(|| format!("expected a recording for {name}, found a silence clock"))?;
     }
     Ok(role)
 }

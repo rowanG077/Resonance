@@ -1,18 +1,41 @@
 //! Cooked asset contracts shared by the importer and game.
 
+/// Common inputs to document admission and capture. Keep family definitions local.
+mod prelude {
+    pub(crate) use crate::{
+        Required,
+        diagnostics::Diagnostics,
+        library::{Library, Snapshot},
+        preparation::{ASSET_LIMIT, JSON_LIMIT},
+        resources::{Catalogue, Resource},
+    };
+    pub(crate) use anyhow::{Context as _, Result};
+    pub(crate) use serde::{Deserialize, Serialize};
+    pub(crate) use std::{
+        collections::{BTreeMap, BTreeSet},
+        sync::Arc,
+    };
+}
+
 // Gameplay cases use the same staged assertions in unit and integration builds.
 #[cfg(any(test, feature = "test-support"))]
 mod scenarios;
 #[cfg(any(test, feature = "test-support"))]
 pub use symphonia_script::observe;
 
-/// Validate named rules in order, preserving each diagnostic as the root cause.
-/// Terms short-circuit so a bounds check can guard a later indexed access.
-#[macro_export]
-macro_rules! requirements {
-    ($($label:literal $(, $arg:expr)* => $($term:expr),+);+ $(;)?) => {
-        $(::anyhow::ensure!($($term)&&+, $label $(, $arg)*);)+
-    };
+/// Return the check directly from a validator, or propagate it with `?`
+/// before using a validated index, offset or binding.
+pub trait Required {
+    fn require(self, reason: &'static str) -> anyhow::Result<()>;
+    fn require_with(self, reason: impl FnOnce() -> String) -> anyhow::Result<()>;
+}
+impl Required for bool {
+    fn require(self, reason: &'static str) -> anyhow::Result<()> {
+        self.then_some(()).context(reason)
+    }
+    fn require_with(self, reason: impl FnOnce() -> String) -> anyhow::Result<()> {
+        self.then_some(()).with_context(reason)
+    }
 }
 
 // Keep table order and the list used for validation, iteration and lookups
@@ -186,13 +209,17 @@ fn contains_rect([width, height]: [u32; 2], [x, y, w, h]: [u32; 4]) -> bool {
         && y.checked_add(h).is_some_and(|bottom| bottom <= height)
 }
 
-/// One component of a SymphoniaScript module or entry name.
-fn script_identifier(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    bytes
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
-        && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+use symphonia_script::authored::identifier as script_identifier;
+
+/// Field tasks, landmark handlers and model functions use qualified names.
+pub fn script_module(name: &str) -> anyhow::Result<&str> {
+    Ok(script_function(name)?.0)
+}
+
+fn script_function(name: &str) -> anyhow::Result<(&str, &str)> {
+    name.rsplit_once("::")
+        .filter(|_| name.split("::").all(script_identifier))
+        .ok_or_else(|| anyhow::anyhow!("expected a qualified script name, got {name:?}"))
 }
 
 pub type TitleAssets = Vec<startup::Artwork>;
@@ -217,23 +244,13 @@ pub struct ScenePart {
         deserialize_with = "SceneClip::bindings"
     )]
     pub clips: Vec<SceneClip>,
-    /// Validated curves captured with this prepared scene; never serialized.
     #[serde(skip)]
-    pub prepared_motions: Option<Arc<PreparedMotions>>,
-    #[serde(skip)]
-    pub prepared_geometry: Option<Arc<field::attachments::Geometry>>,
+    pub geometry: Arc<Geometry>,
     /// Play the field's default clip from scene entry, independently of actors.
     pub autoplay: bool,
     /// Begin each field pose at rest, then overlay the active clips in slot order.
     pub reset_pose: bool,
     pub texture_animations: Vec<TextureAnimation>,
-    /// Prepared from the mesh's indexed nodes; the GLB owns joint names.
-    #[serde(skip)]
-    pub bone_names: Vec<String>,
-    /// Prepared from each mesh node's nearest indexed GLB ancestor. A node
-    /// toggle hides its attached geometry without hiding skeletal children.
-    #[serde(skip)]
-    pub material_nodes: Vec<Vec<u16>>,
     /// Color for untextured draws in this layer's inverted outline hull.
     pub outline_color: Option<[u8; 4]>,
     #[serde(
@@ -243,51 +260,12 @@ pub struct ScenePart {
     pub secondary_motion: secondary_motion::Definition,
 }
 
+pub use animation::Geometry;
+
 /// A preparation owns parsed GLBs for as long as it needs to bind their clips.
 /// A new capture of the same path can contain different bytes.
-pub type MotionSources = std::collections::BTreeMap<media::StorageKey, MotionSource>;
+pub type MotionSources = std::collections::BTreeMap<media::StorageKey, animation::Bank>;
 
-pub struct MotionSource {
-    bytes: Arc<[u8]>,
-    pub bank: animation::Bank,
-    clips: std::collections::BTreeMap<Option<String>, Arc<animation::NamedMotion>>,
-}
-
-impl MotionSource {
-    pub fn capture<'a>(
-        sources: &'a mut MotionSources,
-        reference: &animation::MotionRef,
-        bytes: &Arc<[u8]>,
-    ) -> Result<&'a mut Self> {
-        let file = &reference.source;
-        if !sources
-            .get(file)
-            .is_some_and(|source| same_bytes(&source.bytes, bytes))
-        {
-            sources.insert(
-                file.clone(),
-                Self {
-                    bytes: bytes.clone(),
-                    bank: animation::Bank::parse(bytes)?,
-                    clips: Default::default(),
-                },
-            );
-        }
-        Ok(sources.get_mut(file).unwrap())
-    }
-
-    pub fn named(
-        &mut self,
-        reference: &animation::MotionRef,
-    ) -> Result<Arc<animation::NamedMotion>> {
-        if let Some(clip) = self.clips.get(&reference.clip) {
-            return Ok(clip.clone());
-        }
-        let clip = Arc::new(self.bank.named(reference.clip.as_deref())?);
-        self.clips.insert(reference.clip.clone(), clip.clone());
-        Ok(clip)
-    }
-}
 /// Public names stay on SceneClip for gameplay bindings. The selected clip
 /// and GLB together identify the input to a prepared motion.
 #[derive(Debug, Clone)]
@@ -298,18 +276,37 @@ pub(crate) struct MotionInput {
     source: Option<Arc<animation::NamedMotion>>,
 }
 
-type BoundMotion = (Arc<MotionInput>, Arc<animation::Motion>);
-
+/// A bound curve travels with its clip when a model's bindings are edited or
+/// reordered. Only the inputs that affect the pose invalidate it.
 #[derive(Debug)]
-pub struct PreparedMotions {
-    bones: Vec<String>,
-    clips: Vec<Option<(SceneClip, BoundMotion)>>,
+pub struct PreparedCurve {
+    input: Option<Arc<MotionInput>>,
+    motion: Arc<animation::Motion>,
+    name: String,
+    joints: JointMap,
+    geometry: Arc<Geometry>,
 }
 
 /// Captured inputs are the same by identity or, after a fresh read, by content.
 /// Every prepared-value cache validates reuse against its source this way.
 pub fn same_bytes(a: &Arc<[u8]>, b: &Arc<[u8]>) -> bool {
     Arc::ptr_eq(a, b) || a == b
+}
+
+// The GLB owns its indexed node tables. A descriptor clone shares those
+// tables and the bind pose until a caller edits the geometry.
+impl std::ops::Deref for ScenePart {
+    type Target = Geometry;
+
+    fn deref(&self) -> &Self::Target {
+        &self.geometry
+    }
+}
+
+impl std::ops::DerefMut for ScenePart {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.geometry)
+    }
 }
 
 impl ScenePart {
@@ -320,31 +317,34 @@ impl ScenePart {
             .map(String::as_str)
     }
 
-    // A prepared curve belongs to both its authored request and this bone
-    // order. Check the skeleton once for a bulk binding or render snapshot.
-    fn retained_clips(&self) -> impl ExactSizeIterator<Item = Option<&BoundMotion>> {
-        let prepared = self
-            .prepared_motions
-            .as_ref()
-            .filter(|prepared| prepared.bones == self.bone_names);
-        self.clips.iter().enumerate().map(move |(index, clip)| {
-            let (request, bound) = prepared?.clips.get(index)?.as_ref()?;
-            (request == clip).then_some(bound)
-        })
+    fn curve(&self, index: usize) -> Option<&PreparedCurve> {
+        let clip = self.clips.get(index)?;
+        let curve = clip.prepared.as_deref()?;
+        (curve.name == clip.motion
+            && curve.joints == clip.joints
+            && (Arc::ptr_eq(&curve.geometry, &self.geometry)
+                || curve.geometry.bone_names == self.bone_names))
+            .then_some(curve)
     }
 
-    pub(crate) fn retained_motion(&self, index: usize) -> Option<&BoundMotion> {
-        self.retained_clips().nth(index).flatten()
+    pub fn motion(&self, index: usize) -> Option<&Arc<animation::Motion>> {
+        Some(&self.curve(index)?.motion)
     }
 
-    pub(crate) fn prepared_motion(
-        &self,
-        index: usize,
-        input: &MotionInput,
-    ) -> Option<Arc<animation::Motion>> {
-        let (captured, motion) = self.retained_motion(index)?;
+    pub fn has_motions(&self) -> bool {
+        (0..self.clips.len()).all(|index| self.curve(index).is_some())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_motion(&mut self, index: usize, motion: Arc<animation::Motion>) {
+        self.clips[index].retain(self.geometry.clone(), None, motion);
+    }
+
+    fn prepared_motion(&self, index: usize, input: &MotionInput) -> Option<Arc<animation::Motion>> {
+        let curve = self.curve(index)?;
+        let captured = curve.input.as_ref()?;
         (captured.reference == input.reference && same_bytes(&captured.bytes, &input.bytes))
-            .then(|| motion.clone())
+            .then(|| curve.motion.clone())
     }
 
     pub fn matches_skeleton(&self, skeleton: &animation::Skeleton) -> bool {
@@ -370,13 +370,6 @@ impl ScenePart {
         Ok(Arc::new(clip.decode_for_skeleton(&input, skeleton)?))
     }
 
-    /// Rendering consumes the exact snapshot prepared with this descriptor.
-    pub fn prepared_motion_snapshot(&self) -> Option<Vec<Arc<animation::Motion>>> {
-        self.retained_clips()
-            .map(|clip| Some(clip?.1.clone()))
-            .collect()
-    }
-
     /// Bind required motions once for both gameplay timing and rendering.
     pub(crate) fn prepare_motions(
         &mut self,
@@ -384,50 +377,15 @@ impl ScenePart {
         context: &str,
     ) -> Result<()> {
         let mut sources = MotionSources::new();
-        let mut motions = Vec::with_capacity(self.clips.len());
-        for clip in &self.clips {
-            let bound = clip
-                .capture(&mut read)
-                .and_then(|input| clip.bind_captured(input, &self.bone_names, &mut sources))
+        for clip in &mut self.clips {
+            clip.prepare(&self.geometry, &mut read, &mut sources)
                 .with_context(|| format!("{context} {}", clip.motion))?;
-            motions.push(Some(bound));
         }
-        self.retain_motions(motions);
         Ok(())
     }
 
-    /// Every supplied curve has been validated against this part's bone names.
-    pub(crate) fn retain_motions(&mut self, motions: Vec<Option<BoundMotion>>) {
-        assert_eq!(motions.len(), self.clips.len());
-        if motions.is_empty() {
-            self.prepared_motions = None;
-            return;
-        }
-        self.prepared_motions = Some(Arc::new(PreparedMotions {
-            bones: self.bone_names.clone(),
-            clips: self
-                .clips
-                .iter_mut()
-                .zip(motions)
-                .map(|(clip, data)| {
-                    data.map(|bound| {
-                        clip.duration_seconds = bound.1.duration_frames / animation::FRAME_HZ;
-                        (clip.clone(), bound)
-                    })
-                })
-                .collect(),
-        }));
-    }
-
-    pub(crate) fn prepare_geometry(&mut self, geometry: Arc<field::attachments::Geometry>) {
-        self.bone_names = geometry.bone_names.clone();
-        self.material_nodes = geometry.material_nodes.clone();
-        self.prepared_geometry = Some(geometry);
-    }
-
-    pub fn prepare_bones(&mut self, mesh: &[u8]) -> Result<()> {
-        self.prepared_geometry = None;
-        (self.bone_names, self.material_nodes) = animation::scene_nodes_from_glb(mesh)?;
+    pub fn prepare_bones(&mut self, mesh: Arc<[u8]>) -> Result<()> {
+        self.geometry = Arc::new(Geometry::decode(mesh)?);
         Ok(())
     }
 
@@ -492,11 +450,7 @@ impl<Texture> TextureAnimation<Texture> {
         self.interpolation == TextureInterpolation::Scroll
     }
     pub fn validate(&self) -> Result<()> {
-        anyhow::ensure!(
-            self.loop_start < self.sequence.ticks(),
-            "invalid texture animation"
-        );
-        Ok(())
+        (self.loop_start < self.sequence.ticks()).require("invalid texture animation")
     }
 
     /// Requires an animation checked with `Self::validate`.
@@ -516,7 +470,7 @@ impl<Texture> TextureAnimation<Texture> {
 /// Joint maps are immutable across aliases; editors copy only when changing one.
 pub type JointMap = Arc<std::collections::BTreeMap<String, Option<String>>>;
 
-#[symphonia_script::asset(strict, sparse, Default, PartialEq)]
+#[symphonia_script::asset(strict, sparse, Default)]
 pub struct SceneClip {
     /// Shared authored curves, independent of the geometry and scene instance.
     #[required]
@@ -533,8 +487,51 @@ pub struct SceneClip {
     pub animation_resource: Option<u32>,
     /// Named hair/cloth chains that use their pose-attraction setting for this clip.
     pub pose_chains: Vec<String>,
+    #[serde(skip)]
+    pub prepared: Option<Arc<PreparedCurve>>,
 }
+
+impl PartialEq for SceneClip {
+    fn eq(&self, other: &Self) -> bool {
+        self.motion == other.motion
+            && self.joints == other.joints
+            && self.resource_slot == other.resource_slot
+            && self.duration_seconds == other.duration_seconds
+            && self.animation_resource == other.animation_resource
+            && self.pose_chains == other.pose_chains
+    }
+}
+
 impl SceneClip {
+    fn retain(
+        &mut self,
+        geometry: Arc<Geometry>,
+        input: Option<Arc<MotionInput>>,
+        motion: Arc<animation::Motion>,
+    ) {
+        self.duration_seconds = motion.duration_frames / animation::FRAME_HZ;
+        self.prepared = Some(Arc::new(PreparedCurve {
+            name: self.motion.clone(),
+            joints: self.joints.clone(),
+            input,
+            motion,
+            geometry,
+        }));
+    }
+
+    fn prepare(
+        &mut self,
+        geometry: &Arc<Geometry>,
+        read: impl media::Reader,
+        sources: &mut MotionSources,
+    ) -> Result<()> {
+        self.prepared = None;
+        let input = self.capture(read)?;
+        let motion = self.bind_captured(&input, geometry, sources)?;
+        self.retain(geometry.clone(), Some(input), motion);
+        Ok(())
+    }
+
     /// One row addresses one slot. Keep declaration order for autoplay and
     /// first-match lookups. Equal joint maps share storage until edited.
     fn bindings<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<Self>, D::Error> {
@@ -573,14 +570,13 @@ impl SceneClip {
 
     pub(crate) fn bind_captured(
         &self,
-        input: Arc<MotionInput>,
-        bones: &[String],
+        input: &MotionInput,
+        geometry: &Arc<Geometry>,
         sources: &mut MotionSources,
-    ) -> Result<BoundMotion> {
-        let motion = MotionSource::capture(sources, &input.reference, &input.bytes)?
-            .named(&input.reference)?
-            .bind_shared(bones, &self.joints)?;
-        Ok((input, motion))
+    ) -> Result<Arc<animation::Motion>> {
+        animation::Bank::capture(sources, &input.reference, &input.bytes)?
+            .named(input.reference.clip.as_deref())?
+            .bind_shared(geometry, &self.joints)
     }
 
     pub fn read_for_skeleton(

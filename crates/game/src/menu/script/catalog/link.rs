@@ -1,132 +1,28 @@
-//! Validate field callers and their bindings against the installed scripts.
-use super::{Catalog, Resources, ScreenResources};
-use crate::authored::{self, ScriptKind, script_kind};
-use anyhow::{Context, Result};
-use resonance_content::{
-    field::document::Definition,
-    library::Snapshot,
-    overworld::{Landmark, landmarks::LocationEvent},
-    preparation::JSON_LIMIT,
-    scenario,
-    skit::document::Definition as Skit,
-};
-use std::collections::{BTreeMap, BTreeSet};
+//! Check the screen contracts requested by a prepared event.
+use super::Catalog;
+use crate::prelude::*;
+use resonance_events::FieldScripts;
 
 impl Catalog {
     /// Gameplay already compiled the selected field and services. Link those
     /// programs to the same catalogue that will handle their menu requests.
-    pub fn check_field(
-        &self,
-        entry: Option<&authored::FieldEvent>,
-        services: &authored::FieldServices,
-    ) -> Result<()> {
-        if let Some(entry) = entry {
+    pub fn check_field(&self, scripts: &FieldScripts) -> Result<()> {
+        if let Some(entry) = &scripts.entry {
             self.check_event_links(entry.program())
                 .context("link field entry")?;
         }
-        for service in [
-            &services.treasure,
-            &services.memory_tutorial,
-            &services.memory_unlock,
-            &services.station,
+        for task in [
+            &scripts.treasure,
+            &scripts.memory_tutorial,
+            &scripts.memory_unlock,
+            &scripts.station,
         ] {
-            self.check_event_links(service.program())
+            self.check_event_links(task.program())
                 .context("link field service")?;
         }
-        for (binding, program) in &services.interactions {
-            self.check_event_links(program)
+        for (binding, task) in &scripts.interactions {
+            self.check_event_links(task.program())
                 .with_context(|| format!("link field interaction {}", binding.task))?;
-        }
-        Ok(())
-    }
-
-    /// The mod checker has no active field. Compile each event root so assets
-    /// declared by imported libraries are checked in their caller's context.
-    pub(super) fn check_field_links(
-        &self,
-        sources: &BTreeMap<String, String>,
-        snapshot: &mut Snapshot,
-    ) -> Result<()> {
-        let mut resources = ScreenResources {
-            library: self.library.as_ref().context("missing script library")?,
-            font: self.font.as_deref(),
-            spacing: super::Spacing::Font,
-        };
-        let mut programs = BTreeMap::new();
-        for (name, source) in sources {
-            // Overworld rules have their own compiler host. Landmark tasks
-            // use field declarations with restrictions checked at their entry.
-            if name == "world::rules" || script_kind(name, source)? != ScriptKind::Field {
-                continue;
-            }
-            let program = authored::prepare_program(name, sources, &mut resources)
-                .with_context(|| format!("prepare field script {name}"))?;
-            self.check_event_links(&program)
-                .with_context(|| format!("check menu links in field script {name}"))?;
-            programs.insert(name.as_str(), program);
-        }
-        let resolve = |module: &str| {
-            programs
-                .get(module)
-                .with_context(|| format!("expected field script {module}"))
-        };
-        let fields = snapshot.catalogue::<Definition>()?.clone();
-        for (key, field) in fields.iter() {
-            if let Some(entry) = &field.entry {
-                let task = format!("{}::{}", entry.module, entry.task);
-                resolve(&entry.module)
-                    .and_then(|program| {
-                        authored::check_field_entry(
-                            program,
-                            &task,
-                            &entry.arguments,
-                            |kind, path| resources.asset(kind, path),
-                        )
-                    })
-                    .with_context(|| format!("check entry {task} in {}", key.entry_path()))?;
-            }
-            // Only interaction bindings depend on the scenario's event registry.
-            if !field.interactions.is_empty() {
-                authored::FieldServices::bind_interactions(&field.interactions, |module| {
-                    resolve(module).cloned()
-                })
-                .with_context(|| format!("check interactions in {}", key.entry_path()))?;
-                scenario::capture_program(snapshot, &field.script, &|| false)
-                    .and_then(|scenario| {
-                        crate::field::PreparedProgram::check_callbacks(&scenario, field)
-                    })
-                    .with_context(|| format!("check {} for {}", field.script, key.entry_path()))?;
-            }
-        }
-        if !fields.is_empty() {
-            authored::FieldServices::bind_services(|name| resolve(name).cloned(), Vec::new())
-                .context("check built-in field services")?;
-        }
-        for (key, landmark) in snapshot.catalogue::<Landmark>()?.iter() {
-            if let Some(LocationEvent::Task { function }) = &landmark.event {
-                let (module, _) = function
-                    .rsplit_once("::")
-                    .context("missing landmark task module")?;
-                resolve(module)
-                    .and_then(|program| authored::check_landmark_task(program, function))
-                    .with_context(|| format!("check task {function} in {}", key.entry_path()))?;
-            }
-        }
-        let skits = snapshot.catalogue::<Skit>()?.clone();
-        let mut checked = BTreeSet::new();
-        for skit in skits.values() {
-            let path = skit.script.as_str();
-            if !checked.insert(path) {
-                continue;
-            }
-            let bytes = snapshot.read(path, JSON_LIMIT)?;
-            let source =
-                std::str::from_utf8(&bytes).with_context(|| format!("read skit {path}"))?;
-            if script_kind(path, source)? != ScriptKind::Scenario {
-                authored::prepare_skit(path, source, sources, &mut resources)
-                    .and_then(|program| authored::check_skit(&program))
-                    .with_context(|| format!("check skit {path}"))?;
-            }
         }
         Ok(())
     }
@@ -135,9 +31,10 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        Caller, check,
+        Caller,
         tests::{expect_error, library, prepare, rejected},
     };
+    use crate::check_library as check;
     use anyhow::Result;
     use resonance_content::{library::Library, menu_screen::Key, preparation};
 
@@ -160,21 +57,38 @@ mod tests {
         let mut files = vec![
             ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
             ("scripts/screen.sym", "script menu; pub task run() {}"),
+            // Minimal services can be overridden by the selected fixture.
+            (
+                "scripts/field/treasure.sym",
+                "script field; use game::treasure; pub task open(x: treasure::Chest) {}",
+            ),
+            (
+                "scripts/field/memory.sym",
+                "script field; use game::memory; pub task tutorial() {} pub task unlock(x: memory::Circle) {}",
+            ),
+            (
+                "scripts/field/station.sym",
+                "script field; use game::actors; pub task interact(x: actors::Actor) {}",
+            ),
         ];
+        if entries.iter().any(|(path, _)| *path == FIELD)
+            && !entries
+                .iter()
+                .any(|(path, _)| *path == "fields/inn/scenario.sym")
+        {
+            files.push((
+                "fields/inn/scenario.sym",
+                "script scenario; events { entry start; } task start() { end; }",
+            ));
+        }
         files.extend_from_slice(entries);
         library(&files)
     }
 
     fn check_field_links(files: &Library) -> Result<()> {
         let mut snapshot = files.snapshot();
-        // This fixture has no stock items, sound effects or glyph banks.
-        let mut sources = std::collections::BTreeMap::from([
-            ("field::treasure".into(), "script field; use game::treasure; pub task open(x: treasure::Chest) {}".into()),
-            ("field::memory".into(), "script field; use game::memory; pub task tutorial() {} pub task unlock(x: memory::Circle) {}".into()),
-            ("field::station".into(), "script field; use game::actors; pub task interact(x: actors::Actor) {}".into()),
-        ]);
-        sources.extend(preparation::scripts(&mut snapshot, &|| false)?);
-        prepare(files)?.check_field_links(&sources, &mut snapshot)
+        let sources = preparation::scripts(&mut snapshot)?;
+        crate::validation::check_events(&prepare(files)?, &sources, &snapshot.concurrent())
     }
 
     #[test]
@@ -189,6 +103,36 @@ mod tests {
         expect_error(
             check(&files),
             &[path, "game::ui::main_menu is unavailable in skit"],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn composed_check_follows_executable_roots_even_without_interaction_bindings() -> Result<()> {
+        let path = "fields/inn/scenario.sym";
+        let broken = "script scenario; events { entry vanished; } task hello() { end; }";
+        expect_error(
+            check(&field_library(&[(FIELD, &inn(json!({}))), (path, broken)])?),
+            &[path, "vanished"],
+        );
+        let skit = "skits/lookout/scene.sym";
+        expect_error(
+            check(&field_library(&[
+                (
+                    "skits/lookout/skit.jsonc",
+                    r#"{"script":"skits/lookout/scene.sym"}"#,
+                ),
+                (skit, broken),
+            ])?),
+            &[skit, "vanished"],
+        );
+        let rules = "scripts/world/rules.sym";
+        expect_error(
+            check(&field_library(&[(
+                rules,
+                "script field; pub fn placeholder() {}",
+            )])?),
+            &["world::rules", "refresh"],
         );
         Ok(())
     }
@@ -242,7 +186,7 @@ mod tests {
     fn checker_resolves_field_assets_and_the_declared_types_of_entry_arguments() -> Result<()> {
         let build = |script: &str, arguments| {
             let field = inn(json!({
-                "entry":{"module":"camp", "task":"arrive", "arguments":arguments}
+                "entry":{"task":"camp::arrive", "arguments":arguments}
             }));
             field_library(&menu_pack! {
                 script "camp" => &format!("script field; {script}");
@@ -277,7 +221,7 @@ mod tests {
 
     #[test]
     fn checker_validates_the_task_selected_by_each_scene() -> Result<()> {
-        let entry = inn(json!({"entry":{"module":"camp","task":"arrive"}}));
+        let entry = inn(json!({"entry":{"task":"camp::arrive"}}));
         let landmark = r#"{
             "world":"sylvarant","name":"Camp","position":[5,5],"radius":1,
             "event":{"kind":"task","function":"camp::visit"}

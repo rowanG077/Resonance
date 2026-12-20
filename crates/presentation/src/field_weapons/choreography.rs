@@ -1,10 +1,7 @@
 //! Transfer the prop's deformation, leaving equipment's own motion intact.
 use super::props::Grip;
 use super::*;
-use crate::{
-    secondary_motion::Deformation,
-    sparse_animation::affine::{Helper, Pose},
-};
+use crate::sparse_animation::affine::Pose;
 use bevy::math::Affine3A;
 use resonance_content::ScenePart;
 
@@ -94,12 +91,12 @@ fn material_bones(
 }
 
 struct Source {
-    entity: Entity,
+    entity: Joint,
     inverse: Option<Affine3A>,
     delta: Affine3A,
 }
 struct Target {
-    path: Vec<Entity>,
+    path: Vec<Joint>,
     parent: Option<usize>,
     group: Affine3A,
     source: u16,
@@ -117,7 +114,7 @@ pub(super) struct Mapping {
     targets: Vec<Target>,
     default: u16,
     ball: Option<u16>,
-    shard: Option<Entity>,
+    shard: Option<Joint>,
     pub(super) broken: bool,
 }
 
@@ -146,7 +143,7 @@ impl Mapping {
                 .and_then(|n| n.parse::<u8>().ok())
                 .filter(|n| (1..=9).contains(n));
             targets.push(Target {
-                path: ancestors.map(|i| live.nodes[i]).collect(),
+                path: ancestors.map(|i| live.node(i)).collect(),
                 parent: parent.and_then(|n| n.bone),
                 group: parent.map_or(Affine3A::IDENTITY, |n| Affine3A::from_mat4(n.suffix)),
                 source: 0,
@@ -240,160 +237,94 @@ impl Mapping {
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub(crate) fn apply<const VISIT: u8>(
-    state: State,
-    cache: Res<EquipmentCache>,
-    actors: Query<&ActorPart>,
-    attachments: crate::field_pose::AttachedActors,
-    mut roots: Query<(Entity, &mut Instance)>,
-    mut visibility: Query<&mut Visibility, Without<Instance>>,
-    mut surfaces: ResMut<Assets<TitleSurface>>,
-    mut transforms: ParamSet<(Helper, (Query<&mut Transform>, ResMut<Locals>))>,
-    mut failures: Failures,
-) {
-    let mut poses = Vec::new();
-    let mut root_scales = Vec::new();
-    {
-        let helper = transforms.p0();
-        let attached_roots = if VISIT != DRAW {
-            attachments.roots(&state.events.world, &helper, |_, _, _| {})
-        } else {
-            BTreeMap::new()
+impl Mapping {
+    pub(super) fn show(&self, actor: &resonance_events::Actor, batch: &mut Batch) {
+        batch.set_visibility(|_, draw| {
+            !self.materials[draw.slot.0]
+                .iter()
+                .any(|bone| actor.appearance.hidden_nodes.contains(bone))
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply<const VISIT: u8>(
+        &mut self,
+        entity: Entity,
+        owner: Entity,
+        layer: &equipment::Layer,
+        model: &crate::model_asset::Instance,
+        helper: &Helper,
+        projected: &mut impl FnMut(Joint) -> crate::sparse_animation::affine::Placement,
+        frame: &mut ActorFrame,
+    ) -> Result<Affine3A> {
+        if VISIT == DRAW
+            && let Some(shard) = self.shard
+        {
+            // The two parallel joints shake together until impact.
+            // Ignore sub-degree differences from quantized keys.
+            let rotation = |entity| -> Result<_> {
+                Ok(crate::sparse_animation::affine::rotation(
+                    helper.local(entity)?.global().affine(),
+                ))
+            };
+            let base = self.sources[&self.default].entity;
+            self.broken = rotation(base)?.angle_between(rotation(shard)?) > 1f32.to_radians();
+        }
+        let owner_world = projected(owner.into())?.global().affine();
+        let translation = Affine3A::from_translation(Vec3::from_array(layer.art.spec.translation));
+        for source in self.sources.values_mut() {
+            source.delta = match source.inverse {
+                Some(inverse) => projected(source.entity)?.global().affine() * inverse,
+                None => owner_world,
+            };
+        }
+        let delta = |index| self.sources[&index].delta;
+        for target in &mut self.targets {
+            let local =
+                target
+                    .path
+                    .iter()
+                    .try_fold(Affine3A::IDENTITY, |pose, &bone| -> Result<_> {
+                        Ok(frame.local(helper, bone)?.global().affine() * pose)
+                    })?;
+            let local = translation * local;
+            target.pose = delta(target.source) * local;
+            // The generic prop moves the ball separately from its handle.
+            if let (Some(ball), Some(weight)) = (self.ball, target.ball_weight) {
+                target.pose.translation = target
+                    .pose
+                    .translation
+                    .lerp((delta(ball) * local).translation, weight);
+            }
+        }
+        let world = delta(self.default) * translation;
+        let mut scale = Vec3::new(
+            world.matrix3.x_axis.length(),
+            world.matrix3.y_axis.length(),
+            world.matrix3.z_axis.length(),
+        );
+        if world.matrix3.determinant() < 0. {
+            scale.x = -scale.x;
+        }
+        let Pose::Trs(root) = helper.local(entity)? else {
+            anyhow::bail!("equipment root has no scale")
         };
-        for (entity, mut root) in &mut roots {
-            let root = &mut *root;
-            if !root.sampled {
-                continue;
-            }
-            let binding = &root.playback.binding;
-            let Ok(owner) = actors.get(root.owner) else {
-                continue;
-            };
-            if !owner.prepared {
-                continue;
-            }
-            let model = &cache.equipment[&root.item];
-            if VISIT != DRAW && !model.has_dynamics(root.layer) {
-                continue;
-            }
-            let layer = &model.layers[root.layer];
-            let Some(map) = root.choreography.as_mut() else {
-                continue;
-            };
-            let result = (|| -> Result<()> {
-                if VISIT == DRAW
-                    && let Some(shard) = map.shard
-                {
-                    // The two parallel joints shake together until impact.
-                    // Ignore sub-degree differences from quantized keys.
-                    let rotation = |entity| -> Result<_> {
-                        Ok(crate::sparse_animation::affine::rotation(
-                            helper.local(entity)?.global().affine(),
-                        ))
-                    };
-                    let base = map.sources[&map.default].entity;
-                    map.broken =
-                        rotation(base)?.angle_between(rotation(shard)?) > 1f32.to_radians();
-                }
-                let owner_world = helper
-                    .global_with(root.owner, &attached_roots, None)?
-                    .affine();
-                let translation =
-                    Affine3A::from_translation(Vec3::from_array(layer.art.spec.translation));
-                for source in map.sources.values_mut() {
-                    source.delta = match source.inverse {
-                        Some(inverse) => {
-                            helper
-                                .global_with(source.entity, &attached_roots, None)?
-                                .affine()
-                                * inverse
-                        }
-                        None => owner_world,
-                    };
-                }
-                let delta = |index| map.sources[&index].delta;
-                for target in &mut map.targets {
-                    let local = target.path.iter().try_fold(
-                        Affine3A::IDENTITY,
-                        |pose, &bone| -> Result<_> {
-                            Ok(helper.local(bone)?.global().affine() * pose)
-                        },
-                    )?;
-                    let local = translation * local;
-                    target.pose = delta(target.source) * local;
-                    // The generic prop moves the ball separately from its handle.
-                    if let (Some(ball), Some(weight)) = (map.ball, target.ball_weight) {
-                        target.pose.translation = target
-                            .pose
-                            .translation
-                            .lerp((delta(ball) * local).translation, weight);
-                    }
-                }
-                let world = delta(map.default) * translation;
-                if VISIT == DRAW {
-                    root.winding.apply(
-                        &mut surfaces,
-                        &root.materials,
-                        &layer.art.spec,
-                        world,
-                        false,
-                    );
-                }
-                let mut scale = Vec3::new(
-                    world.matrix3.x_axis.length(),
-                    world.matrix3.y_axis.length(),
-                    world.matrix3.z_axis.length(),
-                );
-                if world.matrix3.determinant() < 0. {
-                    scale.x = -scale.x;
-                }
-                root_scales.push((entity, scale));
-                poses.push((entity, Deformation::World(world.into())));
-                for (target, &(bone, _)) in map.targets.iter().zip(&binding.0) {
-                    let parent =
-                        target.parent.map_or(world, |p| map.targets[p].pose) * target.group;
-                    let world = target.pose;
-                    poses.push((
-                        bone,
-                        if parent.matrix3.determinant().abs() > 1e-8 {
-                            Deformation::Local(Pose::Affine(parent.inverse() * world))
-                        } else {
-                            Deformation::World(world.into())
-                        },
-                    ));
-                }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                failures.skip("field weapon choreography", error);
-                continue;
-            }
-            root.prepared = true;
-            if VISIT == DRAW
-                && let Some(actor) = state.events.world.field_model_actor(root.actor)
-            {
-                for draw in &root.geometry {
-                    let hidden = map.materials[draw.slot]
-                        .iter()
-                        .any(|bone| actor.appearance.hidden_nodes.contains(bone));
-                    if let Ok(mut visible) = visibility.get_mut(draw.entity) {
-                        *visible = crate::field_view::visibility(!hidden);
-                    }
-                }
+        let mut base = Cell::new(root.with_scale(scale));
+        base.world = Some(world.into());
+        frame.rows.insert(entity.into(), base);
+        for (target, (bone, _)) in self.targets.iter().zip(model.bones()) {
+            let parent = target.parent.map_or(world, |p| self.targets[p].pose) * target.group;
+            let row = frame
+                .rows
+                .get_mut(&bone)
+                .context("missing equipment pose")?;
+            if parent.matrix3.determinant().abs() > 1e-8 {
+                row.pose = Pose::Affine(parent.inverse() * target.pose);
+            } else {
+                row.set_world(target.pose.into());
             }
         }
-    }
-    let (mut nodes, mut affine) = transforms.p1();
-    for (entity, scale) in root_scales {
-        if let Ok(mut transform) = nodes.get_mut(entity) {
-            transform.scale = scale;
-        }
-    }
-    for (entity, pose) in poses {
-        if let Ok(mut transform) = nodes.get_mut(entity) {
-            pose.apply(entity, &mut transform, &mut affine);
-        }
+        Ok(world)
     }
 }
 

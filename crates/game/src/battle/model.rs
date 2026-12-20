@@ -1,17 +1,9 @@
 //! Prepare immutable battle artwork for scene-owned playback.
 #[cfg(test)]
 mod body_tests;
-use anyhow::{Context, Result, ensure};
-use resonance_battle::{Actor, ModelDefinition, Playback, Side};
-use resonance_content::{
-    ScenePart,
-    animation::{Motion, Skeleton},
-    battle_model,
-    diagnostics::Diagnostics,
-    media::Reader,
-    prepared::Files,
-};
-use std::{collections::BTreeMap, sync::Arc};
+use crate::prelude::*;
+use resonance_battle::{ModelDefinition, Playback, Side};
+use resonance_content::{ScenePart, animation::Skeleton, battle_model, media::Reader};
 mod effects;
 pub(crate) use effects::{EffectCache, EffectModels};
 #[cfg(test)]
@@ -25,24 +17,6 @@ pub enum ModelSource {
     Weapon(u16),
     /// Independent models and textures owned by a stored spell scene.
     Scene(u16),
-}
-
-/// Prepared presentation ID, entry playback and controller root-axis policy.
-#[derive(Debug, Clone)]
-pub struct ModelSetup {
-    pub resource: resonance_battle::ResourceId,
-    pub initial: Playback,
-    pub suppress_root_translation: [bool; 3],
-}
-
-impl ModelSetup {
-    pub(super) fn new(resource: resonance_battle::ResourceId, initial: Playback) -> Self {
-        Self {
-            resource,
-            initial,
-            suppress_root_translation: [false; 3],
-        }
-    }
 }
 
 pub(super) fn looping(clip: u16, rate: f32) -> Playback {
@@ -115,11 +89,8 @@ pub(super) fn action_pose_or_hold(
     empty: bool,
 ) -> Result<Option<resonance_battle::AttackPose>> {
     if empty {
-        ensure!(
-            !model.motions.contains_key(&pose.clip),
-            "motion {} is both present and authored empty",
-            pose.clip
-        );
+        (!model.motions.contains_key(&pose.clip))
+            .require_with(|| format!("motion {} is both present and authored empty", pose.clip))?;
         return Ok(None);
     }
     model
@@ -128,20 +99,7 @@ pub(super) fn action_pose_or_hold(
         .with_context(|| format!("invalid action motion {}", pose.clip))
 }
 
-/// Clip keys are local to the model that owns them.
-pub type Motions = BTreeMap<u16, Arc<Motion>>;
-
-pub(super) fn party_motions(
-    files: &Files,
-    source: &battle_model::Party,
-    missing: &'static str,
-) -> Result<Motions> {
-    motions(
-        files,
-        source.parts.first().context(missing)?,
-        &source.body.skeleton,
-    )
-}
+pub use resonance_battle::Motions;
 
 /// Admit clips independently; the initial pose is required when the model is constructed.
 pub(super) fn motions(files: &Files, scene: &ScenePart, skeleton: &Skeleton) -> Result<Motions> {
@@ -171,43 +129,37 @@ pub(super) fn read_motions(
         } else {
             decoded?
         };
-        ensure!(
-            motions.insert(slot, motion).is_none(),
-            "duplicate {kind} motion slot"
-        );
+        motions
+            .insert(slot, motion)
+            .is_none()
+            .require_with(|| format!("duplicate {kind} motion slot"))?;
     }
     Ok(motions)
 }
 
-pub(super) fn validate_aerial_guard(motions: &Motions, clip: u16) -> Result<()> {
-    let motion = motions
-        .get(&clip)
-        .with_context(|| format!("missing aerial guard motion {clip}"))?;
-    ensure!(
-        Playback::valid_duration(motion.duration_frames),
-        "invalid duration for aerial guard motion {clip}"
-    );
-    Ok(())
-}
-
-/// Prepare artwork against an immutable actor; gameplay traits are already installed.
+/// Enemy variants can adjust the model scale independently of the profile.
+/// Only a scripted story body has no combat motion bank.
 pub(super) fn body(
     files: &Files,
     rig: &battle_model::Rig,
     scene: &ScenePart,
     profile: &resonance_content::battle_profile::ProfileBody,
-    motions: Motions,
-    actor: &Actor,
-    setup: ModelSetup,
+    motions: Option<Motions>,
+    (side, scale): (Side, f32),
+    (resource, initial): (resonance_battle::ResourceId, Playback),
 ) -> Result<ModelDefinition> {
     rig.skeleton.validate()?;
-    ensure!(
-        scene.matches_skeleton(&rig.skeleton),
-        "battle body bindings differ from the shared model"
-    );
-    if let Some(id) = profile.aerial_guard_motion {
-        validate_aerial_guard(&motions, id)?;
-    }
+    scene
+        .matches_skeleton(&rig.skeleton)
+        .require("battle body bindings differ from the shared model")?;
+    let base = ModelDefinition::body(
+        resource,
+        rig.skeleton.clone(),
+        initial,
+        profile,
+        side,
+        motions,
+    )?;
     let blinks = files
         .diagnostics()
         .attempt("battle blink", profile.blinks())?
@@ -220,34 +172,19 @@ pub(super) fn body(
             .with_context(|| format!("missing sole joint {name:?}"))?;
         sole_points.extend(points.iter().map(|&point| (bone, point)));
     }
-    let spheres = |prefixes| {
-        marker_spheres(
-            &rig.skeleton,
-            &profile.marker_radii,
-            actor.body.scale,
-            prefixes,
-        )
-    };
+    let spheres = |prefixes| marker_spheres(&rig.skeleton, &profile.marker_radii, scale, prefixes);
     let mut model = ModelDefinition {
         sole_points: (!sole_points.is_empty()).then(|| Arc::from(sole_points)),
         tint: [64, 64, 64, profile.body_alpha],
-        defeat_appearance: match (profile.death_motion, profile.traits.retain_defeated_body) {
-            (0, false) => resonance_battle::DefeatAppearance::Fade,
-            (0, true) if actor.side == Side::Enemy => resonance_battle::DefeatAppearance::Darken,
-            _ => resonance_battle::DefeatAppearance::Retain,
-        },
         secondary_motion: scene.secondary_motion.prepare(&scene.bone_names)?,
-        suppress_root_translation: setup.suppress_root_translation,
         idle_expression: profile.expression_frames(|e| e.idle),
         active_expression: profile.expression_frames(|e| e.active),
         blinks,
         shadow: profile.shadow,
         body_spheres: spheres(&[b"mo"])?,
         reception_spheres: Some(spheres(&[b"mo", b"dm"])?),
-        motions,
-        ..ModelDefinition::new(setup.resource, rig.skeleton.clone(), setup.initial)
+        ..base
     };
-    model.bind_reactions(profile, actor.side);
     for clip in &scene.clips {
         if model.motions.contains_key(&clip.resource_slot) {
             model.bind_pose_attractions(
@@ -326,16 +263,14 @@ fn effect_from(
     for layer in &part.layers {
         let declared = part.layer_skeletons.get(&layer.scene.resource);
         let expected = declared.unwrap_or(&part.rig.skeleton);
-        let skeleton = Skeleton::from_glb(&read.read(&layer.scene.mesh)?)?;
-        ensure!(
-            layer.scene.matches_skeleton(&skeleton) && shares_indexed_pose(expected, &skeleton),
-            "effect model layer bindings differ"
-        );
+        let skeleton = layer.scene.skeleton(&read.read(&layer.scene.mesh)?)?;
+        (layer.scene.matches_skeleton(&skeleton) && shares_indexed_pose(expected, &skeleton))
+            .require("effect model layer bindings differ")?;
         if declared.is_some() {
-            ensure!(
-                layer.attached_to.is_none(),
-                "independent effect layer has an attachment"
-            );
+            layer
+                .attached_to
+                .is_none()
+                .require("independent effect layer has an attachment")?;
             independent.push(prepare(layer, expected, &mut read)?);
         } else {
             // Shared layers consume the primary indexed pose. Their GLBs can
@@ -343,14 +278,12 @@ fn effect_from(
             // the playback slots and timing must still agree.
             let timing =
                 |clip: &resonance_content::SceneClip| (clip.resource_slot, clip.duration_ticks());
-            ensure!(
-                primary
-                    .clips
-                    .iter()
-                    .map(timing)
-                    .eq(layer.scene.clips.iter().map(timing)),
-                "shared effect layer playback differs"
-            );
+            primary
+                .clips
+                .iter()
+                .map(timing)
+                .eq(layer.scene.clips.iter().map(timing))
+                .require("shared effect layer playback differs")?;
         }
     }
     prepare(&part.layers[0], &part.rig.skeleton, &mut read)?.with_layers(independent)
@@ -369,7 +302,7 @@ fn shares_indexed_pose(primary: &Skeleton, layer: &Skeleton) -> bool {
             .chain(pose.scale)
     };
     primary.bones.len() == layer.bones.len()
-        && primary.bones.iter().zip(&layer.bones).all(|(a, b)| {
+        && primary.bones.iter().zip(layer.bones.iter()).all(|(a, b)| {
             a.parent == b.parent
                 && channels(a.bind)
                     .zip(channels(b.bind))

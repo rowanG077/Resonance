@@ -1,19 +1,22 @@
 //! Normalize Steam scenario storage at import, keeping the shared VM format.
-use crate::prelude::{lookup, requirements};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::{BTreeSet, lookup};
+use anyhow::{Context, Result};
+use resonance_content::Required;
 #[cfg(test)]
 use resonance_content::observe;
 use std::borrow::Cow;
 use symphonia_constants::MessageControl;
-use symphonia_script::message::OffsetTable;
+use symphonia_script::compiler::scenario::{Binary, Context as ScriptContext};
 pub use symphonia_script::message::TextEncoding;
+use symphonia_script::{message::OffsetTable, scenario, scenario::calls};
 mod actor_coordinates;
 mod audio;
-pub(crate) use audio::{Media, Script, message_voices};
+pub(crate) use calls::{AudioSelectors as Media, message_voices};
 mod definitions;
 mod input;
 mod text;
-pub use definitions::cook_scripts;
+#[cfg(test)]
+pub(crate) use definitions::cook_scripts;
 pub(crate) use definitions::{cook_menu, definitions};
 mod localization;
 pub(crate) use localization::{cook, treasure};
@@ -29,20 +32,31 @@ pub(crate) fn code_digest(code: &[u8]) -> String {
         .collect()
 }
 
-/// Prepare canonical bytecode with UTF-8 messages and shared sound selectors.
-fn decode(bytes: &[u8], encoding: TextEncoding) -> Result<Script> {
-    let mut script = Script::read(&normalize(bytes, encoding)?)?;
-    audio::normalize(&mut script)?;
-    Ok(script)
+/// Keep only the live dependency graph and voice selectors after lifting.
+pub(crate) struct Script {
+    pub(crate) analysis: scenario::Analysis,
+    /// Dialogue in another language can select a different recording.
+    pub(crate) voices: BTreeSet<Option<i32>>,
+}
+
+impl Script {
+    pub fn media(&self) -> Result<Media> {
+        Ok(calls::audio_selectors(&self.analysis, false)?)
+    }
+
+    pub fn skit_effects(&self, id: u16) -> Result<BTreeSet<u32>> {
+        let audio = calls::audio_selectors(&self.analysis, true)?;
+        (!audio.voices.contains(&None)).require_with(|| format!("dynamic skit voice {id}"))?;
+        Ok(audio.effects)
+    }
 }
 
 /// Keep executable PCs and registry entries intact while converting storage
 /// to the shared VM byte order and auxiliary text to UTF-8.
 pub(crate) fn normalize(bytes: &[u8], encoding: TextEncoding) -> Result<Vec<u8>> {
-    ensure!(
-        (8..=symphonia_script::scenario::BINARY_LIMIT).contains(&bytes.len()),
-        "invalid Steam scenario length"
-    );
+    (8..=symphonia_script::scenario::BINARY_LIMIT)
+        .contains(&bytes.len())
+        .require("invalid Steam scenario length")?;
     let mut result = bytes.to_vec();
     swap_words(&mut result[..8]);
     let header = symphonia_script::scenario::parse_header(&result)?;
@@ -53,11 +67,11 @@ pub(crate) fn normalize(bytes: &[u8], encoding: TextEncoding) -> Result<Vec<u8>>
     } else {
         header.auxiliary_offset()
     };
-    requirements!("invalid Steam scenario regions" =>
-        registry_end <= code_start,
-        code_start <= code_end,
-        code_end <= bytes.len(), code_end.is_multiple_of(2)
-    );
+    (registry_end <= code_start
+        && code_start <= code_end
+        && code_end <= bytes.len()
+        && code_end.is_multiple_of(2))
+    .require("invalid Steam scenario regions")?;
     for field in result[8..registry_end].chunks_exact_mut(4) {
         field.reverse();
     }
@@ -183,9 +197,9 @@ fn normalize_body(body: &mut [u8], encoding: TextEncoding) -> Result<()> {
                 at += length;
             }
             byte if encoding.is_lead_byte(byte) => {
-                requirements!("truncated Steam message character" =>
-                    body.get(at).is_some_and(|&byte| byte != 0)
-                );
+                body.get(at)
+                    .is_some_and(|&byte| byte != 0)
+                    .require("truncated Steam message character")?;
                 at += 1;
             }
             _ => (),
@@ -200,15 +214,13 @@ mod tests {
     use super::*;
     use symphonia_script::{Program, message};
 
-    fn compile(script: &Script) -> Result<Program> {
-        let bytes = script.analysis.data.as_ref();
-        let (path, source) = definitions()?.scenario_file_utf8(
-            "world",
-            bytes,
-            symphonia_script::compiler::scenario::Context::World,
-        )?;
-        assert_eq!(path, "world/scenario.sym");
-        let (program, analysis) = definitions()?.compile(&path, std::str::from_utf8(&source)?)?;
+    fn decode(bytes: &[u8], encoding: TextEncoding) -> Result<Binary> {
+        Ok(Script::prepare(&normalize(bytes, encoding)?, ScriptContext::Battle)?.0)
+    }
+
+    fn compile(script: &Binary) -> Result<Program> {
+        let bytes = script.analysis().data.as_ref();
+        let (program, analysis) = trial::round_trip("world", bytes, ScriptContext::World)?;
         assert_eq!(&*analysis.data, bytes);
         Ok(program)
     }

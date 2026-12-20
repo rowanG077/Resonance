@@ -8,10 +8,10 @@ use symphonia_script::authored::{ScreenInterface, ScreenType, ValueLayout};
 pub(super) static INTERFACE: LazyLock<ScreenInterface> = LazyLock::new(|| {
     let choice = |name: &str| ScreenType {
         name: name.into(),
-        layout: ValueLayout::Variants(
+        layout: ValueLayout::variants(
             [
-                (0, ValueLayout::Sequence(vec![])),
-                (1, ValueLayout::Sequence(vec![ValueLayout::Scalar(I32)])),
+                (0, ValueLayout::sequence(vec![])),
+                (1, ValueLayout::sequence(vec![ValueLayout::Scalar(I32)])),
             ]
             .into(),
         ),

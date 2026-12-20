@@ -48,6 +48,32 @@ fn checker_uses_generated_standard_definitions_and_cooked_overrides() {
         support::run(check).is_err(),
         "missing cooked std must not use embedded defaults"
     );
+
+    // Validate exports of the world root even when the slot counts still match.
+    fs::create_dir(project.join("world")).unwrap();
+    let hooks = "script field; use game::world; use std::world::MountId;
+        pub fn refresh() {}
+        pub fn on_enter(world: i32) {}
+        pub fn terrain_variants(world: i32) {}
+        pub fn records_visit(location: world::Location) -> bool { return true; }
+        pub fn music(mount: i32, bank: i32) -> i32 { return 2; }";
+    let rules = project.join("world/rules.sym");
+    let project = project.to_str().unwrap();
+    fs::write(&rules, hooks).unwrap();
+    run(&["check", project, "world::rules"]);
+    for (old, new, hook) in [
+        ("pub fn refresh", "fn refresh", "refresh"),
+        ("on_enter", "other", "on_enter"),
+        ("world::Location", "i32", "records_visit"),
+        ("bank: i32", "bank: MountId", "music"),
+        ("-> i32 { return 2;", "-> bool { return true;", "music"),
+    ] {
+        fs::write(&rules, hooks.replace(old, new)).unwrap();
+        let error = support::run(["check", "--host", "world", project, "world::rules"])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&format!("world::rules::{hook}")), "{error}");
+    }
 }
 
 #[test]

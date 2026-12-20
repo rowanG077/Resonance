@@ -6,10 +6,7 @@ use crate::{
     animation::{MotionRef, NamedMotion},
     library::validate_path,
 };
-use anyhow::{Context, Result, ensure};
-use serde::de::DeserializeOwned;
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use crate::{library::Documents, media::Reader};
 
 mod actors;
 mod common;
@@ -24,14 +21,10 @@ pub use common::Common;
 /// Capture the declared scene, including artwork only reached through effects
 /// and overlay banks. Audio is prepared separately and movies load on request.
 /// Every lookup uses the same effective content view and captured input bytes.
-pub fn capture_scene(
-    snapshot: &mut crate::library::Snapshot,
-    key: &Key,
-    cancelled: impl Fn() -> bool,
-) -> Result<(Definition, FieldAssets)> {
+pub fn capture_scene(snapshot: &mut Snapshot, key: &Key) -> Result<(Definition, FieldAssets)> {
     let definition = Definition::read(snapshot, key)?;
-    crate::scenario::capture_inputs(snapshot, &definition.script, &cancelled)?;
-    let field = definition.capture_scene(snapshot, key, cancelled, None, &mut |_, _| Ok(()))?;
+    crate::scenario::capture_inputs(snapshot, &definition.script)?;
+    let field = definition.capture_scene(snapshot, key, None, &mut |_, _| Ok(()))?;
     Ok((definition, field))
 }
 
@@ -71,7 +64,6 @@ pub struct Interaction {
 /// A field-local task compiled from the same captured script modules as its services.
 #[symphonia_script::asset(sparse(arguments, on), strict)]
 pub struct EntryTask {
-    pub module: String,
     pub task: String,
     pub arguments: Vec<symphonia_script::authored::ScriptValue>,
     pub on: EntryWhen,
@@ -82,16 +74,6 @@ pub enum EntryWhen {
     #[default]
     Arrival,
     Entry,
-}
-
-impl EntryTask {
-    fn validate(&self) -> Result<()> {
-        requirements! {
-            "invalid field entry module" => self.module.split("::").all(crate::script_identifier);
-            "invalid field entry task" => crate::script_identifier(&self.task);
-        }
-        Ok(())
-    }
 }
 
 pub type Key = crate::resources::Key<Definition>;
@@ -109,34 +91,26 @@ impl crate::resources::Resource for Definition {
     resource_paths!("field", "fields");
 
     fn validate(&self) -> Result<()> {
-        ensure!(
-            self.script.ends_with(".sym"),
-            "field script must be SymphoniaScript source"
-        );
+        self.script
+            .ends_with(".sym")
+            .require("field script must be SymphoniaScript source")?;
         for path in self.references() {
             validate_path(path)?;
         }
         if let Some(entry) = &self.entry {
-            entry.validate()?;
+            crate::script_module(&entry.task).context("invalid field entry task")?;
         }
         let mut actors = BTreeSet::new();
         for binding in &self.interactions {
-            ensure!(
-                binding.task.contains("::")
-                    && binding.task.split("::").all(crate::script_identifier),
-                "expected a qualified field interaction task, got {:?}",
-                binding.task
-            );
-            ensure!(
-                !binding.actors.is_empty(),
-                "field interaction requires an actor"
-            );
+            crate::script_module(&binding.task).context("invalid field interaction task")?;
+            (!binding.actors.is_empty()).require("field interaction requires an actor")?;
             for &actor in &binding.actors {
-                requirements! {
-                    "invalid interaction actor {actor}" =>
-                        (0..=i32::from(i16::MAX)).contains(&actor);
-                    "duplicate interaction actor {actor}" => actors.insert(actor);
-                }
+                (0..=i32::from(i16::MAX))
+                    .contains(&actor)
+                    .require_with(|| format!("invalid interaction actor {actor}"))?;
+                actors
+                    .insert(actor)
+                    .require_with(|| format!("duplicate interaction actor {actor}"))?;
             }
         }
         Ok(())
@@ -167,29 +141,28 @@ impl crate::resources::Resource for Model {
 }
 
 impl Definition {
-    pub fn read(snapshot: &mut crate::library::Snapshot, key: &Key) -> Result<Self> {
+    pub fn read(snapshot: &mut Snapshot, key: &Key) -> Result<Self> {
         snapshot.capture_resource(key)
     }
 
     /// Capture scene dependencies from a definition read from this snapshot.
     /// `captured` publishes graphics before motion preparation, as in the
     /// checkpoint; every clip is still validated before gameplay admission.
-    pub fn capture_scene(
+    pub fn capture_scene<'job>(
         &self,
-        snapshot: &mut crate::library::Snapshot,
+        snapshot: &mut Snapshot<'job>,
         key: &Key,
-        cancelled: impl Fn() -> bool,
         common: Option<&Common>,
-        captured: &mut dyn FnMut(&mut crate::library::Snapshot, &mut FieldAssets) -> Result<()>,
+        captured: &mut dyn FnMut(&mut Snapshot<'job>, &mut FieldAssets) -> Result<()>,
     ) -> Result<FieldAssets> {
-        ensure!(!cancelled(), "field preparation cancelled");
+        snapshot.check()?;
         if let Some(common) = common {
             common.prune();
         }
         let path = key.entry_path();
         let namespace = snapshot.library().clone();
         let mut field = self
-            .assemble_documents(key, &namespace, snapshot.reader(&cancelled), common)
+            .assemble_documents(key, &mut *snapshot, common)
             .with_context(|| format!("assemble {path}"))?;
         for part in field.all_parts() {
             for texture in part
@@ -198,29 +171,28 @@ impl Definition {
                 .flat_map(crate::SceneMaterial::stages)
                 .filter_map(|(_, binding)| part.textures.get(binding.texture))
             {
-                ensure!(!cancelled(), "field preparation cancelled");
                 snapshot.read(texture, 64 * 1024 * 1024)?;
             }
         }
         snapshot.read(&field.toon_ramp, 64 * 1024 * 1024)?;
         captured(snapshot, &mut field)?;
-        use crate::media::Reader as _;
-        let mut read = snapshot.reader(&cancelled);
-        prepare_clips(field.all_parts_mut(), &mut read, |_| true, common)?;
+        prepare_clips(field.all_parts_mut(), snapshot, |_| true, common)?;
         field.validate().with_context(|| format!("field {key}"))?;
         for resource in self.references().chain(field.references()) {
-            read.read(resource)
+            snapshot
+                .read(resource, ASSET_LIMIT)
                 .with_context(|| format!("referenced by {path}"))?;
         }
         let effects = &namespace
             .document::<settings::Settings>(&field.effects)?
             .effects;
         for texture in effects.references() {
-            read.read(texture)
+            snapshot
+                .read(texture, ASSET_LIMIT)
                 .with_context(|| format!("referenced by {}", field.effects))?;
         }
         for overlay in field.overlays.values() {
-            let art = crate::effect::OverlayArt::load(overlay, |p| read.read(p))?;
+            let art = crate::effect::OverlayArt::load(overlay, |p| snapshot.read(p, ASSET_LIMIT))?;
             art.validate().with_context(|| overlay.clone())?;
             for (index, texture) in art.textures.iter().enumerate() {
                 if overlay == crate::input_prompts::FIELD_BANK_PATH
@@ -229,18 +201,17 @@ impl Definition {
                     continue;
                 }
                 if let Some(texture) = texture {
-                    ensure!(
-                        texture.size.is_some(),
-                        "overlay {overlay} needs authored image coordinates"
-                    );
+                    texture.size.is_some().require_with(|| {
+                        format!("overlay {overlay} needs authored image coordinates")
+                    })?;
                 }
                 for path in texture.iter().flat_map(|texture| &texture.images) {
-                    read.read(path)
+                    snapshot
+                        .read(path, ASSET_LIMIT)
                         .with_context(|| format!("referenced by {overlay}"))?;
                 }
             }
         }
-        drop(read);
         if field
             .overlays
             .values()
@@ -253,7 +224,7 @@ impl Definition {
             .iter()
             .flat_map(|geometry| &geometry.scenes)
         {
-            crate::physical_scene::capture(snapshot, path, &cancelled)
+            crate::physical_scene::capture(snapshot, path)
                 .with_context(|| format!("unbound geometry referenced by {}", self.scene))?;
         }
         Ok(field)
@@ -272,13 +243,8 @@ impl Definition {
 
     /// The caller supplies captured bytes, so assembly and validation cannot
     /// observe different versions of a resource within this preparation.
-    pub fn assemble(
-        &self,
-        key: &Key,
-        namespace: &crate::library::Library,
-        mut read: impl crate::media::Reader,
-    ) -> Result<FieldAssets> {
-        let mut field = self.assemble_documents(key, namespace, &mut read, None)?;
+    pub fn assemble(&self, key: &Key, mut read: impl Reader) -> Result<FieldAssets> {
+        let mut field = self.assemble_documents(key, &mut read, None)?;
         prepare_clips(field.all_parts_mut(), &mut read, |_| true, None)?;
         field.validate().with_context(|| format!("field {key}"))?;
         Ok(field)
@@ -290,30 +256,39 @@ impl Definition {
     pub(crate) fn assemble_documents(
         &self,
         key: &Key,
-        namespace: &crate::library::Library,
-        mut read: impl crate::media::Reader,
+        mut read: impl Reader,
         common: Option<&Common>,
     ) -> Result<FieldAssets> {
+        let namespace = read.metadata()?;
         self.validate()?;
-        let mut scene = Arc::unwrap_or_clone(json::<Scene>(&mut read, &self.scene)?);
+        let mut scene =
+            Arc::unwrap_or_clone(read.selected_json::<Scene>(&self.scene, ASSET_LIMIT)?);
         let mut doors = Vec::new();
         for part in &mut scene.parts {
             let mesh = read.read(&part.mesh)?;
-            if part.resource == 0 {
-                doors.extend(super::doors::decode(&mesh, part.translation)?);
-            }
-            Common::prepare_geometry(part, mesh, common).with_context(|| part.mesh.clone())?;
+            // Door transforms depend on this placement even if the mesh is shared.
+            let scenery = if part.resource == 0 {
+                let (json, _) =
+                    resonance_formats::gltf::glb_chunks(&mesh).context("read scenery GLB")?;
+                let json = serde_json::from_slice(json)?;
+                doors.extend(doors::from_gltf(&json, part.translation)?);
+                Some(json)
+            } else {
+                None
+            };
+            Common::prepare_geometry(part, mesh, common, scenery.as_ref())
+                .with_context(|| part.mesh.clone())?;
         }
         let collision = match &self.collision {
             Some(path) => collision_mesh::decode(&read.read(path)?)
                 .with_context(|| format!("decode {path}"))?,
             None => Collision::default(),
         };
-        let bindings = json::<Actors>(&mut read, &self.actors)?;
+        let bindings = read.selected_json::<Actors>(&self.actors, ASSET_LIMIT)?;
         let dynamic_resources = bindings.dynamic_resources;
         let local_resources = bindings.local_resources.clone();
         let (actors, model_bindings) = bindings
-            .assemble(namespace, &mut read, common)
+            .assemble(&mut read, common)
             .with_context(|| self.actors.clone())?;
         read.read(&scene.effects)?;
         let shared = namespace.document::<settings::Settings>(&scene.effects)?;
@@ -372,31 +347,16 @@ fn prepare_clips<'a>(
     selected: impl Fn(Option<u32>) -> bool,
     common: Option<&Common>,
 ) -> Result<()> {
-    use crate::BoundMotion;
     use std::collections::btree_map::Entry;
-    // Reads remain on the snapshot thread. Every target borrows its output
-    // slot directly, so workers share only immutable bytes, joints and bones.
-    struct Target<'a> {
-        bones: &'a [String],
-        joints: &'a crate::JointMap,
-        output: &'a mut Option<BoundMotion>,
-    }
+    // Keep reads on the snapshot thread. Each worker writes directly to the
+    // selected clips, leaving the model's other prepared curves in place.
     struct Bank<'a> {
         bytes: Arc<[u8]>,
-        clips: BTreeMap<MotionRef, Vec<Target<'a>>>,
+        clips: BTreeMap<MotionRef, Vec<(Arc<crate::Geometry>, &'a mut crate::SceneClip)>>,
     }
-    let parts: Vec<_> = parts.collect();
-    let mut outputs: Vec<_> = parts
-        .iter()
-        .map(|part| {
-            part.retained_clips()
-                .map(|clip| clip.cloned())
-                .collect::<Vec<_>>()
-        })
-        .collect();
     let mut jobs = BTreeMap::new();
-    for (model, slots) in parts.iter().zip(&mut outputs) {
-        for (clip, output) in model.clips.iter().zip(slots) {
+    for model in parts {
+        for clip in &mut model.clips {
             if !selected(clip.animation_resource) {
                 continue;
             }
@@ -408,11 +368,10 @@ fn prepare_clips<'a>(
                     clips: BTreeMap::new(),
                 }),
             };
-            job.clips.entry(reference).or_default().push(Target {
-                bones: &model.bone_names,
-                joints: &clip.joints,
-                output,
-            });
+            job.clips
+                .entry(reference)
+                .or_default()
+                .push((model.geometry.clone(), clip));
         }
     }
 
@@ -426,19 +385,16 @@ fn prepare_clips<'a>(
             let mut decode = common::decoder(&job.bytes, common);
             for (reference, targets) in job.clips {
                 let (input, named) = decode(reference)?;
-                for target in targets {
+                for (geometry, clip) in targets {
                     let motion = named
-                        .bind_shared(target.bones, target.joints)
+                        .bind_shared(&geometry, &clip.joints)
                         .with_context(|| format!("decode field motion {:?}", input.reference))?;
-                    *target.output = Some((input.clone(), motion));
+                    clip.retain(geometry, Some(input.clone()), motion);
                 }
             }
             Ok(())
         },
     )?;
-    for (part, prepared) in parts.into_iter().zip(outputs) {
-        part.retain_motions(prepared);
-    }
     Ok(())
 }
 
@@ -509,10 +465,10 @@ impl Model {
                 let (index, _) = matches
                     .next()
                     .with_context(|| format!("unknown hidden geometry joint {name}"))?;
-                ensure!(
-                    matches.next().is_none(),
-                    "ambiguous hidden geometry joint {name}"
-                );
+                matches
+                    .next()
+                    .is_none()
+                    .require_with(|| format!("ambiguous hidden geometry joint {name}"))?;
                 Ok(u16::try_from(index)?)
             })
             .collect()
@@ -539,10 +495,10 @@ impl Model {
                 (|| -> Result<()> {
                     crate::animation::validate_reference(&binding.motion)?;
                     let primary = self.parts.first().into_iter().flat_map(|part| &part.clips);
-                    requirements!("service motion must select one primary clip: {binding:?}" =>
-                        primary.filter(|clip| binding.matches(clip)).take(2).count() == 1
-                    );
-                    Ok(())
+                    (primary.filter(|clip| binding.matches(clip)).take(2).count() == 1)
+                        .require_with(|| {
+                            format!("service motion must select one primary clip: {binding:?}")
+                        })
                 })(),
             )?;
         }
@@ -552,12 +508,3 @@ impl Model {
 
 #[cfg(test)]
 mod visibility_tests;
-
-fn json<T: DeserializeOwned + Clone + Send + Sync + 'static>(
-    read: &mut impl crate::media::Reader,
-    path: &str,
-) -> Result<Arc<T>> {
-    validate_path(path)?;
-    let bytes = read.read(path)?;
-    crate::library::decode_selected(read, path, &bytes).with_context(|| format!("decode {path}"))
-}

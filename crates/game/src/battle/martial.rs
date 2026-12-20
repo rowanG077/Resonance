@@ -1,5 +1,5 @@
 //! Prepare party techniques with resolved action and feedback resources.
-use super::{ActionDefinition, projectile::stationary_contact, voice::Sound};
+use super::{projectile::stationary_contact, voice::Sound};
 use resonance_battle::{AttackEvent, PreparedAttack};
 use resonance_content::action::TechniqueTrack;
 

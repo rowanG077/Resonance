@@ -70,7 +70,11 @@ pub(super) fn sort<K: Ord>(
     items.sort_by_key(|&id| {
         let item = data.item_ui(id).expect(expected);
         let name = data.item_ui_text(id).ok().map(|text| text.name.as_str());
-        (primary(item), name, item.sort_priority())
+        (
+            primary(item),
+            name,
+            data.item_priority(data.item_ui_key(id).expect(expected)),
+        )
     });
 }
 

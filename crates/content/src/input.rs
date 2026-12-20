@@ -1,5 +1,7 @@
 //! Device-independent physical bindings, shared by preferences, saves and menus.
-use std::collections::{BTreeMap, BTreeSet};
+use crate::diagnostics::shared_default;
+use crate::prelude::*;
+use std::sync::OnceLock;
 
 #[symphonia_script::asset(PartialEq, Eq, PartialOrd, Ord)]
 #[serde(tag = "device", content = "input", rename_all = "snake_case")]
@@ -240,7 +242,10 @@ macro_rules! standard_actions {
             fn default() -> Self {
                 use AxisDirection::*;
                 use PhysicalInput::*;
-                Self { bindings: [$(vec![$(Key($key.into()),)+ $pad],)+ $(vec![Key($shortcut.into())]),+] }
+                static DEFAULT: OnceLock<Keymap> = OnceLock::new();
+                shared_default(&DEFAULT, || Keymap {
+                    bindings: Arc::new([$(vec![$(Key($key.into()),)+ $pad],)+ $(vec![Key($shortcut.into())]),+])
+                })
             }
         }
     };
@@ -306,7 +311,7 @@ impl StandardAction {
 #[symphonia_script::asset(strict, PartialEq, Eq)]
 pub struct Keymap {
     /// Alternatives for each standard action. Keyboard and controller bindings coexist.
-    pub bindings: [Vec<PhysicalInput>; StandardAction::ALL.len()],
+    pub bindings: Arc<[Vec<PhysicalInput>; StandardAction::ALL.len()]>,
 }
 impl Keymap {
     /// Physical directions and remapped movement keys share one classification.
@@ -347,20 +352,24 @@ impl Keymap {
     pub fn get(&self, action: StandardAction) -> &[PhysicalInput] {
         &self.bindings[action as usize]
     }
+    pub fn bindings_mut(&mut self) -> &mut [Vec<PhysicalInput>] {
+        Arc::make_mut(&mut self.bindings).as_mut_slice()
+    }
     pub fn assign(&mut self, action: StandardAction, input: PhysicalInput) {
         // Exchange that device's alternatives, leaving all other devices intact.
         // Extract before looking for conflicts so reassigning the same key works.
         let same_device = |old: &PhysicalInput| old.keyboard() == input.keyboard();
-        let previous: Vec<_> = self.bindings[action as usize]
+        let bindings = self.bindings_mut();
+        let previous: Vec<_> = bindings[action as usize]
             .extract_if(.., |old| same_device(old))
             .collect();
-        for row in &mut self.bindings {
+        for row in bindings.iter_mut() {
             if row.contains(&input) {
                 row.retain(|old| !same_device(old));
                 row.extend(previous.iter().cloned());
             }
         }
-        self.bindings[action as usize].push(input);
+        bindings[action as usize].push(input);
     }
     /// An empty row cannot exchange a binding back to an essential
     /// action. Keep navigation usable when recording a newly added shortcut.
@@ -389,7 +398,7 @@ impl Keymap {
         if action.required_for_navigation() {
             return Err("keymap_required");
         }
-        self.bindings[action as usize].clear();
+        self.bindings_mut()[action as usize].clear();
         Ok(())
     }
     pub fn combat_action(&self, input: &PhysicalInput) -> Option<&'static str> {
@@ -401,17 +410,13 @@ impl Keymap {
         })
     }
     pub fn validate(&self) -> anyhow::Result<()> {
-        for row in &self.bindings {
-            anyhow::ensure!(
-                row.iter().collect::<BTreeSet<_>>().len() == row.len(),
-                "duplicate keymap input"
-            );
+        for row in &*self.bindings {
+            (row.iter().collect::<BTreeSet<_>>().len() == row.len())
+                .require("duplicate keymap input")?;
             for input in row {
-                anyhow::ensure!(
-                    !input.shared_direction() && !matches!(input, PhysicalInput::Action(_)),
-                    "arte-only direction in standard keymap"
-                );
-                anyhow::ensure!(input.valid_name(), "invalid physical input name");
+                (!input.shared_direction() && !matches!(input, PhysicalInput::Action(_)))
+                    .require("arte-only direction in standard keymap")?;
+                input.valid_name().require("invalid physical input name")?;
             }
         }
         Ok(())
@@ -453,12 +458,13 @@ impl InputChord {
     /// Assigned movement keys are already stored as directions. Interpret only
     /// intrinsic directions here, since the player's keymap lives outside the save.
     pub fn stored_inputs(&self) -> Option<Vec<PhysicalInput>> {
-        const UNMAPPED: Keymap = Keymap {
-            bindings: [const { Vec::new() }; StandardAction::ALL.len()],
-        };
+        static UNMAPPED: OnceLock<Keymap> = OnceLock::new();
         self.validate_shape().ok()?;
-        self.single_direction_per_source(&UNMAPPED)
-            .then(|| self.clone().normalized(&UNMAPPED).0)
+        let map = shared_default(&UNMAPPED, || Keymap {
+            bindings: Default::default(),
+        });
+        self.single_direction_per_source(&map)
+            .then(|| self.clone().normalized(&map).0)
     }
 
     /// Canonical storage form for captured, assigned and loaded arte bindings.

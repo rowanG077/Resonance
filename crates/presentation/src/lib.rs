@@ -1,5 +1,16 @@
 //! Desktop presentation for the high-level title controller.
 
+/// Shared scene inputs and diagnostics. Keep the renderer and Bevy imports explicit.
+mod prelude {
+    pub(crate) use resonance_content::{Required, diagnostics::Diagnostics, library::Library};
+    pub(crate) use std::{
+        collections::{BTreeMap, BTreeSet},
+        path::{Path, PathBuf},
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+}
+
 use crate::native::DistanceFog;
 /// Time a scope for `RESONANCE_PREPARATION_TRACE`. Expands to nothing outside
 /// trace-enabled test builds. A named span ends at `profile_span!(end name)`.
@@ -21,6 +32,9 @@ macro_rules! profile_span {
 mod diagnostics;
 pub use diagnostics::{crash_context, write_crash_context_to};
 #[cfg(test)]
+#[path = "../../game/tests/common/battle_frame.rs"]
+mod battle_frame;
+#[cfg(test)]
 #[path = "../../game/tests/common/field_menu.rs"]
 mod menu_fixture;
 #[cfg(test)]
@@ -35,7 +49,7 @@ use bevy::render::render_resource::TextureFormat;
 use bevy::{
     camera::RenderTarget, prelude::*, render::render_resource::TextureUsages, window::ExitCondition,
 };
-use resonance_content::{HEIGHT, TitleAssets, WIDTH};
+use resonance_content::{HEIGHT, Required, TitleAssets, WIDTH};
 use resonance_game::clock::PresentationClock;
 use resonance_game::{DirectionRepeat, MenuInput, TitleSession};
 use std::{
@@ -71,7 +85,7 @@ mod preparation_profile;
 mod renderer;
 mod transition_metrics;
 pub use native::{MeshMaterial2d, MeshMaterial3d, set_display_targets};
-pub use renderer::render_plugins;
+pub use renderer::{FrameShaders, render_plugins};
 mod testing;
 pub use display::Resolution;
 mod choice_cursor;
@@ -95,7 +109,6 @@ mod field_model_particles;
 mod field_pose;
 mod field_probe;
 mod field_refraction;
-mod field_rumble;
 mod field_ui;
 pub use field_ui::preview_skit;
 mod field_weapons;
@@ -107,9 +120,7 @@ mod game_over;
 pub(crate) mod glow;
 mod materials;
 mod texture;
-pub use materials::{
-    TitleOutput, TitleSurface, TitleText, install_output_materials, install_surface_material,
-};
+pub use materials::{TitleOutput, TitleSurface, TitleText, install_surface_material};
 mod menu_backdrop;
 mod menu_scene;
 mod model_preview;
@@ -124,7 +135,6 @@ pub use saves::{
     prepare_overworld_test_fixture, run_menu_probe, run_overworld_field_probe,
     run_title_load_probe,
 };
-mod new_game_capture;
 mod performance;
 mod secondary_motion;
 pub use performance::{PerformanceOptions, PerformanceProbe, run_movie_probe};
@@ -141,7 +151,7 @@ pub use field_view::{
 pub use field_probe::{FieldCapture, capture_field, capture_field_sequence};
 mod timing;
 mod title_field;
-use audio::{GameAudio, PlaybackAssets};
+use audio::PlaybackAssets;
 use audio_output::Player as AudioPlayer;
 use scene::{FieldAssets, animate_field, prepare_field, update_materials};
 #[derive(Resource)]
@@ -285,7 +295,7 @@ struct FieldCamera;
 #[derive(Component)]
 struct FieldOverlayCamera;
 type FieldCameraFilter = Or<(With<FieldCamera>, With<FieldOverlayCamera>)>;
-#[derive(Resource, Default, Clone)]
+#[derive(Default, Clone)]
 struct PendingInput {
     held: MenuInput,
     pressed: MenuInput,
@@ -312,6 +322,23 @@ impl PendingInput {
         pressed.reveal |= pressed.up || pressed.down || pressed.accept;
     }
 
+    fn gather(&mut self, physical: &input::PhysicalState, map: &resonance_content::input::Keymap) {
+        use input::PhysicalState;
+        use resonance_content::input::StandardAction::*;
+        let sample = |test: fn(&PhysicalState, &_, _) -> bool| {
+            let active = |a, b| test(physical, map, a) || test(physical, map, b);
+            let up = active(MoveUp, OrderUp);
+            let down = active(MoveDown, OrderCancel);
+            let accept = active(Confirm, Start);
+            MenuInput {
+                up,
+                down,
+                accept,
+                reveal: up || down || accept,
+            }
+        };
+        self.sample(sample(PhysicalState::down), sample(PhysicalState::edge));
+    }
     fn consume(&mut self, clock: PresentationClock) -> MenuInput {
         let pressed = std::mem::take(&mut self.pressed);
         MenuInput {
@@ -338,10 +365,8 @@ pub fn run(
     info!(
         "Starting presentation; headless={headless}, checkpoint={checkpoint:?}, resolution={resolution:?}"
     );
-    anyhow::ensure!(
-        !headless || resolution.unwrap_or_default() == Resolution::default(),
-        "oracle recordings require native resolution"
-    );
+    (!headless || resolution.unwrap_or_default() == Resolution::default())
+        .require("oracle recordings require native resolution")?;
     let (mut app, recording) = build_app(options, DisplaySource::Player(resolution))
         .context("initializing game presentation")?;
     performance::install(&mut app, performance, headless)
@@ -371,7 +396,7 @@ fn finish_plugins(
 ) -> Result<()> {
     let began = Instant::now();
     while app.plugins_state() == bevy::app::PluginsState::Adding {
-        anyhow::ensure!(began.elapsed().as_secs() < seconds, "{timeout}");
+        (began.elapsed().as_secs() < seconds).require_with(|| format!("{timeout}"))?;
         bevy::tasks::tick_global_task_pools_on_main_thread();
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -401,10 +426,8 @@ fn build_app(
     display_source: DisplaySource,
 ) -> Result<(App, Option<PathBuf>)> {
     let diagnostics = resonance_content::diagnostics::Diagnostics::new(options.paranoid);
-    anyhow::ensure!(
-        options.capture_at.is_none() || options.capture.is_some(),
-        "capture target requires an output path"
-    );
+    (options.capture_at.is_none() || options.capture.is_some())
+        .require("capture target requires an output path")?;
     options.skip_intro |= options.saves.load.is_some()
         || options.replay.is_some()
         || matches!(options.capture_at, Some(CaptureAt::TitleTick(_)));
@@ -504,7 +527,7 @@ fn build_app(
         .insert_resource(options)
         .insert_resource(Clock(initial_clock))
         .insert_resource(Replay(replay))
-        .init_resource::<PendingInput>()
+        .init_resource::<crate::input::Controls>()
         .init_resource::<FieldAssets>()
         .init_resource::<scene::SampledImages>()
         .init_resource::<timing::Ready>()
@@ -513,30 +536,13 @@ fn build_app(
         ))
         .insert_resource(ClearColor(Color::BLACK))
         .add_plugins(plugins)
-        .add_plugins(materials::install_output_materials)
         .add_plugins(materials::install_surface_material)
-        .add_plugins(glow::install)
         .add_plugins(field_view::FieldPlugin)
         .add_plugins(overworld::OverworldPlugin)
-        .init_asset::<GameAudio>()
-        .init_asset::<field_audio::FieldSource>()
         .init_resource::<audio::MenuSounds>()
-        .init_asset::<movie::MovieAudio>()
         .add_systems(
             PreUpdate,
-            (
-                gather_input
-                    .run_if(|state: loading::Transitions| !state.loading_assets())
-                    .run_if(not(resource_exists::<saves::ScenarioInput>)),
-                field_audio::acknowledge,
-            )
-                .after(bevy::input::InputSystems),
-        )
-        .add_systems(
-            FixedPreUpdate,
-            gather_input
-                .after(bevy::input::InputSystems)
-                .run_if(resource_exists::<saves::ScenarioInput>),
+            field_audio::acknowledge.after(bevy::input::InputSystems),
         )
         .add_systems(
             FixedPostUpdate,
@@ -552,14 +558,16 @@ fn build_app(
         .add_systems(
             FixedUpdate,
             (
-                timing::advance_clock,
-                boot::advance,
+                (timing::advance_clock, boot::advance)
+                    .chain()
+                    .in_set(timing::Tick::Clock),
                 advance
-                    .before(field_view::advance_live)
+                    .in_set(timing::Tick::Title)
                     .run_if(not(resource_exists::<new_game::Request>)),
-                new_game::advance.run_if(battle::field_running),
+                new_game::advance
+                    .in_set(timing::Tick::Movie)
+                    .run_if(battle::field_running),
             )
-                .chain()
                 .run_if(resource_exists::<title_field::Scene>)
                 .run_if(not(resource_exists::<language::Pending>)),
         )
@@ -567,17 +575,17 @@ fn build_app(
             Update,
             (
                 saves::update,
-                new_game::enter,
                 new_game::skip_test_battles,
                 (
-                    new_game::transition.run_if(battle::field_running),
+                    new_game::transition.run_if(
+                        battle::field_running.or_else(resource_exists::<new_game::Request>),
+                    ),
                     session_screen::update,
                 )
                     .chain(),
                 prepare_field,
                 update_materials,
                 animate_field,
-                skin_bounds,
                 field_camera,
                 glow::update,
                 timing::prepare,
@@ -619,6 +627,8 @@ fn build_app(
     session_screen::install(&mut app);
     credits::install(&mut app);
     input::install(&mut app);
+    timing::order(&mut app);
+    input::install_players(&mut app);
     display::install(&mut app);
     testing::install(&mut app);
     if offscreen {
@@ -777,12 +787,11 @@ fn setup_title(
     commands.insert_resource(art);
 }
 
-#[allow(clippy::too_many_arguments)] // Readiness, movie handoff, and audio asset ownership.
+#[allow(clippy::too_many_arguments)] // Readiness, movie handoff, and audio ownership.
 fn start_audio(
     options: Res<RunOptions>,
     mut commands: Commands,
     mut music: ResMut<PendingAudio>,
-    mut assets: ResMut<Assets<GameAudio>>,
     mut sounds: ResMut<audio::MenuSounds>,
     ready: Res<timing::Ready>,
     movie: Res<movie::Playback>,
@@ -796,26 +805,7 @@ fn start_audio(
     if let Some(music) = music.0.take() {
         let (source, control) = music.session(!options.skip_intro);
         sounds.control = Some(control);
-        commands.spawn(AudioPlayer(assets.add(source)));
-    }
-}
-
-fn skin_bounds(
-    mut commands: Commands,
-    meshes: Query<
-        Entity,
-        (
-            With<bevy::mesh::skinning::SkinnedMesh>,
-            Without<bevy::camera::visibility::NoFrustumCulling>,
-        ),
-    >,
-) {
-    // Bind-pose bounds do not cover the title's widely separated foliage joints.
-    // This small scene does not need per-frame skinned-bounds computation.
-    for mesh in &meshes {
-        commands
-            .entity(mesh)
-            .insert(bevy::camera::visibility::NoFrustumCulling);
+        commands.spawn(AudioPlayer::new(source));
     }
 }
 
@@ -857,37 +847,6 @@ fn field_camera(
     }
 }
 
-fn gather_input(
-    input: Res<ButtonInput<KeyCode>>,
-    gamepads: Query<&Gamepad>,
-    mut pending: ResMut<PendingInput>,
-    replay: Option<Res<Replay>>,
-    preferences: Option<Res<config::Preferences>>,
-) {
-    if replay.is_some_and(|r| r.0.is_some()) {
-        return;
-    }
-    // Preserve presses across render frames with no fixed update; consume them
-    // only once if the next render frame contains several fixed updates.
-    use input::PhysicalState;
-    use resonance_content::input::StandardAction::*;
-    let map = input::active_keymap(None, None, preferences.as_deref());
-    let physical = PhysicalState::devices(&input, &gamepads);
-    let sample = |test: fn(&PhysicalState, &_, _) -> bool| {
-        let active = |a, b| test(&physical, map, a) || test(&physical, map, b);
-        let up = active(MoveUp, OrderUp);
-        let down = active(MoveDown, OrderCancel);
-        let accept = active(Confirm, Start);
-        MenuInput {
-            up,
-            down,
-            accept,
-            reveal: up || down || accept,
-        }
-    };
-    pending.sample(sample(PhysicalState::down), sample(PhysicalState::edge));
-}
-
 #[derive(bevy::ecs::system::SystemParam)]
 struct TitleContext<'w> {
     session: Option<Res<'w, new_game::Session>>,
@@ -900,7 +859,6 @@ struct TitleContext<'w> {
 struct SelectorContext<'w> {
     selector: Option<ResMut<'w, saves::title::Selector>>,
     memory: Option<ResMut<'w, battle::MenuMemory>>,
-    controls: Option<ResMut<'w, field_view::Controls>>,
     overlay: Option<Res<'w, field_ui::MenuOverlay>>,
     images: Option<Res<'w, Assets<Image>>>,
 }
@@ -944,21 +902,18 @@ fn advance(
     replay: Option<Res<Replay>>,
     clock: Res<Clock>,
     mut events: Option<ResMut<Events>>,
-    mut pending: ResMut<PendingInput>,
+    mut player: ResMut<input::Controls>,
     ready: Res<timing::Ready>,
     sounds: Res<audio::MenuSounds>,
     movie: Res<movie::Playback>,
     boot: Res<boot::Playback>,
     title: TitleContext,
     mut script: SelectorContext,
-    loading: Option<Res<loading::Pending>>,
     game_over: Option<Res<game_over::Active>>,
-    scenario: Option<ResMut<saves::ScenarioInput>>,
 ) {
     if game_over.is_some()
         || !title.at_title()
         || script.waiting_for_artwork()
-        || loading.is_some()
         || movie.active
         || boot.active()
         || !ready.0
@@ -978,21 +933,17 @@ fn advance(
     if title.waiting_for_language() {
         return;
     }
-    if let Some(replay) = replay.as_ref().and_then(|replay| replay.0.as_ref()) {
-        pending.pressed = default();
-        pending.sample(replay.held(menu.0.tick + 1), default());
-    }
+    player.accept();
+    let controls = if let Some(replay) = replay.as_ref().and_then(|r| r.0.as_ref()) {
+        player.title.pressed = default();
+        player.title.sample(replay.held(menu.0.tick + 1), default());
+        default()
+    } else {
+        player.consume()
+    };
+    let pending = &mut player.title;
     let pressed = pending.pressed;
     let input = pending.consume(clock.0);
-    if let Some(mut scenario) = scenario {
-        scenario.acknowledge_input();
-    }
-    let controls = script
-        .controls
-        .as_deref_mut()
-        .filter(|_| replay.as_ref().is_none_or(|r| r.0.is_none()))
-        .map(field_view::Controls::consume)
-        .unwrap_or_default();
     let (destination, cue) =
         match selector.step(&mut menu.0, input, pressed, pending.held, controls) {
             Ok(step) => step,
@@ -1008,7 +959,7 @@ fn advance(
     }
     match destination {
         Some(resonance_game::TitleAction::NewGame) => {
-            commands.insert_resource(new_game::Request(None));
+            commands.insert_resource(new_game::Request::Start(None));
         }
         Some(
             action @ (resonance_game::TitleAction::Load | resonance_game::TitleAction::Customize),
@@ -1073,13 +1024,14 @@ fn layout(
 #[cfg(test)]
 mod input_tests {
     use super::*;
+    use input::Controls;
 
     #[test]
     fn quick_tap_survives_frames_without_a_fixed_update() {
         let mut app = App::new();
         app.init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<PendingInput>()
-            .add_systems(Update, gather_input);
+            .init_resource::<crate::input::Controls>()
+            .add_systems(Update, input::gather);
         let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
         keys.press(KeyCode::ArrowDown);
         keys.release(KeyCode::ArrowDown);
@@ -1088,7 +1040,7 @@ mod input_tests {
             .resource_mut::<ButtonInput<KeyCode>>()
             .clear();
         app.update();
-        let mut pending = app.world_mut().resource_mut::<PendingInput>();
+        let pending = &mut app.world_mut().resource_mut::<Controls>().title;
         assert!(!pending.held.down);
         let pressed = std::mem::take(&mut pending.pressed);
         assert!(pressed.down && pressed.reveal);

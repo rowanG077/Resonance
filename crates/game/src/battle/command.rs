@@ -1,16 +1,16 @@
 use super::lifecycle::QuickOrder;
 use super::results::{Candidate, Cast, EditorFault};
 use crate::menu::{Page as MenuPage, script::UiState};
+use crate::prelude::*;
 use ServiceCue::{Cancel, Confirm, Error, Navigate};
 use Transition::{Close, Open, Stay};
-use anyhow::Result;
 use resonance_battle::{ActorId, Battle, ButtonInput, Control, ControllerPort, TechniqueId};
 use symphonia_constants::{BattleCue, ServiceCue};
 mod items;
 mod script;
 pub use items::{Draft, ItemActor, ItemRow, ItemSelection};
+pub use script::Page;
 pub(super) use script::Script;
-use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Input {
@@ -142,6 +142,21 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// A link suspends the strip controller. Its script and recordings still
+    /// see the strip, while dispatch retains the editor for cleanup on exit.
+    pub fn visible(&self) -> &View {
+        match &self.view {
+            View::Editor(MenuPage::Main) => &View::Strip,
+            other => other,
+        }
+    }
+
+    /// A strip link still accepts only its opening controller's input, but
+    /// paints in the same windows as inventory and the standard editors.
+    pub fn shared(&self) -> bool {
+        matches!(self.view, View::Editor(_) | View::Inventory(..))
+    }
+
     pub fn strip(actor: ActorId, controller: ControllerPort, enabled: u8) -> Self {
         Self {
             actor,
@@ -207,14 +222,7 @@ pub enum Event {
     VoiceStreamsPaused(bool),
 }
 
-#[derive(Debug, Default)]
-pub struct Step {
-    pub events: Vec<Event>,
-    pub paused: bool,
-    pub(super) consumed: bool,
-}
-
-impl Step {
+impl Owner {
     fn reply(&mut self, cue: ServiceCue, next: Transition) -> Transition {
         self.cue(cue);
         next
@@ -229,6 +237,8 @@ impl Step {
 
 enum Transition {
     Stay,
+    /// A valid target picker keeps the combat simulation running.
+    Track,
     Open(View),
     Close,
 }
@@ -305,7 +315,6 @@ pub struct Owner {
     session: Option<Frame>,
     ui: UiState,
     failure: Option<String>,
-    items_available: bool,
 }
 const ORDER_APPLY_DELAY: u8 = 60;
 const ORDER_RESELECT_DELAY: u8 = 160;
@@ -323,30 +332,33 @@ impl Owner {
     pub(super) fn advance(
         &mut self,
         input: Input,
-        order: Option<QuickOrder>,
+        mut order: Option<QuickOrder>,
         battle: &mut Battle,
         candidate: &mut Candidate,
     ) -> Result<bool> {
         use resonance_battle::BattlePhase;
         let phase = battle.phase();
         let accepts_orders = matches!(phase, BattlePhase::Entry | BattlePhase::Combat);
-        let command_kind = self.input_kind();
-        let command = self.step_with_candidate(input, None, battle, candidate)?;
+        let event_start = self.events.len();
+        if self.input_kind() != InputKind::Command {
+            order = None;
+        }
+        let paused = self.sample(input, &mut order, battle, candidate)?;
         if accepts_orders
-            && !command.consumed
-            && command_kind == InputKind::Command
             && let Some(order) = order
             && (order != self.order || self.order_age >= ORDER_RESELECT_DELAY)
         {
             if order != self.order {
-                self.events
-                    .push(Event::Cue(symphonia_constants::EffectId::Navigate.raw()));
+                // Tactics feedback precedes cues from the same command visit.
+                self.events.insert(
+                    event_start,
+                    Event::Cue(symphonia_constants::EffectId::Navigate.raw()),
+                );
             }
             self.order = order;
             self.order_age = 0;
             self.order_revision = self.order_revision.wrapping_add(1);
         }
-        self.events.extend(command.events);
         if accepts_orders {
             // Opening orders set the initial tactics. Mid-fight changes wait for the notice.
             if (phase == BattlePhase::Entry || self.order_age >= ORDER_APPLY_DELAY)
@@ -360,7 +372,7 @@ impl Owner {
             }
             self.order_age = self.order_age.saturating_add(1).min(ORDER_RESELECT_DELAY);
         }
-        Ok(command.paused)
+        Ok(paused)
     }
 
     /// Failed shared-page drawing returns input to the retained command strip.
@@ -414,10 +426,7 @@ impl Owner {
         self.session.as_ref().map(|session| session.controller)
     }
     pub(super) fn strip_open(&self) -> bool {
-        matches!(
-            self.session.as_ref().map(|session| &session.view),
-            Some(View::Strip | View::Editor(MenuPage::Main))
-        )
+        matches!(self.frame().map(Frame::visible), Some(View::Strip))
     }
 
     pub fn input_kind(&self) -> InputKind {
@@ -425,26 +434,8 @@ impl Owner {
             .as_ref()
             .map_or(InputKind::Command, |session| session.view.input_kind())
     }
-    fn effective_enabled(&self, capabilities: u8) -> u8 {
-        if self.items_available {
-            capabilities
-        } else {
-            capabilities & !Command::Items.mask()
-        }
-    }
-
-    pub fn frame(&self) -> Option<Frame> {
-        self.session.as_ref().map(|session| self.snapshot(session))
-    }
-
-    fn snapshot(&self, session: &Frame) -> Frame {
-        let mut frame = session.clone();
-        frame.enabled = self.effective_enabled(frame.enabled);
-        // A linked editor may be suspended behind the strip.
-        if matches!(frame.view, View::Editor(MenuPage::Main)) {
-            frame.view = View::Strip;
-        }
-        frame
+    pub fn frame(&self) -> Option<&Frame> {
+        self.session.as_ref()
     }
 
     fn menu_input(
@@ -453,7 +444,6 @@ impl Owner {
         script: &mut Script,
         battle: &Battle,
         mut input: Input,
-        events: &mut Vec<Event>,
     ) -> Result<MenuOrder> {
         // Only inventory and shared editors accept another pad. The script
         // still needs a neutral sample to follow changes to live targets.
@@ -468,14 +458,11 @@ impl Owner {
         }
         let mut child = matches!(session.view, View::Editor(MenuPage::Main));
         if let Some(screen) = &mut script.screen {
-            screen.set_battle_command(&self.snapshot(session));
+            screen.set_battle_command(session, session.view.targets(battle)?);
             if !self.ui.is_empty() {
-                screen
-                    .ui_mut()
-                    .merge_retained(&std::mem::take(&mut self.ui));
+                screen.ui.merge_retained(&std::mem::take(&mut self.ui));
             }
-            screen.set_battle_targets(session.view.targets(battle)?);
-            child |= screen.0.awaiting_battle_editor();
+            child |= screen.awaiting_battle_editor();
         }
         if child {
             if other_pad {
@@ -486,17 +473,17 @@ impl Owner {
                 .map_or(MenuOrder::Close, |s| s.battle_child_input(input)));
         }
         let (order, cue) = self.advance_script(script, input);
-        events.extend(cue.map(|cue| Event::Cue(cue as u16)));
+        self.cue(cue);
         Ok(order)
     }
 
-    pub(super) fn step_with_candidate(
+    fn sample(
         &mut self,
         input: Input,
-        admission: Option<Frame>,
+        quick_order: &mut Option<QuickOrder>,
         battle: &mut Battle,
         candidate: &mut Candidate,
-    ) -> Result<Step> {
+    ) -> Result<bool> {
         if let Some(formation) = &mut self.formation {
             formation.age = formation.age.saturating_add(1);
             // The reversal window only runs while combat owns input.
@@ -504,52 +491,47 @@ impl Owner {
                 formation.remaining = formation.remaining.saturating_sub(1);
             }
         }
-        self.items_available = battle.item_cooldown() == 0 && battle.pending_item().is_none();
         let opening = self.session.is_none();
         let mut session = if let Some(frame) = self.session.take() {
             frame
         } else if input.open.pressed
-            && let Some(frame) = admission
-                .or_else(|| candidate.command_frame(battle, input.controller, self.commands?))
+            && let Some(enabled) = self.commands
+            && let Some(frame) = candidate.command_frame(battle, input.controller, enabled)
         {
             frame
         } else {
-            return Ok(Step::default());
+            return Ok(false);
         };
+        // The item bit follows the battle each visit. All other restrictions
+        // (including the coliseum deadline) were latched on admission.
+        let items = Command::Items.mask();
+        session.enabled &= !items;
+        if battle.item_cooldown() == 0 && battle.pending_item().is_none() {
+            session.enabled |= self.commands.unwrap_or_default() & items;
+        }
         session.connected = input.connected;
         session.escape_requested = battle.escape_frame().is_some_and(|frame| frame.requested);
-        let mut result = Step {
-            paused: true,
-            ..Default::default()
-        };
         let order = if opening {
             candidate.refresh_menu_roster(battle);
             let resources = candidate.menu_resources();
-            self.open_script(
-                &mut candidate.script,
-                &self.snapshot(&session),
-                Some(resources),
-            );
-            result.cue(Confirm);
-            result.events.push(Event::VoiceStreamsPaused(true));
+            self.open_script(&mut candidate.script, &session, Some(resources));
+            self.cue(Confirm);
+            self.events.push(Event::VoiceStreamsPaused(true));
             // A replacement may push a child even on its first yield.
             MenuOrder::Idle
         } else {
-            let order = self.menu_input(
-                &session,
-                &mut candidate.script,
-                battle,
-                input,
-                &mut result.events,
-            )?;
-            result.consumed = matches!(order, MenuOrder::Idle | MenuOrder::Close)
-                || matches!(session.view, View::Editor(MenuPage::Main));
+            let order = self.menu_input(&session, &mut candidate.script, battle, input)?;
+            if matches!(order, MenuOrder::Idle | MenuOrder::Close)
+                || matches!(session.view, View::Editor(MenuPage::Main))
+            {
+                *quick_order = None;
+            }
             order
         };
-        let next = match self.dispatch(&mut session, input, order, battle, candidate, &mut result) {
+        let next = match self.dispatch(&mut session, input, order, battle, candidate) {
             Err(error) if error.is::<EditorFault>() => {
                 self.failure = Some(format!("{error:#}"));
-                result.cue(Error);
+                self.cue(Error);
                 if !matches!(session.view, View::Editor(_)) {
                     // Opening failed before the new page took ownership.
                     candidate.leave_editor();
@@ -558,11 +540,12 @@ impl Owner {
             }
             other => other?,
         };
-        if !matches!(next, Stay) {
+        let paused = !matches!(next, Transition::Track);
+        if !matches!(next, Stay | Transition::Track) {
             session.view.leave(battle, candidate)?;
         }
         match next {
-            Stay => self.session = Some(session),
+            Stay | Transition::Track => self.session = Some(session),
             Open(page) => {
                 self.session = Some(Frame {
                     view: page,
@@ -572,10 +555,10 @@ impl Owner {
             }
             Close => {
                 self.close_script(&mut candidate.script);
-                result.events.push(Event::VoiceStreamsPaused(false));
+                self.events.push(Event::VoiceStreamsPaused(false));
             }
         }
-        Ok(result)
+        Ok(paused)
     }
 
     fn dispatch(
@@ -585,20 +568,19 @@ impl Owner {
         order: MenuOrder,
         battle: &mut Battle,
         candidate: &mut Candidate,
-        result: &mut Step,
     ) -> Result<Transition> {
         let actor = session.actor;
         let page = &mut session.view;
         if order == MenuOrder::Close {
-            return Ok(result.reply(Cancel, Close));
+            return Ok(self.reply(Cancel, Close));
         }
         match page {
-            View::TechTarget(target) => return target.step(order, input.step, battle, result),
+            View::TechTarget(target) => return target.step(order, input.step, battle, self),
             View::Editor(page) => {
                 let action = order.editor_input(input);
                 let (visit, cast) =
                     candidate.advance_editor(*page, battle, &input.connected, actor, action)?;
-                result.cue(visit.cue);
+                self.cue(visit.cue);
                 return Ok(match (visit.closed, cast) {
                     (false, _) => Stay,
                     (_, Some(Cast::Enemy(target))) => Open(View::TechTarget(target)),
@@ -607,7 +589,7 @@ impl Owner {
                 });
             }
             View::Strip => {}
-            _ => return page.item_order(order, actor, &candidate.items(), battle, result),
+            _ => return page.item_order(order, actor, &candidate.items(), battle, self),
         }
         let page = if let Some(menu) = candidate.editor() {
             menu.page()
@@ -627,11 +609,11 @@ impl Owner {
                 && let Some(id) = candidate.change_character(battle, session.controller)?
             {
                 session.actor = id;
-                result.cue(Navigate);
+                self.cue(Navigate);
             }
             if control_mode {
                 candidate.show_or_cycle_control_mode(battle, session.actor)?;
-                result.cue(Navigate);
+                self.cue(Navigate);
             }
             if formation {
                 let notice = self.formation.get_or_insert_default();
@@ -642,18 +624,18 @@ impl Owner {
                 notice.remaining = 30;
                 notice.age = 0;
             }
-            let enabled = self.effective_enabled(session.enabled);
+            let enabled = session.enabled;
             let confirm = request != Request::Stay;
             if confirm && enabled & selected.mask() == 0 {
-                result.cue(Error);
+                self.cue(Error);
             }
             let selected = match selected.intent(confirm, cancel, enabled) {
                 StripIntent::Stay => return Ok(Stay),
-                StripIntent::Close => return Ok(result.reply(Cancel, Close)),
+                StripIntent::Close => return Ok(self.reply(Cancel, Close)),
                 StripIntent::Choose(command) => command,
             };
             if selected != Command::Escape {
-                result.cue(Confirm);
+                self.cue(Confirm);
             }
             match selected {
                 Command::Escape => {
@@ -663,7 +645,7 @@ impl Owner {
                     } else {
                         Cancel
                     };
-                    return Ok(result.reply(cue, Close));
+                    return Ok(self.reply(cue, Close));
                 }
                 Command::Items => return View::open_items(request, &candidate.items(), battle),
                 Command::Tech => MenuPage::Tech,
@@ -673,7 +655,7 @@ impl Owner {
             }
         };
         let visit = candidate.start_editor(page, battle, input.connected)?;
-        result.cue(visit.cue);
+        self.cue(visit.cue);
         // A replacement may return before its first yield.
         if visit.closed {
             candidate.leave_editor();
@@ -690,7 +672,7 @@ impl TechTarget {
         order: MenuOrder,
         step: i8,
         battle: &mut Battle,
-        result: &mut Step,
+        result: &mut Owner,
     ) -> Result<Transition> {
         let Self {
             actor,
@@ -735,11 +717,14 @@ impl TechTarget {
             self.selected = None;
             battle.clear_command_target();
         }
-        result.paused = self.selected.is_none();
         if confirm {
             result.cue(Error);
         }
-        Ok(Stay)
+        Ok(if self.selected.is_some() {
+            Transition::Track
+        } else {
+            Stay
+        })
     }
 }
 
@@ -775,8 +760,7 @@ mod tests {
         actor.hp = 100;
         actor.tp = 20;
         configure(&mut actor);
-        let prepared =
-            PreparedBattle::new(vec![(actor, Default::default())], Default::default(), 1).unwrap();
+        let prepared = PreparedBattle::from_actors([actor], 1).unwrap();
         prepared.finish().unwrap()
     }
     fn admission(battle: &Battle, controller: ControllerPort) -> Option<Frame> {
@@ -801,13 +785,12 @@ mod tests {
                 owner
                     .ui
                     .set_encounter("menu::battle_state::selected", start as i32);
-                owner.open_script(&mut script, &owner.snapshot(&session), None);
+                owner.open_script(&mut script, &session, None);
                 let mut input = Input::confirm();
                 input.step = step;
                 input.cancel_b.pressed = true;
                 input.controller = ControllerPort::Three;
-                let resolved =
-                    owner.menu_input(&session, &mut script, &battle, input, &mut vec![])?;
+                let resolved = owner.menu_input(&session, &mut script, &battle, input)?;
                 // Movement precedes confirmation, including both wrap points.
                 let next = (index as i8 + 6 + step) % 6;
                 let expected = Command::ALL[next as usize];
@@ -820,8 +803,7 @@ mod tests {
                     selected, request, cancel: true, ..
                 } if selected == expected && request == destination));
                 input.controller = ControllerPort::Two;
-                let ignored =
-                    owner.menu_input(&session, &mut script, &battle, input, &mut vec![])?;
+                let ignored = owner.menu_input(&session, &mut script, &battle, input)?;
                 assert!(matches!(ignored, MenuOrder::Strip {
                     selected, request: Request::Stay, cancel: false, ..
                 } if selected == expected));

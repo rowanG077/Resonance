@@ -9,19 +9,18 @@ pub fn package(files: serde_json::Value) -> anyhow::Result<(tempfile::TempDir, L
 }
 
 pub fn session(library: &Library) -> anyhow::Result<SessionData> {
-    SessionData::load(source::files(library)?.as_ref())
+    SessionData::prepare(library, &Default::default())
 }
 
 /// Start both halves of a scene from the same captured resource namespace.
 pub fn resources(data: impl Into<Arc<SessionData>>) -> ResourceLibrary {
     let data = data.into();
     ResourceLibrary {
-        library: Some(data.namespace.clone()),
-        session_data: Some(data),
+        content: data.into(),
         ..Default::default()
     }
 }
 
 pub fn party(resources: &ResourceLibrary) -> Party {
-    Party::new(resources.session_data.as_ref().unwrap(), Default::default()).unwrap()
+    Party::new(resources.session().unwrap(), Default::default()).unwrap()
 }

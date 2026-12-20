@@ -58,8 +58,7 @@ impl Playback {
 pub(super) fn advance(
     mut boot: ResMut<Playback>,
     ready: Res<timing::Ready>,
-    mut input: ResMut<PendingInput>,
-    scenario: Option<ResMut<saves::ScenarioInput>>,
+    mut input: ResMut<input::Controls>,
 ) {
     if !ready.0 {
         return;
@@ -67,16 +66,14 @@ pub(super) fn advance(
     if let Some(logos) = &mut boot.logos
         && logos.active()
     {
-        if let Some(mut scenario) = scenario {
-            scenario.acknowledge_input();
-        }
-        logos.step(std::mem::take(&mut input.pressed).accept);
+        input.accept();
+        logos.step(std::mem::take(&mut input.title.pressed).accept);
     }
 }
 
 pub(super) fn update(
     prediction: Option<Res<crate::field_view::Prediction>>,
-    pending: Res<PendingInput>,
+    pending: Res<input::Controls>,
     ready: Res<timing::Ready>,
     boot: Res<Playback>,
     mut cameras: Query<&mut Camera, With<BootCamera>>,
@@ -102,7 +99,7 @@ pub(super) fn update(
         && let Some(p) = prediction.filter(|p| p.alpha > 0.)
     {
         let mut next = logos.clone();
-        next.step(pending.pressed.accept);
+        next.step(pending.title.pressed.accept);
         if next.texture == logos.texture && next.active() == logos.active() {
             alpha += (f32::from(next.alpha) / 255. - alpha) * p.alpha;
         }
@@ -140,7 +137,7 @@ mod tests {
         let mut app = App::new();
         app.init_resource::<Assets<Image>>()
             .init_resource::<Assets<TitleText>>()
-            .init_resource::<PendingInput>()
+            .init_resource::<crate::input::Controls>()
             .init_resource::<timing::Ready>();
         let image = app.add_asset(Image::new_fill(
             Extent3d {

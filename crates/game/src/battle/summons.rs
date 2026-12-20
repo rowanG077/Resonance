@@ -1,12 +1,11 @@
 //! Resolve a summon scene's editable timeline against the active effect and sound banks.
 use super::{stored_spells, voice};
-use anyhow::Result;
+use crate::prelude::*;
 use resonance_battle::{PreparedSpell, PreparedSummon, SpellOrigin, SummonContact};
 use resonance_content::{
     battle_scene::SummonSpell,
     sound::{Key, Role},
 };
-use std::sync::Arc;
 
 pub(super) fn prepare(
     recipe: &SummonSpell,
@@ -15,37 +14,26 @@ pub(super) fn prepare(
     bindings: &mut stored_spells::SpellResources<'_>,
 ) -> Result<PreparedSpell> {
     let scene = &selected.choreography;
-    let bank = selected.bank.as_ref();
+    let bank = selected.bank;
     let (common, techniques) = (bindings.common, bindings.techniques);
     let effects = recipe
         .effects
         .iter()
         .map(|&event| event.try_map(|member| bindings.effects.effect_member(bank, member)))
         .collect::<Result<_>>()?;
-    let launches = recipe.contacts.iter().map(|event| {
-        (
-            event.tick,
-            usize::from(event.projectile),
-            event.hit_variant.map(usize::from),
-        )
-    });
-    let contacts = selected
-        .scheduled_projectiles(
-            bindings,
-            0,
-            launches,
-            &[(0, common), (1, techniques), (2, bank), (6, bank)],
-        )?
-        .into_iter()
-        .zip(&recipe.contacts)
-        .map(|(shot, event)| SummonContact {
+    let mut contacts = Vec::with_capacity(recipe.contacts.len());
+    let mut launch = selected.launches(bindings, 0, true);
+    for event in &recipe.contacts {
+        let shot = launch(event.tick, event.projectile, event.hit_variant)?;
+        contacts.push(SummonContact {
             tick: shot.at,
-            hit_variant: event.hit_variant,
             projectile: shot.definition,
+            hit_variant: event.hit_variant,
             point: event.point,
             heading: event.heading,
-        })
-        .collect();
+        });
+    }
+    drop(launch);
     let mut schedule = |events: &[(u16, Key)], role| -> Result<_> {
         let mut resolved = Vec::new();
         for (tick, key) in events {

@@ -30,12 +30,8 @@ fn equipped_artwork_binds_without_attaching_inventory_models() -> Result<()> {
     ] {
         let owner = prepared.results.actors[slot].0;
         let key = native_key::<resonance_content::items::Entry>(&fixture.files, item)?;
-        let handle = fixture.session.rules.item_ui_handle(&key)?;
-        let bundle = prepared
-            .core
-            .models()
-            .unwrap()
-            .equipment_for_items(owner, [Some(handle), None]);
+        let body = prepared.core.models().unwrap().definition(owner).unwrap();
+        let bundle = &body.equipment[&key];
         assert!(!bundle.is_empty(), "item {item} was not prepared");
         let resources = if worn { &mut equipped } else { &mut inventory };
         resources.extend(bundle.iter().map(|weapon| weapon.primary_resource()));

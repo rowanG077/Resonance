@@ -6,8 +6,7 @@ mod common;
 use anyhow::{Context, Result};
 use common::{action, field_menu as menu_fixture, gameplay, tech};
 use resonance_content::{
-    diagnostics::Diagnostics, library::Library, menu_data::MenuData, preparation, prepared::Files,
-    session::SessionData,
+    library::Library, menu_data::MenuData, preparation, prepared::Files, session::SessionData,
 };
 use resonance_events::{EventRuntime, SavedProgress, party::Party};
 use resonance_game::{
@@ -18,23 +17,20 @@ use std::sync::Arc;
 use symphonia_constants::{GlobalId, ServiceCue};
 use symphonia_script::scenario::known_global_address;
 
-fn opening_menu(resources: Arc<Resources>, page: Page, progress: SavedProgress) -> GameMenu {
+fn opening_menu(resources: Resources, page: Page, progress: SavedProgress) -> GameMenu {
     let mut menu = menu_fixture::from_checkpoint(resources, page, progress, true);
     menu.begin_opening();
     menu
 }
 
-fn bundled_resources(library: &Library) -> Result<Arc<Resources>> {
-    common::menu_resources_with_catalog(
-        (*menu_fixture::files(library)?).clone(),
-        menu::script::Catalog::stock()?,
-    )
+fn bundled_resources(library: &Library) -> Result<Resources> {
+    Resources::load(menu_fixture::files(library)?)?.with_stock_scripts()
 }
 
 /// Headless fixtures deliberately omit optional media records.
 fn scripted_files(mut snapshot: resonance_content::library::Snapshot) -> Result<Files> {
-    preparation::scripts(&mut snapshot, &|| false)?;
-    Files::from_snapshot(snapshot, || false, Diagnostics::new(false))
+    preparation::scripts(&mut snapshot)?;
+    Files::from_snapshot(snapshot)
 }
 
 /// Both assist shortcuts and chord recording need distinct legal casters.
@@ -44,6 +40,7 @@ fn teach_pair(menu: &mut GameMenu, count: usize) -> &mut Party {
     for member in &mut party.members[..2] {
         let allowed = &session.characters[&member.character].allowed_techniques;
         member
+            .training
             .techniques
             .extend(allowed.iter().take(count).cloned());
     }

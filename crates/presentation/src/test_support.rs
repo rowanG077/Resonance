@@ -1,5 +1,15 @@
 //! Helpers shared by presentation tests.
+
+/// Shared scene fixtures and observations for rendering and input checks.
+pub(crate) mod prelude {
+    pub(crate) use crate::prelude::*;
+    pub(crate) use crate::test_support::{Install, TestApp, observe, scenarios};
+    pub(crate) use serde_json::json;
+}
+
+use resonance_content::Required;
 mod installed;
+pub(crate) use crate::battle_frame::{actor, prepare_attack, prepare_battle};
 use bevy::{
     ecs::component::Mutable,
     prelude::{App, Bundle, Component, Entity, GlobalTransform, Mut, Resource, World},
@@ -9,8 +19,33 @@ pub(crate) use installed::{
     Install, Overlay, capture, capture_field, capture_world, gameplay, iselia, load_save, seeded,
     write_layer,
 };
-use resonance_battle::{Actor, PreparedBattle, Side};
 pub(crate) use resonance_content::{observe, scenarios};
+
+/// Replay a small deterministic capture at every cancellation point. The
+/// reference run may itself fail, e.g. when a selected recording is missing.
+#[track_caller]
+pub(crate) fn check_cancellation<T>(
+    run: impl Fn(crate::loading::Cancelled<'_>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let calls = AtomicUsize::new(0);
+    let baseline = run(&|| {
+        calls.fetch_add(1, Relaxed);
+        false
+    });
+    let count = calls.into_inner();
+    assert!(count > 1, "expected cancellation during preparation");
+    for stop in 0..count {
+        let step = AtomicUsize::new(0);
+        let result = run(&|| step.fetch_add(1, Relaxed) >= stop);
+        let error = result.err().expect("cancelled capture succeeded");
+        assert!(
+            format!("{error:#}").contains("cancelled"),
+            "stop {stop}/{count}: {error:#}"
+        );
+    }
+    baseline
+}
 
 /// Access live state with Bevy's normal change detection. Missing fixture
 /// components report the precise entity, type and calling test.
@@ -195,25 +230,22 @@ pub(crate) fn empty_events() -> resonance_events::EventRuntime {
     .unwrap()
 }
 
-pub(crate) fn installed_assets() -> anyhow::Result<std::path::PathBuf> {
-    use anyhow::Context;
-    std::env::var_os("RESONANCE_TEST_ASSETS")
-        .map(std::path::PathBuf::from)
-        .context("set RESONANCE_TEST_ASSETS to a complete current named library")
+/// Require an explicit asset root for installed-only scenarios. Only the
+/// read-only index is shared. Each capture owns its scripts and diagnostics.
+pub(crate) fn required_library() -> anyhow::Result<resonance_content::library::Library> {
+    installed_assets()?;
+    installed_library()
 }
 
-pub(crate) fn asset_root() -> std::path::PathBuf {
-    std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-        || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
-        Into::into,
-    )
-}
+pub(crate) use resonance_content::test_support::{
+    asset_root, installed_library, required_root as installed_assets,
+};
 
 pub(crate) fn await_preparation<T: Send + 'static>(
     pending: &crate::loading::Task<T>,
 ) -> anyhow::Result<T> {
     until(180, 10, "scene preparation timed out", || {
-        pending.poll()?.transpose()
+        pending.result().transpose()
     })
 }
 
@@ -230,7 +262,7 @@ pub(crate) fn until<T>(
         if let Some(result) = attempt()? {
             return Ok(result);
         }
-        anyhow::ensure!(began.elapsed().as_secs() < seconds, "{message}");
+        (began.elapsed().as_secs() < seconds).require_with(|| format!("{message}"))?;
         if sleep_ms > 0 {
             std::thread::sleep(Duration::from_millis(sleep_ms));
         }
@@ -245,20 +277,25 @@ pub(crate) fn run_options(assets: impl Into<std::path::PathBuf>) -> crate::RunOp
     }
 }
 
+pub(crate) fn formation(
+    library: &resonance_content::library::Library,
+    members: impl IntoIterator<Item = u32>,
+) -> anyhow::Result<Vec<resonance_content::characters::Key>> {
+    members
+        .into_iter()
+        .map(|id| library.native_key(id))
+        .collect()
+}
+
 /// A save beside Iselia's save point, after the classroom sequence.
 /// Host tests restore it directly; the game integration test owns story playback.
 pub(crate) fn field_checkpoint(
-    files: &resonance_content::prepared::Files,
+    data: &resonance_content::session::SessionData,
 ) -> anyhow::Result<resonance_game::field::FieldCheckpoint> {
     use resonance_events::{SavedProgress, camera::CameraRig, party::Party};
-    let data = resonance_content::session::SessionData::load(files)?;
-    let library = files
-        .library()
-        .ok_or_else(|| anyhow::anyhow!("field fixture requires a library"))?;
-    let mut party = Party::new(&data, Default::default())?;
-    party.formation = (1..=3)
-        .map(|id| library.native_key::<resonance_content::characters::Entry>(id))
-        .collect::<anyhow::Result<_>>()?;
+    let library = &data.namespace;
+    let mut party = Party::new(data, Default::default())?;
+    party.formation = formation(library, 1..=3)?;
     party.restore_field_leader();
     let mut progress = SavedProgress::new(party);
     // Set the story counter for the field checkpoint.
@@ -288,59 +325,6 @@ pub(crate) fn encode_field_save(
         label,
         location,
         resonance_game::Checkpoint::Field(checkpoint),
-    )
-}
-
-pub(crate) fn actor(side: Side, hp: i32, tp: u16) -> Actor {
-    Actor::new(
-        side,
-        Default::default(),
-        resonance_battle::EquipmentAttributes {
-            normal_combo_limit: 3,
-            ..resonance_battle::EquipmentAttributes::new(hp, tp, Default::default())
-        },
-    )
-}
-
-pub(crate) fn prepare_battle(
-    actors: impl IntoIterator<Item = Actor>,
-) -> anyhow::Result<PreparedBattle> {
-    PreparedBattle::new(
-        actors
-            .into_iter()
-            .map(|actor| (actor, Default::default()))
-            .collect(),
-        Default::default(),
-        1,
-    )
-}
-
-/// A single requestable party arte against a stationary enemy.
-pub(crate) fn prepare_attack(
-    owner: Actor,
-    attack: resonance_battle::PreparedAttack,
-) -> anyhow::Result<PreparedBattle> {
-    use resonance_battle::{
-        ActionDefinition, ActionKey, ActorSetup, PreparedTechnique, TechniqueId,
-    };
-    let setup = ActorSetup {
-        techniques: vec![PreparedTechnique {
-            action: ActionKey(0),
-            catalogue: TechniqueId(1),
-            player_range: [0., 120.],
-            ai_range: [0., 120.],
-            capabilities: Default::default(),
-            element: None,
-        }],
-        ..Default::default()
-    };
-    PreparedBattle::new(
-        vec![
-            (owner, setup),
-            (actor(Side::Enemy, 100, 20), Default::default()),
-        ],
-        vec![ActionDefinition::attack(attack, 0)].into(),
-        1,
     )
 }
 

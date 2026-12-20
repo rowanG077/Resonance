@@ -1,14 +1,9 @@
 //! Ordinary encounter entry. The caller supplies the independent battle clock;
 //! preparation never advances the retained field's random stream or VM.
 use super::model::MotionRole;
-use anyhow::{Context, Result};
-use resonance_battle::{Playback, Random, Side};
-use resonance_content::requirements;
-use resonance_content::{
-    animation::Motion,
-    battle_profile::{Entry, ProfileBody},
-};
-use std::{collections::BTreeMap, sync::Arc};
+use crate::prelude::*;
+use resonance_battle::{Motions, Playback, Random, Side};
+use resonance_content::battle_profile::{Entry, ProfileBody};
 use symphonia_constants::{MusicBankId, MusicId};
 
 pub fn initial_playback(
@@ -16,20 +11,14 @@ pub fn initial_playback(
     entry: &Entry,
     profile: &ProfileBody,
     side: Side,
-    motions: &BTreeMap<u16, Arc<Motion>>,
+    motions: &Motions,
     (hp, max_hp): (i32, i32),
     petrified: bool,
 ) -> Result<Playback> {
-    requirements! {
-        "invalid entry actor health" => max_hp > 0, hp >= 0, hp <= max_hp;
-        "invalid entry motion rate" =>
-            entry.replacement_motion_rate.is_finite(), entry.replacement_motion_rate > 0.;
-    }
-    let idle = u16::from(if profile.initial_motion_override != 0 {
-        profile.initial_motion_override
-    } else {
-        profile.initial_motion
-    });
+    (max_hp > 0 && hp >= 0 && hp <= max_hp).require("invalid entry actor health")?;
+    (entry.replacement_motion_rate.is_finite() && entry.replacement_motion_rate > 0.)
+        .require("invalid entry motion rate")?;
+    let idle = profile.entry_idle(None);
     let (clip, repeat, randomized) = if hp == 0 {
         (MotionRole::Defeated.id(), false, false)
     } else if petrified {
@@ -45,7 +34,7 @@ pub fn initial_playback(
         .get(&clip)
         .context("entry motion is not prepared")?
         .duration_frames;
-    requirements!("invalid entry motion duration" => duration.is_finite(), duration > 0.);
+    (duration.is_finite() && duration > 0.).require("invalid entry motion duration")?;
     Ok(Playback {
         clip,
         frame: if hp == 0 {

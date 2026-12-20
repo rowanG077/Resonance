@@ -5,11 +5,12 @@ use crate::compiler::{
     format::quote_bytes,
     syntax::{self, Cursor},
 };
+use crate::{message, scenario::Analysis};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
 };
-use symphonia_script::{message, scenario::Analysis};
+use symphonia_constants::MessageControl;
 
 pub(super) type Data = BTreeMap<usize, (usize, String)>;
 
@@ -131,7 +132,7 @@ fn render(
     for range in ranges.controls {
         plan.controls += 1;
         let start = auxiliary + range.bytes.start;
-        definitions.require("scenario::MessageControl")?;
+        definitions.require(MessageControl::SCRIPT_DOMAIN)?;
         let raw = &region[range.bytes.start + 1..range.bytes.end];
         let expression = match cache.entry((range.opcode, raw)) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -145,7 +146,7 @@ fn render(
         plan.promoted_controls += 1;
         plan.imports.extend(expression.imports.iter().cloned());
         let control = if let Some(name) =
-            definitions.name("scenario::MessageControl", i32::from(range.opcode))
+            definitions.name(MessageControl::SCRIPT_DOMAIN, i32::from(range.opcode))
         {
             plan.imports.insert("scenario".into());
             name.to_owned()

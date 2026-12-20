@@ -1,6 +1,7 @@
 //! Retain the last field image on the GPU while a menu owns the screen.
 use super::{display::Targets, field_view::State};
 use crate::native::MeshMaterial2d;
+use crate::prelude::*;
 use bevy::{
     image::ImageSampler,
     prelude::*,
@@ -9,10 +10,7 @@ use bevy::{
         texture::GpuImage,
     },
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Asset, TypePath, Debug, Clone)]
 pub(crate) struct Material {

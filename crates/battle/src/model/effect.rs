@@ -1,19 +1,18 @@
 use super::{AnimatedPose, MotionClock, Playback, secondary};
 use crate::ResourceId;
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use resonance_content::battle_effect::ModelAnimation;
 use resonance_content::{
     animation::{Matrix, Motion, Skeleton},
     secondary_motion::{Chain, Simulation},
 };
-use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Debug, Clone)]
 pub struct EffectModelDefinition {
     pub resource: ResourceId,
     pub skeleton: Skeleton,
-    pub motions: BTreeMap<u16, Arc<Motion>>,
+    pub motions: super::Motions,
     pub secondary_motion: Vec<Chain>,
 }
 
@@ -78,8 +77,8 @@ fn repeating(clip: u16, repeat: bool) -> ModelAnimation {
 }
 
 impl PreparedEffectModel {
-    pub(crate) fn same_definition(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.definition, &other.definition)
+    pub(crate) fn definition(&self) -> &Arc<EffectModelDefinition> {
+        &self.definition
     }
     pub fn resource(&self) -> ResourceId {
         self.resource_override.unwrap_or(self.definition.resource)
@@ -98,7 +97,10 @@ impl PreparedEffectModel {
     /// Independent visual rigs share the particle transform, but own their animation clocks.
     pub fn with_layers(mut self, layers: Vec<Self>) -> Result<Self> {
         for layer in &layers {
-            ensure!(layer.layers.is_empty(), "nested effect model layers");
+            layer
+                .layers
+                .is_empty()
+                .require("nested effect model layers")?;
             for &clip in self.definition.motions.keys() {
                 layer.validate_clip(clip)?;
             }
@@ -118,11 +120,10 @@ impl PreparedEffectModel {
     }
 
     pub(crate) fn validate_clip(&self, clip: u16) -> Result<()> {
-        ensure!(
-            self.definition.motions.contains_key(&clip),
-            "unprepared effect model motion"
-        );
-        Ok(())
+        self.definition
+            .motions
+            .contains_key(&clip)
+            .require("unprepared effect model motion")
     }
 
     pub(crate) fn attachment_bone(&self, joint: u8) -> Result<usize> {
@@ -182,10 +183,7 @@ impl PreparedEffectModel {
                 playback.blend_ticks.max(1),
             )?);
         } else {
-            ensure!(
-                playback.blend_ticks == 0,
-                "effect animation blend has no previous pose"
-            );
+            (playback.blend_ticks == 0).require("effect animation blend has no previous pose")?;
             self.animation = Some((
                 AnimatedPose::new(
                     &self.definition.skeleton,

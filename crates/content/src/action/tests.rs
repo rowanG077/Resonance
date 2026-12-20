@@ -55,13 +55,13 @@ crate::scenarios! {
         let key = |tick, pitch| json!({"tick":tick,"focus_offset":[0,85,0],"distance":950,"yaw":20,"pitch":pitch});
         let shot = |tick, pitch| json!({"camera_shot":{"vertical_fov_degrees":40,"keys":[key(0,10),key(tick,pitch)]}});
         let camera = |kind: &str, tick, pitch| track(kind, json!([[2, shot(tick, pitch)]]));
-        let callback = |tick| enemy_event(json!({"authored_callback":{"event":shot(tick,5)}}));
+        let enemy = |tick| enemy_event(shot(tick,5));
         let event = "execution.track.events[0]";
         let property = "camera_shot";
         cases! { |row| fixture.admit_action("base",row);
             camera("normal", 8, 5) => ok;
-            callback(9) => ok;
-            callback(10) => [ACTION,r#"["attack"]["events"][1]"#,property];
+            enemy(9) => ok;
+            enemy(10) => [ACTION,r#"["attack"]["events"][1]"#,property];
             camera("opener", 8, 5) => [ACTION,"Unison",property];
             camera("normal", 0, 5) => [ACTION,event,property,"keys[1].tick"];
             camera("normal", 8, 90) => [ACTION,event,property,"keys[1].pitch"];
@@ -443,7 +443,9 @@ crate::scenarios! {
         let path = r#"["attack"]["events"][1]"#;
         cases! { trigger;
             release_spell() => [path,"cast action"];
-            json!({"authored_callback":{"skill":TEST,"event":{"effect":2}}}) => [path,"authored_callback"];
+            // Legacy callbacks fail while decoding the trigger, before arte linkage.
+            json!({"authored_callback":{"skill":TEST,"event":{"effect":2}}}) =>
+                ["battle/artes/trigger/action.jsonc", r#"["events"]: [1]: [1]"#, "missing enum variant"];
             json!({"skill_presentation":{"skill":TEST,"event":"equip_skill_weapon"}}) => [path,"equip_skill_weapon"];
             json!({"skill_presentation":{"event":{"cutin":{"duration":2}}}}) => [path,"explicit skill"];
             json!({"skill_presentation":{"event":{"skill_effect":{"member":1}}}}) => [path,"explicit skill"];
@@ -469,7 +471,7 @@ crate::scenarios! {
                 show(json!({"stage_tint":{"color":[60,50,40],"duration":4}})),
                 show(json!({"camera":{"bounds":{"minimum_distance":10,"minimum_elevation":1},"duration":5}})),
                 show(json!({"weapon_visibility":{"slot":0,"visible":false}})),
-                [1,{"authored_callback":{"event":emit(definition)}}]
+                [1,{"skill_projectile":emit(definition)["emit_projectile"]}]
             ]));
             json!({"kind":"enemy","track":{"attack":attack}})
         };
@@ -491,16 +493,14 @@ crate::scenarios! {
 
 #[test]
 fn enemy_skill_overrides_are_local_to_their_event() -> Result<()> {
-    let attack = enemy_attack(json!([
-        [0,{"authored_callback":{"skill":"battle/artes/other","event":{"move":{"forward":1.0}}}}],
+    let mut attack = enemy_attack(json!([
+        [0,{"move":{"forward":1.0}}],
         [0,{"skill_presentation":{"skill":"battle/artes/other","event":{"cutin":{"duration":2}}}}],
         [1,{"skill_presentation":{"event":{"skill_effect":{"member":2}}}}],
         [2,{"skill_presentation":{"event":{"notice":{"text":"Incoming","duration":5}}}}]
     ]));
-    let track: super::EnemyExecution = serde_json::from_value(json!({"physical":{
-        "callbacks":{"arte":"battle/artes/main","skill_effects":true,"effect":1},
-        "attack":attack
-    }}))?;
+    attack["physical"] = json!({"arte":"battle/artes/main","skill_effects":true,"effect":1});
+    let track: super::EnemyExecution = serde_json::from_value(json!({"attack":attack}))?;
     let events = track.events();
     let skill = |index: usize| track.event_skill(&events[index].1);
     crate::observe!("enemy skill override";
@@ -551,7 +551,7 @@ fn technique_audio_is_captured_and_cues_require_effects_on_alternates_and_steal(
     );
     let mut snapshot = fixture.snapshot(&[])?;
     let key = super::Key::new(TEST)?;
-    let captured = super::capture(&mut snapshot, &key, &|| false)?;
+    let captured = super::capture(&mut snapshot, &key)?;
     assert_eq!(captured.sounds.len(), cues.len() + voices.len());
     for name in cues.into_iter().map(|(name, _)| name).chain(voices) {
         let sound = crate::sound::Key::new(format!("audio/sounds/{name}"))?;

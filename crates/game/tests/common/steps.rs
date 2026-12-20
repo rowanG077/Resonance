@@ -5,16 +5,19 @@ macro_rules! observe {
     };
 }
 
-// A row drives zero or more inputs, checks any requested return values inline,
-// then observes the state. The supplied driver owns the update rate, button
-// release and transitions. Expand each input separately to release its borrow.
+// Each row checks the requested cues and observes the resulting state. Capture
+// a value between rows with `let` to compare a later selection, commit or undo.
+// The driver owns the clock and release. Expand each key separately to release
+// its borrow before taking the next observation.
 macro_rules! run_steps {
     ($drive:expr; $(
+        $(let $binding:pat = $value:expr;)*
         [$($input:expr $(=> $cue:expr)?),* $(,)?]
         $($actual:expr $(=> $expected:expr)? $(, $reason:literal)?)?;
     )+) => {{
         let mut step = 0;
         $(
+            $(let $binding = $value;)*
             step += 1;
             let _keys = stringify!($($input),*);
             $(

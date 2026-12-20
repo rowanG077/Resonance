@@ -212,20 +212,21 @@ impl Model {
         let payload = archive.require(payload_name)?;
         let source = Reader(&descriptor);
         let sections = sections(&source)?;
-        ensure!(
-            payload_name.to_ascii_lowercase().ends_with(".tomdlp_p"),
-            "Steam model has no geometry payload binding"
-        );
+        payload_name
+            .to_ascii_lowercase()
+            .ends_with(".tomdlp_p")
+            .require("Steam model has no geometry payload binding")?;
         let rig = Rig::from_sections(&source, &sections)?;
         let mut materials = material::read(&source, sections[7])?;
         write::bind_parameters(archive, name, &mut materials)?;
         for texture in &materials.textures {
             let descriptor = format!("{}.totexb_d", texture.name);
-            requirements!("material texture {descriptor} is absent from model dependencies" =>
-                dependencies
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&descriptor))
-            );
+            dependencies
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&descriptor))
+                .require_with(|| {
+                    format!("material texture {descriptor} is absent from model dependencies")
+                })?;
         }
         let meshes = mesh::read(
             &source,
@@ -243,15 +244,13 @@ impl Model {
 }
 
 fn sections(source: &Reader<'_>) -> Result<[usize; 12]> {
-    requirements!("unsupported Steam model descriptor" =>
-        source.0.get(12..16) == Some(b"BLDM"), source.word(16)? == 210
-    );
+    (source.0.get(12..16) == Some(b"BLDM") && source.word(16)? == 210)
+        .require("unsupported Steam model descriptor")?;
     read_array(|i| {
         let section = source.relative(20 + i * 4)?;
-        ensure!(
-            (68..source.0.len()).contains(&section),
-            "model section exceeds descriptor"
-        );
+        (68..source.0.len())
+            .contains(&section)
+            .require("model section exceeds descriptor")?;
         Ok(section)
     })
 }
@@ -284,9 +283,7 @@ impl<'a> Reader<'a> {
         let size = count
             .checked_mul(stride)
             .context("Steam model table size overflow")?;
-        requirements!("invalid Steam model table" =>
-            count <= 65536, (count == 0 || start > at + 4)
-        );
+        (count <= 65536 && (count == 0 || start > at + 4)).require("invalid Steam model table")?;
         self.slice(start, size)?;
         Ok((start..start + size).step_by(stride))
     }
@@ -301,7 +298,10 @@ impl<'a> Reader<'a> {
     ) -> Result<impl ExactSizeIterator<Item = [usize; N]> + use<N>> {
         let mut tables = read_rows(columns, |(at, stride)| self.table(section + at, stride))?;
         let count = tables[0].len();
-        ensure!(tables.iter().all(|t| t.len() == count), "{mismatch}");
+        tables
+            .iter()
+            .all(|t| t.len() == count)
+            .require_with(|| format!("{mismatch}"))?;
         Ok((0..count).map(move |_| std::array::from_fn(|i| tables[i].next().unwrap())))
     }
     fn words<const N: usize>(&self, at: usize) -> Result<[u32; N]> {
@@ -309,12 +309,15 @@ impl<'a> Reader<'a> {
     }
     fn floats<const N: usize>(&self, at: usize) -> Result<[f32; N]> {
         let values = self.words(at)?.map(f32::from_bits);
-        requirements!("non-finite model scalar" => values.iter().all(|v| v.is_finite()));
+        values
+            .iter()
+            .all(|v| v.is_finite())
+            .require("non-finite model scalar")?;
         Ok(values)
     }
     fn name(&self, pointer: usize) -> Result<String> {
         let name = pe::string(self.0, self.relative(pointer)?)?;
-        ensure!(!name.is_empty(), "invalid Steam model label");
+        (!name.is_empty()).require("invalid Steam model label")?;
         Ok(name.to_owned())
     }
 }

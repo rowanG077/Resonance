@@ -1,5 +1,4 @@
 //! Native collection entries reuse converted NPC bodies and shared preview parts.
-use crate::figurine_media;
 use crate::prelude::*;
 use crate::{model, resources::Resources};
 use resonance_content::{
@@ -11,10 +10,9 @@ use std::collections::btree_map::Entry;
 use symphonia_constants::FigurineId;
 
 fn count(image: &PeImage) -> Result<usize> {
-    ensure!(
-        image.matches(0x56d3b1, &[0x81, 0xfe])?,
-        "unsupported figurine bound"
-    );
+    image
+        .matches(0x56d3b1, &[0x81, 0xfe])?
+        .require("unsupported figurine bound")?;
     native!(pe image; count: offset @ 0x56d3b3 =>
         count == COUNT, "unsupported figurine count {count}, expected {COUNT}");
     Ok(count)
@@ -54,8 +52,8 @@ fn preview_key(name: &str) -> Result<model_preview::Key> {
     model_preview::Key::new(format!("models/previews/figurines/{name}"))
 }
 
-pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
-    let menu = source.menu()?;
+pub(crate) fn catalogue(job: Import<'_>) -> Result<()> {
+    let menu = job.source.menu()?;
     let captions = menu.directory(0x8b9628)?;
     let bindings = read_rows(0..u16::try_from(count(menu.image)?)?, |id| {
         let row = menu.image.slice(0x8b9640 + u32::from(id) * 80, 80)?;
@@ -66,12 +64,13 @@ pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
             name: menu.caption(captions, word(row, 0)?)?,
             preview: preview_key(symbol)?,
         };
-        library.publish(&key, &record)?;
+        job.output.publish(&key, &record)?;
         Ok((u32::from(id), key))
     })?;
     let title = menu.caption(menu.directory(0x8b943c)?, 4)?;
-    library.save(figurine::BINDINGS, &NativeBindings::new(bindings)?)?;
-    library.save(FIGURINES_PATH, &figurine::Labels { title })
+    job.output
+        .save(figurine::BINDINGS, &NativeBindings::new(bindings)?)?;
+    job.output.save(FIGURINES_PATH, &figurine::Labels { title })
 }
 
 struct Converted {
@@ -79,8 +78,8 @@ struct Converted {
     materials: model::Materials,
     appearance: Option<(u32, Vec<[f32; 4]>)>,
 }
-pub(crate) fn models(source: &Source, library: &Path, resources: &Resources) -> Result<()> {
-    let image = source.executable.as_ref();
+pub(crate) fn models(job: Import<'_>, resources: &Resources) -> Result<()> {
+    let image = job.source.image();
     // The preview hides this family before applying each figurine's overrides.
     native!(pe image; accessory_prefix: pointer @ 0x511997 =>
         accessory_prefix == "kk", "unknown figurine accessory prefix");
@@ -97,8 +96,8 @@ pub(crate) fn models(source: &Source, library: &Path, resources: &Resources) -> 
         let base = match converted.entry(name) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let package = source.package(name)?;
-                ensure!(package.len() >= 3, "figurine model has no idle directory");
+                let package = job.source.package(name)?;
+                (package.len() >= 3).require("figurine model has no idle directory")?;
                 let body = package.name(0, "figurine has no body")?;
                 let outline = package.reference(1)?.unwrap_or("");
                 let idle = read_rows(2..package.len() - 1, |slot| package.reference(slot))?
@@ -106,8 +105,8 @@ pub(crate) fn models(source: &Source, library: &Path, resources: &Resources) -> 
                     .flatten()
                     .next();
                 let motion = idle.map(|name| (0, name));
-                let (mut preview, native) = source
-                    .model(library, &owner)
+                let (mut preview, native) = job
+                    .model(&owner)
                     .preview([body, outline], motion.as_slice())?;
                 preview.hidden_geometry = native.rig.hidden_geometry(Some(accessory_prefix));
                 entry.insert(Converted {
@@ -125,7 +124,8 @@ pub(crate) fn models(source: &Source, library: &Path, resources: &Resources) -> 
             }
             let (rows, offsets) = base.appearance.as_ref().unwrap();
             if *rows > 1 {
-                ensure!(appearance < *rows, "figurine {id} appearance exceeds atlas");
+                (appearance < *rows)
+                    .require_with(|| format!("figurine {id} appearance exceeds atlas"))?;
                 preview.parts[0].uv_offsets =
                     map_rows(offsets, |uv| uv.map(|v| v * appearance as f32));
             }
@@ -152,8 +152,11 @@ pub(crate) fn models(source: &Source, library: &Path, resources: &Resources) -> 
             }
         }
         preview.hidden_geometry = hidden.into_iter().collect();
-        preview.behavior = original.and_then(figurine_media::preview_behavior);
-        library.publish(&preview_key(symbol)?, &preview)?;
+        if let Some(id) = original {
+            preview.behavior = crate::preview_model::Subject::Figurine(id).behavior()?;
+        }
+        crate::corrections::Owner::Figurine(id as u16).preview(&mut preview);
+        job.output.publish(&preview_key(symbol)?, &preview)?;
     }
     Ok(())
 }
@@ -180,12 +183,11 @@ fn appearance_offsets(
         );
     }
     // Bodies without vertical variants need no appearance binding.
-    ensure!(selected.len() == 1, "ambiguous figurine body atlas");
+    (selected.len() == 1).require("ambiguous figurine body atlas")?;
     let selected = *selected.first().unwrap();
     let [width, height] = sizes[selected];
-    requirements!("unsupported figurine body atlas" =>
-        width == 256, matches!(height, 256 | 512 | 1024)
-    );
+    (width == 256 && matches!(height, 256 | 512 | 1024))
+        .require("unsupported figurine body atlas")?;
     let rows = height / 256;
     let offsets = map_rows(&body.materials, |material| {
         let shift = |binding: &Option<resonance_content::TextureBinding>| {

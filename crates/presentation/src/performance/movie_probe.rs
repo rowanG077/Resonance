@@ -1,13 +1,10 @@
 //! Muted real-window evidence for fullscreen movie deadlines and render stalls.
-use anyhow::{Result, ensure};
+use crate::prelude::*;
+use anyhow::Result;
 use bevy::prelude::*;
-use std::{
-    path::{Path, PathBuf},
-    time::{Duration, Instant},
-};
 
 pub fn run_movie_probe(root: &Path, output: &Path, stalls: bool) -> Result<()> {
-    ensure!(!output.exists(), "movie probe output already exists");
+    (!output.exists()).require("movie probe output already exists")?;
     std::fs::create_dir_all(output)?;
     let (mut app, _) = crate::build_app_with_display(
         crate::RunOptions::probe(root),
@@ -25,16 +22,15 @@ pub fn run_movie_probe(root: &Path, output: &Path, stalls: bool) -> Result<()> {
         lateness: Vec::new(),
         title: None,
     });
-    app.add_systems(PreUpdate, stall.before(crate::gather_input));
+    app.add_systems(PreUpdate, stall.before(crate::input::gather));
     app.add_systems(Last, |world: &mut World| {
         world.resource_scope(|world, mut probe: Mut<Probe>| observe(world, &mut probe));
     });
-    ensure!(app.run() == AppExit::Success, "movie probe failed");
-    ensure!(
-        output.join("movie.json").is_file(),
-        "movie probe did not complete"
-    );
-    Ok(())
+    (app.run() == AppExit::Success).require("movie probe failed")?;
+    output
+        .join("movie.json")
+        .is_file()
+        .require("movie probe did not complete")
 }
 #[derive(Resource)]
 struct Probe {

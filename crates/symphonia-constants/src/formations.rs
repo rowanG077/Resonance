@@ -3,34 +3,11 @@
 //! These are direct formation requests, separate from weighted encounter pools.
 asset_schema_derive::catalogue! {
     pub enum FormationId: u16 plain {
-        0, 1, 45, 57, 62, 85, 94: ZombieVariant*;
-        125..=128: ZombieVariant*;
-        130: ZombieVariant*;
-        220..=230: ZombieVariant*;
-        276..=280: ZombieVariant*;
-        340, 348, 349, 350: ZombieVariant*;
-        357..=360: ZombieVariant*;
-        381..=390: ZombieVariant*;
-        428, 429, 430, 448, 449, 450, 473, 474, 490, 492, 493: ZombieVariant*;
-        496..=499: ZombieVariant*;
-        511..=515: ZombieVariant*;
-        527..=530: ZombieVariant*;
-        546..=550: ZombieVariant*;
-        563, 564, 565: ZombieVariant*;
-        569..=580: ZombieVariant*;
-        589..=595: ZombieVariant*;
-        615..=630: ZombieVariant*;
-        637..=645: ZombieVariant*;
-        656..=660: ZombieVariant*;
-        669..=685: ZombieVariant*;
-        688: ZombieVariant*;
-        691..=695: ZombieVariant*;
-        710..=720: ZombieVariant*;
-        727..=730: ZombieVariant*;
-        739, 740: ZombieVariant*;
-        749..=755: ZombieVariant*;
-        769, 770: ZombieVariant*;
-        773..=949: ZombieVariant*;
+        0, 1, 45, 57, 62, 85, 94, 125..=128, 130, 220..=230, 276..=280, 340, 348: ZombieVariant*;
+        349, 350, 357..=360, 381..=390, 428, 429, 430, 448, 449, 450, 473, 474: ZombieVariant*;
+        490, 492, 493, 496..=499, 511..=515, 527..=530, 546..=550, 563, 564, 565: ZombieVariant*;
+        569..=580, 589..=595, 615..=630, 637..=645, 656..=660, 669..=685, 688: ZombieVariant*;
+        691..=695, 710..=720, 727..=730, 739, 740, 749..=755, 769, 770, 773..=949: ZombieVariant*;
         951..=999: ZombieVariant*;
         2: GhostAndZombie;
         3, 10, 132: FootSoldierX2Variant*;

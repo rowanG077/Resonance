@@ -11,6 +11,39 @@ use resonance_content::{
     model_preview::{ModelPreview, PreviewPart},
 };
 
+/// Select the original catalogue identity before numbering differences
+/// between releases can affect the cooked model key.
+#[derive(PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Subject {
+    Monster(symphonia_constants::MonsterId),
+    Figurine(symphonia_constants::FigurineId),
+}
+
+impl Subject {
+    pub fn behavior(self) -> Result<Option<String>> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Rule {
+            select: Vec<Subject>,
+            function: String,
+        }
+        static RULES: crate::source::Cached<Vec<Rule>> = std::sync::OnceLock::new();
+        let rules = crate::source::cached(&RULES, || {
+            Ok(serde_json::from_str(
+                resonance_script_content::PREVIEW_BINDINGS,
+            )?)
+        })?;
+        let mut selected = rules.iter().filter(|rule| rule.select.contains(&self));
+        let function = selected.next().map(|rule| rule.function.clone());
+        selected
+            .next()
+            .is_none()
+            .require("duplicate model preview behavior")?;
+        Ok(function)
+    }
+}
+
 /// Keep the source slot even when other entries in the directory are empty.
 pub(crate) fn motions<'a>(
     count: usize,
@@ -44,10 +77,10 @@ impl model::Writer<'_> {
                 &slot.to_string(),
                 slot,
                 extension(name, "toanmb"),
-                &self.source.require(name)?,
+                &self.job.source.require(name)?,
             )?);
         }
-        clips.write(self.library)?;
+        clips.write(self.job.output)?;
         Ok((scene, native, skeleton))
     }
 
@@ -71,7 +104,7 @@ impl model::Writer<'_> {
         let mut outline = if !bodies[1].is_empty() {
             Some(self.part(bodies[1], "outline", motions)?.0)
         } else if synthesize(&native, &body)? {
-            actor_model::synthesize_outline(self.library, self.owner, &body, &native)?
+            actor_model::synthesize_outline(self.job.output, self.owner, &body, &native)?
         } else {
             None
         };

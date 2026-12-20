@@ -1,6 +1,5 @@
 use super::*;
 use serde::Deserialize;
-use std::collections::BTreeMap;
 
 /// Most descriptions are plain strings; only a description that suppresses
 /// another needs an object. Text stays independently diagnosable.
@@ -29,35 +28,31 @@ impl Description {
         }
     }
 
-    pub(super) fn parts(&self) -> Result<(&[DescriptionKey], &Value)> {
+    pub fn suppresses(&self) -> &[DescriptionKey] {
         match self {
-            Self::Suppressing(rule) => Ok((&rule.suppresses, &rule.text)),
-            Self::Text(text) => {
-                ensure!(
-                    !text.is_object(),
-                    "equipment description object needs text and suppresses"
-                );
-                Ok((&[], text))
-            }
+            Self::Suppressing(rule) => &rule.suppresses,
+            Self::Text(_) => &[],
+        }
+    }
+
+    pub(crate) fn text(&self) -> &Value {
+        match self {
+            Self::Suppressing(rule) => &rule.text,
+            Self::Text(value) => value,
         }
     }
 }
 
-impl Prepared {
-    pub fn description_text(
-        &self,
-        diagnostics: &Diagnostics,
-    ) -> Result<BTreeMap<DescriptionKey, String>> {
-        let mut text = BTreeMap::new();
-        for (name, description) in self.descriptions.iter() {
-            let (_, value) = description.parts()?;
-            if let Some(value) = diagnostics.attempt(
-                &format!("equipment description {name}"),
-                String::deserialize(value).map_err(Into::into),
-            )? {
-                text.insert(name.clone(), value);
+impl crate::resources::Catalogue<Description> {
+    pub(crate) fn validate_descriptions(&self, diagnostics: &Diagnostics) -> Result<()> {
+        for (name, description) in self.iter() {
+            if !description.text().is_string() {
+                diagnostics.attempt(
+                    &format!("equipment description {name}"),
+                    String::deserialize(description.text()).map_err(Into::into),
+                )?;
             }
         }
-        Ok(text)
+        Ok(())
     }
 }

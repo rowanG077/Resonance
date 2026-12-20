@@ -1,18 +1,18 @@
 //! Keep the original rig, helper nodes, interpolation and exact keyframe bytes.
-use anyhow::{Context, Result, ensure};
-use resonance_formats::gltf::{Glb, align4, pack_glb};
+use crate::prelude::*;
+use resonance_formats::gltf::{align4, glb_chunks, pack_glb};
 use serde_json::Value;
 
 pub(crate) fn clip(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
     crate::animation::Bank::parse(bytes)?;
-    let glb = Glb::read(bytes)?;
-    let binary = glb.binary()?;
-    let mut doc: Value = serde_json::from_slice(glb.json)?;
+    let (json, bin) = glb_chunks(bytes)?;
+    let binary = bin.context("missing animation buffer")?;
+    let mut doc: Value = serde_json::from_slice(json)?;
     let clips = doc["animations"]
         .as_array_mut()
         .context("missing GLB animations")?;
     clips.retain(|clip| clip["name"] == name);
-    ensure!(clips.len() == 1, "unknown animation {name}");
+    (clips.len() == 1).require_with(|| format!("unknown animation {name}"))?;
 
     // An editor can also store meshes, images or extension data in the same
     // buffer. Preserve those files' original indices and ranges. Imported
@@ -55,9 +55,8 @@ pub(crate) fn clip(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
             .and_then(|b| b.get(..len))
             .context("invalid animation buffer view")?;
         align4(&mut data);
-        requirements!("animation data exceeds export limit" =>
-            data.len() + len <= crate::preparation::ASSET_LIMIT
-        );
+        (data.len() + len <= crate::preparation::ASSET_LIMIT)
+            .require("animation data exceeds export limit")?;
         view["byteOffset"] = data.len().into();
         data.extend_from_slice(input);
     }

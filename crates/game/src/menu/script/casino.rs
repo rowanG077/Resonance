@@ -74,12 +74,11 @@ menu_record! {
     }
 }
 
-impl<'a> ServiceView<'a> {
+impl<'a> Vendor<'a> {
     fn casino(self) -> Reply<&'a Casino> {
-        match self {
-            Self::Casino(c) => Ok(c),
-            _ => Err("no active casino table".into()),
-        }
+        self.activity
+            .casino()
+            .ok_or_else(|| "no active casino table".into())
     }
 }
 
@@ -122,7 +121,7 @@ fn order(casino: &Casino, tag: i32, value: i32) -> Option<Order> {
 }
 
 menu_reads! {
-    casino::view() => |c = service_view().casino()| {
+    casino::view() => |c = vendor().casino()| {
         let chips = number(c.chips)?;
         // Stakes count chips in blackjack and active lines on slots.
         let (phase, expires, stake, max, bet, payout, age) = match &c.game {
@@ -141,7 +140,7 @@ menu_reads! {
         bet = number(bet)?, payout = number(payout)?, age,
         leader = number(c.leader.index())?,
     };
-    casino::blackjack() => |c = service_view().casino()| {
+    casino::blackjack() => |c = vendor().casino()| {
         let Game::Blackjack(t) = &c.game else {
             return Err("not playing blackjack".into());
         };
@@ -150,7 +149,7 @@ menu_reads! {
         // The indices match the destination of a dealt card.
         hands: [HAND; 3] = [hand(&t.player)?, hand(&t.second)?, hand(&t.dealer)?],
     };
-    casino::slots() => |c = service_view().casino()| {
+    casino::slots() => |c = vendor().casino()| {
         let Game::Slots(s) = &c.game else {
             return Err("not playing slots".into());
         };
@@ -165,7 +164,7 @@ menu_reads! {
 
 menu_api! {
     casino::submit(command: COMMAND, stake) => |h = writable()| {
-        let c = h.service_view()?.casino()?;
+        let c = h.vendor()?.casino()?;
         let command = order(c, command, stake)
             .filter(|_| matches!(h.effects.order, service::Request::Idle))
             .ok_or("invalid or duplicate casino command")?;

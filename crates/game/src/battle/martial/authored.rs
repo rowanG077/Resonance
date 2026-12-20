@@ -4,10 +4,9 @@ use crate::battle::{
     encounter::resources::Resources,
     normal::{self, Audio},
 };
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_battle::{AttackEvent, AttackPose, Playback, PreparedAttack};
 use resonance_content::battle_action::Command as Op;
-use resonance_content::requirements;
 use resonance_content::{
     action::TechniqueTrack as Attack,
     battle_action::ActionPose,
@@ -104,9 +103,9 @@ pub(crate) fn append_poses<H, E, S, V, P, F>(
                 )?
             }
         };
-        requirements!("martial pose sequence moves backwards" =>
-            previous.is_none_or(|(start, _)| at >= start)
-        );
+        previous
+            .is_none_or(|(start, _)| at >= start)
+            .require("martial pose sequence moves backwards")?;
         holds.push((at, step.pose.blend));
         events.push((at, Event::Pose(step.pose)));
         previous = Some((at, step.pose));
@@ -180,10 +179,9 @@ fn resolve_timing(
     // clock, excluding generated pose continuations and contact lifetimes.
     let end = attack.duration;
     let check = |field: &str, index, at| {
-        requirements!("{field}[{index}] starts at tick {at} after the final tick {end}" =>
-            at <= end
-        );
-        Ok(())
+        (at <= end).require_with(|| {
+            format!("{field}[{index}] starts at tick {at} after the final tick {end}")
+        })
     };
     for (index, (at, _)) in attack.events[..explicit].iter().enumerate() {
         check("events", index, *at)?;
@@ -196,21 +194,28 @@ fn resolve_timing(
     for (index, (at, _)) in attack.presentation.iter().flatten().enumerate() {
         check("presentation", index, *at)?;
     }
-    for (index, launch) in attack.callbacks.launches.iter().enumerate() {
-        check("launches", index, launch.at)?;
+    attack.callbacks.validate_duration(end)?;
+    for (salvo, shots) in attack.shots.iter().enumerate() {
+        for (i, launch) in shots.launches.iter().enumerate() {
+            (launch.at <= end).require_with(|| {
+                format!(
+                    "shots[{salvo}].launches[{i}] starts at tick {} after the final tick {end}",
+                    launch.at
+                )
+            })?;
+        }
     }
-    for (index, wave) in attack.callbacks.shockwaves.iter().enumerate() {
-        check("shockwaves", index, wave.at)?;
+    if let Some(hammer) = &attack.hammer {
+        for (i, at) in hammer.times.iter().enumerate() {
+            check("hammer.times", i, *at)?;
+        }
     }
     if let Some(attempt) = attempt {
         // Explicit success events include the attempt tick. Sequence poses there
         // have already run on the original track, before the attempt.
         let poses = attack.events.split_off(explicit);
         for (index, (at, _)) in attack.events.iter().enumerate() {
-            ensure!(
-                *at >= attempt,
-                "steal.success_events[{index}] at tick {at} precedes the attempt at tick {attempt}"
-            );
+            (*at >= attempt).require_with(|| format!("steal.success_events[{index}] at tick {at} precedes the attempt at tick {attempt}"))?;
         }
         attack
             .events
@@ -224,7 +229,7 @@ fn resolve_timing(
 impl Resources<'_> {
     pub(in crate::battle) fn martial_effect(
         &mut self,
-        bank: &crate::battle::EffectResource,
+        bank: resonance_battle::ResourceId,
         member: u16,
     ) -> Result<AttackEvent> {
         Ok(AttackEvent::ActionEffect {
@@ -234,80 +239,56 @@ impl Resources<'_> {
     }
 }
 
-/// Techniques and Unison participants play the same model-slot commands.
-/// Only their audio selectors and projectile banks differ.
-pub(in crate::battle) struct ModelTrack<'a> {
-    pub model: &'a resonance_battle::ModelDefinition,
-    pub bank: Option<&'a crate::battle::EffectResource>,
-    pub local: Option<&'a crate::battle::EffectResource>,
-    pub manual_trails: bool,
-}
-
-impl ModelTrack<'_> {
-    pub(in crate::battle) fn push<S, V>(
+/// Shared scene and technique tracks use the same projectile and hit banks.
+impl normal::Track<'_> {
+    pub(in crate::battle) fn model_event<S, V>(
         &self,
         resources: &mut Resources<'_>,
         events: &mut Vec<(u16, AttackEvent)>,
-        at: u16,
-        command: &TrackEvent<S, V>,
-        mut audio: impl FnMut(
+        (at, command): (u16, &TrackEvent<S, V>),
+        bank: Option<resonance_battle::ResourceId>,
+        local: Option<resonance_battle::ResourceId>,
+        audio: impl FnMut(
             &mut Resources<'_>,
             Audio<'_, S, V>,
         ) -> Result<Option<resonance_battle::Sound>>,
     ) -> Result<()> {
-        let event = match command {
-            Event::Pose(value) => AttackEvent::Pose(self.model.action_pose(*value)?),
-            Event::Contact(_) | Event::Throw { .. } => normal::weapon_event(
-                command,
-                Some(self.model),
-                self.manual_trails,
-                at,
-                events,
-                |hit| {
-                    resources.prepared.native_hit(
+        self.push(
+            resources,
+            events,
+            (at, command),
+            |r, hit| r.prepared.native_hit(hit, &r.rules.recoil, r.sound, bank),
+            audio,
+            |r| {
+                Ok(match command {
+                    Event::Projectile {
+                        member: ProjectileRef::Named(key),
+                        ..
+                    } => AttackEvent::projectile(r.projectile(key, None, None)?),
+                    Event::Projectile {
+                        member: ProjectileRef::Resident(member),
                         hit,
-                        &resources.rules.recoil,
-                        resources.sound,
-                        self.bank,
-                    )
-                },
-            )?,
-            Event::Projectile {
-                member: ProjectileRef::Named(key),
-                ..
-            } => AttackEvent::projectile(resources.projectile(key, None, None)?),
-            Event::Projectile {
-                member: ProjectileRef::Resident(member),
-                hit,
-                feedback,
-            } => {
-                let row = resources.rules.projectiles.member(u16::from(*member))?;
-                let hit = hit.as_ref().context("missing martial projectile hit")?;
-                AttackEvent::projectile(resources.martial_projectile(row, hit, *feedback, None)?)
-            }
-            Event::EmitProjectile {
-                definition,
-                hit,
-                feedback,
-            } => AttackEvent::projectile(
-                resources.martial_projectile(definition, hit, *feedback, self.local)?,
-            ),
-            Event::Effect(member) => resources.martial_effect(
-                self.bank
-                    .context("action effect requires an effects bank")?,
-                *member,
-            )?,
-            _ => {
-                // A muted technique still schedules the weighted voice draw.
-                let Some(event) = normal::feedback(command, true, |line| audio(resources, line))?
-                else {
-                    return Ok(());
-                };
-                event
-            }
-        };
-        events.push((at, event));
-        Ok(())
+                        feedback,
+                    } => {
+                        let row = r.rules.projectiles.member(u16::from(*member))?;
+                        let hit = hit.as_ref().context("missing martial projectile hit")?;
+                        AttackEvent::projectile(r.martial_projectile(row, hit, *feedback, None)?)
+                    }
+                    Event::EmitProjectile {
+                        definition,
+                        hit,
+                        feedback,
+                    } => AttackEvent::projectile(
+                        r.martial_projectile(definition, hit, *feedback, local)?,
+                    ),
+                    Event::Effect(member) => r.martial_effect(
+                        bank.context("action effect requires an effects bank")?,
+                        *member,
+                    )?,
+                    _ => unreachable!(),
+                })
+            },
+        )
     }
 }
 
@@ -377,14 +358,11 @@ impl Technique<'_> {
             .scenes
             .artes
             .get(&resonance_battle::ArteScene::Skill(self.catalogue))
-            .and_then(|scene| scene.bank.clone());
+            .and_then(|scene| scene.bank);
         let effect_bank = if attack.callbacks.skill_effects {
-            local
-                .as_ref()
-                .context("martial action has no stored skill artwork")?
-                .clone()
+            local.context("martial action has no stored skill artwork")?
         } else {
-            resources.techniques.clone()
+            resources.techniques
         };
         // Grounded arte movement loses this speed each gameplay tick.
         const GROUND_BRAKING: f32 = 0.55;
@@ -405,28 +383,25 @@ impl Technique<'_> {
                 .effect
                 .filter(|_| !attack.callbacks.skill_effects)
             {
-                events.push((0, resources.martial_effect(&effect_bank, member)?));
+                events.push((0, resources.martial_effect(effect_bank, member)?));
             }
         }
-        let track = ModelTrack {
-            model,
-            bank: Some(&effect_bank),
-            local: local.as_deref(),
+        let track = normal::Track {
+            model: Some(model),
+            empty: &|pose| {
+                self.performer.null_motions.contains(&pose.clip)
+                    && !model.motions.contains_key(&pose.clip)
+            },
+            voices: true,
             manual_trails: attack.manual_trails,
         };
-        let empty = self.performer.null_motions;
         for (at, event) in &attack.events {
-            if let Event::Pose(value) = event
-                && !model.motions.contains_key(&value.clip)
-                && empty.contains(&value.clip)
-            {
-                continue;
-            }
-            track.push(
+            track.model_event(
                 resources,
                 &mut events,
-                *at,
-                event,
+                (*at, event),
+                Some(effect_bank),
+                local,
                 |resources, line| match line {
                     Audio::Voice(key) => resources.voice(self.performer.source, Some(key)),
                     Audio::Effect(key) => {
@@ -471,7 +446,7 @@ impl Technique<'_> {
             events.push((
                 0,
                 AttackEvent::InitializedActionEffect {
-                    appearance: resources.prepared.effect_member(&effect_bank, member)?,
+                    appearance: resources.prepared.effect_member(effect_bank, member)?,
                     origin: resonance_battle::AttackOrigin::ActorRoot,
                 },
             ));
@@ -491,8 +466,8 @@ impl Technique<'_> {
         attack: &mut Attack,
         events: &mut Vec<(u16, AttackEvent)>,
     ) -> Result<()> {
-        if let Some(shots) = attack.shots {
-            resources.shot_events(&attack.callbacks, shots, events)?;
+        for shots in &attack.shots {
+            resources.shot_events(shots, events)?;
         }
         resources.contact_burst(&attack.callbacks, events)?;
         resources.seal_events(&attack.callbacks, events)?;
@@ -510,7 +485,7 @@ impl Technique<'_> {
         resources.shockwaves(&attack.callbacks.shockwaves, events)?;
         // Imported throws follow presentation and shockwaves on the same tick.
         if let Some(hammer) = attack.hammer.take() {
-            resources.hammer_events(&attack.callbacks.launches, hammer, events)?;
+            resources.hammer_events(hammer, events)?;
         }
         Ok(())
     }
@@ -575,7 +550,12 @@ mod tests {
             let (at, shot) = &track.events[1];
             assert_eq!((*at, track.duration), (4, 15));
             let mut attack = PreparedAttack::new(track.duration);
-            attack.events.push((*at, normal::movement_event(shot)?));
+            let Event::Command(shot) = shot else {
+                panic!("expected a camera command")
+            };
+            attack
+                .events
+                .push((*at, AttackEvent::Command(shot.clone())));
             let actor = Actor::new(
                 Side::Party,
                 Control::Manual,
@@ -600,7 +580,8 @@ mod tests {
         let mut track: Attack = from_value(json!({
             "duration":10, "recovery":2, "blend_timing":true,
             "events":[[10, {"reaction_armor":0}]],
-            "launches":[{"at":9}],
+            "shots":[{"projectile":{"member":1,"hit":{"kind":"slash","power":"normal"}},
+                "fire":"volley","launches":[{"at":9}]}],
             "shockwaves":[{"at":9,"hit":{"kind":"slash","power":"normal"},
                 "offset":[0,20,40],"lifetime":20,"size":90.0}]
         }))?;
@@ -612,9 +593,9 @@ mod tests {
         rejects(&track, "events[0]");
         track.events[0].0 = 9;
         resolve(track.clone())?;
-        track.callbacks.launches[0].at = 10;
-        rejects(&track, "launches[0]");
-        track.callbacks.launches[0].at = 9;
+        track.shots[0].launches[0].at = 10;
+        rejects(&track, "shots[0].launches[0]");
+        track.shots[0].launches[0].at = 9;
         track.callbacks.shockwaves[0].at = 10;
         rejects(&track, "shockwaves[0]");
         Ok(())

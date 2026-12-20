@@ -1,5 +1,5 @@
 //! Actor weight and guard recovery parameters.
-use std::collections::BTreeMap;
+use crate::prelude::*;
 
 pub const PATH: &str = "battle/recoil.jsonc";
 
@@ -19,11 +19,9 @@ pub struct Table {
 
 impl Table {
     fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            (1..=256).contains(&self.impulses.len()),
-            "recoil impulses must cover 1 to 256 consecutive request IDs starting at zero"
-        );
-        Ok(())
+        (1..=256)
+            .contains(&self.impulses.len())
+            .require("recoil impulses must cover 1 to 256 consecutive request IDs starting at zero")
     }
 
     /// The unspecified strategy uses the character's cooked default if available.

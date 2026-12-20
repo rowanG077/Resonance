@@ -42,13 +42,8 @@ fn party_keymap(world: &GameWorld) -> &resonance_content::input::Keymap {
 pub(super) fn install(app: &mut App) {
     app.init_resource::<Resident>()
         .add_systems(PreStartup, resident::init_texture_formats);
-    crate::native::init_material::<Surface>(app);
     input_icons::install(app);
     skit::install(app);
-    app.add_systems(
-        PreUpdate,
-        input_icons::track_device.after(bevy::input::InputSystems),
-    );
     menu::install(app);
 }
 #[path = "field_ui_overlay.rs"]
@@ -64,6 +59,7 @@ mod skit;
 pub use skit::preview_skit;
 #[path = "field_ui_world.rs"]
 mod world;
+use crate::prelude::*;
 use crate::{
     Resolution,
     choice_cursor::Trail,
@@ -85,17 +81,15 @@ use coverage::Coverage;
 pub(crate) use menu::Source;
 use resonance_content::font::{BitmapFont, DialogueArt, DialogueLayout};
 use resonance_content::menu_data::CustomizeSettings;
-use resonance_content::{library::Library, prepared::Files};
+use resonance_content::prepared::Files;
 use resonance_events::GameWorld;
 use resonance_events::dialogue::{
     DIALOGUE_SLOTS, Dialogue, DialogueAnchor, Selection, TextToken, flags,
 };
 use resonance_game::{dialogue::DialoguePlayer, field::FieldSession};
 use std::array::from_fn;
-use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use std::fs;
-use std::sync::Arc;
 pub(super) use world::Artwork as WorldArtwork;
 
 const FONT_ATLAS: usize = layer::TEXTURES[layer::FONT];
@@ -206,30 +200,37 @@ impl Language {
                 art.use_sheets(common);
             }
         };
-        world.resource_scope(|world, mut materials: Mut<Assets<Surface>>| {
-            if let Some(dialogue) = &mut inventory.dialogue {
-                dialogue.refresh(&dialogue_images, &mut materials);
+        // Scene-specific canvases keep their attachment history while all
+        // live and retained dialogue shares one updated atlas.
+        let mut atlas = None;
+        let mut refresh = |dialogue: &mut DialogueOverlay| {
+            if let Some(shared) = &atlas {
+                dialogue.surfaces.clone_from(shared);
+            } else {
+                dialogue.refresh(&self.spec, &self.font, &dialogue_images);
+                atlas = Some(dialogue.surfaces.clone());
             }
-            let mut update_field = |field: &mut Artwork| {
-                if let Some(atlas) = &mut field.overlays.input_atlas {
-                    atlas.clone_from(&self.input_atlas);
-                }
-                field.dialogue.refresh(&dialogue_images, &mut materials);
-                if !dialogue_images.is_empty() {
-                    field.refresh_prompt(&mut materials);
-                }
-                update_menu(&mut field.menu);
-            };
-            if let Some(field) = &mut inventory.field {
-                update_field(field);
+        };
+        if let Some(dialogue) = &mut inventory.dialogue {
+            refresh(dialogue);
+        }
+        let mut update_field = |field: &mut Artwork| {
+            if let Some(atlas) = &mut field.overlays.input_atlas {
+                atlas.clone_from(&self.input_atlas);
             }
-            if let Some(mut field) = world.get_resource_mut::<Artwork>() {
-                update_field(&mut field);
-            }
-            if let Some(mut ui) = super::overworld::active_menu(world) {
-                update_field(&mut ui);
-            }
-        });
+            refresh(&mut field.dialogue);
+
+            update_menu(&mut field.menu);
+        };
+        if let Some(field) = &mut inventory.field {
+            update_field(field);
+        }
+        if let Some(mut field) = world.get_resource_mut::<Artwork>() {
+            update_field(&mut field);
+        }
+        if let Some(mut ui) = super::overworld::active_menu(world) {
+            update_field(&mut ui);
+        }
         if let Some(art) = &mut inventory.game_over {
             if let Some(mut images) = world.get_resource_mut::<Assets<Image>>() {
                 for (handle, image) in [
@@ -243,11 +244,16 @@ impl Language {
                     }
                 }
             }
+            art.surfaces[1].size = [self.game_over.font.width, self.game_over.font.height];
             art.data = self.game_over;
         }
         if let Some(mut panel) = world.get_resource_mut::<pause::Panel>() {
             panel.font = self.font.clone();
             panel.input_atlas = self.input_atlas;
+            if let Some(field) = &inventory.field {
+                panel.surfaces[1] = field.menu.input_material().clone();
+                panel.surfaces[2] = field.dialogue.font().clone();
+            }
         }
         if let Some(mut title) = world.get_resource_mut::<MenuOverlay>() {
             update_menu(&mut title);
@@ -257,32 +263,19 @@ impl Language {
             world.resource_scope(|world, mut field: Mut<Artwork>| {
                 if !overlays.is_empty() {
                     let server = world.resource::<AssetServer>().clone();
-                    ui_assets(world, |surfaces, images| {
-                        field
-                            .overlays
-                            .change_language(overlays, &server, surfaces, images)
-                    });
+                    field
+                        .overlays
+                        .change_language(overlays, &server, &mut world.resource_mut());
                 }
                 if let Some(prepared) = self.credits {
                     field.retire_credits(world);
-                    let mut credits = ui_assets(world, |materials, images| {
-                        prepared.install(&field, materials, images)
-                    });
+                    let mut credits = prepared.install(&field, &mut world.resource_mut());
                     credits.prepare(&mut world.commands());
                     field.credits = Some(credits);
                 }
             });
         }
     }
-}
-
-fn ui_assets<T>(
-    world: &mut World,
-    build: impl FnOnce(&mut Assets<Surface>, &mut Assets<Image>) -> T,
-) -> T {
-    world.resource_scope(|world, mut surfaces: Mut<Assets<Surface>>| {
-        build(&mut surfaces, &mut world.resource_mut::<Assets<Image>>())
-    })
 }
 
 fn pixel(rgba: [u8; 4]) -> Image {
@@ -326,11 +319,9 @@ fn dialogue_art<B>(
 
 /// Decode before activation. Callers decide whether failure is fatal or optional.
 fn validate_ui_size(path: &str, size: [u32; 2]) -> Result<()> {
-    anyhow::ensure!(
-        size.iter().all(|v| (1..=4096).contains(v)),
-        "invalid UI image coordinates: {path}"
-    );
-    Ok(())
+    size.iter()
+        .all(|v| (1..=4096).contains(v))
+        .require_with(|| format!("invalid UI image coordinates: {path}"))
 }
 
 // A shared image can serve several roles with independent axis wrapping.
@@ -405,13 +396,17 @@ mod layer {
     pub const TEXTURES: [usize; 11] = [7, 7, 0, 1, 0, 0, 1, 0, 9, 9, 10];
 }
 
-#[derive(Asset, TypePath, Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct Surface {
+    /// Logical UV extent, independent of the stored image resolution.
+    size: [u32; 2],
+    /// A packed atlas region is addressed in logical units, including clipped glyphs.
+    offset: [i16; 2],
     source: Handle<Image>,
     /// Reuse another prepared image's sampler without duplicating its pixels.
-    sampling: Handle<Image>,
-    frame_mask: Handle<Image>,
-    color_mask: Handle<Image>,
+    sampling: Option<Handle<Image>>,
+    /// Shared frame and shading atlases for dialogue clipping.
+    masks: Option<Arc<[Handle<Image>; 2]>>,
     coverage: Coverage,
     interpolation: UiInterpolation,
     opaque: bool,
@@ -440,13 +435,22 @@ pub(super) enum TextureEffect {
     /// A portrait staged inside the authored skit frame.
     SkitPortrait,
 }
+impl Default for Surface {
+    fn default() -> Self {
+        Self::plain(default())
+    }
+}
 impl Surface {
     fn plain(image: Handle<Image>) -> Self {
+        Self::new(image, [1; 2])
+    }
+    fn new(image: Handle<Image>, size: [u32; 2]) -> Self {
         Self {
-            source: image.clone(),
-            sampling: image.clone(),
-            frame_mask: image.clone(),
-            color_mask: image,
+            size,
+            offset: [0; 2],
+            source: image,
+            sampling: None,
+            masks: None,
             coverage: Coverage::default(),
             interpolation: UiInterpolation::Center,
             additive: false,
@@ -455,97 +459,25 @@ impl Surface {
         }
     }
 
-    /// Source, sampler source, frame mask and color mask images; the pipeline
-    /// key; and the coverage table when it masks anything.
+    /// Only the renderer needs a complete bind group for unmasked draws.
     pub(crate) fn native(&self) -> ([AssetId<Image>; 4], SurfaceKey) {
-        (
-            [
-                self.source.id(),
-                self.sampling.id(),
-                self.frame_mask.id(),
-                self.color_mask.id(),
-            ],
-            SurfaceKey::from(self),
-        )
+        let id = self.source.id();
+        let sampler = self.sampling.as_ref().map_or(id, Handle::id);
+        let [frame, shading] = self
+            .masks
+            .as_deref()
+            .map_or([id; 2], |m| m.each_ref().map(Handle::id));
+        ([id, sampler, frame, shading], SurfaceKey::from(self))
     }
     pub(super) fn images_ready(&self, images: &Assets<Image>) -> bool {
-        self.native().0.into_iter().all(|id| images.contains(id))
+        self.images().all(|image| images.contains(image))
     }
-    fn rebind(&mut self, source: &Handle<Image>, sampler: &Handle<Image>) {
-        if self.frame_mask == self.source && self.color_mask == self.source {
-            self.frame_mask.clone_from(source);
-            self.color_mask.clone_from(source);
-        }
-        self.source.clone_from(source);
-        self.sampling.clone_from(sampler);
+    fn images(&self) -> impl Iterator<Item = &Handle<Image>> {
+        std::iter::once(&self.source)
+            .chain(&self.sampling)
+            .chain(self.masks.iter().flat_map(|m| m.iter()))
     }
 }
-// Logical atlas dimensions need not match physical image dimensions. Overlays
-// and menus both retain the image and sampler for admission and redirection.
-#[derive(Clone)]
-struct AtlasBinding {
-    image: Handle<Image>,
-    sampling: Handle<Image>,
-    size: [u32; 2],
-    material: Handle<Surface>,
-}
-
-impl AtlasBinding {
-    fn bind(surface: &Surface, size: [u32; 2], material: Handle<Surface>) -> Self {
-        Self {
-            image: surface.source.clone(),
-            sampling: surface.sampling.clone(),
-            size,
-            material,
-        }
-    }
-
-    fn install(
-        surfaces: &mut Assets<Surface>,
-        surface: Surface,
-        size: [u32; 2],
-        previous: Option<&Self>,
-    ) -> Self {
-        // Existing canvases in the field and battle both retain this handle.
-        let material = if let Some(old) = previous
-            && let Some(mut slot) = surfaces.get_mut(&old.material)
-        {
-            if *slot != surface {
-                *slot = surface;
-            }
-            old.material.clone()
-        } else {
-            surfaces.add(surface)
-        };
-        Self::bind(surfaces.get(&material).unwrap(), size, material)
-    }
-
-    fn images(&self) -> [&Handle<Image>; 2] {
-        [&self.image, &self.sampling]
-    }
-
-    /// Keep a live canvas bound while replacing its pixels or sampler.
-    fn redirect(
-        &mut self,
-        surfaces: &mut Assets<Surface>,
-        image: Option<Handle<Image>>,
-        sampler: Option<Handle<Image>>,
-    ) {
-        if let Some(image) = image {
-            if self.sampling == self.image {
-                self.sampling = image.clone();
-            }
-            self.image = image;
-        }
-        if let Some(sampler) = sampler {
-            self.sampling = sampler;
-        }
-        if let Some(mut surface) = surfaces.get_mut(&self.material) {
-            surface.rebind(&self.image, &self.sampling);
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct SurfaceKey(bool, bool, TextureEffect, UiInterpolation);
 /// Pipeline state of a UI surface for the native display-list renderer.
@@ -615,7 +547,8 @@ pub(super) struct Artwork {
     pub(super) attached_positions: BTreeMap<i32, Vec3>,
     dialogue: DialogueOverlay,
     hud: Option<FieldLayers>,
-    fade_surface: Handle<Surface>,
+    fade_surface: Surface,
+    game_over_font: Option<Handle<Image>>,
     overlays: overlay::Artwork,
     menu: menu::MenuArtwork,
     skits: skit::Artwork,
@@ -625,29 +558,130 @@ pub(super) struct Artwork {
 // prompts share one filtered system atlas throughout a language change.
 #[derive(Clone)]
 struct FieldLayers {
-    prompts: [Layer; 3],
-    damage: Layer,
-    fade: Layer,
-    subtitle: Layer,
+    notifications: DrawList,
+    damage_visible: bool,
+    fade: DrawList,
+    subtitle: DrawList,
 }
 impl FieldLayers {
-    fn iter(&self) -> impl Iterator<Item = &Layer> {
-        [&self.subtitle, &self.fade, &self.damage]
-            .into_iter()
-            .chain(&self.prompts)
+    fn iter(&self) -> [&DrawList; 3] {
+        [&self.notifications, &self.fade, &self.subtitle]
+    }
+}
+
+/// A UI pass has one scene entity. Its draw order and material are local to
+/// the pass. Only visible quads enter the native frame's vertex stream.
+#[derive(Component, Clone, Default)]
+#[require(Transform, Visibility)]
+pub(crate) struct UiCanvas(Arc<std::sync::Mutex<Vec<UiDraw>>>);
+
+#[derive(Clone)]
+pub(crate) struct UiDraw {
+    pub pose: Transform,
+    pub material: Surface,
+    revision: u64,
+    batch: Batch,
+}
+
+impl UiDraw {
+    fn new(depth: f32, material: Surface, batch: Batch) -> Self {
+        Self {
+            pose: Transform::from_xyz(0., 0., depth),
+            revision: crate::materials::geometry_revision(),
+            material,
+            batch,
+        }
+    }
+
+    pub(crate) fn append_to(
+        &self,
+        frame: &mut crate::materials::GeometryFrame<UiVertex>,
+    ) -> std::ops::Range<u32> {
+        frame.append(self.revision, self.batch.triangles(&self.material))
+    }
+}
+impl UiCanvas {
+    pub(crate) fn draws(&self) -> std::sync::MutexGuard<'_, Vec<UiDraw>> {
+        self.0.lock().unwrap()
+    }
+    fn with(draws: Vec<UiDraw>) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(draws)))
+    }
+    #[cfg(test)]
+    pub(crate) fn screen(image: Handle<Image>) -> Self {
+        Self::with(vec![UiDraw::new(
+            0.,
+            Surface::plain(image),
+            Batch::screen(1.),
+        )])
     }
 }
 #[derive(Clone)]
-struct Layer {
+struct DrawList {
     entity: Entity,
-    geometry: UiGeometry,
-    material: Handle<Surface>,
-    populated: bool,
-    #[cfg(test)]
-    uploaded: Option<(Batch, [u32; 2])>,
-    visible: bool,
+    data: UiCanvas,
 }
 
+impl DrawList {
+    fn new(commands: &mut Commands, layers: bevy::camera::visibility::RenderLayers) -> Self {
+        let data = UiCanvas::default();
+        let entity = commands
+            .spawn((
+                data.clone(),
+                Visibility::Hidden,
+                layers,
+                bevy::camera::visibility::NoFrustumCulling,
+            ))
+            .id();
+        Self { entity, data }
+    }
+    fn clear(&self, commands: &mut Commands) {
+        self.data.draws().clear();
+        commands.entity(self.entity).insert(Visibility::Hidden);
+    }
+    /// One lock and one ordered submission, including partial submissions
+    /// on a recoverable drawing error. Empty layers never occupy a slot.
+    fn paint<R>(
+        &self,
+        commands: &mut Commands,
+        render: impl FnOnce(&mut dyn FnMut(f32, &Surface, &[UiQuad])) -> R,
+    ) -> R {
+        let mut draws = self.data.draws();
+        let mut count = 0;
+        let result = render(&mut |depth, material, batch| {
+            if batch.is_empty() {
+                return;
+            }
+            if let Some(slot) = draws.get_mut(count) {
+                slot.pose = Transform::from_xyz(0., 0., depth);
+                // Depth and image changes leave normalized vertices intact.
+                if slot.batch.as_slice() != batch
+                    || slot.material.size != material.size
+                    || slot.material.offset != material.offset
+                {
+                    batch.clone_into(&mut slot.batch.0);
+                    slot.revision = crate::materials::geometry_revision();
+                }
+                if slot.material != *material {
+                    slot.material.clone_from(material);
+                }
+            } else {
+                draws.push(UiDraw::new(depth, material.clone(), Batch(batch.to_vec())));
+            }
+            count += 1;
+        });
+        draws.truncate(count);
+        self.show(count != 0, commands);
+        result
+    }
+    fn show(&self, visible: bool, commands: &mut Commands) {
+        commands.entity(self.entity).insert(if visible {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
+    }
+}
 // Title, field, world and battle use the same prepared renderer.
 pub(crate) use menu::MenuArtwork as MenuOverlay;
 impl MenuOverlay {
@@ -655,18 +689,11 @@ impl MenuOverlay {
         read: impl Fn(&str) -> Result<Vec<u8>>,
         library: &Library,
         server: &AssetServer,
-        materials: &mut Assets<Surface>,
         diagnostics: &resonance_content::diagnostics::Diagnostics,
         resident: &Resident,
     ) -> Result<Self> {
         let skin = menu::Skin::read(library, &read, server)?;
-        Self::load(
-            read,
-            library,
-            diagnostics,
-            (skin, None),
-            (server, materials, resident),
-        )
+        Self::load(read, library, diagnostics, (skin, None), (server, resident))
     }
     pub fn render(
         &mut self,
@@ -686,142 +713,72 @@ impl MenuOverlay {
         )
     }
     pub fn despawn(self, world: &mut World) {
-        for layer in self.layers.into_values() {
-            resident::retire(world, layer.entity);
+        for entity in self.entities() {
+            resident::retire(world, entity);
         }
     }
     pub fn hide(&mut self, commands: &mut Commands) {
         self.clear_page(commands);
     }
 }
-impl Layer {
-    fn new(material: Handle<Surface>, depth: f32, commands: &mut Commands) -> Self {
-        Self::with_batch(material, depth, Batch::default(), [1, 1], commands)
-    }
-    fn with_batch(
-        material: Handle<Surface>,
-        depth: f32,
-        batch: Batch,
-        size: [u32; 2],
-        commands: &mut Commands,
-    ) -> Self {
-        let geometry = batch.geometry(size);
-        let transform = Transform::from_xyz(0., 0., depth);
-        let entity = commands
-            .spawn((
-                geometry.clone(),
-                MeshMaterial2d(material.clone()),
-                transform,
-                GlobalTransform::from(transform),
-                Visibility::Hidden,
-            ))
-            .id();
-        Self {
-            entity,
-            geometry,
-            material,
-            populated: !batch.is_empty(),
-            #[cfg(test)]
-            uploaded: Some((batch, size)),
-            visible: false,
-        }
-    }
-    #[cfg(test)]
-    fn batch(&self) -> &Batch {
-        &self.uploaded.as_ref().expect("expected UI upload").0
-    }
-
-    fn bind(&mut self, material: &Handle<Surface>, commands: &mut Commands) {
-        if self.material != *material {
-            self.material.clone_from(material);
-            commands
-                .entity(self.entity)
-                .insert(MeshMaterial2d(material.clone()));
-        }
-    }
-    fn write(&mut self, batch: &Batch, size: [u32; 2]) {
-        self.populated = !batch.is_empty();
-        self.geometry.replace_if_changed(batch.vertices(size));
-        #[cfg(test)]
-        {
-            self.uploaded = Some((batch.clone(), size));
-        }
-    }
-    fn publish_ref(&mut self, batch: &Batch, size: [u32; 2], commands: &mut Commands) {
-        self.write(batch, size);
-        self.show(true, commands);
-    }
-    fn hide(layers: &mut [Self], commands: &mut Commands) {
-        for layer in layers {
-            layer.show(false, commands);
-        }
-    }
-    fn show(&mut self, visible: bool, commands: &mut Commands) {
-        let visible = visible && self.populated;
-        if self.visible != visible {
-            self.visible = visible;
-            commands.entity(self.entity).insert(if visible {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            });
-        }
-    }
-}
-
 impl Artwork {
     pub(super) fn font(&self) -> &Arc<BitmapFont> {
         &self.menu.skin().font
     }
-    pub(super) fn font_image(&self) -> &Handle<Image> {
-        &self.dialogue.images[FONT_ATLAS]
+    #[cfg(test)]
+    pub(crate) fn cursor_surface(&self) -> Surface {
+        self.dialogue.surfaces[CURSOR_ATLAS].clone()
     }
 
-    fn common_layers(&self) -> impl Iterator<Item = &Layer> {
-        self.dialogue
-            .windows
-            .iter()
-            .flatten()
-            .chain(self.hud.iter().flat_map(FieldLayers::iter))
-            .chain(&self.skits.layers)
+    pub(super) fn font_image(&self) -> &Handle<Image> {
+        &self.dialogue.font().source
     }
+
+    fn common_layers(&self) -> impl Iterator<Item = &DrawList> {
+        self.dialogue
+            .canvas
+            .iter()
+            .chain(self.hud.iter().flat_map(FieldLayers::iter))
+            .chain(&self.skits.canvas)
+    }
+
     pub(crate) fn set_prompt_device(&mut self, device: PromptDevice) {
         self.menu.set_prompt_device(device);
     }
     fn retire_credits(&mut self, world: &mut World) {
-        if let Some(credits) = self.credits.take() {
-            for layer in credits.layers {
-                world.despawn(layer.entity);
-            }
+        if let Some(canvas) = self.credits.take().and_then(|credits| credits.canvas) {
+            world.despawn(canvas.entity);
         }
     }
     pub fn despawn(&mut self, world: &mut World) {
         self.retire_credits(world);
         self.overlays.despawn(world);
         self.skits.retire(world);
-        for layer in self.common_layers().chain(self.menu.layers.values()) {
-            resident::retire(world, layer.entity);
+        for entity in self
+            .common_layers()
+            .map(|l| l.entity)
+            .chain(self.menu.entities())
+        {
+            resident::retire(world, entity);
         }
         self.dialogue = default();
         self.hud = None;
-        self.menu.layers.clear();
+        self.menu.release();
         self.attached_positions.clear();
     }
     pub fn load_with(
         field: &resonance_content::field::FieldAssets,
         server: &AssetServer,
-        materials: &mut Assets<Surface>,
         image_assets: &mut Assets<Image>,
         formats: CompressedImageFormats,
         files: &Files,
         resident: &Resident,
     ) -> Result<Self> {
-        let mut art = Self::load_shared(files, server, materials, image_assets, resident)?;
+        let mut art = Self::load_shared(files, server, image_assets, resident)?;
         art.overlays = overlay::Artwork::load(
             &field.overlays,
             |path| Ok(files.read(path)?.to_vec()),
             server,
-            materials,
             image_assets,
             &art.menu.skin().inputs,
         )?;
@@ -831,20 +788,17 @@ impl Artwork {
             &art.menu.skin().dialogue.glyph_widths,
             formats,
         )? {
-            art.credits = Some(prepared.install(&art, materials, image_assets));
+            art.credits = Some(prepared.install(&art, image_assets));
         }
         if resident.0.lock().unwrap().game_over.is_none() {
             let game_over = resonance_game::game_over::Assets::from_prepared(files.clone())?;
-            art.dialogue
-                .images
-                .push(server.load(game_over.font.texture));
+            art.game_over_font = Some(server.load(game_over.font.texture));
         }
         Ok(art)
     }
     fn load_shared(
         files: &Files,
         server: &AssetServer,
-        materials: &mut Assets<Surface>,
         image_assets: &mut Assets<Image>,
         resident: &Resident,
     ) -> Result<Self> {
@@ -855,6 +809,7 @@ impl Artwork {
                 dialogue: common.dialogue.clone(),
                 hud: common.hud.clone(),
                 fade_surface: common.fade_surface.clone(),
+                game_over_font: None,
                 overlays: default(),
                 menu: common.menu.fresh(),
                 skits: common.skits.clone(),
@@ -866,33 +821,26 @@ impl Artwork {
             .library()
             .context("field UI needs a captured namespace")?;
         let skin = menu::Skin::read(library, &read, server)?;
-        let mut dialogue = DialogueOverlay::from_atlas(
-            &skin.dialogue,
-            &skin.font,
-            materials,
-            |index, path, _| {
+        let dialogue =
+            DialogueOverlay::from_atlas(&skin.dialogue, &skin.font, |index, path, _| {
                 Ok(server
                     .load_builder()
                     .with_settings(move |s: &mut ImageLoaderSettings| {
                         s.sampler = dialogue_sampler(index)
                     })
                     .load(path.to_owned()))
-            },
-        )?;
-        let font_layer = &dialogue.font;
+            })?;
+        let font_layer = dialogue.font();
         let menu = menu::MenuArtwork::load(
             read,
             library,
             files.diagnostics(),
             (skin, Some(font_layer)),
-            (server, materials, resident),
+            (server, resident),
         )?;
-        let skits = skit::Artwork::new(materials, font_layer, image_assets);
         let [fade_image, _] = resident.images(image_assets);
-        let fade_surface = materials.add(Surface::plain(fade_image.clone()));
-        dialogue
-            .images
-            .extend([fade_image, menu.skin().inputs.image.clone()]);
+        let skits = skit::Artwork::new(fade_image.clone());
+        let fade_surface = Surface::plain(fade_image);
         Ok(Self {
             skits,
             credits: None,
@@ -901,16 +849,26 @@ impl Artwork {
             dialogue,
             hud: None,
             fade_surface,
+            game_over_font: None,
             overlays: default(),
             menu,
         })
     }
-    pub fn ready(&self, images: &Assets<Image>) -> bool {
+    fn required_images(&self) -> impl Iterator<Item = &Handle<Image>> {
         self.dialogue
-            .images
+            .surfaces
             .iter()
+            .map(|s| &s.source)
+            .chain([
+                &self.fade_surface.source,
+                &self.menu.input_material().source,
+            ])
+            .chain(&self.game_over_font)
+            .chain(self.overlays.images())
+    }
+    pub fn ready(&self, images: &Assets<Image>) -> bool {
+        self.required_images()
             .all(|image| images.contains(image.id()))
-            && self.overlays.ready(images)
             && self
                 .credits
                 .as_ref()
@@ -922,7 +880,7 @@ impl Artwork {
         server: &AssetServer,
     ) -> Result<bool> {
         let mut ready = true;
-        for image in self.dialogue.images.iter().chain(self.overlays.images()) {
+        for image in self.required_images() {
             ready &= crate::field_view::image_ready(server, images, image)?;
         }
         Ok(ready)
@@ -971,7 +929,6 @@ impl Artwork {
         prediction: Option<&Prediction>,
         commands: &mut Commands,
         images: &mut Assets<Image>,
-        materials: &mut Assets<Surface>,
         server: &AssetServer,
     ) -> Result<bool> {
         fn playback(source: Source<'_>) -> Option<&resonance_game::skit::Playback> {
@@ -986,59 +943,47 @@ impl Artwork {
             self.resolution,
             commands,
             images,
-            materials,
+            self.dialogue.font(),
             server,
         )
     }
     pub fn menu_settled(&self, menu: &resonance_game::menu::Menu, tick: u32) -> bool {
         self.menu.menu_settled(menu, tick)
     }
-    /// Allocate every supported dialogue slot/layer before its first request.
-    pub(super) fn prepare(&mut self, commands: &mut Commands, materials: &mut Assets<Surface>) {
+    pub(super) fn prepare(&mut self, commands: &mut Commands) {
         self.skits.prepare(commands);
         if let Some(credits) = &mut self.credits {
             credits.prepare(commands);
         }
         self.overlays.prepare(commands);
-        self.dialogue.prepare(commands, materials);
+        self.dialogue.prepare(commands);
         if self.hud.is_none() {
-            let font = &self.dialogue.font;
-            let atlas = materials.add(self.prompt_surface());
-            let subtitle = Layer::new(font.clone(), 1., commands);
-            commands
-                .entity(subtitle.entity)
-                .insert(bevy::camera::visibility::RenderLayers::layer(3));
             self.hud = Some(FieldLayers {
-                prompts: [
-                    Layer::new(atlas.clone(), 3., commands),
-                    Layer::new(font.clone(), 3.03, commands),
-                    Layer::new(self.menu.input_material(), 3.02, commands),
-                ],
-                damage: Layer::new(atlas, damage::DEPTH, commands),
-                fade: Layer::new(self.fade_surface.clone(), fade::DEPTH, commands),
-                subtitle,
+                notifications: DrawList::new(commands, default()),
+                damage_visible: false,
+                fade: DrawList::new(commands, default()),
+                subtitle: DrawList::new(commands, bevy::camera::visibility::RenderLayers::layer(3)),
             });
         }
     }
+
     pub(super) fn damage_visible(&self) -> bool {
-        self.hud.as_ref().is_some_and(|hud| hud.damage.visible)
+        self.hud.as_ref().is_some_and(|hud| hud.damage_visible)
     }
 
-    pub(super) fn prepared_layers(&self) -> impl Iterator<Item = (&Handle<Surface>, bool)> {
+    pub(super) fn prepared_layers(&self) -> impl Iterator<Item = (&Surface, bool)> {
         self.dialogue
-            .windows
+            .surfaces
             .iter()
-            .flatten()
-            .chain(self.hud.iter().flat_map(FieldLayers::iter))
-            .chain(&self.overlays.layers)
-            .chain(self.credits.iter().flat_map(|credits| &credits.layers))
-            .map(|layer| (&layer.material, true))
+            .chain([&self.fade_surface, self.menu.input_material()])
+            .chain(self.overlays.surfaces())
+            .chain(self.credits.iter().flat_map(credits::Artwork::surfaces))
+            .map(|s| (s, true))
             .chain(
                 self.menu
-                    .layers
-                    .values()
-                    .chain(&self.skits.layers)
-                    .map(|layer| (&layer.material, false)),
+                    .drawn_materials()
+                    .chain([&self.skits.portrait])
+                    .map(|s| (s, false)),
             )
     }
 
@@ -1090,7 +1035,6 @@ impl Artwork {
         mut prediction: Option<&mut Prediction>,
         heads: &BTreeMap<i32, Vec3>,
         commands: &mut Commands,
-        materials: &mut Assets<Surface>,
     ) -> Result<()> {
         if let Some(credits) = &mut self.credits {
             credits.render(
@@ -1104,8 +1048,7 @@ impl Artwork {
         self.render_fade(&session.events.world, prediction.as_deref(), commands)?;
         let source = Source::Field(session);
         self.render_prompt(source, prediction.as_deref_mut(), commands)?;
-        self.render_damage(session, prediction.as_deref(), commands);
-        self.render_dialogue(source, prediction.as_deref(), heads, commands, materials)
+        self.render_dialogue(source, prediction.as_deref(), heads, commands)
     }
     fn render_dialogue(
         &mut self,
@@ -1113,7 +1056,6 @@ impl Artwork {
         prediction: Option<&Prediction>,
         heads: &BTreeMap<i32, Vec3>,
         commands: &mut Commands,
-        materials: &mut Assets<Surface>,
     ) -> Result<()> {
         let empty = BTreeMap::new();
         let (world, dialogue, camera_world, tick) = match source {
@@ -1159,7 +1101,6 @@ impl Artwork {
             tick,
             heads,
             commands,
-            materials,
         )
     }
 }
@@ -1168,11 +1109,8 @@ impl Artwork {
 /// Battle borrows no retained field entities or attachment history.
 #[derive(Clone, Default)]
 pub(super) struct DialogueOverlay {
-    images: Vec<Handle<Image>>,
-    // Only the font is also drawn outside a window. A layer builds its own
-    // material directly from the atlas, including its independent coverage.
-    font: Handle<Surface>,
-    windows: Vec<[Layer; layer::TEXTURES.len()]>,
+    surfaces: Arc<[Surface]>,
+    canvas: Option<DrawList>,
     head_heights: BTreeMap<u64, f32>,
     choice_trail: Trail,
 }
@@ -1211,48 +1149,35 @@ fn dialogue_image(
 }
 
 impl DialogueOverlay {
-    fn surface(&self, slot: usize) -> Surface {
-        Surface {
-            frame_mask: self.images[0].clone(),
-            color_mask: self.images[1].clone(),
-            ..Surface::plain(self.images[slot].clone())
+    fn font(&self) -> &Surface {
+        &self.surfaces[FONT_ATLAS]
+    }
+    fn refresh(
+        &mut self,
+        spec: &DialogueArt,
+        font: &BitmapFont,
+        changes: &BTreeMap<usize, Handle<Image>>,
+    ) {
+        let surfaces = Arc::make_mut(&mut self.surfaces);
+        for (&index, image) in changes {
+            surfaces[index].source.clone_from(image);
+        }
+        let masks = Arc::new([0, 1].map(|i| surfaces[i].source.clone()));
+        for (index, surface) in surfaces.iter_mut().enumerate() {
+            surface.size = dialogue_texture(spec, font, index).1;
+            surface.masks = Some(masks.clone());
         }
     }
 
-    fn refresh(
-        &mut self,
-        changes: &BTreeMap<usize, Handle<Image>>,
-        materials: &mut Assets<Surface>,
-    ) {
-        for (&index, image) in changes {
-            self.images[index].clone_from(image);
-        }
-        let masks = changes.contains_key(&0) || changes.contains_key(&1);
-        if (masks || changes.contains_key(&FONT_ATLAS))
-            && let Some(mut surface) = materials.get_mut(&self.font)
-        {
-            *surface = self.surface(FONT_ATLAS);
-        }
-        // Draws pick the source per layer. Masks are shared by every layer.
-        if masks {
-            for layer in self.windows.iter().flatten() {
-                if let Some(mut surface) = materials.get_mut(&layer.material) {
-                    surface.frame_mask.clone_from(&self.images[0]);
-                    surface.color_mask.clone_from(&self.images[1]);
-                }
-            }
-        }
-    }
     fn load(
         spec: &DialogueArt,
         font: &BitmapFont,
         files: &Files,
-        materials: &mut Assets<Surface>,
         image_assets: &mut Assets<Image>,
         formats: CompressedImageFormats,
     ) -> Result<Self> {
         let read = |path: &str| Ok(files.read(path)?.to_vec());
-        Self::from_atlas(spec, font, materials, |index, path, size| {
+        Self::from_atlas(spec, font, |index, path, size| {
             Ok(image_assets.add(dialogue_image(index, path, size, formats, &read)?))
         })
     }
@@ -1260,46 +1185,39 @@ impl DialogueOverlay {
     fn from_atlas(
         spec: &DialogueArt,
         font: &BitmapFont,
-        materials: &mut Assets<Surface>,
         mut texture: impl FnMut(usize, &str, [u32; 2]) -> Result<Handle<Image>>,
     ) -> Result<Self> {
-        let images = (0..=CURSOR_ATLAS)
+        let surfaces = (0..=CURSOR_ATLAS)
             .map(|slot| {
                 let (path, size) = dialogue_texture(spec, font, slot);
-                texture(slot, path, size)
+                Ok::<_, anyhow::Error>(Surface {
+                    interpolation: if slot < FONT_ATLAS {
+                        UiInterpolation::Sample
+                    } else {
+                        UiInterpolation::Center
+                    },
+                    ..Surface::new(texture(slot, path, size)?, size)
+                })
             })
             .collect::<Result<_>>()?;
         let mut atlas = Self {
-            images,
+            surfaces,
             ..default()
         };
-        atlas.font = materials.add(atlas.surface(FONT_ATLAS));
+        atlas.refresh(spec, font, &BTreeMap::new());
         Ok(atlas)
     }
-    pub(super) fn prepare(&mut self, commands: &mut Commands, materials: &mut Assets<Surface>) {
-        if !self.windows.is_empty() {
-            return;
-        }
-        for slot in 0..DIALOGUE_SLOTS {
-            let base = 10. + f32::from(slot) * 20.;
-            let window = from_fn(|index| {
-                let mut surface = self.surface(layer::TEXTURES[index]);
-                // Only sliced windows need sample-frequency masking. Bitmap text
-                // and cursors retain pixel-center sampling, even on MSAA UI cameras.
-                if index < layer::FONT {
-                    surface.interpolation = UiInterpolation::Sample;
-                }
-                Layer::new(materials.add(surface), base + index as f32, commands)
-            });
-            self.windows.push(window);
-        }
+    pub(super) fn prepare(&mut self, commands: &mut Commands) {
+        self.canvas
+            .get_or_insert_with(|| DrawList::new(commands, default()));
     }
     pub(super) fn entities(&self) -> impl Iterator<Item = Entity> + '_ {
-        self.windows.iter().flatten().map(|layer| layer.entity)
+        self.canvas.iter().map(|pass| pass.entity)
     }
-
     pub(super) fn hide(&mut self, commands: &mut Commands) {
-        Layer::hide(self.windows.as_flattened_mut(), commands);
+        if let Some(canvas) = &self.canvas {
+            canvas.clear(commands);
+        }
         self.head_heights.clear();
         self.choice_trail = default();
     }
@@ -1738,18 +1656,19 @@ impl<'a> DialogueDraw<'a> {
         presentation_tick: u32,
         heads: &BTreeMap<i32, Vec3>,
         commands: &mut Commands,
-        materials: &mut Assets<Surface>,
     ) -> Result<()> {
         let DialogueOverlay {
-            images,
-            windows,
+            surfaces,
+            canvas,
             head_heights,
             choice_trail,
             ..
         } = overlay;
         if dialogue.is_empty() && world.dialogue.is_empty() {
             head_heights.clear();
-            Layer::hide(windows.as_flattened_mut(), commands);
+            if let Some(canvas) = canvas {
+                canvas.clear(commands);
+            }
             return Ok(());
         }
         self.tick = presentation_tick;
@@ -1767,13 +1686,15 @@ impl<'a> DialogueDraw<'a> {
             slots[layer::FILL] = fill;
             slots[layer::BEVEL] = fill;
         }
-        let mut bindings = slots.map(|slot| {
-            let (_, size) = dialogue_texture(&self.skin.dialogue, self.viewport.font, slot);
-            (&images[slot], size)
-        });
-        bindings[layer::INPUT] = (&self.skin.inputs.image, self.skin.inputs.atlas.size);
-        if let Some(cursor) = self.cursor {
-            bindings[layer::CURSOR] = cursor;
+        let mut bindings = slots.map(|slot| surfaces[slot].clone());
+        let inputs = &self.skin.inputs;
+        bindings[layer::INPUT] = Surface::new(inputs.image.clone(), inputs.atlas.size);
+        if let Some((source, size)) = self.cursor {
+            bindings[layer::CURSOR] = Surface::new(source.clone(), size);
+        }
+        if fill_scale.is_some() {
+            // The frame atlas already uses linear repeat sampling.
+            bindings[layer::FILL].sampling = Some(surfaces[0].source.clone());
         }
         // Reuse the same CPU buffers for every speaker in this frame.
         let mut batches = DialogueBatches::default();
@@ -1795,72 +1716,52 @@ impl<'a> DialogueDraw<'a> {
             }
         }
         let future = future.as_ref();
-        let mut visible = dialogue
-            .iter()
-            .filter_map(|(&slot, player)| {
-                let request = displayed_dialogue(player, world.dialogue.get(&slot))?;
-                let next = future.and_then(|e| e.players.get(&slot));
-                Some((
-                    usize::from(slot),
-                    DialogueWindow {
-                        request,
-                        player,
-                        next: next.filter(|n| {
-                            n.operation.id() == player.operation.id() && n.page == player.page
-                        }),
-                        choice: world.choices.get(&slot),
-                    },
-                ))
+        let visible = dialogue.iter().filter_map(|(&slot, player)| {
+            let request = displayed_dialogue(player, world.dialogue.get(&slot))?;
+            let next = future.and_then(|e| e.players.get(&slot));
+            Some((
+                usize::from(slot),
+                DialogueWindow {
+                    request,
+                    player,
+                    next: next.filter(|n| {
+                        n.operation.id() == player.operation.id() && n.page == player.page
+                    }),
+                    choice: world.choices.get(&slot),
+                },
+            ))
+        });
+        canvas
+            .as_ref()
+            .context("dialogue layer was not prepared")?
+            .paint(commands, |draw| {
+                for (slot, state) in visible {
+                    (slot < usize::from(DIALOGUE_SLOTS))
+                        .require("dialogue layer was not prepared")?;
+                    let base = 10. + slot as f32 * 20.;
+                    let height = head_heights.get(&state.request.operation.id()).copied();
+                    let placement = self.placement(
+                        state,
+                        &camera,
+                        future.and_then(|e| e.camera.as_ref()),
+                        height,
+                    )?;
+                    let mask =
+                        self.window(&mut batches, state, placement, choice_trail, fill_scale)?;
+                    for (index, batch) in batches.iter().enumerate() {
+                        if batch.is_empty() {
+                            continue;
+                        }
+                        // Cutting away the widescreen backing under filtered edges exposes the scene.
+                        let surface = &mut bindings[index];
+                        if fill_scale.is_none() {
+                            surface.coverage = mask(index);
+                        }
+                        draw(base + index as f32, surface, batch);
+                    }
+                }
+                Ok(())
             })
-            .peekable();
-        for (index, window) in windows.iter_mut().enumerate() {
-            let Some((_, state)) = visible.next_if(|(slot, _)| *slot == index) else {
-                Layer::hide(window, commands);
-                continue;
-            };
-            let height = head_heights.get(&state.request.operation.id()).copied();
-            let placement = self.placement(
-                state,
-                &camera,
-                future.and_then(|e| e.camera.as_ref()),
-                height,
-            )?;
-            let mask = self.window(&mut batches, state, placement, choice_trail, fill_scale)?;
-            for (index, (layer, batch)) in window.iter_mut().zip(&mut batches).enumerate() {
-                if batch.is_empty() {
-                    layer.show(false, commands);
-                    continue;
-                }
-                // Cutting away the widescreen backing under filtered edges exposes the scene.
-                let coverage = if fill_scale.is_some() {
-                    Coverage::default()
-                } else {
-                    mask(index)
-                };
-                let (source, size) = bindings[index];
-                let sampling = if index == layer::FILL && fill_scale.is_some() {
-                    // The frame atlas already uses linear repeat sampling.
-                    &images[layer::TEXTURES[layer::FRAME]]
-                } else {
-                    source
-                };
-                let material = materials
-                    .get(&layer.material)
-                    .context("dialogue layer material was removed")?;
-                if material.coverage != coverage
-                    || material.source != *source
-                    || material.sampling != *sampling
-                {
-                    let mut material = materials.get_mut(&layer.material).unwrap();
-                    material.coverage = coverage;
-                    material.source.clone_from(source);
-                    material.sampling.clone_from(sampling);
-                }
-                layer.publish_ref(batch, size, commands);
-            }
-        }
-        anyhow::ensure!(visible.next().is_none(), "dialogue layer was not prepared");
-        Ok(())
     }
 }
 
@@ -1948,7 +1849,7 @@ pub(super) fn subtitles(
                 .rev()
                 .find(|cue| cue.frame <= frame + 1)
         });
-    let subtitle_layer = art.hud.as_mut().map(|hud| &mut hud.subtitle);
+    let subtitle_layer = art.hud.as_ref().map(|hud| &hud.subtitle);
     let Some(cue) = cue else {
         if let Some(layer) = subtitle_layer {
             layer.show(false, &mut commands);
@@ -1961,6 +1862,7 @@ pub(super) fn subtitles(
         &skin.font,
         &skin.dialogue.glyph_widths,
         subtitle_layer,
+        art.dialogue.font(),
         &mut commands,
         &mut failures,
     );
@@ -1970,7 +1872,8 @@ fn draw_subtitle(
     cue: &resonance_content::font::SubtitleCue,
     font: &BitmapFont,
     widths: &BTreeMap<char, u16>,
-    mut layer: Option<&mut Layer>,
+    layer: Option<&DrawList>,
+    surface: &Surface,
     commands: &mut Commands,
     failures: &mut super::field_view::Failures,
 ) {
@@ -2010,13 +1913,13 @@ fn draw_subtitle(
             }
         }
         if batch.is_empty() {
-            if let Some(layer) = layer.as_mut() {
+            if let Some(layer) = layer {
                 layer.show(false, commands);
             }
             return Ok(());
         }
-        let layer = layer.as_mut().context("subtitle layer was not prepared")?;
-        layer.publish_ref(&batch, [font.width, font.height], commands);
+        let layer = layer.context("subtitle layer was not prepared")?;
+        layer.paint(commands, |draw| draw(1., surface, &batch));
         Ok(())
     })();
     if let Err(error) = result {
@@ -2564,7 +2467,7 @@ fn body_advance(character: char, advance: u32, crop: Option<u16>) -> f32 {
 /// Packed UI vertices retain atlas bounds and glyph coordinates independently of
 /// the 3D surface stream. No Mesh asset or render-world repacking is involved.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct UiVertex {
     pub position: [f32; 3],
     pub uv: [f32; 2],
@@ -2572,7 +2475,6 @@ pub(crate) struct UiVertex {
     pub color: [f32; 4],
     pub bounds: [f32; 4],
 }
-pub(crate) type UiGeometry = crate::materials::GeometryData<UiVertex>;
 impl UiVertex {
     fn layout() -> VertexBufferLayout {
         VertexBufferLayout {
@@ -2655,25 +2557,6 @@ impl Batch {
         Self::single([0., 0., 640., 480.], [0., 0., 1., 1.], white(alpha))
     }
 
-    fn translate_uv(&mut self, offset: [i16; 2]) {
-        if offset == [0, 0] {
-            return;
-        }
-        let [x, y] = offset.map(f32::from);
-        for cell in self.iter_mut() {
-            for uv in cell.uv.iter_mut().chain(cell.pattern.iter_mut().flatten()) {
-                uv[0] += x;
-                uv[1] += y;
-            }
-            if let Some([l, t, r, b]) = &mut cell.source {
-                *l += x;
-                *r += x;
-                *t += y;
-                *b += y;
-            }
-        }
-    }
-
     /// Geometry and color may move; changing glyphs, atlas frames and topology
     /// remain discrete so input speculation cannot morph unrelated UI content.
     fn interpolate(&mut self, next: &Self, alpha: f32) {
@@ -2724,27 +2607,33 @@ impl Batch {
         });
         [lower[0], lower[1], upper[0], upper[1]]
     }
-    fn vertices(&self, [width, height]: [u32; 2]) -> impl Iterator<Item = UiVertex> + '_ {
-        let normalize = move |uv: [f32; 2]| [uv[0] / width as f32, uv[1] / height as f32];
-        let size = [width as f32, height as f32];
-        self.iter().flat_map(move |quad| {
+    fn triangles(&self, surface: &Surface) -> impl ExactSizeIterator<Item = [UiVertex; 6]> + '_ {
+        let size = surface.size.map(|v| v as f32);
+        let offset = surface.offset.map(f32::from);
+        let normalize = move |value: f32, i: usize| {
+            let packed = if offset == [0.; 2] {
+                value
+            } else {
+                value + offset[i]
+            };
+            packed / size[i]
+        };
+        let uv = move |at: [f32; 2]| from_fn(|i| normalize(at[i], i));
+        self.iter().map(move |quad| {
             let cell = quad.source.unwrap_or_else(|| Self::uv_bounds(&quad.uv));
-            let bounds = from_fn(|i| cell[i] / size[i % 2]);
+            let bounds = from_fn(|i| normalize(cell[i], i % 2));
             let corners: [_; 4] = from_fn(|i| UiVertex {
                 position: quad.positions[i],
-                uv: normalize(quad.uv[i]),
-                pattern_uv: quad.pattern.as_ref().map_or([0.; 2], |uv| normalize(uv[i])),
+                uv: uv(quad.uv[i]),
+                pattern_uv: quad
+                    .pattern
+                    .as_ref()
+                    .map_or([0.; 2], |pattern| uv(pattern[i])),
                 color: quad.colors[i],
                 bounds,
             });
             Self::TRIANGLES.map(|i| corners[i])
         })
-    }
-
-    fn geometry(&self, size: [u32; 2]) -> UiGeometry {
-        let geometry = UiGeometry::default();
-        geometry.replace(self.vertices(size));
-        geometry
     }
 }
 
@@ -2774,18 +2663,16 @@ pub(crate) mod fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::prelude::*;
     use crate::{
-        field_view::{Controls, RecoverField, advance_live},
-        field_warm, menu_backdrop as backdrop,
+        field_view::{RecoverField, advance_live},
+        field_warm,
+        input::Controls,
+        menu_backdrop as backdrop,
         new_game::{PreparedSkit, Session},
-        test_support::{TestApp, observe},
     };
-    use resonance_content::{diagnostics::Diagnostics, library::Library};
     use resonance_game::{menu::Page, skit::Playback};
-    use std::{
-        path::Path,
-        sync::{Arc, atomic::Ordering},
-    };
+    use std::sync::atomic::Ordering;
 
     const UNUSED: &str = "missing-unused-menu-portrait.ktx2";
     const SELECTED: &str = "missing-selected-world-map.ktx2";
@@ -2796,7 +2683,7 @@ mod tests {
     // opens only the base directory so each image fails independently.
     fn failure_overlay(root: &Path, overlay: &crate::test_support::Overlay) -> Result<Library> {
         use resonance_content::preparation::JSON_LIMIT;
-        let base = Library::open(root, &[])?;
+        let base = crate::test_support::Install::at(root.to_owned())?.base;
         let redirect = |path: &mut String, missing: &str| -> Result<()> {
             fs::copy(root.join(&*path), overlay.path().join(missing))?;
             *path = missing.to_owned();
@@ -2826,33 +2713,32 @@ mod tests {
     fn failure_session(
         library: &Library,
         paranoid: bool,
-    ) -> Result<(Session, Playback, resonance_events::Operation)> {
+    ) -> Result<(Session, Playback, resonance_events::EventRuntime)> {
         let (package, checkpoint) =
             crate::test_support::iselia(library, Diagnostics::new(paranoid))?;
-        let mut session = Session::load_prepared(Arc::new(package), Some(&checkpoint), None)?;
+        let mut session = Arc::new(package).resume(&checkpoint)?;
         session.audio = None;
-        // Obtain the completion token of an actual script-owned preview.
+        // The script owns the preview. Dropping its world cancels the request.
         let bytes = fixture::call(symphonia_script::NativeCall::PreviewSkit, &[600]);
-        let mut caller = resonance_events::EventRuntime::new(
+        let caller = resonance_events::EventRuntime::new(
             Arc::new(symphonia_script::Program::decode(&bytes)?),
-            Arc::new(session.events.resources().clone()),
+            session.events.resources().clone(),
         )?;
         let request = caller
             .world
             .skit_request
-            .take()
+            .as_ref()
             .context("preview did not request skit")?;
-        let completion = request.operation.clone();
         let selected = PreparedSkit::capture(
             session.files(),
-            session.events.resources().clone(),
+            session.events.resources(),
             request.key.clone(),
             session.audio_assets().clone(),
             session.events.skit_assets()?,
             || false,
         )?;
         let field = session.field_mut();
-        field.events.world.skit_request = Some(request);
+        field.events.world.skit_request = Some(request.clone());
         field.activate_skit(selected.prepared)?;
         for _ in 0..300 {
             field.step(Default::default())?;
@@ -2876,7 +2762,7 @@ mod tests {
             let playback = field.active_skit.take().unwrap();
             session.reload(checkpoint)?;
             session.audio = None;
-            return Ok((session, playback, completion));
+            return Ok((session, playback, caller));
         }
         anyhow::bail!("skit did not publish a portrait")
     }
@@ -2886,8 +2772,6 @@ mod tests {
         use bevy::image::CompressedImageFormats;
         let mut app = crate::test_support::image_app(root);
         app.init_asset::<Mesh>()
-            .init_asset::<Surface>()
-            .init_asset::<WorldAsset>()
             .init_asset::<TitleSurface>()
             .init_asset::<backdrop::Material>()
             .init_resource::<Controls>()
@@ -2904,35 +2788,30 @@ mod tests {
         let server = world.resource::<AssetServer>().clone();
         let field_art = crate::field_view::prepared_live_test_art(&session, &server);
         let files = session.files();
-        let effects = world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
-            crate::field_effects::Artwork::load(
-                session.field_package(),
-                &server,
-                &mut meshes,
-                &mut world.resource_mut::<Assets<TitleSurface>>(),
-                None,
-            )
-        })?;
-        let mut art = ui_assets(world, |materials, images| {
-            Artwork::load_with(
-                session.field_assets(),
-                &server,
-                materials,
-                images,
-                CompressedImageFormats::NONE,
-                &files,
-                &Resident::default(),
-            )
-        })?;
+        let effects = crate::field_effects::Artwork::load(
+            session.field_package(),
+            &crate::model_asset::Loader::new(&server, Default::default()),
+            &mut world.resource_mut::<Assets<TitleSurface>>(),
+            None,
+        )?;
+        let mut art = Artwork::load_with(
+            session.field_assets(),
+            &server,
+            &mut world.resource_mut(),
+            CompressedImageFormats::NONE,
+            &files,
+            &Resident::default(),
+        )?;
         let [unused, map, skit] =
             [UNUSED, SELECTED, PORTRAIT].map(|path| server.load::<Image>(path));
-        let essential = art.dialogue.images[0].clone();
+        let essential = art.dialogue.surfaces[0].source.clone();
         // Inject publication for the remaining images. Failures come from the real loader.
         let mut images = world.resource_mut::<Assets<Image>>();
         for image in art
             .dialogue
-            .images
+            .surfaces
             .iter()
+            .map(|s| &s.source)
             .chain(art.overlays.images())
             .chain(art.menu.images())
             .chain([&effects.flashback_mask])
@@ -2941,9 +2820,7 @@ mod tests {
                 images.insert(image.id(), Image::default())?;
             }
         }
-        world.resource_scope(|world, mut materials: Mut<Assets<Surface>>| {
-            art.prepare(&mut world.commands(), &mut materials)
-        });
+        art.prepare(&mut world.commands());
         world.flush();
         world.insert_resource(art);
         world.insert_resource(effects);
@@ -3014,23 +2891,20 @@ mod tests {
             "fixture must fail the old global menu image gate"
         );
         assert!(field_warm::begin_test_startup(world));
-        let draws: Vec<_> = world
-            .query_filtered::<&MeshMaterial2d<Surface>, With<UiGeometry>>()
-            .iter(world)
-            .map(|material| material.0.clone())
-            .collect();
-        assert!(!draws.is_empty(), "startup must prepare actual UI draws");
-        for (material, essential) in world.resource::<Artwork>().prepared_layers() {
-            assert!(
-                !essential || draws.contains(material),
-                "startup must retain every essential UI material"
-            );
+        let art = world.resource::<Artwork>();
+        assert!(
+            art.common_layers()
+                .all(|l| world.get::<UiCanvas>(l.entity).is_some())
+        );
+        let mut prepared = 0;
+        for (surface, essential) in art.prepared_layers() {
+            if essential || surface.images_ready(world.resource()) {
+                assert_ne!(surface.source.id(), unused.id());
+                assert!(surface.images_ready(world.resource()));
+                prepared += 1;
+            }
         }
-        for material in draws {
-            let surface = world.asset(&material);
-            assert_ne!(surface.source.id(), unused.id());
-            assert!(surface.images_ready(world.resource()));
-        }
+        assert!(prepared > 0, "startup must prepare actual UI draws");
         assert!(!active(world));
         field_warm::complete_test_startup(world);
         assert!(active(world));
@@ -3081,7 +2955,7 @@ mod tests {
         })?;
         world.resource::<MenuDraws>().complete();
         assert!(ready(world)?);
-        assert!(menu_art(world).layers.values().any(|layer| layer.visible));
+        assert!(!menu_art(world).layers.is_empty());
         let retained = {
             let mut session = world.resource_mut::<Session>();
             let menu = session.field_mut().menu.as_mut().unwrap();
@@ -3121,7 +2995,9 @@ mod tests {
         let overlay = crate::test_support::Overlay::new()?;
         let library = failure_overlay(&root, &overlay)?;
         for paranoid in [false, true] {
-            let (session, playback, completion) = failure_session(&library, paranoid)?;
+            let (session, playback, caller) = failure_session(&library, paranoid)?;
+            let completion = &caller.world.skit_request.as_ref().unwrap().operation;
+            assert!(completion.is_pending());
             let (mut app, essential, unused) = failure_app(&root, session)?;
             let world = app.world_mut();
             let log = check_cold_start(world, paranoid, essential, unused)?;
@@ -3192,10 +3068,12 @@ mod tests {
                         text: "A".into(),
                     }],
                 };
-                let mut layer = (!unprepared).then(|| {
+                let layer = (!unprepared).then(|| {
                     let mut commands = world.commands();
-                    let mut layer = Layer::new(default(), 0., &mut commands);
-                    layer.publish_ref(&Batch::screen(1.), [1; 2], &mut commands);
+                    let layer = DrawList::new(&mut commands, default());
+                    layer.paint(&mut commands, |draw| {
+                        draw(0., &Surface::default(), &Batch::screen(1.))
+                    });
                     layer
                 });
                 world.flush();
@@ -3206,7 +3084,8 @@ mod tests {
                             &cue,
                             &font,
                             &Default::default(),
-                            layer.as_mut(),
+                            layer.as_ref(),
+                            &Surface::default(),
                             &mut commands,
                             &mut failures,
                         );
@@ -3227,18 +3106,18 @@ mod tests {
     #[test]
     fn empty_layer_hides_and_can_show_again_without_mesh_assets() {
         let mut world = World::new();
-        let mut layer = Layer::new(Handle::default(), 0., &mut world.commands());
+        let layer = DrawList::new(&mut world.commands(), default());
+        let mut surface = Surface::default();
         world.flush();
         let batch = Batch::single([20., 30., 60., 90.], [0., 0., 8., 16.], [0.5; 4]);
         for _ in 0..2 {
             let mut frame = crate::materials::GeometryFrame::default();
             for (size, copied) in [([8, 16], 6), ([8, 16], 0), ([16, 16], 6)] {
-                layer.publish_ref(&batch, size, &mut world.commands());
+                surface.size = size;
+                layer.paint(&mut world.commands(), |draw| draw(0., &surface, &batch));
                 world.flush();
                 frame.begin();
-                world
-                    .component::<UiGeometry>(layer.entity)
-                    .append_to(&mut frame);
+                world.component::<UiCanvas>(layer.entity).draws()[0].append_to(&mut frame);
                 frame.finish();
                 observe!(format_args!("visible at {size:?}");
                     *world.component::<Visibility>(layer.entity) => Visibility::Inherited;
@@ -3248,16 +3127,14 @@ mod tests {
                     frame.copied_vertices => copied;
                 );
             }
-            layer.publish_ref(&Batch::default(), [1, 1], &mut world.commands());
+            layer.paint(&mut world.commands(), |draw| draw(0., &surface, &[]));
             world.flush();
             assert_eq!(
                 *world.component::<Visibility>(layer.entity),
                 Visibility::Hidden
             );
             frame.begin();
-            world
-                .component::<UiGeometry>(layer.entity)
-                .append_to(&mut frame);
+            assert!(world.component::<UiCanvas>(layer.entity).draws().is_empty());
             frame.finish();
             assert!(frame.vertices.is_empty());
         }
@@ -3275,7 +3152,10 @@ mod tests {
         batch.quad([0., 0., 1., 1.], [0.5; 4], [1.; 4]);
         batch.append(&mut clipped);
         batch.quad([0., 0., 1., 1.], [1., 1., 2., 2.], [1.; 4]);
-        let vertices = batch.vertices([4, 4]).collect::<Vec<_>>();
+        let vertices = batch
+            .triangles(&Surface::new(default(), [4, 4]))
+            .flatten()
+            .collect::<Vec<_>>();
         let bounds = vertices.iter().map(|v| v.bounds).collect::<Vec<_>>();
         assert_eq!(bounds[..6], [[0.125; 4]; 6]);
         assert_eq!(bounds[6..12], [[0., 0., 1., 1.]; 6]);
@@ -3302,7 +3182,8 @@ mod tests {
                 [[0.; 2]; 6]
             };
             let (uv, pattern): (Vec<_>, Vec<_>) = batch
-                .vertices([8, 16])
+                .triangles(&Surface::new(default(), [8, 16]))
+                .flatten()
                 .map(|v| (v.uv, v.pattern_uv))
                 .unzip();
             assert_eq!(uv, corners([0.25, 0.25, 0.75, 0.5]));

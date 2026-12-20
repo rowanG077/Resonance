@@ -1,4 +1,5 @@
 use super::*;
+use resonance_content::Required;
 
 impl Assets {
     pub(super) fn victory_audio(
@@ -44,11 +45,12 @@ impl Assets {
                 continue;
             }
             group.validate()?;
-            resonance_content::requirements! {
-                "ambiguous victory group priority" =>
-                    !groups.iter().any(|row| row.selection.conflicts_with(&group.selection));
-                "duplicate victory group identity" => !groups.iter().any(|row| row.id == group.id);
-            }
+            (!groups
+                .iter()
+                .any(|row| row.selection.conflicts_with(&group.selection)))
+            .require("ambiguous victory group priority")?;
+            (!groups.iter().any(|row| row.id == group.id))
+                .require("duplicate victory group identity")?;
             if let Some(voice) =
                 voices.absolute_keyed(&sources[actor], group.voice.as_ref(), &mut sound)?
             {

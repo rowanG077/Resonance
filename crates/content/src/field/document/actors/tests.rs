@@ -48,8 +48,7 @@ fn named_rosters_aliases_and_banks_preserve_order_targets_and_mod_capture() -> R
     f.base("fields/fixture/actors.jsonc", selection);
     let assemble = |snapshot: &mut crate::library::Snapshot| -> Result<_> {
         let actors: Actors = snapshot.json("fields/fixture/actors.jsonc", 65536)?;
-        let namespace = snapshot.library().clone();
-        actors.assemble(&namespace, snapshot, None)
+        actors.assemble(snapshot, None)
     };
     let library = f.open(&[])?;
     let mappings = library.document::<AnimationMappings>(ANIMATIONS)?;
@@ -106,16 +105,18 @@ fn named_rosters_aliases_and_banks_preserve_order_targets_and_mod_capture() -> R
     }
     let modified = f.open(&["actor edits"])?;
     let after = assemble(&mut modified.snapshot())?.0;
+    let original = assemble(&mut captured)?.0;
     crate::observe!("actor selection after rebinding";
         after.iter().map(|a| a.resource).collect::<Vec<_>>() => [story, hero, local];
         after[0].parts[0].translation => [25., 0., 0.];
         after[1].parts[0].translation => [0.; 3];
-        assemble(&mut captured)?.0[0].resource => hero;
+        original[0].resource => hero;
+        original[1].parts[0].translation => [0.; 3];
     );
     // Visibility belongs to the selected model, while native routes remain explicit.
     let selected: Actors = serde_json::from_value(json!({"models":["models/field/hero",
         {"model":"models/field/hero","selector":0,"hidden_geometry":[]}]}))?;
-    let (actors, routes) = selected.assemble(&modified, &mut captured, None)?;
+    let (actors, routes) = selected.assemble(&mut modified.snapshot(), None)?;
     observe!(actors.len() => 1, routes[&0] => hero);
     Ok(())
 }

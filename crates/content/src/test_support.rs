@@ -1,6 +1,35 @@
 //! Content fixtures for behavior tests in dependent crates.
 use crate::field::{CollisionGroup, ModelCollision};
+use crate::library::Library;
+use std::path::PathBuf;
 use std::sync::Arc;
+
+pub fn asset_root() -> PathBuf {
+    std::env::var_os("RESONANCE_TEST_ASSETS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets")
+        })
+}
+
+/// Read-only fixtures for the unmodified installation share this immutable index. Lazy reads,
+/// diagnostics and layered edits still belong to the individual capture.
+pub fn installed_library() -> anyhow::Result<Library> {
+    static LIBRARY: std::sync::OnceLock<anyhow::Result<Library>> = std::sync::OnceLock::new();
+    LIBRARY
+        .get_or_init(|| Library::open(&asset_root(), &[]))
+        .as_ref()
+        .cloned()
+        .map_err(|error| anyhow::anyhow!("{error:#}"))
+}
+
+pub fn required_root() -> anyhow::Result<PathBuf> {
+    std::env::var_os("RESONANCE_TEST_ASSETS")
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            anyhow::anyhow!("set RESONANCE_TEST_ASSETS to a complete current named library")
+        })
+}
 
 /// Keep hand-written VM instruction fixtures while compiling their dialogue
 /// through the same message table syntax as installed scenarios.

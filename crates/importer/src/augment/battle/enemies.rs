@@ -2,7 +2,7 @@
 //! resolution or coverage changed, keep the Steam rig and replace individual pages.
 use super::sprites;
 use crate::prelude::*;
-use crate::{battle_effect_media, compression, native_archive, world_gpl, world_motion};
+use crate::{battle_effect_media, compression, native_archive, world_motion};
 use resonance_content::{battle_effect::document::Definition, battle_enemy::document as enemy};
 use std::io::{Read, Seek, SeekFrom};
 use symphonia_constants::MonsterId;
@@ -36,7 +36,7 @@ const TEXTURES: &[MonsterId] = &[
 
 pub(super) fn install(
     source: &mut crate::augment::Disc,
-    assets: &Path,
+    assets: output::Inputs<'_>,
     output: &Path,
 ) -> Result<usize> {
     let usual = source.read("BTL/BTLusual.dat")?;
@@ -62,7 +62,9 @@ pub(super) fn install(
         let mut compressed = vec![0; (end - start) as usize];
         archive.read_exact(&mut compressed)?;
         let package = compression::decode(&compressed)?;
-        ensure!(package.starts_with(b"em8\0"), "invalid enemy package");
+        package
+            .starts_with(b"em8\0")
+            .require("invalid enemy package")?;
         if let Some((_, sprite)) = sprites::ENEMIES.iter().find(|(key, _)| key == id) {
             if sprite.restore(
                 output,
@@ -115,10 +117,8 @@ pub(super) fn install(
         let body = member(&package, 0x180)?;
         let stem = format!("{}/models/wings", effects.as_str());
         let mut files = Vec::new();
-        let (glb, mut scene) = battle_effect_media::static_model(body, &stem, &[], &mut files)?;
-        output::write_files(output, files)?;
-        output.save_bytes(&scene.mesh, &glb)?;
-        let bindings = world_gpl::animation_bindings(body)?;
+        let mut model = battle_effect_media::static_model(body, &stem, &[], &mut files)?;
+        output.write_files(files)?;
         let primary = wing.layers.first().context("missing wing layer")?;
         for clip in &primary.scene.clips {
             // Yggdrasill uses the effect model's own motion. Attached wings
@@ -129,11 +129,13 @@ pub(super) fn install(
             } else {
                 0x20 + usize::from(slot) * 4
             };
-            let motion = world_motion::encode_bound(member(&package, field)?, &glb, &bindings)?;
+            let motion = world_motion::encode_bound(member(&package, field)?, &model)?;
             let path = format!("{stem}-{slot}.glb");
             output.save_bytes(&path, &motion)?;
-            scene.clips.push(output::clip(path, slot, None));
+            model.scene.clips.push(output::clip(path, slot, None));
         }
+        let (glb, scene) = model.finish()?;
+        output.save_bytes(&scene.mesh, &glb)?;
         *wing = battle_effect_media::effect_model([scene]);
         super::write_effects(assets, output, &path, &bank)?;
         count += 1;

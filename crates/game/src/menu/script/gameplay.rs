@@ -7,10 +7,7 @@ use resonance_content::{
     overworld::PartyCharacter,
     resources::{Key as ResourceKey, Resource},
 };
-use resonance_events::{
-    ResourceLibrary, SavedProgress,
-    party::{Member, Party, Stats},
-};
+use resonance_events::{SavedProgress, party::Stats};
 use symphonia_script::authored::{
     TextReferenceKind,
     Type::{Bool, I32},
@@ -133,7 +130,7 @@ pub(super) fn stats(value: Stats) -> Reply {
 }
 
 fn asset<T: Resource>(key: &ResourceKey<T>) -> Reply {
-    Ok(NativeResult::Resource(ResourceLibrary::asset(key)))
+    Ok(NativeResult::value(key.script_value()))
 }
 
 /// The saved words include the VM's temporary prefix. Reading any portion of
@@ -142,7 +139,7 @@ fn story_global(progress: &SavedProgress, index: i32) -> Reply<i32> {
     let address = symphonia_script::scenario::global_address(i64::from(index))
         .ok_or("invalid story global index")?;
     if progress.script_assets.iter().any(|cell| {
-        cell.offset < address + 4 && cell.offset.saturating_add(u16::from(cell.width)) > address
+        cell.offset < address + 4 && cell.end() > usize::from(address)
     }) {
         return Err(format!("story global {index} contains a resource"));
     }
@@ -176,9 +173,9 @@ impl Host<'_> {
 
 menu_reads! {
     text::character(character: CHARACTER) -> CHARACTER_TEXT => values |_| {
-        Ok(NativeResult::Resource(character.clone()))
+        Ok(NativeResult::value(character.clone()))
     };
-    text::item(item: ITEM) -> ITEM_TEXT => values |_| { Ok(NativeResult::Resource(item.clone())) };
+    text::item(item: ITEM) -> ITEM_TEXT => values |_| { Ok(NativeResult::value(item.clone())) };
     party::formation_at(position: usize) -> CHARACTER => |party = party()| {
         asset(party.formation.get(position).ok_or("invalid formation index")?)
     };
@@ -204,7 +201,7 @@ menu_reads! {
         let equipped = indexed::<7, _>(|slot| items::optional_id(data, m.equipped(slot)))?;
     } -> Equipment {
         offers_thrust: Bool = thrust,
-        doll: Bool = m.narikiri_doll.is_some(),
+        doll: Bool = m.doll.is_some(),
         stats: STATS = stat_fields(stats)?,
         slots = slot_count(session, false) as i32, equipped: [I32; 7],
     };
@@ -299,13 +296,10 @@ mod tests {
         );
         progress
             .script_assets
-            .push(resonance_events::SavedAssetCell {
+            .push(resonance_events::AssetCell {
                 offset: 0x47,
-                width: 2,
-                asset: ResourceLibrary::asset(&item(1))
-                    .asset_ref()
-                    .unwrap()
-                    .clone(),
+                width: symphonia_script::Width::S16,
+                asset: item(1).reference().into(),
             });
         assert!(story_global(&progress, 1).is_err());
         assert!(story_global(&progress, 2).is_err());
@@ -330,7 +324,7 @@ mod tests {
         // Formation order is intentionally different from roster order.
         party.formation.swap(0, 1);
         party.members[1].hp = 12;
-        party.items = BTreeMap::from([(item(2), 1), (item(3), 1)]);
+        party.items = [(item(2), 1), (item(3), 1)].into();
         party.travel.named_flags.insert("test/won".into());
         let key = Key::new("menus/test").unwrap();
         catalog.library = Some(session.namespace.clone());
@@ -411,7 +405,7 @@ mod tests {
         assert_eq!(party.formation[0], character(1));
         assert_eq!(party.field_leader, Some(character(2)));
         assert_eq!(party.members[1].equipped(0), Some(&item(2)));
-        assert_eq!(party.items, BTreeMap::from([(item(1), 1)]));
+        assert_eq!(*party.items, BTreeMap::from([(item(1), 1)]));
         menu.step(Default::default());
         assert_eq!(menu.script_result(), 42);
     }
@@ -542,6 +536,6 @@ mod tests {
         assert_eq!(party.formation[0], character(2));
         assert_eq!(party.members[1].hp, 12);
         assert_eq!(party.members[1].equipped(0), Some(&item(1)));
-        assert_eq!(party.items, BTreeMap::from([(item(2), 1), (item(3), 1)]));
+        assert_eq!(*party.items, BTreeMap::from([(item(2), 1), (item(3), 1)]));
     }
 }

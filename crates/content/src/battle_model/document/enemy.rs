@@ -1,5 +1,6 @@
 //! Enemy model references keep native component slots and explicit shared bodies.
 use super::*;
+use crate::Required;
 use crate::model_preview::ModelPreview;
 
 /// Resolving the model key and named joints changes the bindings, never the
@@ -52,74 +53,60 @@ pub fn capture(
     path: &str,
     definition: Definition,
     null_motions: &BTreeSet<u16>,
-    diagnostics: &Diagnostics,
-    cancelled: &impl Fn() -> bool,
 ) -> Result<Option<Captured>> {
-    ensure!(!cancelled(), "enemy model preparation cancelled");
     let mut preview: ModelPreview = snapshot.capture_resource(&definition.preview)?;
     let model_path = definition.preview.entry_path();
-    let mut loader = ModelLoader::new(snapshot, diagnostics, cancelled);
     for part in &mut preview.parts {
         // A failed preview mesh can be omitted. Once decoded, the declared
         // rig and its attachment nodes must agree with the actual model.
-        let mesh = diagnostics.preload(&model_path, cancelled, || {
-            loader.mesh(&model_path, &mut part.scene)
+        let mesh = snapshot.preload(&model_path, |snapshot| {
+            snapshot.mesh(&model_path, &mut part.scene)
         })?;
         if mesh.is_none() {
             return Ok(None);
         }
-        loader.assets(&model_path, &mut part.scene)?;
+        snapshot.assets(&model_path, &mut part.scene)?;
     }
     preview.validate()?;
     let primary = &preview.parts[0].scene;
-    let body = Rig::from_glb(
-        &snapshot.read(&primary.mesh, ASSET_LIMIT)?,
-        &definition.body,
-    )
-    .with_context(|| path.to_owned())?;
-    requirements!("enemy motion is both empty and populated in {path}" =>
-        primary
-            .clips
-            .iter()
-            .all(|clip| !null_motions.contains(&clip.resource_slot))
-    );
+    let body = Rig::bind(primary.captured_skeleton()?, &definition.body)
+        .with_context(|| path.to_owned())?;
+    primary
+        .clips
+        .iter()
+        .all(|clip| !null_motions.contains(&clip.resource_slot))
+        .require_with(|| format!("enemy motion is both empty and populated in {path}"))?;
     for binding in &definition.attached_models {
         binding.transform.validate()?;
         if let AttachmentPlacement::Bone(bone) = binding.placement {
-            ensure!(
-                usize::from(bone) < body.skeleton.bones.len(),
-                "invalid attached-model bone in {path}"
-            );
+            (usize::from(bone) < body.skeleton.bones.len())
+                .require_with(|| format!("invalid attached-model bone in {path}"))?;
         }
     }
     let model = |mut document: Model, snapshot: &mut Snapshot| -> Result<ModelPart> {
-        ensure!(!cancelled(), "enemy model preparation cancelled");
-        let mut loader = ModelLoader::new(snapshot, diagnostics, cancelled);
+        snapshot.check()?;
         for layer in &mut document.layers {
-            loader.scene(path, &mut layer.scene)?;
+            snapshot.scene(path, &mut layer.scene)?;
             layer.selected_clip()?;
         }
-        let model = document
-            .assemble(snapshot.reader(cancelled))
-            .with_context(|| path.to_owned())?;
+        let model = document.assemble().with_context(|| path.to_owned())?;
         for layer in &model.layers {
             let skeleton = model
                 .layer_skeletons
                 .get(&layer.scene.resource)
                 .unwrap_or(&model.rig.skeleton);
-            ensure!(
-                layer.scene.matches_skeleton(skeleton),
-                "enemy component rig differs from model in {path}"
-            );
+            layer
+                .scene
+                .matches_skeleton(skeleton)
+                .require_with(|| format!("enemy component rig differs from model in {path}"))?;
         }
         Ok(model)
     };
     let secondary_body = definition
         .secondary_body
         .map(|secondary| -> Result<_> {
-            requirements!("empty secondary motion offset in {path}" =>
-                secondary.motion_offset != 0
-            );
+            (secondary.motion_offset != 0)
+                .require_with(|| format!("empty secondary motion offset in {path}"))?;
             Ok(SecondaryBody {
                 model_slot: secondary.model_slot,
                 motion_offset: secondary.motion_offset,
@@ -138,10 +125,9 @@ pub fn capture(
         let trail = variant
             .trail
             .map(|definition| {
-                diagnostics.attempt(
-                    "battle weapon trail",
-                    definition.prepare(&model.rig.skeleton, |path| snapshot.read(path, JSON_LIMIT)),
-                )
+                snapshot.preload("battle weapon trail", |snapshot| {
+                    definition.prepare(&model.rig.skeleton, |path| snapshot.read(path, JSON_LIMIT))
+                })
             })
             .transpose()?
             .flatten();
@@ -154,10 +140,13 @@ pub fn capture(
             },
         );
     }
-    let trails = trails::prepare_trails(definition.trails, &attachments, diagnostics, |path| {
-        snapshot.read(path, JSON_LIMIT)
-    })?;
-    ensure!(!cancelled(), "enemy model preparation cancelled");
+    let trails = trails::prepare_trails(
+        definition.trails,
+        &attachments,
+        &snapshot.diagnostics.clone(),
+        |path| snapshot.read(path, JSON_LIMIT),
+    )?;
+    snapshot.check()?;
     Ok(Some(Captured {
         preview,
         body,

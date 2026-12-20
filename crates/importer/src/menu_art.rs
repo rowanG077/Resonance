@@ -42,9 +42,8 @@ fn double_cell(pixels: &RgbaImage) -> RgbaImage {
 }
 
 fn centered(pixels: &RgbaImage, width: u32, height: u32) -> Result<RgbaImage> {
-    requirements!("menu artwork exceeds its padded cell" =>
-        pixels.width() <= width, pixels.height() <= height
-    );
+    (pixels.width() <= width && pixels.height() <= height)
+        .require("menu artwork exceeds its padded cell")?;
     let mut canvas = RgbaImage::new(width, height);
     imageops::replace(
         &mut canvas,
@@ -226,17 +225,18 @@ pub(super) fn selection(exe: &PeImage) -> Result<SelectionArt> {
     })
 }
 
-fn windows(source: &Source, output: &Path, white: Image) -> Result<BTreeMap<String, Window>> {
-    let exe = &source.executable;
+fn windows(job: Import<'_>, white: Image) -> Result<BTreeMap<String, Window>> {
+    let source = job.source;
+    let exe = source.image();
     let distance = |addr| -> Result<u8> { Ok(scale((exe.byte(addr)? as i8).unsigned_abs())) };
     let ornate = image_bank(source, "MENUSTYLE1TEX.PAC")?;
     native!(gold = image_bank(source, "MENUSTYLE2TEX.PAC")? =>
         ornate.len() == 14 && gold.len() == 14, "unsupported menu frame bank");
-    ensure!(ornate[0] == gold[0], "conflicting menu frame fills");
+    (ornate[0] == gold[0]).require("conflicting menu frame fills")?;
     let hand = ui_images::read(source, "CURSORTOETEX_PIC000.TOTEXB_D")?;
     let half = |pixels: &RgbaImage| [pixels.width() / 2, pixels.height() / 2];
     let cell =
-        |name: &str, pixels: &RgbaImage| write_image(output, name, pixels, half(pixels).into());
+        |name: &str, pixels: &RgbaImage| write_image(job.output, name, pixels, half(pixels).into());
     let fill = Image {
         repeat: true,
         opaque: true,
@@ -263,7 +263,7 @@ fn windows(source: &Source, output: &Path, white: Image) -> Result<BTreeMap<Stri
     // The GameCube trail fades seven copies from 112 to 16.
     let blade_motion = [4.0, std::f32::consts::TAU / 48.0];
     let cursor_trail_alpha = 128;
-    let hand = write_image(output, "ui/cursors/hand", &hand, hand.dimensions())?;
+    let hand = write_image(job.output, "ui/cursors/hand", &hand, hand.dimensions())?;
     let windows = [
         Window {
             fill: white,
@@ -325,45 +325,32 @@ fn rgba(channels: [u8; 4]) -> [u8; 4] {
     channels.map(|value| value.saturating_mul(2))
 }
 
-/// Digit and gauge colors are stored as four RGBA bytes after
-/// a prefix of either three or six bytes.
-fn stack_colors(image: &PeImage, mut address: u32) -> impl FnMut() -> Result<[u8; 4]> {
-    move || {
-        let instruction = image.slice(address, 10)?;
-        let offset = match instruction[..2] {
-            [0xc7, 0x45] => 3,
-            [0xc7, 0x85] => 6,
-            _ => bail!("unexpected menu color initializer at {address:#x}"),
-        };
-        address += offset as u32 + 4;
-        Ok(rgba(instruction[offset..offset + 4].try_into().unwrap()))
-    }
-}
-
 fn labels(source: &Source) -> Result<BTreeMap<String, String>> {
     let labels = menu_labels::read(source)?;
     document::validate_labels(&labels)?;
     Ok(labels)
 }
 
-pub(crate) fn localized(source: &Source, english: &Path, stage: &Path, atlas: Atlas) -> Result<()> {
-    let mut art: Definition = english.load("ui/menu.jsonc")?;
-    art.labels = labels(source)?;
+pub(crate) fn localized(job: Import<'_>, atlas: Atlas) -> Result<()> {
+    let mut art: Definition = job.inputs().load("ui/menu.jsonc")?;
+    art.labels = labels(job.source)?;
     // The technique gauges are the only translated cells in the packed atlas.
     // German shares the English images.
-    if [1, 3]
-        .into_iter()
-        .any(|index| source.has_localized(&format!("TSGAGETEX_PIC{index:03}.TOTEXB_D")))
-    {
-        ui_images::write(stage, ICONS, &atlas.pixels)?;
+    if [1, 3].into_iter().any(|index| {
+        job.source
+            .has_localized(&format!("TSGAGETEX_PIC{index:03}.TOTEXB_D"))
+    }) {
+        ui_images::write(job.output, ICONS, &atlas.pixels)?;
         art.images.insert("icons".into(), atlas.image());
         art.sprites.rects.extend(atlas.menu_cells());
     }
-    casino::localized(source, stage, &mut art)?;
-    stage.save("ui/menu.jsonc", &art)
+    casino::localized(job, &mut art)?;
+    job.output.save("ui/menu.jsonc", &art)
 }
 
-pub(crate) fn cook(source: &Source, output: &Path, atlas: Atlas) -> Result<()> {
+pub(crate) fn cook(job: Import<'_>, atlas: Atlas) -> Result<()> {
+    let source = job.source;
+    let output = job.output;
     crate::input_prompts::cook(output)?;
     let labels = labels(source)?;
 
@@ -384,7 +371,7 @@ pub(crate) fn cook(source: &Source, output: &Path, atlas: Atlas) -> Result<()> {
             .enumerate(),
         |(index, name)| pattern(index + 2, name, true),
     )?;
-    let windows = windows(source, output, pattern(8, "white-fill", false)?)?;
+    let windows = windows(job, pattern(8, "white-fill", false)?)?;
     let mut images = BTreeMap::new();
     let mut insert = |role: &str, pixels: &RgbaImage, size| -> Result<()> {
         let name = format!("ui/menu/{}", role.replace('_', "-"));
@@ -398,23 +385,22 @@ pub(crate) fn cook(source: &Source, output: &Path, atlas: Atlas) -> Result<()> {
         insert(role, pixels, pixels.dimensions())?;
     }
     let portraits = image_bank(source, "ST.PAC")?;
-    ensure!(portraits.len() == 9, "missing status portraits");
+    (portraits.len() == 9).require("missing status portraits")?;
     for (&role, pixels) in IMAGES[6..15].iter().zip(&portraits) {
         // The port extends the 2x canvas to the right of the status window.
-        requirements!("unsupported status portrait extent" =>
-            pixels.width() >= 656, pixels.height() == 960
-        );
+        (pixels.width() >= 656 && pixels.height() == 960)
+            .require("unsupported status portrait extent")?;
         let portrait = imageops::crop_imm(pixels, 0, 0, 656, 960).to_image();
         insert(role, &portrait, (328, 480))?;
     }
     let maps = image_bank(source, "WORLDMAPTEX.PAC")?;
-    ensure!(maps.len() == 2, "missing world map images");
+    (maps.len() == 2).require("missing world map images")?;
     for (&role, pixels) in IMAGES[15..].iter().zip(&maps) {
         insert(role, pixels, pixels.dimensions())?;
     }
     ui_images::write(output, ICONS, &atlas.pixels)?;
     images.insert("icons".into(), atlas.image());
-    let exe = &source.executable;
+    let exe = source.image();
     // The text renderer indexes half-range RGBA entries.
     let palette = COLORS
         .iter()
@@ -423,21 +409,24 @@ pub(crate) fn cook(source: &Source, output: &Path, atlas: Atlas) -> Result<()> {
         .collect();
     // Let ordinary digits inherit the text palette. Use Steam's top color
     // across each digit for the separate HP and TP highlights.
-    let mut digits = stack_colors(exe, 0x5330a0);
+    let mut digits = 0x5330a0;
     let mut number_colors = BTreeMap::new();
     for &name in NUMBER_COLORS {
-        let [top, _bottom] = [digits()?, digits()?];
+        let [top, _bottom] = exe.stack_words(&mut digits, false)?;
         if !COLORS.contains(&name) {
-            number_colors.insert(name.to_owned(), Gradient::Solid(top));
+            number_colors.insert(name.to_owned(), Gradient::Solid(rgba(top)));
         }
     }
-    let mut bars = stack_colors(exe, 0x532d70);
+    let mut bars = 0x532d70;
     let sprites = SpriteDocument {
         rects: atlas.menu_cells(),
         item_category_size: Some([24, 24]),
         number_colors,
         bar_colors: read_table(BARS, |&name| {
-            Ok((name.to_owned(), [bars()?, bars()?, bars()?, bars()?]))
+            Ok((
+                name.to_owned(),
+                exe.stack_words(&mut bars, false)?.map(rgba),
+            ))
         })?,
         ..Default::default()
     };
@@ -453,6 +442,6 @@ pub(crate) fn cook(source: &Source, output: &Path, atlas: Atlas) -> Result<()> {
         labels,
         sprites,
     };
-    casino::cook(source, output, &mut art)?;
+    casino::cook(job, &mut art)?;
     output.save("ui/menu.jsonc", &art)
 }

@@ -1,5 +1,6 @@
 //! Sword Dancer's initializer changes the shared package for earlier encounters.
 use super::*;
+use resonance_content::Required;
 use resonance_content::battle_enemy::rules::{PeriodicSpell, VariantChange};
 
 pub(super) fn changes(image: &PeImage, nodes: &[String]) -> Result<Vec<VariantChange>> {
@@ -16,9 +17,8 @@ pub(super) fn changes(image: &PeImage, nodes: &[String]) -> Result<Vec<VariantCh
         let mut rows = Vec::new();
         while image.matches(at, &[0x88, 0x98])? {
             let offset = image.word(at + 2)?;
-            requirements!("changed enemy variant action stores" =>
-                offset.is_multiple_of(72), image.word(at + 8)? == offset + 32
-            );
+            (offset.is_multiple_of(72) && image.word(at + 8)? == offset + 32)
+                .require("changed enemy variant action stores")?;
             rows.push(u8::try_from(offset / 72)?);
             at += 15;
         }

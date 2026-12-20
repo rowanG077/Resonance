@@ -10,13 +10,12 @@ pub(crate) fn policy(world: &bevy::prelude::World) -> resonance_content::diagnos
     )
 }
 
+use crate::prelude::*;
 use bevy::prelude::*;
 use std::{
     collections::VecDeque,
     fmt::{self, Write as _},
-    path::PathBuf,
-    sync::{Arc, Mutex, RwLock},
-    time::{Duration, Instant},
+    sync::{Mutex, RwLock},
 };
 
 static CRASH_CONTEXT: std::sync::LazyLock<RwLock<CrashContext>> =

@@ -112,7 +112,7 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
     missing.deployment.clip = u16::MAX;
     assert!(definition(&missing, &renamed, core_model, audio).is_err());
     let mut ambiguous = (**core_model).clone();
-    ambiguous.skeleton.bones[0].name = changed.parts.arm_joints[0].clone();
+    ambiguous.skeleton.bones_mut()[0].name = changed.parts.arm_joints[0].clone();
     assert!(definition(&changed, &renamed, &ambiguous, audio).is_err());
     assert!(!assets.files.diagnostics().has_errors() && !prepared.core.is_diagnostic());
     #[cfg(feature = "test-support")]
@@ -132,11 +132,11 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
         recipe.repair.heading = 27.;
         recipe.core.heading = -75.;
         recipe.camera_yaw_limits = [145., 190.];
-        assets.rules.defense = recipe.clone();
-        let mut selected = resonance_content::battle_audio::Selection::default();
+        assets.rules.defense = recipe.clone().into();
+        let mut selected = resonance_content::field_audio::Selection::default();
         let mut live = assets.prepare_fixture(
             options()?,
-            |sound| catalogue.collect(&mut selected, assets.files.diagnostics(), sound),
+            |sound| catalogue.collect(&mut selected, sound),
             |actors| {
                 actors[core.index()].0.hp = actors[core.index()].0.equipment.max_hp / 2;
                 for id in
@@ -227,8 +227,9 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
             live.core.actors().iter().all(|actor| actor.available());
             !assets.files.diagnostics().has_errors() && !live.core.is_diagnostic();
         );
-        assets.rules.defense.repair_cycle.self_ticks = 60;
-        assets.rules.defense.repair_cycle.repeat_ticks = 20;
+        let cycle = &mut std::sync::Arc::make_mut(&mut assets.rules.defense).repair_cycle;
+        cycle.self_ticks = 60;
+        cycle.repeat_ticks = 20;
         lifecycle::check_repeated_contact_deaths(&assets, &source, options, &native)?;
     }
     Ok(())

@@ -70,12 +70,12 @@ fn check_texels(
     }
 }
 
-fn draw(min: f32, max: f32, step: f32, index: u8, reverse: bool) -> ValueRange {
+fn draw(min: f32, max: f32, step: f32, index: i64, reverse: bool) -> ValueRange {
     ValueRange {
         min,
         max,
         step,
-        draw: Some(index.into()),
+        draw: Some(index),
         reverse,
     }
 }
@@ -105,8 +105,8 @@ fn loop_frames(rects: impl IntoIterator<Item = Rect>) -> Option<UvAnimation> {
     })
 }
 
-fn plan(mut bank: Definition) -> Result<Plan> {
-    plans(&mut bank)?
+fn plan(bank: &mut Definition) -> Result<Plan> {
+    plans(bank)?
         .into_values()
         .flatten()
         .next()
@@ -116,7 +116,7 @@ fn plan(mut bank: Definition) -> Result<Plan> {
 fn plan_with_births(
     mut bank: Definition,
     births: impl IntoIterator<Item = ParticleBirth>,
-) -> Result<Plan> {
+) -> Result<(Plan, std::sync::Arc<ParticleBirth>)> {
     bank.programs.push(
         births
             .into_iter()
@@ -126,19 +126,23 @@ fn plan_with_births(
                     particle: 0,
                     blend: None,
                     palette: None,
-                    birth: Box::new(birth),
+                    birth: birth.into(),
                 },
             })
             .collect(),
     );
-    // Publishing checks absolute draw references before making them birth-local.
+    // Publishing checks that inherited draws still reach the earlier birth.
     serde_json::to_writer(std::io::sink(), &bank)?;
-    plan(bank)
+    let plan = plan(&mut bank)?;
+    let EffectOperation::Spawn { birth, .. } = bank.programs[0].pop().unwrap().operation else {
+        unreachable!()
+    };
+    Ok((plan, birth))
 }
 
 #[test]
 fn packed_cells_keep_every_native_texel_and_the_authored_uv_extent() -> Result<()> {
-    let plan = plan(bank([1, 1, 2, 2])?)?;
+    let plan = plan(&mut bank([1, 1, 2, 2])?)?;
     let source = pixels(6, 6, |x, y| {
         [x * 40, y * 40, 80, x * 20 + y * 5].map(|v| v as u8)
     });
@@ -162,7 +166,7 @@ fn packed_cells_keep_every_native_texel_and_the_authored_uv_extent() -> Result<(
 #[test]
 fn sixty_four_native_rows_survive_a_sixty_two_unit_panel() -> Result<()> {
     let rect = [0, 65, 32, 62];
-    let plan = plan(bank(rect)?)?;
+    let plan = plan(&mut bank(rect)?)?;
     let source = pixels(32, 64, |col, row| [row as u8, col as u8, 0, 255]);
     let table = remaps(6, [([0., 65., 32., 127.], [0., 0., 32., 64.])]);
     let image = plan.image(&source, Some(&table), 6)?;
@@ -187,14 +191,13 @@ fn inherited_uv_sums_keep_each_draw_and_sample_the_repacked_frames() -> Result<(
         random_draws: 1,
         ..Default::default()
     };
-    let terms = vec![draw(1., 97., 32., 0, true), draw(0., 96., 32., 1, false)];
-    let mut birth = ParticleBirth {
+    let terms = vec![draw(1., 97., 32., -1, true), draw(0., 96., 32., 0, false)];
+    let birth = ParticleBirth {
         random_draws: 1,
         uv: [Some(Parameter::Sum(terms.clone())), None, None, None],
         ..Default::default()
     };
-    let plan = plan_with_births(bank([1, 1, 6, 6])?, [previous, birth.clone()])?;
-    plan.rewrite_birth(&mut birth)?;
+    let (plan, birth) = plan_with_births(bank([1, 1, 6, 6])?, [previous, birth])?;
     assert_eq!(birth.random_draws, 1);
     let result = birth.uv[0].as_ref().unwrap().terms();
     for (a, b) in terms.iter().zip(result) {
@@ -213,23 +216,19 @@ fn inherited_uv_sums_keep_each_draw_and_sample_the_repacked_frames() -> Result<(
 #[test]
 fn atlas_remaps_chain_in_source_order_and_select_the_native_palette() {
     let table = panels([(1., 5., 2.), (5., 9., 2.)]);
-    let quad = [[1., 1.], [3., 1.], [1., 3.], [3., 3.]];
-    let mut output = [quad];
-    table.remap(1, &mut output);
-    assert_eq!(output[0], quad);
-    table.remap(2, &mut output);
-    assert_eq!(output[0], [[9., 1.], [11., 1.], [9., 3.], [11., 3.]]);
+    let bounds = [1., 1., 3., 3.];
+    assert_eq!(table.remap(1, bounds), bounds);
+    assert_eq!(table.remap(2, bounds), [9., 1., 11., 3.]);
 }
 
 fn check_random_origins(rect: Rect, count: i16) -> Result<Plan> {
     let source = draw(rect[0] as f32, (rect[0] + count - 1) as f32, 1., 1, true);
-    let mut birth = ParticleBirth {
+    let birth = ParticleBirth {
         random_draws: 2,
         uv: [Some(source.into()), None, None, None],
         ..Default::default()
     };
-    let plan = plan_with_births(bank(rect)?, [birth.clone()])?;
-    plan.rewrite_birth(&mut birth)?;
+    let (plan, birth) = plan_with_births(bank(rect)?, [birth])?;
     let result = birth.uv[0].as_ref().and_then(Parameter::as_range).unwrap();
     observe!(
         (birth.random_draws, result.draw, result.reverse) => (2, source.draw, source.reverse),
@@ -274,7 +273,7 @@ fn birth_uv_extents_keep_random_choices_and_all_source_texels() -> Result<()> {
     ] {
         let bank = sprite([1, 1, 2, 2], shape)?;
         let fixed = |v| Some(ValueRange::fixed(v).into());
-        let mut birth = ParticleBirth {
+        let birth = ParticleBirth {
             random_draws: 1,
             uv: [
                 fixed(8.),
@@ -284,7 +283,8 @@ fn birth_uv_extents_keep_random_choices_and_all_source_texels() -> Result<()> {
             ],
             ..Default::default()
         };
-        let plan = plan_with_births(bank, [birth.clone()])?;
+        let original = birth;
+        let (plan, birth) = plan_with_births(bank, [original.clone()])?;
         let source = indexed_pixels(24, 7, 9);
         let table = panels([(8., 16., 2.), (8., 16., 4.)]);
         let image = plan.image(&source, Some(&table), 2)?;
@@ -293,8 +293,6 @@ fn birth_uv_extents_keep_random_choices_and_all_source_texels() -> Result<()> {
             rows: vec![table.rows[1].clone()],
         };
         assert!(plan.image(&source, Some(&incompatible), 2).is_err());
-        let original = birth.clone();
-        plan.rewrite_birth(&mut birth)?;
         observe!(birth.random_draws => original.random_draws, birth.uv[2..] => original.uv[2..]);
         for width in [2, 4] {
             let target = plan.rectangle([8, 1, width, 2])?;
@@ -309,7 +307,7 @@ fn birth_uv_extents_keep_random_choices_and_all_source_texels() -> Result<()> {
 fn overlapping_source_frames_get_distinct_pixels_and_filter_borders() -> Result<()> {
     let mut bank = bank([1, 1, 2, 2])?;
     bank.actors[0].template_mut()?.uv_animation = loop_frames([[1, 1, 2, 2], [2, 1, 2, 2]]);
-    let plan = plan(bank)?;
+    let plan = plan(&mut bank)?;
     let source = indexed_pixels(16, 7, 9);
     let table = panels([(1., 5., 2.), (2., 9., 2.)]);
     let image = plan.image(&source, Some(&table), 2)?;
@@ -341,7 +339,7 @@ fn overlapping_source_frames_get_distinct_pixels_and_filter_borders() -> Result<
 
 #[test]
 fn adjacent_remapped_panels_keep_their_own_texels_at_shared_seams() -> Result<()> {
-    let plan = plan(ring([1, 1, 4, 2], 2, UvLayout::HalfWidthCycle)?)?;
+    let plan = plan(&mut ring([1, 1, 4, 2], 2, UvLayout::HalfWidthCycle)?)?;
     let source = indexed_pixels(16, 0, 0);
     let table = panels([(1., 5., 2.), (3., 9., 2.)]);
     let image = plan.image(&source, Some(&table), 2)?;
@@ -359,7 +357,7 @@ fn full_width_ring_frames_fit_without_optional_filter_padding() -> Result<()> {
     let template = bank.actors[0].template_mut()?;
     template.state.geometry_count = 255;
     template.uv_animation = loop_frames([192, 208, 224, 240].map(|x| [x, 448, 32, 64]));
-    let plan = plan(bank)?;
+    let plan = plan(&mut bank)?;
     assert_eq!(plan.size[0], 4096);
     let source = pixels(1216, 512, |_, _| [255; 4]);
     plan.image(&source, None, 0)?;

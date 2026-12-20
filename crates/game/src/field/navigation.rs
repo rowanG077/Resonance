@@ -3,7 +3,7 @@ use super::separation_squared;
 use CollisionQuery::{All, Block, Enemy, Player};
 use Floor::{Nearest, Walk};
 use Reach::{Below, Landing, Touch, Within};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use resonance_content::field::{CollisionGroup, CollisionQuery};
 use resonance_events::collision::{Plane, body_contact, segment_contact};
 use resonance_events::{Actor, GameWorld};
@@ -378,13 +378,8 @@ impl WalkMesh {
         mesh
     }
 
+    /// Both attribute overlays and fields without room geometry can be empty.
     pub fn new(groups: &[CollisionGroup]) -> Result<Self> {
-        ensure!(!groups.is_empty(), "field has no walkable surface");
-        Self::regions(groups)
-    }
-
-    /// Attribute overlays can be empty, unlike the floor beneath them.
-    pub(super) fn regions(groups: &[CollisionGroup]) -> Result<Self> {
         let mut triangles = Vec::new();
         for group in groups {
             group.validate()?;

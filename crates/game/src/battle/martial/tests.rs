@@ -3,11 +3,11 @@ use crate::battle::{
     fixtures::{Source, fixture_options, native_key},
     party::Character,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use resonance_battle::{
-    ActorId, ArteScene, BattleClock, BattleInput, BattlePhase, ContactSource, Cue, TechniqueId,
+    ActorId, ArteScene, BattleClock, BattleInput, ContactSource, Cue, TechniqueId,
 };
-use resonance_content::{arte, diagnostics::Diagnostics, library::Library};
+use resonance_content::{Required, arte, diagnostics::Diagnostics, library::Library};
 
 #[derive(Debug, Default)]
 struct Release {
@@ -35,9 +35,7 @@ fn release(character: Character, level: u8, catalogue: u16) -> Result<Release> {
     let source = Source::open(&library, diagnostics.clone())?;
     let data = &source.session;
     let mut party = source.party(&[character.raw()])?;
-    let index = party
-        .member_index(&party.formation[0])
-        .map_err(anyhow::Error::msg)?;
+    let index = crate::common::battle::formation_index(&party, 0)?;
     let mut growth = resonance_battle::Random::new(0x3053);
     party
         .raise_level(data, index, level, None, || growth.next_u32())
@@ -48,43 +46,30 @@ fn release(character: Character, level: u8, catalogue: u16) -> Result<Release> {
     let handle = u16::try_from(handle)?;
     let has_skill = entry.skill.is_some();
     let member = &mut party.members[index];
-    member.techniques = [arte.clone()].into();
+    member.training.techniques = [arte.clone()].into();
     member.disabled_techniques.clear();
     member.set_active_shortcuts([Some(arte), None, None, None]);
     let inputs = source.capture(&party, 1)?;
     if has_skill {
-        ensure!(
-            inputs
-                .scenes
-                .artes
-                .contains_key(&resonance_battle::ArteScene::Skill(handle)),
-            "skill artwork {catalogue} was not captured"
-        );
+        inputs
+            .scenes
+            .artes
+            .contains_key(&resonance_battle::ArteScene::Skill(handle))
+            .require_with(|| format!("skill artwork {catalogue} was not captured"))?;
     }
     let options = fixture_options(&library, 1234)?;
     let mut core = inputs.prepare(options, |request| Ok(Some(request)))?.core;
     let owner = ActorId::from_index(0)?;
     let target = ActorId::from_index(1)?;
     core.suppress_automatic_decisions();
-    for _ in 0..600 {
-        if core.phase() == BattlePhase::Combat && !core.is_paused() {
-            break;
-        }
-        crate::common::battle::step_and_animate(&mut core, BattleInput::default(), true)?;
-    }
-    ensure!(
-        core.phase() == BattlePhase::Combat && !core.is_paused(),
-        "battle entry never finished"
-    );
+    crate::common::battle::enter_animated(&mut core)?;
     let action = core
         .prepared_technique(owner, TechniqueId(handle))
         .context("technique has no executable action")?
         .action;
     core.set_control_mode(owner, resonance_battle::Control::Auto)?;
-    ensure!(
-        core.queue_technique_target(owner, action, target)?,
-        "public Tech command rejected"
-    );
+    core.queue_technique_target(owner, action, target)?
+        .require("public Tech command rejected")?;
     let mut started = None;
     let mut seen = Release::default();
     for _ in 0..600 {
@@ -145,7 +130,7 @@ fn release(character: Character, level: u8, catalogue: u16) -> Result<Release> {
             _ => unreachable!(),
         };
         if started.is_some() && complete {
-            ensure!(!diagnostics.has_errors(), "release produced diagnostics");
+            (!diagnostics.has_errors()).require("release produced diagnostics")?;
             return Ok(seen);
         }
     }

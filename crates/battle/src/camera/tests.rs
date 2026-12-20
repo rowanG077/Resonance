@@ -1,22 +1,18 @@
 use super::*;
-use crate::tests::{
-    actor, camera_shot, check_steps, prepare_actors,
-    scenario::Step::{Interrupt, Pause, Start, Tick, Wait},
-};
+use crate::tests::prelude::*;
+use crate::tests::{camera_shot, check_steps};
 use crate::{
-    AttackEvent, Battle,
+    AttackEvent,
     Side::{Enemy, Party},
 };
 use Update::*;
 use resonance_content::battle_action::Command as Op;
-use resonance_content::observe;
 
 fn pair(leader_x: f32, target_x: f32) -> Vec<Actor> {
-    let mut leader = actor(Party);
-    leader.control = Control::Manual;
-    leader.position = [leader_x, 0., 0.];
-    let mut target = actor(Enemy);
-    target.position = [target_x, 0., 0.];
+    let mut leader = actor(Party)
+        .controlled(Control::Manual)
+        .at([leader_x, 0., 0.]);
+    let mut target = actor(Enemy).at([target_x, 0., 0.]);
     for actor in [&mut leader, &mut target] {
         actor.body.collider = None;
         actor.body.center_offset = [0., 60., 0.];
@@ -356,7 +352,7 @@ fn scene_shot_has_priority_until_interrupted() -> Result<()> {
     ];
     // The one-tick bounds expire, but the action scene still owns the view.
     let mut battle = competing_shot(scene, [Some(25.); 3])?;
-    battle.interrupt_actor(ActorId(1), &mut vec![]);
+    battle.interrupt_actor(ActorId(1));
     assert_eq!(battle.idle()?.camera_fov_degrees, Some(40.));
     Ok(())
 }
@@ -428,16 +424,16 @@ resonance_content::scenarios! {
         let mut battle = tracking_battle(subjects, auto_zoom)?;
         battle.set_decision_target(ActorId(0), ActorId(1))?;
         battle.play(Wait(120))?;
-        let controlled = battle.frame(vec![], None).camera.unwrap();
+        let controlled = battle.snapshot().camera.unwrap();
         battle.actors[0].hp = 0;
-        battle.enter_death(ActorId(0), &mut vec![]);
+        battle.enter_death(ActorId(0));
         let group = camera(battle.actors(), auto_zoom).frame();
         let maximum_eye_step = distance::length(sub(group.eye, controlled.eye)) * 0.1;
         for reviving in [false, true] {
             if reviving {
-                crate::tests::revive(&mut battle, ActorId(0), 100, &mut vec![])?;
+                crate::tests::revive(&mut battle, ActorId(0), 100)?;
             }
-            let mut previous = battle.frame(vec![], None).camera.unwrap();
+            let mut previous = battle.snapshot().camera.unwrap();
             let held = battle.play(Pause)?;
             assert_eq!(held.camera, Some(previous));
             for update in 0..120 {
@@ -506,7 +502,7 @@ resonance_content::scenarios! {
         camera.pose.eye = controlled_eye(camera.pose);
         camera.pending_radius = 2450.;
         battle.actors[leader].hp = 0;
-        battle.enter_death(leader, &mut vec![]);
+        battle.enter_death(leader);
 
         let frame = battle.idle()?;
         assert_eq!(frame.recognized_result, Some(crate::BattleResult::Defeat));
@@ -669,15 +665,14 @@ fn active_scene_framing_respects_holds_expiry_and_party_defeat() -> Result<()> {
             ActorId(1),
             crate::SpellSlot::Primary,
             None,
-            &mut vec![],
         )?
         .unwrap();
     let mut volley = battle.volleys.remove(&id).unwrap();
     for _ in 0..2 {
-        volley.step(&mut battle, id, &mut vec![])?;
+        volley.step(&mut battle, id)?;
         assert!(battle.camera.as_ref().unwrap().scene.is_none());
     }
-    volley.step(&mut battle, id, &mut vec![])?;
+    volley.step(&mut battle, id)?;
     let camera = battle.camera.as_mut().unwrap();
     assert_eq!(camera.scene, Some(framing));
     let held = camera.frame();
@@ -709,7 +704,7 @@ fn active_scene_framing_respects_holds_expiry_and_party_defeat() -> Result<()> {
     camera.request_summon_focus([800., 0., 0.], 2450., 20);
     let before = battle.idle()?.camera.unwrap();
     battle.actors[0].hp = 0;
-    battle.enter_death(ActorId(0), &mut vec![]);
+    battle.enter_death(ActorId(0));
     let after = battle.idle()?.camera.unwrap();
     assert!(after.focus[0] > before.focus[0]);
     assert_eq!(after.pitch, before.pitch + SCENE_PITCH_SPEED);

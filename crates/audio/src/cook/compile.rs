@@ -1,11 +1,12 @@
 //! Compile original resources to the device-independent musical model.
 use crate::cook::{
-    bank::{Bank, MusicSetup, Page},
+    bank::{Bank, MusicGroup, Page},
     instrument, song,
 };
 use crate::{
-    data::{self, Event, EventKind, Note, Resources, Score},
-    music_voice::Controls,
+    data::{self, Event, EventKind, Note, Score},
+    music_voice::{Controls, Tables},
+    package::Loaded,
 };
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
@@ -15,38 +16,35 @@ pub use crate::cook::decode::programs;
 pub fn music(
     bank: &Bank<'_>,
     song: &song::Song,
-    setup: &MusicSetup,
+    group: &MusicGroup,
+    setup: u16,
     sustains: &crate::cook::parameters::Sustains,
-) -> Result<(Resources, Score)> {
-    let score = score(song, setup, |page, key, velocity| {
-        page.map_or_else(
-            || Ok(Vec::new()),
-            |page| instrument::resolve(bank, page, key, velocity, 64),
-        )
+    tables: Tables,
+    reverbs: [[f32; 5]; 2],
+) -> Result<Loaded> {
+    let mut roots = BTreeSet::new();
+    let score = score(song, group, setup, |page, key, velocity| {
+        let Some(page) = page else {
+            return Ok(Vec::new());
+        };
+        let notes = instrument::resolve(bank, page, key, velocity, 64)?;
+        roots.extend(notes.iter().map(|note| note.macro_id));
+        Ok(notes)
     })?;
-    let roots: BTreeSet<_> = score
-        .first_events
-        .iter()
-        .chain(&score.loop_events)
-        .flat_map(|e| match &e.kind {
-            EventKind::Notes { voices, .. } => voices.as_slice(),
-            _ => &[],
-        })
-        .map(|v| v.macro_id)
-        .collect();
-    let resources = self::programs(bank, roots, sustains)?;
-    score.validate(&resources)?;
-    Ok((resources, score))
+    let resources = super::decode::read_programs(bank, roots, sustains)?;
+    Loaded::new(resources, score, tables, reverbs)
 }
 
 /// Bind every note to its cooked instrument voices.
 pub fn score(
     song: &song::Song,
-    setup: &MusicSetup,
+    group: &MusicGroup,
+    setup: u16,
     mut resolve: impl FnMut(Option<Page>, u8, u8) -> Result<Vec<Note>>,
 ) -> Result<Score> {
     let (loop_start_tick, end_tick) = song.playback_interval()?;
-    let mut programs = setup.channels.map(|c| c.program);
+    let channels = group.channels(setup)?;
+    let mut programs = channels.map(|c| c.program);
     let mut bind = |looping| -> Result<Vec<Event>> {
         let mut output = Vec::new();
         for song::Event {
@@ -62,7 +60,7 @@ pub fn score(
                 .with_context(|| format!("invalid song channel {channel} at tick {tick}"))?;
             // Missing instrument pages leave the channel on its previous program.
             let mut select = |program| {
-                if setup.page(channel, program).is_some() {
+                if group.page(channel, program).is_some() {
                     *current = program;
                 }
             };
@@ -97,9 +95,9 @@ pub fn score(
                     velocity,
                     length,
                 } => {
-                    let voices = resolve(setup.page(channel, *current), key, velocity)?;
+                    let voices = resolve(group.page(channel, *current), key, velocity)?;
                     let source = data::VoiceSource::Sequence {
-                        group: setup.group,
+                        group: group.id,
                         program: *current,
                         drums: channel == 9,
                     };
@@ -124,7 +122,7 @@ pub fn score(
         loop_start_tick,
         end_tick,
         tempos: song.tempos.clone(),
-        controls: setup.channels.map(|c| {
+        controls: channels.map(|c| {
             let mut controls = Controls::default();
             controls.set_coarse(7, c.volume);
             controls.set_coarse(10, c.pan);
@@ -141,7 +139,7 @@ mod tests {
     use super::*;
     use crate::cook::tests::{command, note, pattern, setup};
 
-    fn arrangement() -> (song::Song, MusicSetup) {
+    fn arrangement() -> (song::Song, MusicGroup) {
         let events = [
             (0, note(60, 90, 2)),
             (1, pattern(Some(2), None)),
@@ -161,7 +159,7 @@ mod tests {
     fn score_binding_keeps_program_state_across_loops() -> Result<()> {
         let (song, setup) = arrangement();
         let mut calls = Vec::new();
-        let score = score(&song, &setup, |page, key, velocity| {
+        let score = score(&song, &setup, 0, |page, key, velocity| {
             calls.push((page.map(|page| page.object), key, velocity));
             Ok(page
                 .into_iter()
@@ -200,7 +198,7 @@ mod tests {
             });
             let expected = programs
                 .iter()
-                .map(|&id| crate::fixtures::channel(setup.group, id));
+                .map(|&id| crate::fixtures::channel(setup.id, id));
             assert_eq!(voices.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
         }
         Ok(())
@@ -211,7 +209,7 @@ mod tests {
         let (mut song, setup) = arrangement();
         for channel in [16, 255] {
             song.tracks[0].events[1].channel = channel;
-            let error = score(&song, &setup, |_, _, _| Ok(Vec::new()))
+            let error = score(&song, &setup, 0, |_, _, _| Ok(Vec::new()))
                 .err()
                 .unwrap();
             assert_eq!(

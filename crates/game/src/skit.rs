@@ -1,10 +1,9 @@
 //! Shared field/world skit playback. Preparation and simulation never read original assets.
-use anyhow::{Context, Result};
-use resonance_content::{prepared::Files, skit::SkitCatalog};
-use resonance_events::{AudioCommand, EventRuntime, Operation, ResourceLibrary};
+use crate::prelude::*;
+use resonance_content::skit::SkitCatalog;
+use resonance_events::{AudioCommand, Operation, ResourceLibrary};
 #[cfg(test)]
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use symphonia_script::Program;
 
 #[derive(Clone)]
@@ -22,8 +21,7 @@ impl Prepared {
         use resonance_events::party::Party;
         let data = self
             .resources
-            .session_data
-            .as_ref()
+            .session()
             .context("skit preview needs session data")?;
         let mut world = resonance_events::GameWorld::default();
         world.party = Some(Party::new(data, Default::default())?);
@@ -43,22 +41,19 @@ impl Prepared {
         key: &resonance_content::skit::document::Key,
         program: Arc<Program>,
     ) -> Result<Self> {
-        anyhow::ensure!(
-            catalog.selected.as_ref() == Some(key),
-            "skit media scope belongs to another request"
-        );
+        (catalog.selected.as_ref() == Some(key))
+            .require("skit media scope belongs to another request")?;
         let captured = files
             .library()
             .context("selected skit namespace was not captured")?;
-        if let Some(parent) = resources.library.as_ref() {
-            anyhow::ensure!(
-                parent.same_namespace(captured),
-                "skit inputs belong to another content namespace"
-            );
+        if let Ok(parent) = resources.namespace() {
+            parent
+                .same_namespace(captured)
+                .require("skit inputs belong to another content namespace")?;
         }
         catalog.validate()?;
         let definition = catalog.definitions.get(key)?;
-        crate::authored::check_skit(&program)
+        resonance_events::authored::check_skit(&program)
             .with_context(|| format!("prepare skit {}", definition.script))?;
         files
             .read(&definition.script)
@@ -68,10 +63,12 @@ impl Prepared {
             allow_skip: definition.allow_skip,
             title: definition.title.clone(),
             resources: Arc::new(ResourceLibrary {
-                library: Some(captured.clone()),
+                content: resources
+                    .session()
+                    .cloned()
+                    .map(Into::into)
+                    .unwrap_or_else(|| captured.clone().into()),
                 skits: Some(catalog.clone()),
-                text: resources.text.clone(),
-                session_data: resources.session_data.clone(),
                 actor_names: resources.actor_names.clone(),
                 ..Default::default()
             }),
@@ -118,10 +115,12 @@ impl Playback {
             .as_ref()
             .context("no pending skit")?
             .clone();
-        resonance_content::requirements! {
-            "prepared skit does not match the pending request" => request.key == prepared.key;
-            "skit request was cancelled" => request.operation.is_pending()
-        }
+        (request.key == prepared.key)
+            .require("prepared skit does not match the pending request")?;
+        request
+            .operation
+            .is_pending()
+            .require("skit request was cancelled")?;
         let playback = Self::start(
             prepared,
             parent,
@@ -150,13 +149,8 @@ impl Playback {
             story_tick: parent.tick(),
             ..Default::default()
         });
-        world.party = parent.world.party.clone();
-        world.gameplay_random = parent.world.gameplay_random;
-        world.event_flags = parent.world.event_flags.clone();
-        world.event_records = parent.world.event_records.clone();
+        world.story = parent.world.story.clone();
         world.calendar_time = parent.world.calendar_time;
-        world.script_state = parent.world.script_state.clone();
-        world.random_state = parent.world.random_state;
         let mut events = EventRuntime::with_state(
             prepared.program.clone(),
             prepared.resources.clone(),
@@ -223,12 +217,7 @@ impl Playback {
             // Skits share story globals with their caller. Copy only persistent
             // variables; dispatcher registers belong to each suspended VM.
             parent.copy_script_globals(&self.events)?;
-            parent.world.party = self.events.world.party.take();
-            parent.world.gameplay_random = self.events.world.gameplay_random;
-            parent.world.random_state = self.events.world.random_state;
-            parent.world.event_flags = std::mem::take(&mut self.events.world.event_flags);
-            parent.world.event_records = std::mem::take(&mut self.events.world.event_records);
-            parent.world.script_state = std::mem::take(&mut self.events.world.script_state);
+            parent.world.story = std::mem::take(&mut self.events.world.story);
             parent
                 .world
                 .party
@@ -290,22 +279,21 @@ pub(crate) mod tests {
         key: &Key,
         field_source: Option<&str>,
     ) -> Result<Prepared> {
-        let mut snapshot = library.snapshot();
+        let mut snapshot = library.prepare(
+            resonance_content::diagnostics::Diagnostics::new(true),
+            &|| false,
+        );
         let (catalog, program) = if let Some(source) = field_source {
             snapshot.read(SHARED, resonance_content::preparation::JSON_LIMIT)?;
             let sources = BTreeMap::from([("scene".into(), source.into())]);
             (
-                document::capture_selected(&mut snapshot, key, &|| false)?,
+                document::capture_selected(&mut snapshot, key)?,
                 compile_field("scene", &sources)?,
             )
         } else {
-            document::capture_scenario(&mut snapshot, key, &|| false)?
+            document::capture_scenario(&mut snapshot, key)?
         };
-        let files = Files::from_snapshot(
-            snapshot,
-            || false,
-            resonance_content::diagnostics::Diagnostics::new(true),
-        )?;
+        let files = Files::from_snapshot(snapshot)?;
         Prepared::load_one(Arc::new(catalog), &files, resources, key, program)
     }
 
@@ -359,11 +347,10 @@ pub(crate) mod tests {
         "#;
         // Unused helpers in the same program do not constrain this entry.
         let (_root, skits) = prepare_skits(source, &ResourceLibrary::default())?;
+        use resonance_events::authored::bind_entry;
         let program = &skits[&472].program;
-        crate::authored::check_field_entry(program, "scene::fight", &[], |_, _| unreachable!())?;
-        let field =
-            crate::authored::check_field_entry(program, "scene::entry", &[], |_, _| unreachable!())
-                .unwrap_err();
+        bind_entry(program, "scene::fight", &[], |_, _| unreachable!())?;
+        let field = bind_entry(program, "scene::entry", &[], |_, _| unreachable!()).unwrap_err();
         assert!(
             field.to_string().contains("game::skits::subtitle"),
             "{field}"
@@ -397,7 +384,7 @@ pub(crate) mod tests {
         memory.write(COMPILER_TRANSIENT_BYTE, Width::S8, 5)?;
         EventRuntime::with_state(
             Arc::new(parent.program().clone()),
-            Arc::new(parent.resources().clone()),
+            parent.resources().clone(),
             parent.world,
             memory,
         )
@@ -426,9 +413,10 @@ pub(crate) mod tests {
             let mut playback = Playback::start(skit, &mut parent, true, preview, None)?;
             let seeds =
                 |events: &EventRuntime| (events.world.random_state, events.world.gameplay_random);
-            let before = seeds(&parent);
             playback.events.world.random();
             playback.events.world.gameplay_random.next_u32();
+            // Completion moves the skit's story into the caller, including both RNGs.
+            let expected = seeds(if preview { &parent } else { &playback.events });
             assert_eq!(input_context(&playback.events)?, 7);
             assert_eq!(input_context(&parent)?, 5);
             let input = Input {
@@ -441,11 +429,6 @@ pub(crate) mod tests {
                 }
             }
             assert!(playback.finished);
-            let expected = if preview {
-                before
-            } else {
-                seeds(&playback.events)
-            };
             resonance_content::observe!(seeds(&parent) => expected, input_context(&parent)? => 0);
             for (offset, value) in CALLER_DATA {
                 assert_eq!(parent.memory().read(offset, Width::S32)?, value);

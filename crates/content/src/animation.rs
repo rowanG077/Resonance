@@ -1,17 +1,15 @@
 //! Standard glTF animation tracks and renderer-independent skeletal poses.
+use crate::prelude::*;
 mod codec;
 pub use crate::media::validate_reference;
 pub use codec::{Bank, BankWriter};
 mod named;
 pub use named::NamedMotion;
 mod tracks;
-pub use tracks::{Channel, Interpolation, Motion, NodeTrack, Track};
+pub use tracks::{Channel, Interpolation, Motion, NodeTrack, Track, keys};
 pub mod pose;
 mod skeleton;
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-pub use skeleton::joint_names_from_glb;
-pub(crate) use skeleton::scene_nodes_from_glb;
+pub use skeleton::{Geometry, joint_names_from_glb};
 pub(crate) use skeleton::{node_parents, rest_transform};
 
 /// The game animation clock. glTF timestamps are stored in seconds.
@@ -21,7 +19,7 @@ pub const FRAME_HZ: f32 = 30.;
 #[derive(Debug, Clone, Eq, Ord, PartialEq, PartialOrd, Hash)]
 pub struct MotionRef {
     pub source: crate::media::StorageKey,
-    pub clip: Option<String>,
+    pub clip: Option<std::sync::Arc<str>>,
 }
 
 /// Capture the binding and GLB without changing the authored reference.
@@ -35,7 +33,8 @@ pub(crate) fn capture(snapshot: &mut crate::library::Snapshot, reference: &str) 
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Skeleton {
-    pub bones: Vec<Bone>,
+    /// Captured actors, weapons and effects share the same ordered bind pose.
+    pub bones: std::sync::Arc<Vec<Bone>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -102,12 +101,6 @@ impl Default for Transform {
 /// Column-major affine matrix, in the model's authored coordinate system.
 pub type Matrix = [[f32; 4]; 4];
 
-#[derive(Debug, Clone)]
-pub struct Pose {
-    pub local: Vec<Transform>,
-    pub global: Vec<Matrix>,
-}
-
 /// Walk a forest once in parent-first order, even when node IDs are unsorted.
 /// Check each starting node in file order before inspecting its ancestors.
 /// The reusable path avoids recursion on deep editor hierarchies.
@@ -128,7 +121,7 @@ pub fn walk_forest(
             if *mark == 2 {
                 break;
             }
-            ensure!(*mark == 0, "{cycle}");
+            (*mark == 0).require_with(|| format!("{cycle}"))?;
             *mark = 1;
             path.push(node);
             cursor = parent(node);
@@ -142,12 +135,18 @@ pub fn walk_forest(
 }
 
 impl Bone {
-    fn local_matrix(&self, local: Matrix) -> Matrix {
-        self.parent_transform.map_or(local, |m| multiply(m, local))
+    fn in_parent(&self, local: pose::LocalPose) -> pose::LocalPose {
+        self.parent_transform.map_or(local, |matrix| {
+            pose::LocalPose::Affine(multiply(matrix, local.matrix()))
+        })
     }
 }
 
 impl Skeleton {
+    pub fn bones_mut(&mut self) -> &mut Vec<Bone> {
+        std::sync::Arc::make_mut(&mut self.bones)
+    }
+
     fn walk(
         &self,
         check: impl Fn(usize) -> Result<()>,
@@ -177,22 +176,25 @@ impl Skeleton {
                 bind: Transform::default(),
             })
             .collect();
-        Self { bones }
+        Self {
+            bones: std::sync::Arc::new(bones),
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
-        requirements!("invalid bone count" =>
-            !self.bones.is_empty(), self.bones.len() <= u16::MAX as usize
-        );
+        (!self.bones.is_empty() && self.bones.len() <= u16::MAX as usize)
+            .require("invalid bone count")?;
         self.walk(
             |index| {
                 let bone = &self.bones[index];
-                ensure!(!bone.name.is_empty(), "empty name for bone {index}");
+                (!bone.name.is_empty()).require_with(|| format!("empty name for bone {index}"))?;
                 bone.bind.validate()?;
                 if let Some(matrix) = bone.parent_transform {
-                    requirements!("invalid parent transform for bone {index}" =>
-                        matrix.iter().flatten().all(|value| value.is_finite())
-                    );
+                    matrix
+                        .iter()
+                        .flatten()
+                        .all(|value| value.is_finite())
+                        .require_with(|| format!("invalid parent transform for bone {index}"))?;
                 }
                 Ok(())
             },
@@ -200,7 +202,7 @@ impl Skeleton {
         )
     }
 
-    pub(crate) fn names(&self) -> impl ExactSizeIterator<Item = &String> + Clone {
+    pub fn names(&self) -> impl ExactSizeIterator<Item = &String> + Clone {
         self.bones.iter().map(|bone| &bone.name)
     }
 
@@ -211,11 +213,12 @@ impl Skeleton {
             .map(|i| i as u16)
     }
 
-    pub fn bind_pose(&self) -> Result<Pose> {
-        self.pose(self.bones.iter().map(|b| b.bind).collect())
+    pub fn bind_pose(&self) -> Result<pose::Palette> {
+        pose::Palette::bind(self)
     }
 
-    pub fn sample(&self, motion: &Motion, frame: f32) -> Result<Pose> {
+    /// Rebasing flat motion deltas needs only the authored local TRS channels.
+    pub(crate) fn sample_trs(&self, motion: &Motion, frame: f32) -> Result<Vec<Transform>> {
         motion.check_frame(frame)?;
         let mut local = self.bones.iter().map(|bone| bone.bind).collect::<Vec<_>>();
         for track in &motion.tracks {
@@ -224,7 +227,7 @@ impl Skeleton {
                 .context("motion bone outside skeleton")?;
             *bind = track.sample(frame, *bind)?;
         }
-        self.pose(local)
+        Ok(local)
     }
 
     /// Attachment queries evaluate the original curves, including affine keys,
@@ -237,7 +240,10 @@ impl Skeleton {
         point: [f32; 3],
     ) -> Result<[f32; 3]> {
         let point = transform_point(self.sample_matrix(motion, frame, bone)?, point);
-        requirements!("invalid attachment position" => point.iter().all(|v| v.is_finite()));
+        point
+            .iter()
+            .all(|v| v.is_finite())
+            .require("invalid attachment position")?;
         Ok(point)
     }
 
@@ -262,7 +268,7 @@ impl Skeleton {
         let mut path = Vec::new();
         let mut cursor = Some(bone);
         while let Some(index) = cursor {
-            ensure!(path.len() < self.bones.len(), "cyclic attachment hierarchy");
+            (path.len() < self.bones.len()).require("cyclic attachment hierarchy")?;
             let bone = self
                 .bones
                 .get(usize::from(index))
@@ -286,59 +292,13 @@ impl Skeleton {
             } else if let Some((track, frame)) = tracks.next_back() {
                 local = track.sample_pose(frame, bone.bind)?;
             }
-            path.push(bone.local_matrix(adjust(index, bone, local).matrix()));
+            path.push(bone.in_parent(adjust(index, bone, local)).matrix());
             cursor = bone.parent;
         }
         path.into_iter()
             .rev()
             .reduce(multiply)
             .context("missing attachment bone")
-    }
-
-    /// Blend local transforms, then compose the hierarchy. The combat clock
-    /// supplies the transition weight; this function does not advance time.
-    pub fn blend(&self, from: &Pose, to: &Pose, weight: f32) -> Result<Pose> {
-        requirements!("invalid pose blend" =>
-            from.local.len() == self.bones.len(),
-            to.local.len() == self.bones.len(),
-            weight.is_finite(),
-            (0. ..=1.).contains(&weight)
-        );
-        self.pose(
-            from.local
-                .iter()
-                .zip(&to.local)
-                .map(|(a, b)| a.blend(*b, weight))
-                .collect(),
-        )
-    }
-
-    pub fn pose(&self, local: Vec<Transform>) -> Result<Pose> {
-        let global = self.compose(local.iter().map(|t| t.matrix()))?;
-        Ok(Pose { local, global })
-    }
-
-    fn compose(&self, local: impl ExactSizeIterator<Item = Matrix>) -> Result<Vec<Matrix>> {
-        requirements!("pose bone count differs from skeleton" => local.len() == self.bones.len());
-        let mut global: Vec<_> = local.collect();
-        self.walk(
-            |_| Ok(()),
-            |i, parent| {
-                let local = self.bones[i].local_matrix(global[i]);
-                global[i] = parent.map_or(local, |p| multiply(global[p], local));
-            },
-        )?;
-        Ok(global)
-    }
-}
-
-impl Pose {
-    pub fn point(&self, bone: u16, point: [f32; 3]) -> Result<[f32; 3]> {
-        let matrix = self
-            .global
-            .get(usize::from(bone))
-            .context("missing posed bone")?;
-        Ok(transform_point(*matrix, point))
     }
 }
 
@@ -371,15 +331,14 @@ impl Transform {
     }
 
     pub fn validate(&self) -> Result<()> {
-        requirements!("invalid bone transform" =>
-            self.translation
-                .iter()
-                .chain(&self.scale)
-                .chain(&self.rotation)
-                .all(|v| v.is_finite()),
-            dot(self.rotation, self.rotation) > 0.5
-        );
-        Ok(())
+        (self
+            .translation
+            .iter()
+            .chain(&self.scale)
+            .chain(&self.rotation)
+            .all(|v| v.is_finite())
+            && dot(self.rotation, self.rotation) > 0.5)
+            .require("invalid bone transform")
     }
 
     fn represents(self, matrix: Matrix) -> bool {
@@ -437,9 +396,8 @@ pub fn matrix_rotation(matrix: Matrix) -> Result<[f32; 4]> {
         q[k] = (m(i, k) + m(k, i)) * scale;
     }
     let length = q.iter().map(|v| v * v).sum::<f32>();
-    requirements!("invalid native matrix rotation" =>
-        q.iter().all(|v| v.is_finite()), length.is_finite(), length > 0.
-    );
+    (q.iter().all(|v| v.is_finite()) && length.is_finite() && length > 0.)
+        .require("invalid native matrix rotation")?;
     Ok(q.map(|v| v / length.sqrt()))
 }
 
@@ -543,7 +501,10 @@ pub mod fixture {
 
     /// A single joint, with optional helper nodes between it and its parent.
     pub fn clip(duration_frames: f32, nodes: impl IntoIterator<Item = NodeTrack>) -> Motion {
-        let nodes = nodes.into_iter().map(Into::into).collect::<Vec<_>>();
+        let nodes = nodes
+            .into_iter()
+            .map(Into::into)
+            .collect::<smallvec::SmallVec<[_; 1]>>();
         let mut tracks = Vec::new();
         if !nodes.is_empty() {
             tracks.push(Track { bone: 0, nodes });
@@ -554,17 +515,7 @@ pub mod fixture {
         }
     }
 
-    pub fn keys<const N: usize>(
-        interpolation: Interpolation,
-        times: impl Into<Vec<f32>>,
-        values: impl Into<Vec<[f32; N]>>,
-    ) -> Channel<N> {
-        Channel {
-            interpolation,
-            times: times.into(),
-            values: values.into(),
-        }
-    }
+    pub use super::keys;
 
     pub fn rotation(to: Quat) -> Channel<4> {
         keys(

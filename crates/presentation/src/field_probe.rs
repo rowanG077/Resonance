@@ -1,13 +1,11 @@
 //! Field images and sequences use the ordinary application and native scenarios.
+use crate::prelude::*;
 use crate::{CheckpointReplay, RunOptions, SaveOptions, saves};
-use anyhow::{Context as ContextExt, Result, ensure};
+use anyhow::{Context as ContextExt, Result};
 use resonance_content::menu_data::CustomizeSettings;
-use resonance_content::requirements;
 use resonance_events::input::Button;
 use resonance_game::field::{FieldInput, FieldSession};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 
 /// A prepared player save is optional; without one the scenario starts at title.
 /// Fresh games may choose initial preferences before field preparation.
@@ -23,9 +21,8 @@ pub struct FieldCapture {
 impl FieldCapture {
     fn validate(&self) -> Result<saves::Recording<'_>> {
         let scenario = self.scenario.prepare(false)?;
-        requirements!("initial preferences require a fresh New Game" =>
-            self.checkpoint.is_none() || self.initial_preferences.is_none()
-        );
+        (self.checkpoint.is_none() || self.initial_preferences.is_none())
+            .require("initial preferences require a fresh New Game")?;
         if let Some(preferences) = &self.initial_preferences {
             preferences.validate()?;
         }
@@ -122,15 +119,19 @@ pub struct ClassroomProbe {
 
 impl ClassroomProbe {
     pub(super) fn apply(&self, session: &mut FieldSession) -> Result<()> {
-        requirements! {
-            "probe requires field control" => session.events.world.input_enabled;
-            "invalid probe position or duration" =>
-                self.position
-                    .iter()
-                    .chain([&self.heading])
-                    .all(|v| v.is_finite()),
-                self.settle_ticks <= 3600, self.approach_settle_ticks <= 3600;
-        }
+        session
+            .events
+            .world
+            .input_enabled
+            .require("probe requires field control")?;
+        (self
+            .position
+            .iter()
+            .chain([&self.heading])
+            .all(|v| v.is_finite())
+            && self.settle_ticks <= 3600
+            && self.approach_settle_ticks <= 3600)
+            .require("invalid probe position or duration")?;
         let player = session.events.world.controlled_actor;
         let actor = session
             .events
@@ -147,16 +148,15 @@ impl ClassroomProbe {
             session.events.world.audio_commands.clear();
         }
         if let Some(target) = self.interaction_actor {
-            requirements!("probe interaction target differs" =>
-                session.interaction_target() == Some(target)
-            );
+            (session.interaction_target() == Some(target))
+                .require("probe interaction target differs")?;
             session.step(resonance_game::field::tap(Button::Accept))?;
         }
         if let Some(trigger) = self.trigger {
-            ensure!(
-                session.events.trigger(trigger, true)?,
-                "probe trigger did not start"
-            );
+            session
+                .events
+                .trigger(trigger, true)?
+                .require("probe trigger did not start")?;
         }
         for _ in 0..self.settle_ticks {
             session.step(FieldInput::default())?;
@@ -173,9 +173,10 @@ impl ClassroomProbe {
                 .animation
                 .as_mut()
                 .with_context(|| format!("probe actor {id} animation"))?;
-            requirements!("probe animation sample exceeds authored clip for actor {id}" =>
-                sample.is_finite(), (0. ..=animation.duration_ticks as f32).contains(&sample)
-            );
+            (sample.is_finite() && (0. ..=animation.duration_ticks as f32).contains(&sample))
+                .require_with(|| {
+                    format!("probe animation sample exceeds authored clip for actor {id}")
+                })?;
             animation.start_frame = sample;
             // This diagnostic explicitly chooses the already-evaluated pose;
             // it does not perform another native animation binding.

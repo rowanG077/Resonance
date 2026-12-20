@@ -60,25 +60,45 @@ fn resumed_vms_preserve_live_text_and_reclaim_temporaries() {
         element: &TEXT,
         len: 2,
     };
+    use crate::vm::NativeHandler::Scalar;
     struct Tick(TextStore, String);
     impl Host for Tick {
         fn text_store(&mut self) -> Option<&mut TextStore> {
             Some(&mut self.0)
         }
         const AUTHORED_NATIVES: AuthoredBindings<Self> = AuthoredBindings::<Self>::new()
-            .function("label", &[], Some(TEXT), false, |host, _, _| {
-                Ok(NativeResult::Continue(Some(host.0.insert("A")?)))
-            })
-            .function("labels", &[], Some(LABELS), false, |host, _, _| {
-                Ok(NativeResult::Values(vec![
-                    host.0.insert("B")?,
-                    host.0.insert("A")?,
-                ]))
-            })
-            .function("show", &[TEXT], None, true, |host, args, _| {
-                host.1 = host.0.text(args[0])?.to_owned();
-                Ok(NativeResult::Suspend)
-            });
+            .function(
+                "label",
+                None,
+                &[],
+                Some(TEXT),
+                false,
+                Scalar(|host, _, _| Ok(NativeResult::value(host.0.insert("A")?))),
+            )
+            .function(
+                "labels",
+                None,
+                &[],
+                Some(LABELS),
+                false,
+                Scalar(|host, _, _| {
+                    Ok(NativeResult::words(vec![
+                        host.0.insert("B")?,
+                        host.0.insert("A")?,
+                    ]))
+                }),
+            )
+            .function(
+                "show",
+                None,
+                &[TEXT],
+                None,
+                true,
+                Scalar(|host, args, _| {
+                    host.1 = host.0.text(args[0])?.to_owned();
+                    Ok(NativeResult::Suspend)
+                }),
+            );
     }
     let mut vm = program(
         r#"script field;

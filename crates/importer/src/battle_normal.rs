@@ -16,15 +16,15 @@ use symphonia_constants::PartyCharacterId;
 /// Profiles keep the input policy while the action owns the timeline.
 pub(crate) type Normals = BTreeMap<PartyCharacterId, BTreeMap<Role, Normal>>;
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<Normals> {
-    let image = source.executable.as_ref();
+pub(crate) fn cook(job: Import<'_>) -> Result<Normals> {
+    let library = job.output;
+    let image = job.source.image();
     let flights = weapon_flights(image.slice(0x8e78fc, 48)?)?;
     let directory = image.rows::<12>(0x8e9778, PartyCharacterId::ALL.len())?;
     let data = |address| -> Result<&[u8]> {
-        ensure!(
-            (0x8e7084..0x8e9778).contains(&address),
-            "normal attack pointer outside tables"
-        );
+        (0x8e7084..0x8e9778)
+            .contains(&address)
+            .require("normal attack pointer outside tables")?;
         image.slice(address, (0x8e9778 - address) as usize)
     };
     read_table(
@@ -54,10 +54,9 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Normals> {
 
 fn continuation(bytes: &[u8], index: usize) -> Result<Choices> {
     let row = le::row::<4>(bytes, index).context("truncated normal selector")?;
-    requirements! {
-        "unsupported normal selector" => row[0] as usize == index, row[1] & 0x80 == 0, row[3] == 0;
-        "invalid normal fallback" => row[2] < 7 || row[2] == 255;
-    }
+    (row[0] as usize == index && row[1] & 0x80 == 0 && row[3] == 0)
+        .require("unsupported normal selector")?;
+    (row[2] < 7 || row[2] == 255).require("invalid normal fallback")?;
     Ok(Choices {
         directions: Role::ALL
             .into_iter()
@@ -78,9 +77,8 @@ fn weapon_flights(bytes: &[u8]) -> Result<[WeaponFlight; 3]> {
             return_speed: float(row, 8)?,
             direction_y: float(row, 12)?,
         };
-        requirements!("invalid weapon flight profile" =>
-            profile.outbound_ticks > 0, profile.speed > 0., profile.return_speed > 0.
-        );
+        (profile.outbound_ticks > 0 && profile.speed > 0. && profile.return_speed > 0.)
+            .require("invalid weapon flight profile")?;
         Ok(profile)
     };
     Ok([read(0)?, read(1)?, read(2)?])
@@ -102,18 +100,21 @@ fn decode(
     let mut poses = native::Timeline::<12>(poses, 0);
     while let Some((at, row)) = poses.next(native::TrackClock::Normal)? {
         let at = at as u16;
-        requirements!("unsupported normal attack pose" => row[7] == 255, row[6] & !0x40 == 8);
+        (row[7] == 255 && row[6] & !0x40 == 8).require("unsupported normal attack pose")?;
         let pose = native::action_pose(row)?;
         holds.push((at, pose.blend.saturating_sub(u8::from(at != 0))));
         events.push((at, Event::Pose(pose)));
     }
     let lloyd_finisher = owner == (PartyCharacterId::Lloyd, Role::Finisher);
     if lloyd_finisher {
-        requirements!("Lloyd finisher source contact sequence changed" =>
-            half(contacts, 0)? == 10, half(contacts, 32)? == 16,
-            signed(contacts, 64)? == -1,
-            contacts[2] == 6, contacts[34] == 6, contacts[4] == 0, contacts[36] == 1
-        );
+        (half(contacts, 0)? == 10
+            && half(contacts, 32)? == 16
+            && signed(contacts, 64)? == -1
+            && contacts[2] == 6
+            && contacts[34] == 6
+            && contacts[4] == 0
+            && contacts[36] == 1)
+            .require("Lloyd finisher source contact sequence changed")?;
     }
     let mut preceding_contacts = 0;
     let mut contacts = native::Timeline::<32>(contacts, 0);
@@ -131,13 +132,11 @@ fn decode(
                 .context("too many normal contacts")?;
             Event::Contact(rules.contact(row, native::ContactKind::Action)?)
         } else {
-            requirements!("unsupported thrown weapon contact" =>
-                row[3] == 1, row[19] == 1, half(row, 22)? == 0
-            );
+            (row[3] == 1 && row[19] == 1 && half(row, 22)? == 0)
+                .require("unsupported thrown weapon contact")?;
             let radius = float(row, 8)?;
-            requirements!("unsupported thrown weapon contact shape" =>
-                row[16] == 0, float(row, 12)? == radius
-            );
+            (row[16] == 0 && float(row, 12)? == radius)
+                .require("unsupported thrown weapon contact shape")?;
             Event::Throw {
                 slot: WeaponSlot(row[4]),
                 flight: flights[match row[2] as i8 {
@@ -205,8 +204,7 @@ fn decode(
         },
         events,
     };
-    output::action(
-        library,
+    library.action(
         &action,
         action::Execution::Normal {
             track: Box::new(track),
@@ -244,7 +242,7 @@ mod tests {
     fn installed_attack_recovery_uses_the_clip_byte_and_float_rate() -> Result<()> {
         let source = crate::tests::english_source()?;
         let output = tempfile::tempdir()?;
-        let normals = cook(source, output.path())?;
+        let normals = cook(source.stage(output.path()))?;
         use Role::{Finisher, Low, Neutral, Thrust};
         let sheena_effects = [23, 0, 24, 25, 0, 27, 28];
         for owner in PartyCharacterId::ALL {

@@ -1,13 +1,9 @@
 use super::*;
+use crate::tests::prelude::*;
+use crate::tests::scenario::commands;
 use crate::{
-    ActionId,
     Activity::{Defeated, Escaping, Guarding, Idle, Taunting},
-    BattleInput, ControlInput, Cue, HitResult, HitRule, Side,
-    tests::{assert_cue, count_cues},
-};
-use crate::{
-    tests::scenario::Step::{Tick, Wait},
-    tests::scenario::commands,
+    BattleInput, ControlInput, HitResult, HitRule,
 };
 
 const PLAYER: ActorId = ActorId(0);
@@ -20,8 +16,8 @@ mod guard_tests;
 fn prepared(gauge: i16, unlocked: bool) -> PreparedBattle {
     let mut prepared = crate::mobility::tests::prepared();
     prepared.resources.unison_available = unlocked;
-    prepared.actors[0].equipment.taunt_enabled = true;
-    prepared.resources.unison_gauge = gauge;
+    prepared.actors[0].equip_ex([Ex::Taunt]);
+    prepared.unison_gauge = gauge;
     prepared
 }
 
@@ -73,16 +69,14 @@ commands! {
             locked.step(taunt(true))?;
             locked.play(Wait(TAUNT_DURATION_TICKS))?;
         } => [locked.unison_gauge() => 100];
-        { b.add_unison_gauge(i16::MIN, &mut vec![]); } => [b.unison_gauge() => 0];
+        { b.add_unison_gauge(i16::MIN); } => [b.unison_gauge() => 0];
     }
 
     taunt_healing_requires_completion(b[PLAYER] = battle(0, true); cancelled in [false, true]) {
         {
             let owner = &mut b.actors[PLAYER];
-            owner.equipment.taunt_cancel = true;
-            owner.equipment.control_ex.taunt_hp = true;
-            owner.equipment.max_hp = 100;
-            owner.hp = 10;
+            owner.equip_ex([Ex::TauntCancel, Ex::TauntHp]);
+            owner.set_test_hp(10, 100);
         }
         taunt(true) => [b.activity(PLAYER) => Taunting];
         { if cancelled { b.step(cancel_tests::guard())?; } }

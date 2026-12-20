@@ -128,11 +128,6 @@ impl State {
     }
 }
 
-pub(super) fn install(app: &mut App) {
-    app.add_systems(FixedUpdate, advance.after(super::advance))
-        .add_systems(PostUpdate, render.in_set(PublishBattle));
-}
-
 fn crack_color(formations: usize) -> Color {
     match formations {
         0 | 1 => Color::WHITE,
@@ -241,11 +236,15 @@ pub(super) fn begin(world: &mut World, seed: u64, request: &Request) -> Result<(
         .id();
     let display = world.resource::<crate::display::Display>().0;
     let camera = world
-        .spawn(overlay_camera(
-            RenderTarget::Image(source.into()),
-            display,
-            -2,
-            LAYER,
+        .spawn((
+            crate::display::layer_camera(
+                RenderTarget::Image(source.into()),
+                LAYER,
+                -2,
+                false,
+                ClearColorConfig::None,
+            ),
+            display.ui_projection(),
         ))
         .id();
     let warmup = gpu::Shared::new(world);
@@ -283,7 +282,7 @@ pub(super) fn dispose(world: &mut World) {
     }
 }
 
-fn advance(
+pub(super) fn advance(
     state: Option<ResMut<State>>,
     mut owner: Option<ResMut<Owner>>,
     mut playback: Option<ResMut<crate::battle_audio::Playback>>,
@@ -327,7 +326,7 @@ fn advance(
     }
 }
 
-fn render(
+pub(super) fn render(
     mut commands: Commands,
     (state, owner): (Option<ResMut<State>>, Option<Res<Owner>>),
     prediction: Res<crate::field_view::Prediction>,
@@ -385,9 +384,9 @@ fn render(
         );
     }
     if let Ok(mut camera) = cameras.get_mut(state.camera) {
-        let battle_frame = owner.as_ref().is_some_and(|owner| {
-            matches!(&owner.phase, Phase::Scene(scene) if scene.state != SceneState::Warming)
-        });
+        let battle_frame = owner.as_ref().is_some_and(
+            |owner| matches!(&owner.phase, Phase::Scene(scene) if scene.cameras.is_some()),
+        );
         camera.clear_color = if battle_frame {
             // Submit the battlefield under the fragments, including its first GPU frame.
             ClearColorConfig::None

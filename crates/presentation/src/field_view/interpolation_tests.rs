@@ -166,10 +166,11 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
             .collect();
         bindings.push((id, handles.clone()));
         let pass = if id == 5 { 1 } else { 2 };
-        let mut part = ActorPart::new(id, actor, 0, pass, handles);
+        let mut part = ActorPart::new(id, actor, 0, pass);
         part.prepared = true;
-        let entity = app.spawn_node((part, Transform::IDENTITY, Visibility::Inherited));
-        app.edit_component::<ActorPart>(entity).shadow_anchor = Some(entity);
+        let batch = Batch::fixture(Default::default(), &handles);
+        let entity = app.spawn_node((part, batch, Transform::IDENTITY, Visibility::Inherited));
+        app.edit_component::<ActorPart>(entity).shadow_anchor = Some(entity.into());
     }
     app.insert_resource(art)
         .insert_resource(Session::from_field(field, package.into()))
@@ -180,7 +181,7 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
         (
             pose,
             crate::field_animation::prepare_prediction,
-            crate::field_animation::present::<false>,
+            crate::field_animation::present,
             crate::field_pose::finish_models,
             shadows::pose,
         )

@@ -39,12 +39,10 @@ fn shared_choreography_edits_keep_costume_selection_and_selected_failures_local(
         (character.clone(), default_key, &default),
         (character, formal_key.clone(), &formal),
     ];
-    let read = |snapshot: &mut crate::library::Snapshot, diagnostics: &Diagnostics| {
-        capture(snapshot, selected.clone(), diagnostics, &|| false)
-    };
+    let read = |snapshot: &mut crate::library::Snapshot| capture(snapshot, selected.clone());
     let strict = Diagnostics::new(true);
-    let mut retained = library.snapshot();
-    let before = read(&mut retained, &strict)?;
+    let mut retained = library.prepare(strict.clone(), &|| false);
+    let before = read(&mut retained)?;
     assert_eq!(before.ordinary.len(), 3);
     assert_eq!(before.ordinary[0].timeline, before.ordinary[2].timeline);
     assert_ne!(before.ordinary[0].motion, before.ordinary[2].motion);
@@ -60,13 +58,13 @@ fn shared_choreography_edits_keep_costume_selection_and_selected_failures_local(
     ));
     definition["timelines"]["salute"]["events"][1][0] = 45.into();
     fixture.base(path, definition.clone());
-    let edited = read(&mut fixture.snapshot(&[])?, &strict)?;
+    let edited = read(&mut fixture.open(&[])?.prepare(strict.clone(), &|| false))?;
     for index in [0, 2] {
         assert_eq!(edited.ordinary[index].timeline.as_ref().unwrap()[1].0, 45);
     }
     crate::observe!("victory timeline versions";
         edited.ordinary[1].timeline => before.ordinary[1].timeline;
-        read(&mut retained, &strict)?.ordinary[0].timeline => before.ordinary[0].timeline;
+        read(&mut retained)?.ordinary[0].timeline => before.ordinary[0].timeline;
     );
     definition["timelines"]["salute"] = "broken shared timeline".into();
     fixture.base(path, definition.clone());
@@ -79,16 +77,14 @@ fn shared_choreography_edits_keep_costume_selection_and_selected_failures_local(
     std::fs::remove_file(fixture.path("base/default.glb"))?;
     for diagnostics in [Diagnostics::default(), Diagnostics::new(true)] {
         let current = fixture.open(&[])?;
-        assert!(read(&mut current.snapshot(), &diagnostics).is_err());
+        assert!(read(&mut current.prepare(diagnostics.clone(), &|| false)).is_err());
         let unaffected = capture(
-            &mut current.snapshot(),
+            &mut current.prepare(diagnostics, &|| false),
             [selected[1].clone()],
-            &diagnostics,
-            &|| false,
         )?;
         assert_eq!(unaffected.ordinary.len(), 1);
         assert_eq!(unaffected.ordinary[0].costume, Some(formal_key.clone()));
     }
-    assert!(capture(&mut retained, selected, &strict, &|| true).is_err());
+    assert!(capture(&mut retained.scoped(strict, &|| true)?, selected).is_err());
     Ok(())
 }

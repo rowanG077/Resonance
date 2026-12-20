@@ -37,9 +37,7 @@ pub(super) struct Key {
     pub clock: u32,
 }
 
-#[derive(Default)]
 pub(super) struct Cache {
-    pub motion_source: Option<Entity>,
     pub key: Option<Key>,
     pub from: ModelPose,
     pub to: ModelPose,
@@ -50,8 +48,11 @@ pub(super) struct Cache {
 pub(super) struct ModelPose {
     pub transform: Transform,
     pub visible: bool,
-    pub slot: Option<u16>,
-    pub materials: Vec<SurfacePose>,
+    /// Resolved part clip and the tick it became active.
+    pub clip: Option<(usize, u32)>,
+    pub tint: Vec4,
+    pub fade: bool,
+    pub shadow: Option<bool>,
     pub fog_range: Vec4,
 }
 impl ModelPose {
@@ -62,15 +63,7 @@ impl ModelPose {
                 .translation
                 .distance(next.transform.translation)
                 < 1024.
-            && self.materials.len() == next.materials.len()
     }
-}
-
-pub(super) struct SurfacePose {
-    pub offsets: Vec4,
-    pub scrolls: [bool; 2],
-    pub tint: Vec4,
-    pub blend: Option<Option<Blend>>,
 }
 
 pub(super) fn continuous(current: &Scene, next: &Scene) -> bool {

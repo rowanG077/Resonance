@@ -1,9 +1,9 @@
 //! Seal contacts share their chance, timed stat reduction, and target feedback.
-use crate::{ActorId, Battle, ContactSource, Cue, EffectAppearance, conditions::Condition};
+use crate::{ActorId, Battle, ContactSource, Cue, EffectAppearance, Ex, conditions::Condition};
 #[cfg(any(test, feature = "test-support"))]
 use anyhow::Context;
-use anyhow::{Result, ensure};
-use resonance_content::{battle_conditions::Duration, battle_martial::SealChance};
+use anyhow::Result;
+use resonance_content::{Required, battle_conditions::Duration, battle_martial::SealChance};
 
 #[derive(Debug, Clone, Copy)]
 pub struct SealDefinition {
@@ -18,15 +18,12 @@ pub struct SealDefinition {
 
 impl SealDefinition {
     pub(crate) fn validate(self) -> Result<()> {
-        ensure!(
-            matches!(
-                self.condition,
-                Condition::DefenseDown | Condition::EvasionDown | Condition::AccuracyDown
-            ) && self.duration.ticks > 0
-                && self.chance.is_none_or(|chance| chance.luck_divisor > 0),
-            "invalid seal condition"
-        );
-        Ok(())
+        (matches!(
+            self.condition,
+            Condition::DefenseDown | Condition::EvasionDown | Condition::AccuracyDown
+        ) && self.duration.ticks > 0
+            && self.chance.is_none_or(|chance| chance.luck_divisor > 0))
+        .require("invalid seal condition")
     }
 }
 
@@ -37,43 +34,33 @@ impl Battle {
         target: ActorId,
         color: [u8; 3],
         duration: Duration,
-        cues: &mut Vec<Cue>,
     ) -> Result<()> {
-        let caster = self.actor(owner)?.equipment.contact;
+        let caster = self.actor(owner)?.equipment.ex;
         if !self.actor(target)?.available() {
             return Ok(());
         }
         let actor = &mut self.actors[target];
-        if !actor
-            .conditions
-            .apply_recovery_down(duration.for_caster(caster.prolong))
-        {
+        if !actor.conditions.apply_recovery_down(
+            duration.for_caster(caster.has(Ex::Prolong)),
+            actor.equipment.ex,
+        ) {
             return Ok(());
         }
-        cues.push(Cue::DeferredFlash {
+        self.cues.push(Cue::DeferredFlash {
             actor: target,
             color,
             fade_first: false,
         });
-        cues.push(actor.condition_label(target, crate::conditions::ConditionLabel::RecoverDown));
+        self.cues
+            .push(actor.condition_label(target, crate::conditions::ConditionLabel::RecoverDown));
         Ok(())
     }
 
-    pub(crate) fn advance_projectile_seal(
-        &mut self,
-        id: crate::ProjectileId,
-        cues: &mut Vec<Cue>,
-    ) -> Result<()> {
+    pub(crate) fn advance_projectile_seal(&mut self, id: crate::ProjectileId) -> Result<()> {
         let projectile = self.projectiles.get_mut(&id).unwrap();
         let owner = projectile.frame.owner;
         if let Some((target, seal)) = projectile.take_seal() {
-            self.attempt_seal(
-                owner,
-                Some(target),
-                seal,
-                ContactSource::Projectile(id),
-                cues,
-            )?;
+            self.attempt_seal(owner, Some(target), seal, ContactSource::Projectile(id))?;
         }
         Ok(())
     }
@@ -87,7 +74,6 @@ impl Battle {
         target: Option<ActorId>,
         seal: SealDefinition,
         source: ContactSource,
-        cues: &mut Vec<Cue>,
     ) -> Result<bool> {
         let caster = &self.actor(owner)?.equipment;
         let chance = seal.chance.map(|roll| {
@@ -95,7 +81,7 @@ impl Battle {
                 .saturating_add(caster.luck / roll.luck_divisor)
                 .min(100)
         });
-        let duration = seal.duration.for_caster(caster.contact.prolong);
+        let duration = seal.duration.for_caster(caster.ex.has(Ex::Prolong));
         #[cfg(any(test, feature = "test-support"))]
         let observed = if let (Some(inputs), Some(target), Some(chance)) =
             (&mut self.random_inputs, target, chance)
@@ -122,28 +108,27 @@ impl Battle {
         }
         self.actor(target)?;
         let recipient = &mut self.actors[target];
-        recipient
-            .conditions
-            .apply_stat_condition(seal.condition, seal.percent, duration, false);
+        recipient.apply_script_stat(seal.condition, seal.percent, duration);
         let effect = crate::EffectRequest {
             follow: Some(crate::EffectFollow::Center(target)),
             ..seal.effect.at(owner, target, recipient.effect_origin(), 0.)
         };
         if matches!(source, ContactSource::Melee { .. }) {
-            cues.push(Cue::InitializedEffect(effect));
-            cues.push(Cue::DeferredFlash {
+            self.cues.push(Cue::InitializedEffect(effect));
+            self.cues.push(Cue::DeferredFlash {
                 actor: target,
                 color: seal.tint,
                 fade_first: false,
             });
         } else {
-            cues.push(Cue::Effect(effect));
+            self.cues.push(Cue::Effect(effect));
             self.model_requests.push(crate::ModelRequest::Tint {
                 actor: target,
                 color: seal.tint,
             });
         }
-        cues.push(recipient.condition_label(target, crate::conditions::ConditionLabel::StatusDown));
+        self.cues
+            .push(recipient.condition_label(target, crate::conditions::ConditionLabel::StatusDown));
         Ok(true)
     }
 }
@@ -151,10 +136,10 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::prelude::*;
     use crate::{
-        ActionId, Side,
         random_inputs::{Contact, Key, RecordedInputs, Seal},
-        tests::{actor, count_cues, prepared},
+        tests::prepared,
     };
 
     #[test]
@@ -211,31 +196,30 @@ mod tests {
                 actor: OWNER,
                 action,
             };
-            let mut cues = Vec::new();
             let mut expected_rng = battle.random;
-            let attempt = |battle: &mut Battle, recipient, seal, cues: &mut Vec<Cue>| {
-                battle.attempt_seal(OWNER, recipient, seal, source, cues)
+            let attempt = |battle: &mut Battle, recipient, seal| {
+                battle.attempt_seal(OWNER, recipient, seal, source)
             };
             // A miss consumes ordinary randomness without taking the recorded strike.
-            assert!(!attempt(&mut battle, None, seal, &mut cues)?);
+            assert!(!attempt(&mut battle, None, seal)?);
             expected_rng.next_u16();
             resonance_content::observe!(
                 battle.random => expected_rng,
                 battle.finish_random_inputs().is_err(),
-                attempt(&mut battle, Some(TARGET), seal, &mut cues)? => applied,
+                attempt(&mut battle, Some(TARGET), seal)? => applied,
             );
             let sealed = |id: ActorId| battle.actors[id].conditions.effective().contains(condition);
             resonance_content::observe!(sealed(TARGET) => applied, !sealed(OWNER));
-            let labels = count_cues!(cues, Cue::ConditionLabel { actor: TARGET, .. });
+            let labels = count_cues!(battle.cues, Cue::ConditionLabel { actor: TARGET, .. });
             assert_eq!(labels, usize::from(applied));
             battle.finish_random_inputs()?;
-            assert!(attempt(&mut battle, Some(TARGET), seal, &mut cues).is_err());
+            assert!(attempt(&mut battle, Some(TARGET), seal).is_err());
 
             let absolute = SealDefinition {
                 chance: None,
                 ..seal
             };
-            assert!(attempt(&mut battle, Some(TARGET), absolute, &mut cues)?);
+            assert!(attempt(&mut battle, Some(TARGET), absolute)?);
             expected_rng.next_u16();
             assert_eq!(battle.random, expected_rng);
         }

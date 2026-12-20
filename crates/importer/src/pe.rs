@@ -1,6 +1,7 @@
 //! Read initialized PE32 image data without loading or executing the program.
 use crate::prelude::{lookup, native, terminated};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
+use resonance_content::Required;
 use std::ops::Range;
 
 pub use crate::le::{half, word};
@@ -55,7 +56,7 @@ pub struct Image {
 
 impl Image {
     pub fn parse(bytes: Vec<u8>) -> Result<Self> {
-        ensure!(bytes.get(..2) == Some(b"MZ"), "invalid DOS header");
+        (bytes.get(..2) == Some(b"MZ")).require("invalid DOS header")?;
         let pe = word(&bytes, 0x3c)? as usize;
         native!(header = lookup!(bytes[pe..] => "PE header offset outside file")? =>
             header.get(..4) == Some(b"PE\0\0") && half(header, 4)? == 0x14c,
@@ -65,7 +66,7 @@ impl Image {
             check (1..=96).contains(&count) && optional_size >= 96, "invalid PE header dimensions";
         }
         let optional = lookup!(header[24..24 + optional_size] => "truncated PE optional header")?;
-        ensure!(half(optional, 0)? == 0x10b, "expected PE32 optional header");
+        (half(optional, 0)? == 0x10b).require("expected PE32 optional header")?;
         native! { le optional;
             u32 { base: 28, image_size: 56 };
             check base.checked_add(image_size).is_some(), "PE image address overflow";
@@ -182,6 +183,25 @@ impl Image {
         Ok(u32::from_le_bytes(*self.bytes(address)?))
     }
 
+    /// Stack initializers store a sequence of packed words (RGBA or x/y).
+    /// Menu code addresses locals via EBP. The HUD also writes via ESP.
+    pub fn stack_words<const N: usize>(&self, cursor: &mut u32, hud: bool) -> Result<[[u8; 4]; N]> {
+        crate::prelude::read_array(|_| {
+            let at = *cursor;
+            let code = self.slice(at, if hud { 11 } else { 10 })?;
+            let offset = match code[..3] {
+                [0xc7, 0x45, _] => 3,
+                [0xc7, 0x85, _] => 6,
+                [0xc7, 0x44, 0x24] if hud => 4,
+                [0xc7, 0x84, 0x24] if hud => 7,
+                _ if hud => anyhow::bail!("unexpected HUD initializer at {at:#x}"),
+                _ => anyhow::bail!("unexpected menu color initializer at {at:#x}"),
+            };
+            *cursor += offset as u32 + 4;
+            Ok(code[offset..offset + 4].try_into()?)
+        })
+    }
+
     /// Compare a fixed instruction without repeating its encoded length.
     pub fn matches(&self, address: u32, op: &[u8]) -> Result<bool> {
         Ok(self.slice(address, op.len())? == op)
@@ -190,10 +210,8 @@ impl Image {
     /// Validate the instructions a decoder relies on before reading their operands.
     pub fn verify(&self, owner: &str, instructions: &[(u32, &[u8])]) -> Result<()> {
         for &(address, bytes) in instructions {
-            ensure!(
-                self.matches(address, bytes)?,
-                "{owner} changed at {address:#x}"
-            );
+            self.matches(address, bytes)?
+                .require_with(|| format!("{owner} changed at {address:#x}"))?;
         }
         Ok(())
     }
@@ -205,6 +223,12 @@ impl Image {
     /// Round the constant only once, when writing the single-precision asset.
     pub fn double_as_float(&self, address: u32) -> Result<f32> {
         Ok(f64::from_le_bytes(*self.bytes(address)?) as f32)
+    }
+
+    pub fn finite_double(&self, address: u32, invalid: &'static str) -> Result<f32> {
+        let value = self.double_as_float(address)?;
+        value.is_finite().require(invalid)?;
+        Ok(value)
     }
 
     pub fn is_zero_initialized(&self, address: u32, length: usize) -> Result<bool> {
@@ -225,7 +249,7 @@ impl Image {
     pub fn text(&self, address: u32) -> Result<&str> {
         let bytes = self.tail(address)?;
         let bytes = terminated(bytes.get(..4096).unwrap_or(bytes), "unterminated PE string")?;
-        ensure!(bytes.is_ascii(), "non-ASCII PE resource name");
+        bytes.is_ascii().require("non-ASCII PE resource name")?;
         Ok(std::str::from_utf8(bytes)?)
     }
 }
@@ -268,15 +292,11 @@ mod tests {
     #[test]
     fn rejects_truncated_and_overlapping_sections() {
         let b = fixture();
-        for size in [0, 63, 0x97, 0x120, 0x23f] {
-            assert!(Image::parse(b[..size].to_vec()).is_err());
-        }
-        let mut bad = b.clone();
-        bad[0x86..0x88].copy_from_slice(&2u16.to_le_bytes());
-        bad.copy_within(0xf8..0x120, 0x120);
-        assert!(Image::parse(bad).is_err());
+        crate::tests::rejects_native!(b, |data: &[u8]| Image::parse(data.to_vec()),
+            [0, 63, 0x97, 0x120, 0x23f]; 0x104 => 0xfffffff0u32);
         let mut bad = b;
-        bad[0x104..0x108].copy_from_slice(&0xfffffff0u32.to_le_bytes());
+        crate::battle_fixtures::native_row!(mut bad; 0x86 => 2u16);
+        bad.copy_within(0xf8..0x120, 0x120);
         assert!(Image::parse(bad).is_err());
     }
 }

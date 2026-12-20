@@ -1,6 +1,5 @@
 //! Retry notice composed from the current scene's already resident bitmap font.
 use super::*;
-use crate::native::MeshMaterial2d;
 
 #[derive(Resource)]
 struct Notice(Entity);
@@ -31,13 +30,11 @@ pub(crate) fn update(world: &mut World) {
                 false,
             )?;
         }
-        let geometry = batch.geometry([art.font().width, art.font().height]);
-        let material = art.dialogue.font.clone();
-        Ok((
-            geometry,
-            MeshMaterial2d(material),
-            Transform::from_xyz(0., 0., 20.),
-        ))
+        Ok(UiCanvas::with(vec![UiDraw::new(
+            20.,
+            art.dialogue.font().clone(),
+            batch,
+        )]))
     };
     let result = if let Some(resident) = world.get_resource::<Resident>()
         && let Some(common) = &resident.0.lock().unwrap().field

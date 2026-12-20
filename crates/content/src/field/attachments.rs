@@ -1,24 +1,23 @@
 //! Gameplay attachments evaluate the same glTF animation as rendering.
 //! GLB materials and vertex payloads are not gameplay; indexed bones and the
 //! rigid bounds used by block interaction are.
+use crate::prelude::*;
 use crate::{
     ScenePart,
     animation::{FRAME_HZ, Motion, Skeleton},
 };
-use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, sync::Arc};
 
 /// A model owns its rig. Local motions use a slot on this model, and a
 /// shared bank slot can have different curves on each receiving skeleton.
 #[derive(Debug, Clone)]
 pub struct Inputs {
-    pub skeleton: Arc<Skeleton>,
+    pub skeleton: Skeleton,
     pub mesh_bounds: Option<[[f32; 3]; 2]>,
     pub clips: BTreeMap<(Option<u32>, u16), Arc<Motion>>,
 }
 
 impl Inputs {
-    pub fn new(skeleton: Arc<Skeleton>) -> Result<Self> {
+    pub fn new(skeleton: Skeleton) -> Result<Self> {
         skeleton.validate()?;
         Ok(Self {
             skeleton,
@@ -38,50 +37,6 @@ impl Inputs {
     }
 }
 
-/// Parsed geometry belongs to its captured bytes and to the scenes using it.
-#[derive(Debug)]
-pub struct Geometry {
-    bytes: Arc<[u8]>,
-    pub(crate) bone_names: Vec<String>,
-    pub(crate) material_nodes: Vec<Vec<u16>>,
-    // Only the rig and bounds are shared. Each part binds its own clips.
-    rig: std::sync::OnceLock<Inputs>,
-}
-
-impl Geometry {
-    pub(crate) fn decode(bytes: Arc<[u8]>) -> Result<Self> {
-        let (bone_names, material_nodes) = crate::animation::scene_nodes_from_glb(&bytes)?;
-        Ok(Self {
-            bytes,
-            bone_names,
-            material_nodes,
-            rig: Default::default(),
-        })
-    }
-
-    pub(crate) fn matches(&self, bytes: &Arc<[u8]>) -> bool {
-        crate::same_bytes(&self.bytes, bytes)
-    }
-
-    fn rig(&self) -> Result<Inputs> {
-        if self.rig.get().is_none() {
-            let _ = self.rig.set(Inputs::decode(&self.bytes)?);
-        }
-        Ok(self.rig.get().unwrap().clone())
-    }
-}
-
-impl Inputs {
-    fn decode(bytes: &[u8]) -> Result<Self> {
-        let (skeleton, mesh_bounds) = Skeleton::from_glb_with_bounds(bytes)?;
-        Ok(Self {
-            skeleton: Arc::new(skeleton),
-            mesh_bounds,
-            clips: BTreeMap::new(),
-        })
-    }
-}
-
 pub fn read(
     part: &ScenePart,
     motions: &mut crate::MotionSources,
@@ -91,11 +46,14 @@ pub fn read(
         return Ok(None);
     }
     let bytes = read.read(&part.mesh)?;
-    let mut inputs = match &part.prepared_geometry {
-        Some(geometry) if geometry.matches(&bytes) => geometry.rig(),
-        _ => Inputs::decode(&bytes),
-    }
-    .with_context(|| format!("field attachment geometry {}", part.mesh))?;
+    let (skeleton, mesh_bounds) = part
+        .attachments(&bytes)
+        .with_context(|| format!("field attachment geometry {}", part.mesh))?;
+    let mut inputs = Inputs {
+        skeleton,
+        mesh_bounds,
+        clips: BTreeMap::new(),
+    };
     if !part.matches_skeleton(&inputs.skeleton) {
         return Err(anyhow::anyhow!("attachment skeleton differs from scene"))
             .context(part.mesh.clone());
@@ -104,18 +62,16 @@ pub fn read(
         let input = clip.capture(&mut read)?;
         let motion = match part.prepared_motion(index, &input) {
             Some(motion) => motion,
-            None => {
-                clip.bind_captured(input, &part.bone_names, motions)
-                    .with_context(|| format!("field attachment motion {}", clip.motion))?
-                    .1
-            }
+            None => clip
+                .bind_captured(&input, &part.geometry, motions)
+                .with_context(|| format!("field attachment motion {}", clip.motion))?,
         };
         let key = (clip.animation_resource, clip.resource_slot);
-        ensure!(
-            inputs.clips.insert(key, motion).is_none(),
-            "duplicate field attachment motion slot in {}",
-            part.mesh
-        );
+        inputs
+            .clips
+            .insert(key, motion)
+            .is_none()
+            .require_with(|| format!("duplicate field attachment motion slot in {}", part.mesh))?;
     }
     Ok(Some(inputs))
 }
@@ -123,6 +79,7 @@ pub fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Geometry;
     use serde_json::{Value, json};
 
     fn load(
@@ -159,7 +116,7 @@ mod tests {
             "clips":[{"motion":"walk.glb", "resource_slot":3}]
         }))?;
         let mesh: Arc<[u8]> = resonance_formats::gltf::pack_glb(geometry, &[])?.into();
-        part.prepare_bones(&mesh)?;
+        part.prepare_bones(mesh.clone())?;
         let motion = still(&Skeleton::from_glb(&mesh)?, duration)?;
         load(&part, &mesh, &motion, &mut BTreeMap::new())
     }
@@ -182,7 +139,7 @@ mod tests {
         model["materials"] = json!([{"name":"Repainted"}]);
         let painted = inputs(&model, 12.)?;
         crate::observe!("painted mesh skeleton and bounds";
-            serde_json::to_value(&*painted.skeleton)? => serde_json::to_value(&*original.skeleton)?;
+            serde_json::to_value(&painted.skeleton)? => serde_json::to_value(&original.skeleton)?;
             painted.mesh_bounds => original.mesh_bounds;
         );
         model["nodes"][0]["translation"] = json!([5., 0., 0.]);
@@ -200,7 +157,7 @@ mod tests {
         let mut part: ScenePart = serde_json::from_value(json!({
             "mesh":"body.glb", "clips":[{"motion":"walk.glb","resource_slot":3}]
         }))?;
-        part.prepare_geometry(Arc::new(Geometry::decode(mesh.clone())?));
+        part.geometry = Arc::new(Geometry::decode(mesh.clone())?);
         let skeleton = Skeleton::from_glb(&mesh)?;
         let motion = Arc::new(Motion {
             duration_frames: 12.,
@@ -209,14 +166,14 @@ mod tests {
         let bytes: Arc<[u8]> = motion.encode(&skeleton)?.into();
         part.clips[0].duration_seconds = 12. / crate::animation::FRAME_HZ;
         let input = part.clips[0].capture(crate::media::plain(|_| Ok(bytes.clone())))?;
-        part.retain_motions(vec![Some((input.clone(), motion.clone()))]);
+        part.clips[0].retain(part.geometry.clone(), Some(input.clone()), motion.clone());
         let mut decoded = BTreeMap::new();
         let load = |part: &ScenePart, bytes: &Arc<[u8]>, sources: &mut crate::MotionSources| {
             load(part, &mesh, bytes, sources)
         };
         let shared = load(&part, &bytes, &mut decoded)?;
         let again = load(&part, &bytes, &mut decoded)?;
-        assert!(Arc::ptr_eq(&shared.skeleton, &again.skeleton));
+        assert!(Arc::ptr_eq(&shared.skeleton.bones, &again.skeleton.bones));
         assert!(
             read(
                 &part,
@@ -228,11 +185,11 @@ mod tests {
         assert!(decoded.is_empty(), "decoded already prepared curves");
         crate::observe!("retained attachment motion";
             Arc::ptr_eq(&shared.clips[&(None, 3)], &motion);
-            Arc::ptr_eq(&part.prepared_motion_snapshot().unwrap()[0], &motion);
+            Arc::ptr_eq(part.motion(0).unwrap(), &motion);
         );
         let round_trip: ScenePart = serde_json::from_value(serde_json::to_value(&part)?)?;
         assert!(
-            round_trip.prepared_motions.is_none(),
+            round_trip.clips[0].prepared.is_none(),
             "persisted a prepared snapshot"
         );
         let fresh = load(&part, &still(&skeleton, 24.)?, &mut decoded)?;
@@ -243,7 +200,7 @@ mod tests {
         let corrupt: Arc<[u8]> = Arc::from(b"invalid current animation".as_slice());
         assert!(load(&part, &corrupt, &mut decoded).is_err());
         Arc::make_mut(&mut part.clips[0].joints).insert("root".into(), None);
-        assert!(part.prepared_motion_snapshot().is_none());
+        assert!(!part.has_motions());
         let fresh = load(&part, &bytes, &mut BTreeMap::new())?;
         assert!(!Arc::ptr_eq(&fresh.clips[&(None, 3)], &motion));
         assert!(fresh.clips[&(None, 3)].tracks.is_empty());

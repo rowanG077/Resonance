@@ -1,5 +1,5 @@
 //! Shared saved strategy choice identities and decoding.
-use anyhow::{Context, Result};
+use crate::prelude::*;
 
 asset_choices! {
     /// Names follow the selectable strategy choices. Their numeric values are only
@@ -84,9 +84,8 @@ pub struct ResolvedChoices {
 
 impl ResolvedChoices {
     pub fn resolve(raw: [u8; 3], defaults: [u8; 3]) -> Result<Self> {
-        requirements!("invalid companion strategy choices" =>
-            !defaults.contains(&0), valid_choices(&defaults), valid_choices(&raw)
-        );
+        (!defaults.contains(&0) && valid_choices(&defaults) && valid_choices(&raw))
+            .require("invalid companion strategy choices")?;
         let [target, techniques, position] =
             std::array::from_fn(|i| if raw[i] == 0 { defaults[i] } else { raw[i] });
         Ok(Self {

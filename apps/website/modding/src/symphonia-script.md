@@ -163,11 +163,11 @@ The entry is optional. `Some(...)` supplies a value and `None` would
 clear it. Inside `Some`, the braces after `Field::EntryTask` construct
 a record with named fields.
 
-- **Module.** Drop the `scripts/` prefix and `.sym` extension from the
-  path, then replace each slash with `::`. This gives `trail_log::journal`.
-- **Task and arguments.** `"arrive"` matches the public task. Its empty
-  parameter list matches `arguments: []`.
-- **When.** `Field::EntryWhen::Arrival` is a named enum choice. Arriving
+- To name the **task**, drop the `scripts/` prefix and `.sym` extension
+  from the path, replace each slash with `::` and append the public task
+  name. This gives `trail_log::journal::arrive`.
+- The **arguments** match the task's empty parameter list with `arguments: []`.
+- The **on** field controls when the task runs. With `Field::EntryWhen::Arrival`, arriving
   from another field runs the task once control becomes available.
   `Field::EntryWhen::Entry` also runs it after restoring a save.
 
@@ -186,8 +186,8 @@ Run these commands from the game directory using the
 ./resonance --no-default-mods --mod workshop/trail-log --save-directory local/modding-player
 ```
 
-The first command runs the asset patch. Look for `"module":"trail_log::journal"`
-and `"task":"arrive"` in the resulting entry. The second starts the game
+The first command runs the asset patch. Look for
+`"task":"trail_log::journal::arrive"` in the resulting entry. The second starts the game
 with separate player data. You can [use an existing save](first-mod.md#use-an-existing-save)
 to reach Ossa Trail. Start at the save circle in field `0349`.
 Make a test save there before walking into `0350`, the area where

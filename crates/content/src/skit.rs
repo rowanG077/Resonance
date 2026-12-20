@@ -1,7 +1,5 @@
 //! Prepared skit availability and notification text, independent of save data.
-use anyhow::Result;
-use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use crate::prelude::*;
 
 pub const TILE_SIZE: u32 = 8;
 pub const MAX_PORTRAITS: usize = 32;
@@ -76,7 +74,7 @@ impl SkitCatalog {
     }
     pub fn portrait(&self, id: u32) -> Option<&document::portraits::Document> {
         self.portrait_scales.get(&id)?;
-        Some(&self.portrait_catalogue.entry(id as usize).ok()?.1)
+        Some(self.portrait_catalogue.entry(id as usize).ok()?.1)
     }
     pub fn native_portrait(&self, selector: u32) -> Result<u32> {
         self.portrait_handle(self.native_portraits.portraits.target(selector)?)
@@ -86,15 +84,15 @@ impl SkitCatalog {
         for (_, definition) in self.definitions.iter() {
             definition.validate()?;
         }
-        requirements! {
-            "unavailable skit replay script" =>
-                self.preview_order
-                    .iter()
-                    .all(|key| self.definitions.get(key).is_ok());
-            "invalid skit media clock" =>
-                self.voices.values().all(|m| m.source.frames > 0
-                    && crate::field_audio::VOICE_RATES.contains(&m.playback_rate));
-        }
-        Ok(())
+        self.preview_order
+            .iter()
+            .all(|key| self.definitions.get(key).is_ok())
+            .require("unavailable skit replay script")?;
+        self.voices
+            .values()
+            .all(|m| {
+                m.source.frames > 0 && crate::field_audio::VOICE_RATES.contains(&m.playback_rate)
+            })
+            .require("invalid skit media clock")
     }
 }

@@ -7,27 +7,26 @@ mod playback;
 use super::{
     Common, ModelAccessory, RenderEffect, RenderModel,
     assets::Loader,
-    preparation::{Artwork, COLETTE_WING_CENTER_RISE, CostumeDetails, PartyArt, attachment},
+    outfit::{CostumeDetails, PartyArt},
+    preparation::Artwork,
     resources::Arte,
 };
 use crate::battle::{
     model::{self, MotionRole},
     party::Character,
 };
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_battle::{
     Actor, ActorId, Collider, Control, EquipmentAttributes, ModelFrame, ModelSample, ModelSampler,
     ParticleFrame, ResourceId, Side, TechniqueTarget, WeaponFrame,
 };
-use resonance_content::battle_effect::document::{COMMON, TECHNIQUES};
-use resonance_content::requirements;
+use resonance_content::battle_effect::document::COMMON;
 use resonance_content::{
-    ANIMATION_HZ, animation::FRAME_HZ, appearance, arte, battle_audio, battle_enemy, characters,
-    costumes, items, library::Library, prepared::Files,
+    ANIMATION_HZ, animation::FRAME_HZ, appearance, arte, battle_enemy, characters, costumes,
+    field_audio, items, library::Cancelled,
 };
-use resonance_events::{EventRuntime, SavedProgress, party::Party};
-use std::sync::Arc;
-use symphonia_constants::{ColetteAngelStage, EquipmentSlot};
+use resonance_events::SavedProgress;
+use symphonia_constants::ColetteAngelStage;
 
 /// The actual equipped costume and items, excluding temporary battle forms,
 /// random costume props and unrelated saved progress.
@@ -39,8 +38,6 @@ pub struct Appearance {
     pub shield: Option<items::Key>,
     role: Option<Character>,
     details: CostumeDetails,
-    eyes: Option<u8>,
-    winged: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -87,15 +84,14 @@ impl Appearance {
             ),
             None => (&empty, 0),
         };
+        let [weapon, shield] = member.carried_items();
         Ok(Self {
             who: who.clone(),
             costume: member.costume.clone(),
-            weapon: member.equipment[EquipmentSlot::Weapon.index()].clone(),
-            shield: member.equipment[EquipmentSlot::Arm.index()].clone(),
+            weapon: weapon.cloned(),
+            shield: shield.cloned(),
             role,
-            details: CostumeDetails::new(role, flags),
-            eyes: role.and_then(|id| appearance::forced_face(id.into(), angel_progress)),
-            winged: role == Some(Character::Colette) && angel_progress > 0,
+            details: CostumeDetails::new(role, flags, angel_progress),
         })
     }
 
@@ -104,7 +100,7 @@ impl Appearance {
     fn for_arte(&self, library: &Library, rule: &arte::Definition) -> Result<Self> {
         let mut actor = self.clone();
         if self.role == Some(Character::Colette) {
-            actor.winged |= rule.casting.effects == arte::CastingEffects::Angel
+            actor.details.winged |= rule.casting.effects == arte::CastingEffects::Angel
                 || rule.learning.minimum_angel_progress > 0;
             let selector = appearance::story_costume(
                 Character::Colette.into(),
@@ -114,8 +110,8 @@ impl Appearance {
             if let Some(outfits) = self.who.bindings::<costumes::Entry>(library)?
                 && let Some(angel) = outfits.find(selector.into())
             {
-                actor.winged |= self.costume == *angel;
-                if actor.winged && outfits.find(0) == Some(&self.costume) {
+                actor.details.winged |= self.costume == *angel;
+                if actor.details.winged && outfits.find(0) == Some(&self.costume) {
                     actor.costume = angel.clone();
                 }
             }
@@ -128,7 +124,7 @@ impl Appearance {
 pub struct Prepared {
     pub models: Vec<RenderModel>,
     pub effects: Vec<RenderEffect>,
-    pub audio: battle_audio::Selection,
+    pub audio: field_audio::Selection,
     pub wings: Option<ModelAccessory>,
     pub files: Arc<Files>,
     pub player: Player,
@@ -146,7 +142,7 @@ impl Prepared {
     pub fn load(
         common: &Common,
         appearance: &Appearance,
-        cancelled: &impl Fn() -> bool,
+        cancelled: Cancelled<'_>,
     ) -> Result<Self> {
         Self::prepare(common, appearance, None, None, cancelled)
     }
@@ -156,7 +152,7 @@ impl Prepared {
         appearance: &Appearance,
         key: &arte::document::Key,
         opponent: Option<&battle_enemy::document::Key>,
-        cancelled: &impl Fn() -> bool,
+        cancelled: Cancelled<'_>,
     ) -> Result<Self> {
         Self::prepare(common, appearance, Some(key), opponent, cancelled)
     }
@@ -166,9 +162,9 @@ impl Prepared {
         appearance: &Appearance,
         arte: Option<&arte::document::Key>,
         opponent: Option<&battle_enemy::document::Key>,
-        cancelled: &impl Fn() -> bool,
+        cancelled: Cancelled<'_>,
     ) -> Result<Self> {
-        ensure!(!cancelled(), "menu preview cancelled");
+        (!cancelled()).require("menu preview cancelled")?;
         let diagnostics = common.files.diagnostics();
         let library = common
             .files
@@ -188,40 +184,30 @@ impl Prepared {
             .map(|rule| appearance.for_arte(library, rule))
             .transpose()?;
         let appearance = performer.as_ref().unwrap_or(appearance);
-        let mut snapshot = library.snapshot_with(&common.files)?;
+        let mut snapshot = library
+            .prepare(diagnostics.clone(), cancelled)
+            .with_common(&common.files)?;
         let member = common.rules.party.member(&appearance.who)?;
         let profile = &member.profile.body;
         let mut load = Loader {
             snapshot: &mut snapshot,
-            diagnostics,
-            cancelled,
             common: Some(common),
         };
-        let (source, cached) = load.body(&appearance.who, &appearance.costume)?;
-        let source = &*source;
+        let body = load.body(&appearance.who, &appearance.costume)?;
+        let source = &body.source;
         let equipment = [&appearance.weapon, &appearance.shield]
             .into_iter()
             .flatten()
             .map(|item| load.equipment(item))
             .collect::<Result<Vec<_>>>()?;
         let opponent = opponent
-            .map(|key| opponent::Input::capture(&mut snapshot, key, diagnostics, cancelled))
+            .map(|key| opponent::Input::capture(&mut snapshot, key))
             .transpose()?;
-        let files = Arc::new(Files::from_snapshot(
-            snapshot,
-            cancelled,
-            diagnostics.clone(),
-        )?);
-        let motions = match &cached {
-            Some(body) => body.motions.as_ref().clone(),
-            None => model::party_motions(&files, source, "missing party body")?,
-        };
+        let files = Arc::new(Files::from_snapshot(snapshot)?);
         let idle = MotionRole::Idle.id();
-        ensure!(
-            motions.contains_key(&idle),
-            "menu member {} has no idle motion",
-            appearance.who
-        );
+        body.motions
+            .contains_key(&idle)
+            .require_with(|| format!("menu member {} has no idle motion", appearance.who))?;
         let mut actor = Actor::new(
             Side::Party,
             Control::Auto,
@@ -232,38 +218,21 @@ impl Prepared {
         let collider = member.body_collider;
         actor.body.collider = Some(Collider::standing(collider.radius, collider.height));
         actor.effect_scale = profile.effect_scale;
-        let art = PartyArt {
-            attachment: member.combat.weapon_attachment,
-            source,
-            profile,
-        };
-        let (mut binding, mut body) = art.body(
-            &files,
-            motions,
-            &actor,
-            model::ModelSetup::new(ResourceId(0), model::idle(idle)),
-        )?;
-        appearance.details.apply(&mut body);
-        let mut output = Artwork::new(&files, &common.effect_models, ResourceId(1));
-        output.models.push(body);
-        binding.forced_eye_frame = appearance.eyes;
-        for (weapon, fitting) in equipment.iter().filter_map(|gear| attachment(gear)) {
-            binding
-                .weapons
-                .extend(art.fit(&mut output, weapon, fitting)?);
-        }
-        ensure!(!cancelled(), "menu preview cancelled");
+        let art = PartyArt::native(member, &body, appearance.details);
+        let mut output = Artwork::new(&files, &common.effect_models, ResourceId(0));
+        let (mut binding, render) = art.body(&files, output.resource(), model::idle(idle))?;
+        output.models.push(render);
+        art.wear(&mut output, &mut binding, equipment.iter().map(Arc::as_ref))?;
+        (!cancelled()).require("menu preview cancelled")?;
         let mut definition = Arc::new(binding);
-        let wings = if appearance.winged && source.wings.is_some() {
-            actor.body.center_offset[1] += COLETTE_WING_CENTER_RISE;
+        let wings = if source.wings.is_some() && art.apply_wings(&mut actor) {
             let bank = common.banks.get(COMMON).context("missing wing effects")?;
             Some(output.wings(source, ActorId::from_index(0)?, bank)?)
         } else {
             None
         };
-        let mut effects = Vec::new();
-        let (timeline, audio) = if let Some(arte) = arte
-            && let Some(action) = action::prepare(
+        let (timeline, effects, audio) = if let Some(arte) = arte
+            && let Some((action, effects, audio)) = action::prepare(
                 common,
                 appearance,
                 arte,
@@ -272,18 +241,12 @@ impl Prepared {
                 &mut definition,
                 &mut output,
             )? {
-            ensure!(!cancelled(), "menu preview cancelled");
-            effects = super::render::selected_effects(
-                &action.resources,
-                action.tints.as_deref(),
-                diagnostics,
-                |_, source| matches!(source.document.as_deref(), Some(COMMON | TECHNIQUES)),
-            )?;
+            (!cancelled()).require("menu preview cancelled")?;
             let target = opponent
                 .map(|input| input.prepare(&mut output, common))
                 .transpose()?;
             actor.equipment.weapon = appearance.weapon.clone();
-            let (timeline, audio) = playback::Timeline::new(
+            let timeline = playback::Timeline::new(
                 common,
                 actor.clone(),
                 definition.clone(),
@@ -292,11 +255,11 @@ impl Prepared {
                 target,
                 cancelled,
             )?;
-            (Some(Box::new(timeline)), audio)
+            (Some(Box::new(timeline)), effects, audio)
         } else {
-            (None, battle_audio::Selection::default())
+            (None, Vec::new(), field_audio::Selection::default())
         };
-        ensure!(!cancelled(), "menu preview cancelled");
+        (!cancelled()).require("menu preview cancelled")?;
         let sampler = ModelSampler::new(definition.clone(), ActorId::from_index(0)?, &actor)?;
         let player = Player {
             actor,
@@ -382,7 +345,7 @@ impl Player {
             MotionRole::Idle.id()
         };
         let duration = self.definition.motions[&clip].duration_frames;
-        requirements!("invalid menu animation duration" => duration.is_finite(), duration > 0.);
+        (duration.is_finite() && duration > 0.).require("invalid menu animation duration")?;
         let rate = FRAME_HZ / ANIMATION_HZ;
         let frame = (f64::from(tick) * f64::from(rate) % f64::from(duration)) as f32;
         let sample = ModelSample {
@@ -416,7 +379,7 @@ mod tests {
     fn costume_identity_tracks_only_visible_story_changes() {
         let flags = BTreeSet::new();
         let hidden = BTreeSet::from([StoryFlag::LloydExsphereUncovered.raw()]);
-        let details = |role, flags| CostumeDetails::new(Some(role), flags);
+        let details = |role, flags| CostumeDetails::new(Some(role), flags, 0);
         assert_ne!(
             details(Character::Lloyd, &flags),
             details(Character::Lloyd, &hidden)
@@ -448,7 +411,7 @@ mod tests {
                 let player = &mut selected.player;
                 // The period shown in the menu must match the first replay.
                 if let Some(period) = player.period() {
-                    let mut heard = battle_audio::Selection::default();
+                    let mut heard = field_audio::Selection::default();
                     let mut visits = 0;
                     let mut visit = |frame: &mut BattleFrame| -> Result<()> {
                         visits += 1;
@@ -457,7 +420,7 @@ mod tests {
                             | Cue::GlobalSound { sound, .. }
                             | Cue::Voice { sound, .. } = cue
                             {
-                                common.audio.collect(&mut heard, &diagnostics, *sound)?;
+                                common.audio.collect(&mut heard, *sound)?;
                             }
                         }
                         Ok(())
@@ -609,9 +572,16 @@ mod tests {
 
         // A warmed body and a multi-layer equipment preload use the same path.
         let item = items::Key::new("items/material-blade")?;
-        common.install_costume(common.prepare_costume(&lloyd, &traveller.costume, &|| false)?);
-        common.install_equipment(common.prepare_equipment(&item, &|| false)?);
-        progress.party.members[index].equipment[EquipmentSlot::Weapon.index()] = Some(item);
+        use super::super::PartyAsset;
+        let _retained = [
+            PartyAsset::Model(traveller.costume.battle_model(&library, &lloyd)?.clone()),
+            PartyAsset::Equipment(item.clone()),
+        ]
+        .into_iter()
+        .map(|key| Ok(key.prepare(&common, &|| false)?.publish()))
+        .collect::<Result<Vec<_>>>()?;
+        progress.party.members[index].equipment
+            [symphonia_constants::EquipmentSlot::Weapon.index()] = Some(item);
         let equipped = Appearance::new(&library, &progress, &lloyd)?;
         assert_ne!(traveller, equipped);
         let mut updated = load(&equipped)?;

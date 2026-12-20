@@ -1,23 +1,19 @@
 use super::*;
+use crate::tests::prelude::*;
 use crate::tests::scenario::commands;
 use crate::{
-    ActionDefinition, ActionKey,
+    ActionDefinition,
     Activity::{Approaching, Escaping, Idle, Jumping, Recovering},
-    Control::{self, Auto, Manual, SemiAuto},
+    Control::{Auto, Manual, SemiAuto},
     ControlInput, ControlMotions, EscapeActorDefinition, EscapeDefinition, MotionBinding,
-    PolicyLimits, PreparedBattle, ResourceId,
+    PolicyLimits, ResourceId,
     companion::tests::inert_decision,
     mobility::Mobility,
     tests::{
-        self, assert_cue,
-        scenario::{
-            Step::{Hold, Pause, Start, Tick, Wait},
-            approach, formation,
-        },
+        self,
+        scenario::{Step::Hold, approach, formation},
     },
 };
-use resonance_content::{observe, scenarios};
-use std::sync::Arc;
 
 const PLAYER: ActorId = ActorId(0);
 const NEAR: ActorId = ActorId(1);
@@ -62,19 +58,18 @@ fn prepared(control: Control, enemies: usize) -> PreparedBattle {
     if control == Auto {
         inert_decision(&mut battle, PLAYER);
     }
-    battle
-        .with_escape(EscapeDefinition {
-            allowed: true,
-            level_difference: 0,
-            magic_mist: false,
-            actors: vec![EscapeActorDefinition {
-                actor: PLAYER,
-                request: None,
-                cancel: None,
-                success: None,
-            }],
-        })
-        .with_arena_boundary()
+    battle.settings.arena_boundary = true;
+    battle.with_escape(EscapeDefinition {
+        allowed: true,
+        level_difference: 0,
+        magic_mist: false,
+        actors: vec![EscapeActorDefinition {
+            actor: PLAYER,
+            request: None,
+            cancel: None,
+            success: None,
+        }],
+    })
 }
 
 fn fixture(control: Control) -> Result<Battle> {
@@ -82,9 +77,8 @@ fn fixture(control: Control) -> Result<Battle> {
 }
 
 fn airborne(battle: &mut Battle, height: f32, movement: Mobility) {
-    battle.actors[0].position[1] = height;
-    battle.actors[0].movement.vertical = -2.;
-    battle.set_task(0, ActorTask::Mobility(movement));
+    battle.actors[0].set_vertical_motion(height, -2.);
+    battle.set_task(crate::ActorId(0), ActorTask::Mobility(movement));
 }
 
 fn depart(battle: &mut Battle, forced: bool) -> Result<()> {
@@ -119,12 +113,12 @@ commands! {
             for (mode, forced) in [(Manual, false), (Auto, true)] {
                 let mut b = fixture(mode)?;
                 if forced {
-                    b.enter_stun(PLAYER, &mut vec![]);
-                    b.prepared.escape = None;
+                    b.enter_stun(PLAYER);
+                    b.rules_mut().escape = None;
                     b.actors[PLAYER].time_stop = 30;
                     b.timed_hold = Some(crate::overlimit::Hold { remaining: 30, actor: Some(NEAR) });
                 } else {
-                    b.enter_player_guard(0);
+                    b.enter_player_guard(crate::ActorId(0));
                 }
                 depart(&mut b, forced)?;
                 let initial = b.actors[PLAYER].position;
@@ -148,8 +142,8 @@ commands! {
 
 fn paid_attack(chain_at: Option<u16>) -> Result<(Battle, crate::ActionId, u16)> {
     let mut battle = fixture(Manual)?;
-    let attack = Arc::make_mut(&mut battle.prepared.actions.entries[0]);
-    attack.tp_cost = 5;
+    let attack = &mut battle.rules_mut().actions.entries[0];
+    attack.set_cost(5);
     tests::attack_mut(attack).chain_at = chain_at;
     let action = battle.play(Start(0, 0, 1))?.first_start(PLAYER);
     let tp = battle.actors[0].tp;
@@ -192,209 +186,173 @@ scenarios! {
     }
 }
 
-commands! {
-    ordinary_departure_finishes_the_current_jump_and_accepts_raw_double_jump(
-        b[PLAYER] = fixture(Manual)?
-    ) {
-        {
-            b.actors[PLAYER].equipment.control_ex.double_jump = true;
-            airborne(b, 50., Jump);
-            let mut combat = b.clone();
-            depart(b, false)?;
-            let mut input = ControlInput::neutral(PLAYER);
-            input.vertical_pressed = 1;
-            input.stick[1] = 127;
-            combat.step(input.into())?;
-        } input [a] => [
-            b.activity(PLAYER) => Jumping, a.position[1] > 50., a.movement.vertical > 0.,
-            a.control_ex_state.double_jump_used,
-        ];
-        {
-            for tick in 0..64 {
-                b.step(input.into())?;
-                combat.step(input.into())?;
-                observe!(format_args!("tick {tick}");
-                    b.actors[PLAYER].position[1] => combat.actors[PLAYER].position[1];
-                    b.activity(PLAYER) => combat.activity(PLAYER);
+/// A departure must keep running the combat version of a jump until the
+/// first escape stride. Replay each input against the same starting battle.
+struct JumpReplay {
+    combat: Battle,
+    leaving: Battle,
+}
+
+impl JumpReplay {
+    fn new(mut combat: Battle, height: f32, movement: Mobility) -> Result<Self> {
+        airborne(&mut combat, height, movement);
+        let mut leaving = combat.clone();
+        depart(&mut leaving, false)?;
+        Ok(Self { combat, leaving })
+    }
+
+    fn step(&mut self, input: ControlInput) -> Result<crate::BattleFrame> {
+        let normal = self.combat.step(input.into())?;
+        let frame = self.leaving.step(input.into())?;
+        assert_eq!(frame.cues, normal.cues, "jump input {input:?}");
+        if self.leaving.activity(PLAYER) != Escaping {
+            observe!(format_args!("jump update {}", frame.update);
+                frame.actions => normal.actions;
+                frame.target_selector => normal.target_selector;
+                self.leaving.target(PLAYER) => self.combat.target(PLAYER);
+                self.leaving.activity(PLAYER) => self.combat.activity(PLAYER);
+                self.leaving.actors[PLAYER].position => self.combat.actors[PLAYER].position;
+                self.leaving.actors[PLAYER].target_settle_remaining =>
+                    self.combat.actors[PLAYER].target_settle_remaining;
+            );
+            for action in frame.started_actions(PLAYER) {
+                assert_eq!(
+                    self.leaving.sequence(&action).unwrap().target,
+                    self.combat.sequence(&action).unwrap().target,
                 );
             }
-        } => [b.activity(PLAYER) => Idle];
-        Tick [a] => [b.activity(PLAYER) => Escaping, a.position[1] => 0.];
+        }
+        Ok(frame)
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum JumpCase {
-    Swing,
-    Cycle { attack: u32, release: u32 },
-    Departure { selected: bool },
-}
-
-/// Issue the same input in combat and ordinary escape. Until running begins,
-/// every attack cue, active action and position must match on the two clocks.
-fn compare_jump(mut combat: Battle, case: JumpCase) -> Result<()> {
-    use JumpCase::*;
-    let mut escaping = combat.clone();
-    depart(&mut escaping, false)?;
-    if let Departure { selected } = case {
-        for b in [&mut combat, &mut escaping] {
-            b.idle()?;
-            let mut input = ControlInput::neutral(PLAYER);
-            input.attack.pressed = selected;
-            b.step(input.into())?;
-            assert_eq!(b.actors[1].availability, crate::ActorAvailability::Absent);
-            assert_eq!(b.actors[1].hp, b.actors[1].equipment.max_hp);
-            assert_eq!(
-                b.target(PLAYER),
-                Some(NEAR),
-                "the next actor visit must refresh this stale target"
-            );
-            if selected {
-                assert!(b.jump_approach(0));
-            }
-        }
+#[test]
+fn ordinary_departure_finishes_the_current_jump_and_accepts_raw_double_jump() -> Result<()> {
+    let mut battle = fixture(Manual)?;
+    battle.actors[PLAYER].equip_ex([Ex::DoubleJump]);
+    let mut replay = JumpReplay::new(battle, 50., Jump)?;
+    let mut input = ControlInput::neutral(PLAYER);
+    input.vertical_pressed = 1;
+    input.stick[1] = 127;
+    replay.step(input)?;
+    let actor = &replay.leaving.actors[PLAYER];
+    observe!("raw double jump";
+        replay.leaving.activity(PLAYER) => Jumping;
+        actor.position[1] > 50.;
+        actor.movement.vertical > 0.;
+        actor.control_ex_state.double_jump_used;
+    );
+    for _ in 0..64 {
+        replay.step(input)?;
     }
-    let mut started = None;
-    let mut completed = false;
-    let mut recovered = false;
-    let swing = matches!(case, Swing);
-    for tick in 0..if swing { 96 } else { 8 } {
-        let mut input = ControlInput::neutral(PLAYER);
-        input.attack.pressed = match case {
-            Swing => tick == 0,
-            Cycle { attack, release } => {
-                input.target.pressed = tick == 0;
-                input.target.held = tick < release;
-                input.target.released = tick == release;
-                tick == attack
-            }
-            Departure { selected } => !selected && tick == 0,
-        };
-        let height = combat.actors[0].position[1];
-        let normal = combat.step(input.into())?;
-        let frame = escaping.step(input.into())?;
-        let action_event = |cue: &&Cue| matches!(cue, Cue::Started { .. } | Cue::Completed { .. });
-        assert!(
-            normal
-                .cues
-                .iter()
-                .filter(action_event)
-                .eq(frame.cues.iter().filter(action_event)),
-            "{case:?} frame {tick}: {:?} / {:?}",
-            normal.cues,
-            frame.cues
-        );
-        let action = frame.started_actions(PLAYER).next();
-        let activity = escaping.activity(PLAYER);
-        match case {
-            Swing => {
-                if tick == 0 {
-                    assert_eq!(activity, Approaching);
-                }
-                if action.is_some() {
-                    assert_eq!(tick, 1, "the swing starts on the visit after jump input");
-                    assert_eq!(combat.actors[0].position[1], height);
-                    assert!(started.is_none(), "jump command unexpectedly chained");
-                }
-                started = action.or(started);
-                completed |=
-                    started.is_some_and(|action| frame.cues.contains(&Cue::Completed { action }));
-                recovered |= activity == Recovering;
-                if activity == Escaping {
-                    assert!(started.is_some() && completed && recovered);
-                    return Ok(());
-                }
-                assert_eq!(activity, combat.activity(PLAYER));
-            }
-            Cycle { release, .. } => {
-                assert!(normal.target_selector.is_none() && frame.target_selector.is_none());
-                assert_eq!(escaping.target(PLAYER), combat.target(PLAYER));
-                if tick == release {
-                    let changed = Cue::TargetChanged {
-                        actor: PLAYER,
-                        target: FAR,
-                    };
-                    assert!(normal.cues.contains(&changed) && frame.cues.contains(&changed));
-                    assert_eq!(escaping.target(PLAYER), Some(FAR));
-                    let settle = escaping.runtime[0].target_settle_remaining;
-                    observe!(settle => combat.runtime[0].target_settle_remaining, settle > 0);
-                }
-                if let Some(action) = action {
-                    let target = if tick < release { NEAR } else { FAR };
-                    assert_eq!(combat.sequence(&action).unwrap().target, target);
-                    assert_eq!(escaping.sequence(&action).unwrap().target, target);
-                    started = Some(action);
-                }
-            }
-            Departure { .. } => {
-                for (b, f) in [(&combat, &normal), (&escaping, &frame)] {
-                    assert_eq!(b.target(PLAYER), Some(FAR));
-                    assert_cue!(not f.cues, Cue::Rejected { actor: PLAYER, .. });
-                }
-                if let Some(action) = action {
-                    assert_eq!(escaping.sequence(&action).unwrap().target, FAR);
-                    started = Some(action);
-                }
-            }
-        }
-        assert_eq!(frame.actions, normal.actions, "{case:?} frame {tick}");
-        assert_eq!(
-            escaping.actors[0].position, combat.actors[0].position,
-            "{case:?} frame {tick}"
-        );
-    }
-    assert!(!swing, "jump command never completed departure handoff");
-    assert!(started.is_some(), "{case:?} never started a jump attack");
+    let b = &mut replay.leaving;
+    assert_eq!(b.activity(PLAYER), Idle);
+    b.idle()?;
+    observe!(b.activity(PLAYER) => Escaping, b.actors[PLAYER].position[1] => 0.);
     Ok(())
 }
 
 #[test]
 fn escape_jump_attack_keeps_combat_admission_and_recovery_timing() -> Result<()> {
     for mode in [Manual, SemiAuto] {
-        for breakfall in [false, true] {
+        for movement in [Jump, Breakfall] {
             let mut battle = fixture(mode)?;
-            battle.actors[0].equipment.control_ex.rebound = breakfall;
-            airborne(&mut battle, 100., if breakfall { Breakfall } else { Jump });
-            compare_jump(battle, JumpCase::Swing)?;
+            battle.actors[PLAYER]
+                .equipment
+                .ex
+                .set(Ex::Rebound, movement == Breakfall);
+            let mut replay = JumpReplay::new(battle, 100., movement)?;
+            let mut input = ControlInput::neutral(PLAYER);
+            input.attack.pressed = true;
+            replay.step(input)?;
+            assert_eq!(replay.leaving.activity(PLAYER), Approaching);
+            let height = replay.combat.actors[PLAYER].position[1];
+            input.attack.pressed = false;
+            let action = replay.step(input)?.first_start(PLAYER);
+            assert_eq!(replay.combat.actors[PLAYER].position[1], height);
+            let mut completed = false;
+            let mut recovered = false;
+            for _ in 2..96 {
+                completed |= completes(&replay.step(input)?, action);
+                match replay.leaving.activity(PLAYER) {
+                    Escaping => break,
+                    Recovering => recovered = true,
+                    _ => {}
+                }
+            }
+            observe!(format_args!("{mode:?} after {movement:?}");
+                completed; recovered; replay.leaving.activity(PLAYER) => Escaping;
+            );
         }
     }
     Ok(())
 }
 
 #[test]
-fn escape_jump_target_release_and_attack_keep_combat_target_and_timing() -> Result<()> {
-    for (attack, release) in [(1, 1), (0, 1), (0, 4)] {
+fn escape_jump_retargets_when_cycling_or_when_a_living_enemy_leaves() -> Result<()> {
+    // Attack on, before or after a target change. In the last two rows the
+    // old target actually departs on the second airborne visit.
+    for (attack, release) in [
+        (1, Some(1)),
+        (0, Some(1)),
+        (0, Some(4)),
+        (1, None),
+        (2, None),
+    ] {
         for mode in [Manual, SemiAuto] {
-            let mut battle = prepared(mode, 2).finish()?;
-            airborne(&mut battle, 200., Jump);
+            let mut setup = prepared(mode, 2);
+            let battle = if release.is_some() {
+                setup.finish()?
+            } else {
+                let key = setup.bind_action(NEAR, ActionDefinition::LeaveArena);
+                let actor = &mut setup.actors[NEAR];
+                actor.position = [899.5, 0., 0.];
+                actor.hp = actor.equipment.max_hp;
+                let mut battle = setup.finish()?;
+                battle.actors[PLAYER].set_target(NEAR);
+                battle.start_admitted_action(NEAR.request(key, PLAYER))?;
+                battle
+            };
             assert_eq!(battle.target(PLAYER), Some(NEAR));
-            compare_jump(battle, JumpCase::Cycle { attack, release })?;
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn escape_jump_refreshes_target_after_a_living_enemy_leaves_the_arena() -> Result<()> {
-    for selected in [false, true] {
-        for mode in [Manual, SemiAuto] {
-            let mut prepared = prepared(mode, 2);
-            let departure = prepared.resources.actions.insert(ActionDefinition {
-                normal: None,
-                execution: crate::ActionExecution::LeaveArena,
-                tp_cost: 0,
-            });
-            let row = tests::enemy_choice(departure);
-            prepared.resources.actor_setup[1].enemy_decision =
-                Some(tests::enemy_decision(vec![row]));
-            let actor = &mut prepared.actors[1];
-            actor.position = [899.5, 0., 0.];
-            actor.hp = actor.equipment.max_hp;
-            let mut battle = prepared.finish()?;
-            battle.runtime[0].set_target(NEAR);
-            airborne(&mut battle, 200., Jump);
-            battle.start_admitted_action(NEAR.request(departure, PLAYER), &mut vec![])?;
-            compare_jump(battle, JumpCase::Departure { selected })?;
+            let mut replay = JumpReplay::new(battle, 200., Jump)?;
+            let mut started = false;
+            let changed_at = release.unwrap_or(2);
+            for tick in 0..if release.is_some() { 8 } else { 10 } {
+                let mut input = ControlInput::neutral(PLAYER);
+                input.attack.pressed = tick == attack;
+                if let Some(release) = release {
+                    input.target.pressed = tick == 0;
+                    input.target.held = tick < release;
+                    input.target.released = tick == release;
+                }
+                let frame = replay.step(input)?;
+                let b = &replay.leaving;
+                let target = if tick < changed_at { NEAR } else { FAR };
+                assert_eq!(b.target(PLAYER), Some(target));
+                if release.is_some() {
+                    assert!(frame.target_selector.is_none());
+                    if tick == changed_at {
+                        assert!(frame.cues.contains(&Cue::TargetChanged {
+                            actor: PLAYER,
+                            target: FAR
+                        }));
+                        assert!(b.actors[PLAYER].target_settle_remaining > 0);
+                    }
+                } else if tick == 1 {
+                    let departed = &b.actors[NEAR];
+                    observe!("stale target";
+                        departed.availability => crate::ActorAvailability::Absent;
+                        departed.hp => departed.equipment.max_hp;
+                        attack == 1 => b.jump_approach(PLAYER);
+                    );
+                }
+                assert_cue!(not frame.cues, Cue::Rejected { actor: PLAYER, .. });
+                for action in frame.started_actions(PLAYER) {
+                    assert_eq!(b.sequence(&action).unwrap().target, target);
+                    started = true;
+                }
+            }
+            assert!(started, "{mode:?} attack {attack} release {release:?}");
         }
     }
     Ok(())
@@ -409,7 +367,7 @@ scenarios! {
             row.capabilities.target = crate::TechniqueTarget::Enemy;
             p.resources.actor_setup[PLAYER].techniques = vec![row];
             let mut b = p.finish()?;
-            b.runtime[PLAYER].set_target(NEAR);
+            b.actors[PLAYER].set_target(NEAR);
             airborne(&mut b, 200., Jump);
         } => [b.queue_technique(PLAYER, action)?];
         { b.idle()?; } => [b.activity(PLAYER) => Approaching];
@@ -419,7 +377,7 @@ scenarios! {
             b.play(Wait(4))?;
         } => [
             b.target(PLAYER) => Some(FAR),
-            b.sequences().any(|(_, s)| s.action == action && s.target == FAR),
+            b.sequences().any(|s| s.action == action && s.target == FAR),
         ];
     }
     departure_works_with_unavailable_run_feedback(
@@ -430,7 +388,7 @@ scenarios! {
             let mut b = p.finish()?;
             b.set_diagnostics(resonance_content::diagnostics::Diagnostics::new(false));
             if binding {
-                b.prepared.control_mut(0).motions.as_mut().unwrap().run.clip = 255;
+                b.rules_mut().control_mut(0).motions.as_mut().unwrap().run.clip = 255;
             }
             depart(&mut b, false)?;
             b.idle()?;
@@ -455,10 +413,9 @@ fn escape_raw_attack_does_not_start_ground_nonjump_or_forced_work() -> Result<()
     ] {
         let mut battle = fixture(Manual)?;
         let grounded = matches!(task, ActorTask::None);
-        battle.set_task(0, task);
+        battle.set_task(crate::ActorId(0), task);
         if !grounded {
-            battle.actors[0].position[1] = 100.;
-            battle.actors[0].movement.vertical = -2.;
+            battle.actors[0].set_vertical_motion(100., -2.);
         }
         depart(&mut battle, forced)?;
         for tick in 0..8 {
@@ -499,7 +456,7 @@ fn pending_departure(mut battle: Battle, actor: ActorId) -> Result<()> {
     } else {
         (PLAYER, 200., 0, 2., Idle)
     };
-    Arc::make_mut(&mut battle.prepared.actions.entries[0]).tp_cost = 5;
+    battle.rules_mut().actions.entries[0].set_cost(5);
     let request = actor.request(ActionKey(0), target);
     let mut path = approach([0., range]);
     path.motion = Some(motion(clip));
@@ -551,9 +508,9 @@ fn enemy_fixture() -> Result<Battle> {
 scenarios! {
     escape_finishes_the_enemys_current_attack_without_followup_decisions(b = enemy_fixture()?) {
         {
-            let action = Arc::make_mut(&mut b.prepared.actions.entries[0]);
+            let action = &mut b.rules_mut().actions.entries[0];
             tests::attack_mut(action).chain_at = Some(3);
-            let choices = &mut b.prepared.enemy_mut(1).choices;
+            let choices = &mut b.rules_mut().enemy_mut(1).choices;
             choices[0].chain_group = 1;
             choices[0].followup_chance = 100;
             let mut followup = choices[0].clone();

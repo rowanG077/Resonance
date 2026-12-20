@@ -1,5 +1,6 @@
 //! The frozen scene is captured before menu overlays. Read it back only when
 //! the player commits a save, then resize and encode on the save worker.
+use crate::prelude::*;
 use anyhow::Result;
 use base64::prelude::*;
 use bevy::{
@@ -10,12 +11,7 @@ use bevy::{
     },
 };
 use image::{DynamicImage, ImageDecoder, ImageEncoder, codecs::png, imageops::FilterType};
-use resonance_content::requirements;
-use std::{
-    io::Cursor,
-    sync::{Arc, mpsc},
-    time::Duration,
-};
+use std::{io::Cursor, sync::mpsc};
 
 pub(crate) const SIZE: [u32; 2] = [512, 288];
 
@@ -51,7 +47,7 @@ impl Capture {
 fn encode(mut pixels: Vec<u8>, size: UVec2) -> Result<Vec<u8>> {
     let row = size.x as usize * 4;
     let stride = RenderDevice::align_copy_bytes_per_row(row);
-    requirements!("invalid scene capture" => pixels.len() == stride * size.y as usize);
+    (pixels.len() == stride * size.y as usize).require("invalid scene capture")?;
     // GPU readback pads each BGRA row to a multiple of 256 bytes.
     if stride != row {
         for y in 1..size.y as usize {
@@ -91,9 +87,8 @@ fn decoder(bytes: &[u8]) -> Result<png::PngDecoder<Cursor<&[u8]>>> {
     limits.max_image_height = Some(SIZE[1]);
     limits.max_alloc = Some(2 * 1024 * 1024);
     let decoder = png::PngDecoder::with_limits(Cursor::new(bytes), limits)?;
-    requirements!("unexpected screenshot format" =>
-        decoder.dimensions() == SIZE.into(), decoder.color_type() == image::ColorType::Rgb8
-    );
+    (decoder.dimensions() == SIZE.into() && decoder.color_type() == image::ColorType::Rgb8)
+        .require("unexpected screenshot format")?;
     Ok(decoder)
 }
 

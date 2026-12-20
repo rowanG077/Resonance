@@ -1,4 +1,9 @@
 //! Optional scene resources. None of these participate in battle admission or gameplay.
+mod player;
+pub use player::Player;
+#[cfg(test)]
+mod tests;
+
 use super::{model::ModelSource, voice::Resolver};
 use resonance_battle::{
     ActionKey, Activity, ActorId, BattleFrame, CastPhase, Cue, EffectAppearance, EffectFollow,
@@ -271,9 +276,13 @@ impl Feedback {
 
     /// Resolve common artwork by bank and member. Active equipment can
     /// change contact elements, so admit every neutral and elemental program.
-    pub(super) fn prepare(bank: &mut super::EffectResource, tints: Option<Arc<Tints>>) -> Self {
+    pub(super) fn prepare(
+        banks: &mut super::EffectBanks,
+        common: resonance_battle::ResourceId,
+        tints: Option<Arc<Tints>>,
+    ) -> anyhow::Result<Self> {
         use CommonEffect::*;
-        let members = &mut bank.members;
+        let mut members = Vec::new();
         members.extend(
             [
                 ItemUse,
@@ -314,13 +323,14 @@ impl Feedback {
                     .map(u16::from),
             );
         }
-        members.sort_unstable();
-        members.dedup();
-        Self {
-            common: Some(bank.resource),
+        for member in members {
+            banks.effect_member(common, member)?;
+        }
+        Ok(Self {
+            common: Some(common),
             tints,
             ..Default::default()
-        }
+        })
     }
 
     pub fn effect(&self, effect: CommonEffect) -> Option<EffectAppearance> {

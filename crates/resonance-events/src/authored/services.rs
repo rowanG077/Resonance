@@ -28,7 +28,7 @@ impl NativeHost<'_> {
 }
 
 fn membership(status: NativeResult) -> Reply {
-    let NativeResult::Continue(Some(code)) = status else {
+    let NativeResult::Continue(Some(NativeValue::Scalar(code))) = status else {
         return Err("missing party status".into());
     };
     answer(code == 0)
@@ -51,13 +51,13 @@ field_api! {
         name: "game::text::Character", kind: TextReferenceKind::Character,
     } => |h, a, _| {
         h.text_reference(TextReferenceKind::Character, &a[0])?;
-        Ok(NativeResult::Resource(a[0].clone()))
+        Ok(NativeResult::value(a[0].clone()))
     };
     text::item(item: ITEM) -> Type::TextReference {
         name: "game::text::Item", kind: TextReferenceKind::Item,
     } => |h, a, _| {
         h.text_reference(TextReferenceKind::Item, &a[0])?;
-        Ok(NativeResult::Resource(a[0].clone()))
+        Ok(NativeResult::value(a[0].clone()))
     };
 
     #[suspends]
@@ -84,14 +84,14 @@ field_api! {
     party::formation() -> TEAM => |h, _, _| {
         let mut slots = Vec::with_capacity(MAX_FORMATION_SIZE * 2);
         for character in &h.active_party()?.formation {
-            slots.extend([1.into(), ResourceLibrary::asset(character)]);
+            slots.extend([1.into(), character.script_value()]);
         }
         slots.resize(MAX_FORMATION_SIZE * 2, 0.into());
-        Ok(NativeResult::TypedValues(slots))
+        Ok(NativeResult::Values(slots))
     };
     party::formation_at(slot: I32) -> CHARACTER => |h, a, _| {
         let member = h.active_party()?.formation.get(a[0].as_scalar()? as usize).ok_or("invalid formation slot")?;
-        Ok(NativeResult::Resource(ResourceLibrary::asset(member)))
+        Ok(NativeResult::value(member.script_value()))
     };
     party::add_member(character: CHARACTER) -> Bool => |h, a, m| {
         membership(h.scenario(NativeCall::AddPartyMember, a, m)?)
@@ -104,7 +104,7 @@ field_api! {
     };
     party::leader() -> CHARACTER => |h, _, _| {
         let leader = h.active_party()?.field_leader.as_ref().ok_or("no field leader")?;
-        Ok(NativeResult::Resource(ResourceLibrary::asset(leader)))
+        Ok(NativeResult::value(leader.script_value()))
     };
     party::set_leader(character: CHARACTER) -> Bool => |h, a, _| {
         let key = h.character(&a[0])?;

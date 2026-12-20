@@ -10,8 +10,8 @@ fn fixture(story: i32) -> Result<Scenario> {
         let arte: ArteKey = native_key(&installed.source.session, id)?;
         member.level = level;
         member.set_active_shortcuts([Some(arte.clone()), None, None, None]);
-        member.unison_arte = Some(arte.clone());
-        member.technique_uses.insert(arte, uses);
+        member.training.unison_arte = Some(arte.clone());
+        member.training.technique_uses.insert(arte, uses);
     }
     installed.start()
 }
@@ -33,19 +33,8 @@ fn close(f: &mut Scenario) -> Result<()> {
 
 fn unprepared_fixture() -> Result<Scenario> {
     let mut native = Native::new(&[1])?;
-    let member = &mut native.party.members[0];
-    native.menus.unison_members.insert(member.character.clone());
-    for id in [1, 2] {
-        let arte = native_key::<ArteEntry>(native_session(), id)?;
-        native
-            .menus
-            .techniques
-            .get_mut(&arte)
-            .unwrap()
-            .unison_usable = true;
-        member.techniques.insert(arte);
-    }
-    member.unison_arte = Some(native_key(native_session(), 1)?);
+    native.unison(0, &[1, 2])?;
+    native.party.members[0].training.unison_arte = Some(native_key(native_session(), 1)?);
     native.stage(|_, setup| setup.story = UNLOCK_STORY as u32)
 }
 
@@ -54,7 +43,7 @@ resonance_content::scenarios! {
 
     unprepared_arte_keeps_the_unison_list_open_and_loadout_unchanged {
         f.open(Page::Unison, 0)?;
-        assert!(f.candidate.editor_frame().unwrap().managed);
+        assert!(f.live().editor_frame().unwrap().managed);
         let saved = f.party_value()?;
         f.edit(Confirm)?;
         assert_eq!(f.ui_value("menu::unison_state::listing"), 1);
@@ -78,16 +67,16 @@ resonance_content::scenarios! {
             "page::paint();",
             "if unison::choices(0, 0).assigned == - 1 { unison::assign(0, Clear); } page::paint();",
         )?;
-        f.candidate.set_menu_scripts(Arc::new(catalog));
+        f.lifecycle.live_mut().set_menu_scripts(Arc::new(catalog));
         f.open(Page::Unison, 0)?;
-        let assigned = f.candidate.party.members[0].unison_arte.clone();
+        let assigned = f.live().party.members[0].training.unison_arte.clone();
         assert!(assigned.is_some());
         let result = f.edit(Alternate);
         let error = result.err().context("projection mutation was accepted")?;
         assert!(format!("{error:#}").contains("page mutation outside an admitted input update"));
-        assert!(f.candidate.editor_frame().is_none());
+        assert!(f.live().editor_frame().is_none());
         for party in [f.draft(), f.party()] {
-            assert_eq!(party.members[0].unison_arte, assigned);
+            assert_eq!(party.members[0].training.unison_arte, assigned);
         }
     }
 }
@@ -104,18 +93,18 @@ resonance_content::scenarios! { "requires prepared opening battle and menus; no 
 
         let mut f = fixture(UNLOCK_STORY)?;
         f.enter()?;
-        f.candidate.party.members[2].hp = 1;
+        f.lifecycle.live_mut().party.members[2].hp = 1;
         let mut ui = crate::menu::script::UiState::default();
         ui.retain("menu::unison_state::slot", 1);
-        f.candidate.begin_editor(Page::Unison, &f.battle, ui)?;
+        f.lifecycle.live_mut().begin_editor(Page::Unison, &f.battle, ui)?;
         assert_eq!(f.ui_value("menu::unison_state::slot"), 1);
-        assert_ne!(f.candidate.party.members[2].hp, 1);
+        assert_ne!(f.live().party.members[2].hp, 1);
     }
 
     empty_unison_choices_are_disabled_and_cancel_keeps_battle_running {
         let mut installed = Installed::new(&[1], 2, &[])?;
         installed.source.story = UNLOCK_STORY;
-        installed.party.members[0].techniques.clear();
+        installed.party.members[0].training.techniques.clear();
         installed.party.members[0].set_active_shortcuts(std::array::from_fn(|_| None));
         let mut f = installed.enter()?;
         f.open_command(Command::Unison)?;
@@ -132,8 +121,8 @@ resonance_content::scenarios! { "requires prepared opening battle and menus; no 
         for casting in [false, true] {
             let mut f = fixture(UNLOCK_STORY)?;
             f.enter()?;
-            let fire_ball: ArteKey = native_key(&f.candidate.session, 66)?;
-            let prepared_fire_ball = f.candidate.technique_handle(&fire_ball)?;
+            let fire_ball: ArteKey = native_key(&f.live().session, 66)?;
+            let prepared_fire_ball = f.live().technique_handle(&fire_ball)?;
             let actor = f.reserve_item(casting)?;
             let shortcuts = [Some(fire_ball.clone()), None, None, None];
             f.open_command(Command::Unison)?;
@@ -141,13 +130,13 @@ resonance_content::scenarios! { "requires prepared opening battle and menus; no 
             preserves!({
                 trace! {
                     f.shared(Some(Alternate)) => {
-                        f.candidate.party.members[2].unison_arte => None,
-                        f.candidate.party.members[2].active_shortcuts() => shortcuts,
+                        f.live().party.members[2].training.unison_arte => None,
+                        f.live().party.members[2].active_shortcuts() => shortcuts,
                         f.battle.unison_arte(actor) => None,
                     }
                     assign(&mut f) => {
-                        f.candidate.party.members[2].unison_arte => Some(fire_ball.clone()),
-                        f.candidate.party.members[2].active_shortcuts() => shortcuts,
+                        f.live().party.members[2].training.unison_arte => Some(fire_ball.clone()),
+                        f.live().party.members[2].active_shortcuts() => shortcuts,
                         f.battle.unison_arte(actor) => Some(prepared_fire_ball),
                         f.field.members[2].active_shortcuts() => shortcuts,
                     }
@@ -156,8 +145,8 @@ resonance_content::scenarios! { "requires prepared opening battle and menus; no 
             close(&mut f)?;
             f.command(Input::cancel())?;
             f.check_release(actor)?;
-            let reloaded = f.candidate.escape_save(&mut f.battle)?;
-            assert_eq!(reloaded.members[2].unison_arte, Some(fire_ball.clone()));
+            let reloaded = f.escape_save()?;
+            assert_eq!(reloaded.members[2].training.unison_arte, Some(fire_ball.clone()));
             assert_eq!(reloaded.members[2].active_shortcuts(), shortcuts);
         }
     }
@@ -165,14 +154,14 @@ resonance_content::scenarios! { "requires prepared opening battle and menus; no 
     a_solo_character_can_save_a_loadout_for_a_later_full_party {
         let mut installed = Installed::new(&[1], 2, &[(1, 1)])?;
         installed.source.story = UNLOCK_STORY;
-        installed.party.members[0].unison_arte = None;
+        installed.party.members[0].training.unison_arte = None;
         let mut f = installed.enter()?;
         f.open_command(Command::Unison)?;
         assign(&mut f)?;
-        let first = Some(native_key::<ArteEntry>(&f.candidate.session, 1)?);
+        let first = Some(native_key::<ArteEntry>(&f.live().session, 1)?);
         let snapshot = f.snapshot()?;
-        assert_eq!(f.candidate.party.members[0].unison_arte, first);
-        assert_eq!(snapshot.members[0].unison_arte, first);
+        assert_eq!(f.live().party.members[0].training.unison_arte, first);
+        assert_eq!(snapshot.members[0].training.unison_arte, first);
         close(&mut f)?;
     }
 }

@@ -1,12 +1,8 @@
+use crate::ActorAvailability;
 #[cfg(test)]
 use crate::TechniqueId;
-use crate::{Actor, ActorAvailability, ActorId, Side};
-use anyhow::{Context, Result, ensure};
-use resonance_content::requirements;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use crate::prelude::*;
+use resonance_content::diagnostics::Diagnostics;
 
 pub use resonance_content::battle_voice::Sound;
 
@@ -14,8 +10,8 @@ pub(crate) const ENTRY_PAN_UPDATES: u8 = 59;
 pub(crate) const ENTRY_RESUME_UPDATE: u8 = ENTRY_PAN_UPDATES + 1;
 
 #[derive(Debug, Clone)]
-pub enum ActionExecution {
-    Attack(crate::PreparedAttack),
+pub enum ActionDefinition {
+    Attack(Arc<crate::PreparedAttack>),
     Casting(Arc<crate::CastingDefinition>),
     /// A living enemy walks out of the encounter without awarding defeat rewards.
     LeaveArena,
@@ -44,17 +40,17 @@ impl std::fmt::Display for ActionKey {
 
 #[derive(Debug, Default, Clone)]
 pub struct ActionDefinitions {
-    pub(crate) entries: Vec<Arc<ActionDefinition>>,
+    pub(crate) entries: Vec<ActionDefinition>,
 }
 
 impl ActionDefinitions {
     pub fn insert(&mut self, definition: ActionDefinition) -> ActionKey {
         let key = ActionKey(self.entries.len());
-        self.entries.push(Arc::new(definition));
+        self.entries.push(definition);
         key
     }
 
-    pub fn get(&self, key: ActionKey) -> Option<&Arc<ActionDefinition>> {
+    pub fn get(&self, key: ActionKey) -> Option<&ActionDefinition> {
         self.entries.get(key.0)
     }
 }
@@ -62,32 +58,26 @@ impl ActionDefinitions {
 impl From<Vec<ActionDefinition>> for ActionDefinitions {
     fn from(definitions: Vec<ActionDefinition>) -> Self {
         Self {
-            entries: definitions.into_iter().map(Arc::new).collect(),
+            entries: definitions,
         }
     }
 }
 
 impl std::ops::Index<ActionKey> for ActionDefinitions {
-    type Output = Arc<ActionDefinition>;
+    type Output = ActionDefinition;
     fn index(&self, key: ActionKey) -> &Self::Output {
         &self.entries[key.0]
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct ActionDefinition {
-    pub normal: Option<crate::NormalAttack>,
-    pub execution: ActionExecution,
-    pub tp_cost: u16,
-}
-
 impl ActionDefinition {
     pub fn attack(attack: crate::PreparedAttack, tp_cost: u16) -> Self {
-        Self {
-            normal: None,
-            execution: ActionExecution::Attack(attack),
-            tp_cost,
-        }
+        Self::Attack(attack.priced(tp_cost))
+    }
+
+    pub fn casting(mut cast: crate::CastingDefinition, tp_cost: u16) -> Self {
+        cast.tp_cost = tp_cost;
+        Self::Casting(Arc::new(cast))
     }
 
     pub fn normal(
@@ -96,9 +86,22 @@ impl ActionDefinition {
         rule: &resonance_content::battle_rules::Normal,
     ) -> Self {
         attack.chain_retry_at = rule.chain_retry_at;
-        Self {
-            normal: Some(role),
-            ..Self::attack(attack, 0)
+        attack.normal = Some(role);
+        Self::attack(attack, 0)
+    }
+
+    pub fn cost(&self) -> u16 {
+        match self {
+            Self::Attack(attack) => attack.tp_cost,
+            Self::Casting(cast) => cast.tp_cost,
+            Self::LeaveArena => 0,
+        }
+    }
+
+    pub fn normal_attack(&self) -> Option<crate::NormalAttack> {
+        match self {
+            Self::Attack(attack) => attack.normal,
+            _ => None,
         }
     }
 }
@@ -111,6 +114,10 @@ pub struct PeriodicSpell {
 
 #[derive(Debug, Clone, Default)]
 pub struct ActorSetup {
+    /// Opening target before enemy-specific action selection. The leader always uses Nearest.
+    pub entry_target: Option<crate::TargetPolicy>,
+    /// Playback takes ownership once entry has installed the final actor positions.
+    pub model: Option<Arc<crate::ModelDefinition>>,
     pub techniques: Vec<crate::PreparedTechnique>,
     /// A transformed actor uses the form's motions and explicit contact windows.
     pub battle_form: bool,
@@ -120,13 +127,11 @@ pub struct ActorSetup {
     pub item_user: Option<crate::item::User>,
     pub inactive_item_target: bool,
     pub item_target_excluded: bool,
-    /// Attached components can fight and receive hits without being selectable opponents.
-    pub target_excluded: bool,
     /// Maximum normal-chain count before another arte needs Super Blast.
     pub arte_chain_limit: Option<u8>,
     pub control: Option<Arc<crate::ControlDefinition>>,
-    /// Initial autonomous-use policy, moved into the live controller at activation.
-    pub disabled_techniques: BTreeSet<ActionKey>,
+    /// Moved into this actor's runtime at activation. The action bindings stay here.
+    pub repertoire: crate::learning::Repertoire,
     pub decision: Option<crate::DecisionDefinition>,
     pub overlimit_gain: u8,
     pub extended_overlimit: bool,
@@ -188,30 +193,39 @@ impl ActorSetup {
 }
 
 state_record! {
+    /// Encounter-wide rules fixed before activation. A fixture can select just
+    /// the rules it exercises without replaying a sequence of setup calls.
+    #[derive(Debug, Clone, Copy)]
+    pub struct BattleSettings {
+        fn default() -> Self {}
+
+        /// Scale distant enemy engagement by the number of combined formations.
+        pub formation_count: usize = 1,
+        pub grade_rank: crate::Difficulty = crate::Difficulty::Normal,
+        pub arena_boundary: bool,
+        pub stun_sound: Option<crate::Sound>,
+        pub overlimit_boosted_gain: bool,
+    }
+}
+
+state_record! {
     /// Owned inputs for one battle, validated and activated by `finish`.
     /// This type is deliberately not serializable: executables never enter cooked data.
     #[derive(Debug)]
     pub struct PreparedBattle {
         pub fn new(
-            participants: Vec<(Actor, ActorSetup)>,
+            participants: impl IntoIterator<Item = (Actor, ActorSetup)>,
             actions: ActionDefinitions,
             random_seed: u64,
         ) -> Result<Self> {
             let (mut actors, actor_setup): (Vec<_>, Vec<_>) = participants.into_iter().unzip();
             let actor_count = actors.len();
-            ensure!(
-                (1..=usize::from(u8::MAX) + 1).contains(&actor_count)
+            ((1..=usize::from(u8::MAX) + 1).contains(&actor_count)
                     && actors.iter().filter(|a| a.side == Side::Party).count()
-                        <= crate::PARTY_CAPACITY,
-                "battle roster exceeds participant limits or is empty"
-            );
+                        <= crate::PARTY_CAPACITY).require("battle roster exceeds participant limits or is empty")?;
             for actor in &mut actors {
-                actor.reaction.contributor_hits.resize(actor_count, 0);
                 actor.validate()?;
-                ensure!(
-                    actor.reaction.recoil.kind == crate::RecoilKind::Normal,
-                    "initial actor recoil must be neutral"
-                );
+                (actor.reaction.recoil.kind == crate::RecoilKind::Normal).require("initial actor recoil must be neutral")?;
                 if actor.hp == 0 && actor.availability != ActorAvailability::Absent {
                     actor.availability = ActorAvailability::Dead;
                 }
@@ -219,7 +233,6 @@ state_record! {
             crate::steering::return_position::initialize(&mut actors);
             let first = |side| actors.iter().position(|actor| actor.side == side);
             let (party, enemy) = (first(Side::Party), first(Side::Enemy));
-            let mut targets = Vec::with_capacity(actor_count);
             // Keep formation return positions, but place anchored stages before the
             // opening camera and models can expose a temporary spawn location.
             for (index, (actor, setup)) in actors.iter_mut().zip(&actor_setup).enumerate() {
@@ -231,41 +244,36 @@ state_record! {
                     Side::Party => enemy,
                     Side::Enemy => party,
                 };
-                targets.push(ActorId(opponent.unwrap_or(index) as u8));
+                actor.target = Some(ActorId(opponent.unwrap_or(index) as u8));
             }
         }
 
-        pub(crate) unison: Option<crate::UnisonDefinition>,
-        pub(crate) technique_learning_members: Vec<crate::learning::LearningMember>,
-        pub(crate) targets: Vec<ActorId> = targets,
+        pub(crate) enemy_presentations: Vec<crate::EnemyPresentation>,
+        pub(crate) enemy_conversations: Vec<crate::EnemyConversation>,
+        pub(crate) hosted_participants: Vec<crate::HostedParticipant>,
+        pub(crate) unison_gauge: i16,
+        pub settings: BattleSettings,
+        pub unison: Option<crate::UnisonDefinition>,
         pub(crate) camera: Option<crate::camera::Camera>,
         pub(crate) entry_remaining: u8,
-        pub(crate) actors: Vec<Actor> = actors,
+        pub(crate) actors: Box<[Actor]> = actors.into_boxed_slice(),
         pub(crate) random_seed: u64 = random_seed,
         pub(crate) resources: BattleResources = BattleResources::new(actor_setup, actions),
     }
 }
 
 state_record! {
+    /// Action definitions and rules shared by every prediction of this encounter.
     #[derive(Debug, Clone)]
     pub(crate) struct BattleResources {
         fn new(actor_setup: Vec<ActorSetup>, actions: ActionDefinitions) -> Self {}
 
-        pub(crate) actor_setup: Vec<ActorSetup> = actor_setup,
-        pub(crate) formation_count: usize = 1,
+        pub(crate) actor_setup: Box<[ActorSetup]> = actor_setup.into_boxed_slice(),
         pub(crate) companion_level_advantage: i8,
-        pub(crate) enemy_presentations: Vec<crate::EnemyPresentation>,
-        pub(crate) enemy_conversations: Vec<crate::EnemyConversation>,
         pub(crate) defense_system: Option<crate::DefenseSystemDefinition>,
-        pub(crate) hosted_participants: Vec<crate::HostedParticipant>,
-        pub(crate) unison_gauge: i16,
         pub(crate) unison_available: bool,
         pub(crate) escape: Option<crate::EscapeDefinition>,
-        pub(crate) stun_sound: Option<crate::Sound>,
-        pub(crate) overlimit_boosted_gain: bool,
         pub(crate) items: Option<crate::item::Policies>,
-        pub(crate) grade_rank: crate::Difficulty = crate::Difficulty::Normal,
-        pub(crate) arena_boundary: bool,
         pub(crate) actions: ActionDefinitions = actions,
         /// Each variant has one base, but fighters may use different variants for the same element.
         pub(crate) elemental_variants:
@@ -273,12 +281,47 @@ state_record! {
     }
 }
 
+/// Borrow a fixed slot without moving the actor or its bindings out of the roster.
+pub type ParticipantMut<'a> = (&'a mut Actor, &'a mut ActorSetup);
+
 impl PreparedBattle {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_actors(
+        actors: impl IntoIterator<Item = impl Into<Actor>>,
+        random_seed: u64,
+    ) -> Result<Self> {
+        Self::new(
+            actors
+                .into_iter()
+                .map(|actor| (actor.into(), ActorSetup::default())),
+            ActionDefinitions::default(),
+            random_seed,
+        )
+    }
+
+    /// Register a new action and bind its actual key to this actor's catalogue.
+    pub fn bind_technique(
+        &mut self,
+        owner: ActorId,
+        catalogue: crate::TechniqueId,
+        action: ActionDefinition,
+    ) -> Result<&mut crate::PreparedTechnique> {
+        let setup = self
+            .resources
+            .actor_setup
+            .get_mut(owner.index())
+            .context("invalid technique owner")?;
+        let key = self.resources.actions.insert(action);
+        Ok(setup
+            .techniques
+            .push_mut(crate::PreparedTechnique::new(key, catalogue)))
+    }
+
     /// Configure observed participants after entry defaults, before activation.
     #[cfg(feature = "test-support")]
     pub fn configure_fixture(
         mut self,
-        configure: impl FnOnce(&mut [(Actor, ActorSetup)]) -> Result<()>,
+        configure: impl FnOnce(&mut [ParticipantMut<'_>]) -> Result<()>,
     ) -> Result<Self> {
         let fixed_core = self.resources.defense_system.as_ref().map(|system| {
             (
@@ -288,11 +331,10 @@ impl PreparedBattle {
         });
         let mut participants: Vec<_> = self
             .actors
-            .into_iter()
-            .zip(self.resources.actor_setup)
+            .iter_mut()
+            .zip(&mut self.resources.actor_setup)
             .collect();
         configure(&mut participants)?;
-        (self.actors, self.resources.actor_setup) = participants.into_iter().unzip();
         for actor in &mut self.actors {
             actor.validate()?;
         }
@@ -304,20 +346,55 @@ impl PreparedBattle {
         Ok(self)
     }
 
-    pub fn finish(mut self) -> Result<crate::Battle> {
+    /// Activate supplied models with strict diagnostics by default.
+    pub fn finish(self) -> Result<crate::Battle> {
+        if self
+            .resources
+            .actor_setup
+            .iter()
+            .any(|setup| setup.model.is_some())
+        {
+            self.finish_with_models(Diagnostics::new(true))
+        } else {
+            self.activate()
+        }
+    }
+
+    /// Bind the whole roster, even if every optional body failed to load.
+    pub fn finish_with_models(mut self, diagnostics: Diagnostics) -> Result<crate::Battle> {
+        let models = self
+            .resources
+            .actor_setup
+            .iter_mut()
+            .map(|setup| setup.model.take())
+            .collect();
+        // Model placement uses the activated formation, including entrance staging.
+        let mut battle = self.activate()?;
+        battle.set_diagnostics(diagnostics.clone());
+        battle.set_models(crate::Models::new(battle.actors(), models, diagnostics)?);
+        Ok(battle)
+    }
+
+    /// Entry voices, escape and companion decisions use the same whole-roster averages.
+    pub fn level_difference<'a>(actors: impl IntoIterator<Item = &'a Actor>) -> i8 {
+        let (mut party, mut enemies) = ((0, 0), (0, 0));
+        for actor in actors {
+            let (total, count) = match actor.side {
+                Side::Party => &mut party,
+                Side::Enemy => &mut enemies,
+            };
+            *total += i32::from(actor.equipment.stats.level);
+            *count += 1;
+        }
+        let average = |(sum, count): (i32, i32)| sum / count.max(1);
+        (average(party) - average(enemies)).clamp(-8, 8) as i8
+    }
+
+    fn activate(mut self) -> Result<crate::Battle> {
+        (self.settings.formation_count > 0).require("empty battle encounter")?;
         // Fix this difference at entry using the complete rosters.
         // Deaths and later support stat changes must not alter buff policy.
-        let average_level = |side| {
-            let mut total = 0;
-            let mut count = 0;
-            for actor in self.actors.iter().filter(|actor| actor.side == side) {
-                total += i32::from(actor.equipment.stats.level);
-                count += 1;
-            }
-            total / count.max(1)
-        };
-        self.resources.companion_level_advantage =
-            (average_level(Side::Party) - average_level(Side::Enemy)).clamp(-8, 8) as i8;
+        self.resources.companion_level_advantage = Self::level_difference(&self.actors);
         self.validate_actions()?;
         self.validate_actor_setup()?;
         self.validate_escape()?;
@@ -332,20 +409,20 @@ impl PreparedBattle {
 
     fn validate_actions(&self) -> Result<()> {
         for (index, action) in self.resources.actions.entries.iter().enumerate() {
-            let validation = match &action.execution {
-                ActionExecution::Attack(attack) => attack.validate(),
-                ActionExecution::Casting(cast) => cast.release.validate(),
-                ActionExecution::LeaveArena => {
-                    requirements!("enemy departure cannot be a normal attack or cost TP" =>
-                        action.normal.is_none(), action.tp_cost == 0
-                    );
-                    Ok(())
-                }
+            let validation = match action {
+                ActionDefinition::Attack(attack) => attack.validate(),
+                ActionDefinition::Casting(cast) => cast.release.validate(),
+                ActionDefinition::LeaveArena => Ok(()),
             };
             validation.with_context(|| {
                 let key = ActionKey(index);
                 let mut owners = Vec::new();
-                for (actor, setup) in self.resources.actor_setup.iter().enumerate() {
+                for (actor, (owner, setup)) in self
+                    .actors
+                    .iter()
+                    .zip(&self.resources.actor_setup)
+                    .enumerate()
+                {
                     if !setup.action_ids().any(|id| id == key) {
                         continue;
                     }
@@ -356,13 +433,13 @@ impl PreparedBattle {
                         .map(|row| row.catalogue.to_string())
                         .collect::<Vec<_>>()
                         .join(",");
-                    let side = self.actors.get(actor).map(|actor| actor.side);
+                    let side = Some(owner.side);
                     owners.push(format!("actor {actor} {side:?} catalogues [{catalogues}]"));
                 }
                 let owners = owners.join("; ");
                 format!(
                     "validate prepared action {index}, normal {:?}, owners [{owners}]",
-                    action.normal
+                    action.normal_attack()
                 )
             })?;
         }
@@ -373,96 +450,71 @@ impl PreparedBattle {
         use crate::Control::{Auto, Enemy, Manual, SemiAuto};
         let data = &self.resources;
         let actions = &data.actions;
-        for (index, setup) in data.actor_setup.iter().enumerate() {
-            let actor = self
-                .actors
-                .get(index)
-                .context("invalid prepared control actor")?;
+        for (actor, setup) in self.actors.iter().zip(&data.actor_setup) {
             let party = actor.side == Side::Party;
             if let Some(control) = &setup.control {
-                let target = self
-                    .targets
-                    .get(index)
+                let target = actor
+                    .target
                     .and_then(|id| self.actors.get(id.index()))
                     .context("invalid prepared control actor")?;
-                requirements! {
-                    "normal controls require a party actor" =>
-                        party, matches!(actor.control, Manual | SemiAuto | Auto);
-                    "control target must be an opponent" => actor.side != target.side;
-                }
+                (party && matches!(actor.control, Manual | SemiAuto | Auto))
+                    .require("normal controls require a party actor")?;
+                (actor.side != target.side).require("control target must be an opponent")?;
                 control.validate(actions)?;
-            } else {
-                ensure!(
-                    setup.disabled_techniques.is_empty(),
-                    "disabled techniques require a controller"
-                );
             }
             if let Some(enemy) = &setup.enemy_decision {
-                ensure!(actor.control == Enemy, "enemy choice owner is not an enemy");
+                (actor.control == Enemy).require("enemy choice owner is not an enemy")?;
                 enemy.validate(actions)?;
             }
             if let Some(d) = setup.recovery_return {
                 let valid = |v: f32| v.is_finite() && v > 0.;
-                requirements! {
-                    "recovery return needs an automatic actor or prepared party controller" =>
-                        matches!(actor.control, Auto | Enemy) || setup.control.is_some();
-                    "invalid recovery return parameters" =>
-                        valid(d.speed), valid(d.run_speed), d.turn_ticks != 0;
-                }
+                (matches!(actor.control, Auto | Enemy) || setup.control.is_some()).require(
+                    "recovery return needs an automatic actor or prepared party controller",
+                )?;
+                (valid(d.speed) && valid(d.run_speed) && d.turn_ticks != 0)
+                    .require("invalid recovery return parameters")?;
             }
-            requirements! {
-                "companion policy needs a party actor with normal bindings" =>
-                    setup.companion.is_none() || party && setup.control.is_some();
-                "invalid movement effect interval" =>
-                    setup.movement_effect.is_none_or(|(_, interval)| interval != 0);
-                "Special Guard requires a party actor" => setup.special_guard.is_none() || party;
-                "techniques require a party actor" => setup.techniques.is_empty() || party;
-            }
-            setup.validate_techniques(data, self.actors.len())?;
+            (setup.companion.is_none() || party && setup.control.is_some())
+                .require("companion policy needs a party actor with normal bindings")?;
+            setup
+                .movement_effect
+                .is_none_or(|(_, interval)| interval != 0)
+                .require("invalid movement effect interval")?;
+            (setup.special_guard.is_none() || party)
+                .require("Special Guard requires a party actor")?;
+            (setup.techniques.is_empty() || party).require("techniques require a party actor")?;
+            setup.validate_techniques(data, self.actors.len(), party)?;
             if let Some(periodic) = &setup.periodic_spell {
-                requirements!("empty periodic spell schedule" =>
-                    periodic.interval_ticks > 0, !periodic.choices.is_empty()
-                );
+                (periodic.interval_ticks > 0 && !periodic.choices.is_empty())
+                    .require("empty periodic spell schedule")?;
                 for spell in &periodic.choices {
-                    requirements!("periodic release requires a resident support spell" =>
-                        spell.transition_ticks == 0, spell.provides_support()
-                    );
+                    (spell.transition_ticks == 0 && spell.provides_support())
+                        .require("periodic release requires a resident support spell")?;
                     spell.validate()?;
                 }
             }
             if setup.aerial_spells {
-                requirements!("Aerial Spell has no prepared offensive basic spell" =>
-                    setup
-                        .techniques
-                        .iter()
-                        .any(|command| self.resources.is_aerial_spell(command))
-                );
+                setup
+                    .techniques
+                    .iter()
+                    .any(|command| self.resources.is_aerial_spell(command))
+                    .require("Aerial Spell has no prepared offensive basic spell")?;
             }
         }
         Ok(())
     }
 
-    pub fn with_overlimit_boost(mut self, boosted_gain: bool) -> Self {
-        self.resources.overlimit_boosted_gain = boosted_gain;
-        self
-    }
-
     pub fn with_camera(mut self, definition: crate::CameraDefinition) -> Result<Self> {
-        let target = *self
-            .targets
+        let target = self
+            .actors
             .get(definition.leader.index())
+            .and_then(|a| a.target)
             .context("invalid camera leader")?;
         self.camera = Some(crate::camera::Camera::new(
             definition,
             &self.actors,
             target,
         )?);
-        Ok(self)
-    }
-
-    pub fn with_unison(mut self, definition: crate::UnisonDefinition) -> Result<Self> {
-        ensure!(self.unison.is_none(), "Unison is already prepared");
-        self.unison = Some(definition);
         Ok(self)
     }
 
@@ -493,12 +545,18 @@ impl BattleResources {
 
 #[cfg(feature = "test-support")]
 impl crate::Battle {
+    /// Inspect a controlled actor's bound tracks in the encounter under test.
+    pub fn fixture_controls(
+        &self,
+        actor: ActorId,
+    ) -> (&ActionDefinitions, &crate::ControlDefinition) {
+        (&self.prepared.actions, self.controls_for(actor))
+    }
+
     /// Begin an observed active duration at the ready input boundary.
     pub fn restore_fixture_overlimit(&mut self, actor: ActorId, remaining: u16) -> Result<()> {
         self.actor(actor)?;
-        requirements!("Over Limit fixture is not ready" =>
-            self.phase() == crate::BattlePhase::Combat
-        );
+        (self.phase() == crate::BattlePhase::Combat).require("Over Limit fixture is not ready")?;
         self.actors[actor].overlimit = crate::OverLimit::active(remaining)?;
         Ok(())
     }
@@ -506,12 +564,11 @@ impl crate::Battle {
     /// Restore carried motion at the observed ready boundary before an action begins.
     pub fn restore_fixture_forward_speed(&mut self, actor: ActorId, speed: f32) -> Result<()> {
         self.actor(actor)?;
-        requirements!("invalid fixture movement boundary" =>
-            speed.is_finite(),
-            (self.activity(actor) == crate::Activity::Idle
+        (speed.is_finite()
+            && (self.activity(actor) == crate::Activity::Idle
                 || self.activity(actor) == crate::Activity::Defeated
-                    && self.actors[actor].availability == crate::ActorAvailability::Dead)
-        );
+                    && self.actors[actor].availability == crate::ActorAvailability::Dead))
+            .require("invalid fixture movement boundary")?;
         self.actors[actor].movement.forward = speed;
         Ok(())
     }
@@ -523,18 +580,17 @@ impl crate::Battle {
         target: Option<ActorId>,
         home: Option<([f32; 3], [f32; 3])>,
     ) -> Result<()> {
-        ensure!(self.update == 0, "fixture navigation must precede updates");
+        (self.update == 0).require("fixture navigation must precede updates")?;
         self.actor(actor)?;
         if let Some(target) = target {
             self.actor(target)?;
         }
         if let Some((position, offset)) = home {
-            requirements!("invalid fixture formation position" =>
-                position
-                    .iter()
-                    .chain(&offset)
-                    .all(|value| value.is_finite())
-            );
+            position
+                .iter()
+                .chain(&offset)
+                .all(|value| value.is_finite())
+                .require("invalid fixture formation position")?;
             // A fixed encounter anchor is not an actor's navigation destination.
             if self
                 .prepared
@@ -551,7 +607,7 @@ impl crate::Battle {
             if self.actor(actor)?.side == self.actor(target)?.side {
                 self.runtime[actor].support_target = target;
             } else {
-                self.runtime[actor].set_target(target);
+                self.actors[actor].set_target(target);
             }
         }
         Ok(())
@@ -561,18 +617,12 @@ impl crate::Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conditions::Condition;
+    use crate::tests::prelude::*;
     use crate::{
-        Activity, Battle, ButtonInput, Control, ControlInput, GuardKind,
+        ButtonInput, ControlInput, GuardKind,
         Side::{Enemy, Party},
-        tests::{
-            action_request, actor, attack, base_condition, model_definition, prepare_actors,
-            rejected,
-            scenario::Step::{Interrupt, Pause, Start, Tick},
-            technique,
-        },
+        tests::{action_request, attack, base_condition, rejected, technique},
     };
-    use resonance_content::observe;
 
     #[test]
     fn combined_roster_targets_and_advances_beyond_small_masks() -> Result<()> {
@@ -580,37 +630,37 @@ mod tests {
         actors[0] = Party;
         let mut battle = prepare_actors(actors, 1).finish()?;
         let target = ActorId(69);
-        battle.ledger.discovered_scans.insert(target);
-        battle.ledger.discovered_scans.insert(ActorId(16));
+        battle.ledger.achievements[target].scanned = true;
+        battle.ledger.achievements[ActorId(16)].scanned = true;
         battle.set_decision_target(ActorId(0), target)?;
-        battle.enter_knockdown(target, &mut Vec::new());
+        battle.enter_knockdown(target);
         for _ in 0..20 {
             let frame = battle.idle()?;
             observe!(format_args!("scan update {}", frame.update);
                 frame.actors.len() => 70;
-                frame.scanned_enemies.contains(target);
-                frame.scanned_enemies.contains(ActorId(16));
-                !frame.scanned_enemies.contains(ActorId(5));
+                frame.actors[target].scanned;
+                frame.actors[ActorId(16)].scanned;
+                !frame.actors[ActorId(5)].scanned;
             );
         }
         assert_eq!(battle.target(ActorId(0)), Some(target));
-        assert_eq!(battle.actors[69].reaction.contributor_hits.len(), 70);
+        assert_eq!(battle.contributor_hits(target).len(), 70);
         Ok(())
     }
 
     #[test]
     fn entry_animates_while_combat_waits_for_the_camera() -> Result<()> {
-        let mut leader = actor(Party).at([-300., 0., 0.]);
-        leader.control = Control::Manual;
+        let mut leader = actor(Party).at([-300., 0., 0.]).controlled(Control::Manual);
         leader.guard.recent_hurt_ticks = 200;
-        let mut battle = prepare_actors([leader, actor(Enemy).at([400., 0., 0.])], 1)
-            .with_entry()
-            .with_camera(crate::CameraDefinition::fixture(true))?
-            .finish()?;
+        let mut roster = prepare_actors([leader, actor(Enemy).at([400., 0., 0.])], 1);
         let mut model = model_definition(7, [(0, 2.), (1, 200.)]);
         model.initial.repeat = false;
         model.idle_motions = [Some(1); 2];
-        battle.show_models([(FOE, model)])?;
+        roster.resources.actor_setup[FOE].model = Some(model.into());
+        let mut battle = roster
+            .with_entry()
+            .with_camera(crate::CameraDefinition::fixture(true))?
+            .finish()?;
         let mut previous_pose = None;
         for update in 1..=106_u8 {
             let previous_camera = battle.camera.as_ref().unwrap().frame();
@@ -743,7 +793,7 @@ mod tests {
             self.actors[0].control = Control::Auto;
             self.runtime[0].special_guard_pending = Some(GUARD);
             observe!("automatic guard consumption";
-                self.consume_pending_special_guard(PLAYER, &mut vec![])? => expected;
+                self.consume_pending_special_guard(PLAYER)? => expected;
                 self.runtime[0].special_guard_pending => None;
             );
             Ok(())
@@ -778,8 +828,7 @@ mod tests {
     fn special_guard_binding_accepts_a_prepared_catalogue_outside_the_initial_roster() -> Result<()>
     {
         let mut owner = actor(Party);
-        owner.equipment.max_tp = 100;
-        owner.tp = 100;
+        owner.set_test_tp(100, 100);
         let battle = guardian(owner, 90, false)?;
         assert_eq!(battle.prepared.special_guard(PLAYER), Some(ActionKey(0)));
         assert_eq!(battle.prepared.special_guard(FOE), None);
@@ -810,9 +859,9 @@ mod tests {
             ];
             {
                 *b = automatic_guardian();
-                b.start(action_request(0, ActionKey(0), 1), &mut vec![])?;
+                b.start(action_request(0, ActionKey(0), 1))?;
             } => [b.publish_threat() => None];
-            { b.interrupt_actor(PLAYER, &mut vec![]); } => [b.publish_threat() => Some(GUARD)];
+            { b.interrupt_actor(PLAYER); } => [b.publish_threat() => Some(GUARD)];
         }
 
         special_guard_checks_activation_before_request_and_admission(
@@ -825,7 +874,7 @@ mod tests {
             ]
         ) {
             {
-                let guard = &mut b.prepared.actor_setup[PLAYER].techniques[0];
+                let guard = &mut b.rules_mut().actor_setup[PLAYER].techniques[0];
                 guard.capabilities.hp_below_percent = Some(50);
                 guard.capabilities.requires_overlimit = requires_overlimit;
                 let action = guard.action;
@@ -837,7 +886,7 @@ mod tests {
                 b.publish_threat();
             } => [b.special_guard_threat_pending(PLAYER) => automatic];
             { b.actors[PLAYER].control = Control::Manual; } => [
-                b.start_special_guard(PLAYER, action, &mut vec![])? => manual,
+                b.start_special_guard(PLAYER, action)? => manual,
                 !b.actors[PLAYER].overlimit.is_active(),
             ];
         }
@@ -847,14 +896,19 @@ mod tests {
     fn automatic_special_guard_consumer_requires_learned_membership_and_unused_family() -> Result<()>
     {
         let mut battle = automatic_guardian();
-        battle.learning_members[0].forget(GUARD)?;
+        battle.runtime[PLAYER]
+            .repertoire
+            .training
+            .as_mut()
+            .unwrap()
+            .forget(GUARD)?;
         battle.consume_guard(false)?;
 
         let mut battle = special_battle();
-        assert!(battle.start_actor_command(action_request(0, SPECIAL, 0), &mut vec![])?);
+        assert!(battle.start_actor_command(action_request(0, SPECIAL, 0))?);
         assert!(!battle.special_guard_family_available(PLAYER));
         battle.consume_guard(false)?;
-        battle.interrupt_actor(PLAYER, &mut vec![]);
+        battle.interrupt_actor(PLAYER);
         assert!(battle.special_guard_family_available(PLAYER));
         Ok(())
     }
@@ -863,13 +917,12 @@ mod tests {
     fn paralysis_interrupts_automatic_special_guard_without_spending_tp_or_counting_use()
     -> Result<()> {
         let mut battle = special_battle();
-        battle.enter_player_guard(0);
+        battle.enter_player_guard(ActorId(0));
         let actor = &mut battle.actors[0];
         actor.control = Control::Auto;
         actor.guard.recovery = 15;
         actor.reaction.direction = [-1., 0., 0.];
-        actor.movement.direction = [1., 0., 0.];
-        actor.facing_direction = [1., 0., 0.];
+        actor.move_and_face([1., 0., 0.]);
         actor.equipment.luck = 0;
         actor
             .conditions
@@ -899,7 +952,7 @@ mod tests {
     fn automatic_special_guard_consumes_latch_before_strategy() -> Result<()> {
         let mut battle = special_battle();
         // A self action has no dependency on a retained opponent or approach range.
-        battle.runtime[0].target = PLAYER;
+        battle.actors[0].target = Some(PLAYER);
         battle.actors[1].position[0] = 10_000.;
         battle.consume_guard(true)?;
         assert_eq!(battle.activity(PLAYER), Activity::Action);
@@ -908,10 +961,7 @@ mod tests {
 
         let mut battle = special_battle();
         battle.actors[0].conditions =
-            crate::conditions::Conditions::new(crate::conditions::Layers {
-                equipment_overlay: Condition::ReduceItemEffect.into(),
-                ..Default::default()
-            });
+            crate::conditions::Conditions::equipped(Condition::ReduceItemEffect.into());
         battle.consume_guard(true)?;
 
         let mut battle = automatic_guardian();
@@ -961,7 +1011,7 @@ mod tests {
         special_guard_input_enters_action_and_cleans_up_on_finish {
             let initial_tp = battle.actors[0].tp;
             let binding = battle.prepared.special_guard(PLAYER).unwrap();
-            let raw_cost = battle.prepared.actions.get(binding).unwrap().tp_cost;
+            let raw_cost = battle.prepared.actions.get(binding).unwrap().cost();
             let expected_tp =
                 initial_tp - crate::tp::special_guard_debit(&battle.actors[0], raw_cost) as u16;
             battle.step(guard(false).into())?;
@@ -982,7 +1032,7 @@ mod tests {
 
             let mut interrupted = special_battle();
             interrupted.guard_edge()?;
-            interrupted.interrupt_actor(PLAYER, &mut vec![]);
+            interrupted.interrupt_actor(PLAYER);
             assert!(interrupted.idle()?.actions.is_empty());
             interrupted.check_guard(false, initial_tp, 0);
         }

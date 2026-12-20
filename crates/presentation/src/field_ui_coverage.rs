@@ -1,8 +1,8 @@
 //! Pixel coverage for translucent sliced frames, independent of scene depth.
 use super::{Batch, layer};
-use anyhow::{Result, ensure};
+use crate::prelude::*;
+use anyhow::Result;
 use resonance_content::font::DialogueArt;
-use std::sync::Arc;
 
 #[cfg(test)]
 #[path = "field_ui_coverage_gpu_tests.rs"]
@@ -85,7 +85,7 @@ impl Coverage {
                 if x0 == x1 || y0 == y1 {
                     continue;
                 }
-                ensure!(all.len() < LIMIT, "dialogue frame exceeds coverage budget");
+                (all.len() < LIMIT).require("dialogue frame exceeds coverage budget")?;
                 let [u0, v0] = uv(cell.uv[0]);
                 let [u1, v1] = uv(cell.uv[2]);
                 all.push(Quad {

@@ -2,7 +2,7 @@
 use super::*;
 use anyhow::bail;
 use paint_art::{Blit, SpriteStyle, size};
-use resonance_content::requirements;
+use resonance_content::Required;
 
 impl Drawing<'_> {
     /// Fit the completed layers to an aspect ratio without stretching on
@@ -12,7 +12,7 @@ impl Drawing<'_> {
             bail!("invalid canvas fit");
         };
         let [w, h] = size(w, h)?;
-        requirements!("invalid canvas size" => w >= 1., h >= 1., ax > 0, ay > 0);
+        (w >= 1. && h >= 1. && ax > 0 && ay > 0).require("invalid canvas size")?;
         let x = (w - resonance_content::WIDTH as f32) * 0.5;
         let y = (SCENE_HEIGHT as f32 - h) * 0.5 * (HEIGHT as f32 / SCENE_HEIGHT as f32);
         let width = HEIGHT as f32 * ax as f32 / ay as f32;
@@ -21,7 +21,7 @@ impl Drawing<'_> {
         for v in self.batches.values_mut().flat_map(|b| positions_mut(b)) {
             v[0] = (v[0] - x) * width / w * scale;
             v[1] = (v[1] - y) * scale_y;
-            requirements!("invalid canvas projection" => v[0].is_finite(), v[1].is_finite());
+            (v[0].is_finite() && v[1].is_finite()).require("invalid canvas projection")?;
         }
         Ok(())
     }
@@ -33,12 +33,11 @@ impl Drawing<'_> {
         let material = MaterialKey::Texture(texture);
         // Both corners are cell-relative. Reversed edges mirror the texture.
         let region = |local: [f32; 4]| -> Result<[f32; 4]> {
-            requirements!("sprite region outside cell" =>
-                local
-                    .iter()
-                    .enumerate()
-                    .all(|(k, &v)| (0.0..=cell[k % 2 + 2] as f32).contains(&v))
-            );
+            local
+                .iter()
+                .enumerate()
+                .all(|(k, &v)| (0.0..=cell[k % 2 + 2] as f32).contains(&v))
+                .require("sprite region outside cell")?;
             Ok(std::array::from_fn(|k| local[k] + cell[k % 2] as f32))
         };
         let role = DrawRole::Content;

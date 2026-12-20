@@ -1,6 +1,6 @@
 use super::{WORLD_DEPTH, WORLD_WIDTH, World};
-use anyhow::{Result, ensure};
-use std::{collections::BTreeSet, num::NonZeroU16};
+use crate::prelude::*;
+use std::num::NonZeroU16;
 
 pub use symphonia_constants::WorldInteraction as Interaction;
 
@@ -102,51 +102,48 @@ impl crate::resources::Resource for Landmark {
     resource_paths!("world_location", "world/locations", "location.jsonc");
 
     fn validate(&self) -> Result<()> {
-        requirements!("invalid world location geometry or name" =>
-            (0.0..WORLD_WIDTH).contains(&self.position[0]),
-            (0.0..WORLD_DEPTH).contains(&self.position[1]),
-            self.height.is_none_or(f32::is_finite), self.radius.is_finite(),
-            (0.0..3200.0).contains(&self.radius),
-            !self.name.is_empty()
-        );
+        ((0.0..WORLD_WIDTH).contains(&self.position[0])
+            && (0.0..WORLD_DEPTH).contains(&self.position[1])
+            && self.height.is_none_or(f32::is_finite)
+            && self.radius.is_finite()
+            && (0.0..3200.0).contains(&self.radius)
+            && !self.name.is_empty())
+        .require("invalid world location geometry or name")?;
         if let Some(floor) = self.flight_floor {
-            requirements!("invalid landmark flight floor" =>
-                [floor.margin, floor.height]
-                    .into_iter()
-                    .all(|v| v.is_finite() && v > 0.)
-            );
+            [floor.margin, floor.height]
+                .into_iter()
+                .all(|v| v.is_finite() && v > 0.)
+                .require("invalid landmark flight floor")?;
         }
         if let Some(clearance) = self.ship_camera_clearance {
-            requirements!("invalid landmark ship camera clearance" =>
-                [
-                        clearance.near_margin,
-                        clearance.far_margin,
-                        clearance.height
-                    ]
-                    .into_iter()
-                    .all(|v| v.is_finite() && v > 0.),
-                clearance.near_margin < clearance.far_margin
-            );
+            ([
+                clearance.near_margin,
+                clearance.far_margin,
+                clearance.height,
+            ]
+            .into_iter()
+            .all(|v| v.is_finite() && v > 0.)
+                && clearance.near_margin < clearance.far_margin)
+                .require("invalid landmark ship camera clearance")?;
         }
         if let Some(AirborneContact::Height { tolerance }) = self.airborne {
-            requirements!("invalid airborne contact height tolerance" =>
-                tolerance.is_finite(), tolerance > 0.
-            );
+            (tolerance.is_finite() && tolerance > 0.)
+                .require("invalid airborne contact height tolerance")?;
         }
         if let Some(LocationEvent::Task { function }) = &self.event {
-            requirements!("world task needs a qualified function name" =>
-                !function.is_empty(), function.contains("::")
-            );
+            crate::script_module(function).context("invalid world task")?;
         }
         if let Some(battle) = &self.battle {
-            requirements!("invalid location battle flag" =>
-                battle.flags.iter().all(|flag| *flag < 4096)
-            );
+            battle
+                .flags
+                .iter()
+                .all(|flag| *flag < 4096)
+                .require("invalid location battle flag")?;
         }
         if let Some(post) = &self.guidepost {
             post.validate()?;
         }
-        requirements!("too many landmark entry overrides" => self.entry_overrides.len() <= 8);
+        (self.entry_overrides.len() <= 8).require("too many landmark entry overrides")?;
         for entry in &self.entry_overrides {
             entry.validate()?;
         }
@@ -203,27 +200,23 @@ pub enum EntryPlacement {
 
 impl EntryOverride {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.direction.is_none_or(|direction| direction < 8),
-            "invalid entry direction"
-        );
-        ensure!(
-            [self.heading, self.camera_yaw]
-                .into_iter()
-                .flatten()
-                .all(|angle| angle.is_finite() && (0. ..std::f32::consts::TAU).contains(&angle)),
-            "invalid entry angle"
-        );
+        self.direction
+            .is_none_or(|direction| direction < 8)
+            .require("invalid entry direction")?;
+        [self.heading, self.camera_yaw]
+            .into_iter()
+            .flatten()
+            .all(|angle| angle.is_finite() && (0. ..std::f32::consts::TAU).contains(&angle))
+            .require("invalid entry angle")?;
         match self.placement {
             EntryPlacement::Fixed { position } => {
-                requirements!("invalid fixed entry position" =>
-                    (0. ..WORLD_WIDTH).contains(&position[0]),
-                    (0. ..WORLD_DEPTH).contains(&position[1]),
-                    position[2].is_finite()
-                );
+                ((0. ..WORLD_WIDTH).contains(&position[0])
+                    && (0. ..WORLD_DEPTH).contains(&position[1])
+                    && position[2].is_finite())
+                .require("invalid fixed entry position")?;
             }
             EntryPlacement::LandmarkCenter { height } => {
-                ensure!(height.is_finite(), "invalid entry height")
+                height.is_finite().require("invalid entry height")?
             }
             EntryPlacement::Perimeter { .. } => {}
         }
@@ -259,7 +252,7 @@ impl Landmarks {
         let mut worlds: [Vec<Located>; 2] = Default::default();
         for (key, definition) in catalogue.iter() {
             let world = definition.world.index();
-            ensure!(world < 2, "unsupported location world for {key}");
+            (world < 2).require_with(|| format!("unsupported location world for {key}"))?;
             worlds[world].push(Located {
                 key: key.clone(),
                 definition: definition.clone(),
@@ -277,20 +270,17 @@ impl Landmarks {
         let mut keys = BTreeSet::new();
         for (world, locations) in self.worlds.iter().enumerate() {
             for location in locations {
-                ensure!(
-                    location.world.index() == world && keys.insert(&location.key),
-                    "duplicate or misplaced world location {}",
-                    location.key
-                );
+                (location.world.index() == world && keys.insert(&location.key)).require_with(
+                    || format!("duplicate or misplaced world location {}", location.key),
+                )?;
                 crate::resources::Resource::validate(&location.definition)?;
                 let mut directions = BTreeSet::new();
                 for rule in &location.entry_overrides {
-                    ensure!(
-                        directions.insert(rule.direction)
-                            && (rule.direction.is_some() || location.entry_overrides.len() == 1),
-                        "ambiguous entry overrides for {}",
-                        location.key
-                    );
+                    (directions.insert(rule.direction)
+                        && (rule.direction.is_some() || location.entry_overrides.len() == 1))
+                        .require_with(|| {
+                            format!("ambiguous entry overrides for {}", location.key)
+                        })?;
                 }
             }
         }
@@ -312,10 +302,8 @@ impl Guidepost {
             .chain(self.unlock_flags.iter().map(|flag| flag.get()))
     }
     pub fn validate(&self) -> Result<()> {
-        requirements!("invalid world guidepost" =>
-            !self.name.is_empty(), self.flags().all(|flag| flag < 4096)
-        );
-        Ok(())
+        (!self.name.is_empty() && self.flags().all(|flag| flag < 4096))
+            .require("invalid world guidepost")
     }
 }
 

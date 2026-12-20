@@ -46,9 +46,7 @@ fn compile(text: &str, pictures: &[UiTexture]) -> Result<(Vec<Block>, i32)> {
             match character {
                 '@' => match chars.next().context("truncated credits control")? {
                     'c' => {
-                        requirements!("misplaced credits alignment" =>
-                            literal.is_empty(), !centered
-                        );
+                        (literal.is_empty() && !centered).require("misplaced credits alignment")?;
                         centered = true;
                     }
                     's' => {
@@ -56,17 +54,16 @@ fn compile(text: &str, pictures: &[UiTexture]) -> Result<(Vec<Block>, i32)> {
                             .collect::<String>();
                         let pixels: usize =
                             digits.parse().context("invalid credits horizontal gap")?;
-                        ensure!(pixels <= 4096, "credits horizontal gap exceeds limit");
+                        (pixels <= 4096).require("credits horizontal gap exceeds limit")?;
                         literal.extend(std::iter::repeat_n('\t', pixels));
                     }
                     'f' => {
-                        requirements!("misplaced credits page gap" =>
-                            literal.is_empty(), chars.peek().is_none()
-                        );
+                        (literal.is_empty() && chars.peek().is_none())
+                            .require("misplaced credits page gap")?;
                         spacing = Some(PAGE_HEIGHT);
                     }
                     '\\' => {
-                        ensure!(literal.is_empty(), "inline credits vertical gap");
+                        literal.is_empty().require("inline credits vertical gap")?;
                         spacing = Some(
                             chars
                                 .by_ref()
@@ -77,7 +74,10 @@ fn compile(text: &str, pictures: &[UiTexture]) -> Result<(Vec<Block>, i32)> {
                         );
                     }
                     'p' => {
-                        ensure!(literal.chars().all(|c| c == '\t'), "inline credits picture");
+                        literal
+                            .chars()
+                            .all(|c| c == '\t')
+                            .require("inline credits picture")?;
                         picture = Some(
                             chars
                                 .by_ref()
@@ -90,7 +90,7 @@ fn compile(text: &str, pictures: &[UiTexture]) -> Result<(Vec<Block>, i32)> {
                 },
                 '\t' => literal.extend(std::iter::repeat_n('\t', 96)),
                 c => {
-                    ensure!(!c.is_control(), "invalid credits character");
+                    (!c.is_control()).require("invalid credits character")?;
                     literal.push(c);
                 }
             }
@@ -135,7 +135,9 @@ fn compile(text: &str, pictures: &[UiTexture]) -> Result<(Vec<Block>, i32)> {
     Ok((blocks, height))
 }
 
-fn legacy_music(source: &Source, library: &Path, image: &PeImage) -> Result<bool> {
+fn legacy_music(job: Import<'_>, songs: &mut NativeBindings<music::Definition>) -> Result<bool> {
+    let source = job.source;
+    let image = source.image();
     let row = image
         .rows::<8>(0x8ad188, 114)?
         .iter()
@@ -144,7 +146,7 @@ fn legacy_music(source: &Source, library: &Path, image: &PeImage) -> Result<bool
     native!(name = image.text(word(row, 4)?)? =>
         half(row, 2)? == 4 && name.eq_ignore_ascii_case("tos_ending.adx"),
         "ending music declaration changed");
-    let raw = source.root.join(audio_streams::RAW).join(name);
+    let raw = source.root().join(audio_streams::RAW).join(name);
     let bytes = if source.contains(name)? {
         Some(source.require(name)?)
     } else if raw.is_file() {
@@ -154,24 +156,19 @@ fn legacy_music(source: &Source, library: &Path, image: &PeImage) -> Result<bool
     };
     let Some(bytes) = bytes else { return Ok(false) };
     let key = music::Key::new("audio/music/tos-ending")?;
-    let path = resonance_content::field_audio::document::MUSIC;
-    let existing: NativeBindings<music::Definition> = library.load(path)?;
-    let mut mappings = existing
-        .iter()
-        .map(|(id, key)| (id, key.clone()))
-        .collect::<BTreeMap<_, _>>();
-    requirements!("ending music already has a different owner" =>
-        mappings
-            .insert(42156, key.clone())
-            .is_none_or(|previous| previous == key)
-    );
-    audio_streams::music(library, &key, &bytes)?;
-    library.save(path, &NativeBindings::new(mappings)?)?;
+    if let Some(previous) = songs.find(42156) {
+        (previous == &key).require("ending music already has a different owner")?;
+    } else {
+        songs.bind(42156, key.clone())?;
+    }
+    audio_streams::music(job.output, &key, &bytes)?;
     Ok(true)
 }
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
-    let image = source.executable.as_ref();
+pub(crate) fn cook(job: Import<'_>, songs: &mut NativeBindings<music::Definition>) -> Result<()> {
+    let source = job.source;
+    let library = job.output;
+    let image = source.image();
     image.verify(
         "ending consumer",
         &[
@@ -187,13 +184,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let artwork = |id: u32| image.pointer(0x8adb10 + id * 4);
     for (id, member) in [(49, "kratos"), (50, "zelos")] {
         let path = format!("ui/ending/party-with-{member}");
-        let texture = ui_images::cook(
-            source,
-            library,
-            artwork(id)?,
-            &format!("{path}.ktx2"),
-            false,
-        )?;
+        let texture = ui_images::cook(job, artwork(id)?, &format!("{path}.ktx2"), false)?;
         crate::field_overlays::write_single(
             library,
             &format!("{path}.jsonc"),
@@ -204,11 +195,10 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     }
     let fin = source.package(artwork(51)?)?;
     let names = ["f", "i", "n", "dot"];
-    ensure!(fin.len() == names.len(), "ending FIN image bank changed");
+    (fin.len() == names.len()).require("ending FIN image bank changed")?;
     let letters = read_rows(names.into_iter().enumerate(), |(index, name)| {
         let texture = ui_images::cook(
-            source,
-            library,
+            job,
             fin.name(index, "missing FIN image")?,
             &format!("ui/ending/fin-{name}.ktx2"),
             false,
@@ -224,8 +214,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let artwork = source.package(image.text(0x874110)?)?;
     let pictures = read_rows(0..artwork.len(), |index| {
         ui_images::cook(
-            source,
-            library,
+            job,
             artwork.name(index, "missing credits image")?,
             &format!("ui/credits/picture-{index:02}.ktx2"),
             false,
@@ -237,9 +226,9 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
         .strip_prefix("/MOVIE/")
         .context("ending outside movie directory")?;
     crate::source::validate_name(movie)?;
-    ensure!(movie == "TOS_PS2_ED_720P.USM", "unrecognized ending movie");
+    (movie == "TOS_PS2_ED_720P.USM").require("unrecognized ending movie")?;
     let input = source
-        .root
+        .root()
         .join(audio_streams::RAW)
         .join("MOVIE")
         .join(movie);
@@ -279,7 +268,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     library.save(credits::document::PATH, &definition)?;
     // This declared legacy ADX is not in the installed sound bank. The USM's
     // recording above is owned by credits, not an invented alias for this ID.
-    let legacy = legacy_music(source, library, image)?;
+    let legacy = legacy_music(job, songs)?;
     eprintln!(
         "  Ending: two portraits, four FIN letters, {} credits pictures",
         pictures.len()

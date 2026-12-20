@@ -1,17 +1,15 @@
-//! Actual named arte rules; runtime handles belong only to encounter preparation.
+//! Named arte rules. Runtime handles belong to the selected library.
 use super::{Catalogue, Definition, MAX_USES};
+use crate::prelude::*;
 use crate::{
     action::{self, Execution, Release},
     battle_projectile::SupportBenefit,
     battle_rules::ProfileKey,
     battle_scene::{SpellRecipe, document as scene},
-    library::Library,
-    menu_data::{MenuTechniques, NamedText, Technique, TechniqueUse},
+    menu_data::{NamedText, TechniqueUse},
     resources::property,
 };
-use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
 pub const BINDINGS: &str = "bindings/artes.jsonc";
 pub type Key = crate::resources::Key<Entry>;
 impl crate::resources::Resource for Entry {
@@ -64,11 +62,28 @@ impl Entry {
             .then_some(level)
     }
 
+    /// Only plain level requirements grant an arte outside combat.
+    pub fn automatic_level(&self) -> Option<u8> {
+        let rule = &self.rules.learning;
+        self.learning_level().filter(|_| {
+            rule.route.is_none() && rule.parent.is_none() && rule.prerequisites.is_empty()
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture(tp: u8, level: u16) -> Self {
+        serde_json::from_value(serde_json::json!({"action":"battle/artes/test","rules":{"tp_cost":tp,"required_level":level}})).unwrap()
+    }
+
     fn validate_elemental_base(&self, base: &Entry) -> Result<()> {
-        requirements! {
-            "an elemental variant cannot itself be a base" => base.menu.elemental_base.is_none();
-            "elemental variant needs rules.element" => self.rules.element.is_some();
-        }
+        base.menu
+            .elemental_base
+            .is_none()
+            .require("an elemental variant cannot itself be a base")?;
+        self.rules
+            .element
+            .is_some()
+            .require("elemental variant needs rules.element")?;
         self.rules
             .capabilities
             .validate_elemental_variant(base.rules.capabilities)
@@ -82,34 +97,38 @@ impl Entry {
             Execution::Unavailable => true,
             _ => false,
         };
-        ensure!(
-            valid,
-            "rules.capabilities.spell={spell} requires a {} action, got {}",
-            if spell {
-                "cast"
-            } else {
-                "technique or martial"
-            },
-            self.action
-        );
+        valid.require_with(|| {
+            format!(
+                "rules.capabilities.spell={spell} requires a {} action, got {}",
+                if spell {
+                    "cast"
+                } else {
+                    "technique or martial"
+                },
+                self.action
+            )
+        })?;
         if let Execution::Technique {
             weapon_model: Some(action::WeaponModel::Skill(_)),
             ..
         } = execution
         {
-            ensure!(
-                self.skill.is_some(),
-                "weapon_model.skill in {} requires a skill scene on the arte",
-                self.action
-            );
+            self.skill.is_some().require_with(|| {
+                format!(
+                    "weapon_model.skill in {} requires a skill scene on the arte",
+                    self.action
+                )
+            })?;
         }
         // Summon Heart has the capability but uses an ordinary fixed pattern.
-        ensure!(
-            self.rules.capabilities.summon || !is_spirit_summon(library, execution)?,
-            "spirit summon action {} requires rules.capabilities.summon=true",
-            self.action
-        );
-        Ok(())
+        (self.rules.capabilities.summon || !is_spirit_summon(library, execution)?).require_with(
+            || {
+                format!(
+                    "spirit summon action {} requires rules.capabilities.summon=true",
+                    self.action
+                )
+            },
+        )
     }
 
     fn validate_skill(
@@ -118,22 +137,10 @@ impl Entry {
         action: &action::Definition,
         profile: Option<&ProfileKey>,
     ) -> Result<()> {
-        use crate::battle_martial::Presentation;
-        let Some((track, alternate)) = action.technique_tracks(profile) else {
-            return Ok(());
-        };
-        let needs_bank = std::iter::once(track).chain(alternate).any(|row| {
-            row.callbacks.skill_effects
-                || row
-                    .all_events()
-                    .any(|event| event.uses_skill_projectile_effect())
-                || row
-                    .presentation
-                    .iter()
-                    .flatten()
-                    .any(|(_, event)| matches!(event, Presentation::SkillEffect { .. }))
-        });
-        if needs_bank {
+        if action
+            .technique_tracks(profile)
+            .is_some_and(action::Technique::needs_skill_effects)
+        {
             let scenes = library.catalogue::<scene::Definition>()?;
             let scene = self.skill.as_ref().map(|key| scenes.get(key)).transpose()?;
             let effects = scene.and_then(|scene| scene.effects.as_ref());
@@ -162,10 +169,9 @@ pub(crate) fn validate_profile_skills<'a>(
         let arte = artes.get(key)?;
         let action = actions.get(&arte.action)?;
         if let Some(base) = &arte.menu.elemental_base {
-            ensure!(
-                known.contains(base),
-                "elemental arte {key} requires {base} in the same list"
-            );
+            known.contains(base).require_with(|| {
+                format!("elemental arte {key} requires {base} in the same list")
+            })?;
             if let Some(other) = variants.insert((base, arte.rules.element), key) {
                 anyhow::bail!("{other} and {key} replace {base} with the same element");
             }
@@ -201,10 +207,8 @@ pub(crate) fn require_enemy_spell<'a>(
             arte.action
         );
     };
-    ensure!(
-        !is_spirit_summon(library, &action.execution)?,
-        "enemy spell {key} uses a party-only spirit summon"
-    );
+    (!is_spirit_summon(library, &action.execution)?)
+        .require_with(|| format!("enemy spell {key} uses a party-only spirit summon"))?;
     Ok((arte, release))
 }
 
@@ -219,11 +223,8 @@ pub(crate) fn require_periodic_spell(library: &Library, key: &Key) -> Result<()>
         Release::Timeline(spell) => allied && !spell.benefits.is_empty(),
         Release::Scene { .. } | Release::Resident { .. } => false,
     };
-    ensure!(
-        support,
-        "periodic release requires a resident support spell, got {key}"
-    );
-    Ok(())
+    support
+        .require_with(|| format!("periodic release requires a resident support spell, got {key}"))
 }
 
 #[symphonia_script::asset(sparse(menu), omit_none, strict)]
@@ -233,8 +234,9 @@ pub struct Entry {
     pub skill: Option<crate::battle_scene::document::Key>,
     pub rules: Definition,
     pub menu: Menu,
-    #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub text: Value,
+    #[serde(default, skip_serializing_if = "crate::menu::Caption::missing")]
+    #[asset_schema(as = "Value")]
+    pub text: crate::menu::Caption<NamedText>,
 }
 #[symphonia_script::asset(omit_none, Default, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -256,76 +258,8 @@ pub struct Menu {
     pub elemental_uses: u16,
 }
 
-impl crate::menu::Captioned for Entry {
-    type Caption = NamedText;
-    const CAPTION_KIND: &'static str = "arte";
-    const NAME_KIND: &'static str = "technique";
-    fn text(&self) -> &Value {
-        &self.text
-    }
-}
-
-pub struct Prepared {
-    pub catalogue: Catalogue,
-    pub menu: MenuTechniques,
-    pub unison_members: BTreeSet<crate::characters::Key>,
-}
-pub fn load(files: &crate::prepared::Files) -> Result<Prepared> {
-    load_namespace(
-        files
-            .library()
-            .context("arte metadata namespace is unavailable")?,
-    )
-}
-pub fn load_namespace(library: &crate::library::Library) -> Result<Prepared> {
-    let catalogue = Catalogue::from_library(library)?;
-    let unison = library
-        .document::<crate::battle_unison::Catalogue>(crate::battle_unison::PATH)
-        .ok();
-    let actions = library.catalogue::<action::Definition>()?;
-    let mut menu = MenuTechniques::new();
-    for (key, entry) in catalogue.entries.iter() {
-        let rule = &entry.rules;
-        let execution = &actions.get(&entry.action)?.execution;
-        menu.insert(
-            key.clone(),
-            Technique {
-                target: rule.capabilities.target,
-                tp: rule.tp_cost,
-                spell: rule.capabilities.spell,
-                unison_usable: unison
-                    .is_some_and(|u| u.eligible_ingredient(key, entry, execution).is_some()),
-                rank: entry.menu.rank,
-                element: rule.element_index(),
-                level: rule.required_level,
-                route: if entry.menu.event_only {
-                    3
-                } else {
-                    match rule.learning.route {
-                        None => 0,
-                        Some(super::LearningRoute::Technical) => 1,
-                        Some(super::LearningRoute::Strike) => 2,
-                    }
-                },
-                prerequisite: rule.learning.parent.clone(),
-                alternatives: entry.menu.forget_with.clone(),
-                field_use: entry.menu.field_use,
-                elemental: entry.menu.elemental_base.is_some(),
-            },
-        );
-    }
-    Ok(Prepared {
-        catalogue,
-        menu,
-        unison_members: unison
-            .into_iter()
-            .flat_map(|u| u.members.keys().cloned())
-            .collect(),
-    })
-}
-
 impl Catalogue {
-    pub fn from_library(library: &crate::library::Library) -> Result<Self> {
+    pub(crate) fn from_library(library: &Library) -> Result<Self> {
         let entries = library.catalogue::<Entry>()?.clone();
         let mut learning = BTreeMap::new();
         let sheets = library.catalogue::<crate::characters::Learning>()?;
@@ -338,7 +272,7 @@ impl Catalogue {
                 .get(&sheet)
                 .map(crate::resources::ordered_keys)
                 .unwrap_or_default();
-            learning.insert(owner.clone(), ordered);
+            learning.insert(owner.clone(), std::sync::Arc::new(ordered));
         }
         let mut catalogue = Self::new(entries, learning)?;
         catalogue.native_priority = library.native_priorities::<Entry>(BINDINGS)?;
@@ -417,9 +351,9 @@ mod tests {
             for key in [&base, &variant, &copy] {
                 assert!(error.to_string().contains(key.as_str()), "{error}");
             }
-            let prepared = load_namespace(&library)?;
-            assert!(!prepared.menu[&base].elemental);
-            assert!(prepared.menu[&variant].elemental);
+            let prepared = library.artes()?;
+            assert!(prepared.entries[&base].menu.elemental_base.is_none());
+            assert_eq!(prepared.entries[&variant].menu.elemental_base.as_ref(), Some(&base));
             let path=variant.entry_path();
             let edit=|(field,value)| fixture.admit("mod",&path,crate::check::changed(&linked,field,value));
             crate::check::cases!{edit;

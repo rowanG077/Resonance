@@ -1,7 +1,6 @@
 //! Apply live combat effects after the menu has validated and drawn the party draft.
 use super::*;
 use crate::menu::techniques::{Edit, TargetKind};
-use anyhow::{Result, ensure};
 use resonance_battle::{ActorId, Battle, Control};
 
 impl Candidate {
@@ -28,6 +27,7 @@ impl Candidate {
     pub(super) fn apply_tech_effect(&self, battle: &mut Battle, edit: Edit) -> Result<()> {
         let actor = |member: usize| self.tech_actor(&self.menu_party().members[member].character);
         match edit {
+            Edit::PartyOnly => {}
             Edit::Unison { member, technique } => {
                 let id = technique
                     .as_ref()
@@ -60,8 +60,7 @@ impl Candidate {
                     .action;
                 battle.set_technique_enabled(actor, action, enabled)?;
             }
-            Edit::Shortcut { .. } | Edit::RemoveBinding { .. } | Edit::TransferBinding(_) => {}
-            _ => anyhow::bail!("unexpected live Tech effect"),
+            Edit::BattleCast { .. } => anyhow::bail!("unexpected live Tech effect"),
         }
         Ok(())
     }
@@ -81,10 +80,9 @@ impl Candidate {
             .members
             .get(member)
             .context("Tech caster is absent")?;
-        ensure!(
-            caster.active_arte(technique),
-            "Tech caster has not learned this arte"
-        );
+        caster
+            .active_arte(technique)
+            .require("Tech caster has not learned this arte")?;
         let actor = self.tech_actor(&caster.character)?;
         let technique = self.technique_handle(technique)?;
         let prepared = *battle
@@ -137,7 +135,7 @@ impl Candidate {
         let (Some(party), Some(menu)) = (&mut self.menu_party, &mut self.script.screen) else {
             return false;
         };
-        let binding = &mut menu.0.drafts_mut().arte_binding;
+        let binding = &mut menu.drafts_mut().arte_binding;
         let (captured, changed) = binding.capture_physical(party, &self.session.rules, held);
         if changed {
             self.publish_menu_edits();

@@ -39,7 +39,7 @@ fn loadout_has_one_arte_per_character_and_no_button_or_stick_slots() -> Result<(
     fixture.export_drawing(&first, "RESONANCE_UNISON_PREVIEW")?;
     let first = first.batches;
     // Changing regular assignments cannot change this page's chosen arte.
-    fixture.party.members[0].arte_bindings.clear();
+    fixture.party.members[0].training.arte_bindings.clear();
     menu = fixture.menu(Page::Unison);
     let second = fixture.paint(&menu)?;
     assert!(first == second.batches);

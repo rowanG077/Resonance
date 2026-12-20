@@ -1,8 +1,6 @@
 //! Prepared presentation tracks use the world scene's 60 Hz clock.
+use crate::prelude::*;
 use crate::{ScenePart, TextureAnimation};
-use anyhow::{Result, ensure};
-use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
 
 #[symphonia_script::asset(sparse(initial_audio, audio, end_audio), omit_none)]
 #[serde(deny_unknown_fields, bound(deserialize = "A: Deserialize<'de>"))]
@@ -65,15 +63,16 @@ impl CinematicFade {
     }
 
     fn validate(&self) -> Result<()> {
-        requirements!("zero cinematic fade rate" => self.end_rate != 0, self.intro_rate != Some(0));
+        (self.end_rate != 0 && self.intro_rate != Some(0)).require("zero cinematic fade rate")?;
         let mut end = 0;
         for flash in &self.flashes {
-            requirements!("invalid or overlapping cinematic flash" =>
-                flash.start >= end, flash.start <= 36000, !flash.alpha.is_empty(),
-                flash.alpha.len() <= 36000
-            );
+            (flash.start >= end
+                && flash.start <= 36000
+                && !flash.alpha.is_empty()
+                && flash.alpha.len() <= 36000)
+                .require("invalid or overlapping cinematic flash")?;
             end = flash.start + flash.alpha.len() as u32;
-            ensure!(end <= 36000, "cinematic flash exceeds track bounds");
+            (end <= 36000).require("cinematic flash exceeds track bounds")?;
         }
         Ok(())
     }
@@ -123,18 +122,16 @@ impl<A> CinematicAudio<A> {
                 repeat,
                 ..
             } => {
-                requirements!("invalid cinematic sound" =>
-                    *pan <= 127,
-                    *volume <= 127,
-                    slot.is_none_or(|s| s <= 15),
-                    (!*repeat || slot.is_some())
-                );
+                (*pan <= 127
+                    && *volume <= 127
+                    && slot.is_none_or(|s| s <= 15)
+                    && (!*repeat || slot.is_some()))
+                .require("invalid cinematic sound")?;
             }
-            Self::Volume { slot, volume } => ensure!(
-                *slot <= 15 && *volume <= 127,
-                "invalid cinematic sound volume"
-            ),
-            Self::Stop { slot } => ensure!(*slot <= 15, "invalid cinematic sound stop"),
+            Self::Volume { slot, volume } => {
+                (*slot <= 15 && *volume <= 127).require("invalid cinematic sound volume")?
+            }
+            Self::Stop { slot } => (*slot <= 15).require("invalid cinematic sound stop")?,
         }
         Ok(())
     }
@@ -234,20 +231,19 @@ impl<A> CinematicPresentation<A> {
 
     pub fn validate_tracks(&self) -> Result<()> {
         self.fade.validate()?;
-        requirements! {
-            "too many cinematic audio events" =>
-                self.audio.len() <= 4096, self.initial_audio.len() <= 32,
-                self.end_audio.len() <= 32;
-            "unordered cinematic audio events" =>
-                self.audio
-                    .windows(2)
-                    .all(|events| (events[0].tick, !events[0].before_dialogue)
-                        <= (events[1].tick, !events[1].before_dialogue));
-            "invalid cinematic audio tick" =>
-                self.audio
-                    .iter()
-                    .all(|event| (1..=36000).contains(&event.tick));
-        }
+        (self.audio.len() <= 4096 && self.initial_audio.len() <= 32 && self.end_audio.len() <= 32)
+            .require("too many cinematic audio events")?;
+        self.audio
+            .windows(2)
+            .all(|events| {
+                (events[0].tick, !events[0].before_dialogue)
+                    <= (events[1].tick, !events[1].before_dialogue)
+            })
+            .require("unordered cinematic audio events")?;
+        self.audio
+            .iter()
+            .all(|event| (1..=36000).contains(&event.tick))
+            .require("invalid cinematic audio tick")?;
         for action in self.actions() {
             action.validate()?;
         }
@@ -256,26 +252,25 @@ impl<A> CinematicPresentation<A> {
 
     pub fn validate(&self, actors: &BTreeMap<u8, Vec<ScenePart>>) -> Result<()> {
         self.validate_tracks()?;
-        requirements!("cinematic settings refer to an absent actor" =>
-            self.actors.keys().all(|id| actors.contains_key(id))
-        );
+        self.actors
+            .keys()
+            .all(|id| actors.contains_key(id))
+            .require("cinematic settings refer to an absent actor")?;
         for (&id, track) in &self.actors {
             if let Some(opacity) = track.opacity {
-                requirements!("invalid cinematic opacity window" =>
-                    opacity.begin < opacity.end, opacity.end <= 36000
-                );
+                (opacity.begin < opacity.end && opacity.end <= 36000)
+                    .require("invalid cinematic opacity window")?;
             }
             let mut textures = BTreeSet::new();
             for uv in &track.uv {
                 let uv = &uv.animation;
                 uv.validate()?;
-                requirements!("invalid or duplicate cinematic UV binding" =>
-                    uv.delay_ticks <= 36000,
-                    textures.insert(uv.texture),
-                    actors[&id]
+                (uv.delay_ticks <= 36000
+                    && textures.insert(uv.texture)
+                    && actors[&id]
                         .iter()
-                        .any(|part| uv.texture < part.textures.len())
-                );
+                        .any(|part| uv.texture < part.textures.len()))
+                .require("invalid or duplicate cinematic UV binding")?;
             }
         }
         Ok(())

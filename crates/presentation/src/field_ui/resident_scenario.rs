@@ -1,9 +1,10 @@
 //! Shared driver for the residency regression and the optional diagnostic tool.
 use crate::new_game::Session;
 use crate::new_game::scene_fade::Fade;
-use crate::test_support::{TestApp, gpu, until};
+use crate::test_support::prelude::*;
+use crate::test_support::{gpu, until};
 use crate::transition_metrics::{Place, Record, Trace};
-use anyhow::{Context as ContextExt, Result, ensure};
+use anyhow::{Context as ContextExt, Result};
 use bevy::{
     prelude::*,
     time::TimeUpdateStrategy::{self, ManualDuration},
@@ -12,7 +13,6 @@ use resonance_events::input::Button;
 use resonance_events::{SceneDestination, battle};
 use resonance_game::clock::UPDATE_STEP;
 use std::sync::mpsc::Receiver;
-use std::time::{Duration, Instant};
 
 pub(super) struct Scenario {
     pub app: App,
@@ -159,15 +159,13 @@ impl Scenario {
             if crate::loading::startup::ready(app.world()) {
                 break;
             }
-            ensure!(
-                !app.read_resource::<crate::timing::Ready>().0
-                    && app
-                        .read_resource::<Assets<crate::materials::TitleOutput>>()
-                        .iter()
-                        .all(|(_, output)| output.brightness.z == 1.),
-                "cache preparation exposed or advanced startup playback"
-            );
-            ensure!(began.elapsed().as_secs() < 60, "residency boot timed out");
+            (!app.read_resource::<crate::timing::Ready>().0
+                && app
+                    .read_resource::<Assets<crate::materials::TitleOutput>>()
+                    .iter()
+                    .all(|(_, output)| output.brightness.z == 1.))
+            .require("cache preparation exposed or advanced startup playback")?;
+            (began.elapsed().as_secs() < 60).require("residency boot timed out")?;
             std::thread::sleep(Duration::from_millis(1));
         }
         let (mixer, audio) = resonance_audio::playback::Offline::new();
@@ -238,12 +236,12 @@ impl Scenario {
                 heading: 0.,
             })?;
         } else {
-            ensure!(map == 332, "the residency fixture starts in field 332");
+            (map == 332).require("the residency fixture starts in field 332")?;
             self.clock(Duration::ZERO);
             let common = self.common();
             let bytes = crate::saves::fixture::field(
-                common.files.library().context("missing startup library")?,
-                crate::test_support::field_checkpoint(&common.files)?,
+                &common.menu.session.namespace,
+                crate::test_support::field_checkpoint(&common.menu.session)?,
             )?;
             crate::transition_metrics::begin(
                 self.app.world_mut(),
@@ -251,7 +249,7 @@ impl Scenario {
                 Place::Field(field.clone()),
             );
             self.app
-                .insert_resource(crate::new_game::Request(Some(bytes)));
+                .insert_resource(crate::new_game::Request::Start(Some(bytes)));
         }
         Ok(field)
     }
@@ -361,7 +359,8 @@ impl Scenario {
                 music: None,
                 defeat: battle::DefeatPolicy::ResumeEvent,
             })
-            .map_err(anyhow::Error::msg)?;
+            .map_err(anyhow::Error::msg)?
+            .clone();
         let mut observed_shatter = false;
         let mut last_entry_update = None;
         let mut animated_entry = false;
@@ -378,14 +377,9 @@ impl Scenario {
             }
             presenting && !transition
         })?;
-        ensure!(
-            realtime || animated_entry,
-            "battle opening stayed frozen beneath the shatter"
-        );
-        ensure!(
-            !realtime || observed_shatter,
-            "battle benchmark requires a visible outgoing scene and shatter"
-        );
+        (realtime || animated_entry).require("battle opening stayed frozen beneath the shatter")?;
+        (!realtime || observed_shatter)
+            .require("battle benchmark requires a visible outgoing scene and shatter")?;
         self.clock(Duration::ZERO);
         self.wait_for_transition(Place::Battle)?;
         Ok(request)

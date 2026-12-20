@@ -55,7 +55,7 @@ impl Artwork {
             .as_mut()
             .context("field fade was not prepared")?
             .fade
-            .publish_ref(&draw, [1, 1], commands);
+            .paint(commands, |emit| emit(DEPTH, &self.fade_surface, &draw));
         Ok(())
     }
 }

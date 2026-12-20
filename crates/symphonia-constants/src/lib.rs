@@ -29,16 +29,104 @@ pub struct UnknownId(pub &'static str, pub u32);
 #[error("unknown {0} {1:?}")]
 pub struct UnknownName(pub &'static str, pub String);
 
+// Keep numeric lookup, script publication and associated resources on the
+// declaration. Both indexed catalogues and sparse enums use this expansion.
 macro_rules! ids {
-    ($(#[$attribute:meta])* pub enum $name:ident: $repr:ident {
-        $($(#[doc = $documentation:literal])* $variant:ident = $value:expr $(=> $resource:expr)?),* $(,)?
-    }) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, asset_schema_derive::KnownId)]
+    (@resource) => { None };
+    (@resource $value:expr) => { Some($value) };
+
+    // Script arguments are i32 and asset selectors are u32. Only add
+    // lossless widenings, and validate before narrowing values in reverse.
+    (@wide $name:ident: u8) => { ids!(@widen $name: u8 => i32, u32); };
+    (@wide $name:ident: u16) => { ids!(@widen $name: u16 => i32, u32); };
+    (@wide $name:ident: i16) => { ids!(@widen $name: i16 => i32); };
+    (@wide $name:ident: $repr:ident) => {};
+    (@widen $name:ident: $repr:ident => $($wide:ident),+) => {
+        $(
+            impl From<$name> for $wide {
+                fn from(id: $name) -> Self { Self::from(id.raw()) }
+            }
+            impl TryFrom<$wide> for $name {
+                type Error = $crate::UnknownId;
+                fn try_from(value: $wide) -> Result<Self, $crate::UnknownId> {
+                    let raw = $repr::try_from(value)
+                        .map_err(|_| $crate::UnknownId(stringify!($name), value as u32))?;
+                    Self::try_from(raw)
+                }
+            }
+        )+
+    };
+
+    (
+        $(#[doc = $notes:literal])*
+        $(#[cfg_attr($($cfg:tt)*)])?
+        $(#[index_base($base:literal)])?
+        $(#[index_lookup($lookup:literal)])?
+        pub enum $name:ident: $repr:ident {
+            $($(#[doc = $doc:literal])* $variant:ident = $value:expr $(=> $resource:expr)?),+ $(,)?
+        }
+    ) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-        $(#[$attribute])*
+        $(#[doc = $notes])*
+        $(#[cfg_attr($($cfg)*)])?
         #[repr($repr)]
         pub enum $name {
-            $($(#[doc = $documentation])* $(#[resource($resource)])? $variant = $value),*
+            $($(#[doc = $doc])* $variant = $value),+
+        }
+
+        impl $name {
+            pub const ALL: [Self; [$(stringify!($variant)),+].len()] = [$(Self::$variant),+];
+            $(pub const fn index(self) -> usize { self as usize - $base })?
+            $(pub fn from_index(index: usize) -> Result<Self, $crate::UnknownId> {
+                Self::ALL.get(index).copied().ok_or($crate::UnknownId($lookup, index as u32))
+            })?
+            pub const fn raw(self) -> $repr { self as $repr }
+            pub const fn name(self) -> &'static str {
+                match self { $(Self::$variant => stringify!($variant)),+ }
+            }
+            pub const fn resource_name(self) -> Option<&'static str> {
+                match self { $(Self::$variant => ids!(@resource $($resource)?)),+ }
+            }
+        }
+        impl $crate::KnownId for $name {
+            const ALL: &'static [Self] = &Self::ALL;
+            const TYPE_NAME: &'static str = stringify!($name);
+            const DOCUMENTATION: &'static str = concat!($($notes, "\n",)*);
+            fn value(self) -> u32 { self as u32 }
+            fn script_value(self) -> i64 { self as i64 }
+            fn name(self) -> &'static str { self.name() }
+            fn documentation(self) -> &'static str {
+                match self { $(Self::$variant => concat!($($doc, "\n",)*)),+ }
+            }
+            fn resource_name(self) -> Option<&'static str> { self.resource_name() }
+        }
+        ids!(@wide $name: $repr);
+        impl From<$name> for $repr {
+            fn from(id: $name) -> Self { id.raw() }
+        }
+        impl TryFrom<$repr> for $name {
+            type Error = $crate::UnknownId;
+            fn try_from(value: $repr) -> Result<Self, $crate::UnknownId> {
+                match value {
+                    $(v if v == Self::$variant.raw() => Ok(Self::$variant),)+
+                    _ => Err($crate::UnknownId(stringify!($name), value as u32)),
+                }
+            }
+        }
+        impl std::str::FromStr for $name {
+            type Err = $crate::UnknownName;
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                match value {
+                    $(stringify!($variant) => Ok(Self::$variant),)+
+                    _ => Err($crate::UnknownName(stringify!($name), value.into())),
+                }
+            }
+        }
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.name())
+            }
         }
     };
 }

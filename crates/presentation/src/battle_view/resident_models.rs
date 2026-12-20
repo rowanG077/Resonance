@@ -2,35 +2,18 @@
 //! is leased exclusively; encounter misses cannot expand the pool.
 use super::*;
 #[cfg(test)]
-use resonance_content::requirements;
+use resonance_content::Required;
 use std::collections::HashMap;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct Key {
-    images: [Option<AssetId<Image>>; 4],
-    state: crate::materials::SurfaceKey,
-}
-impl Key {
-    fn new(surface: &TitleSurface) -> Self {
-        Self {
-            images: [
-                &surface.color,
-                &surface.sampling,
-                &surface.multiply,
-                &surface.toon_ramp,
-            ]
-            .map(|image| image.as_ref().map(Handle::id)),
-            state: surface.into(),
-        }
-    }
-}
+use crate::native::Material;
+
 pub(super) struct Slot {
     baseline: TitleSurface,
     handle: Handle<TitleSurface>,
 }
 #[derive(Default)]
 struct Pool {
-    entries: HashMap<Key, Vec<Lease>>,
+    entries: HashMap<Material, Vec<Lease>>,
     ready: bool,
     #[cfg(test)]
     hits: u64,
@@ -61,7 +44,7 @@ impl ResidentModels {
     ) -> Option<Handle<TitleSurface>> {
         let mut pool = self.0.lock().unwrap();
         debug_assert!(!pool.ready);
-        let slots = pool.entries.entry(Key::new(&recipe)).or_default();
+        let slots = pool.entries.entry(Material::from(&recipe)).or_default();
         if slots.iter().any(|slot| slot.baseline == recipe) {
             return None;
         }
@@ -78,7 +61,7 @@ impl ResidentModels {
         recipe: &TitleSurface,
         surfaces: &mut Assets<TitleSurface>,
     ) -> Option<(Handle<TitleSurface>, Lease)> {
-        let key = Key::new(recipe);
+        let key = Material::from(recipe);
         let mut pool = self.0.lock().unwrap();
         if !pool.ready {
             return None;
@@ -116,11 +99,9 @@ impl ResidentModels {
     pub(crate) fn check_returned(&self, surfaces: &Assets<TitleSurface>) -> Result<()> {
         let pool = self.0.lock().unwrap();
         for slot in pool.entries.values().flatten() {
-            requirements! {
-                "resident model binding still leased" => Arc::strong_count(slot) == 1;
-                "resident model appearance was not reset" =>
-                    surfaces.get(&slot.handle) == Some(&slot.baseline);
-            }
+            (Arc::strong_count(slot) == 1).require("resident model binding still leased")?;
+            (surfaces.get(&slot.handle) == Some(&slot.baseline))
+                .require("resident model appearance was not reset")?;
         }
         Ok(())
     }

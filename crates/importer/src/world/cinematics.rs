@@ -1,6 +1,6 @@
 //! Import the initial settings and timed events for Steam world cinematics.
 use crate::prelude::*;
-use crate::{audio_effects, audio_fields::Recordings, field_scene};
+use crate::{audio_effects, field_scene};
 use resonance_content::{
     AppearanceTextures, ScenePart,
     camera_motion::CameraMotion,
@@ -77,10 +77,9 @@ fn presentation(
         });
     } else if scene == image.word(0x4c4ac1)? {
         // Resume flight on the Rheairds when returning to the overworld.
-        ensure!(
-            image.matches(0x4c4ace, &[0x83, 0x0d, 8, 0x3f, 0xad, 0, 8])?,
-            "unknown cinematic return mount"
-        );
+        image
+            .matches(0x4c4ace, &[0x83, 0x0d, 8, 0x3f, 0xad, 0, 8])?
+            .require("unknown cinematic return mount")?;
         completion.effects.push(CompletionEffect::SetReturnMount {
             mount: world::Mount::Rheairds,
         });
@@ -99,13 +98,12 @@ fn presentation(
 }
 
 fn opacity(image: &PeImage) -> Result<Vec<world::CinematicOpacity>> {
-    ensure!(
-        image.matches(
+    image
+        .matches(
             0x4b0480,
-            &[0x83, 0xc7, 4, 0x81, 0xc3, 0, 0x2d, 0, 0, 0x83, 0xff, 8]
-        )?,
-        "cinematic opacity actor stride changed"
-    );
+            &[0x83, 0xc7, 4, 0x81, 0xc3, 0, 0x2d, 0, 0, 0x83, 0xff, 8],
+        )?
+        .require("cinematic opacity actor stride changed")?;
     read_rows(
         super::stack_array(image, -0x24, &[(0x4b0344, 7, 7), (0x4b037a, 1, 7)])?.chunks_exact(4),
         |row| {
@@ -119,7 +117,7 @@ fn opacity(image: &PeImage) -> Result<Vec<world::CinematicOpacity>> {
 }
 
 fn dialogue(source: &Source, id: u16) -> Result<Vec<world::CinematicDialogue<u32, u8>>> {
-    let image = &source.executable;
+    let image = source.image();
     if !is_crash(image, id)? {
         return Ok(Vec::new());
     }
@@ -153,10 +151,7 @@ fn dialogue(source: &Source, id: u16) -> Result<Vec<world::CinematicDialogue<u32
 type Scenes = BTreeMap<u16, world::CinematicPresentation<i16>>;
 
 pub(super) fn rules(image: &PeImage, effects: &mut BTreeSet<u32>) -> Result<Scenes> {
-    ensure!(
-        image.text(0x86ff58)? == "e%02d.pac",
-        "cinematic source filename template changed"
-    );
+    (image.text(0x86ff58)? == "e%02d.pac").require("cinematic source filename template changed")?;
     let windows = windows::read(image)?;
     let fog_scene = image.word(0x4b7786)?;
     let fog_color = super::fog_color(image, 0x4b77d8, 0x4b77da)?;
@@ -180,21 +175,21 @@ pub(super) fn rules(image: &PeImage, effects: &mut BTreeSet<u32>) -> Result<Scen
     })
 }
 
-pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result<()> {
+pub(crate) fn localized(job: Import<'_>) -> Result<()> {
     let snapshots: NativeBindings<document::Presentation> =
-        english.load(document::cinematics::BINDINGS)?;
+        job.inputs().load(document::cinematics::BINDINGS)?;
     for id in 513..=526 {
-        let lines = dialogue(source, id)?;
+        let lines = dialogue(job.source, id)?;
         if lines.is_empty() {
             continue;
         }
         let key = snapshots.target(id.into())?;
-        let mut scene = english.entry(key)?;
-        requirements!("world dialogue count changed" => scene.dialogue.len() == lines.len());
+        let mut scene = job.inputs().entry(key)?;
+        (scene.dialogue.len() == lines.len()).require("world dialogue count changed")?;
         for (line, translated) in scene.dialogue.iter_mut().zip(lines) {
             line.text = translated.text;
         }
-        stage.publish(key, &scene)?;
+        job.output.publish(key, &scene)?;
     }
     Ok(())
 }
@@ -228,19 +223,21 @@ struct Names {
 }
 
 pub(super) fn cook(
-    source: &Source,
-    library: &Path,
+    job: Import<'_>,
     scenes: Scenes,
-    banks: &Recordings,
+    banks: &AudioBindings,
     selected: &mut resonance_content::field_audio::document::Definition,
 ) -> Result<()> {
-    let image = source.executable.as_ref();
+    let source = job.source;
+    let library = job.output;
+    let image = source.image();
     let names: BTreeMap<u16, Names> =
         serde_json::from_str(include_str!("../world-cinematic-names.json"))?;
-    ensure!(
-        names.keys().copied().eq(513..=526),
-        "incomplete cinematic names"
-    );
+    names
+        .keys()
+        .copied()
+        .eq(513..=526)
+        .require("incomplete cinematic names")?;
     let bindings = NativeBindings::new(read_rows(&names, |(&id, scene)| {
         let key = document::cinematics::Key::new(format!("world/cinematics/{}", scene.name))?;
         Ok((u32::from(id), key))
@@ -265,8 +262,8 @@ pub(super) fn cook(
             let motions = super::motions(&actor, &indices)?;
             let actor_key =
                 document::ModelKey::new(format!("world/models/cinematics/{}/{name}", names.name))?;
-            let (mut scene, mut native, _) = source
-                .model(library, actor_key.as_str())
+            let (mut scene, mut native, _) = job
+                .model(actor_key.as_str())
                 .part(actor.name(0, "missing cinematic body")?, "body", &motions)
                 .with_context(|| format!("world cinematic {id} actor {slot}"))?;
             if native.uses_half_range_color() {
@@ -290,15 +287,15 @@ pub(super) fn cook(
                     marker_presentation: Default::default(),
                 },
             )?;
+            scene_actors.insert(actor_key.clone(), vec![scene]);
             actors.insert(slot, actor_key);
-            scene_actors.insert(slot, vec![scene]);
             models += 1;
         }
         let tracks = rule.try_map(|id| {
-            Ok::<_, anyhow::Error>(banks.effects.target(u32::try_from(id)?)?.clone())
+            Ok::<_, anyhow::Error>(banks.sounds.target(u32::try_from(id)?)?.clone())
         })?;
         let dialogue = read_rows(dialogue(source, id)?, |line| {
-            let voice = banks.speech.target(line.voice)?.clone();
+            let voice = banks.voices.target(line.voice)?.clone();
             selected.speech.insert(voice.clone());
             Ok(world::CinematicDialogue {
                 tick: line.tick,
@@ -314,18 +311,11 @@ pub(super) fn cook(
             opacity_tracks += usize::from(track.opacity.is_some());
             uv_tracks += track.uv.len();
         }
-        world::Cinematic {
-            world: document.world,
-            return_state: document.return_state.clone(),
-            sky: document.sky,
-            camera_shake: document.camera_shake,
-            completion: document.completion.clone(),
-            presentation: document.presentation.clone(),
-            camera,
-            actors: scene_actors,
-            dialogue: document.dialogue.clone(),
-        }
-        .validate(|_| true)?;
+        let scene: world::Cinematic = document.clone().try_map(
+            |_| Ok(camera),
+            |key| scene_actors.remove(&key).context("missing cinematic model"),
+        )?;
+        scene.validate(|_| true)?;
         library.publish(key, &document)?;
     }
     library.save(document::cinematics::BINDINGS, &bindings)?;

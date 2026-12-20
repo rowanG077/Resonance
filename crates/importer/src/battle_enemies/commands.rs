@@ -1,5 +1,5 @@
 //! Enemy action and on-contact scripts share a halfword-indexed command stream.
-use super::{ArteKeys, byte, poses::Timing, section};
+use super::{ArteKeys, Enemy, byte, poses::Timing};
 use crate::{audio_effects, battle_party_native::CommandReader, battle_voices, prelude::*};
 use resonance_content::battle_action::Command as Op;
 use resonance_content::{
@@ -7,8 +7,8 @@ use resonance_content::{
     battle_voice::Sound,
 };
 
-fn stream(data: &[u8], start: u16) -> Result<&[u8]> {
-    section(data, 14)?
+fn stream<'a>(data: &Enemy<'a>, start: u16) -> Result<&'a [u8]> {
+    data.section(14)?
         .get(usize::from(start) * 2..)
         .context("enemy command offset exceeds section")
 }
@@ -41,7 +41,7 @@ fn voice(mut input: CommandReader<'_>) -> Result<(Option<Sound>, bool)> {
 impl Timing {
     pub(super) fn commands(
         &self,
-        data: &[u8],
+        data: &Enemy<'_>,
         start: u16,
         mut deadline: u16,
         artes: &ArteKeys,
@@ -56,9 +56,8 @@ impl Timing {
             let mut input = CommandReader(row, 4);
             if opcode == 17 {
                 let extension = input.half()?;
-                requirements!("enemy deadline extension needs a decoder" =>
-                    extension <= i16::MAX as u16, extension == input.half()?, at <= deadline
-                );
+                (extension <= i16::MAX as u16 && extension == input.half()? && at <= deadline)
+                    .require("enemy deadline extension needs a decoder")?;
                 deadline = deadline
                     .checked_add(extension)
                     .context("enemy deadline extension overflow")?;
@@ -72,7 +71,7 @@ impl Timing {
             let start = tick.max(self.delay);
             let event = match opcode {
                 -5 | -3 => {
-                    ensure!(at <= deadline, "enemy hit wait exceeds its deadline");
+                    (at <= deadline).require("enemy hit wait exceeds its deadline")?;
                     let deadline = deadline
                         .checked_add(tick - at)
                         .context("enemy hit wait deadline overflow")?;
@@ -88,8 +87,8 @@ impl Timing {
                     // optional weapon model in the monster's package.
                     if opcode == 7 {
                         let slot = row[4];
-                        if slot >= byte(section(data, 4)?, 0x1f0)?
-                            && word(data, 0x160 + usize::from(slot) * 4)? == 0
+                        if slot >= byte(data.section(4)?, 0x1f0)?
+                            && word(data.bytes, 0x160 + usize::from(slot) * 4)? == 0
                         {
                             continue;
                         }
@@ -138,7 +137,7 @@ impl Timing {
                 25 => {
                     let rate = float(row, 8)?;
                     let repeat = half(row, 14)?; // +12 is unused.
-                    ensure!(rate > 0. && repeat <= 1, "invalid enemy carried pose");
+                    (rate > 0. && repeat <= 1).require("invalid enemy carried pose")?;
                     CarriedPose {
                         slot: half(row, 4)?.try_into()?,
                         clip: half(row, 6)?,
@@ -170,9 +169,8 @@ impl Timing {
                 }
                 29 => {
                     let rgb: [u16; 3] = read_array(|_| input.half())?;
-                    requirements!("enemy tint mode needs a decoder" =>
-                        matches!(input.half()?, 0 | 64 | 255)
-                    );
+                    matches!(input.half()?, 0 | 64 | 255)
+                        .require("enemy tint mode needs a decoder")?;
                     Command(Op::Tint(read_array(|axis| Ok(rgb[axis].try_into()?))?))
                 }
                 31 => Command(Op::Defeat { rewards: false }),
@@ -197,11 +195,12 @@ impl Timing {
                     let [x, height, retreat, mode] = read_array(|_| Ok(input.half()? as i16))?;
                     Command(match opcode {
                         45 => {
-                            ensure!(mode == 0, "enemy position mode needs a decoder");
+                            (mode == 0).require("enemy position mode needs a decoder")?;
                             Op::SetPosition([x, height, retreat])
                         }
                         46 => {
-                            requirements!("enemy target position mode needs a decoder" => x==0, mode==0);
+                            (x == 0 && mode == 0)
+                                .require("enemy target position mode needs a decoder")?;
                             Op::PositionFromTarget {
                                 height: height.into(),
                                 retreat: retreat.into(),
@@ -211,7 +210,7 @@ impl Timing {
                     })
                 }
                 48 => {
-                    ensure!(half(row, 4)? == 0, "enemy facing mode needs a decoder");
+                    (half(row, 4)? == 0).require("enemy facing mode needs a decoder")?;
                     Command(Op::FaceTarget)
                 }
                 _ => unreachable!("command width without a decoder"),
@@ -223,7 +222,7 @@ impl Timing {
 }
 
 pub(super) fn contact_recovery(
-    data: &[u8],
+    data: &Enemy<'_>,
     start: u16,
     pose: Option<ActionPose>,
 ) -> Result<EnemyContactRecovery> {
@@ -233,7 +232,8 @@ pub(super) fn contact_recovery(
         braking: None,
         pass_through_ticks: 0,
         voice: None,
-        expressions: section(data, 4)?
+        expressions: data
+            .section(4)?
             .get(0xdb..0xdf)
             .context("truncated enemy expressions")?
             .try_into()?,
@@ -241,27 +241,21 @@ pub(super) fn contact_recovery(
     if start != 0 {
         let mut source = stream(data, start)?;
         while let Some((at, opcode, row)) = next(&mut source)? {
-            ensure!(at == 0, "delayed enemy contact recovery needs a decoder");
+            (at == 0).require("delayed enemy contact recovery needs a decoder")?;
             let mut input = CommandReader(row, 4);
             match opcode {
                 0 | 1 => recovery.movement[opcode as usize] = Some(input.speed()?),
                 9 => recovery.braking = Some(input.speed()?),
                 5 => {
-                    requirements!("enemy contact recovery collision mode needs a decoder" =>
-                        half(row, 4)? == 1
-                    );
+                    (half(row, 4)? == 1)
+                        .require("enemy contact recovery collision mode needs a decoder")?;
                     recovery.pass_through_ticks = half(row, 6)?.try_into()?;
-                    ensure!(
-                        recovery.pass_through_ticks > 0,
-                        "untimed enemy recovery collision bypass needs a decoder"
-                    );
+                    (recovery.pass_through_ticks > 0)
+                        .require("untimed enemy recovery collision bypass needs a decoder")?;
                 }
                 27 => {
                     let (sound, announcement) = voice(input)?;
-                    ensure!(
-                        !announcement,
-                        "enemy recovery voice priority needs a decoder"
-                    );
+                    (!announcement).require("enemy recovery voice priority needs a decoder")?;
                     recovery.voice = sound;
                 }
                 _ => bail!("enemy contact recovery command {opcode} needs a decoder"),
@@ -278,10 +272,13 @@ mod tests {
     use resonance_content::{arte::document::Key, battle_action::WeaponSlot};
 
     fn decode(source: &[u8], opening: u16, keys: &ArteKeys) -> Result<Vec<(u16, EnemyEvent)>> {
-        let mut data = native_row!(0x1f8; 14 => 0x1f8u16).to_vec();
+        let mut data =
+            native_row!(0x3f8; 0 => u32::from_le_bytes(*b"em8\0"), 4 => 0x1f8u16, 14 => 0x3f8u16)
+                .to_vec();
         data.extend(source);
         let (events, deadline) =
-            Timing::with_opening(opening).commands(&data, 0, 20, keys, |_| Ok(false))?;
+            Timing::with_opening(opening)
+                .commands(&Enemy::read(0, &data)?, 0, 20, keys, |_| Ok(false))?;
         assert_eq!(deadline, 20);
         Ok(events)
     }
@@ -310,13 +307,11 @@ mod tests {
     #[test]
     fn item_commands_resolve_named_items_and_preserve_scope() -> Result<()> {
         let data = [5, 0, 43, 0, 1, 0, 0, 0, 8, 0, 44, 0, 39, 0, 0, 0, 255, 255];
-        let events = decode(&data, 0, &Default::default())?;
-        let expected = [(5, "items/apple-gel", false), (8, "items/hourglass", true)];
-        assert_eq!(events.len(), expected.len());
-        for ((at, event), (tick, name, party)) in events.into_iter().zip(expected) {
-            let item = resonance_content::items::Key::new(name)?;
-            assert_eq!((at, event), (tick, EnemyEvent::UseItem { item, party }));
-        }
+        use resonance_content::items::Key as Item;
+        observe!(decode(&data, 0, &Default::default())? => [
+            (5, EnemyEvent::UseItem { item: Item::new("items/apple-gel")?, party: false }),
+            (8, EnemyEvent::UseItem { item: Item::new("items/hourglass")?, party: true }),
+        ]);
         Ok(())
     }
 

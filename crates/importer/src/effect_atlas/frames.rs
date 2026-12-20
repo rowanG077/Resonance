@@ -16,11 +16,9 @@ pub(crate) type Rect = [i16; 4];
 pub(crate) struct Plan {
     pub member: usize,
     pub original: Rect,
-    pub rectangles: BTreeSet<Rect>,
+    cells: BTreeMap<Rect, BTreeSet<[i32; 4]>>,
     pub size: [u32; 2],
-    shape: ParticleShape,
     separate_mask: bool,
-    counts: BTreeSet<u8>,
     origins: [BTreeMap<i16, i16>; 2],
 }
 
@@ -35,7 +33,7 @@ pub(crate) fn plans(bank: &mut Definition) -> Result<BTreeMap<u8, Vec<Plan>>> {
         } = &mut event.operation
         {
             lookup!(mut births[usize::from(*particle)] => "missing sprite declaration")?
-                .push(birth.as_mut());
+                .push(std::sync::Arc::make_mut(birth));
         }
     }
     let mut slots = BTreeMap::<u8, Vec<Plan>>::new();
@@ -59,7 +57,6 @@ impl Plan {
         births: Vec<&mut ParticleBirth>,
     ) -> Result<Self> {
         let original = template.state.uv;
-        let shape = visual.geometry.clone();
         let scroll_expanded = expand_scroll(template)?;
         let mut rectangles = BTreeSet::from([template.state.uv]);
         if let Some(UvAnimation::Frames { frames, .. }) = &template.uv_animation {
@@ -71,18 +68,16 @@ impl Plan {
         }
         let mut counts = BTreeSet::from([template.state.geometry_count]);
         for birth in &births {
-            requirements!("scroll origin depends on sprite birth" =>
-                !scroll_expanded || birth.uv.iter().all(Option::is_none)
-            );
+            (!scroll_expanded || birth.uv.iter().all(Option::is_none))
+                .require("scroll origin depends on sprite birth")?;
             let values = read_rows(0..4, |axis| {
                 birth_choices(birth, axis, template.state.uv[axis])
             })?;
-            requirements!("too many sprite birth UV states" =>
-                values
-                    .iter()
-                    .try_fold(1usize, |count, values| count.checked_mul(values.len()))
-                    .is_some_and(|count| count <= 4096)
-            );
+            values
+                .iter()
+                .try_fold(1usize, |count, values| count.checked_mul(values.len()))
+                .is_some_and(|count| count <= 4096)
+                .require("too many sprite birth UV states")?;
             for &x in &values[0] {
                 for &y in &values[1] {
                     for &width in &values[2] {
@@ -98,25 +93,30 @@ impl Plan {
                 }
             }
         }
-        ensure!(rectangles.len() <= 4096, "too many sprite frames");
-        let mut extent = [[0i32, 0i32]; 2];
-        for &rect in &rectangles {
+        (rectangles.len() <= 4096).require("too many sprite frames")?;
+        // Panels are common to every layer and every palette. Collect the
+        // unique cells in draw order once while measuring their footprint.
+        let mut extent = [[0i32; 2]; 2];
+        let mut cells = BTreeMap::new();
+        for rect in rectangles {
+            let mut quads = BTreeSet::new();
             for &count in &counts {
-                for quad in panels(&shape, rect, count)? {
-                    for axis in 0..2 {
-                        for endpoint in [quad[axis], quad[axis] + quad[axis + 2]] {
-                            let offset = endpoint - i32::from(rect[axis]);
-                            extent[axis][0] = extent[axis][0].min(offset);
-                            extent[axis][1] = extent[axis][1].max(offset);
-                        }
-                    }
+                quads.extend(panels(&visual.geometry, rect, count)?);
+            }
+            for quad in &quads {
+                for axis in 0..2 {
+                    let start = quad[axis] - i32::from(rect[axis]);
+                    let end = start + quad[axis + 2];
+                    extent[axis][0] = extent[axis][0].min(start).min(end);
+                    extent[axis][1] = extent[axis][1].max(start).max(end);
                 }
             }
+            cells.insert(rect, quads);
         }
         let mut origins: [BTreeMap<i16, i16>; 2] = Default::default();
         let mut size = [0u32; 2];
         for axis in 0..2 {
-            let values = rectangles.iter().map(|r| r[axis]).collect::<BTreeSet<_>>();
+            let values = cells.keys().map(|r| r[axis]).collect::<BTreeSet<_>>();
             // Keep a texel on each side where possible. Large source rings
             // can fill the entire 4096-pixel axis with their authored panels;
             // in that case adjacent frame cells share a seam instead.
@@ -135,10 +135,9 @@ impl Plan {
             } else {
                 last - first + unpadded + 2
             })?;
-            ensure!(
-                (1..=4096).contains(&size[axis]),
-                "sprite frames exceed image limits"
-            );
+            (1..=4096)
+                .contains(&size[axis])
+                .require("sprite frames exceed image limits")?;
             for (index, value) in values.into_iter().enumerate() {
                 let start = if separate {
                     index as i32 * pitch + padding
@@ -151,10 +150,8 @@ impl Plan {
         let plan = Self {
             member,
             original,
-            rectangles,
-            shape,
+            cells,
             separate_mask: visual.texture.dual() && visual.scene_sample.is_none(),
-            counts,
             origins,
             size,
         };
@@ -162,9 +159,7 @@ impl Plan {
         if let Some(UvAnimation::Frames { frames, .. }) = &mut template.uv_animation {
             for frame in frames {
                 if let UvChange::Rectangle { rect } = &mut frame.change {
-                    for axis in 0..2 {
-                        rect[axis] = plan.origins[axis][&rect[axis]];
-                    }
+                    *rect = plan.rectangle(*rect)?;
                 }
             }
         }
@@ -203,15 +198,11 @@ impl Plan {
                     1.
                 };
                 let offset = f64::from(mapped[0]) - f64::from(source[0]) * scale;
-                requirements!("sprite UV sum choices cannot use one affine image layout" =>
-                    source
+                source
                     .iter()
                     .zip(&mapped)
-                    .all(
-                        |(&a, &b)| (f64::from(a) * scale + offset - f64::from(b)).abs()
-                            < 0.000001
-                    )
-                );
+                    .all(|(&a, &b)| (f64::from(a) * scale + offset - f64::from(b)).abs() < 0.000001)
+                    .require("sprite UV sum choices cannot use one affine image layout")?;
                 for (index, term) in terms.iter_mut().enumerate() {
                     let translation = if index == 0 { offset } else { 0. };
                     term.min = (f64::from(term.min) * scale + translation) as f32;
@@ -231,12 +222,11 @@ impl Plan {
             } else {
                 0
             };
-            requirements!("sprite birth choices cannot use one shared range" =>
-                mapped
-                    .iter()
-                    .enumerate()
-                    .all(|(i, &v)| i32::from(v) == i32::from(mapped[0]) + i as i32 * step)
-            );
+            mapped
+                .iter()
+                .enumerate()
+                .all(|(i, &v)| i32::from(v) == i32::from(mapped[0]) + i as i32 * step)
+                .require("sprite birth choices cannot use one shared range")?;
             range.min = f32::from(mapped[0]);
             range.max = f32::from(*mapped.last().unwrap());
             if mapped.len() > 1 {
@@ -248,17 +238,26 @@ impl Plan {
         Ok(())
     }
 
-    pub(crate) fn quads(&self, rect: Rect) -> Result<BTreeSet<[i32; 4]>> {
-        let mut quads = BTreeSet::new();
-        for &count in &self.counts {
-            quads.extend(panels(&self.shape, rect, count)?);
+    pub(super) fn palettes(&self, table: &super::Table) -> BTreeSet<u16> {
+        let mut palettes = BTreeSet::new();
+        for &quad in self.cells.values().flatten() {
+            let bounds = corners(quad);
+            for row in &table.rows {
+                if row.matches(bounds) {
+                    palettes.insert(row.palette);
+                }
+            }
         }
-        Ok(quads)
+        palettes
     }
 }
 
+fn corners([x, y, w, h]: [i32; 4]) -> [f32; 4] {
+    [x, y, x + w, y + h].map(|v| v as f32)
+}
+
 fn sum_choices(terms: &[ValueRange]) -> Result<Vec<i16>> {
-    ensure!(!terms.is_empty(), "empty sprite UV sum");
+    (!terms.is_empty()).require("empty sprite UV sum")?;
     let mut values = BTreeSet::from([0i32]);
     for &term in terms {
         let choices = choices(term)?;
@@ -266,7 +265,7 @@ fn sum_choices(terms: &[ValueRange]) -> Result<Vec<i16>> {
         for &value in &values {
             for &choice in &choices {
                 next.insert(value + i32::from(choice));
-                ensure!(next.len() <= 4096, "too many sprite UV sum choices");
+                (next.len() <= 4096).require("too many sprite UV sum choices")?;
             }
         }
         values = next;
@@ -284,18 +283,18 @@ fn birth_choices(birth: &ParticleBirth, axis: usize, default: i16) -> Result<Vec
 
 fn choices(range: ValueRange) -> Result<Vec<i16>> {
     range.validate()?;
-    requirements!("noninteger sprite choice" =>
-        range.min.fract() == 0., range.max.fract() == 0., range.min >= f32::from(i16::MIN),
-        range.max <= f32::from(i16::MAX)
-    );
+    (range.min.fract() == 0.
+        && range.max.fract() == 0.
+        && range.min >= f32::from(i16::MIN)
+        && range.max <= f32::from(i16::MAX))
+    .require("noninteger sprite choice")?;
     if range.min == range.max {
         return Ok(vec![range.min as i16]);
     }
-    requirements!("continuous sprite choice" => range.step >= 1., range.step.fract() == 0.);
+    (range.step >= 1. && range.step.fract() == 0.).require("continuous sprite choice")?;
     native!(count = range.choice_count() as usize => count <= 4096, "too many sprite choices");
-    requirements!("sprite choice endpoints do not share one integer lattice" =>
-        range.min + (count - 1) as f32 * range.step == range.max
-    );
+    (range.min + (count - 1) as f32 * range.step == range.max)
+        .require("sprite choice endpoints do not share one integer lattice")?;
     Ok(map_rows(0..count, |i| {
         (range.min + i as f32 * range.step) as i16
     }))
@@ -319,7 +318,7 @@ fn expand_scroll(template: &mut ParticleTemplate) -> Result<bool> {
     let mut frames = vec![frame(base)];
     let mut phase = [0i32; 2];
     loop {
-        requirements!("sprite scroll period exceeds frame limits" => frames.len() <= 4096);
+        (frames.len() <= 4096).require("sprite scroll period exceeds frame limits")?;
         let mut rect = base;
         for axis in 0..2 {
             phase[axis] =

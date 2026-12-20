@@ -11,7 +11,6 @@ symphonia-constants.workspace = true
 resonance-battle.workspace = true
 serde.workspace = true
 anyhow.workspace = true
-sha2.workspace = true
 time.workspace = true
 resonance-events.workspace = true
 resonance-content.workspace = true
@@ -20,6 +19,8 @@ symphonia-script = { workspace = true, features = ["compiler"] }
 serde_json.workspace = true
 
 [dev-dependencies]
+glam.workspace = true
+sha2.workspace = true
 resonance-battle = { workspace = true, features = ["test-support"] }
 resonance-formats = { workspace = true, features = ["media"] }
 resonance-content = { workspace = true, features = ["test-support"] }

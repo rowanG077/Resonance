@@ -8,10 +8,11 @@ fn luin_crafting_returns_to_the_shopkeeper_and_restores_control() -> Result<()> 
     let mut field = MARTEL_START.playable(461)?;
     assert!(field.events.interact(310)?);
     field.advance_until(|f| {
-        f.crafting().and_then(|c| {
-            c.scripts
-                .as_ref()?
-                .frame()?
+        f.service.as_ref().and_then(|service| {
+            service.activity.crafting()?;
+            service
+                .scripts
+                .script_frame()?
                 .value("menu::crafting_state::view.fade")
         }) == Some(0)
     })?;

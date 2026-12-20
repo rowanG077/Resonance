@@ -1,13 +1,13 @@
 use super::*;
-use crate::tests::scenario::Step::{Hold, Wait};
-use crate::{
-    ActionId, ActionKey, Activity, ActorAvailability, Cue, Random, RecoveryTargets,
-    TechniqueCapabilities, TechniqueTarget, tests::action_request,
-};
+use crate::tests::prelude::*;
+use crate::tests::scenario::Step::Hold;
 use crate::{
     NormalAttack::{Low, Neutral, Thrust},
     action_selection::BufferedAction::{Normal, Technique},
     control::NormalState::Attack,
+};
+use crate::{
+    Random, RecoveryTargets, TechniqueCapabilities, TechniqueTarget, tests::action_request,
 };
 use crate::{
     RecoveryBenefit::{Restore, Resurrect},
@@ -18,12 +18,10 @@ use crate::{
     tests::heal,
 };
 use resonance_content::arte::AiTargetScope::{self, Group, Single};
-use resonance_content::{observe, scenarios};
 
 use crate::tests::{cast_mut, recovery};
-use crate::{Control, DecisionDefinition, RecoveryBenefit, Side};
-use crate::{NormalAttack, PreparedBattle, TechniqueId};
-use std::sync::Arc;
+use crate::{DecisionDefinition, RecoveryBenefit};
+use crate::{NormalAttack, TechniqueId};
 
 #[path = "movement_tests.rs"]
 mod movement_tests;
@@ -81,20 +79,16 @@ impl Battle {
     }
 
     fn decide(&mut self) -> Result<()> {
-        self.advance_companion_ai(AI, &mut Vec::new())
+        self.advance_companion_ai(AI)
     }
 
     fn start_companion_normal(&mut self) -> Result<ActionId> {
-        let mut cues = vec![];
-        self.start_admitted_action(action_request(2, ActionKey(0), 3), &mut cues)?;
-        crate::tests::cue_values!(cues, Cue::Started { action, .. } => *action)
-            .next()
-            .context("companion normal did not start")
+        self.admit(action_request(2, ActionKey(0), 3))
     }
 
     fn next_companion_action(&mut self, limit: usize) -> Result<&crate::action::Sequence> {
         self.idle_until(limit, |battle, _| battle.actor_sequence(AI).is_some())?;
-        Ok(self.actor_sequence(AI).unwrap().1)
+        Ok(self.actor_sequence(AI).unwrap())
     }
 }
 
@@ -187,11 +181,6 @@ impl PreparedBattle {
         };
     }
 
-    fn fallen(&mut self, id: ActorId) {
-        self.actors[id].hp = 0;
-        self.actors[id].availability = ActorAvailability::Dead;
-    }
-
     fn elemental_spell(
         mut self,
         action: ActionKey,
@@ -220,12 +209,7 @@ fn technique(
     catalogue: u16,
     capabilities: TechniqueCapabilities,
 ) -> crate::PreparedTechnique {
-    crate::PreparedTechnique {
-        capabilities,
-        player_range: [0., 800.],
-        ai_range: [0., 800.],
-        ..crate::tests::technique(action, catalogue)
-    }
+    crate::tests::arte(action, catalogue, [0., 800.], capabilities)
 }
 
 fn spell_capabilities(healing: bool) -> TechniqueCapabilities {
@@ -348,7 +332,7 @@ scenarios! {
         {
             for id in [LEADER, ALLY] {
                 setup.actors[id].equipment.max_hp = 2000;
-                setup.fallen(id);
+                setup.actors[id].mark_dead();
             }
             if area {
                 // Retreating to 500 would leave both outside.
@@ -358,8 +342,7 @@ scenarios! {
             }
             setup.actors[LEADER].control = Control::Auto;
             setup.actors[ALLY].control = control;
-            setup.actors[AI].equipment.max_tp = 100;
-            setup.actors[AI].tp = 100;
+            setup.actors[AI].set_test_tp(100, 100);
             setup.resources.companion_mut(2).initial_policy = [1, 8, 2];
             let mut b = setup.finish()?;
             b.decide()?;
@@ -383,7 +366,7 @@ scenarios! {
         {
             let candidates = [LEADER, ALLY].into_iter().zip(positions);
             for (id, x) in candidates.clone() {
-                setup.fallen(id);
+                setup.actors[id].mark_dead();
                 setup.actors[id].position = [x, 0., 0.];
             }
             let b = setup.finish()?;
@@ -466,11 +449,11 @@ scenarios! {
         } => [b.runtime[AI].support_target => LEADER, b.runtime[AI].task().approach().is_some()];
         {
             b.actors[AI].equipment.base_element = Some(crate::Element::Ice);
-            b.update_approach(AI, &mut Vec::new())?;
+            b.update_approach(AI)?;
         } => [b.runtime[AI].task().approach().is_none(), b.actor_sequence(AI).is_none()];
         { explicit.actors[AI].equipment.base_element = Some(crate::Element::Ice); } =>
             [explicit.queue_technique_target(AI, SPELL, LEADER)?];
-        { explicit.decide()?; } => [explicit.actor_sequence(AI).unwrap().1.action => action];
+        { explicit.decide()?; } => [explicit.actor_sequence(AI).unwrap().action => action];
     }
 
     companion_skips_restore_at_a_weak_allys_hp_cap(
@@ -650,12 +633,12 @@ scenarios! {
 fn idle_charge_accumulates_once_per_visit_including_action_admission() -> Result<()> {
     let mut battle = prepared()?.finish().unwrap();
 
-    battle.actors[2].equipment.control_ex.charge = true;
+    battle.actors[2].equip_ex([Ex::Charge]);
     let slot = battle.actors[2].control_slot.index();
     battle.cast_inputs[slot].attack_held = true;
     battle.runtime[2].idle_timer = 2;
     battle.check_steps([(1, 1), (2, 2), (3, 3), (4, 3)], |battle, &visit| {
-        battle.advance_ai(AI, &mut Vec::new())?;
+        battle.advance_ai(AI)?;
         if visit == 3 {
             assert_eq!(battle.activity(AI), Activity::Approaching);
         }
@@ -714,8 +697,7 @@ fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result
                 actor.haste = crate::ActionRate::new(20, 1800);
             }
         }
-        p.actors[AI].equipment.max_tp = 100;
-        p.actors[AI].tp = 74;
+        p.actors[AI].set_test_tp(74, 100);
         // Only the farther enemy is weak to water.
         for (actor, element, known) in [(3, Fire, benefit == water), (4, Water, known_water)] {
             p.actors[actor].weakness_known = known;
@@ -766,7 +748,7 @@ scenarios! {
             [b.queue_technique_target(AI, SPELL, LEADER)?];
         {
             b.runtime[AI].idle_timer = 0;
-            b.advance_ai(AI, &mut Vec::new())?;
+            b.advance_ai(AI)?;
         } => [b.runtime[AI].support_target => LEADER,
             matches!(b.activity(AI), Activity::Casting { .. })];
     }
@@ -781,11 +763,11 @@ scenarios! {
             if explicit {
                 assert!(b.queue_technique_target(AI, SPELL, OPPONENT)?);
             }
-            b.advance_ai(AI, &mut Vec::new())?;
+            b.advance_ai(AI)?;
         } => [b.runtime[AI].task().approach().is_some()];
         {
             b.set_strategy([1, 5, 3])?;
-            b.update_approach(AI, &mut Vec::new())?;
+            b.update_approach(AI)?;
         } => [
             b.runtime[AI].task().approach().is_some() => explicit,
             b.pending_technique(AI) => explicit.then_some(SPELL),
@@ -811,9 +793,9 @@ scenarios! {
             b.set_strategy([1, 5, 2])?;
             b.decide()?;
             for _ in 0..2 {
-                assert!(b.update_approach(AI, &mut Vec::new())?);
+                assert!(b.update_approach(AI)?);
             }
-        } => [!b.update_approach(AI, &mut Vec::new())?, b.runtime[2].task().approach().is_none()];
+        } => [!b.update_approach(AI)?, b.runtime[2].task().approach().is_none()];
     }
 }
 
@@ -878,7 +860,7 @@ scenarios! {
         {} => [b.queue_technique_target(AI, command, OPPONENT)?];
         {
             b.decide()?;
-            b.update_approach(AI, &mut vec![])?;
+            b.update_approach(AI)?;
         } => [b.activity(AI) => Activity::Jumping];
         { b.end_overlimit(AI)?; } => [b.next_companion_action(60)?.action => finisher];
     }
@@ -896,19 +878,19 @@ scenarios! {
         {
             let mut automatic = b.clone();
             automatic.decide()?;
-        } => [automatic.approach_normal(AI).is_none(), automatic.approach_moving(2)];
+        } => [automatic.approach_normal(AI).is_none(), automatic.approach_moving(crate::ActorId(2))];
         { b.set_technique_enabled(AI, input, false)?; } => [
             b.first_offense() => None, b.queue_technique_target(AI, input, OPPONENT)?,
         ];
-        { b.decide()?; } => [b.approach_within_range(2)];
+        { b.decide()?; } => [b.approach_within_range(crate::ActorId(2))];
         {
             for _ in 0..10 {
-                b.update_approach(AI, &mut vec![])?;
+                b.update_approach(AI)?;
                 if b.actor_sequence(AI).is_some() {
                     break;
                 }
             }
-            let (_, seq) = b.actor_sequence(AI).unwrap();
+            let seq = b.actor_sequence(AI).unwrap();
         } => [(seq.action, seq.target) => (finisher, OPPONENT)];
     }
 
@@ -928,9 +910,9 @@ scenarios! {
             let opening = b.selector(&mut random).opening()?;
         } => [matches!(opening.action, OpeningAction::Formation)];
         {
-            b.prepared.actor_setup[AI].battle_form = true;
+            b.rules_mut().actor_setup[AI].battle_form = true;
             let request = b.selector(&mut random).opening_request()?;
-        } => [b.prepared.actions[request.action].normal.is_some()];
+        } => [b.prepared.actions[request.action].normal_attack().is_some()];
     }
 }
 
@@ -958,13 +940,12 @@ scenarios! {
     ) {
         {
             let mut ranged = p.resources.actor_setup[AI].techniques[0];
-            let definition = (*p.resources.actions[ranged.action]).clone();
+            let definition = p.resources.actions[ranged.action].clone();
             ranged.action = p.resources.actions.insert(definition);
             ranged.catalogue = TechniqueId(1);
             ranged.capabilities.uses_weapon_reach = false;
             p.resources.actor_setup[AI].techniques.push(ranged);
-            p.actors[AI].equipment.max_tp = 100;
-            p.actors[AI].tp = 20;
+            p.actors[AI].set_test_tp(20, 100);
             let b = p.finish()?;
             let mut branches = std::collections::BTreeSet::new();
             for seed in 0..128 {
@@ -1015,7 +996,7 @@ fn martial_self_healing_checks_posture_element_and_the_weak_recovery_cap() -> Re
     ] {
         battle.actors[2].hp = hp;
         battle.actors[2].equipment.base_element = element;
-        let rows = &mut battle.prepared.actor_setup[2].techniques;
+        let rows = &mut battle.rules_mut().actor_setup[2].techniques;
         rows[0].capabilities.healing = !variant_heals;
         rows[1].capabilities.healing = variant_heals;
         for row in rows {
@@ -1060,7 +1041,7 @@ scenarios! {
         {
             let mut attacked = false;
             b.idle_until(180, |b, _| {
-                let Some((_, seq)) = b.actor_sequence(AI) else { return false };
+                let Some(seq) = b.actor_sequence(AI) else { return false };
                 if seq.normal.is_none() {
                     return true;
                 }
@@ -1069,7 +1050,7 @@ scenarios! {
                 attacked = true;
                 false
             })?;
-            let (_, seq) = b.actor_sequence(AI).unwrap();
+            let seq = b.actor_sequence(AI).unwrap();
         } => [
             (seq.action, seq.target) => (action, target), b.approach_body_gap(AI, target) <= 50.,
             b.actors[AI].position[1] > 175., b.actors[AI].movement.vertical <= 0.,
@@ -1120,11 +1101,11 @@ scenarios! {
         } => [
             b.selector(&mut random).techniques().next().is_none(),
             b.queue_technique_target(AI, action, OPPONENT)?,
-            b.request_queued_technique(AI, &mut Vec::new())?,
+            b.request_queued_technique(AI)?,
             b.runtime[2].task().approach().is_some(),
         ];
         {
-            b.prepared.actor_setup[2].techniques[0]
+            b.rules_mut().actor_setup[2].techniques[0]
                 .capabilities
                 .summon = true;
         } => [b.selector(&mut random).techniques().next().is_some()];
@@ -1136,8 +1117,7 @@ fn rejected_automatic_combo_checks_wait_for_the_authored_retry() -> Result<()> {
     let mut p = prepared_combo_arte(true)?;
     configure_checkpoints(&mut p);
     p.actors[AI].equipment.stats.level = 30;
-    p.actors[AI].equipment.max_tp = 100;
-    p.actors[AI].tp = 20;
+    p.actors[AI].set_test_tp(20, 100);
     p.resources.companion_mut(2).initial_policy = [1, 6, 1];
     let mut b = p.finish()?;
     let id = b.start_companion_normal()?;
@@ -1159,7 +1139,7 @@ fn rejected_automatic_combo_checks_wait_for_the_authored_retry() -> Result<()> {
         }
         sequence.age = age;
         observe!(format_args!("age {age}");
-            !b.chain_normal(id, &sequence, 0., &mut Vec::new())?;
+            !b.chain_normal(&sequence, 0.)?;
             b.random => expected, "unexpected retry";
         );
     }
@@ -1190,8 +1170,8 @@ scenarios! {
             actor.equipment.stats.level = 30;
             actor.tp = actor.equipment.max_tp;
             let mut b = p.finish()?;
-            b.runtime[AI].target = OPPONENT;
-            b.actors[AI].equipment.combo_traits.super_blast = super_blast;
+            b.actors[AI].target = Some(OPPONENT);
+            b.actors[AI].equipment.ex.set(Ex::SuperBlast, super_blast);
             b.runtime[AI].combo.normal_links = hit - 1;
             let mut random = b.random;
             let next = b.selector(&mut random).combo(Some(Attack(Neutral)));

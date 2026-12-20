@@ -11,8 +11,8 @@ pub(crate) const RESOURCES: [u32; 4] = [
 ];
 
 pub(crate) fn cook(models: &mut crate::field_models::Models) -> Result<Vec<(u32, ModelKey)>> {
-    let source = models.source;
-    let image = source.executable.as_ref();
+    let source = models.job.source;
+    let image = source.image();
     read_rows(RESOURCES.into_iter().enumerate(), |(index, id)| {
         // Field initialization loads these four packages, independent of the
         // scenario's explicit ResolveScriptResource declarations.
@@ -21,8 +21,9 @@ pub(crate) fn cook(models: &mut crate::field_models::Models) -> Result<Vec<(u32,
         let source_name = image.text(pointer)?;
         let key = models.names.target(id)?.clone();
         eprintln!("  Field service: {key} ({source_name})");
-        let model = source
-            .model(models.library, key.as_str())
+        let model = models
+            .job
+            .model(key.as_str())
             .actor(source_name, actor_model::Origin::Shared)?;
         models.install(id, &key, model)?;
         Ok((id, key))

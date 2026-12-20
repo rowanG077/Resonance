@@ -40,7 +40,11 @@ fn current_scene_evidence_verifies_documents_and_original_byte_ranges() -> Resul
     let sheet = "_packed/effects/rain.ktx2";
     files.insert(
         sheet.into(),
-        pin(root, sheet, crate::input_icons::test_image())?,
+        pin(
+            root,
+            sheet,
+            resonance_content::input_prompts::fixture::test_image(),
+        )?,
     );
     let binding = serde_json::to_vec(&json!({"source":sheet,"region":[1,2,128,128]}))?;
     let media = json!({"sprites#rain":pin(root, "media/sprites#rain.json", &binding)?});
@@ -66,7 +70,7 @@ fn current_scene_evidence_verifies_documents_and_original_byte_ranges() -> Resul
     observe!(image.path => "sprites#rain", image.region => Some([1, 2, 128, 128]));
     let evidence = Evidence::parse(&registration["scene"])?;
     observe!(
-        evidence.read(&image.path)?.as_ref() => crate::input_icons::test_image(),
+        evidence.read(&image.path)?.as_ref() => resonance_content::input_prompts::fixture::test_image(),
         evidence.read(sheet).is_err(),
         serde_json::to_value(&scene)?.get("source_sha256").is_none(),
     );
@@ -125,7 +129,7 @@ fn enemy_evidence_retains_named_rules_and_selected_actions() -> Result<()> {
     let root = std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
     let work = tempfile::tempdir()?;
     let diagnostics = Diagnostics::new(true);
-    let mut snapshot = Library::open(Path::new(&root), &[])?.snapshot();
+    let mut snapshot = Library::open(Path::new(&root), &[])?.prepare(diagnostics, &|| false);
     let key = snapshot
         .document::<resonance_content::resources::NativeBindings<battle_enemy::document::Entry>>(
             battle_enemy::document::MAPPINGS,
@@ -133,8 +137,8 @@ fn enemy_evidence_retains_named_rules_and_selected_actions() -> Result<()> {
         .target(0)?
         .clone();
     let entry = key.entry_path();
-    let expected = battle_enemy::document::capture(&mut snapshot, &key, &diagnostics, &|| false)?;
-    let captured = Files::from_snapshot(snapshot, || false, diagnostics)?;
+    let expected = battle_enemy::document::capture(&mut snapshot, &key, &mut Default::default())?;
+    let captured = Files::from_snapshot(snapshot)?;
     let mut files = BTreeMap::new();
     for (name, bytes) in captured.iter() {
         let binding = captured.resolve(name)?;
@@ -161,11 +165,18 @@ fn enemy_evidence_retains_named_rules_and_selected_actions() -> Result<()> {
         "version": 1, "entry": entry, "files": files, "media": media, "source": source
     }))?;
     let (actual, _) = evidence.enemy(0)?;
+    let actions = captured.catalogue::<action::Definition>()?;
+    let selected = actions.select(expected.actions.into_keys())?;
+    assert!(
+        selected
+            .keys()
+            .all(|key| captured.contains_key(&key.entry_path()))
+    );
     observe!(
         serde_json::to_value(&actual.rules)? => serde_json::to_value(&expected.definition)?,
-        actual.actions.len() => expected.actions.len(),
+        actual.actions.len() => selected.len(),
     );
-    for (key, action) in expected.actions.iter() {
+    for (key, action) in selected.iter() {
         observe!(serde_json::to_value(actual.actions.get(key)?)? => serde_json::to_value(action)?);
     }
     for (index, row) in expected.definition.actions.rows.iter().enumerate() {
@@ -173,7 +184,7 @@ fn enemy_evidence_retains_named_rules_and_selected_actions() -> Result<()> {
             .execution
             .as_ref()
             .and_then(|choice| choice.action())
-            .map(|key| expected.actions.get(key))
+            .map(|key| selected.get(key))
             .transpose()?
             .and_then(action::Definition::enemy);
         observe!(serde_json::to_value(actual.track(index)?)? => serde_json::to_value(track)?);

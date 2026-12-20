@@ -1,13 +1,10 @@
 use super::*;
-use crate::tests::scenario::Step::Wait;
-use crate::tests::{assert_cue, cast, cast_mut, heal, recovery};
-use crate::{
-    ActionDefinition, ActionKey, Activity, ActorAvailability, Control, Cue, RecoveryBenefit, Side,
-};
+use crate::tests::prelude::*;
+use crate::tests::{cast, cast_mut, heal, recovery};
+use crate::{ActionDefinition, RecoveryBenefit};
 use crate::{OverLimit, Rejection};
-use crate::{PreparedSpell, SpellOrigin::Caster, tests::scenario::Step::Tick};
-use resonance_content::{battle_action::EnemyPredicate::*, observe, scenarios};
-use std::sync::Arc;
+use crate::{PreparedSpell, SpellOrigin::Caster};
+use resonance_content::battle_action::EnemyPredicate::*;
 
 const ENEMY: ActorId = ActorId(1);
 const PLAYER: ActorId = ActorId(0);
@@ -76,7 +73,7 @@ impl Battle {
     }
 
     fn advance_enemy(&mut self) -> Result<()> {
-        self.advance_enemy_ai(ENEMY, &mut Vec::new())
+        self.advance_enemy_ai(ENEMY)
     }
     fn open_scene(
         &mut self,
@@ -90,7 +87,6 @@ impl Battle {
             target,
             crate::SpellSlot::Primary,
             None,
-            &mut Vec::new(),
         )?;
         Ok(scene.expect("primary spell slot available"))
     }
@@ -170,10 +166,9 @@ scenarios! {
             b.actors[ALLY].hp = 1;
             if policy == NearestIncapacitated {
                 b.expect_choice(ENEMY, None)?;
-                b.actors[ALLY].hp = 0;
-                b.actors[ALLY].availability = ActorAvailability::Dead;
+                b.actors[ALLY].mark_dead();
             }
-            b.runtime[ENEMY].target = ENEMY;
+            b.actors[ENEMY].target = Some(ENEMY);
             b.advance_enemy()?;
         } => [b.target(ENEMY) => Some(PLAYER)];
         {
@@ -221,7 +216,7 @@ fn enemy_approach_releases_at_the_authored_upper_distance() -> Result<()> {
         // Lightning Blade requires 22 TP but Kratos only pays 8.
         row.tp = 22;
         let mut prepared = prepared(vec![row], 1);
-        prepared.action_mut(0).tp_cost = 8;
+        prepared.action_mut(0).set_cost(8);
         let mut battle = prepared.finish()?;
         battle.actors[ENEMY].tp = 21;
         battle.expect_choice(ENEMY, None)?;
@@ -231,7 +226,7 @@ fn enemy_approach_releases_at_the_authored_upper_distance() -> Result<()> {
         let position = battle.actors[ENEMY].position;
         let tp = battle.actors[ENEMY].tp;
         battle.advance_enemy()?;
-        assert!(battle.approach_within_range(ENEMY.index()));
+        assert!(battle.approach_within_range(ENEMY));
         // Selection remains pending for its first visit, even without turning.
         let visits = [
             (Tick, (Activity::Approaching, tp, 0)),
@@ -255,7 +250,7 @@ fn enemy_approach_releases_at_the_authored_upper_distance() -> Result<()> {
     battle.actors[ENEMY].heading = -90.;
     battle.actors[ENEMY].movement.direction = [-1., 0., 0.];
     battle.advance_enemy()?;
-    assert!(!battle.approach_within_range(ENEMY.index()));
+    assert!(!battle.approach_within_range(ENEMY));
 
     battle.idle_until(300, |_, frame| {
         frame.started_actions(ENEMY).next().is_some()
@@ -313,8 +308,7 @@ scenarios! {
             cast.profile_ticks = 60;
             cast.spell_ticks = 260;
             *p.action_mut(0) = action;
-            p.actors[ENEMY].equipment.max_hp = 4200;
-            p.actors[ENEMY].hp = 1092;
+            p.actors[ENEMY].set_test_hp(1092, 4200);
             let profile = p.resources.enemy_mut(1);
             profile.difficulty = Difficulty::Hard;
             profile.cast_override = Some(EnemyCastOverride {
@@ -368,14 +362,14 @@ scenarios! {
                 (44, 47)
             };
             for (i, armor) in [1, 7].into_iter().enumerate() {
-                *p.attack_mut(i) = crate::PreparedAttack {
+                p.attack_mut(i).replace_track(crate::PreparedAttack {
                     chain_at: (i == 0).then_some(checkpoint), recovery: 30,
                     events: vec![(0, crate::AttackEvent::Armor(armor))],
                     ..crate::PreparedAttack::new(49)
-                };
+                });
             }
             let mut b = p.finish()?;
-            b.start_admitted_action(ENEMY.request(ActionKey(0), PLAYER), &mut vec![])?;
+            b.start_admitted_action(ENEMY.request(ActionKey(0), PLAYER))?;
             for tick in 1..=handoff {
                 if tick == 20 { b.actors[ENEMY].hit_stop = 2; }
                 let expected = chains && tick == handoff;
@@ -401,7 +395,7 @@ scenarios! {
         ];
         {
             // A failed roll or missing group never retries the consumed window.
-            b.prepared.enemy_mut(1).choices[0].followup_chance = 100;
+            b.rules_mut().enemy_mut(1).choices[0].followup_chance = 100;
             let frame = b.idle()?;
             assert_cue!(not frame.cues, Cue::Started { .. });
         } => [
@@ -479,13 +473,11 @@ fn hit_followups_exclude_blocks_and_armor_and_reset_on_next_action() -> Result<(
             ..crate::damage::damage_result(1)
         };
         b.record_enemy_contact(ENEMY, result, defeated);
-        let roster = b.target_roster();
         let hit = b.runtime[ENEMY].enemy_effective_hit;
-        let pool = TargetPool::new(&roster, ENEMY)?;
         let mut check = |mode| {
             b.sample_decision(|b, r| {
                 let profile = b.enemy_decision(ENEMY).unwrap();
-                b.enemy_choice_eligibility(profile, pool, SECOND, mode, r)
+                b.enemy_choice_eligibility(profile, b.target_pool(ENEMY).unwrap(), SECOND, mode, r)
             })
         };
         observe!(check(Followup { hit }) == Eligible => eligible, check(Opening) == Unavailable);
@@ -501,14 +493,14 @@ scenarios! {
             let rows = [((2, None), 1), ((2, Some(REAR)), 0), ((1, None), 1), ((1, Some(ALLY)), 0)];
             b.check_steps(rows, |b, &(limit, defeated)| {
                 if let Some(id) = defeated { b.actors[id].availability = ActorAvailability::Dead; }
-                b.prepared.enemy_mut(1).choices[0].requirements.max_enemies = Some(limit);
+                b.rules_mut().enemy_mut(1).choices[0].requirements.max_enemies = Some(limit);
                 Ok(b.choose()?.unwrap().0)
             })?;
-            let owner = b.prepared.enemy_mut(1);
+            let owner = b.rules_mut().enemy_mut(1);
             owner.enemy_id = EnemyId(70_000);
             owner.choices[0].requirements.max_enemies = None;
             owner.choices[0].requirements.predicates = vec![AllyAbsent(70_000)];
-            b.prepared.enemy_mut(2).enemy_id = EnemyId(70_000);
+            b.rules_mut().enemy_mut(2).enemy_id = EnemyId(70_000);
             b.actors[ALLY].availability = ActorAvailability::Active;
         } => [b.choose()? => Some(SECOND)];
         { b.actors[ALLY].availability = ActorAvailability::Dead; } => [b.choose()? => Some(FIRST)];
@@ -517,10 +509,10 @@ scenarios! {
         @owned mut departure = choice(1, 100)
     ) {
         {
-            use ActorAvailability::{Absent, Active, Dead};
+            use ActorAvailability::{Absent, Active};
             departure.requirements.predicates = vec![AllyAbsent(30)];
             let mut p = prepared(vec![choice(0, 100), departure], 3);
-            p.action_mut(1).execution = crate::ActionExecution::LeaveArena;
+            *p.action_mut(1) = crate::ActionDefinition::LeaveArena;
             for (actor, x) in [(ENEMY, 897.), (ALLY, 870.), (REAR, 1000.)] {
                 let decision = p.resources.enemy_mut(actor.index());
                 decision.enemy_id = EnemyId(if actor == REAR { 30 } else { 31 });
@@ -530,19 +522,19 @@ scenarios! {
                 p.actors[actor].hp = p.actors[actor].equipment.max_hp;
                 p.actors[actor].position = [x, 0., 0.];
             }
-            let mut b = p.with_arena_boundary().finish()?;
+            p.settings.arena_boundary = true;
+            let mut b = p.finish()?;
         } => [b.choose()? => Some(FIRST)];
         {
-            b.actors[REAR].hp = 0;
-            b.actors[REAR].availability = Dead;
+            b.actors[REAR].mark_dead();
             let mut selected = std::collections::BTreeSet::new();
             for _ in 0..32 { selected.insert(b.choose()?.unwrap()); }
         } => [selected => [FIRST, SECOND].into()];
         {
             // Force departure only after verifying the weighted competition.
             for owner in [ENEMY, ALLY] {
-                b.prepared.enemy_mut(owner.index()).choices[0].weight = 0;
-                b.advance_enemy_ai(owner, &mut Vec::new())?;
+                b.rules_mut().enemy_mut(owner.index()).choices[0].weight = 0;
+                b.advance_enemy_ai(owner)?;
                 assert_eq!(b.activity(owner), Activity::Escaping);
                 assert_eq!(b.actors[owner].movement.forward, 0.);
             }
@@ -595,7 +587,7 @@ crate::tests::scenario::commands! {
             b.actors[ENEMY].overlimit = OverLimit::active(100)?;
             b.expect_choice(ENEMY, Some(1))?;
             b.end_overlimit(ENEMY)?;
-        } => [b.action_rejection(request)? => Some(Rejection::Unavailable)];
+        } => [b.admit_command(request, None, false).err() => Some(Rejection::Unavailable)];
         {
             b.actors[ENEMY].overlimit = OverLimit::active(100)?;
             let mut spell = PreparedSpell::new(Caster, 8);
@@ -628,7 +620,7 @@ crate::tests::scenario::commands! {
             let request = ENEMY.request(ActionKey(0), PLAYER);
             b.actors[ENEMY].overlimit = OverLimit::active(100)?;
             b.runtime[ENEMY].enemy_choice = None;
-        } => [b.action_rejection(request)? => Some(Rejection::Unavailable)];
+        } => [b.admit_command(request, None, false).err() => Some(Rejection::Unavailable)];
         {
             b.runtime[ENEMY].enemy_choice = Some(row);
         } request => [
@@ -655,10 +647,10 @@ scenarios! {
         b = priority(1, |r| r.once_per_battle = true)?
     ) {
         { b.advance_enemy()?; } => [b.activity(ENEMY) => Activity::Approaching];
-        { b.cancel_approach(1); } => [b.choose()? => Some(FIRST)];
+        { b.cancel_approach(crate::ActorId(1)); } => [b.choose()? => Some(FIRST)];
         {
-            b.start_admitted_action(ENEMY.request(ActionKey(0), PLAYER), &mut vec![])?;
-            b.interrupt_actor(ENEMY, &mut vec![]);
+            b.start_admitted_action(ENEMY.request(ActionKey(0), PLAYER))?;
+            b.interrupt_actor(ENEMY);
         } => [b.choose()? => Some(SECOND)];
     }
 
@@ -674,11 +666,11 @@ scenarios! {
                 assert!(b.choose()?.is_some_and(|index| index.0 < 300));
             }
         } => [b.choose_enemy_action(REAR)? => Some(EnemyChoiceId(4))];
-        { b.prepared.enemy_mut(3).disabled_choices.push(EnemyChoiceId(4)); } =>
+        { b.rules_mut().enemy_mut(3).disabled_choices.push(EnemyChoiceId(4)); } =>
             [b.choose_enemy_action(REAR)? => None];
         {
             // A disabled rear action still contributes to the cumulative threshold.
-            b.prepared.enemy_mut(3).back_row.push((EnemyChoiceId(5), 0));
+            b.rules_mut().enemy_mut(3).back_row.push((EnemyChoiceId(5), 0));
             let mut expected = b.random;
             expected.next_u16();
         } => [b.choose_enemy_action(REAR)? => Some(EnemyChoiceId(5)), b.random => expected];
@@ -694,10 +686,10 @@ scenarios! {
         { b.actors[ENEMY].tp = 0; } => [b.choose()? => None];
         {
             b.actors[ENEMY].tp = 1;
-            b.prepared.enemy_mut(1).disabled_choices.push(FIRST);
+            b.rules_mut().enemy_mut(1).disabled_choices.push(FIRST);
         } => [b.choose()? => None];
         {
-            b.prepared.enemy_mut(1).disabled_choices.clear();
+            b.rules_mut().enemy_mut(1).disabled_choices.clear();
             b.advance_enemy()?;
         } => [b.activity(ENEMY) => Activity::Approaching];
         {
@@ -727,12 +719,11 @@ fn combined_formations_scale_engagement_without_restricting_nearby_enemies() -> 
         (Difficulty::Mania, 4, 8),
     ] {
         for formations in 1..=3 {
-            let mut battle = encounter(vec![choice(0, 1)], 25, party_count, difficulty)
-                .with_formation_count(formations)?
-                .finish()?;
+            let mut encounter = encounter(vec![choice(0, 1)], 25, party_count, difficulty);
+            encounter.settings.formation_count = formations;
+            let mut battle = encounter.finish()?;
             if party_count == 2 {
-                battle.actors[26].availability = ActorAvailability::Dead;
-                battle.actors[26].hp = 0;
+                battle.actors[26].mark_dead();
             }
             let active = allowance * formations;
             for index in 1..=25 {
@@ -758,7 +749,7 @@ scenarios! {
         b = prepared(vec![choice(0, 1)], 3).finish()?
     ) {
         {
-            b.prepared.unison_available = true;
+            b.rules_mut().unison_available = true;
             b.idle()?;
         } => [b.activity(REAR) => Activity::Taunting];
         { b.idle_until(120, |b, _| b.actor_command_ready(REAR))?; } =>
@@ -781,7 +772,7 @@ scenarios! {
         ];
         {
             // The row may omit a TP requirement while the shared arte still costs TP.
-            b.prepared.enemy_mut(1).choices[0].tp = 0;
+            b.rules_mut().enemy_mut(1).choices[0].tp = 0;
         } => [b.choose()? => Some(EnemyChoiceId(2))];
         { b.actors[PLAYER].availability = ActorAvailability::Dead; } =>
             [b.choose()? => None, b.runtime[ENEMY].enemy_choice => None];
@@ -792,10 +783,10 @@ scenarios! {
     ) {
         {} => [b.choose()? => Some(SECOND)];
         { b.actors[ENEMY].hp = 1; } => [b.choose()? => Some(FIRST)];
-        { b.prepared.enemy_mut(1).disabled_choices.push(FIRST); } => [b.choose()? => Some(SECOND)];
+        { b.rules_mut().enemy_mut(1).disabled_choices.push(FIRST); } => [b.choose()? => Some(SECOND)];
         {
             b.actors[ENEMY].tp = 0;
-            for row in &mut b.prepared.enemy_mut(1).choices {
+            for row in &mut b.rules_mut().enemy_mut(1).choices {
                 row.tp = 1;
             }
         } => [b.choose()? => None];
@@ -836,7 +827,7 @@ scenarios! {
         } => [b.choose()? => Some(SECOND)];
         {
             // A caster's death does not dispose its already released scene.
-            b.prepared.enemy_mut(1).choices[0].requirements.predicates[0] = AlliesAtLeast(1);
+            b.rules_mut().enemy_mut(1).choices[0].requirements.predicates[0] = AlliesAtLeast(1);
             b.actors[2].availability = ActorAvailability::Dead;
         } => [b.choose()? => Some(SECOND)];
         { b.volleys.remove(&released); } => [b.choose()? => Some(FIRST)];

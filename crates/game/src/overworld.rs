@@ -9,9 +9,9 @@ mod package;
 mod portal;
 pub mod scripts;
 mod session;
-pub use package::Prepared;
+pub use package::{Entry, Map, Prepared};
 pub use portal::Portal;
-pub use session::{Assets, Checkpoint, Input, Prompt, Session};
+pub use session::{Checkpoint, Input, Prompt, Session};
 pub mod travel;
 pub use resonance_content::overworld::{Position, TileCoordinate, World};
 
@@ -40,8 +40,7 @@ mod tests {
                                 .map(|terrain| {
                                     (terrain, Groups::Symbols([pool(group), pool(group + 1)]))
                                 })
-                                .collect::<std::collections::BTreeMap<_, _>>()
-                                .into(),
+                                .collect(),
                         )
                     };
                     (
@@ -106,7 +105,6 @@ mod tests {
             (Sylvarant, nw, grass, 0, 0, Some(1000)),
             (Sylvarant, se, grass, 1, 0, Some(1007)),
             (Sylvarant, se, water, 0, 0, None),
-            (Sylvarant, se, None, 0, 0, None),
             (Sylvarant, se, None, 0, 0, None),
             (Sylvarant, se, grass, 2, 0, None),
             (TetheAlla, se, grass, 0, 10_404_999, Some(1100)),

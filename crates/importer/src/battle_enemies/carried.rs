@@ -1,11 +1,15 @@
 //! Carried controls and alternate weapons share the enemy artwork owner.
 use super::*;
-use crate::{authoring::read_document, battle_equipment, effect_atlas, monsters, texture};
+use crate::{battle_equipment, effect_atlas, monsters, texture};
 use resonance_content::{
+    Required,
     battle_effect::{EffectTexture, document::Definition as Effects},
     battle_model::{
         AttachmentAnimation, TrailMaterial, TrailTexture,
-        document::enemy::{Definition as Artwork, Variant},
+        document::{
+            TrailStyle,
+            enemy::{Definition as Artwork, Variant},
+        },
     },
     font::UiTexture,
     model_preview::PreviewPart,
@@ -16,67 +20,61 @@ fn controls<'a>(part: &'a Package<'_>) -> Result<(&'a [u8], Option<AttachmentAni
     Ok((settings, battle_equipment::texture_animation(settings)?))
 }
 
-fn package(bytes: &[u8], slot: u8) -> Result<Option<Package<'_>>> {
-    monsters::member(bytes, 0x160 + usize::from(slot) * 4)?
-        .map(Package::parse)
-        .transpose()
-}
-
-pub(crate) fn trail_material(bytes: &[u8], slot: u8) -> Result<TrailMaterial> {
-    ensure!(slot < 8, "enemy ribbon slot exceeds directory");
-    let part = package(bytes, slot)?.context("missing enemy ribbon source")?;
-    let (settings, _) = controls(&part)?;
+pub(crate) fn trail_material(enemy: &Enemy<'_>, slot: u8) -> Result<TrailMaterial> {
+    let part = enemy
+        .carried(slot)?
+        .context("missing enemy ribbon source")?;
+    let (settings, _) = controls(part)?;
     battle_equipment::material(settings)
 }
 
-pub(super) fn bind(
-    source: &Source,
-    inputs: &Path,
-    library: &Path,
-    bytes: &[u8],
-    id: u16,
-    artwork: &mut Artwork,
-) -> Result<()> {
+pub(super) fn bind(job: Import<'_>, enemy: &Enemy<'_>, artwork: &mut Artwork) -> Result<()> {
+    let inputs = job.inputs();
     for (&slot, model) in &artwork.attachments {
-        let part = package(bytes, slot)?.context("carried model has no source package")?;
-        let (settings, animation) = controls(&part)?;
-        let mesh = &model
+        let part = enemy
+            .carried(slot)?
+            .context("carried model has no source package")?;
+        let (settings, animation) = controls(part)?;
+        let scene = &model
             .layers
             .first()
             .context("carried model has no primary layer")?
-            .scene
-            .mesh;
-        if let Some(trail) = battle_equipment::trail(&read_document(inputs, mesh)?, settings)? {
+            .scene;
+        let trail = if scene.bone_names.is_empty() {
+            let rig =
+                resonance_content::animation::Skeleton::from_glb(&inputs.bytes(&scene.mesh)?)?;
+            battle_equipment::trail_on_rig(&rig, settings)?
+        } else {
+            battle_equipment::trail(scene.bone_names.iter().map(String::as_str), settings)?
+        };
+        if let Some(trail) = trail {
             artwork.trails.insert(slot, trail);
         }
         if let Some(animation) = animation {
             artwork.uv_animation.insert(slot, animation);
         }
     }
-    let metadata = monsters::metadata(bytes)?;
+    let metadata = enemy.metadata;
     let equipped = metadata[0x1f0];
-    ensure!(equipped <= 8, "enemy carried model count exceeds directory");
+    (equipped <= 8).require("enemy carried model count exceeds directory")?;
     for slot in equipped..8 {
-        let Some(part) = package(bytes, slot)? else {
+        let Some(part) = enemy.carried(slot)? else {
             continue;
         };
-        requirements! {
-            "alternate weapon has no equipped attachment" => equipped != 0;
-            "layered alternate weapon is not decoded" =>
-                part.member(2)?.is_none(), part.member(4)?.is_none();
-        }
-        let (settings, animation) = controls(&part)?;
+        (equipped != 0).require("alternate weapon has no equipped attachment")?;
+        (part.member(2)?.is_none() && part.member(4)?.is_none())
+            .require("layered alternate weapon is not decoded")?;
+        let (settings, animation) = controls(part)?;
         let body = part.name(1, "missing alternate weapon model")?;
         let motion = part.reference(3)?.map(|name| (0, name));
-        let owner = format!("{}/weapon-variants/{slot}", monsters::enemy_key(id)?);
-        let (mut scene, native, rig) =
-            source
-                .model(library, &owner)
-                .part(body, "body", motion.as_slice())?;
+        let owner = format!("{}/weapon-variants/{slot}", monsters::enemy_key(enemy.id)?);
+        let (mut scene, native, rig) = job.model(&owner).part(body, "body", motion.as_slice())?;
         crate::equipment::weapon_light(&mut scene, &native);
         scene.autoplay = motion.is_some();
         let trail = battle_equipment::trail_on_rig(&rig, settings)?;
-        ensure!(trail.is_some(), "alternate weapon has no blade endpoints");
+        trail
+            .is_some()
+            .require("alternate weapon has no blade endpoints")?;
         let model = crate::battle_effect_media::layered(vec![PreviewPart {
             animation: motion.map(|(slot, _)| slot),
             additive: metadata[0x130] & 0x10 != 0,
@@ -94,46 +92,44 @@ pub(super) fn bind(
     Ok(())
 }
 
-/// The effect category owns every atlas binding, including carried ribbons.
-/// Read the same native metadata as the artwork owner without requiring that
-/// owner to run afterward and repair a freshly published effect document.
+/// Full cooks use the trails just bound to the model, before assigning named
+/// styles. An isolated effect refresh needs only native endpoints and controls.
 pub(crate) fn bind_effects(
-    source: &Source,
-    library: &Path,
-    bytes: &[u8],
-    name: &str,
+    job: Import<'_>,
+    enemy: &Enemy<'_>,
+    artwork: Option<&Artwork>,
     effects: &mut Effects,
 ) -> Result<()> {
-    let selected = trail_rectangles(source, bytes)?;
-    if !selected.is_empty() {
-        local_trail_images(source, library, bytes, name, &selected, effects)?;
-    }
-    Ok(())
-}
-
-fn trail_rectangles(source: &Source, bytes: &[u8]) -> Result<BTreeMap<u8, BTreeSet<[i16; 4]>>> {
     let mut selected = BTreeMap::<u8, BTreeSet<[i16; 4]>>::new();
     for slot in 0..8 {
-        let Some(part) = package(bytes, slot)? else {
+        let Some(part) = enemy.carried(slot)? else {
             continue;
         };
         let body = part.name(1, "carried ribbon has no model")?;
-        let rig = crate::model::Rig::read(&source.require(body)?)?;
-        let endpoints = rig
-            .joint_names()
-            .iter()
-            .filter(|name| {
-                name.as_bytes()
-                    .get(..2)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"KI"))
-            })
-            .count();
-        if endpoints < 2 {
-            continue;
-        }
-        ensure!(endpoints <= 3, "too many carried ribbon endpoints");
-        let (settings, _) = controls(&part)?;
-        let material = battle_equipment::material(settings)?;
+        let material = if let Some(art) = artwork {
+            let trail = art
+                .trails
+                .get(&slot)
+                .or_else(|| art.weapon_variants.get(&slot)?.trail.as_ref());
+            let Some(trail) = trail else { continue };
+            let TrailStyle::Inline(material) = trail.material else {
+                bail!("expected an unbound enemy trail");
+            };
+            material
+        } else {
+            let rig = crate::model::Rig::read(&job.source.require(body)?)?;
+            let endpoints = rig
+                .joint_names()
+                .iter()
+                .filter(|name| name.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("KI")))
+                .count();
+            if endpoints < 2 {
+                continue;
+            }
+            (endpoints <= 3).require("too many carried ribbon endpoints")?;
+            let (settings, _) = controls(part)?;
+            battle_equipment::material(settings)?
+        };
         if material.texture == Some(TrailTexture::Enemy { slot: 2 }) {
             selected
                 .entry(material.palette)
@@ -141,18 +137,10 @@ fn trail_rectangles(source: &Source, bytes: &[u8]) -> Result<BTreeMap<u8, BTreeS
                 .insert(material.uv);
         }
     }
-    Ok(selected)
-}
-
-fn local_trail_images(
-    source: &Source,
-    library: &Path,
-    package: &[u8],
-    name: &str,
-    selected: &BTreeMap<u8, BTreeSet<[i16; 4]>>,
-    effects: &mut Effects,
-) -> Result<()> {
-    let owner = format!("battle/enemies/{name}/effects");
+    if selected.is_empty() {
+        return Ok(());
+    }
+    let owner = format!("battle/enemies/{}/effects", enemy.name);
     let textures = effects
         .art
         .as_mut()
@@ -178,22 +166,15 @@ fn local_trail_images(
         .palette_sets
         .first_mut()
         .context("enemy ribbon palette set is absent")?;
-    requirements!("enemy ribbon selectors do not cover shared palette space" => !matches!(set, resonance_content::battle_effect::Palette::Choices(pages) if pages.len() > 256));
+    (!matches!(set, resonance_content::battle_effect::Palette::Choices(pages) if pages.len() > 256)).require("enemy ribbon selectors do not cover shared palette space")?;
     let resource =
-        monsters::reference(package, 0x1d0)?.context("enemy ribbon has no local atlas")?;
-    let descriptor = texture::Descriptor::read(&source.require(resource)?)?;
-    let decoded = descriptor.decode(&source.require(&descriptor.payload)?)?;
-    let image = source.executable.as_ref();
-    let directory = effect_atlas::Directory::read(image)?;
-    for (&selector, rectangles) in selected {
-        let pixels = restore_rectangles(
-            &decoded.levels[0],
-            directory.get(resource),
-            selector,
-            rectangles,
-        )?;
+        monsters::reference(enemy.bytes, 0x1d0)?.context("enemy ribbon has no local atlas")?;
+    let decoded = texture::base(job.source, resource)?;
+    let directory = job.source.atlas()?;
+    for (&selector, rectangles) in &selected {
+        let pixels = restore_rectangles(&decoded, directory.get(resource), selector, rectangles)?;
         let relative = format!("{owner}/textures/weapon-trail-{selector}.ktx2");
-        library.save_bytes(
+        job.output.save_bytes(
             &relative,
             &resonance_formats::ktx2::encode_rgba8(512, 512, &pixels)?,
         )?;
@@ -223,9 +204,8 @@ fn restore_rectangles(
     let mut occupied = vec![0u8; 512 * 512];
     for &rect in rectangles {
         let [x, y, width, height] = rect.map(i32::from);
-        requirements!("enemy ribbon rectangle exceeds shared atlas" =>
-            width > 0, height > 0, x >= 0, y >= 0, x + width <= SIDE, y + height <= SIDE
-        );
+        (width > 0 && height > 0 && x >= 0 && y >= 0 && x + width <= SIDE && y + height <= SIDE)
+            .require("enemy ribbon rectangle exceeds shared atlas")?;
         let cell = crate::battle_effects::Cell::remap(
             table,
             selector.into(),
@@ -233,12 +213,11 @@ fn restore_rectangles(
         )
         .context("enemy ribbon atlas changes texel scale")?;
         let [u, v] = cell.origin;
-        requirements!("enemy ribbon source rectangle exceeds packed atlas" =>
-            u >= 0,
-            v >= 0,
-            u + width <= source.width() as i32,
-            v + height <= source.height() as i32
-        );
+        (u >= 0
+            && v >= 0
+            && u + width <= source.width() as i32
+            && v + height <= source.height() as i32)
+            .require("enemy ribbon source rectangle exceeds packed atlas")?;
         cell.restore(
             &source,
             &mut image,

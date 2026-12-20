@@ -1,7 +1,7 @@
 use super::*;
+use crate::input::{Controls, fixture};
 use crate::test_support::{observe, scenarios};
 use crate::{anti_aliasing::AntiAliasingSettings, config::Preferences, saves::title::TitleMenu};
-use crate::{field_view::Controls, input::fixture};
 use crate::{input::fixture::customize_menu, test_support::TestApp};
 use DisplayMode::{Borderless, Fullscreen, Windowed};
 use KeyCode::{F1, F2};
@@ -415,7 +415,7 @@ scenarios! {
             let (mut host, _) = DisplayHost::persisted(&path);
         } => [host.saved() => &expected, host.saved().keymap.get(Action::Fullscreen).is_empty()];
         {
-            host.app.init_resource::<Controls>().add_systems(PreUpdate, crate::field_view::gather_controls);
+            host.app.init_resource::<Controls>().add_systems(PreUpdate, crate::input::gather);
             host.title_mut().ui.set_instance(ROW, 6);
             host.f1(&[Pressed]);
             let input = host.app.edit_resource::<Controls>().consume();
@@ -427,19 +427,27 @@ scenarios! {
 
 scenarios! {
     f1_toggles_once_per_physical_press_and_preserves_display_preferences(
-        (host, monitor) = shortcut_host(); selected in DisplayMode::ALL
+        (host, monitor) = shortcut_host(); (selected, resolution) in DisplayMode::ALL
+            .map(|mode| (mode, SVGA)).into_iter().chain([(Fullscreen, CUSTOM)])
     ) {
         {
             host.close_title();
-            let settings = CustomizeSettings { display_mode: selected, resolution: SVGA, ..default() };
+            let settings = CustomizeSettings { display_mode: selected, resolution, ..default() };
             *host.saved_mut() = settings.clone();
             let position = WindowPosition::At(IVec2::new(37, 51));
             host.app.edit_component::<Window>(host.window).position = position;
             host.app.update();
             let initial = host.mode();
+            // An unadvertised exclusive size keeps the desktop video mode.
+            if resolution == CUSTOM {
+                assert_eq!(initial, desktop(*monitor));
+            }
             let toggled = if selected == Windowed { borderless(*monitor) } else { WindowMode::Windowed };
             host.f1(&[Pressed]);
-        } => [host.mode() => toggled];
+        } => [
+            host.mode() => toggled,
+            host.window().resolution.physical_size() => UVec2::from_array(resolution),
+        ];
         {
             host.frames(4);
             // Repeated OS events and duplicate down events are not new presses.
@@ -453,7 +461,8 @@ scenarios! {
         { host.key(F1, Pressed, true); } => [host.mode() => toggled];
         { host.f1(&[Released, Pressed]); } => [
             host.mode() => initial, host.window().position => position,
-            host.window().resolution.physical_size() => UVec2::from_array(SVGA),
+            host.window().resolution.physical_size() => UVec2::from_array(resolution),
+            host.resolution() => Resolution::from(resolution), host.app.read_resource::<Targets>().source => host.source,
             host.app.component::<OnMonitor>(host.window).0 => *monitor, host.saved() => &settings,
         ];
     }
@@ -472,25 +481,6 @@ scenarios! {
             host.f1(&[Released, Pressed, Released, Pressed]);
             host.resolve_monitor(*monitor);
         } => [host.mode() => WindowMode::Windowed];
-    }
-
-    f1_restores_exclusive_fullscreen_when_the_render_size_has_no_video_mode((host, monitor) = shortcut_host()) {
-        {
-            host.close_title();
-            host.saved_size(Fullscreen, CUSTOM);
-            host.app.update();
-        } => [host.mode() => desktop(*monitor)];
-        {
-            let source = host.app.read_resource::<Targets>().source.clone();
-            host.f1(&[Pressed]);
-        } => [
-            host.mode() => WindowMode::Windowed,
-            host.window().resolution.physical_size() => UVec2::from_array(CUSTOM),
-        ];
-        { host.f1(&[Released, Pressed]); } => [
-            host.mode() => desktop(*monitor), host.app.read_resource::<Targets>().source => source,
-            host.resolution() => Resolution::from(CUSTOM),
-        ];
     }
 
     resolution_previews_keep_the_f1_override_without_adopting_it_into_saved_settings((host, monitor) = shortcut_host()) {
@@ -656,61 +646,57 @@ scenarios! {
 }
 
 #[test]
-fn custom_resolution_stays_selected_when_monitor_choices_refresh() {
-    let mut host = DisplayHost::new();
-    host.saved_mut().resolution = CUSTOM;
-    host.draft().resolution = CUSTOM;
-    host.highlight(CUSTOM);
-    let check = |host: &mut DisplayHost| {
-        host.app.update();
-        let menu = host.title();
-        let ui = |key| menu.ui.get(key, 0);
-        let selected = menu
-            .customize
-            .graphics_index(ui(PANEL) as usize, ui(CHOICE), ui(HEIGHT_CHOICE))
-            .unwrap();
-        let choices = menu.customize.resolution_choices();
-        observe! {
-            choices[selected] => CUSTOM,
-            choices.iter().filter(|size| **size == CUSTOM).count() => 1,
-            host.display().confirmation.is_none(), host.resolution() => Resolution::from(CUSTOM),
+fn monitor_refresh_preserves_the_current_size_without_guessing_an_output() {
+    for size in [VGA, CUSTOM] {
+        let mut host = DisplayHost::new();
+        host.saved_mut().resolution = size;
+        host.draft().resolution = size;
+        host.highlight(size);
+        let (primary, other) = host.monitors(&[[1512, 982]]);
+        let unavailable = host.app.spawn_node(());
+        let desktop = host.app.spawn_node(monitor(HD, &[HD]));
+        for monitor in [
+            None,
+            None,
+            Some(unavailable),
+            Some(other),
+            Some(desktop),
+            None,
+        ] {
+            if let Some(output) = monitor {
+                host.on_monitor(output);
+            } else {
+                host.detach_monitor();
+            }
+            host.app.update();
+            let menu = host.title();
+            let ui = |key| menu.ui.get(key, 0);
+            let state = &menu.customize;
+            let selected = state
+                .graphics_index(ui(PANEL) as usize, ui(CHOICE), ui(HEIGHT_CHOICE))
+                .unwrap();
+            let choices = state.resolution_choices();
+            let native = match monitor {
+                Some(id) if id == other => Some(SECONDARY),
+                Some(id) if id == desktop => Some(HD),
+                _ => None,
+            };
+            observe!(format_args!("monitor={monitor:?}, size={size:?}");
+                choices[selected] => size;
+                choices.iter().filter(|choice| **choice == size).count() => 1;
+                state.native_resolution() => native; state.draft.resolution => size;
+                host.display().confirmation.is_none(); host.resolution() => Resolution::from(size);
+            );
+            if size == VGA && native.is_none() {
+                assert_eq!(choices, &resonance_content::menu_data::DISPLAY_RESOLUTIONS);
+            }
+            // An arbitrary monitor is no safer a guess than the primary monitor.
+            host.app
+                .world_mut()
+                .entity_mut(primary)
+                .remove::<PrimaryMonitor>();
         }
-    };
-    check(&mut host);
-    host.attach_monitor(monitor(HD, &[HD]));
-    check(&mut host);
-    host.detach_monitor();
-    check(&mut host);
-}
-
-#[test]
-fn unknown_window_monitor_uses_presets_without_guessing_a_native_size() {
-    let mut host = DisplayHost::new();
-    let (primary, other) = host.monitors(&[[1512, 982]]);
-    let check = |host: &mut DisplayHost| {
-        host.app.update();
-        let state = &host.title().customize;
-        observe! {
-            state.native_resolution() => None, state.draft.resolution => VGA,
-            state.resolution_choices() => &resonance_content::menu_data::DISPLAY_RESOLUTIONS,
-        }
-    };
-    check(&mut host);
-    // An arbitrary monitor is no safer a guess than the primary monitor.
-    host.app
-        .world_mut()
-        .entity_mut(primary)
-        .remove::<PrimaryMonitor>();
-    check(&mut host);
-    let unavailable = host.app.spawn_node(());
-    host.on_monitor(unavailable);
-    check(&mut host);
-    assert_eq!(
-        host.select_monitor(other).native_resolution(),
-        Some(SECONDARY)
-    );
-    host.detach_monitor();
-    check(&mut host);
+    }
 }
 
 #[test]
@@ -753,32 +739,22 @@ fn fullscreen_startup_keeps_polling_for_a_late_monitor_assignment() {
 }
 
 scenarios! {
-    resolution_timeout_preserves_the_pending_backend_selection(host = DisplayHost::paused()) {
+    resolution_preview_reverts_only_the_display_change(
+        host = DisplayHost::paused(); backend in [GraphicsBackend::Automatic, GraphicsBackend::Vulkan]
+    ) {
         {
-            host.draft().graphics_backend = GraphicsBackend::Vulkan;
+            host.draft().graphics_backend = backend;
             host.preview(Windowed, SVGA, 1);
         } => [
-            host.title().customize.draft.graphics_backend => GraphicsBackend::Vulkan,
-            host.saved().graphics_backend => GraphicsBackend::Automatic,
-        ];
-        {
-            host.age_confirmation(15);
-            let state = &host.title().customize;
-        } => [
-            state.display_preview.is_none(), state.draft.graphics_backend => GraphicsBackend::Vulkan,
-            host.resolution() => Resolution::default(),
-        ];
-    }
-
-    resolution_preview_resizes_immediately_and_times_out_without_saving(host = DisplayHost::paused()) {
-        { host.preview(Windowed, SVGA, 1); } => [
             host.resolution() => Resolution::from(SVGA), host.image_size() => UVec2::new(800, 560),
-            host.saved().resolution => VGA,
+            host.saved().resolution => VGA, host.saved().graphics_backend => GraphicsBackend::Automatic,
+            host.title().customize.draft.graphics_backend => backend,
         ];
         { host.age_confirmation(14); } => [host.remaining() => Some(1)];
         { host.age_confirmation(15); } => [
             host.resolution() => Resolution::default(), host.image_size() => UVec2::new(640, 448),
             host.title().customize.display_preview => None, host.saved().resolution => VGA,
+            host.title().customize.draft.graphics_backend => backend,
         ];
     }
 

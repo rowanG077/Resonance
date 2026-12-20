@@ -3,50 +3,32 @@
 use super::codec::{Boundary, Nodes};
 use super::*;
 use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex, Weak},
+    collections::VecDeque,
+    sync::{Mutex, Weak},
 };
 
-type Binding = (Vec<String>, crate::JointMap);
+type Binding = (Weak<crate::Geometry>, crate::JointMap, Weak<Motion>);
 
 #[derive(Debug)]
 pub struct NamedMotion {
     nodes: Nodes,
-    boundary: Boundary,
-    pub joints: Vec<String>,
-    bound: Mutex<VecDeque<(Binding, Weak<Motion>)>>,
+    bound: Mutex<VecDeque<Binding>>,
 }
 
 impl NamedMotion {
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
+    pub fn decode(bytes: &[u8]) -> Result<Arc<Self>> {
         Bank::parse(bytes)?.named(None)
     }
 
-    pub(super) fn from_nodes(glb: &gltf::Gltf, decoded: Nodes) -> Result<Self> {
-        // A clip has the same joint boundary and ordering as its parsed bank.
-        let joints = decoded
-            .rig
-            .default_selection
+    pub(super) fn from_nodes(glb: &gltf::Document, decoded: Nodes) -> Result<Self> {
+        let joints = &decoded.rig.default_selection;
+        joints
             .iter()
-            .map(|&index| {
-                glb.as_json().nodes[index]
-                    .name
-                    .clone()
-                    .context("animation has an unnamed joint")
-            })
-            .collect::<Result<Vec<_>>>()?;
-        requirements!("too many animation joints" => joints.len() <= usize::from(u16::MAX));
-        // Skins declare the joint boundaries. Scene-only exports fold
-        // editor-added parents down to the joints selected by each model.
-        let boundary = if glb.skins().next().is_some() {
-            Boundary::Skin
-        } else {
-            Boundary::Selected
-        };
+            .all(|&i| glb.as_json().nodes[i].name.is_some())
+            .require("animation has an unnamed joint")?;
+        (joints.len() <= usize::from(u16::MAX)).require("too many animation joints")?;
         Ok(Self {
             nodes: decoded,
-            boundary,
-            joints,
             bound: Default::default(),
         })
     }
@@ -55,26 +37,36 @@ impl NamedMotion {
     /// only scene/asset owners retain curves, so visiting fields adds no history.
     pub fn bind_shared(
         &self,
-        bones: &[String],
+        geometry: &Arc<crate::Geometry>,
         selection: &crate::JointMap,
     ) -> Result<Arc<Motion>> {
+        // A bank can serve many parts with the same joint layout. Retain
+        // neither the meshes nor a separate list of joint names per clip.
         let mut bound = self.bound.lock().unwrap();
-        bound.retain(|(_, motion)| motion.strong_count() > 0);
-        if let Some(index) = bound
-            .iter()
-            .position(|((names, joints), _)| names == bones && joints == selection)
+        bound.retain(|(mesh, _, motion)| mesh.strong_count() > 0 && motion.strong_count() > 0);
+        if let Some(position) = bound.iter().position(|(mesh, joints, _)| {
+            joints == selection
+                && mesh.upgrade().is_some_and(|other| {
+                    Arc::ptr_eq(&other, geometry) || other.bone_names == geometry.bone_names
+                })
+        }) && let Some(motion) = bound.remove(position).unwrap().2.upgrade()
         {
-            let entry = bound.remove(index).unwrap();
-            if let Some(motion) = entry.1.upgrade() {
-                bound.push_back(entry);
-                return Ok(motion);
-            }
+            bound.push_back((
+                Arc::downgrade(geometry),
+                selection.clone(),
+                Arc::downgrade(&motion),
+            ));
+            return Ok(motion);
         }
-        let motion = Arc::new(self.bind(bones, selection)?);
+        let motion = Arc::new(self.bind(&geometry.bone_names, selection)?);
         if bound.len() == 128 {
             bound.pop_front();
         }
-        bound.push_back(((bones.to_vec(), selection.clone()), Arc::downgrade(&motion)));
+        bound.push_back((
+            Arc::downgrade(geometry),
+            selection.clone(),
+            Arc::downgrade(&motion),
+        ));
         Ok(motion)
     }
 
@@ -84,25 +76,25 @@ impl NamedMotion {
         bones: &[String],
         selection: &BTreeMap<String, Option<String>>,
     ) -> Result<Motion> {
-        requirements!("too many model joints" => bones.len() <= usize::from(u16::MAX));
+        (bones.len() <= usize::from(u16::MAX)).require("too many model joints")?;
         let model: std::collections::BTreeSet<_> = bones.iter().collect();
-        ensure!(model.len() == bones.len(), "duplicate model joint name");
-        let indices: BTreeMap<_, _> = self
-            .joints
-            .iter()
-            .zip(&self.nodes.rig.default_selection)
-            .collect();
-        requirements!("duplicate animation joint name" => indices.len() == self.joints.len());
+        (model.len() == bones.len()).require("duplicate model joint name")?;
+        let rig = &self.nodes.rig;
+        let boundary = if let Some(skin) = &rig.skin {
+            (skin.iter().filter(|&&set| set).count() == rig.default_selection.len())
+                .require("duplicate animation joint name")?;
+            Boundary::Skin
+        } else {
+            Boundary::Selected
+        };
         for (target, source) in selection {
-            ensure!(
-                model.contains(target),
-                "animation targets missing model joint {target}"
-            );
+            model
+                .contains(target)
+                .require_with(|| format!("animation targets missing model joint {target}"))?;
             if let Some(source) = source {
-                ensure!(
-                    indices.contains_key(source),
-                    "animation lacks joint {source}"
-                );
+                rig.joint(source)
+                    .is_some()
+                    .require_with(|| format!("animation lacks joint {source}"))?;
             }
         }
         // A missing model channel or an explicit null leaves a joint at
@@ -112,9 +104,9 @@ impl NamedMotion {
                 Some(override_name) => override_name.as_ref()?,
                 None => name,
             };
-            indices.get(source).map(|&&node| node)
+            rig.joint(source)
         });
-        self.nodes.project(selected, self.boundary)
+        self.nodes.project(selected, boundary)
     }
 }
 
@@ -139,7 +131,7 @@ mod tests {
         shared_curves_bind_to_each_joint_order_and_keep_model_rest_poses {
             let shared = NamedMotion::decode(&motion.encode(&skeleton)?)?;
             let mut large = Skeleton::roots(["hand", "waist"]);
-            large.bones[1].bind.translation = [0., 7., 0.];
+            large.bones_mut()[1].bind.translation = [0., 7., 0.];
             let overrides = [("waist".into(), Some("hips".into()))].into();
             let small_rig = |motion: &NamedMotion| motion.bind(&["hips".into()], &BTreeMap::new());
             let large_rig =
@@ -149,8 +141,8 @@ mod tests {
             assert_eq!((a.tracks[0].bone, b.tracks[0].bone), (0, 1));
             for frame in [0., 7.5, 30.] {
                 crate::observe!(format_args!("shared pose at frame {frame}");
-                    skeleton.sample(&a, frame)?.local[0].rotation => large.sample(&b, frame)?.local[1].rotation;
-                    large.sample(&b, frame)?.local[1].translation => [0., 7., 0.];
+                    skeleton.sample_trs(&a, frame)?[0].rotation => large.sample_trs(&b, frame)?[1].rotation;
+                    large.sample_trs(&b, frame)?[1].translation => [0., 7., 0.];
                 );
             }
             // One edit reaches both targets, without mutating either prepared clip.

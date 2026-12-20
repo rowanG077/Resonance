@@ -1,7 +1,8 @@
 //! Extract one native CAB member when a world resource is compressed.
+use crate::prelude::lookup;
 use crate::prelude::native;
-use crate::prelude::{lookup, requirements};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
+use resonance_content::Required;
 use std::io::{Cursor, Read};
 
 pub(crate) fn cabinet(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -11,13 +12,13 @@ pub(crate) fn cabinet(bytes: &[u8]) -> Result<Vec<u8>> {
         .flat_map(|folder| folder.file_entries())
         .map(|entry| entry.name().to_owned())
         .collect::<Vec<_>>();
-    ensure!(names.len() == 1, "world cabinet needs one member");
+    (names.len() == 1).require("world cabinet needs one member")?;
     let mut expanded = Vec::new();
     cabinet
         .read_file(&names[0])?
         .take(64 * 1024 * 1024 + 1)
         .read_to_end(&mut expanded)?;
-    requirements!("world cabinet exceeds 64 MiB" => expanded.len() <= 64 * 1024 * 1024);
+    (expanded.len() <= 64 * 1024 * 1024).require("world cabinet exceeds 64 MiB")?;
     Ok(expanded)
 }
 
@@ -29,14 +30,11 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>> {
         (1..=16 * 1024 * 1024).contains(&size), "invalid expanded resource size");
     let input = lookup!(data[9..9 + packed] => "compressed resource exceeds container")?;
     if header[0] == 0 {
-        ensure!(packed == size, "stored resource size mismatch");
+        (packed == size).require("stored resource size mismatch")?;
         return Ok(input.to_vec());
     }
-    ensure!(
-        matches!(header[0], 1 | 3),
-        "unsupported compression method {}",
-        header[0]
-    );
+    matches!(header[0], 1 | 3)
+        .require_with(|| format!("unsupported compression method {}", header[0]))?;
     let mut window = [0u8; 4096];
     let mut initialized = [false; 4096];
     let mut position = if header[0] == 1 { 4078 } else { 4079 };
@@ -86,16 +84,13 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>> {
                 (start, length, None)
             }
         };
-        requirements!("compressed token exceeds expanded size" => output.len() + length <= size);
+        (output.len() + length <= size).require("compressed token exceeds expanded size")?;
         for i in 0..length {
             let value = if let Some(value) = repeated {
                 value
             } else {
                 let index = (start + i) & 4095;
-                ensure!(
-                    initialized[index],
-                    "back-reference reads uninitialized dictionary data"
-                );
+                initialized[index].require("back-reference reads uninitialized dictionary data")?;
                 window[index]
             };
             output.push(value);
@@ -104,7 +99,7 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>> {
             position = (position + 1) & 4095;
         }
     }
-    ensure!(output.len() == size, "expanded resource size mismatch");
+    (output.len() == size).require("expanded resource size mismatch")?;
     Ok(output)
 }
 

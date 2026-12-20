@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     diagnostics::Diagnostics,
     library::tests::Fixture,
-    session::{GameText, PARTY_RULES, PartyRules},
+    session::{PARTY_RULES, PartyRules},
 };
 use serde_json::json;
 
@@ -135,8 +135,7 @@ fn level_numbers_are_explicit_and_optional_full_names_are_isolated() -> Result<(
     let mut rules = f.open(&[])?.document::<PartyRules>(PARTY_RULES)?.clone();
     rules.experience = vec![0, 0, 107, 291];
     f.base(PARTY_RULES, &rules);
-    let files = f.files(Diagnostics::new(true))?;
-    let text = GameText::load(&files)?;
+    let files = f.open(&[])?;
     let guest = Key::new("characters/character-10")?;
     for id in 2..=9 {
         playable_names.insert(
@@ -146,14 +145,14 @@ fn level_numbers_are_explicit_and_optional_full_names_are_isolated() -> Result<(
     }
     crate::observe!("playable and guest names";
         files.document::<PartyRules>(PARTY_RULES)?.experience => vec![0,0,107,291];
-        text.characters[&guest] => "Name10";
-        full_names(&files)?.unwrap() => playable_names;
+        files.catalogue()?.get(&guest)?.name => "Name10";
+        full_names(&files, &Diagnostics::new(true))?.unwrap() => playable_names;
     );
     base.full_name = false.into();
     f.replace(&lloyd, &base);
-    let relaxed = f.files(Diagnostics::new(false))?;
-    assert!(full_names(&relaxed)?.is_none());
-    assert!(full_names(&f.files(Diagnostics::new(true))?).is_err());
-    assert_eq!(GameText::load(&relaxed)?.characters[&lloyd], "Name1");
+    let edited = f.open(&[])?;
+    assert!(full_names(&edited, &Diagnostics::new(false))?.is_none());
+    assert!(full_names(&edited, &Diagnostics::new(true)).is_err());
+    assert_eq!(edited.catalogue()?.get(&lloyd)?.name, "Name1");
     Ok(())
 }

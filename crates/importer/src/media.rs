@@ -58,3 +58,64 @@ pub fn read_bank(library: &Path, bank: &str) -> Result<BTreeMap<String, Binding>
     }
     Ok(members)
 }
+
+/// A converter can reuse a pack filename still read by a different bank.
+/// Redirect only the staged members, keeping the installed source intact.
+pub(super) fn isolate(
+    stage: &Path,
+    root: &Path,
+    files: &mut BTreeSet<String>,
+    banks: Vec<String>,
+    shared: BTreeSet<&str>,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let mut redirects = BTreeMap::new();
+    for path in shared {
+        let bytes = output::read(&stage.join(path))?;
+        if bytes == output::read(&root.join(path))? {
+            continue;
+        }
+        let (_, ext) = path.rsplit_once('.').context("missing media extension")?;
+        let digest: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let copy = format!("_packed/shared/{digest}.{ext}");
+        let target = root.join(&copy);
+        if target.try_exists()? {
+            (output::read(&target)? == bytes)
+                .require_with(|| format!("different media already occupies {copy}"))?;
+        } else if files.insert(copy.clone()) {
+            stage.save_bytes(&copy, &bytes)?;
+        } else {
+            (output::read(&stage.join(&copy))? == bytes)
+                .require_with(|| format!("conflicting staged media at {copy}"))?;
+        }
+        files.remove(path);
+        redirects.insert(path, copy);
+    }
+    if redirects.is_empty() {
+        return Ok(());
+    }
+    let mut unused = redirects.keys().copied().collect::<BTreeSet<_>>();
+    for bank in banks {
+        if !files.contains(&format!("{bank}{SUFFIX}")) {
+            continue;
+        }
+        let mut members = read_bank(stage, &bank)?;
+        let mut changed = false;
+        for binding in members.values_mut() {
+            if let Some(copy) = redirects.get(binding.source.as_str()) {
+                unused.remove(binding.source.as_str());
+                binding.source = copy.clone().into();
+                changed = true;
+            }
+        }
+        if changed {
+            write(stage, &bank, &members)?;
+        }
+    }
+    unused
+        .is_empty()
+        .require_with(|| format!("no staged consumer for shared media {unused:?}"))
+}

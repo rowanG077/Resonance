@@ -1,26 +1,11 @@
 use std::sync::Arc;
 use symphonia_script::vm::{Host, Memory, RunEvent, Vm, message::evaluate};
-use symphonia_script::{
-    Program, Width,
-    message::Expression::{self, *},
-};
+use symphonia_script::{Program, Width, message::Expression};
 
-const WORD: Expression = State {
-    offset: 100,
-    width: Width::S16,
-};
-
-fn calculate(operator: u8, arguments: Vec<Expression>) -> Expression {
-    Calculate {
-        operator,
-        arguments,
-    }
-}
-fn call(function: &str, arguments: Vec<Expression>) -> Expression {
-    Call {
-        function: function.into(),
-        arguments,
-    }
+fn expression(words: &[u16]) -> Expression {
+    let mut bytes = crate::bytes(words);
+    bytes.extend(crate::bytes(&[0x3000, 0x20ff]));
+    Expression::from_native(&bytes).unwrap()
 }
 
 struct EmptyHost;
@@ -28,33 +13,24 @@ impl Host for EmptyHost {}
 
 #[test]
 fn edited_expressions_share_script_arithmetic_reference_and_write_semantics() {
-    let op = |name, arguments| {
-        let operator = symphonia_script::semantics::calculator_by_name(name).unwrap();
-        calculate(operator.opcode, arguments)
-    };
-    let expression = op("add", vec![op("post_increment", vec![WORD]), WORD]);
     let mut memory = Memory::default();
     memory.write(100, Width::S16, 32767).unwrap();
-    assert_eq!(evaluate(&expression, &mut memory).unwrap(), -1);
+    // word++ + word
+    let increment = expression(&[0x1100, 100, 0x3001, 0x1100, 100, 0x3031]);
+    assert_eq!(evaluate(&increment, &mut memory).unwrap(), -1);
     assert_eq!(memory.read(100, Width::S16).unwrap(), -32768);
-    // Indexing uses the referenced value's signed width and an element offset.
-    let expression = op(
-        "assign",
-        vec![
-            op("indexed_reference", vec![WORD, Constant(2)]),
-            Constant(123),
-        ],
-    );
-    assert_eq!(evaluate(&expression, &mut memory).unwrap(), 123);
+    // word[2] = 123 uses signed halfword indexing.
+    let assign = expression(&[0x1100, 100, 2, 0x300f, 123, 0x3010]);
+    assert_eq!(evaluate(&assign, &mut memory).unwrap(), 123);
     assert_eq!(memory.read(104, Width::S16).unwrap(), 123);
-    for (name, left, right, expected) in [
-        ("divide", -7, 0, -1),
-        ("add", i32::MAX, 1, i32::MIN),
-        ("shift_left", 1, 32, 0),
-        ("shift_right", -4, 32, -1),
+    for (operator, left, right, expected) in [
+        (0x3034, -7, 0, -1),
+        (0x3031, i32::MAX, 1, i32::MIN),
+        (0x3039, 1, 32, 0),
+        (0x303a, -4, 32, -1),
     ] {
-        let expression = op(name, vec![Constant(left), Constant(right)]);
-        assert_eq!(evaluate(&expression, &mut memory).unwrap(), expected);
+        let expr = expression(&[0x0200, left as u16, (left >> 16) as u16, right, operator]);
+        assert_eq!(evaluate(&expr, &mut memory).unwrap(), expected);
     }
 }
 
@@ -69,22 +45,13 @@ fn all_imported_message_expressions_match_the_original_vm() {
     let mut checked = 0;
     let mut errors = 0;
     let mut state_expressions = 0;
-    fn uses_state(expression: &Expression) -> bool {
-        match expression {
-            Expression::State { .. } => true,
-            Expression::Calculate { arguments, .. } | Expression::Call { arguments, .. } => {
-                arguments.iter().any(uses_state)
-            }
-            Expression::Constant(_) => false,
-        }
-    }
     for row in audit["expressions"].as_array().unwrap() {
         let bytes: Vec<u8> = serde_json::from_value(row["bytes"].clone()).unwrap();
         let expression = Expression::from_native(&bytes).unwrap();
         let mut source = crate::bytes(&[4, 0, 0, 0]);
         source.extend_from_slice(&bytes);
         let program = Arc::new(Program::decode(&source).unwrap());
-        let state = uses_state(&expression);
+        let state = expression.reads_state();
         state_expressions += usize::from(state);
         let patterns: &[u8] = if state { &[0, 1, 0x7f, 0xff] } else { &[0] };
         for &pattern in patterns {
@@ -133,23 +100,24 @@ fn all_imported_message_expressions_match_the_original_vm() {
 #[test]
 fn native_message_calls_keep_eager_argument_order_and_the_shared_result_cache() {
     use symphonia_script::vm::{NativeResult, message::evaluate_value_with_host};
-    let first = call("first", vec![calculate(1, vec![WORD])]);
-    let second = call("second", vec![WORD]);
-    let expression = calculate(0x31, vec![first, second]);
+    // random_mod(word++) + test_event_bit(word)
+    let expression = expression(&[
+        0x1100, 100, 0x3001, 0x3000, 0x4000, 0x2065, 0x1100, 100, 0x3000, 0x4000, 0x206a, 0x3031,
+    ]);
     let mut memory = Memory::default();
     memory.write(100, Width::S16, 7).unwrap();
     let mut calls = Vec::new();
     let value = evaluate_value_with_host(&expression, &mut memory, None, &mut |name, args, _| {
         calls.push((name.to_owned(), args.to_vec()));
-        Ok(NativeResult::Continue(Some(args[0].as_scalar()? * 10)))
+        Ok(NativeResult::value(args[0].as_scalar()? * 10))
     })
     .unwrap();
     assert_eq!(value.as_scalar().unwrap(), 150);
     assert_eq!(
         calls,
         [
-            ("first".into(), vec![7.into()]),
-            ("second".into(), vec![8.into()])
+            ("random_mod".into(), vec![7.into()]),
+            ("test_event_bit".into(), vec![8.into()])
         ]
     );
     assert_eq!(memory.read(100, Width::S16).unwrap(), 8);
@@ -159,7 +127,7 @@ fn native_message_calls_keep_eager_argument_order_and_the_shared_result_cache() 
 #[test]
 fn a_resultless_native_message_root_uses_the_terminal_depth_alias() {
     use symphonia_script::vm::{Fault, NativeResult, message::evaluate_value_with_host};
-    let call = call("no_result", vec![]);
+    let call = expression(&[0x2047]);
     let mut memory = Memory::default();
     memory.write(0x20, Width::S32, 77).unwrap();
     let evaluate = |expression: &Expression, memory: &mut Memory| {
@@ -170,7 +138,7 @@ fn a_resultless_native_message_root_uses_the_terminal_depth_alias() {
     let value = evaluate(&call, &mut memory).unwrap();
     assert_eq!(value.as_scalar().unwrap(), -1);
     assert_eq!(memory.read(0x20, Width::S32).unwrap(), 77);
-    let nested = calculate(0x31, vec![Constant(5), call]);
+    let nested = expression(&[5, 0x2047, 0x3031]);
     assert!(matches!(
         evaluate(&nested, &mut memory),
         Err(Fault::ValueUnderflow)

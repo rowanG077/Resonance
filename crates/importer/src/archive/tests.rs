@@ -24,7 +24,7 @@ fn physical_records_include_unindexed_resources() -> Result<()> {
     observe!(
         directory.find("TEST.BIN").unwrap().read(&mut stream)? => b"abc",
         directory.find("orphan.bin").is_none(),
-        !directory.entries[1].indexed,
+        directory.lookup.iter().all(|&(_, slot)| slot != 1),
         directory.entries[1].read(&mut Cursor::new(&data))? => b"xyz",
     );
     // These names and hashes occur in the installed source's own references.

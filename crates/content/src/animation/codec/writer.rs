@@ -1,6 +1,10 @@
 //! One standard glTF animation per clip. Each file has a single rig.
 use super::*;
+use crate::Required;
+use indexmap::IndexSet;
 use serde_json::json;
+use smallvec::SmallVec;
+use std::collections::HashMap;
 
 impl Motion {
     /// Write a standard rig and animation. No application extras are required.
@@ -71,9 +75,7 @@ impl Rig {
         let tracks = motion.indexed(skeleton.bones.len())?;
         skeleton.validate()?;
         let names: BTreeSet<_> = skeleton.names().collect();
-        requirements!("animation rig has duplicate joint names" =>
-            names.len() == skeleton.bones.len()
-        );
+        (names.len() == skeleton.bones.len()).require("animation rig has duplicate joint names")?;
         let mut targets = Vec::new();
         let mut roots = Vec::new();
         // Allocate joints first so any parent can receive children immediately.
@@ -144,26 +146,27 @@ fn child(nodes: &mut [Value], parent: usize, child: usize) {
 
 #[derive(Default)]
 struct Writer {
-    binary: Vec<u8>,
+    buffer: resonance_formats::gltf::Buffer,
     animations: Vec<Value>,
     needs_timeline: bool,
     end: f32,
-    views: Vec<Value>,
-    accessors: Vec<Value>,
     channels: Vec<Value>,
-    samplers: Vec<Value>,
-    // Reuse ordinary arrays within this file; no digest or external registry.
-    timelines: Vec<(Vec<f32>, usize)>,
-    // One-key STEP samplers keyed by timeline, vector width and exact float bits.
-    constant_samplers: BTreeMap<(usize, usize, [u32; 4]), usize>,
+    samplers: IndexSet<Sampler>,
+    // Accessors are file-wide. Preserve component width and exact bits, including signed zero.
+    arrays: HashMap<(usize, SmallVec<[u32; 4]>), usize>,
 }
+
+#[derive(Hash, PartialEq, Eq, serde::Serialize)]
+struct Sampler {
+    input: usize,
+    output: usize,
+    interpolation: &'static str,
+}
+
 impl Writer {
     fn clip(&mut self, name: &str, motion: &Motion, rig: &Rig, targets: Targets<'_>) -> Result<()> {
-        requirements!("duplicate animation name {name}" =>
-            !self.animations.iter().any(|clip| clip["name"] == name)
-        );
-        // Sampler indices are local to this animation. Accessors are file-wide.
-        self.constant_samplers.clear();
+        (!self.animations.iter().any(|clip| clip["name"] == name))
+            .require_with(|| format!("duplicate animation name {name}"))?;
         self.end = 0.;
         for (index, transform) in targets {
             self.channels(index, transform)?;
@@ -171,20 +174,16 @@ impl Writer {
         // Hold clips share one extra node, separate from the gameplay joints.
         if self.samplers.is_empty() || self.end < motion.duration_frames / FRAME_HZ {
             self.needs_timeline = true;
-            let mut times = vec![0.];
+            let mut hold = Channel::constant([1.; 3]);
             if motion.duration_frames > 0. {
-                times.push(motion.duration_frames / FRAME_HZ);
+                hold.times.push(motion.duration_frames / FRAME_HZ);
+                hold.values.push([1.; 3]);
             }
-            let hold = Channel {
-                interpolation: Interpolation::Step,
-                values: vec![[1.; 3]; times.len()],
-                times,
-            };
             self.channel(rig.nodes.len(), "scale", &hold)?;
         }
-        let mut clip = json!({"name":name});
+        let mut clip = json!({"name":name, "samplers":self.samplers});
+        self.samplers.clear();
         clip["channels"] = Value::Array(std::mem::take(&mut self.channels));
-        clip["samplers"] = Value::Array(std::mem::take(&mut self.samplers));
         self.animations.push(clip);
         Ok(())
     }
@@ -197,26 +196,23 @@ impl Writer {
         let mut document = json!({
             "asset": {"version":"2.0", "generator":"resonance-import"},
             "scene":0, "scenes":[{"nodes":rig.roots}],
-            "buffers":[{"byteLength":self.binary.len()}]
         });
         document["nodes"] = Value::Array(rig.nodes);
         document["animations"] = Value::Array(self.animations);
-        document["bufferViews"] = Value::Array(self.views);
-        document["accessors"] = Value::Array(self.accessors);
         if skin {
             document["skins"] = json!([{"joints":(0..rig.joints).collect::<Vec<_>>()}]);
         }
-        resonance_formats::gltf::pack_glb(&document, &self.binary)
+        self.buffer.pack(document)
     }
 
     fn accessor<const N: usize>(&mut self, values: &[[f32; N]]) -> usize {
-        resonance_formats::gltf::float_accessor(
-            &mut self.binary,
-            &mut self.views,
-            &mut self.accessors,
-            values,
-        )
+        let bits = values.as_flattened().iter().map(|x| x.to_bits()).collect();
+        *self
+            .arrays
+            .entry((N, bits))
+            .or_insert_with(|| self.buffer.keys(values))
     }
+
     fn channel<const N: usize>(
         &mut self,
         node: usize,
@@ -225,45 +221,20 @@ impl Writer {
     ) -> Result<()> {
         curve.validate(path == "rotation")?;
         self.end = self.end.max(*curve.times.last().unwrap());
-        let input = if let Some((_, accessor)) = self
-            .timelines
-            .iter()
-            .find(|(times, _)| *times == curve.times)
-        {
-            *accessor
-        } else {
-            let input = self.accessor(curve.times.as_chunks::<1>().0);
-            self.accessors[input]["min"] = json!([curve.times[0]]);
-            self.accessors[input]["max"] = json!([curve.times.last().unwrap()]);
-            self.timelines.push((curve.times.clone(), input));
-            input
+        let sampler = Sampler {
+            input: self.accessor(curve.times.as_chunks::<1>().0),
+            output: self.accessor(&curve.values),
+            interpolation: match curve.interpolation {
+                Interpolation::Step => "STEP",
+                Interpolation::Linear => "LINEAR",
+                Interpolation::CubicSpline => "CUBICSPLINE",
+            },
         };
-        let sampler = self.sampler(input, curve);
+        // Samplers belong to one animation. Keep each explicit rest-pose channel.
+        let (sampler, _) = self.samplers.insert_full(sampler);
         self.channels
             .push(json!({"sampler":sampler, "target":{"node":node,"path":path}}));
         Ok(())
-    }
-    fn sampler<const N: usize>(&mut self, input: usize, curve: &Channel<N>) -> usize {
-        // Keep every explicit rest-pose channel, even if many joints use the same value.
-        let key = match (curve.interpolation, curve.values.as_slice()) {
-            (Interpolation::Step, [value]) => {
-                let bits = std::array::from_fn(|i| value.get(i).map_or(0, |v| v.to_bits()));
-                Some((input, N, bits))
-            }
-            _ => None,
-        };
-        if let Some(&sampler) = key.and_then(|key| self.constant_samplers.get(&key)) {
-            return sampler;
-        }
-        let output = self.accessor(&curve.values);
-        let sampler = self.samplers.len();
-        self.samplers.push(json!({"input":input, "output":output, "interpolation": match curve.interpolation {
-            Interpolation::Step => "STEP", Interpolation::Linear => "LINEAR", Interpolation::CubicSpline => "CUBICSPLINE"
-        }}));
-        if let Some(key) = key {
-            self.constant_samplers.insert(key, sampler);
-        }
-        sampler
     }
     fn channels(&mut self, node: usize, track: &NodeTrack) -> Result<()> {
         if let Some(curve) = &track.translation {

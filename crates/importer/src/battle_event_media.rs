@@ -1,8 +1,8 @@
 //! Battle events share actor resources and bindings.
 use crate::prelude::*;
 use resonance_content::{
-    battle_audio::Selection,
     battle_event::document::{Definition, Key},
+    field_audio::Selection,
 };
 use symphonia_constants::BattleEventId;
 

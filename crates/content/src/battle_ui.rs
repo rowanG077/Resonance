@@ -1,6 +1,6 @@
 //! Battle artwork and fixed 640×480 layouts, without presentation state.
 use crate::font::{BitmapFont, UiTexture};
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 mod captions;
 pub use captions::Captions;
 pub mod document;
@@ -111,30 +111,28 @@ impl CommandArt {
     fn validate(&self) -> Result<()> {
         self.texture.validate()?;
         let motion = &self.motion;
-        requirements! {
-            "invalid battle command motion" =>
-                motion
-                    .selected_shade
-                    .into_iter()
-                    .chain([
-                        motion.bob,
-                        motion.tilt,
-                        motion.small_bob,
-                        motion.strategy_rotation,
-                        motion.lift,
-                        motion.label_bob,
-                        motion.item_sway,
-                        motion.escape_rotation,
-                        motion.cursor_bob,
-                        motion.selector_bob,
-                    ])
-                    .all(f32::is_finite);
-            "invalid battle command labels" =>
-                self.names.iter().all(|name| !name.is_empty()),
-                self.player_format.matches("%d").count() == 1;
-        }
+        motion
+            .selected_shade
+            .into_iter()
+            .chain([
+                motion.bob,
+                motion.tilt,
+                motion.small_bob,
+                motion.strategy_rotation,
+                motion.lift,
+                motion.label_bob,
+                motion.item_sway,
+                motion.escape_rotation,
+                motion.cursor_bob,
+                motion.selector_bob,
+            ])
+            .all(f32::is_finite)
+            .require("invalid battle command motion")?;
+        (self.names.iter().all(|name| !name.is_empty())
+            && self.player_format.matches("%d").count() == 1)
+            .require("invalid battle command labels")?;
         for (icons, count) in self.icons.iter().zip([3, 5, 4, 2, 3, 1]) {
-            ensure!(icons.len() == count, "incomplete battle command emblem");
+            (icons.len() == count).require("incomplete battle command emblem")?;
         }
         for &[x, y, width, height] in self.icons.iter().flatten().chain(&self.faces).chain([
             &self.background,
@@ -144,12 +142,11 @@ impl CommandArt {
             &self.cursor,
             &self.cursor_shadow,
         ]) {
-            requirements!("battle command sprite exceeds its atlas" =>
-                width > 0,
-                height > 0,
-                u32::from(x) + u32::from(width) <= self.texture.width,
-                u32::from(y) + u32::from(height) <= self.texture.height
-            );
+            (width > 0
+                && height > 0
+                && u32::from(x) + u32::from(width) <= self.texture.width
+                && u32::from(y) + u32::from(height) <= self.texture.height)
+                .require("battle command sprite exceeds its atlas")?;
         }
         Ok(())
     }
@@ -194,10 +191,7 @@ pub struct MeterColors {
 
 pub(crate) fn validate_portrait(image: &UiTexture) -> Result<()> {
     image.validate()?;
-    requirements!("invalid battle portrait expressions" =>
-        [image.width, image.height] == [64, 256]
-    );
-    Ok(())
+    ([image.width, image.height] == [64, 256]).require("invalid battle portrait expressions")
 }
 
 impl Art {
@@ -267,28 +261,26 @@ impl Art {
         self.commands.validate()?;
         self.font.validate_text(&self.feedback.item_label)?;
         self.font.validate_text(&self.feedback.unison_ready)?;
-        requirements!("invalid damage numeral dimensions" =>
-            self.damage
-                .sizes
-                .iter()
-                .flatten()
-                .all(|&size| (1..=128).contains(&size))
-        );
+        self.damage
+            .sizes
+            .iter()
+            .flatten()
+            .all(|&size| (1..=128).contains(&size))
+            .require("invalid damage numeral dimensions")?;
         for (image, rect) in self.hud_images() {
             image.texture.validate()?;
             let [u, v, width, height] = rect.map(i32::from);
             let [dx, dy] = image.offset.map(i32::from);
             let (x, y) = (u + dx, v + dy);
-            requirements!("invalid battle marker atlas" =>
-                [image.texture.width, image.texture.height] == [512, 512],
-                image.offset.iter().all(|v| v.unsigned_abs() < 512)
-            );
-            ensure!(
-                x >= 0 && y >= 0 && x + width <= 512 && y + height <= 512,
-                "battle HUD rectangle {rect:?} with offset {:?} exceeds {}",
-                image.offset,
-                image.texture.path
-            );
+            ([image.texture.width, image.texture.height] == [512, 512]
+                && image.offset.iter().all(|v| v.unsigned_abs() < 512))
+            .require("invalid battle marker atlas")?;
+            (x >= 0 && y >= 0 && x + width <= 512 && y + height <= 512).require_with(|| {
+                format!(
+                    "battle HUD rectangle {rect:?} with offset {:?} exceeds {}",
+                    image.offset, image.texture.path
+                )
+            })?;
         }
         Ok(())
     }

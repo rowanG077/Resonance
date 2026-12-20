@@ -1,5 +1,5 @@
 use super::*;
-use anyhow::ensure;
+use resonance_content::Required;
 use resonance_content::overworld::World::Sylvarant;
 use resonance_events::{AudioCommand::Named, NamedAudioCommand::Sound, WorldTarget};
 
@@ -14,10 +14,7 @@ fn enter_story(map: u32, position: [f32; 3], flags: &[u16], story: i32) -> Resul
         entry.persistent.event_flags.insert(22);
         entry.persistent.event_flags.extend(flags);
         let party = entry.persistent.party.as_mut().unwrap();
-        party.formation = [1, 2, 3, 4]
-            .into_iter()
-            .map(|id| library.native_key(id))
-            .collect::<Result<_>>()?;
+        party.formation = crate::test_support::formation(library, 1..=4)?;
         party.gald = 100_000;
         party.travel.overworld = Some(new_game::tests::on_foot(Sylvarant, [9770., 23500.])?);
         Ok(())
@@ -78,7 +75,10 @@ fn returned_landmark(field: &Scene) -> Result<resonance_content::overworld::land
 }
 
 fn talk(field: &mut Scene, id: i32) -> Result<()> {
-    ensure!(field.events.interact(id)?, "missing interaction {id}");
+    field
+        .events
+        .interact(id)?
+        .require_with(|| format!("missing interaction {id}"))?;
     settle(field)?;
     field.check_script()
 }
@@ -87,12 +87,10 @@ fn rest(field: &mut Scene) -> Result<()> {
     use resonance_game::field::FieldAction;
     field.idle(40)?;
     field.check_script()?;
-    ensure!(
-        field
-            .action_prompt()
-            .is_some_and(|p| p.action == FieldAction::Rest),
-        "missing rest prompt"
-    );
+    field
+        .action_prompt()
+        .is_some_and(|p| p.action == FieldAction::Rest)
+        .require("missing rest prompt")?;
     field.press(Button::Accept)?;
     settle(field)?;
     field.check_script()
@@ -344,10 +342,10 @@ fn fire_seal_skipped_battles_preserve_field_control() -> Result<()> {
         field.player_mut().position = start;
         let view = camera_view(&field);
         let battles = field.party().battles.total;
-        ensure!(
-            field.events.contact_enemy(enemy)?,
-            "failed contact with {enemy}"
-        );
+        field
+            .events
+            .contact_enemy(enemy)?
+            .require_with(|| format!("failed contact with {enemy}"))?;
         field.until(dialogue_input(), |s| {
             Ok(s.player_has_control()
                 && s.party().battles.total == battles + 1
@@ -364,11 +362,12 @@ fn fire_seal_skipped_battles_preserve_field_control() -> Result<()> {
         let [x, y, _] = field.player().position;
         field.ticks(10, directional([1., 0.]))?;
         let after = field.player().position;
-        ensure!(
-            (after[0] - x).hypot(after[1] - y) > 1.,
-            "walking frozen after {enemy}: ({x}, {y}) -> {after:?}; control={}",
-            field.player_has_control()
-        );
+        ((after[0] - x).hypot(after[1] - y) > 1.).require_with(|| {
+            format!(
+                "walking frozen after {enemy}: ({x}, {y}) -> {after:?}; control={}",
+                field.player_has_control()
+            )
+        })?;
         field.idle(60)?; // One second of grace between battles.
     }
     assert_eq!(enemies.len(), 3, "Fire Seal test missed an enemy");

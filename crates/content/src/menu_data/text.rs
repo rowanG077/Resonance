@@ -1,4 +1,5 @@
 use super::*;
+use crate::Required;
 use crate::text::{Document, MENU};
 
 #[cfg(test)]
@@ -74,15 +75,15 @@ impl MenuText {
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(!self.lines.is_empty(), "menu text has no lines");
+        (!self.lines.is_empty()).require("menu text has no lines")?;
         for span in self.lines.iter().flatten() {
-            requirements!("invalid menu text span" =>
-                match span {
-                    MenuSpan::Text { text, color } =>
-                        !text.is_empty() && *color <= 10 && text.chars().all(|c| !c.is_control()),
-                    MenuSpan::Button { sprite } => *sprite < 32,
+            (match span {
+                MenuSpan::Text { text, color } => {
+                    !text.is_empty() && *color <= 10 && text.chars().all(|c| !c.is_control())
                 }
-            );
+                MenuSpan::Button { sprite } => *sprite < 32,
+            })
+            .require("invalid menu text span")?;
         }
         Ok(())
     }
@@ -92,7 +93,7 @@ impl MenuText {
         let [line] = self.lines.as_slice() else {
             anyhow::bail!("menu prompt must have one line");
         };
-        ensure!(!line.is_empty(), "menu prompt has no spans");
+        (!line.is_empty()).require("menu prompt has no spans")?;
         Ok(line)
     }
 

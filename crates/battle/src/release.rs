@@ -2,15 +2,11 @@
 use crate::action::{at_tick, due, finite, nonnegative, positive, scheduled};
 use crate::attack::PlayPose;
 use crate::conditions::{AilmentRoll, Buff, Condition, ConditionLabel, Cure};
-use crate::{
-    ActionId, ActorId, Battle, Cue, EffectAppearance, ProjectileDefinition, Sound, SpellSlot,
-};
-use crate::{Actor, ActorAvailability, CastPhase, EffectFollow, EffectRequest, Side};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::{ActorAvailability, CastPhase, EffectFollow, EffectRequest};
+use crate::{EffectAppearance, ProjectileDefinition, SpellSlot};
 #[cfg(test)]
 use resonance_content::battle_scene::DistanceRecovery;
-use resonance_content::requirements;
-use std::sync::Arc;
 
 state_record! {
     #[derive(Debug, Clone)]
@@ -275,7 +271,6 @@ fn apply_benefits(
     battle: &mut Battle,
     caster: ActorId,
     target: ActorId,
-    cues: &mut Vec<Cue>,
 ) -> Result<()> {
     let mut group_label = false;
     let distance = |battle: &Battle| {
@@ -284,37 +279,34 @@ fn apply_benefits(
         (to[0] - from[0]).hypot(to[2] - from[2])
     };
     // A captured recipient may stand up before the delayed HP pulse.
-    let revive = |battle: &mut Battle, hp: Option<i16>, cues: &mut Vec<Cue>| {
+    let revive = |battle: &mut Battle, hp: Option<i16>| {
         if battle.actors[target].availability == ActorAvailability::Dead {
-            battle.enter_revival(target, cues);
+            battle.enter_revival(target);
         }
         hp.map_or(Ok(()), |percent| {
-            battle.recover_vitals(target, percent, false, true, cues)
+            battle.recover_vitals(target, percent, false, true)
         })
     };
-    let prolong = battle.actors[caster].equipment.contact.prolong;
+    let prolong = battle.actors[caster].has_ex(Ex::Prolong);
     for &benefit in benefits {
         let actor = &mut battle.actors[target];
         match benefit {
-            Benefit::Grant { buff } => cues.extend(actor.buff_cue(target, buff, prolong)),
-            Benefit::Cure { scope } => battle.apply_cure(target, scope, cues),
+            Benefit::Grant { buff } => battle.cues.extend(actor.buff_cue(target, buff, prolong)),
+            Benefit::Cure { scope } => battle.apply_cure(target, scope),
             Benefit::Revive { .. } if actor.available() => {
-                cues.extend(actor.buff_cue(target, Buff::Revive, prolong));
+                battle
+                    .cues
+                    .extend(actor.buff_cue(target, Buff::Revive, prolong));
             }
             Benefit::Stop { duration: ticks } => {
                 actor.time_stop = actor.time_stop.max(ticks);
             }
             Benefit::Scan { location } => {
                 if actor.side == Side::Enemy {
-                    battle.reveal_enemy(target, cues);
-                    if location {
-                        battle.ledger.discovered_locations.insert(target);
-                    }
+                    battle.reveal_enemy(target, location);
                 }
             }
-            Benefit::Hp { percent, lucky } => {
-                battle.recover(target, i16::from(percent), lucky, cues)?
-            }
+            Benefit::Hp { percent, lucky } => battle.recover(target, i16::from(percent), lucky)?,
             Benefit::Haste { percent, updates } => {
                 battle.set_haste(target, crate::ActionRate::new(percent, updates))
             }
@@ -330,10 +322,15 @@ fn apply_benefits(
                     .saturating_mul(u32::from(penalty_per_step))
                     .min(u32::from(maximum_penalty)) as u8;
                 let hp = i16::from(percent.saturating_sub(penalty));
-                battle.recover(target, hp, true, cues)?;
+                battle.recover(target, hp, true)?;
             }
             Benefit::Tp { amount } => {
-                cues.push(actor.recover_flat(target, crate::RecoveryKind::Tp, amount.into(), true));
+                battle.cues.push(actor.recover_flat(
+                    target,
+                    crate::RecoveryKind::Tp,
+                    amount.into(),
+                    true,
+                ));
             }
             Benefit::ReviveByDistance(rule) => {
                 let steps = distance(battle) as i32 / i32::from(rule.distance_step);
@@ -343,26 +340,27 @@ fn apply_benefits(
                 } else {
                     amount as i16
                 };
-                revive(battle, Some(hp), cues)?;
+                revive(battle, Some(hp))?;
             }
             Benefit::Resurrect { percent }
             | Benefit::Restore { percent }
             | Benefit::Revive { fallen_hp: percent } => {
-                revive(battle, (percent != 0).then_some(i16::from(percent)), cues)?;
+                revive(battle, (percent != 0).then_some(i16::from(percent)))?;
             }
             Benefit::Stat {
                 condition,
                 percent,
                 duration,
             } => {
-                if benefits.len() == 1 && actor.conditions.rejects(condition) {
+                if benefits.len() == 1 && actor.conditions.rejects(condition, actor.equipment.ex) {
                     continue;
                 }
                 actor.conditions.apply_stat(
                     condition,
                     i16::from(percent),
                     duration.map(u32::from),
-                    actor.equipment.recovery.boost,
+                    actor.has_ex(Ex::Boost),
+                    actor.equipment.ex,
                 );
                 if benefits.len() > 1 {
                     group_label = true;
@@ -372,7 +370,7 @@ fn apply_benefits(
                         Condition::ShortChant => ConditionLabel::SpeedUp,
                         _ => ConditionLabel::StatUp(condition),
                     };
-                    cues.push(actor.condition_label(target, kind));
+                    battle.cues.push(actor.condition_label(target, kind));
                 }
             }
             Benefit::DefenseDown {
@@ -386,21 +384,32 @@ fn apply_benefits(
                     AilmentRoll::Apply => {}
                     AilmentRoll::Miss => continue,
                     AilmentRoll::Resisted(kind) => {
-                        cues.push(battle.actors[target].condition_label(target, kind));
+                        battle
+                            .cues
+                            .push(battle.actors[target].condition_label(target, kind));
                         continue;
                     }
                 }
                 let actor = &mut battle.actors[target];
                 let conditions = &mut actor.conditions;
-                let cancels_buff =
-                    !conditions.rejects(DefenseDown) && conditions.effective().contains(DefenseUp);
+                let cancels_buff = !conditions.rejects(DefenseDown, actor.equipment.ex)
+                    && conditions.effective().contains(DefenseUp);
                 let amount = conditions.magnitude(DefenseDown).min(amount);
-                let applied =
-                    conditions.apply_stat(DefenseDown, amount, duration.map(u32::from), false);
+                let applied = conditions.apply_stat(
+                    DefenseDown,
+                    amount,
+                    duration.map(u32::from),
+                    false,
+                    actor.equipment.ex,
+                );
                 if applied {
-                    cues.push(actor.condition_label(target, ConditionLabel::StatusDown));
+                    battle
+                        .cues
+                        .push(actor.condition_label(target, ConditionLabel::StatusDown));
                 } else if cancels_buff {
-                    cues.push(actor.condition_label(target, ConditionLabel::StatusCancel));
+                    battle
+                        .cues
+                        .push(actor.condition_label(target, ConditionLabel::StatusCancel));
                 }
                 battle.model_requests.push(crate::ModelRequest::Tint {
                     actor: target,
@@ -410,7 +419,9 @@ fn apply_benefits(
         }
     }
     if group_label {
-        cues.push(battle.actors[target].condition_label(target, ConditionLabel::Applied));
+        battle
+            .cues
+            .push(battle.actors[target].condition_label(target, ConditionLabel::Applied));
     }
     Ok(())
 }
@@ -418,9 +429,9 @@ fn apply_benefits(
 pub use resonance_content::battle_scene::PatternOrigin as SpellOrigin;
 
 impl PreparedSpell {
-    pub(crate) fn begin_scene(&self, battle: &mut Battle, cues: &mut Vec<Cue>) {
+    pub(crate) fn begin_scene(&self, battle: &mut Battle) {
         if let Some(tint) = self.stage_tint {
-            cues.push(Cue::StageTint(tint));
+            battle.cues.push(Cue::StageTint(tint));
         }
         if let (Some(request), Some(camera)) = (self.camera, &mut battle.camera) {
             camera.request_scene(request);
@@ -476,7 +487,7 @@ impl PreparedSpell {
         let transition = self.transition_ticks;
         let active = |at| at > transition && at < end;
         if let Some(reservation) = self.reservation {
-            ensure!(transition > 0, "spell reservation needs a stored scene");
+            (transition > 0).require("spell reservation needs a stored scene")?;
             reservation.validate(end.saturating_sub(transition).saturating_sub(2))?;
         }
         let path_valid = |path: &SpellEffectPath| {
@@ -485,30 +496,25 @@ impl PreparedSpell {
                 && path.positions.len() <= usize::from(end - path.at)
                 && path.positions.iter().copied().all(finite)
         };
-        requirements!("invalid spell effect path" =>
-            u16::try_from(self.effect_paths.len()).is_ok(),
-            self.effect_paths.iter().all(path_valid)
-        );
+        (u16::try_from(self.effect_paths.len()).is_ok()
+            && self.effect_paths.iter().all(path_valid))
+        .require("invalid spell effect path")?;
         self.policy
             .validate(self.origin, end, Some(transition))
             .context("invalid spell policy")?;
         if let Some(cutin) = &self.cutin {
             let form = matches!(cutin.scene, crate::ArteScene::Form { .. });
             let reveal = &cutin.reveal;
-            requirements!("invalid spell portrait" =>
-                cutin.at < end, cutin.duration > 0,
-                (form || active(cutin.at)),
-                cutin
-                    .deferred_notice
-                    .is_none_or(|(tick, duration)| reveal.is_none()
-                        && active(tick)
-                        && duration > 0),
-                reveal
-                    .as_ref()
-                    .is_none_or(|(tick, text, duration)| *duration > 0
-                        && active(*tick)
-                        && !text.is_empty())
-            );
+            (cutin.at < end
+                && cutin.duration > 0
+                && (form || active(cutin.at))
+                && cutin.deferred_notice.is_none_or(|(tick, duration)| {
+                    reveal.is_none() && active(tick) && duration > 0
+                })
+                && reveal.as_ref().is_none_or(|(tick, text, duration)| {
+                    *duration > 0 && active(*tick) && !text.is_empty()
+                }))
+            .require("invalid spell portrait")?;
         }
         let ordinary = !self.projectiles.is_empty()
             || !self.effects.is_empty()
@@ -516,14 +522,10 @@ impl PreparedSpell {
             || !self.recovery.is_empty()
             || !self.startup.is_empty();
         if let Some(summon) = &self.summon {
-            requirements!("summon duplicates ordinary spell release" => !ordinary, transition == 0);
+            (!ordinary && transition == 0).require("summon duplicates ordinary spell release")?;
             summon.validate(end)?;
         }
-        let first = if self.origin.waits_for_scene() {
-            u32::from(transition) + 1
-        } else {
-            u32::from(self.origin.waits_for_target())
-        };
+        let first = self.origin.first_tick(transition);
         let stored = (transition > 0 || self.summon.is_some()) && transition < end;
         let valid_pulse = |pulse: &SpellRecovery| {
             let area = match pulse.targets {
@@ -546,23 +548,29 @@ impl PreparedSpell {
             || !self.sounds.is_empty()
             || self.summon.is_some()
             || matches!(self.policy, SpellPolicy::TransferRecovery { .. });
-        requirements!("empty or invalid spell schedule" =>
-            has_content,
-            transition <= end,
-            scheduled(&self.projectiles, |shot| shot.at, first, end),
-            scheduled(&self.effects, |effect| effect.tick, first, end),
-            scheduled(&self.recovery, |pulse| pulse.at, first, end),
-            scheduled(&self.sounds, |(at, _)| *at, 0, end),
-            self.startup.iter().all(|(at, _)| u32::from(*at) >= first && *at <= end),
-            self.defeat_caster_at.is_none_or(|at| self.recovery.iter().any(|pulse| pulse.at == at)),
-            self.recovery.iter().all(valid_pulse),
-            self.voices.windows(2).all(|pair| pair[0].0 < pair[1].0),
-            self.voices.iter().all(|(at, _)| active(*at)),
-            self.stage_tint.is_none_or(|tint| tint.duration > 0 && stored)
-        );
+        (has_content
+            && transition <= end
+            && scheduled(&self.projectiles, |shot| shot.at, first, end)
+            && scheduled(&self.effects, |effect| effect.tick, first, end)
+            && scheduled(&self.recovery, |pulse| pulse.at, first, end)
+            && scheduled(&self.sounds, |(at, _)| *at, 0, end)
+            && self
+                .startup
+                .iter()
+                .all(|(at, _)| u32::from(*at) >= first && *at <= end)
+            && self
+                .defeat_caster_at
+                .is_none_or(|at| self.recovery.iter().any(|pulse| pulse.at == at))
+            && self.recovery.iter().all(valid_pulse)
+            && self.voices.windows(2).all(|pair| pair[0].0 < pair[1].0)
+            && self.voices.iter().all(|(at, _)| active(*at))
+            && self
+                .stage_tint
+                .is_none_or(|tint| tint.duration > 0 && stored))
+        .require("empty or invalid spell schedule")?;
         if let Some(camera) = self.camera {
             camera.bounds.validate()?;
-            requirements!("invalid stored scene camera duration" => camera.duration > 0, stored);
+            (camera.duration > 0 && stored).require("invalid stored scene camera duration")?;
         }
         for (_, startup) in &self.startup {
             if let SpellStartup::AllyRing {
@@ -571,10 +579,7 @@ impl PreparedSpell {
                 ..
             } = startup
             {
-                ensure!(
-                    finite([*first_heading, *heading_step]),
-                    "invalid spell ring heading"
-                );
+                finite([*first_heading, *heading_step]).require("invalid spell ring heading")?;
             }
         }
         use SpellOrigin::*;
@@ -596,7 +601,7 @@ impl PreparedSpell {
             FixedAtRelease { position } | SceneFixed { position } => finite(position),
             _ => true,
         };
-        ensure!(valid, "invalid spell origin");
+        valid.require("invalid spell origin")?;
         for shot in &self.projectiles {
             use SpellLaunch::*;
             let valid = match shot.launch {
@@ -612,17 +617,17 @@ impl PreparedSpell {
                     vertical_limit,
                 } => (0. ..1.).contains(&minimum_dot) && (0. ..1.).contains(&vertical_limit),
             };
-            requirements!("invalid spell projectile placement" =>
-                finite(shot.origin_offset), valid
-            );
+            (finite(shot.origin_offset) && valid).require("invalid spell projectile placement")?;
             shot.definition.validate_independent_launch()?;
         }
         let valid_placement = |effect: &SpellEffect| {
             !matches!(effect.placement, SpellEffectPlacement::Scene(offset) if !finite(offset))
                 && effect.heading_offset.is_none_or(f32::is_finite)
         };
-        requirements!("invalid spell effect placement" => self.effects.iter().all(valid_placement));
-        Ok(())
+        self.effects
+            .iter()
+            .all(valid_placement)
+            .require("invalid spell effect placement")
     }
 }
 
@@ -668,7 +673,7 @@ state_record! {
         /// Positive resurrection pulses can keep healing the fallen scene target after revival.
         scene_target_was_fallen: bool,
         /// Aim captured during the caster's visit, before later actors move.
-        pub projectile_target: [f32; 3] = battle.actor_start_centers[target.index()],
+        pub projectile_target: [f32; 3] = battle.runtime[target].geometry.center,
         pub slot: SpellSlot = slot,
         pub age: u32,
         pub origin: Option<[f32; 3]>,
@@ -724,17 +729,14 @@ impl Volley {
         let sequence = battle.runtime[self.actor].sequence(parent)?;
         if sequence.action != key
             || !battle.actors[self.actor].available()
-            || !matches!(
-                sequence.execution,
-                Attack(_) | Casting(_) | Recovering { .. }
-            )
+            || matches!(sequence.execution, Complete | LeavingArena)
         {
             return None;
         }
         // Embedded martial releases keep their attack motion. Only a
         // casting parent can author a gesture on the transition clock.
-        Some(match &sequence.definition.execution {
-            crate::ActionExecution::Casting(cast) => cast.release_pose,
+        Some(match &sequence.definition {
+            crate::ActionDefinition::Casting(cast) => cast.release_pose,
             _ => crate::CastReleasePose::Ordinary,
         })
     }
@@ -758,20 +760,16 @@ impl Volley {
             .then_some(self.actor)
     }
 
-    pub(crate) fn step(
-        &mut self,
-        battle: &mut Battle,
-        id: ActionId,
-        cues: &mut Vec<Cue>,
-    ) -> Result<bool> {
+    pub(crate) fn step(&mut self, battle: &mut Battle, id: ActionId) -> Result<bool> {
         // The release owns this clock, but only the original cast owns its pose.
         // Age zero precedes consumption of the opening's model request.
         if self.age > 0 && self.cast_pose.is_some() {
             let owner = self.actor;
             let pose = self.parent_pose(battle).filter(|pose| {
-                let Some(models) = &battle.models else {
+                let models = &battle.models;
+                if models.is_empty() {
                     return true;
-                };
+                }
                 let Some(model) = models.definition(owner) else {
                     return false;
                 };
@@ -795,35 +793,34 @@ impl Volley {
         if let Some(cutin) = self.definition.cutin.as_ref().filter(show_cutin)
             && self.age == u32::from(cutin.at)
         {
-            cues.push(battle.cutin(
+            battle.cutin(
                 id,
                 cutin.scene,
                 cutin.enemy_image.unwrap_or_default(),
                 cutin.duration,
                 cutin.hold_ticks,
-            ));
+            );
         }
         let complete = self.age >= u32::from(self.definition.duration);
         if self.definition.summon.is_some() {
-            self.step_summon(battle, id, cues, complete)?;
+            self.step_summon(battle, id, complete)?;
         } else {
             if self.age == u32::from(self.definition.transition_ticks) + 1
                 && let Some(scene) = &self.scene_action
                 && scene.emit_release
             {
-                cues.push(CastPhase::Released.cue(self.actor, scene.key, Some(id)));
+                battle
+                    .cues
+                    .push(CastPhase::Released.cue(self.actor, scene.key, Some(id)));
             }
             let placement = self.definition.origin;
-            if (placement.waits_for_scene()
-                && self.age <= u32::from(self.definition.transition_ticks))
-                || (self.age == 0 && placement.waits_for_target())
-            {
+            if self.age < placement.first_tick(self.definition.transition_ticks) {
                 self.emit_sounds(
                     match placement {
                         SpellOrigin::SceneFixed { position } => position,
                         _ => self.projectile_target,
                     },
-                    cues,
+                    &mut battle.cues,
                 );
                 self.age += 1;
                 return Ok(false);
@@ -831,40 +828,43 @@ impl Volley {
             let following = placement == SpellOrigin::FollowingTarget;
             let origin = self.resolve_origin(battle, following);
             for &(_, sound) in at_tick(&self.definition.voices, self.age, |row| row.0) {
-                cues.push(battle.voice_cue(
+                battle.play_voice(
                     self.actor,
                     sound,
                     crate::VoicePriority::Action,
                     Some(id),
-                ));
+                    None,
+                );
             }
             if let Some(cutin) = self.definition.cutin.as_ref().filter(show_cutin) {
                 if let Some((tick, text, duration)) = &cutin.reveal
                     && self.age == u32::from(*tick)
                 {
-                    cues.push(Cue::effect_notice(self.actor, text, *duration));
+                    battle
+                        .cues
+                        .push(Cue::effect_notice(self.actor, text, *duration));
                 }
                 if let Some((tick, duration)) = cutin.deferred_notice
                     && self.age == u32::from(tick)
                     && let Some(scene) = &self.scene_action
                 {
-                    cues.push(Cue::Notice {
+                    battle.cues.push(Cue::Notice {
                         actor: self.actor,
                         action: scene.key,
                         duration,
                     });
                 }
             }
-            let origin = self.advance_scene(battle, id, cues, origin)?;
+            let origin = self.advance_scene(battle, id, origin)?;
             let missed_capture = matches!(
                 self.definition.policy,
                 SpellPolicy::CaptureRecipient { at, .. }
                     if self.age >= u32::from(at) && self.recipient.is_none()
             );
-            self.emit_scene(battle, id, cues, origin, following, !missed_capture)?;
-            self.apply_recovery(battle, cues, origin, !missed_capture)?;
+            self.emit_scene(battle, id, origin, following, !missed_capture)?;
+            self.apply_recovery(battle, origin, !missed_capture)?;
             // Turning projectiles finish contacts before their independent scene retires them.
-            battle.discard_projectiles(cues, |shot| {
+            battle.discard_projectiles(|shot| {
                 shot.action == id && shot.definition.motion.turn.is_some() && shot.retiring
             });
         }
@@ -903,7 +903,7 @@ impl Volley {
         };
         if self.target != fallback {
             self.target = fallback;
-            self.projectile_target = battle.actor_start_centers[fallback.index()];
+            self.projectile_target = battle.runtime[fallback].geometry.center;
         }
 
         let actor = &battle.actors[self.actor];
@@ -980,7 +980,6 @@ impl Volley {
         &mut self,
         battle: &mut Battle,
         id: ActionId,
-        cues: &mut Vec<Cue>,
         mut origin: [f32; 3],
     ) -> Result<[f32; 3]> {
         // Visual emitters visit the captured anchor before scene movement.
@@ -1014,11 +1013,11 @@ impl Volley {
                         } else {
                             0.
                         };
-                        if self.age < landing
-                            && let Some(models) = &mut battle.models
-                        {
+                        if self.age < landing {
                             // The next actor visit precedes the scene's next update.
-                            models.preserve_pose_through(self.actor, battle.update + 2);
+                            battle
+                                .models
+                                .preserve_pose_through(self.actor, battle.update + 2);
                         }
                     }
                 }
@@ -1045,7 +1044,7 @@ impl Volley {
                     TransferPhase::Complete => unreachable!(),
                 };
                 let heading = battle.actors[self.actor].heading;
-                cues.push(Cue::DeferredEffect(appearance.at(
+                battle.cues.push(Cue::DeferredEffect(appearance.at(
                     self.actor,
                     self.target,
                     origin,
@@ -1053,7 +1052,7 @@ impl Volley {
                 )));
                 if arrived && benefit.accepts(target) {
                     self.transfer_phase = TransferPhase::Complete;
-                    apply_benefits(&[benefit], battle, self.actor, self.target, cues)?;
+                    apply_benefits(&[benefit], battle, self.actor, self.target)?;
                 }
             }
             SpellPolicy::TrackGround { start, end, speed }
@@ -1083,7 +1082,7 @@ impl Volley {
                 if let Some(target) = self.recipient
                     && self.target != target
                 {
-                    self.projectile_target = battle.actor_start_centers[target.index()];
+                    self.projectile_target = battle.runtime[target].geometry.center;
                 }
             }
             _ => {}
@@ -1098,7 +1097,6 @@ impl Volley {
         &mut self,
         battle: &mut Battle,
         id: ActionId,
-        cues: &mut Vec<Cue>,
         origin: [f32; 3],
         following: bool,
         has_recipient: bool,
@@ -1117,7 +1115,7 @@ impl Volley {
             if let Some(reservation) = self.definition.reservation {
                 battle.enter_scene(owner, reservation.party_protection);
             }
-            self.definition.begin_scene(battle, cues);
+            self.definition.begin_scene(battle);
         }
         let caster = &battle.actors[owner];
         let follow = if matches!(self.definition.policy, SpellPolicy::TrackGround { .. }) {
@@ -1133,7 +1131,9 @@ impl Volley {
                     if self.definition.transition_ticks == 0 {
                         request.scale = caster.effect_scale;
                     }
-                    cues.push(request.cue(matches!(startup, SpellStartup::DeferredEffect(_))));
+                    battle
+                        .cues
+                        .push(request.cue(matches!(startup, SpellStartup::DeferredEffect(_))));
                 }
                 SpellStartup::AllyRing {
                     effects,
@@ -1154,12 +1154,12 @@ impl Volley {
                         let heading = caster.heading + first_heading + slot as f32 * heading_step;
                         let mut request = appearance.at(owner, aim, [0.; 3], heading);
                         request.follow = follow;
-                        cues.push(Cue::DeferredEffect(request));
+                        battle.cues.push(Cue::DeferredEffect(request));
                     }
                 }
             }
         }
-        self.emit_sounds(origin, cues);
+        self.emit_sounds(origin, &mut battle.cues);
         self.effect_positions.clear();
         for (index, path) in self.definition.effect_paths.iter().enumerate() {
             let Some(age) = self.age.checked_sub(u32::from(path.at)) else {
@@ -1176,7 +1176,9 @@ impl Volley {
                     path: index as u16,
                 };
                 let request = path.appearance.at(owner, aim, position, self.heading);
-                cues.push(Cue::DeferredEffect(request.tracked(follow, 1.)));
+                battle
+                    .cues
+                    .push(Cue::DeferredEffect(request.tracked(follow, 1.)));
             }
         }
         if !has_recipient {
@@ -1187,7 +1189,7 @@ impl Volley {
         for effect in at_tick(&self.definition.effects, self.age, |event| event.tick) {
             use SpellEffectPlacement::*;
             let appearance = effect.member;
-            let mut emit = |request: EffectRequest| cues.push(request.cue(effect.deferred));
+            let emit = |request: EffectRequest| request.cue(effect.deferred);
             let center = |target: ActorId| EffectRequest {
                 owner,
                 scale: 1.,
@@ -1222,20 +1224,22 @@ impl Volley {
                 EnemyCenters => {
                     for (id, actor) in battle.actor_ids().zip(&battle.actors) {
                         if actor.side != caster.side && actor.available() {
-                            emit(center(id));
+                            battle.cues.push(emit(center(id)));
                         }
                     }
                     continue;
                 }
             };
-            emit(request);
+            battle.cues.push(emit(request));
         }
         // A scene can play a caster cue when it creates a contact, one tick
         // before that projectile receives its first update.
         let launches = |age| at_tick(&self.definition.projectiles, age, |shot| shot.at);
         if let Some((sound, priority)) = self.definition.contact_sound {
             for _ in launches(self.age + 1) {
-                cues.push(Cue::sound(owner, sound, caster.position, priority));
+                battle
+                    .cues
+                    .push(Cue::sound(owner, sound, caster.position, priority));
             }
         }
         for projectile in launches(self.age) {
@@ -1280,7 +1284,7 @@ impl Volley {
                 launch,
             )?;
             if let Some(sound) = self.definition.sound {
-                cues.push(Cue::sound(owner, sound, origin, 2));
+                battle.cues.push(Cue::sound(owner, sound, origin, 2));
             }
         }
         Ok(())
@@ -1289,7 +1293,6 @@ impl Volley {
     fn apply_recovery(
         &mut self,
         battle: &mut Battle,
-        cues: &mut Vec<Cue>,
         origin: [f32; 3],
         has_recipient: bool,
     ) -> Result<()> {
@@ -1300,11 +1303,11 @@ impl Volley {
         {
             let amount = actor.hp;
             actor.hp = 0;
-            cues.push(Cue::IncidentalDamage {
+            battle.cues.push(Cue::IncidentalDamage {
                 actor: self.actor,
                 amount,
             });
-            battle.enter_death(self.actor, cues);
+            battle.enter_death(self.actor);
         }
         self.scene_target_was_fallen |=
             battle.actors[self.target].availability == ActorAvailability::Dead;
@@ -1340,23 +1343,23 @@ impl Volley {
                 let flash = recovery
                     .flash
                     .filter(|_| match recovery.benefits.as_slice() {
-                        [Benefit::Stat { condition, .. }] => {
-                            !battle.actors[target].conditions.rejects(*condition)
-                        }
+                        [Benefit::Stat { condition, .. }] => !battle.actors[target]
+                            .conditions
+                            .rejects(*condition, battle.actors[target].equipment.ex),
                         _ => true,
                     });
                 let already_alive = resurrection.is_some() && battle.actors[target].available();
-                apply_benefits(&recovery.benefits, battle, self.actor, target, cues)?;
+                apply_benefits(&recovery.benefits, battle, self.actor, target)?;
                 // Recover and Dispel also request a response on self. Direct
                 // healing and party-wide heals skip the caster.
                 if self.definition.aid_response
                     && side == Side::Party
                     && (target != self.actor || cure)
                 {
-                    cues.push(Cue::AidReceived { actor: target });
+                    battle.cues.push(Cue::AidReceived { actor: target });
                 }
                 if let Some(color) = flash {
-                    cues.push(Cue::DeferredFlash {
+                    battle.cues.push(Cue::DeferredFlash {
                         actor: target,
                         color,
                         fade_first: false,
@@ -1392,7 +1395,7 @@ impl Volley {
                     RecipientFacingCenter => request.scale = actor.effect_scale,
                     RecipientFacingCenterUnscaled => {}
                 }
-                cues.push(if resurrection.is_some() {
+                battle.cues.push(if resurrection.is_some() {
                     Cue::AfterParticlesEffect(request)
                 } else {
                     Cue::DeferredEffect(request)
@@ -1434,7 +1437,6 @@ impl Battle {
         target: ActorId,
         slot: SpellSlot,
         parent: Option<ActionId>,
-        cues: &mut Vec<Cue>,
     ) -> Result<Option<ActionId>> {
         if self.spell_active(actor, slot) {
             return Ok(None);
@@ -1449,7 +1451,7 @@ impl Battle {
             inputs.released(actor, parent, id);
         }
         self.volleys.insert(id, volley);
-        cues.push(Cue::Released {
+        self.cues.push(Cue::Released {
             action: id,
             parent,
             actor,

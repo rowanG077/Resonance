@@ -1,13 +1,6 @@
 use super::*;
-use crate::{
-    Battle, Cue, Power, Side, WeaponSlot,
-    tests::{
-        self, assert_cue, cue_values,
-        scenario::Step::{Pause, Start, Tick, Wait},
-    },
-};
-use resonance_content::observe;
-use resonance_content::scenarios;
+use crate::tests::prelude::*;
+use crate::{Power, WeaponSlot, tests};
 
 const OWNER: ActorId = ActorId(0);
 const TARGET: ActorId = ActorId(1);
@@ -22,10 +15,7 @@ fn definition(slot: u8, outbound_ticks: u32, direction_y: f32) -> Arc<WeaponFlig
         speed: 25.,
         return_speed: 25.,
         direction_y,
-        hit: HitRule {
-            power: Power::Fixed(10),
-            ..tests::hit()
-        },
+        hit: crate::tests::fixed_hit(10),
         radius: 40.,
     })
 }
@@ -36,34 +26,33 @@ fn battle(launch_at: u16, definition: Arc<WeaponFlightDefinition>) -> Battle {
 
 fn battle_until(launch_at: u16, end_at: u16, definition: Arc<WeaponFlightDefinition>) -> Battle {
     let mut owner = tests::actor(Side::Party);
-    owner.movement.direction = [0., 0., 1.];
-    owner.facing_direction = owner.movement.direction;
+    owner.move_and_face([0., 0., 1.]);
     let target = tests::actor(Side::Enemy).at([0., 0., 500.]);
     let mut prepared = tests::prepare_actors([owner, target], 17);
     let throw = crate::AttackEvent::Throw(definition);
     let mut action = crate::ActionDefinition::timeline(end_at, 0, [(launch_at, throw)]);
     tests::attack_mut(&mut action).recovery = 1;
-    let key = prepared.resources.actions.insert(action);
-    prepared.resources.actor_setup[0].techniques = vec![tests::technique(key, 2)];
+    prepared
+        .bind_technique(OWNER, crate::TechniqueId(2), action)
+        .unwrap();
     prepared.finish().unwrap()
 }
 
 impl Battle {
     pub(crate) fn mystic_pending(&self, victim: ActorId) -> bool {
-        self.pending_mystic_combo(victim, &Default::default())
-            .is_some()
+        self.pending_mystic_combo(victim).is_some()
     }
 }
 
 fn mystic_throw(end_at: u16) -> Result<Battle> {
     let mut battle = battle_until(2, end_at, definition(0, 8, 0.));
-    let caps = &mut battle.prepared.actor_setup[0].techniques[0].capabilities;
+    let caps = &mut battle.rules_mut().actor_setup[0].techniques[0].capabilities;
     caps.family = Some(crate::ArteFamily::Finisher);
     caps.requires_overlimit = true;
     battle.actors[0].overlimit = crate::OverLimit::active(100)?;
     battle.play(Start(0, 0, 1))?;
     battle.actors[1].reaction.combo_hits = 1;
-    battle.actors[1].reaction.contributor_hits[0] = 1;
+    battle.contributor_hits_mut(TARGET)[OWNER.index()] = 1;
     Ok(battle)
 }
 
@@ -75,7 +64,7 @@ crate::tests::scenario::commands! {
         } => [battle.action_recovery_remaining(action) => Some(1), battle.mystic_pending(TARGET)];
         {
             let mut interrupted = battle.clone();
-            interrupted.interrupt_actor(OWNER, &mut vec![]);
+            interrupted.interrupt_actor(OWNER);
         } => [
             interrupted.weapon_flights[&RIGHT].can_hit(TARGET),
             !interrupted.mystic_pending(TARGET),
@@ -250,9 +239,8 @@ fn a_falling_owner_releases_and_recalls_the_weapon_from_the_pre_movement_hand() 
     for (model, hand_height) in [(Some(model), 0.), (Some(unarmed), 70.), (None, 70.)] {
         let flight = definition(0, 1, 0.);
         let mut battle = battle(0, flight.clone());
-        battle.actors[0].position[1] = 100.;
-        battle.actors[0].movement.vertical = -10.;
-        battle.set_models(tests::models(battle.actors(), [model, None])?);
+        battle.actors[0].set_vertical_motion(100., -10.);
+        battle.show_models(model.map(|body| (OWNER, body)))?;
         battle.throw_weapon(OWNER, ActionId(1), flight);
         let before = battle.actors[0].position[1];
         let frame = battle.idle()?;
@@ -291,11 +279,10 @@ fn launched_weapon_keeps_direction_and_power_after_owner_changes() -> Result<()>
         battle.actors[1].position = [launch[0], launch[1], launch[2] - 25.];
         battle.actors[0].facing_direction = [1., 0., 0.];
         battle.actors[0].attack_power = next_power;
-        let mut contacts = crate::contact::Contacts::default();
-        let mut cues = vec![];
-        battle.advance_weapon_flights(OWNER, None, &mut contacts, &mut cues)?;
-        contacts.resolve(&mut battle, &mut cues, &[])?;
-        let hit = cue_values!(cues, Cue::Hit {actor: TARGET, result, ..} => result.amount)
+        battle.cues.clear();
+        battle.advance_weapon_flights(OWNER, None)?;
+        std::mem::take(&mut battle.action_pass).resolve_contacts(&mut battle)?;
+        let hit = cue_values!(battle.cues, Cue::Hit {actor: TARGET, result, ..} => result.amount)
             .next()
             .expect("thrown weapon hits along its launch direction");
         observe!(hit > 0, hit => *damage.get_or_insert(hit));
@@ -342,19 +329,18 @@ fn released_weapon_survives_interruption_stops_and_owner_death_without_artwork()
     assert!(frame.actors[1].hp < target_hp);
     let position = battle.weapon_flights[&RIGHT].position;
     assert!(position[2] > frame.weapon_flights[0].position[2]);
-    battle.begin_hurt(OWNER, 20, &mut vec![]);
+    battle.begin_hurt(OWNER, 20);
     battle.idle()?;
     assert!(battle.weapon_flights[&RIGHT].position[2] > position[2]);
     battle.actors[0].availability = crate::ActorAvailability::Dead;
-    let mut cues = vec![];
     for _ in 0..100 {
-        cues.clear();
-        battle.advance_weapon_flights(OWNER, None, &mut Default::default(), &mut cues)?;
+        battle.cues.clear();
+        battle.advance_weapon_flights(OWNER, None)?;
         if battle.weapon_flights.is_empty() {
             break;
         }
         assert_cue!(
-            cues,
+            battle.cues,
             Cue::WeaponTrail {
                 actor: OWNER,
                 slot: WeaponSlot(0),
@@ -364,7 +350,7 @@ fn released_weapon_survives_interruption_stops_and_owner_death_without_artwork()
     }
     assert!(battle.weapon_flights.is_empty());
     assert!(
-        cues.is_empty(),
+        battle.cues.is_empty(),
         "a caught weapon stops requesting trail samples"
     );
     assert!(!battle.is_diagnostic());
@@ -386,7 +372,7 @@ fn each_slot_hits_each_target_once_and_keeps_an_occupied_launch() -> Result<()> 
     assert!(battle.weapon_flights[&LEFT].can_hit(TARGET));
     assert!(battle.weapon_flights[&RIGHT].can_hit(ActorId(2)));
     for _ in 0..3 {
-        battle.advance_weapon_flights(OWNER, None, &mut Default::default(), &mut vec![])?;
+        battle.advance_weapon_flights(OWNER, None)?;
     }
     assert!(!battle.weapon_flights[&RIGHT].can_hit(TARGET));
     Ok(())
@@ -404,18 +390,18 @@ resonance_content::scenarios! {
         ]
     ) {
         battle.play(Start(0, 0, 1))?;
-        let action = *battle.runtime[0].action_mut().unwrap().0;
+        let action = battle.runtime[0].action_mut().unwrap().id;
         battle.throw_weapon(OWNER, action, definition(0, 14, 0.));
         let flight = &battle.weapon_flights[&RIGHT];
         let center = flight.position;
-        let mut contacts = crate::contact::Contacts::default();
-        contacts.weapon(OWNER, flight)?;
+        let mut pass = crate::state::ActionPass::default();
+        pass.submit_weapon(OWNER, flight)?;
         battle.actors[1].body.collider = Some(crate::Collider::sphere(50.));
         battle.actors[1].position = std::array::from_fn(|i| center[i] + offset[i]);
-        let mut cues = Vec::new();
-        contacts.resolve(&mut battle, &mut cues, &[])?;
+        battle.cues.clear();
+        pass.resolve_contacts(&mut battle)?;
         assert_eq!(
-            cues.iter().any(|cue| matches!(cue, crate::Cue::Hit { .. })),
+            battle.cues.iter().any(|cue| matches!(cue, crate::Cue::Hit { .. })),
             expected,
             "reception point offset {offset:?}"
         );
@@ -423,12 +409,12 @@ resonance_content::scenarios! {
 
     a_chained_swing_only_hits_with_markers_still_carried {
         let mut model = tests::model_definition(7, [(0, 10.)]);
-        model.skeleton.bones[0].name = "at00_right".into();
+        model.skeleton.bones_mut()[0].name = "at00_right".into();
         let mut left = model.skeleton.bones[0].clone();
         left.name = "at01_left".into();
         left.parent = Some(0);
         left.bind.translation = [100., 0., 0.];
-        model.skeleton.bones.push(left);
+        model.skeleton.bones_mut().push(left);
         let anchors = model.contact_anchors(
             &resonance_content::battle_action::ContactAttachments::Groups(vec![0, 1]),
         )?;
@@ -448,7 +434,7 @@ resonance_content::scenarios! {
         };
         battle.actors[1].body.collider = Some(crate::Collider::sphere(2.));
         battle.play(Start(0, 0, 1))?;
-        let action = *battle.runtime[0].action_mut().unwrap().0;
+        let action = battle.runtime[0].action_mut().unwrap().id;
         battle.throw_weapon(OWNER, action, definition(0, 0, 0.));
         // The carried left marker still hits. The right marker becomes eligible
         // on the update after its catch, when the hand starts a carried swing.
@@ -460,11 +446,11 @@ resonance_content::scenarios! {
             ("new swing after the catch", 0, false, false, true),
         ] {
             if advance {
-                battle.advance_weapon_flights(OWNER, None, &mut Default::default(), &mut vec![])?;
+                battle.advance_weapon_flights(OWNER, None)?;
             }
             battle.actors[1].position = points[marker];
-            let mut contacts = crate::contact::Contacts::default();
-            let (_, sequence) = battle.runtime[0].action_mut().unwrap();
+            let mut pass = crate::state::ActionPass::default();
+            let sequence = battle.runtime[0].action_mut().unwrap();
             if !frozen {
                 sequence.melee = Some(crate::melee::Window {
                     definition: Arc::new(swing.clone()),
@@ -477,17 +463,17 @@ resonance_content::scenarios! {
             if frozen {
                 assert_eq!(window.origins.len(), 1);
             }
-            contacts.melee_at(
+            pass.submit_melee(
                 OWNER,
                 action,
                 &swing,
                 window.struck,
                 frozen.then_some(&window.origins),
             )?;
-            let mut cues = Vec::new();
-            contacts.resolve(&mut battle, &mut cues, &[])?;
+            battle.cues.clear();
+            pass.resolve_contacts(&mut battle)?;
             assert_eq!(
-                cues.iter().any(|cue| matches!(cue, crate::Cue::Hit { .. })),
+                battle.cues.iter().any(|cue| matches!(cue, crate::Cue::Hit { .. })),
                 hits,
                 "{phase}"
             );

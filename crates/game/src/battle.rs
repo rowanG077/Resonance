@@ -1,6 +1,7 @@
-//! Battle sequence preparation. Filesystem integrity and rendering resource
-//! preparation belong to the caller, before this batch can be activated.
-pub mod ai;
+//! Battle preparation, simulation and settlement. [`Entry`] prepares a playable
+//! encounter before the host publishes its files or allocates GPU resources.
+use crate::prelude::*;
+pub mod appearance;
 pub mod audio;
 pub mod authored;
 pub mod command;
@@ -17,6 +18,12 @@ mod enemy_stage;
 pub mod entry;
 pub mod escape;
 pub mod event;
+pub mod event_models;
+mod simulation;
+pub use simulation::{
+    Entry, Graphics, Headless, Media, Output, PredictedMenu, Prediction, Presentation, Ready,
+    Recordings, Simulation,
+};
 pub mod feedback;
 #[cfg(test)]
 mod fixtures;
@@ -43,139 +50,132 @@ pub(crate) mod unison;
 pub mod victory;
 pub mod voice;
 pub mod weapon;
-use anyhow::{Context, Result, ensure};
-pub use resonance_battle::{ActionDefinition, ActionDefinitions, ActionExecution, ActionKey};
-use std::sync::Arc;
+pub use resonance_battle::{ActionDefinition, ActionDefinitions, ActionKey};
 
-/// Asset members needed by the encounter and their ready presentation
-/// resource generation.
-#[derive(Debug, Clone)]
-pub struct EffectResource {
-    pub bank: Option<Arc<resonance_content::battle_effect::SourceBank>>,
-    pub resource: resonance_battle::ResourceId,
+use resonance_battle::{EffectAppearance, PreparedEffectModel, ResourceId};
+use resonance_content::battle_effect::{SourceBank, Tints, declaration::Declaration};
+
+/// One descriptor per encounter resource. Simulation and presentation resolve
+/// the same member closure even if several actions reference the bank.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EffectSelection {
+    pub source: Option<Arc<SourceBank>>,
     pub members: Vec<u16>,
-    /// Verified model templates. Each particle owns its playback.
-    pub models: std::collections::BTreeMap<u8, resonance_battle::PreparedEffectModel>,
+    slots: BTreeSet<u8>,
+    pub models: BTreeMap<u8, PreparedEffectModel>,
+    weapons:
+        BTreeMap<(resonance_battle::ActorId, u8), Arc<BTreeMap<ResourceId, PreparedEffectModel>>>,
 }
 
-#[cfg(test)]
-impl EffectResource {
-    fn empty(id: u32) -> Self {
-        Self {
-            bank: None,
-            resource: resonance_battle::ResourceId(id),
-            members: Vec::new(),
-            models: Default::default(),
-        }
-    }
-}
-
-/// Effect banks collected while resolving native action resources.
+#[cfg_attr(test, derive(Clone))]
 #[derive(Default)]
-pub struct ActionResources {
-    pub effects: std::collections::BTreeMap<resonance_battle::ResourceId, EffectResource>,
-}
+pub struct EffectBanks(BTreeMap<ResourceId, EffectSelection>);
 
-impl EffectResource {
-    fn model_ids(&self) -> impl Iterator<Item = (u8, resonance_battle::ResourceId)> + '_ {
-        self.models
-            .iter()
-            .map(|(&slot, model)| (slot, model.resource()))
-    }
-
-    /// Discover child effects in the requesting bank before merging appearances.
-    /// A member can spawn itself, so the pending list also records visited slots.
-    fn expand(&self, members: &mut Vec<u16>) {
-        use resonance_content::battle_effect::EffectOperation::Spawn;
-        let Some(bank) = &self.bank else { return };
-        let mut next = 0;
-        while let Some(&member) = members.get(next) {
-            next += 1;
-            let Some(events) = bank.programs.get(usize::from(member)) else {
-                continue;
-            };
-            for event in events {
-                if let Spawn { particle, .. } = event.operation
-                    && let Some(actor) = bank.actors.get(usize::from(particle))
-                    && let Ok(template) = actor.template()
-                {
-                    for child in template.children() {
-                        if !members.contains(&child) {
-                            members.push(child);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl ActionResources {
-    pub fn effect(&mut self, mut request: EffectResource) -> Result<()> {
-        let members = std::mem::take(&mut request.members);
-        self.register(std::borrow::Cow::Owned(request), members)
-    }
-
-    fn register(
-        &mut self,
-        request: std::borrow::Cow<'_, EffectResource>,
-        mut members: Vec<u16>,
-    ) -> Result<()> {
-        use std::collections::btree_map::Entry;
-        request.expand(&mut members);
-        let bank = match self.effects.entry(request.resource) {
-            Entry::Occupied(entry) => {
-                let previous = entry.into_mut();
-                ensure!(
-                    previous.model_ids().eq(request.model_ids()),
-                    "inconsistent effect resource {}",
-                    request.resource
-                );
-                previous.members.append(&mut members);
-                previous
-            }
-            Entry::Vacant(entry) => {
-                let mut bank = request.into_owned();
-                bank.members = members;
-                entry.insert(bank)
-            }
-        };
-        bank.members.sort_unstable();
-        bank.members.dedup();
+impl EffectBanks {
+    /// Reserve a slot even if an optional effect document was unavailable.
+    pub fn bind(&mut self, resource: ResourceId, source: Option<Arc<SourceBank>>) -> Result<()> {
+        (!self.0.contains_key(&resource))
+            .require_with(|| format!("duplicate effect resource {resource}"))?;
+        self.0.insert(
+            resource,
+            EffectSelection {
+                source,
+                ..Default::default()
+            },
+        );
         Ok(())
     }
 
-    /// Register one effect and return the matching runtime appearance.
-    pub fn effect_member(
-        &mut self,
-        bank: &EffectResource,
-        member: u16,
-    ) -> Result<resonance_battle::EffectAppearance> {
-        self.register(std::borrow::Cow::Borrowed(bank), vec![member])?;
-        Ok(bank.resource.effect(member))
+    #[cfg(test)]
+    fn mock(ids: impl IntoIterator<Item = u32>) -> Self {
+        let mut banks = Self::default();
+        for id in ids {
+            banks.bind(ResourceId(id), None).unwrap();
+        }
+        banks
     }
 
+    pub fn members(&self, resource: ResourceId) -> &[u16] {
+        &self.0[&resource].members
+    }
+
+    /// The worklist handles recursive effects. A member is visited exactly once
+    /// per bank and enumeration stays ordered for deterministic sound binding.
+    pub fn effect_member(&mut self, resource: ResourceId, member: u16) -> Result<EffectAppearance> {
+        let selection = self
+            .0
+            .get_mut(&resource)
+            .with_context(|| format!("unbound effect resource {resource}"))?;
+        let mut pending = Vec::new();
+        let mut root = Some(member);
+        while let Some(slot) = root.take().or_else(|| pending.pop()) {
+            let Err(index) = selection.members.binary_search(&slot) else {
+                continue;
+            };
+            selection.members.insert(index, slot);
+            let Some(source) = &selection.source else {
+                continue;
+            };
+            let Some(events) = source.programs.get(usize::from(slot)) else {
+                continue;
+            };
+            for (actor, birth) in effect_program::spawns(source, events) {
+                if let Declaration::ModelParticle { binding, .. } = actor {
+                    selection.slots.insert(binding.slot);
+                    if let Some(range) = birth.model {
+                        selection.slots.extend(range.min as u8..=range.max as u8);
+                    }
+                }
+                if let Ok(template) = actor.template() {
+                    pending.extend(template.children());
+                }
+            }
+        }
+        Ok(resource.effect(member))
+    }
+
+    /// Publish sound, simulation and presentation from the same closed set.
+    /// Only the two resident banks admit elemental palette overrides.
     pub(crate) fn prepare_effects(
-        &self,
+        self,
         cache: &resonance_battle::EffectLibrary,
         sound: &mut impl FnMut(u16) -> Result<Option<resonance_battle::Sound>>,
         diagnostics: &resonance_content::diagnostics::Diagnostics,
-    ) -> Result<Vec<resonance_battle::EffectBank>> {
-        self.effects
-            .values()
-            .filter_map(|request| request.bank.as_ref().map(|bank| (request, bank)))
-            .map(|(request, source)| {
-                cache
-                    .prepare(
-                        source,
-                        request.resource,
-                        &request.members,
-                        request.models.clone(),
-                        sound,
-                        diagnostics,
-                    )
-                    .with_context(|| format!("prepare effect bank {}", request.resource))
-            })
-            .collect()
+        tinted: Option<([ResourceId; 2], &Tints)>,
+    ) -> Result<(
+        Vec<resonance_battle::EffectBank>,
+        Vec<encounter::RenderEffect>,
+    )> {
+        let mut prepared = Vec::new();
+        let mut render = Vec::new();
+        for (id, selection) in self.0 {
+            let Some(source) = selection.source.filter(|_| !selection.members.is_empty()) else {
+                continue;
+            };
+            let mut bank = cache
+                .prepare(
+                    &source,
+                    id,
+                    &selection.members,
+                    selection.models,
+                    sound,
+                    diagnostics,
+                )
+                .with_context(|| format!("prepare effect bank {id}"))?;
+            for ((owner, slot), variants) in selection.weapons {
+                bank.bind_weapon_models(slot, owner, resonance_battle::WeaponSlot(0), variants);
+            }
+            let tints = tinted.and_then(|(ids, tints)| ids.contains(&id).then_some(tints));
+            render.push(encounter::render_effects(
+                id,
+                &source,
+                selection.members,
+                |member| bank.member(member),
+                tints,
+                diagnostics,
+            )?);
+            prepared.push(bank);
+        }
+        Ok((prepared, render))
     }
 }

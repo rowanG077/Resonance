@@ -1,7 +1,7 @@
 //! Global and local picture resources use the ordinary shared overlay texture catalogue.
+use crate::field_scene::global_overlay_path;
 use crate::prelude::*;
-use crate::{field_core::Field, field_directory, ui_images};
-use crate::{field_scene::global_overlay_path, output::resource as write_resource};
+use crate::{field_core::Field, ui_images};
 use resonance_content::{
     TextureWrap, effect::OverlayArt, physical_scene::TextureImage, resources::Key,
 };
@@ -53,9 +53,10 @@ fn local_key(root: &str, slot: usize) -> Result<Key<OverlayArt>> {
 
 /// Steam stores place names as pictures. Keep the field and sampler bindings
 /// shared, but use each translation's native width for the overlay coordinates.
-pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result<()> {
-    for (id, field) in field_directory::bindings(english)?.iter() {
-        let bytes = field_directory::archive(source, id)?;
+pub(crate) fn localized(job: Import<'_>) -> Result<()> {
+    let source = job.source;
+    for (id, field) in source.fields()?.keys.iter() {
+        let bytes = source.field(id)?;
         let package = Package::parse(bytes.as_ref())?;
         for (slot, names) in extras(source, &package)?.art {
             if !names
@@ -66,9 +67,10 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
                 continue;
             }
             let owner = local_key(field.as_str(), slot)?;
-            let mut art: OverlayArt = english.entry(&owner)?;
+            let mut art: OverlayArt = job.inputs().entry(&owner)?;
             art.validate()?;
-            requirements!("changed picture count for {owner}" => names.len() == art.textures.len());
+            (names.len() == art.textures.len())
+                .require_with(|| format!("changed picture count for {owner}"))?;
             for (name, texture) in names.iter().zip(&mut art.textures) {
                 let Some(name) = name.as_ref().filter(|name| source.has_localized(name)) else {
                     continue;
@@ -79,10 +81,10 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
                 let [path] = texture.images.as_slice() else {
                     bail!("expected one image for localized overlay {name}");
                 };
-                let image = ui_images::cook(source, stage, name, path, false)?;
+                let image = ui_images::cook(job, name, path, false)?;
                 texture.size = Some([image.width, image.height]);
             }
-            write_resource(stage, &owner, &art)?;
+            job.output.publish(&owner, &art)?;
         }
     }
     Ok(())
@@ -93,9 +95,9 @@ pub(crate) fn cook(
     field: &Field,
     extras: Extras<'_>,
 ) -> Result<BTreeMap<i32, String>> {
-    let (source, library) = (models.source, models.library);
+    let library = models.job.output;
     let root = field.key.as_str();
-    let mut overlays = shared(source, library, field, &models.resources)?;
+    let mut overlays = shared(models.job, field, &models.resources)?;
     for (slot, names) in extras.art {
         let resource = 0xffee0000u32 + (slot - 16) as u32;
         let owner = local_key(root, slot)?;
@@ -107,22 +109,19 @@ pub(crate) fn cook(
             };
             let path = format!("{owner}/texture-{index}.ktx2");
             // Field picture coordinates address native texels.
-            let image = ui_images::cook(source, library, &name, &path, false)?;
+            let image = ui_images::cook(models.job, &name, &path, false)?;
             let repeat = matches!((field.id, slot), (171, 23) | (511..=518, 22));
             art.textures
                 .push(Some(picture(path, [image.width, image.height], repeat)));
         }
-        write_resource(library, &owner, &art)?;
+        library.publish(&owner, &art)?;
         overlays.insert(resource as i32, owner.entry_path());
     }
     // Steam omits the old night-title lettering texture but still creates its
     // overlay handle. The shared startup UI owns that lettering in both imports.
     if field.id == 531 {
         let resource = 0xffee0003u32 as i32;
-        ensure!(
-            !overlays.contains_key(&resource),
-            "night title menu unexpectedly has artwork"
-        );
+        (!overlays.contains_key(&resource)).require("night title menu unexpectedly has artwork")?;
         let owner = Key::<OverlayArt>::new(format!("overlays/{root}/local-03"))?;
         let path = format!("{owner}/transparent.ktx2");
         library.save_bytes(
@@ -152,14 +151,14 @@ pub(crate) fn write_single(
 
 /// Resolve script-selected shared pictures and the independently cooked ending art.
 fn shared(
-    source: &Source,
-    library: &Path,
+    job: Import<'_>,
     field: &Field,
     resources: &crate::resources::Resources,
 ) -> Result<BTreeMap<i32, String>> {
+    let library = job.output;
     let mut overlays = BTreeMap::new();
     // Low IDs in a field bank shadow the independent ending pictures.
-    let declared = &field.declared;
+    let declared = &field.selectors.declared;
     for id in [49, 50, 51] {
         if declared.contains(&id) && !field.actors.local_resources.contains(&id) {
             let path = global_overlay_path(id).context("unnamed ending picture")?;
@@ -176,7 +175,7 @@ fn shared(
         native!(name = resources.loaded(id)? =>
             name.eq_ignore_ascii_case(expected), "shared {stem} source changed");
         let path = format!("effects/overlays/{stem}.ktx2");
-        let image = ui_images::cook(source, library, name, &path, false)?;
+        let image = ui_images::cook(job, name, &path, false)?;
         let document = format!("effects/overlays/{stem}.jsonc");
         write_single(
             library,

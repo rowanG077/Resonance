@@ -12,6 +12,23 @@ use symphonia_script::{
     vm::{Host, NativeBindings, NativeResult, RunEvent},
 };
 
+pub(super) fn normalize(bytes: &[u8]) -> Result<Vec<u8>> {
+    let (script, _) = super::Script::prepare(bytes, super::ScriptContext::Field)?;
+    Ok(script.analysis().data.to_vec())
+}
+
+pub(super) fn round_trip(
+    owner: &str,
+    bytes: &[u8],
+    context: super::ScriptContext,
+) -> Result<(Program, symphonia_script::scenario::Analysis)> {
+    let scripts = super::definitions()?;
+    let binary = super::Binary::decode_utf8(bytes)?;
+    let (path, source) = scripts.scenario_file_utf8(owner, &binary, context)?;
+    assert_eq!(path, format!("{owner}/scenario.sym"));
+    scripts.compile(&path, &source)
+}
+
 pub(super) fn text(value: &str) -> Token {
     Token::Text { text: value.into() }
 }
@@ -65,7 +82,7 @@ impl Trace {
             }
             _ => None,
         };
-        Ok(NativeResult::Continue(response))
+        Ok(NativeResult::Continue(response.map(Into::into)))
     }
 }
 macro_rules! services {
@@ -129,14 +146,9 @@ pub(super) fn execute(
         contexts: Vec::new(),
     };
     let mut vm = Vm::new(program.clone(), program.entry())?;
-    assert_eq!(
-        vm.run(&mut host, &mut memory, limit)?.event,
-        RunEvent::Halted
-    );
-    assert!(
-        host.expected.is_empty(),
-        "missing calls: {:?}",
-        host.expected
+    let event = vm.run(&mut host, &mut memory, limit)?.event;
+    resonance_content::observe!(format_args!("pending calls {:?}", host.expected);
+        event => RunEvent::Halted; host.expected.is_empty();
     );
     Ok((host, memory, vm))
 }

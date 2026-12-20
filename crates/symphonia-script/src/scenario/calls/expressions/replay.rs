@@ -1,7 +1,7 @@
 //! Attach replayable source words to the same stack slots used for selector
 //! discovery. A known value need not be safe to repeat and vice versa.
 use super::super::Error;
-use super::{Expressions, NativeCall, Op, Program, Slot, Width, scenario, semantics};
+use super::{Expressions, NativeCall, Op, Slot, Width, scenario, semantics};
 
 pub struct Call {
     pub pc: u32,
@@ -25,13 +25,13 @@ pub struct Argument {
 
 impl Argument {
     /// Require push literal, expression end, argument, with no intervening instructions.
-    pub fn literal_pc(&self, program: &Program) -> Option<u32> {
+    pub fn literal_pc(&self, analysis: &scenario::Analysis) -> Option<u32> {
         let end = self.end?;
         let pc = end.checked_sub(self.expression.as_ref()?.len() as u32)?;
-        let (Op::Push(_), next) = program.instruction(pc)? else {
+        let (Op::Push(_), next) = analysis.operation(pc)? else {
             return None;
         };
-        (next == end && program.instruction(end) == Some((Op::Calculate(0), self.pc))).then_some(pc)
+        (next == end && analysis.operation(end) == Some((Op::Calculate(0), self.pc))).then_some(pc)
     }
 }
 
@@ -100,19 +100,18 @@ impl Expressions {
 /// check every direct or statically indexed access, including outside the
 /// selected calls. Dynamic indexing retains the native bounds invariant.
 pub fn replayable_calls(
-    program: &Program,
     analysis: &scenario::Analysis,
     limit: Option<u32>,
     selected: &[NativeCall],
 ) -> Result<Vec<Call>, Error> {
     let mut calls = Vec::new();
-    for block in analysis.basic_blocks().into_values() {
+    for start in analysis.labels() {
         let mut state = Expressions::default();
-        for i in block.instructions {
+        for i in analysis.block(start) {
             let pc = i.pc;
-            let (op, next) = program.instruction(pc).unwrap();
+            let op = i.operation()?;
             let words = || {
-                analysis.data[i.offset..analysis.header.offset(next)]
+                analysis.data[i.offset..i.end_offset()]
                     .as_chunks::<2>()
                     .0
                     .iter()
@@ -182,13 +181,14 @@ pub fn replayable_calls(
                     continue;
                 }
             };
+            let native = matches!(op, Op::Native(_));
             if let Some(mut slot) = state.execute(op, None) {
                 // A native return can be read through RESULT until the next write.
-                if matches!(op, Op::Native(_)) {
+                if native {
                     source.expression = Some(vec![0x1200, 0x20]);
                     source.reads_memory = true;
                 }
-                source.end = Some(next);
+                source.end = Some(i.end_pc());
                 slot.source = Some(Box::new(source));
                 state.values.push(slot);
             }

@@ -128,13 +128,9 @@ pub(super) fn snapshot_with(
         }
         edit(root)
     })?;
-    let files = Files::from_snapshot(
-        library.metadata_snapshot()?,
-        || false,
-        Diagnostics::new(paranoid),
-    )?;
-    let table = resonance_content::battle_rules::party(&files)?;
-    Ok((files, table))
+    let mut snapshot = library.prepare(Diagnostics::new(paranoid), &|| false);
+    let table = resonance_content::battle_rules::party(&mut snapshot)?;
+    Ok((Files::from_snapshot(snapshot)?, table))
 }
 
 #[test]
@@ -207,7 +203,8 @@ fn selected_voice_failures_follow_diagnostics_and_leave_other_lines_available() 
             let (files, mut profiles) = snapshot(paranoid)?;
             let mut second = profiles.member(&character(1))?.profile.clone();
             second.voices.as_mut().unwrap().critical = Some(sound(2));
-            profiles.members.get_mut(&character(2)).unwrap().profile = second;
+            std::sync::Arc::make_mut(profiles.members.get_mut(&character(2)).unwrap()).profile =
+                second;
             if fault == "spell" {
                 profiles.members.remove(&character(2));
             }
@@ -254,7 +251,8 @@ fn selected_voice_failures_follow_diagnostics_and_leave_other_lines_available() 
 #[test]
 fn contact_inventory_prepares_without_audio_packages() -> Result<()> {
     let (files, mut profiles) = snapshot(true)?;
-    let lloyd = &mut profiles.members.get_mut(&character(1)).unwrap().profile;
+    let lloyd =
+        &mut std::sync::Arc::make_mut(profiles.members.get_mut(&character(1)).unwrap()).profile;
     lloyd.voices.as_mut().unwrap().defeat = Some(sound(618));
     let enemy = profile::profile();
     for (state, line, voiced) in [
@@ -264,7 +262,8 @@ fn contact_inventory_prepares_without_audio_packages() -> Result<()> {
         (1000, true, false),
         (1001, true, true),
     ] {
-        let colette = &mut profiles.members.get_mut(&character(2)).unwrap().profile;
+        let colette =
+            &mut std::sync::Arc::make_mut(profiles.members.get_mut(&character(2)).unwrap()).profile;
         colette.voices = line.then(|| battle_voice::Voices {
             stunned: Some(sound(2)),
             ..Default::default()

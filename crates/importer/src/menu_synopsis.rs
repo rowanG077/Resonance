@@ -10,9 +10,10 @@ use resonance_content::{
     overworld::World,
 };
 
-pub(crate) fn cook(source: &Source, output: &Path, font: &BitmapFont) -> Result<()> {
+pub(crate) fn cook(job: Import<'_>, font: &BitmapFont) -> Result<()> {
+    let source = job.source;
     let source = source.menu()?;
-    output.save(SYNOPSIS_PATH, &read(&source, font)?)
+    job.output.save(SYNOPSIS_PATH, &read(&source, font)?)
 }
 
 fn read(source: &Menu<'_>, font: &BitmapFont) -> Result<SynopsisData> {
@@ -30,7 +31,7 @@ fn read(source: &Menu<'_>, font: &BitmapFont) -> Result<SynopsisData> {
             .iter()
             .enumerate(),
         |(event, row)| -> Result<_> {
-            requirements!("unsupported Steam synopsis record flags" => half(row, 0)? == 0);
+            (half(row, 0)? == 0).require("unsupported Steam synopsis record flags")?;
             let id = half(row, 2)?;
             let location = if id < 0x152 {
                 let (world, table) = if id < 0x100 {
@@ -47,7 +48,7 @@ fn read(source: &Menu<'_>, font: &BitmapFont) -> Result<SynopsisData> {
                         source.word(address)? as i32,
                         source.word(address + 4)? as i32,
                     ];
-                    ensure!(!point.contains(&-1), "missing synopsis map location");
+                    (!point.contains(&-1)).require("missing synopsis map location")?;
                     // The common synopsis map is 256 x 192, smaller than the
                     // ordinary world-map menu's 384 x 288 drawing canvas.
                     Some([(point[0] / 300).try_into()?, (point[1] / 300).try_into()?])
@@ -119,11 +120,8 @@ fn wrap(text: &str, font: &BitmapFont) -> Result<Vec<SynopsisLine>> {
                 }
                 if ch == '\u{c}' {
                     let &(code, _) = lookup!(chars[at] => "missing journal color")?;
-                    ensure!(
-                        u32::from(code) <= 10,
-                        "invalid journal color {}",
-                        u32::from(code)
-                    );
+                    (u32::from(code) <= 10)
+                        .require_with(|| format!("invalid journal color {}", u32::from(code)))?;
                     color = code as u8;
                     at += 1;
                 }
@@ -152,7 +150,7 @@ fn wrap(text: &str, font: &BitmapFont) -> Result<Vec<SynopsisLine>> {
             x += if ch == ' ' { 12 } else { width };
             at += 1;
         }
-        ensure!(at > start, "journal word exceeds the reading panel");
+        (at > start).require("journal word exceeds the reading panel")?;
         lines.push(SynopsisLine::try_from(MenuText { lines: vec![spans] })?);
     }
     if lines.is_empty() {

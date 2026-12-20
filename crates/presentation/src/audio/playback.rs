@@ -1,19 +1,17 @@
 //! One Bevy session source combines music and a persistent cue studio.
-use super::{Feedback, Recording, SHORT_LEAD_MS};
+use super::{Recording, SHORT_LEAD_MS};
+use crate::prelude::*;
 use anyhow::{Context as ContextExt, Result};
-use bevy::prelude::*;
 use resonance_audio::playback::{Decodable, Source};
 use resonance_audio::{
     BLOCK_FRAMES, CONTROL_FRAMES, CONTROLS_PER_BLOCK, cue::Studio,
     effect::Prepared as LoadedProgram, recording::Player, volume::Startup,
 };
-use resonance_content::diagnostics::Diagnostics;
 #[cfg(test)]
 use resonance_content::observe;
-use resonance_content::requirements;
 use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU32, Ordering},
+    Mutex,
+    atomic::{AtomicU32, AtomicU64, Ordering},
     mpsc::{self, Receiver, SyncSender},
 };
 #[cfg(test)]
@@ -64,35 +62,30 @@ impl PlaybackAssets {
         library: &resonance_content::library::Library,
         diagnostics: Diagnostics,
     ) -> Result<Self> {
-        let mut snapshot = library.snapshot();
+        let mut snapshot = library.prepare(diagnostics, &|| false);
         let definition = snapshot.document_arc::<resonance_content::startup::Definition>(
             resonance_content::startup::PATH,
         )?;
-        Self::capture(&mut snapshot, &definition, diagnostics, &|| false)
+        Self::capture(&mut snapshot, &definition)
     }
 
     pub(crate) fn capture(
         snapshot: &mut resonance_content::library::Snapshot,
         definition: &resonance_content::startup::Definition,
-        diagnostics: Diagnostics,
-        cancelled: &impl Fn() -> bool,
     ) -> Result<Self> {
-        use anyhow::ensure;
         use resonance_content::{sound, startup};
-        ensure!(!cancelled(), "title audio preparation cancelled");
+        snapshot.check()?;
         let music = snapshot.capture_resource(&definition.music)?;
-        let music = Some(Recording::capture(snapshot, &music.file, cancelled)?);
+        let music = Some(Recording::capture(snapshot, &music.file)?);
         let bank = snapshot
             .document::<startup::Cues>(&definition.cues)?
             .clone();
-        requirements!("invalid title cue bank" =>
-            bank.version == startup::VERSION, !bank.cues.is_empty(), bank.cues.len() <= 1024
-        );
+        (bank.version == startup::VERSION && !bank.cues.is_empty() && bank.cues.len() <= 1024)
+            .require("invalid title cue bank")?;
         for required in ["navigate", "confirm", "back", "error"] {
-            ensure!(
-                bank.cues.contains_key(required),
-                "missing required menu cue {required}"
-            );
+            bank.cues
+                .contains_key(required)
+                .require_with(|| format!("missing required menu cue {required}"))?;
         }
         let reverbs = match bank.reverbs {
             Some(reverbs) => reverbs.into(),
@@ -104,32 +97,27 @@ impl PlaybackAssets {
         let mut samples = resonance_audio::package::SampleCache::default();
         let mut cues = std::collections::BTreeMap::new();
         for (name, key) in bank.cues {
-            requirements! {
-                "title audio preparation cancelled" => !cancelled();
-                "invalid title cue name" => !name.is_empty(), name.len() <= 128;
-            }
+            snapshot.check()?;
+            (!name.is_empty() && name.len() <= 128).require("invalid title cue name")?;
             let definition = snapshot.capture_resource(&key)?;
             sound::Role::Effect.require(&definition)?;
             let environment = definition.reverbs().is_none().then_some(reverbs);
             let loaded = definition
                 .prepare_in(
                     environment,
-                    &mut |path, limit| {
-                        ensure!(!cancelled(), "title audio preparation cancelled");
-                        snapshot.read(path, limit)
-                    },
+                    &mut |path, limit| snapshot.read(path, limit),
                     &mut samples,
                 )
                 .with_context(|| format!("title cue {name}: {key}"))?;
-            requirements!("cue uses a different effects studio" => loaded.reverbs()==reverbs);
+            (loaded.reverbs() == reverbs).require("cue uses a different effects studio")?;
             cues.insert(name, Arc::new(loaded));
         }
-        ensure!(!cancelled(), "title audio preparation cancelled");
+        snapshot.check()?;
         Ok(Self {
             music,
             cues: Arc::new(cues),
             reverbs,
-            diagnostics,
+            diagnostics: snapshot.diagnostics().clone(),
         })
     }
 
@@ -149,18 +137,25 @@ impl PlaybackAssets {
         let audio = GameAudio {
             assets: self,
             master_lead_ms: if full_intro { 1200 } else { SHORT_LEAD_MS },
-            requests: Arc::new(Mutex::new(Some(receive))),
+            requests: Mutex::new(receive),
             feedback,
         };
         (audio, control)
     }
 }
 
+#[derive(Default)]
+struct Feedback {
+    state: AtomicU32,
+    rendered: AtomicU64,
+    error: Mutex<Option<String>>,
+}
+
 #[derive(Clone)]
 pub(crate) struct SoundControl {
     cues: Arc<Cues>,
     send: SyncSender<Arc<LoadedProgram>>,
-    feedback: Arc<Feedback<AtomicU32>>,
+    feedback: Arc<Feedback>,
     diagnostics: Diagnostics,
 }
 
@@ -217,21 +212,20 @@ impl SoundControl {
 }
 
 /// A session owns one consumer. Start a fresh session when replaying assets.
-#[derive(Asset, TypePath, Clone)]
 pub(crate) struct GameAudio {
     assets: PlaybackAssets,
     master_lead_ms: u16,
-    requests: Arc<Mutex<Option<Receiver<Arc<LoadedProgram>>>>>,
-    feedback: Arc<Feedback<AtomicU32>>,
+    requests: Mutex<Receiver<Arc<LoadedProgram>>>,
+    feedback: Arc<Feedback>,
 }
 
 pub(crate) struct GameFrames {
     music: Option<(Player, [f32; 128])>,
     block: [[f32; 2]; BLOCK_FRAMES],
-    studio: Option<Studio>,
+    studio: Studio,
     fade: Startup,
     requests: Option<Receiver<Arc<LoadedProgram>>>,
-    feedback: Arc<Feedback<AtomicU32>>,
+    feedback: Arc<Feedback>,
     stereo: bool,
     frame: u64,
     diagnostics: Diagnostics,
@@ -243,76 +237,39 @@ fn store_error(slot: &Mutex<Option<String>>, error: &anyhow::Error) {
     }
 }
 
-impl GameFrames {
-    fn start(audio: &GameAudio) -> Self {
-        let mut frames = Self {
-            music: None,
-            studio: None,
+impl Decodable for GameAudio {
+    type Decoder = GameFrames;
+    fn decoder(self) -> GameFrames {
+        let music = self
+            .assets
+            .music
+            .map(|track| (track.start().expect("native music rate"), track.gains));
+        GameFrames {
+            music,
+            studio: Studio::new(self.assets.reverbs).expect("validated title studio"),
             block: [[0.; 2]; BLOCK_FRAMES],
-            fade: Startup::new(2000, 100, audio.master_lead_ms).expect("block-aligned title lead"),
-            requests: None,
-            feedback: audio.feedback.clone(),
+            fade: Startup::new(2000, 100, self.master_lead_ms).expect("block-aligned title lead"),
+            requests: Some(self.requests.into_inner().unwrap()),
+            feedback: self.feedback,
             stereo: true,
             frame: 0,
-            diagnostics: audio.assets.diagnostics.clone(),
-        };
-        if let Err(error) = frames.initialize(audio) {
-            store_error(&frames.feedback.error, &error);
+            diagnostics: self.assets.diagnostics,
         }
-        frames
     }
+}
 
-    fn initialize(&mut self, audio: &GameAudio) -> Result<()> {
-        let requests = audio
-            .requests
-            .lock()
-            .map_err(|_| anyhow::anyhow!("cue consumer lock poisoned"))
-            .and_then(|mut requests| {
-                requests
-                    .take()
-                    .context("audio session already has a consumer")
-            });
-        let Some(requests) = self.diagnostics.attempt("title audio session", requests)? else {
-            return Ok(());
-        };
-        if let Some(music) = &audio.assets.music {
-            self.music = self.diagnostics.attempt(
-                "title music initialization",
-                music.start().map(|player| (player, music.gains)),
-            )?;
-        }
-        self.studio = self.diagnostics.attempt(
-            "title cue initialization",
-            Studio::new(audio.assets.reverbs),
-        )?;
-        self.requests = Some(requests);
-        Ok(())
-    }
-
-    pub fn stop(&mut self) {
-        self.requests.take();
-        self.music.take();
-        self.studio.take();
-    }
-
+impl GameFrames {
     fn next_frame(&mut self) -> Result<[f32; 2]> {
         if self.frame.is_multiple_of(BLOCK_FRAMES as u64) {
             let settings = self.feedback.state.load(Ordering::Relaxed);
             let music_level = (settings & 0xff) as usize;
             let effects_level = ((settings >> 8) & 0xff) as f32 / 127.;
             self.stereo = settings & 0x1_0000 != 0;
-            if let Some(studio) = &mut self.studio {
-                studio.set_group_volume(self.fade.master() * effects_level)?;
-            }
+            self.studio
+                .set_group_volume(self.fade.master() * effects_level)?;
             for cue in self.requests.iter().flat_map(|r| r.try_iter()) {
-                let result = self
-                    .studio
-                    .as_mut()
-                    .context("cue request without a studio")
-                    .and_then(|studio| studio.play(cue));
-                if let Err(error) = result {
-                    self.diagnostics.report("title cue playback", error)?;
-                }
+                self.diagnostics
+                    .attempt("title cue playback", self.studio.play(cue))?;
             }
             // Cues and recording share one master. Only the recording also
             // follows the sequence fade and quantizes before the final mix.
@@ -336,12 +293,11 @@ impl GameFrames {
             }
         }
         let mut output = self.block[self.frame as usize % BLOCK_FRAMES];
-        if let Some(studio) = &mut self.studio {
-            let frame =
-                studio.next_frame(|error| self.diagnostics.report("title cue playback", error))?;
-            for (output, value) in output.iter_mut().zip(frame) {
-                *output += f32::from(value) / 32768.0;
-            }
+        let frame = self
+            .studio
+            .next_frame(|error| self.diagnostics.report("title cue playback", error))?;
+        for (output, value) in output.iter_mut().zip(frame) {
+            *output += f32::from(value) / 32768.0;
         }
         if !self.stereo {
             output = [(output[0] + output[1]) * 0.5; 2];
@@ -358,7 +314,7 @@ impl Iterator for GameFrames {
             .next_frame()
             .inspect_err(|error| {
                 store_error(&self.feedback.error, error);
-                self.stop();
+                self.requests = None;
             })
             .ok()?;
         self.frame += 1;
@@ -368,13 +324,6 @@ impl Iterator for GameFrames {
 }
 
 impl Source for GameFrames {}
-
-impl Decodable for GameAudio {
-    type Decoder = GameFrames;
-    fn decoder(&self) -> Self::Decoder {
-        GameFrames::start(self)
-    }
-}
 
 #[cfg(test)]
 impl Recording {
@@ -597,7 +546,7 @@ mod tests {
 
     resonance_content::scenarios! {
         setup { let expected = navigation_after(0)?; }
-        request_and_duplicate_consumer_failures_follow_the_session_policy {
+        failed_requests_follow_the_session_policy {
             for paranoid in [false, true] {
                 let diagnostics = Diagnostics::new(paranoid);
                 let (audio, control) = assets(diagnostics.clone())?.session(false);
@@ -608,7 +557,8 @@ mod tests {
                 assert_eq!(source.samples(expected.len()), expected);
                 control.check()?;
                 assert!(diagnostics.has_errors());
-                assert_eq!(audio.decoder().next(), None);
+                drop(source);
+                assert_eq!(control.play("navigate").is_err(), paranoid);
                 assert_eq!(control.check().is_err(), paranoid);
             }
         }
@@ -626,8 +576,7 @@ mod tests {
                 "queued cue did not start at the next source block"
             );
             observe!(control.rendered_frames() => 320, control.play("missing").is_err());
-            source.stop();
-            assert!(source.next().is_none());
+            drop(source);
             assert!(control.play("navigate").is_err());
         }
     }

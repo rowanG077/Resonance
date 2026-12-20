@@ -1,7 +1,6 @@
 //! Unison roster and eligible artes for the shared field and battle editor.
 use super::{Roster, VISIBLE_PARTY, techniques::ArteRow};
-use anyhow::{Result, ensure};
-use resonance_events::party::Party;
+use crate::prelude::*;
 use symphonia_constants::{GlobalId, StoryStage};
 use symphonia_script::scenario::known_global_address;
 
@@ -9,11 +8,8 @@ pub const UNLOCK_STORY: i32 = StoryStage::UnisonAttackTutorialComplete.raw() as 
 
 pub fn validate_formation(party: &Party) -> Result<()> {
     let mut active = party.formation.iter().take(VISIBLE_PARTY);
-    ensure!(
-        !party.formation.is_empty() && active.all(|id| party.member(id).is_some()),
-        "invalid Unison formation"
-    );
-    Ok(())
+    (!party.formation.is_empty() && active.all(|id| party.member(id).is_some()))
+        .require("invalid Unison formation")
 }
 
 impl<'a> Roster<'a> {
@@ -46,11 +42,11 @@ impl<'a> Roster<'a> {
             .flat_map(move |c| {
                 member
                     .battle_form()
-                    .map_or(&c.allowed_techniques, |f| &f.unison_artes)
+                    .map_or(c.allowed_techniques.as_ref(), |f| &f.unison_artes)
             })
             .filter(move |key| member.can_assign_unison(key))
             .filter_map(move |key| ArteRow::get(self.data(), key))
-            .filter(|row| row.tech.unison_usable)
+            .filter(move |row| self.data().unison_artes.contains_key(row.key))
     }
     pub fn unison_artes(self, slot: usize) -> impl Iterator<Item = u16> {
         self.unison_member(slot)

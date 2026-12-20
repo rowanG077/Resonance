@@ -27,7 +27,7 @@ menu_reads! {
         let slots = *cache.slots.get_or_insert_with(|| equipment::slot_count(p.session, p.battle()));
     } -> Wearer {
         position = p.character as i32, slots = slots as i32,
-        hp = member.hp, tp = member.tp, doll: Bool = member.narikiri_doll.is_some(),
+        hp = member.hp, tp = member.tp, doll: Bool = member.doll.is_some(),
         eligible: Bool = p.eligible().script()?,
         offers_thrust: Bool = equipment::offers_thrust(p.session, draft).script()?,
         changed: Bool = draft.equipment != member.equipment,
@@ -69,7 +69,7 @@ menu_reads! {
         if let Some(key) = item {
             let who = &p.member().script()?.character;
             reject!(
-                !p.data().items.get(key).is_some_and(|rule| rule.fits_slot(who, slot)),
+                !p.data().items.get(key).is_ok_and(|rule| rule.fits_slot(who, slot)),
                 format!("{key} cannot be equipped by {who} in slot {slot}")
             );
         }

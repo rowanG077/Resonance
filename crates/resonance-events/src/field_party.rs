@@ -1,7 +1,6 @@
 //! Switching the playable character preserves the field position and follow view.
-use crate::ScriptResult;
-use crate::{Actor, GameWorld, ResourceLibrary, animation::slot};
-use anyhow::{Context, Result};
+use crate::animation::slot;
+use crate::prelude::*;
 
 impl GameWorld {
     pub(crate) fn select_party_member(

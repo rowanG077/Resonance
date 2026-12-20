@@ -4,6 +4,42 @@ use super::*;
 #[cfg(test)]
 pub(crate) mod tests;
 
+/// Fixed simulation order, shared by live input and replay. A tick charges the
+/// scene that accepted it, before travel can request a transition. A menu
+/// opened by a scene starts reading input on the next tick.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Tick {
+    Clock,
+    Menu,
+    Defeat,
+    Screen,
+    Title,
+    Credits,
+    Travel,
+    Field,
+    Movie,
+    Battle,
+}
+
+pub(super) fn order(app: &mut App) {
+    app.configure_sets(
+        FixedUpdate,
+        (
+            Tick::Clock,
+            Tick::Menu,
+            Tick::Defeat,
+            Tick::Screen,
+            Tick::Title,
+            Tick::Credits,
+            Tick::Travel,
+            Tick::Field,
+            Tick::Movie,
+            Tick::Battle,
+        )
+            .chain(),
+    );
+}
+
 /// The title has its own scene and media. Interactive players can use it
 /// while gameplay warms up. Replays and captures keep a fixed starting point.
 #[derive(Resource, Default)]
@@ -11,7 +47,7 @@ pub(super) struct Ready(pub bool);
 
 pub(super) fn prepare(
     mut ready: ResMut<Ready>,
-    startup: crate::loading::startup::Status,
+    startup: Option<Res<crate::loading::startup::Startup>>,
     field: Res<FieldAssets>,
     renderer: Res<RenderReady>,
     art: Res<Art>,
@@ -25,7 +61,7 @@ pub(super) fn prepare(
     if ready.0 {
         return;
     }
-    ready.0 = (startup.ready() || interactive.is_some() && request.is_none())
+    ready.0 = (startup.is_none() || interactive.is_some() && request.is_none())
         && field.ready
         && boot.ready(&server)
         && renderer.0.load(Ordering::Acquire)
@@ -44,7 +80,6 @@ pub(crate) struct ClockGate<'w> {
     movie: Res<'w, movie::Playback>,
     boot: Res<'w, boot::Playback>,
     request: Option<Res<'w, new_game::Request>>,
-    loading: Option<Res<'w, super::loading::Pending>>,
     resident: Option<Res<'w, super::loading::Resident>>,
     battle: Option<Res<'w, super::battle::Owner>>,
     shatter: Option<Res<'w, super::battle::Shatter>>,
@@ -64,8 +99,12 @@ impl ClockGate<'_> {
             .as_ref()
             .is_some_and(|battle| battle.presenting())
             || self.shattering();
-        self.request.is_none()
-            && self.loading.is_none()
+        let media_running = if self.movie.active {
+            self.boot.active() || self.movie.is_presenting()
+        } else {
+            battle || session.is_none_or(|s| s.requested_movie().is_none())
+        };
+        self.request.as_ref().is_none_or(|r| !r.starting())
             && (battle
                 || session.is_none()
                 || self
@@ -76,7 +115,7 @@ impl ClockGate<'_> {
                 .is_none_or(|s| !s.events.battle_pending() || self.game_over.is_some() || battle)
             && session.is_none_or(|s| s.events.world.field_transition.is_none())
             && (session.is_some() || self.ready.0)
-            && (self.boot.active() || !self.movie.active || self.movie.is_presenting())
+            && media_running
     }
 }
 

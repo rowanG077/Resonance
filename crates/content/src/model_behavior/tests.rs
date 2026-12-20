@@ -1,12 +1,8 @@
 use super::*;
 use crate::{library::tests::expect_failure, model_preview::fixture};
 
-fn binding() -> ModelBehaviorBinding {
-    ModelBehaviorBinding {
-        module: "appearance".into(),
-        function: "apply".into(),
-    }
-}
+const BEHAVIOR: &str = "appearance::apply";
+
 fn preview(elevation: f32) -> ModelPreview {
     let mut preview = fixture(
         &["root", "tail"],
@@ -32,7 +28,7 @@ fn sources(source: &str, model: &ModelPreview) -> BTreeMap<String, String> {
     ])
 }
 fn prepare(source: &str, model: &ModelPreview) -> Result<PreparedBehavior> {
-    PreparedBehavior::prepare(&sources(source, model), &binding(), model)
+    PreparedBehavior::prepare(&sources(source, model), BEHAVIOR, model)
 }
 
 #[test]
@@ -94,19 +90,19 @@ fn fresh_preparations_resolve_nodes_again_and_preserve_running_programs() -> Res
         pub fn apply() { if story::flag(147) { model::node(nodes::Tail); } }";
     let model = preview(0.);
     let mut sources = sources(source, &model);
-    let first = PreparedBehavior::prepare(&sources, &binding(), &model)?;
-    let next = PreparedBehavior::prepare(&sources, &binding(), &model)?;
+    let first = PreparedBehavior::prepare(&sources, BEHAVIOR, &model)?;
+    let next = PreparedBehavior::prepare(&sources, BEHAVIOR, &model)?;
     assert!(!Arc::ptr_eq(&first.program, &next.program));
     let mut different = model.clone();
     different.parts[0].scene.bone_names[1] = "wings".into();
-    let changed = PreparedBehavior::prepare(&sources, &binding(), &different)?;
+    let changed = PreparedBehavior::prepare(&sources, BEHAVIOR, &different)?;
     assert_eq!(changed.evaluate(|_| false)?, PoseOverrides::default());
     expect_failure(
         changed.evaluate(|_| true),
         &["unknown or ambiguous model node", "tail", "appearance"],
     );
     sources.remove("std::nodes");
-    assert!(PreparedBehavior::prepare(&sources, &binding(), &model).is_err());
+    assert!(PreparedBehavior::prepare(&sources, BEHAVIOR, &model).is_err());
     assert_eq!(first.evaluate(|_| false)?, PoseOverrides::default());
     Ok(())
 }

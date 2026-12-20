@@ -1,9 +1,9 @@
 use crate::pair::file_hash as hash;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use hound::{SampleFormat, WavReader};
+use resonance_content::Required;
 #[cfg(test)]
 use resonance_content::observe;
-use resonance_content::requirements;
 use serde::{Deserialize, Serialize};
 use std::{fs::File, io::BufReader, path::Path};
 
@@ -64,33 +64,29 @@ pub(super) fn compare(
     baseline: Option<&Path>,
     window: &Window,
 ) -> Result<Report> {
-    requirements!("invalid audio comparison window or tolerance" =>
-        window.frames > 0, window.tolerance.is_finite(), window.tolerance >= 0.,
-        (0.0..=1.0).contains(&window.max_changed_fraction)
-    );
+    (window.frames > 0
+        && window.tolerance.is_finite()
+        && window.tolerance >= 0.
+        && (0.0..=1.0).contains(&window.max_changed_fraction))
+    .require("invalid audio comparison window or tolerance")?;
     let mut a = WavReader::open(reference)?;
     let mut b = WavReader::open(actual)?;
     let mut baseline_wave = baseline.map(WavReader::open).transpose()?;
     let spec = a.spec();
-    requirements! {
-        "audio formats disagree; comparison never silently resamples or remixes" =>
-            spec.sample_rate == b.spec().sample_rate, spec.channels == b.spec().channels;
-        "audio comparison window extends beyond recording" =>
-            u64::from(window.reference_start_frame) + u64::from(window.frames)
-                <= u64::from(a.duration()),
-            u64::from(window.actual_start_frame) + u64::from(window.frames)
-                <= u64::from(b.duration());
-    }
+    (spec.sample_rate == b.spec().sample_rate && spec.channels == b.spec().channels)
+        .require("audio formats disagree; comparison never silently resamples or remixes")?;
+    (u64::from(window.reference_start_frame) + u64::from(window.frames) <= u64::from(a.duration())
+        && u64::from(window.actual_start_frame) + u64::from(window.frames)
+            <= u64::from(b.duration()))
+    .require("audio comparison window extends beyond recording")?;
     a.seek(window.reference_start_frame)?;
     b.seek(window.actual_start_frame)?;
     if let Some(wave) = &mut baseline_wave {
-        requirements! {
-            "baseline audio format disagrees with reference" =>
-                wave.spec().sample_rate == spec.sample_rate, wave.spec().channels == spec.channels;
-            "baseline comparison window extends beyond recording" =>
-                u64::from(window.reference_start_frame) + u64::from(window.frames)
-                    <= u64::from(wave.duration());
-        }
+        (wave.spec().sample_rate == spec.sample_rate && wave.spec().channels == spec.channels)
+            .require("baseline audio format disagrees with reference")?;
+        (u64::from(window.reference_start_frame) + u64::from(window.frames)
+            <= u64::from(wave.duration()))
+        .require("baseline comparison window extends beyond recording")?;
         wave.seek(window.reference_start_frame)?;
     }
     let mut a = samples(&mut a);
@@ -104,7 +100,7 @@ pub(super) fn compare(
             a -= samples.next().context("truncated baseline audio")??;
         }
         let b = b.next().context("truncated actual audio")??;
-        ensure!(a.is_finite() && b.is_finite(), "nonfinite PCM sample");
+        (a.is_finite() && b.is_finite()).require("nonfinite PCM sample")?;
         let error = (a - b).abs();
         changed += u64::from(error > window.tolerance);
         total += error;

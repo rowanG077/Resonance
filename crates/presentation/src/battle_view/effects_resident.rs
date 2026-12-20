@@ -1,7 +1,7 @@
 //! Only startup's fixed common set owns bindings. Encounters cannot grow it.
 use super::*;
 #[cfg(test)]
-use resonance_content::requirements;
+use resonance_content::Required;
 
 #[derive(Resource, Default)]
 pub(crate) struct ResidentBindings {
@@ -67,20 +67,18 @@ impl ResidentBindings {
             let surface = surfaces
                 .get(handle)
                 .context("resident effect material was released")?;
-            requirements! {
-                "resident effect source image was released" =>
-                    key.pages
-                        .iter()
-                        .flatten()
-                        .all(|page| images.contains(&page.image));
-                "resident effect sampler view was released" =>
-                    surface
-                        .color
-                        .iter()
-                        .chain(&surface.sampling)
-                        .chain(&surface.multiply)
-                        .all(|image| images.contains(image));
-            }
+            key.pages
+                .iter()
+                .flatten()
+                .all(|page| images.contains(&page.image))
+                .require("resident effect source image was released")?;
+            surface
+                .color
+                .iter()
+                .chain(&surface.sampling)
+                .chain(&surface.multiply)
+                .all(|image| images.contains(image))
+                .require("resident effect sampler view was released")?;
         }
         Ok(())
     }

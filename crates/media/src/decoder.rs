@@ -1,9 +1,8 @@
 //! An MPEG-1 elementary stream supplies pictures in coding order. plmpeg
 //! reconstructs the reference pictures and emits them in display order.
-use crate::{AudioChunk, StreamReader, VideoFrame};
+use crate::{StreamReader, VideoFrame};
 use anyhow::{Context, Result, ensure};
 use plmpeg::{DecodeStatus, Decoder, Frame, FrameRate};
-use resonance_audio::flac;
 use std::{
     io::{BufRead, BufReader, Read, Seek},
     time::Duration,
@@ -135,27 +134,4 @@ fn rgba(frame: &Frame) -> Vec<u8> {
         }
     }
     pixels
-}
-
-pub(super) fn audio(mut reader: flac::Reader<'_>) -> impl FnMut() -> Result<Option<AudioChunk>> {
-    let format = reader.format();
-    let mut frame = 0;
-    let mut pcm = Vec::new();
-    move || {
-        if frame >= format.frames {
-            return Ok(None);
-        }
-        pcm.clear();
-        reader.append_block(frame, &mut pcm)?;
-        let chunk = AudioChunk {
-            start_frame: u64::from(frame),
-            timestamp: Duration::from_secs_f64(f64::from(frame) / f64::from(format.sample_rate)),
-            samples: pcm
-                .iter()
-                .map(|&sample| f32::from(sample) / 32768.)
-                .collect(),
-        };
-        frame += (pcm.len() / 2) as u32;
-        Ok(Some(chunk))
-    }
 }

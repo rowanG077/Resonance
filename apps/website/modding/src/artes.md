@@ -45,9 +45,9 @@ entry to patch.
 The optional `mods/arte-bindings` example replaces Tech in the field and
 in battle with Resonance's combo recorder. With that mod loaded, select a learned
 arte and press **Confirm**, then hold and release your combo.
-Both editors use the same `arte_bindings` list in the save. Recorded combos
-still work after switching back to the stock editor. This beta requires that
-list, so start a new game if your save uses the older shortcut arrays.
+Both editors use the same `arte_bindings` list in the character's saved
+`training` record. Recorded combos still work after switching back to the
+stock editor. Start a new game if your save predates version 33.
 
 Check which version of an arte you edited. Several imported moves share
 a display name. Automatic elemental substitutions charge the base arte's
@@ -393,21 +393,95 @@ last contact or dive start, whichever comes later. Sounds, cut-ins,
 collision cleanup and ending armor can still run during the wait.
 Move other commands to or before the start of the wait.
 
-For a landing ring, set `landing.kind.chain.projectile` to a pair such
-as `{"member":7,"hit":3}`. The `member` selects a resident projectile and
-`hit` selects the track's `callback_hits["3"]`. Eagle Fall uses hit 1.
+### Time a projectile
 
-Launch ticks already include pose blends. Use `at` alone for hammers,
-sweeps, seals and contact bursts. A contact burst takes one release time
-and a hit. A seal takes one release time, or two with a pinion or cyclone.
-Any track, including an alternate, can use `hammer` for repeated throws.
-A hammer volley throws once per launch. A ring needs exactly two launch
-times for the opening throw and the ring. Seals and contact bursts can
-share these times. Choose either `shots` or `hammer` on a given track.
+Each entry in `track.shots` fires one projectile one or more times.
+For example, this volley fires twice, then releases a burst at tick 40.
+Moving the burst changes neither the first two shots nor their hit rule.
 
-Volleys in `shots` accept `offset` and `heading`. Set `secondary` for a
-timed volley burst or for scattered rain shots. In rain, only these
-scattered shots accept `offset` and `heading`.
+```json
+[
+  {
+    "projectile": {"member": 25, "hit": {"kind": "slash", "power": {"percent": 60}}},
+    "fire": "volley",
+    "launches": [
+      {"at": 28, "heading": 45, "offset": [0, 0, 200]},
+      {"at": 28, "heading": -45, "offset": [0, 0, 200]}
+    ]
+  },
+  {
+    "projectile": {"member": 4, "hit": {"kind": "slash", "power": {"percent": 200}}},
+    "fire": {"burst": {"effect": 75}},
+    "launches": [{"at": 40, "offset": [0, 0, 200]}]
+  }
+]
+```
+
+Keep the launches in each entry in time order. Ticks include pose blends.
+Use `origin`, `offset` and `heading` for volleys, bursts, rebounds and scattered
+shots. A sweep or an opening shot takes only `at`. See Grand Chariot for
+the full hit rules, Para Ball for a burst triggered by a rebound, and
+Stardust Cross for an opening shot followed by scattered rain.
+
+The game samples the origin when each shot fires. The default `actor_root`
+starts at the attacker's feet. Use `actor_aim` for the attacker's center,
+`target_root` for the target's feet or `target_aim` for its center.
+The offset still turns with the attacker. The heading changes the shot's
+direction in degrees. The projectile itself can still ask to start at a
+joint or on the ground.
+
+To delay Grand Chariot's burst by five ticks, save this script in your
+mod as `battle/artes/grand-chariot/action.patch.sym`. The game compiles
+the patch when it loads the mod. The two opening shots still fire at
+tick 28. The burst keeps its forward offset of 200.
+
+```text
+script assets;
+use assets::Action;
+
+pub fn patch(original: Action) -> Action {
+    let mut edited = original;
+    match original.execution {
+        Action::Execution::Technique(data) => {
+            let mut attack = data;
+            attack.track.shots[1].launches[0].at = 45;
+            edited.execution = attack;
+        },
+        _ => {},
+    }
+    return edited;
+}
+```
+
+To move the burst while keeping its original timing, replace the assignment to
+`at` with the following line. The burst now starts 200 units from the
+target's center in the direction the attacker faces on tick 40.
+
+```text
+attack.track.shots[1].launches[0].origin = Action::AttackOrigin::TargetAim;
+```
+
+To keep the original burst and add a weaker one, add `use std;` near
+the top. Replace the line that sets `at` with these four lines.
+The new shot uses the opening volley's 60% physical hit instead of the
+burst's 200% lightning hit.
+
+```text
+let mut echo = attack.track.shots[1];
+echo.launches[0].at = 45;
+echo.projectile.hit = attack.track.shots[0].projectile.hit;
+attack.track.shots = std::list::push(attack.track.shots, echo);
+```
+
+For a landing ring, set `landing.kind.chain.projectile` to a projectile
+like the one above, with both `member` and `hit`. Landing triggers it.
+A contact burst has its own `at`. A stat seal uses `at` for the first
+strike and an optional `pinion` pair of `[tick, projectile]` for the
+follow-up. Cyclone Seal uses two such pairs in `projectiles`.
+
+Any track, including an alternate, can also use `hammer.times`.
+A hammer volley throws once per tick in that list. A ring needs exactly
+two ticks, one for the opening throw and one for the ring.
 
 If chaining seems late, check `chain_delay`. Sword Rain Alpha opens at
 tick 57 with a 27-tick penalty below proficiency 4 (200 uses).

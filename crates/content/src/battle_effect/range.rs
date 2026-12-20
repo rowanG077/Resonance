@@ -1,5 +1,4 @@
-use anyhow::Result;
-use serde::{Deserialize, Serialize};
+use crate::prelude::*;
 
 /// A bounded continuous range, or evenly spaced choices when `step` is positive.
 /// Fixed settings have equal endpoints and consume no randomness.
@@ -9,8 +8,7 @@ pub struct ValueRange {
     pub min: f32,
     pub max: f32,
     pub step: f32,
-    /// Prepared programs use absolute sample indices. Editable programs use
-    /// birth-local indices; negative values refer to earlier samples.
+    /// Signed offset from the first shared draw at this birth.
     pub draw: Option<i64>,
     pub reverse: bool,
 }
@@ -28,13 +26,14 @@ impl ValueRange {
         }
     }
     pub fn validate(self) -> Result<()> {
-        requirements!("invalid particle range" =>
-            self.min.is_finite(), self.max.is_finite(), self.min <= self.max,
-            (self.max - self.min).is_finite(),
-            self.step.is_finite(), self.step >= 0.,
-            (self.step == 0. || ((self.max - self.min) / self.step).is_finite())
-        );
-        Ok(())
+        (self.min.is_finite()
+            && self.max.is_finite()
+            && self.min <= self.max
+            && (self.max - self.min).is_finite()
+            && self.step.is_finite()
+            && self.step >= 0.
+            && (self.step == 0. || ((self.max - self.min) / self.step).is_finite()))
+        .require("invalid particle range")
     }
     /// All byte-valued choices that may need a palette page. Include
     /// intermediate pages even when the sampling step skips over them.

@@ -1,15 +1,8 @@
 //! Named world authoring roots. Terrain, models and rules have explicit owners;
 //! preparation follows current references instead of a persisted file inventory.
 use super::*;
-use crate::{
-    library::Snapshot,
-    preparation::{ASSET_LIMIT, JSON_LIMIT},
-};
-use anyhow::Context;
-use std::{
-    collections::{BTreeMap, btree_map::Entry},
-    sync::Arc,
-};
+use crate::library::Documents as _;
+use std::collections::btree_map::Entry;
 
 pub const PATH: &str = "world/world.jsonc";
 pub const ACTORS: &str = "bindings/world-actors.jsonc";
@@ -41,18 +34,27 @@ pub struct Continent {
     pub terrain: Vec<Tile>,
 }
 
-#[symphonia_script::asset(omit_none, strict)]
-pub struct Tile {
+/// Tile positions and alternate variants have identical ownership before and
+/// after capture. Only the terrain reference changes to the selected resources.
+#[symphonia_script::asset(omit_none, strict, symphonia_script::TryMap)]
+#[serde(bound(deserialize = "T: serde::Deserialize<'de>"))]
+pub struct Tile<T = String> {
     pub column: u8,
     pub row: u8,
-    pub base: String,
-    pub alternate: Option<String>,
+    pub base: T,
+    pub alternate: Option<T>,
 }
 
-#[symphonia_script::asset(strict)]
-pub struct Terrain {
+impl<T> Tile<T> {
+    pub fn variants(&self) -> impl Iterator<Item = &T> {
+        std::iter::once(&self.base).chain(&self.alternate)
+    }
+}
+
+#[symphonia_script::asset(strict, symphonia_script::TryMap)]
+pub struct Terrain<G = String> {
     #[asset_schema(as = "crate::media::links::MeshFile")]
-    pub collision: String,
+    pub collision: G,
     pub parts: Vec<crate::ScenePart>,
 }
 
@@ -84,10 +86,7 @@ impl crate::resources::Resource for Model {
     resource_paths!("world_model", "world/models", "model.jsonc");
 
     fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.parts.is_empty(),
-            "world model needs at least one GLB part"
-        );
+        (!self.parts.is_empty()).require("world model needs at least one GLB part")?;
         for part in &self.parts {
             part.validate_definition(|_| true)?;
         }
@@ -100,14 +99,12 @@ pub use cinematics::Presentation;
 
 impl Continent {
     pub fn validate(&self, path: &str) -> Result<()> {
-        requirements!("incomplete world terrain in {path}" =>
-            self.terrain.len() == TILE_COLUMNS * TILE_ROWS
-        );
+        (self.terrain.len() == TILE_COLUMNS * TILE_ROWS)
+            .require_with(|| format!("incomplete world terrain in {path}"))?;
         for (index, tile) in self.terrain.iter().enumerate() {
-            requirements!("unordered world terrain in {path}" =>
-                TileCoordinate::new(tile.column, tile.row)?.index() == index
-            );
-            for reference in std::iter::once(&tile.base).chain(&tile.alternate) {
+            (TileCoordinate::new(tile.column, tile.row)?.index() == index)
+                .require_with(|| format!("unordered world terrain in {path}"))?;
+            for reference in tile.variants() {
                 crate::library::validate_path(reference)?;
             }
         }
@@ -117,10 +114,10 @@ impl Continent {
 
 impl Definition {
     pub fn validate(&self) -> Result<()> {
-        requirements!("both world continents are required" =>
-            self.continents.len() == 2, self.continents.contains_key(&World::Sylvarant),
-            self.continents.contains_key(&World::TetheAlla)
-        );
+        (self.continents.len() == 2
+            && self.continents.contains_key(&World::Sylvarant)
+            && self.continents.contains_key(&World::TetheAlla))
+        .require("both world continents are required")?;
         for path in [&self.script, &self.movement, &self.encounters]
             .into_iter()
             .chain(&self.dust)
@@ -144,33 +141,26 @@ pub fn present(snapshot: &mut Snapshot) -> Result<bool> {
     Ok(snapshot.read_optional(PATH, JSON_LIMIT)?.is_some())
 }
 
-pub fn capture(
-    snapshot: &mut Snapshot,
-    cancelled: &impl Fn() -> bool,
-) -> Result<(Definition, Package)> {
-    ensure!(!cancelled(), "world preparation cancelled");
+pub fn capture_root(snapshot: &mut Snapshot) -> Result<Definition> {
     let definition =
         snapshot.capture_resource(&crate::resources::Key::<Definition>::new("world")?)?;
-    crate::scenario::capture_inputs(snapshot, &definition.script, cancelled)?;
+    crate::scenario::capture_inputs(snapshot, &definition.script)?;
+    Ok(definition)
+}
+
+pub fn capture(snapshot: &mut Snapshot) -> Result<(Definition, Package)> {
+    let definition = capture_root(snapshot)?;
     let mut worlds: [Vec<TerrainTile>; 2] = Default::default();
     for (&world, path) in &definition.continents {
         let continent = snapshot.selected_json::<Continent>(path, JSON_LIMIT)?;
         continent.validate(path)?;
-        for tile in &continent.terrain {
-            ensure!(!cancelled(), "world preparation cancelled");
-            worlds[world.index()].push(TerrainTile {
-                column: tile.column,
-                row: tile.row,
-                base: terrain(snapshot, &tile.base, cancelled)?,
-                alternate: tile
-                    .alternate
-                    .as_ref()
-                    .map(|path| terrain(snapshot, path, cancelled))
-                    .transpose()?,
-            });
-        }
+        worlds[world.index()] = Arc::unwrap_or_clone(continent)
+            .terrain
+            .into_iter()
+            .map(|tile| tile.try_map(|path| terrain(snapshot, &path)))
+            .collect::<Result<_>>()?;
     }
-    let landmarks = Landmarks::from_catalogue(&snapshot.capture_catalogue::<Landmark>(cancelled)?)?;
+    let landmarks = Landmarks::from_catalogue(&snapshot.capture_catalogue::<Landmark>()?)?;
     let native_actors: crate::resources::NativeBindings<Model> =
         snapshot.capture_document(ACTORS)?;
     let native_markers: crate::resources::NativeBindings<Model> =
@@ -190,7 +180,6 @@ pub fn capture(
                     _ => None,
                 },
             )),
-        cancelled,
     )?;
     for path in &definition.dust {
         snapshot
@@ -202,7 +191,7 @@ pub fn capture(
         movement: snapshot.selected_json(&definition.movement, JSON_LIMIT)?,
         encounters: snapshot.selected_json(&definition.encounters, JSON_LIMIT)?,
         landmarks: Arc::new(landmarks),
-        worlds,
+        worlds: Arc::new(worlds),
         visuals: Visuals {
             dust: definition.dust.clone(),
             models,
@@ -214,7 +203,7 @@ pub fn capture(
         rheairds_item: definition.rheairds_item.clone(),
     };
     package.validate_content(|_| true)?;
-    ensure!(!cancelled(), "world preparation cancelled");
+    snapshot.check()?;
     Ok((definition, package))
 }
 
@@ -236,63 +225,53 @@ pub fn model_closure<'a>(
 }
 pub fn capture_models<'a>(
     snapshot: &mut Snapshot,
-    models: &mut BTreeMap<ModelKey, Vec<crate::ScenePart>>,
+    models: &mut BTreeMap<ModelKey, Arc<Vec<crate::ScenePart>>>,
     keys: impl IntoIterator<Item = &'a ModelKey>,
-    cancelled: &impl Fn() -> bool,
 ) -> Result<()> {
     for key in model_closure(snapshot.library(), keys)? {
         if let Entry::Vacant(slot) = models.entry(key) {
-            let parts = model(snapshot, slot.key(), cancelled)?;
-            slot.insert(parts);
+            let parts = model(snapshot, slot.key())?;
+            slot.insert(Arc::new(parts));
         }
     }
     Ok(())
 }
 
-fn model(
-    snapshot: &mut Snapshot,
-    key: &ModelKey,
-    cancelled: &impl Fn() -> bool,
-) -> Result<Vec<crate::ScenePart>> {
-    ensure!(!cancelled(), "world model preparation cancelled");
-    let definition = snapshot.capture_resource(key)?;
-    prepare_parts(snapshot, definition.parts, &key.entry_path(), cancelled)
+fn model(snapshot: &mut Snapshot, key: &ModelKey) -> Result<Vec<crate::ScenePart>> {
+    let mut definition = snapshot.capture_resource(key)?;
+    prepare_parts(snapshot, &mut definition.parts, &key.entry_path())?;
+    Ok(definition.parts)
 }
 
-fn terrain(
-    snapshot: &mut Snapshot,
-    path: &str,
-    cancelled: &impl Fn() -> bool,
-) -> Result<TileResources> {
-    ensure!(!cancelled(), "world terrain preparation cancelled");
+fn terrain(snapshot: &mut Snapshot, path: &str) -> Result<TileResources> {
     let terrain = Arc::unwrap_or_clone(snapshot.selected_json::<Terrain>(path, JSON_LIMIT)?);
-    let ground = super::collision_mesh::decode(&snapshot.read(&terrain.collision, ASSET_LIMIT)?)
-        .with_context(|| format!("{path} collision {}", terrain.collision))?;
-    Ok(TileResources {
-        ground,
-        parts: prepare_parts(snapshot, terrain.parts, path, cancelled)?,
-    })
+    let mut terrain = terrain.try_map(|collision| {
+        let groups = super::collision_mesh::decode(&snapshot.read(&collision, ASSET_LIMIT)?)
+            .with_context(|| format!("{path} collision {collision}"))?;
+        (!groups.is_empty()).require("empty world terrain")?;
+        super::collision_mesh::Mesh::new(&groups)
+    })?;
+    prepare_parts(snapshot, &mut terrain.parts, path)?;
+    Ok(terrain)
 }
 
 fn prepare_parts(
     snapshot: &mut Snapshot,
-    mut parts: Vec<crate::ScenePart>,
+    parts: &mut [crate::ScenePart],
     path: &str,
-    cancelled: &impl Fn() -> bool,
-) -> Result<Vec<crate::ScenePart>> {
-    for part in &mut parts {
-        part.prepare_bones(&snapshot.read(&part.mesh, ASSET_LIMIT)?)
+) -> Result<()> {
+    for part in parts {
+        part.prepare_bones(snapshot.read(&part.mesh, ASSET_LIMIT)?)
             .with_context(|| format!("{path} mesh {}", part.mesh))?;
         for resource in &part.textures {
-            ensure!(!cancelled(), "world model preparation cancelled");
             snapshot
                 .read(resource, ASSET_LIMIT)
                 .with_context(|| format!("{path} refers to {resource}"))?;
         }
         part.validate(|_| true).with_context(|| path.to_owned())?;
-        part.prepare_motions(snapshot.reader(cancelled), &format!("{path} motion"))?;
+        part.prepare_motions(&mut *snapshot, &format!("{path} motion"))?;
     }
-    Ok(parts)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -312,16 +291,11 @@ mod tests {
         fn markers(
             snapshot: &mut Snapshot,
             shared: bool,
-        ) -> Result<BTreeMap<u32, Vec<crate::ScenePart>>> {
+        ) -> Result<BTreeMap<u32, Arc<Vec<crate::ScenePart>>>> {
             let bindings: NativeBindings<Model> = snapshot.json(MARKERS, JSON_LIMIT)?;
             assert_eq!(bindings.target(16)? == bindings.target(272)?, shared);
             let mut models = BTreeMap::new();
-            capture_models(
-                snapshot,
-                &mut models,
-                bindings.iter().map(|(_, key)| key),
-                &|| false,
-            )?;
+            capture_models(snapshot, &mut models, bindings.iter().map(|(_, key)| key))?;
             Ok(bindings
                 .iter()
                 .map(|(id, key)| (id, models[key].clone()))
@@ -330,7 +304,8 @@ mod tests {
         let fixture = Fixture::new();
         let root = installed_root()?;
         let mods = fixture.packages(["edit"])?;
-        let view = || -> Result<Snapshot> { Ok(Library::open_paths(&root, &mods)?.snapshot()) };
+        let view =
+            || -> Result<Snapshot<'static>> { Ok(Library::open_paths(&root, &mods)?.snapshot()) };
         let mut retained = view()?;
         let before = markers(&mut retained, true)?;
         assert_eq!(before.keys().filter(|&&id| id < 256).count(), 17);

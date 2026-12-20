@@ -2,20 +2,17 @@
 use super::*;
 use anyhow::Result;
 
-#[derive(Clone)]
-pub struct External(pub(crate) Box<Menu>);
-
-impl std::fmt::Debug for External {
+impl std::fmt::Debug for Menu {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("External")
-            .field("screen", &self.0.script_key())
-            .field("closed", &self.closed())
+        f.debug_struct("Menu")
+            .field("screen", &self.script_key())
+            .field("closed", &self.closed)
             .finish_non_exhaustive()
     }
 }
 
-impl External {
-    pub fn open(catalog: Arc<Catalog>, key: &str) -> Result<Self> {
+impl Menu {
+    pub fn open(catalog: Arc<Catalog>, key: &str) -> Result<Box<Self>> {
         Self::prepare(catalog, key, UiState::default(), Tick::default(), |_| {})
     }
 
@@ -23,28 +20,22 @@ impl External {
         catalog: Arc<Catalog>,
         command: &crate::battle::command::Frame,
         ui: UiState,
-    ) -> Result<Self> {
+    ) -> Result<Box<Self>> {
         Self::open_battle_with_resources(catalog, command, ui, None)
     }
 
-    pub fn set_battle_command(&mut self, command: &crate::battle::command::Frame) {
-        self.0.scripts.battle = Some(command.into());
-    }
-
     pub(crate) fn open_service(
-        resources: &Arc<crate::menu::Resources>,
         key: &str,
-        view: ServiceView<'_>,
+        activity: &crate::field::Activity,
+        party: &resonance_events::party::Party,
         ui: UiState,
-    ) -> Result<Self> {
+    ) -> Result<Box<Self>> {
         Self::prepare(
-            resources.menu_catalog()?,
+            activity.resources.menu_catalog()?,
             key,
             ui,
-            Tick::vendor(view),
-            |menu| {
-                menu.resources = Some(resources.clone());
-            },
+            Tick::vendor(activity, party),
+            |menu| menu.resources = Some(activity.resources.clone()),
         )
     }
 
@@ -54,7 +45,7 @@ impl External {
         ui: UiState,
         tick: Tick<'_>,
         initialize: impl FnOnce(&mut Menu),
-    ) -> Result<Self> {
+    ) -> Result<Box<Self>> {
         let key = Key::new(key)?;
         let mut menu = Box::new(Menu::new(Page::Main, None, false));
         menu.install_scripts(catalog)?;
@@ -62,33 +53,19 @@ impl External {
         menu.open_root(key, catalog::Caller::Engine, None)?;
         initialize(&mut menu);
         menu.prime_with(tick)?;
-        Ok(Self(menu))
-    }
-
-    pub fn ui(&self) -> &UiState {
-        &self.0.ui
-    }
-
-    pub fn ui_mut(&mut self) -> &mut UiState {
-        &mut self.0.ui
-    }
-
-    pub fn frame(&self) -> Option<&Frame> {
-        self.0.script_frame()
-    }
-    pub fn closed(&self) -> bool {
-        self.0.closed
+        Ok(menu)
     }
 
     pub fn advance(&mut self, input: FieldInput) -> Result<Visit> {
-        self.0.external(input, None, Tick::default())
+        self.external(input, None, Tick::default())
     }
 
     pub(crate) fn advance_service(
         &mut self,
         input: FieldInput,
-        view: ServiceView<'_>,
+        activity: &crate::field::Activity,
+        party: &resonance_events::party::Party,
     ) -> Result<Visit> {
-        self.0.external(input, None, Tick::vendor(view))
+        self.external(input, None, Tick::vendor(activity, party))
     }
 }

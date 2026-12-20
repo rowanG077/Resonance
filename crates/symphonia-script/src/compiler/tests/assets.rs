@@ -145,7 +145,7 @@ fn recursive_source_records_remain_typed_through_helpers_and_nested_options() {
         ("Option<Branch>", "Option<Missing>"),
     ] {
         let error = patch::<u32>(&source.replace(from, to)).unwrap_err();
-        assert_eq!(error.location.file, "main");
+        assert_eq!(error.location.file.as_ref(), "main");
     }
 }
 
@@ -159,7 +159,7 @@ fn source_type_visibility_applies_to_patch_helpers_and_enum_patterns() {
         }";
     let check = |helper: &str| project::<i32>(&[("main", patch), ("helpers", helper)]);
     let error = check(helper).unwrap_err();
-    assert_eq!(error.location.file, "main");
+    assert_eq!(error.location.file.as_ref(), "main");
     assert!(error.message.contains("'helpers::Mode' is private"));
     check(&helper.replace("enum Mode", "pub enum Mode")).unwrap();
 }
@@ -232,10 +232,10 @@ fn dynamic_authored_assets_survive_calls_tasks_and_saved_state_without_bank_inse
     impl Host for Resources {
         const AUTHORED_NATIVES: AuthoredBindings<Self> = AuthoredBindings::<Self>::new()
             .register_typed_values(CURRENT, |_, _, _| {
-                Ok(NativeResult::Resource(NativeValue::Asset(AssetReference {
+                Ok(NativeResult::value(AssetReference {
                     family: "effects".into(),
                     key: "effects/mod/current".into(),
-                })))
+                }))
             });
         fn resolve_asset(&self, declaration: &AssetDeclaration) -> Result<AssetReference, String> {
             Ok(AssetReference {

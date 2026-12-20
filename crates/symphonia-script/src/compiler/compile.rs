@@ -3,14 +3,13 @@ mod expressions;
 mod metadata;
 mod pattern;
 use crate::compiler::{
-    AssetReference, Checked, Compilation, Location, ScriptKind, SourceResolver, scenario,
+    Checked, Compilation, Location, ScriptKind, SourceResolver, scenario,
     syntax::{
         self, BindingKind, Expr, Expression as E, Pattern, Statement, StatementKind as S, TypeRef,
+        parse_integer,
     },
 };
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-use symphonia_script::{
+use crate::{
     Op, Place, Program,
     authored::{
         self, BinaryOp as B, Conversion, MAX_MESSAGE_ARGUMENTS, MessageParameter, MessagePart,
@@ -20,6 +19,8 @@ use symphonia_script::{
     schema::{Graph, Shape, TypeId},
     stdlib,
 };
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Ty {
@@ -91,11 +92,12 @@ struct Compiler<'source> {
     /// Permissions belong to the entry host, including in imported libraries.
     kind: ScriptKind,
     painter: bool,
-    modules: &'source BTreeMap<String, syntax::Module>,
-    natives: authored::NativeCatalog<'source>,
+    modules: &'source BTreeMap<String, Arc<syntax::Module>>,
+    natives: super::native::NativeCatalog<'source>,
+    aliases: BTreeMap<(&'source str, &'source str), &'source str>,
     source_types: BTreeMap<String, (Ty, bool)>,
     records: BTreeMap<String, Vec<(String, Ty)>>,
-    layouts: BTreeMap<String, ValueLayout>,
+    layouts: std::cell::RefCell<BTreeMap<String, Option<ValueLayout>>>,
     enums: BTreeMap<String, Vec<Variant>>,
     constants: BTreeMap<String, Constant>,
     states: BTreeMap<String, Local>,
@@ -128,6 +130,129 @@ pub fn compile(
     Target::Program(natives).compile(root, sources)
 }
 
+/// Bind public functions against their resolved source types. Only the host's
+/// bindings and the executable program survive compilation.
+pub fn compile_functions<B>(
+    root: &str,
+    sources: &impl SourceResolver,
+    natives: &[NativeDeclaration],
+    kind: ScriptKind,
+    bind: impl FnOnce(&Exports<'_>) -> Checked<B>,
+) -> Checked<(Program, B)> {
+    let at = Location::start(root);
+    let source = sources
+        .source(root)
+        .ok_or_else(|| at.error(format!("module '{root}' was not found")))?;
+    let module = syntax::parse(root, source)?;
+    if module.kind != kind {
+        return at.reject(format!("expected `script {kind};`"));
+    }
+    let (compiled, bindings) =
+        Target::Program(natives).compile_authored(root, sources, module, bind)?;
+    Ok((compiled.program, bindings))
+}
+
+/// A host may accept a raw value or a particular fieldless standard enum.
+#[derive(Clone, Copy)]
+pub enum SlotType {
+    Scalar(Scalar),
+    StandardEnum(&'static str),
+}
+
+/// The arity used for validation also constrains each host invocation.
+#[derive(Clone, Copy, Debug)]
+pub struct Hook<const INPUTS: usize, const OUTPUTS: usize> {
+    pub name: &'static str,
+    pub entry: u32,
+}
+
+pub struct Exports<'a> {
+    root: &'a str,
+    signatures: &'a BTreeMap<String, Function<'a>>,
+    enums: &'a BTreeMap<String, Vec<Variant>>,
+    code: &'a [authored::Function],
+}
+
+impl Exports<'_> {
+    /// Each parameter lists its accepted one-slot types. The result is either
+    /// absent or a single slot with its own accepted types.
+    pub fn function<const I: usize, const O: usize>(
+        &self,
+        name: &'static str,
+        parameters: [&[SlotType]; I],
+        result: [&[SlotType]; O],
+    ) -> Checked<Hook<I, O>> {
+        let entry = self.entry(name, parameters, result)?;
+        Ok(Hook { name, entry })
+    }
+
+    /// Resolve the unqualified name selected by a content document in this root.
+    pub fn entry<const I: usize, const O: usize>(
+        &self,
+        name: &str,
+        parameters: [&[SlotType]; I],
+        result: [&[SlotType]; O],
+    ) -> Checked<u32> {
+        let key = format!("{}::{name}", self.root);
+        let function = self
+            .signatures
+            .get(&key)
+            .filter(|f| f.module == self.root)
+            .ok_or_else(|| Location::start(self.root).error(format!("missing {key}")))?;
+        let code = &self.code[usize::from(function.index)];
+        let accepts = |ty: &Ty, types: &[SlotType]| {
+            types.iter().any(|allowed| match (allowed, ty) {
+                (SlotType::Scalar(expected), Ty::Scalar(actual)) => expected == actual,
+                (SlotType::StandardEnum(domain), Ty::Enum(name)) => {
+                    name.strip_prefix("std::") == Some(*domain)
+                        && self.enums[name]
+                            .iter()
+                            .all(|variant| variant.payload.is_empty())
+                }
+                _ => false,
+            })
+        };
+        let result_matches = match result.as_slice() {
+            [] => function.result == Ty::Unit,
+            [types] => accepts(&function.result, types),
+            _ => false,
+        };
+        if function.ast.public
+            && !function.ast.task
+            && result_matches
+            && function.parameters.len() == I
+            && usize::from(code.parameters) == I
+            && usize::from(code.results) == O
+            && function
+                .parameters
+                .iter()
+                .zip(parameters)
+                .all(|(ty, allowed)| accepts(ty, allowed))
+        {
+            return Ok(code.entry);
+        }
+        let names = |types: &[SlotType]| {
+            types
+                .iter()
+                .map(|ty| match ty {
+                    SlotType::Scalar(ty) => ty.to_string(),
+                    SlotType::StandardEnum(domain) => format!("std::{domain}"),
+                })
+                .collect::<Vec<_>>()
+                .join(" or ")
+        };
+        let params = parameters.map(names).join(", ");
+        let suffix = if result.is_empty() {
+            String::new()
+        } else {
+            format!(" -> {}", result.map(names).join(", "))
+        };
+        function.ast.at.reject(format!(
+            "invalid signature for {key}, expected pub fn {name}({params}){suffix}"
+        ))
+    }
+}
+
 impl Target<'_> {
     pub fn compile(self, root: &str, sources: &impl SourceResolver) -> Checked<Compilation> {
         let at = Location::start(root);
@@ -150,7 +275,19 @@ impl Target<'_> {
         } else {
             syntax::parse(root, source)?
         };
-        let (managed, natives) = match self {
+        let (compiled, ()) = self.compile_authored(root, sources, module, |_| Ok(()))?;
+        Ok(compiled)
+    }
+
+    fn compile_authored<B>(
+        self,
+        root: &str,
+        sources: &impl SourceResolver,
+        module: syntax::Module,
+        bind: impl FnOnce(&Exports<'_>) -> Checked<B>,
+    ) -> Checked<(Compilation, B)> {
+        let at = Location::start(root);
+        let (managed, declarations) = match self {
             Self::Assets(graph, ty) => (Some((graph, ty)), Vec::new()),
             Self::Program(host) | Self::Painter(host) | Self::Library { natives: host, .. } => {
                 let mut natives = host.to_vec();
@@ -158,12 +295,10 @@ impl Target<'_> {
                 (None, natives)
             }
         };
-        let natives =
-            authored::NativeCatalog::new(&natives).map_err(|message| at.error(message))?;
+        let natives = super::native::NativeCatalog::new(&declarations)
+            .map_err(|message| at.error(message))?;
         let mut graph = ModuleGraph::default();
-        graph.load(root, module, sources, &|import| {
-            metadata::external(managed.map(|(graph, _)| graph), import) || natives.imports(import)
-        })?;
+        graph.load(root, Arc::new(module), sources)?;
         let modules = graph.modules;
         let kind = modules[root].kind;
         let (host, painter) = match self {
@@ -182,6 +317,7 @@ impl Target<'_> {
                 "{kind} scripts must declare an entry function or task"
             ));
         }
+        let schema = managed.map(|(graph, _)| graph);
         let managed = managed
             .map(|(graph, ty)| metadata::profile(graph, ty, &at))
             .transpose()?;
@@ -190,9 +326,10 @@ impl Target<'_> {
             painter,
             modules: &modules,
             natives,
+            aliases: BTreeMap::new(),
             source_types: BTreeMap::new(),
             records: BTreeMap::new(),
-            layouts: BTreeMap::new(),
+            layouts: Default::default(),
             enums: BTreeMap::new(),
             constants: BTreeMap::new(),
             states: BTreeMap::new(),
@@ -207,7 +344,7 @@ impl Target<'_> {
         };
         compiler.register_native_aggregates();
         compiler.declare_source_types()?;
-        let mut signatures = compiler.declarations(root)?;
+        let mut signatures = compiler.declarations(root, schema)?;
         compiler.metadata_entry(root, &mut signatures, &at)?;
         if kind == ScriptKind::Menu {
             let name = format!("{root}::run");
@@ -238,13 +375,28 @@ impl Target<'_> {
             compiler.function(function, &signatures)?;
         }
         check_cycles(&compiler.output.functions, &compiler.calls, &at)?;
-        let program = Program::link_authored(compiler.output, &compiler.natives)
-            .map_err(|error| at.error(error.to_string()))?;
-        Ok(Compilation {
-            kind,
-            program,
-            scenario_bytes: None,
-        })
+        let bindings = bind(&Exports {
+            root,
+            signatures: &signatures,
+            enums: &compiler.enums,
+            code: &compiler.output.functions,
+        })?;
+        // Preserve host order for diagnostics. Collection accessors are
+        // part of the ABI even if a script never iterates the collection.
+        compiler.output.natives = declarations
+            .iter()
+            .copied()
+            .filter(|n| compiler.natives.required.contains(&n.opcode))
+            .collect();
+        let program = Program::compiled(compiler.output);
+        Ok((
+            Compilation {
+                kind,
+                program,
+                scenario_bytes: None,
+            },
+            bindings,
+        ))
     }
 }
 
@@ -262,7 +414,7 @@ fn select_entry(signatures: &mut BTreeMap<String, Function<'_>>, name: &str) {
 
 #[derive(Default)]
 struct ModuleGraph {
-    modules: BTreeMap<String, syntax::Module>,
+    modules: BTreeMap<String, Arc<syntax::Module>>,
     visiting: BTreeSet<String>,
 }
 
@@ -310,7 +462,7 @@ pub(crate) fn prepare_sources(
             if let Some(formatted) = &mut formatting {
                 formatted.insert(root.clone(), render(&tokens, false));
             } else {
-                graph.load(root, module, sources, &|_| true)?;
+                graph.load(root, Arc::new(module), sources)?;
             }
         } else {
             selected.insert(root.clone());
@@ -336,7 +488,7 @@ pub(crate) fn prepare_sources(
     }
     if let Some(formatted) = formatting {
         for at in fragments {
-            if !selected.contains(&at.file) {
+            if !selected.contains(at.file.as_ref()) {
                 return at
                     .reject("expected a script header or a part included by a selected scenario");
             }
@@ -359,11 +511,12 @@ impl ModuleGraph {
     fn load(
         &mut self,
         name: &str,
-        module: syntax::Module,
+        module: Arc<syntax::Module>,
         sources: &impl SourceResolver,
-        external: &impl Fn(&str) -> bool,
     ) -> Checked {
         self.visiting.insert(name.into());
+        // Selection needs only project files. Resolve host and schema names
+        // once, when declarations are checked against the selected graph.
         for (import, at) in &module.imports {
             let selected = sources
                 .source(import)
@@ -377,11 +530,14 @@ impl ModuleGraph {
                     return at.reject(format!("import cycle through '{imported}'"));
                 }
                 if !self.modules.contains_key(imported) {
-                    self.load(imported, syntax::parse(imported, text)?, sources, external)?;
+                    let parse = || syntax::parse(imported, text).map(Arc::new);
+                    let module = match sources.import(imported) {
+                        Some(slot) => slot.0.get_or_init(parse).clone()?,
+                        None => parse()?,
+                    };
+                    self.load(imported, module, sources)?;
                 }
                 check_import(module.kind, self.modules[imported].kind, imported, at)?;
-            } else if !external(import) {
-                return at.reject(format!("import '{import}' was not found"));
             }
         }
         self.visiting.remove(name);
@@ -408,7 +564,7 @@ impl<'source> Compiler<'source> {
     ) -> Checked {
         let entry = self.output.code.len() as u32;
         let at = &function.ast.at;
-        let parameter_layout = ValueLayout::Sequence(
+        let parameter_layout = ValueLayout::sequence(
             function
                 .parameters
                 .iter()
@@ -416,10 +572,17 @@ impl<'source> Compiler<'source> {
                 .collect::<Result<_, _>>()?,
         );
         let parameters = parameter_layout
-            .slots()
-            .and_then(|n| u16::try_from(n).ok())
-            .ok_or_else(|| at.error("too many parameter slots"))?;
+            .parameter_slots()
+            .map_err(|why| at.error(why))?;
+        at.require(
+            parameters <= crate::vm::ARGUMENT_STACK_LIMIT,
+            "too many parameter slots",
+        )?;
         let results = self.width(&function.result, at)?;
+        at.require(
+            usize::from(results) <= authored::VALUE_SLOT_LIMIT,
+            "too many result slots",
+        )?;
         let mut body = Body::new(self, function.module, Some(function), signatures);
         body.enter();
         for ((name, _), ty) in function.ast.parameters.iter().zip(&function.parameters) {
@@ -434,7 +597,7 @@ impl<'source> Compiler<'source> {
         self.output.functions.push(authored::Function {
             name: format!("{}::{}", function.module, function.ast.name),
             entry,
-            parameters,
+            parameters: parameters as u16,
             parameter_layout,
             locals,
             results,
@@ -454,7 +617,6 @@ struct Local {
     mutable: bool,
     scope: Option<StateScope>,
     place: Place,
-    index: Option<u16>,
 }
 
 impl Local {
@@ -465,7 +627,6 @@ impl Local {
             mutable,
             scope: None,
             place: Place::Local,
-            index: None,
         }
     }
 }
@@ -520,15 +681,21 @@ impl<'a, 'source> Body<'a, 'source> {
         let op = op.into();
         let output = &mut self.compiler.output;
         let index = output.code.len();
-        output.code.push(op);
         if let Some(function) = self.function {
-            output.locations.insert(index as u32, at.clone());
-            if let Op::CallFunction(target) | Op::SpawnFunction(target) = op {
-                self.compiler.calls[function.index as usize].push(target);
+            output.locations.push(at.clone());
+            match op {
+                Op::CallFunction(target) | Op::SpawnFunction(target) => {
+                    self.compiler.calls[function.index as usize].push(target);
+                }
+                Op::AuthoredNative(opcode) | Op::CallScreen { opcode, .. } => {
+                    self.compiler.natives.required.insert(opcode);
+                }
+                _ => {}
             }
         } else {
             debug_assert!(matches!(op, Op::Asset(_) | Op::Push(_)));
         }
+        output.code.push(op);
         index
     }
     fn emit_all(&mut self, ops: impl IntoIterator<Item = Op>, at: &Location) {
@@ -549,6 +716,7 @@ impl<'a, 'source> Body<'a, 'source> {
         let base = self.next_local;
         self.next_local = base
             .checked_add(self.compiler.width(ty, at)?)
+            .filter(|&end| usize::from(end) <= authored::LOCAL_SLOT_LIMIT)
             .ok_or_else(|| at.error("too many local slots"))?;
         Ok(base)
     }
@@ -594,20 +762,12 @@ impl<'a, 'source> Body<'a, 'source> {
     }
     fn store(&mut self, base: u16, ty: &Ty, at: &Location) -> Checked {
         let width = self.compiler.width(ty, at)?;
-        self.emit_all(
-            (base..base + width)
-                .rev()
-                .map(|slot| Op::Write(Place::Local, slot)),
-            at,
-        );
+        self.emit(Op::Write(Place::Local, base, width), at);
         Ok(())
     }
     fn load(&mut self, base: u16, ty: &Ty, at: &Location) -> Checked {
         let width = self.compiler.width(ty, at)?;
-        self.emit_all(
-            (base..base + width).map(|slot| Op::Read(Place::Local, slot)),
-            at,
-        );
+        self.emit(Op::Read(Place::Local, base, width), at);
         Ok(())
     }
     /// Type-check every statement, including unreachable code. The result
@@ -748,9 +908,6 @@ impl<'a, 'source> Body<'a, 'source> {
         }
         no_break
     }
-    fn scale_index(&mut self, stride: u16, at: &Location) {
-        self.emit_all([Op::Push(i32::from(stride)), Op::Binary(B::MulI32)], at);
-    }
     fn for_loop(
         &mut self,
         name: &'source str,
@@ -759,7 +916,7 @@ impl<'a, 'source> Body<'a, 'source> {
         body: &'source [Statement],
         at: &Location,
     ) -> Checked {
-        use symphonia_script::{Op::*, Place::Local, managed::Builtin, schema::Shape};
+        use crate::{Op::*, Place::Local, managed::Builtin, schema::Shape};
         self.enter();
         let integer = self.compiler.integer();
         let index = self.reserve(&integer, at)?;
@@ -767,21 +924,22 @@ impl<'a, 'source> Body<'a, 'source> {
         // loop guard before fetching the element for the current index.
         let guard = |this: &mut Self, ty| -> Checked<_> {
             let limit = this.reserve(&integer, at)?;
-            this.emit(Write(Local, limit), at);
+            this.emit(Write(Local, limit, 1), at);
             let item = this.local(name, ty, false, at)?;
             let begin = this.pc();
-            this.emit_all([Read(Local, index), Read(Local, limit)], at);
+            this.emit_all([Read(Local, index, 1), Read(Local, limit, 1)], at);
             this.binary("<", &integer, at)?;
             this.start_loop(at);
             Ok((begin, item))
         };
+        let mut step = 1;
         let (begin, item) =
             if let Some(end) = end {
                 self.expr(start, Some(&integer))?;
-                self.emit(Write(Local, index), at);
+                self.emit(Write(Local, index, 1), at);
                 self.expr(end, Some(&integer))?;
                 let position = guard(self, integer.clone())?;
-                self.emit(Read(Local, index), at);
+                self.emit(Read(Local, index, 1), at);
                 position
             } else {
                 // Collections are captured exactly once, including a host view.
@@ -789,37 +947,39 @@ impl<'a, 'source> Body<'a, 'source> {
                 let base = self.reserve(&ty, at)?;
                 self.store(base, &ty, at)?;
                 self.integer_literal(0, at)?;
-                self.emit(Write(Local, index), at);
+                self.emit(Write(Local, index, 1), at);
                 match ty {
                     Ty::Managed(id) => {
                         let element = match self.graph().shape(id).clone() {
                             Shape::List { element, .. } => element,
                             Shape::Map { value, .. } => {
-                                self.emit(Read(Local, base), at);
+                                self.emit(Read(Local, base, 1), at);
                                 self.emit(ManagedOp::Builtin(Builtin::Values), at);
-                                self.emit(Write(Local, base), at);
+                                self.emit(Write(Local, base, 1), at);
                                 value
                             }
                             _ => return at.reject("for requires a list, map or integer range"),
                         };
-                        self.emit(Read(Local, base), at);
+                        self.emit(Read(Local, base, 1), at);
                         self.emit(ManagedOp::Builtin(Builtin::Len), at);
                         let position = guard(self, Ty::Managed(element))?;
-                        self.emit_all([Read(Local, base), Read(Local, index)], at);
+                        self.emit_all([Read(Local, base, 1), Read(Local, index, 1)], at);
                         self.emit(ManagedOp::Index, at);
                         position
                     }
                     Ty::Array(item, length) => {
-                        self.emit(Push(i32::from(length)), at);
                         let stride = self.compiler.width(&item, at)?;
-                        let len = length * stride;
+                        // Iterate in slots. Even a zero-width item runs the body once.
+                        step = stride.max(1);
+                        let bound = length * step;
+                        self.emit(Push(i32::from(bound)), at);
                         let position = guard(self, *item)?;
-                        for offset in 0..stride {
-                            self.emit(Read(Local, index), at);
-                            self.scale_index(stride, at);
-                            let base = base + offset;
-                            self.emit(Read(Place::LocalAt(len), base), at);
-                        }
+                        let place = Place::Indexed {
+                            offset: index,
+                            bound,
+                            state: false,
+                        };
+                        self.emit(Read(place, base, stride), at);
                         position
                     }
                     Ty::Scalar(Scalar::Collection {
@@ -830,13 +990,17 @@ impl<'a, 'source> Body<'a, 'source> {
                     }) => {
                         let count = self.compiler.natives.get(count).unwrap().opcode;
                         let get = self.compiler.natives.get(get).unwrap().opcode;
-                        let view = [Read(Local, base), ArgumentValues(1)];
-                        self.emit_all(view, at);
+                        let view = || [Read(Local, base, 1), ArgumentValues(1)];
+                        self.emit_all(view(), at);
                         self.emit(AuthoredNative(count), at);
                         let position = guard(self, Ty::Scalar(*element))?;
-                        self.emit_all(view, at);
+                        self.emit_all(view(), at);
                         self.emit_all(
-                            [Read(Local, index), ArgumentValues(1), AuthoredNative(get)],
+                            [
+                                Read(Local, index, 1),
+                                ArgumentValues(1),
+                                AuthoredNative(get),
+                            ],
                             at,
                         );
                         position
@@ -849,10 +1013,10 @@ impl<'a, 'source> Body<'a, 'source> {
         self.store(item.base, &item.ty, at)?;
         self.block(body)?;
         let advance = self.pc();
-        self.emit(Read(Local, index), at);
-        self.integer_literal(1, at)?;
+        self.emit(Read(Local, index, 1), at);
+        self.integer_literal(i32::from(step), at)?;
         self.binary("+", &integer, at)?;
-        self.emit_all([Write(Local, index), Jump(begin)], at);
+        self.emit_all([Write(Local, index, 1), Jump(begin)], at);
         self.finish_loop(advance);
         self.leave();
         Ok(())
@@ -877,18 +1041,6 @@ fn same(expected: &Ty, actual: &Ty, at: &Location) -> Checked {
 fn array_length(length: usize, at: &Location) -> Checked<u16> {
     u16::try_from(length).map_err(|_| at.error("array length exceeds u16"))
 }
-fn parse_integer(text: &str) -> Option<i128> {
-    let (negative, digits) = text
-        .strip_prefix('-')
-        .map_or((false, text), |digits| (true, digits));
-    let magnitude = if let Some(hex) = digits.strip_prefix("0x") {
-        i128::from_str_radix(hex, 16).ok()?
-    } else {
-        digits.parse::<i128>().ok()?
-    };
-    Some(if negative { -magnitude } else { magnitude })
-}
-
 fn number_value(source: &str, at: &Location) -> Checked<(Ty, i32)> {
     let text = source.replace('_', "");
     if let Some(ticks) = text.strip_suffix("ticks") {

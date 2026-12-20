@@ -5,7 +5,7 @@ use resonance_content::field::document::{AnimationBank, AnimationMappings, Anima
 use symphonia_constants::PartyCharacterId;
 
 pub(super) fn cook(models: &Models, mappings: &mut AnimationMappings) -> Result<()> {
-    let (source, resources) = (models.source, &models.resources);
+    let (source, resources) = (models.job.source, &models.resources);
     let banks = &mut mappings.banks;
     let mut clips = field_actors::EventClips::default();
     let mut added = 0;
@@ -47,7 +47,7 @@ pub(super) fn cook(models: &Models, mappings: &mut AnimationMappings) -> Result<
             banks.insert(resource, selected);
             added += 1;
         }
-        clips.write(models.library)?;
+        clips.write(models.job.output)?;
         // Native null slots select member zero while retaining the requested
         // gameplay identity. Reuse those exact cooked curves without a bake.
         let fallback = bank << 16;

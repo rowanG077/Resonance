@@ -1,5 +1,6 @@
 //! Run a saved benchmark case without a window, display server or audio device.
 //! `RESONANCE_BENCH_WINDOWED=1` runs it in a window on the desktop instead.
+use resonance_content::Required;
 #[path = "common/benchmark.rs"]
 mod benchmark;
 use resonance_presentation::PerformanceProbe;
@@ -12,7 +13,7 @@ fn main() -> anyhow::Result<()> {
     let case: serde_json::Value =
         serde_json::from_slice(&std::fs::read(args.next().expect("CASE"))?)?;
     let (resolution, benchmark) = benchmark::measurement(&mut args, 90)?;
-    anyhow::ensure!(args.next().is_none(), "unexpected argument");
+    args.next().is_none().require("unexpected argument")?;
     let save = PathBuf::from(
         case["save"]
             .as_str()

@@ -1,5 +1,6 @@
 //! Retain the next endpoint while its committed source and inputs are unchanged.
 //! It is never promoted, dispatched to services, or used as simulation input.
+use crate::battle::prediction::{Branch, Sample};
 use crate::sparse_animation::affine::PoseEndpoint;
 use bevy::ecs::change_detection::Tick;
 use bevy::prelude::*;
@@ -28,14 +29,7 @@ pub(super) fn install(app: &mut App) {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Key {
-    Battle {
-        request: u64,
-        revision: u64,
-        tick: u32,
-        input: crate::battle::input::Frame,
-        last_page: bool,
-        voice_busy: resonance_battle::ActorSet,
-    },
+    Battle(Box<Sample>),
     Field(Tick, FieldInput),
     World(Tick, resonance_game::overworld::Input),
     Menu(Tick, FieldInput),
@@ -52,7 +46,7 @@ pub(crate) enum Key {
 #[allow(clippy::large_enum_variant)] // Keep scene ownership inline; nested data already uses arenas.
 pub(crate) enum Endpoint {
     Field(FieldSession),
-    Battle(crate::battle::prediction::Endpoint),
+    Battle(Box<Branch>),
     Hold,
     World(crate::overworld::Scene),
     Title(TitleSample),
@@ -120,7 +114,7 @@ pub(super) fn reset(
     options: Option<Res<crate::RunOptions>>,
     fixed: Res<Time<Fixed>>,
     testing: Option<Res<crate::testing::Controls>>,
-    loading: Option<Res<crate::loading::Pending>>,
+    loading: Option<Res<crate::new_game::Request>>,
     preferences: Option<Res<crate::config::Preferences>>,
     (session, title): (
         Option<Res<crate::new_game::Session>>,
@@ -148,7 +142,7 @@ pub(super) fn reset(
     prediction.alpha = if options.is_some_and(|o| {
         (o.speculative || enabled) && !o.headless() && o.replay.is_none() && o.capture_at.is_none()
     }) && testing.is_none_or(|t| !t.paused && !t.skipping)
-        && loading.is_none()
+        && loading.is_none_or(|r| !r.starting())
         && !prediction.reported_error
     {
         fixed.overstep_fraction().clamp(0., 1.)
@@ -188,8 +182,8 @@ pub(super) fn update(mut prediction: ResMut<Prediction>, scene: Scene) {
     {
         return;
     }
-    let key = Key::Field(session.last_changed(), controls.input);
-    let input = controls.input;
+    let key = Key::Field(session.last_changed(), controls.field);
+    let input = controls.field;
     prediction.predict(key, |sources| {
         let _timer = crate::performance::smoothing_profile::Timer::start(0);
         Ok(session
@@ -212,21 +206,46 @@ impl Prediction {
         key: Key,
         visit: impl FnOnce(&mut OperationFork) -> anyhow::Result<Endpoint>,
     ) {
+        if !self.reuse(|previous| previous == &key) {
+            self.build(|sources| Ok((key, visit(sources)?)));
+        }
+    }
+
+    /// Keep the four-controller sample in scene storage. A hit borrows it
+    /// without copying it, including on visits with no drawable endpoint.
+    pub(crate) fn predict_battle(
+        &mut self,
+        sample: Sample,
+        visit: impl FnOnce(&Sample, &mut OperationFork) -> anyhow::Result<Option<Box<Branch>>>,
+    ) {
+        if !self.reuse(|key| matches!(key, Key::Battle(old) if **old == sample)) {
+            self.build(|sources| {
+                let next = visit(&sample, sources)?.map_or(Endpoint::Hold, Endpoint::Battle);
+                Ok((Key::Battle(Box::new(sample)), next))
+            });
+        }
+    }
+
+    fn reuse(&mut self, matches: impl FnOnce(&Key) -> bool) -> bool {
         if self
             .cached
             .as_ref()
-            .is_some_and(|cached| cached.key == key && cached.sources.sources_unchanged())
+            .is_some_and(|cached| matches(&cached.key) && cached.sources.sources_unchanged())
         {
             self.active = true;
             self.reused += 1;
-            return;
+            return true;
         }
+        false
+    }
+
+    fn build(&mut self, visit: impl FnOnce(&mut OperationFork) -> anyhow::Result<(Key, Endpoint)>) {
         self.clear();
         let Some(storage) = self.storage.as_mut() else {
             return;
         };
         match storage.branch(visit) {
-            Ok((endpoint, sources)) => {
+            Ok(((key, endpoint), sources)) => {
                 self.built += 1;
                 self.active = true;
                 self.cached = Some(Cached {
@@ -269,9 +288,12 @@ impl Prediction {
         Some(&self.cached.as_ref().filter(|_| self.active)?.endpoint)
     }
 
-    pub(crate) fn battle(&self) -> Option<&crate::battle::prediction::Endpoint> {
-        match self.endpoint()? {
-            Endpoint::Battle(next) => Some(next),
+    /// The branch and all derived render poses expire together. Its build
+    /// number distinguishes new endpoints for the view's scenery and trails.
+    pub(crate) fn battle(&mut self) -> Option<(&mut Branch, u64)> {
+        let cached = self.cached.as_mut().filter(|_| self.active)?;
+        match &mut cached.endpoint {
+            Endpoint::Battle(branch) => Some((branch, self.built)),
             _ => None,
         }
     }
@@ -318,6 +340,9 @@ impl Prediction {
 
     pub(crate) fn report_error(&mut self, error: &anyhow::Error) {
         self.clear();
+        // This session will never predict again. Escaped allocations keep their
+        // own region alive until the last owner releases them.
+        self.storage = None;
         self.alpha = 0.;
         if !self.reported_error {
             warn!("Smoothing prediction failed; showing committed state: {error:#}");
@@ -370,14 +395,13 @@ pub(super) fn title(
     mut prediction: ResMut<Prediction>,
     menu: Res<crate::Menu>,
     events: Option<Res<crate::Events>>,
-    pending: Res<crate::PendingInput>,
     controls: Res<super::Controls>,
     clock: Res<crate::Clock>,
     ready: Res<crate::timing::Ready>,
     movie: Res<crate::movie::Playback>,
     boot: Res<crate::boot::Playback>,
     session: Option<Res<crate::new_game::Session>>,
-    loading: Option<Res<crate::loading::Pending>>,
+    loading: Option<Res<crate::new_game::Request>>,
     title_menu: Option<Res<crate::saves::title::TitleMenu>>,
     selector: Option<Res<crate::saves::title::Selector>>,
     game_over: Option<Res<crate::session_screen::GameOver>>,
@@ -386,7 +410,7 @@ pub(super) fn title(
 ) {
     if prediction.alpha <= 0.
         || session.is_some()
-        || loading.is_some()
+        || loading.is_some_and(|r| r.starting())
         || game_over.is_some()
         || !ready.0
         || movie.active
@@ -400,7 +424,7 @@ pub(super) fn title(
         {
             return;
         }
-        let input = controls.input.for_menu_prediction();
+        let input = controls.field.for_menu_prediction();
         let key = Key::Menu(menu.last_changed(), input);
         prediction.predict(key, |_| {
             let mut next = menu.0.clone();
@@ -413,13 +437,14 @@ pub(super) fn title(
         }
         let mut time = clock.0;
         time.advance();
-        let input = (*pending).clone().consume(time);
+        let pending = &controls.title;
+        let input = pending.clone().consume(time);
         let key = Key::Title {
             events: events.last_changed(),
             selector: selector.last_changed(),
             menu: menu.last_changed(),
             clock: time.tick(),
-            input: (input, pending.pressed, pending.held, controls.input),
+            input: (input, pending.pressed, pending.held, controls.field),
         };
         prediction.predict(key, |sources| {
             let mut next = events.0.fork(sources);
@@ -431,7 +456,7 @@ pub(super) fn title(
                 input,
                 pending.pressed,
                 pending.held,
-                controls.input,
+                controls.field,
             )?;
             Ok(if action.is_none() {
                 Endpoint::Title((selector.frame().cloned().unwrap_or_default(), next))
@@ -497,7 +522,7 @@ pub(crate) fn continuous_pose(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TestApp;
+    use crate::{input::Controls, test_support::TestApp};
 
     fn smoothing(app: &mut App, enabled: bool) {
         app.edit_resource::<crate::config::Preferences>()
@@ -524,9 +549,7 @@ mod tests {
                 .insert_resource(crate::timing::Ready(true))
                 .init_resource::<crate::config::Preferences>()
                 .init_resource::<crate::Clock>()
-                .init_resource::<super::super::Controls>()
                 .init_resource::<crate::diagnostics::Diagnostics>()
-                .init_resource::<crate::sparse_animation::affine::Locals>()
                 .init_resource::<Assets<Image>>()
                 .init_resource::<Assets<crate::TitleText>>()
                 .init_resource::<Assets<crate::TitleOutput>>()
@@ -604,10 +627,10 @@ mod tests {
             let tick = app.read_resource::<crate::Menu>().0.tick;
             let before = app.read_resource::<Prediction>().counts();
             let counts = |app: &App| app.read_resource::<Prediction>().counts();
-            app.edit_resource::<crate::PendingInput>().pressed.reveal = true;
+            app.edit_resource::<Controls>().title.pressed.reveal = true;
             app.update();
             assert_eq!(counts(&app), [before[0] + 1, before[1]]);
-            assert!(app.read_resource::<crate::PendingInput>().pressed.reveal);
+            assert!(app.read_resource::<Controls>().title.pressed.reveal);
             assert_eq!(app.read_resource::<crate::Menu>().0.tick, tick);
             app.update();
             assert_eq!(counts(&app), [before[0] + 1, before[1] + 1]);
@@ -691,7 +714,7 @@ mod tests {
             let key = menu_prediction(&mut prediction, tick);
             prediction
                 .retain_poses(&[PoseEndpoint {
-                    entity: Entity::PLACEHOLDER,
+                    entity: Entity::PLACEHOLDER.into(),
                     poses: crate::sparse_animation::affine::PosePair::new(
                         Transform::IDENTITY.into(),
                         Transform::from_xyz(1., 2., 3.).into(),
@@ -707,8 +730,10 @@ mod tests {
                 // Retained poses must never occupy the transient scratch slot.
                 prediction
                     .scratch_scene(|_, _| {
-                        let scratch = vec![0u8; 1024];
-                        assert_eq!(scratch.len(), 1024);
+                        use symphonia_script::{Width::S32, vm::Memory};
+                        let mut scratch = Memory::default();
+                        assert_eq!(scratch.read(0, S32).unwrap(), 0);
+                        scratch.write(0, S32, 1).unwrap();
                     })
                     .unwrap();
             }
@@ -728,6 +753,7 @@ mod tests {
         resonance_content::observe!(
             prediction.scratch_scene(|_, _| panic!("arena still in use")) => None::<()>,
             prediction.reported_error,
+            prediction.storage.is_none(),
             prediction.endpoint().is_none(),
             prediction.alpha => 0.,
             retained => [7; 128],

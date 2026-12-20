@@ -5,19 +5,13 @@ use gltf::animation::util::ReadOutputs;
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
 
 mod writer;
 pub use writer::BankWriter;
 
 fn validate_name(name: &str) -> Result<()> {
-    requirements!("invalid animation name {name:?}" =>
-        !name.trim().is_empty(), !name.contains('#'), !name.chars().any(char::is_control)
-    );
-    Ok(())
+    (!name.trim().is_empty() && !name.contains('#') && !name.chars().any(char::is_control))
+        .require_with(|| format!("invalid animation name {name:?}"))
 }
 
 impl Motion {
@@ -46,77 +40,113 @@ impl Motion {
 /// A parsed GLB. The validated hierarchy and bind pose are shared by all clips.
 /// Channel data is decoded only for the selected animation.
 #[derive(Debug)]
-pub struct Bank {
-    glb: gltf::Gltf,
+pub struct Bank<B = Arc<[u8]>> {
+    glb: gltf::Document,
+    bytes: B,
+    binary: Option<std::range::Range<usize>>,
+    clips: Vec<Option<Arc<NamedMotion>>>,
     names: BTreeMap<String, usize>,
     bind: Nodes,
 }
 
 impl Bank {
+    pub fn capture<'a>(
+        sources: &'a mut crate::MotionSources,
+        reference: &MotionRef,
+        bytes: &Arc<[u8]>,
+    ) -> Result<&'a mut Self> {
+        use std::collections::btree_map::Entry;
+        Ok(match sources.entry(reference.source.clone()) {
+            Entry::Occupied(e) if crate::same_bytes(&e.get().bytes, bytes) => e.into_mut(),
+            other => other.insert_entry(Self::parse(bytes.clone())?).into_mut(),
+        })
+    }
+}
+
+impl<B: AsRef<[u8]>> Bank<B> {
     #[cfg(feature = "media-export")]
     pub(crate) fn clip_names(&self) -> impl Iterator<Item = &str> {
         self.names.keys().map(String::as_str)
     }
 
-    pub fn parse(bytes: &[u8]) -> Result<Self> {
-        ensure!(
-            bytes.starts_with(b"glTF"),
-            "animation must be a glTF 2.0 GLB"
-        );
-        let glb = gltf::Gltf::from_slice(bytes).context("decode glTF animation")?;
-        requirements! {
-            "animation GLB needs one embedded buffer" =>
-                glb.buffers().len() == 1,
-                glb
-                    .buffers()
-                    .all(|buffer| matches!(buffer.source(), gltf::buffer::Source::Bin));
-            "unsupported required glTF animation extension" =>
-                glb.extensions_required().next().is_none();
-        }
+    pub fn parse(bytes: B) -> Result<Self> {
+        let data = bytes.as_ref();
+        data.starts_with(b"glTF")
+            .require("animation must be a glTF 2.0 GLB")?;
+        // The container reader borrows its chunks. Keep the range in the
+        // captured input so validation need not copy the keyframe buffer.
+        let (glb, blob) = crate::media::gltf_document(data).context("decode glTF animation")?;
+        let binary = blob.and_then(|bin| data.subslice_range(bin));
+        (glb.buffers().len() == 1
+            && glb
+                .buffers()
+                .all(|buffer| matches!(buffer.source(), gltf::buffer::Source::Bin)))
+        .require("animation GLB needs one embedded buffer")?;
+        glb.extensions_required()
+            .next()
+            .is_none()
+            .require("unsupported required glTF animation extension")?;
         let count = glb.animations().len();
-        ensure!(count > 0, "GLB has no animations");
+        (count > 0).require("GLB has no animations")?;
         let mut names = BTreeMap::new();
         for animation in glb.animations() {
             let Some(name) = animation.name() else {
-                ensure!(count == 1, "unnamed animation in multi-clip GLB");
+                (count == 1).require("unnamed animation in multi-clip GLB")?;
                 continue;
             };
             validate_name(name)?;
-            ensure!(
-                names.insert(name.to_owned(), animation.index()).is_none(),
-                "duplicate animation name {name}"
-            );
+            names
+                .insert(name.to_owned(), animation.index())
+                .is_none()
+                .require_with(|| format!("duplicate animation name {name}"))?;
         }
         let bind = Nodes::bind_pose(&glb)?;
-        Ok(Self { glb, names, bind })
+        Ok(Self {
+            glb,
+            names,
+            bind,
+            binary,
+            bytes,
+            clips: vec![None; count],
+        })
+    }
+
+    fn index(&self, clip: Option<&str>) -> Result<usize> {
+        if let Some(name) = clip {
+            return self
+                .names
+                .get(name)
+                .copied()
+                .with_context(|| format!("unknown animation {name}"));
+        }
+        (self.clips.len() == 1)
+            .require("multi-clip GLB needs a clip name in its media collection")?;
+        Ok(0)
     }
 
     fn nodes(&self, clip: Option<&str>) -> Result<Nodes> {
-        let index = if let Some(name) = clip {
-            *self
-                .names
-                .get(name)
-                .with_context(|| format!("unknown animation {name}"))?
-        } else {
-            requirements!("multi-clip GLB needs a clip name in its media collection" =>
-                self.glb.animations().len() == 1
-            );
-            0
-        };
+        self.decode(self.index(clip)?)
+    }
+
+    fn decode(&self, index: usize) -> Result<Nodes> {
         let animation = self.glb.animations().nth(index).unwrap();
         let binary = self
-            .glb
-            .blob
-            .as_deref()
+            .binary
             .context("animation GLB has no keyframe buffer")?;
         let mut nodes = self.bind.clone();
-        nodes.animate(animation, binary)?;
+        nodes.animate(animation, &self.bytes.as_ref()[binary])?;
         Ok(nodes)
     }
 
     /// Omit the clip name only when the GLB has a single animation.
-    pub fn named(&self, clip: Option<&str>) -> Result<NamedMotion> {
-        NamedMotion::from_nodes(&self.glb, self.nodes(clip)?)
+    pub fn named(&mut self, clip: Option<&str>) -> Result<Arc<NamedMotion>> {
+        let index = self.index(clip)?;
+        if let Some(value) = &self.clips[index] {
+            return Ok(value.clone());
+        }
+        let value = Arc::new(NamedMotion::from_nodes(&self.glb, self.decode(index)?)?);
+        self.clips[index] = Some(value.clone());
+        Ok(value)
     }
 
     pub fn motion(&self, clip: Option<&str>) -> Result<Motion> {
@@ -141,7 +171,19 @@ impl Bank {
 pub(super) struct Hierarchy {
     parents: Vec<Option<usize>>,
     by_name: BTreeMap<String, usize>,
+    /// Skin membership is shared by every clip in the GLB. Scene exports
+    /// have no skin and use the model's selected joints as boundaries.
+    pub(super) skin: Option<Vec<bool>>,
     pub(super) default_selection: Vec<usize>,
+}
+
+impl Hierarchy {
+    pub(super) fn joint(&self, name: &str) -> Option<usize> {
+        self.by_name
+            .get(name)
+            .copied()
+            .filter(|&i| self.skin.as_ref().is_none_or(|skin| skin[i]))
+    }
 }
 
 /// A skin fixes the joint boundary even for a sparse model. Ordinary
@@ -162,23 +204,23 @@ pub(super) struct Nodes {
 }
 
 impl Nodes {
-    fn bind_pose(glb: &gltf::Gltf) -> Result<Self> {
+    fn bind_pose(glb: &gltf::Document) -> Result<Self> {
         let mut parents = vec![None; glb.nodes().len()];
         let mut by_name = BTreeMap::new();
         let mut transforms = Vec::new();
         let mut end = 0_f32;
         for node in glb.nodes() {
             if let Some(name) = node.name() {
-                ensure!(
-                    by_name.insert(name.to_owned(), node.index()).is_none(),
-                    "duplicate animation node name: {name}"
-                );
+                by_name
+                    .insert(name.to_owned(), node.index())
+                    .is_none()
+                    .require_with(|| format!("duplicate animation node name: {name}"))?;
             }
             for child in node.children() {
-                ensure!(
-                    parents[child.index()].replace(node.index()).is_none(),
-                    "animation node has multiple parents"
-                );
+                parents[child.index()]
+                    .replace(node.index())
+                    .is_none()
+                    .require("animation node has multiple parents")?;
             }
             let (translation, rotation, scale) = node.transform().decomposed();
             let bind = Transform {
@@ -189,10 +231,8 @@ impl Nodes {
             bind.validate()?;
             // glTF matrices are required to be decomposable; reject malformed shear
             // instead of letting the reader's decomposition silently discard it.
-            ensure!(
-                bind.represents(node.transform().matrix()),
-                "animation node matrix cannot be represented by glTF TRS"
-            );
+            bind.represents(node.transform().matrix())
+                .require("animation node matrix cannot be represented by glTF TRS")?;
             let mut transform = NodeTrack::new(bind);
             if let Some(extras) = node.extras() {
                 let extras: Value = serde_json::from_str(extras.get())?;
@@ -214,16 +254,27 @@ impl Nodes {
             |_| Ok(()),
             |_, _| {},
         )?;
-        let default_selection = match glb.skins().next() {
+        let skin = glb.skins().next();
+        let default_selection: Vec<_> = match &skin {
             Some(skin) => skin.joints().map(|node| node.index()).collect(),
-            None => glb.nodes().map(|node| node.index()).collect(),
+            None => (0..parents.len()).collect(),
         };
+        let skin = skin.map(|_| {
+            let mut mask = vec![false; parents.len()];
+            for &i in &default_selection {
+                mask[i] = true;
+            }
+            mask
+        });
         let duration_frames = end * FRAME_HZ;
-        ensure!(duration_frames.is_finite(), "invalid animation duration");
+        duration_frames
+            .is_finite()
+            .require("invalid animation duration")?;
         Ok(Self {
             rig: Arc::new(Hierarchy {
                 parents,
                 by_name,
+                skin,
                 default_selection,
             }),
             transforms,
@@ -235,20 +286,13 @@ impl Nodes {
         let mut end = 0_f32;
         for channel in animation.channels() {
             let target = channel.target();
-            requirements!("animated node must use TRS" =>
-                !matches!(
-                    target.node().transform(),
-                    gltf::scene::Transform::Matrix { .. }
-                )
-            );
+            (!matches!(
+                target.node().transform(),
+                gltf::scene::Transform::Matrix { .. }
+            ))
+            .require("animated node must use TRS")?;
             let reader = channel.reader(|buffer| (buffer.index() == 0).then_some(binary));
-            let times: Vec<_> = reader
-                .read_inputs()
-                .context("missing animation input")?
-                .collect();
-            if let Some(&last) = times.last() {
-                end = end.max(last);
-            }
+            let times = reader.read_inputs().context("missing animation input")?;
             let interpolation = match channel.sampler().interpolation() {
                 gltf::animation::Interpolation::Step => Interpolation::Step,
                 gltf::animation::Interpolation::Linear => Interpolation::Linear,
@@ -257,16 +301,13 @@ impl Nodes {
             let node = Arc::make_mut(&mut self.transforms[target.node().index()]);
             macro_rules! keyframes {
                 ($property:ident, $values:expr) => {{
-                    ensure!(
+                    anyhow::ensure!(
                         node.$property.is_none(),
                         concat!("duplicate ", stringify!($property), " channel")
                     );
-                    let curve = Channel {
-                        interpolation,
-                        times,
-                        values: $values.collect(),
-                    };
+                    let curve = keys(interpolation, times, $values);
                     curve.validate(stringify!($property) == "rotation")?;
+                    end = end.max(*curve.times.last().unwrap());
                     node.$property = Some(curve);
                 }};
             }
@@ -280,11 +321,9 @@ impl Nodes {
             }
         }
         self.duration_frames = self.duration_frames.max(end * FRAME_HZ);
-        ensure!(
-            self.duration_frames.is_finite(),
-            "invalid animation duration"
-        );
-        Ok(())
+        self.duration_frames
+            .is_finite()
+            .require("invalid animation duration")
     }
 
     /// Exact model bindings require every named joint. Resolve against the
@@ -294,9 +333,8 @@ impl Nodes {
         names: impl Clone + ExactSizeIterator<Item = &'a String>,
         boundary: Boundary,
     ) -> Result<Motion> {
-        requirements!("model has duplicate joint names" =>
-            names.clone().collect::<BTreeSet<_>>().len() == names.len()
-        );
+        (names.clone().collect::<BTreeSet<_>>().len() == names.len())
+            .require("model has duplicate joint names")?;
         let selected = names
             .map(|name| {
                 self.rig
@@ -316,22 +354,22 @@ impl Nodes {
         selected: impl Clone + ExactSizeIterator<Item = Option<usize>>,
         boundary: Boundary,
     ) -> Result<Motion> {
-        requirements!("too many animation joints" => selected.len() <= usize::from(u16::MAX));
-        let mut stops = vec![false; self.transforms.len()];
-        match boundary {
-            Boundary::Skin => self
-                .rig
-                .default_selection
-                .iter()
-                .for_each(|&i| stops[i] = true),
-            Boundary::Selected => selected.clone().flatten().for_each(|i| stops[i] = true),
-            Boundary::World => {}
-        }
+        (selected.len() <= usize::from(u16::MAX)).require("too many animation joints")?;
+        let mut mask;
+        let stops = match boundary {
+            Boundary::Skin => self.rig.skin.as_deref(),
+            Boundary::Selected => {
+                mask = vec![false; self.transforms.len()];
+                selected.clone().flatten().for_each(|i| mask[i] = true);
+                Some(mask.as_slice())
+            }
+            Boundary::World => None,
+        };
         let mut tracks = Vec::new();
         for (bone, target) in selected.enumerate() {
             let Some(target) = target else { continue };
             // A skin track normally contains only the joint itself.
-            let mut nodes = Vec::with_capacity(1);
+            let mut nodes = smallvec::SmallVec::new();
             let mut animated = boundary == Boundary::World;
             let mut cursor = Some(target);
             while let Some(index) = cursor {
@@ -341,7 +379,8 @@ impl Nodes {
                 if index == target || keyed || node.bind != Transform::default() {
                     nodes.push(node.clone());
                 }
-                cursor = self.rig.parents[index].filter(|&parent| !stops[parent]);
+                cursor = self.rig.parents[index]
+                    .filter(|&parent| stops.is_none_or(|mask| !mask[parent]));
             }
             if animated {
                 nodes.reverse();

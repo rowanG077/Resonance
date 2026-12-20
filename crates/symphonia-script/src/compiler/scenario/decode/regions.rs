@@ -24,7 +24,6 @@ pub(super) struct Regions<'a> {
     boundaries: BTreeSet<usize>,
     stack: Vec<Region>,
     cases: BTreeMap<usize, Case>,
-    incoming: BTreeMap<usize, Vec<usize>>,
     required: BTreeSet<usize>,
     labels: Vec<(usize, Range<usize>)>,
 }
@@ -38,16 +37,9 @@ impl<'a> Regions<'a> {
             .iter()
             .filter_map(|(&offset, label)| label.task.then_some(offset))
             .collect();
-        let mut incoming = BTreeMap::<_, Vec<_>>::new();
-        for i in analysis.instructions.values() {
-            if !analysis.instructions.contains_key(&i.end_pc()) {
+        for i in analysis.instructions() {
+            if analysis.instruction(i.end_pc()).is_none() {
                 boundaries.insert(i.end_offset());
-            }
-            if let Some(target) = i.target() {
-                incoming
-                    .entry(analysis.header.offset(target))
-                    .or_default()
-                    .push(i.offset);
             }
         }
         let mut required = analysis
@@ -59,7 +51,6 @@ impl<'a> Regions<'a> {
         Self {
             analysis,
             boundaries,
-            incoming,
             required,
             stack: Vec::new(),
             cases: BTreeMap::new(),
@@ -96,6 +87,16 @@ impl<'a> Regions<'a> {
         result
     }
 
+    fn incoming(&self, offset: usize) -> impl Iterator<Item = usize> {
+        let analysis = self.analysis;
+        analysis
+            .at_offset(offset)
+            .and_then(|i| analysis.targets.get(&i.pc))
+            .into_iter()
+            .flatten()
+            .map(move |&pc| analysis.header.offset(pc))
+    }
+
     fn fits(&self, start: usize, end: usize) -> bool {
         start < end
             && self.boundaries.range(start + 1..end).next().is_none()
@@ -104,13 +105,12 @@ impl<'a> Regions<'a> {
 
     fn jump(&self, at: usize) -> Option<usize> {
         let i = self.analysis.at_offset(at)?;
-        (i.encoding.mnemonic == "jump").then(|| self.analysis.header.offset(i.operand as u32))
+        (i.encoding == Encoding::Jump).then(|| self.analysis.header.offset(i.operand as u32))
     }
 
     fn predecessor(&self, offset: usize) -> Option<usize> {
         let next = self.analysis.at_offset(offset)?;
-        let (_, previous) = self.analysis.instructions.range(..next.pc).next_back()?;
-        (previous.end_offset() == offset).then_some(previous.offset)
+        Some(self.analysis.code.previous(next.pc)?.offset)
     }
 
     pub fn branch(&mut self, start: usize, target: usize) -> Option<&'static str> {
@@ -157,7 +157,7 @@ impl<'a> Regions<'a> {
         if destination != body
             || self.required.contains(&exit)
             || self.required.contains(&body)
-            || self.incoming.get(&body)?.as_slice() != [at]
+            || !self.incoming(body).eq([at])
         {
             return None;
         }
@@ -173,12 +173,12 @@ impl<'a> Regions<'a> {
         let (first, stop, close) = if looping {
             // A loop folds the jump after its condition into the header. A
             // separate entry there (including retained code) still needs a label.
-            if self.incoming.contains_key(&at) || self.required.contains(&at) {
+            if self.incoming(at).next().is_some() || self.required.contains(&at) {
                 return None;
             }
             let check = self.analysis.at_offset(body)?;
             let back = self.predecessor(end)?;
-            if check.encoding.mnemonic != "branch_false"
+            if check.encoding != Encoding::Branch
                 || self.analysis.header.offset(check.operand as u32) != exit
                 || self.jump(back)? != start
                 || back < check.end_offset()
@@ -201,7 +201,7 @@ impl<'a> Regions<'a> {
         test: Option<usize>,
     ) -> Option<usize> {
         // Any external entry or conditional break needs its explicit label.
-        for &source in self.incoming.get(&exit).into_iter().flatten() {
+        for source in self.incoming(exit) {
             if Some(source) == test {
                 continue;
             }
@@ -236,8 +236,8 @@ impl<'a> Regions<'a> {
             || body > back
             || step >= body
             || self.jump(back)? != step
-            || self.incoming.get(&step)?.as_slice() != [back]
-            || self.incoming.contains_key(&skip)
+            || !self.incoming(step).eq([back])
+            || self.incoming(skip).next().is_some()
             || [at, skip, step].iter().any(|pc| self.required.contains(pc))
         {
             return None;
@@ -247,8 +247,8 @@ impl<'a> Regions<'a> {
         };
         if self.jump(repeat)? != at
             || self.analysis.at_offset(repeat)?.end_offset() != body
-            || self.incoming.get(&at)?.as_slice() != [repeat]
-            || self.incoming.contains_key(&repeat)
+            || !self.incoming(at).eq([repeat])
+            || self.incoming(repeat).next().is_some()
             || self.required.contains(&repeat)
         {
             return None;
@@ -278,7 +278,7 @@ impl<'a> Regions<'a> {
             // edge. They short-circuit, unlike the calculator's eager &&.
             while body < next
                 && fallthrough != Some(body)
-                && !self.incoming.contains_key(&body)
+                && self.incoming(body).next().is_none()
                 && !self.required.contains(&body)
                 && let Some((after, guard, _)) = condition(body, Some(next))
             {
@@ -302,11 +302,7 @@ impl<'a> Regions<'a> {
                 && destination <= end
             {
                 if self.required.contains(&next)
-                    || self
-                        .incoming
-                        .get(&next)?
-                        .iter()
-                        .any(|pc| !(start..body).contains(pc))
+                    || self.incoming(next).any(|pc| !(start..body).contains(&pc))
                 {
                     return None;
                 }

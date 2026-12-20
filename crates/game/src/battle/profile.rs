@@ -12,7 +12,7 @@ pub fn apply(
     profile: &battle_profile::ProfileBody,
     actor: &mut Actor,
 ) -> Result<()> {
-    super::conditions::apply_profile(profile, &mut actor.conditions)?;
+    super::conditions::apply_profile(profile, actor)?;
     actor.species = profile.species;
     if let Some(value) = profile.traits.one_damage_per_hit {
         actor.one_damage_per_hit = value;

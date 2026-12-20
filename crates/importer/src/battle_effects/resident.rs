@@ -1,24 +1,25 @@
 //! Resident effects use the same programs, RGBA atlases and models as GC.
 use super::*;
 use crate::battle_effect_media::effect_model;
+use resonance_content::Required;
 use resonance_content::battle_effect::{
     self, ActorColors, AdmissionColors, Tints,
     document::{COMMON, TECHNIQUES},
 };
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
-    let image = source.executable.as_ref();
-    let atlases = Atlases::read(source, library)?;
-    let package = source.battle()?;
+pub(crate) fn cook(job: Import<'_>) -> Result<()> {
+    let image = job.source.image();
+    let atlases = Atlases::read(job)?;
+    let package = job.source.battle()?;
     let directory = package.nested(6, "missing resident effect models")?;
-    requirements!("resident effect model directory changed" => directory.len() == 13);
+    (directory.len() == 13).require("resident effect model directory changed")?;
     let mut models = BTreeMap::new();
     for index in 0..directory.len() {
         let slot = u8::try_from(index + 1)?;
         let name = directory.name(index, "missing resident effect model")?;
         let owner = format!("battle/effects/common/models/model-{slot}");
-        let (mut scene, mut native, _) = source.model(library, &owner).cook(name, "body")?;
-        super::normalize_model_color(library, &scene, &mut native)?;
+        let (mut scene, mut native, _) = job.model(&owner).cook(name, "body")?;
+        super::normalize_model_color(job.output, &scene, &mut native)?;
         scene.autoplay = false;
         models.insert(slot, effect_model([scene]));
     }
@@ -38,13 +39,12 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             let Declaration::Particle { template, visual } = &mut definition.actors[index] else {
                 bail!("stun actor is not a particle")
             };
-            requirements!("resident stun bird binding changed" =>
-                visual.texture.slot() == Some(0), template.state.palettes[0] == 52
-            );
+            (visual.texture.slot() == Some(0) && template.state.palettes[0] == 52)
+                .require("resident stun bird binding changed")?;
             template.state.palettes[0] = 17;
             // Recycling the inset grayscale cell for the first update flashes
             // white. Start on the same colored frame as the animation.
-            ensure!(template.state.uv == [1, 65, 30, 30], "stun bird UV changed");
+            (template.state.uv == [1, 65, 30, 30]).require("stun bird UV changed")?;
             template.state.uv = [0, 64, 32, 32];
         }
         let owner = format!("battle/effects/{name}");
@@ -76,7 +76,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             models: models.clone(),
         });
         super::bind_scene_opacity(&mut definition)?;
-        library.save(document, &definition)?;
+        job.output.save(document, &definition)?;
         eprintln!(
             "  Resident {name} effects: {} programs, {} templates, {images} images",
             definition.programs.len(),
@@ -85,13 +85,12 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     }
     let tints = feedback_tints(image)?;
     let common = package.data(2, "missing common effect bank")?;
-    requirements!("contact feedback selects an absent common program" =>
-        tints
-            .contact_effects
-            .iter()
-            .all(|&member| member < common[4])
-    );
-    library.save(battle_effect::TINTS_PATH, &tints)?;
+    tints
+        .contact_effects
+        .iter()
+        .all(|&member| member < common[4])
+        .require("contact feedback selects an absent common program")?;
+    job.output.save(battle_effect::TINTS_PATH, &tints)?;
     Ok(())
 }
 
@@ -120,9 +119,8 @@ fn feedback_tints(image: &PeImage) -> Result<Tints> {
     }
 
     let effects = code.word(0x465647, &[0x8a, 0x82])?;
-    requirements!("contact feedback callbacks select different tables" =>
-        effects == code.word(0x465748, &[0x8a, 0x80])?
-    );
+    (effects == code.word(0x465748, &[0x8a, 0x80])?)
+        .require("contact feedback callbacks select different tables")?;
     let flashes = code.word(0x4657ff, &[0x8b, 0x04, 0x95])?;
     // Technique admission writes only RGB to the actor. Keep the unused
     // alpha channel opaque in the editable document.
@@ -153,29 +151,23 @@ fn feedback_tints(image: &PeImage) -> Result<Tints> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authoring::{read_document, read_json};
 
     resonance_content::scenarios! {
         "requires RESONANCE_TEST_STEAM pointing to an installed Steam copy";
-        setup {}
+        setup { let source = crate::tests::english_source()?; }
         martial_effect_members_match_steam_callbacks {
-            use crate::battle_martial::Binding;
             use resonance_content::battle_martial::Seal;
             use symphonia_constants::TechniqueEffect;
 
-            let source = crate::tests::english_source()?;
-            let package = source.battle()?;
-            let bank = package
-                .member(3)?
-                .context("missing technique effect bank")?;
+            let bank = source.battle()?.data(3, "missing technique effect bank")?;
             let definition = decode(bank, &[], &[])?;
             // The GameCube indices also resolve to valid programs. Check the
             // selector pushed by each Steam callback on both sides of the shift.
-            let image = source.executable.as_ref();
-            let martial = crate::battle_martial::read(source)?;
+            let image = source.image();
+            let martial = source.martial()?;
             let seal = |member| {
                 martial
-                    .variant(Binding::enemy(member))?
+                    .enemy(member)?.0
                     .callbacks
                     .seal
                     .context("missing seal")
@@ -206,19 +198,16 @@ mod tests {
                     0x68 => image.word(address + 1)?,
                     _ => anyhow::bail!("missing effect selector at {address:#x}"),
                 };
-                assert_eq!(u32::from(effect), member, "{effect:?}");
-                assert!(
-                    !definition.programs[member as usize].is_empty(),
-                    "{effect:?}"
+                observe!(format_args!("selector {address:#x}");
+                    u32::from(effect) => member; !definition.programs[member as usize].is_empty();
                 );
             }
         }
 
         lightning_tiger_keeps_the_color_only_flare_and_masked_arc {
-            let source = crate::tests::english_source()?;
             let output = tempfile::tempdir()?;
-            cook(source, output.path())?;
-            let bank: Definition = read_json(output.path(), TECHNIQUES)?;
+            cook(source.stage(output.path()))?;
+            let bank: Definition = output.path().load(TECHNIQUES)?;
             let artwork = bank.art.as_ref().context("missing technique artwork")?;
             for (name, opaque) in [("additive-ring-7", true), ("additive-ring-11", false)] {
                 let index = bank
@@ -228,17 +217,14 @@ mod tests {
                     .context("missing sword arc")?;
                 let particle = &bank.actors[index];
                 let binding = &particle.particle_visual()?.texture;
-                let texture =
-                    &artwork.textures[&binding.slot().context("missing arc texture slot")?][0];
+                let slot = binding.slot().context("missing arc texture slot")?;
+                let texture = &artwork.textures[&slot][0];
                 let image = texture.palette_image(
                     binding.palette_set(),
                     particle.template()?.state.palettes[0],
                 )?;
                 let page = crate::media::read(output.path(), &texture.images[image].path)?;
-                let levels = resonance_formats::texture::ktx2(&read_document(
-                    output.path(),
-                    page.source.as_str(),
-                )?)?;
+                let levels = resonance_formats::texture::ktx2(&output.path().bytes(page.source.as_str())?)?;
                 let p = &levels[0];
                 let rgba = resonance_formats::texture::rgba_region(
                     [p.width, p.height],

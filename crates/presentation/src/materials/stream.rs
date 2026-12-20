@@ -3,7 +3,7 @@
 use super::record_buffer::{FrameWrites, RecordBuffer, RecordStats};
 use super::world::WorldUniform;
 use super::*;
-use bevy::platform::collections::{HashMap, HashSet};
+use bevy::platform::collections::HashMap;
 use bevy::render::{
     Extract, ExtractSchedule, Render, RenderApp,
     render_resource::Buffer,
@@ -18,11 +18,9 @@ const MAX_UPLOAD_GAP: usize = 65_536;
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct SurfacePublication;
 
-/// Image leases stay with the asset. A published entry carries the exact
-/// draw material and the most recent uniform, even while the draw is hidden.
+/// Assets own the only CPU material. Unseen edits leave the GPU row alone
+/// until a camera submits that material.
 struct Entry {
-    state: SurfaceUniform,
-    material: crate::native::Material,
     row: Option<u32>,
     dirty: bool,
 }
@@ -42,6 +40,7 @@ impl Records {
     pub(crate) fn native(
         &mut self,
         id: AssetId<TitleSurface>,
+        surface: &TitleSurface,
     ) -> Option<(u32, crate::native::Material)> {
         let entry = self.entries.get_mut(&id)?;
         let row = entry.row?;
@@ -50,15 +49,14 @@ impl Records {
                 .pending
                 .get_mut()
                 .unwrap()
-                .insert(row, entry.state.clone());
+                .insert(row, surface.into());
             entry.dirty = false;
         }
-        Some((row, entry.material))
+        Some((row, surface.into()))
     }
 }
 pub(super) fn install(app: &mut App) {
-    app.init_resource::<super::GeometryMesh>()
-        .init_resource::<Records>()
+    app.init_resource::<Records>()
         .add_systems(Startup, initialize)
         .add_systems(PreUpdate, reclaim)
         // CPU mutations have emitted their source asset events. Publish
@@ -95,15 +93,19 @@ fn publish(
     mut events: MessageReader<AssetEvent<TitleSurface>>,
     sources: Res<Assets<TitleSurface>>,
     mut records: ResMut<Records>,
-    mut changed: Local<HashSet<AssetId<TitleSurface>>>,
 ) {
     for event in events.read() {
         match *event {
             AssetEvent::Added { id } | AssetEvent::Modified { id } => {
-                changed.insert(id);
+                if let Some(entry) = records.entries.get_mut(&id) {
+                    entry.dirty = true;
+                } else if let Some(surface) = sources.get(id) {
+                    // Initial admission uploads even hidden rows for startup.
+                    let row = records.storage.allocate(surface.into());
+                    records.entries.insert(id, Entry { row, dirty: false });
+                }
             }
             AssetEvent::Unused { id } | AssetEvent::Removed { id } => {
-                changed.remove(&id);
                 if let Some(entry) = records.entries.remove(&id)
                     && let Some(row) = entry.row
                 {
@@ -113,35 +115,11 @@ fn publish(
             _ => {}
         }
     }
-    for id in changed.drain() {
-        let Some(source) = sources.get(id) else {
-            continue;
-        };
-        let state = SurfaceUniform::from(source);
-        let material = source.into();
-        if let Some(entry) = records.entries.get_mut(&id) {
-            if entry.state != state {
-                entry.dirty = entry.row.is_some();
-                entry.state = state;
-            }
-            entry.material = material;
-            continue;
-        }
-        let row = records.storage.allocate(state.clone());
-        records.entries.insert(
-            id,
-            Entry {
-                state,
-                material,
-                row,
-                dirty: false,
-            },
-        );
-    }
 }
 fn extract(source: Extract<Res<Records>>, mut frame: ResMut<Frame>) {
-    frame.title.extract(&source.storage);
-    frame.world.extract(&source.world);
+    frame.title.extract(&source.storage, MAX_UPLOAD_GAP);
+    // Keep a single span for changed world rows.
+    frame.world.extract(&source.world, usize::MAX);
 }
 
 fn upload(
@@ -150,9 +128,8 @@ fn upload(
     mut uploads: ResMut<crate::renderer::Uploads>,
     mut stats: ResMut<RecordStats>,
 ) {
-    *stats = frame.title.upload(&queue, &mut uploads, MAX_UPLOAD_GAP);
-    // Retain a single upload spanning all changed world rows.
-    frame.world.upload(&queue, &mut uploads, usize::MAX);
+    *stats = frame.title.upload(&queue, &mut uploads);
+    frame.world.upload(&queue, &mut uploads);
 }
 
 #[cfg(test)]
@@ -171,7 +148,7 @@ mod tests {
         // Exercise the storage path without a GPU.
         let mut records = world.edit_resource::<Records>();
         for _ in 0..=row {
-            records.storage.rows.allocate();
+            records.storage.reserve();
         }
         records.entries.get_mut(&id).unwrap().row = Some(row);
         (world, id)
@@ -191,13 +168,18 @@ mod tests {
             let records = world.read_resource::<Records>();
             assert!(records.storage.pending.lock().unwrap().is_empty());
         }
+        let source = world
+            .read_resource::<Assets<TitleSurface>>()
+            .get(id)
+            .unwrap()
+            .clone();
         let mut records = world.edit_resource::<Records>();
         let expected = TitleSurface {
             tint: Vec4::splat(0.5),
             ..default()
         };
         resonance_content::observe! { "first visible material";
-            records.native(id).unwrap().0 => 7;
+            records.native(id,&source).unwrap().0 => 7;
             records.storage.pending.get_mut().unwrap().remove(&7) => Some(SurfaceUniform::from(&expected));
             !records.entries[&id].dirty;
         }
@@ -216,7 +198,7 @@ mod tests {
         world.run_once(publish);
         let mut records = world.edit_resource::<Records>();
         assert!(records.entries.is_empty());
-        assert_eq!(records.storage.rows.allocate(), 2);
-        assert_eq!(records.storage.rows.allocate(), 3);
+        assert_eq!(records.storage.reserve(), 2);
+        assert_eq!(records.storage.reserve(), 3);
     }
 }

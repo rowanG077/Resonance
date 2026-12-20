@@ -4,6 +4,7 @@ use crate::text::decode;
 use resonance_content::{
     characters::CharacterBound,
     ex_skills::{self, Character, Combination, Skill},
+    menu::Caption,
     menu_data::{ExActivation, ExCaption, ExStat, ExStatBonus, ExTendency},
     overworld::PartyCharacter,
 };
@@ -74,15 +75,16 @@ fn definitions(
     let definitions = menu.image.rows::<20>(0x8e1208, 166)?;
     let text = |id| caption(menu, 0x8cb8a4, id);
 
-    requirements!("empty EX slot contributes technique drift" => half(&definitions[0], 16)? == 0);
+    (half(&definitions[0], 16)? == 0).require("empty EX slot contributes technique drift")?;
     let mut skills = BTreeMap::new();
     for (id, key) in bindings.iter() {
         let row = lookup!(definitions[id as usize] => "EX skill outside native definitions")?;
-        requirements!("unsupported EX definition {id}" => id > 0, word(row, 0)? == id);
+        (id > 0 && word(row, 0)? == id)
+            .require_with(|| format!("unsupported EX definition {id}"))?;
         let mut bonuses = Vec::new();
         for &[selector, percent] in row[12..16].as_chunks::<2>().0 {
             if [selector, percent] != [0, 0] {
-                ensure!(percent > 0, "zero EX stat bonus for {id}");
+                (percent > 0).require_with(|| format!("zero EX stat bonus for {id}"))?;
                 bonuses.push(ExStatBonus {
                     stat: stat(selector)?,
                     percent,
@@ -107,10 +109,10 @@ fn definitions(
                 .ok()
                 .into_iter()
                 .collect(),
-            text: serde_json::to_value(ExCaption {
+            text: Caption::Ready(ExCaption {
                 name: text(word(row, 4)?)?,
                 description: decode(&text(word(row, 8)?)?, 9)?,
-            })?,
+            }),
             stat_bonuses: bonuses,
             save_point_tp_cost: (id == u32::from(save_point)).then_some(1),
             tendency,
@@ -139,23 +141,21 @@ pub(crate) fn cook(library: &Path, menu: &Menu<'_>) -> Result<NativeSkills> {
     for (index, (choice, recipe)) in choices.iter().zip(recipes).enumerate() {
         let character = PartyCharacter::try_from(index as u8 + 1)?;
         let owner = crate::characters::source_key(character as u32)?;
-        ensure!(word(recipe, 0)? == 24, "invalid compound EX skill count");
+        (word(recipe, 0)? == 24).require("invalid compound EX skill count")?;
         let allowed: BTreeSet<_> = choice.iter().copied().collect();
-        requirements! {
-            "duplicate EX choice for {character:?}" => allowed.len() == 16;
-            "save-point TP skill does not match its caster" =>
-                allowed.iter().any(|&id| u16::from(id) == save_point)
-                    == (character == PartyCharacter::Raine);
-        }
+        (allowed.len() == 16).require_with(|| format!("duplicate EX choice for {character:?}"))?;
+        (allowed.iter().any(|&id| u16::from(id) == save_point)
+            == (character == PartyCharacter::Raine))
+            .require("save-point TP skill does not match its caster")?;
         let mut levels = BTreeMap::new();
         for (level, row) in choice.as_chunks::<4>().0.iter().enumerate() {
             let names = read_rows(row, |&id| {
                 referenced.insert(u32::from(id));
                 let key = bindings.target(u32::from(id))?;
-                ensure!(
-                    skills[key].tendency.is_some(),
-                    "EX choice {id} has no tendency"
-                );
+                skills[key]
+                    .tendency
+                    .is_some()
+                    .require_with(|| format!("EX choice {id} has no tendency"))?;
                 Ok(key.clone())
             })?;
             levels.insert(level as u8 + 1, names.try_into().unwrap());
@@ -164,11 +164,15 @@ pub(crate) fn cook(library: &Path, menu: &Menu<'_>) -> Result<NativeSkills> {
         let mut distinct = BTreeSet::new();
         for row in recipe[4..].as_chunks::<8>().0 {
             let id = u32::from(half(row, 0)?);
-            ensure!(distinct.insert(id), "duplicate compound EX skill {id}");
+            distinct
+                .insert(id)
+                .require_with(|| format!("duplicate compound EX skill {id}"))?;
             referenced.insert(id);
             let key = bindings.target(id)?;
             let count = usize::from(half(row, 2)?);
-            ensure!((2..=4).contains(&count), "invalid compound EX requirements");
+            (2..=4)
+                .contains(&count)
+                .require("invalid compound EX requirements")?;
             native!(selected = &row[4..4 + count] =>
                 selected.iter().all(|id| allowed.contains(id))
                     && selected.iter().collect::<BTreeSet<_>>().len() == count,
@@ -177,10 +181,10 @@ pub(crate) fn cook(library: &Path, menu: &Menu<'_>) -> Result<NativeSkills> {
                 bindings.target(u32::from(id)).cloned()
             })?;
             let skill = lookup!(mut skills[key] => "missing named compound EX skill")?;
-            ensure!(
-                skill.tendency.is_none(),
-                "compound EX skill {id} has a tendency"
-            );
+            skill
+                .tendency
+                .is_none()
+                .require_with(|| format!("compound EX skill {id} has a tendency"))?;
             if let Some(existing) = skill
                 .combinations
                 .iter_mut()
@@ -202,11 +206,10 @@ pub(crate) fn cook(library: &Path, menu: &Menu<'_>) -> Result<NativeSkills> {
         native_compounds.insert(owner, NativeBindings::new(entries)?);
         characters.insert(character, Character { levels, compounds });
     }
-    requirements!("EX names do not cover source skills" =>
-        referenced == bindings.iter().map(|(id, _)| id).collect()
-    );
+    (referenced == bindings.iter().map(|(id, _)| id).collect())
+        .require("EX names do not cover source skills")?;
 
-    output::family(library, skills)?;
+    library.family(skills)?;
     library.save("bindings/ex-skills.jsonc", &bindings)?;
     library.save(Skill::BINDINGS, &native_compounds)?;
     library.save(ex_skills::PATH, &configuration(menu)?)?;

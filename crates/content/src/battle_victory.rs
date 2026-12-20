@@ -1,7 +1,6 @@
 //! Victory motion packages and regional group-voice descriptors.
 //! Selection and native playback are owned by the game and battle runtimes.
-use anyhow::{Result, ensure};
-use serde::Serialize;
+use crate::prelude::*;
 
 pub mod document;
 
@@ -18,14 +17,12 @@ pub struct Lineups {
 
 impl Lineups {
     pub fn validate(&self) -> Result<()> {
-        requirements!("invalid victory lineup position" =>
-            [&self.two, &self.three, &self.four]
-                .into_iter()
-                .flatten()
-                .flatten()
-                .all(|v| v.is_finite())
-        );
-        Ok(())
+        [&self.two, &self.three, &self.four]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .all(|v| v.is_finite())
+            .require("invalid victory lineup position")
     }
 }
 
@@ -35,6 +32,12 @@ pub struct Performances {
     pub ordinary: Vec<Ordinary>,
     #[serde(default)]
     pub groups: Vec<Group>,
+}
+
+impl Performances {
+    pub fn group_voices(&self) -> impl Iterator<Item = &crate::sound::Key> {
+        self.groups.iter().filter_map(|group| group.voice.as_ref())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, symphonia_script::AssetSchema)]
@@ -161,18 +164,14 @@ impl SelectionRule {
 
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::Encounter { formations, .. } => ensure!(
-                !formations.is_empty()
-                    && formations
-                        .iter()
-                        .enumerate()
-                        .all(|(index, id)| !formations[..index].contains(id)),
-                "invalid victory encounter restrictions"
-            ),
-            Self::Ordinary { gate, .. } => ensure!(
-                gate.mask != 0 && gate.accepted & !gate.mask == 0,
-                "invalid victory random gate"
-            ),
+            Self::Encounter { formations, .. } => (!formations.is_empty()
+                && formations
+                    .iter()
+                    .enumerate()
+                    .all(|(index, id)| !formations[..index].contains(id)))
+            .require("invalid victory encounter restrictions")?,
+            Self::Ordinary { gate, .. } => (gate.mask != 0 && gate.accepted & !gate.mask == 0)
+                .require("invalid victory random gate")?,
         }
         Ok(())
     }
@@ -266,22 +265,23 @@ pub enum Condition {
 impl<Voice> Group<Voice> {
     pub fn validate(&self) -> Result<()> {
         self.selection.validate()?;
-        requirements! {
-            "invalid victory history group" =>
-                self.requirements.seen.iter().all(|id| (1..64).contains(id));
-            "invalid victory group identity or participant count" =>
-                (1..64).contains(&self.id), (1..=4).contains(&self.participants.len());
-            "invalid victory group participants" =>
-                self.participants
-                    .iter()
-                    .enumerate()
-                    .all(|(index, id)| { !self.participants[..index].contains(id) }),
-                self.participants.contains(&self.character);
-            "victory selection leader is not a participant" =>
-                self.required_leader
-                    .as_ref()
-                    .is_none_or(|id| self.participants.contains(id));
-        }
-        Ok(())
+        self.requirements
+            .seen
+            .iter()
+            .all(|id| (1..64).contains(id))
+            .require("invalid victory history group")?;
+        ((1..64).contains(&self.id) && (1..=4).contains(&self.participants.len()))
+            .require("invalid victory group identity or participant count")?;
+        (self
+            .participants
+            .iter()
+            .enumerate()
+            .all(|(index, id)| !self.participants[..index].contains(id))
+            && self.participants.contains(&self.character))
+        .require("invalid victory group participants")?;
+        self.required_leader
+            .as_ref()
+            .is_none_or(|id| self.participants.contains(id))
+            .require("victory selection leader is not a participant")
     }
 }

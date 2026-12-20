@@ -50,7 +50,12 @@ impl Blocks {
     pub fn settle(&mut self, world: &mut GameWorld, mesh: &WalkMesh) {
         // A push can move other blocks through the room script. Check support
         // between cells so a linked block crossing a pit finishes the same step.
-        if self.grip.as_ref().is_none_or(|g| g.remaining == 0) {
+        if self.grip.as_ref().is_none_or(|g| g.remaining == 0)
+            && world
+                .actors
+                .values()
+                .any(|a| a.pushable && a.motion.is_none())
+        {
             mesh.with_world_actors(world).settle_scenery(world);
         }
     }
@@ -249,7 +254,7 @@ mod tests {
     }
     fn room_with_model_source(own: bool) -> FieldSession {
         let mut resources = ResourceLibrary::default();
-        let model = resources.models.entry(0).or_default();
+        let model = std::sync::Arc::make_mut(resources.models.entry(0).or_default());
         model.key = Some(
             resonance_content::field::document::ModelKey::new("models/field/room-player").unwrap(),
         );
@@ -260,7 +265,7 @@ mod tests {
         ] {
             let slot = role as u16;
             crate::test_model::service(&mut resources, 0, role, BANK, slot, 60);
-            let model = resources.models.get_mut(&0).unwrap();
+            let model = std::sync::Arc::make_mut(resources.models.get_mut(&0).unwrap());
             model.clips.insert(slot + 100, 60);
             if own {
                 model
@@ -291,36 +296,15 @@ mod tests {
     fn floor(edge: f32) -> WalkMesh {
         WalkMesh::new(&[flat_floor(0, [-1000., 1000.], [-1000., edge], 0.)]).unwrap()
     }
-    // A block update samples input, applies the grip, then runs the room event.
-    // Settling is explicit because several cases interrupt a cell mid-move.
     impl FieldSession {
         #[track_caller]
-        fn block_step(&mut self, input: FieldInput) -> Result<()> {
-            self.events
-                .world
-                .input
-                .sample(input.held_buttons, input.pressed_buttons);
-            self.blocks
-                .step(&mut self.live.events, &self.walkmesh, input)?;
-            self.events.step()
-        }
-
-        #[track_caller]
         fn grab(&mut self) {
-            self.block_step(press(Button::Accept)).unwrap();
+            self.send(press(Button::Accept));
         }
 
         #[track_caller]
         fn hold_cell(&mut self, direction: [f32; 2]) {
-            timeline! { MOVE_UPDATES, self.block_step(held(direction)); }
-        }
-
-        #[track_caller]
-        fn move_over_pit(&mut self, ticks: u8, direction: [f32; 2]) {
-            for _ in 0..ticks {
-                self.settle();
-                self.block_step(held(direction)).unwrap();
-            }
+            self.advance(usize::from(MOVE_UPDATES), held(direction));
         }
 
         #[track_caller]
@@ -379,10 +363,10 @@ mod tests {
             assert_eq!(room.actor(3).position, room.actor(1).position);
             let start = room.actor(1).position;
             timeline! {
-                MOVE_UPDATES, room.block_step(held(direction)),
+                MOVE_UPDATES, room.step(held(direction)),
                     each [room.actor(3).position => room.actor(1).position]
                     => [room.actor(1).position != start];
-                1, room.block_step(FieldInput::default()) => [
+                1, room.idle() => [
                     room.events.world.grabbed_block => None,
                     room.actor(3).position => room.actor(1).position,
                 ];
@@ -424,7 +408,7 @@ mod tests {
             room.hold_cell(PUSH);
             assert_eq!(room.actor(2).position, [0., -150., 0.]);
             room.actor_mut(2).pushable = false;
-            room.block_step(held([0.; 2])).unwrap();
+            room.send(held([0.; 2]));
             assert_eq!(room.events.world.grabbed_block, None);
             assert!(room.events.player_has_control());
         }
@@ -446,10 +430,10 @@ mod tests {
         let mut room = room();
         room.grab();
         assert_eq!(room.actor(1).position, [0., 125., 0.]);
-        room.block_step(held(PUSH)).unwrap();
+        room.send(held(PUSH));
         let started = room.animation(1).start_tick;
         timeline! {
-            49, room.block_step(FieldInput::default()) => [
+            49, room.idle() => [
                 room.actor(2).position => [0., -150., 0.],
                 room.actor(1).position => [0., -25., 0.],
                 room.events.world.grabbed_block => Some(2),
@@ -457,7 +441,7 @@ mod tests {
                 room.animation(1).start_tick => started,
                 !room.events.player_has_control(),
             ];
-            1, room.block_step(FieldInput::default()) => [
+            1, room.idle() => [
                 room.events.world.grabbed_block => None,
                 room.events.player_has_control(),
             ];
@@ -546,7 +530,7 @@ mod tests {
                 assert_eq!(room.actor(2).position[1], -CELL);
                 room.events.world.actors.remove(&4);
             }
-            room.move_over_pit(MOVE_UPDATES, PUSH);
+            room.hold_cell(PUSH);
             room.settle();
             assert_eq!(room.actor(2).position[1], -CELL * cell as f32);
         }
@@ -561,7 +545,7 @@ mod tests {
                 let layers = [(CollisionQuery::Block as u32, 0.), ((1 << 19) | (1 << 22), CELL)];
                 room.walkmesh = WalkMesh::new(&layers.map(|(kind, z)| slab(kind, z)))?;
                 room.push([0., -CELL, CELL]);
-                room.move_over_pit(20, PUSH);
+                room.advance(20, held(PUSH));
             } => [room.actor(2).position => [0., -CELL, 0.], room.events.player_has_control()];
         }
 
@@ -652,17 +636,20 @@ mod tests {
         let z = room.walkmesh.height([-1190., -1375., -800.], 10.).unwrap();
         let block = room.actor_mut(2);
         block.position = [-1190., -1375., z];
+        // Scenery uses block support, without the walking floor correction.
+        block.grounded = false;
         block.model_collision = Some(collision.clone());
         let player = room.actor_mut(1);
         player.position = [-1065., -1375., z];
         player.face(270.);
         // The west pit is filled at this progression checkpoint.
         let mut filled = Actor::new(block_model, [-1340., -1375., -949.]);
+        filled.grounded = false;
         filled.model_collision = Some(collision);
         room.events.world.insert_actor(5001, filled);
         room.grab();
         assert_eq!(room.events.world.grabbed_block, Some(2));
-        room.move_over_pit(50, [-1., 0.]);
+        room.hold_cell([-1., 0.]);
         assert_eq!(room.actor(2).position[..2], [-1340., -1375.]);
         for _ in 0..60 {
             room.settle();
@@ -681,7 +668,7 @@ mod tests {
         for replace in [false, true] {
             let mut room = room();
             room.grab();
-            room.block_step(held([0.; 2])).unwrap();
+            room.send(held([0.; 2]));
             assert_eq!(room.animation(1).slot, HOLD_CLIP);
             if replace {
                 let replacement = room.actor(2).clone();
@@ -689,7 +676,7 @@ mod tests {
             } else {
                 room.events.world.mapped_input_disabled = true;
             }
-            room.block_step(held(PUSH)).unwrap();
+            room.send(held(PUSH));
             assert_eq!(room.events.world.grabbed_block, None);
             assert!(!room.blocks.active());
             assert_eq!(room.world().input_enabled, replace);
@@ -700,7 +687,7 @@ mod tests {
     fn room_hit_interrupts_a_moving_grip_and_preserves_script_recovery() {
         let mut room = room();
         room.grab();
-        room.block_step(held(PUSH)).unwrap();
+        room.send(held(PUSH));
         let block_position = room.actor(2).position;
         room.events.world.mapped_input_disabled = true;
         room.events.world.input_enabled = false;
@@ -713,7 +700,7 @@ mod tests {
             speed: 12.,
         });
         let retreat = player.position;
-        room.block_step(held(PUSH)).unwrap();
+        room.send(held(PUSH));
         assert!(!room.blocks.active());
         assert_eq!(room.events.world.grabbed_block, None);
         assert!(!room.world().input_enabled);

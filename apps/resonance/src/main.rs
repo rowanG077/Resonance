@@ -1,23 +1,21 @@
-use clap::{ArgGroup, Parser};
+#[cfg(feature = "player")]
+use clap::ArgGroup;
+use clap::Parser;
+#[cfg(feature = "player")]
 use resonance_presentation::{
     self as presentation, CaptureAt, PerformanceOptions, RunOptions, SaveOptions,
 };
 use std::path::PathBuf;
 
 mod assets;
+#[cfg(feature = "player")]
 mod crash_dumps;
+#[cfg(feature = "player")]
 mod logging;
 
 #[derive(Parser)]
 #[command(version, about = "Resonance — Tales of Symphonia reimplementation")]
-#[command(group(ArgGroup::new("checkpoint")
-    .args(["tick", "movie_frame", "boot_frame", "load", "test_overworld"])))]
-#[command(group(ArgGroup::new("recording")
-    .args(["record_music", "record_playthrough"])
-    .conflicts_with_all(["checkpoint", "capture"])))]
-#[command(group(ArgGroup::new("inspection")
-    .args(["check_mods", "preview_effect", "preview_skit"])
-    .conflicts_with_all(["checkpoint", "recording"])))]
+#[cfg_attr(not(feature = "player"), command(arg_required_else_help = true))]
 struct Args {
     #[command(subcommand)]
     command: Option<assets::Command>,
@@ -38,6 +36,22 @@ struct Args {
     /// With --check-mods, try every installed text and voice language combination.
     #[arg(long, requires = "check_mods")]
     all_languages: bool,
+    #[cfg(feature = "player")]
+    #[command(flatten)]
+    player: Player,
+}
+
+#[cfg(feature = "player")]
+#[derive(clap::Args)]
+#[command(group(ArgGroup::new("checkpoint")
+    .args(["tick", "movie_frame", "boot_frame", "load", "test_overworld"])))]
+#[command(group(ArgGroup::new("recording")
+    .args(["record_music", "record_playthrough"])
+    .conflicts_with_all(["checkpoint", "capture"])))]
+#[command(group(ArgGroup::new("inspection")
+    .args(["check_mods", "preview_effect", "preview_skit"])
+    .conflicts_with_all(["checkpoint", "recording"])))]
+struct Player {
     /// Loop a named battle effect. R reloads, Space pauses, arrows step.
     #[arg(long, value_name = "BANK#PROGRAM")]
     preview_effect: Option<String>,
@@ -116,7 +130,8 @@ struct Args {
     perf_dump: Option<PathBuf>,
 }
 
-impl Args {
+#[cfg(feature = "player")]
+impl Player {
     fn capture_target(&self) -> Option<CaptureAt> {
         self.tick
             .map(CaptureAt::TitleTick)
@@ -135,6 +150,7 @@ fn main() -> anyhow::Result<()> {
     if std::env::var_os("RUST_LIB_BACKTRACE").is_none() {
         unsafe { std::env::set_var("RUST_LIB_BACKTRACE", "1") };
     }
+    #[cfg(feature = "player")]
     if crash_dumps::command()? {
         return Ok(());
     }
@@ -142,13 +158,21 @@ fn main() -> anyhow::Result<()> {
     if args.run_asset_command()? {
         return Ok(());
     }
+    #[cfg(not(feature = "player"))]
+    anyhow::bail!("choose an asset or mod command or build with the player feature");
+    #[cfg(feature = "player")]
+    launch(args)
+}
+
+#[cfg(feature = "player")]
+fn launch(args: Args) -> anyhow::Result<()> {
     let reports = logging::init();
-    let _dumps = if args.no_crash_dumps {
+    let _dumps = if args.player.no_crash_dumps {
         None
     } else {
         crash_dumps::install(&reports)
     };
-    let result = run(args);
+    let result = run(args.player, args.assets, args.mods);
     if let Err(error) = &result {
         bevy::log::error!("{error:#}");
         reports.error(error);
@@ -158,7 +182,8 @@ fn main() -> anyhow::Result<()> {
     result
 }
 
-fn run(mut args: Args) -> anyhow::Result<()> {
+#[cfg(feature = "player")]
+fn run(mut args: Player, assets: PathBuf, mods: Vec<PathBuf>) -> anyhow::Result<()> {
     // Background page collapse can stall both the game and render threads on the memory-map lock.
     #[cfg(target_os = "linux")]
     {
@@ -172,23 +197,23 @@ fn run(mut args: Args) -> anyhow::Result<()> {
     }
 
     bevy::log::info!(
-        assets = ?args.assets, mods = ?args.mods,
+        assets = ?assets, mods = ?mods,
         load = ?args.load, saves = ?args.save_directory, resolution = ?args.resolution,
         silent = args.silent, paranoid = args.paranoid, capture = ?args.capture,
         "Launch options"
     );
     if let Some(key) = args.preview_effect {
-        return presentation::preview_effect(args.assets, args.mods, key);
+        return presentation::preview_effect(assets, mods, key);
     }
     if let Some(key) = args.preview_skit {
-        return presentation::preview_skit(args.assets, args.mods, key, args.silent);
+        return presentation::preview_skit(assets, mods, key, args.silent);
     }
     // Keep the fixture and default save slots alive for this run only. The
     // ordinary checkpoint loader then owns rendering, audio and flight input.
     let _playground = if args.test_overworld {
         let directory = tempfile::tempdir()?;
         let checkpoint = directory.path().join("rheairds.json");
-        presentation::prepare_overworld_test_fixture(&args.assets, &args.mods, &checkpoint)?;
+        presentation::prepare_overworld_test_fixture(&assets, &mods, &checkpoint)?;
         args.load = Some(checkpoint);
         args.save_directory
             .get_or_insert_with(|| directory.path().join("saves"));
@@ -198,8 +223,8 @@ fn run(mut args: Args) -> anyhow::Result<()> {
     };
     if let Some(output) = &args.record_music {
         return presentation::record_title_music(
-            &args.assets,
-            &args.mods,
+            &assets,
+            &mods,
             output,
             args.audio_frames,
             !args.skip_intro,
@@ -213,8 +238,8 @@ fn run(mut args: Args) -> anyhow::Result<()> {
                 directory: args.save_directory,
                 load: args.load,
             },
-            assets: args.assets,
-            mods: args.mods,
+            assets,
+            mods,
             capture_at,
             presentation_start: args.presentation_start,
             replay: args.replay,
@@ -237,7 +262,7 @@ fn run(mut args: Args) -> anyhow::Result<()> {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "player"))]
 mod tests {
     use super::*;
     use std::{
@@ -290,7 +315,7 @@ mod tests {
     }
     fn check_capture(args: &Args) {
         assert!(matches!(
-            args.capture_target(),
+            args.player.capture_target(),
             Some(CaptureAt::LoadedScene)
         ));
     }
@@ -313,12 +338,12 @@ mod tests {
     #[test]
     fn loaded_save_capture_uses_the_scene_runner_but_play_does_not() {
         check_capture(&parse("--load save.json --capture field.png"));
-        assert!(parse("--load save.json").capture_target().is_none());
+        assert!(parse("--load save.json").player.capture_target().is_none());
     }
 
     #[test]
     fn diagnostics_are_tolerant_unless_paranoid_is_requested() {
-        assert!(!parse("").paranoid);
-        assert!(parse("--paranoid").paranoid);
+        assert!(!parse("").player.paranoid);
+        assert!(parse("--paranoid").player.paranoid);
     }
 }

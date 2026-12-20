@@ -28,11 +28,7 @@ fn change_equipment(
         usize,
     ) -> anyhow::Result<bool>,
 ) -> Reply {
-    let data = host
-        .resources
-        .session_data
-        .as_deref()
-        .ok_or("item definitions missing")?;
+    let data = host.resources.session().ok_or("item definitions missing")?;
     let character = host.character(character)?;
     let party = host.party_mut()?;
     let member = party.member_index(&character)?;
@@ -47,18 +43,14 @@ fn change_equipment(
 fn title_args(host: &NativeHost<'_>, title: &NativeValue) -> Result<[NativeValue; 2], String> {
     let key = host.key::<resonance_content::titles::Entry>(title)?;
     let owner = &host.resources.entry(&key)?.character;
-    Ok([ResourceLibrary::asset(owner), title.clone()])
+    Ok([owner.script_value(), title.clone()])
 }
 
 fn item_limit(host: &NativeHost<'_>, key: &items::Key) -> Result<u8, String> {
-    let data = host
-        .resources
-        .session_data
-        .as_deref()
-        .ok_or("item definitions missing")?;
+    let data = host.resources.session().ok_or("item definitions missing")?;
     Ok(host
         .active_party()?
-        .item_limit(data.rules.items.get(key).ok_or("unknown item")?))
+        .item_limit(data.rules.items.get(key).map_err(|_| "unknown item")?))
 }
 
 // The scenario primitive clamps. A typed transaction must move the entire quantity.
@@ -125,9 +117,9 @@ field_api! {
     };
     party::equipped_item(character: CHARACTER, slot: SLOT) -> EQUIPPED_ITEM => |h, a, _| {
         let slot = a[1].as_scalar()? as usize;
-        Ok(NativeResult::TypedValues(match h.member(&a[0])?.equipped(slot) {
+        Ok(NativeResult::Values(match h.member(&a[0])?.equipped(slot) {
             None => vec![0.into(), 0.into()],
-            Some(item) => vec![1.into(), ResourceLibrary::asset(item)],
+            Some(item) => vec![1.into(), item.script_value()],
         }))
     };
 

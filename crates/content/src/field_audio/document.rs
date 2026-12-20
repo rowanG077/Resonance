@@ -1,8 +1,7 @@
 //! Places select stable resource keys; original selectors are explicit adapters.
 use super::mix::{Environment, Mix};
-use crate::{library::Snapshot, music, resources::NativeBindings, sound};
-use anyhow::{Result, ensure};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::prelude::*;
+use crate::{music, resources::NativeBindings, sound};
 
 pub const MUSIC: &str = "bindings/music.jsonc";
 pub const EFFECTS: &str = "bindings/sounds.jsonc";
@@ -36,6 +35,75 @@ pub(crate) fn validate_rates(rates: &SpeechRates, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// One bank request for battle, field, skit and world playback. A script
+/// can name either kind of sound. Native effects and recordings have narrower
+/// requirements, even when the same key has already been requested by a script.
+#[symphonia_script::asset(strict, Default)]
+pub struct Selection {
+    #[asset_schema(as = "BTreeSet<sound::EffectKey>")]
+    pub sounds: BTreeSet<sound::Key>,
+    #[asset_schema(as = "BTreeSet<sound::RecordedKey>")]
+    pub streams: BTreeSet<sound::Key>,
+    #[serde(default)]
+    pub voices: BTreeSet<sound::Key>,
+    pub music: BTreeSet<music::Key>,
+}
+
+impl Selection {
+    pub fn is_empty(&self) -> bool {
+        self.music.is_empty()
+            && self.sounds.is_empty()
+            && self.voices.is_empty()
+            && self.streams.is_empty()
+    }
+
+    pub fn extend(&mut self, other: &Self) {
+        self.sounds.extend(other.sounds.iter().cloned());
+        self.streams.extend(other.streams.iter().cloned());
+        self.voices.extend(other.voices.iter().cloned());
+        self.music.extend(other.music.iter().cloned());
+    }
+
+    pub fn script_asset(
+        &mut self,
+        library: &crate::library::Library,
+        family: &str,
+        key: &str,
+    ) -> Result<()> {
+        match family {
+            "sound" => self.voices.insert(library.catalogue()?.named(key)?.clone()),
+            "music" => self.music.insert(library.catalogue()?.named(key)?.clone()),
+            _ => return Ok(()),
+        };
+        Ok(())
+    }
+
+    pub fn add(&mut self, key: sound::Key, role: sound::Role) {
+        match role {
+            sound::Role::Effect => &mut self.sounds,
+            sound::Role::RecordedVoice => &mut self.streams,
+            sound::Role::ActionVoice => &mut self.voices,
+        }
+        .insert(key);
+    }
+
+    pub fn resolve(
+        &self,
+        snapshot: &mut Snapshot,
+        bindings: Bindings,
+        rates: &SpeechRates,
+    ) -> Result<Resolved> {
+        bindings.select(
+            snapshot,
+            &self.music,
+            &self.sounds,
+            &self.voices,
+            &self.streams,
+            rates,
+        )
+    }
+}
+
 /// Explicit original selectors shared by every selected bank in one namespace.
 #[derive(Clone, Default)]
 pub struct Bindings {
@@ -51,44 +119,53 @@ impl Bindings {
             voices: snapshot.capture_document(SPEECH)?,
         })
     }
-    /// Both field and battle selectors resolve through the same captured
-    /// bindings. Overrides select a clock for this bank only.
-    pub(crate) fn resolve<'a>(
+    /// Keep a view of admitted resources. Capturing the owners up front
+    /// prevents a later overlay from changing a playing scene's selection.
+    fn select<'a>(
         self,
         snapshot: &mut Snapshot,
         music: &BTreeSet<music::Key>,
-        effects: &'a BTreeSet<sound::Key>,
-        voices: &'a BTreeSet<sound::Key>,
-        recorded: impl IntoIterator<Item = &'a sound::Key>,
+        effects: &BTreeSet<sound::Key>,
+        voices: impl IntoIterator<Item = &'a sound::Key>,
+        streams: impl IntoIterator<Item = &'a sound::Key>,
         rates: &SpeechRates,
     ) -> Result<Resolved> {
+        let library = snapshot.library().clone();
+        let music = library.catalogue()?.select(music.iter().cloned())?;
+        for (key, _) in music.iter() {
+            snapshot.resource(key)?;
+        }
+        let mut keys = Vec::new();
+        let mut speech_rates = SpeechRates::new();
         use sound::Role::*;
-        let music = music
-            .iter()
-            .map(|key| Ok((key.clone(), snapshot.capture_resource(key)?)))
-            .collect::<Result<_>>()?;
-        let mut sounds = BTreeMap::new();
         for (key, role) in effects
             .iter()
             .map(|key| (key, Effect))
-            .chain(voices.iter().map(|key| (key, ActionVoice)))
-            .chain(recorded.into_iter().map(|key| (key, RecordedVoice)))
+            .chain(voices.into_iter().map(|key| (key, ActionVoice)))
+            .chain(streams.into_iter().map(|key| (key, RecordedVoice)))
         {
-            let sound = snapshot.capture_sound(key, rates.get(key).copied())?;
-            role.require(&sound)?;
-            sounds.insert(key.clone(), sound);
+            snapshot.read(&key.entry_path(), crate::preparation::JSON_LIMIT)?;
+            sound::require_role(&library, key, role)?;
+            if let Some(rate) = rates.get(key) {
+                speech_rates.insert(key.clone(), *rate);
+            }
+            keys.push(key.clone());
         }
         Ok(Resolved {
             bindings: self,
             music,
-            sounds,
+            sounds: library.catalogue()?.select(keys)?,
+            speech_rates,
         })
     }
 }
+
+/// A playback clock belongs to this selection, never to the shared source.
 #[derive(Clone, Default)]
 pub struct Resolved {
-    pub music: BTreeMap<music::Key, music::Definition>,
-    pub sounds: BTreeMap<sound::Key, sound::Definition>,
+    pub music: Catalogue<music::Definition>,
+    pub sounds: Catalogue<sound::Definition>,
+    pub speech_rates: SpeechRates,
     pub bindings: Bindings,
 }
 impl Definition {
@@ -102,7 +179,8 @@ impl Definition {
     pub(crate) fn validate_speech(&self) -> Result<()> {
         validate_rates(&self.speech_rates, r#"$["audio"]"#)?;
         for key in self.speech_rates.keys() {
-            ensure!(!self.speech.contains(key), "duplicate speech binding {key}");
+            (!self.speech.contains(key))
+                .require_with(|| format!("duplicate speech binding {key}"))?;
         }
         Ok(())
     }
@@ -114,40 +192,21 @@ impl Definition {
     }
     pub fn resolve(&self, snapshot: &mut Snapshot) -> Result<Resolved> {
         self.validate_speech()?;
-        let mut resolved = Bindings::capture(snapshot)?.resolve(
+        let bindings = Bindings::capture(snapshot)?;
+        // The battle transition plays this cue directly. Older fields can map
+        // it to either kind of sound, so retain the ordinary action-voice policy.
+        let battle = bindings
+            .sounds
+            .find(super::ServiceCue::BattleEntry as u32)
+            .cloned();
+        let voices = self.speech.iter().chain(&battle);
+        bindings.select(
             snapshot,
             &self.music,
             &self.effects,
-            &self.speech,
+            voices,
             self.speech_rates.keys(),
             &self.speech_rates,
-        )?;
-        // The battle transition plays this cue directly, outside the scene command queue.
-        if let Some(key) = resolved
-            .bindings
-            .sounds
-            .find(super::ServiceCue::BattleEntry as u32)
-            && !resolved.sounds.contains_key(key)
-        {
-            resolved
-                .sounds
-                .insert(key.clone(), snapshot.capture_resource(key)?);
-        }
-        Ok(resolved)
-    }
-}
-
-impl Snapshot {
-    /// A playback clock belongs to the field or battle, never the source catalogue.
-    pub(crate) fn capture_sound(
-        &mut self,
-        key: &sound::Key,
-        rate: Option<u32>,
-    ) -> Result<sound::Definition> {
-        let mut source = self.capture_resource(key)?;
-        if let sound::Definition::Voice { sample_rate, .. } = &mut source {
-            *sample_rate = rate.or(*sample_rate);
-        }
-        Ok(source)
+        )
     }
 }

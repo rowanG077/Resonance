@@ -28,7 +28,7 @@ fn catalogue<T: Resource, const N: usize>(
         bindings.bind(id as u32, key.clone())?;
         entries.insert(owner, (key, entry));
     }
-    output::family(library, entries.into_values())?;
+    library.family(entries.into_values())?;
     Ok(bindings)
 }
 
@@ -65,8 +65,9 @@ pub(crate) fn merchants<T: Resource>(
     })
 }
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
-    let menu = source.menu()?;
+pub(crate) fn cook(job: Import<'_>) -> Result<()> {
+    let library = job.output;
+    let menu = job.source.menu()?;
     let text = menu.directory(0x8c6048)?;
     let labels = crafting::Labels {
         heading: menu.caption(text, 7)?,
@@ -80,7 +81,10 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let vendor_rows = menu
         .image
         .rows::<48>(0x8c5c28, symphonia_constants::NATIVE_CRAFTING_VENDOR_COUNT)?;
-    requirements!("missing crafting labels" => labels.texts().all(|label| !label.is_empty()));
+    labels
+        .texts()
+        .all(|label| !label.is_empty())
+        .require("missing crafting labels")?;
     let recipes = catalogue(library, recipe_rows, recipe)?;
     let vendors = merchants(
         &menu,
@@ -149,14 +153,13 @@ fn grade_exclusions(image: &PeImage) -> Result<[Vec<Benefit>; Benefit::ALL.len()
     let count = usize::from(last) + 1;
     let cases = image.rows::<4>(cases, count)?;
     let mut exclusions = std::array::from_fn(|_| Vec::new());
-    let entries = exclusions
-        .get_mut(first..first + count)
-        .context("unknown Steam Grade Shop benefit")?;
+    let entries =
+        lookup!(mut exclusions[first..first + count] => "unknown Steam Grade Shop benefit")?;
     for (entry, case) in entries.iter_mut().zip(cases) {
         instruction!(image, word(case, 0)?, "Steam Grade Shop exclusion test changed";
             [0xf7, 0x05, 0x8c, 0x3a, 0xb1, 0] => mask: u32,
             [0x74] => _: u8; [0xb8, 1, 0, 0, 0, 0xc3]);
-        requirements!("unknown Grade Shop exclusion" => mask >> Benefit::ALL.len() == 0);
+        (mask >> Benefit::ALL.len() == 0).require("unknown Grade Shop exclusion")?;
         for (bit, benefit) in Benefit::ALL.into_iter().enumerate() {
             if mask & (1 << bit) != 0 {
                 entry.push(benefit);

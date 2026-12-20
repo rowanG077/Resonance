@@ -7,61 +7,176 @@ use super::{
     shop::{self, Shop},
     skit::Skits,
 };
-use crate::{
-    DirectionRepeat,
-    casino::Casino,
-    menu::script::{External, UiState},
-};
+use crate::prelude::*;
+use crate::{DirectionRepeat, casino::Casino, menu::script::UiState};
 use crate::{
     clock::PlayTime,
     menu::{Menu, Resources},
 };
-use anyhow::{Context, Result, ensure};
-use resonance_events::{EventRuntime, menu::Request as MenuRequest};
-use std::sync::Arc;
+use resonance_content::field_audio::ServiceCue;
+use resonance_events::{
+    Operation,
+    menu::{Request as MenuRequest, Target},
+};
 
-/// A field event can own one service at a time. The ordinary equipment menu
-/// may temporarily cover a shop without replacing its pending operation.
-pub enum Service {
+/// The script and painter inspect the same activity, independent of the
+/// controller's VM and the event operation waiting for its completion.
+#[derive(Clone)]
+pub enum Controller {
     Shop(Shop),
     Crafting(Crafting),
     Casino(Casino),
 }
 
-impl Service {
-    pub fn scripts(&self) -> Option<&External> {
-        match self {
-            Self::Shop(s) => s.scripts.as_ref(),
-            Self::Crafting(s) => s.scripts.as_ref(),
-            Self::Casino(s) => s.scripts.as_ref(),
+#[derive(Clone)]
+pub struct Activity {
+    pub controller: Controller,
+    pub resources: Resources,
+    pub(crate) scaling_unlocked: bool,
+    clock: Clock,
+}
+
+impl Activity {
+    pub fn new(controller: Controller, resources: Resources, scaling_unlocked: bool) -> Self {
+        Self {
+            controller,
+            resources,
+            scaling_unlocked,
+            clock: Default::default(),
         }
     }
-
-    pub fn scripts_mut(&mut self) -> &mut Option<External> {
-        match self {
-            Self::Shop(s) => &mut s.scripts,
-            Self::Crafting(s) => &mut s.scripts,
-            Self::Casino(s) => &mut s.scripts,
+    pub fn shop(&self) -> Option<&Shop> {
+        if let Controller::Shop(shop) = &self.controller {
+            Some(shop)
+        } else {
+            None
         }
     }
-
-    pub fn closed(&self) -> bool {
-        match self {
-            Self::Shop(s) => s.closed,
-            Self::Crafting(s) => s.closed,
-            // A casino settles its wager and leaves the field in the same tick.
-            Self::Casino(_) => false,
+    pub fn crafting(&self) -> Option<&Crafting> {
+        if let Controller::Crafting(craft) = &self.controller {
+            Some(craft)
+        } else {
+            None
+        }
+    }
+    pub fn casino(&self) -> Option<&Casino> {
+        if let Controller::Casino(table) = &self.controller {
+            Some(table)
+        } else {
+            None
+        }
+    }
+    pub(crate) fn directions(&self, input: FieldInput) -> [bool; 6] {
+        match &self.controller {
+            Controller::Casino(table) => table.directions(input),
+            _ => self.clock.directions(input),
         }
     }
 }
 
-impl resonance_events::Fork for Service {
-    fn fork(&self, fork: &mut resonance_events::OperationFork) -> Self {
-        match self {
-            Self::Shop(s) => Self::Shop(s.fork_for_prediction(fork)),
-            Self::Crafting(s) => Self::Crafting(s.fork_for_prediction(fork)),
-            Self::Casino(s) => Self::Casino(s.clone()),
+resonance_events::scene_state! {
+/// Only this owner can commit a service order or resume its caller.
+pub struct Service {
+    pub activity: Activity = activity => clone,
+    pub scripts: Box<Menu> = scripts => clone,
+    pub(super) operation: Operation = operation => fork,
+    pub closed: bool => copy,
+}
+fn new(activity:Activity,scripts:Box<Menu>,operation:Operation)->Self;
+}
+impl Service {
+    pub(super) fn open(
+        activity: Activity,
+        party: &Party,
+        operation: Operation,
+        ui: UiState,
+    ) -> Result<Self> {
+        let key = match activity.controller {
+            Controller::Shop(_) => "menus/shop",
+            Controller::Crafting(_) => "menus/crafting",
+            Controller::Casino(_) => "menus/casino",
+        };
+        let scripts =
+            Menu::open_service(key, &activity, party, ui).inspect_err(|_| operation.cancel())?;
+        Ok(Self::new(activity, scripts, operation))
+    }
+
+    pub fn vendor(
+        request: MenuRequest,
+        resources: Resources,
+        party: &mut Party,
+        ui: UiState,
+        scaling: bool,
+    ) -> Result<Self> {
+        let controller = match request.target {
+            Target::Shop(id) => Controller::Shop(Shop::new(id, &resources, party)?),
+            Target::Crafting(id) => Controller::Crafting(
+                Crafting::new(id, &resources).inspect_err(|_| request.operation.cancel())?,
+            ),
+            _ => anyhow::bail!("expected a vendor"),
+        };
+        let activity = Activity::new(controller, resources, scaling);
+        let service = Self::open(activity, party, request.operation, ui)?;
+        if let Some(shop) = service.activity.shop() {
+            let visits = &mut party.travel.visited_shops;
+            visits.insert(shop.id.clone());
+            visits.extend(
+                service.activity.resources.session.rules.world_map.shops[&shop.id]
+                    .visits
+                    .iter()
+                    .cloned(),
+            );
         }
+        Ok(service)
+    }
+
+    /// The task observes the previous basket. Only a complete, still-open
+    /// frame can submit an exchange against this vendor's own inventory.
+    pub fn step(&mut self, input: FieldInput, party: &mut Party) -> Result<Option<ServiceCue>> {
+        let result = (|| {
+            let pending = self.operation.is_pending();
+            let frame = if pending && !self.closed {
+                self.scripts.advance_service(input, &self.activity, party)?
+            } else {
+                Default::default()
+            };
+            self.closed |= !pending || frame.closed;
+            if self.closed {
+                if pending {
+                    self.operation
+                        .complete(Some(0))
+                        .map_err(anyhow::Error::msg)?;
+                }
+            } else {
+                let activity = &mut self.activity;
+                activity
+                    .clock
+                    .advance(input, !matches!(frame.order, Request::Idle));
+                match (&mut activity.controller, frame.order) {
+                    (Controller::Shop(shop), Request::Shop(order)) => {
+                        shop.commit(&activity.resources, order, party)?
+                    }
+                    (Controller::Crafting(vendor), Request::Craft(row)) => {
+                        vendor.exchange(&activity.resources, row, party)?
+                    }
+                    _ => {}
+                }
+            }
+            Ok(frame.cue)
+        })();
+        result.inspect_err(|_| self.operation.cancel())
+    }
+
+    pub fn take_equipment_request(&mut self) -> bool {
+        match &mut self.activity.controller {
+            Controller::Shop(shop) => std::mem::take(&mut shop.equipment_requested),
+            _ => false,
+        }
+    }
+
+    pub fn return_from_equipment(&mut self, ui: &UiState) {
+        self.scripts.ui.merge_retained(ui);
+        self.activity.clock.release();
     }
 }
 
@@ -86,7 +201,7 @@ pub(crate) fn new(events: EventRuntime, play_time: PlayTime) -> Self;
 pub(crate) enum Host<'a> {
     Field,
     World(
-        &'a crate::overworld::Assets,
+        &'a crate::overworld::Prepared,
         crate::overworld::travel::Mount,
     ),
 }
@@ -115,18 +230,16 @@ impl Live {
     }
 
     pub(crate) fn require_main_menu(&self) -> Result<()> {
-        ensure!(
-            self.menu().is_none_or(Menu::can_change_language),
-            "cannot change language until the menu closes or returns to the main screen"
-        );
-        Ok(())
+        self.menu()
+            .is_none_or(Menu::can_change_language)
+            .require("cannot change language until the menu closes or returns to the main screen")
     }
 
     pub(crate) fn switch_language(
         &mut self,
         program: Arc<symphonia_script::Program>,
         resources: Arc<resonance_events::ResourceLibrary>,
-        menu: Arc<Resources>,
+        menu: Resources,
     ) -> Result<()> {
         self.events.change_language(program, resources)?;
         if let Some(active) = &mut self.menu {
@@ -173,7 +286,7 @@ impl Live {
                 if menu.field_leader_changed() {
                     self.events.restore_field_leader()?;
                 }
-                if let Some(Service::Shop(shop)) = &mut self.service {
+                if let Some(shop) = &mut self.service {
                     shop.return_from_equipment(&self.memory);
                     return Ok(None);
                 }
@@ -187,17 +300,11 @@ impl Live {
     }
 
     pub fn shop(&self) -> Option<&shop::Shop> {
-        match &self.service {
-            Some(Service::Shop(shop)) => Some(shop),
-            _ => None,
-        }
+        self.service.as_ref()?.activity.shop()
     }
 
     pub fn crafting(&self) -> Option<&Crafting> {
-        match &self.service {
-            Some(Service::Crafting(crafting)) => Some(crafting),
-            _ => None,
-        }
+        self.service.as_ref()?.activity.crafting()
     }
 
     /// An active menu keeps ownership of its state until it returns.
@@ -215,7 +322,7 @@ impl Live {
         &self,
         page: crate::menu::Page,
         checkpoint: crate::Checkpoint,
-        resources: Option<Arc<Resources>>,
+        resources: Option<Resources>,
         can_save: bool,
     ) -> Menu {
         let mut menu = Menu::new(page, Some(checkpoint), can_save);
@@ -287,7 +394,9 @@ impl Live {
     }
 
     pub fn activate_skit(&mut self, prepared: crate::skit::Prepared) -> Result<()> {
-        ensure!(self.active_skit.is_none(), "another skit is active");
+        self.active_skit
+            .is_none()
+            .require("another skit is active")?;
         self.active_skit = Some(crate::skit::Playback::start_pending(
             &prepared,
             &mut self.events,
@@ -369,63 +478,3 @@ pub(crate) enum Request {
     Craft(usize),
     Casino(crate::casino::Order),
 }
-
-/// Script evaluation sees the old basket and party. A complete frame can
-/// submit one order to the service that owns the pending operation.
-macro_rules! vendor {
-    ($view:ident, $script:literal, $request:ident, $commit:ident) => {
-        pub(crate) fn fork_for_prediction(
-            &self,
-            fork: &mut resonance_events::OperationFork,
-        ) -> Self {
-            Self {
-                operation: fork.fork(&self.operation),
-                ..self.clone()
-            }
-        }
-
-        fn start(&mut self, party: &Party, ui: UiState) -> Result<()> {
-            let view = ServiceView::$view(self, party);
-            self.scripts = Some(
-                External::open_service(&self.resources, $script, view, ui)
-                    .inspect_err(|_| self.operation.cancel())?,
-            );
-            Ok(())
-        }
-
-        pub(crate) fn directions(&self, input: FieldInput) -> [bool; 6] {
-            self.clock.directions(input)
-        }
-
-        pub fn step(&mut self, input: FieldInput, party: &mut Party) -> Result<Option<ServiceCue>> {
-            let result = (|| {
-                let pending = self.operation.is_pending();
-                let (closed, cue, request) = if pending && !self.closed {
-                    let mut scripts = self.scripts.take().context("missing service script")?;
-                    let frame = scripts.advance_service(input, ServiceView::$view(self, party));
-                    self.scripts = Some(scripts);
-                    let step = frame?;
-                    (step.closed, step.cue, step.order)
-                } else {
-                    (true, None, service::Request::Idle)
-                };
-                // A replacement may exit immediately, even during its opening fade.
-                // Wait::Menu receives zero independent of the screen's own result.
-                if pending && closed {
-                    self.operation
-                        .complete(Some(0))
-                        .map_err(anyhow::Error::msg)?;
-                }
-                self.closed = closed;
-                self.clock
-                    .advance(input, !closed && !matches!(request, service::Request::Idle));
-                if !closed && let service::Request::$request(order) = request {
-                    self.$commit(order, party)?;
-                }
-                Ok(cue)
-            })();
-            result.inspect_err(|_| self.operation.cancel())
-        }
-    };
-}
-pub(super) use vendor;

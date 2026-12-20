@@ -1,35 +1,126 @@
 //! Prepared field packages are immutable and shared by transitions and reloads.
 use super::super::loading::Cache;
 use super::*;
-use resonance_content::session::GameText;
+use crate::prelude::*;
 use resonance_content::{
     field::document::{Key as FieldKey, ModelKey},
     library::Snapshot,
     prepared::Files,
 };
 use resonance_game::menu::Resources;
-use std::collections::BTreeSet;
 mod preparation;
 #[cfg(test)]
 mod tests;
 
-#[derive(Default)]
-pub(crate) struct FieldState<'a> {
-    pub assets: &'a [symphonia_script::authored::AssetReference],
-    pub party: Option<&'a Party>,
+/// A worker receives the whole selection, including the script globals which
+/// reference models and sounds. It cannot accidentally prepare a default party
+/// and later enter with a different one.
+pub(crate) struct FieldArrival {
+    pub map: FieldKey,
+    pub source: resonance_events::Operation,
+    entry: FieldEntry,
+    assets: Vec<symphonia_script::authored::AssetReference>,
+}
+
+enum Selection<'a> {
+    Initial(&'a FieldKey),
+    Saved(&'a mut FieldCheckpoint),
+    Travel(&'a FieldArrival),
+}
+
+impl FieldArrival {
+    fn new(
+        previous: &resonance_game::Live,
+        world: Option<&overworld::Scene>,
+        incomplete: bool,
+    ) -> Result<Self> {
+        let request = previous
+            .events
+            .world
+            .field_transition
+            .as_ref()
+            .context("field transition is missing")?;
+        let mut entry = match world {
+            Some(scene) => scene.session.field_entry()?,
+            None => FieldEntry::from_transition(previous, request)?,
+        };
+        entry.allow_incomplete_scripts = incomplete;
+        Ok(Self {
+            map: request.map.clone(),
+            source: request.operation.clone(),
+            entry,
+            assets: previous.events.persistent_assets()?,
+        })
+    }
+
+    pub(super) fn stage(session: &Session) -> Result<Self> {
+        Self::new(
+            session,
+            session.overworld(),
+            session.allow_incomplete_scripts,
+        )
+    }
+
+    pub(crate) fn prepare(
+        self,
+        library: &Library,
+        cache: &mut Cache,
+        diagnostics: Diagnostics,
+        stop: crate::loading::Cancelled<'_>,
+        publish: impl Fn(&Snapshot, &FieldAssets, &BTreeSet<ModelKey>) -> Result<()>,
+    ) -> Result<(FieldPackage, FieldSession)> {
+        let package = FieldPackage::load(
+            library,
+            Selection::Travel(&self),
+            cache,
+            stop,
+            diagnostics,
+            publish,
+        )?;
+        let field = package.visit(self.entry)?;
+        Ok((package, field))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn follow(
+        previous: &FieldSession,
+        cache: &mut Cache,
+    ) -> Result<(FieldPackage, FieldSession)> {
+        let arrival = Self::new(&previous.live, None, previous.allow_incomplete_scripts)?;
+        let library = previous
+            .events
+            .resources()
+            .namespace()
+            .map_err(anyhow::Error::msg)?;
+        let (package, mut field) = arrival.prepare(
+            library,
+            cache,
+            Diagnostics::new(true),
+            &|| false,
+            |_, _, _| Ok(()),
+        )?;
+        field.continue_ambient(previous);
+        Ok((package, field))
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct FieldPackage {
     pub graphics: crate::field_view::CachedGraphics,
-    pub assets: FieldAssets,
-    pub menu: Arc<Resources>,
-    pub program: resonance_game::field::PreparedProgram,
+    pub game: resonance_game::field::Prepared,
     pub(crate) effects: Arc<resonance_content::effect::FieldEffects>,
     pub audio: Arc<super::super::field_audio::Assets>,
-    authored: Option<resonance_game::authored::FieldEvent>,
-    pub(crate) services: Arc<resonance_game::authored::FieldServices>,
-    pub(crate) resources: Arc<resonance_events::ResourceLibrary>,
+}
+impl std::ops::Deref for FieldPackage {
+    type Target = resonance_game::field::Prepared;
+    fn deref(&self) -> &Self::Target {
+        &self.game
+    }
+}
+impl std::ops::DerefMut for FieldPackage {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.game
+    }
 }
 
 impl FieldPackage {
@@ -49,36 +140,27 @@ impl FieldPackage {
             )?),
             definition,
         )?;
-        let menu_scripts = crate::loading::startup::Common::menu_scripts(Some(common), &files)?;
+        let menu = common.menu.recapture(files.clone())?;
 
-        let library = files.library().context("field namespace missing")?;
+        let library = &menu.session.namespace;
         let scripts = preparation::compile_scripts(
             &files.script_sources()?,
             definition,
-            ScriptResources::new(library, Some(&common.text), |path| files.read(path)),
+            ScriptResources::new(library, |path| files.read(path)),
         )?;
-        menu_scripts.check_field(scripts.authored.as_ref(), &scripts.services)?;
         let scene: document::Scene = files.json(&definition.scene)?;
         let notices = files
             .document::<settings::Settings>(&self.assets.effects)?
             .resolve_save_point(scene.save_point, &self.assets.model_bindings)
             .with_context(|| format!("field {}", self.assets.key))?;
-        let menu = Resources::prepared(files, common.data.clone(), Some(menu_scripts));
-        self.resources = session.change_language(
-            &program,
-            scripts.services.clone(),
-            menu.clone(),
-            common.text.clone(),
+        self.game.change_language(
+            session,
+            program,
+            menu,
+            scripts.services,
             common.skits.clone(),
-            notices.clone(),
-        )?;
-
-        self.assets.save_point = notices;
-        self.program = program;
-        self.authored = scripts.authored;
-        self.services = scripts.services;
-        self.menu = menu;
-        Ok(())
+            notices,
+        )
     }
 
     pub fn prepare(root: &Path, field: &FieldKey, cache: &mut Cache) -> Result<Self> {
@@ -97,32 +179,29 @@ impl FieldPackage {
         cancelled: impl Fn() -> bool + Sync,
         diagnostics: Diagnostics,
     ) -> Result<Self> {
-        Self::capture_publishing(
+        Self::load(
             library,
-            field,
+            Selection::Initial(field),
             cache,
             cancelled,
             diagnostics,
             |_, _, _| Ok(()),
-            FieldState::default(),
         )
     }
 
     /// `captured` receives the scene's graphics before CPU preparation ends.
-    pub(crate) fn capture_publishing(
+    fn load(
         library: &Library,
-        field: &FieldKey,
+        selection: Selection<'_>,
         cache: &mut Cache,
         cancelled: impl Fn() -> bool + Sync,
         diagnostics: Diagnostics,
         captured: impl Fn(&Snapshot, &FieldAssets, &BTreeSet<ModelKey>) -> Result<()>,
-        FieldState {
-            assets: state_assets,
-            party,
-        }: FieldState<'_>,
     ) -> Result<Self> {
         use resonance_content::{field::document, preparation, skit};
-        let (common, mut snapshot) = cache.common.snapshot(library)?;
+        let (common, mut snapshot) = cache
+            .common
+            .snapshot(library.prepare(diagnostics, &cancelled))?;
         // Adjacent fields can share media. Each preparation reads scripts afresh.
         if let Some(files) = cache.previous.upgrade().filter(|files| {
             files
@@ -131,29 +210,55 @@ impl FieldPackage {
         }) {
             snapshot.reuse(files)?;
         }
-        let definition = document::Definition::read(&mut snapshot, field)?;
-        let (skits, data, text) = match &common {
-            Some(common) => (
-                common.skits.clone(),
-                common.data.clone(),
-                common.text.clone(),
-            ),
+        let (skits, menu) = match &common {
+            Some(common) => (common.skits.clone(), common.menu.clone()),
             None => {
-                preparation::records(&mut snapshot, &cancelled)?;
-                preparation::catalogue_models(&mut snapshot, &diagnostics, &cancelled)?;
-                preparation::ui(&mut snapshot, &diagnostics, &cancelled)?;
-                let skits = Arc::new(skit::document::capture(&mut snapshot, &cancelled)?);
-                let files = Files::capture_snapshot(&snapshot, &cancelled, diagnostics.clone())?;
-                let data = Arc::new(SessionData::load(&files)?);
-                let text = Arc::new(data.game_text(files.diagnostics())?);
-                (skits, data, text)
+                snapshot.check()?;
+                library.check_menu()?;
+                preparation::ui(&mut snapshot)?;
+                let skits = Arc::new(skit::document::capture(&mut snapshot)?);
+                let menu = Resources::load(Files::capture_snapshot(&snapshot)?)?;
+                library.validate_message_names(menu.files.diagnostics())?;
+                (skits, menu)
             }
         };
+        let saved_assets;
+        let (field, party, state_assets): (_, _, &[_]) = match selection {
+            Selection::Initial(field) => (field, None, &[]),
+            Selection::Saved(checkpoint) => {
+                // Both slot loads and fixture preparation must select dependencies
+                // from the same recovered progress that enters the field.
+                checkpoint.progress.recover(&menu.session)?;
+                if checkpoint.starts_new_game_plus() {
+                    let setup = &menu.session.initial.new_game_plus_field;
+                    library
+                        .catalogue::<document::Definition>()?
+                        .resolve(setup)
+                        .with_context(|| {
+                            format!("New Game Plus setup field {setup} is unavailable")
+                        })?;
+                    checkpoint.field.clone_from(setup);
+                }
+                saved_assets = checkpoint.progress.assets()?.cloned().collect::<Vec<_>>();
+                (
+                    &checkpoint.field,
+                    Some(&checkpoint.progress.party),
+                    &saved_assets,
+                )
+            }
+            Selection::Travel(arrival) => (
+                &arrival.map,
+                arrival.entry.persistent.party.as_ref(),
+                &arrival.assets,
+            ),
+        };
+        let definition = document::Definition::read(&mut snapshot, field)?;
+        let has_party = party.is_some();
         let initial;
         let party = match party {
             Some(party) => party,
             None => {
-                initial = Party::new(&data, default())?;
+                initial = Party::new(&menu.session, default())?;
                 &initial
             }
         };
@@ -161,13 +266,19 @@ impl FieldPackage {
         let models = state_assets
             .iter()
             .filter(|asset| asset.family == "field_model")
-            .map(|asset| ModelKey::new(asset.key.clone()))
+            .map(|asset| library.resource_key(asset).cloned())
             .collect::<Result<BTreeSet<_>>>()?;
         let mut publish = |snapshot: &mut Snapshot, assets: &mut FieldAssets| {
             for model in costumes.union(&models) {
-                document::script::capture_model(snapshot, assets, model, &cancelled)?;
+                document::script::capture_model(snapshot, assets, model)?;
             }
-            captured(snapshot, assets, &costumes)
+            // The default party supplies cold dependencies. A preview of
+            // an empty party must not publish those costumes as active.
+            if has_party {
+                captured(snapshot, assets, &costumes)
+            } else {
+                captured(snapshot, assets, &BTreeSet::new())
+            }
         };
         use crate::loading::joined;
         let graphics = common.as_ref().and_then(|common| common.field.as_ref());
@@ -175,32 +286,17 @@ impl FieldPackage {
         let capture = snapshot.concurrent();
         let mut scene_view = capture.view();
         let (mut assets, mut audio, program, scripts) = std::thread::scope(|scope| -> Result<_> {
-            let scripts = scope.spawn(|| {
-                self::preparation::prepare_scripts(capture.view(), &definition, &text, &cancelled)
-            });
-            let audio = scope.spawn(|| {
-                audio_cache.capture_named(
-                    &definition.audio,
-                    &mut capture.view(),
-                    diagnostics.clone(),
-                    &cancelled,
-                )
-            });
+            let scripts =
+                scope.spawn(|| self::preparation::prepare_scripts(capture.view(), &definition));
+            let audio =
+                scope.spawn(|| audio_cache.capture_named(&definition.audio, &mut capture.view()));
             let screen = scope.spawn(|| {
                 resonance_game::screen_resources::capture_program(
                     &mut capture.view(),
                     &definition.script,
-                    &diagnostics,
-                    &cancelled,
                 )
             });
-            let scene = definition.capture_scene(
-                &mut scene_view,
-                field,
-                &cancelled,
-                graphics,
-                &mut publish,
-            );
+            let scene = definition.capture_scene(&mut scene_view, field, graphics, &mut publish);
             // Publish graphics and prepare motion without waiting for either compiler.
             // Join every worker even if another branch failed.
             let scripts = joined(scripts, "field script");
@@ -221,10 +317,9 @@ impl FieldPackage {
         })?;
         drop(scene_view);
         let mut snapshot = capture.finish()?;
-        ensure!(!cancelled(), "field preparation cancelled");
+        (!cancelled()).require("field preparation cancelled")?;
 
         let self::preparation::Scripts {
-            authored,
             services,
             assets: script_assets,
         } = scripts;
@@ -237,42 +332,102 @@ impl FieldPackage {
                     .iter()
                     .any(|member| member.character.as_str() == asset.key)
         });
-        document::script::capture(&mut snapshot, &mut assets, scene_references, &cancelled)?;
+        document::script::capture(&mut snapshot, &mut assets, scene_references)?;
         cache
             .audio
-            .augment_named(&mut audio, references, &mut snapshot, &cancelled)?;
-        let files = Arc::new(Files::from_snapshot(snapshot, &cancelled, diagnostics)?);
-        let menu_scripts =
-            crate::loading::startup::Common::menu_scripts(common.as_deref(), &files)?;
-        menu_scripts.check_field(authored.as_ref(), &services)?;
-        cache.previous = Arc::downgrade(&files);
-
-        let effects = crate::field_effects::prepare(&assets, &files)?;
-        let mut scene = resonance_game::field::prepare_resource(&assets, &files)?;
-        scene.rising_light_destination = Some(effects.rising_light_destination);
-        let menu = Resources::prepared(files, data, Some(menu_scripts));
-        let resources = resonance_game::field::bind_scene(scene, &menu, &services, text, skits)?;
-
-        ensure!(!cancelled(), "field preparation cancelled");
+            .augment_named(&mut audio, references, &mut snapshot)?;
+        let menu = menu.recapture(Files::from_snapshot(snapshot)?.into())?;
+        cache.previous = Arc::downgrade(&menu.files);
+        let effects = crate::field_effects::prepare(&assets, &menu.files)?;
+        let mut game = resonance_game::field::Prepared::new(assets, menu, program)?;
+        game.install(services, skits, &effects)?;
+        (!cancelled()).require("field preparation cancelled")?;
         Ok(Self {
             graphics: Default::default(),
-            program,
-            assets,
-            menu,
+            game,
             effects,
             audio,
-            authored,
-            services,
-            resources,
         })
     }
 
-    pub fn queue_entry(&self, field: &mut FieldSession, kind: resonance_game::field::EntryKind) {
-        field.queue_authored_entry(
-            self.authored
-                .as_ref()
-                .and_then(|event| event.for_entry(kind)),
-        );
+    pub(crate) fn new_game(
+        library: &Library,
+        preferences: Option<CustomizeSettings>,
+        cache: &mut Cache,
+        diagnostics: Diagnostics,
+        cancelled: crate::loading::Cancelled<'_>,
+        calendar_time: Option<i64>,
+    ) -> Result<Session> {
+        use resonance_content::session::{PARTY_RULES, PartyRules};
+        let key = &library
+            .document::<PartyRules>(PARTY_RULES)?
+            .initial
+            .start_field;
+        Arc::new(Self::capture(library, key, cache, cancelled, diagnostics)?)
+            .fresh(preferences, calendar_time)
+    }
+
+    pub(crate) fn fresh(
+        self: Arc<Self>,
+        preferences: Option<CustomizeSettings>,
+        calendar_time: Option<i64>,
+    ) -> Result<Session> {
+        if let Some(settings) = &preferences {
+            settings.validate()?;
+        }
+        let data = &self.menu().session;
+        let start = &data.initial;
+        (self.assets.key == start.start_field)
+            .require("prepared field differs from session start")?;
+        let mut persistent = initial_progress(data, preferences)?;
+        persistent.calendar_time = calendar_time;
+        let entry = FieldEntry {
+            persistent,
+            available_fields: self.resources().fields.clone(),
+            position: start.start_position,
+            heading: start.start_heading,
+            idle_animation: start.start_idle.clone(),
+            ..Default::default()
+        };
+        let mut session = self.arrive(entry)?;
+        session.opening_sequence = true;
+        Ok(session)
+    }
+
+    pub(crate) fn capture_saved(
+        library: &Library,
+        checkpoint: &mut FieldCheckpoint,
+        cache: &mut Cache,
+        diagnostics: Diagnostics,
+        cancelled: crate::loading::Cancelled<'_>,
+        calendar_time: Option<i64>,
+    ) -> Result<Session> {
+        let package = Self::load(
+            library,
+            Selection::Saved(checkpoint),
+            cache,
+            cancelled,
+            diagnostics,
+            |_, _, _| Ok(()),
+        )?;
+        Arc::new(package).resume_at(checkpoint, calendar_time)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resume(self: Arc<Self>, saved: &FieldCheckpoint) -> Result<Session> {
+        self.resume_at(saved, None)
+    }
+
+    fn resume_at(
+        self: Arc<Self>,
+        saved: &FieldCheckpoint,
+        calendar_time: Option<i64>,
+    ) -> Result<Session> {
+        let (field, restored) =
+            self.restore_at(saved, self.resources().fields.clone(), calendar_time)?;
+        let mut session = Session::from_field(field, self);
+        session.restored_checkpoint = restored.map(Arc::new);
+        Ok(session)
     }
 
     pub fn restore(
@@ -280,15 +435,24 @@ impl FieldPackage {
         checkpoint: &FieldCheckpoint,
         available_fields: resonance_content::field::document::Catalogue,
     ) -> Result<(FieldSession, Option<FieldCheckpoint>)> {
-        let entry = checkpoint
+        self.restore_at(checkpoint, available_fields, None)
+    }
+
+    fn restore_at(
+        &self,
+        checkpoint: &FieldCheckpoint,
+        available_fields: resonance_content::field::document::Catalogue,
+        calendar_time: Option<i64>,
+    ) -> Result<(FieldSession, Option<FieldCheckpoint>)> {
+        let mut entry = checkpoint
             .clone()
-            .entry(&self.assets, &self.menu.session, available_fields)
+            .entry(self, available_fields)
             .context(UnplayablePosition)?;
+        entry.persistent.calendar_time = calendar_time;
         let kind = entry.kind;
         let mut field = self.enter(entry)?;
         let restored = if kind == resonance_game::field::EntryKind::Restore {
-            initialize_checkpoint(&mut field, checkpoint, &self.menu.session)
-                .context(UnplayablePosition)?;
+            checkpoint.settle(&mut field).context(UnplayablePosition)?;
             Some(field.checkpoint()?)
         } else {
             None
@@ -299,41 +463,18 @@ impl FieldPackage {
         Ok((field, restored))
     }
 
-    pub(super) fn destination<'a>(
-        &self,
-        events: &'a resonance_events::EventRuntime,
-    ) -> Result<&'a resonance_events::FieldTransition> {
-        let request = events
-            .world
-            .field_transition
-            .as_ref()
-            .context("field transition is missing")?;
-        ensure!(
-            self.assets.key == request.map,
-            "prepared field differs from the requested destination"
-        );
-        Ok(request)
+    pub(crate) fn arrive(self: Arc<Self>, entry: FieldEntry) -> Result<Session> {
+        Ok(Session::from_field(self.visit(entry)?, self))
     }
-
-    pub fn transition(&self, previous: &FieldSession) -> Result<FieldSession> {
-        let request = self.destination(&previous.events)?;
-        let mut field = self.enter(FieldEntry {
-            allow_incomplete_scripts: previous.allow_incomplete_scripts,
-            available_fields: previous.events.resources().fields.clone(),
-            ..FieldEntry::from_transition(previous, request)?
-        })?;
-        field.continue_ambient(previous);
-        self.queue_entry(&mut field, resonance_game::field::EntryKind::Arrival);
+    pub(crate) fn visit(&self, entry: FieldEntry) -> Result<FieldSession> {
+        let kind = entry.kind;
+        let mut field = self.enter(entry)?;
+        self.queue_entry(&mut field, kind);
         Ok(field)
     }
 
-    pub fn enter(&self, mut entry: FieldEntry) -> Result<FieldSession> {
-        entry.effect_palette = resonance_events::effect::Palette(self.effects.palette.clone());
-        entry.services = Some(self.services.clone());
-        entry.prepared = Some(self.resources.clone());
-        let mut field =
-            FieldSession::enter_prepared(&self.program, &self.assets, self.menu.clone(), entry)?;
-        field.set_diagnostics(self.menu.files.diagnostics().clone());
+    pub fn enter(&self, entry: FieldEntry) -> Result<FieldSession> {
+        let mut field = self.game.enter(entry)?;
         self.audio.install_voice_clocks(&mut field.events.world);
         Ok(field)
     }
@@ -341,17 +482,15 @@ impl FieldPackage {
 
 pub(crate) struct ScriptResources<'a, R> {
     namespace: &'a Library,
-    text: Option<&'a GameText>,
     pub(crate) assets: Vec<symphonia_script::authored::AssetReference>,
     read: R,
     font: Option<&'a resonance_content::font::BitmapFont>,
     checked_substitutions: Vec<symphonia_script::authored::Type>,
 }
 impl<'a, R: FnMut(&str) -> Result<Arc<[u8]>>> ScriptResources<'a, R> {
-    pub(crate) fn new(namespace: &'a Library, text: Option<&'a GameText>, read: R) -> Self {
+    pub(crate) fn new(namespace: &'a Library, read: R) -> Self {
         Self {
             namespace,
-            text,
             read,
             font: None,
             checked_substitutions: Vec::new(),
@@ -396,34 +535,14 @@ impl<R: FnMut(&str) -> Result<Arc<[u8]>>> resonance_game::authored::Resources
         font.validate_message(text, resonance_content::font::Spacing::Font)
     }
     fn substitution(&mut self, ty: symphonia_script::authored::Type) -> Result<()> {
-        use symphonia_script::authored::{TextReferenceKind, Type};
         // The text and font are immutable throughout a capture. Validate every
         // possible label once per type, even when many scripts reference it.
         if self.checked_substitutions.contains(&ty) {
             return Ok(());
         }
-        if ty == Type::I32 {
-            self.message("0123456789-")?;
-        } else {
-            let text = self
-                .text
-                .context("message substitution requires game text")?;
-            // ResourceLibrary::names resolves saved overrides at runtime.
-            use TextReferenceKind::{Character, Item};
-            match ty {
-                Type::TextReference {
-                    kind: Character, ..
-                } => text
-                    .characters
-                    .values()
-                    .try_for_each(|name| self.message(name))?,
-                Type::TextReference { kind: Item, .. } => text
-                    .items
-                    .values()
-                    .try_for_each(|name| self.message(name))?,
-                _ => anyhow::bail!("unsupported message substitution type {ty:?}"),
-            }
-        }
+        resonance_game::authored::check_substitution(self.namespace, ty, |text| {
+            self.message(text)
+        })?;
         self.checked_substitutions.push(ty);
         Ok(())
     }

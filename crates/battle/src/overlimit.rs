@@ -1,6 +1,4 @@
-use crate::{ActorId, Battle, Cue, Side};
-use anyhow::{Result, ensure};
-use resonance_content::requirements;
+use crate::prelude::*;
 
 const MAX_CHARGE: u16 = 1000;
 const ACTIVE_DURATION: u16 = 1000;
@@ -15,7 +13,7 @@ pub struct OverLimit {
 
 impl OverLimit {
     pub fn new(charge: u16) -> Result<Self> {
-        ensure!(charge <= MAX_CHARGE, "Over Limit charge exceeds 1000");
+        (charge <= MAX_CHARGE).require("Over Limit charge exceeds 1000")?;
         Ok(Self {
             charge,
             remaining: 0,
@@ -23,7 +21,7 @@ impl OverLimit {
     }
 
     pub fn active(remaining: u16) -> Result<Self> {
-        requirements!("Over Limit duration exceeds 1250" => remaining <= EXTENDED_DURATION);
+        (remaining <= EXTENDED_DURATION).require("Over Limit duration exceeds 1250")?;
         Ok(Self {
             charge: 0,
             remaining,
@@ -59,9 +57,9 @@ pub(crate) struct Hold {
 }
 
 impl Battle {
-    pub(crate) fn grant_overlimit(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
+    pub(crate) fn grant_overlimit(&mut self, actor: ActorId) {
         self.actors[actor].overlimit.charge = MAX_CHARGE;
-        self.advance_overlimit(actor.index(), cues);
+        self.advance_overlimit(actor);
     }
 
     pub fn timed_hold_remaining(&self) -> Option<u16> {
@@ -82,7 +80,7 @@ impl Battle {
             return;
         }
         let mut gain = i32::from(delta) * i32::from(self.prepared.actor_setup[id].overlimit_gain);
-        if self.prepared.overlimit_boosted_gain {
+        if self.settings.overlimit_boosted_gain {
             gain = gain * 3 / 2;
         }
         actor.overlimit.charge =
@@ -122,16 +120,15 @@ impl Battle {
         }
     }
 
-    pub(crate) fn advance_overlimit(&mut self, index: usize, cues: &mut Vec<Cue>) {
+    pub(crate) fn advance_overlimit(&mut self, id: ActorId) {
         if self.phase() != crate::BattlePhase::Combat || self.transitioning_volley().is_some() {
             return;
         }
-        let id = ActorId(index as u8);
         let actor = &mut self.actors[id];
         if actor.overlimit.is_active() {
             actor.overlimit.drain(2);
             if !actor.overlimit.is_active() {
-                cues.push(Cue::OverLimitExpired { actor: id });
+                self.cues.push(Cue::OverLimitExpired { actor: id });
             }
             return;
         }
@@ -157,16 +154,15 @@ impl Battle {
         };
         let position = actor.condition_label_origin();
         self.request_timed_hold(45, None);
-        cues.push(Cue::OverLimitEntered {
+        self.cues.push(Cue::OverLimitEntered {
             actor: id,
             position,
         });
     }
 
     pub fn normalize_result_overlimit(&mut self) -> Result<()> {
-        requirements!("Over Limit result normalization outside results" =>
-            self.phase() == crate::BattlePhase::Results
-        );
+        (self.phase() == crate::BattlePhase::Results)
+            .require("Over Limit result normalization outside results")?;
         for actor in &mut self.actors {
             if actor.side == Side::Party
                 && (actor.overlimit.is_active() || actor.overlimit.charge == MAX_CHARGE)

@@ -1,9 +1,8 @@
 //! A captured actor follows one body attachment until release or interruption.
+use crate::MeleeAnchor;
 #[cfg(test)]
 use crate::ResourceId;
-use crate::{ActionId, ActorId, Battle, MeleeAnchor, state::ActorTask};
-use anyhow::{Context, Result};
-use resonance_content::requirements;
+use crate::prelude::*;
 
 const INTERRUPTED_HITSTUN: u16 = 30;
 
@@ -35,7 +34,7 @@ impl State {
 impl Battle {
     fn capture_running(&self, captor: ActorId, action: ActionId) -> bool {
         self.actor_sequence(captor)
-            .is_some_and(|(id, sequence)| *id == action && sequence.running())
+            .is_some_and(|sequence| sequence.id == action && sequence.running())
     }
 
     fn capture_link(&self, victim: ActorId) -> Option<Link> {
@@ -80,17 +79,13 @@ impl Battle {
         {
             return Ok(());
         }
-        requirements!("capture requires an initialized hurt reaction" =>
-            captor != victim, matches!(self.runtime[victim].task(), ActorTask::Hurt { .. })
-        );
-        let models = self
-            .models
-            .as_ref()
-            .context("capture has no model playback")?;
+        (captor != victim && matches!(self.runtime[victim].task(), ActorTask::Hurt { .. }))
+            .require("capture requires an initialized hurt reaction")?;
+        let models = self.models.require("capture has no model playback")?;
         let body = models
             .definition(captor)
             .context("capture has no body model")?;
-        requirements!("capture requires a body attachment" => anchor.resource == body.resource);
+        (anchor.resource == body.resource).require("capture requires a body attachment")?;
         models.anchor(captor, anchor)?;
         let link = Link {
             captor,
@@ -108,29 +103,23 @@ impl Battle {
     }
 
     /// Use the completed model pose. Neither hurt timing nor velocity advances here.
-    pub(crate) fn follow_capture(
-        &mut self,
-        victim: ActorId,
-        placements: &[Option<resonance_content::animation::Matrix>],
-    ) -> Result<bool> {
+    pub(crate) fn follow_capture(&mut self, victim: ActorId) -> Result<bool> {
         let Some(link) = self.capture_link(victim) else {
             return Ok(false);
         };
-        requirements!("nonreciprocal capture" => self.held_victim(link.captor) == Some(victim));
+        (self.held_victim(link.captor) == Some(victim)).require("nonreciprocal capture")?;
         if !self.actors[link.captor].available() || !self.capture_running(link.captor, link.action)
         {
             self.interrupt_capture(link.captor);
             return Ok(false);
         }
-        let placement = placements
-            .get(link.captor.index())
-            .copied()
-            .flatten()
+        let placement = self.runtime[link.captor]
+            .geometry
+            .placement
             .context("capture lost captor placement")?;
         let mut position = self
             .models
-            .as_ref()
-            .context("capture lost model playback")?
+            .require("capture lost model playback")?
             .anchor_at(link.captor, link.anchor, Some(placement))?;
         position[1] -= self.actors[victim].body.center_offset[1];
         self.actors[victim].position = position;
@@ -192,13 +181,13 @@ impl Battle {
         actor.movement.acceleration = 0.;
         actor.movement.gravity = crate::movement::GRAVITY;
         self.set_task(
-            victim.index(),
+            victim,
             ActorTask::Hurt {
                 remaining: u32::from(hitstun),
             },
         );
         // Clamp the release point without integrating the authored impulse twice.
-        self.constrain_actor(victim.index(), None);
+        self.constrain_actor(victim, None);
     }
 
     pub(crate) fn interrupt_capture(&mut self, captor: ActorId) {
@@ -216,15 +205,11 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::prelude::*;
     use crate::{
-        ActionDefinition, ContactSource, Cue, HitRule, Side,
+        ActionDefinition, ContactSource, HitRule,
         model::tests::{anchor, linear_track, swing},
-        tests::{
-            actor, actor_with_collider, assert_cue, hit, model_definition, prepare_actors,
-            scenario::Step::Start,
-        },
     };
-    use std::sync::Arc;
 
     const VICTIM: ActorId = ActorId(0);
     const CAPTOR: ActorId = ActorId(1);
@@ -254,10 +239,9 @@ mod tests {
 
         let contact = |capture, radius| {
             let mut rule = HitRule {
-                power: crate::Power::Fixed(5),
                 arte: true,
                 prevents_defeat: true,
-                ..hit()
+                ..crate::tests::fixed_hit(5)
             };
             rule.hitstun = 12;
             rule.capture = capture;
@@ -362,7 +346,7 @@ mod tests {
             visible(&mut battle, false)?;
             if reflected {
                 let actor = &mut battle.actors[VICTIM];
-                actor.equipment.reaction_ex.reflect_damage = true;
+                actor.equip_ex([Ex::ReflectDamage]);
                 actor.equipment.luck = u16::MAX;
             }
             battle.idle()?;
@@ -389,12 +373,12 @@ mod tests {
             assert_eq!(released.position, hand_at(&battle)?);
             assert_eq!(released.movement.vertical, 16.);
             assert_eq!(released.reaction.recoil.kind, crate::RecoilKind::Launched);
-            let (&action, _) = battle.actor_sequence(CAPTOR).unwrap();
+            let action = battle.actor_sequence(CAPTOR).unwrap().id;
             battle.capture_contact(CAPTOR, VICTIM, action, hand)?;
             assert_eq!(battle.placed_captor(VICTIM), None);
             battle.captured_visibility(CAPTOR, false);
             visible(&mut battle, false)?;
-            battle.enter_death(CAPTOR, &mut Vec::new());
+            battle.enter_death(CAPTOR);
             check_released(&mut battle)?;
         }
         Ok(())

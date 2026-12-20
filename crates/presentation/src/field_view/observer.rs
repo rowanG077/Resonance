@@ -98,8 +98,14 @@ pub(super) struct Frame<'w, 's> {
     pub ui: Res<'w, crate::field_ui::Artwork>,
     pub target: Res<'w, crate::Framebuffer>,
     pub roots: Query<'w, 's, (Entity, &'static ActorPart)>,
-    children: Query<'w, 's, &'static Children>,
-    bones: Query<'w, 's, (&'static Name, &'static Transform, &'static GlobalTransform)>,
+    bones: Query<
+        'w,
+        's,
+        (
+            &'static crate::sparse_animation::affine::Locals,
+            &'static Batch,
+        ),
+    >,
     ready: Res<'w, crate::RenderReady>,
     refraction: Res<'w, crate::field_refraction::Ready>,
 }
@@ -113,17 +119,23 @@ impl Frame<'_, '_> {
             && self.roots.iter().all(|(_, p)| p.prepared)
     }
     pub fn nodes(&self, root: Entity) -> impl Iterator<Item = serde_json::Value> + '_ {
-        self.children
-            .iter_descendants(root)
-            .filter_map(|entity| self.bones.get(entity).ok())
-            .map(|(name, local, global)| {
-                serde_json::json!({
+        self.bones.get(root).into_iter().flat_map(|(rig, batch)| {
+            rig.data.order.iter().filter_map(move |&i| {
+                let node = &rig.data.nodes[i];
+                if node.geometry_leaf {
+                    return None;
+                }
+                let name = node.name.as_ref()?;
+                let local = rig.rows[i].trs(node.transform);
+                let global = batch.transforms.get(i)?;
+                Some(serde_json::json!({
                     "name":name.as_str(),
                     "translation":local.translation.to_array(),
                     "rotation":local.rotation.to_array(),
                     "world":global.to_matrix().to_cols_array(),
-                })
+                }))
             })
+        })
     }
     pub fn pose(&self, id: i32) -> Vec<serde_json::Value> {
         self.roots

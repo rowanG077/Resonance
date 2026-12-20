@@ -47,13 +47,13 @@ pub enum Shape {
     },
     Alias(TypeId),
     Reference {
-        family: String,
+        family: &'static str,
     },
     /// A named link keeps its underlying string or typed resource key in
     /// patches. Final admission can require a narrower resource role.
     StringReference {
         string: TypeId,
-        family: String,
+        family: &'static str,
     },
 }
 
@@ -92,6 +92,10 @@ pub struct Variant {
 }
 
 impl Field {
+    fn needs_value(&self) -> bool {
+        !self.optional && !self.flatten && self.default.is_none()
+    }
+
     pub fn required(name: String, ty: TypeId) -> Self {
         Self {
             name,
@@ -149,7 +153,7 @@ pub struct Graph {
 }
 
 /// The resource family, resource key and serialized property path of a reference.
-pub type ResourceReference = (String, String, String);
+pub type ResourceReference = (&'static str, String, String);
 
 /// Keep the path on the call stack; only a discovered resource key needs a formatted string.
 struct Traversal<'a, const COLLECT: bool, const COMPACT: bool = false> {
@@ -194,10 +198,9 @@ impl<'a, const COLLECT: bool, const COMPACT: bool> Traversal<'a, COLLECT, COMPAC
             .map_err(|error| format!("{suffix}: {error}"))
     }
 
-    fn reference(&mut self, family: &str, key: &str) {
+    fn reference(&mut self, family: &'static str, key: &str) {
         if COLLECT {
-            self.found
-                .push((family.into(), key.into(), self.path.to_string()));
+            self.found.push((family, key.into(), self.path.to_string()));
         }
     }
     fn normalize(
@@ -256,7 +259,7 @@ impl<'a, const COLLECT: bool, const COMPACT: bool> Traversal<'a, COLLECT, COMPAC
                 }
             }
             array @ (Shape::List { .. } | Shape::Tuple(_)) => {
-                let Value::Array(values) = value else {
+                let Value::Array(mut values) = value else {
                     return Err(fail());
                 };
                 // A list repeats its element type; a tuple supplies one type per slot.
@@ -267,56 +270,66 @@ impl<'a, const COLLECT: bool, const COMPACT: bool> Traversal<'a, COLLECT, COMPAC
                     Shape::Tuple(types) if types.len() == values.len() => types.as_slice(),
                     _ => return Err(fail()),
                 };
-                let pairs = values.into_iter().zip(types.iter().cycle());
-                let mut result = Vec::with_capacity(pairs.size_hint().0);
-                for (i, (value, &ty)) in pairs.enumerate() {
-                    result.push(self.child(format_args!("[{i}]"), ty, value, depth)?);
+                let pairs = values.iter_mut().zip(types.iter().cycle());
+                for (i, (slot, &ty)) in pairs.enumerate() {
+                    *slot = self.child(format_args!("[{i}]"), ty, slot.take(), depth)?;
                 }
-                Value::Array(result)
+                Value::Array(values)
             }
             Shape::Map { key, value: ty } => {
-                let Value::Object(values) = value else {
+                let Value::Object(mut values) = value else {
                     return Err(fail());
                 };
-                let mut result = Map::new();
                 let key_shape = COLLECT.then(|| &graph.get(graph.resolve_type::<true>(*key)).shape);
-                for (wire, value) in values {
-                    let name = Graph::key_text(graph.decode_key(*key, &wire)?)?;
-                    let value = self
-                        .member(format_args!("[{name:?}]"), |child| {
+                for (wire, value) in &mut values {
+                    // Decoding rejects noncanonical keys, so a valid key never needs replacing.
+                    if !matches!(graph.shape(*key), Shape::String | Shape::Reference { .. }) {
+                        graph.decode_key(*key, wire)?;
+                    }
+                    *value = self
+                        .member(format_args!("[{wire:?}]"), |child| {
                             if let Some(
                                 Shape::Reference { family } | Shape::StringReference { family, .. },
                             ) = key_shape
                             {
-                                child.reference(family, &name);
+                                child.reference(family, wire);
                             }
-                            child.normalize(*ty, value, depth + 1, None)
+                            child.normalize(*ty, value.take(), depth + 1, None)
                         })
                         .map_err(|e| format!("[{wire:?}]: {e}"))?;
-                    if result.insert(name.clone(), value).is_some() {
-                        return Err(format!("duplicate map key {name:?}"));
-                    }
                 }
-                Value::Object(result)
+                Value::Object(values)
             }
             Shape::Record(fields) => {
-                let Value::Object(mut rest) = value else {
+                let Value::Object(mut result) = value else {
                     return Err(fail());
                 };
-                let mut result = Map::new();
                 for field in fields.iter().filter(|f| !f.flatten) {
-                    let value = rest.remove(&field.name).or_else(|| field.default.clone());
-                    if let Some(value) = value {
-                        let path = &field.name;
-                        let value =
-                            self.child(format_args!("[{path:?}]"), field.ty, value, depth)?;
-                        if !COMPACT || field.default.as_ref() != Some(&value) {
-                            result.insert(field.name.clone(), value);
-                        }
-                    } else if !field.optional {
-                        return Err(format!("missing field {:?}", field.name));
+                    let path = &field.name;
+                    let slot = if let Some(value) = result.get_mut(path) {
+                        value
+                    } else if let Some(default) = &field.default {
+                        result.entry(path).or_insert_with(|| default.clone())
+                    } else if field.needs_value() {
+                        return Err(format!("missing field {path:?}"));
+                    } else {
+                        continue;
+                    };
+                    *slot = self.child(format_args!("[{path:?}]"), field.ty, slot.take(), depth)?;
+                    if COMPACT && field.default.as_ref() == Some(slot) {
+                        result.remove(path);
                     }
                 }
+                // A flattened field can consume the remaining keys but must
+                // never see the enclosing record's ordinary fields.
+                let mut rest = Map::new();
+                result.retain(|key, value| {
+                    let keep = fields.iter().any(|f| !f.flatten && f.name == *key);
+                    if !keep {
+                        rest.insert(key.clone(), value.take());
+                    }
+                    keep
+                });
                 for field in fields.iter().filter(|f| f.flatten) {
                     let input = Value::Object(std::mem::take(&mut rest));
                     let Value::Object(flattened) =
@@ -439,52 +452,68 @@ impl<'a, const COLLECT: bool, const COMPACT: bool> Traversal<'a, COLLECT, COMPAC
         if !matches!(tag, Tag::Untagged) && !variants.iter().any(|v| v.untagged) {
             return tagged(value, unused, self);
         }
+        // A named fallback contributes its own diagnostic even if a field is
+        // missing. For an untagged record only the first matching case matters.
+        let untagged = matches!(tag, Tag::Untagged);
+        let candidate = |variant: &Variant, value: &Value| {
+            variant.untagged
+                || untagged
+                    && match graph.shape(variant.ty) {
+                        Shape::Record(fields) => fields
+                            .iter()
+                            .all(|f| !f.needs_value() || value.get(&f.name).is_some()),
+                        _ => true,
+                    }
+        };
+        let start = self.found.len();
         let select =
-            |value: &Value, mut unused: Option<&mut Map<String, Value>>, refs: &mut Self| {
-                let start = refs.found.len();
-                let mut error = if matches!(tag, Tag::Untagged) {
-                    format!("no matching variant of {}", graph.get(owner).name)
+            |value: &mut Value, mut unused: Option<&mut Map<String, Value>>, refs: &mut Self| {
+                let mismatch = || format!("no matching variant of {}", graph.get(owner).name);
+                let mut error = if untagged {
+                    None
                 } else {
                     match tagged(value.clone(), unused.as_deref_mut(), refs) {
                         Ok(decoded) => return Ok(decoded),
-                        Err(error) => error,
+                        Err(error) => Some(error),
                     }
                 };
+                let last = variants.iter().rposition(|v| candidate(v, value));
+                let mut tried = !untagged;
                 for (index, variant) in variants.iter().enumerate() {
-                    if matches!(tag, Tag::Untagged) || variant.untagged {
-                        if COLLECT {
-                            refs.found.truncate(start);
-                        }
-                        if let Some(rest) = unused.as_deref_mut() {
-                            rest.clear();
-                        }
-                        match refs.normalize(
-                            variant.ty,
-                            value.clone(),
-                            depth + 1,
-                            unused.as_deref_mut(),
-                        ) {
-                            Ok(payload) => return Ok((index, payload)),
-                            // Preserve the nested property when a named fallback fails.
-                            Err(reason) if variant.untagged => {
-                                error.push_str(&format!(" ({}: {reason})", variant.name))
-                            }
-                            Err(_) => {}
-                        }
+                    if !candidate(variant, value) {
+                        continue;
+                    }
+                    refs.found.truncate(start);
+                    if let Some(rest) = unused.as_deref_mut() {
+                        rest.clear();
+                    }
+                    // Only an ambiguous choice needs a backup of the input.
+                    let input = if !tried && Some(index) == last {
+                        value.take()
+                    } else {
+                        value.clone()
+                    };
+                    tried = true;
+                    match refs.normalize(variant.ty, input, depth + 1, unused.as_deref_mut()) {
+                        Ok(payload) => return Ok((index, payload)),
+                        Err(reason) if variant.untagged => error
+                            .get_or_insert_with(mismatch)
+                            .push_str(&format!(" ({}: {reason})", variant.name)),
+                        Err(_) => {}
                     }
                 }
-                Err(error)
+                Err(error.unwrap_or_else(mismatch))
             };
-        let start = self.found.len();
-        let (index, payload) = select(&value, unused, self)?;
-        // A default can make an earlier case match the canonical wire.
-        // Only this changed, ambiguous payload needs its reference ownership resolved again.
+        let mut original = value;
+        let (index, payload) = select(&mut original, unused, self)?;
+        // Defaults may enable an earlier variant on the canonical wire.
         if COLLECT
-            && (variants[index].untagged || (matches!(tag, Tag::Untagged) && index > 0))
-            && payload != value
+            && payload != original
+            && (variants[index].untagged
+                || untagged && variants[..index].iter().any(|v| candidate(v, &payload)))
         {
             self.found.truncate(start);
-            select(&payload, None, self)?;
+            select(&mut payload.clone(), None, self)?;
         }
         Ok((index, payload))
     }
@@ -967,14 +996,6 @@ impl Graph {
         }
         .ok_or_else(|| format!("invalid map key {text:?}"))?;
         self.normal(ty, value, 0)
-    }
-    fn key_text(value: Value) -> Result<String, String> {
-        match value {
-            Value::String(value) => Ok(value),
-            Value::Bool(value) => Ok(value.to_string()),
-            Value::Number(value) => Ok(value.to_string()),
-            _ => Err("map keys must be strings, integers or booleans".into()),
-        }
     }
     pub fn validate(&self, root: TypeId, value: &Value) -> Result<(), String> {
         self.normalize(root, value.clone()).map(|_| ())

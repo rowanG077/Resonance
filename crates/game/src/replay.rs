@@ -1,5 +1,6 @@
 //! Development input fixtures expressed in native title updates.
 use crate::MenuInput;
+use resonance_content::Required;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,21 +27,16 @@ pub enum Button {
 
 impl TitleReplay {
     pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.version == 1 && self.inputs.len() <= 10000,
-            "unsupported title replay"
-        );
+        (self.version == 1 && self.inputs.len() <= 10000).require("unsupported title replay")?;
         for span in &self.inputs {
-            anyhow::ensure!(
-                span.tick > 0
-                    && span.duration > 0
-                    && !span.buttons.is_empty()
-                    && span
-                        .tick
-                        .checked_add(span.duration)
-                        .is_some_and(|end| end <= 1_000_000),
-                "invalid input span"
-            );
+            (span.tick > 0
+                && span.duration > 0
+                && !span.buttons.is_empty()
+                && span
+                    .tick
+                    .checked_add(span.duration)
+                    .is_some_and(|end| end <= 1_000_000))
+            .require("invalid input span")?;
         }
         Ok(())
     }

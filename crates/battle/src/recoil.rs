@@ -1,6 +1,5 @@
+use crate::prelude::*;
 use crate::{HitRule, Movement};
-use anyhow::{Context, Result, ensure};
-use resonance_content::requirements;
 use resonance_content::{
     battle_action::RecoilRequest,
     battle_profile::{ProfileTraits, RecoilWeight},
@@ -65,13 +64,10 @@ impl RecoilRule {
     }
 
     pub fn validate(&self) -> Result<()> {
-        requirements! {
-            "invalid recoil impulse" =>
-                self.impulse.iter().all(|v| v.is_finite()), self.guard_speed.is_finite();
-            "invalid recoil suppression distance" =>
-                self.suppression_distance.is_finite(), self.suppression_distance >= 0.;
-        }
-        Ok(())
+        (self.impulse.iter().all(|v| v.is_finite()) && self.guard_speed.is_finite())
+            .require("invalid recoil impulse")?;
+        (self.suppression_distance.is_finite() && self.suppression_distance >= 0.)
+            .require("invalid recoil suppression distance")
     }
 }
 
@@ -114,7 +110,7 @@ impl RecoilProfile {
 
     pub fn validate(&self) -> Result<()> {
         if let VerticalRecoil::Scale(scale) = self.vertical {
-            ensure!(scale.is_finite(), "invalid recoil scale");
+            scale.is_finite().require("invalid recoil scale")?;
         }
         Ok(())
     }

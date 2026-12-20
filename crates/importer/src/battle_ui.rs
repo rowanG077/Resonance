@@ -11,22 +11,24 @@ mod atlas;
 mod layout;
 
 /// All media is authored by this owner; no source-edition UI branches reach runtime.
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
-    let directory = effect_atlas::Directory::read(&source.executable)?;
-    let (mut atlas, portraits) = hud(source, &directory)?;
-    let font = font(source, library, &atlas.page(0)?)?;
+pub(crate) fn cook(job: Import<'_>) -> Result<()> {
+    let source = job.source;
+    let library = job.output;
+    let directory = source.atlas()?;
+    let (mut atlas, portraits) = hud(source, directory)?;
+    let font = font(job, &atlas.page(0)?)?;
     library.publish(&Key::from_entry_path(document::FONT)?, &font)?;
-    let mut art = layout::read(&source.executable, &mut atlas, library)?;
+    let mut art = layout::read(source.image(), &mut atlas, library)?;
     atlas.commands(library, &mut art.commands)?;
     let portraits = source.package(&portraits)?;
-    requirements!("battle portrait count changed" => portraits.len() == art.portraits.len());
+    (portraits.len() == art.portraits.len()).require("battle portrait count changed")?;
     for (index, name) in NATIVE_PARTY_NAMES.iter().enumerate() {
         let pixels = ui_images::read(source, portraits.name(index, "missing battle portrait")?)?;
         let pixels = portrait_expressions(&pixels)?;
         let path = format!("ui/battle/portraits/{name}.ktx2");
         art.portraits[index] = Some(ui_images::write_sized(library, &path, &pixels, (64, 256))?);
     }
-    labels(source, library, art, font)?;
+    labels(job, art, font)?;
     eprintln!("  Battle UI: shared HUD, battle font and nine portraits");
     Ok(())
 }
@@ -45,16 +47,16 @@ fn hud<'a>(
 
 /// The controller labels at (480, 240) are the only localized cells in the
 /// HUD sheet. Shared-target markers sample them from the battle font page.
-pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result<()> {
-    let directory = effect_atlas::Directory::read(&source.executable)?;
-    let (atlas, _) = hud(source, &directory)?;
-    let font = font(source, stage, &atlas.page(0)?)?;
-    let art = english.load(document::PATH)?;
-    labels(source, stage, art, font)
+pub(crate) fn localized(job: Import<'_>) -> Result<()> {
+    let directory = job.source.atlas()?;
+    let (atlas, _) = hud(job.source, directory)?;
+    let font = font(job, &atlas.page(0)?)?;
+    let art = job.inputs().load(document::PATH)?;
+    labels(job, art, font)
 }
 
-fn labels(source: &Source, library: &Path, mut art: Art<String>, font: BitmapFont) -> Result<()> {
-    let menu = source.menu()?;
+fn labels(job: Import<'_>, mut art: Art<String>, font: BitmapFont) -> Result<()> {
+    let menu = job.source.menu()?;
     let slot = menu.slot;
     let text = |address| {
         menu.bank
@@ -73,7 +75,7 @@ fn labels(source: &Source, library: &Path, mut art: Art<String>, font: BitmapFon
     art.notices.escaped = text(0x7300c8 + (slot - 1) * 8)?;
     art.notices.defeated = text(0x7300cc + (slot - 1) * 8)?;
     // Preserve the existing English result wording and stat abbreviations.
-    if source.language == crate::Language::English {
+    if job.source.language == crate::Language::English {
         art.captions.voice_subtitles = voice_subtitles(&menu)?;
     } else {
         art.captions = captions(&menu)?;
@@ -81,7 +83,7 @@ fn labels(source: &Source, library: &Path, mut art: Art<String>, font: BitmapFon
     let validation = art.clone().with_font(font);
     validation.validate()?;
     validation.validate_required_dialogue(&validation.font)?;
-    library.save(document::PATH, &art)
+    job.output.save(document::PATH, &art)
 }
 
 // Steam pairs the sorted BTLSTR row numbers with a language-specific TXB
@@ -135,7 +137,7 @@ fn captions(menu: &Menu<'_>) -> Result<Captions> {
     let voice_subtitles = voice_subtitles(menu)?;
     let unknown = |index| menu.caption(menu.directory(crate::monsters::CATEGORY_NAMES)?, index);
     let stolen = |at| -> Result<_> { Ok(text(at)?.trim_end().to_owned()) };
-    Ok(crate::battle_party_native::columns! { Captions {
+    Ok(columns! { Captions {
         read hud => { formation_default: 0, formation_reverse: 1, reserve: 4, target: 6 };
         read unknown => { unknown_enemy: 0 };
         read hud => { cancel_orders: 7 };
@@ -183,14 +185,14 @@ fn captions(menu: &Menu<'_>) -> Result<Captions> {
 /// Rows select expressions. The second column is a grayscale copy of the
 /// first; the shared HUD already applies petrification when drawing.
 fn portrait_expressions(sheet: &RgbaImage) -> Result<RgbaImage> {
-    requirements!("unexpected battle portrait sheet" => sheet.dimensions() == (256, 512));
+    (sheet.dimensions() == (256, 512)).require("unexpected battle portrait sheet")?;
     Ok(imageops::crop_imm(sheet, 0, 0, 128, 512).to_image())
 }
 
 /// Use the battle sheet's fixed cells wherever it supplies a glyph. The
 /// separate Latin font fills gaps in the HUD alphabet and Western accents.
-fn font(source: &Source, library: &Path, hud: &RgbaImage) -> Result<BitmapFont> {
-    let (latin, slots) = crate::dialogue_font::latin(source)?;
+fn font(job: Import<'_>, hud: &RgbaImage) -> Result<BitmapFont> {
+    let (latin, slots) = crate::dialogue_font::latin(job.source)?;
     let mut atlas = RgbaImage::new(1024, 2752);
     imageops::replace(&mut atlas, hud, 0, 0);
     imageops::replace(&mut atlas, &latin, 0, 1024);
@@ -236,7 +238,7 @@ fn font(source: &Source, library: &Path, hud: &RgbaImage) -> Result<BitmapFont> 
         glyphs,
     };
     font.validate()?;
-    ui_images::write(library, &font.texture, &atlas)?;
+    ui_images::write(job.output, &font.texture, &atlas)?;
     Ok(font)
 }
 

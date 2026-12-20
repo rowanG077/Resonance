@@ -531,7 +531,7 @@ mod tests {
             }
             let name = path.file_name().unwrap().to_str().unwrap();
             let song = Song::parse(&fs::read(&path)?)?;
-            let score = compile::score(&song, &setup, |_, _, _| Ok(Vec::new()))?;
+            let score = compile::score(&song, &setup, 0, |_, _, _| Ok(Vec::new()))?;
             score
                 .validate(&resources)
                 .with_context(|| name.to_owned())?;

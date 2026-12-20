@@ -1,8 +1,6 @@
 //! Actor hit streams and per-target admission.
+use crate::prelude::*;
 use crate::{ActorSet, HitRule, HitShape};
-use anyhow::{Result, ensure};
-use resonance_content::requirements;
-use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MeleeAnchor {
@@ -23,23 +21,24 @@ pub type MeleeDefinition = resonance_content::battle_action::MeleeContact<HitRul
 
 pub(crate) fn validate(contact: &MeleeDefinition) -> Result<()> {
     contact.hit.recoil.validate()?;
-    requirements!("capture requires a melee attachment" =>
-        !contact.hit.capture || matches!(&contact.attachments, MeleeVolume::Attached(_))
-    );
+    (!contact.hit.capture || matches!(&contact.attachments, MeleeVolume::Attached(_)))
+        .require("capture requires a melee attachment")?;
     match &contact.attachments {
-        MeleeVolume::Fixed(offset) => {
-            ensure!(offset.iter().all(|v| v.is_finite()), "invalid melee offset")
-        }
-        MeleeVolume::Attached(anchors) => ensure!(!anchors.is_empty(), "empty melee anchors"),
+        MeleeVolume::Fixed(offset) => offset
+            .iter()
+            .all(|v| v.is_finite())
+            .require("invalid melee offset")?,
+        MeleeVolume::Attached(anchors) => (!anchors.is_empty()).require("empty melee anchors")?,
         MeleeVolume::BodyCenter => {}
     }
     if let HitShape::Ring { width } = contact.shape {
-        ensure!(width.is_finite(), "invalid melee ring");
+        width.is_finite().require("invalid melee ring")?;
     }
-    requirements!("invalid melee volume" =>
-        contact.radius.is_finite(), contact.radius >= 0., contact.height.is_finite(), contact.height >= 0.
-    );
-    Ok(())
+    (contact.radius.is_finite()
+        && contact.radius >= 0.
+        && contact.height.is_finite()
+        && contact.height >= 0.)
+        .require("invalid melee volume")
 }
 
 #[derive(Clone)]

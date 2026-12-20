@@ -5,12 +5,7 @@ use image::RgbaImage;
 use resonance_content::font::UiTexture;
 
 pub(crate) fn read(source: &Source, name: &str) -> Result<RgbaImage> {
-    let descriptor = texture::Descriptor::read(&source.require(name)?)
-        .with_context(|| format!("UI image {name}"))?;
-    let pixels = descriptor
-        .decode(&source.require(&descriptor.payload)?)?
-        .levels
-        .remove(0);
+    let pixels = texture::base(source, name)?;
     RgbaImage::from_raw(pixels.width, pixels.height, pixels.rgba)
         .context("invalid UI image dimensions")
 }
@@ -38,17 +33,16 @@ pub(crate) fn write_sized(
 }
 
 pub(crate) fn cook(
-    source: &Source,
-    output: &Path,
+    job: Import<'_>,
     name: &str,
     path: &str,
     double_density: bool,
 ) -> Result<UiTexture> {
-    let pixels = read(source, name)?;
+    let pixels = read(job.source, name)?;
     let size = if double_density {
         ((pixels.width() / 2).max(1), (pixels.height() / 2).max(1))
     } else {
         pixels.dimensions()
     };
-    write_sized(output, path, &pixels, size)
+    write_sized(job.output, path, &pixels, size)
 }

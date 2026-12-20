@@ -1,5 +1,4 @@
 use super::*;
-use anyhow::Context;
 
 pub(crate) fn initialize(actors: &mut [Actor]) {
     for side in [Side::Party, Side::Enemy] {
@@ -32,8 +31,8 @@ impl Battle {
         }
     }
 
-    pub(crate) fn remember_idle_home(&mut self, index: usize) {
-        let actor = &mut self.actors[index];
+    pub(crate) fn remember_idle_home(&mut self, id: crate::ActorId) {
+        let actor = &mut self.actors[id];
         if actor.side == Side::Party && actor.control_slot == crate::ControllerPort::One {
             actor.movement.steering.home = actor.position;
         }
@@ -42,9 +41,8 @@ impl Battle {
     /// Choose a clear formation position; the companion policy owns walk speed and animation.
     pub(crate) fn return_position(&mut self, owner: ActorId) -> Result<bool> {
         let actor = self.actor(owner)?;
-        requirements!("return position requires an automatic companion" =>
-            actor.control == Control::Auto, actor.side == Side::Party
-        );
+        (actor.control == Control::Auto && actor.side == Side::Party)
+            .require("return position requires an automatic companion")?;
         // Idle companions keep their current spot when the formation point is
         // inside the allowed radius. Post-action return uses formation_home directly.
         let requested = self.requested_formation_home(owner)?;
@@ -113,13 +111,11 @@ mod tests {
     use crate::tests::{actor, prepared};
 
     fn battle() -> Battle {
-        let mut leader = actor(Side::Party);
-        leader.position = [-200., 0., 200.];
-        let mut owner = actor(Side::Party);
-        owner.control = Control::Auto;
-        owner.position = [-400., 0., 0.];
-        let mut enemy = actor(Side::Enemy);
-        enemy.position = [500., 0., 0.];
+        let leader = actor(Side::Party).at([-200., 0., 200.]);
+        let owner = actor(Side::Party)
+            .controlled(Control::Auto)
+            .at([-400., 0., 0.]);
+        let enemy = actor(Side::Enemy).at([500., 0., 0.]);
         let mut second_enemy = enemy.clone();
         second_enemy.position = [600., 0., 100.];
         prepared(vec![leader, owner, enemy, second_enemy], 1)
@@ -131,7 +127,7 @@ mod tests {
         setup { let mut battle = battle(); }
         formation_offset_follows_the_leaders_idle_home {
             battle.actors[0].position = [200., 0., 300.];
-            battle.remember_idle_home(0);
+            battle.remember_idle_home(crate::ActorId(0));
             assert_eq!(battle.formation_home(ActorId(1))?, [0., 0., 100.]);
             battle.reverse_party_formation();
             assert_eq!(battle.formation_home(ActorId(1))?, [400., 0., 500.]);

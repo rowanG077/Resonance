@@ -1,6 +1,6 @@
 //! Warm up the live renderer at boot for worlds covered by the startup package.
 use super::*;
-use crate::native::MeshMaterial3d;
+use resonance_content::Required;
 
 #[derive(Resource)]
 pub(super) struct Draws {
@@ -8,55 +8,26 @@ pub(super) struct Draws {
     pub(super) assets_ready: bool,
 }
 
-#[derive(Clone)]
-pub(crate) enum Commit {
-    Transition(Option<resonance_events::Operation>),
-    Loaded,
-}
-
-/// The real destination stays private while the production renderer prepares it.
-#[derive(Resource)]
+/// The destination stays private to the transaction while the renderer
+/// prepares it. Its file lease also covers late loads on cancellation.
 pub(crate) struct Candidate {
-    session: crate::new_game::Session,
-    commit: Commit,
+    pub session: crate::new_game::Session,
     since: std::time::Instant,
     _loads: crate::loading::LoadTasks,
 }
 impl Candidate {
-    pub(super) fn scene(&self) -> &Scene {
-        self.session.overworld().unwrap()
-    }
-    pub(crate) fn begin(
-        world: &mut World,
-        session: crate::new_game::Session,
-        commit: Commit,
-    ) -> Result<()> {
-        anyhow::ensure!(
-            session.overworld().is_some(),
-            "world graphics require a world candidate"
-        );
-        anyhow::ensure!(
-            !world.contains_resource::<Draws>() && !world.contains_resource::<Self>(),
-            "world graphics preparation already active"
-        );
-        let loads = world
-            .resource::<crate::loading::Resident>()
-            .scope(session.files());
-        world
-            .resource::<crate::loading::Resident>()
-            .active
-            .store(false, Ordering::Release);
-        world.insert_resource(Self {
+    pub(crate) fn begin(world: &mut World, session: crate::new_game::Session) -> Result<Box<Self>> {
+        (!world.contains_resource::<Draws>())
+            .require("world graphics preparation already active")?;
+        let resident = world.resource::<crate::loading::Resident>();
+        let loads = resident.scope(session.files());
+        resident.active.store(false, Ordering::Release);
+        Draws::start(world, false);
+        Ok(Box::new(Self {
             session,
-            commit,
             since: std::time::Instant::now(),
             _loads: loads,
-        });
-        Draws::start(world, false);
-        Ok(())
-    }
-    pub(crate) fn commit(&self) -> &Commit {
-        &self.commit
+        }))
     }
     pub(crate) fn ready(&self, world: &World) -> Result<bool> {
         Draws::ready(
@@ -66,25 +37,17 @@ impl Candidate {
             "world pipeline",
         )
     }
-    pub(crate) fn take(world: &mut World) -> (crate::new_game::Session, Commit) {
-        let files = world.resource::<Self>().session.files();
-        world
-            .resource::<crate::loading::Resident>()
-            .files
-            .install(files);
+
+    pub(crate) fn finish(world: &mut World) {
         world.remove_resource::<Draws>();
-        let candidate = world.remove_resource::<Self>().unwrap();
-        (candidate.session, candidate.commit)
     }
     pub(crate) fn abort(world: &mut World) {
-        if world.remove_resource::<Self>().is_some() {
-            world.remove_resource::<Draws>();
-            super::retire(world);
-            world
-                .resource::<crate::loading::Resident>()
-                .active
-                .store(true, Ordering::Release);
-        }
+        Self::finish(world);
+        super::retire(world);
+        world
+            .resource::<crate::loading::Resident>()
+            .active
+            .store(true, Ordering::Release);
     }
 }
 
@@ -101,7 +64,7 @@ impl Draws {
         operation: &str,
         pipeline: &str,
     ) -> Result<bool> {
-        anyhow::ensure!(since.elapsed().as_secs() < 120, "{operation} timed out");
+        (since.elapsed().as_secs() < 120).require_with(|| format!("{operation} timed out"))?;
         world
             .resource::<Self>()
             .gpu
@@ -152,17 +115,15 @@ pub(super) fn install(app: &mut App) {
 fn draw(
     warming: Res<Draws>,
     art: Option<Res<Art>>,
-    mut roots: Query<(&Instance, &mut Visibility)>,
-    meshes: Query<(&Mesh3d, &MeshMaterial3d<WorldSurface>)>,
+    mut roots: Query<(&ModelBatch, &mut Visibility), With<Instance>>,
     materials: Res<Assets<WorldSurface>>,
     cameras: Query<&Msaa, With<crate::FieldCamera>>,
 ) {
-    // Retired roots lose Instance. Hiding them here would restore their
-    // suspended ViewVisibility component.
+    // Only the newly binding world's batches are exposed during preparation.
     for (_, mut visibility) in &mut roots {
         visibility.set_if_neq(Visibility::Hidden);
     }
-    if !warming.assets_ready || art.is_none_or(|a| !a.ready || !a.spawned) {
+    if !warming.assets_ready || art.is_none_or(|a| !a.ready) {
         return;
     }
     let mut report = warming.gpu.0.lock().unwrap();
@@ -171,12 +132,12 @@ fn draw(
     }
     let samples = cameras.single().unwrap().samples();
     // Bound draws already contain every mesh mapped from the model layout.
-    for (instance, _) in &roots {
-        for &(entity, _) in &instance.draws {
-            if let Ok((mesh, material)) = meshes.get(entity) {
-                let surface = materials.get(&material.0).expect("prepared world material");
-                report.field(mesh.0.id(), surface, samples);
-            }
+    for (batch, _) in &roots {
+        for draw in &batch.data.draws {
+            let surface = materials
+                .get(&batch.slots[draw.slot.0].material)
+                .expect("prepared world material");
+            report.field(draw.mesh.id(), surface, samples);
         }
     }
     report.armed = true;
@@ -220,7 +181,7 @@ impl Warm {
         Ok(false)
     }
     fn session(&self, selected: game::World) -> Result<game::Session> {
-        let persistent = crate::new_game::initial_progress(&self.package.menu.session, None)?;
+        let persistent = crate::new_game::initial_progress(&self.package.menu().session, None)?;
         let origin = Position::from_map([2., 0., 0.])?;
         let state = game::travel::State::standing(selected, origin);
         self.package.start(state, persistent, Default::default())

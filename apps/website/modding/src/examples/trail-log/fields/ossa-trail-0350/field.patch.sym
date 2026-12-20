@@ -4,8 +4,7 @@ use assets::Field;
 pub fn patch(original: Field) -> Field {
     let mut field = original;
     field.entry = Some(Field::EntryTask {
-        module: "trail_log::journal",
-        task: "arrive",
+        task: "trail_log::journal::arrive",
         arguments: [],
         on: Field::EntryWhen::Arrival,
     });

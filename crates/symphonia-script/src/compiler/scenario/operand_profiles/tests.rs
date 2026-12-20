@@ -1,10 +1,7 @@
 use super::*;
 use crate::compiler::scenario::{Decompilation, compile, decode::decompile_with_profiles};
+use crate::scenario::{Analysis, Encoding, analyze};
 use Context::*;
-use symphonia_script::{
-    message::TextEncoding,
-    scenario::{Encoding, analyze},
-};
 
 const ALIAS: &str = "memory::global_alias";
 const FLAG: &str = "memory::flag_constant32";
@@ -110,11 +107,10 @@ impl Fixture {
     #[track_caller]
     fn render(&self, context: Context, definitions: &Definitions) -> Decompilation {
         let result = decompile_with_profiles(
-            &self.bytes,
+            Analysis::decode(&self.bytes).unwrap(),
             definitions,
             context,
             self.profiles(context),
-            TextEncoding::ShiftJis,
         )
         .unwrap();
         assert_eq!(
@@ -361,7 +357,7 @@ fn global_roles_require_original_hash_host_word_width_address_and_parameter() {
     case.check_field(&defs, 206, ALIAS, "PalmacostaGlobalId::");
     let profile = case.profiles(Field);
     let analysis = analyze(&case.bytes).unwrap();
-    let instruction = analysis.instructions[&case.entries[0].pc];
+    let instruction = *analysis.instruction(case.entries[0].pc).unwrap();
     assert!(profile.global_role(&instruction).is_some());
     let mut narrow = instruction;
     narrow.encoding = Encoding::named("load.s16").unwrap();
@@ -441,9 +437,9 @@ fn flag_request_profiles_require_hash_host_address_width_value_and_assignment() 
     );
     let profiles = case.profiles(Field);
     let a = analyze(&case.bytes).unwrap();
-    let load = a.instructions[&case.entries[0].pc];
-    let lit = a.instructions[&load.end_pc()];
-    let calc = a.instructions[&lit.end_pc()];
+    let load = *a.instruction(case.entries[0].pc).unwrap();
+    let lit = *a.instruction(load.end_pc()).unwrap();
+    let calc = *a.instruction(lit.end_pc()).unwrap();
     let domain = |load, lit, calc| profiles.flag_constant_domain(&load, &lit, &calc, &defs);
     assert!(domain(load, lit, calc).is_some());
     let mut narrow = load;

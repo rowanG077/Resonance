@@ -16,7 +16,7 @@ impl GameWorld {
         let born = self.tick;
         // Cosmetic contacts use the remaining slots in draw order, including partial splashes.
         let mut slots = self.effects.batch(born);
-        let rng = &mut self.random_state;
+        let rng = &mut self.story.random_state;
         let print = (attributes >> 15) & 3;
         if print != 0 && slots.available() > 0 {
             let rgba = match print {

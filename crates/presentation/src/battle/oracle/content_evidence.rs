@@ -1,14 +1,11 @@
 //! Oracle-only input pins. Current cooked documents use the production readers;
 //! original byte identities belong to independent evidence, never to mod files.
 use super::{Observation, Witness, random_inputs::Pin};
-use anyhow::{Context as ContextExt, Result, ensure};
+use crate::battle::prelude::*;
+use anyhow::{Context as ContextExt, Result};
 use resonance_content::battle_effect::{EffectOperation, ParticleBirth, ScheduledEvent};
-use resonance_content::requirements;
-use resonance_content::{
-    action, arte, battle_effect, battle_scene, diagnostics::Diagnostics, media,
-};
+use resonance_content::{action, arte, battle_effect, battle_scene, media};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Arc};
 
 /// Current rules and their selected dependencies retain separate identities.
 pub(super) struct EnemyEvidence {
@@ -100,13 +97,11 @@ impl Evidence {
     }
 
     pub fn validate(&self) -> Result<()> {
-        requirements!("unsupported named-content evidence version" => self.version == 1);
+        (self.version == 1).require("unsupported named-content evidence version")?;
         resonance_content::library::validate_path(&self.entry)?;
-        ensure!(
-            self.files.contains_key(&self.entry),
-            "unpinned evidence entry {}",
-            self.entry
-        );
+        self.files
+            .contains_key(&self.entry)
+            .require_with(|| format!("unpinned evidence entry {}", self.entry))?;
         for path in self.files.keys() {
             resonance_content::library::validate_path(path)?;
         }
@@ -133,14 +128,13 @@ impl Evidence {
     }
 
     pub fn read(&self, name: &str) -> Result<Arc<[u8]>> {
-        requirements!("invalid current content evidence" =>
-            self.version == 1, self.files.contains_key(&self.entry)
-        );
+        (self.version == 1 && self.files.contains_key(&self.entry))
+            .require("invalid current content evidence")?;
         let binding = self.resolve(name)?;
-        ensure!(
-            binding.silence().is_none(),
-            "silent recording {name} has no file"
-        );
+        binding
+            .silence()
+            .is_none()
+            .require_with(|| format!("silent recording {name} has no file"))?;
         let path = binding.source.as_str();
         resonance_content::library::validate_path(path)?;
         Ok(self
@@ -152,9 +146,8 @@ impl Evidence {
     }
 
     pub fn source(&self) -> Result<Vec<u8>> {
-        requirements!("invalid current content evidence" =>
-            self.version == 1, self.files.contains_key(&self.entry)
-        );
+        (self.version == 1 && self.files.contains_key(&self.entry))
+            .require("invalid current content evidence")?;
         self.source.read_bytes()
     }
 
@@ -192,9 +185,8 @@ impl Evidence {
         self.includes(effects)?;
         self.contains_source(effects, range)?;
         let (scene, bank) = self.scene()?;
-        requirements!("registered effects do not belong to the current scene" =>
-            scene.effects.as_deref()==Some(effects.entry.as_str())
-        );
+        (scene.effects.as_deref() == Some(effects.entry.as_str()))
+            .require("registered effects do not belong to the current scene")?;
         Ok((scene, bank))
     }
 
@@ -216,14 +208,12 @@ impl Evidence {
         setup: &serde_json::Value,
     ) -> Result<battle_effect::SourceBank> {
         let observed = Self::parse(&setup["effect_inputs"][&self.entry])?;
-        requirements!("effect source differs from independently captured evidence" =>
-            self.source_digest()? == observed.source_digest()?
-        );
+        (self.source_digest()? == observed.source_digest()?)
+            .require("effect source differs from independently captured evidence")?;
         self.includes(&observed)?;
         observed.includes(self)?;
-        requirements!("original effect bindings differ" =>
-            self.effect_templates == observed.effect_templates
-        );
+        (self.effect_templates == observed.effect_templates)
+            .require("original effect bindings differ")?;
         self.effects()
     }
 
@@ -235,18 +225,15 @@ impl Evidence {
         let bindings: resonance_content::resources::NativeBindings<
             resonance_content::battle_rules::Formation,
         > = self.json("bindings/formations.jsonc")?;
-        requirements!("formation evidence does not match original selector" =>
-            bindings.target(original.into())?.entry_path() == self.entry
-        );
+        (bindings.target(original.into())?.entry_path() == self.entry)
+            .require("formation evidence does not match original selector")?;
         self.json(&self.entry)
     }
 
     pub fn verify_catalogue(&self, trace: &super::Trace) -> Result<()> {
         let pin: Pin = serde_json::from_value(trace.setup["catalogue"].clone())?;
-        requirements!("enemy catalogue and selected dependencies disagree" =>
-            pin.read_bytes()?.as_slice() == self.read(&self.entry)?.as_ref()
-        );
-        Ok(())
+        (pin.read_bytes()?.as_slice() == self.read(&self.entry)?.as_ref())
+            .require("enemy catalogue and selected dependencies disagree")
     }
 
     pub fn enemy(
@@ -261,9 +248,8 @@ impl Evidence {
         };
         let mappings: resonance_content::resources::NativeBindings<enemy::Entry> =
             self.json(enemy::MAPPINGS)?;
-        requirements!("enemy evidence does not match its machine ID" =>
-            mappings.target(u32::from(id))?.entry_path() == self.entry
-        );
+        (mappings.target(u32::from(id))?.entry_path() == self.entry)
+            .require("enemy evidence does not match its machine ID")?;
         let entry: enemy::Entry = self.json(&self.entry)?;
         let artwork = entry.artwork.context("enemy evidence has no artwork")?;
         let rules = entry.rules;
@@ -287,14 +273,18 @@ impl Evidence {
         let mut preview = previews::read(&artwork.preview.entry_path(), |path| self.read(path))?;
         previews::prepare(&mut preview, self)?;
         preview.validate()?;
-        battle_model::Rig::from_glb(&self.read(&preview.parts[0].scene.mesh)?, &artwork.body)?;
-        requirements!("enemy evidence declares a populated motion as empty" =>
-            preview.parts[0]
-                .scene
-                .clips
-                .iter()
-                .all(|clip| !rules.null_motions.contains(&clip.resource_slot))
-        );
+        battle_model::Rig::bind(
+            resonance_content::animation::Skeleton::from_glb(
+                &self.read(&preview.parts[0].scene.mesh)?,
+            )?,
+            &artwork.body,
+        )?;
+        preview.parts[0]
+            .scene
+            .clips
+            .iter()
+            .all(|clip| !rules.null_motions.contains(&clip.resource_slot))
+            .require("enemy evidence declares a populated motion as empty")?;
         Ok((
             EnemyEvidence {
                 rules,
@@ -306,33 +296,33 @@ impl Evidence {
     }
 
     pub fn recoil(&self) -> Result<resonance_content::battle_recoil::Table> {
-        requirements!("wrong current recoil entry" =>
-            self.entry == resonance_content::battle_recoil::PATH
-        );
+        (self.entry == resonance_content::battle_recoil::PATH)
+            .require("wrong current recoil entry")?;
         self.json(&self.entry)
     }
 
     pub fn projectiles(&self) -> Result<resonance_content::battle_projectile::Table> {
-        requirements!("wrong current projectile entry" =>
-            self.entry == resonance_content::battle_projectile::PATH
-        );
+        (self.entry == resonance_content::battle_projectile::PATH)
+            .require("wrong current projectile entry")?;
         self.json(&self.entry)
     }
 
     /// A subresource proof must refer to the same captured current documents.
     pub fn includes(&self, child: &Self) -> Result<()> {
-        requirements!("evidence metadata generations differ" =>
-            self.source_inputs.iter().all(|(path, pin)| child
-                .source_inputs
-                .get(path)
-                .is_some_and(|other| pin.sha256 == other.sha256))
-        );
+        self.source_inputs
+            .iter()
+            .all(|(path, pin)| {
+                child
+                    .source_inputs
+                    .get(path)
+                    .is_some_and(|other| pin.sha256 == other.sha256)
+            })
+            .require("evidence metadata generations differ")?;
         for (pins, required) in [(&self.files, &child.files), (&self.media, &child.media)] {
             for (name, pin) in required {
-                requirements!("evidence snapshots disagree at {name}" =>
-                    pins.get(name)
-                        .is_some_and(|parent| parent.sha256 == pin.sha256)
-                );
+                pins.get(name)
+                    .is_some_and(|parent| parent.sha256 == pin.sha256)
+                    .require_with(|| format!("evidence snapshots disagree at {name}"))?;
             }
         }
         Ok(())
@@ -342,10 +332,8 @@ impl Evidence {
     pub fn contains_source(&self, child: &Self, range: [usize; 2]) -> Result<()> {
         let source = self.source()?;
         let child = child.source()?;
-        requirements!("original child evidence differs from its parent byte range" =>
-            source.get(range[0]..range[1]) == Some(child.as_slice())
-        );
-        Ok(())
+        (source.get(range[0]..range[1]) == Some(child.as_slice()))
+            .require("original child evidence differs from its parent byte range")
     }
 }
 
@@ -364,9 +352,8 @@ pub(super) fn registered_spell(
     if registration["kind"] != "spell" || registration["physical_release"] != false {
         return Ok(None);
     }
-    requirements!("spell registration differs" =>
-        source.setup["stored_scenes"] == native.setup["stored_scenes"]
-    );
+    (source.setup["stored_scenes"] == native.setup["stored_scenes"])
+        .require("spell registration differs")?;
     let Some(slot) = source.setup.source_slot(&source.setup["owner"]) else {
         return Ok(None);
     };
@@ -400,10 +387,9 @@ pub(super) fn registered_scene(
 ) -> Result<(battle_scene::Scene, battle_effect::SourceBank)> {
     let scene = Evidence::parse(&registration["scene"])?;
     let effects = Evidence::parse(&registration["effects"])?;
-    requirements!("registered scene original byte identities differ" =>
-        registration["package_sha256"] == scene.source_digest()?,
-        registration["bank_sha256"] == effects.source_digest()?
-    );
+    (registration["package_sha256"] == scene.source_digest()?
+        && registration["bank_sha256"] == effects.source_digest()?)
+    .require("registered scene original byte identities differ")?;
     scene.scene_bank(&effects, registration.read("effects_range")?)
 }
 
@@ -434,10 +420,10 @@ pub(super) fn static_model(
     else {
         anyhow::bail!("effect {member} is not a model particle")
     };
-    ensure!(
-        binding.animation.is_none(),
-        "effect {member} has an animated model"
-    );
+    binding
+        .animation
+        .is_none()
+        .require_with(|| format!("effect {member} has an animated model"))?;
     Ok((template, binding.slot))
 }
 

@@ -1,7 +1,7 @@
 use super::*;
 use crate::TechniqueId;
 use crate::conditions::Condition;
-use crate::{RegalArteFamily, TechniqueCapabilities};
+use crate::{Ex, RegalArteFamily, TechniqueCapabilities};
 
 const DIVE: ActionKey = ActionKey(7);
 const GROUND: ActionKey = ActionKey(8);
@@ -30,10 +30,9 @@ fn fixture(mode: Control) -> Battle {
     prepared.actors[0].control = mode;
     let prepared = prepared.trained(PLAYER, &[176, 185], &[(185, 49)]).unwrap();
     let mut battle = prepared.finish().unwrap();
-    battle.set_task(0, ActorTask::Mobility(Mobility::Jump));
+    battle.set_task(crate::ActorId(0), ActorTask::Mobility(Mobility::Jump));
     let owner = &mut battle.actors[0];
-    owner.position[1] = 200.;
-    owner.movement.vertical = -2.;
+    owner.set_vertical_motion(200., -2.);
     owner.movement.forward = 3.;
     owner.tp = 20;
     battle
@@ -84,7 +83,7 @@ commands! {
         {} => [!b.queue_technique_target(PLAYER, DIVE, PLAYER)?, command(b) => READY];
         {} => [b.queue_technique(PLAYER, DIVE)?];
         Wait(4) => [
-            b.sequences().find(|(_, s)| s.action == DIVE).unwrap().1.target => OPPONENT,
+            b.sequences().find(|s| s.action == DIVE).unwrap().target => OPPONENT,
             command(b) => SPENT,
         ];
     }
@@ -99,7 +98,7 @@ commands! {
                     Height(y) => owner.position[1] = y,
                     LowTp => owner.tp = 7,
                     Curse => owner.conditions = crate::tests::base_condition(Condition::Curse),
-                    Forgotten => { dive.learning_members[0].forget(TechniqueId(185))?; }
+                    Forgotten => { dive.runtime[PLAYER].repertoire.training.as_mut().unwrap().forget(TechniqueId(185))?; }
                 }
                 let tp = owner.tp;
                 dive.idle()?;
@@ -123,7 +122,7 @@ commands! {
             for frame in [&selected, &first] {
                 assert_cue!(not frame.cues, Cue::TechniqueLinked { .. });
             }
-            let (_, seq) = b.actor_sequence(PLAYER).unwrap();
+            let seq = b.actor_sequence(PLAYER).unwrap();
         } => [(seq.action, seq.age) => (DIVE, 1)];
         Tick => [command(b) => SPENT];
     }
@@ -155,8 +154,8 @@ commands! {
         b[PLAYER] = fixture(Manual); (enabled, expected) in [(false, READY), (true, SPENT)]
     ) {
         {
-            b.actors[PLAYER].equipment.control_ex.rebound = enabled;
-            b.set_task(0, ActorTask::Mobility(Mobility::Breakfall));
+            b.actors[PLAYER].equipment.ex.set(Ex::Rebound, enabled);
+            b.set_task(crate::ActorId(0), ActorTask::Mobility(Mobility::Breakfall));
         } => [b.queue_technique(PLAYER, DIVE)?];
         { let position = b.actors[PLAYER].position; }
         Pause [a] -> paused => [command(b) => QUEUED, a.position => position];

@@ -1,7 +1,7 @@
 //! The battle paint pass uses the HUD's four ordered atlas batches.
 use super::*;
+use resonance_content::Required;
 use resonance_content::battle_ui::CommandArt;
-use resonance_content::requirements;
 use resonance_game::{
     battle::command::{FormationNotice, Frame, View},
     menu::script::{
@@ -26,17 +26,11 @@ pub(super) fn validate_font(art: &CommandArt, font: &BitmapFont) -> Result<()> {
 }
 
 impl Artwork {
-    pub fn hide_commands(&mut self, commands: &mut Commands) {
-        for layer in &mut self.ui.commands {
-            layer.show(false, commands);
-        }
+    pub fn hide_commands(&mut self) {
+        layers::clear(&mut self.ui.commands);
         self.command_motion = Default::default();
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The command state and its paint program are independent snapshots."
-    )]
     pub fn render_commands(
         &mut self,
         state: Option<&Frame>,
@@ -45,7 +39,6 @@ impl Artwork {
         time: HudTime,
         pending: Option<resonance_battle::item::Release>,
         characters: &[resonance_content::characters::Key],
-        commands: &mut Commands,
     ) -> Result<()> {
         let menu_data = &self.session.rules;
         let pending = pending.map(|release| {
@@ -53,21 +46,21 @@ impl Artwork {
                 .get(release.user.index())
                 .context("pending item user has no prepared character")?;
             Ok((
-                self.character_role(character)?,
+                character_role(&self.session, character)?,
                 menu_data.item_ui_text(release.item)?.name.as_str(),
             ))
         });
-        let canvas = Canvas {
-            formation,
-            tick: time.tick,
-            fraction: time.visit,
-            screen: self.resolution.ui_rect(),
-            pending,
-            batches: self.ui.commands.each_mut().map(HudLayer::begin),
-            ..Canvas::new(state, &self.art, &self.font)
-        };
-        let batches = canvas.paint(menu, &mut self.command_motion)?;
-        layers::upload(&mut self.ui.commands, batches, commands)
+        layers::paint(&mut self.ui.commands, |layers| {
+            Canvas {
+                formation,
+                tick: time.tick,
+                fraction: time.visit,
+                screen: self.resolution.ui_rect(),
+                pending,
+                ..Canvas::new(state, &self.art, &self.font, layers)
+            }
+            .paint(menu, &mut self.command_motion)
+        })
     }
 }
 
@@ -80,13 +73,16 @@ struct Canvas<'a> {
     pending: Option<Result<(Option<Character>, &'a str)>>,
     art: &'a Art,
     font: &'a BitmapFont,
-    batches: [Batch; 4],
+    batches: &'a mut [HudLayer; 4],
     strings: TextStore,
     glyphs: usize,
 }
 
 fn checked<const N: usize>(values: [f32; N]) -> Result<[f32; N]> {
-    requirements!("invalid battle drawing coordinates" => values.iter().all(|v| v.abs() <= 8192.));
+    values
+        .iter()
+        .all(|v| v.abs() <= 8192.)
+        .require("invalid battle drawing coordinates")?;
     Ok(values)
 }
 
@@ -97,12 +93,17 @@ fn gradient(batch: &mut Batch, bounds: [f32; 4], colors: [[f32; 4]; 4], skew: f3
 }
 
 impl<'a> Canvas<'a> {
-    fn new(state: Option<&'a Frame>, art: &'a Art, font: &'a BitmapFont) -> Self {
+    fn new(
+        state: Option<&'a Frame>,
+        art: &'a Art,
+        font: &'a BitmapFont,
+        batches: &'a mut [HudLayer; 4],
+    ) -> Self {
         Canvas {
             state,
             art,
             font,
-            batches: default(),
+            batches,
             strings: TextStore::with_limit(65_536),
             glyphs: 0,
             tick: 0,
@@ -113,27 +114,27 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn paint(mut self, menu: Option<&MenuFrame>, motion: &mut Motion) -> Result<[Batch; 4]> {
+    fn paint(&mut self, menu: Option<&MenuFrame>, motion: &mut Motion) -> Result<()> {
         // Only a live frame can start a pass. Keep the existing paint program
         // and UI state borrowed for the tail of a formation notice.
         if self.state.is_some()
             && let Some(menu) = menu
             && let Some(program) = &menu.paint
         {
-            program.run(&menu.ui, &mut self)?;
+            program.run(&menu.ui, self)?;
             *motion = Some((program.clone(), menu.ui.clone()));
         } else if self.state.is_none()
             && self.formation.is_some()
             && let Some((program, ui)) = motion
         {
-            program.run(ui, &mut self)?;
+            program.run(ui, self)?;
             if self.batches.iter().all(|batch| batch.is_empty()) {
                 *motion = None;
             }
         } else {
             *motion = None;
         }
-        Ok(self.batches)
+        Ok(())
     }
 
     fn string(&mut self, value: &str) -> Result<i32> {
@@ -270,14 +271,13 @@ impl paint::Canvas for Canvas<'_> {
             anyhow::bail!("expected an atlas texture or gradient quad")
         };
         let atlas = &self.art.commands.texture;
-        requirements!("sprite outside atlas" =>
-            u >= 0,
-            v >= 0,
-            width > 0,
-            height > 0,
-            u as u32 + width as u32 <= atlas.width,
-            v as u32 + height as u32 <= atlas.height
-        );
+        (u >= 0
+            && v >= 0
+            && width > 0
+            && height > 0
+            && u as u32 + width as u32 <= atlas.width
+            && v as u32 + height as u32 <= atlas.height)
+            .require("sprite outside atlas")?;
         let batch = &mut self.batches[1];
         let sprite = batch.quad(
             [x, y, x + w, y + h],
@@ -327,7 +327,7 @@ impl paint::Canvas for Canvas<'_> {
                 let [x, y, w, h, advance, skew] = checked([x, y, w, h, advance, skew].map(float))?;
                 let value = text(id)?;
                 self.glyphs += value.chars().count();
-                ensure!(self.glyphs <= 16_384, "battle glyph budget exceeded");
+                (self.glyphs <= 16_384).require("battle glyph budget exceeded")?;
                 let colors = [top, bottom].map(i32::to_be_bytes);
                 let (layer, font, advance) = match paint::art::font(font)? {
                     Font::Dialogue => (2, self.font, text::Advance::Dialogue(advance)),
@@ -350,10 +350,16 @@ impl paint::Canvas for Canvas<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    impl Canvas<'_> {
+        fn sample(mut self, menu: Option<&MenuFrame>, motion: &mut Motion) -> Result<[Batch; 4]> {
+            self.paint(menu, motion)?;
+            Ok(self.batches.each_ref().map(|layer| layer.batch.clone()))
+        }
+    }
     use fixtures::strip_state;
     use resonance_content::observe;
     use resonance_game::battle::command::{Command, ItemActor};
-    use resonance_game::menu::script::{Catalog, External};
+    use resonance_game::menu::{Menu, script::Catalog};
 
     #[test]
     fn gradient_preserves_hud_colors_and_clockwise_corners() {
@@ -388,7 +394,7 @@ mod tests {
             .replace("const Left: i32 = 152;", "const Left: i32 = 180;");
         let shifted = crate::battle::menu_script::fixture("scripts/menu/paint/battle.sym", &paint)?;
         let open = |catalog| {
-            External::open_battle(catalog, &state, default()).map(|s| s.frame().unwrap().clone())
+            Menu::open_battle(catalog, &state, default()).map(|s| s.script_frame().unwrap().clone())
         };
         let mut menu = open(Catalog::stock()?)?;
         let mut shifted = open(shifted)?;
@@ -397,7 +403,9 @@ mod tests {
                 .set_encounter("menu::battle_state::selected", command as i32);
             shifted.ui.clone_from(&menu.ui);
             state.escape_requested = command == Command::Escape;
-            let draw = |menu| Canvas::new(Some(&state), &art, &font).paint(Some(menu), &mut None);
+            let draw = |menu| {
+                Canvas::new(Some(&state), &art, &font, &mut default()).sample(Some(menu), &mut None)
+            };
             let stock = draw(&menu)?;
             let moved = draw(&shifted)?;
             let sprites = &stock[1];
@@ -436,7 +444,7 @@ mod tests {
         );
     }
 
-    fn advance(screen: &mut External, step: i8, ticks: usize) -> Result<()> {
+    fn advance(screen: &mut Menu, step: i8, ticks: usize) -> Result<()> {
         let input = resonance_game::battle::command::Input { step, ..default() };
         for _ in 0..ticks {
             screen.advance_battle(input)?;
@@ -446,12 +454,11 @@ mod tests {
 
     #[test]
     fn cursor_anchor_keeps_the_previous_selection_until_the_next_move() -> Result<()> {
-        let mut screen =
-            External::open_battle(Catalog::stock()?, &strip_state(), Default::default())?;
+        let mut screen = Menu::open_battle(Catalog::stock()?, &strip_state(), Default::default())?;
         for (previous, age) in [(0, 10), (1, 1)] {
             advance(&mut screen, 1, 1)?;
             advance(&mut screen, 0, age)?;
-            let frame = screen.frame().unwrap();
+            let frame = screen.script_frame().unwrap();
             observe!(format_args!("cursor age {age}");
                 frame.value("menu::battle_state::previous") => Some(previous);
                 frame.value("menu::battle_state::trail_age") => Some(age as i32);
@@ -515,8 +522,8 @@ mod tests {
             }
         }
         let mut frame = strip_state();
-        let screen = External::open_battle(Catalog::stock()?, &frame, default())?;
-        let menu = screen.frame().unwrap();
+        let screen = Menu::open_battle(Catalog::stock()?, &frame, default())?;
+        let menu = screen.script_frame().unwrap();
         let mut ui = menu.ui.clone();
         actor_picker(&mut frame, []);
         let mut probe = Probe {
@@ -548,16 +555,16 @@ mod tests {
         let art = fixtures::battle_art()?;
         let font = fixtures::dialogue_font()?;
         let mut state = strip_state();
-        let mut screen = External::open_battle(Catalog::stock()?, &state, Default::default())?;
-        let menu = screen.frame();
+        let mut screen = Menu::open_battle(Catalog::stock()?, &state, Default::default())?;
+        let menu = screen.script_frame();
         let mut motion = Motion::default();
         let mut draw = |menu: Option<&MenuFrame>, state: &Frame, tick, fraction| {
             Canvas {
                 tick,
                 fraction,
-                ..Canvas::new(Some(state), &art, &font)
+                ..Canvas::new(Some(state), &art, &font, &mut default())
             }
-            .paint(menu, &mut motion)
+            .sample(menu, &mut motion)
         };
         let visible = draw(menu, &state, 0, 0.)?;
         let between = draw(menu, &state, 0, 0.5)?;
@@ -576,24 +583,25 @@ mod tests {
 
         state.enabled = u8::MAX;
         advance(&mut screen, 1, 1)?;
-        draw(screen.frame(), &state, 20, 0.)?;
+        draw(screen.script_frame(), &state, 20, 0.)?;
         advance(&mut screen, 0, 10)?;
-        let trail = draw(screen.frame(), &state, 30, 0.5)?;
+        let trail = draw(screen.script_frame(), &state, 30, 0.5)?;
         // Eight fading copies precede the shadow and the idle pointer.
         let first = trail[1].len() - 10;
         assert_eq!(trail[1][first].positions[0], [188. - 320., 240. - 172., 0.]);
         assert_eq!(trail[1][first].colors[0][3], 140. / 255.);
         assert_eq!(trail[1][first + 7].colors[0][3], 28. / 255.);
         advance(&mut screen, 0, 18)?;
-        let settled = draw(screen.frame(), &state, 48, 0.5)?;
+        let settled = draw(screen.script_frame(), &state, 48, 0.5)?;
         assert_eq!(settled[1].len() + 8, trail[1].len());
 
         advance(&mut screen, 1, 3)?;
-        let menu = screen.frame();
-        let mut items = Canvas::new(Some(&state), &art, &font);
+        let menu = screen.script_frame();
+        let mut layers = default();
+        let mut items = Canvas::new(Some(&state), &art, &font, &mut layers);
         items.tick = 49;
         items.pending = Some(Ok((Some(Character::Lloyd), "Apple Gel")));
-        let pending = items.paint(menu, &mut motion)?;
+        let pending = items.sample(menu, &mut motion)?;
         assert_eq!(
             pending[0].only().colors,
             [hud_color(art.commands.pending_item_color); 4]
@@ -605,12 +613,13 @@ mod tests {
                 eligible,
             };
             actor_picker(&mut state, vec![row; 3]);
-            let mut actor = Canvas::new(Some(&state), &art, &font);
+            let mut layers = default();
+            let mut actor = Canvas::new(Some(&state), &art, &font, &mut layers);
             actor.tick = 50;
             actor.pending = Some(Err(anyhow::anyhow!(
                 "actor selection should not query pending item"
             )));
-            let selected = actor.paint(menu, &mut motion)?;
+            let selected = actor.sample(menu, &mut motion)?;
             let [tl, tr, bl, br] = art.commands.selector_plate_colors.map(hud_color);
             assert_eq!(selected[0].only().colors, [tl, tr, br, bl]);
             // The target caption follows its shadow. Eligibility changes its palette.
@@ -622,7 +631,8 @@ mod tests {
             assert!(selected[3].len() > pending[3].len());
         }
         state.view = fixtures::tech_target(state.actor);
-        let hidden = Canvas::new(Some(&state), &art, &font).paint(menu, &mut motion)?;
+        let hidden =
+            Canvas::new(Some(&state), &art, &font, &mut default()).sample(menu, &mut motion)?;
         assert!(fixtures::blank(&hidden));
         for reversed in [false, true] {
             let notice = Canvas {
@@ -631,16 +641,16 @@ mod tests {
                     age: 30,
                     remaining: 30,
                 }),
-                ..Canvas::new(None, &art, &font)
+                ..Canvas::new(None, &art, &font, &mut default())
             }
-            .paint(None, &mut motion)?;
+            .sample(None, &mut motion)?;
             observe!(format_args!("formation reversed={reversed}");
                 notice[0].len() => 3;
                 notice[1].is_empty() && notice[2].is_empty();
                 !notice[3].is_empty();
             );
         }
-        let closed = Canvas::new(None, &art, &font).paint(None, &mut motion)?;
+        let closed = Canvas::new(None, &art, &font, &mut default()).sample(None, &mut motion)?;
         assert!(fixtures::blank(&closed));
         assert!(motion.is_none());
         Ok(())

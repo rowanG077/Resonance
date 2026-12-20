@@ -1,15 +1,15 @@
 use super::*;
 use crate::effect::Emission;
+use crate::tests::prelude::*;
 use crate::{
-    Cue, EffectBank, EffectDefinition, EffectFollow, EffectModelAttachment, EffectModelFrame,
+    EffectBank, EffectDefinition, EffectFollow, EffectModelAttachment, EffectModelFrame,
     EffectModelParent, EffectRequest, ModelFrame, PreparedEffectModel, ProjectileId, ResourceId,
     effect::tests::{drawn, model_animation, model_binding, size, timed_particle},
-    tests::{effect_model, model_definition, particle_definition, particle_spawn},
+    tests::{effect_model, particle_definition, particle_spawn},
 };
-use resonance_content::observe;
 use resonance_content::{
     animation::{Skeleton, pose::Palette},
-    battle_effect::{ParticleBirth, PeriodicEffect, ValueRange, declaration::Declaration},
+    battle_effect::{ParticleBirth, PeriodicEffect, ValueRange},
     diagnostics::Diagnostics,
 };
 
@@ -20,30 +20,26 @@ const FOLLOW: EffectFollow = EffectFollow::Projectile(SHOT);
 const START: [f32; 3] = [10., 20., 30.];
 const BANK: ResourceId = ResourceId(17);
 
-pub(super) fn declarations() -> &'static [Declaration] {
+pub(super) fn declarations() -> &'static Arc<SourceBank> {
     use std::sync::LazyLock;
-    static ACTORS: LazyLock<Vec<Declaration>> = LazyLock::new(|| {
+    static BANK: LazyLock<Arc<SourceBank>> = LazyLock::new(|| {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../content/tests/fixtures/projectile-model-follow.json"
         ))
         .unwrap();
-        serde_json::from_value(fixture["files"]["effects/throw/actors.json"].clone()).unwrap()
+        Arc::new(SourceBank {
+            actors: serde_json::from_value(fixture["files"]["effects/throw/actors.json"].clone())
+                .unwrap(),
+            ..Default::default()
+        })
     });
-    &ACTORS
+    &BANK
 }
 
 fn definition() -> ParticleDefinition {
-    let Declaration::ModelParticle {
-        template, binding, ..
-    } = &declarations()[1]
-    else {
-        panic!("fixture needs model particle")
-    };
-    ParticleDefinition {
-        member: 1,
-        model: Some(*binding),
-        data: template.clone(),
-    }
+    let particle = ParticleDefinition::bind(declarations(), 1);
+    assert!(particle.model.is_some(), "fixture needs model particle");
+    particle
 }
 
 fn program(
@@ -55,7 +51,7 @@ fn program(
         .into_iter()
         .map(|(at, birth)| particle_spawn(at, member, birth))
         .collect();
-    EffectDefinition::fixture(events, [(member, Arc::new(particle))])
+    EffectDefinition::fixture(events, [(member, particle)])
 }
 
 fn bank(
@@ -100,7 +96,7 @@ impl Effects {
             heading: 90.,
             ..request(1, None)
         };
-        self.prepare_particle(particle.into(), &spawn, true)?
+        self.prepare_particle(particle, &spawn, true)?
             .context("missing model particle")
     }
 
@@ -152,7 +148,7 @@ resonance_content::scenarios! {
         let mut frame = frame();
         let request = request(1, Some(FOLLOW));
         effects.advance(&frame, true)?;
-        effects.emit_now(&request, &frame, &mut vec![], Emission::Normal)?;
+        effects.emit_now(&request, &frame, Emission::Normal)?;
         assert!(effects.particles.is_empty());
         frame
             .weapons
@@ -161,7 +157,7 @@ resonance_content::scenarios! {
         let first = effects.follow_shot(definition(), START)?;
         let weapon = frame.weapons.pop().unwrap();
         effects.advance(&frame, true)?;
-        effects.emit_now(&request, &frame, &mut vec![], Emission::Normal)?;
+        effects.emit_now(&request, &frame, Emission::Normal)?;
         assert_eq!(effects.particles.len(), 1);
         frame.weapons.push(weapon);
         frame.weapons[0].resource = ResourceId(200);
@@ -175,12 +171,12 @@ resonance_content::scenarios! {
     motion_trail_samples_launch_and_followed_positions_only_on_live_ticks {
         let mut frame = effect_frame();
         let mut trail = particle_definition(1);
-        trail.data.follow_origin = true;
-        trail.data.state.geometry = serde_json::from_str(r#"{"MotionTrail":{"width":3}}"#)?;
-        trail.data.state.geometry_count = 0;
+        trail.template_mut().follow_origin = true;
+        trail.template_mut().state.geometry = serde_json::from_str(r#"{"MotionTrail":{"width":3}}"#)?;
+        trail.template_mut().state.geometry_count = 0;
         assert!(trail.validate().is_err());
-        trail.data.state.geometry_count = 2;
-        trail.data.state.offset = [0., 1., 2.];
+        trail.template_mut().state.geometry_count = 2;
+        trail.template_mut().state.offset = [0., 1., 2.];
         trail.validate()?;
         let launch = [2., 4., 7.];
         let id = effects.follow_shot(trail, launch)?;
@@ -278,7 +274,7 @@ fn assert_attachment(
 #[test]
 fn attached_model_keeps_the_complete_joint_matrix_and_expires_with_its_parent() -> Result<()> {
     let mut skeleton = Skeleton::single("kk00_attachment");
-    skeleton.bones[0].bind.rotation = Quat::from_rotation_z(0.7).to_array();
+    skeleton.bones_mut()[0].bind.rotation = Quat::from_rotation_z(0.7).to_array();
     let model = PreparedEffectModel::new(Arc::new(crate::EffectModelDefinition {
         resource: ResourceId(41),
         skeleton,
@@ -289,7 +285,7 @@ fn attached_model_keeps_the_complete_joint_matrix_and_expires_with_its_parent() 
     let parent = effects.launch(definition(), START)?;
     let mut child = effects.pending(definition(), START)?;
     for particle in [effects.particles.get_mut(&parent).unwrap(), &mut child] {
-        let data = &mut Arc::make_mut(&mut particle.definition).data;
+        let data = particle.definition.template_mut();
         particle.lifetime = Some(2);
         data.follow_origin = false;
         particle.follow_orientation = false;
@@ -318,7 +314,7 @@ fn attached_model_keeps_the_complete_joint_matrix_and_expires_with_its_parent() 
 
     let mut definition = definition();
     definition.model.as_mut().unwrap().program_animation = true;
-    let data = &mut definition.data;
+    let data = definition.template_mut();
     data.owner_bone = Some(0);
     data.follow_origin = false;
     data.follow_orientation = false;
@@ -380,7 +376,7 @@ resonance_content::scenarios! {
     ) {
         let mut frame = frame();
         let id = effects.follow_shot(definition(), START)?;
-        let data = &mut Arc::make_mut(&mut effects.particles.get_mut(&id).unwrap().definition).data;
+        let data = effects.particles.get_mut(&id).unwrap().definition.template_mut();
         data.model_elevation = Some(elevation);
         data.model_ground_relative = ground_relative;
         assert!(effects.frames().is_empty());
@@ -438,9 +434,9 @@ fn playback_bank() -> Result<(Effects, ParticleDefinition)> {
     // The declaration controls ordinary playback. Held weapon poses may override
     // only the frame while still attached to their owner's bone.
     let mut ordinary = timed_particle(0, 180);
-    ordinary.data.follow_origin = true;
-    ordinary.data.follow_orientation = true;
-    ordinary.data.state.geometry = size([1.; 3]);
+    ordinary.template_mut().follow_origin = true;
+    ordinary.template_mut().follow_orientation = true;
+    ordinary.template_mut().state.geometry = size([1.; 3]);
     ordinary.model = Some(model_binding(0, Some(0)));
     let animated = |particle, first, second| {
         let birth = |animation| ParticleBirth {
@@ -459,9 +455,9 @@ fn playback_bank() -> Result<(Effects, ParticleDefinition)> {
         (Some(0), 0., false, false),
     ] {
         let mut held = ordinary.clone();
-        held.data.follow_origin = false;
-        held.data.follow_orientation = false;
-        held.data.owner_bone = owner_bone;
+        held.template_mut().follow_origin = false;
+        held.template_mut().follow_orientation = false;
+        held.template_mut().owner_bone = owner_bone;
         let first = if rate == 0. {
             model_animation(0, 10., rate, repeat, 0)
         } else {
@@ -476,7 +472,7 @@ fn playback_bank() -> Result<(Effects, ParticleDefinition)> {
     }
 
     let mut parent = ordinary.clone();
-    parent.data.periodic_effect = Some(PeriodicEffect {
+    parent.template_mut().periodic_effect = Some(PeriodicEffect {
         member: 2,
         interval: 8,
     });
@@ -486,7 +482,7 @@ fn playback_bank() -> Result<(Effects, ParticleDefinition)> {
     let definition = animated(parent.clone(), running, running);
     assert!(validate(definition.clone()).is_err());
     let child = program(timed_particle(1, 16), [(0, ParticleBirth::default())]);
-    parent.data.follow_orientation = false;
+    parent.template_mut().follow_orientation = false;
     let delayed = animated(parent, running, running);
     let bank = bank(
         [(0, model)],
@@ -569,7 +565,7 @@ fn program_model_clip_starts_at_zero_and_loops_without_sharing_playback() -> Res
     effects.advance_ticks(&frame, 16)?;
     observe!(effects.next_particle => next, effects.particles.is_empty());
     for (followed, frames) in [(true, [0., 0.5]), (false, [0.5, 1.])] {
-        ordinary.data.follow_origin = followed;
+        ordinary.template_mut().follow_origin = followed;
         let ordinary = effects.spawn_at_origin(BANK, ordinary.clone())?;
         for expected in frames {
             effects.advance_particles(&frame)?;

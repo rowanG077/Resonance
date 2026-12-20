@@ -10,9 +10,12 @@
 //! It draws every active camera of the display without changing camera activity.
 //! The renderer plugin removes Bevy's per-view visibility and camera extraction;
 //! the native frame owns those tasks.
+use crate::prelude::*;
+use crate::weapon_geometry::Vertices;
 use crate::{
     draw_order::DrawOrder,
-    materials::{GeometryData, GeometryFrame, GeometryVertex, SurfaceKey, SurfaceRecords},
+    materials::{GeometryFrame, GeometryVertex, SurfaceKey, SurfaceRecords},
+    model_asset::{Batch, Data, Draw as Primitive},
 };
 use bevy::{
     asset::AssetId,
@@ -22,22 +25,171 @@ use bevy::{
         visibility::{InheritedVisibility, NoFrustumCulling, RenderLayers},
     },
     math::Affine3A,
-    mesh::{
-        Mesh2d, Mesh3d, MeshTag,
-        skinning::{SkinnedMesh, SkinnedMeshInverseBindposes},
-    },
+    mesh::{Mesh2d, Mesh3d},
     platform::collections::HashMap,
     prelude::*,
     render::render_resource::Buffer,
 };
 use std::{
-    hash::{BuildHasher, Hash},
     ops::Range,
-    sync::Mutex,
+    sync::{Mutex, MutexGuard},
 };
 
 pub(crate) mod render;
 pub(crate) use render::Drawn;
+
+/// Producers and the frame compiler take one lock per visible run. The list
+/// retains its slots between frames, including when the whole run is hidden.
+#[derive(Component, Clone, Default)]
+#[require(Visibility)]
+pub(crate) struct Stream {
+    pub pose: GlobalTransform,
+    draws: Arc<Mutex<Vec<StreamDraw>>>,
+}
+
+impl Stream {
+    pub(crate) fn single(draw: StreamDraw) -> Self {
+        Self {
+            draws: Arc::new(Mutex::new(vec![draw])),
+            ..default()
+        }
+    }
+
+    pub(crate) fn draws(&self) -> MutexGuard<'_, Vec<StreamDraw>> {
+        self.draws.lock().unwrap()
+    }
+}
+
+pub(crate) struct StreamDraw {
+    pub order: DrawOrder,
+    pub source: StreamMaterial,
+    pub(crate) vertices: Vertices,
+    revision: u64,
+}
+
+impl StreamDraw {
+    pub(crate) fn new(order: DrawOrder, source: StreamMaterial) -> Self {
+        Self {
+            order,
+            source,
+            vertices: default(),
+            revision: 0,
+        }
+    }
+
+    pub(crate) fn update(&mut self, vertices: &mut Vertices) {
+        if self.revision == 0 || self.vertices.0 != vertices.0 {
+            self.revision = crate::materials::geometry_revision();
+            std::mem::swap(&mut self.vertices, vertices);
+        }
+    }
+
+    pub(crate) fn append_to(&self, frame: &mut GeometryFrame<GeometryVertex>) -> Range<u32> {
+        frame.append(self.revision, self.vertices.iter().map(|&v| [v]))
+    }
+
+    #[cfg(test)]
+    fn replace(&mut self, vertices: impl Iterator<Item = GeometryVertex>) {
+        self.update(&mut Vertices(vertices.collect()));
+    }
+}
+
+pub(crate) enum StreamMaterial {
+    Title(Handle<crate::TitleSurface>),
+    World(Handle<crate::materials::WorldSurface>),
+    Sample(SceneSample),
+    Glow(Handle<Image>),
+}
+
+#[derive(Default)]
+pub(crate) struct GeometryStream {
+    pub root: Option<Entity>,
+    stream: Stream,
+    scratch: Vertices,
+    spare: Vec<Vertices>,
+}
+
+pub(crate) struct StreamWriter<'a> {
+    root: &'a mut Option<Entity>,
+    stream: &'a Stream,
+    draws: MutexGuard<'a, Vec<StreamDraw>>,
+    used: usize,
+    scratch: &'a mut Vertices,
+    spare: &'a mut Vec<Vertices>,
+}
+
+impl GeometryStream {
+    pub(crate) fn record(&mut self) -> StreamWriter<'_> {
+        StreamWriter {
+            root: &mut self.root,
+            stream: &self.stream,
+            draws: self.stream.draws(),
+            used: 0,
+            scratch: &mut self.scratch,
+            spare: &mut self.spare,
+        }
+    }
+}
+
+impl StreamWriter<'_> {
+    pub fn publish(
+        &mut self,
+        surface: &Handle<crate::TitleSurface>,
+        sample: Option<SceneSample>,
+        order: DrawOrder,
+        populate: impl FnOnce(&mut Vertices) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        // Failed generation never replaces an existing slot's geometry.
+        populate(self.vertices())?;
+        let source = sample.map_or_else(
+            || StreamMaterial::Title(surface.clone()),
+            StreamMaterial::Sample,
+        );
+        self.draw(order, source);
+        Ok(())
+    }
+
+    pub fn vertices(&mut self) -> &mut Vertices {
+        self.scratch.clear();
+        self.scratch
+    }
+
+    pub fn draw(&mut self, order: DrawOrder, source: StreamMaterial) {
+        if self.scratch.is_empty() {
+            return;
+        }
+        if let Some(draw) = self.draws.get_mut(self.used) {
+            draw.order = order;
+            draw.source = source;
+        } else {
+            let mut draw = StreamDraw::new(order, source);
+            draw.vertices = self.spare.pop().unwrap_or_default();
+            self.draws.push(draw);
+        }
+        self.draws[self.used].update(self.scratch);
+        self.used += 1;
+    }
+
+    pub fn submit(mut self, commands: &mut Commands, pose: GlobalTransform, bundle: impl Bundle) {
+        if self.used == 0 {
+            if let Some(root) = *self.root {
+                commands.entity(root).insert_if_neq(Visibility::Hidden);
+            }
+            return;
+        }
+        // Release retired materials. Keep their buffers for the next burst.
+        self.spare
+            .extend(self.draws.drain(self.used..).map(|d| d.vertices));
+        let root = *self.root.get_or_insert_with(|| commands.spawn(bundle).id());
+        commands.entity(root).insert((
+            Visibility::Inherited,
+            Stream {
+                pose,
+                ..self.stream.clone()
+            },
+        ));
+    }
+}
 
 /// The material of a 3D mesh the native frame draws.
 #[derive(Component, Clone, Debug, Default, PartialEq, Eq)]
@@ -85,7 +237,7 @@ pub(crate) struct Panel {
 
 /// A mesh drawn over the completed scene. Field captures use their authored UVs;
 /// battle particles sample a displaced, masked half-resolution scene copy.
-#[derive(Component, Clone)]
+#[derive(Clone)]
 pub(crate) struct SceneSample {
     pub mask: Option<Handle<Image>>,
     /// Left, top, width and height in mask texels. None uses the whole image.
@@ -94,6 +246,22 @@ pub(crate) struct SceneSample {
     pub vertex_color: bool,
     pub depth_test: bool,
 }
+impl SceneSample {
+    pub fn model(material: &resonance_content::SceneMaterial) -> Option<Self> {
+        (material.image == resonance_content::SceneImage::Capture).then(|| Self {
+            vertex_color: material.vertex_color,
+            ..default()
+        })
+    }
+
+    pub fn pipeline(&self) -> Prepare {
+        Prepare::SceneSample {
+            masked: self.mask.is_some(),
+            depth_test: self.depth_test,
+        }
+    }
+}
+
 impl Default for SceneSample {
     fn default() -> Self {
         Self {
@@ -203,12 +371,12 @@ impl From<&crate::field_ui::Surface> for Prepare {
 #[derive(Clone)]
 pub(crate) struct Draw {
     pub entity: Entity,
-    /// Authored mesh/layout identity; UI uses its fixed vertex layout.
+    /// Static mesh identity. Streamed geometry uses its fixed native layout.
     pub mesh: Option<AssetId<Mesh>>,
     /// Index into [`Frame::materials`].
     pub material: u32,
     pub skinned: bool,
-    /// Range in `vertices`, or `ui_vertices` when this draw has no mesh.
+    /// Range in `vertices`, or `ui_vertices` for UI materials.
     pub geometry: Option<Range<u32>>,
     /// Slot in the coverage table region; zero masks nothing.
     pub coverage: u32,
@@ -285,6 +453,8 @@ pub(crate) struct Frame {
     pub views: Vec<View>,
     pub draws: Vec<Draw>,
     pub records: Vec<DrawRecord>,
+    /// A model or canvas is admitted only after all of its visible draws bind.
+    incomplete: bevy::ecs::entity::EntityHashSet,
     /// Submission order indexes both CPU draws and their immutable shader rows.
     /// Sorting this list never moves geometry or rewrites instance identities.
     order: Vec<usize>,
@@ -342,6 +512,7 @@ impl Frame {
         self.views.clear();
         self.draws.clear();
         self.records.clear();
+        self.incomplete.clear();
         self.order.clear();
         self.joints.clear();
         self.materials.clear();
@@ -373,21 +544,34 @@ struct State {
     issue_frames: u32,
     reported: &'static str,
     materials: HashMap<Material, u32>,
-    palettes: HashMap<(AssetId<SkinnedMeshInverseBindposes>, u64), u32>,
-    /// Each skinned draw's joint-list hash, valid while its skin is unchanged.
-    skins: bevy::ecs::entity::EntityHashMap<(bevy::ecs::change_detection::Tick, u64)>,
-    pending: Vec<Submission>,
-
-    /// This frame's visible draw entities, in query order.
-    visible3d: Vec<Entity>,
-    visible2d: Vec<Entity>,
+    palettes: HashMap<(Entity, usize), u32>,
+    orders: Vec<Option<DrawOrder>>,
 }
-/// The entities visible to each compiled camera, including draws whose
-/// materials are not ready yet. Scene admission compares this independent
-/// visibility requirement with the render world's completed draws.
+/// Visibility precedes material resolution. Each unit can generate many packets
+/// (a model, stream or canvas), but must reach the GPU as a whole.
 #[derive(Resource, Default)]
 pub(crate) struct Compiled {
-    pub views: HashMap<Entity, Vec<Entity>>,
+    pub views: HashMap<Entity, ViewDraws>,
+}
+
+#[derive(Default)]
+pub(crate) struct ViewDraws {
+    pub layers: RenderLayers,
+    pub three_d: bool,
+    /// Scene geometry and UI that can open independently of compositing.
+    pub scene: Vec<Entity>,
+    pub meshes: Vec<AssetId<Mesh>>,
+}
+
+/// A script may hide a captured unit before submission. A camera temporarily
+/// covering it or moving it out of the frustum does not retire that unit.
+pub(crate) fn still_visible(world: &World, entity: Entity) -> bool {
+    world
+        .get::<InheritedVisibility>(entity)
+        .is_some_and(|v| v.get())
+        && world
+            .get::<Batch>(entity)
+            .is_none_or(|b| b.visible.contains(&true))
 }
 
 /// Per-frame counters for diagnostics and benchmarks.
@@ -432,18 +616,9 @@ pub(super) fn install(app: &mut App) {
     init_material::<crate::materials::WorldSurface>(app);
     init_material::<crate::TitleOutput>(app);
     init_material::<crate::materials::TitleText>(app);
-    init_material::<crate::field_ui::Surface>(app);
     init_material::<crate::menu_backdrop::Material>(app);
     init_material::<crate::model_preview::material::Composite>(app);
-    init_material::<crate::glow::GlowMaterial>(app);
     init_material::<crate::field_view::water::Surface>(app);
-    bevy::shader::load_shader_library!(app, "native_frame.wesl");
-    bevy::asset::embedded_asset!(app, "field_ui.wesl");
-    bevy::asset::embedded_asset!(app, "native_surface_vertex.wesl");
-    bevy::asset::embedded_asset!(app, "native_flat.wesl");
-    bevy::asset::embedded_asset!(app, "native_scene_sample.wesl");
-    bevy::asset::embedded_asset!(app, "field_refraction.wesl");
-    bevy::shader::load_shader_library!(app, "effect_depth.wesl");
     app.init_resource::<Source>()
         .init_resource::<State>()
         .init_resource::<Compiled>()
@@ -464,7 +639,6 @@ pub(super) fn install(app: &mut App) {
 fn display_ready(world: &World) -> bool {
     world.contains_resource::<crate::anti_aliasing::AntiAliasingSettings>()
         && world.contains_resource::<ClearColor>()
-        && world.contains_resource::<Assets<SkinnedMeshInverseBindposes>>()
 }
 
 // A camera can name the primary window either way. Resolve it the same
@@ -546,52 +720,38 @@ type SceneCamera = (
 type Draw3d = (
     Entity,
     &'static Mesh3d,
+    &'static InheritedVisibility,
     &'static GlobalTransform,
     Option<&'static RenderLayers>,
     Option<&'static DrawOrder>,
     (
         Option<&'static MeshMaterial3d<crate::TitleSurface>>,
         Option<&'static MeshMaterial3d<crate::materials::WorldSurface>>,
-        Option<&'static MeshMaterial3d<crate::glow::GlowMaterial>>,
         Option<&'static MeshMaterial3d<crate::field_view::water::Surface>>,
-        Option<&'static SceneSample>,
     ),
-    Has<SkinnedMesh>,
-    Has<GeometryData>,
-    Option<&'static MeshTag>,
     Option<&'static Aabb>,
-    (
-        Has<NoFrustumCulling>,
-        Has<bevy::mesh::morph::MeshMorphWeights>,
-    ),
+    Has<NoFrustumCulling>,
 );
 type Draw2d = (
     Entity,
     Option<&'static Mesh2d>,
-    Has<crate::field_ui::UiGeometry>,
+    &'static InheritedVisibility,
+    Option<&'static crate::field_ui::UiCanvas>,
     &'static GlobalTransform,
     Option<&'static RenderLayers>,
-    Option<&'static MeshMaterial2d<crate::field_ui::Surface>>,
     Option<&'static MeshMaterial2d<crate::TitleOutput>>,
     Option<&'static MeshMaterial2d<crate::materials::TitleText>>,
     Option<&'static MeshMaterial2d<crate::menu_backdrop::Material>>,
     Option<&'static MeshMaterial2d<crate::model_preview::material::Composite>>,
 );
 
-type Draw2dFilter = Or<(With<Mesh2d>, With<crate::field_ui::UiGeometry>)>;
+type Draw2dFilter = Or<(With<Mesh2d>, With<crate::field_ui::UiCanvas>)>;
 type DrawLabel = (
     NameOrEntity,
     Option<&'static ChildOf>,
     Has<MeshMaterial2d<crate::materials::TitleText>>,
     Has<MeshMaterial2d<crate::menu_backdrop::Material>>,
 );
-
-/// The only data needed temporarily while sorting the view. CPU draws and
-/// shader records go straight into the frame and keep their original indices.
-struct Submission {
-    order: Option<DrawOrder>,
-    streamed: bool,
-}
 
 impl DrawRecord {
     fn new(model: Affine3A, ids: [u32; 4], params: [f32; 4]) -> Self {
@@ -610,24 +770,26 @@ struct Content<'w, 's> {
     primary: Query<'w, 's, Entity, With<bevy::window::PrimaryWindow>>,
     cameras: Query<'w, 's, CameraTarget>,
     draws3d: Query<'w, 's, Draw3d>,
-    draws2d: Query<'w, 's, Draw2d>,
-    /// Narrow views of the same entities, to find the few visible ones without
-    /// fetching every draw's components once per camera.
-    visible3d: Query<'w, 's, (Entity, &'static InheritedVisibility), With<Mesh3d>>,
-    visible2d: Query<'w, 's, (Entity, &'static InheritedVisibility), Draw2dFilter>,
-    skins: Query<'w, 's, Ref<'static, SkinnedMesh>>,
-    geometry: Query<'w, 's, &'static GeometryData>,
-    ui_geometry: Query<'w, 's, &'static crate::field_ui::UiGeometry>,
-    joints: Query<'w, 's, &'static GlobalTransform>,
-    bindposes: Res<'w, Assets<SkinnedMeshInverseBindposes>>,
+    models: Query<'w, 's, Model<crate::TitleSurface>>,
+    world_models: Query<'w, 's, Model<crate::materials::WorldSurface>>,
+    draws2d: Query<'w, 's, Draw2d, Draw2dFilter>,
+    streams: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static Stream,
+            &'static InheritedVisibility,
+            Option<&'static RenderLayers>,
+        ),
+    >,
     records: Option<ResMut<'w, SurfaceRecords>>,
+    titles: Res<'w, Assets<crate::TitleSurface>>,
     world: Res<'w, Assets<crate::materials::WorldSurface>>,
-    ui: Res<'w, Assets<crate::field_ui::Surface>>,
     outputs: Res<'w, Assets<crate::TitleOutput>>,
     texts: Res<'w, Assets<crate::materials::TitleText>>,
     backdrops: Res<'w, Assets<crate::menu_backdrop::Material>>,
     composites: Res<'w, Assets<crate::model_preview::material::Composite>>,
-    glows: Res<'w, Assets<crate::glow::GlowMaterial>>,
     waters: Res<'w, Assets<crate::field_view::water::Surface>>,
     captures: Query<'w, 's, &'static crate::menu_backdrop::Capture>,
     scene_captures: Query<'w, 's, &'static crate::menu_backdrop::SceneCapture>,
@@ -644,38 +806,118 @@ fn intern(materials: &mut HashMap<Material, u32>, frame: &mut Frame, material: M
     })
 }
 
+type Model<M> = (
+    Entity,
+    &'static Batch<M>,
+    &'static GlobalTransform,
+    &'static InheritedVisibility,
+    Option<&'static RenderLayers>,
+    Has<NoFrustumCulling>,
+);
+
+enum Source3d<'a> {
+    Title(AssetId<crate::TitleSurface>),
+    World(AssetId<crate::materials::WorldSurface>),
+    Glow(AssetId<Image>),
+    Water(AssetId<crate::field_view::water::Surface>),
+    Sample(&'a SceneSample),
+    Missing,
+}
+
+#[derive(Clone, Copy)]
+struct Matrices<'a> {
+    root: GlobalTransform,
+    data: &'a Data,
+    transforms: &'a [GlobalTransform],
+    tag: u32,
+    no_culling: bool,
+}
+impl Matrices<'_> {
+    fn global(self, index: usize) -> GlobalTransform {
+        self.transforms.get(index).copied().unwrap_or_else(|| {
+            self.root * GlobalTransform::from(Affine3A::from_mat4(self.data.nodes[index].global))
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Geometry<'a> {
+    Mesh(AssetId<Mesh>, Option<&'a Aabb>),
+    Model(&'a Primitive, Matrices<'a>),
+    Stream(&'a StreamDraw),
+}
+
+fn in_view(
+    layers: &RenderLayers,
+    visible: &InheritedVisibility,
+    draw: Option<&RenderLayers>,
+) -> bool {
+    visible.get() && layers.intersects(draw.unwrap_or(&RenderLayers::layer(0)))
+}
+
+/// Select each root once, then test each rigid primitive against the frustum.
+fn models<'a, M: Asset>(
+    roots: &'a Query<Model<M>>,
+    layers: &RenderLayers,
+    source: impl Fn(AssetId<M>) -> Source3d<'a>,
+    submit: &mut impl FnMut(Entity, GlobalTransform, Option<DrawOrder>, Source3d<'a>, Geometry<'a>),
+) {
+    for (entity, batch, &root, visible, draw_layers, no_culling) in roots {
+        if !in_view(layers, visible, draw_layers) {
+            continue;
+        }
+        let pose = Matrices {
+            root,
+            data: &batch.data,
+            transforms: &batch.transforms,
+            tag: batch.fraction.to_bits(),
+            no_culling,
+        };
+        for (draw, slot) in batch.draws() {
+            let surface = slot
+                .sample
+                .as_deref()
+                .map_or_else(|| source(slot.material.id()), Source3d::Sample);
+            submit(
+                entity,
+                pose.global(draw.node),
+                Some(slot.order),
+                surface,
+                Geometry::Model(draw, pose),
+            );
+        }
+    }
+}
+
 /// Collect and order visible scene draws; mesh-center depths are resolved later.
 fn collect_3d(
     state: &mut State,
     frame: &mut Frame,
     content: &mut Content,
-    (layers, frustum): (&RenderLayers, Option<&Frustum>),
+    frustum: Option<&Frustum>,
     composite: bool,
-    visible: &mut Vec<Entity>,
+    visible: &mut ViewDraws,
 ) -> &'static str {
     let mut unsupported = "";
-    for (
-        entity,
-        mesh,
-        transform,
-        draw_layers,
-        order,
-        (title, world, glow, water, sample),
-        skinned,
-        streamed,
-        tag,
-        aabb,
-        (no_culling, morphed),
-    ) in content
-        .draws3d
-        .iter_many(&state.visible3d)
-        .filter_map(Result::ok)
-    {
-        if !layers.intersects(draw_layers.unwrap_or(&RenderLayers::layer(0))) {
-            continue;
-        }
+    let layers = &visible.layers;
+    let mut submit = |entity,
+                      transform: GlobalTransform,
+                      order,
+                      source: Source3d<'_>,
+                      geometry: Geometry<'_>| {
+        let (mesh, bounds, tag) = match geometry {
+            Geometry::Mesh(mesh, bounds) => (Some(mesh), bounds, 0),
+            Geometry::Model(draw, pose) => (
+                Some(draw.mesh.id()),
+                draw.bounds
+                    .as_ref()
+                    .filter(|_| !pose.no_culling && draw.skin.is_none()),
+                pose.tag,
+            ),
+            Geometry::Stream(_) => (None, None, 0),
+        };
         let model = transform.affine();
-        if let (false, Some(aabb), Some(frustum)) = (no_culling, aabb, frustum) {
+        if let (Some(aabb), Some(frustum)) = (bounds, frustum) {
             let sphere = Sphere {
                 center: model.transform_point3a(aabb.center),
                 radius: transform.radius_vec3a(aabb.half_extents),
@@ -683,35 +925,40 @@ fn collect_3d(
             if !frustum.intersects_sphere(&sphere, false)
                 || !frustum.intersects_obb(aabb, &model, true, false)
             {
-                continue;
+                return;
             }
         }
-        visible.push(entity);
-        if morphed {
-            unsupported = "a visible mesh has morph targets";
-            continue;
+        // Record dependencies even when the surface or skin cannot bind yet.
+        if !matches!(source, Source3d::Water(_) | Source3d::Missing) {
+            if visible.scene.last() != Some(&entity) {
+                visible.scene.push(entity);
+            }
+            if let Some(mesh) = mesh {
+                visible.meshes.push(mesh);
+            }
         }
-        let mut ids = [0, 0, tag.map_or(0, |tag| tag.value), 0];
+        if matches!(geometry, Geometry::Model(draw, _) if draw.morphed) {
+            frame.incomplete.insert(entity);
+            unsupported = "a visible mesh has morph targets";
+            return;
+        }
+        let mut ids = [0, 0, tag, 0];
         let mut params = [0.; 4];
         let mut resolve = || {
-            if let Some(sample) = sample {
+            if let Source3d::Sample(sample) = source {
                 // The validated mask rectangle fits in two words of the existing draw.
                 const { assert!(resonance_formats::texture::MAX_DIMENSION <= u16::MAX as u32) };
                 let [x, y, w, h] = sample.mask_region.unwrap_or_default();
                 ids = [sample.vertex_color.into(), 0, x | (w << 16), y | (h << 16)];
                 params = sample.tint.to_array();
                 let mask = sample.mask.as_ref().map(Handle::id);
-                let key = Prepare::SceneSample {
-                    masked: mask.is_some(),
-                    depth_test: sample.depth_test,
-                };
                 return Some(Material {
-                    key,
+                    key: sample.pipeline(),
                     textures: [mask, None, None, None],
                 });
             }
-            if let Some(world) = world {
-                let surface = content.world.get(&world.0)?;
+            if let Source3d::World(world) = source {
+                let surface = content.world.get(world)?;
                 ids[0] = surface.row?;
                 let color = surface.color.as_ref().map(Handle::id);
                 let multiply = surface.multiply.as_ref().map(Handle::id);
@@ -724,44 +971,117 @@ fn collect_3d(
                     textures: [color, color, multiply, shadow],
                 });
             }
-            if let Some(title) = title {
-                let (row, mut material) = content.records.as_mut()?.native(title.0.id())?;
+            if let Source3d::Title(title) = source {
+                let (row, mut material) = content
+                    .records
+                    .as_mut()?
+                    .native(title, content.titles.get(title)?)?;
                 ids[0] = row;
                 if composite && let Prepare::Surface(key) = &mut material.key {
                     *key = key.for_composite();
                 }
                 return Some(material);
             }
-            if let Some(glow) = glow {
-                return Some(Material::image(
-                    Prepare::Glow,
-                    content.glows.get(&glow.0)?.texture.id(),
-                ));
+            if let Source3d::Glow(glow) = source {
+                return Some(Material::image(Prepare::Glow, glow));
             }
-            let (reflection, tint, size) = content.waters.get(&water?.0)?.native();
+            let Source3d::Water(water) = source else {
+                return None;
+            };
+            let (reflection, tint, size) = content.waters.get(water)?.native();
             params = tint.to_array();
             ids = [0, 0, size.x.to_bits(), size.y.to_bits()];
             Some(Material::image(Prepare::Water, reflection))
         };
         let Some(material) = resolve() else {
+            frame.incomplete.insert(entity);
             unsupported = "a visible mesh has no native surface record";
-            continue;
+            return;
         };
+        let mut skinned = false;
+        if let Geometry::Model(draw, pose) = geometry
+            && let Some(skin) = draw.skin.as_deref()
+        {
+            skinned = true;
+            let bindposes = &skin.inverse_bindposes;
+            // Palettes are interned per layout. They remain borrowed until all
+            // cameras finish, so pointer identity is local to this frame only.
+            let key = (entity, std::ptr::from_ref(skin) as usize);
+            if bindposes.len() < skin.joints.len() {
+                frame.incomplete.insert(entity);
+                unsupported = "a visible skin is missing bind poses";
+                return;
+            }
+            ids[1] = *state.palettes.entry(key).or_insert_with(|| {
+                let base = frame.joints.len() as u32;
+                frame.joints.extend(
+                    skin.joints
+                        .iter()
+                        .zip(bindposes.iter())
+                        .map(|(&joint, bind)| {
+                            (pose.global(joint).affine() * *bind).to_cols_array()
+                        }),
+                );
+                base
+            });
+        }
         let material = intern(&mut state.materials, frame, material);
-        state.pending.push(Submission {
-            order: order.copied(),
-            streamed,
-        });
+        state.orders.push(order);
         frame.records.push(DrawRecord::new(model, ids, params));
         frame.draws.push(Draw {
             entity,
             depth: f32::NAN,
-            mesh: Some(mesh.0.id()),
+            mesh,
             material,
             skinned,
-            geometry: None,
+            geometry: match geometry {
+                Geometry::Stream(draw) => Some(draw.append_to(&mut frame.vertices)),
+                _ => None,
+            },
             coverage: 0,
         });
+    };
+    for (entity, mesh, inherited, transform, draw_layers, order, bindings, bounds, no_culling) in
+        &content.draws3d
+    {
+        if !in_view(layers, inherited, draw_layers) {
+            continue;
+        }
+        let source = match bindings {
+            (_, Some(s), _) => Source3d::World(s.0.id()),
+            (Some(s), _, _) => Source3d::Title(s.0.id()),
+            (_, _, Some(s)) => Source3d::Water(s.0.id()),
+            _ => Source3d::Missing,
+        };
+        submit(
+            entity,
+            *transform,
+            order.copied(),
+            source,
+            Geometry::Mesh(mesh.0.id(), bounds.filter(|_| !no_culling)),
+        );
+    }
+    models(&content.models, layers, Source3d::Title, &mut submit);
+    models(&content.world_models, layers, Source3d::World, &mut submit);
+    for (entity, stream, inherited, draw_layers) in &content.streams {
+        if !in_view(layers, inherited, draw_layers) {
+            continue;
+        }
+        for draw in stream.draws().iter() {
+            let source = match &draw.source {
+                StreamMaterial::Glow(texture) => Source3d::Glow(texture.id()),
+                StreamMaterial::Title(material) => Source3d::Title(material.id()),
+                StreamMaterial::World(material) => Source3d::World(material.id()),
+                StreamMaterial::Sample(sample) => Source3d::Sample(sample),
+            };
+            submit(
+                entity,
+                stream.pose,
+                Some(draw.order),
+                source,
+                Geometry::Stream(draw),
+            );
+        }
     }
     unsupported
 }
@@ -771,32 +1091,61 @@ fn collect_2d(
     state: &mut State,
     frame: &mut Frame,
     content: &Content,
-    layers: &RenderLayers,
     scene: bool,
-    visible: &mut Vec<Entity>,
+    visible: &mut ViewDraws,
 ) -> Option<Entity> {
     let mut culprit = None;
-    for (entity, mesh, streamed, transform, draw_layers, ui, output, text, backdrop, composite) in
-        content
-            .draws2d
-            .iter_many(&state.visible2d)
-            .filter_map(Result::ok)
+    let layers = &visible.layers;
+    for (
+        entity,
+        mesh,
+        inherited,
+        canvas,
+        transform,
+        draw_layers,
+        output,
+        text,
+        backdrop,
+        composite,
+    ) in &content.draws2d
     {
-        if !layers.intersects(draw_layers.unwrap_or(&RenderLayers::layer(0))) {
+        if !in_view(layers, inherited, draw_layers) {
+            continue;
+        }
+        if let Some(canvas) = canvas {
+            let draws = canvas.draws();
+            if draws.is_empty() {
+                continue;
+            }
+            visible.scene.push(entity);
+            for slot in draws.iter() {
+                let (textures, key) = slot.material.native();
+                let coverage = if slot.material.native_coverage(&mut frame.coverage) {
+                    (frame.coverage.len() / render::COVERAGE_BYTES) as u32
+                } else {
+                    0
+                };
+                let material = Material {
+                    key: Prepare::Ui(key),
+                    textures: textures.map(Some),
+                };
+                let material = intern(&mut state.materials, frame, material);
+                let pose = slot.pose.compute_affine();
+                frame.records.push(DrawRecord::new(pose, [0; 4], [0.; 4]));
+                frame.draws.push(Draw {
+                    entity,
+                    depth: slot.pose.translation.z,
+                    mesh: None,
+                    material,
+                    skinned: false,
+                    geometry: Some(slot.append_to(&mut frame.ui_vertices)),
+                    coverage,
+                });
+            }
             continue;
         }
         let mut params = [0.; 4];
-        let mut coverage = 0;
-        let material = if let Some(surface) = ui.and_then(|ui| content.ui.get(&ui.0)) {
-            let (textures, key) = surface.native();
-            if surface.native_coverage(&mut frame.coverage) {
-                coverage = (frame.coverage.len() / render::COVERAGE_BYTES) as u32;
-            }
-            Some(Material {
-                key: Prepare::Ui(key),
-                textures: textures.map(Some),
-            })
-        } else if let (Some(output), false) = (
+        let material = if let (Some(output), false) = (
             output.and_then(|output| content.outputs.get(&output.0)),
             scene,
         ) {
@@ -827,16 +1176,11 @@ fn collect_2d(
         } else {
             None
         };
-        visible.push(entity);
         let Some(material) = material else {
             culprit = Some(entity);
             continue;
         };
         let material = intern(&mut state.materials, frame, material);
-        state.pending.push(Submission {
-            order: None,
-            streamed,
-        });
         frame
             .records
             .push(DrawRecord::new(transform.affine(), [0; 4], params));
@@ -847,17 +1191,17 @@ fn collect_2d(
             material,
             skinned: false,
             geometry: None,
-            coverage,
+            coverage: 0,
         });
     }
     culprit
 }
 
-/// Publish ordered draws and share palettes between a model's primitives.
+/// All shader records, geometry and joint palette rows already have stable
+/// indices. Only the submission order needs sorting within each camera.
 fn finish_view(
-    state: &mut State,
+    orders: &[Option<DrawOrder>],
     frame: &mut Frame,
-    content: &Content,
     origin: Option<f32>,
 ) -> Range<usize> {
     let start = frame.order.len();
@@ -865,69 +1209,19 @@ fn finish_view(
     frame.order.extend(range.clone());
     let order = &mut frame.order[range.clone()];
     let draws = &mut frame.draws;
-    let phase = |draw: &Draw| frame.materials[draw.material as usize].phase();
-    if origin.is_some() {
+    if let Some(origin) = origin {
         // Unordered scene draws come first. The render world places these at
         // the depth of the mesh center once it has the actual bounds.
-        order.sort_by_key(|&i| (phase(&draws[i]), state.pending[i - start].order));
+        let phase = |draw: &Draw| frame.materials[draw.material as usize].phase();
+        order.sort_by_key(|&i| (phase(&draws[i]), orders[i - start]));
+        for (rank, &index) in order.iter().enumerate() {
+            let draw = &mut draws[index];
+            if orders[index - start].is_some() || phase(draw) != Phase::Scene {
+                draw.depth = origin + rank as f32;
+            }
+        }
     } else {
         order.sort_by(|&a, &b| draws[a].depth.total_cmp(&draws[b].depth));
-    }
-    for (rank, &index) in order.iter().enumerate() {
-        let pending = &state.pending[index - start];
-        let draw = &mut draws[index];
-        if let Some(origin) = origin
-            && (pending.order.is_some() || phase(draw) != Phase::Scene)
-        {
-            draw.depth = origin + rank as f32;
-        }
-        let entity = draw.entity;
-        if draw.skinned
-            && let Ok(skin) = content.skins.get(entity)
-            && let Some(bindposes) = content.bindposes.get(&skin.inverse_bindposes)
-        {
-            // Primitives of one model share a palette; hash each joint
-            // list once per change rather than once per draw per frame.
-            let changed = skin.last_changed();
-            let hash = match state.skins.get(&entity) {
-                Some((tick, hash)) if *tick == changed => *hash,
-                _ => {
-                    let hash = bevy::platform::hash::FixedHasher.hash_one(&skin.joints);
-                    state.skins.insert(entity, (changed, hash));
-                    hash
-                }
-            };
-            let key = (skin.inverse_bindposes.id(), hash);
-            let base = *state.palettes.entry(key).or_insert_with(|| {
-                let base = frame.joints.len() as u32;
-                for (joint, bindpose) in skin.joints.iter().zip(bindposes.iter()) {
-                    let joint = content
-                        .joints
-                        .get(*joint)
-                        .map_or(Affine3A::IDENTITY, GlobalTransform::affine);
-                    frame.joints.push((joint * *bindpose).to_cols_array());
-                }
-                base
-            });
-            frame.records[index].ids[1] = base;
-        } else {
-            draw.skinned = false;
-        }
-        draw.geometry = if !pending.streamed {
-            None
-        } else if draw.mesh.is_none() {
-            content
-                .ui_geometry
-                .get(entity)
-                .ok()
-                .map(|data| data.append_to(&mut frame.ui_vertices))
-        } else {
-            content
-                .geometry
-                .get(entity)
-                .ok()
-                .map(|data| data.append_to(&mut frame.vertices))
-        };
     }
     range
 }
@@ -968,8 +1262,9 @@ fn compile(
         return;
     }
     // Keep each active camera's draw capacity, but never publish a retired view.
-    compiled.views.retain(|entity, draws| {
-        draws.clear();
+    compiled.views.retain(|entity, view| {
+        view.scene.clear();
+        view.meshes.clear();
         state
             .candidates
             .iter()
@@ -982,17 +1277,6 @@ fn compile(
         .map_or_else(Default::default, |records| records.buffers());
     let mut unsupported = "";
     let mut culprit = None;
-    // Hidden draws (pooled effects, resident variants) far outnumber visible
-    // ones; find the visible ones once, in query order, for every camera.
-    fn visible<'a>(
-        list: &mut Vec<Entity>,
-        items: impl Iterator<Item = (Entity, &'a InheritedVisibility)>,
-    ) {
-        list.clear();
-        list.extend(items.filter_map(|(entity, visible)| visible.get().then_some(entity)));
-    }
-    visible(&mut state.visible3d, content.visible3d.iter());
-    visible(&mut state.visible2d, content.visible2d.iter());
     // A later camera that clears the shared image replaces everything before it.
     let first = state
         .candidates
@@ -1014,15 +1298,16 @@ fn compile(
         else {
             continue;
         };
+        let visible = compiled.views.entry(candidate.entity).or_default();
+        visible.layers = layers.cloned().unwrap_or_default();
+        visible.three_d = three_d;
         if candidate.destination == Destination::Scene && (first == usize::MAX || index < first) {
             if first == usize::MAX {
                 unsupported = "no scene camera clears the image";
             }
             // A later camera clears what this one would draw.
-            compiled.views.entry(candidate.entity).or_default();
             continue;
         }
-        let layers = layers.cloned().unwrap_or_default();
         let world_from_view = transform.to_matrix();
         let view_from_world = world_from_view.inverse();
         let clip_from_world = camera.clip_from_view() * view_from_world;
@@ -1032,8 +1317,7 @@ fn compile(
         {
             frame.shadow = Some((image, clip_from_world));
         }
-        state.pending.clear();
-        let visible = compiled.views.entry(candidate.entity).or_default();
+        state.orders.clear();
         let color = match camera.clear_color {
             ClearColorConfig::Custom(color) => color,
             _ => clear.0,
@@ -1043,7 +1327,7 @@ fn compile(
                 state,
                 &mut frame,
                 &mut content,
-                (&layers, frustum),
+                frustum,
                 candidate.destination == Destination::Offscreen && !shadow && color.alpha() == 0.,
                 visible,
             );
@@ -1054,7 +1338,6 @@ fn compile(
             state,
             &mut frame,
             &content,
-            &layers,
             candidate.destination == Destination::Scene,
             visible,
         ) {
@@ -1063,7 +1346,7 @@ fn compile(
         }
         // Every compiled view is listed, even one that drew nothing.
         let origin = three_d.then(|| view_from_world.row(2).w);
-        let draws = finish_view(state, &mut frame, &content, origin);
+        let draws = finish_view(&state.orders, &mut frame, origin);
         let mut sort = false;
         let mut particles = false;
         let mut captures = false;
@@ -1159,10 +1442,6 @@ fn compile(
         0
     };
     state.issue = unsupported;
-    if state.skins.len() > 16_384 {
-        // Entries of despawned draws accumulate slowly; start over.
-        state.skins.clear();
-    }
     // Content can be visible a frame before its material publishes; only an
     // issue that lasts is reported.
     if state.issue != state.reported && (state.issue.is_empty() || state.issue_frames == 30) {

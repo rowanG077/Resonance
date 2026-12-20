@@ -1,9 +1,7 @@
 //! Ordinary Escape operands, resolved against the same roster before activation.
 use super::{model::ModelSource, voice};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_battle::{ActorId, EscapeActorDefinition, EscapeDefinition, Sound};
-use resonance_content::menu_data::MenuData;
-use resonance_events::party::Party;
 
 /// Admitted equipment grants the escape bonus regardless of owner availability.
 pub(super) fn magic_mist<'a>(
@@ -33,10 +31,9 @@ pub fn prepare<'a>(
     level_difference: i8,
     mut sound: impl FnMut(voice::Sound) -> Result<Option<Sound>>,
 ) -> Result<EscapeDefinition> {
-    ensure!(
-        (-8..=8).contains(&level_difference),
-        "invalid Escape level difference"
-    );
+    (-8..=8)
+        .contains(&level_difference)
+        .require("invalid Escape level difference")?;
     let magic_mist = magic_mist(
         party,
         menus,

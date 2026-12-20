@@ -3,8 +3,21 @@
 The importer groups files to reduce the cost of opening them, especially on
 Windows. Mods still replace one definition, clip, sprite or recording at a
 time. For examples, see the [modding guide](../apps/website/modding/src/resources.md).
-Format 161 requires a [fresh Steam import](installation.md#import-from-steam).
-The game now reads the same ordered cells, action timelines, model bindings
+Format 164 requires a [fresh Steam import](installation.md#import-from-steam).
+[Field entries](../apps/website/modding/src/language-reference.md#running-authored-field-entries),
+actor interactions, world landmarks and [model previews](../apps/website/modding/src/language-reference.md#model-behavior)
+use a single qualified script name. For example, an entry that previously
+set `module` to `errand::hint` and `task` to `show` now sets just
+`task` to `errand::hint::show`. A preview sets `behavior` to a string
+such as `preview::sword_dancer::apply`.
+
+[Martial attacks](../apps/website/modding/src/artes.md#time-a-projectile)
+keep each projectile's hit rule next to its member. Each volley, seal,
+contact burst or hammer pattern owns its release times.
+[Recipes](../apps/website/modding/src/recipes.md#give-lloyd-a-different-sandwich)
+now specify three mastery grades per cook. [Enemy actions](../apps/website/modding/src/enemies.md)
+put physical callbacks on the attack and name projectile and voice commands
+directly. The game reads the same ordered cells, action timelines, model bindings
 and equipment rules that the importer writes. Use the newly imported
 documents as templates when updating mods. In particular, keep the slots
 in a [menu sprite sheet](../apps/website/modding/src/interface.md#sprite-slots)

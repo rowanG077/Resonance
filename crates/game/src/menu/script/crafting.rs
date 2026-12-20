@@ -6,26 +6,25 @@ use service::{Request, number};
 
 menu_enum! { RESULT = crafting::Result as Check { Ready, MissingMaterials, InventoryFull } }
 
-impl<'a> ServiceView<'a> {
+impl<'a> Vendor<'a> {
     fn crafting_recipe(self, row: i32) -> Reply<(&'a crate::menu::Resources, &'a Recipe, Check)> {
-        let Self::Crafting(vendor, party) = self else {
-            return Err("not at a crafting vendor".into());
-        };
+        let vendor = self.activity.crafting().ok_or("not at a crafting vendor")?;
+        let resources = &self.activity.resources;
         let recipe = vendor
-            .recipe(row as usize)
+            .recipe(resources, row as usize)
             .ok_or("unknown crafting recipe")?;
-        let status = match party.check_recipe(&vendor.resources.session, recipe) {
+        let status = match self.party.check_recipe(&resources.session, recipe) {
             Ok(()) => Check::Ready,
             Err(CraftError::MissingMaterials) => Check::MissingMaterials,
             Err(CraftError::InventoryFull) => Check::InventoryFull,
         };
-        Ok((&vendor.resources, recipe, status))
+        Ok((resources, recipe, status))
     }
 }
 
 menu_reads! {
     crafting::recipe(row) =>
-        |(resources, recipe, status) = service_view().crafting_recipe(row)| {
+        |(resources, recipe, status) = vendor().crafting_recipe(row)| {
         let item = resources.session.rules.item_ui_handle(&recipe.result).script()?;
     } -> Recipe {
         result = item,
@@ -33,7 +32,7 @@ menu_reads! {
         status: RESULT = status as i32,
     };
     crafting::ingredient(row, index: usize) =>
-        |(resources, recipe, _) = service_view().crafting_recipe(row)| {
+        |(resources, recipe, _) = vendor().crafting_recipe(row)| {
         let (key, &count) = recipe.ingredients.iter().nth(index)
             .ok_or("unknown crafting ingredient")?;
         let id = resources.session.rules.item_ui_handle(key).script()?;
@@ -44,7 +43,7 @@ menu_reads! {
 
 menu_api! {
     crafting::craft(row) -> RESULT => |h = writable()| {
-        let (_, _, status) = h.service_view()?.crafting_recipe(row)?;
+        let (_, _, status) = h.vendor()?.crafting_recipe(row)?;
         reject!(
             matches!(h.effects.order, Request::Craft(_)),
             "multiple crafting requests in one tick"

@@ -3,7 +3,6 @@ use crate::{audio_effects, audio_streams::SoundBindings, prelude::*};
 use resonance_content::{
     battle_audio::{document, spatial_controls},
     battle_voice::Sound,
-    field_audio::document::{EFFECTS, SPEECH},
     sound,
 };
 
@@ -45,26 +44,20 @@ pub(crate) fn bind_cues(image: &PeImage, mappings: &mut SoundBindings) -> Result
         let id = u32::from(audio_effects::id(audio_effects::selector(image, at)?)?);
         let recording = lookup!(mappings[&id] => "missing battle recording {id}")?.clone();
         if let Some(previous) = mappings.insert(cue, recording.clone()) {
-            ensure!(
-                previous == recording,
-                "battle cue {cue} conflicts with another service"
-            );
+            (previous == recording)
+                .require_with(|| format!("battle cue {cue} conflicts with another service"))?;
         }
     }
     Ok(())
 }
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
-    let image = source.executable.as_ref();
-    let double = |address| -> Result<f32> {
-        let value = image.double_as_float(address)?;
-        ensure!(value.is_finite(), "non-finite battle audio constant");
-        Ok(value)
-    };
+pub(crate) fn cook(job: Import<'_>) -> Result<()> {
+    let image = job.source.image();
+    let double = |at| image.finite_double(at, "non-finite battle audio constant");
     let origin = double(0x883270)?;
     let source_voice_origin = double(0x882d48)?;
     let source_voice_scale = double(0x882950)?;
-    requirements!("invalid voice projection" => source_voice_origin > 0., source_voice_scale > 0.);
+    (source_voice_origin > 0. && source_voice_scale > 0.).require("invalid voice projection")?;
     let definition = document::Definition {
         speech_rates: Default::default(),
         reverbs: None,
@@ -85,7 +78,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             image.float(0x882da4)?,
         ])?,
     };
-    library
+    job.output
         .save(document::PATH, &definition)
         .context("battle audio settings")
 }
@@ -99,19 +92,18 @@ fn scene_mix(image: &PeImage) -> Result<document::SceneMix> {
         0x40c8ab, 0x40d0f6, 0x40d6c6, 0x40e13c, 0x40ec0c, 0x40f4f5, 0x4177c8, 0x41a4f8, 0x40fa01,
         0x41eb38,
     ] {
-        requirements!("battle scene mix changed at {call:#x}" =>
-            image.matches(call - 26, &[0x6b, 0xc9, music_percent])?,
-            image.word(call - 4)? == fade_ms, image.word(call + 1)? == 0x570960 - (call + 5),
-            image.word(call + 10)? == other_voice_percent,
-            image.word(call + 15)? == 0x462fa0 - (call + 19)
-        );
+        (image.matches(call - 26, &[0x6b, 0xc9, music_percent])?
+            && image.word(call - 4)? == fade_ms
+            && image.word(call + 1)? == 0x570960 - (call + 5)
+            && image.word(call + 10)? == other_voice_percent
+            && image.word(call + 15)? == 0x462fa0 - (call + 19))
+            .require_with(|| format!("battle scene mix changed at {call:#x}"))?;
     }
     // The remaining spell inlines the music fade in 60 Hz ticks.
-    requirements!("inlined spell scene mix changed" =>
-        image.matches(0x419d07, &[0x6b, 0xc9, music_percent])?,
-        image.float(0x883250)? == fade_ms as f32 * 60. / 1000.,
-        image.word(0x419d5f)? == other_voice_percent
-    );
+    (image.matches(0x419d07, &[0x6b, 0xc9, music_percent])?
+        && image.float(0x883250)? == fade_ms as f32 * 60. / 1000.
+        && image.word(0x419d5f)? == other_voice_percent)
+        .require("inlined spell scene mix changed")?;
     Ok(document::SceneMix {
         music_percent,
         fade_ms: fade_ms.try_into()?,
@@ -119,12 +111,6 @@ fn scene_mix(image: &PeImage) -> Result<document::SceneMix> {
     })
 }
 
-pub fn sound_keys(library: &Path) -> Result<impl Fn(Sound) -> Result<sound::Key>> {
-    let effects: NativeBindings<sound::Definition> = library.load(EFFECTS)?;
-    let voices: NativeBindings<sound::Definition> = library.load(SPEECH)?;
-    Ok(move |sound| match sound {
-        Sound::Cue(id) => effects.target(id.into()).cloned(),
-        Sound::Stream(id) => voices.target(id.into()).cloned(),
-        Sound::Named(_) => bail!("prepared sound in native battle input"),
-    })
+pub fn sound_keys(banks: AudioBindings) -> impl Fn(Sound) -> Result<sound::Key> {
+    move |sound| banks.battle_sound(sound).map(|(key, _)| key.clone())
 }

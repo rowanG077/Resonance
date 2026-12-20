@@ -3,8 +3,8 @@ use crate::compiler::{
     scenario::Source,
     syntax::{Cursor, ESCAPES, Kind, Token, lex},
 };
+use crate::message::TextEncoding;
 use std::{borrow::Cow, collections::BTreeMap, fmt::Write};
-use symphonia_script::message::TextEncoding;
 
 /// Normalize indentation and spacing while preserving every comment and text
 /// literal. The formatter first parses, so invalid input is never rewritten.

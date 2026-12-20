@@ -9,6 +9,8 @@ use resonance_battle::{Actor, ActorId, Control, Side};
 use resonance_content::input::{
     ArteAction, ArteBinding, AxisDirection, Keymap, PhysicalInput, StandardAction,
 };
+use resonance_events::input::Buttons;
+use resonance_game::field::FieldInput;
 use std::collections::{BTreeMap, BTreeSet};
 
 const STICK_DEAD_ZONE: f32 = 0.2;
@@ -249,6 +251,14 @@ impl PhysicalState {
             self.merge_sticks(pad, std::convert::identity, dead_zone);
         }
     }
+    pub(super) fn orders(&self, map: &resonance_content::input::Keymap) -> Vec2 {
+        use resonance_content::input::StandardAction::*;
+        let down = |action| f32::from(self.down(map, action));
+        Vec2::new(
+            down(OrderRight) - down(OrderLeft),
+            down(OrderUp) - down(OrderCancel),
+        )
+    }
     pub fn camera(&self, map: &Keymap) -> Vec2 {
         use StandardAction::*;
         Vec2::new(
@@ -279,16 +289,142 @@ impl HostInput {
 pub(super) fn install(app: &mut App) {
     app.init_resource::<HostInput>()
         // Every host action runs before a field recorder can finish this frame.
-        .configure_sets(
-            PreUpdate,
-            HostActions.before(crate::field_view::gather_controls),
-        )
+        .configure_sets(PreUpdate, HostActions.before(gather))
         .add_systems(
             PreUpdate,
             gather_host_input
                 .after(bevy::input::InputSystems)
                 .before(HostActions),
         );
+}
+
+#[derive(Resource, Default)]
+pub(super) struct Controls {
+    pub(super) field: FieldInput,
+    pub(super) title: crate::PendingInput,
+    pub(super) battle: crate::battle::input::Controls,
+    pub(super) accepted: bool,
+    pub(super) world: resonance_game::overworld::Input,
+}
+impl Controls {
+    /// A native owner consumed this sample. A scene handoff may accept
+    /// twice in one fixed update, but the replay advances only once.
+    pub(crate) fn accept(&mut self) {
+        self.accepted = true;
+    }
+
+    pub(super) fn suspend(&mut self) {
+        self.clear_actions();
+        self.world = default();
+    }
+
+    pub(super) fn consume_travel(&mut self) -> resonance_game::overworld::Input {
+        let input = self.world;
+        self.world.confirm = false;
+        self.world.cancel = false;
+        self.world.skit = false;
+        self.world.skip_skit = false;
+        self.world.travel.toggle_noishe = false;
+        self.world.travel.vehicle = false;
+        self.world.travel.toggle_perspective = false;
+        self.world.travel.cycle_map = false;
+        input
+    }
+
+    pub(super) fn clear_actions(&mut self) {
+        self.field.pressed_buttons = Buttons::default();
+        self.field.scroll_pressed = [false; 2];
+        self.field.position_pressed = [false; 2];
+    }
+
+    /// Keep a tap while the renderer catches up with a selection change
+    /// (e.g. loading a preview), but never queue it through a busy operation.
+    pub(super) fn wait_for_menu(&mut self, menu: Option<&resonance_game::menu::Menu>) {
+        if menu.is_none_or(|menu| !menu.settled()) {
+            self.clear_actions();
+        }
+    }
+
+    pub(super) fn consume(&mut self) -> FieldInput {
+        let input = self.field;
+        self.clear_actions();
+        input
+    }
+}
+pub(super) fn install_players(app: &mut App) {
+    use bevy::input::InputSystems;
+    let replay = resource_exists::<crate::saves::ScenarioInput>;
+    crate::input_icons::install(app);
+    let sample = || {
+        (crate::input_icons::track_device, gather)
+            .chain()
+            .after(InputSystems)
+    };
+    app.add_systems(PreUpdate, sample().run_if(not(replay)))
+        .add_systems(FixedPreUpdate, sample().run_if(replay));
+}
+
+/// Sample every device once per render or replay update. The battle ports
+/// keep device identity. Other scenes merge the same samples before
+/// applying their own edge thresholds, keymaps and consumption clocks.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) fn gather(
+    keys: Res<ButtonInput<KeyCode>>,
+    pads: Query<(Entity, &Gamepad)>,
+    mut previous: Local<BTreeSet<PhysicalInput>>,
+    mut controls: ResMut<Controls>,
+    owner: Option<ResMut<crate::battle::Owner>>,
+    mut sources: ParamSet<(
+        crate::loading::Transitions,
+        (
+            Option<ResMut<crate::new_game::Session>>,
+            Option<ResMut<crate::saves::title::TitleMenu>>,
+        ),
+    )>,
+    preferences: Option<Res<crate::config::Preferences>>,
+    testing: Option<Res<crate::testing::Controls>>,
+    replay: Option<Res<crate::Replay>>,
+    scenario: Option<Res<crate::saves::ScenarioInput>>,
+) {
+    let sample_title = scenario.is_some() || !sources.p0().loading_assets();
+    let (session, title) = sources.p1();
+    let map = game_keymap(session.as_deref(), preferences.as_deref());
+    let mut physical = PhysicalState::keyboard(&keys);
+    let pads: Vec<_> = pads
+        .iter()
+        .map(|(id, pad)| (id, pad, PhysicalState::gamepad(pad)))
+        .collect();
+    controls.accepted = false;
+    crate::battle::input::gather(&mut controls.battle, owner, &map, &physical, &pads);
+    for (_, _, pad) in &pads {
+        physical.merge(pad);
+    }
+    if sample_title && replay.is_none_or(|r| r.0.is_none()) {
+        controls
+            .title
+            .gather(&physical, active_keymap(None, None, preferences.as_deref()));
+    }
+
+    physical.track_edges(&mut previous);
+    let mount = session
+        .as_ref()
+        .and_then(|owner| owner.overworld())
+        .map(|scene| scene.session.travel.state().mount);
+    crate::field_view::gather_controls(
+        &physical,
+        &mut controls,
+        testing,
+        session,
+        title,
+        preferences,
+    );
+    crate::overworld::controls(
+        &mut controls.world,
+        physical,
+        &map,
+        pads.into_iter().map(|(_, pad, _)| pad),
+        mount,
+    );
 }
 
 /// Stick shortcuts latch until the direction is released well below the press
@@ -459,17 +595,18 @@ pub(crate) fn active_keymap<'a>(
         .map_or_else(|| &*DEFAULT, |settings| &settings.keymap)
 }
 
-pub(crate) fn settings(
+/// Keep the current bindings through the whole sample, even if a menu
+/// finishes a capture during this pass. Keymap clones share the bindings.
+pub(crate) fn game_keymap(
     session: Option<&crate::new_game::Session>,
     preferences: Option<&crate::config::Preferences>,
-) -> resonance_content::menu_data::CustomizeSettings {
+) -> Keymap {
     selected_settings(
         session.and_then(|session| session.menu()),
         session.and_then(|s| s.events.world.party.as_ref()),
         preferences,
     )
-    .cloned()
-    .unwrap_or_default()
+    .map_or_else(Keymap::default, |s| s.keymap.clone())
 }
 
 /// Keep the initiating chord latched on its port through binding edits and
@@ -757,7 +894,7 @@ mod tests {
     use super::*;
     use crate::config::Preferences;
     use crate::saves::title::TitleMenu;
-    use crate::test_support::TestApp;
+    use crate::test_support::prelude::*;
     use AxisDirection::*;
     use StandardAction::{Fullscreen, Pause, SpeedToggle};
     use fixture::{
@@ -765,12 +902,9 @@ mod tests {
         Devices, actor, binding,
     };
     use resonance_battle::ControllerPort;
-    use resonance_content::{
-        input::{
-            PhysicalInput::Axis,
-            fixture::{chord, key, pad},
-        },
-        observe,
+    use resonance_content::input::{
+        PhysicalInput::Axis,
+        fixture::{chord, key, pad},
     };
     const CARDINAL: [(GamepadAxis, AxisDirection, f32); 8] = [
         (GamepadAxis::LeftStickX, LeftLeft, -1.),

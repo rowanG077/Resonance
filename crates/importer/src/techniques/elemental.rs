@@ -1,8 +1,9 @@
 //! Steam implements elemental moves as branches of martial handlers. The
 //! native title number identifies the extra arte even when it shares a track.
-use super::{Image, MARTIAL_HANDLERS, primary_actions, word};
+use super::{Image, MARTIAL_HANDLERS, word};
 use crate::prelude::lookup;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
+use resonance_content::Required;
 use resonance_content::menu_data::Element;
 use symphonia_constants::{FIRST_SPELL_ACTION, PartyCharacterId, TechniqueId};
 
@@ -78,12 +79,9 @@ fn check(code: &[u8], address: u32) -> Result<Option<Branch<'_>>> {
     Ok(None)
 }
 
-pub(crate) fn read(image: &Image) -> Result<Vec<Variant>> {
+pub(crate) fn read(image: &Image, members: impl Iterator<Item = u16>) -> Result<Vec<Variant>> {
     let mut variants = Vec::new();
-    for member in primary_actions(image)?
-        .into_keys()
-        .filter(|&m| m < FIRST_SPELL_ACTION)
-    {
+    for member in members.filter(|&m| m < FIRST_SPELL_ACTION) {
         let descriptor = image.word(MARTIAL_HANDLERS + u32::from(member) * 4)?;
         if descriptor == 0 {
             continue;
@@ -172,12 +170,10 @@ pub(crate) fn read(image: &Image) -> Result<Vec<Variant>> {
         }
     }
     variants.sort_by_key(|v| v.id);
-    ensure!(
-        variants
-            .iter()
-            .map(|v| v.id)
-            .eq(NAMES.iter().map(|(_, id)| id.raw())),
-        "incomplete elemental arte handlers"
-    );
+    variants
+        .iter()
+        .map(|v| v.id)
+        .eq(NAMES.iter().map(|(_, id)| id.raw()))
+        .require("incomplete elemental arte handlers")?;
     Ok(variants)
 }

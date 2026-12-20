@@ -1,16 +1,15 @@
 use super::*;
+use crate::Required;
 #[cfg(test)]
 use crate::observe;
 use crate::overworld::{Landmark, landmarks::Key as LocationKey};
 pub mod document;
 
-#[symphonia_script::asset(strict)]
+#[derive(Debug, Clone, Default)]
 pub struct WorldMapData {
-    /// Prepared from the shared landmark document; never written into menu data.
-    #[serde(skip)]
-    pub locations: BTreeMap<LocationKey, Landmark>,
+    pub locations: crate::resources::Catalogue<Landmark>,
     pub field_locations: BTreeMap<crate::field::document::Key, LocationKey>,
-    pub shops: BTreeMap<ShopKey, Shop>,
+    pub shops: crate::resources::Catalogue<Shop>,
 }
 
 resource_paths!(Shop as ShopKey; "shop", "shops");
@@ -27,10 +26,8 @@ impl Shop {
         crate::resources::ordered_keys(&self.stock)
     }
     pub fn validate(&self, items: &super::MenuItems) -> Result<()> {
-        requirements!("invalid shop stock" =>
-            !self.stock.is_empty(), self.stock.keys().all(|item| items.contains_key(item))
-        );
-        Ok(())
+        (!self.stock.is_empty() && self.stock.keys().all(|item| items.contains_key(item)))
+            .require("invalid shop stock")
     }
 }
 
@@ -55,19 +52,16 @@ impl Item {
 
 impl WorldMapData {
     pub fn validate_shop_visits(&self) -> Result<()> {
-        requirements!("unknown shop visit reference" =>
-            self.shops
-                .values()
-                .all(|shop| shop.visits.iter().all(|key| self.shops.contains_key(key)))
-        );
-        Ok(())
+        self.shops
+            .values()
+            .all(|shop| shop.visits.iter().all(|key| self.shops.contains_key(key)))
+            .require("unknown shop visit reference")
     }
     pub fn validate_field(&self, field: &crate::field::document::Key) -> Result<()> {
         if let Some(location) = self.field_locations.get(field) {
-            ensure!(
-                self.locations.contains_key(location),
-                "field {field} references missing world location {location}"
-            );
+            self.locations.contains_key(location).require_with(|| {
+                format!("field {field} references missing world location {location}")
+            })?;
         }
         Ok(())
     }
@@ -77,32 +71,29 @@ impl WorldMapData {
         for shop in self.shops.values() {
             shop.validate(items)?;
         }
-        for (id, location) in &self.locations {
-            requirements!("invalid world location data {id}" =>
-                location
-                    .visit_alias
-                    .as_ref()
-                    .is_none_or(|v| self.locations.contains_key(v)),
-                location.shop_variants.iter().all(|v| v.global < 256),
-                location
+        for (id, location) in self.locations.iter() {
+            (location
+                .visit_alias
+                .as_ref()
+                .is_none_or(|v| self.locations.contains_key(v))
+                && location.shop_variants.iter().all(|v| v.global < 256)
+                && location
                     .shops
                     .iter()
                     .chain(location.shop_variants.iter().flat_map(|v| &v.shops))
-                    .all(|key| self.shops.contains_key(key))
-            );
+                    .all(|key| self.shops.contains_key(key)))
+            .require_with(|| format!("invalid world location data {id}"))?;
             let point = location.map_point();
-            requirements!("invalid world map position or name {id}" =>
-                !location.name.is_empty(), location.position.iter().all(|value| value.is_finite()),
-                (0..384).contains(&point[0]),
-                (0..288).contains(&point[1])
-            );
+            (!location.name.is_empty()
+                && location.position.iter().all(|value| value.is_finite())
+                && (0..384).contains(&point[0])
+                && (0..288).contains(&point[1]))
+            .require_with(|| format!("invalid world map position or name {id}"))?;
         }
-        requirements!("invalid world map field or shop reference" =>
-            self.field_locations
-                .values()
-                .all(|id| self.locations.contains_key(id))
-        );
-        Ok(())
+        self.field_locations
+            .values()
+            .all(|id| self.locations.contains_key(id))
+            .require("invalid world map field or shop reference")
     }
 }
 
@@ -116,13 +107,13 @@ mod tests {
         let item = crate::items::Key::new("items/test")?;
         fixture.base(&item.entry_path(), serde_json::json!({"category":"gel"}));
         let files = fixture.files(crate::diagnostics::Diagnostics::new(true))?;
-        let items = crate::items::load(&files)?.menu;
+        let items = files.catalogue::<Item>()?.clone();
         let keys = [0, 1, 2, 3].map(|i| ShopKey::new(format!("shops/shop-{i}")).unwrap());
         let group: std::collections::BTreeSet<_> = [0, 2, 3].map(|i| keys[i].clone()).into();
         let mut data = WorldMapData {
             locations: Default::default(),
             field_locations: Default::default(),
-            shops: BTreeMap::new(),
+            shops: Default::default(),
         };
         for (i, key) in keys.iter().enumerate() {
             let visits = if i == 1 {
@@ -164,9 +155,9 @@ mod tests {
         let other = crate::field::document::Key::new("fields/other").unwrap();
         let location = LocationKey::new("world/locations/place").unwrap();
         let mut data = WorldMapData {
-            locations: BTreeMap::new(),
+            locations: Default::default(),
             field_locations: [(field.clone(), location.clone())].into(),
-            shops: BTreeMap::new(),
+            shops: Default::default(),
         };
         assert!(data.validate_field(&other).is_ok());
         assert!(data.validate_field(&field).is_err());
@@ -185,7 +176,7 @@ mod tests {
             .push(ShopKey::new("shops/missing").unwrap());
         crate::observe!("field and shop validation boundaries";
             data.validate_field(&field).is_ok();
-            data.validate(&MenuItems::new()).is_err(), "the shop page validates its own references";
+            data.validate(&MenuItems::default()).is_err(), "the shop page validates its own references";
         );
     }
 
@@ -219,15 +210,15 @@ mod tests {
         }
         let capture = || -> Result<Files> {
             let mut snapshot = fixture.open_packages(&mods)?.snapshot();
-            snapshot.capture_catalogue::<Landmark>(&|| false)?;
+            snapshot.capture_catalogue::<Landmark>()?;
             tests::prepare(snapshot, true)
         };
         let retained = capture()?;
         let prepare = |files: &Files| -> Result<WorldMapData> {
             let data = files
                 .document::<document::Document>(crate::menu_data::WORLD_MAP_PATH)?
-                .prepare(files)?;
-            data.validate(&crate::items::load(files)?.menu)?;
+                .prepare(files.namespace()?)?;
+            data.validate(files.catalogue()?)?;
             Ok(data)
         };
         let before = prepare(&retained)?;
@@ -257,7 +248,11 @@ mod tests {
         );
         globals[16] = 10;
         assert_eq!(current.locations[&first].shops(&globals), &shops);
-        assert_eq!(prepare(&retained)?.locations, before.locations);
+        assert!(
+            prepare(&retained)?
+                .locations
+                .same_selection(&before.locations)
+        );
         let document = retained.document::<document::Document>(crate::menu_data::WORLD_MAP_PATH)?;
         assert_eq!(
             serde_json::to_value(document)?,
@@ -271,11 +266,7 @@ mod tests {
             crate::field::document::Key::new("fields/unknown")?,
             LocationKey::new("world/locations/missing")?,
         );
-        assert!(
-            missing
-                .validate(&crate::items::load(&retained)?.menu)
-                .is_err()
-        );
+        assert!(missing.validate(retained.catalogue()?).is_err());
         Ok(())
     }
 }

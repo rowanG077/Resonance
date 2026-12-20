@@ -4,7 +4,7 @@ use crate::test_support::TestApp;
 use bevy::{
     camera::RenderTarget,
     image::ToExtents,
-    mesh::{VertexAttributeValues, skinning::SkinnedMeshInverseBindposes},
+    mesh::VertexAttributeValues,
     prelude::*,
     render::{
         RenderApp,
@@ -12,6 +12,7 @@ use bevy::{
         renderer::{RenderDevice, RenderQueue},
     },
 };
+use resonance_content::Required;
 use resonance_content::menu_data::AntiAliasing;
 use std::{
     collections::HashSet,
@@ -168,10 +169,6 @@ pub(crate) fn skinned_quad(app: &mut App) -> Handle<Mesh> {
     app.add_asset(mesh)
 }
 
-pub(crate) fn identity_bindpose(app: &mut App) -> Handle<SkinnedMeshInverseBindposes> {
-    app.add_asset(SkinnedMeshInverseBindposes::from(vec![Mat4::IDENTITY]))
-}
-
 /// Only the multisampling cases, including the single-sample baseline.
 pub(crate) fn msaa_modes(app: &App) -> anyhow::Result<Vec<AntiAliasing>> {
     let modes = app
@@ -186,10 +183,10 @@ pub(crate) fn msaa_modes(app: &App) -> anyhow::Result<Vec<AntiAliasing>> {
             )
         })
         .collect::<Vec<_>>();
-    anyhow::ensure!(
-        modes.iter().any(|mode| mode.samples() > 1),
-        "this test requires native MSAA support"
-    );
+    modes
+        .iter()
+        .any(|mode| mode.samples() > 1)
+        .require("this test requires native MSAA support")?;
     Ok(modes)
 }
 
@@ -351,7 +348,7 @@ pub(crate) fn warm_field(app: &mut App, sleep_ms: u64) -> anyhow::Result<()> {
         Duration::ZERO,
     ));
     loop {
-        anyhow::ensure!(began.elapsed().as_secs() < 180, "field warmup timed out");
+        (began.elapsed().as_secs() < 180).require("field warmup timed out")?;
         app.update();
         crate::playthrough::check_exit(app)?;
         if app
@@ -378,7 +375,7 @@ pub(crate) fn capture_held(
     path: impl Into<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
     let writes = Arc::new(crate::screenshot::Writes::default());
-    crate::new_game_capture::screenshot_held(app, path.into(), &writes)?;
+    crate::saves::screenshot_held(app, path.into(), &writes, None)?;
     assert!(!writes.failed.load(Ordering::Acquire));
     assert_eq!(writes.written.load(Ordering::Acquire), 1);
     Ok(())

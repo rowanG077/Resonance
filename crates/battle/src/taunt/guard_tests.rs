@@ -1,16 +1,12 @@
 use super::*;
+use crate::tests::scenario::commands;
 use crate::{
-    ActorAvailability, Control, DamageKind, GuardResult, HitProtection, HitRule, Power, Protection,
-    ProtectionMode, RecoilRule,
-};
-use crate::{
-    tests::scenario::Step::{Pause, Tick, Wait},
-    tests::scenario::commands,
+    DamageKind, GuardResult, HitProtection, HitRule, Power, Protection, ProtectionMode, RecoilRule,
 };
 
 fn guarded() -> Battle {
     let mut prepared = prepared(0, true);
-    prepared.actors[0].equipment.taunt_guard = true;
+    prepared.actors[0].equip_ex([Ex::TauntGuard]);
     prepared.finish().unwrap()
 }
 
@@ -105,7 +101,7 @@ commands! {
         ]
     ) {
         {
-            b.actors[PLAYER].equipment.taunt_enabled = enabled;
+            b.actors[PLAYER].equipment.ex.set(Ex::Taunt, enabled);
             b.unison_gauge = gauge;
             b.actors[PLAYER].availability = availability;
             b.actors[PLAYER].hp = if availability == ActorAvailability::Dead { 0 } else { 50 };

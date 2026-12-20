@@ -1,4 +1,4 @@
-use super::{Catalog, Draw, External, Key};
+use super::{Catalog, Draw, Key, Menu as ScriptMenu};
 use crate::{
     battle::command::{self, View},
     menu::MenuAction,
@@ -29,13 +29,10 @@ fn battle_links_open_custom_controllers_without_submitting_stock_orders() -> Res
         view: View::Strip,
         escape_requested: false,
     };
-    let mut battle = External::open_battle(Arc::new(catalog), &frame, Default::default())?;
-    let root = battle.0.script_instance();
-    assert_eq!(
-        crate::menu_fixture::text(&battle.0),
-        ["Field only", "Hints"]
-    );
-    let visit = |battle: &mut External, action| -> Result<_> {
+    let mut battle = ScriptMenu::open_battle(Arc::new(catalog), &frame, Default::default())?;
+    let root = battle.script_instance();
+    assert_eq!(crate::menu_fixture::text(&battle), ["Field only", "Hints"]);
+    let visit = |battle: &mut ScriptMenu, action| -> Result<_> {
         let step = battle.advance_battle(command::Input {
             shared_menu: Some(action),
             ..Default::default()
@@ -47,15 +44,15 @@ fn battle_links_open_custom_controllers_without_submitting_stock_orders() -> Res
     use MenuAction::*;
     visit(&mut battle, Down)?;
     assert_eq!(visit(&mut battle, Confirm)?, Some(4));
-    assert_eq!(battle.0.script_instance(), root);
+    assert_eq!(battle.script_instance(), root);
     visit(&mut battle, Down)?;
     assert_eq!(visit(&mut battle, Confirm)?, Some(2));
-    assert_eq!(battle.0.script_key(), Some(&Key::new("menus/hints")?));
+    assert_eq!(battle.script_key(), Some(&Key::new("menus/hints")?));
     assert!(
-        matches!(&battle.frame().unwrap().commands[..], [Draw::Text {text, ..}] if text == "Active")
+        matches!(&battle.script_frame().unwrap().commands[..], [Draw::Text {text, ..}] if text == "Active")
     );
     visit(&mut battle, Cancel)?;
-    assert_eq!(battle.0.script_instance(), root);
+    assert_eq!(battle.script_instance(), root);
     visit(&mut battle, Cancel)?;
     let order = battle.advance_battle(Default::default())?.battle;
     assert!(matches!(order, Some(command::MenuOrder::Strip { .. })));

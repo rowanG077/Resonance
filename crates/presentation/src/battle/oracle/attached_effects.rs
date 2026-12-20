@@ -3,9 +3,9 @@ use super::{
     Observation, Trace, Witness,
     observation::{model_world, row_major},
 };
-use anyhow::{Context as ContextExt, Result, ensure};
-use bevy::math::{DMat3, DMat4, DVec3};
-use resonance_content::requirements;
+use anyhow::{Context as ContextExt, Result};
+use glam::{DMat3, DMat4, DVec3};
+use resonance_content::Required;
 use serde_json::Value;
 
 /// Compare attachments in the current root frame. Source roots use the fixed
@@ -31,12 +31,11 @@ pub(super) fn canonicalize(
         let Some(previous) = source.setup.get("pre_admission_actors") else {
             return Ok(());
         };
-        requirements!("attachment admission root is not the preceding observation" =>
-            previous["presentation_tick"]
-                .as_u64()
-                .and_then(|tick| tick.checked_add(1))
-                == Some(current_observation.uint("presentation_tick")?)
-        );
+        (previous["presentation_tick"]
+            .as_u64()
+            .and_then(|tick| tick.checked_add(1))
+            == Some(current_observation.uint("presentation_tick")?))
+        .require("attachment admission root is not the preceding observation")?;
         previous
     } else {
         &source.frames[frame - 1]
@@ -48,13 +47,15 @@ pub(super) fn canonicalize(
             .context("bone attachment actor was not observed")?;
         let position = parent.vector("position")?;
         let heading = parent.number("heading")?;
-        ensure!(heading.is_finite(), "invalid attachment actor heading");
+        heading
+            .is_finite()
+            .require("invalid attachment actor heading")?;
         Ok((position, heading))
     };
     let (previous, previous_heading) = root(previous_observation)?;
     let (current, current_heading) = root(current_observation)?;
     let mut world = model_world(model)?;
-    ensure!(world.is_finite(), "invalid attached model matrix");
+    world.is_finite().require("invalid attached model matrix")?;
     let rotation = DMat3::from_rotation_y((current_heading - previous_heading).to_radians());
     world.matrix3 = rotation * world.matrix3;
     world.translation =
@@ -109,9 +110,8 @@ fn retained_parent(
     let mut world = model_world(model)?;
     let pose = model_world(current)?;
     let past = model_world(previous)?;
-    requirements!("invalid retained model matrix" =>
-        pose.is_finite(),past.is_finite(),world.is_finite()
-    );
+    (pose.is_finite() && past.is_finite() && world.is_finite())
+        .require("invalid retained model matrix")?;
     if pose.matrix3 != past.matrix3 {
         return Ok(());
     }
@@ -145,9 +145,8 @@ fn transitioned_joint(
         .to_cols_array_2d();
     let current = &current["model"];
     let previous = &previous["model"];
-    requirements!("joint publication lacks its outgoing controller transition" =>
-        current["clip"]!=previous["clip"],entry["outgoing"]["clip"]==previous["clip"]
-    );
+    (current["clip"] != previous["clip"] && entry["outgoing"]["clip"] == previous["clip"])
+        .require("joint publication lacks its outgoing controller transition")?;
     let plans = source.setup["observer"].rows("model_joints")?;
     let plan = select!(plans, bank = relation["child"]["bank"])
         .witness("missing unique bound joint scene")?;
@@ -155,9 +154,8 @@ fn transitioned_joint(
     let effects_evidence = Evidence::parse(&plan["effects"])?;
     let (_, effects) = scene_evidence.scene_bank(&effects_evidence, plan.read("effects_range")?)?;
     let bank = effects_evidence.source_digest()?;
-    requirements!("joint controller effect bank changed" =>
-        plan["bank"]==bank,relation["parent"]["bank"]==bank
-    );
+    (plan["bank"] == bank && relation["parent"]["bank"] == bank)
+        .require("joint controller effect bank changed")?;
     let model: u8 = entry.read("model")?;
     let definition = effects
         .art
@@ -201,10 +199,18 @@ fn transitioned_joint(
     use resonance_content::battle_effect::EffectOperation;
     let mut blended = Vec::new();
     for program in &effects.programs {
-        let births: Vec<_> = super::content_evidence::spawns(program).collect();
+        let mut births = Vec::new();
         for event in program {
-            let EffectOperation::SetMotion { spawn, motion } = &event.operation else {
-                continue;
+            let (previous_spawn, motion) = match &event.operation {
+                EffectOperation::Spawn { particle, .. } => {
+                    births.push((event.at, *particle));
+                    continue;
+                }
+                EffectOperation::SetMotion {
+                    previous_spawn,
+                    motion,
+                } => (*previous_spawn, motion),
+                _ => continue,
             };
             let Some(animation) = motion.animation else {
                 continue;
@@ -215,8 +221,8 @@ fn transitioned_joint(
             {
                 continue;
             }
-            let &(born, particle, _) = births
-                .get(*spawn)
+            let &(born, particle) = births
+                .get(births.len() - previous_spawn)
                 .context("missing retained motion birth")?;
             if relation["parent"]["member"] == u64::from(particle)
                 && event.at.checked_sub(born).map(|age| u64::from(age) + 1) == Some(parent_age)
@@ -226,9 +232,8 @@ fn transitioned_joint(
         }
     }
     if let Some(animation) = blended.first() {
-        requirements!("ambiguous or advanced retained model blend" =>
-            blended.len() == 1, current["frame"] == f64::from(animation.frame)
-        );
+        (blended.len() == 1 && current["frame"] == f64::from(animation.frame))
+            .require("ambiguous or advanced retained model blend")?;
         return Ok(world);
     }
     pose(current)
@@ -252,9 +257,9 @@ fn unpublished_birth(source: &Trace, frame: usize, relation: &Value) -> Result<b
         (parent_id, &relation["parent"]),
     ] {
         let particle = select!(particles, id).witness("missing unique retained birth particle")?;
-        requirements!("retained birth particle identity changed" =>
-            particle.agrees(key,&["owner","bank","member"])
-        );
+        particle
+            .agrees(key, &["owner", "bank", "member"])
+            .require("retained birth particle identity changed")?;
         if particle["age"] != 1 || particle["initialized"] != true {
             return Ok(false);
         }
@@ -272,9 +277,8 @@ fn unpublished_birth(source: &Trace, frame: usize, relation: &Value) -> Result<b
                 .iter()
                 .find(|child| child.agrees(key, MODEL_KEY))
                 .context("retained child was not observed")?;
-            requirements!("retained birth cache observations disagree" =>
-                child["model"] == particle["model"]
-            );
+            (child["model"] == particle["model"])
+                .require("retained birth cache observations disagree")?;
             child_world = Some(&particle["model"]["world"]);
         }
     }

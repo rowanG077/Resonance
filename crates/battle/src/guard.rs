@@ -1,4 +1,4 @@
-use crate::{Actor, Affinity, DamageKind, HitRule, distance, state::Random};
+use crate::{Actor, Affinity, DamageKind, Ex, HitRule, distance, state::Random};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Control {
@@ -7,6 +7,12 @@ pub enum Control {
     SemiAuto,
     Auto,
     Enemy,
+}
+
+impl Control {
+    pub(crate) fn player(self) -> bool {
+        matches!(self, Self::Manual | Self::SemiAuto)
+    }
 }
 
 /// The current actor controller's activity, observed by contact resolution.
@@ -101,7 +107,7 @@ pub(crate) fn attempt(target: &mut Actor, activity: Activity, roll: impl FnOnce(
     use Control::{Auto, Enemy, Manual, SemiAuto};
     let guard = &target.guard;
     let ready = matches!(activity, Idle | Approaching | Guarding | Taunting | Jumping);
-    let aerial = target.equipment.control_ex.aerial_guard;
+    let aerial = target.has_ex(Ex::AerialGuard);
     let success = match target.control {
         // A jump and a fresh guard command can replace special guard deterministically.
         Manual => {
@@ -151,8 +157,8 @@ impl Actor {
 }
 
 impl crate::Battle {
-    pub(crate) fn enter_player_guard(&mut self, index: usize) {
-        let actor = &mut self.actors[index];
+    pub(crate) fn enter_player_guard(&mut self, id: crate::ActorId) {
+        let actor = &mut self.actors[id];
         actor.guard.auto_chance = 100;
         actor.reaction.protection = Default::default();
         actor.reaction.direction = actor.movement.direction;
@@ -163,20 +169,19 @@ impl crate::Battle {
 
     /// Entry completes the outgoing stride. Braking and timed guard start on
     /// the following visit, then share a clock across all controllers.
-    pub(crate) fn update_guard(&mut self, i: usize, cues: &mut Vec<crate::Cue>) -> bool {
-        let id = crate::ActorId(i as u8);
+    pub(crate) fn update_guard(&mut self, id: crate::ActorId) -> bool {
         if self.activity(id) != Activity::Guarding {
             return false;
         }
         let entering = matches!(
-            self.runtime[i].task(),
+            self.runtime[id].task(),
             crate::state::ActorTask::EnteringGuard
         );
         if !entering {
-            self.advance_guard_ex(id, cues);
+            self.advance_guard_ex(id);
         }
-        let actor = &mut self.actors[i];
-        let controller = &mut self.runtime[i].control;
+        let actor = &mut self.actors[id];
+        let controller = &mut self.runtime[id].control;
         if actor.hit_stop == 0 {
             if entering {
                 actor
@@ -198,7 +203,7 @@ impl crate::Battle {
             }
         }
         crate::movement::floor(actor);
-        if !entering && let Some(ticks) = self.prepared.actor_setup[i].turn_ticks() {
+        if !entering && let Some(ticks) = self.prepared.actor_setup[id].turn_ticks() {
             crate::control::face(actor, actor.facing_direction, 180. / f32::from(ticks));
             if controller.as_ref().is_some_and(|c| c.guard_hold > 0) {
                 actor.facing_direction = crate::control::direction_from_heading(actor.heading);
@@ -228,7 +233,7 @@ pub(crate) fn percentage(owner: &Actor, target: &Actor, kind: DamageKind) -> i64
         return 100;
     }
     if guard.kind == GuardKind::Special {
-        return if target.equipment.damage.special_guard_reduction {
+        return if target.has_ex(Ex::SpecialGuardReduction) {
             15
         } else {
             20
@@ -237,7 +242,7 @@ pub(crate) fn percentage(owner: &Actor, target: &Actor, kind: DamageKind) -> i64
     if kind == DamageKind::Magic {
         return 50;
     }
-    let boost = i64::from(owner.equipment.damage.guard_damage_boost) * 15;
+    let boost = i64::from(owner.has_ex(Ex::GuardDamageBoost)) * 15;
     let bonus = i64::from(target.control_ex_state.guard_ready) * 5;
     (100 - i64::from(guard.reduction) + boost - bonus).clamp(0, 100)
 }
@@ -264,14 +269,14 @@ pub(crate) fn resolve_from(
         // Only the stored pressure wraps to five bits. The limit can exceed 31.
         guard.pressure =
             guard.pressure.wrapping_add(u32::from(rule.guard_pressure)) & PRESSURE_MASK;
-        let behind = !target.equipment.damage.rear_guard
+        let behind = !target.equipment.ex.has(Ex::RearGuard)
             && distance::dot(target.facing_direction, incoming) > 0.75;
         let broken = !rule.unbreakable_guard
             && (guard.pressure >= guard.break_pressure
                 || behind
                 || (kind != DamageKind::Magic
                     && owner.control_ex_state.charge.charged()
-                    && !target.equipment.damage.charge_guard_break));
+                    && !target.equipment.ex.has(Ex::ChargeGuardBreak)));
         if broken {
             guard.pressure = guard.break_pressure & PRESSURE_MASK;
         }
@@ -291,12 +296,11 @@ pub(crate) fn resolve_from(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Side, tests::actor};
+    use crate::tests::prelude::*;
     use Activity::{Action, Approaching, Casting, Idle, Jumping};
     use Control::{Auto, Enemy, Manual, SemiAuto};
     use GuardKind::{Normal, Special};
     use GuardResult::{Blocked, Broken};
-    use resonance_content::scenarios;
 
     impl GuardResult {
         pub(crate) const FIRST_BLOCK: Self = Blocked {
@@ -326,8 +330,7 @@ mod tests {
     }
 
     fn defender() -> Actor {
-        let mut actor = actor(Side::Enemy);
-        actor.control = Control::Enemy;
+        let mut actor = actor(Side::Enemy).controlled(Control::Enemy);
         actor.guard = Guard {
             active: true,
             break_pressure: 10,

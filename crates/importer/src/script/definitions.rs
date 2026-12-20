@@ -150,7 +150,7 @@ fn title_symbols() -> EnumMembers {
 /// Use the same script definitions for publishing and both directions of conversion.
 pub(crate) struct Scripts {
     files: BTreeMap<String, String>,
-    definitions: Definitions,
+    pub(super) definitions: Definitions,
 }
 
 impl Scripts {
@@ -161,6 +161,13 @@ impl Scripts {
             files.get(&path).map(String::as_str)
         })?;
         Ok(Self { files, definitions })
+    }
+
+    pub(super) fn treasure_module(&self) -> Result<&str> {
+        self.files
+            .get("field/treasure.sym")
+            .map(String::as_str)
+            .context("missing treasure script template")
     }
 
     pub fn cook(&self, library: &Path) -> Result<()> {
@@ -192,10 +199,8 @@ impl Scripts {
         for path in resonance_script_content::definitions().into_keys() {
             let source = &self.files[&path];
             let current = output::read(&library.join("scripts").join(&path))?;
-            anyhow::ensure!(
-                current == source.as_bytes(),
-                "incompatible script definitions in {path}"
-            );
+            (current == source.as_bytes())
+                .require_with(|| format!("incompatible script definitions in {path}"))?;
         }
         Ok(())
     }
@@ -215,36 +220,21 @@ impl Scripts {
     pub fn scenario_file_utf8(
         &self,
         owner: &str,
-        bytes: &[u8],
+        binary: &scenario::Binary,
         context: scenario::Context,
-    ) -> Result<(String, Vec<u8>)> {
-        let source = scenario::decompile(
-            bytes,
-            &self.definitions,
-            context,
-            symphonia_script::message::TextEncoding::Utf8,
-        )
-        .with_context(|| format!("decompile original scenario {owner}"))?;
+    ) -> Result<(String, String)> {
+        let source = binary
+            .decompile(&self.definitions, context)
+            .with_context(|| format!("decompile original scenario {owner}"))?;
         let path = format!("{owner}/scenario.sym");
         resonance_content::validate_asset_path(&path)?;
-        Ok((path, source.source.into_bytes()))
-    }
-
-    pub fn messages_utf8(
-        &self,
-        region: &[u8],
-        context: scenario::Context,
-    ) -> Result<(String, BTreeSet<String>)> {
-        Ok(scenario::decompile_utf8_messages(
-            region,
-            &self.definitions,
-            context,
-        )?)
+        Ok((path, source.source))
     }
 }
 
 /// Publish the platform-independent scripts for a standalone test library.
-pub fn cook_scripts(library: &Path) -> Result<()> {
+#[cfg(test)]
+pub(crate) fn cook_scripts(library: &Path) -> Result<()> {
     static DEFAULTS: LazyLock<Result<Scripts>> = LazyLock::new(|| Scripts::new(BTreeMap::new()));
     DEFAULTS
         .as_ref()
@@ -287,12 +277,11 @@ mod tests {
             screens.get(&main)?.module => "menu::main",
             screens.get(&main)?.paint.as_deref() => Some("menu::paint::main"),
         );
-        let modules =
-            resonance_content::preparation::scripts(&mut installed.snapshot(), &|| false)?;
+        let modules = resonance_content::preparation::scripts(&mut installed.snapshot())?;
         let mut menus = BTreeSet::new();
-        for (name, source) in &modules {
+        for (name, source) in modules.iter() {
             if script_kind(name, source)? == ScriptKind::Menu {
-                menus.insert(name.as_str());
+                menus.insert(name);
             }
         }
         let mut linked = BTreeSet::new();

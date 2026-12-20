@@ -59,8 +59,6 @@ mod tests {
         equipped.order += 1;
         equipped.growth = [25, 3, 0, 4, 10, 255, 1];
         data.titles.insert(second.clone(), equipped);
-        let captions = data.presentation.titles.as_mut().unwrap();
-        captions.insert(second.clone(), captions[first].clone());
         member.titles.insert(second.clone());
         member.title = second;
         let menu = crate::menu_fixture::field_menu(Page::Titles, session, party);

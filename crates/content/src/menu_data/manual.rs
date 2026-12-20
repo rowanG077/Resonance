@@ -1,4 +1,5 @@
 use super::*;
+use crate::Required;
 
 pub const MANUAL_CHAPTERS: usize = 9;
 pub const MANUAL_TOPICS: usize = 5;
@@ -21,25 +22,22 @@ pub struct ManualTopic {
 }
 impl TrainingManual {
     pub fn validate(&self) -> Result<()> {
-        requirements!("incomplete training manual" =>
-            self.chapters.len() == MANUAL_CHAPTERS, !self.title.is_empty()
-        );
+        (self.chapters.len() == MANUAL_CHAPTERS && !self.title.is_empty())
+            .require("incomplete training manual")?;
         let mut flags = std::collections::BTreeSet::new();
         for chapter in &self.chapters {
-            requirements!("invalid manual chapter" =>
-                !chapter.name.is_empty(), (1..=MANUAL_TOPICS).contains(&chapter.topics.len())
-            );
+            (!chapter.name.is_empty() && (1..=MANUAL_TOPICS).contains(&chapter.topics.len()))
+                .require("invalid manual chapter")?;
             for topic in &chapter.topics {
-                requirements!("invalid manual topic" =>
-                    !topic.name.is_empty(), topic.learned_flag > 0,
-                    flags.insert(topic.learned_flag),
-                    (1..=32).contains(&topic.paragraphs.len())
-                );
+                (!topic.name.is_empty()
+                    && topic.learned_flag > 0
+                    && flags.insert(topic.learned_flag)
+                    && (1..=32).contains(&topic.paragraphs.len()))
+                .require("invalid manual topic")?;
                 for paragraph in &topic.paragraphs {
-                    ensure!(
-                        (1..=4).contains(&paragraph.lines.len()),
-                        "manual paragraph exceeds panel"
-                    );
+                    (1..=4)
+                        .contains(&paragraph.lines.len())
+                        .require("manual paragraph exceeds panel")?;
                     paragraph.validate()?;
                 }
             }

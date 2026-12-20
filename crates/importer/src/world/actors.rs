@@ -7,15 +7,16 @@ use crate::{
     world_actors::{owners, source_key},
 };
 use resonance_content::AppearanceTextures;
+use resonance_content::Required;
 use symphonia_constants::WorldActorId::*;
 
 pub(super) fn cook(models: &Models) -> Result<()> {
-    let (source, library) = (models.source, models.library);
-    let image = source.executable.as_ref();
+    let (source, library) = (models.job.source, models.job.output);
+    let image = source.image();
     let common = source.package(image.text(0x86ff64)?)?;
-    ensure!(common.len() == 21, "unexpected world actor directory");
+    (common.len() == 21).require("unexpected world actor directory")?;
     let mounts = source.package(common.name(20, "missing mount motion bank")?)?;
-    ensure!(mounts.len() == 18, "unexpected mount motion directory");
+    (mounts.len() == 18).require("unexpected mount motion directory")?;
     let indices = motion_indices(image)?;
     let mut mappings = BTreeMap::new();
     for id in 1..=9u16 {
@@ -57,6 +58,8 @@ pub(super) fn cook(models: &Models) -> Result<()> {
             }
             part.clips.extend(mount_clips.iter().cloned());
         }
+        // Each travelling party actor uses the default field costume's rig.
+        crate::corrections::Owner::Costume(id as u8, 0).apply(&mut parts);
         publish_model(library, &key, parts, Some(source_key(id + 203)?), None)?;
         mappings.insert(u32::from(id), key);
     }
@@ -68,9 +71,10 @@ pub(super) fn cook(models: &Models) -> Result<()> {
         let motions = motions(&package, &indices)?;
         let body = package.name(0, "world actor has no body")?;
         // The Rheaird's second member is its expanded, untextured outline.
-        let parts = if slot <= 3 {
-            source
-                .model(library, owner)
+        let mut parts = if slot <= 3 {
+            models
+                .job
+                .model(owner)
                 .preview([body, package.reference(1)?.unwrap_or("")], &motions)?
                 .0
                 .parts
@@ -78,8 +82,7 @@ pub(super) fn cook(models: &Models) -> Result<()> {
                 .map(|part| part.scene)
                 .collect::<Vec<_>>()
         } else {
-            let (mut part, native, _) =
-                source.model(library, owner).part(body, "body", &motions)?;
+            let (mut part, native, _) = models.job.model(owner).part(body, "body", &motions)?;
             // These seated bodies have no atlas tags. The crystal strips have
             // a transparent fourth frame, unlike Presea's opaque weapon strip.
             if matches!(
@@ -99,6 +102,7 @@ pub(super) fn cook(models: &Models) -> Result<()> {
             }
             vec![part]
         };
+        crate::corrections::Owner::World(actor.raw()).apply(&mut parts);
         publish_model(library, &key, parts, None, None)?;
         mappings.insert(u32::from(actor.raw()), key);
     }

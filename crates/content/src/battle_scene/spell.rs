@@ -1,7 +1,7 @@
 //! Stored spell parameters and portrait schedules.
 use super::Scene;
 use crate::battle_action::positive;
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 
 #[symphonia_script::asset(kind, strict, PartialEq)]
 pub enum SpellRecipe {
@@ -9,12 +9,12 @@ pub enum SpellRecipe {
     Summon(super::SummonSpell),
 }
 
-#[symphonia_script::asset(strict, Copy, PartialEq)]
-pub struct CasterLift {
+#[symphonia_script::asset(strict, Copy, PartialEq, symphonia_script::TryMap)]
+pub struct CasterLift<T = u16> {
     /// World units per active tick. The descent uses the same speed.
     pub rise_speed: f32,
-    pub rise_until: u16,
-    pub fall_tick: u16,
+    pub rise_until: T,
+    pub fall_tick: T,
 }
 
 impl CasterLift {
@@ -27,13 +27,11 @@ impl CasterLift {
     }
 
     fn validate(&self, gesture_tick: u16, lifetime: u16) -> Result<()> {
-        requirements!("invalid caster lift" =>
-            self.rise_until>gesture_tick,
-            self.fall_tick>=self.rise_until,
-            self.landing(gesture_tick)<=u32::from(lifetime),
-            positive(self.lift_height(gesture_tick))
-        );
-        Ok(())
+        (self.rise_until > gesture_tick
+            && self.fall_tick >= self.rise_until
+            && self.landing(gesture_tick) <= u32::from(lifetime)
+            && positive(self.lift_height(gesture_tick)))
+        .require("invalid caster lift")
     }
 }
 
@@ -133,25 +131,24 @@ pub enum PatternOrigin {
 }
 
 impl PatternOrigin {
-    pub fn waits_for_target(self) -> bool {
-        matches!(self, Self::Target | Self::TargetGround)
-    }
-
-    pub fn waits_for_scene(self) -> bool {
-        matches!(
-            self,
-            Self::SceneGround { .. }
-                | Self::SceneCasterCenter
-                | Self::SceneCasterRoot
-                | Self::SceneTargetRoot
-                | Self::SceneTarget { .. }
-                | Self::SceneAboveTarget
-                | Self::SceneCasterAhead { .. }
-                | Self::SceneCasterRing { .. }
-                | Self::SceneFixed { .. }
-                | Self::SceneTargetPlane { .. }
-                | Self::FollowingTarget
-        )
+    /// First release visit with a resolved origin, shared by admission and playback.
+    pub fn first_tick(self, transition: u16) -> u32 {
+        use PatternOrigin::*;
+        match self {
+            Caster | CasterRoot | FixedAtRelease { .. } | GroundAtRelease { .. } => 0,
+            Target | TargetGround => 1,
+            SceneGround { .. }
+            | SceneCasterCenter
+            | SceneCasterRoot
+            | SceneTargetRoot
+            | SceneTarget { .. }
+            | SceneAboveTarget
+            | SceneCasterAhead { .. }
+            | SceneCasterRing { .. }
+            | SceneFixed { .. }
+            | SceneTargetPlane { .. }
+            | FollowingTarget => u32::from(transition) + 1,
+        }
     }
 }
 
@@ -169,8 +166,17 @@ pub enum PatternPlacement {
     EnemyCenters,
 }
 
-#[symphonia_script::asset(kind, strict, omit_none, Copy, Default, PartialEq)]
-pub enum PatternPolicy<P = crate::battle_action::ActionPose, E = ()> {
+/// The source uses callback ticks. Binding offsets every tick, including the caster's lift.
+#[symphonia_script::asset(
+    kind,
+    strict,
+    omit_none,
+    Copy,
+    Default,
+    PartialEq,
+    symphonia_script::TryMap
+)]
+pub enum PatternPolicy<P = crate::battle_action::ActionPose, E = (), T = u16> {
     #[default]
     Static,
     /// A support spell binds the transfer before its first recipient visit.
@@ -182,17 +188,17 @@ pub enum PatternPolicy<P = crate::battle_action::ActionPose, E = ()> {
         benefit: super::RecoveryBenefit,
     },
     TrackGround {
-        start: u16,
-        end: u16,
+        start: T,
+        end: T,
         speed: f32,
     },
     CasterPose {
-        tick: u16,
+        tick: T,
         gesture: P,
-        lift: Option<CasterLift>,
+        lift: Option<CasterLift<T>>,
     },
     CaptureRecipient {
-        at: u16,
+        at: T,
         radius: f32,
     },
 }
@@ -215,29 +221,29 @@ impl<P, E> PatternPolicy<P, E> {
                 benefit,
                 ..
             } => {
-                ensure!(
-                    transition.is_some(),
-                    "transfer recovery requires a support spell"
-                );
-                requirements!("invalid recovery transfer" =>
-                    origin==PatternOrigin::Caster, transition==Some(0),
-                    apex.is_finite(),positive(speed),benefit.invalid_reason().is_none()
-                );
+                transition
+                    .is_some()
+                    .require("transfer recovery requires a support spell")?;
+                (origin == PatternOrigin::Caster
+                    && transition == Some(0)
+                    && apex.is_finite()
+                    && positive(speed)
+                    && benefit.invalid_reason().is_none())
+                .require("invalid recovery transfer")?;
             }
             Self::TrackGround { start, end, speed } => {
-                requirements!("invalid spell tracking interval" =>
-                    active(start),start<end,end<=lifetime,positive(speed)
-                );
+                (active(start) && start < end && end <= lifetime && positive(speed))
+                    .require("invalid spell tracking interval")?;
             }
             Self::CasterPose { tick, lift, .. } => {
-                ensure!(active(tick), "caster gesture exceeds lifetime");
+                active(tick).require("caster gesture exceeds lifetime")?;
                 if let Some(lift) = lift {
                     lift.validate(tick, lifetime - u16::from(transition.is_some()))?;
                 }
             }
             Self::CaptureRecipient { at, radius } => {
-                ensure!(active(at), "recipient capture exceeds lifetime");
-                ensure!(positive(radius), "invalid recipient capture radius");
+                active(at).require("recipient capture exceeds lifetime")?;
+                positive(radius).require("invalid recipient capture radius")?;
             }
         }
         Ok(())
@@ -290,12 +296,13 @@ impl PatternContact {
     }
 
     pub(crate) fn validate_aim(&self) -> Result<()> {
-        ensure!(
-            self.velocity.is_none() || !matches!(self.aim, PatternAim::ForwardCone { .. }),
-            "spell contact at tick {} cannot set velocity with forward_cone aim",
-            self.tick
-        );
-        Ok(())
+        (self.velocity.is_none() || !matches!(self.aim, PatternAim::ForwardCone { .. }))
+            .require_with(|| {
+                format!(
+                    "spell contact at tick {} cannot set velocity with forward_cone aim",
+                    self.tick
+                )
+            })
     }
 }
 
@@ -333,19 +340,16 @@ impl SpellRecipe {
                 .as_ref()
                 .context("spell recipe portrait is missing")?;
             let alternate = matches!(cutin.enemy_portrait, Some(EnemyPortrait::Alternate { .. }));
-            requirements!("spell recipe requires one image per portrait" =>
-                portrait.images.len() == 1 + usize::from(alternate)
-            );
+            (portrait.images.len() == 1 + usize::from(alternate))
+                .require("spell recipe requires one image per portrait")?;
         }
         match self {
             Self::FixedPattern(pattern) => pattern.validate_scene(scene),
             Self::Summon(summon) => {
-                ensure!(!summon.contacts.is_empty(), "empty summon contact schedule");
+                (!summon.contacts.is_empty()).require("empty summon contact schedule")?;
                 for contact in &summon.contacts {
                     // Arrival is tick zero. A callback at duration still launches before cleanup.
-                    requirements!("summon contact exceeds lifetime" =>
-                        contact.tick <= scene.duration
-                    );
+                    (contact.tick <= scene.duration).require("summon contact exceeds lifetime")?;
                     validate_projectile(scene, contact.projectile.into(), contact.hit_variant)?;
                 }
                 Ok(())
@@ -356,25 +360,23 @@ impl SpellRecipe {
 
 impl PatternCutin {
     fn validate(&self, lifetime: u16) -> Result<()> {
-        requirements! {
-            "invalid spell portrait schedule" =>
-                lifetime <= 3600, self.tick < lifetime, self.duration > 0;
-            "invalid spell voice schedule" =>
-                self.voices.iter().all(|(tick, _)| *tick < lifetime),
-                self.voices.windows(2).all(|pair| pair[0].0 < pair[1].0);
-            "invalid spell title reveal" =>
-                self.reveal.as_ref().is_none_or(|(tick, title, duration)| {
-                    *duration > 0
-                        && *tick < lifetime
-                        && !title.is_empty()
-                        && !title.chars().any(char::is_control)
-                });
-            "invalid deferred spell notice" =>
-                self.deferred_notice.is_none_or(|(tick, duration)| {
-                    self.reveal.is_none() && tick < lifetime && duration > 0
-                });
-        }
-        Ok(())
+        (lifetime <= 3600 && self.tick < lifetime && self.duration > 0)
+            .require("invalid spell portrait schedule")?;
+        (self.voices.iter().all(|(tick, _)| *tick < lifetime)
+            && self.voices.windows(2).all(|pair| pair[0].0 < pair[1].0))
+        .require("invalid spell voice schedule")?;
+        self.reveal
+            .as_ref()
+            .is_none_or(|(tick, title, duration)| {
+                *duration > 0
+                    && *tick < lifetime
+                    && !title.is_empty()
+                    && !title.chars().any(char::is_control)
+            })
+            .require("invalid spell title reveal")?;
+        self.deferred_notice
+            .is_none_or(|(tick, duration)| self.reveal.is_none() && tick < lifetime && duration > 0)
+            .require("invalid deferred spell notice")
     }
 }
 
@@ -404,16 +406,15 @@ impl PatternSpell {
     }
 
     fn validate(&self, lifetime: u16) -> Result<()> {
-        requirements! {
-            "invalid pattern spell lifetime" => (46..=3600).contains(&lifetime);
-            "invalid pattern spell heading" =>
-                self.heading_offset.is_finite(), self.heading_offset.abs() <= 360.;
-        }
+        (46..=3600)
+            .contains(&lifetime)
+            .require("invalid pattern spell lifetime")?;
+        (self.heading_offset.is_finite() && self.heading_offset.abs() <= 360.)
+            .require("invalid pattern spell heading")?;
         match self.origin {
-            PatternOrigin::SceneGround { toward_caster } => ensure!(
-                toward_caster.is_finite() && (0. ..=10000.).contains(&toward_caster),
-                "invalid pattern spell ground offset"
-            ),
+            PatternOrigin::SceneGround { toward_caster } => (toward_caster.is_finite()
+                && (0. ..=10000.).contains(&toward_caster))
+            .require("invalid pattern spell ground offset")?,
             PatternOrigin::SceneFixed { position } => validate_point(position)?,
             _ => {}
         }
@@ -421,22 +422,17 @@ impl PatternSpell {
             cutin.validate(lifetime)?;
         }
         self.policy.validate(self.origin, lifetime, None)?;
-        requirements! {
-            "pattern effect exceeds lifetime" =>
-                self.effects
-                    .iter()
-                    .all(|effect| effect.tick.is_none_or(|tick| tick < lifetime));
-            "invalid pattern spell contact count" => self.contacts.len() <= 64;
-            "spell contacts are out of order" =>
-                self.contacts
-                    .windows(2)
-                    .all(|pair| pair[0].tick <= pair[1].tick);
-        }
+        self.effects
+            .iter()
+            .all(|effect| effect.tick.is_none_or(|tick| tick < lifetime))
+            .require("pattern effect exceeds lifetime")?;
+        (self.contacts.len() <= 64).require("invalid pattern spell contact count")?;
+        self.contacts
+            .windows(2)
+            .all(|pair| pair[0].tick <= pair[1].tick)
+            .require("spell contacts are out of order")?;
         for contact in &self.contacts {
-            ensure!(
-                contact.tick < lifetime,
-                "pattern spell contact exceeds lifetime"
-            );
+            (contact.tick < lifetime).require("pattern spell contact exceeds lifetime")?;
             contact.validate_aim()?;
             validate_point(contact.offset)?;
         }
@@ -454,12 +450,10 @@ fn validate_projectile<W>(scene: &Scene<W>, row: usize, hit_variant: Option<u8>)
 }
 
 fn validate_point(point: [f32; 3]) -> Result<()> {
-    requirements!("invalid pattern spell point" =>
-        point
-            .iter()
-            .all(|value| value.is_finite() && value.abs() <= 100000.)
-    );
-    Ok(())
+    point
+        .iter()
+        .all(|value| value.is_finite() && value.abs() <= 100000.)
+        .require("invalid pattern spell point")
 }
 
 #[cfg(test)]

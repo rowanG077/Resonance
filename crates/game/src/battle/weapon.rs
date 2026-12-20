@@ -1,6 +1,6 @@
 //! Prepare optional carried models and their independent animation.
 use super::model;
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_battle::{
     Playback, ResourceId, WeaponDefinition, WeaponLayerDefinition, WeaponPlayback,
 };
@@ -9,9 +9,7 @@ use resonance_content::{
     battle_model::{AttachmentAnimation, ModelPart},
     battle_profile::WeaponAttachment,
     model_preview::PreviewPart,
-    prepared::Files,
 };
-use std::sync::Arc;
 
 /// Prepare a carried component without copying its owner's body motion bank.
 pub(super) fn prepare(
@@ -29,10 +27,7 @@ pub(super) fn prepare(
         attachment,
         layers,
         if matches!(playback, Some(WeaponPlayback::Owner { .. })) {
-            ensure!(
-                part.rig.skeleton.bones.len() >= 10,
-                "missing linked weapon string bones"
-            );
+            (part.rig.skeleton.bones.len() >= 10).require("missing linked weapon string bones")?;
             (0..9).map(|bone| [bone, bone + 1]).collect()
         } else {
             vec![]
@@ -50,7 +45,7 @@ pub(super) fn secondary_body(
     emit: impl FnMut(&PreviewPart, &Skeleton) -> ResourceId,
     attachment: Option<u16>,
     initial: Playback,
-    aerial_guard_motion: Option<u16>,
+    profile: &resonance_content::battle_profile::ProfileBody,
 ) -> Result<Arc<WeaponDefinition>> {
     let layers = layers(
         files,
@@ -62,15 +57,9 @@ pub(super) fn secondary_body(
         }),
         None,
     )?;
-    if let Some(guard) = aerial_guard_motion {
-        let clip = guard
-            .checked_add(source.motion_offset)
-            .context("secondary body aerial guard motion overflow")?;
-        for layer in &layers {
-            super::model::validate_aerial_guard(&layer.motions, clip).context("secondary body")?;
-        }
-    }
-    Ok(Arc::new(WeaponDefinition::body(attachment, layers)?))
+    Ok(Arc::new(WeaponDefinition::body(
+        attachment, layers, profile,
+    )?))
 }
 
 fn layers(
@@ -85,7 +74,7 @@ fn layers(
     for skeleton in part.layer_skeletons.values() {
         skeleton.validate()?;
     }
-    ensure!(!part.layers.is_empty(), "weapon layer resources differ");
+    (!part.layers.is_empty()).require("weapon layer resources differ")?;
     part.layers
         .iter()
         .map(|layer| {
@@ -94,10 +83,9 @@ fn layers(
             let skeleton = independent.unwrap_or(&rig.skeleton);
             let texture_animation =
                 AttachmentAnimation::bind(animation, scene, independent.is_some())?;
-            ensure!(
-                scene.matches_skeleton(skeleton),
-                "weapon layer skeleton differs from its mesh"
-            );
+            scene
+                .matches_skeleton(skeleton)
+                .require("weapon layer skeleton differs from its mesh")?;
             let playback = match playback {
                 Some(binding) => binding,
                 None => layer

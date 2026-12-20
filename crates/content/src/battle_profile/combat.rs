@@ -1,5 +1,5 @@
 //! Party combat rules applied before equipment and EX skills.
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 
 #[symphonia_script::asset(overrides, strict, Copy, PartialEq, Eq)]
 pub struct Combat {
@@ -28,9 +28,8 @@ impl Default for Combat {
 
 impl Combat {
     pub fn validate(self) -> Result<()> {
-        ensure!(self.normal_combo_limit > 0, "empty normal combo");
-        ensure!(self.arte_chain_limit != Some(0), "empty arte chain");
-        Ok(())
+        (self.normal_combo_limit > 0).require("empty normal combo")?;
+        (self.arte_chain_limit != Some(0)).require("empty arte chain")
     }
 }
 

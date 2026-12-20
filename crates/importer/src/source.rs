@@ -1,6 +1,11 @@
 //! Read named resources directly from the installed Steam archive.
 use crate::prelude::*;
-use crate::{archive::Directory, package::Resident, text};
+use crate::{
+    archive::{Directory, Entry},
+    formations::Encounters,
+    package::Resident,
+    text,
+};
 use std::{
     fs,
     path::PathBuf,
@@ -8,6 +13,10 @@ use std::{
 };
 use symphonia_script::message::TextEncoding;
 
+const BATTLE: &str = "btlusual.pac";
+const SYSTEM: &str = "SYSTEM.PAC";
+const SOUND: &str = "allphd.pak";
+const TEXT: &str = "TOS_TEXT.TXB";
 const ARCHIVES: &str = "P12E/Data/TOS_Server/Archive/Release";
 
 /// Archive lookups are case-insensitive. Compare only the final suffix,
@@ -28,13 +37,58 @@ pub(crate) fn scenario_encoding(name: &str) -> TextEncoding {
 
 pub use resonance_content::localization::Language;
 
+pub(crate) type Cached<T> = OnceLock<Result<T>>;
+
+pub(crate) fn cached<T>(cell: &Cached<T>, read: impl FnOnce() -> Result<T>) -> Result<&T> {
+    cell.get_or_init(read)
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("{error:#}"))
+}
+
+// Keep each derived table beside its cache owner and decoder. Language
+// views may share an archive, so group by the package supplying the bytes.
+macro_rules! resources {
+    ($cache:ident($source:ident) { $($owner:expr => {
+        $($name:ident: $ty:ty = $read:expr;)+
+    })+ }) => {
+        #[derive(Default)]
+        struct $cache { $($( $name: Cached<$ty>, )+)+ }
+        impl Source {
+            $($(pub fn $name(&self) -> Result<&$ty> {
+                let $source = self;
+                cached(&$owner.$name, || $read)
+            })+)+
+        }
+    };
+}
+
+resources! { Resources(source) {
+    source.resources(BATTLE) => {
+        battle: Resident = source.package(BATTLE);
+        martial: crate::battle_martial::Catalogue = crate::battle_martial::read(source);
+        encounters: Encounters = Encounters::read(source);
+    }
+    source.resources(SYSTEM) => { system: Resident = source.package(SYSTEM); }
+    source.resources(SOUND) => { sound: Resident = source.package(SOUND); }
+    source.resources(TEXT) => {
+        text: text::Bank = text::Bank::parse(&source.require(TEXT)?);
+    }
+}}
+
+resources! { Tables(source) {
+    source.install.tables => {
+        roster: Vec<crate::battle_party_mappings::Member> = crate::battle_party_mappings::read(source.image());
+        atlas: crate::effect_atlas::Directory = crate::effect_atlas::Directory::read(source.image());
+        artes: crate::techniques::Artes = crate::techniques::Artes::read(source.image());
+        fields: crate::field_directory::Fields =
+            crate::field_directory::Fields::read(&source.localized(Language::English));
+    }
+}}
+
 struct Archive {
     directory: Directory,
     data: Mutex<fs::File>,
-    text: OnceLock<Result<text::Bank>>,
-    battle: OnceLock<Result<Resident>>,
-    system: OnceLock<Result<Resident>>,
-    sound: OnceLock<Result<Resident>>,
+    resources: Resources,
 }
 
 impl Archive {
@@ -49,28 +103,23 @@ impl Archive {
         Ok(Self {
             directory,
             data: Mutex::new(data),
-            text: OnceLock::new(),
-            battle: OnceLock::new(),
-            system: OnceLock::new(),
-            sound: OnceLock::new(),
+            resources: Resources::default(),
         })
     }
 
-    fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
-        let Some(entry) = self.directory.find(name) else {
-            return Ok(None);
-        };
+    fn read(&self, name: &str, entry: &Entry) -> Result<Vec<u8>> {
         let extension = name
             .rsplit_once('.')
             .context("resource needs an extension")?
             .1;
-        ensure!(
-            entry.extension().eq_ignore_ascii_case(extension),
-            "Steam resource hash matched a different extension: {name}"
-        );
+        entry
+            .extension()
+            .eq_ignore_ascii_case(extension)
+            .require_with(|| {
+                format!("Steam resource hash matched a different extension: {name}")
+            })?;
         entry
             .read(&mut *self.data.lock().unwrap())
-            .map(Some)
             .with_context(|| format!("read Steam resource {name}"))
     }
 }
@@ -81,77 +130,121 @@ struct SharedResources {
     size: u64,
 }
 
+/// A language view shares one installation, including the executable and
+/// its derived tables. Only resources actually replaced in a regional
+/// archive have a separate cache entry.
+struct Installation {
+    root: PathBuf,
+    executable: PeImage,
+    archives: Vec<Archive>,
+    shared: Mutex<SharedResources>,
+    tables: Tables,
+}
+
+/// One conversion pass always reads one installation and publishes to
+/// one staging directory. A focused update can also read a previous
+/// library. Translation passes read the shared English results.
+#[derive(Clone, Copy)]
+pub(crate) struct Import<'a> {
+    pub source: &'a Source,
+    pub output: &'a Path,
+    previous: Option<output::Inputs<'a>>,
+}
+
+impl<'a> Import<'a> {
+    pub fn with_inputs(self, inputs: impl Into<output::Inputs<'a>>) -> Self {
+        Self {
+            previous: Some(inputs.into()),
+            ..self
+        }
+    }
+
+    pub fn previous(self) -> Option<output::Inputs<'a>> {
+        self.previous
+    }
+
+    pub fn inputs(self) -> output::Inputs<'a> {
+        self.previous.unwrap_or_else(|| self.output.into())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Source {
-    pub root: PathBuf,
-    pub executable: Arc<PeImage>,
     pub language: Language,
-    archives: Arc<[Archive]>,
-    shared: Arc<Mutex<SharedResources>>,
+    install: Arc<Installation>,
 }
 
 impl Source {
+    pub fn stage<'a>(&'a self, output: &'a Path) -> Import<'a> {
+        Import {
+            source: self,
+            output,
+            previous: None,
+        }
+    }
+
     pub fn open(root: &Path) -> Result<Self> {
         let executable = fs::read(root.join("TOS.exe")).context("Steam input needs TOS.exe")?;
         let executable = PeImage::parse(executable).context("read Steam executable")?;
         if root.join("steam_appid.txt").try_exists()? {
-            requirements!("expected Steam app 372360" =>
-                fs::read_to_string(root.join("steam_appid.txt"))?.trim() == "372360"
-            );
+            (fs::read_to_string(root.join("steam_appid.txt"))?.trim() == "372360")
+                .require("expected Steam app 372360")?;
         }
         let archives = read_rows(Language::ALL, |language| {
             Archive::open(root, &format!("R{:02}", language.slot()))
                 .with_context(|| format!("open Steam {} archive", language.name()))
         })?;
-        Ok(Self {
+        let install = Installation {
             root: root.to_owned(),
-            executable: Arc::new(executable),
-            language: Language::English,
-            archives: archives.into(),
+            executable,
+            archives,
             shared: Default::default(),
+            tables: Default::default(),
+        };
+        Ok(Self {
+            language: Language::English,
+            install: Arc::new(install),
         })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.install.root
+    }
+    pub fn image(&self) -> &PeImage {
+        &self.install.executable
     }
 
     pub fn localized(&self, language: Language) -> Self {
         Self {
             language,
-            ..self.clone()
+            install: self.install.clone(),
         }
     }
 
-    fn selected(&self) -> &Archive {
-        &self.archives[self.language.slot() as usize - 1]
+    fn regional(&self, name: &str) -> Option<(&Archive, &Entry)> {
+        if self.language == Language::English {
+            return None;
+        }
+        let archive = &self.install.archives[self.language.slot() as usize - 1];
+        Some((archive, archive.directory.find(name)?))
     }
 
     pub fn has_localized(&self, name: &str) -> bool {
-        self.language != Language::English && self.selected().directory.find(name).is_some()
+        self.regional(name).is_some()
     }
 
-    // A replacement in a localized archive belongs to that region. All other
-    // readers share the English copy, including its validated directory.
-    fn cached<T>(
-        &self,
-        name: &str,
-        slot: impl FnOnce(&Archive) -> &OnceLock<Result<T>>,
-        decode: impl FnOnce(Vec<u8>) -> Result<T>,
-    ) -> Result<&T> {
-        let archive = if self.has_localized(name) {
-            self.selected()
-        } else {
-            &self.archives[0]
-        };
-        slot(archive)
-            .get_or_init(|| decode(self.require(name)?))
-            .as_ref()
-            .map_err(|error| anyhow::anyhow!("{error:#}"))
+    fn find(&self, name: &str) -> Option<(&Archive, &Entry)> {
+        self.regional(name).or_else(|| {
+            let base = &self.install.archives[0];
+            Some((base, base.directory.find(name)?))
+        })
     }
 
-    pub fn text(&self) -> Result<&text::Bank> {
-        self.cached(
-            "TOS_TEXT.TXB",
-            |archive| &archive.text,
-            |bytes| text::Bank::parse(&bytes),
-        )
+    fn resources(&self, name: &str) -> &Resources {
+        &self
+            .regional(name)
+            .map_or(&self.install.archives[0], |(archive, _)| archive)
+            .resources
     }
 
     pub fn package(&self, name: &str) -> Result<Resident> {
@@ -164,20 +257,8 @@ impl Source {
             .transpose()
     }
 
-    pub fn battle(&self) -> Result<&Resident> {
-        self.cached("btlusual.pac", |archive| &archive.battle, Resident::parse)
-    }
-
-    pub fn system(&self) -> Result<&Resident> {
-        self.cached("SYSTEM.PAC", |archive| &archive.system, Resident::parse)
-    }
-
-    pub fn sound(&self) -> Result<&Resident> {
-        self.cached("allphd.pak", |archive| &archive.sound, Resident::parse)
-    }
-
     pub fn enemy(&self, id: u16) -> Result<Arc<[u8]>> {
-        self.shared(crate::monsters::package(&self.executable, id)?)
+        self.shared(crate::monsters::package(self.image(), id)?)
     }
 
     /// The field and enemy directories are used across several passes and
@@ -187,7 +268,7 @@ impl Source {
         if self.has_localized(name) {
             return Ok(self.require(name)?.into());
         }
-        let mut cache = self.shared.lock().unwrap();
+        let mut cache = self.install.shared.lock().unwrap();
         if let Some(bytes) = cache.packages.get(name) {
             return Ok(bytes.clone());
         }
@@ -202,7 +283,7 @@ impl Source {
 
     pub fn menu(&self) -> Result<text::Menu<'_>> {
         Ok(text::Menu {
-            image: &self.executable,
+            image: self.image(),
             bank: self.text()?,
             slot: self.language.slot(),
         })
@@ -210,17 +291,14 @@ impl Source {
 
     pub fn contains(&self, name: &str) -> Result<bool> {
         validate_name(name)?;
-        Ok(self.has_localized(name) || self.archives[0].directory.find(name).is_some())
+        Ok(self.find(name).is_some())
     }
 
     pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
         validate_name(name)?;
-        if self.language != Language::English
-            && let Some(bytes) = self.selected().read(name)?
-        {
-            return Ok(Some(bytes));
-        }
-        self.archives[0].read(name)
+        self.find(name)
+            .map(|(archive, entry)| archive.read(name, entry))
+            .transpose()
     }
 
     pub(crate) fn read_encoded(&self, name: &str) -> Result<Option<(Vec<u8>, TextEncoding)>> {
@@ -230,7 +308,7 @@ impl Source {
     }
 
     pub fn scenario(&self, name: &str) -> Result<(Vec<u8>, TextEncoding)> {
-        ensure!(extension(name, "bin"), "scenario needs a .bin reference");
+        extension(name, "bin").require("scenario needs a .bin reference")?;
         if let Some(resource) = self.read_encoded(&format!("{name}_"))? {
             return Ok(resource);
         }
@@ -245,11 +323,12 @@ impl Source {
 }
 
 pub(crate) fn validate_name(name: &str) -> Result<()> {
-    requirements!("invalid Steam resource name {name:?}" =>
-        !name.is_empty(), name.len() <= 255, name != ".", name != "..",
-        name
+    (!name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && (name
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-    );
-    Ok(())
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))))
+    .require_with(|| format!("invalid Steam resource name {name:?}"))
 }

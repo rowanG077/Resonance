@@ -1,5 +1,6 @@
 //! Added angel callbacks compile to ordinary scheduled contacts and a portrait.
 use super::*;
+use resonance_content::Required;
 
 pub(super) fn grand_cross(image: &PeImage) -> Result<SpellRecipe> {
     // The initializer captures the selected target root; the callback retains
@@ -30,18 +31,20 @@ pub(in crate::battle_scenes::settings) fn holy_judgment(
     points: &[[f32; 3]],
     voice: &Voice<'_>,
 ) -> Result<SpellRecipe> {
-    let image = source.executable.as_ref();
-    requirements!("Holy Judgment scene callback changed" =>
-        init == 0x41e9b0,
-        image.word(0x41ea08)? == 0x41eb90, image.matches(0x41ed6e, &[0x66, 0x83, 0x7e, 0x36])?,
-        image.matches(0x41ed75, &[0x6a, 3, 0xbf])?, image.matches(0x41edae, &[0x8d, 0x41, 70])?,
-        image.matches(0x41eddc, &[0x66, 0x39, 0x56, 0x36])?,
-        image.matches(0x41ee04, &[0xc7, 0x83, 0x94, 0x3a, 1, 0])?,
-        image.matches(0x41ee7c, &[0x66, 0x39, 0x4e, 0x36])?,
-        image.matches(0x41ee86, &[0xe8, 0xa5, 0xfa, 0xff, 0xff])?,
-        image.matches(0x41eedf, &[0x6a, 90])?, image.word(0x41e95a)? == 0x8ea6bc,
-        handler == 0x8ea6bc + 24
-    );
+    let image = source.image();
+    (init == 0x41e9b0
+        && image.word(0x41ea08)? == 0x41eb90
+        && image.matches(0x41ed6e, &[0x66, 0x83, 0x7e, 0x36])?
+        && image.matches(0x41ed75, &[0x6a, 3, 0xbf])?
+        && image.matches(0x41edae, &[0x8d, 0x41, 70])?
+        && image.matches(0x41eddc, &[0x66, 0x39, 0x56, 0x36])?
+        && image.matches(0x41ee04, &[0xc7, 0x83, 0x94, 0x3a, 1, 0])?
+        && image.matches(0x41ee7c, &[0x66, 0x39, 0x4e, 0x36])?
+        && image.matches(0x41ee86, &[0xe8, 0xa5, 0xfa, 0xff, 0xff])?
+        && image.matches(0x41eedf, &[0x6a, 90])?
+        && image.word(0x41e95a)? == 0x8ea6bc
+        && handler == 0x8ea6bc + 24)
+        .require("Holy Judgment scene callback changed")?;
     let tick = image.small(0x41ed72)?;
     let voices = vec![
         (tick, voice(image.word(0x41ed78)?)?),
@@ -89,9 +92,8 @@ pub(super) fn divine_judgment(
             (0x40fe5f, &[0x81, 0xe1, 7, 0, 0, 0x80]),
         ],
     )?;
-    requirements!("Divine Judgment beam point count or second speaker changed" =>
-        points.len() == 16, image.word(0x40fd0e)? == 235
-    );
+    (points.len() == 16 && image.word(0x40fd0e)? == 235)
+        .require("Divine Judgment beam point count or second speaker changed")?;
     let mut contacts = vec![PatternContact::new(2, 1, Some(0))];
     contacts.extend(
         points
@@ -170,7 +172,7 @@ pub(super) fn judgment(
         pattern.startup_deferred = false;
     }
     let ticks = (first..end).step_by(step.into());
-    requirements!("Judgment beam array does not match callback" => ticks.len() == points.len());
+    (ticks.len() == points.len()).require("Judgment beam array does not match callback")?;
     for (tick, &offset) in ticks.zip(points) {
         pattern.contacts.push(PatternContact {
             offset,

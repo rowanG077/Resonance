@@ -1,8 +1,7 @@
 //! Native jump, backstep and breakfall movement.
 
-use crate::state::ActorTask;
-use crate::{ActorId, Battle, CommonPose, Control, ControlInput, Cue, Locomotion};
-use anyhow::{Context, Result};
+use crate::prelude::*;
+use crate::{CommonPose, ControlInput, Locomotion};
 
 const JUMP_STICK_THRESHOLD: i8 = 48;
 const JUMP_CHARGE_UPDATES: u8 = 6;
@@ -93,12 +92,7 @@ impl Battle {
 
     /// Consume the mapped command after an optional falling queue attempt. Later selection may
     /// replace it before movement completes.
-    fn consume_jump_command(
-        &mut self,
-        actor: ActorId,
-        breakfall: bool,
-        cues: &mut Vec<Cue>,
-    ) -> Result<()> {
+    fn consume_jump_command(&mut self, actor: ActorId, breakfall: bool) -> Result<()> {
         let owner = &self.actors[actor];
         self.prepared.actor_setup[actor]
             .control
@@ -106,18 +100,14 @@ impl Battle {
             .context("jump command needs prepared control")?;
         // Only a falling Regal family command attempts this queue. It does not roll for support
         // or candidates.
-        let mut selection = None;
+
         if owner.movement.vertical <= 0.
             && let Some(pending) = self.queued_technique(actor)
             && self.pending_aerial_jump(actor, Some(pending.action))
         {
-            if let Some(candidate) = self.project_technique_selection(
-                actor,
-                pending.action,
-                pending.dive_selection,
-                cues,
-            ) {
-                selection = pending.dive_selection;
+            if let Some(candidate) =
+                self.project_technique_selection(actor, pending.action, pending.dive_selection)
+            {
                 self.actors[actor].input = crate::action_selection::InputIntent {
                     action: Some(candidate),
                     ..Default::default()
@@ -130,7 +120,7 @@ impl Battle {
         // vectors before selection.
 
         if let Some(candidate) = self.actors[actor].input.action
-            && (!breakfall || self.actors[actor].equipment.control_ex.rebound)
+            && (!breakfall || self.actors[actor].has_ex(Ex::Rebound))
         {
             let target = self.target(actor).context("jump command has no opponent")?;
             self.runtime[actor].control.as_mut().unwrap().jump_charge = Default::default();
@@ -139,7 +129,7 @@ impl Battle {
                     self.actors[actor].movement.direction.map(|axis| -axis);
                 self.actors[actor].movement.forward *= -1.;
             }
-            let command = crate::approach::ApproachCommand::InFlight(candidate, selection);
+            let command = crate::approach::ApproachCommand::InFlight(candidate);
             self.begin_approach(actor, target, command)?;
             let owner = &mut self.actors[actor];
             // Snap heading only. The remaining update still turns toward its retained facing
@@ -157,10 +147,7 @@ impl Battle {
     fn consume_double_jump(&mut self, actor: ActorId) -> bool {
         let owner = &self.actors[actor];
         let edge = self.cast_inputs[owner.control_slot.index()].up_pressed;
-        if !owner.equipment.control_ex.double_jump
-            || owner.control_ex_state.double_jump_used
-            || !edge
-        {
+        if !owner.has_ex(Ex::DoubleJump) || owner.control_ex_state.double_jump_used || !edge {
             return false;
         }
         self.actors[actor].control_ex_state.double_jump_used = true;
@@ -169,7 +156,6 @@ impl Battle {
     }
 
     pub(crate) fn begin_queued_jump(&mut self, actor: ActorId, selected: crate::ActionKey) {
-        let index = actor.index();
         let Some(control) = &mut self.runtime[actor].control else {
             return;
         };
@@ -183,19 +169,18 @@ impl Battle {
         {
             pending.dive_selection = Some(selected);
         }
-        self.set_task(index, ActorTask::Mobility(LaunchJump));
+        self.set_task(actor, ActorTask::Mobility(LaunchJump));
         self.actors[actor].movement.locomotion = Locomotion::Action;
     }
 
     /// Own movement for this update, even when recovery finishes during it.
-    pub(crate) fn update_mobility(&mut self, actor: ActorId, cues: &mut Vec<Cue>) -> Result<bool> {
-        let i = actor.index();
+    pub(crate) fn update_mobility(&mut self, actor: ActorId) -> Result<bool> {
         let Some(mut phase) = self.runtime[actor].task().mobility() else {
             return Ok(false);
         };
         let owner = &self.actors[actor];
         if !owner.available() {
-            self.interrupt_actor(actor, cues);
+            self.interrupt_actor(actor);
             return Ok(false);
         }
         if owner.hit_stop > 0 {
@@ -215,7 +200,7 @@ impl Battle {
         let recovered = phase == Landing(0) && floor;
         match phase {
             LaunchJump if owner.heavy() => {
-                self.set_task(i, ActorTask::None);
+                self.set_task(actor, ActorTask::None);
                 self.clear_technique_command(actor);
                 return Ok(false);
             }
@@ -226,15 +211,15 @@ impl Battle {
                 owner.movement.acceleration = 0.;
                 if phase == LaunchJump {
                     self.launch_jump(actor);
-                    cues.push(Cue::Jumped {
+                    self.cues.push(Cue::Jumped {
                         actor,
                         position: self.actors[actor].position,
                     });
-                    self.set_task(i, ActorTask::Mobility(Jump));
+                    self.set_task(actor, ActorTask::Mobility(Jump));
                     // The launch pose holds its starting position for this update.
                     return Ok(true);
                 }
-                self.launch_backstep(actor, cues);
+                self.launch_backstep(actor);
                 phase = Backstep(0);
             }
             Jump if self.consume_double_jump(actor) => self.launch_jump(actor),
@@ -243,7 +228,7 @@ impl Battle {
                 if jump_landed {
                     self.actors[actor].input.action = None;
                 }
-                self.consume_jump_command(actor, breakfall, cues)?;
+                self.consume_jump_command(actor, breakfall)?;
                 // A queued attack can replace this task. Its controller owns further movement.
                 if self.runtime[actor].task().mobility().is_none() {
                     return Ok(false);
@@ -276,7 +261,7 @@ impl Battle {
         match phase {
             Jump | Breakfall if jump_landed || breakfall && breakfall_landed => {
                 owner.movement.restore_gravity();
-                let recovery = if owner.equipment.combo_traits.landing {
+                let recovery = if owner.has_ex(Ex::Landing) {
                     QUICK_LANDING_TICKS
                 } else {
                     LANDING_TICKS
@@ -310,7 +295,7 @@ impl Battle {
                 owner.movement.direction = owner.facing_direction;
                 // Bind the idle pose, then initialize ground control on its own visit.
                 self.request_common(actor, CommonPose::Idle);
-                self.defer_idle(i);
+                self.defer_idle(actor);
                 return Ok(true);
             }
             Landing(ticks) => phase = Landing(ticks.saturating_sub(1)),
@@ -321,7 +306,7 @@ impl Battle {
             LandBreakfall(ticks) => phase = LandBreakfall(ticks.saturating_sub(1)),
             _ => {}
         }
-        self.set_task(i, ActorTask::Mobility(phase));
+        self.set_task(actor, ActorTask::Mobility(phase));
         Ok(true)
     }
 
@@ -332,9 +317,9 @@ impl Battle {
         movement.gravity = crate::movement::GRAVITY;
     }
 
-    fn launch_backstep(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
+    fn launch_backstep(&mut self, actor: ActorId) {
         self.request_common(actor, CommonPose::Backstep);
-        cues.push(Cue::Backstepped { actor });
+        self.cues.push(Cue::Backstepped { actor });
         let owner = &mut self.actors[actor];
         let direction = owner.movement.target_direction;
         owner.move_and_face(direction);
@@ -349,7 +334,7 @@ impl Battle {
         owner.movement.vertical = lift;
         owner.movement.gravity = gravity;
         owner.movement.turning_disabled = false;
-        if owner.equipment.backstep_guard {
+        if owner.has_ex(Ex::BackstepGuard) {
             owner.reaction.protection.armor(BACKSTEP_GUARD_TICKS);
         }
         crate::control::snap_heading(owner, direction);

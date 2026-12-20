@@ -1,7 +1,6 @@
 //! Prepared ordinary-item resources and a borrowed view of the session inventory.
-use anyhow::{Context, Result};
+use crate::prelude::*;
 use resonance_battle::{ActorId, item};
-use std::collections::BTreeMap;
 
 /// Menu observations borrow the same Party that the synchronous release spends.
 /// Live conditions, availability and vitals belong to Battle.

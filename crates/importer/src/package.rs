@@ -1,8 +1,9 @@
 //! Read the little-endian member directory of a Steam PAC.
-use super::{archive::u32, pe};
-use crate::prelude::read_rows;
-use crate::prelude::{lookup, native, requirements, terminated};
-use anyhow::{Context, Result, ensure};
+use super::pe;
+use crate::prelude::{lookup, native, terminated};
+use crate::prelude::{read_rows, word};
+use anyhow::{Context, Result};
+use resonance_content::Required;
 use std::{borrow::Cow, ops::Range};
 
 /// Resident packages own the decoded file. Nested directories borrow a member.
@@ -31,10 +32,10 @@ pub(crate) fn spans<'a>(
         .clone()
         .filter(|&offset| !nullable || offset != 0)
         .collect::<Vec<_>>();
-    ensure!(
-        bounds.iter().all(|offset| payload.contains(offset)),
-        invalid
-    );
+    bounds
+        .iter()
+        .all(|offset| payload.contains(offset))
+        .require(invalid)?;
     bounds.push(payload.end);
     bounds.sort_unstable();
     bounds.dedup();
@@ -50,7 +51,7 @@ impl<'a> Package<'a> {
     pub fn parse(data: impl Into<Cow<'a, [u8]>>) -> Result<Self> {
         let data = data.into();
         let bytes = data.as_ref();
-        native!(archive bytes; count: offset @ 0 =>
+        native!(le bytes; count: offset @ 0 =>
             (1..=65536).contains(&count), "invalid Steam package member count");
         let end = 4 + count * 4;
         let table = lookup!(bytes[4..end] => "truncated Steam package directory")?;
@@ -75,9 +76,10 @@ impl<'a> Package<'a> {
         self.member(index)?
             .map(|bytes| {
                 let raw = terminated(bytes, "unterminated PAC reference")?;
-                requirements!("unexpected bytes after PAC reference" =>
-                    bytes[raw.len()..].iter().all(|&b| b == 0 || b == 0xfe)
-                );
+                bytes[raw.len()..]
+                    .iter()
+                    .all(|&b| b == 0 || b == 0xfe)
+                    .require("unexpected bytes after PAC reference")?;
                 let name = std::str::from_utf8(raw)?;
                 crate::source::validate_name(name)?;
                 Ok(name)
@@ -123,17 +125,15 @@ impl<'a> Package<'a> {
 
 /// Scene files contain an unordered, fixed-size table of absolute pointers.
 pub(crate) fn scene_member(bytes: &[u8], field: usize) -> Result<Option<&[u8]>> {
-    requirements!("invalid scene pointer directory" =>
-        bytes.len() >= 0x1b0, (4..0x1b0).contains(&field), field.is_multiple_of(4)
-    );
+    (bytes.len() >= 0x1b0 && (4..0x1b0).contains(&field) && field.is_multiple_of(4))
+        .require("invalid scene pointer directory")?;
     let start = pe::word(bytes, field)? as usize;
     if start == 0 {
         return Ok(None);
     }
-    ensure!(
-        (0x1b0..bytes.len()).contains(&start),
-        "scene member pointer exceeds package"
-    );
+    (0x1b0..bytes.len())
+        .contains(&start)
+        .require("scene member pointer exceeds package")?;
     let end = crate::native_archive::next_offset(&bytes[4..0x1b0], start, u32::from_le_bytes)
         .unwrap_or(bytes.len());
     Ok(Some(
@@ -149,11 +149,11 @@ pub(crate) fn scene_reference(bytes: &[u8], field: usize) -> Result<Option<&str>
 
 /// DPDF filename pointers are relative to each pointer's own position.
 pub(crate) fn dependencies(bytes: &[u8]) -> Result<Vec<String>> {
-    requirements!("missing Steam dependency directory" => bytes.get(..4) == Some(b"DPDF"));
+    (bytes.get(..4) == Some(b"DPDF")).require("missing Steam dependency directory")?;
     let table = 4usize
-        .checked_add(u32(bytes, 4)? as usize)
+        .checked_add(word(bytes, 4)? as usize)
         .context("dependency table overflow")?;
-    native!(archive bytes; count: offset @ 8 =>
+    native!(le bytes; count: offset @ 8 =>
         table >= 12 && count <= 65536, "invalid dependency directory");
     let end = table
         .checked_add(count * 4)
@@ -169,7 +169,7 @@ pub(crate) fn dependencies(bytes: &[u8]) -> Result<Vec<String>> {
             let at = pointer
                 .checked_add(u32::from_le_bytes(raw) as usize)
                 .context("dependency name overflow")?;
-            ensure!(at >= end, "dependency name overlaps directory");
+            (at >= end).require("dependency name overlaps directory")?;
             let name = crate::pe::string(bytes, at)?;
             crate::source::validate_name(name)?;
             Ok(name.to_owned())

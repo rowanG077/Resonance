@@ -1,9 +1,9 @@
 //! Condition priorities and prepared HUD rendering.
 use super::*;
-use crate::test_support::TestApp;
+use crate::test_support::installed_library;
+use crate::test_support::prelude::*;
 use resonance_content::{
-    battle_ui::document, diagnostics::Diagnostics, library::Library, menu_data, preparation,
-    prepared::Files, session::SessionData,
+    battle_ui::document, menu_data, preparation, prepared::Files, session::SessionData,
 };
 
 pub(super) use crate::test_support::asset_root;
@@ -20,8 +20,7 @@ pub(super) fn party_keys(
 }
 
 pub(super) fn dialogue_font() -> Result<BitmapFont> {
-    let root = asset_root();
-    let mut view = Library::open_paths(&root, &[])?.snapshot();
+    let mut view = installed_library()?.snapshot();
     let dialogue: DialogueArt = view.json("ui/dialogue.jsonc", preparation::JSON_LIMIT)?;
     let font: BitmapFont = view.json(&dialogue.font, preparation::JSON_LIMIT)?;
     font.validate()?;
@@ -29,8 +28,8 @@ pub(super) fn dialogue_font() -> Result<BitmapFont> {
 }
 
 pub(super) fn battle_art() -> Result<Art> {
-    let mut snapshot = Library::open(&asset_root(), &[])?.snapshot();
-    document::capture(&mut snapshot, &Diagnostics::new(true), &|| false)
+    let mut snapshot = installed_library()?.prepare(Diagnostics::new(true), &|| false);
+    document::capture(&mut snapshot)
 }
 
 pub(super) fn battle_font() -> Result<BitmapFont> {
@@ -68,7 +67,7 @@ pub(super) fn actor() -> resonance_battle::ActorFrame {
     actor.heading = 90.;
     actor.facing_direction = [1., 0., 0.];
     actor.body.center_offset = [0., 50., 0.];
-    crate::battle::idle_actor(actor)
+    resonance_game::battle::event_models::idle_actor(actor)
 }
 
 pub(super) fn frame(party: usize, enemies: usize) -> BattleFrame {
@@ -78,7 +77,6 @@ pub(super) fn frame(party: usize, enemies: usize) -> BattleFrame {
     }
     BattleFrame {
         update: 99,
-        targets: vec![None; actors.len()],
         actors,
         camera: Some(resonance_battle::CameraPose {
             eye: [0., 100., 500.],
@@ -127,35 +125,16 @@ impl Artwork {
     }
 }
 
-impl HudLayer {
-    #[track_caller]
-    pub(super) fn batch(&self) -> &Batch {
-        &self
-            .rendered
-            .as_ref()
-            .expect("unprepared HUD layer")
-            .uploaded
-            .as_ref()
-            .expect("no batch uploaded")
-            .0
-    }
-
-    pub(super) fn depth(&self, world: &World) -> f32 {
-        world
-            .get::<GlobalTransform>(self.rendered.as_ref().unwrap().entity)
-            .unwrap()
-            .translation()
-            .z
-    }
-}
-
 pub(super) fn blank(batches: &[Batch]) -> bool {
     batches.iter().all(|b| b.is_empty())
 }
 
 #[track_caller]
-pub(super) fn assert_bounds(batches: &[Batch], [left, bottom, right, top]: [f32; 4]) {
-    for (layer, batch) in batches.iter().enumerate() {
+pub(super) fn assert_bounds<'a>(
+    batches: impl IntoIterator<Item = &'a Batch>,
+    [left, bottom, right, top]: [f32; 4],
+) {
+    for (layer, batch) in batches.into_iter().enumerate() {
         for [x, y, _] in batch.iter().flat_map(|q| q.positions) {
             assert!(
                 (left..=right).contains(&x) && (bottom..=top).contains(&y),
@@ -165,7 +144,7 @@ pub(super) fn assert_bounds(batches: &[Batch], [left, bottom, right, top]: [f32;
     }
 }
 
-pub(super) fn test_artwork() -> Result<(Artwork, Assets<Surface>, App)> {
+pub(super) fn test_artwork() -> Result<(Artwork, App)> {
     test_artwork_with(document::PATH, |_| {}, &Diagnostics::new(true))
 }
 
@@ -173,13 +152,13 @@ pub(super) fn test_artwork_with(
     document_path: &str,
     edit: impl FnOnce(&mut serde_json::Value),
     diagnostics: &Diagnostics,
-) -> Result<(Artwork, Assets<Surface>, App)> {
+) -> Result<(Artwork, App)> {
     let root = asset_root();
-    let mut snapshot = Library::open(&root, &[])?.snapshot();
+    let mut snapshot = installed_library()?.prepare(diagnostics.clone(), &|| false);
     let mut document: serde_json::Value = snapshot.json(document_path, preparation::JSON_LIMIT)?;
     edit(&mut document);
-    preparation::gameplay(&mut snapshot, diagnostics, &|| false)?;
-    preparation::ui(&mut snapshot, diagnostics, &|| false)?;
+    preparation::gameplay(&mut snapshot)?;
+    preparation::ui(&mut snapshot)?;
     let art = document::read(
         &mut |path| {
             if path == document_path {
@@ -190,35 +169,31 @@ pub(super) fn test_artwork_with(
         diagnostics,
     )?;
     snapshot.read(&art.font.texture, preparation::ASSET_LIMIT)?;
-    let files = Files::from_snapshot(snapshot, || false, diagnostics.clone())?;
+    let files = Files::from_snapshot(snapshot)?;
     let session = std::sync::Arc::new(SessionData::load(&files)?);
     let mut app = crate::test_support::image_app(&root);
     let server = app.read_resource::<AssetServer>().clone();
-    let mut materials = Assets::<Surface>::default();
     let mut artwork = Artwork::load(
         art,
         session,
         |path| {
-            ensure!(
-                ![
-                    document::PATH,
-                    menu_data::GRADE_SHOP_PATH,
-                    menu_data::CRAFTING_PATH,
-                    menu_data::WORLD_MAP_PATH,
-                    menu_data::PRESENTATION_PATH,
-                    menu_data::MONSTER_BOOK_PATH,
-                ]
-                .contains(&path)
-                    && !path.ends_with("/character.jsonc")
-                    && !path.ends_with("/item.jsonc"),
-                "HUD reread a prepared descriptor"
-            );
+            (![
+                document::PATH,
+                menu_data::GRADE_SHOP_PATH,
+                menu_data::CRAFTING_PATH,
+                menu_data::WORLD_MAP_PATH,
+                menu_data::PRESENTATION_PATH,
+                menu_data::MONSTER_BOOK_PATH,
+            ]
+            .contains(&path)
+                && !path.ends_with("/character.jsonc")
+                && !path.ends_with("/item.jsonc"))
+            .require("HUD reread a prepared descriptor")?;
             Ok(files.read(path)?.to_vec())
         },
         &[],
         false,
         &server,
-        &mut materials,
         &mut app.edit_resource::<Assets<Image>>(),
         diagnostics,
         &Resident::default(),
@@ -229,10 +204,9 @@ pub(super) fn test_artwork_with(
             .images_ready(
                 &server,
                 &mut app.edit_resource::<Assets<Image>>(),
-                &mut materials,
                 diagnostics,
             )?
             .then_some(()))
     })?;
-    Ok((artwork, materials, app))
+    Ok((artwork, app))
 }

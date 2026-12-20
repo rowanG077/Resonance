@@ -14,19 +14,8 @@ pub(crate) fn stage(
     publish(language, output, work.path())
 }
 
-pub(crate) fn files(root: &Path) -> Result<Vec<String>> {
-    read_rows(root.files()?, |path| {
-        let name = path
-            .to_str()
-            .context("invalid translation path")?
-            .replace('\\', "/");
-        library::validate_path(&name)?;
-        Ok(name)
-    })
-}
-
 fn publish(language: Language, root: &Path, stage: &Path) -> Result<()> {
-    for path in files(stage)? {
+    for path in stage.files()? {
         let translated = output::read(&stage.join(&path))?;
         let base = output::read(&root.join(&path))
             .with_context(|| format!("missing English owner for {path}"))?;
@@ -42,10 +31,8 @@ fn publish(language: Language, root: &Path, stage: &Path) -> Result<()> {
                 &library::decode(&translated)?,
             )?;
         } else {
-            ensure!(
-                !path.ends_with(".sym"),
-                "unexpected translated script {path}"
-            );
+            (!path.ends_with(".sym"))
+                .require_with(|| format!("unexpected translated script {path}"))?;
             root.save_bytes(localization::path(language, &path), &translated)?;
         }
     }
@@ -63,34 +50,7 @@ pub(crate) fn publish_json(
     if changes.is_empty() {
         return Ok(());
     }
-    requirements!("localized resource identities changed in {path}" =>
-        changes.get("").is_none_or(Value::is_string), !path.starts_with("bindings/")
-    );
+    (changes.get("").is_none_or(Value::is_string) && !path.starts_with("bindings/"))
+        .require_with(|| format!("localized resource identities changed in {path}"))?;
     root.save(localization::path(language, path), &changes)
-}
-
-/// When a changed value becomes identical to English, remove its old override.
-pub(crate) fn retire(inputs: &Path, stage: &Path, retired: &mut Vec<String>) -> Result<()> {
-    let mut owners = files(stage)?;
-    owners.extend(retired.iter().cloned());
-    for path in owners {
-        if path.starts_with("localization/") {
-            continue;
-        }
-        let logical = match path.strip_suffix(".sym") {
-            Some(stem) => format!("{stem}.messages"),
-            None => path,
-        };
-        for language in Language::ALL {
-            let translation = localization::path(language, &logical);
-            // JSONC translations can be rows of different collections. The
-            // publication step checks the admitted library for these rows.
-            if !stage.join(&translation).try_exists()?
-                && (translation.ends_with(".jsonc") || inputs.join(&translation).try_exists()?)
-            {
-                retired.push(translation);
-            }
-        }
-    }
-    Ok(())
 }

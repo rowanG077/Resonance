@@ -1,14 +1,9 @@
 //! Fatal defeat owns the retained caller until loading a save or returning to title.
 use super::{audio, battle_audio, field_ui::GameOverArt, loading, new_game, saves};
-use crate::{
-    field_ui::{Resident, Surface},
-    field_view,
-    materials::TitleOutput,
-    session_screen,
-};
+use crate::{field_ui::Resident, field_view, materials::TitleOutput, session_screen};
 use anyhow::Result;
 use bevy::{camera::visibility::RenderLayers, prelude::*};
-use resonance_content::requirements;
+use resonance_content::Required;
 use resonance_game::game_over::{Cue, Destination, Screen};
 use std::sync::atomic::Ordering;
 use symphonia_constants::EffectId;
@@ -41,8 +36,8 @@ impl Active {
 pub(super) struct Returning(Option<audio::PlaybackAssets>);
 /// Fatal defeat shares the retained title resources with ordinary session returns.
 pub(super) fn install(app: &mut App) -> Result<()> {
-    app.add_systems(FixedUpdate, advance.after(super::timing::advance_clock))
-        .add_systems(Update, (transition, render).chain().after(super::layout))
+    app.add_systems(FixedUpdate, advance.in_set(super::timing::Tick::Defeat))
+        .add_systems(Update, render.after(super::layout))
         .add_systems(
             Update,
             finish_return
@@ -54,11 +49,11 @@ pub(super) fn install(app: &mut App) -> Result<()> {
 
 /// Called only with battle-warmed surfaces, after its cameras have retired.
 pub(super) fn enter(world: &mut World, art: GameOverArt) -> Result<()> {
-    requirements! {
-        "game-over screen already active" => !world.contains_resource::<Active>();
-        "game-over artwork is not ready" => art.ready(world.resource::<Assets<Image>>());
-        "fatal defeat has no retained caller" => world.contains_resource::<new_game::Session>();
-    }
+    (!world.contains_resource::<Active>()).require("game-over screen already active")?;
+    art.ready(world.resource::<Assets<Image>>())
+        .require("game-over artwork is not ready")?;
+    (world.contains_resource::<new_game::Session>())
+        .require("fatal defeat has no retained caller")?;
     for entity in art.entities() {
         world.entity_mut(entity).insert(RenderLayers::default());
     }
@@ -77,10 +72,9 @@ fn advance(world: &mut World) {
     if world.get_resource::<Active>().is_none_or(Active::loading) {
         return;
     }
-    let input = world.resource_mut::<field_view::Controls>().consume();
-    if let Some(mut scenario) = world.get_resource_mut::<saves::ScenarioInput>() {
-        scenario.acknowledge_input();
-    }
+    let mut controls = world.resource_mut::<crate::input::Controls>();
+    controls.accept();
+    let input = controls.consume();
     let tick = world.resource::<super::Clock>().0.tick();
     let result = world.resource_mut::<Active>().screen.step(input, tick);
     if let Some(cue) = result.cue
@@ -111,12 +105,10 @@ fn open_load(world: &mut World) -> Result<()> {
         .get_resource::<Resident>()
         .cloned()
         .unwrap_or_default();
-    let overlay = world.resource_scope(|world, mut materials: Mut<Assets<Surface>>| {
-        world
-            .resource::<Active>()
-            .art
-            .load_menu(world.resource(), &mut materials, &resident)
-    })?;
+    let overlay = world
+        .resource::<Active>()
+        .art
+        .load_menu(world.resource(), &resident)?;
     let menu = saves::title::TitleMenu::open(world, resonance_game::TitleAction::Load)?;
     // Never complete the suspended battle operation with a success code.
     discard_field(world);
@@ -129,16 +121,14 @@ fn open_load(world: &mut World) -> Result<()> {
     session_screen::reset_input(world);
     Ok(())
 }
-fn transition(world: &mut World) {
-    if world
-        .get_resource::<Active>()
-        .is_some_and(|active| active.loading)
-        && !world.contains_resource::<saves::title::TitleMenu>()
+pub(super) fn load_closed(world: &mut World) {
+    if world.get_resource::<Active>().is_some_and(Active::loading)
         && let Err(error) = return_to_title(world)
     {
         fail(world, error);
     }
 }
+
 fn render(world: &mut World) {
     if world.get_resource::<Active>().is_none_or(Active::loading) {
         return;
@@ -222,8 +212,7 @@ fn finish_return(world: &mut World) {
     if let Some(audio) = audio {
         let (source, control) = audio.session(false);
         world.resource_mut::<audio::MenuSounds>().control = Some(control);
-        let source = world.resource_mut::<Assets<audio::GameAudio>>().add(source);
-        world.spawn(super::audio_output::Player(source));
+        world.spawn(super::audio_output::Player::new(source));
     }
 }
 

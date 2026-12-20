@@ -1,20 +1,76 @@
 //! Verified world loading. Runtime travel never discovers files while stepping.
+use super::{Session, session::Arrival, travel::State};
 use super::{
-    Assets, TileCoordinate, World, collision,
+    TileCoordinate, World, collision,
     landmarks::{Locations, Progress},
 };
+use crate::clock::PlayTime;
 use crate::menu::Resources;
-use anyhow::{Context, Result};
-use resonance_content::{overworld::Package, prepared::Files};
-use resonance_events::{PersistentState, ResourceLibrary, WorldTarget};
-use std::sync::Arc;
+use crate::prelude::*;
+use resonance_content::overworld::landmarks::Key;
+use resonance_content::overworld::{Package, document};
+use resonance_events::{PersistentState, ResourceLibrary, SceneDestination, WorldTarget};
 use symphonia_script::Program;
+
+/// A pending transition owns its progress, never the launching VM or operation.
+/// A portal supplies a precise pose. A scripted target resolves against the new package.
+pub struct Entry {
+    target: Destination,
+    persistent: PersistentState,
+    pub play_time: PlayTime,
+}
+enum Destination {
+    Portal(State),
+    Script(WorldTarget),
+}
+impl Entry {
+    pub fn from_transition(previous: &crate::Live, world: Option<&Session>) -> Result<Self> {
+        let target = match world {
+            Some(session) if session.world_destination().is_some() => {
+                Destination::Portal(session.portal_arrival()?)
+            }
+            _ => Destination::Script(
+                previous
+                    .events
+                    .world
+                    .world_transition
+                    .as_ref()
+                    .context("world transition is missing")?
+                    .target
+                    .clone(),
+            ),
+        };
+        Ok(Self {
+            target,
+            persistent: previous.events.persistent_state()?,
+            play_time: previous.play_time,
+        })
+    }
+
+    pub fn start(self, prepared: &Prepared) -> Result<Session> {
+        match self.target {
+            Destination::Portal(state) => {
+                prepared.arrive(state, self.persistent, self.play_time, Arrival::Portal)
+            }
+            Destination::Script(target) => prepared.enter(&target, self.persistent, self.play_time),
+        }
+    }
+}
+
+/// Story-selected geometry and the landmark state used to choose it.
+/// Entry consumes these together. Language changes never replace the collision mesh.
+pub struct Map {
+    pub terrain: Arc<collision::Terrain>,
+    pub(super) world: World,
+    pub(super) alternates: Arc<BTreeSet<TileCoordinate>>,
+    pub(super) locations: Locations,
+}
 
 #[derive(Clone)]
 pub struct Prepared {
     pub definition: Arc<Package>,
-    pub menu: Arc<Resources>,
-    pub resources: Arc<ResourceLibrary>,
+    pub(super) menu: Resources,
+    pub(super) resources: Arc<ResourceLibrary>,
     pub(super) program: Arc<Program>,
     pub(super) story_rules: Arc<super::scripts::Rules>,
 }
@@ -29,86 +85,116 @@ impl std::ops::Deref for Prepared {
 impl Prepared {
     pub fn from_prepared(
         definition: Package,
-        files: Arc<Files>,
+        menu: Resources,
         skits: Arc<resonance_content::skit::SkitCatalog>,
         programs: super::scripts::Programs,
-        menu_scripts: Arc<crate::menu::script::Catalog>,
     ) -> Result<Self> {
-        let fields = files.catalogue()?.clone();
-        definition.validate_content(|path| files.contains_key(path))?;
-        let data = Arc::new(resonance_content::session::SessionData::load(&files)?);
+        let fields = menu.files.catalogue()?.clone();
+        definition.validate_content(|path| menu.files.contains_key(path))?;
         skits.validate()?;
-        let text = Arc::new(data.game_text(files.diagnostics())?);
+        menu.session
+            .namespace
+            .validate_message_names(menu.files.diagnostics())?;
         let resources = Arc::new(ResourceLibrary {
-            library: files.library().cloned(),
-            session_data: Some(data),
-            text,
+            content: menu.session.clone().into(),
             skits: Some(skits),
             fields,
             ..Default::default()
         });
-        Self::with_scripts(
-            Arc::new(definition),
-            files,
-            resources,
-            programs,
-            menu_scripts,
-        )
+        Self::bind_scripts(Arc::new(definition), menu, resources, programs)
     }
 
     /// Re-enter with fresh code while keeping the world geometry and session data.
     pub fn with_scripts(
-        definition: Arc<Package>,
+        &self,
         files: Arc<Files>,
+        programs: super::scripts::Programs,
+    ) -> Result<Self> {
+        Self::bind_scripts(
+            self.definition.clone(),
+            self.menu.recapture(files)?,
+            self.resources.clone(),
+            programs,
+        )
+    }
+
+    /// Artwork selected after entry belongs to the running world. Keep its
+    /// linked controllers, event resources and script inputs together.
+    pub fn with_models(
+        &self,
+        mut snapshot: Snapshot,
+        models: &BTreeSet<document::ModelKey>,
+    ) -> Result<Self> {
+        let mut next = self.clone();
+        let visuals = &mut Arc::make_mut(&mut next.definition).visuals;
+        document::capture_models(&mut snapshot, &mut visuals.models, models)?;
+        let files = next.menu.extend(&snapshot)?;
+        self.menu
+            .files
+            .same_script_sources(files)
+            .require("world artwork changed script sources")?;
+        snapshot.check()?;
+        Ok(next)
+    }
+
+    fn bind_scripts(
+        definition: Arc<Package>,
+        menu: Resources,
         mut resources: Arc<ResourceLibrary>,
         programs: super::scripts::Programs,
-        menu_scripts: Arc<crate::menu::script::Catalog>,
     ) -> Result<Self> {
+        let menu_scripts = menu
+            .scripts
+            .as_ref()
+            .context("missing world menu scripts")?;
         for (module, program) in &programs.landmark_modules {
             menu_scripts
                 .check_event_links(program)
                 .with_context(|| format!("link world landmark task module {module}"))?;
         }
-        if !programs.landmark_modules.is_empty() || !resources.landmark_modules.is_empty() {
-            Arc::make_mut(&mut resources).landmark_modules = programs.landmark_modules;
+        if !programs.landmark_tasks.is_empty() || !resources.landmark_tasks.is_empty() {
+            Arc::make_mut(&mut resources).landmark_tasks = programs.landmark_tasks;
         }
         Ok(Self {
             story_rules: programs.rules,
             definition,
-            menu: Resources::prepared(
-                files,
-                resources
-                    .session_data
-                    .clone()
-                    .context("world session definitions are missing")?,
-                Some(menu_scripts),
-            ),
+            menu,
             resources,
             program: Arc::new(programs.scenario),
         })
     }
 
-    pub fn namespace(&self) -> Result<&resonance_content::library::Library> {
-        self.menu.files.library().context("world namespace missing")
+    pub fn menu(&self) -> &Resources {
+        &self.menu
     }
 
-    pub fn resource_library(&self) -> Result<&resonance_content::library::Library> {
-        self.resources.namespace().map_err(anyhow::Error::msg)
+    pub fn resources(&self) -> &Arc<ResourceLibrary> {
+        &self.resources
     }
 
-    /// Entry from a known position uses the same progress for tile selection and startup.
+    pub fn namespace(&self) -> &resonance_content::library::Library {
+        &self.menu.session.namespace
+    }
+
+    /// Direct launch and portal transfer both arrive with an explicit pose.
     pub fn start(
         &self,
-        state: super::travel::State,
+        state: State,
         progress: PersistentState,
-        play_time: crate::clock::PlayTime,
-    ) -> Result<super::Session> {
-        super::Session::enter(
-            self.assets(state.world, &progress)?,
-            state,
-            progress,
-            play_time,
-        )
+        time: PlayTime,
+    ) -> Result<Session> {
+        self.arrive(state, progress, time, Arrival::Enter)
+    }
+
+    pub(super) fn arrive(
+        &self,
+        state: State,
+        progress: PersistentState,
+        time: PlayTime,
+        arrival: Arrival,
+    ) -> Result<Session> {
+        let map = self.map_for(state.world, &progress)?;
+        Session::construct(self, map, state, progress, time, arrival)
     }
 
     /// Build a destination without retiring the source's pending operation.
@@ -118,107 +204,84 @@ impl Prepared {
         &self,
         target: &WorldTarget,
         progress: PersistentState,
-        play_time: crate::clock::PlayTime,
-    ) -> Result<super::Session> {
-        let world = match target {
-            WorldTarget::Resume => {
-                progress
-                    .party
-                    .as_ref()
-                    .and_then(|party| party.travel.overworld.as_ref())
-                    .context("world resume has no return position")?
-                    .world
-            }
-            WorldTarget::Landmark { key, .. } => self.resource_library()?.entry(key)?.world,
+        play_time: PlayTime,
+    ) -> Result<Session> {
+        let landmark = match target {
+            WorldTarget::Resume => None,
+            WorldTarget::Landmark { key, direction } => Some((key, *direction)),
             WorldTarget::Cinematic {
                 key,
                 original,
                 following,
             } => {
-                return super::Session::play_cinematic(
+                return Session::play_cinematic(
                     self, key, *original, following, progress, play_time,
                 );
             }
         };
-        super::Session::return_to_target(
-            self.assets(world, &progress)?,
-            target,
-            progress,
-            play_time,
-        )
+        let (map, state) = self.placement(landmark, &progress)?;
+        Session::construct(self, map, state, progress, play_time, Arrival::Return)
     }
 
-    pub(super) fn locations(&self) -> Result<Locations> {
-        Locations::new(self.landmarks.clone(), self.story_rules.clone())
-    }
-
-    /// Validate the actual completion placement against its staged persistent state.
-    pub fn validate_destination(
+    /// Cinematic validation and actual return use the same entrance, clearance
+    /// and story-dependent tile selection. A failed stage leaves the caller alive.
+    fn placement(
         &self,
-        destination: &resonance_events::SceneDestination,
+        landmark: Option<(&Key, i16)>,
         persistent: &PersistentState,
-    ) -> Result<()> {
-        let library = self.namespace()?;
-        let party = persistent
+    ) -> Result<(Map, State)> {
+        let saved = persistent
             .party
             .as_ref()
-            .context("world destination party missing")?;
-        let state = match destination {
-            resonance_events::SceneDestination::Field {
+            .and_then(|p| p.travel.overworld.as_ref());
+        let world = match landmark {
+            None => saved.context("world resume has no saved location")?.world,
+            Some((key, _)) => self.namespace().entry(key)?.world,
+        };
+        let map = self.map_for(world, persistent)?;
+        let mut state = match landmark {
+            None => saved.unwrap().clone(),
+            Some((key, direction)) => {
+                super::entry::resolve(&map.locations, &self.movement, saved, key, direction)?
+            }
+        };
+        state.validate_shape()?;
+        (world == state.world).require("wrong prepared world terrain")?;
+        state.position = map.locations.push_out(world, state.position, state.mount)?;
+        Ok((map, state))
+    }
+
+    pub(super) fn validate_destination(
+        &self,
+        destination: &SceneDestination,
+        persistent: &PersistentState,
+    ) -> Result<()> {
+        let landmark = match destination {
+            SceneDestination::Field {
                 field,
                 position,
                 heading,
             } => {
-                library
-                    .catalogue::<resonance_content::field::document::Definition>()?
-                    .get(field)?;
-                anyhow::ensure!(
-                    position.iter().chain([heading]).all(|n| n.is_finite()),
-                    "invalid field destination"
-                );
+                self.resources.fields.resolve(field)?;
+                position
+                    .iter()
+                    .chain([heading])
+                    .all(|n| n.is_finite())
+                    .require("invalid field destination")?;
                 return Ok(());
             }
-            resonance_events::SceneDestination::ResumeWorld => party
-                .travel
-                .overworld
-                .clone()
-                .context("world resume has no return position")?,
-            resonance_events::SceneDestination::Landmark { key, direction } => {
-                let mut locations = self.locations()?;
-                locations.refresh(&Progress::saved(persistent, party, library))?;
-                super::entry::resolve(
-                    &locations,
-                    &self.movement,
-                    party.travel.overworld.as_ref(),
-                    key,
-                    *direction,
-                )?
-            }
+            SceneDestination::ResumeWorld => None,
+            SceneDestination::Landmark { key, direction } => Some((key, *direction)),
         };
-        state.validate_shape()?;
-        let assets = self.assets(state.world, persistent)?;
-        super::Session::prepare_travel(&assets, state, true)?;
-        Ok(())
+        let (map, state) = self.placement(landmark, persistent)?;
+        Session::prepare_travel(self, &map, state, true).map(drop)
     }
 
-    /// Both collision and presentation use this selection, including destroyed
-    /// ranches and the late Tethe'alla terrain. Missing alternates fail preparation.
-    pub fn terrain(
+    pub(super) fn terrain(
         &self,
         world: World,
-        persistent: &PersistentState,
-    ) -> Result<(
-        collision::Terrain,
-        std::collections::BTreeSet<TileCoordinate>,
-    )> {
-        let mut locations = self.locations()?;
-        let party = persistent.party.as_ref().context("world party missing")?;
-        let library = self.namespace()?;
-        let progress = Progress::saved(persistent, party, library);
-        locations.refresh(&progress)?;
-        let alternates = self
-            .story_rules
-            .terrain_variants(&locations, &progress, world)?;
+        alternates: &BTreeSet<TileCoordinate>,
+    ) -> Result<collision::Terrain> {
         let meshes = self.worlds[world.index()]
             .iter()
             .map(|tile| {
@@ -230,25 +293,27 @@ impl Prepared {
                 } else {
                     &tile.base
                 };
-                Ok((coordinate, collision::Mesh::new(&resources.ground)?))
+                Ok((coordinate, resources.collision.clone()))
             })
             .collect::<Result<Vec<_>>>()?;
-        let terrain = collision::Terrain::new(meshes, self.movement.collision)?;
-        Ok((terrain, alternates))
+        collision::Terrain::new(meshes, self.movement.collision)
     }
 
-    pub fn assets(&self, world: World, persistent: &PersistentState) -> Result<Arc<Assets>> {
-        let (terrain, _) = self.terrain(world, persistent)?;
-        Ok(self.bind(world, terrain))
-    }
-
-    /// The live world keeps the captured program, menu and namespace together.
-    /// Only the selected terrain and active simulation tables vary by entry.
-    pub(super) fn bind(&self, world: World, terrain: collision::Terrain) -> Arc<Assets> {
-        Arc::new(Assets {
-            prepared: self.clone(),
+    pub fn map_for(&self, world: World, persistent: &PersistentState) -> Result<Map> {
+        let progress = Progress::new(&persistent.memory, persistent, self.namespace())?;
+        let locations = Locations::new(
+            self.landmarks.clone(),
+            self.story_rules.clone(),
+            Some(&progress),
+        )?;
+        let alternates = self
+            .story_rules
+            .terrain_variants(&locations, &progress, world)?;
+        Ok(Map {
+            locations,
             world,
-            terrain: Arc::new(terrain),
+            terrain: Arc::new(self.terrain(world, &alternates)?),
+            alternates: Arc::new(alternates),
         })
     }
 }
@@ -257,8 +322,7 @@ impl Prepared {
 #[cfg(test)]
 pub(super) fn test_package(
     landmarks: resonance_content::overworld::Landmarks,
-    files: Arc<Files>,
-    resources: Arc<ResourceLibrary>,
+    menu: Resources,
     program: Arc<Program>,
 ) -> Result<Prepared> {
     use resonance_content::overworld::{
@@ -269,12 +333,17 @@ pub(super) fn test_package(
             .flat_map(|row| {
                 (0..TILE_COLUMNS).map(move |column| {
                     let resources = TileResources {
-                        ground: vec![collision::tests::rectangle(
-                            TerrainSurface::Grassland,
-                            [-3200.; 2],
-                            [3200.; 2],
-                            0.,
-                        )],
+                        collision: collision::Mesh::new(&if (column, row) == (0, 0) {
+                            super::travel::tests::tile(TerrainSurface::Grassland, 0.)
+                        } else {
+                            vec![collision::tests::rectangle(
+                                TerrainSurface::Grassland,
+                                [-3200.; 2],
+                                [3200.; 2],
+                                0.,
+                            )]
+                        })
+                        .unwrap(),
                         parts: vec![],
                     };
                     TerrainTile {
@@ -294,7 +363,7 @@ pub(super) fn test_package(
             movement: super::travel::tests::parameters(),
             encounters: Arc::new(super::tests::tables().try_into()?),
             landmarks: Arc::new(landmarks),
-            worlds: [tiles(), tiles()],
+            worlds: Arc::new([tiles(), tiles()]),
             visuals: Visuals {
                 dust: Default::default(),
                 models: Default::default(),
@@ -305,12 +374,19 @@ pub(super) fn test_package(
             },
             rheairds_item: None,
         }),
-        menu: Resources::prepared(
-            files,
-            resources.session_data.clone().unwrap(),
-            Some(crate::menu::script::Catalog::stock()?),
-        ),
-        resources,
+        resources: Arc::new(ResourceLibrary {
+            content: menu.session.clone().into(),
+            fields: menu
+                .session
+                .namespace
+                .catalogue()?
+                .select([resonance_content::field::document::Key::new("fields/test")?])?,
+            skits: Some(Arc::new(resonance_content::skit::document::read(
+                &menu.files,
+            )?)),
+            ..Default::default()
+        }),
+        menu,
         program,
         story_rules: super::scripts::fixture(),
     })
@@ -325,7 +401,7 @@ mod tests {
     fn destroyed_landmarks_and_story_select_only_authored_terrain_variants() {
         let selected = |world: World, story, ranch, blocked| {
             let mut locations = Locations::from_test_data(definitions()).unwrap();
-            if let Some(appearance) = locations.appearances.get_mut(&location(blocked)) {
+            if let Some(appearance) = locations.edit(&location(blocked)) {
                 appearance.interaction = Interaction::Blocked;
             }
             let mut progress = super::super::landmarks::tests::progress();

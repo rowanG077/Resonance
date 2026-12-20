@@ -22,7 +22,7 @@ impl Scenario {
     }
 
     fn tech_step(&mut self, issuer: ActorId, action: MenuAction) -> Result<(Visit, Option<Cast>)> {
-        self.candidate.advance_editor(
+        self.lifecycle.live_mut().advance_editor(
             Page::Tech,
             &mut self.battle,
             &NO_PADS,
@@ -33,9 +33,9 @@ impl Scenario {
 
     fn bind_f11(&mut self, owner: usize) -> Result<InputChord> {
         let chord = InputChord(vec![PhysicalInput::Key("F11".into())]);
-        let arte: ArteKey = native_key(&self.candidate.session, 1)?;
-        let party = &mut self.candidate.party;
-        party.members[0].techniques.insert(arte.clone());
+        let arte: ArteKey = native_key(&self.live().session, 1)?;
+        let party = &mut self.lifecycle.live_mut().party;
+        party.members[0].training.techniques.insert(arte.clone());
         let target = resonance_events::party::TechniqueShortcut {
             character: party.members[0].character.clone(),
             technique: arte,
@@ -67,7 +67,8 @@ impl Scenario {
 
     fn open_character(&mut self, connected: [bool; 4], bindings: bool) -> Result<()> {
         if bindings {
-            self.candidate
+            self.lifecycle
+                .live_mut()
                 .set_menu_scripts(Arc::new(Catalog::arte_bindings_demo()?));
         }
         let mut memory = UiState::default();
@@ -90,22 +91,25 @@ fn tech_and_bindings_mod_share_the_active_roster_and_unison_cursor() -> Result<(
     native.party.settings.battle_controls = [0; 4];
     let mut f = native.stage(|_, setup| setup.story = crate::menu::unison::UNLOCK_STORY as u32)?;
     trace! {
-        f.open(Page::Tech, i32::MAX) => { f.candidate.editor_character() => Some(0) }
-        f.open(Page::Unison, 3) => { f.candidate.editor_character() => Some(0) }
+        f.open(Page::Tech, i32::MAX) => { f.live().editor_character() => Some(0) }
+        f.open(Page::Unison, 3) => { f.live().editor_character() => Some(0) }
     }
     f.edit(Right)?;
     // Interrupt Unison before Cancel and open Tech with the retained member.
     let ui = f.ui().retained();
-    f.candidate.leave_editor();
-    f.candidate.begin_editor(Page::Tech, &f.battle, ui)?;
-    assert_eq!(f.candidate.editor_character(), Some(1));
+    f.lifecycle.live_mut().leave_editor();
+    f.lifecycle
+        .live_mut()
+        .begin_editor(Page::Tech, &f.battle, ui)?;
+    assert_eq!(f.live().editor_character(), Some(1));
     f.edit(NextTab)?;
     let retained = f.ui().retained();
     assert_eq!(retained.get("menu::battle_state::character", -1), 2);
     assert_eq!(retained.get("menu::unison_state::slot", -1), 1);
 
     // The mod starts in the list. Cycling back must skip the fifth member.
-    f.candidate
+    f.lifecycle
+        .live_mut()
         .set_menu_scripts(Arc::new(Catalog::arte_bindings_demo()?));
     f.open(Page::Tech, 0)?;
     assert_eq!(f.tech("columns"), 1);
@@ -120,6 +124,7 @@ fn control_fixture() -> Result<Scenario> {
     let mut native = Native::new(&[1, 2, 3])?;
     native.party.settings.battle_controls = [0, 2, 0, 2];
     native.party.members[2]
+        .training
         .techniques
         .insert(native_key(native_session(), 1)?);
     native.bindings[2].control = Some(fixture_control(&mut native.actions));
@@ -138,8 +143,7 @@ resonance_content::scenarios! {
     setup { let mut f = control_fixture()?; }
 
     ally_confirmation_queues_the_selected_live_actor_and_preserves_the_issuer {
-        f.candidate
-            .set_menu_scripts(Arc::new(Catalog::arte_bindings_demo()?));
+        f.lifecycle.live_mut().set_menu_scripts(Arc::new(Catalog::arte_bindings_demo()?));
         let issuer = f.leader();
         let caster = f.actor_id(2);
         f.open(Page::Tech, 1)?;
@@ -165,7 +169,7 @@ resonance_content::scenarios! {
             "page::paint();",
             "page::paint(); if tech::roster(1).mode == 1 { tech::control(1, 0); }",
         )?;
-        f.candidate.set_menu_scripts(Arc::new(catalog));
+        f.lifecycle.live_mut().set_menu_scripts(Arc::new(catalog));
         let actor = f.actor_id(2);
         f.open(Page::Tech, 1)?;
         f.tech_step(actor, Up)?;
@@ -182,14 +186,13 @@ resonance_content::scenarios! {
     control_mode_uses_saved_formation_slot_with_an_absent_member {
         let actor = f.actor_id(2);
         for expected in [Control::Manual, Control::SemiAuto] {
-            f.candidate
-                .show_or_cycle_control_mode(&mut f.battle, actor)?;
+            f.lifecycle.live_mut().show_or_cycle_control_mode(&mut f.battle, actor)?;
             assert_eq!(f.actor(actor).control, expected);
         }
         assert_eq!(f.party().settings.battle_controls, [0, 2, 1, 2]);
         assert_eq!(
             f.party().formation,
-            formation_keys(&f.candidate.session, &[1, 2, 3])?
+            formation_keys(&f.live().session, &[1, 2, 3])?
         );
         // Genis is the second visible member, still controlled by the third pad.
         f.open(Page::Tech, 1)?;
@@ -224,14 +227,14 @@ fn a_battle_binding_transfer_commits_alone_and_rolls_back_with_a_second_edit() -
             tech::control(1, 1);
         }"#,
     )?;
-    f.candidate.set_menu_scripts(Arc::new(catalog));
+    f.lifecycle.live_mut().set_menu_scripts(Arc::new(catalog));
     f.open(Page::Tech, 1)?;
     f.edit(Confirm)?;
-    f.candidate.capture_keys(&["F11"]);
-    let previous = f.candidate.party.arte_binding_target(0, &chord).unwrap();
+    f.lifecycle.live_mut().capture_keys(&["F11"]);
+    let previous = f.live().party.arte_binding_target(0, &chord).unwrap();
 
     // Both branches start at the same confirmation prompt.
-    let mut mixed = f.candidate.clone();
+    let mut mixed = f.live().clone();
     let result = mixed.update_editor(&mut f.battle, Some(Details));
     let error = result.err().context("mixed battle transaction accepted")?;
     assert!(format!("{error:#}").contains("finish the current Tech transaction first"));
@@ -249,7 +252,7 @@ fn a_battle_binding_transfer_commits_alone_and_rolls_back_with_a_second_edit() -
             party.members[2].character
         );
     }
-    observe!(f.edit(Alternate)?.changed, f.candidate.party.arte_binding_target(0, &chord) => None);
+    observe!(f.edit(Alternate)?.changed, f.live().party.arte_binding_target(0, &chord) => None);
     Ok(())
 }
 
@@ -270,7 +273,7 @@ fn control_modes_preserve_command_navigation_and_live_and_saved_edits() -> Resul
         ..start(Input::default())
     };
     let selected = |f: &Scenario| {
-        f.candidate
+        f.live()
             .command_script()
             .unwrap()
             .value("menu::battle_state::selected")
@@ -278,7 +281,7 @@ fn control_modes_preserve_command_navigation_and_live_and_saved_edits() -> Resul
     let modes = |f: &Scenario| {
         (
             f.actor(actor).control,
-            f.candidate.party.settings.battle_controls,
+            f.live().party.settings.battle_controls,
         )
     };
     f.menu_step(Input::open())?;
@@ -291,7 +294,7 @@ fn control_modes_preserve_command_navigation_and_live_and_saved_edits() -> Resul
             events => [Event::Cue(1), Event::Cue(4)],
             frame.actors[actor].control_label_ticks => 60,
             frame.actors[actor].control => Control::Manual,
-            f.candidate.party.settings.battle_controls => [0, 2, 0, 0],
+            f.live().party.settings.battle_controls => [0, 2, 0, 0],
         }
         f.command(other) => { f.actor(actor).control => Control::Manual }
         f.menu_step(Input::step(-1)) => { selected(&f) => Some(Command::Tech as i32) }
@@ -344,16 +347,16 @@ resonance_content::scenarios! {
     tech_page_uses_live_cost_and_rejects_unaffordable_confirmation {
         use resonance_battle::EquipmentReplacement;
         let (fire_ball, _, fire_ball_ui) = f.arte(66)?;
-        let actor = f.candidate.actor_for(3)?;
+        let actor = f.live().actor_for(3)?;
         let original_conditions = f.actor(actor).conditions.clone();
-        let mut equipped = f.candidate.party.members[2].clone();
+        let mut equipped = f.live().party.members[2].clone();
         const FAIRY_RING: u16 = 407;
-        equipped.equipment[3] = Some(native_key(&f.candidate.session, u32::from(FAIRY_RING))?);
+        equipped.equipment[3] = Some(native_key(&f.live().session, u32::from(FAIRY_RING))?);
         let (mut attributes, conditions) = crate::battle::party::loadout(
             &equipped,
-            &f.candidate.session,
+            &f.live().session,
         )?
-        .equipment_attributes(&equipped, &original_conditions, false)?;
+        .refresh(&original_conditions);
         attributes.max_tp = 3;
         f.battle
             .replace_equipment_batch(vec![EquipmentReplacement {
@@ -365,7 +368,7 @@ resonance_content::scenarios! {
         f.open(Page::Tech, 1)?;
         assert_eq!(f.tech("focus"), Focus::List);
         let row = f.tech_row(1, fire_ball_ui)?;
-        let ui = f.candidate.script.screen.as_mut().unwrap().ui_mut();
+        let ui = &mut f.lifecycle.live_mut().script.screen.as_mut().unwrap().ui;
         ui.set_instance("menu::tech_state::row", row as i32);
         let view = f.roster(&NO_PADS)?;
         assert_eq!(f.tech("columns"), 2);
@@ -373,14 +376,14 @@ resonance_content::scenarios! {
         assert!(view.ready(2, fire_ball_ui));
         assert_eq!(view.technique_cost(2, u16::MAX), None);
         assert!(!view.ready(2, u16::MAX));
-        let id = f.candidate.technique_handle(&fire_ball)?;
+        let id = f.live().technique_handle(&fire_ball)?;
         let action = f.battle.prepared_technique(actor, id).unwrap().action;
         for enabled in [false, true] {
             let (visit, cast) = f.tech_step(actor, Menu)?;
             observe!("accepted live edit";
                 visit.changed && !visit.closed && cast.is_none();
                 f.battle.technique_enabled(actor, action) => enabled;
-                f.candidate.party.members[2].disabled_techniques.contains(&fire_ball) => !enabled;
+                f.live().party.members[2].disabled_techniques.contains(&fire_ball) => !enabled;
             );
         }
         let (visit, cast) = f.tech_step(actor, Confirm)?;
@@ -419,7 +422,7 @@ resonance_content::scenarios! {
         let owner = f.leader();
         let caster = f.actor_id(1);
         let (fire_ball, _, fire_ball_ui) = f.arte(66)?;
-        let neutral = f.candidate.party.members[0].shortcut(0).unwrap();
+        let neutral = f.live().party.members[0].shortcut(0).unwrap();
         let cursor = |f: &Scenario| (f.tech("focus"), f.tech("slot"));
         trace! {
             f.open_command(command::Command::Tech) => {
@@ -427,13 +430,13 @@ resonance_content::scenarios! {
                 cursor(&f) => (Focus::Shortcuts, 0),
                 f.tech("columns") => 1,
             }
-            f.press(Alternate) => { f.candidate.party.members[0].active_shortcuts()[0] => None }
+            f.press(Alternate) => { f.live().party.members[0].active_shortcuts()[0] => None }
             f.press_all(&[Down, Confirm]) => { cursor(&f) => (Focus::List, 1) }
             f.press(Confirm) => { f.tech("focus") => Focus::Shortcuts }
         }
-        let owner_member = &f.candidate.party.members[0];
+        let owner_member = &f.live().party.members[0];
         assert_eq!(owner_member.shortcut(1), Some(neutral));
-        let first: ArteKey = native_key(&f.candidate.session, 1)?;
+        let first: ArteKey = native_key(&f.live().session, 1)?;
         assert_eq!(owner_member.active_shortcuts()[1], Some(first));
 
         // The fifth shortcut belongs to the manual player but casts Genis's arte.
@@ -458,18 +461,17 @@ resonance_content::scenarios! {
         assert_eq!(assist.character, saved.members[2].character);
         assert_eq!(assist.technique, fire_ball);
         // Both the directional command and the remote assist use dynamic assignments.
-        assert_eq!(saved.members[0].arte_bindings.len(), 2);
+        assert_eq!(saved.members[0].training.arte_bindings.len(), 2);
         assert_eq!(saved.members[0].recorded_bindings().count(), 0);
-        let assist_id = f.candidate.technique_handle(&assist.technique)?;
-        let assist_actor = f.candidate.tech_actor(&assist.character)?;
-        assert!(!f.candidate.capturing_arte_binding());
+        let assist_id = f.live().technique_handle(&assist.technique)?;
+        let assist_actor = f.live().tech_actor(&assist.character)?;
+        assert!(!f.live().capturing_arte_binding());
         assert_eq!(f.menu_step(Input::shared(Cancel))?.view, View::Strip);
         f.command(Input::cancel())?;
         let mut input = ControlInput::neutral(owner);
         input.assigned_assist = Some((assist_actor, assist_id));
         let cues = f
-            .candidate
-            .world_update(&mut f.battle, BattleInput::from(input))?;
+            .lifecycle.live_mut().world_update(&mut f.battle, BattleInput::from(input))?;
         assert!(cues.contains(&resonance_battle::Cue::TechniqueQueued { actor: caster }));
         let facts = &f.battle.ledger().achievements[owner];
         assert_eq!(facts.assist_commands, 1);
@@ -503,12 +505,12 @@ resonance_content::scenarios! {
     #[ignore = "requires prepared battle assets; CPU only"]
     connections_refresh_an_open_page_and_cancel_returns_to_the_command_strip {
         f.open_character(PLUGGED, false)?;
-        let controls = f.candidate.party.settings.battle_controls;
+        let controls = f.live().party.settings.battle_controls;
         let (state, available) = f.page_visit(PLUGGED, None)?;
         assert!(!available);
         // The suspended strip has its own animation clocks. Its updates
         // must not change any of the editor's typed slots.
-        let mut strip = f.candidate.command_script().unwrap().ui.clone();
+        let mut strip = f.live().command_script().unwrap().ui.clone();
         for (connected, action, can_open) in [
             (NO_PADS, None, true),
             (PLUGGED, None, false),
@@ -522,7 +524,7 @@ resonance_content::scenarios! {
             ] {
                 strip.set_instance(key, strip.get(key, -1) + 1);
             }
-            assert_eq!(f.candidate.command_script().unwrap().ui, strip);
+            assert_eq!(f.live().command_script().unwrap().ui, strip);
             assert_eq!(retained, state);
         }
         let (opened, _) = f.page_visit(NO_PADS, Some(Menu))?;
@@ -540,13 +542,13 @@ resonance_content::scenarios! {
         })?;
     } => [
         matches!(closed.view, View::Strip),
-        f.candidate.party.settings.battle_controls => controls,
+        f.live().party.settings.battle_controls => controls,
     ];
 
     #[ignore = "requires prepared battle assets; CPU only"]
     control_edits_update_live_actors_and_gate_auto_shortcuts {
         f.open_character(NO_PADS, false)?;
-        let actor = f.candidate.actor_for(3)?;
+        let actor = f.live().actor_for(3)?;
         f.check_steps(
             [
                 (Details, (0, Control::Manual, false)),
@@ -555,7 +557,7 @@ resonance_content::scenarios! {
             ],
             |f, action| {
                 f.page_visit(NO_PADS, Some(action))?;
-                let saved = f.candidate.party.settings.battle_controls[1];
+                let saved = f.live().party.settings.battle_controls[1];
                 let live = f.actor(actor).control;
                 Ok((saved, live, f.page_visit(NO_PADS, None)?.1))
             },
@@ -569,10 +571,10 @@ resonance_content::scenarios! {
     recorded_auto_arte_combo_replacement_survives_casting_and_save_projection {
         use resonance_battle::{BattleInput, ControlInput};
         let (fire_ball, fire_ball_core, fire_ball_ui) = f.arte(66)?;
-        let actor = f.candidate.actor_for(3)?;
+        let actor = f.live().actor_for(3)?;
         let prepared = f.battle.prepared_technique(actor, fire_ball_core).unwrap();
         let action = prepared.action;
-        let original_shortcuts = f.candidate.party.members[2].active_shortcuts();
+        let original_shortcuts = f.live().party.members[2].active_shortcuts();
         let chord = f.bind_f11(2)?;
         f.open_character(NO_PADS, true)?;
         f.press(Down)?;
@@ -585,12 +587,12 @@ resonance_content::scenarios! {
         assert!(!f.battle.technique_enabled(actor, action));
         let record = |f: &mut Scenario, keys: &[&str]| -> Result<UiState> {
             f.press(Confirm)?;
-            f.candidate.capture_keys(keys);
+            f.lifecycle.live_mut().capture_keys(keys);
             // A neutral visit lets the controller resolve the physical recording.
             Ok(f.page_visit(NO_PADS, None)?.0)
         };
         let count = |f: &Scenario, member: usize| {
-            f.candidate.party.members[member]
+            f.live().party.members[member]
                 .recorded_bindings()
                 .count()
         };
@@ -602,7 +604,7 @@ resonance_content::scenarios! {
         ] {
             let rejected = record(&mut f, keys)?;
             assert_eq!(rejected.get("menu::tech_state::focus", -1), Focus::BindingError);
-            let binding = &f.candidate.editor().unwrap().drafts().arte_binding;
+            let binding = &f.live().editor().unwrap().drafts().arte_binding;
             assert!(matches!(binding, Recording::Rejected(message) if message.contains(reason)));
             assert_eq!(count(&f, 2), 2);
             f.press(Cancel)?;
@@ -611,19 +613,19 @@ resonance_content::scenarios! {
         let pending = record(&mut f, &["F11"])?;
         assert_eq!(pending.get("menu::tech_state::focus", -1), Focus::ReplaceBinding);
         assert_eq!(pending.get("menu::tech_state::yes", -1), 0);
-        let Recording::Conflict(binding) = &f.candidate.editor().unwrap().drafts().arte_binding else {
+        let Recording::Conflict(binding) = &f.live().editor().unwrap().drafts().arte_binding else {
             panic!("expected binding conflict");
         };
         observe!("binding conflict";
-            binding.previous.character => native_key::<CharacterEntry>(&f.candidate.session, 1)?;
+            binding.previous.character => native_key::<CharacterEntry>(&f.live().session, 1)?;
             count(&f, 2) => 1;
         );
         f.press(Confirm)?;
-        let target = |f: &Scenario| f.candidate.party.arte_binding_target(2, &chord).unwrap();
-        assert_eq!(target(&f).character, f.candidate.party.members[0].character);
+        let target = |f: &Scenario| f.live().party.arte_binding_target(2, &chord).unwrap();
+        assert_eq!(target(&f).character, f.live().party.members[0].character);
         record(&mut f, &["F11"])?;
         f.press_all(&[Right, Confirm])?;
-        assert_eq!(target(&f).character, f.candidate.party.members[2].character);
+        assert_eq!(target(&f).character, f.live().party.members[2].character);
         record(&mut f, &["Enter", "KeyW"])?;
         assert_eq!(count(&f, 2), 1);
         f.press(Details)?;
@@ -634,19 +636,18 @@ resonance_content::scenarios! {
         f.command(Input::cancel())?;
         observe!("exit after recording";
             f.lifecycle.commands().frame().is_none();
-            f.candidate.party.members[2].active_shortcuts() => original_shortcuts;
+            f.live().party.members[2].active_shortcuts() => original_shortcuts;
         );
         let uses = |f: &Scenario| f.battle.technique_uses(actor, fire_ball_core).unwrap();
         let prior_uses = uses(&f);
         let mut input = ControlInput::neutral(actor);
         input.assigned_arte = Some(fire_ball_core);
-        f.candidate.world_update(&mut f.battle, input.into())?;
+        f.lifecycle.live_mut().world_update(&mut f.battle, input.into())?;
         for _ in 0..600 {
             if uses(&f) > prior_uses {
                 break;
             }
-            f.candidate
-                .world_update(&mut f.battle, BattleInput::default())?;
+            f.lifecycle.live_mut().world_update(&mut f.battle, BattleInput::default())?;
         }
         assert_eq!(uses(&f), prior_uses + 1);
         let saved = f.snapshot()?;
@@ -668,11 +669,11 @@ fn battle_target_navigation_stays_within_the_active_roster() -> Result<()> {
     let mut installed = Installed::new(&[1, 3, 2, 4, 5], 2, &[(3, 66)])?;
     installed.party.settings.battle_controls = [0, 2, 0, 0];
     let mut f = installed.enter()?;
-    let actor = f.candidate.actor_for(3)?;
+    let actor = f.live().actor_for(3)?;
     f.open(Page::Tech, 1)?;
     // Exercise the shared recipient panel against the actual battle roster,
     // which contains only the first four of the five saved party members.
-    let ui = f.candidate.script.screen.as_mut().unwrap().ui_mut();
+    let ui = &mut f.lifecycle.live_mut().script.screen.as_mut().unwrap().ui;
     ui.set_instance("menu::tech_state::focus", Focus::Target);
     ui.set_instance("menu::tech_state::target", 0);
     let view = f.roster(&NO_PADS)?;

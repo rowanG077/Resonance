@@ -1,5 +1,6 @@
 //! Guardian Field's executable callback uses ordinary contacts and recovery.
 use super::*;
+use resonance_content::Required;
 use resonance_content::battle_action::Command as Op;
 
 pub(super) fn attach(
@@ -9,9 +10,8 @@ pub(super) fn attach(
 ) -> Result<()> {
     let image = callback.image;
     let code = callback.code;
-    requirements!("unknown Guardian Field pulse callback" =>
-        callback.calls(0x465290).next() == Some(0x1ec), code[0x183..0x185] == [0xf7, 0xf9]
-    );
+    (callback.calls(0x465290).next() == Some(0x1ec) && code[0x183..0x185] == [0xf7, 0xf9])
+        .require("unknown Guardian Field pulse callback")?;
     // The positional cue and ally recovery each check the action clock
     // independently before the repeating contacts begin.
     attack.events.extend([

@@ -1,18 +1,16 @@
 //! Shared field and battle Tech page. The caller owns the party.
 use super::stats::{Projection, equipped_stats};
-use anyhow::{Context as _, Result, ensure};
+use crate::prelude::*;
 pub use resonance_battle::TechniqueTarget as TargetKind;
 use resonance_battle::{ActorId, Battle, PreparedTechnique};
-use resonance_content::requirements;
-use resonance_content::{arte::document::Key as ArteKey, characters::Key as CharacterKey};
 use resonance_content::{
+    arte::document::Entry,
     input::{InputChord, PhysicalInput, StandardAction},
-    menu_data::{MenuData, Technique, ui_handle},
-    session::SessionData,
+    menu_data::ui_handle,
 };
+use resonance_content::{arte::document::Key as ArteKey, characters::Key as CharacterKey};
 use resonance_events::ScriptResult;
-use resonance_events::party::{Member, Party, Stats, TechniqueShortcut};
-use symphonia_constants::ServiceCue;
+use resonance_events::party::{Stats, TechniqueShortcut};
 
 #[derive(Clone, Copy)]
 pub struct Combat<'a> {
@@ -37,11 +35,7 @@ impl<'a> Combat<'a> {
         arte: &ArteKey,
     ) -> Option<(ActorId, &'a PreparedTechnique)> {
         let actor = self.actor(owner)?;
-        let index = session
-            .catalogue::<resonance_content::arte::document::Entry>()
-            .ok()?
-            .resolve(arte)
-            .ok()?;
+        let index = session.rules.techniques.resolve(arte).ok()?;
         let id = resonance_battle::TechniqueId(u16::try_from(index).ok()?);
         Some((actor, self.battle.prepared_technique(actor, id)?))
     }
@@ -69,100 +63,44 @@ pub struct BindingReplacement {
     pub chord: InputChord,
     pub previous: TechniqueShortcut,
 }
-impl BindingReplacement {
-    pub(crate) fn apply(self, party: &mut Party) -> Result<bool> {
-        party
-            .record_arte_binding(self.owner, self.target, self.chord, Some(self.previous))
-            .runtime()
-    }
-}
 
-// A command validated during a layout pass is either applied to the field
-// immediately or replayed by the battle at the end of the update. Keep its
-// arguments, admission policy and draft operation together.
-macro_rules! tech_edits {
-    (|$party:ident, $data:ident|
-        $($edit:ident $(($binding:ident: $tuple:ty))?
-            $({ $($(#[$attr:meta])* $arg:ident: $ty:ty),+ })? => $apply:expr;)+
-    ) => {
-        #[derive(Debug, Clone, PartialEq, Eq)]
-        pub enum Edit {
-            $($edit $(($tuple))? $({ $($(#[$attr])* $arg: $ty),+ })?,)+
-        }
-        impl Edit {
-            pub(super) fn service(&self) -> resonance_content::menu_screen::Access {
-                use resonance_content::menu_screen::Access::*;
-                match self {
-                    Self::Unison { .. } => Unison,
-                    _ => Tech,
-                }
-            }
-
-            /// Battle also checks that actions are available in the active encounter.
-            pub(super) fn apply_to_party(self, $party: &mut Party, $data: &MenuData) -> Result<EditResult> {
-                let changed = match self {
-                    $(Self::$edit $(($binding))? $({ $($arg),+ })? => $apply,)+
-                };
-                Ok(EditResult { changed, cue: None })
-            }
-        }
-    };
-}
-
-tech_edits! { |party, data|
-    Unison { member: usize, technique: Option<ArteKey> } =>
-        party.assign_unison_arte(data, member, technique).runtime()?;
-    RemoveBinding { owner: usize, target: TechniqueShortcut } => {
-        let owner = party.members.get_mut(owner).context("unknown binding member")?;
-        owner.remove_recorded_binding(&target.character, &target.technique)
-    };
-    TransferBinding(pending: BindingReplacement) => pending.apply(party)?;
-    Control { slot: usize, value: u8 } => {
-        ensure!(slot < party.formation.len() && slot < 4 && value < 3, "invalid Tech control edit");
-        std::mem::replace(&mut party.settings.battle_controls[slot], value) != value
-    };
-    Shortcut { member: usize, slot: usize, selected: Option<TechniqueShortcut> } =>
-        party.assign_technique(member, slot, selected).runtime()?;
-    Enabled { member: usize, technique: ArteKey, enabled: bool } => {
-        let actor = party.members.get_mut(member).context("unknown Tech member")?;
-        ensure!(actor.active_arte(&technique), "cannot enable an unlearned technique");
-        if enabled {
-            actor.disabled_techniques.remove(&technique)
-        } else {
-            actor.disabled_techniques.insert(technique)
-        }
-    };
+/// One admitted battle edit. Only changes to the live encounter need a payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Edit {
+    /// Shortcuts and bindings are already applied to the party draft.
+    PartyOnly,
+    Unison {
+        member: usize,
+        technique: Option<ArteKey>,
+    },
+    Control {
+        slot: usize,
+        value: u8,
+    },
+    Enabled {
+        member: usize,
+        technique: ArteKey,
+        enabled: bool,
+    },
     BattleCast {
-        member: usize, technique: ArteKey,
+        member: usize,
+        technique: ArteKey,
         /// Slot in the compact actor roster, required only for ally casts.
-        target: Option<usize>
-    } => {
-        let _ = (member, technique, target);
-        anyhow::bail!("battle cast requires live combat")
-    };
-    FieldForget { member: usize, technique: ArteKey } =>
-        party.forget_technique(data, member, &technique).runtime()?;
-    FieldCast { member: usize, target: usize, technique: ArteKey, at_save_point: bool } => {
-        let cue = party.cast_technique(data, member, target, &technique, at_save_point).runtime()?;
-        return Ok(EditResult { changed: cue.is_some(), cue: Some(cue.unwrap_or(ServiceCue::Error)) });
-    };
-}
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct EditResult {
-    pub changed: bool,
-    pub cue: Option<ServiceCue>,
+        target: Option<usize>,
+    },
 }
 
 /// The handle is local to this menu catalogue. Saves and edits use the key.
 pub(super) struct ArteRow<'a> {
     pub id: u16,
     pub key: &'a ArteKey,
-    pub tech: &'a Technique,
+    pub tech: &'a Entry,
 }
 
 impl<'a> ArteRow<'a> {
     pub fn get(data: &'a MenuData, key: &ArteKey) -> Option<Self> {
-        let (index, key, tech) = data.techniques.get_full(key)?;
+        let index = data.techniques.resolve(key).ok()?;
+        let (key, tech) = data.techniques.entry(index).ok()?;
         Some(Self {
             id: ui_handle(index).ok()?,
             key,
@@ -313,12 +251,14 @@ impl<'a> Roster<'a> {
     pub(super) fn technique_rows(self, index: usize) -> impl Iterator<Item = ArteRow<'a>> {
         let member = &self.party.members[index];
         let both = self.party.settings.preferences.learn_both_arte_paths;
+        let route =
+            resonance_content::arte::LearningRoute::from_balance(member.training.technique_balance);
         let form = member.battle_form();
         let techniques = form.map(|f| &f.artes).or_else(|| {
             self.session
                 .characters
                 .get(&member.character)
-                .map(|c| &c.allowed_techniques)
+                .map(|c| c.allowed_techniques.as_ref())
         });
         techniques
             .into_iter()
@@ -328,13 +268,9 @@ impl<'a> Roster<'a> {
                 let tech = row.tech;
                 member.active_arte(row.key)
                     || form.is_none()
-                        && tech.level <= u16::from(member.level)
-                        && match tech.route {
-                            0 => true,
-                            1 => both || member.technique_balance <= 0,
-                            2 => both || member.technique_balance > 0,
-                            _ => false,
-                        }
+                        && !tech.menu.event_only
+                        && tech.rules.required_level <= u16::from(member.level)
+                        && (both || tech.rules.learning.route.is_none_or(|path| path == route))
             })
     }
 
@@ -544,16 +480,14 @@ impl super::Menu {
 }
 
 pub(crate) fn validate_formation(party: &Party) -> Result<()> {
-    ensure!(
-        (1..=8).contains(&party.formation.len()),
-        "invalid Tech formation"
-    );
+    (1..=8)
+        .contains(&party.formation.len())
+        .require("invalid Tech formation")?;
     for (slot, id) in party.formation.iter().enumerate() {
-        requirements! {
-            "invalid Tech formation" =>
-                party.member(id).is_some(), !party.formation[..slot].contains(id);
-            "invalid Tech control setting" => slot >= 4 || party.settings.battle_controls[slot] < 3;
-        }
+        (party.member(id).is_some() && !party.formation[..slot].contains(id))
+            .require("invalid Tech formation")?;
+        (slot >= 4 || party.settings.battle_controls[slot] < 3)
+            .require("invalid Tech control setting")?;
     }
     Ok(())
 }

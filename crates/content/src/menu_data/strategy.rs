@@ -1,4 +1,5 @@
 use super::*;
+use crate::Required;
 use crate::characters::Key;
 
 /// Stored preset names include localized defaults longer than the editor's seven cells.
@@ -20,13 +21,12 @@ impl StrategyPreset {
 
     /// Saved orders may use an authored name resolved only when displayed.
     pub fn validate_parts(name: Option<&str>, members: &BTreeMap<Key, [u8; 3]>) -> Result<()> {
-        requirements!("invalid strategy preset" =>
-            name.is_none_or(|name| !name.is_empty()
+        (name.is_none_or(|name| {
+            !name.is_empty()
                 && name.chars().count() <= STRATEGY_NAME_CHARACTERS
-                && name.chars().all(|c| !c.is_control())),
-            valid_orders(members)
-        );
-        Ok(())
+                && name.chars().all(|c| !c.is_control())
+        }) && valid_orders(members))
+        .require("invalid strategy preset")
     }
 }
 
@@ -63,21 +63,23 @@ pub struct StrategyData {
 
 impl StrategyData {
     pub fn validate_rules(&self) -> Result<()> {
-        requirements! {
-            "invalid strategy definitions" =>
-                self.groups
-                    .iter()
-                    .zip(STRATEGY_COUNTS)
-                    .all(|(group, count)| group.len() == count
-                        && group.iter().all(|item| !item.is_empty())),
-                self
-                    .default_positions
-                    .values()
-                    .chain(&self.positions)
-                    .all(|&v| usize::from(v) < crate::strategy::Lane::ALL.len());
-            "invalid strategy preset choices" => self.presets.iter().all(valid_orders);
-        }
-        Ok(())
+        (self
+            .groups
+            .iter()
+            .zip(STRATEGY_COUNTS)
+            .all(|(group, count)| {
+                group.len() == count && group.iter().all(|item| !item.is_empty())
+            })
+            && self
+                .default_positions
+                .values()
+                .chain(&self.positions)
+                .all(|&v| usize::from(v) < crate::strategy::Lane::ALL.len()))
+        .require("invalid strategy definitions")?;
+        self.presets
+            .iter()
+            .all(valid_orders)
+            .require("invalid strategy preset choices")
     }
     pub fn lane(&self, member: &Key, choice: u8) -> usize {
         usize::from(if choice == 0 {

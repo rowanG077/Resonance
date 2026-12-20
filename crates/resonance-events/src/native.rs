@@ -30,35 +30,41 @@ mod wait;
 const SET_FROM_SHADE: u8 = 0xf6;
 
 pub fn prepare_field_program(mut program: Program) -> Program {
-    crate::battle_party::specialize(&mut program);
-    // A direct shade copy supplies lighting for the prop. Keep explicit colors
-    // and computed effects distinct, even if they happen to have the same RGB.
-    for shade in [
-        ActorProperty::ShadeRed,
-        ActorProperty::ShadeGreen,
-        ActorProperty::ShadeBlue,
-    ] {
-        program.specialize_native_in(
-            NativeCall::SetActorProperty as u8,
-            SET_FROM_SHADE,
-            &[
-                Op::Push(shade.into()),
-                Op::Calculate(0),
-                Op::Argument,
-                Op::Native(NativeCall::GetActorProperty as u8),
-                Op::Calculate(0),
-                Op::Argument,
-            ],
-            &[],
-        );
-    }
+    use crate::battle_party::{ACTIVE_PARTY_SIZE, BATTLE_PARTY_CHECK};
+    use ActorProperty::{ShadeBlue, ShadeGreen, ShadeRed};
+    program.specialize_natives(|id, site| match NativeCall::from_opcode(id)? {
+        // Only relax the reserve predicate. Formation reads and membership
+        // checks retain their original semantics.
+        NativeCall::FindPartyMember
+            if site.precedes(&[Op::Push(ACTIVE_PARTY_SIZE), Op::Calculate(0x24)]) =>
+        {
+            Some(BATTLE_PARTY_CHECK)
+        }
+        // A direct shade copy supplies prop lighting. An explicit color or
+        // computed effect remains distinct even if it gives the same RGB.
+        NativeCall::SetActorProperty
+            if [ShadeRed, ShadeGreen, ShadeBlue].into_iter().any(|shade| {
+                site.follows(&[
+                    Op::Push(shade.into()),
+                    Op::Calculate(0),
+                    Op::Argument,
+                    Op::Native(NativeCall::GetActorProperty as u8),
+                    Op::Calculate(0),
+                    Op::Argument,
+                ])
+            }) =>
+        {
+            Some(SET_FROM_SHADE)
+        }
+        _ => None,
+    });
     program
 }
 
 pub(crate) type Reply = Result<NativeResult, String>;
 pub(crate) const DONE: Reply = Ok(NativeResult::Continue(None));
 pub(crate) fn answer(value: impl Into<i32>) -> Reply {
-    Ok(NativeResult::Continue(Some(value.into())))
+    Ok(NativeResult::value(value.into()))
 }
 
 fn xyz(a: &[i32], start: usize) -> [f32; 3] {
@@ -67,46 +73,6 @@ fn xyz(a: &[i32], start: usize) -> [f32; 3] {
 
 fn require(ok: bool, what: &str) -> Result<(), String> {
     if ok { Ok(()) } else { Err(what.into()) }
-}
-fn sprite_property(
-    actor: &mut Actor,
-    overlay: &mut Overlay,
-    selector: ActorProperty,
-    value: Option<i32>,
-) -> Option<i32> {
-    let OverlayKind::Sprite(sprite) = &mut overlay.kind else {
-        return None;
-    };
-    Some(match selector {
-        ActorProperty::HeadingWithTurn | ActorProperty::ImmediateHeading => {
-            let previous = actor.heading;
-            if let Some(heading) = value {
-                actor.target_heading = heading as f32;
-                if selector == ActorProperty::ImmediateHeading {
-                    actor.heading = actor.target_heading;
-                }
-            }
-            previous as i32
-        }
-        ActorProperty::Opacity => {
-            let alpha = value.map(|v| v as u8);
-            if let Some(alpha) = alpha {
-                overlay.rgba[3] = alpha;
-            }
-            i32::from(exchange(&mut actor.opacity, alpha))
-        }
-        ActorProperty::WanderRadius => {
-            exchange(&mut sprite.alpha_step, value.map(|v| v as f32)) as i32
-        }
-        ActorProperty::ScaleX | ActorProperty::ScaleY | ActorProperty::ScaleZ => {
-            let scale = &mut sprite.scale[(selector.raw() - ActorProperty::ScaleX.raw()) as usize];
-            (exchange(scale, value.map(|v| v as f32 / 100.)) * 100.) as i32
-        }
-        ActorProperty::SpriteImage => {
-            i32::from(exchange(&mut sprite.image, value.map(|v| v as u8)))
-        }
-        _ => return None,
-    })
 }
 impl Animation {
     fn playback(&mut self, source: crate::animation::AnimationSource, rate: f32, flags: i32) {
@@ -197,46 +163,6 @@ impl NativeHost<'_> {
             self.optional_actor(value)
         }
     }
-    fn set_from_shade(&mut self, args: &[NativeValue], _: &mut Memory) -> Reply {
-        let result = self.actor_property_values(NativeCall::SetActorProperty, args)?;
-        // Keep the halved shade for property reads, but let equipment
-        // use its own material under the field light.
-        if self.resources.halve_actor_tint_writes
-            && let Ok(property) = ActorProperty::try_from(args[1].as_scalar()?)
-            && (ActorProperty::TintRed..=ActorProperty::TintBlue).contains(&property)
-            && let Some(id) = self.optional_actor(&args[0])?
-            && let Some(actor) = self.world.actors.get_mut(&id)
-            && actor
-                .native_resource
-                .is_some_and(|id| symphonia_constants::FieldEquipmentModelId::try_from(id).is_ok())
-        {
-            actor.tint[usize::from(property.raw() - ActorProperty::TintRed.raw())] =
-                crate::effect::NEUTRAL_TINT;
-        }
-        Ok(result)
-    }
-    fn actor_property_values(&mut self, op: NativeCall, args: &[NativeValue]) -> Reply {
-        if let Some(NativeValue::Asset(asset)) = args.get(2) {
-            let expected = match ActorProperty::try_from(args[1].as_scalar()?) {
-                Ok(ActorProperty::EnemyEventParameter0) => "encounter-pool",
-                Ok(ActorProperty::EnemyEventParameter1) => "arena",
-                _ => return Err("this actor property requires a scalar".into()),
-            };
-            require(asset.family == expected, "wrong enemy event parameter type")?;
-        }
-        if matches!(&args[0], NativeValue::Asset(_)) {
-            let owner = self.character(&args[0])?;
-            let property = args[1].as_scalar()?;
-            let value = args.get(2).map(NativeValue::as_scalar).transpose()?;
-            let live = self.world.party_actor(&owner)?.is_some();
-            if let Ok(property) = ActorProperty::try_from(property)
-                && party::is_party_property(property)
-            {
-                return self.party_property(&owner, property, value, live);
-            }
-        }
-        self.decode(op, args, Some(0), |h, a| h.actor_property(a, args))
-    }
     pub(crate) fn resolve_message(
         &mut self,
         index: i32,
@@ -320,13 +246,15 @@ impl NativeHost<'_> {
                 "missing joint {requested:?} (mapped to {name:?}); actor {actor}, model {resource:?}, field {:?}, event actor {}",
                 self.world.current_field, self.event_actor,
             );
-            if self.world.warnings.insert(message.clone()) {
-                if tracing::dispatcher::has_been_set() {
-                    tracing::warn!("[scene node lookup] {message}");
-                } else {
-                    eprintln!("WARN [scene node lookup] {message}");
+            resonance_content::diagnostics::warn_committed(|| {
+                if self.world.warnings.insert(message.clone()) {
+                    if tracing::dispatcher::has_been_set() {
+                        tracing::warn!("[scene node lookup] {message}");
+                    } else {
+                        eprintln!("WARN [scene node lookup] {message}");
+                    }
                 }
-            }
+            });
         }
         result
     }
@@ -485,7 +413,7 @@ impl NativeHost<'_> {
                 return answer(-1);
             };
             catalogue.definitions.get(key).script()?;
-            Ok(NativeResult::Resource(ResourceLibrary::asset(key)))
+            Ok(NativeResult::value(key.script_value()))
         };
         ConfigureDialogue(h, a, _, _, memory) {
             require(
@@ -527,16 +455,13 @@ impl NativeHost<'_> {
                 Some([a[4] as u16, a[5] as u16])
             };
             let dialogue = Dialogue {
-                operation: h.world.operations.begin()?,
-                status: crate::dialogue::DialogueStatus::Waiting,
                 speaker,
-                body,
                 anchor,
                 speaker_actor,
                 opening_actor,
-                flags,
                 dimensions,
                 height_offset: if dimensions.is_none() { a[5] as i16 } else { 0 },
+                ..h.world.create_dialogue(a[0] as u8, body, flags)?
             };
             // Giving a field actor its own window replaces its walking activity.
             // A window following the party leader by alias only tracks the leader.
@@ -811,7 +736,7 @@ impl NativeHost<'_> {
                 .get(usize::try_from(a[0]).map_err(|_| "invalid result register")?)
                 .ok_or("invalid result register")?
                 .clone();
-            Ok(NativeResult::Resource(value))
+            Ok(NativeResult::value(value))
         };
         #[controlled(1)]
         ReadActorLocalOffset | ReadActorOffset(h, a, _, op) {
@@ -1022,7 +947,10 @@ impl NativeHost<'_> {
             values[index] = match value {
                 NativeValue::Scalar(value) => *value,
                 NativeValue::Asset(asset) => {
-                    if !call.procedure().asset_families[index].contains(&asset.family.as_str()) {
+                    if !call.procedure().arguments[index]
+                        .families
+                        .contains(&asset.family.as_str())
+                    {
                         return Err(format!(
                             "{call:?} argument {index} requires a scalar or a matching asset"
                         ));

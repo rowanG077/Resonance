@@ -1,20 +1,41 @@
 //! Source rigs shared by combat preparation and the existing model publications.
 use crate::animation::Skeleton;
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::prelude::*;
 
 pub mod document;
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Attachment {
-    Weapon(Weapon),
-    Shield(Weapon),
-    Nonvisual,
+/// A single item lookup for the field, previews and combat. Some weapons
+/// deliberately have no mesh and use the actor's contact joints instead.
+pub struct Attachment {
+    pub category: crate::items::Category,
+    pub model: Option<Weapon>,
+}
+
+impl crate::library::Snapshot<'_> {
+    pub fn equipment(&mut self, item: &crate::items::Key) -> anyhow::Result<Attachment> {
+        let entry = self.resource(item)?;
+        let category = entry.category;
+        let model = entry
+            .model
+            .clone()
+            .map(|key| document::capture_equipment(self, &key))
+            .transpose()?;
+        Ok(Attachment { category, model })
+    }
+}
+
+impl Attachment {
+    pub fn shield(&self) -> bool {
+        self.category.equipment_kind() == Some(symphonia_constants::EquipmentClass::Arm)
+    }
 }
 
 /// The same inventory of layers and trails is used after joint names are resolved.
-pub type Weapon = document::WeaponDefinition<ModelPart, Trail>;
+pub type Weapon = document::WeaponDefinition<SharedPart, Trail>;
+
+/// Keep a captured model immutable across startup, menu previews and encounters.
+/// An edited rig or clip list gets a separate allocation.
+pub type SharedPart = std::sync::Arc<ModelPart>;
 
 mod controls;
 pub use controls::*;
@@ -61,8 +82,7 @@ pub struct Rig {
 
 impl Rig {
     /// Resolve editable attachment targets against the current model nodes.
-    pub fn from_glb(bytes: &[u8], targets: &BTreeMap<u8, String>) -> anyhow::Result<Self> {
-        let skeleton = Skeleton::from_glb(bytes)?;
+    pub fn bind(skeleton: Skeleton, targets: &BTreeMap<u8, String>) -> anyhow::Result<Self> {
         let attachments = targets
             .iter()
             .map(|(&slot, name)| {
@@ -100,7 +120,7 @@ impl Skeleton {
     /// Editable references require one exact match. Duplicate exported labels
     /// elsewhere in the rig are harmless until a binding names them.
     fn unique_joint(&self, name: &str, owner: impl std::fmt::Display) -> anyhow::Result<u16> {
-        use anyhow::{Context, ensure};
+        use anyhow::Context;
         let mut matches = self
             .bones
             .iter()
@@ -109,10 +129,10 @@ impl Skeleton {
         let (index, _) = matches
             .next()
             .with_context(|| format!("{owner} refers to absent joint {name}"))?;
-        ensure!(
-            matches.next().is_none(),
-            "{owner} refers to ambiguous joint {name}"
-        );
+        matches
+            .next()
+            .is_none()
+            .require_with(|| format!("{owner} refers to ambiguous joint {name}"))?;
         Ok(index.try_into()?)
     }
 }

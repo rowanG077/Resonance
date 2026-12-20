@@ -1,14 +1,9 @@
 //! Recognition, transition primitives and explicit terminal ownership. The game
 //! authors the result timeline; recognition never destroys the live battle.
 use crate::conditions::{Condition, ConditionSet};
-use crate::{
-    ActorId, Battle, BattleFrame, BattleOutcome, BattleResult, Cue, ModelRequest, MotionBinding,
-    Pose, Side,
-};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::{BattleFrame, BattleOutcome, BattleResult, ModelRequest, MotionBinding, Pose};
 use resonance_content::battle_action::EventHpHold;
-use resonance_content::requirements;
-use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EventBossHold {
@@ -153,9 +148,8 @@ impl Battle {
         let party_unavailable = self.side_unavailable(Side::Party);
         let lethal_scene = party_unavailable
             && self
-                .action_scenes
-                .iter()
-                .any(|scene| self.actors[scene.owner].side == Side::Enemy);
+                .martial_scene_owners()
+                .any(|owner| self.actors[owner].side == Side::Enemy);
         // Suppress automatic retreat from the lethal hit through scene release.
         // A revival restores the ordinary retreat rules.
         self.terminal.defeat_deferred =
@@ -215,29 +209,28 @@ impl Battle {
     }
 
     /// Each survivor finishes its own action and returns to idle before celebrating.
-    pub(crate) fn advance_enemy_victory(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
+    pub(crate) fn advance_enemy_victory(&mut self, actor: ActorId) {
         if self.terminal.result != Some(BattleResult::Defeat)
             || self.actors[actor].side != Side::Enemy
             || self.actors[actor].hit_stop != 0
             || !self.actor_command_ready(actor)
-            || self
-                .models
-                .as_ref()
-                .is_some_and(|models| models.waiting_for_idle_pose(actor))
+            || self.runtime[actor].victory_started
+            || self.models.waiting_for_idle_pose(actor)
         {
             return;
         }
-        let setup = &mut self.prepared.actor_setup[actor];
-        let motion = setup.enemy_victory_motion.take();
-        if let Some(sound) = setup.enemy_victory_voice.take() {
-            cues.push(self.voice_cue(actor, sound, crate::VoicePriority::Announcement, None));
+        self.runtime[actor].victory_started = true;
+        let setup = &self.prepared.actor_setup[actor];
+        let motion = setup.enemy_victory_motion;
+        if let Some(sound) = setup.enemy_victory_voice {
+            self.play_voice(actor, sound, crate::VoicePriority::Announcement, None, None);
         }
         self.request_pose(actor, motion, Pose::new(0., 0.5, false, 8));
     }
 
     /// Called after Escape succeeds.
     pub fn recognize_escape(&mut self, forced: bool) -> Result<()> {
-        requirements!("battle is already ending" => self.phase() == BattlePhase::Combat);
+        (self.phase() == BattlePhase::Combat).require("battle is already ending")?;
         self.terminal.departure = Some(if forced {
             DepartureReason::ForcedEscape
         } else {
@@ -261,8 +254,7 @@ impl Battle {
                 || !self.prepared.actor_setup[actor].wait_for_defeat_animation
                 || self
                     .models
-                    .as_ref()
-                    .and_then(|models| models.main_motion_observation(actor))
+                    .main_motion_observation(actor)
                     .is_none_or(|motion| motion.finished)
         })
     }
@@ -285,32 +277,31 @@ impl Battle {
     /// Retire released combat work and its surviving command owners before
     /// staging the party. Current poses, velocities and voices continue.
     pub fn retire_combat(&mut self) -> Result<Vec<Cue>> {
-        requirements!("combat retirement is not pending" =>
-            self.phase() == BattlePhase::Ending, !self.terminal.victory_pending
-        );
-        let mut cues = Vec::new();
+        (self.phase() == BattlePhase::Ending && !self.terminal.victory_pending)
+            .require("combat retirement is not pending")?;
         if self.terminal.result == Some(BattleResult::Victory) {
-            self.grant_finisher_techniques(&mut cues)?;
+            self.grant_finisher_techniques()
+                .inspect_err(|_| self.cues.clear())?;
             for id in self.actor_ids() {
                 if self.runtime[id].task().handle().is_some() {
-                    self.interrupt_actor(id, &mut cues);
+                    self.interrupt_actor(id);
                 }
             }
         }
-        self.action_scenes.clear();
-        self.retire_releases(Some(&mut cues));
-        cues.push(Cue::CombatRetired);
+        for actor in &mut self.runtime {
+            actor.martial_scene = None;
+        }
+        self.retire_releases(true);
+        self.cues.push(Cue::CombatRetired);
         self.terminal.retired = true;
         self.terminal.ordinary_camera_finished = true;
-        Ok(cues)
+        Ok(std::mem::take(&mut self.cues))
     }
 
     /// Hide enemies after title awards regardless of death fade. Their ordinary lifecycle
     /// continues until cleanup.
     pub fn hide_result_enemies(&mut self) -> Result<()> {
-        requirements!("enemy result hiding outside results" =>
-            self.phase() == BattlePhase::Results
-        );
+        (self.phase() == BattlePhase::Results).require("enemy result hiding outside results")?;
         for (index, actor) in self.actors.iter_mut().enumerate() {
             if actor.side == Side::Enemy {
                 actor.availability = crate::ActorAvailability::Dead;
@@ -329,8 +320,7 @@ impl Battle {
         self.result_actor(id, "actor reset", "result reset needs a party actor")?;
         // End Hourglass without changing its screen transition.
         self.clear_hourglass();
-        let mut cues = Vec::new();
-        self.interrupt_actor(id, &mut cues);
+        self.interrupt_actor(id);
         self.runtime[id].companion_policy = None;
         self.runtime[id].control = None;
         self.weapon_flights.retain(|&(owner, _), _| owner != id);
@@ -348,7 +338,7 @@ impl Battle {
             visible: true,
         });
 
-        Ok(cues)
+        Ok(std::mem::take(&mut self.cues))
     }
 
     /// Hide the selected Colette leader’s weapons after restoring result actors. Retain
@@ -363,11 +353,9 @@ impl Battle {
     }
 
     fn result_actor(&self, id: ActorId, operation: &str, wrong_side: &str) -> Result<()> {
-        requirements! {
-            "{operation} outside results" => self.phase() == BattlePhase::Results;
-            "{wrong_side}" => self.actor(id)?.side == Side::Party;
-        }
-        Ok(())
+        (self.phase() == BattlePhase::Results)
+            .require_with(|| format!("{operation} outside results"))?;
+        (self.actor(id)?.side == Side::Party).require_with(|| format!("{wrong_side}"))
     }
 
     /// Play a celebration once; the model holds its final pose independently of results.
@@ -423,9 +411,8 @@ impl Battle {
         petrified: bool,
         conditions: crate::conditions::Conditions,
     ) -> Result<()> {
-        requirements!("member refresh outside party results" =>
-            self.phase() == BattlePhase::Results, self.actor(id)?.side == Side::Party
-        );
+        (self.phase() == BattlePhase::Results && self.actor(id)?.side == Side::Party)
+            .require("member refresh outside party results")?;
         self.set_actor_vitals(id, hp, max_hp, tp, max_tp)?;
         let actor = &mut self.actors[id];
         actor.conditions = conditions;
@@ -445,15 +432,14 @@ impl Battle {
 
     /// Apply the event's stat penalty once and enforce the HP floor even while paused.
     pub fn hold_event_boss_hp(&mut self, request: Option<(ActorId, EventHpHold)>) -> Result<()> {
-        ensure!(!self.ended, "event health hold after battle completion");
+        (!self.ended).require("event health hold after battle completion")?;
         if self.event_boss.map(|hold| (hold.actor, hold.rule)) != request {
             if let Some((id, rule)) = request {
                 let actor = self.actor(id)?;
-                requirements!("invalid event health hold actor" =>
-                    actor.side == crate::Side::Enemy,
-                    (1..=100).contains(&rule.hp_floor_percent),
-                    rule.attack_reduction_percent <= 100
-                );
+                (actor.side == crate::Side::Enemy
+                    && (1..=100).contains(&rule.hp_floor_percent)
+                    && rule.attack_reduction_percent <= 100)
+                    .require("invalid event health hold actor")?;
             }
             if let Some(hold) = self.event_boss.take() {
                 let stats = &mut self.actors[hold.actor].equipment.stats;
@@ -498,9 +484,8 @@ impl Battle {
         tp: u16,
         maximum_tp: u16,
     ) -> Result<()> {
-        requirements!("invalid result vitals" =>
-            !self.ended, maximum_hp > 0, (0..=maximum_hp).contains(&hp), tp <= maximum_tp
-        );
+        (!self.ended && maximum_hp > 0 && (0..=maximum_hp).contains(&hp) && tp <= maximum_tp)
+            .require("invalid result vitals")?;
         let actor = self
             .actors
             .get_mut(actor.index())
@@ -519,7 +504,7 @@ impl Battle {
         color: [u8; 3],
         speed: u8,
     ) -> Result<()> {
-        ensure!(!self.ended && speed != 0, "invalid battle transition");
+        (!self.ended && speed != 0).require("invalid battle transition")?;
         let wipe = (kind == TransitionKind::WipeOut).then(|| TransitionWipe {
             offsets: (0..480).map(|_| self.random.next_u16() % 640).collect(),
             progress: 0,
@@ -561,10 +546,8 @@ impl Battle {
 
     /// Retire live task and weapon ownership before issuing the completed result.
     pub fn finish_result(&mut self) -> Result<BattleFrame> {
-        requirements! {
-            "battle outcome was already consumed" => !self.ended;
-            "victory is still pending" => !self.terminal.victory_pending;
-        }
+        (!self.ended).require("battle outcome was already consumed")?;
+        (!self.terminal.victory_pending).require("victory is still pending")?;
         let result = self
             .terminal
             .result
@@ -593,11 +576,13 @@ impl Battle {
         self.summon_entry = Default::default();
         self.terminal.completion = None;
         self.items.pending = None;
+        self.cues.clear();
         self.pending_cues.clear();
-        self.retire_releases(None);
-        for index in 0..self.runtime.len() {
-            self.set_task(index, crate::state::ActorTask::None);
+        self.retire_releases(false);
+        for actor in self.actor_ids() {
+            self.set_task(actor, crate::state::ActorTask::None);
         }
+        self.unison.retire(&mut self.models);
         self.timed_hold = None;
         self.ended = true;
     }
@@ -606,23 +591,16 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::prelude::*;
     use crate::{
-        Activity, ActorAvailability,
         Side::{Enemy, Party},
-        Sound,
-        tests::{
-            action, actor, attack_mut, attack_pose, cast, cue_values, model_definition,
-            prepare_actors, prepared,
-            scenario::Step::{Pause, Start, Tick, Wait},
-        },
+        tests::{action, attack_mut, attack_pose, cast, prepared},
     };
-    use resonance_content::observe;
 
     #[test]
     fn victory_waits_only_for_an_authored_defeat_performance() -> Result<()> {
         let mut enemy = actor(Enemy);
-        enemy.hp = 0;
-        enemy.availability = ActorAvailability::Dead;
+        enemy.mark_dead();
         let mut prepared = prepare_actors([actor(Party), enemy.clone(), enemy], 1);
         prepared.resources.actor_setup[1].wait_for_defeat_animation = true;
         let mut battle = prepared.finish()?;
@@ -704,7 +682,7 @@ mod tests {
 
         for victim in [party, fallen] {
             battle.actors[victim].hp = 0;
-            battle.enter_death(victim, &mut Vec::new());
+            battle.enter_death(victim);
         }
         assert_eq!(battle.recognize_result(), Some(BattleResult::Defeat));
         for _ in 0..80 {
@@ -728,8 +706,7 @@ mod tests {
             (80_000, 20_400, true),
         ] {
             let mut enemy = actor(Side::Enemy);
-            enemy.hp = maximum;
-            enemy.equipment.max_hp = maximum;
+            enemy.set_test_hp(maximum, maximum);
             let mut prepared = prepare_actors([actor(Party), enemy], 1);
             prepared.bind_action(caster, cast(80, 0));
             prepared.resources.enemy_mut(1).behavior = Some(EnemyBehavior::Retreat {
@@ -789,7 +766,7 @@ mod tests {
         use crate::conditions::{Condition::*, Layers};
         let mut battle = prepared([Party], 0).finish()?;
         let id = ActorId(0);
-        battle.actors[0].conditions.reload_layers(Layers {
+        battle.actors[0].reload_layers(Layers {
             base: ConditionSet::of(&[Curse, AttackUp, DefenseDown]),
             equipment_overlay: AccuracyUp.into(),
             ..Default::default()
@@ -815,7 +792,7 @@ mod tests {
         let refresh = |battle: &mut Battle, hp, petrified, charge| {
             let overlimit = crate::OverLimit::new(charge)?;
             let mut conditions = battle.actors[id].conditions.clone();
-            conditions.reload_layers(Default::default());
+            conditions.reload_layers(Default::default(), Default::default());
             battle.refresh_result_member_conditions(
                 id, hp, 100, 10, 20, overlimit, petrified, conditions,
             )

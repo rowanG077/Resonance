@@ -51,24 +51,20 @@ impl Trails {
     pub fn load(
         assets: Vec<RenderTrail>,
         files: &resonance_content::prepared::Files,
-        server: &AssetServer,
-        common: Option<&resonance_game::battle::encounter::Common>,
+        loader: &Loader,
         diagnostics: Diagnostics,
     ) -> Result<Self> {
         let mut ribbons = BTreeMap::new();
         for asset in assets {
             let resource = asset.resource;
             let load = || -> Result<Ribbon> {
-                ensure!(
-                    (2..=3).contains(&asset.bones.len()),
-                    "invalid weapon trail endpoints"
-                );
+                (2..=3)
+                    .contains(&asset.bones.len())
+                    .require("invalid weapon trail endpoints")?;
                 let textured = asset.material.texture.is_some();
-                ensure!(
-                    !asset.textures.is_empty()
-                        && asset.textures.iter().all(|page| page.is_some() == textured),
-                    "battle ribbon texture is missing"
-                );
+                (!asset.textures.is_empty()
+                    && asset.textures.iter().all(|page| page.is_some() == textured))
+                .require("battle ribbon texture is missing")?;
                 let mut textures = Vec::with_capacity(asset.textures.len());
                 for page in asset.textures {
                     let Some((mut image, sampler)) = page else {
@@ -78,8 +74,8 @@ impl Trails {
                     image.validate()?;
                     sampler.validate()?;
                     let handle = match wrapped_page(files, &mut image, &sampler)? {
-                        Some(page) => server.add(page),
-                        None => effects::load_sprite(server, common, &image, None),
+                        Some(page) => loader.models.server.add(page),
+                        None => loader.sprite(&image),
                     };
                     textures.push(Some((handle, image, sampler)));
                 }
@@ -122,7 +118,7 @@ impl Trails {
         // Warm every valid material. The live stream owns the geometry, even
         // when only one of a weapon's palette variants is ever displayed.
         let mut prepare = |surface: TitleSurface| {
-            report.battle(assets.geometry_mesh.0.id(), &surface, true);
+            report.battle(None, &surface);
             assets.surfaces.add(surface)
         };
         for ribbon in self.ribbons.values_mut() {
@@ -158,8 +154,7 @@ impl Trails {
         &self,
         frame: &BattleFrame,
         sample: &super::interpolation::Input,
-        stream: &mut effects::GeometryStream,
-        commands: &mut Commands,
+        stream: &mut crate::native::StreamWriter,
         order: &ActorOrder,
         models: &BTreeMap<ResourceId, super::Model>,
     ) -> Result<()> {
@@ -192,7 +187,7 @@ impl Trails {
                     .get(variant)
                     .context("weapon trail was not prepared")?;
                 let layer = weapon_layer(order.get(actor)?, Some(slot), model.weapon_style, true);
-                stream.publish(commands, surface, None, DrawOrder(layer, 0, 0), |out| {
+                stream.publish(surface, None, DrawOrder(layer, 0, 0), |out| {
                     trail.write(out, ribbon, size, step.as_ref(), sample.alpha, weapon)
                 })
             };
@@ -232,7 +227,7 @@ impl Trails {
                     .get(&weapon.resource)
                     .context("missing battle rope model")?;
                 let layer = weapon_layer(order.get(owner)?, weapon.slot, model.weapon_style, true);
-                stream.publish(commands, draw, None, DrawOrder(layer, 0, 0), |data| {
+                stream.publish(draw, None, DrawOrder(layer, 0, 0), |data| {
                     for &[a, b] in &weapon.links {
                         data.line(
                             endpoint(a)?,
@@ -477,7 +472,7 @@ impl Ribbon {
                     .get(usize::from(bone))
                     .context("invalid weapon trail bone")?;
                 let point = (world * Mat4::from_cols_array_2d(pose)).transform_point3(Vec3::ZERO);
-                ensure!(point.is_finite(), "invalid weapon trail pose");
+                point.is_finite().require("invalid weapon trail pose")?;
                 Ok(point)
             })
             .collect()
@@ -821,7 +816,7 @@ fn ribbon_vertices<const N: usize>(
 
 #[cfg(test)]
 mod tests {
-    use resonance_content::observe;
+    use crate::test_support::prelude::*;
     impl Trail {
         fn vertices(
             &self,
@@ -839,7 +834,6 @@ mod tests {
     use super::*;
     use crate::battle::fixtures::actor_id;
     use resonance_battle::{BattleResult, Side};
-    use std::sync::Arc;
 
     #[test]
     fn only_wrapping_trails_need_a_standalone_page() -> Result<()> {

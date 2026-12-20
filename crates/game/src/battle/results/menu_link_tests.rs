@@ -14,14 +14,16 @@ fn fixture(catalog: Catalog, enabled: u8) -> Result<Scenario> {
             .push(fixture_technique(actions, 2, TechniqueTarget::Enemy)?);
         Ok(())
     })?;
-    f.candidate.party.members[0]
+    let candidate = f.lifecycle.live_mut();
+    candidate.party.members[0]
+        .training
         .techniques
         .insert(crate::menu_fixture::arte(2));
-    f.candidate
+    candidate
         .party
         .items
         .insert(native_item(native_session(), 2)?, 1);
-    f.candidate.set_menu_scripts(Arc::new(catalog));
+    candidate.set_menu_scripts(Arc::new(catalog));
     f.command(Input::open())?;
     f.press_all(&[Down, Confirm])?;
     Ok(f)
@@ -61,20 +63,20 @@ fn character_manager_combines_three_battle_services_on_one_strip_link() -> Resul
     let mut cancel = Input::shared(Cancel);
     cancel.controller = ControllerPort::Two;
     f.command(cancel)?;
-    assert!(f.candidate.editor_frame().is_some());
+    assert!(f.live().editor_frame().is_some());
 
     let weapon = native_item(native_session(), 2)?;
     let arte = crate::menu_fixture::arte(2);
     let actor = f.leader();
     let action = f
         .battle
-        .prepared_technique(actor, f.candidate.technique_handle(&arte)?)
+        .prepared_technique(actor, f.live().technique_handle(&arte)?)
         .context("missing prepared technique")?
         .action;
     let before = f.actor(actor).equipment.clone();
     f.press_all(&[Confirm, Confirm])?;
     assert_eq!(f.draft().members[0].equipped(0), Some(&weapon));
-    let frame = f.candidate.command_script().unwrap();
+    let frame = f.live().command_script().unwrap();
     observe!("script-owned frame";
         !frame.themed();
         frame.commands.iter().any(|draw| matches!(draw, Draw::Text { text,.. } if text == "Draft"));
@@ -90,9 +92,9 @@ fn character_manager_combines_three_battle_services_on_one_strip_link() -> Resul
 
     // A draw failure releases the same strip, dropping only the loadout.
     let mut lifecycle = f.lifecycle.fork(&mut Default::default());
-    let mut candidate = f.candidate.clone();
     let mut battle = f.battle.clone();
-    lifecycle.recover_command_page(&mut battle, &mut candidate)?;
+    lifecycle.recover_command_page(&mut battle)?;
+    let candidate = lifecycle.candidate().unwrap();
     assert!(candidate.editor_frame().is_none());
     assert!(candidate.menu_party.is_none());
     assert_eq!(candidate.persistent_party().members[0].equipped(0), None);
@@ -104,8 +106,8 @@ fn character_manager_combines_three_battle_services_on_one_strip_link() -> Resul
     super::test_support::trace! {
         f.press(Cancel) => {
             f.view() => View::Strip,
-            f.candidate.editor_frame().is_none() => true,
-            f.candidate.command_script().unwrap().themed() => true,
+            f.live().editor_frame().is_none() => true,
+            f.live().command_script().unwrap().themed() => true,
             f.party().members[0].equipped(0) => Some(&weapon),
             f.actor(actor).equipment.weapon.as_ref() => Some(&weapon),
             f.party().items.contains_key(&weapon) => false,
@@ -179,17 +181,17 @@ fn awaited_editor_replies_on_close_but_restarts_the_strip_on_interruption() -> R
         ),
     ])?;
     let mut f = fixture(catalog.clone(), u8::MAX)?;
-    observe!(f.view() => View::Editor(Page::Tech), f.candidate.editor_character() => Some(1));
+    observe!(f.view() => View::Editor(Page::Tech), f.live().editor_character() => Some(1));
     f.press(Alternate)?;
     assert_eq!(
-        f.candidate.editor().unwrap().script_key().unwrap().as_str(),
+        f.live().editor().unwrap().script_key().unwrap().as_str(),
         "menus/help"
     );
     f.press(Cancel)?;
     f.press(Alternate)?; // Resume Tech after the suspended push.
     let check = |f: &Scenario, starts, reply| {
-        assert!(f.candidate.editor_frame().is_none() && f.candidate.menu_party.is_none());
-        let frame = f.candidate.command_script().unwrap();
+        assert!(f.live().editor_frame().is_none() && f.live().menu_party.is_none());
+        let frame = f.live().command_script().unwrap();
         assert_eq!(frame.value("menu::battle::starts"), Some(starts));
         assert_eq!(frame.ui.get("menu::battle::reply", -2), reply);
     };
@@ -197,7 +199,7 @@ fn awaited_editor_replies_on_close_but_restarts_the_strip_on_interruption() -> R
     check(&f, 1, 1);
     // The third member is in the formation but has no actor in this encounter.
     let reserve = super::test_support::native_key(native_session(), 3)?;
-    f.candidate.party.formation.push(reserve);
+    f.lifecycle.live_mut().party.formation.push(reserve);
     for action in [Right, Left] {
         f.press_all(&[action, Alternate])?;
         check(&f, 1, -1);
@@ -223,7 +225,7 @@ fn awaited_editor_replies_on_close_but_restarts_the_strip_on_interruption() -> R
     assert!(matches!(f.view(), View::TechTarget(_)));
     let error = f.press(Details).unwrap_err();
     assert!(format!("{error:#}").contains("battle strip"), "{error:#}");
-    assert!(f.candidate.editor().is_none());
+    assert!(f.live().editor().is_none());
 
     let mut locked = fixture(catalog, !Command::Tech.mask())?;
     locked.press(Alternate)?;
@@ -297,15 +299,15 @@ resonance_content::scenarios! {
 
     linked_screen_reads_committed_battle_gear_and_projected_draft {
         f.press(Down)?;
-        let frame = f.candidate.editor_frame().unwrap();
+        let frame = f.live().editor_frame().unwrap();
         assert_eq!(frame.instance_value("tools::projected"), Some(1));
     }
 
     linked_screen_cannot_open_another_battle_editor {
-        let child = f.candidate.linked_menu().unwrap().script_instance();
+        let child = f.live().linked_menu().unwrap().script_instance();
         f.press_all(&[Left, Alternate])?;
-        assert_eq!(f.candidate.linked_menu().unwrap().script_instance(), child);
-        let frame = f.candidate.editor_frame().unwrap();
+        assert_eq!(f.live().linked_menu().unwrap().script_instance(), child);
+        let frame = f.live().editor_frame().unwrap();
         assert_eq!(frame.instance_value("tools::denied"), Some(1));
     }
 }
@@ -317,21 +319,25 @@ fn linked_tech_cast_returns_to_the_command_target_picker() -> Result<()> {
     f.press(Menu)?;
     // Holding the opener through the next poll must not cancel the recording.
     let opener = resonance_content::input::PhysicalInput::Key("Tab".into());
-    assert!(f.candidate.capture_arte_binding(&[opener].into()));
-    f.candidate.capture_keys(&["F11"]);
+    assert!(
+        f.lifecycle
+            .live_mut()
+            .capture_arte_binding(&[opener].into())
+    );
+    f.lifecycle.live_mut().capture_keys(&["F11"]);
     observe!("binding capture";
-        !f.candidate.capturing_arte_binding();
+        !f.live().capturing_arte_binding();
         f.party().members[0].recorded_bindings().count() => 1;
     );
     f.press(Confirm)?;
     assert!(matches!(f.view(), View::TechTarget(tech) if tech.selected.is_some()));
-    assert!(f.candidate.editor_frame().is_none());
+    assert!(f.live().editor_frame().is_none());
     assert_eq!(f.battle.pending_technique(actor), None);
     f.command(Input::cancel())?;
     observe!(f.view() => View::Strip, f.battle.pending_technique(actor) => None);
     // ui::activate expects no reply, so the strip retained its focused link.
     f.press(Confirm)?;
-    assert!(f.candidate.editor_frame().is_some());
+    assert!(f.live().editor_frame().is_some());
     Ok(())
 }
 
@@ -343,17 +349,17 @@ fn strip_link_cannot_bypass_equipment_lock_or_combine_transactions() -> Result<(
         (u8::MAX, "only one battle transaction"),
     ] {
         let mut f = fixture(catalog.clone(), enabled)?;
-        assert!(f.candidate.editor_frame().is_some());
+        assert!(f.live().editor_frame().is_some());
         let before = f.party_value()?;
         let error = f.press(Right).unwrap_err();
         assert!(format!("{error:#}").contains(message), "{error:#}");
         assert_eq!(f.view(), View::Strip);
-        assert!(f.candidate.editor_frame().is_none());
-        assert!(f.candidate.menu_party.is_none());
+        assert!(f.live().editor_frame().is_none());
+        assert!(f.live().menu_party.is_none());
         assert_eq!(f.party_value()?, before);
         assert_eq!(f.battle.actors()[0].control, Control::Manual);
         f.press(Cancel)?;
-        assert!(f.candidate.command_script().unwrap().themed());
+        assert!(f.live().command_script().unwrap().themed());
     }
     Ok(())
 }

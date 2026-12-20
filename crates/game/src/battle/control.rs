@@ -1,14 +1,16 @@
 //! Bind prepared normal attacks and player movement before battle entry.
 use super::model::MotionRole;
-use anyhow::Result;
+use crate::prelude::*;
 use resonance_battle::{
     ArteFamily, ControlDefinition, ControlMotions, PreparedTechnique, TechniqueCapabilities,
-    TechniqueId, TechniqueTarget,
+    TechniqueTarget, learning::Training,
 };
-use resonance_content::requirements;
 use resonance_content::{
+    arte::{
+        Catalogue,
+        document::{Entry, Key as ArteKey},
+    },
     battle_rules::{Character, Normal},
-    characters::Key as CharacterKey,
 };
 
 /// Bind player locomotion, using the walk clip when a rig has no separate run clip.
@@ -48,25 +50,47 @@ pub fn party(
     }))
 }
 
-/// Technique metadata shared by player control, companion policy, learning and commands.
+/// A named arte, its catalogue handle and rules are resolved together.
+/// Actor binding, spell caches and feedback all consume this same selection.
+#[derive(Clone, Copy)]
+pub struct Arte<'a> {
+    pub id: u16,
+    pub key: &'a ArteKey,
+    pub entry: &'a Entry,
+}
+
+impl<'a> Arte<'a> {
+    pub fn resolve(catalogue: &'a Catalogue, key: &'a ArteKey) -> Result<Self> {
+        let (id, entry) = catalogue.entries().lookup(key)?;
+        Ok(Self {
+            id: id.try_into()?,
+            key,
+            entry,
+        })
+    }
+}
+
+/// Bind in learning order to keep action identities stable, then publish
+/// the same rows to both the player and companion controllers.
 pub fn techniques(
-    catalogue: &resonance_content::arte::Catalogue,
-    character: &CharacterKey,
-    guard: Option<&resonance_content::arte::document::Key>,
-    actions: &std::collections::BTreeMap<u16, resonance_battle::ActionKey>,
+    training: &Training,
+    guard: Option<&ArteKey>,
+    mut bind: impl FnMut(Arte<'_>) -> Result<Option<resonance_battle::ActionKey>>,
 ) -> Result<Vec<PreparedTechnique>> {
-    let entries = catalogue.entries();
-    let mut techniques = Vec::with_capacity(actions.len());
-    for key in catalogue.battle_candidates(character)? {
-        let id = u16::try_from(entries.resolve(key)?)?;
-        let Some(&action) = actions.get(&id) else {
+    let mut techniques = Vec::with_capacity(training.slots().len());
+    for (id, key, entry) in training.slots() {
+        let arte = Arte {
+            id: id.0,
+            key,
+            entry,
+        };
+        let Some(action) = bind(arte)? else {
             continue;
         };
-        let descriptor = catalogue.definition(key)?;
+        let descriptor = &arte.entry.rules;
         let mut capabilities = descriptor.capabilities;
-        requirements!("technique target is unavailable" =>
-            capabilities.target != TechniqueTarget::Unavailable
-        );
+        (capabilities.target != TechniqueTarget::Unavailable)
+            .require("technique target is unavailable")?;
         let (maximum, ai_range) = if guard == Some(key) {
             capabilities = TechniqueCapabilities {
                 family: Some(ArteFamily::Arcane),
@@ -78,7 +102,7 @@ pub fn techniques(
             (0., [0.; 2])
         } else {
             let maximum = descriptor.action_range;
-            requirements!("invalid technique range" => maximum.is_finite(), maximum > 0.);
+            (maximum.is_finite() && maximum > 0.).require("invalid technique range")?;
             let ai = match capabilities {
                 TechniqueCapabilities {
                     spell: false,
@@ -93,15 +117,13 @@ pub fn techniques(
         };
         techniques.push(PreparedTechnique {
             action,
-            catalogue: TechniqueId(id),
+            catalogue: id,
             player_range: [0., maximum],
             ai_range,
             capabilities,
             element: descriptor.element,
         });
     }
-    requirements!("prepared technique has no character catalogue entry" =>
-        techniques.len() == actions.len()
-    );
+    techniques.sort_by_key(|row| training.battle_priority(row.catalogue));
     Ok(techniques)
 }

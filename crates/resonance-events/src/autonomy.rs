@@ -231,7 +231,7 @@ impl crate::GameWorld {
                 actor.position,
                 &mut actor.target_heading,
                 player,
-                &mut || crate::world::random(&mut self.random_state),
+                &mut || crate::world::random(&mut self.story.random_state),
             )
     }
 

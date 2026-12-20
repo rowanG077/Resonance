@@ -1,20 +1,6 @@
 //! Shared contact and action-exit skill effects.
-use crate::{ActorId, Battle, Cue, RecoveryKind, Side};
-use anyhow::{Context, Result};
-use std::sync::Arc;
-
-ex_traits! {
-    pub struct ContactEx {
-        pub follow_up: bool = FOLLOW_UP,
-        pub combo_hp: bool = COMBO_HP,
-        pub combo_tp: bool = COMBO_TP,
-        pub down_tp: bool = DOWN_TP,
-        pub damage_tp: bool = DAMAGE_TP,
-        pub reflect_damage: bool = REFLECT_DAMAGE,
-        pub hammer_revenge: bool = HAMMER_REVENGE,
-        pub aid_revenge: bool = AID_REVENGE,
-    }
-}
+use crate::RecoveryKind;
+use crate::prelude::*;
 
 /// A short, single-hit fall above the attacker's contact position. No homing.
 fn hammer() -> Arc<crate::ProjectileDefinition> {
@@ -41,40 +27,41 @@ fn hammer() -> Arc<crate::ProjectileDefinition> {
 
 impl Battle {
     /// Finish after grounded or forced movement exit, before recovery can replace the combo.
-    pub(crate) fn finish_combo_recovery(&mut self, victim: ActorId, cues: &mut Vec<Cue>) {
+    pub(crate) fn finish_combo_recovery(&mut self, victim: ActorId) {
         let target = &mut self.actors[victim];
         let enemy = target.side == Side::Enemy;
-        if target.equipment.reaction_ex.damage_tp {
+        if target.has_ex(Ex::DamageTp) {
             let amount = (i64::from(target.reaction.combo_damage) * 3 / 100)
                 .clamp(1, i64::from(i32::MAX)) as i32;
-            cues.push(target.recover_flat(victim, RecoveryKind::Tp, amount, false));
-            cues.push(target.ex_skill_label(victim));
+            self.cues
+                .push(target.recover_flat(victim, RecoveryKind::Tp, amount, false));
+            self.cues.push(target.ex_skill_label(victim));
         }
         if !enemy {
             return;
         }
         // Only active party contributors receive their equipped combo recovery.
         for id in self.actor_ids() {
-            let hits = self.actors[victim].reaction.contributor_hits[id.index()];
+            let hits = self.contributor_hits(victim)[id.index()];
             let percent = i32::from(hits >> 1);
             let actor = &mut self.actors[id];
-            let traits = actor.equipment.reaction_ex;
+            let ex = actor.equipment.ex;
             if actor.side != Side::Party
                 || !actor.available()
                 || percent == 0
-                || !(traits.combo_hp || traits.combo_tp)
+                || !(ex.has(Ex::ComboHp) || ex.has(Ex::ComboTp))
             {
                 continue;
             }
-            let hp = traits.combo_hp.then_some(percent);
-            let tp = traits.combo_tp.then_some(percent);
-            actor.recover_percentages(id, [hp, tp], false, cues);
-            cues.push(actor.ex_skill_label(id));
+            let hp = ex.has(Ex::ComboHp).then_some(percent);
+            let tp = ex.has(Ex::ComboTp).then_some(percent);
+            actor.recover_percentages(id, [hp, tp], false, &mut self.cues);
+            self.cues.push(actor.ex_skill_label(id));
         }
     }
 
     /// Initialize the bounded knockdown window and apply its recovery bonus once.
-    pub(crate) fn initialize_knockdown_window(&mut self, id: ActorId, cues: &mut Vec<Cue>) {
+    pub(crate) fn initialize_knockdown_window(&mut self, id: ActorId) {
         let actor = &mut self.actors[id];
         let stagger = &mut actor.reaction.stagger;
         if stagger.initialized {
@@ -82,13 +69,13 @@ impl Battle {
         }
         let window = (60 - actor.reaction.combo_hits.max(0) / 2).clamp(1, 60) as u8;
         // Follow-up extends the wearer's own down window after the minimum applies.
-        stagger.window = window + 5 * u8::from(actor.equipment.reaction_ex.follow_up);
+        stagger.window = window + 5 * u8::from(actor.equipment.ex.has(Ex::FollowUp));
         stagger.initialized = true;
-        if actor.equipment.reaction_ex.down_tp
-            && self.random.next_u16() % 100 < actor.equipment.luck / 10 + 10
+        if actor.has_ex(Ex::DownTp) && self.random.next_u16() % 100 < actor.equipment.luck / 10 + 10
         {
-            cues.push(actor.ex_skill_label(id));
-            cues.push(actor.recover_percent(id, RecoveryKind::Tp, 5, false));
+            self.cues.push(actor.ex_skill_label(id));
+            self.cues
+                .push(actor.recover_percent(id, RecoveryKind::Tp, 5, false));
         }
     }
 
@@ -98,20 +85,19 @@ impl Battle {
         owner: ActorId,
         victim: ActorId,
         hit: crate::HitResult,
-        cues: &mut Vec<Cue>,
     ) -> Result<()> {
         if !hit.is_unblocked_damage() {
             return Ok(());
         }
-        let actor = &mut self.actors[victim];
-        let hits = &mut actor.reaction.contributor_hits[owner.index()];
+        let hits = &mut self.contributor_hits_mut(victim)[owner.index()];
         *hits = hits.saturating_add(1);
+        let actor = &mut self.actors[victim];
         if actor.hp == 0 {
             return Ok(());
         }
-        let traits = actor.equipment.reaction_ex;
+        let ex = actor.equipment.ex;
         let luck = actor.equipment.luck / 25;
-        if traits.hammer_revenge
+        if ex.has(Ex::HammerRevenge)
             && self.actors[owner].available()
             && self.random.next_u16() % 100 < luck + 5
         {
@@ -122,31 +108,31 @@ impl Battle {
             const DROP_HEIGHT: f32 = 80.;
             origin[1] += DROP_HEIGHT;
             let projectile = self.emit(hammer(), action, victim, owner, origin)?;
-            cues.push(Cue::HammerRevenge { projectile });
-            cues.push(self.actors[victim].ex_skill_label(victim));
+            self.cues.push(Cue::HammerRevenge { projectile });
+            self.cues.push(self.actors[victim].ex_skill_label(victim));
         }
-        if traits.aid_revenge && self.random.next_u16() % 100 < luck + 2 {
+        if ex.has(Ex::AidRevenge) && self.random.next_u16() % 100 < luck + 2 {
             const FIRST_AID_PERCENT: i16 = 20;
-            self.recover(victim, FIRST_AID_PERCENT, true, cues)?;
+            self.recover(victim, FIRST_AID_PERCENT, true)?;
 
-            cues.push(self.actors[victim].ex_skill_label(victim));
+            self.cues.push(self.actors[victim].ex_skill_label(victim));
         }
-        if traits.reflect_damage
+        if ex.has(Ex::ReflectDamage)
             && self.actors[owner].hp > 1
             && self.random.next_u16() % 100 < luck + 5
         {
-            cues.push(self.actors[victim].ex_skill_label(victim));
+            self.cues.push(self.actors[victim].ex_skill_label(victim));
             let actor = &mut self.actors[owner];
             // Reflect actual damage taken, leaving a living attacker with at least one HP.
             let amount = hit.hp_change.saturating_neg().min(actor.hp - 1);
             actor.hp -= amount;
             self.runtime[owner].recovery.record_hit(amount);
-            cues.push(Cue::IncidentalDamage {
+            self.cues.push(Cue::IncidentalDamage {
                 actor: owner,
                 amount,
             });
             const REFLECTION_HITSTUN: u32 = 15;
-            self.hurt_with_pose(owner, REFLECTION_HITSTUN, true, cues);
+            self.hurt_with_pose(owner, REFLECTION_HITSTUN, true);
         }
         Ok(())
     }

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use symphonia_constants::StoryFlag;
 
 fn open(files: Files, page: Page) -> Result<GameMenu> {
-    let resources = common::menu_resources(files)?;
+    let resources = Resources::prepare(files)?;
     let party = menu_fixture::formation(&resources.session, MAX_FORMATION_SIZE)?;
     let mut menu = opening_menu(resources, page, SavedProgress::new(party));
     menu.prime_page()?;
@@ -43,12 +43,8 @@ fn press(menu: &mut GameMenu, button: Button) {
 
 #[track_caller]
 fn screen(menu: &GameMenu, key: &str) {
-    assert_eq!(
-        menu.script_key().map(|k| k.as_str()),
-        Some(key),
-        "{:?}",
-        menu.notice
-    );
+    let selected = menu.script_key().map(|k| k.as_str());
+    assert_eq!(selected, Some(key), "{:?}", menu.notice);
 }
 
 #[test]
@@ -92,13 +88,14 @@ fn journal_composes_with_animated_party_in_either_order() -> Result<()> {
         }
         let instance = menu.script_instance();
         for reply in [Cancel, Accept] {
-            press(&mut menu, Start);
-            screen(&menu, "menus/journal/pin");
-            assert!(text(&menu).contains(&"Rebuilding Luin"));
-            press(&mut menu, reply);
-            assert_eq!(menu.script_instance(), instance);
-            let lines = text(&menu);
-            observe!(lines.contains(&"Field notes"), lines.contains(&"Pinned") => reply == Accept);
+            run_steps!(|key| press(&mut menu,key);
+                [Start] menu.script_key().unwrap().as_str() => "menus/journal/pin";
+                [] text(&menu).contains(&"Rebuilding Luin");
+                [reply] menu.script_instance() => instance;
+                let lines = text(&menu);
+                [] lines.contains(&"Field notes");
+                [] lines.contains(&"Pinned") => reply == Accept;
+            );
         }
         run_steps!(|key| press(&mut menu,key);
             [Cancel, Accept] text(&menu).contains(&"Pinned");
@@ -128,11 +125,8 @@ fn check_progress(chooser: &GameMenu) -> Result<()> {
         progress.script_globals[index(GlobalId::LuinRebuilding)] = 2_000;
         progress.script_globals[index(GlobalId::LuinDonationProgress)] = 5_000;
         if victories == 3 {
-            progress
-                .party
-                .travel
-                .named_flags
-                .insert("martel-chamber/lock".into());
+            let flags = &mut progress.party.travel.named_flags;
+            flags.insert("martel-chamber/lock".into());
         }
         let before = serde_json::to_value(&menu.checkpoint)?;
         press(&mut menu, Accept);
@@ -153,8 +147,7 @@ fn check_progress(chooser: &GameMenu) -> Result<()> {
 
 fn menu_files(root: &Path, layers: &[PathBuf]) -> Result<Files> {
     let library = Library::open_paths(root, layers)?;
-    let metadata = menu_fixture::files(&library)?;
-    scripted_files(library.snapshot_with(&metadata)?)
+    scripted_files(library.snapshot())
 }
 
 #[test]
@@ -332,11 +325,8 @@ fn mod_picker_can_await_editors_by_formation_slot() -> Result<()> {
             menu.character => VISIBLE_PARTY;
         );
         wait(&mut menu, 1);
-        assert_eq!(
-            menu.ui.value("picker::returned"),
-            Some(expected),
-            "{page:?}"
-        );
+        let returned = menu.ui.value("picker::returned");
+        assert_eq!(returned, Some(expected), "{page:?}");
     }
     Ok(())
 }

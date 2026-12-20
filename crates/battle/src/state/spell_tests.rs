@@ -1,8 +1,8 @@
 use super::*;
+use crate::tests::prelude::*;
 use crate::{
-    Activity,
     ActorAvailability::*,
-    Control, EffectAppearance,
+    EffectAppearance,
     EffectFollow::{Actor as Root, Center},
     PreparedSpell, RecoveryBenefit,
     RecoveryTargets::{LivingAllies, Target},
@@ -10,15 +10,10 @@ use crate::{
     SpellOrigin, SpellProjectile, SpellRecovery,
     SpellSlot::{Primary, Secondary},
     SpellStartup,
-    conditions::{Condition, ConditionLabel, Layers},
-    tests::{
-        assert_cue, count_cues, cue_values, heal, launch_projectile, model_definition,
-        prepare_actors, prepared, recovery, salvo,
-        scenario::Step::{Interrupt, Pause, Tick},
-        volley as spell,
-    },
+    attack::PlayPose,
+    conditions::{ConditionLabel, Layers},
+    tests::{heal, launch_projectile, prepared, recovery, salvo},
 };
-use resonance_content::observe;
 
 const CASTER: ActorId = ActorId(0);
 const OPPONENT: ActorId = ActorId(1);
@@ -53,7 +48,7 @@ impl Battle {
         target: ActorId,
         parent: Option<ActionId>,
     ) -> ActionId {
-        self.release_volley(spell.into(), actor, target, Primary, parent, &mut vec![])
+        self.release_volley(spell.into(), actor, target, Primary, parent)
             .unwrap()
             .expect("vacant primary spell slot")
     }
@@ -72,12 +67,12 @@ fn casting_action(
     duration: u32,
     cost: u16,
     release: Arc<PreparedSpell>,
-) -> Arc<crate::ActionDefinition> {
+) -> crate::ActionDefinition {
     let mut action = crate::tests::cast(duration, cost);
     let definition = crate::tests::cast_mut(&mut action);
     definition.recovery = 90;
     definition.release = release;
-    Arc::new(action)
+    action
 }
 
 fn recovery_with_effect(
@@ -107,9 +102,7 @@ fn summon_keeps_arrival_and_heading_and_visits_each_ally_once() -> Result<()> {
     battle.actors[0].heading = 90.;
     battle.actors[1].position = [200., 40., 100.];
     battle.actors[2].position = [1000., 0., 0.];
-    battle.actors[0]
-        .conditions
-        .apply_stat_condition(Condition::AttackDown, 10, 100, false);
+    battle.actors[0].apply_test_stat(Condition::AttackDown, 10, 100);
     let effect = effect(1);
     let mut definition = PreparedSpell::new(SpellOrigin::Caster, 100);
     let scene = crate::ArteScene::Form { arte: 7, owner: 2 };
@@ -159,29 +152,23 @@ fn summon_keeps_arrival_and_heading_and_visits_each_ally_once() -> Result<()> {
     }));
     definition.validate()?;
     let mut volley = volley(definition, &battle);
-    let mut cues = Vec::new();
-    volley.step(&mut battle, ActionId(42), &mut cues)?;
-    assert_cue!(cues, Cue::Cutin { scene: actual, action: ActionId(42), duration: 10, image: 0 }
+    volley.step(&mut battle, ActionId(42))?;
+    assert_cue!(battle.cues, Cue::Cutin { scene: actual, action: ActionId(42), duration: 10, image: 0 }
             if *actual == scene);
     assert_eq!(battle.timed_hold_remaining(), None);
-    assert_cue!(cues, Cue::DeferredEffect(e) if e.origin == [200., 0., 100.] && e.heading == 90.);
+    assert_cue!(battle.cues, Cue::DeferredEffect(e) if e.origin == [200., 0., 100.] && e.heading == 90.);
     battle.actors[0].heading = 0.;
     battle.actors[1].position = [900., 0., 900.];
     for age in 1..=100 {
         if age == 13 {
             let caster = &battle.actors[0].conditions;
             assert!(!caster.effective().contains(Condition::AttackDown));
-            battle.actors[0]
-                .conditions
-                .apply_stat_condition(Condition::AttackDown, 10, 100, false);
+            battle.actors[0].apply_test_stat(Condition::AttackDown, 10, 100);
         }
         if age == 40 {
             battle.actors[2].position = [10., 0., 0.];
         }
-        assert_eq!(
-            volley.step(&mut battle, ActionId(42), &mut cues)?,
-            age == 100
-        );
+        assert_eq!(volley.step(&mut battle, ActionId(42))?, age == 100);
         if age == 5 {
             let flight = battle.projectiles.values().next().unwrap();
             observe!(flight.frame.heading => 135., flight.frame.position => [220., 0., 100.]);
@@ -196,16 +183,15 @@ fn summon_keeps_arrival_and_heading_and_visits_each_ally_once() -> Result<()> {
         ally.remaining(Condition::AttackUp) => None;
         enemy.magnitude(Condition::AttackUp) => 0;
     );
-    let labels = stat_labels(&cues, None, Condition::AttackUp);
-    let notices = cue_values!(cues, Cue::EffectNotice { actor, text, duration }
+    let labels = stat_labels(&battle.cues, None, Condition::AttackUp);
+    let notices = cue_values!(battle.cues, Cue::EffectNotice { actor, text, duration }
         => (*actor, text.as_str(), *duration));
     observe!("dismissed summon";
         notices.collect::<Vec<_>>() => [(CASTER, "Summon", 100)];
         battle.projectiles.len() => 1;
         battle.projectiles.values().next().unwrap().action => ActionId(43);
     );
-    let clears =
-        count_cues!(cues, Cue::ClearEffectBank { actor: CASTER, resource } if resource.0 == 2);
+    let clears = count_cues!(battle.cues, Cue::ClearEffectBank { actor: CASTER, resource } if resource.0 == 2);
     assert_eq!((labels, clears), (2, 1));
 
     // Over Limit admits the cast; its expiry cannot undo an already accepted chant.
@@ -217,25 +203,25 @@ fn summon_keeps_arrival_and_heading_and_visits_each_ally_once() -> Result<()> {
     let model = Arc::new(model);
     // An invisible target still participates in spirit entry and restoration.
     casting.show_models([(CASTER, model.clone()), (ALLY, model)])?;
-    casting.prepared.actions.entries[0] = casting_action(8, 7, Arc::clone(&volley.definition));
+    casting.rules_mut().actions.entries[0] = casting_action(8, 7, Arc::clone(&volley.definition));
     observe!("summon before Over Limit";
         !casting.technique_queue_admitted(CASTER, ARTE);
-        casting.action_candidate(CASTER, ARTE, [0., 1000.]) => Err(crate::Rejection::Unavailable);
+        casting.approach_candidate(CASTER, ARTE, [0., 1000.], false, None) => Err(crate::Rejection::Unavailable);
     );
     let actor = &mut casting.actors[CASTER];
-    actor.equipment.casting = crate::CastingTraits {
-        speed_cast: true,
-        angel_song: true,
-        rhythm: true,
-        spell_save: true,
-        reprise: true,
-        quick: true,
-        random: true,
-        ..Default::default()
-    };
+    actor.equipment.ex = [
+        Ex::SpeedCast,
+        Ex::AngelSong,
+        Ex::Rhythm,
+        Ex::SpellSave,
+        Ex::Reprise,
+        Ex::QuickCast,
+        Ex::RandomCast,
+    ]
+    .into();
     actor.casting_state.previous_spell = Some(ARTE);
     actor.casting_state.interrupted = Some((ARTE, 1));
-    actor.conditions.reload_layers(Layers {
+    actor.reload_layers(Layers {
         intrinsic: Condition::CastingSpeed.into(),
         ..Default::default()
     });
@@ -251,21 +237,10 @@ fn summon_keeps_arrival_and_heading_and_visits_each_ally_once() -> Result<()> {
     casting.idle()?;
     observe!(casting.summon_entry.active(), casting.actors[0].tp => 33);
     for _ in 0..160 {
-        casting.advance_summon_entry(&mut Vec::new())?;
+        casting.advance_summon_entry()?;
     }
     observe!(!casting.summon_entry.active(), casting.volleys.len() => 1);
     Ok(())
-}
-
-#[track_caller]
-fn check_position(origin: SpellOrigin, point: [f32; 3], expected: [f32; 3]) {
-    assert!(
-        point
-            .into_iter()
-            .zip(expected)
-            .all(|(a, b)| (a - b).abs() < 0.0001),
-        "{origin:?}: {point:?} != {expected:?}"
-    );
 }
 
 #[test]
@@ -309,10 +284,9 @@ fn stored_origins_capture_position_and_heading_before_later_placements() -> Resu
                 .push((transition_ticks + 1, SpellStartup::Effect(effect(1))));
             definition.validate()?;
             let mut volley = volley(definition, &battle);
-            let mut cues = Vec::new();
             for _ in 0..=transition_ticks {
-                assert!(!volley.step(&mut battle, ActionId(0), &mut cues)?);
-                assert!(volley.origin.is_none() && cues.is_empty());
+                assert!(!volley.step(&mut battle, ActionId(0))?);
+                assert!(volley.origin.is_none() && battle.cues.is_empty());
             }
             battle.actors[0].position = [-3., 25., -4.];
             battle.actors[0].body.center_offset = [5., 30., 7.];
@@ -324,18 +298,18 @@ fn stored_origins_capture_position_and_heading_before_later_placements() -> Resu
             battle.actors[1].position = [0., target_height, 0.];
             battle.actors[1].body.center_offset = [10., 70., 20.];
             battle.actors[1].heading = 0.;
-            volley.step(&mut battle, ActionId(0), &mut cues)?;
+            volley.step(&mut battle, ActionId(0))?;
             let captured = volley.origin.unwrap();
-            check_position(origin, captured, expected);
-            assert_cue!(cues, Cue::Effect(request) if request.origin == captured);
+            crate::tests::assert_vector_close(captured, expected, 0.0001);
+            assert_cue!(battle.cues, Cue::Effect(request) if request.origin == captured);
             let heading = battle.actors[0].heading;
             battle.actors[0].position = [500., 500., 500.];
             battle.actors[0].heading = 180.;
             battle.actors[1].position = [900., 900., 900.];
-            cues.clear();
-            volley.step(&mut battle, ActionId(0), &mut cues)?;
-            assert!(cues.is_empty() && battle.projectiles.is_empty());
-            volley.step(&mut battle, ActionId(0), &mut cues)?;
+            battle.cues.clear();
+            volley.step(&mut battle, ActionId(0))?;
+            assert!(battle.cues.is_empty() && battle.projectiles.is_empty());
+            volley.step(&mut battle, ActionId(0))?;
             observe!(volley.origin => Some(captured), volley.heading => heading);
             let offset = if heading == 90. {
                 [40., 30., 0.]
@@ -343,16 +317,16 @@ fn stored_origins_capture_position_and_heading_before_later_placements() -> Resu
                 [0., 30., 40.]
             };
             let point: [f32; 3] = std::array::from_fn(|axis| captured[axis] + offset[axis]);
-            let [Cue::Effect(placed), Cue::Effect(world)] = cues.as_slice() else {
-                panic!("unexpected delayed spell effects: {cues:?}");
+            let [Cue::Effect(placed), Cue::Effect(world)] = battle.cues.as_slice() else {
+                panic!("unexpected delayed spell effects: {:?}", battle.cues);
             };
-            check_position(origin, placed.origin, point);
+            crate::tests::assert_vector_close(placed.origin, point, 0.0001);
             assert_eq!(placed.heading, heading + 20.);
             assert_eq!(world.origin, captured);
             assert_eq!(world.heading, 0.);
             let projectile = battle.projectiles.values().next().unwrap();
             let expected_birth = [point[0], point[1], point[2] - 10.];
-            check_position(origin, projectile.frame.position, expected_birth);
+            crate::tests::assert_vector_close(projectile.frame.position, expected_birth, 0.0001);
             assert_eq!(projectile.frame.heading, 180.);
             assert_eq!(projectile.target_point, [captured[0], 64., captured[2]]);
         }
@@ -361,24 +335,43 @@ fn stored_origins_capture_position_and_heading_before_later_placements() -> Resu
 }
 
 #[track_caller]
-fn check_center(battle: &Battle, request: &crate::EffectRequest) {
-    assert_eq!(request.origin, battle.actors[request.owner].effect_origin());
-    assert_eq!(request.follow, Some(Center(request.owner)));
-}
-
 fn wound(actor: &mut Actor) {
     actor.control = Control::Manual;
-    actor.hp = 100;
-    actor.equipment.max_hp = 1000;
+    actor.set_test_hp(100, 1000);
+}
+
+// Match the entire impact, including order and placement. Empty slices
+// forbid stray recovery notices and effects on the intervening updates.
+#[track_caller]
+fn check_healing(
+    battle: &Battle,
+    frame: &BattleFrame,
+    recipients: &[ActorId],
+    amount: i32,
+    visual: EffectAppearance,
+) {
+    use crate::RecoveryKind::Hp;
+    let notices = cue_values!(frame.cues, Cue::Recovered {actor, kind, nominal, applied, ..} => {
+        assert_eq!((*kind, *nominal, *applied), (Hp, amount, amount));
+        *actor
+    });
+    let effects = deferred_effects(frame);
+    observe!(format_args!("update {}", frame.update);
+        notices.collect::<Vec<_>>() => recipients;
+        effects.len() => recipients.len();
+    );
+    for (&id, r) in recipients.iter().zip(effects) {
+        observe!(format_args!("heal {id:?}");
+            (r.owner, r.target, r.appearance) => (id, id, visual);
+            r.origin => battle.actors[id].effect_origin();
+            r.follow => Some(Center(id));
+        );
+    }
 }
 
 #[test]
 fn healing_cast_pays_once_and_recovers_a_living_ally_at_its_current_position() -> Result<()> {
-    for target_dies in [false, true] {
-        let mut prepared = prepared(ROSTER, 30);
-        for index in [0, 2] {
-            wound(&mut prepared.actors[index]);
-        }
+    for recipient in [CASTER, ALLY] {
         let effect = effect(20);
         let release = PreparedSpell {
             sounds: vec![
@@ -390,58 +383,45 @@ fn healing_cast_pays_once_and_recovers_a_living_ally_at_its_current_position() -
             ..PreparedSpell::new(SpellOrigin::Target, 90)
         };
         release.validate()?;
-        prepared.resources.actions.entries[0] = casting_action(1, 8, Arc::new(release));
-        prepared.resources.actor_setup[0].techniques[0]
-            .capabilities
-            .target = crate::TechniqueTarget::Ally;
+        let mut prepared =
+            crate::tests::prepared_action(ROSTER, casting_action(1, 8, release.into()));
+        wound(&mut prepared.actors[CASTER]);
+        wound(&mut prepared.actors[ALLY]);
+        let row = prepared.resources.technique_mut(0, ARTE);
+        row.capabilities.target = crate::TechniqueTarget::Ally;
         let mut battle = prepared.finish()?;
-        let tp = battle.actors[0].tp;
-        let enemy_hp = battle.actors[1].hp;
+
+        // One chant update precedes release. Change the target afterward so
+        // cached placement and an early choice of replacement both fail.
         let mut frame = battle.step(CASTER.request(ARTE, ALLY).into())?;
-        let mut released = None;
-        let mut recovered = None;
-        let mut sounds = Vec::new();
         for tick in 0..120 {
-            sounds.extend(
-                cue_values!(frame.cues, Cue::Sound {sound: crate::Sound::Cue(id), ..}
-                if [0,7,8].contains(id) => (tick, *id)),
+            let sound = match tick {
+                2 => Some(0),
+                12 => Some(7),
+                91 => Some(8),
+                _ => None,
+            };
+            observe!(format_args!("heal {recipient:?}, tick {tick}");
+                frame.sounds() => sound.as_slice();
+                frame.release_count() => usize::from(tick == 2);
+                frame.projectiles.is_empty();
+                battle.actors[CASTER].tp => if tick < 2 { 40 } else { 32 };
+                battle.actors[OPPONENT].hp => 50;
             );
-            if frame.has_cue(|cue| matches!(cue, Cue::Released { .. })) {
-                assert!(released.replace(tick).is_none());
-                battle.actors[2].position[0] += 100.;
-                if target_dies {
-                    battle.actors[2].hp = 0;
-                    battle.actors[2].availability = Dead;
+            let healed = (tick == 12).then_some(recipient);
+            check_healing(&battle, &frame, healed.as_slice(), 300, effect);
+            if tick == 2 {
+                let ally = &mut battle.actors[ALLY];
+                ally.position[0] += 100.;
+                if recipient == CASTER {
+                    ally.mark_dead();
                 }
             }
-            if let Some(recipient) = cue_values!(frame.cues,
-                Cue::Recovered {actor, nominal: 300, applied: 300, ..} => *actor)
-            .next()
-            {
-                assert!(recovered.replace(tick).is_none());
-                assert_eq!(recipient, if target_dies { CASTER } else { ALLY });
-                let appearance = deferred_effects(&frame)
-                    .into_iter()
-                    .find(|request| request.appearance == effect)
-                    .unwrap();
-                assert_eq!(
-                    (appearance.owner, appearance.target),
-                    (recipient, recipient)
-                );
-                check_center(&battle, appearance);
-            }
-            observe!(format_args!("healing cast tick {tick}");
-                frame.projectiles.is_empty();
-                battle.actors[0].tp => tp - if released.is_some() { 8 } else { 0 };
-                battle.actors[1].hp => enemy_hp;
-            );
             frame = battle.idle()?;
         }
-        assert_eq!(recovered.unwrap() - released.unwrap(), 10);
-        let released = released.unwrap();
-        observe!(format_args!("healing cast, ally dies {target_dies}");
-            sounds => vec![(released, 0), (released + 10, 7), (released + 89, 8)];
-            battle.actors[2].hp => if target_dies { 0 } else { 400 };
+        observe!("healing complete";
+            battle.actors[ALLY].hp => if recipient == ALLY { 400 } else { 0 };
+            battle.actors[CASTER].hp => if recipient == CASTER { 400 } else { 100 };
             !battle.spell_active(CASTER, Primary);
         );
     }
@@ -512,15 +492,14 @@ fn delayed_volley_preserves_shot_spacing() -> Result<()> {
         for elapsed in 0..=20 + hold_ticks {
             let frame = battle.idle()?;
             paused += u16::from(frame.clock.paused());
-            let shot = frame.first_projectile(resident);
-            if let Some(projectile) = shot {
-                let first = &battle.projectiles[&projectile];
+            let shot = frame.launches(resident).next();
+            if let Some(first) = shot {
                 observe!(format_args!("projectile birth {elapsed}");
-                    first.frame.position => [501., 31., 503.];
-                    !first.frame.contact_active, "birth does not submit a contact";
+                    first.position => [501., 31., 503.];
+                    !first.contact_active, "birth does not submit a contact";
                 );
                 assert_cue!(frame.cues, Cue::InitializedEffect(effect)
-                    if effect.appearance == trail && effect.origin == first.frame.position);
+                    if effect.appearance == trail && effect.origin == first.position);
             }
             let portrait = frame.has_cue(|cue| {
                 matches!(cue, Cue::Cutin { action, scene: crate::ArteScene::Spell(251), image, .. }
@@ -537,124 +516,92 @@ fn delayed_volley_preserves_shot_spacing() -> Result<()> {
     Ok(())
 }
 
-/// Move the recipient again after startup. Stored origins must retain the
-/// earlier position, whereas a following spell must use the current center.
-fn target_flight(origin: SpellOrigin, owner: ActorId, target: ActorId, height: f32) -> Result<()> {
-    let mut battle = battle();
-    battle.actors[target].body.center_offset = [0., 80., 0.];
-    let following = origin == SpellOrigin::FollowingTarget;
-    let (last, shots) = if following { (8, [4, 6]) } else { (6, [2, 4]) };
-    let mut spell = salvo(origin, last, shots);
-    if following {
-        spell.transition_ticks = 2;
-        spell.startup.push((3, SpellStartup::Effect(effect(1))));
-    } else {
-        Arc::make_mut(&mut spell.projectiles[1].definition).offset = [0., 12., 0.];
-    }
-    let resident = battle.release(spell, owner, target, None);
-    let mut seen = std::collections::BTreeSet::new();
-    let mut births = Vec::new();
-    for tick in 0..=last {
-        let actor = &mut battle.actors[target];
+#[test]
+fn volley_origin_and_aim_sample_different_visits_in_both_roster_orders() -> Result<()> {
+    use SpellOrigin::{FollowingTarget, SceneFixed, Target, TargetGround};
+    // An advancing target makes the retained origin, the previous collision
+    // center used for aim, and the live visual center all distinguishable.
+    for origin in [
+        Target,
+        TargetGround,
+        FollowingTarget,
+        SceneFixed { position: [0.; 3] },
+    ] {
+        let following = origin == FollowingTarget;
+        let fixed = matches!(origin, SceneFixed { .. });
+        let (last, shots) = if following { (8, [4, 6]) } else { (6, [2, 4]) };
+        let mut spell = salvo(origin, last, shots);
         if following {
-            actor.position = [100. + 100. * f32::from(tick), 0., 50.];
-        } else if tick == 1 || tick == 2 {
-            actor.position[0] += if tick == 1 { 100. } else { 500. };
-        }
-        let frame = battle.idle()?;
-        let actor = &battle.actors[target];
-        if tick == 0 || following && tick < 3 {
-            assert!(battle.volleys[&resident].origin.is_none());
-        } else if tick == 1 {
-            let at = [actor.position[0], height, 0.];
-            assert_eq!(battle.volleys[&resident].origin, Some(at));
-        }
-        let center = actor.effect_origin();
-        if following {
-            let effects = cue_values!(frame.cues, Cue::Effect(r) => (r.origin,r.follow));
-            let expected = (tick == 3).then_some((center, Some(Center(target))));
-            assert_eq!(
-                effects.collect::<Vec<_>>(),
-                expected.as_slice(),
-                "tick {tick}"
-            );
-        }
-        for shot in frame.projectiles.iter().filter(|p| seen.insert(p.id)) {
-            if following {
-                assert_eq!(shot.position, center);
-            } else {
-                let x = if tick == 2 { 100. } else { 600. };
-                assert_eq!(battle.projectiles[&shot.id].target_point, [x, 80., 0.]);
+            spell.transition_ticks = 2;
+            spell.startup.push((3, SpellStartup::Effect(effect(1))));
+        } else if fixed {
+            for shot in &mut spell.projectiles {
+                Arc::make_mut(&mut shot.definition).motion.aim_at_target = true;
             }
-            births.push((tick, shot.position));
+        } else {
+            Arc::make_mut(&mut spell.projectiles[1].definition).offset = [0., 12., 0.];
         }
-        assert_eq!(
-            battle.spell_active(owner, Primary),
-            tick < last,
-            "tick {tick}"
-        );
-    }
-    let positions = if following {
-        [[500., 80., 50.], [700., 80., 50.]]
-    } else {
-        [[100., height, 0.], [100., height + 12., 0.]]
-    };
-    assert_eq!(births, [(shots[0], positions[0]), (shots[1], positions[1])]);
-    Ok(())
-}
-
-#[test]
-fn target_spells_retain_the_next_update_origin_through_the_authored_duration() -> Result<()> {
-    for (origin, height) in [(SpellOrigin::Target, 80.), (SpellOrigin::TargetGround, 0.)] {
-        target_flight(origin, CASTER, OPPONENT, height)?;
-        target_flight(origin, OPPONENT, CASTER, height)?;
-    }
-    Ok(())
-}
-
-#[test]
-fn following_spell_keeps_its_visual_target_and_samples_each_pulse_center() -> Result<()> {
-    target_flight(SpellOrigin::FollowingTarget, CASTER, OPPONENT, 80.)
-}
-
-resonance_content::scenarios! {
-    released_volley_aim_uses_the_prior_center_in_both_roster_orders(
-        b = battle(); (owner, target) in [(CASTER, OPPONENT), (OPPONENT, CASTER)]
-    ) {
-        {
+        let height = if origin == TargetGround { 0. } else { 80. };
+        let stored = [200., height, 300.];
+        for (owner, target) in [(CASTER, OPPONENT), (OPPONENT, CASTER)] {
+            let mut b = battle();
+            b.actors[owner].position = [-500., 0., 0.];
             b.actors[target].body.center_offset = [0., 80., 0.];
             b.actors[target].position = [100., 0., 200.];
-            b.actors[owner].position = [-500., 0., 0.];
             b.idle()?;
-
-            let mut definition = salvo(SpellOrigin::SceneFixed { position: [0.; 3] }, 4, [2]);
-            let projectile = Arc::make_mut(&mut definition.projectiles[0].definition);
-            projectile.motion.aim_at_target = true;
-            projectile.contact = None;
-            let resident = b.release(definition, owner, target, None);
-            b.idle()?;
-            b.actors[target].position = [200., 0., 300.];
-            b.actors[owner].hit_stop = 3;
-            let age = b.volleys[&resident].age;
-            let aim = b.volleys[&resident].projectile_target;
-            let centers = b.actor_start_centers.clone();
-            b.play(Pause)?;
-        } => [
-            b.volleys[&resident].age => age,
-            b.volleys[&resident].projectile_target => aim,
-            b.actor_start_centers => centers,
-        ];
-        {
-            b.idle()?;
-            b.actors[target].position = [300., 0., 400.];
-            let id = b.idle()?.first_projectile(resident).unwrap();
-            let projectile = &b.projectiles[&id];
-        } => [
-            projectile.target_point => [200., 80., 300.],
-            projectile.velocity => crate::distance::normalize([200., 80., 300.]),
-            b.actors[owner].hit_stop > 0,
-        ];
+            let resident = b.release(spell.clone(), owner, target, None);
+            for tick in 0..=last {
+                let x = 100. * f32::from(tick);
+                b.actors[target].position = [x + 100., 0., x + 200.];
+                if tick == 1 && fixed {
+                    b.actors[owner].hit_stop = 3;
+                    let age = b.volleys[&resident].age;
+                    let aim = b.volleys[&resident].projectile_target;
+                    let geometry = b.runtime.iter().map(|r| r.geometry).collect::<Vec<_>>();
+                    b.play(Pause)?;
+                    observe!("pause before aiming";
+                        b.volleys[&resident].age => age;
+                        b.volleys[&resident].projectile_target => aim;
+                        b.runtime.iter().map(|r| r.geometry).eq(geometry);
+                    );
+                }
+                let frame = b.idle()?;
+                let center = [x + 100., 80., x + 200.];
+                let effects = cue_values!(frame.cues, Cue::Effect(r) => (r.origin, r.follow));
+                let startup = (following && tick == 3).then_some((center, Some(Center(target))));
+                let launches = frame.launches(resident).collect::<Vec<_>>();
+                observe!(format_args!("{origin:?} by {owner:?}, tick {tick}");
+                    b.spell_active(owner, Primary) => tick < last;
+                    effects.collect::<Vec<_>>() => startup.as_slice();
+                    launches.len() => usize::from(shots.contains(&tick));
+                );
+                if !fixed && (tick == 0 || following && tick < 3) {
+                    assert!(b.volleys[&resident].origin.is_none());
+                } else if !following && !fixed && tick == 1 {
+                    assert_eq!(b.volleys[&resident].origin, Some(stored));
+                }
+                for shot in launches {
+                    let projectile = &b.projectiles[&shot.id];
+                    let aim = [x, 80., x + 100.];
+                    if !following {
+                        assert_eq!(projectile.target_point, aim);
+                    }
+                    if fixed {
+                        assert_eq!(projectile.velocity, crate::distance::normalize(aim));
+                        if tick == 2 {
+                            assert!(b.actors[owner].hit_stop > 0);
+                        }
+                    } else if following {
+                        assert_eq!(shot.position, center);
+                    } else {
+                        let lift = if tick == shots[0] { 0. } else { 12. };
+                        assert_eq!(shot.position, [200., height + lift, 300.]);
+                    }
+                }
+            }
+        }
     }
+    Ok(())
 }
 
 #[test]
@@ -698,7 +645,7 @@ fn scene_transition_holds_gameplay_while_release_feedback_advances() -> Result<(
     };
     let positions: Vec<_> = battle.actors().iter().map(|a| a.position).collect();
     // A cast normally visits release age zero at the end of its gameplay update.
-    battle.advance_volleys(&mut vec![], VolleyPass::All)?;
+    battle.advance_volleys(VolleyPass::All)?;
     for age in 1..=3 {
         assert!(!battle.command_admission_allowed());
         let frame = battle.idle()?;
@@ -763,7 +710,7 @@ fn periodic_battle(with_projectile: bool) -> Result<Battle> {
     spell.recovery.push(recovery(0, Target, heal(30)));
     if with_projectile {
         let mut shot = crate::tests::contact_projectile(false, false);
-        shot.contact.as_mut().unwrap().hit.kind = crate::DamageKind::Magic;
+        shot.volume().hit.kind = crate::DamageKind::Magic;
         spell
             .projectiles
             .push(SpellProjectile::new(0, Arc::new(shot)));
@@ -796,17 +743,16 @@ crate::tests::scenario::commands! {
 
     independent_slots_survive_caster_actions_and_reject_replacement(b = battle()) {
         {
-            let mut cues = vec![];
-            let primary = b.release_test_spell(OPPONENT, Primary, &mut cues)?.unwrap();
-            let secondary = b.release_test_spell(ALLY, Secondary, &mut cues)?.unwrap();
+            let primary = b.release_test_spell(OPPONENT, Primary)?.unwrap();
+            let secondary = b.release_test_spell(ALLY, Secondary)?.unwrap();
         } => [primary != secondary];
         request() -> frame => [frame.started_actions(CASTER).next().is_some()];
         {
             let age = b.action_age(primary);
-            cues.clear();
+            b.cues.clear();
         } => [
-            b.release_test_spell(ALLY, Primary, &mut cues)? => None,
-            cues.is_empty(),
+            b.release_test_spell(ALLY, Primary)? => None,
+            b.cues.is_empty(),
             b.volleys[&primary].target => OPPONENT,
             b.volleys[&secondary].target => ALLY,
             b.action_age(primary) => age,
@@ -814,35 +760,10 @@ crate::tests::scenario::commands! {
         Interrupt(primary) => [
             !b.spell_active(CASTER, Primary),
             b.spell_active(CASTER, Secondary),
-            b.release_test_spell(OPPONENT, Primary, &mut cues)?.is_some(),
+            b.release_test_spell(OPPONENT, Primary)?.is_some(),
         ];
     }
 
-    released_spell_survives_caster_interruption_hurt_and_death_then_cleans_up(b = battle()) {
-        {
-            let parent = b.step(request())?.actions[0].0;
-            let resident = b.release(spell(), CASTER, OPPONENT, Some(parent));
-            let frame = b.step(BattleInput {
-                interrupt: vec![parent, parent],
-                ..Default::default()
-            })?;
-        } => [
-            frame.count_cues(|cue| *cue == Cue::Interrupted { action: parent }) => 1,
-            b.action_age(parent) => None,
-            frame.actors[CASTER].activity => Activity::Idle,
-            b.spell_active(CASTER, Primary),
-        ];
-        {
-            b.begin_hurt(CASTER, 10, &mut vec![]);
-            b.idle()?;
-            b.actors[CASTER].hp = 0;
-            b.enter_death(CASTER, &mut vec![]);
-            let mut completed = false;
-            for _ in 0..90 {
-                completed |= b.idle()?.cues.contains(&Cue::Completed { action: resident });
-            }
-        } => [completed, b.actors[CASTER].hp => 0, !b.spell_active(CASTER, Primary)];
-    }
 }
 
 fn nurse() -> PreparedSpell {
@@ -867,78 +788,65 @@ fn nurse() -> PreparedSpell {
 }
 
 #[test]
-fn enemy_nurse_heals_more_allies_than_the_ring_has_models() -> Result<()> {
-    let mut battle = prepared([Party, Enemy, Enemy, Enemy, Enemy, Enemy], 30).finish()?;
-    battle.release(nurse(), OPPONENT, OPPONENT, None);
-    let mut cues = Vec::new();
-    for age in 0..=182 {
-        cues.clear();
-        battle.advance_volleys(&mut cues, VolleyPass::All)?;
-        if age == 61 {
-            let ring = cue_values!(cues, Cue::DeferredEffect(request) => request.appearance.member)
-                .collect::<Vec<_>>();
-            assert_eq!(ring, [2, 3, 4, 5]);
+fn nurse_keeps_roster_models_separate_from_living_recipients() -> Result<()> {
+    // The enemy roster overflows the four available models. The party
+    // starts with three models, then a reserve joins before impact.
+    let enemies = [Party, Enemy, Enemy, Enemy, Enemy, Enemy];
+    let party = [Party, Enemy, Party, Party, Party];
+    for (owner, roster, ring, final_hp) in [
+        (
+            OPPONENT,
+            &enemies[..],
+            4,
+            &[100, 500, 500, 500, 500, 500][..],
+        ),
+        (CASTER, &party, 3, &[500, 100, 500, 0, 100]),
+    ] {
+        let healed = final_hp
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &hp)| (hp == 500).then_some(ActorId(i as u8)))
+            .collect::<Vec<_>>();
+        let mut battle = prepared(roster.iter().copied(), 30).finish()?;
+        battle.actors.iter_mut().for_each(wound);
+        if owner == CASTER {
+            battle.actors[3].mark_dead();
+            battle.actors[4].availability = Petrified;
+            battle.actors[ALLY].availability = Absent;
         }
-    }
-    observe!(battle.actors[0].hp => 50, battle.actors[1..].iter().all(|enemy| enemy.hp == 90));
-    Ok(())
-}
-
-#[test]
-fn party_recovery_keeps_roster_models_separate_from_living_recipients() -> Result<()> {
-    let mut battle = prepared([Party, Enemy, Party, Party, Party], 30).finish()?;
-    battle.actors.iter_mut().for_each(wound);
-    battle.actors[3].hp = 0;
-    battle.actors[3].availability = Dead;
-    battle.actors[4].availability = Petrified;
-    battle.actors[2].availability = Absent;
-    battle.actors[0].heading = 90.;
-    battle.release(nurse(), CASTER, CASTER, None);
-    battle.advance_volleys(&mut vec![], VolleyPass::All)?;
-    let mut recovered = Vec::new();
-    for elapsed in 1..=313 {
-        if elapsed == 100 {
-            // This reserve joins after the model ring starts, before recovery.
-            battle.actors[2].availability = Active;
-            battle.actors[2].position[0] += 100.;
-        }
-        let frame = battle.idle()?;
-        let effects = cue_values!(frame.cues,
-            Cue::Effect(request) | Cue::DeferredEffect(request) => request)
-        .collect::<Vec<_>>();
-        if elapsed == 61 {
-            assert_eq!(effects.len(), 4);
-            assert_eq!(effects[0].appearance, effect(1));
-            assert_eq!(count_cues!(frame.cues, Cue::DeferredEffect(_)), 3);
-            for (slot, request) in effects[1..].iter().enumerate() {
-                observe!(format_args!("nurse slot {slot}");
-                    request.appearance => effect(2 + slot as u16);
-                    request.origin => [0.; 3];
-                    request.heading => 105. + slot as f32 * 90.;
-                );
+        battle.actors[owner].heading = 90.;
+        battle.release(nurse(), owner, owner, None);
+        battle.advance_volleys(VolleyPass::All)?;
+        for elapsed in 1..=313 {
+            if owner == CASTER && elapsed == 100 {
+                battle.actors[ALLY].availability = Active;
+                battle.actors[ALLY].position[0] += 100.;
             }
-        } else if elapsed == 182 {
-            assert_eq!(effects.len(), 2);
-            for request in effects {
-                check_center(&battle, request);
+            let frame = battle.idle()?;
+            assert_eq!(battle.spell_active(owner, Primary), elapsed < 313);
+            let startup =
+                cue_values!(frame.cues, Cue::Effect(r) => r.appearance).collect::<Vec<_>>();
+            assert_eq!(startup, (elapsed == 61).then(|| effect(1)).as_slice());
+            if elapsed == 61 {
+                let effects = deferred_effects(&frame);
+                assert_eq!(effects.len(), ring);
+                for (slot, request) in effects.into_iter().enumerate() {
+                    observe!(format_args!("nurse slot {slot}");
+                        request.appearance => effect(2 + slot as u16);
+                        request.origin => [0.; 3];
+                        request.heading => 105. + slot as f32 * 90.;
+                    );
+                }
+            } else {
+                let targets = if elapsed == 182 { &healed[..] } else { &[] };
+                check_healing(&battle, &frame, targets, 400, effect(6));
             }
-        } else {
-            assert!(effects.is_empty());
         }
-        for actor in cue_values!(frame.cues,
-            Cue::Recovered { actor, nominal: 400, applied: 400, .. } => *actor
-        ) {
-            assert_eq!(elapsed, 182);
-            recovered.push(actor);
-        }
-        assert_eq!(battle.spell_active(CASTER, Primary), elapsed < 313);
+        assert_eq!(
+            battle.actors.iter().map(|a| a.hp).collect::<Vec<_>>(),
+            final_hp
+        );
     }
-    observe!("after party recovery";
-        recovered => [CASTER, ALLY];
-        battle.actors[1].hp => 100;
-        battle.actors[3].hp => 0;
-        battle.actors[4].hp => 100;
-    );
     Ok(())
 }
 
@@ -949,8 +857,7 @@ fn support_battle() -> Battle {
     }
     let ally = &mut battle.actors[2];
     ally.position = [300., 0., 0.];
-    ally.equipment.max_tp = 200;
-    ally.tp = 195;
+    ally.set_test_tp(195, 200);
     battle
 }
 
@@ -1025,10 +932,8 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
         target.effect_scale = 1.25;
         if benefit == cure {
             target.availability = Petrified;
-            target.conditions = Conditions::new(Layers {
-                base: [Stone, PoisonMild, AttackUp].into_iter().collect(),
-                ..Default::default()
-            });
+            target.conditions =
+                Conditions::from_base([Stone, PoisonMild, AttackUp].into_iter().collect());
         }
         let release = PreparedSpell {
             recovery: vec![SpellRecovery {

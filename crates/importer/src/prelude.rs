@@ -3,21 +3,19 @@
 #[cfg(test)]
 pub(crate) use crate::battle_fixtures::native_row;
 pub(crate) use crate::{
-    Language, authoring,
-    authoring::read_json,
-    dol,
+    Language, authoring, dol,
     le::{self, float, half, signed, word},
-    native::{native, terminated},
-    output::{self, Stage},
+    native::{columns, native, terminated},
+    output::{self, ReadAssets, Stage},
     package::Package,
     pe,
     pe::{Image as PeImage, instruction},
-    source::{Source, extension},
+    source::{Import, Source, extension},
     text::{Menu, captions},
 };
-pub(crate) use anyhow::{Context, Result, bail, ensure};
-pub(crate) use resonance_content::requirements;
+pub(crate) use anyhow::{Context, Result, bail};
 pub(crate) use resonance_content::resources::{NativeBindings, Resource};
+pub(crate) use resonance_content::{Required, field_audio::document::Bindings as AudioBindings};
 #[cfg(test)]
 pub(crate) use resonance_content::{observe, scenarios};
 pub(crate) use std::{
@@ -35,6 +33,16 @@ pub(crate) fn read_array<T: Copy + Default, const N: usize>(
         *value = read(i)?;
     }
     Ok(values)
+}
+
+/// A trailing partial row is invalid unless the format explicitly allows padding.
+pub(crate) fn aligned<'a, const N: usize>(
+    data: &'a [u8],
+    invalid: &'static str,
+) -> Result<&'a [[u8; N]]> {
+    let (rows, tail) = data.as_chunks();
+    tail.is_empty().require(invalid)?;
+    Ok(rows)
 }
 
 /// Convert a native sequence in-order, stopping at the first unreadable record.
@@ -55,6 +63,23 @@ pub(crate) fn read_rows<I: IntoIterator, T>(
     read: impl FnMut(I::Item) -> Result<T>,
 ) -> Result<Vec<T>> {
     read_table(rows, read)
+}
+
+/// Different references can name the same native resource. Decode and
+/// publish on the first successful visit, retaining the original slot.
+pub(crate) fn intern<K: Ord, T>(
+    cache: &mut BTreeMap<K, T>,
+    key: K,
+    read: impl FnOnce(&K) -> Result<T>,
+) -> Result<&T> {
+    use std::collections::btree_map::Entry;
+    Ok(match cache.entry(key) {
+        Entry::Occupied(slot) => slot.into_mut(),
+        Entry::Vacant(slot) => {
+            let item = read(slot.key())?;
+            slot.insert(item)
+        }
+    })
 }
 
 /// The source may contain duplicate IDs even when the target document cannot.
@@ -81,3 +106,19 @@ macro_rules! lookup {
     };
 }
 pub(crate) use lookup;
+
+/// Media jobs are expensive and independent. Claim one input per worker,
+/// honoring both the memory bound of this pass and the thread quota.
+pub(crate) fn parallel<T: Send, R: Send>(
+    jobs: impl ExactSizeIterator<Item = T>,
+    limit: usize,
+    work: impl Fn(T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    let count = jobs.len();
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(limit)
+        .min(count);
+    eprintln!("  Using {workers} worker threads for {count} jobs");
+    resonance_content::library::ordered(jobs, (2, workers, 1), "media worker panicked", work)
+}

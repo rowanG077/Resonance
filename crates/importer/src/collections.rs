@@ -2,9 +2,9 @@
 //! Full and focused imports use the same path for each generated document.
 use crate::media;
 use crate::prelude::*;
-use resonance_content::library;
+use resonance_content::{library, localization};
 use serde_json::{Map, Value};
-use std::fs;
+use std::{fs, path::PathBuf};
 
 pub(crate) fn destination(path: &str) -> Option<String> {
     if !path.ends_with(".jsonc") {
@@ -48,68 +48,180 @@ pub(crate) fn read(root: &Path, file: &str) -> Result<Map<String, Value>> {
     library::decode(&fs::read(path)?).with_context(|| format!("read {file}"))
 }
 
-pub(crate) fn member(root: &Path, path: &str) -> Result<Option<Value>> {
-    let Some(file) = destination(path) else {
+/// Collection rows have already passed the JSONC reader and duplicate-key checks.
+pub(crate) enum Document {
+    File(Vec<u8>),
+    Member(Value),
+}
+
+pub(crate) fn select(
+    root: &Path,
+    members: Option<&library::BaseMembers>,
+    path: &str,
+) -> Result<Option<Document>> {
+    library::validate_path(path)?;
+    let file = output::checked(&root.join(path))?;
+    if file.try_exists()? {
+        return Ok(Some(Document::File(fs::read(file)?)));
+    }
+    let owner = match members {
+        Some(index) => index.supplier(path).map(str::to_owned),
+        None => destination(path),
+    };
+    let Some(owner) = owner else {
         return Ok(None);
     };
-    Ok(read(root, &file)?.remove(path))
+    Ok(read(root, &owner)?.remove(path).map(Document::Member))
 }
 
 #[derive(Default)]
-struct Changes {
-    writes: Vec<String>,
-    removals: Vec<String>,
+pub(crate) struct Changes<T> {
+    pub writes: Vec<T>,
+    pub removals: Vec<T>,
 }
 
-/// Merge only changed documents when a development cook updates part of a bank.
-pub(crate) fn group(
-    stage: &Path,
-    previous: Option<&Path>,
-    removed: Vec<String>,
-) -> Result<Vec<String>> {
-    let files = stage.files()?;
-    let mut groups = BTreeMap::<String, Changes>::new();
-    let mut retired = Vec::new();
-    for path in removed {
-        library::validate_path(&path)?;
-        if let Some(file) = destination(&path) {
-            groups.entry(file).or_default().removals.push(path);
-        } else {
-            retired.push(path);
+type Installed<'a> = (&'a Path, &'a library::BaseMembers);
+
+/// The installed layout is authoritative for existing documents. An author
+/// may have unpacked one entry or combined several families in a collection.
+fn owner(previous: Option<Installed<'_>>, path: &str) -> Result<Option<String>> {
+    if path.ends_with(".jsonc")
+        && !path.ends_with(media::SUFFIX)
+        && let Some((root, members)) = previous
+    {
+        if let Some(file) = members.supplier(path) {
+            return Ok(Some(file.to_owned()));
+        }
+        if root.join(path).try_exists()? {
+            return Ok(None);
         }
     }
-    for file in files
+    Ok(destination(path))
+}
+
+fn stale_translations(
+    root: &Path,
+    files: &BTreeSet<String>,
+    removed: &[String],
+) -> Result<Vec<String>> {
+    let mut stale = Vec::new();
+    for owner in files.iter().chain(removed) {
+        if owner.starts_with("localization/")
+            || owner.starts_with("_packed/")
+            || owner.ends_with(media::SUFFIX)
+        {
+            continue;
+        }
+        let messages = owner
+            .strip_suffix(".sym")
+            .map(|stem| format!("{stem}.messages"));
+        for language in Language::ALL {
+            let name = localization::path(language, messages.as_deref().unwrap_or(owner));
+            if !files.contains(&name)
+                && (name.ends_with(".jsonc") || root.join(&name).try_exists()?)
+            {
+                library::validate_path(&name)?;
+                stale.push(name);
+            }
+        }
+    }
+    Ok(stale)
+}
+
+/// Replace bank members wherever the admitted library found them, including
+/// loose overrides. Other members keep their own bytes and selectors.
+fn replace_banks(
+    stage: &Path,
+    (root, members): Installed<'_>,
+    files: &mut BTreeSet<String>,
+    removed: &[String],
+    groups: &mut BTreeMap<String, Changes<String>>,
+    batch: &mut Changes<PathBuf>,
+) -> Result<()> {
+    let banks = files
         .iter()
-        .filter(|file| file.extension().is_some_and(|ext| ext == "jsonc"))
-    {
-        let path = output::asset_path(file)?;
-        if let Some(file) = destination(&path) {
+        .chain(removed)
+        .filter_map(|path| path.strip_suffix(media::SUFFIX))
+        .collect::<BTreeSet<_>>();
+    let mut shared = BTreeSet::new();
+    for (name, binding) in members.bindings() {
+        let (bank, _) = name.split_once('#').context("missing media bank")?;
+        if banks.contains(bank) {
+            let file = members.supplier(name).context("missing media supplier")?;
+            if file.ends_with(library::COLLECTION_SUFFIX) {
+                groups
+                    .entry(file.to_owned())
+                    .or_default()
+                    .removals
+                    .push(name.to_owned());
+            } else {
+                batch.removals.push(file.into());
+            }
+        } else if files.contains(binding.source.as_str()) {
+            shared.insert(binding.source.as_str());
+        }
+    }
+    if !shared.is_empty() {
+        let banks = banks.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        media::isolate(stage, root, files, banks, shared)?;
+    }
+    Ok(())
+}
+
+/// Scan once. Plan changes in logical names, then pack the affected physical
+/// files into the same transaction used for validation and rollback.
+pub(crate) fn group(
+    stage: &Path,
+    previous: Option<Installed<'_>>,
+    mut removed: Vec<String>,
+) -> Result<Changes<PathBuf>> {
+    let mut files = stage.files()?;
+    for path in &removed {
+        library::validate_path(path)?;
+    }
+    let mut groups = BTreeMap::<String, Changes<String>>::new();
+    let mut batch = Changes::default();
+    if let Some(installed) = previous {
+        removed.extend(stale_translations(installed.0, &files, &removed)?);
+        replace_banks(
+            stage,
+            installed,
+            &mut files,
+            &removed,
+            &mut groups,
+            &mut batch,
+        )?;
+    }
+    for path in removed {
+        // Bank filenames are a staging convention. The actual members
+        // were located by replace_banks.
+        if path.ends_with(media::SUFFIX) {
+            continue;
+        }
+        if let Some(file) = owner(previous, &path)? {
+            groups.entry(file).or_default().removals.push(path);
+        } else {
+            batch.removals.push(path.into());
+        }
+    }
+    for path in files {
+        if let Some(file) = owner(previous, &path)? {
             groups.entry(file).or_default().writes.push(path);
+        } else {
+            batch.writes.push(path.into());
         }
     }
     for (file, changes) in groups {
         let mut rows = match previous {
-            Some(root) => read(root, &file)?,
+            Some((root, _)) => read(root, &file)?,
             None => Map::new(),
         };
-        // A focused cook replaces each staged bank in full. Retire renamed
-        // and deleted members while preserving unrelated banks and documents.
-        if previous.is_some() {
-            let banks = changes
-                .writes
-                .iter()
-                .chain(&changes.removals)
-                .filter_map(|path| path.strip_suffix(media::SUFFIX))
-                .collect::<BTreeSet<_>>();
-            if !banks.is_empty() {
-                rows.retain(|name, _| {
-                    name.split_once('#')
-                        .is_none_or(|(bank, _)| !banks.contains(bank))
-                });
-            }
-        }
+        let before = rows.len();
         for path in changes.removals {
             rows.remove(&path);
+        }
+        if before == rows.len() && changes.writes.is_empty() {
+            continue;
         }
         for path in changes.writes {
             let input = stage.join(&path);
@@ -128,14 +240,16 @@ pub(crate) fn group(
                 fs::remove_dir(parent)?;
             }
         }
+        library::validate_path(&file)?;
         if rows.is_empty() {
-            retired.push(file);
+            batch.removals.push(file.into());
         } else {
             stage.save_bytes(
-                file,
+                &file,
                 &resonance_formats::json::to_vec(&Value::Object(rows))?,
             )?;
+            batch.writes.push(file.into());
         }
     }
-    Ok(retired)
+    Ok(batch)
 }

@@ -1,5 +1,5 @@
 //! Resident support spells share recipient selection and the released spell clock.
-use super::{ActionResources, EffectResource};
+use super::EffectBanks;
 use anyhow::{Context, Result};
 use resonance_battle::{
     PreparedSpell, RecoveryBenefit, SpellEffect, SpellEffectPlacement, SpellOrigin, SpellPolicy,
@@ -14,9 +14,9 @@ pub fn prepare(
     rule: &SupportSpell,
     arte: &resonance_content::arte::Definition,
     tints: Option<&Tints>,
-    bank: &EffectResource,
-    common: &EffectResource,
-    resources: &mut ActionResources,
+    bank: resonance_battle::ResourceId,
+    common: resonance_battle::ResourceId,
+    resources: &mut EffectBanks,
 ) -> Result<PreparedSpell> {
     let effect = resources.recipient_effect(rule.effect, bank, common, None)?;
     // Immediate pulses select the recipient directly and need no retained point.
@@ -93,9 +93,9 @@ fn changing_a_benefit_keeps_its_effect_and_aim() -> Result<()> {
             &spell,
             &arte,
             None,
-            &EffectResource::empty(1),
-            &EffectResource::empty(2),
-            &mut ActionResources::default(),
+            resonance_battle::ResourceId(1),
+            resonance_battle::ResourceId(2),
+            &mut EffectBanks::mock([1, 2]),
         )?;
         assert_eq!(prepared.recovery.len(), 1);
         let pulse = &prepared.recovery[0];

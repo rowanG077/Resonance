@@ -1,6 +1,7 @@
 //! Fields select shared models and animation banks. Only bindings
 //! whose meaning belongs to one field are stored in that field's actor document.
 use super::*;
+use crate::Required;
 use crate::SceneClip;
 
 /// Script joint identifiers map to editable GLB node names once for the library.
@@ -95,18 +96,18 @@ impl ActorAssets {
     /// Warm a single default body or prepare one row of a field roster.
     /// Both paths capture the current files and admit the same geometry.
     pub(super) fn prepare(
-        catalogue: &crate::resources::Catalogue<Model>,
         key: &ModelKey,
         hidden: Option<&[String]>,
         read: &mut impl crate::media::Reader,
         common: Option<&Common>,
     ) -> Result<Self> {
         read.read(&key.entry_path())?;
-        let (handle, model) = catalogue.lookup(key)?;
+        let namespace = read.metadata()?;
+        let (handle, model) = namespace.catalogue::<Model>()?.lookup(key)?;
         let mut model = model.clone();
         let resource = u32::try_from(handle)?;
         for part in &mut model.parts {
-            Common::prepare_geometry(part, read.read(&part.mesh)?, common)
+            Common::prepare_geometry(part, read.read(&part.mesh)?, common, None)
                 .with_context(|| part.mesh.clone())?;
         }
         model.validate().with_context(|| key.to_string())?;
@@ -131,10 +132,10 @@ impl ActorAssets {
 impl Actors {
     pub(super) fn assemble(
         &self,
-        namespace: &crate::library::Library,
-        read: &mut impl crate::media::Reader,
+        read: &mut impl Reader,
         common: Option<&Common>,
-    ) -> Result<(Vec<ActorAssets>, BTreeMap<u32, u32>)> {
+    ) -> Result<(Vec<Arc<ActorAssets>>, BTreeMap<u32, u32>)> {
+        let namespace = read.metadata()?;
         if self
             .models
             .iter()
@@ -142,14 +143,13 @@ impl Actors {
         {
             read.read(MODEL_GROUPS)?;
         }
-        let (models, routes) = self.expand_models(namespace)?;
-        let catalogue = namespace.catalogue::<Model>()?;
+        let (models, routes) = self.expand_models(&namespace)?;
         let mut actors = Vec::with_capacity(models.len());
         let mut selected = BTreeMap::new();
         for (key, hidden) in models {
-            let actor = ActorAssets::prepare(catalogue, key, hidden, read, common)?;
+            let actor = ActorAssets::prepare(key, hidden, read, common)?;
             selected.insert(key, actor.resource);
-            actors.push(actor);
+            actors.push(Arc::new(actor));
         }
         let mut bindings = BTreeMap::new();
         if let Some(global) = namespace.optional_document::<ModelMappings>(MODELS)? {
@@ -162,23 +162,17 @@ impl Actors {
         }
         // Each override belongs to a row admitted to this roster.
         bindings.extend(routes.into_iter().map(|(id, key)| (id, selected[&key])));
-        Self::bind_animations(
-            &self.animations,
-            &self.local_animations,
-            &mut actors,
-            namespace,
-            read,
-        )?;
+        Self::bind_animations(&self.animations, &self.local_animations, &mut actors, read)?;
         Ok((actors, bindings))
     }
 
     pub(super) fn bind_animations(
         animations: &BTreeSet<String>,
         local_animations: &BTreeMap<u32, Vec<AnimationBinding>>,
-        actors: &mut [ActorAssets],
-        namespace: &crate::library::Library,
-        read: &mut impl crate::media::Reader,
+        actors: &mut [Arc<ActorAssets>],
+        read: &mut impl Reader,
     ) -> Result<()> {
+        let namespace = read.metadata()?;
         let models = namespace.catalogue::<Model>()?;
         let indices = actors
             .iter()
@@ -209,10 +203,10 @@ impl Actors {
                 let &(resource, bank) = by_name
                     .get(name)
                     .with_context(|| format!("unknown animation bank {name}"))?;
-                ensure!(
-                    banks.insert(resource, &bank.bindings).is_none(),
-                    "animation bank {resource} selected twice"
-                );
+                banks
+                    .insert(resource, &bank.bindings)
+                    .is_none()
+                    .require_with(|| format!("animation bank {resource} selected twice"))?;
                 definitions.fallback(resource, models, actors)?;
             }
         }
@@ -233,28 +227,23 @@ impl Actors {
                 for name in &binding.actors {
                     let actor = u32::try_from(models.resolve(name)?)?;
                     for part in &binding.parts {
-                        ensure!(
-                            targets.insert((actor, *part, binding.resource_slot)),
-                            "duplicate animation target in bank {resource}: actor {actor}, part {part}, slot {}",
-                            binding.resource_slot
-                        );
+                        targets.insert((actor, *part, binding.resource_slot)).require_with(|| format!("duplicate animation target in bank {resource}: actor {actor}, part {part}, slot {}", binding.resource_slot))?;
                         // A shared bank can also serve characters absent from this field.
                         let Some(&index) = indices.get(&actor) else {
                             continue;
                         };
-                        ensure!(
-                            usize::from(*part) < actors[index].parts.len(),
-                            "actor {actor} animation references missing part {part}"
-                        );
+                        (usize::from(*part) < actors[index].parts.len()).require_with(|| {
+                            format!("actor {actor} animation references missing part {part}")
+                        })?;
                         let clip = SceneClip {
                             motion: binding.motion.clone(),
                             joints: joints.clone(),
                             resource_slot: binding.resource_slot,
-                            duration_seconds: 0.,
                             animation_resource: Some(resource),
                             pose_chains: binding.pose_chains.clone(),
+                            ..Default::default()
                         };
-                        actors[index].parts[usize::from(*part)]
+                        Arc::make_mut(&mut actors[index]).parts[usize::from(*part)]
                             .assign_clip(clip, |slot| !targets.contains(&(actor, *part, slot)));
                     }
                 }
@@ -269,6 +258,23 @@ mod installed_tests {
     use super::*;
     use crate::library::{Library, tests::installed_root};
 
+    struct Counted<'a>(
+        &'a mut Snapshot<'static>,
+        &'a mut BTreeMap<crate::media::StorageKey, usize>,
+    );
+    impl Reader for Counted<'_> {
+        fn read(&mut self, path: &str) -> Result<Arc<[u8]>> {
+            *self.1.entry(self.0.resolve(path)?.source).or_default() += 1;
+            self.0.read(path, JSON_LIMIT)
+        }
+        fn resolve(&mut self, name: &str) -> Result<crate::media::Binding> {
+            self.0.resolve(name)
+        }
+        fn admissions(&self) -> Option<&Library> {
+            Some(self.0.library())
+        }
+    }
+
     crate::scenarios! {
         setup { let library = Library::open(&installed_root()?, &[])?; }
 
@@ -280,25 +286,14 @@ mod installed_tests {
                 let key = library.native_key::<Definition>(id)?;
                 let path = key.entry_path();
                 let definition = snapshot.capture_resource(&key)?;
-                let mut reads = BTreeMap::<_, usize>::new();
-                let mut names = library.snapshot();
-                let field = definition.assemble(
-                    &key,
-                    &library,
-                    crate::media::reader(
-                        |path| {
-                            *reads.entry(snapshot.resolve(path)?.source).or_default() += 1;
-                            snapshot.read(path, 64 * 1024 * 1024)
-                        },
-                        |name| names.resolve(name),
-                    ),
-                )?;
+                let mut reads = BTreeMap::new();
+                let field = definition.assemble(&key, Counted(&mut snapshot, &mut reads))?;
                 let mut motions = BTreeMap::new();
                 let mut bindings = 0;
                 let mut motion_files = BTreeSet::new();
                 for part in field.all_parts() {
-                    for index in 0..part.clips.len() {
-                        let (input, _) = part.retained_motion(index).context("missing motion")?;
+                    for clip in &part.clips {
+                        let input = clip.prepared.as_ref().and_then(|curve| curve.input.as_ref()).context("missing motion")?;
                         let file = &input.reference.source;
                         motion_files.insert(file);
                         assert_eq!(reads[file], 1, "read each shared file once per field");
@@ -324,13 +319,13 @@ mod installed_tests {
             for (_, key) in mappings.iter() {
                 let path = key.entry_path();
                 let definition: Definition = snapshot.json(&path, 1024 * 1024)?;
-                let field = definition.assemble_documents(key, &library, &mut snapshot, None)?;
+                let field = definition.assemble_documents(key, &mut snapshot, None)?;
                 for part in field.all_parts() {
                     part.validate(|_| true)?;
                 }
                 count += 1;
             }
-            ensure!(count == 509, "expected all 509 Steam fields, read {count}");
+            (count == 509).require_with(|| format!("expected all 509 Steam fields, read {count}"))?;
             println!(
                 "All {count} fields assemble current models, collisions, visibility and animation bindings."
             );

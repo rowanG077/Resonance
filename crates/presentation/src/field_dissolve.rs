@@ -1,7 +1,6 @@
 //! Blend a captured scene into the live image for dissolves and motion trails.
 use crate::renderer::fullscreen::{self, layout};
 use bevy::{
-    core_pipeline::FullscreenShader,
     prelude::*,
     render::{
         RenderApp, RenderStartup,
@@ -183,8 +182,6 @@ fn field_keeps_history(world: &resonance_events::GameWorld) -> bool {
 }
 
 pub(super) fn install(app: &mut App) {
-    bevy::asset::embedded_asset!(app, "field_dissolve.wesl");
-    bevy::asset::embedded_asset!(app, "field_flashback.wesl");
     app.add_systems(PostUpdate, sync);
     app.sub_app_mut(RenderApp)
         .init_resource::<SceneHistory>()
@@ -299,8 +296,7 @@ impl Pipeline {
 fn prepare(
     mut commands: Commands,
     device: Res<RenderDevice>,
-    server: Res<AssetServer>,
-    fullscreen: Res<FullscreenShader>,
+    shaders: Res<crate::FrameShaders>,
     cache: Res<PipelineCache>,
 ) {
     let image = || texture_2d(TextureSampleType::Float { filterable: true });
@@ -312,7 +308,6 @@ fn prepare(
         uniform_buffer::<Vec4>(true)
     );
     let mask_layout = layout!("resonance/flashback", image(), image(), linear());
-    let shader = server.load("embedded://resonance_presentation/field_dissolve.wesl");
     let queue = |layout: &BindGroupLayoutDescriptor,
                  fragment: Handle<Shader>,
                  entry: &'static str,
@@ -320,7 +315,7 @@ fn prepare(
         cache.queue_render_pipeline(RenderPipelineDescriptor {
             label: Some(entry.into()),
             layout: vec![layout.clone()],
-            vertex: fullscreen.to_vertex_state(),
+            vertex: shaders.fullscreen_vertex(),
             fragment: Some(FragmentState {
                 shader: fragment,
                 entry_point: Some(entry.into()),
@@ -336,20 +331,20 @@ fn prepare(
     };
     let dissolve = queue(
         &layout,
-        shader.clone(),
+        shaders.dissolve.clone(),
         "dissolve",
         BlendState::ALPHA_BLENDING,
     );
     let flashback = queue(
         &mask_layout,
-        server.load("embedded://resonance_presentation/field_flashback.wesl"),
+        shaders.flashback.clone(),
         "flashback",
         BlendState::REPLACE,
     );
     // The next trail sample reads the blended alpha as well as the color.
     let battle_trail = queue(
         &layout,
-        shader,
+        shaders.dissolve.clone(),
         "battle_trail",
         BlendState {
             alpha: BlendState::ALPHA_BLENDING.color,

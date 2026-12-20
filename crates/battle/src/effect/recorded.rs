@@ -1,7 +1,5 @@
 use super::*;
 use resonance_content::battle_effect::ParticleBirth;
-use resonance_content::requirements;
-use std::collections::BTreeSet;
 
 /// Observed random inputs and allocation identity for one authored emission.
 #[derive(Clone)]
@@ -53,9 +51,8 @@ impl Births {
             })
             .context("extra recorded effect birth")?;
         let input = self.pending.swap_remove(index);
-        requirements!("recorded effect birth identity or authored distribution differs" =>
-            input.first_draw == first_draw, &input.birth == birth
-        );
+        (input.first_draw == first_draw && &input.birth == birth)
+            .require("recorded effect birth identity or authored distribution differs")?;
         Ok(Some(input))
     }
 }
@@ -65,10 +62,10 @@ impl Effects {
         &mut self,
         scopes: &[(ActorId, EffectAppearance, u8)],
     ) -> Result<()> {
-        ensure!(
-            self.recorded_births.scopes.is_empty(),
-            "effect inputs already installed"
-        );
+        self.recorded_births
+            .scopes
+            .is_empty()
+            .require("effect inputs already installed")?;
         for &(owner, appearance, particle) in scopes {
             self.program(appearance)
                 .context("recorded effect program is not prepared")?;
@@ -82,23 +79,24 @@ impl Effects {
     pub fn fixture_birth_inputs(&mut self, inputs: Vec<FixtureEffectBirth>) -> Result<()> {
         self.finish_fixture_birth_inputs()?;
         for input in &inputs {
-            requirements!("invalid recorded effect samples" =>
-                input.model_ordinal.is_none_or(|ordinal| ordinal > 0),
-                input.heading.is_none_or(f32::is_finite),
-                input.samples.len() == input.birth.random_draws as usize,
-                input.samples.iter().all(|value| value.is_finite() && (0. ..1.).contains(value))
-            );
+            (input.model_ordinal.is_none_or(|ordinal| ordinal > 0)
+                && input.heading.is_none_or(f32::is_finite)
+                && input.samples.len() == input.birth.random_draws as usize
+                && input
+                    .samples
+                    .iter()
+                    .all(|value| value.is_finite() && (0. ..1.).contains(value)))
+            .require("invalid recorded effect samples")?;
         }
         self.recorded_births.pending = inputs;
         Ok(())
     }
 
     pub fn finish_fixture_birth_inputs(&self) -> Result<()> {
-        ensure!(
-            self.recorded_births.pending.is_empty(),
-            "unconsumed recorded effect births"
-        );
-        Ok(())
+        self.recorded_births
+            .pending
+            .is_empty()
+            .require("unconsumed recorded effect births")
     }
 
     pub fn fixture_model_ordinal(&self, particle: ParticleId) -> Option<usize> {

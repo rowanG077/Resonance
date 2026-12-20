@@ -1,11 +1,10 @@
 use super::*;
 use crate::audio::fixtures::TestPcm;
-use crate::test_support::{Install, TestApp, observe, scenarios};
+use crate::test_support::prelude::*;
 use crate::{
     loading::Resident,
     new_game::{self, Session},
 };
-use resonance_content::library::Library;
 use resonance_events::input::{Button, Buttons};
 use resonance_game::field::FieldInput;
 
@@ -33,27 +32,27 @@ impl Control {
 fn live_player(
     app: &mut App,
     mut session: Session,
-    source: FieldSource,
     control: Control,
     resident: Resident,
 ) -> Entity {
     session.select_audio(control.assets.clone());
     session.audio = None;
+    resident.files.install(session.files());
     resident.active.store(true, Ordering::Release);
-    app.init_resource::<bevy::asset::Assets<FieldSource>>()
-        .add_message::<AppExit>()
+    app.add_message::<AppExit>()
         .insert_resource(resident)
-        .insert_resource(crate::diagnostics::Diagnostics(control.diagnostics.clone()))
+        .insert_resource(crate::diagnostics::Diagnostics(
+            control.assets.diagnostics.clone(),
+        ))
         .insert_resource(session)
         .insert_resource(control);
-    let handle = app.add_asset(source);
-    app.spawn_node(AudioPlayer(handle))
+    app.spawn_node(AudioPlayer::<FieldSource>::attached())
 }
 
 fn player_frames(world: &mut World) -> Result<Frames> {
-    let mut players = world.query::<&AudioPlayer<FieldSource>>();
-    let player = players.single(world)?;
-    Ok(world.asset(&player.0).decoder())
+    let mut players = world.query::<&mut AudioPlayer<FieldSource>>();
+    let mut player = players.single_mut(world)?;
+    Ok(player.source.take().unwrap().decoder())
 }
 
 resonance_content::scenarios! {
@@ -67,8 +66,9 @@ resonance_content::scenarios! {
         })?;
         scene.advance_until(resonance_game::field::FieldSession::player_has_control)?;
         scene.ticks(1800, Default::default())?;
-        ensure!(scene.player_has_control(), "sewer idle scene lost control");
-        let background = scene.namespace()?.native_key(318)?;
+        scene.player_has_control().require("sewer idle scene lost control")?;
+        // The idle task plays this actor cue followed by the unbound sentinel.
+        let background = scene.namespace()?.native_key(10258)?;
         let cues = scene
             .audio
             .commands
@@ -80,7 +80,7 @@ resonance_content::scenarios! {
                 )
             })
             .count();
-        ensure!(cues >= 2, "sewer background audio did not repeat: {cues}");
+        (cues >= 2).require_with(|| format!("sewer background audio did not repeat: {cues}"))?;
     }
 
     #[ignore = "requires named RESONANCE_TEST_ASSETS; plays recorded world music and native vehicle cues without a device"]
@@ -90,10 +90,7 @@ resonance_content::scenarios! {
         for id in [2, 3, 4, 5] {
             let (mut frames, control) = test_session(bank.clone());
             control.send(play(id))?;
-            ensure!(
-                frames.peak(RATE as usize * 2)? > 0.001,
-                "silent world music {id}"
-            );
+            (frames.peak(RATE as usize * 2)? > 0.001).require_with(|| format!("silent world music {id}"))?;
         }
         for id in [24, 25] {
             let (mut frames, control) = test_session(bank.clone());
@@ -104,10 +101,7 @@ resonance_content::scenarios! {
                 slot: 15,
             })?;
             frames.peak(RATE as usize * 7)?;
-            ensure!(
-                frames.peak(RATE as usize)? > 0.001,
-                "silent world vehicle {id}"
-            );
+            (frames.peak(RATE as usize)? > 0.001).require_with(|| format!("silent world vehicle {id}"))?;
             assert_eq!(
                 frames
                     .sounds
@@ -120,19 +114,12 @@ resonance_content::scenarios! {
             frames.frame()?;
             assert!(frames.sounds.iter().all(|sound| sound.slot != Some(15)));
             assert!(frames.sounds.iter().all(|sound| sound.repeat.is_none()));
-            // Both engine loops have a fade longer than a mixer block.
-            frames.advance(RATE as usize / 20)?;
-            ensure!(
-                !frames.sounds.is_empty(),
-                "vehicle sound {id} lost its fade"
-            );
-            for _ in 0..RATE * 2 {
-                if frames.sounds.is_empty() {
-                    break;
-                }
-                frames.frame()?;
-            }
-            ensure!(frames.sounds.is_empty(), "vehicle sound {id} kept playing");
+            // Both recorded loops use the five-millisecond wave release.
+            // The stop frame above consumed its first sample.
+            frames.advance((5 * RATE as usize).div_ceil(1000) - 1)?;
+            (!frames.sounds.is_empty()).require_with(|| format!("vehicle sound {id} lost its fade"))?;
+            frames.frame()?;
+            frames.sounds.is_empty().require_with(|| format!("vehicle sound {id} kept playing"))?;
         }
     }
 }
@@ -215,7 +202,7 @@ scenarios! {
     }
 
     rejected_field_handoff_can_retry_the_same_prepared_bank(
-        (source, control) = Arc::new(synthetic_assets()).session()
+        @owned (source, mut control) = Arc::new(synthetic_assets()).session()
     ) {
         {
             control.fill_queue();
@@ -240,7 +227,7 @@ pub(super) fn handoff_session() -> Result<Session> {
     let package = PACKAGE
         .as_ref()
         .map_err(|error| anyhow::anyhow!("{error:#}"))?;
-    Session::load_prepared(package.clone(), None, None)
+    package.clone().fresh(None, None)
 }
 
 fn pending_commands(world: &World) -> &[AudioCommand] {
@@ -276,39 +263,6 @@ fn assert_deferred(result: Result<bool>, paranoid: bool) -> Result<()> {
     Ok(())
 }
 
-/// A live mixer has one queue slot left. The settings case spends it on a
-/// control, while the script case admits the first of three commands.
-fn congested_handoff(paranoid: bool, settings: bool) -> Result<(World, FieldSource)> {
-    let mut session = if settings {
-        muted_mono_session(None)?
-    } else {
-        handoff_session()?
-    };
-    let mut assets = voice_assets(Diagnostics::new(paranoid), 64);
-    if settings {
-        assets.voice_gains = std::array::from_fn(|level| level as f32 / 127.);
-    }
-    let (source, control) = Arc::new(assets).session();
-    control.leave_one_slot()?;
-    session.select_audio(control.assets.clone());
-    session.audio = None;
-    let (voice, completion) = tracked_voice(7);
-    session.events.world.audio_commands = if settings {
-        vec![voice]
-    } else {
-        vec![
-            AudioCommand::StopSound(1),
-            voice,
-            AudioCommand::StopSound(2),
-        ]
-    };
-    let mut world = handoff_world(session, control);
-    world.init_resource::<Trace>();
-    assert_deferred(prepare_handoff(&mut world), paranoid)?;
-    assert!(!completion.load(Ordering::Acquire));
-    Ok((world, source))
-}
-
 fn muted_handoff(recovered: bool, effects: u8) -> Result<World> {
     let mut session = muted_mono_session(Some(effects))?;
     let mut assets = voice_assets(Diagnostics::default(), 64);
@@ -317,7 +271,6 @@ fn muted_handoff(recovered: bool, effects: u8) -> Result<World> {
     let assets = Arc::new(assets);
     let mut world = World::new();
     world.init_resource::<Resident>();
-    world.init_resource::<bevy::asset::Assets<FieldSource>>();
     session.select_audio(assets.clone());
     if recovered {
         let (source, control) = assets.session();
@@ -348,79 +301,85 @@ scenarios! {
         } => [frames.levels => [71, effects, 0], !frames.stereo, peak == 0. => effects == 0];
     }
 
-    handoff_defers_cues_until_settings_fit_in_the_queue(
-        (world, source) = congested_handoff(paranoid, true)?;
-        (paranoid, stalled) in [(false, false), (true, false), (false, true)]
+
+    scene_commit_retries_the_whole_update_and_traces_each_cue_once(
+        @owned mut session = muted_mono_session(None)?;
+        (paranoid, stall) in [(false, false), (true, false), (false, true)]
     ) {
-        {} => [pending_commands(world).len() => 1, world.resource::<Trace>().0.is_empty()];
         {
-            if stalled {
+            let mut assets = voice_assets(Diagnostics::new(paranoid), 64);
+            assets.voice_gains = std::array::from_fn(|level| level as f32 / 127.);
+            let (mut frames, control) = test_session(assets.clone());
+            control.leave_one_slot()?;
+            let destination = Arc::new(assets);
+            session.select_audio(destination.clone());
+            let (voice, token) = tracked_voice(7);
+            session.events.world.audio_commands = vec![
+                AudioCommand::StopSound(1), voice, AudioCommand::StopSound(2),
+            ];
+            let mut world = handoff_world(session, control);
+            world.init_resource::<Trace>();
+            assert_deferred(prepare_handoff(&mut world), paranoid)?;
+        } => [
+            pending_commands(&world).len() => 3, world.resource::<Trace>().0.is_empty(),
+            !token.load(Ordering::Acquire), !Arc::ptr_eq(&frames.assets, &destination),
+        ];
+        {
+            if stall {
                 world.resource_mut::<Control>().expire_queue();
                 observe!(
-                    !prepare_handoff(world)?, !world.contains_resource::<Control>(),
-                    world.resource::<Session>().audio.is_some(), pending_commands(world).len() => 1,
+                    !prepare_handoff(&mut world)?, !world.contains_resource::<Control>(),
+                    world.resource::<Session>().audio.is_some(), pending_commands(&world).len() => 3,
                 );
                 continue;
             }
-            let mut frames = source.decoder();
             frames.frame()?;
         } => [
-            prepare_handoff(world)?, frames.pcm()? => [0.; 2],
-            frames.levels[2] => 0, !frames.stereo, world.resource::<Trace>().0.len() => 1,
+            prepare_handoff(&mut world)?, pending_commands(&world).is_empty(),
+            world.resource::<Trace>().0.len() => 3, frames.pcm()? => [0.; 2],
+            frames.levels[2] => 0, !frames.stereo, Arc::ptr_eq(&frames.assets, &destination),
+            frames.voice.is_some(),
         ];
+        { frames.assert_queue_empty(); } => [!token.load(Ordering::Acquire)];
     }
 
-    handoff_retains_unsent_commands_and_records_only_admitted_cues(
-        (world, source) = congested_handoff(paranoid, false)?;
-        paranoid in [false, true]
-    ) {
-        {} => [
-            matches!(pending_commands(world), [
-                AudioCommand::Voice { resource: 7, .. }, AudioCommand::StopSound(2)
-            ]),
-            world.resource::<Trace>().0.len() => 1,
-        ];
-        {
-            let mut frames = source.decoder();
-            frames.frame()?;
-        } => [
-            prepare_handoff(world)?, pending_commands(world).is_empty(),
-            world.resource::<Trace>().0.len() => 3,
-            matches!(frames.message()?, Message::Script(AudioCommand::Voice { resource: 7, .. })),
-            matches!(frames.message()?, Message::Script(AudioCommand::StopSound(2))),
-            matches!(frames.receive.as_ref().unwrap().try_recv(), Err(mpsc::TryRecvError::Empty)),
-        ];
-    }
-
-    stalled_handoffs_distinguish_empty_retries_from_partial_decoder_progress(
-        assets = synthetic_assets(); command_count in [0, 2]
+    stalled_handoffs_exclude_pauses_and_reset_after_decoder_progress(
+        @owned mut session = handoff_session()?; progress in [false, true]
     ) {
         {
-            assets.diagnostics = Diagnostics::default();
-            let (mut frames, control) = test_session(assets.clone());
-            let mut session = handoff_session()?;
+            let (mut frames, control) = test_session(voice_assets(Diagnostics::default(), 64));
             session.select_audio(control.assets.clone());
             session.audio = None;
-            session.events.world.audio_commands = vec![AudioCommand::StopVoice; command_count];
+            session.events.world.audio_commands = vec![AudioCommand::StopVoice; 2];
             let mut world = handoff_world(session, control);
-            synchronize_settings(&mut world)?;
             world.resource::<Control>().fill_queue();
         } => [!leave_field(&mut world)?];
         {
+            world.init_resource::<Time<Virtual>>();
+            world.resource_mut::<Time<Virtual>>().pause();
             world.resource_mut::<Control>().expire_queue();
-            if command_count != 0 {
+            if progress {
+                acknowledge(&mut world);
+            } else {
+                assert!(!leave_field(&mut world)?);
+            }
+            world.resource_mut::<Time<Virtual>>().unpause();
+        } => [
+            !leave_field(&mut world)?, world.contains_resource::<Control>(),
+            pending_commands(&world).len() => 2,
+        ];
+        {
+            world.resource_mut::<Control>().expire_queue();
+            if progress {
                 frames.frame()?;
                 world.resource::<Control>().leave_one_slot()?;
-                // Admitting one script cue restarts the timeout for its successor.
-                observe!(
-                    !leave_field(&mut world)?, world.contains_resource::<Control>(),
-                    pending_commands(&world).len() => 1,
-                );
+                observe!(!leave_field(&mut world)?, world.contains_resource::<Control>(),
+                    pending_commands(&world).len() => 2);
                 world.resource_mut::<Control>().expire_queue();
             }
         } => [
-            leave_field(&mut world)? => command_count == 0,
-            !world.contains_resource::<Control>(), world.resource::<Session>().audio.is_some(),
+            !leave_field(&mut world)?, !world.contains_resource::<Control>(),
+            world.resource::<Session>().audio.is_some(),
         ];
     }
 
@@ -435,20 +394,19 @@ scenarios! {
             let mut session = handoff_session()?;
             session.select_audio(destination.clone());
             let mut world = handoff_world(session, control);
-            world.init_resource::<bevy::asset::Assets<FieldSource>>();
-            assert_deferred(prepare_scene(&mut world), paranoid)?;
+            assert_deferred(prepare_handoff(&mut world), paranoid)?;
         } => [Arc::ptr_eq(world.resource::<Session>().audio.as_ref().unwrap(), &destination)];
         {
             let mut frames = source.decoder();
             frames.frame()?;
         } => [
-            prepare_scene(&mut world)?, world.resource::<Session>().audio.is_none(),
+            prepare_handoff(&mut world)?, world.resource::<Session>().audio.is_none(),
             Arc::ptr_eq(&world.resource::<Control>().assets, &destination),
         ];
         {
             drop(frames);
             world.resource_mut::<Session>().select_audio(destination.clone());
-            let result = prepare_scene(&mut world);
+            let result = prepare_handoff(&mut world);
             assert_eq!(result.is_err(), paranoid);
             assert!(world.contains_resource::<Session>());
             if !paranoid {
@@ -639,7 +597,7 @@ scenarios! {
         let library = root.library()?;
         for paranoid in [false, true] {
             let diagnostics = Diagnostics::new(paranoid);
-            let load = Cache::default().capture_test_field(&mut library.snapshot(), diagnostics, || false);
+            let load = Cache::default().capture_fixture(&mut library.prepare(diagnostics, &|| false));
             assert!(load.is_err(), "accepted invalid selected music, paranoid={paranoid}");
         }
     }
@@ -690,41 +648,32 @@ scenarios! {
     }
 
     valid_audio_banks_admit_entries_beyond_former_count_limits {
-        let mut snapshot = root.library()?.snapshot();
+        let mut snapshot = root.library()?.prepare(Diagnostics::new(true), &|| false);
         let definition = root.choices()?;
         let mut resolved = definition.resolve(&mut snapshot)?;
         let music = resolved.music[&song("test-song")].clone();
         let effect = resolved.sounds[&sound_key(3)].clone();
         let voice = resolved.sounds[&sound_key(65543)].clone();
-        use resonance_content::resources::NativeBindings;
+        use resonance_content::resources::{Catalogue, NativeBindings};
         resolved.bindings.music =
             NativeBindings::new((0..257).map(|id| (id as u32, test_music_key(id))))?;
-        resolved.music = resolved
-            .bindings
-            .music
-            .iter()
-            .map(|(_, key)| (key.clone(), music.clone()))
-            .collect();
-        resolved.sounds.clear();
+        resolved.music = Catalogue::new(resolved.bindings.music.iter()
+            .map(|(_, key)| (key.clone(), music.clone())))?;
+        let mut sounds = Vec::new();
         for (kind, count, source, bindings) in [
             ("effect", 1025, effect, &mut resolved.bindings.sounds),
             ("voice", 4097, voice, &mut resolved.bindings.voices),
         ] {
             let keys = (0..count).map(|id| {
                 let key = sound::Key::new(format!("audio/sounds/{kind}-{id}")).unwrap();
-                resolved.sounds.insert(key.clone(), source.clone());
+                sounds.push((key.clone(), source.clone()));
                 (id, key)
             });
             *bindings = NativeBindings::new(keys)?;
         }
+        resolved.sounds = Catalogue::new(sounds)?;
         let environment = definition.environment(&mut snapshot)?;
-        let loaded = Cache::default().capture_resolved(
-            &environment,
-            resolved,
-            &mut snapshot,
-            Diagnostics::new(true),
-            &|| false,
-        )?;
+        let loaded = Cache::default().capture_resolved(&environment, resolved, &mut snapshot)?;
         observe!("large bank and retained aliases";
             loaded.counts() => (257, 1025, 4097);
             Arc::ptr_eq(loaded.native_sound(0)?, loaded.native_sound(1024)?);
@@ -755,6 +704,10 @@ scenarios! {
     } => [played.load(Ordering::Acquire)];
 
     rejected_voice_requests_complete_and_the_queue_recovers(paranoid in [false, true]) {
+        let (unstarted, staged) = control.assets.clone().session();
+        let pending = staged.queue_voice(7)?;
+        drop(unstarted);
+        observe!(pending.load(Ordering::Acquire), staged.check().is_err());
         control.fill_queue();
         control.expect_rejected(7);
         frames.frame()?;
@@ -776,14 +729,14 @@ scenarios! {
     #[ignore = "requires cooked fields; no window or audio device"]
     idle_field_observes_decoder_failure_and_recovers_or_exits(paranoid in [false, true]) {
         let (voice, waiting) = tracked_voice(7);
-        let mut session = Session::load(&crate::test_support::asset_root())?;
+        let mut session = Session::installed()?;
         session.field_mut().voice_feedback = true;
         session.events.world.audio_commands = vec![voice];
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default())).init_asset::<Image>();
         let art = crate::field_view::prepared_live_test_art(&session, app.read_resource::<AssetServer>());
         app.insert_resource(art).add_systems(Update, update);
-        let retired = live_player(&mut app, session, source, control, Resident::default());
+        let retired = live_player(&mut app, session, control, Resident::default());
         crate::field_weapons::without_models_for_test(app.world_mut());
         app.update();
         observe!(frames.pcm()?[0] > 0., !waiting.load(Ordering::Acquire));
@@ -820,7 +773,7 @@ scenarios! {
         (paranoid, stopped) in [(false, false), (false, true), (true, false), (true, true)]
     ) {
         let root = crate::test_support::asset_root();
-        let mut session = Session::load(&root)?;
+        let mut session = Session::installed()?;
         let library = &session.data().namespace;
         let opening = library.native_key(5)?;
         let destination = library.native_key(340)?;
@@ -845,7 +798,7 @@ scenarios! {
             .insert_resource(crate::test_support::run_options(&root))
             // Match the ordinary player: transition precedes audio update.
             .add_systems(Update, (new_game::transition, update).chain());
-        let entity = live_player(&mut app, session, source, control, resident);
+        let entity = live_player(&mut app, session, control, resident);
         app.update();
         assert!(app.read_resource::<Messages<AppExit>>().is_empty());
         if !stopped || paranoid {
@@ -914,8 +867,7 @@ fn voice_loader_handles_metadata_missing_files_and_replaced_pcm() {
 #[test]
 #[ignore = "requires cooked Iselia fields; no window or audio device"]
 fn field_handoffs_preserve_music_pcm_and_retire_scene_voices() -> Result<()> {
-    let root = asset_root_or("cooked");
-    let library = Library::open(&root, &[])?;
+    let library = Install::at(asset_root_or("cooked"))?.base;
     let mut banks = [332, 330, 340]
         .into_iter()
         .map(|id| Assets::for_native_field(&library, id))
@@ -988,10 +940,8 @@ fn salvation_scene_keeps_kratos_theme_audible_after_battle() -> Result<()> {
     let mut field = Install::new()?
         .field(535)?
         .story(2_302_000, |entry, library| {
-            entry.persistent.party.as_mut().unwrap().formation = [1, 2, 3, 4, 9]
-                .into_iter()
-                .map(|id| library.native_key::<resonance_content::characters::Entry>(id))
-                .collect::<Result<_>>()?;
+            entry.persistent.party.as_mut().unwrap().formation =
+                crate::test_support::formation(library, [1, 2, 3, 4, 9])?;
             Ok(())
         })?;
     let theme = field
@@ -1061,17 +1011,16 @@ fn colette_room_exit_restores_inn_music_before_the_next_scene() -> Result<()> {
         }
         let field = package.enter(FieldEntry {
             persistent,
-            available_fields: package.menu.files.catalogue()?.clone(),
+            available_fields: package.menu().files.catalogue()?.clone(),
             ..Default::default()
         })?;
         let audio = package.audio.clone();
-        session.activate(field, package, false);
+        session.replace_loaded(Session::from_field(field, package));
         Ok(audio)
     }
 
     let mut app = crate::movie::tests::fixture();
-    let root = app.read_resource::<crate::RunOptions>().assets.clone();
-    let mut session = Session::load(&root)?;
+    let mut session = Session::installed()?;
     let namespace = session
         .events
         .resources()
@@ -1084,6 +1033,7 @@ fn colette_room_exit_restores_inn_music_before_the_next_scene() -> Result<()> {
     let bank = enter_room(&mut session, 528, Some(1_203_000))?;
     let mut audio = validation::Playback::new(bank, session.field_mut());
     let world = app.world_mut();
+    world.resource::<Resident>().files.install(session.files());
     world.insert_resource(session);
     world.insert_resource(audio.control.clone());
     for next_room in [false, true] {
@@ -1102,14 +1052,14 @@ fn colette_room_exit_restores_inn_music_before_the_next_scene() -> Result<()> {
             let exiting = !next_room && session.events.world.field_transition.is_some();
             if exiting {
                 // Exercise the production handoff before the ordinary audio update.
-                let start = std::time::Instant::now();
-                while world.resource::<Session>().field_key() == Some(&room) {
-                    new_game::transition(world);
-                    ensure!(start.elapsed().as_secs() < 30, "inn transition stalled");
-                    std::thread::yield_now();
-                }
+                world.wait(
+                    30,
+                    "inn transition stalled",
+                    |world| world.resource::<Session>().field_key() != Some(&room),
+                    new_game::transition,
+                );
             } else {
-                flush_commands(world)?;
+                assert!(prepare_handoff(world)?);
             }
             audio.advance()?;
             if next_room {
@@ -1138,14 +1088,13 @@ fn colette_room_exit_restores_inn_music_before_the_next_scene() -> Result<()> {
 #[test]
 #[ignore = "requires imported Steam inn music; no window or audio device"]
 fn one_shot_music_finishes_and_can_be_requested_again() -> Result<()> {
-    let root = asset_root()?;
-    let library = Library::open(&root, &[])?;
+    let library = Install::new()?.base;
     let assets = Assets::for_native_field(&library, 96)?;
     let id = symphonia_constants::MusicId::HaveASweatDream.raw();
     let inn = assets.bindings.music.target(id.into())?.clone();
     let mut snapshot = library.snapshot();
     let music = snapshot.capture_resource(&inn)?;
-    let song = resonance_content::music::capture(&mut snapshot, &music.file, &|| false)?;
+    let song = resonance_content::music::capture(&mut snapshot, &music.file)?;
     let recording = resonance_audio::recording::Prepared::from_source(song)?;
     assert!(recording.repeat().is_none());
     let duration = (u64::from(recording.frames()) * u64::from(RATE))
@@ -1218,7 +1167,7 @@ resonance_content::scenarios! {
             frames.frame()?;
             assert_eq!(frames.track().fade.value(), previous.value_at(1));
 
-            control.enter_scene(assets.clone(), false)?;
+            control.commit(Some((assets.clone(), false)), control.settings, &[], false)?;
             frames.frame()?;
             assert_eq!(frames.track().fade.value(), previous.value_at(2));
             control.leave_field()?;
@@ -1277,8 +1226,16 @@ fn sound_mode_changes_the_mixed_channels_without_restarting_sources() -> Result<
     .into_iter()
     .enumerate()
     {
-        control.stereo(stereo)?;
-        control.levels(levels)?;
+        control.commit(
+            None,
+            Settings {
+                stereo,
+                levels,
+                movie: false,
+            },
+            &[],
+            false,
+        )?;
         assert_eq!(
             control.consumed_settings()?,
             consumed,

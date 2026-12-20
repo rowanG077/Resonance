@@ -9,7 +9,7 @@ const LOWER_EDGE_SKEW: f32 = 10.;
 pub(super) const DEPTH: f32 = 90.;
 
 impl Artwork {
-    fn sample_damage(
+    pub(super) fn sample_damage(
         &self,
         session: &FieldSession,
         prediction: Option<&crate::field_view::Prediction>,
@@ -94,20 +94,5 @@ impl Artwork {
             }
         }
         batch
-    }
-
-    pub(super) fn render_damage(
-        &mut self,
-        session: &FieldSession,
-        prediction: Option<&crate::field_view::Prediction>,
-        commands: &mut Commands,
-    ) {
-        if session.active_skit.is_some() || session.menu_is_open() {
-            return;
-        }
-        let batch = self.sample_damage(session, prediction);
-        let texture = &self.menu.skin().dialogue.textures[0];
-        let layer = &mut self.hud.as_mut().expect("prepared damage layer").damage;
-        layer.publish_ref(&batch, [texture.width, texture.height], commands);
     }
 }

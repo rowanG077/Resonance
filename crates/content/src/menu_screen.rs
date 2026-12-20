@@ -1,11 +1,6 @@
 //! A menu owns its script and artwork. Its incoming links can add commands to
 //! other screens without replacing those screens' source or metadata.
-use crate::{
-    diagnostics::Diagnostics, library::Snapshot, preparation::ASSET_LIMIT, resources::Resource,
-};
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use crate::prelude::*;
 use symphonia_script::AssetSchema;
 
 pub use crate::items::Icon as Image;
@@ -78,33 +73,29 @@ impl Resource for Screen {
             !text.trim().is_empty() && text.len() <= limit && !text.chars().any(char::is_control)
         };
         let validate_module = |role: &str, module: &str| -> Result<()> {
-            requirements!("invalid {role} module {module:?}" =>
-                module.split("::").all(crate::script_identifier)
-            );
-            Ok(())
+            module
+                .split("::")
+                .all(crate::script_identifier)
+                .require_with(|| format!("invalid {role} module {module:?}"))
         };
         validate_module("menu", &self.module)?;
         if let Some(module) = &self.paint {
             validate_module("paint", module)?;
         }
         for (parent, entry) in &self.entries {
-            ensure!(
-                valid_label(&entry.label, 4096),
-                "invalid menu label for {parent}"
-            );
+            valid_label(&entry.label, 4096)
+                .require_with(|| format!("invalid menu label for {parent}"))?;
         }
         for (name, image) in &self.images {
-            ensure!(
-                valid_label(name, IMAGE_NAME_LIMIT),
-                "invalid menu image name {name:?}"
-            );
+            valid_label(name, IMAGE_NAME_LIMIT)
+                .require_with(|| format!("invalid menu image name {name:?}"))?;
             crate::library::validate_path(&image.image)?;
-            ensure!(
-                crate::contains_rect(image.size, image.rect),
-                "menu image {name:?} rectangle {:?} is empty or outside {:?}",
-                image.rect,
-                image.size
-            );
+            crate::contains_rect(image.size, image.rect).require_with(|| {
+                format!(
+                    "menu image {name:?} rectangle {:?} is empty or outside {:?}",
+                    image.rect, image.size
+                )
+            })?;
         }
         Ok(())
     }
@@ -112,24 +103,20 @@ impl Resource for Screen {
 
 /// Missing artwork follows the other UI textures' diagnostic policy. The mod
 /// checker passes strict diagnostics to require every declared image.
-pub fn capture_images(
-    snapshot: &mut Snapshot,
-    diagnostics: &Diagnostics,
-    cancelled: &impl Fn() -> bool,
-) -> Result<()> {
+pub fn capture_images(snapshot: &mut Snapshot) -> Result<()> {
     let font_path = crate::menu::MenuArt::FONT_PATH;
     if snapshot.library().contains_key(font_path) {
-        diagnostics.preload("menu font", cancelled, || {
+        snapshot.preload("menu font", |snapshot| {
             let font = snapshot.capture_resource(&crate::font::Key::from_entry_path(font_path)?)?;
             let bytes = snapshot.read(&font.texture, ASSET_LIMIT)?;
             resonance_formats::texture::dimensions(&bytes)
                 .with_context(|| format!("{font_path} refers to {}", font.texture))
         })?;
     }
-    let screens = snapshot.capture_catalogue::<Screen>(cancelled)?;
+    let screens = snapshot.capture_catalogue::<Screen>()?;
     for (key, screen) in screens.iter() {
         for (name, image) in &screen.images {
-            diagnostics.preload("menu image", cancelled, || {
+            snapshot.preload("menu image", |snapshot| {
                 snapshot
                     .read(&image.image, ASSET_LIMIT)
                     // The declared atlas uses logical coordinates. A replacement
@@ -145,6 +132,7 @@ pub fn capture_images(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostics::Diagnostics;
     use crate::library::{Library, tests::Fixture};
     use serde_json::json;
 
@@ -160,7 +148,7 @@ mod tests {
             let child = Key::new("menus/example/help")?;
             let old = fixture.open(&[])?;
             assert!(old.catalogue::<Screen>()?.is_empty());
-            capture_images(&mut old.snapshot(), &Diagnostics::new(true), &|| false)?;
+            capture_images(&mut old.prepare(Diagnostics::new(true), &|| false))?;
 
             let help = json!({(child.entry_path()): {
                 "module": "example::help",
@@ -196,19 +184,19 @@ mod tests {
             let library = fixture.admit("help","menus/help/screen.jsonc",help)?;
             let strict = Diagnostics::new(true);
             let tolerant = Diagnostics::default();
-            assert!(capture_images(&mut library.snapshot(), &strict, &|| false).is_err());
-            capture_images(&mut library.snapshot(), &tolerant, &|| false)?;
+            assert!(capture_images(&mut library.prepare(strict.clone(), &|| false)).is_err());
+            capture_images(&mut library.prepare(tolerant.clone(), &|| false))?;
             assert!(tolerant.has_errors());
             fixture.write("help/ui/book.ktx2", b"invalid image");
             let invalid = fixture.open(&["help"])?;
-            assert!(capture_images(&mut invalid.snapshot(), &strict, &|| false).is_err());
+            assert!(capture_images(&mut invalid.prepare(strict.clone(), &|| false)).is_err());
 
             let translated = resonance_formats::ktx2::encode_levels(2, 4, &[&[255; 32]])?;
             fixture.write("help/localization/french/ui/book.ktx2", &translated);
             let library = french(&fixture, ["help"])?;
-            let mut snapshot = library.snapshot();
-            assert!(capture_images(&mut snapshot, &tolerant, &|| true).is_err());
-            capture_images(&mut snapshot, &strict, &|| false)?;
+            assert!(capture_images(&mut library.prepare(tolerant, &|| true)).is_err());
+            let mut snapshot = library.prepare(strict, &|| false);
+            capture_images(&mut snapshot)?;
         } => [
             snapshot.contains_key("ui/book.ktx2"),
             &*snapshot.read("ui/book.ktx2", ASSET_LIMIT)? => translated,

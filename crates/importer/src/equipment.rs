@@ -29,8 +29,7 @@ pub(crate) fn weapon_light(scene: &mut resonance_content::ScenePart, model: &cra
 /// Inventory weapons and temporary scene weapons use the same part layout.
 /// The top-level directory may itself be the only part.
 pub(crate) fn package(
-    source: &Source,
-    library: &Path,
+    job: Import<'_>,
     bytes: &[u8],
     owner: &str,
     owner_motions: &[(u16, &str)],
@@ -46,18 +45,10 @@ pub(crate) fn package(
         uv_animation: BTreeMap::new(),
     };
     if !nested {
-        add_part(
-            source,
-            library,
-            owner,
-            owner_motions,
-            &directory,
-            0,
-            &mut weapon,
-        )?;
+        add_part(job, owner, owner_motions, &directory, 0, &mut weapon)?;
         return Ok(weapon);
     }
-    ensure!(directory.len() <= 4, "too many equipment parts");
+    (directory.len() <= 4).require("too many equipment parts")?;
     let mut seen = BTreeMap::new();
     for entry in directory.references(0) {
         let (slot, name) = entry?;
@@ -71,33 +62,23 @@ pub(crate) fn package(
                 weapon.uv_animation.insert(slot, animation);
             }
         } else {
-            let child = source.package(name)?;
-            add_part(
-                source,
-                library,
-                owner,
-                owner_motions,
-                &child,
-                slot,
-                &mut weapon,
-            )?;
+            let child = job.source.package(name)?;
+            add_part(job, owner, owner_motions, &child, slot, &mut weapon)?;
         }
     }
     Ok(weapon)
 }
 
 fn add_part(
-    source: &Source,
-    library: &Path,
+    job: Import<'_>,
     owner: &str,
     owner_motions: &[(u16, &str)],
     part: &Package<'_>,
     slot: u8,
     weapon: &mut WeaponDefinition,
 ) -> Result<()> {
-    requirements!("invalid equipment part directory" =>
-        (5..=7).contains(&part.len()), part.member(4)?.is_none()
-    );
+    ((5..=7).contains(&part.len()) && part.member(4)?.is_none())
+        .require("invalid equipment part directory")?;
     let reference = |index| {
         if index < part.len() {
             part.reference(index)
@@ -108,13 +89,13 @@ fn add_part(
     let mut settings = part.data(0, "missing equipment metadata")?;
     let external;
     if !inline_metadata(settings) {
-        external =
-            source.require(reference(0)?.context("missing equipment metadata reference")?)?;
+        external = job
+            .source
+            .require(reference(0)?.context("missing equipment metadata reference")?)?;
         settings = &external;
     }
-    requirements!("unsupported equipment appearance controls" =>
-        settings.len() == 64, settings[10] == 0
-    );
+    (settings.len() == 64 && settings[10] == 0)
+        .require("unsupported equipment appearance controls")?;
     if let Some(animation) = battle_equipment::texture_animation(settings)? {
         weapon.uv_animation.insert(slot, animation);
     }
@@ -139,15 +120,15 @@ fn add_part(
             owner_motions
         };
         let layer = u16::try_from(layers.len())?;
-        let (mut scene, mut native, rig) = source
-            .model(library, owner)
+        let (mut scene, mut native, rig) = job
+            .model(owner)
             .on_rig(if outline { primary_rig.as_ref() } else { None })
             .part(body, &format!("part-{slot}-layer-{layer}"), motions)?;
         if member == 1 {
             weapon_light(&mut scene, &native);
         }
         if !outline && native.uses_half_range_color() {
-            crate::battle_effects::normalize_model_color(library, &scene, &mut native)?;
+            crate::battle_effects::normalize_model_color(job.output, &scene, &mut native)?;
         }
         if layer == 0 {
             if let Some(trail) = battle_equipment::trail_on_rig(&rig, settings)? {
@@ -183,7 +164,7 @@ fn add_part(
             uv_offsets: Vec::new(),
         });
     }
-    ensure!(!layers.is_empty(), "equipment has no model layers");
+    (!layers.is_empty()).require("equipment has no model layers")?;
     weapon.parts.insert(
         slot,
         Model {
@@ -214,7 +195,7 @@ fn source_key(item: u16) -> Result<EquipmentKey> {
 }
 
 fn packages(source: &Source) -> Result<Vec<NativeEquipment<'_>>> {
-    let image = source.executable.as_ref();
+    let image = source.image();
     image.verify(
         "Steam equipment selector",
         &[
@@ -231,7 +212,8 @@ fn packages(source: &Source) -> Result<Vec<NativeEquipment<'_>>> {
         let filename = image.pointer(0x8e3800 + u32::from(slot) * 4)?;
         if !source.contains(filename)? {
             // Slot 151 is an unused prop between the costume overrides.
-            requirements!("missing equipment source slot {slot}: {filename}" => slot == 151);
+            (slot == 151)
+                .require_with(|| format!("missing equipment source slot {slot}: {filename}"))?;
             continue;
         }
         let item = match slot {
@@ -250,7 +232,7 @@ fn packages(source: &Source) -> Result<Vec<NativeEquipment<'_>>> {
 
 /// Item and costume selectors use the same native table as the model cook.
 pub(crate) fn source_bindings(source: &Source) -> Result<BTreeMap<u32, Option<EquipmentKey>>> {
-    let image = source.executable.as_ref();
+    let image = source.image();
     let mut mappings = BTreeMap::new();
     for package in packages(source)? {
         declare!(mappings, u32::from(package.item) => Some(package.key),
@@ -266,8 +248,9 @@ pub(crate) fn source_bindings(source: &Source) -> Result<BTreeMap<u32, Option<Eq
     Ok(mappings)
 }
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
-    let image = source.executable.as_ref();
+pub(crate) fn cook(job: Import<'_>) -> Result<()> {
+    let source = job.source;
+    let image = source.image();
     // Genis weapon channels share the owner's native motion bank, starting at slot 60.
     let name_ptr = image.word(0x9191c0 + 2 * 7 * 4)?;
     let genis = source.package(image.text(name_ptr)?)?;
@@ -292,17 +275,14 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             &[]
         };
         let bytes = source.require(filename)?;
-        let definition = package(source, library, &bytes, key.as_str(), motions)
+        let definition = package(job, &bytes, key.as_str(), motions)
             .with_context(|| format!("equipment {item} ({filename})"))?;
         weapons.insert(item, (key, definition));
     }
-    let palette = Palette::publish(library, |sample| match sample {
+    let palette = Palette::publish(job.output, |sample| match sample {
         Sample::Equipment(id, part) => {
             let (_, weapon) = lookup!(weapons[&id] => "missing equipment")?;
-            let trail = weapon
-                .trails
-                .get(&part)
-                .context("missing equipment trail")?;
+            let trail = lookup!(weapon.trails[&part] => "missing equipment trail")?;
             let TrailStyle::Inline(material) = trail.material else {
                 bail!("expected a native equipment trail");
             };
@@ -310,14 +290,21 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
         }
         Sample::Enemy(id, part) => {
             let bytes = source.enemy(id)?;
-            crate::battle_enemies::trail_material(&bytes, part)
+            crate::battle_enemies::trail_material(&crate::monsters::Enemy::read(id, &bytes)?, part)
         }
     })?;
     for (item, (key, mut definition)) in weapons {
         palette.assign(definition.trails.values_mut());
-        library.publish(&key, &definition)?;
+        if item == ItemId::KusanagiBlade.raw() {
+            for part in definition.parts.values_mut() {
+                for layer in &mut part.layers {
+                    crate::corrections::tassel(&mut layer.scene);
+                }
+            }
+        }
+        job.output.publish(&key, &definition)?;
         if item == ItemId::BlueShield.raw() {
-            library.publish(&source_key(531)?, &definition)?;
+            job.output.publish(&source_key(531)?, &definition)?;
         }
     }
     eprintln!("  Equipment: {count} source packages");

@@ -1,26 +1,35 @@
 //! Bevy lifecycle adapter. Source initialization, mixing and destruction run on
 //! one worker. Bevy's audio-device plugin is never installed.
-use anyhow::{Context as ContextExt, Result, ensure};
+use crate::prelude::*;
+use anyhow::{Context as ContextExt, Result};
 use bevy::prelude::*;
 use resonance_audio::playback::{Callback, Clock, Decodable, device::Device as Endpoint};
 use resonance_audio::playback::{
     Control, Handle as PlaybackHandle, Mixer, Output, Suspended, Worker,
 };
-use std::{
-    sync::{Arc, Condvar, Mutex},
-    time::{Duration, Instant},
-};
+use std::sync::{Condvar, Mutex};
 
+/// Own the pending decoder directly. Attachment transfers it to the mixer and
+/// leaves the typed component as the scene's lifetime marker for its sink.
 #[derive(Component)]
-#[require(PlaybackSettings)]
-pub(super) struct Player<T: Asset>(pub bevy::asset::Handle<T>);
-
-#[derive(Component, Clone, Copy, Default)]
-pub(super) struct PlaybackSettings {
+pub(super) struct Player<T: Send + Sync + 'static> {
+    pub source: Option<T>,
     pub paused: bool,
 }
-impl PlaybackSettings {
-    pub const ONCE: Self = Self { paused: false };
+impl<T: Send + Sync + 'static> Player<T> {
+    pub fn new(source: T) -> Self {
+        Self {
+            source: Some(source),
+            paused: false,
+        }
+    }
+    #[cfg(test)]
+    pub fn attached() -> Self {
+        Self {
+            source: None,
+            paused: false,
+        }
+    }
 }
 
 #[derive(Component, Deref)]
@@ -48,12 +57,40 @@ pub(super) struct Device {
     suspended: Option<Suspended>,
     pending_device: Option<Endpoint>,
     retry: Instant,
-    resume_game: bool,
-    recovering: bool,
     pub silent: bool,
     control: Control,
     output: Arc<Output>,
     report: Instant,
+}
+/// A lost device holds the simulation until a replacement is running. The
+/// player can still change their own pause while the output is unavailable.
+#[derive(Resource)]
+pub(super) struct Recovery {
+    preserve_pause: bool,
+}
+impl Recovery {
+    fn player_paused(world: &World) -> bool {
+        world
+            .get_resource::<super::testing::Controls>()
+            .is_some_and(|controls| controls.paused)
+    }
+
+    pub(super) fn begin(world: &mut World) {
+        // Standalone previews can have a paused clock without player controls.
+        let preserve_pause =
+            world.resource::<Time<Virtual>>().is_paused() && !Self::player_paused(world);
+        world.insert_resource(Self { preserve_pause });
+        world.resource_mut::<Time<Virtual>>().pause();
+    }
+
+    pub(super) fn finish(world: &mut World) {
+        let recovery = world
+            .remove_resource::<Self>()
+            .expect("audio recovery missing");
+        if !recovery.preserve_pause && !Self::player_paused(world) {
+            world.resource_mut::<Time<Virtual>>().unpause();
+        }
+    }
 }
 impl Drop for Device {
     fn drop(&mut self) {
@@ -188,26 +225,22 @@ impl Drop for Deadline {
     }
 }
 
-pub(super) fn attach<T: Asset + Decodable + Clone>(
+pub(super) fn attach<T: Decodable + Send + Sync + 'static>(
     world: &mut World,
     control: &Control,
 ) -> Result<()> {
     let pending: Vec<_> = world
-        .query_filtered::<(Entity, &Player<T>, &PlaybackSettings), Without<Sink>>()
-        .iter(world)
-        .map(|(entity, player, settings)| (entity, player.0.clone(), settings.paused))
+        .query_filtered::<(Entity, &mut Player<T>), Without<Sink>>()
+        .iter_mut(world)
+        .filter_map(|(entity, mut player)| Some((entity, player.source.take()?, player.paused)))
         .collect();
-    for (entity, asset, paused) in pending {
-        let asset = world
-            .resource::<Assets<T>>()
-            .get(&asset)
-            .context("audio source asset missing")?
-            .clone();
-        let handle = control.attach(paused, asset)?;
+    for (entity, source, paused) in pending {
+        let handle = control.attach(paused, source)?;
         world.entity_mut(entity).insert(Sink(handle));
     }
     Ok(())
 }
+
 impl Device {
     fn prime(output: Arc<Output>, rate: u32, silent: bool, label: &str) -> Result<Self> {
         let (control, mixer) = Mixer::new(output.clock.clone());
@@ -216,10 +249,8 @@ impl Device {
         let start = Instant::now();
         while !output.ready() {
             output.check()?;
-            ensure!(
-                start.elapsed() < Duration::from_secs(10),
-                "{label} priming timed out"
-            );
+            (start.elapsed() < Duration::from_secs(10))
+                .require_with(|| format!("{label} priming timed out"))?;
             std::thread::sleep(Duration::from_millis(1));
         }
         let now = Instant::now();
@@ -230,8 +261,6 @@ impl Device {
             suspended: None,
             pending_device: None,
             retry: now,
-            resume_game: false,
-            recovering: false,
             silent,
             control,
             output,
@@ -244,7 +273,7 @@ impl Device {
             return self.output.check();
         }
         let lost = self.output.diagnostics().device_lost > 0;
-        if lost && !self.recovering {
+        if lost && !world.contains_resource::<Recovery>() {
             warn!(
                 "Audio device lost; freezing playback and preparing to reconnect: {:?}",
                 self.output.diagnostics()
@@ -257,12 +286,10 @@ impl Device {
                     .context("audio worker missing")?
                     .suspend()?,
             );
-            self.resume_game = !world.resource::<Time<Virtual>>().is_paused();
-            world.resource_mut::<Time<Virtual>>().pause();
-            self.recovering = true;
+            Recovery::begin(world);
             self.retry = Instant::now() - Duration::from_secs(1);
         }
-        if !self.recovering {
+        if !world.contains_resource::<Recovery>() {
             return self.output.check();
         }
         if self.suspended.is_some() && self.retry.elapsed() >= Duration::from_secs(1) {
@@ -283,10 +310,8 @@ impl Device {
             return Ok(());
         }
         self.output.check()?;
-        ensure!(
-            self.retry.elapsed() < Duration::from_secs(10),
-            "replacement audio device priming timed out"
-        );
+        (self.retry.elapsed() < Duration::from_secs(10))
+            .require("replacement audio device priming timed out")?;
         if !self.output.ready() {
             return Ok(());
         }
@@ -294,10 +319,7 @@ impl Device {
         match device.start(self.output.clone(), self.silent) {
             Ok(stream) => {
                 self.stream = Some(stream);
-                self.recovering = false;
-                if self.resume_game {
-                    world.resource_mut::<Time<Virtual>>().unpause();
-                }
+                Recovery::finish(world);
                 info!("Audio device restored: {:?}", device.description);
             }
             Err(error) => {
@@ -330,7 +352,7 @@ fn update(world: &mut World) {
     if let Err(error) = result {
         let error = error.context(format!(
             "recovering={}; pending device={:?}; output={:?}",
-            device.recovering,
+            world.contains_resource::<Recovery>(),
             device
                 .pending_device
                 .as_ref()
@@ -394,7 +416,7 @@ mod tests {
             device.output.device_error(false, true);
             let began = Instant::now();
             device.poll(app.world_mut()).unwrap();
-            while device.recovering {
+            while app.world().contains_resource::<Recovery>() {
                 assert!(
                     began.elapsed() < Duration::from_secs(10),
                     "device recovery timed out"

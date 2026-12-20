@@ -1,12 +1,8 @@
 //! Player menus own input while the active scene remains at its checkpoint.
+use crate::prelude::*;
 use crate::{Checkpoint, DirectionRepeat, field::FieldInput};
-use anyhow::Context;
-use resonance_content::{input::StandardAction, menu_data, menu_screen::Access, prepared::Files};
-use std::{
-    cmp::Reverse,
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use resonance_content::{input::StandardAction, menu_data, menu_screen::Access};
+use std::cmp::Reverse;
 use symphonia_constants::ServiceCue;
 pub mod collection;
 pub mod cooking;
@@ -33,24 +29,102 @@ pub use techniques::Roster;
 pub mod unison;
 pub mod world_map;
 
+/// Immutable across scene visits, menus and predictions. Only an admission
+/// boundary can pair a new capture with the shared party definitions.
 #[derive(Clone)]
-pub struct Resources {
+pub struct Resources(Arc<MenuAssets>);
+
+#[derive(Clone)]
+pub struct MenuAssets {
     pub scripts: Option<Arc<script::Catalog>>,
-    pub session: Arc<resonance_content::session::SessionData>,
+    pub session: Arc<SessionData>,
     pub files: Arc<Files>,
 }
 
+impl std::ops::Deref for Resources {
+    type Target = MenuAssets;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 impl Resources {
-    pub fn prepared(
-        files: Arc<Files>,
-        session: Arc<resonance_content::session::SessionData>,
-        scripts: Option<Arc<script::Catalog>>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+    /// Load party definitions without activating the script controller.
+    pub fn load(files: impl Into<Arc<Files>>) -> anyhow::Result<Self> {
+        let files = files.into();
+        let session = Arc::new(SessionData::load(&files)?);
+        Self::probe(files, session)
+    }
+
+    /// Cold admission. Controllers and party definitions see one captured namespace.
+    pub fn prepare(files: impl Into<Arc<Files>>) -> anyhow::Result<Self> {
+        let files = files.into();
+        let scripts = Arc::new(script::Catalog::prepare(&files)?);
+        let mut menu = Self::load(files)?;
+        menu.set_scripts(scripts);
+        Ok(menu)
+    }
+
+    /// Field probes use the session's party definitions without activating menus.
+    pub fn probe(files: Arc<Files>, session: Arc<SessionData>) -> anyhow::Result<Self> {
+        files
+            .library()
+            .is_some_and(|library| library.same_namespace(&session.namespace))
+            .require("scene and party use different resource namespaces")?;
+        Ok(Self(Arc::new(MenuAssets {
             files,
             session,
+            scripts: None,
+        })))
+    }
+
+    /// Mods can change any imported module between visits, even within a namespace.
+    pub fn scripts_for(&self, files: &Files) -> anyhow::Result<Arc<script::Catalog>> {
+        if let Some(scripts) = &self.scripts
+            && self.files.same_script_sources(files)
+        {
+            return Ok(scripts.clone());
+        }
+        Ok(Arc::new(script::Catalog::prepare(files)?))
+    }
+
+    pub fn recapture(&self, files: Arc<Files>) -> anyhow::Result<Self> {
+        let mut menu = Self::probe(files, self.session.clone())?;
+        menu.set_scripts(self.scripts_for(&menu.files)?);
+        Ok(menu)
+    }
+
+    /// Editors may be launched without a field package or optional page files.
+    pub fn editor(session: Arc<SessionData>, scripts: Option<Arc<script::Catalog>>) -> Self {
+        Self(Arc::new(MenuAssets {
+            files: Arc::default(),
+            session,
             scripts,
-        })
+        }))
+    }
+
+    pub(crate) fn set_scripts(&mut self, scripts: Arc<script::Catalog>) {
+        Arc::make_mut(&mut self.0).scripts = Some(scripts);
+    }
+
+    pub fn with_stock_scripts(mut self) -> anyhow::Result<Self> {
+        self.set_scripts(script::Catalog::stock()?);
+        Ok(self)
+    }
+
+    pub fn rules_mut(&mut self) -> &mut menu_data::MenuData {
+        let session = &mut Arc::make_mut(&mut self.0).session;
+        Arc::make_mut(&mut Arc::make_mut(session).rules)
+    }
+
+    pub(crate) fn extend(
+        &mut self,
+        snapshot: &resonance_content::library::Snapshot,
+    ) -> anyhow::Result<&Files> {
+        let files = Arc::make_mut(&mut Arc::make_mut(&mut self.0).files);
+        files.extend(&Files::capture_snapshot(snapshot)?)?;
+        Ok(files)
     }
 }
 
@@ -193,7 +267,7 @@ pub enum Slot {
         /// Compressed PNG shared only while this preview is cached or drawn.
         screenshot: Option<Arc<[u8]>>,
         played_ticks: u64,
-        party: Arc<resonance_events::party::Party>,
+        party: resonance_events::party::Party,
     },
     Invalid(String),
 }
@@ -290,43 +364,47 @@ optional_pages! { |files|
         files.validated_document(menu_data::RENAME_PATH, menu_data::RenameData::validate);
 }
 
-#[derive(Clone)]
-pub struct Menu {
-    scripts: script::Runtime,
-    /// Opaque script memory follows this visit, including predicted frames.
-    pub ui: script::UiState,
-    pub resources: Option<Arc<Resources>>,
-    optional: OptionalPages,
-    failure: Option<Arc<anyhow::Error>>,
-    /// Index into the party's formation, independent of the current list row.
-    pub character: usize,
-    /// Current input-provider connection samples for the shared page.
-    pub tech_connected: [bool; 4],
-    pub customize: customize::Customize,
-    party_changed: bool,
-    initial_field_leader: Option<resonance_content::characters::Key>,
-    pub play_time: crate::clock::PlayTime,
-    slot_consent: Option<usize>,
-    /// None until listing succeeds. Predicted frames share the listed files.
-    pub slots: Option<Arc<SlotDirectory>>,
-    pub notice: Option<String>,
-    /// Retain the localized message while a script animates its dismissal.
-    pub popup_notice: Option<String>,
-    pub busy: bool,
-    pub closed: bool,
-    pub tick: u32,
-    pub checkpoint: Option<Checkpoint>,
-    pub at_save_point: bool,
-    command: Option<Command>,
-    /// Return to the caller without opening Main when this menu closes.
-    pub(crate) direct: bool,
-    held: [bool; 6],
-    repeat: [DirectionRepeat; 6],
+resonance_events::scene_state! {
+    #[derive(Clone)]
+    pub struct Menu {
+        scripts: script::Runtime = script::Runtime::at(page),
+        /// Opaque script memory follows this visit, including predicted frames.
+        pub ui: script::UiState,
+        pub resources: Option<Resources>,
+        optional: OptionalPages,
+        failure: Option<Arc<anyhow::Error>>,
+        /// Index into the party's formation, independent of the current list row.
+        pub character: usize,
+        /// Current input-provider connection samples for the shared page.
+        pub tech_connected: [bool; 4] = [true, false, false, false],
+        pub customize: customize::Customize,
+        party_changed: bool,
+        initial_field_leader: Option<resonance_content::characters::Key> =
+            checkpoint.as_ref().and_then(|c| c.progress().party.field_leader.clone()),
+        pub play_time: crate::clock::PlayTime,
+        slot_consent: Option<usize>,
+        /// None until listing succeeds. Predicted frames share the listed files.
+        pub slots: Option<Arc<SlotDirectory>>,
+        pub notice: Option<String>,
+        /// Retain the localized message while a script animates its dismissal.
+        pub popup_notice: Option<String>,
+        pub busy: bool = direct,
+        pub closed: bool,
+        pub tick: u32,
+        pub checkpoint: Option<Checkpoint> = checkpoint,
+        pub at_save_point: bool = at_save_point,
+        command: Option<Command> = direct.then_some(Command::ReadSlots),
+        /// Return to the caller without opening Main when this menu closes.
+        pub(crate) direct: bool = direct,
+        held: [bool; 6],
+        repeat: [DirectionRepeat; 6],
+    }
+    fn create(page: Page, checkpoint: Option<Checkpoint>, at_save_point: bool, direct: bool) -> Self;
 }
 impl Menu {
     /// Options has finished closing. Keep the current selection, progress
     /// and open menu, and read optional pages in the new language on demand.
-    pub(crate) fn change_language(&mut self, resources: Arc<Resources>) {
+    pub(crate) fn change_language(&mut self, resources: Resources) {
         if let Some(checkpoint) = &mut self.checkpoint {
             checkpoint
                 .progress_mut()
@@ -380,36 +458,14 @@ impl Menu {
     }
 
     pub fn new(page: Page, checkpoint: Option<Checkpoint>, at_save_point: bool) -> Self {
-        let direct = matches!(page, Page::Slots(_));
-        Self {
-            scripts: script::Runtime::at(page),
-            ui: Default::default(),
-            resources: None,
-            optional: Default::default(),
-            failure: None,
-            character: 0,
-            tech_connected: [true, false, false, false],
-            customize: Default::default(),
-            party_changed: false,
-            initial_field_leader: checkpoint
-                .as_ref()
-                .and_then(|c| c.progress().party.field_leader.clone()),
-            play_time: Default::default(),
-            slot_consent: None,
-            slots: Default::default(),
-            notice: None,
-            popup_notice: None,
-            busy: direct,
-            closed: false,
-            tick: 0,
+        Self::create(
+            page,
             checkpoint,
             at_save_point,
-            command: direct.then_some(Command::ReadSlots),
-            direct,
-            held: [false; 6],
-            repeat: Default::default(),
-        }
+            matches!(page, Page::Slots(_)),
+        )
     }
+
     pub fn entering_page(&self) -> Option<Page> {
         self.scripts.pending
     }
@@ -559,8 +615,8 @@ mod tests {
     #[test]
     #[ignore = "requires prepared menu/session data; no devices"]
     fn optional_pages_decode_on_selection_and_preserve_the_menu_on_failure() -> anyhow::Result<()> {
-        let root = crate::common::asset_root();
-        let files = crate::common::gameplay(&crate::common::library(), true)?;
+        let library = crate::common::library();
+        let files = crate::common::gameplay(&library, true)?;
         let mut session = resonance_content::session::SessionData::load(&files)?;
         let data = Arc::make_mut(&mut session.rules);
         data.validate()?;
@@ -572,22 +628,23 @@ mod tests {
         data.validate_gameplay()?;
         assert!(data.validate().is_err());
         let session = Arc::new(session);
-        let page_menu = |files| {
-            let mut menu = Menu::new(Page::Items, None, false);
-            menu.resources = Some(Arc::new(Resources {
-                session: session.clone(),
-                files: Arc::new(files),
-                scripts: None,
-            }));
-            menu
-        };
+        fn page_files(menu: &mut Menu) -> &mut Files {
+            let resources = Arc::make_mut(&mut menu.resources.as_mut().unwrap().0);
+            Arc::make_mut(&mut resources.files)
+        }
         for paranoid in [false, true] {
             let files = resonance_content::preparation::capture(
-                &resonance_content::library::Library::open(&root, &[])?,
+                &library,
                 &[],
                 || false,
                 resonance_content::diagnostics::Diagnostics::new(paranoid),
             )?;
+            let resources = Resources::probe(files.into(), session.clone())?;
+            let page_menu = || {
+                let mut menu = Menu::new(Page::Items, None, false);
+                menu.resources = Some(resources.clone());
+                menu
+            };
             for (page, path, invalid_field) in [
                 (Page::Manual, menu_data::MANUAL_PATH, "title"),
                 (Page::Figurines, menu_data::FIGURINES_PATH, "title"),
@@ -595,7 +652,9 @@ mod tests {
                 (Page::Customize, menu_data::CUSTOMIZE_PATH, "options"),
                 (Page::Rename, menu_data::RENAME_PATH, "keyboard"),
             ] {
-                let valid = files.read(path)?;
+                let valid = library
+                    .snapshot()
+                    .read(path, resonance_content::preparation::JSON_LIMIT)?;
                 let mut invalid: serde_json::Value = serde_json::from_slice(&valid)?;
                 invalid[invalid_field] = if invalid[invalid_field].is_array() {
                     serde_json::json!([])
@@ -604,7 +663,10 @@ mod tests {
                 };
                 let invalid = serde_json::to_vec(&invalid)?;
                 for payload in [None, Some(&b"{"[..]), Some(invalid.as_slice())] {
-                    let mut snapshot = files.clone();
+                    let mut menu = page_menu();
+                    let snapshot = page_files(&mut menu);
+                    // Only the edited page needs a byte fixture.
+                    snapshot.insert(path.into(), valid.clone());
                     snapshot.remove(path);
                     if let Some(bytes) = payload {
                         snapshot.insert(path.into(), bytes.into());
@@ -618,7 +680,6 @@ mod tests {
                             .sum::<u64>()
                     };
                     let before = occurrences();
-                    let mut menu = page_menu(snapshot);
                     observe!(path;
                         !menu.admit_page(page);
                         menu.page() => Page::Items;
@@ -626,10 +687,6 @@ mod tests {
                         menu.take_failure().is_some() => paranoid;
                         occurrences() => before + 1;
                     );
-                    fn page_files(menu: &mut Menu) -> &mut Files {
-                        let resources = Arc::get_mut(menu.resources.as_mut().unwrap()).unwrap();
-                        Arc::get_mut(&mut resources.files).unwrap()
-                    }
                     page_files(&mut menu).insert(path.into(), valid.clone());
                     assert!(menu.admit_page(page), "failed admission must not be cached");
                     page_files(&mut menu).remove(path);
@@ -639,7 +696,7 @@ mod tests {
                     );
                 }
             }
-            let mut menu = page_menu(files);
+            let mut menu = page_menu();
             use Page::*;
             for page in [Items, Equip, Status, Tech, Strategy] {
                 assert!(menu.admit_page(page), "captions should load on use");

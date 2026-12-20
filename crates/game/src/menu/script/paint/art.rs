@@ -1,7 +1,7 @@
 //! Closed sets of drawing operations, sprite groups and control hints.
 //! The atlas indices and the text or assets selected by the script stay dynamic.
-use anyhow::{Context, Result, bail, ensure};
-use resonance_content::requirements;
+use anyhow::{Context, Result, bail};
+use resonance_content::Required;
 use resonance_content::{input::StandardAction as Button, menu::Sprite};
 use symphonia_script::authored::{
     Type,
@@ -18,16 +18,16 @@ fn decode(value: i32) -> f32 {
 
 pub fn at(x: i32, y: i32) -> Result<[f32; 2]> {
     let [x, y] = [x, y].map(decode);
-    requirements!("invalid menu position ({x}, {y})" => x.abs() <= LIMIT, y.abs() <= LIMIT);
+    (x.abs() <= LIMIT && y.abs() <= LIMIT)
+        .require_with(|| format!("invalid menu position ({x}, {y})"))?;
     Ok([x, y])
 }
 
 pub fn dimension(bits: i32) -> Result<f32> {
     let value = decode(bits);
-    ensure!(
-        (0.0..=LIMIT).contains(&value),
-        "invalid menu dimensions {value}"
-    );
+    (0.0..=LIMIT)
+        .contains(&value)
+        .require_with(|| format!("invalid menu dimensions {value}"))?;
     Ok(value)
 }
 
@@ -49,7 +49,9 @@ pub fn corners(left: i32, top: i32, right: i32, bottom: i32) -> Result<[f32; 4]>
 
 pub fn color(r: i32, g: i32, b: i32, a: i32) -> Result<[f32; 4]> {
     let rgba = [r, g, b, a].map(decode);
-    requirements!("invalid menu color" => rgba.iter().all(|v| (0.0..=1.0).contains(v)));
+    rgba.iter()
+        .all(|v| (0.0..=1.0).contains(v))
+        .require("invalid menu color")?;
     Ok(rgba)
 }
 
@@ -116,17 +118,14 @@ drawing! {
     } => atlas(None);
     1 [I32, I32, F32, F32] => Layer { slot: i32, image: i32, opacity: f32, glow: f32 } => {
         let [opacity, glow] = [a, b].map(decode);
-        ensure!(
-            (0.0..=1.0).contains(&opacity) && (0.0..=1.0).contains(&glow),
-            "invalid layer tint"
-        );
+        ((0.0..=1.0).contains(&opacity) && (0.0..=1.0).contains(&glow)).require("invalid layer tint")?;
         Layer { slot: i, image: j, opacity, glow }
     };
     2 [I32] => Map(i32) => Map(i);
     3 [I32] => Illustration(i32) => Illustration(i);
     alias 4 [ATLAS_REGION, I32, F32, F32, F32, F32] => RotatedAtlas => {
         let [degrees, tilt] = [degrees, tilt].map(decode);
-        ensure!(degrees.abs() <= LIMIT && tilt.abs() <= LIMIT, "invalid atlas rotation");
+        (degrees.abs() <= LIMIT && tilt.abs() <= LIMIT).require("invalid atlas rotation")?;
         atlas(Some(Rotation { degrees, tilt, offset: at(dx, dy)? }))
     };
     5 [I32] => Screenshot(i32) => Screenshot(i);

@@ -34,7 +34,7 @@ impl Menu {
         }
         self.resources
             .as_ref()
-            .and_then(|resources| resources.session.rules.world_map.shops.get(id))
+            .and_then(|resources| resources.session.rules.world_map.shops.get(id).ok())
             .map_or_else(Vec::new, |shop| shop.items())
     }
 }

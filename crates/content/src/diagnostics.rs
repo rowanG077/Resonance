@@ -1,10 +1,21 @@
 //! Session error policy shared by loading, simulation and presentation.
 use anyhow::{Result, ensure};
 use serde::Serialize;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 thread_local! {
     static SPECULATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A load cancelled below an optional decoder must still stop the job. The
+/// type survives contextual errors without inspecting diagnostic strings.
+#[derive(Debug)]
+pub(crate) struct PreparationCancelled;
+
+impl std::fmt::Display for PreparationCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("asset preparation cancelled")
+    }
 }
 
 /// Speculative failures must neither publish diagnostics nor alter live error counts.
@@ -18,6 +29,23 @@ pub fn speculative<T>(work: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(SPECULATIVE.replace(true));
     work()
+}
+
+/// A diagnostic from a discarded prediction must not suppress the next live warning.
+pub fn warn_committed(warning: impl FnOnce()) {
+    if !SPECULATIVE.get() {
+        warning();
+    }
+}
+
+/// A prediction may read shared defaults. Publishing its own allocations
+/// would keep the temporary simulation arena alive for the entire process.
+pub(crate) fn shared_default<T: Clone>(cache: &OnceLock<T>, build: impl FnOnce() -> T) -> T {
+    if SPECULATIVE.get() {
+        cache.get().cloned().unwrap_or_else(build)
+    } else {
+        cache.get_or_init(build).clone()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -48,7 +76,7 @@ impl Diagnostics {
     /// Record every occurrence, printing a repeated diagnostic only once. The
     /// caller must choose a coherent skip or fallback before using this method.
     pub fn report(&self, scope: &str, error: anyhow::Error) -> Result<()> {
-        if SPECULATIVE.get() {
+        if SPECULATIVE.get() || error.is::<PreparationCancelled>() {
             return Err(error);
         }
         let message = format!("{error:#}");
@@ -96,9 +124,9 @@ impl Diagnostics {
         cancelled: &impl Fn() -> bool,
         prepare: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
-        ensure!(!cancelled(), "preload cancelled: {scope}");
+        ensure!(!cancelled(), PreparationCancelled);
         let result = prepare();
-        ensure!(!cancelled(), "preload cancelled: {scope}");
+        ensure!(!cancelled(), PreparationCancelled);
         self.attempt(scope, result)
     }
 
@@ -136,9 +164,16 @@ impl Diagnostics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Required;
 
     #[test]
     fn speculative_diagnostics_stop_the_branch_without_publishing() {
+        let cache = OnceLock::new();
+        let read = |value| shared_default(&cache, || value);
+        assert_eq!(speculative(|| read(1)), 1);
+        assert_eq!(read(2), 2);
+        assert_eq!(speculative(|| read(3)), 2);
+
         for paranoid in [false, true] {
             let diagnostics = Diagnostics::new(paranoid);
             let report = |scope| diagnostics.report(scope, anyhow::anyhow!("test failure"));
@@ -197,7 +232,7 @@ mod tests {
                 let cancelled = Cell::new(false);
                 let result = diagnostics.preload("discovery", &|| cancelled.get(), || {
                     cancelled.set(true);
-                    ensure!(success, "interrupted read");
+                    success.require("interrupted read")?;
                     Ok(7)
                 });
                 assert!(result.is_err());

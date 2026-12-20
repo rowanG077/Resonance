@@ -6,8 +6,7 @@ use resonance_events::Fork;
 pub(super) fn update(
     owner: State,
     art: Option<Res<Art>>,
-    controls: Res<Controls>,
-    menu_controls: Res<crate::field_view::Controls>,
+    controls: Res<crate::input::Controls>,
     resident: Res<crate::loading::Resident>,
     mut prediction: ResMut<crate::field_view::Prediction>,
 ) {
@@ -17,7 +16,7 @@ pub(super) fn update(
         || resident.battle.load(Ordering::Acquire)
         || owner.live.as_ref().is_some_and(|s| s.audio.is_some())
         || !resident.active.load(Ordering::Acquire)
-        || art.is_none_or(|a| !a.ready || !a.spawned)
+        || art.is_none_or(|a| !a.ready)
     {
         return;
     }
@@ -27,7 +26,7 @@ pub(super) fn update(
     if scene.session.events.battle_pending() {
         return;
     }
-    let mut input = scene.player_input(controls.0, menu_controls.current());
+    let mut input = scene.player_input(controls.world, controls.field);
     if scene.session.menu.is_some() {
         input.menu = input.menu.for_menu_prediction();
     }
@@ -38,7 +37,7 @@ pub(super) fn update(
             session: scene.session.fork(sources),
             package: scene.package.clone(),
             selected_models: scene.selected_models.clone(),
-            alternates: scene.alternates.clone(),
+            alternates: scene.alternates,
             sky: scene.sky,
             landmarks: scene.landmarks.clone(),
             pending_step: None,

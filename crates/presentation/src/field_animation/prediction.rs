@@ -1,61 +1,35 @@
 //! Predict authored skeletons and one secondary-physics update in scratch memory.
 //! Committed blend sources and solver velocities never receive rendered poses.
 use super::*;
-use crate::field_view::Art;
-use crate::sparse_animation::affine::{
-    Helper, PoseEndpoint, PosePair, PoseSpace, ProjectedPose, apply_poses,
+use crate::{
+    field_view::Art,
+    sparse_animation::affine::{ActorFrame, Poses},
 };
-use std::collections::BTreeMap;
 
 impl Rig {
     fn next_pose(
         &self,
-        part: &ActorPart,
-        model: &crate::field_view::Part,
-        actor: &resonance_events::Actor,
-        world: &resonance_events::GameWorld,
+        (part, model): (&ActorPart, &Part),
+        (actor, world): (&resonance_events::Actor, &resonance_events::GameWorld),
         echo: Option<&resonance_events::WingEcho>,
         camera: Option<Quat>,
-    ) -> ProjectedPose {
-        let mut sample = Sample::default();
-        self.sample_pose(part, model, actor, world, echo, &mut sample, |_| {});
-        let mut projected = ProjectedPose::default();
-        let adjustments = &mut projected.adjustments;
-        let translated = crate::field_pose::has_relative_translation(actor);
-        for (i, &(entity, rest)) in self.bones.iter().enumerate() {
-            let mut transform = rest;
-            adjustments.set(entity, &mut transform, sample.poses[i].pose);
-            if self.camera_facing.contains(&entity)
-                && let Some(rotation) = camera
-            {
-                adjustments.face_camera(entity, &mut transform, rotation);
-            }
-            if translated {
-                adjustments.translation_boundary(entity);
-            }
-            for adjustment in actor.appearance.bone_adjustments.values() {
-                let matches = match &adjustment.bone {
-                    resonance_events::BoneTarget::Index(index) => usize::from(*index) == i,
-                    resonance_events::BoneTarget::Name(name) => {
-                        model.spec.bone_names.get(i) == Some(name)
-                    }
-                };
-                if matches {
-                    crate::field_pose::adjust_bone(
-                        entity,
-                        &mut transform,
-                        adjustments,
-                        adjustment,
-                        rest.scale,
-                        world.tick,
-                    );
-                }
-            }
-            projected
-                .locals
-                .insert(entity, adjustments.get(entity, transform));
-        }
-        projected
+        sample: &mut Sample,
+        frame: &mut ActorFrame,
+    ) {
+        self.sample_pose(part, model, (actor, world), echo, sample, |_| {});
+        self.write_pose(
+            sample,
+            camera,
+            Some((
+                BoneNames::Channels(&model.spec.bone_names),
+                actor,
+                world.tick,
+            )),
+            |_| {},
+            |joint, row| {
+                frame.rows.insert(joint, row);
+            },
+        );
     }
 }
 
@@ -81,110 +55,82 @@ pub(crate) fn prepare(
         crate::field_view::camera_transform(prediction.camera(current).unwrap_or(current)).rotation
     });
     let result = prediction.scratch(|next, _| {
-        let mut output = Vec::new();
         let world = &next.events.world;
-        let current_world = &state.events.world;
-        let endpoints = |part: &ActorPart| {
-            let current = current_world.field_model_actor(part.actor)?;
-            let actor = world.field_model_actor(part.actor)?;
-            if !part.prepared || !crate::field_view::prediction::continuous_pose(current, actor) {
-                return None;
-            }
-            // Echo slots can shift when the oldest expires. Keep this draw's snapshot.
-            let echo = current
-                .wings
-                .as_ref()
-                .and_then(|w| w.layer(part.pass, current_world.effect_tick).echo);
-            let root =
-                crate::field_view::actor_transform(actor, part.actor, part.pass, world, echo);
-            Some((current, actor, echo, root))
-        };
-        let mut samples = BTreeMap::new();
-        let frames = if rigs.iter().any(|(_, part, _, secondary)| {
-            secondary.is_some()
-                && world
-                    .field_model_actor(part.actor)
-                    .is_some_and(|a| a.attachment.is_some())
-        }) {
-            // The draw keeps its current attachment through a discontinuous handoff.
-            attachments.carrier_frames(
-                current_world,
-                |root, part| {
-                    endpoints(part)
-                        .map(|(_, _, _, t)| t.into())
-                        .or_else(|| helper.local(root).ok())
-                },
-                |owner, bone, parents| {
-                    let (_, part, rig, _) = rigs.get(owner).ok()?;
-                    let Some((current, actor, echo, root)) = endpoints(part) else {
-                        return helper.global_with(bone, parents, None).ok();
-                    };
-                    let placed = parents.get(&owner).copied().unwrap_or_else(|| root.into());
-                    if let Some(rig) = rig.filter(|_| !current.animation_culled) {
-                        let pose = samples.entry(owner).or_insert_with(|| {
-                            rig.next_pose(
-                                part,
-                                &art.models[&part.resource][part.part],
-                                actor,
-                                world,
-                                echo,
-                                camera,
-                            )
-                        });
-                        pose.locals.insert(owner, placed);
-                        helper.predicted_global(bone, pose, None).ok()
-                    } else {
-                        helper
-                            .global_with(bone, &BTreeMap::from([(owner, placed)]), None)
-                            .ok()
-                    }
-                },
-            )
-        } else {
-            BTreeMap::new()
-        };
+        let current = &state.events.world;
+        let mut frame = ActorFrame::prediction();
+        let mut sample = Sample::default();
+        let mut sampled = Vec::new();
+        let mut order = Vec::new();
+        let mut needs_carrier = false;
         for (root, part, rig, secondary) in &rigs {
-            let Some((current, actor, echo, target_root)) = endpoints(part) else {
+            let Some(actor) = world.field_model_actor(part.actor) else {
                 continue;
             };
-            if let Ok(current_root) = helper.local(root) {
-                output.push(PoseEndpoint {
-                    entity: root,
-                    poses: PosePair::new(current_root, target_root.into()),
-                    space: PoseSpace::Local,
-                });
+            needs_carrier |= secondary.is_some() && actor.attachment.is_some();
+            let Some(from) = current.field_model_actor(part.actor) else {
+                continue;
+            };
+            if !part.prepared || !crate::field_view::prediction::continuous_pose(from, actor) {
+                continue;
             }
-            let Some(rig) = rig.filter(|_| !current.animation_culled) else {
+            // Keep the committed echo and attachment through a slot handoff.
+            let echo = from
+                .wings
+                .as_ref()
+                .and_then(|w| w.layer(part.pass, current.effect_tick).echo);
+            frame.write(
+                root,
+                crate::field_view::actor_transform(actor, part.actor, part.pass, world, echo),
+            );
+            order.push(Joint::from(root));
+            let Some(rig) = rig.filter(|_| !from.animation_culled) else {
                 continue;
             };
             let model = &art.models[&part.resource][part.part];
-            // Outline skeletons receive the final primary pose in finish_models().
-            if model.spec.outline_color.is_some() {
+            // Part zero supplies carrier sockets even when a mod gives it
+            // an outline. finish_models copies the final pose to every outline.
+            let outline = model.spec.outline_color.is_some();
+            if !outline || part.part == 0 {
+                rig.next_pose(
+                    (part, model),
+                    (actor, world),
+                    echo,
+                    camera,
+                    &mut sample,
+                    &mut frame,
+                );
+            }
+            if outline {
                 continue;
             }
-            let mut pose = samples
-                .remove(&root)
-                .unwrap_or_else(|| rig.next_pose(part, model, actor, world, echo, camera));
-            pose.locals.insert(root, target_root.into());
-            if let Some(rig) = secondary
-                && let Some(solved) = pose.predict(
-                    &helper,
-                    rig,
-                    world.tick,
-                    Some((actor, world)),
-                    frames.get(&root).copied(),
+            order.extend(rig.joints());
+            if let Some(secondary) = secondary {
+                sampled.push((
+                    root,
+                    secondary,
+                    actor,
                     model.pose_chains(part.primary_clip(actor, model)),
-                )
-            {
-                pose.bind(rig, &solved);
+                ));
             }
-            output.extend(
-                helper
-                    .pose_endpoints(rig.bones.iter().map(|&(entity, _)| entity), &pose)
-                    .filter_map(Result::ok),
-            );
         }
-        output
+        let carriers = needs_carrier.then(|| attachments.carriers(current, &helper, &frame.rows));
+        for (root, rig, actor, chains) in sampled {
+            let carrier = carriers.as_ref().and_then(|m| m.get(&root)).copied();
+            if let Some(solved) = frame.predict(
+                &helper,
+                rig,
+                world.tick,
+                Some((actor, world)),
+                carrier,
+                chains,
+            ) {
+                frame.bind(rig, &solved);
+            }
+        }
+        helper
+            .pose_endpoints(order.into_iter(), &frame)
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>()
     });
     let Some(output) = result else {
         return;
@@ -194,20 +140,10 @@ pub(crate) fn prepare(
     }
 }
 
-#[allow(clippy::type_complexity)]
-pub(crate) fn present<const FUTURE: bool>(
-    prediction: Res<crate::field_view::Prediction>,
-    mut workspace: Local<crate::sparse_animation::affine::PoseWorkspace>,
-    mut transforms: ParamSet<(Helper, (Query<&mut Transform>, ResMut<Locals>))>,
-) {
-    if let Some(poses) = prediction.poses() {
+pub(crate) fn present(prediction: Res<crate::field_view::Prediction>, mut poses: Poses) {
+    if let Some(endpoints) = prediction.poses() {
         let _timer = crate::performance::smoothing_profile::Timer::start(1);
-        apply_poses(
-            poses,
-            if FUTURE { 1. } else { prediction.alpha },
-            &mut transforms,
-            &mut workspace,
-        );
+        poses.apply(endpoints, prediction.alpha);
     }
 }
 
@@ -223,9 +159,9 @@ mod tests {
         let joint = usize::from(skeleton.bone("_15").unwrap());
         let mut rig = continuity_tests::rig(&skeleton);
         let model = Part::fixture(spec.clone());
-        assert_eq!(model.motions.len(), spec.clips.len());
+        assert!(model.spec.has_motions());
         let mut actor = resonance_events::Actor::new(SCENERY_RESOURCE_BASE, [0.; 3]);
-        let part = ActorPart::new(0, &actor, 0, 0, vec![]);
+        let part = ActorPart::new(0, &actor, 0, 0);
         let mut world = resonance_events::GameWorld::default();
         world.tick = 1000;
         let mut output = Sample::default();
@@ -233,7 +169,7 @@ mod tests {
         for slot in 0..=4 {
             let expected = if slot == 4 {
                 actor.scenery_animations.remove(&0);
-                rig.bones[joint].1.translation.z
+                rig.model.rest(joint).translation.z
             } else {
                 let mut animation = Animation::new(0xffee_0003 + slot, 12, 100, 0);
                 animation.source = resonance_events::animation::AnimationSource::Resource;
@@ -241,11 +177,22 @@ mod tests {
                 actor.scenery_animations.insert(slot as i8, animation);
                 -3500.
             };
-            let predicted = rig.next_pose(&part, &model, &actor, &world, None, None);
-            rig.sample_pose(&part, &model, &actor, &world, None, &mut output, |_| {});
+            let mut predicted = ActorFrame::prediction();
+            rig.next_pose(
+                (&part, &model),
+                (&actor, &world),
+                None,
+                None,
+                &mut output,
+                &mut predicted,
+            );
+            rig.sample_pose(&part, &model, (&actor, &world), None, &mut output, |_| {});
             rig.presented.clone_from(&output.poses);
             let pose = rig.presented[joint].pose;
-            assert_eq!(pose, predicted.locals[&rig.bones[joint].0]);
+            assert_eq!(
+                pose,
+                predicted.rows[&rig.bone_at(joint as u16).unwrap()].pose
+            );
             assert!((pose.global().translation().z - expected).abs() < 0.001);
         }
         Ok(())

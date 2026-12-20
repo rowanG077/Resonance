@@ -1,23 +1,18 @@
 //! Prepare victory clips and result postures before battle activation.
 use super::{lifecycle::victory_selection::ColetteState, model::MotionRole, party::Character};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_battle::{
     ActorAvailability, ActorId, Battle, Cue, ModelDefinition, MotionBinding, Pose as BattlePose,
     Sound,
 };
-use resonance_content::requirements;
 use resonance_content::{
-    MotionSource, MotionSources,
-    animation::{Motion, MotionRef, Skeleton},
+    MotionSources,
+    animation::{Bank, Motion, MotionRef, Skeleton},
     battle_victory::{Event, Performances},
     characters::Key as CharacterKey,
     costumes::Key as CostumeKey,
-    prepared::Files,
 };
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-};
+use std::collections::VecDeque;
 
 const FIRST_VICTORY_CLIP: u16 = 0x100;
 const WEAK_HP_PERCENT: u8 = 25;
@@ -35,22 +30,56 @@ fn prepared_motion(
     skeleton: &Skeleton,
 ) -> Result<Arc<Motion>> {
     let motion = Arc::new(
-        MotionSource::capture(sources, selected, bytes)?
-            .bank
+        Bank::capture(sources, selected, bytes)?
             .for_skeleton(selected.clip.as_deref(), skeleton)?,
     );
     motion.validate(skeleton)?;
     Ok(motion)
 }
 
-/// Body-owned victory curves survive eviction from the general animation cache.
-/// The selected clip, exact source bytes and joint order must still match.
+/// A physical rig can serve many characters, saved costumes and battle forms.
+/// Cache only decoded curves. Every encounter selects its own performance,
+/// reads its current inputs and validates the timeline against its actor.
 pub(crate) struct PreparedMotions {
     bones: Vec<String>,
     motions: BTreeMap<MotionRef, (Arc<[u8]>, Arc<Motion>)>,
 }
 
 impl PreparedMotions {
+    fn new(skeleton: &Skeleton) -> Self {
+        Self {
+            bones: skeleton
+                .bones
+                .iter()
+                .map(|bone| bone.name.clone())
+                .collect(),
+            motions: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn preload(
+        snapshot: &Snapshot,
+        model: &resonance_content::battle_model::Party,
+    ) -> Result<Self> {
+        // Keep optional recordings out of the model's required files. Their
+        // source bytes are retained only for an exact match at battle entry.
+        let mut speculative = snapshot
+            .library()
+            .prepare(snapshot.diagnostics().clone(), snapshot.cancelled());
+        let names = model.victory.motions(&mut speculative)?;
+        let files = Files::from_snapshot(speculative)?;
+        let skeleton = &model.body.skeleton;
+        let mut prepared = Self::new(skeleton);
+        let mut sources = MotionSources::new();
+        for name in names {
+            snapshot.check()?;
+            let (selected, bytes) = motion_input(&files, &name)?;
+            let motion = prepared_motion(&mut sources, &selected, &bytes, skeleton)?;
+            prepared.motions.insert(selected, (bytes, motion));
+        }
+        Ok(prepared)
+    }
+
     fn get(
         &self,
         selected: &MotionRef,
@@ -68,42 +97,6 @@ impl PreparedMotions {
         }
         resonance_content::same_bytes(source, bytes).then(|| motion.clone())
     }
-}
-
-/// Default costumes prepare at startup; an alternate prepares with its selected body.
-pub(crate) fn prepare_motions(
-    files: &Files,
-    source: &Performances,
-    character: &CharacterKey,
-    costume: &CostumeKey,
-    skeleton: &Skeleton,
-    cancelled: &impl Fn() -> bool,
-) -> Result<PreparedMotions> {
-    let mut sources = MotionSources::new();
-    let mut prepared = PreparedMotions {
-        bones: skeleton
-            .bones
-            .iter()
-            .map(|bone| bone.name.clone())
-            .collect(),
-        motions: BTreeMap::new(),
-    };
-    for row in source
-        .ordinary
-        .iter()
-        .filter(|row| &row.character == character && row.costume.as_ref() == Some(costume))
-    {
-        ensure!(!cancelled(), "victory warmup cancelled");
-        if row.unsupported_reason.is_none() {
-            let context = || format!("selected victory {}", row.motion);
-            let (selected, bytes) = motion_input(files, &row.motion).with_context(context)?;
-            let motion =
-                prepared_motion(&mut sources, &selected, &bytes, skeleton).with_context(context)?;
-            prepared.motions.insert(selected, (bytes, motion));
-        }
-    }
-    ensure!(!cancelled(), "victory warmup cancelled");
-    Ok(prepared)
 }
 
 #[derive(Debug, Clone)]
@@ -354,8 +347,8 @@ pub(crate) fn prepare_with_motions(
             continue;
         }
         let prepared = (|| -> Result<(u16, Arc<Motion>)> {
-            ensure!(row.selector < 5, "unknown victory selector");
-            ensure!(count(row.selector) == 1, "duplicate victory selector");
+            (row.selector < 5).require("unknown victory selector")?;
+            (count(row.selector) == 1).require("duplicate victory selector")?;
             let (selected, bytes) = motion_input(files, &row.motion)?;
             let motion = match retained
                 .and_then(|retained| retained.get(&selected, &bytes, &model.skeleton))
@@ -364,15 +357,15 @@ pub(crate) fn prepare_with_motions(
                 None => prepared_motion(&mut sources, &selected, &bytes, &model.skeleton)?,
             };
             if let Some(events) = &row.timeline {
-                requirements! {
-                    "victory timeline has no opening event" =>
-                        events.first().is_some_and(|e| e.0 == 0);
-                    "unordered victory timeline" => events.is_sorted_by_key(|e| e.0);
-                }
+                events
+                    .first()
+                    .is_some_and(|e| e.0 == 0)
+                    .require("victory timeline has no opening event")?;
+                events
+                    .is_sorted_by_key(|e| e.0)
+                    .require("unordered victory timeline")?;
                 let voices = events.iter().filter(|(_, e)| matches!(e, Event::Voice));
-                requirements!("multiple voice requests in one victory timeline" =>
-                    voices.count() <= 1
-                );
+                (voices.count() <= 1).require("multiple voice requests in one victory timeline")?;
                 let duration = motion.duration_frames;
                 for &(_, event) in events {
                     match event {
@@ -387,22 +380,19 @@ pub(crate) fn prepare_with_motions(
                         } => {
                             let ending =
                                 |end: f32| end.is_finite() && end > start && end <= duration;
-                            requirements!("victory pose exceeds its clip" =>
-                                start.is_finite(),
-                                (0. ..duration).contains(&start),
-                                end.is_none_or(ending),
-                                (0.01..=4.).contains(&rate)
-                            );
+                            (start.is_finite()
+                                && (0. ..duration).contains(&start)
+                                && end.is_none_or(ending)
+                                && (0.01..=4.).contains(&rate))
+                            .require("victory pose exceeds its clip")?;
                         }
                         _ => {}
                     }
                 }
             }
             let clip = FIRST_VICTORY_CLIP + u16::from(row.selector);
-            ensure!(
-                !model.motions.contains_key(&clip),
-                "victory clip conflicts with actor bank"
-            );
+            (!model.motions.contains_key(&clip))
+                .require("victory clip conflicts with actor bank")?;
             Ok((clip, motion))
         })();
         let (clip, motion) = prepared.with_context(|| {
@@ -430,36 +420,33 @@ pub(crate) fn prepare_with_motions(
 mod tests {
     use super::*;
     use crate::battle::fixtures::key;
-    use resonance_content::animation::{Channel, Interpolation, NodeTrack, Track, Transform};
+    use resonance_content::animation::{Interpolation, NodeTrack, Track, Transform};
 
     #[test]
     fn cached_victory_curves_preserve_joint_binding_and_fresh_bytes() -> Result<()> {
+        use resonance_content::animation::keys;
         let mut source = Skeleton::single("root");
         for name in ["hand-b", "hand-a"] {
             let mut bone = source.bones[0].clone();
             bone.name = name.into();
             bone.parent = Some(0);
-            source.bones.push(bone);
+            source.bones_mut().push(bone);
         }
         let mut target = source.clone();
-        target.bones.swap(1, 2);
+        target.bones_mut().swap(1, 2);
         let motion = |distance| Motion {
             duration_frames: 12.,
-            tracks: vec![Track {
-                bone: 1,
-                nodes: vec![
-                    NodeTrack {
-                        visibility: None,
-                        translation: Some(Channel {
-                            interpolation: Interpolation::Linear,
-                            times: vec![0., 12.],
-                            values: vec![[0.; 3], [distance, 0., 0.]],
-                        }),
-                        ..NodeTrack::new(Transform::default())
-                    }
-                    .into(),
-                ],
-            }],
+            tracks: vec![Track::single(
+                1,
+                NodeTrack {
+                    translation: Some(keys(
+                        Interpolation::Linear,
+                        [0., 12.],
+                        [[0.; 3], [distance, 0., 0.]],
+                    )),
+                    ..NodeTrack::new(Transform::default())
+                },
+            )],
         };
         for skin in [false, true] {
             let encoded = |distance| {
@@ -476,19 +463,10 @@ mod tests {
             let cached = prepared_motion(&mut MotionSources::new(), &selected, &captured, &target)?;
             let again = prepared_motion(&mut MotionSources::new(), &selected, &captured, &target)?;
             assert_eq!(*cached, *again);
-            let performances = Performances {
-                ordinary: vec![resonance_content::battle_victory::Ordinary {
-                    character: key(1),
-                    costume: Some(key(0)),
-                    selector: 0,
-                    motion: "victory.glb".into(),
-                    timeline: None,
-                    unsupported_reason: None,
-                }],
-                groups: vec![],
-            };
-            let resident =
-                prepare_motions(&files, &performances, &key(1), &key(0), &target, &|| false)?;
+            let mut resident = PreparedMotions::new(&target);
+            resident
+                .motions
+                .insert(selected.clone(), (captured.clone(), cached));
             let cached = resident.get(&selected, &captured, &target).unwrap();
             assert!(Arc::ptr_eq(
                 &cached,
@@ -515,12 +493,13 @@ mod tests {
                 ),
                 "equal bytes from a fresh capture may reuse the resident binding"
             );
+            use resonance_content::animation::pose::Palette;
             let direct = Motion::decode_for_skeleton(&bytes, &target)?;
             assert_eq!(cached.duration_frames, direct.duration_frames);
             for frame in [0., 6., 12.] {
                 assert_eq!(
-                    target.sample(&cached, frame)?.global,
-                    target.sample(&direct, frame)?.global
+                    Palette::sample(&target, &cached, frame)?.global,
+                    Palette::sample(&target, &direct, frame)?.global
                 );
             }
             files.insert("victory.glb".into(), encoded(18.)?.into());
@@ -533,8 +512,8 @@ mod tests {
                 prepared_motion(&mut MotionSources::new(), &selected, &captured, &target)?;
             assert!(!Arc::ptr_eq(&cached, &changed));
             assert_ne!(
-                target.sample(&cached, 12.)?.global,
-                target.sample(&changed, 12.)?.global
+                Palette::sample(&target, &cached, 12.)?.global,
+                Palette::sample(&target, &changed, 12.)?.global
             );
         }
         Ok(())
@@ -592,7 +571,7 @@ mod tests {
         })?;
         fixture.victory()?;
         let battle = &mut fixture.battle;
-        let candidate = &mut fixture.candidate;
+        let candidate = fixture.lifecycle.live_mut();
         candidate.select_victory(
             battle,
             crate::battle::lifecycle::victory_selection::Selection::Solo(0),

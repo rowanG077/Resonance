@@ -1,7 +1,6 @@
 //! Prepared gameplay rules; every owned reference keeps its resource identity.
-use crate::{arte::document as artes, characters, cooking, items, titles};
-use anyhow::{Context, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::prelude::*;
+use crate::{arte::document as artes, characters, cooking, items};
 
 pub const PARTY_RULES: &str = "game/party.jsonc";
 
@@ -48,44 +47,8 @@ pub struct SessionData {
     pub rules: std::sync::Arc<crate::menu_data::MenuData>,
     pub namespace: crate::library::Library,
     pub characters: BTreeMap<characters::Key, CharacterDefinition>,
-    /// Eligibility is defined once per arte. Each owner keeps a separate ordered repertoire.
-    pub automatic_levels: BTreeMap<artes::Key, u8>,
     pub experience: Vec<u32>,
     pub initial: NewGameDefaults,
-}
-
-#[symphonia_script::asset(Default)]
-pub struct GameText {
-    pub characters: BTreeMap<characters::Key, String>,
-    pub items: BTreeMap<items::Key, String>,
-    pub titles: BTreeMap<titles::Key, String>,
-    pub techniques: BTreeMap<artes::Key, String>,
-}
-impl GameText {
-    pub fn load(files: &crate::prepared::Files) -> Result<Self> {
-        Self::from_library(
-            files
-                .library()
-                .context("prepared content namespace is unavailable")?,
-            files.diagnostics(),
-        )
-    }
-
-    fn from_library(
-        library: &crate::library::Library,
-        diagnostics: &crate::diagnostics::Diagnostics,
-    ) -> Result<Self> {
-        Ok(Self {
-            characters: library
-                .catalogue::<characters::Entry>()?
-                .iter()
-                .map(|(key, entry)| (key.clone(), entry.name.clone()))
-                .collect(),
-            items: library.catalogue::<items::Entry>()?.names(diagnostics)?,
-            titles: library.catalogue::<titles::Entry>()?.names(diagnostics)?,
-            techniques: library.catalogue::<artes::Entry>()?.names(diagnostics)?,
-        })
-    }
 }
 
 pub const DEFAULT_ITEM_STACK_LIMIT: u8 = 20;
@@ -134,7 +97,7 @@ pub struct CharacterDefinition {
     pub initial: characters::Initial,
     pub base_stats: [u16; 7],
     pub growth: [StatGrowth; 7],
-    pub allowed_techniques: Vec<artes::Key>,
+    pub allowed_techniques: std::sync::Arc<Vec<artes::Key>>,
 }
 #[derive(Debug, Clone, Copy, Default)]
 #[cfg_attr(test, derive(serde::Serialize))]
@@ -163,32 +126,21 @@ impl SessionData {
         self.namespace.validate_asset(reference)
     }
     pub fn load(files: &crate::prepared::Files) -> Result<Self> {
-        let configuration = files.document::<PartyRules>(PARTY_RULES)?;
-        let prepared = crate::menu_data::MenuData::prepare_rules(files)?;
+        Self::prepare(files.namespace()?, files.diagnostics())
+    }
+
+    /// Save recovery can load the same rules as a playable scene before
+    /// scripts, models or sound have been selected.
+    pub fn prepare(library: &Library, diagnostics: &Diagnostics) -> Result<Self> {
+        let configuration = library.document::<PartyRules>(PARTY_RULES)?;
+        let rules = crate::menu_data::MenuData::prepare(library, diagnostics)?;
         Ok(Self {
-            namespace: files
-                .library()
-                .context("session needs a captured library")?
-                .clone(),
-            characters: characters::prepare(files, &prepared.menu, prepared.learning)?,
-            automatic_levels: files
-                .catalogue::<artes::Entry>()?
-                .iter()
-                .filter_map(|(key, arte)| {
-                    let rule = &arte.rules.learning;
-                    let level = arte.learning_level()?;
-                    (rule.route.is_none() && rule.parent.is_none() && rule.prerequisites.is_empty())
-                        .then(|| (key.clone(), level))
-                })
-                .collect(),
+            namespace: library.clone(),
+            characters: characters::prepare(library, &rules)?,
             experience: configuration.experience.clone(),
             initial: configuration.initial.clone(),
-            rules: std::sync::Arc::new(prepared.menu),
+            rules: Arc::new(rules),
         })
-    }
-    /// The session has already prepared the gameplay rules. Resolve only the independent text.
-    pub fn game_text(&self, diagnostics: &crate::diagnostics::Diagnostics) -> Result<GameText> {
-        GameText::from_library(&self.namespace, diagnostics)
     }
     /// Thresholds are indexed by level. The original curve includes an extra
     /// sentinel after the last playable level.
@@ -198,7 +150,7 @@ impl SessionData {
 }
 
 #[test]
-fn menu_handles_survive_reordering_and_learning_uses_character_paths() -> Result<()> {
+fn menu_handles_match_catalogues_and_learning_uses_character_paths() -> Result<()> {
     let fixture = crate::library::tests::Fixture::new();
     fixture.menu()?;
     let owner = characters::Key::new("characters/lloyd")?;
@@ -210,20 +162,14 @@ fn menu_handles_survive_reordering_and_learning_uses_character_paths() -> Result
         &owner.entry_path() => json {"name":"Lloyd","growth":{},"initial":{
             "costume":"costumes/lloyd/default","title":"titles/lloyd/default","stats":{"hp":1},"techniques":[learned]}};
     }
-    let files = fixture.files(crate::diagnostics::Diagnostics::new(true))?;
-    let session = SessionData::load(&files)?;
-    // Serialized object member order must never change battle or menu selections.
-    let catalogue = session.rules.as_ref();
-    let mut reversed = catalogue.clone();
-    reversed.items.reverse();
-    reversed.techniques.reverse();
-    let menu = crate::check::round_trip(&reversed)?;
-    for key in catalogue.items.keys() {
-        let handle = catalogue.item_ui_handle(key)?;
+    let session = SessionData::prepare(&fixture.open(&[])?, &Diagnostics::new(true))?;
+    let menu = &session.rules;
+    for (index, key) in session.catalogue::<items::Entry>()?.keys().enumerate() {
+        let handle = crate::menu_data::ui_handle(index)?;
         crate::observe!(menu.item_ui_key(handle) => Some(key), menu.item_ui_handle(key)? => handle);
     }
-    for key in catalogue.techniques.keys() {
-        let handle = catalogue.arte_ui_handle(key)?;
+    for (index, key) in session.catalogue::<artes::Entry>()?.keys().enumerate() {
+        let handle = crate::menu_data::ui_handle(index)?;
         crate::observe!(menu.arte_ui_key(handle) => Some(key), menu.arte_ui_handle(key)? => handle);
     }
     let missing = "missing character resource characters/another";

@@ -3,8 +3,9 @@ use crate::prelude::*;
 use resonance_content::{
     characters::{self, CharacterBound},
     costumes,
-    menu_data::EquipmentRequirement,
-    titles::{self, Award, Condition, Entry, Slot, Statistic},
+    menu::Caption,
+    menu_data::{EquipmentRequirement, NamedText},
+    titles::{self, Award, Condition, Entry, Slot},
 };
 use symphonia_constants::{PartyCharacterId, TitleId};
 
@@ -18,25 +19,16 @@ pub(crate) fn insertion(character: PartyCharacterId) -> u8 {
     }
 }
 
-pub(crate) fn costume_name(owner: u8, variant: u8) -> Result<String> {
-    requirements!("invalid Steam costume" => (1..=9).contains(&owner), variant < 7);
-    if variant >= 5 || (owner, variant) == (9, 4) {
-        return Ok(format!("costume-{variant}"));
-    }
-    Ok(crate::character_models::costume(owner, variant)?
-        .name
-        .clone())
-}
-
 pub(crate) fn costume_key(character: u32, variant: u8) -> Result<costumes::Key> {
     let id = PartyCharacterId::try_from(character)?;
     let owner = id.resource_name().context("unnamed party member")?;
-    let name = costume_name(id.raw(), variant)?;
+    let name = crate::character_models::costume(id.raw(), variant)?.name;
     costumes::Key::new(format!("costumes/{owner}/{name}"))
 }
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<Bindings> {
-    let menu = source.menu()?;
+pub(crate) fn cook(job: Import<'_>) -> Result<Bindings> {
+    let library = job.output;
+    let menu = job.source.menu()?;
     let image = menu.image;
     let starts = image.slice(0x8d849c, 9 * 2)?;
     let rows = image.rows::<16>(0x8dee50, 177)?;
@@ -55,8 +47,9 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Bindings> {
     let mut bindings = BTreeMap::new();
     let mut entries = TitleRows::new();
     let mut keys = BTreeSet::new();
-    ensure!(half(starts, 0)? == 0, "missing first Steam title");
-    for role in PartyCharacterId::ALL {
+    (half(starts, 0)? == 0).require("missing first Steam title")?;
+    for actor in job.source.roster()? {
+        let role = actor.role;
         let character = role.raw();
         let member = crate::characters::source_key(u32::from(character))?;
         let start = half(starts, usize::from(character - 1) * 2)? as usize;
@@ -65,21 +58,20 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Bindings> {
         } else {
             half(starts, usize::from(character) * 2)? as usize
         };
-        ensure!(start < end && end <= 177, "invalid native title range");
+        (start < end && end <= 177).require("invalid native title range")?;
         let known: BTreeSet<_> = TitleId::ALL
             .iter()
             .filter(|id| (**id as u16 >> 8) == u16::from(character - 1))
             .filter_map(|id| id.resource_name())
             .collect();
-        requirements!("unexpected added title count" => end - start == known.len() + 2);
-        let variants = read_rows(0..7, |variant| {
+        (end - start == known.len() + 2).require("unexpected added title count")?;
+        let variants = read_rows(&actor.costumes, |row| {
+            let variant = row.slot;
             let key = costume_key(character.into(), variant)?;
             let costume = costumes::Entry {
                 character: member.clone(),
-                battle: Some(crate::battle_party_mappings::source_key(
-                    image, character, variant,
-                )?),
-                field: Some(crate::character_models::source_key(character, variant)?),
+                battle: Some(row.battle.clone()),
+                field: Some(row.field.clone()),
                 world: None,
             };
             declare!(costumes, key.clone() => costume,
@@ -87,11 +79,12 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Bindings> {
             Ok((u32::from(variant), key))
         })?;
         let variants = NativeBindings::new(variants)?;
-        requirements!("unexpected native costume title positions for character {character}" =>
-            selected_costumes.get(&(character, u32::from(insertion(role)))) == Some(&5),
-            selected_costumes.get(&(character, (end - start) as u32)) == Some(&6)
-        );
-        let owner = role.resource_name().context("unnamed party member")?;
+        (selected_costumes.get(&(character, u32::from(insertion(role)))) == Some(&5)
+            && selected_costumes.get(&(character, (end - start) as u32)) == Some(&6))
+        .require_with(|| {
+            format!("unexpected native costume title positions for character {character}")
+        })?;
+        let owner = actor.name;
         let mut names = BTreeMap::new();
         for (index, row) in rows[start..end].iter().enumerate() {
             let id = index as u32 + 1;
@@ -119,24 +112,19 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Bindings> {
                 None => format!("unused-{owner}-{id}"),
             };
             let key = titles::Key::new(format!("titles/{owner}/{name}"))?;
-            ensure!(keys.insert(key.clone()), "duplicate Steam title {key}");
+            keys.insert(key.clone())
+                .require_with(|| format!("duplicate Steam title {key}"))?;
             let costume = selected_costumes
                 .remove(&(character, id))
                 .map(|variant| variants.target(variant.into()).cloned())
                 .transpose()?;
-            let growth = Statistic::ALL
-                .into_iter()
-                .zip(&row[8..15])
-                .filter(|(_, amount)| **amount != 0)
-                .map(|(stat, &amount)| (stat, f64::from(amount) / stat.scale()))
-                .collect();
             let label = caption(localized, label_index)?;
             let description = caption(localized, word(row, 4)?)?;
             let text = label
                 .map(|name| {
-                    serde_json::json!({
-                        "name": name,
-                        "description": description.unwrap_or_default(),
+                    Caption::Ready(NamedText {
+                        name,
+                        description: description.unwrap_or_default(),
                     })
                 })
                 .unwrap_or_default();
@@ -144,7 +132,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Bindings> {
                 character: member.clone(),
                 order: id as i32,
                 battle_priority: None,
-                growth,
+                growth: row[8..15].try_into().unwrap(),
                 costume,
                 text,
                 awards: BTreeMap::new(),
@@ -155,15 +143,13 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Bindings> {
         costume_bindings.insert(member.clone(), variants);
         bindings.insert(member, NativeBindings::new(names)?);
     }
-    ensure!(
-        selected_costumes.is_empty(),
-        "unknown costume title selector"
-    );
-    let formations = crate::formations::source_bindings(source)?;
-    battle_awards(image, &mut entries, &formations)?;
+    selected_costumes
+        .is_empty()
+        .require("unknown costume title selector")?;
+    battle_awards(image, &mut entries, &job.source.encounters()?.bindings)?;
     awards(image, &mut entries)?;
-    output::family(library, costumes)?;
-    output::family(library, entries.into_values())?;
+    library.family(costumes)?;
+    library.family(entries.into_values())?;
     library.save(costumes::Entry::BINDINGS, &costume_bindings)?;
     library.save(Entry::BINDINGS, &bindings)?;
     Ok(bindings)
@@ -189,19 +175,18 @@ fn costumes(image: &PeImage) -> Result<BTreeMap<(u8, u32), u8>> {
     titles[3][8] = immediate(0x52840c)?;
     let mut variants = image.slice(0x5284d5, 4)?.to_vec();
     variants.push(image.byte(0x5284dc)?);
-    ensure!(variants == [1, 2, 4, 5, 6], "unknown title costume slots");
+    (variants == [1, 2, 4, 5, 6]).require("unknown title costume slots")?;
     let mut result = BTreeMap::new();
     for (row, variant) in titles.into_iter().zip(variants) {
         for (index, title) in row.into_iter().enumerate() {
             if title < 0 {
                 continue;
             }
-            requirements!("invalid or repeated title costume binding" =>
-                title > 0,
-                result
+            (title > 0
+                && result
                     .insert((index as u8 + 1, title as u32), variant)
-                    .is_none()
-            );
+                    .is_none())
+            .require("invalid or repeated title costume binding")?;
         }
     }
     Ok(result)
@@ -229,13 +214,11 @@ fn title<'a>(
         0x68 => (word(bytes, 1)?, 5),
         _ => bail!("Steam title argument changed at {address:#x}"),
     };
-    requirements!("invalid Steam title argument" =>
-        packed >> 8 < 9, (1..32).contains(&(packed & 255))
-    );
+    (packed >> 8 < 9 && (1..32).contains(&(packed & 255)))
+        .require("invalid Steam title argument")?;
     let character = (packed >> 8) as u8 + 1;
-    let (_, entry) = rows
-        .get_mut(&(character, packed as u8))
-        .context("unknown battle title selector")?;
+    let (_, entry) =
+        lookup!(mut rows[&(character, packed as u8)] => "unknown battle title selector")?;
     Ok((character, entry, size))
 }
 
@@ -273,12 +256,11 @@ fn battle_awards(
         )?;
         // Oblivious encodes both boolean arguments as zero in two bytes.
         let manual = if at == 0x484675 {
-            requirements!("Steam poison check changed" => image.slice(at - 2, 2)? == [0x51, 0x51]);
+            (image.slice(at - 2, 2)? == [0x51, 0x51]).require("Steam poison check changed")?;
             false
         } else {
-            requirements!("Steam title overwrite policy changed at {at:#x}" =>
-                image.slice(at - 4, 3)? == [0x6a, u8::from(formation.is_some()), 0x6a]
-            );
+            (image.slice(at - 4, 3)? == [0x6a, u8::from(formation.is_some()), 0x6a])
+                .require_with(|| format!("Steam title overwrite policy changed at {at:#x}"))?;
             byte(at - 1)? != 0
         };
         let formation = formation
@@ -393,10 +375,9 @@ fn awards(image: &PeImage, rows: &mut TitleRows) -> Result<()> {
             [0x83, 0xbb, 0xb4, 2, 0, 0] => minimum: u8;
             [0x7c, 0x10, 0x6a, 0, 0x6a, 0]);
         let (character, entry, size) = title(image, address + 13, rows)?;
-        ensure!(
-            image.matches(address + 13 + size, &[0xb2, character])?,
-            "Steam combo title recipient changed"
-        );
+        image
+            .matches(address + 13 + size, &[0xb2, character])?
+            .require("Steam combo title recipient changed")?;
         call(image, address + 15 + size, 0x462920)?;
         let minimum = u16::from(minimum);
         let name = format!("combo-{minimum}");
@@ -415,19 +396,17 @@ fn awards(image: &PeImage, rows: &mut TitleRows) -> Result<()> {
             [] => _: u8, [] => _: u32, [0x83, 0xc4, 4, 0x85, 0xc0, 0x74] => jump: u8);
         call(image, address + 4, 0x484a00)?;
         let (character, entry, size) = title(image, address + 16, rows)?;
-        requirements!("Steam level title recipient changed" =>
-            character == recipient,
-            image.matches(address + 16 + size, &[0x6a, character])?,
-            u32::from(jump) == size + 10
-        );
+        (character == recipient
+            && image.matches(address + 16 + size, &[0x6a, character])?
+            && u32::from(jump) == size + 10)
+            .require("Steam level title recipient changed")?;
         call(image, address + 18 + size, 0x4629f0)?;
         let name = format!("level-{minimum}");
         grant(entry, 60, name, order, Condition::Level { minimum });
         address += size + 26;
     }
-    requirements!("Steam level title bounds changed" =>
-        address == 0x4849fd, image.matches(address, &[0xc3])?
-    );
+    (address == 0x4849fd && image.matches(address, &[0xc3])?)
+        .require("Steam level title bounds changed")?;
     let item = |address, opcode| {
         instruction!(image, address, "Steam equipment title item changed"; [opcode] => item: u32);
         crate::items::source_key(u16::try_from(item)?.into())

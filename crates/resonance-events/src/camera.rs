@@ -1,6 +1,5 @@
 //! An ordinary orbit/follow camera, driven by field event commands.
-use crate::Actor;
-use std::collections::BTreeMap;
+use crate::prelude::*;
 pub mod motion;
 mod playback;
 pub use playback::CameraTrack;
@@ -44,7 +43,7 @@ impl crate::GameWorld {
         };
         let camera = self.field_camera.as_mut().unwrap();
         camera.step_position(position);
-        camera.shake.step(&mut self.random_state);
+        camera.shake.step(&mut self.story.random_state);
         if camera.motion.is_none()
             && let Some(playback) = &mut self.camera
             && let Some(track) = resources.camera_tracks.get(&playback.resource)

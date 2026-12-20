@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    Required,
     check::{images as atlas, texture, wire},
     library::tests::Fixture,
 };
@@ -102,7 +103,10 @@ fn independent_item_images_prepare_once_and_do_not_replace_the_shared_atlas() ->
                 "image":"ui/icons.ktx2","size":[32,16],"rect":[0,0,8,8]
             }};
         "items/plain/item.jsonc" => json {"category":"gel"};
-        "cooking/recipes/plain/recipe.jsonc" => json {"order":0,"required":[],"effects":[],"cooks":{}};
+        "characters/00-lloyd/character.jsonc" => json {"name":"Lloyd"};
+        "cooking/recipes/plain/recipe.jsonc" => value(crate::cooking::tests::recipe(
+            json!({"item":"items/plain"}), Value::Null
+        ));
     }
     let library = fixture.open(&[])?;
     let image = texture(32, 16)?;
@@ -149,8 +153,8 @@ crate::scenarios! {
             "fonts/menu/atlas.ktx2" => bytes(&image);
         }
         let library = fixture.open(&["mod"])?;
-        let mut snapshot = library.snapshot();
-        crate::menu_screen::capture_images(&mut snapshot, &Diagnostics::new(true), &|| false)?;
+        let mut snapshot = library.prepare(Diagnostics::new(true), &|| false);
+        crate::menu_screen::capture_images(&mut snapshot)?;
         assert!(snapshot.contains_key("fonts/menu/atlas.ktx2"));
         art.prepare_resources(read, &library)?;
         let (slot, atlas) = art.font.as_ref().unwrap();
@@ -235,8 +239,7 @@ crate::scenarios! {
             let mut menu = MenuArt::decode(&serde_json::to_vec(&source)?, &strict)?;
             menu.prepare_resources(|_| Ok(&sheet), &library)?;
             menu.prepare_doll_portraits(std::iter::once((&key, &item)), diagnostics, |path| {
-                anyhow::ensure!(path == available, "bad image {path}");
-                Ok(())
+                (path == available).require_with(|| format!("bad image {path}"))
             })?;
             Ok(menu)
         };

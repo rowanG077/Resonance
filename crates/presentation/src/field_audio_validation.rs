@@ -1,12 +1,12 @@
 //! Exercise the production field mixer without an audio device or discarded requests.
 use super::{Assets, Control, Frames, RATE};
-use anyhow::{Context as ContextExt, Result, ensure};
+use crate::prelude::*;
+use anyhow::{Context as ContextExt, Result};
 use resonance_audio::playback::Decodable;
 use resonance_game::{
     clock::{UPDATE_RATE_DENOMINATOR, UPDATE_RATE_NUMERATOR},
     field::FieldSession,
 };
-use std::sync::Arc;
 
 impl Frames {
     pub(super) fn pcm(&mut self) -> Result<[f32; 2]> {
@@ -16,11 +16,10 @@ impl Frames {
                 self.frame
             )
         })?;
-        ensure!(
-            samples.iter().all(|s| s.is_finite()),
-            "nonfinite field audio output at frame {}",
-            self.frame
-        );
+        samples
+            .iter()
+            .all(|s| s.is_finite())
+            .require_with(|| format!("nonfinite field audio output at frame {}", self.frame))?;
         Ok(samples)
     }
 
@@ -35,11 +34,11 @@ impl Frames {
         Ok(peak)
     }
 
-    pub(super) fn render_update(&mut self, control: &Control, updates: u64) -> Result<f32> {
+    pub(super) fn render_update(&mut self, updates: u64) -> Result<f32> {
         let end = updates * u64::from(RATE) * UPDATE_RATE_DENOMINATOR / UPDATE_RATE_NUMERATOR;
         let peak = self.render_until(end)?;
-        control.acknowledge_frames(self.frame);
-        control.check()?;
+        self.feedback.acknowledge_frames(self.frame);
+        self.feedback.check()?;
         Ok(peak)
     }
 }
@@ -82,29 +81,26 @@ impl Playback {
     }
 
     pub(crate) fn step(&mut self, field: &mut FieldSession) -> Result<()> {
-        if let Some(party) = &field.events.world.party {
-            let preferences = &party.settings.preferences;
-            self.control.stereo(preferences.stereo)?;
-            self.control.levels(party.field_audio_levels())?;
-        }
+        let world = &mut field.events.world;
+        let movie = world
+            .movie
+            .as_ref()
+            .is_some_and(|movie| movie.operation.is_pending() && movie.operation.progress().ready);
+        let settings = super::Settings::field(world, movie);
         self.control
-            .movie(field.events.world.movie.as_ref().is_some_and(|movie| {
-                movie.operation.is_pending() && movie.operation.progress().ready
-            }))?;
-        let tick = field.events.tick();
-        for command in field.events.world.audio_commands.drain(..) {
-            self.commands
-                .push((tick, self.frames.frame, command.clone()));
-            self.control.send(command)?;
-        }
+            .commit(None, settings, &world.audio_commands, false)?;
+        self.commands.extend(
+            world
+                .audio_commands
+                .drain(..)
+                .map(|command| (world.tick, self.frames.frame, command)),
+        );
         self.advance()
     }
 
     pub(super) fn advance(&mut self) -> Result<()> {
         self.updates += 1;
-        self.peak = self
-            .peak
-            .max(self.frames.render_update(&self.control, self.updates)?);
+        self.peak = self.peak.max(self.frames.render_update(self.updates)?);
         Ok(())
     }
 
@@ -131,7 +127,7 @@ impl Playback {
             Some(voice) => match voice.remaining_frames() {
                 Some(frames) => frames,
                 None => {
-                    self.frames.stop_voice()?;
+                    self.frames.stop_voice();
                     0
                 }
             },
@@ -140,10 +136,10 @@ impl Playback {
         // Dropping a score drains its submitted block and native release.
         let score_frames = block + u64::from(resonance_audio::RELEASE_FRAMES);
         self.drain(self.frames.frame + voice_frames.max(score_frames))?;
-        ensure!(
-            self.frames.voice.is_none(),
-            "field voice exceeded its declared duration"
-        );
+        self.frames
+            .voice
+            .is_none()
+            .require("field voice exceeded its declared duration")?;
         while !self.frames.studio.is_silent() {
             self.drain(self.frames.frame + 1)?;
         }

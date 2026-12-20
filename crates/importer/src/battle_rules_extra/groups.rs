@@ -1,5 +1,5 @@
 //! Steam's result selector returns the index of an eight-byte speech record.
-use crate::{battle_audio, battle_voices, characters, prelude::*};
+use crate::{battle_voices, characters, prelude::*};
 use resonance_content::{
     battle_rules::Formation,
     battle_victory::{
@@ -160,7 +160,8 @@ fn requirements(
                     }
                     history = Some((byte - 0x1bf8) * 8);
                 }
-                ensure!(mask.is_power_of_two(), "invalid victory history mask");
+                mask.is_power_of_two()
+                    .require("invalid victory history mask")?;
                 rules.seen.push(
                     (history.context("missing victory history load")? + mask.trailing_zeros())
                         as u8,
@@ -199,7 +200,7 @@ fn ordinary(
         let Some([n, 0x75, skip, rest @ ..]) = tail.strip_prefix(compare) else {
             bail!("unrecognized victory leader check for group {id}");
         };
-        requirements!("victory leader branch changed" => usize::from(*skip) == rest.len());
+        (usize::from(*skip) == rest.len()).require("victory leader branch changed")?;
         (Some(*n), rest)
     } else {
         (None, body)
@@ -212,9 +213,8 @@ fn ordinary(
         .context("missing victory draw")?;
     let draw = &body[call..];
     let next = end - u32::try_from(draw.len())? + 5;
-    requirements!("victory draw changed for group {id}" =>
-        next.wrapping_add(word(draw, 1)?) == 0x467eb0, usize::from(draw[8]) + 9 == draw.len()
-    );
+    (next.wrapping_add(word(draw, 1)?) == 0x467eb0 && usize::from(draw[8]) + 9 == draw.len())
+        .require_with(|| format!("victory draw changed for group {id}"))?;
     let mask = u16::from(match draw[5..7] {
         [0xa8, mask] => mask,
         // Two Lloyd-led exchanges reuse the leader ID as the draw mask.
@@ -226,7 +226,8 @@ fn ordinary(
     let accepted = if draw[7] == 0x75 {
         0
     } else {
-        ensure!(mask.is_power_of_two(), "invalid victory draw mask");
+        mask.is_power_of_two()
+            .require("invalid victory draw mask")?;
         mask
     };
     Ok((
@@ -265,12 +266,15 @@ fn correct_requirements(id: u8, rules: &mut Requirements) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn cook(image: &PeImage, library: &Path) -> Result<()> {
+pub(super) fn cook(
+    image: &PeImage,
+    library: &Path,
+    sound: &crate::battle_audio::Audio<'_>,
+) -> Result<()> {
     native!(load = image.slice(0x482229, 7)? =>
         load[..3] == [0x8d, 0x0c, 0xcd], "victory speech table consumer changed");
     let rows = image.slice(word(load, 3)?, (usize::from(GROUP_COUNT) + 1) * 8)?;
     let rows = rows.as_chunks::<8>().0;
-    let sound = battle_audio::sound_keys(library)?;
     let formations: NativeBindings<Formation> = library.load("bindings/formations.jsonc")?;
     let name = |n: u8| characters::source_key(u32::from(n));
     let mut groups = BTreeMap::new();
@@ -294,14 +298,14 @@ pub(super) fn cook(image: &PeImage, library: &Path) -> Result<()> {
             let (leader, requirements, selection) = if encounter {
                 if let [0x66, 0x83, 0xf8, n, 0x75, ..] = branch {
                     let key = formations.target(u32::from(*n))?;
-                    ensure!(seen.insert(key), "ambiguous victory formation {n}");
+                    seen.insert(key)
+                        .require_with(|| format!("ambiguous victory formation {n}"))?;
                     formation = Some(key);
                     priority = 0;
                 } else {
-                    ensure!(
-                        branch.starts_with(&[0x6a, 0, 0x6a, 0]),
-                        "unknown victory formation check"
-                    );
+                    branch
+                        .starts_with(&[0x6a, 0, 0x6a, 0])
+                        .require("unknown victory formation check")?;
                 }
                 let key = formation.context("missing victory formation")?;
                 (
@@ -330,7 +334,7 @@ pub(super) fn cook(image: &PeImage, library: &Path) -> Result<()> {
                 id,
                 character: name(row[4])?,
                 voice: battle_voices::sound(u32::from(half(row, 0)?))?
-                    .map(&sound)
+                    .map(sound)
                     .transpose()?,
                 participants: read_table(row[4..4 + count].iter().copied(), name)?,
                 required_leader: leader.map(name).transpose()?,
@@ -341,6 +345,6 @@ pub(super) fn cook(image: &PeImage, library: &Path) -> Result<()> {
             declare!(groups, id => group, "duplicate victory group {id}");
         }
     }
-    requirements!("incomplete victory selection" => groups.len() == usize::from(GROUP_COUNT));
+    (groups.len() == usize::from(GROUP_COUNT)).require("incomplete victory selection")?;
     library.save(GROUPS, &groups.into_values().collect::<Vec<_>>())
 }

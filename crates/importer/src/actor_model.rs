@@ -31,17 +31,17 @@ pub(super) fn tile_collision(package: &str, slot: usize, member: &str) -> bool {
         && member == format!("{stem}_bin000{}.bin", slot - 29)
 }
 
-pub(crate) type Layer<T = model::Rig> = (String, T, Skeleton);
+pub(crate) type Layer = (String, model::Rig, Skeleton);
 
 /// Geometry is needed while composing the model, then only its rig is retained
 /// for scene, travel and event motion binding.
-pub(crate) struct Actor<T = model::Model> {
+pub(crate) struct Actor {
     pub document: Model,
-    pub body: Layer<T>,
+    pub body: Layer,
     pub outline: Option<Layer>,
 }
 
-impl Actor<model::Rig> {
+impl Actor {
     pub fn parts(&self) -> impl Iterator<Item = (usize, &ScenePart, &Layer)> {
         self.document.parts.iter().enumerate().map(|(index, part)| {
             let layer = match (index, &self.outline) {
@@ -55,7 +55,7 @@ impl Actor<model::Rig> {
 
 impl model::Writer<'_> {
     pub fn actor(self, name: &str, origin: Origin) -> Result<Actor> {
-        let (source, library, owner) = (self.source, self.library, self.owner);
+        let (source, library, owner) = (self.job.source, self.job.output, self.owner);
         let native_name = name.to_ascii_lowercase();
         let package = source.actor_package(name)?;
         let descriptor = match &package {
@@ -74,10 +74,8 @@ impl model::Writer<'_> {
                     if retained && matches!(slot, 29 | 30) {
                         continue;
                     }
-                    ensure!(
-                        retained || extension(name, "toanmb"),
-                        "unknown actor member {name}"
-                    );
+                    (retained || extension(name, "toanmb"))
+                        .require_with(|| format!("unknown actor member {name}"))?;
                     let slot = u16::try_from(4 + slot * 4)?;
                     let member = format!("motion-{slot}");
                     let payload = (!retained, source.require(name)?);
@@ -161,7 +159,7 @@ impl model::Writer<'_> {
         document.validate()?;
         Ok(Actor {
             document,
-            body: (descriptor.to_owned(), native, skeleton),
+            body: (descriptor.to_owned(), native.rig, skeleton),
             outline: shell,
         })
     }
@@ -178,16 +176,17 @@ pub(crate) fn synthesize_outline(
     let outlined =
         |index: usize| native.materials.records[usize::from(native.meshes[index].material)].outline;
     let mut part = body.clone();
-    part.materials = native
+    let materials = std::mem::take(&mut part.materials);
+    let nodes = std::mem::take(&mut part.material_nodes);
+    (part.materials, part.material_nodes) = native
         .draws()
-        .zip(part.materials)
-        .filter_map(|((_, record), material)| record.outline.then_some(material))
-        .collect();
+        .zip(materials.into_iter().zip(nodes))
+        .filter_map(|((_, record), draw)| record.outline.then_some(draw))
+        .unzip();
     if part.materials.is_empty() {
         return Ok(None);
     }
     let geometry = native.outline_geometry(outlined)?;
-    part.prepare_bones(&geometry)?;
     part.mesh = format!("{owner}/meshes/outline.glb");
     library.save_bytes(&part.mesh, &geometry)?;
     Ok(Some(part))
@@ -266,12 +265,15 @@ pub(crate) fn style_outline(part: &mut ScenePart, cull: CullFace) {
 mod tests {
     use super::*;
 
-    fn actor(origin: Origin) -> Result<impl Fn(&str, &str) -> Result<(Model, model::Model)>> {
+    fn actor(origin: Origin) -> Result<impl Fn(&str, &str) -> Result<Model>> {
         let output = tempfile::tempdir()?;
         let source = crate::tests::english_source()?;
         Ok(move |name: &str, owner: &str| {
-            let actor = source.model(output.path(), owner).actor(name, origin)?;
-            Ok((actor.document, actor.body.1))
+            Ok(source
+                .stage(output.path())
+                .model(owner)
+                .actor(name, origin)?
+                .document)
         })
     }
 
@@ -282,7 +284,7 @@ mod tests {
             cook = actor(Origin::Shared)?
         ) {
             {
-                let (model, _) = cook("npc_all_b005.pac", "models/field/characters/remiel")?;
+                let model = cook("npc_all_b005.pac", "models/field/characters/remiel")?;
                 let [body, outline] = model.parts.as_slice() else {
                     bail!("missing Remiel outline")
                 };
@@ -297,7 +299,7 @@ mod tests {
         martel_walkable_block_keeps_its_single_textured_pass(cook = actor(Origin::Shared)?) {
             {
                 let owner = "models/field/martel-temple-0308/model-0000010b";
-                let (model, _) = cook("hol_d02_b000_b000.pac", owner)?;
+                let model = cook("hol_d02_b000_b000.pac", owner)?;
             } => [
                 model.collision.is_some(), model.parts.len() => 1,
                 model.parts[0].materials[0].color.is_some(), model.parts[0].outline_color.is_none(),
@@ -320,7 +322,7 @@ mod tests {
                     let base = resonance_content::field::LOCAL_MODEL_RESOURCES.start;
                     let resource = base + (slot - 16) as u32;
                     let owner = format!("models/field/{field}/model-{resource:08x}");
-                    let (document, _) = cook(name, &owner)?;
+                    let document = cook(name, &owner)?;
                     let [part] = document.parts.as_slice() else {
                         bail!("expected a single part in {name}")
                     };
@@ -343,7 +345,10 @@ mod tests {
         ) {
             {
                 // The archive extension is not part of the published motion bank.
-                let (doc, native) = cook(name, name.strip_suffix(".pac").unwrap())?;
+                let doc = cook(name, name.strip_suffix(".pac").unwrap())?;
+                let source = crate::tests::english_source()?;
+                let package = source.package(name)?;
+                let native = model::Model::read(source, package.name(0, "missing rigid body")?)?;
             } => [
                 native.meshes.iter().all(|mesh| mesh.joints.is_none()),
                 doc.parts.iter().any(|part| part.outline_color.is_some()) => outlined,
@@ -361,7 +366,7 @@ mod tests {
                 ("d_b241.pac", "actor", 2),
             ]
         ) {
-            { let (document, _) = cook(name, owner)?; } => [document.parts.len() => layers];
+            { let document = cook(name, owner)?; } => [document.parts.len() => layers];
         }
     }
 }

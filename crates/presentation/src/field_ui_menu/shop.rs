@@ -30,9 +30,9 @@ fn shop_paint_tracks_the_basket_member_preview_and_sell_tabs() -> Result<()> {
     let paint = |field: &mut FieldSession, keys: &[Button], wait, anchor| -> Result<DrawBatches> {
         walk(field, keys, wait)?;
         let batches = art.field_draw(field, 0)?;
-        let scripts = field.service.as_ref().unwrap().scripts().unwrap();
+        let scripts = &field.service.as_ref().unwrap().scripts;
         let fade = scripts
-            .frame()
+            .script_frame()
             .unwrap()
             .value("menu::shop_state::view.fade")
             .unwrap();

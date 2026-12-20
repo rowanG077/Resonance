@@ -5,6 +5,7 @@ use battle_scene::{
     PatternAim, PatternContact, PatternCutin, PatternEffect, PatternOrigin, PatternPlacement,
     PatternPolicy, PatternSpell, SpellRecipe,
 };
+use resonance_content::Required;
 
 const GROUND: PatternOrigin = PatternOrigin::SceneGround { toward_caster: 1. };
 const CENTER: PatternOrigin = PatternOrigin::SceneFixed { position: [0.; 3] };
@@ -100,9 +101,8 @@ pub(super) fn read(
     let first = image.small(first)?;
     let limit: u16 = image.narrow(limit)?;
     let period: u16 = ((image.word(mask)? & 0x7fff_ffff) + 1).try_into()?;
-    requirements!("Steam spell {id} schedule exceeds its point array" =>
-        period > 0, limit > first, usize::from((limit - first).div_ceil(period)) == points.len()
-    );
+    (period > 0 && limit > first && usize::from((limit - first).div_ceil(period)) == points.len())
+        .require_with(|| format!("Steam spell {id} schedule exceeds its point array"))?;
     let pattern = PatternSpell {
         heading_offset: image.double_as_float(heading)?,
         contacts: read_rows(points.iter().enumerate(), |(index, &point)| {
@@ -150,10 +150,10 @@ fn raine_finisher(image: &PeImage, id: u16, voice: &Voice<'_>) -> Result<SpellRe
         // Fairy Circle speaks once before the second line and portrait coincide.
         let first = image.small(0x419ec9)?;
         let tick = image.narrow(0x419f20)?;
-        requirements!("Fairy Circle voice callback changed" =>
-            image.matches(0x419ed5, &[0x6a, 3, 0xbf])?, image.matches(0x419f02, &[0x6a, 3, 0xbf])?,
-            image.word(0x419eef)? == u32::from(tick)
-        );
+        (image.matches(0x419ed5, &[0x6a, 3, 0xbf])?
+            && image.matches(0x419f02, &[0x6a, 3, 0xbf])?
+            && image.word(0x419eef)? == u32::from(tick))
+        .require("Fairy Circle voice callback changed")?;
         (
             0x41a24d,
             tick,

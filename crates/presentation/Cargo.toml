@@ -11,6 +11,8 @@ preparation-trace = []
 [dependencies]
 resonance-battle.workspace = true
 bevy.workspace = true
+gltf.workspace = true
+percent-encoding = "2"
 # Request Wayland on the window backend alone. Bevy's umbrella feature
 # also resolves the optional clipboard stack.
 bevy_winit = { version = "=0.20.1", default-features = false, features = ["wayland"] }
@@ -27,7 +29,6 @@ serde_json.workspace = true
 serde.workspace = true
 time = { workspace = true, features = ["local-offset"] }
 resonance-events.workspace = true
-sha2.workspace = true
 resonance-media.workspace = true
 resonance-audio = { workspace = true, features = ["device"] }
 hound = "3.5"
@@ -42,6 +43,12 @@ toml = "1.1"
 libc = "0.2"
 
 [dev-dependencies]
+glam = { workspace = true, features = ["f64"] }
+sha2.workspace = true
+# Compare the direct model loader to Bevy’s stock glTF import.
+bevy = { workspace = true, features = ["bevy_gltf"] }
 resonance-audio = { workspace = true, features = ["test-support"] }
+resonance-formats = { workspace = true, features = ["encode"] }
 resonance-game = { workspace = true, features = ["test-support"] }
+resonance-script-content.workspace = true
 resonance-importer.workspace = true

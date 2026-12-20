@@ -1,5 +1,6 @@
 //! Device-free development probe of the original classroom event entry.
 use anyhow::Result;
+use resonance_content::Required;
 mod trace;
 
 fn main() -> Result<()> {
@@ -62,7 +63,9 @@ fn main() -> Result<()> {
             }
             if events.world.input_enabled {
                 if interaction && !interacted {
-                    anyhow::ensure!(events.interact(305)?, "interaction was not started");
+                    events
+                        .interact(305)?
+                        .require("interaction was not started")?;
                     interacted = true;
                     println!("probe starts NPC 305 interaction without movement");
                     events.step()?;

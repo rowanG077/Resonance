@@ -1,9 +1,7 @@
 //! A field handoff can open a nearby scenery door before activating its destination.
-use crate::{Actor, Operation, world::distance_squared};
-use crate::{
-    ActorMotion, Animation, BoneAdjustment, Fade, FieldTransition, GameWorld, ResourceLibrary,
-    animation::slot,
-};
+use crate::prelude::*;
+use crate::world::distance_squared;
+use crate::{ActorMotion, Animation, BoneAdjustment, Fade, FieldTransition, animation::slot};
 use resonance_content::{
     field::{Door, ServiceMotion, document::Key as FieldKey},
     field_audio::ServiceCue,

@@ -1,22 +1,21 @@
 //! Exercise the actual movie systems and native mixer without an output device.
 use super::*;
+use crate::input::Controls;
 use crate::native::MeshMaterial2d;
 use crate::saves::title::selector_tests;
-use crate::test_support::TestApp;
+use crate::test_support::prelude::*;
 use crate::{Art, Clock, FieldAssets, Menu};
 use crate::{
     audio::{
         GameAudio, MenuSounds, PlaybackAssets,
         fixtures::{Overlay, TestPcm},
     },
-    loading::{FieldPending, Resident},
+    loading::Resident,
     new_game::{self, Session},
     test_support::{asset_root, run_options},
 };
-use resonance_content::diagnostics::Diagnostics;
-use resonance_content::observe;
 use resonance_events::input::{Button, Buttons};
-use std::{path::PathBuf, thread};
+use std::thread;
 
 #[test]
 fn movie_frame_fits_the_viewport_at_its_encoded_aspect_ratio() {
@@ -74,13 +73,16 @@ fn movie_soundtrack_respects_music_volume_and_stereo() {
             |app| app.run_once(update),
         );
         let entity = app.read_resource::<Playback>().output.unwrap().0;
-        let handle = &app.component::<AudioPlayer<MovieAudio>>(entity).0;
-        let mut audio = app.asset(handle).clone();
+        let mut audio = app
+            .component::<AudioPlayer<MovieAudio>>(entity)
+            .source
+            .clone()
+            .unwrap();
         // Known PCM exposes attenuation even when the movie begins with silence.
         audio.buffer = Arc::new(AudioBuffer::default());
         audio.buffer.push(0, vec![0.75, -0.25, -0.5, 0.25]).unwrap();
         audio.buffer.finish();
-        let samples: Vec<_> = audio.decoder().flatten().collect();
+        let samples: Vec<_> = audio.clone().decoder().flatten().collect();
         let gain = f32::from(volume) / 127.;
         let expected = if stereo {
             [0.75, -0.25, -0.5, 0.25]
@@ -130,8 +132,7 @@ pub(crate) fn fixture() -> App {
         record_title_ticks: 1000,
         ..run_options(&root)
     };
-    let library =
-        resonance_content::library::Library::open(&root, &[]).expect("import Steam assets first");
+    let library = crate::test_support::installed_library().expect("import Steam assets first");
     let mut movie = Playback::load(&library, &options).expect("import Steam assets first");
     let asset = movie.asset.as_ref().unwrap();
     let mut app = App::new();
@@ -142,21 +143,17 @@ pub(crate) fn fixture() -> App {
         source: movie.texture.clone(),
         opacity_pulse: Vec4::X,
     });
-    let (title, _) =
-        resonance_content::startup::capture(&mut library.snapshot(), false, &|| false).unwrap();
+    let (title, _) = resonance_content::startup::capture(&mut library.snapshot(), false).unwrap();
     let manifest = title.artwork;
     let mut field = FieldAssets::default();
     field.ready = true;
-    let audio = PlaybackAssets::load(&root, Diagnostics::new(true)).unwrap();
+    let audio = PlaybackAssets::load_in(&library, Diagnostics::new(true)).unwrap();
     // Keep graphics prefetch disabled in this headless movie and mixer fixture.
     app.add_plugins(MinimalPlugins)
         .insert_resource(crate::diagnostics::Diagnostics(Diagnostics::new(true)))
         .add_message::<AppExit>()
-        .init_resource::<Assets<MovieAudio>>()
-        .init_resource::<Assets<GameAudio>>()
-        .init_resource::<Assets<crate::field_audio::FieldSource>>()
         .init_resource::<ButtonInput<KeyCode>>()
-        .init_resource::<PendingInput>()
+        .init_resource::<Controls>()
         .init_resource::<Clock>()
         .init_resource::<crate::boot::Playback>()
         .init_resource::<Resident>()
@@ -220,7 +217,6 @@ pub(crate) fn verify_surface(app: &mut App) {
 #[test]
 #[ignore = "requires locally cooked fields; no window or audio device"]
 fn movie_play_time_excludes_preparation_and_pause() {
-    let root = asset_root();
     let mut app = App::new();
     app.init_resource::<Clock>()
         .init_resource::<Playback>()
@@ -228,7 +224,7 @@ fn movie_play_time_excludes_preparation_and_pause() {
         .init_resource::<Resident>()
         // Field movies use field residency, independently of title readiness.
         .insert_resource(crate::timing::Ready(false))
-        .insert_resource(Session::load(&root).unwrap());
+        .insert_resource(Session::installed().unwrap());
     let started = app.read_resource::<Session>().field().events.tick();
     let player = app.world_mut().spawn_empty().id();
     for (resident, active, presenting, paused, expected) in [
@@ -258,7 +254,7 @@ fn movie_play_time_excludes_preparation_and_pause() {
 fn skip_cancels_the_decoder_and_does_not_reveal_the_next_menu() {
     let mut app = fixture();
     app.edit_resource::<Clock>().0 = resonance_game::clock::PresentationClock::new(2364);
-    let mut pending = app.edit_resource::<PendingInput>();
+    let pending = &mut app.edit_resource::<Controls>().title;
     pending.held.accept = true;
     pending.pressed.accept = true;
     pending.pressed.reveal = true;
@@ -266,9 +262,9 @@ fn skip_cancels_the_decoder_and_does_not_reveal_the_next_menu() {
         .press(KeyCode::Enter);
     app.update();
     let movie = app.read_resource::<Playback>();
-    let pending = app.read_resource::<PendingInput>();
+    let pending = &app.read_resource::<Controls>().title;
     observe!("opening skip";
-        !movie.active && movie.decoder.is_none();
+        !movie.active && movie.stream.is_none();
         app.read_resource::<MenuSounds>().control.is_some(), "title audio was deferred past movie skip";
         !movie.completed_naturally, "skip was reported as natural movie completion";
         app.read_resource::<Menu>().0.tick => 0;
@@ -286,12 +282,14 @@ fn skip_cancels_the_decoder_and_does_not_reveal_the_next_menu() {
 /// Inspect the source spawned by the actual handoff system. Decode directly;
 /// neither this helper nor the fixture installs an audio-device plugin.
 fn verify_title_source(app: &mut App) {
-    let player = app
+    let source = app
         .world_mut()
-        .query::<&AudioPlayer<GameAudio>>()
-        .single(app.world())
+        .query::<&mut AudioPlayer<GameAudio>>()
+        .single_mut(app.world_mut())
+        .unwrap()
+        .source
+        .take()
         .unwrap();
-    let source = app.asset(&player.0);
     let root = &app.read_resource::<RunOptions>().assets;
     let prepared = PlaybackAssets::load(root, Diagnostics::new(true)).unwrap();
     let (expected, _expected_control) =
@@ -312,7 +310,7 @@ fn verify_title_source(app: &mut App) {
     );
     let control = app.read_resource::<MenuSounds>().control.as_ref().unwrap();
     assert_eq!(control.rendered_frames(), 16000);
-    output.stop();
+    drop(output);
     assert!(
         control.play("navigate").is_err(),
         "handoff source did not close requests"
@@ -324,15 +322,14 @@ fn script_movie_fixture() -> (App, resonance_events::Operation) {
     // An already completed startup movie leaves its reusable surface behind.
     app.edit_resource::<Playback>().active = false;
     app.insert_resource(selector_tests::revealed(0));
-    app.edit_resource::<PendingInput>().pressed.accept = true;
+    app.edit_resource::<Controls>().title.pressed.accept = true;
     app.run_once(crate::advance);
     assert!(app.world().contains_resource::<new_game::Request>());
-    app.wait_for::<Session>(true, |app| new_game::enter(app.world_mut()));
+    app.wait_for::<Session>(true, |app| new_game::transition(app.world_mut()));
     let assert_field = |session: &Session, map| {
         let field = session
-            .files()
-            .library()
-            .unwrap()
+            .data()
+            .namespace
             .native_key::<resonance_content::field::document::Definition>(map)
             .unwrap();
         assert_eq!(session.field_key(), Some(&field));
@@ -364,21 +361,32 @@ fn script_movie_fixture() -> (App, resonance_events::Operation) {
                 .unwrap();
         }
         app.run_once(new_game::transition);
-        app.wait_for::<FieldPending>(false, |app| app.run_once(new_game::transition));
+        app.wait_for::<new_game::Request>(false, |app| app.run_once(new_game::transition));
         if app
             .read_resource::<Session>()
             .events
             .world
             .blocked_by_movie()
         {
+            // Model a resident field so the pending movie alone holds both clocks.
+            app.read_resource::<Resident>()
+                .active
+                .store(true, std::sync::atomic::Ordering::Release);
+            let clock = app.read_resource::<Clock>().0.tick();
+            let played = app.read_resource::<Session>().play_time;
             app.wait(
                 30,
                 "movie preparation stalled",
                 |app| app.read_resource::<Playback>().active,
                 |app| {
+                    app.run_once(crate::timing::advance_clock);
                     app.run_once(new_game::advance);
                     assert!(app.should_exit().is_none(), "movie preparation failed");
                 },
+            );
+            observe!(
+                app.read_resource::<Clock>().0.tick() => clock,
+                app.read_resource::<Session>().play_time => played,
             );
             break;
         }
@@ -428,11 +436,15 @@ fn new_game_confirm_opens_script_movie_and_preserves_the_field_session() {
     observe!(app.world_mut().query::<&AudioPlayer<GameAudio>>().iter(app.world()).count() => 0);
 }
 
-fn movie_decoder(name: &str) -> Result<MovieDecoder> {
+fn movie_decoder(name: &str) -> Result<MovieStream> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../media/tests/data")
         .join(name);
-    MovieDecoder::open(&path.with_extension("m1v"), &path.with_extension("flac"))
+    MovieStream::open(
+        &path.with_extension("m1v"),
+        &path.with_extension("flac"),
+        Some(SOURCE_RATE),
+    )
 }
 
 #[test]
@@ -443,27 +455,29 @@ fn small_audio_packets_prepare_by_sample_lookahead() -> Result<()> {
         movie_decoder("motion")?,
         || false,
     )?;
-    let target = prepared.decoder.format().sample_rate as usize;
-    let mut samples = 0;
-    for chunk in &prepared.audio {
-        observe!(
-            chunk.start_frame => samples as u64 / 2, samples < target,
-            !chunk.samples.is_empty(), chunk.samples.len().is_multiple_of(2),
-        );
-        samples += chunk.samples.len();
-    }
+    let stream = prepared.stream;
+    let buffered = stream.audio().buffered();
     observe!(
-        prepared.frames.len() => prepared.decoder.format().video_lookahead(),
-        samples >= target, !prepared.decoder.audio_complete() || !prepared.decoder.video.video_complete(),
+        prepared.frames.len() => stream.format.video_lookahead(),
+        !stream.complete(), buffered >= u64::from(SOURCE_RATE) / 2,
+        buffered < u64::from(SOURCE_RATE) / 2 + 65536,
     );
-    assert!(
-        samples < target + 65536 * 2,
-        "at most one validated stereo block may overshoot"
-    );
-    assert!(
-        prepared.audio.len() > 64,
-        "fixture must exercise small FLAC packets"
-    );
+    // Verify that the half-second prefix genuinely spans many small packets.
+    let mut reader = resonance_audio::flac::Reader::from_bytes(include_bytes!(
+        "../../../media/tests/data/motion.flac"
+    ))?;
+    let mut samples = Vec::new();
+    let mut packets = 0;
+    while samples.len() < stream.format.sample_rate as usize {
+        let start = (samples.len() / 2) as u32;
+        assert_eq!(reader.append_block(start, &mut samples)?, start);
+        observe!(
+            samples.len().is_multiple_of(2),
+            samples.len() > 2 * start as usize
+        );
+        packets += 1;
+    }
+    assert!(packets > 64, "fixture must exercise small FLAC packets");
     Ok(())
 }
 
@@ -489,26 +503,21 @@ fn named_opening_prepares_short_movies_and_preserves_cancellation() -> Result<()
         include_bytes!("../../../media/tests/data/short.flac"),
     )?;
     let library = root.library()?;
-    assert!(Prepared::capture(&mut library.snapshot(), &key, || true).is_err());
-    let calls = std::cell::Cell::new(0);
-    crate::audio::fixtures::rejected(
-        Prepared::capture(&mut library.snapshot(), &key, || {
-            calls.set(calls.get() + 1);
-            calls.get() > 1
-        }),
-        "cancelled",
-    );
-    let prepared = Prepared::capture(&mut library.snapshot(), &key, || false)?;
+    assert!(Prepared::capture(&mut library.prepare(Default::default(), &|| true), &key).is_err());
+    let prepared = Prepared::capture(&mut library.snapshot(), &key)?;
     observe!(
-        prepared.decoder.format().audio_frames => 320,
+        prepared.stream.format.audio_frames => 320,
         prepared.frames.len() => 1,
-        prepared.audio.iter().map(|chunk| chunk.samples.len()).sum::<usize>() => 640,
+        // The entire 8 kHz track is queued. Its 40 ms must survive conversion
+        // and filter drain, even with no new audio packets.
+        prepared.stream.audio().finished(),
+        prepared.stream.audio().buffered() => 1281,
     );
-    // The entire 8 kHz track is already in the preparation queue. Its 40 ms
-    // must survive conversion and filter drain, even with no new audio packets.
-    let stream = MovieStream::start(prepared.decoder, prepared.audio, SOURCE_RATE)?;
-    stream.wait_for_audio(u64::from(SOURCE_RATE) / 2, Duration::from_secs(5))?;
-    assert_eq!(stream.audio().buffered(), 1281);
+    // Test the decoder loop independently of the number of snapshot reads.
+    crate::audio::fixtures::rejected(
+        Prepared::prepare(key.clone(), prepared.subtitles, prepared.stream, || true),
+        "movie preparation cancelled",
+    );
     let options = RunOptions {
         skip_intro: false,
         ..run_options(root.path())
@@ -558,13 +567,12 @@ fn named_opening_prepares_short_movies_and_preserves_cancellation() -> Result<()
     root.save(&key.entry_path(), &definition)?;
     let selected_library = root.library()?;
     let mut snapshot = selected_library.snapshot();
-    let prepared = Prepared::capture(&mut snapshot, &key, || false)?;
+    let prepared = Prepared::capture(&mut snapshot, &key)?;
     assert_eq!(prepared.subtitles.len(), 1);
     assert_eq!(prepared.subtitles[0].lines[0].text, "Ready");
     assert!(snapshot.contains_key(FONT));
     assert!(snapshot.contains_key(&image.path));
-    let frozen =
-        resonance_content::prepared::Files::from_snapshot(snapshot, || false, Default::default())?;
+    let frozen = resonance_content::prepared::Files::from_snapshot(snapshot)?;
     assert_eq!(&*frozen.read(&image.path)?, atlas);
 
     let layer = Overlay::empty()?;
@@ -572,7 +580,7 @@ fn named_opening_prepares_short_movies_and_preserves_cancellation() -> Result<()
     layer.save(FONT, &font)?;
     let changed = root.modded("subtitle font", &layer)?;
     crate::audio::fixtures::rejected(
-        Prepared::capture(&mut changed.snapshot(), &key, || false),
+        Prepared::capture(&mut changed.prepare(Default::default(), &|| false), &key),
         "glyph 'y'",
     );
     assert!(frozen.json::<BitmapFont>(FONT)?.glyphs.contains_key(&'y'));
@@ -596,29 +604,30 @@ fn replacement_reaches_the_mixer_and_drains_a_full_video_queue_after_audio() -> 
     check_replacement_after_audio(true)
 }
 
-fn check_replacement_after_audio(capture: bool) -> Result<()> {
-    let decoder = movie_decoder("alternate")?;
-    let format = decoder.format();
+pub(crate) fn start_replacement(app: &mut App) -> Result<Entity> {
+    let mut stream = movie_decoder("alternate")?;
+    let format = stream.format;
+    // Exercise the two-frame lookahead at 4K with small decoded pictures.
+    stream.format = Format {
+        width: 3840,
+        height: 2160,
+        ..format
+    };
+    let prepared = Prepared::prepare(Key::new("movies/alternate")?, Vec::new(), stream, || false)?;
     assert_eq!(format.sample_rate, 48_000);
-    let mut app = App::new();
     app.init_resource::<Assets<Image>>()
         .insert_resource(crate::timing::Ready(true))
         .init_resource::<crate::boot::Playback>()
-        .init_resource::<PendingInput>()
-        .init_resource::<Assets<MovieAudio>>()
+        .init_resource::<Controls>()
         .init_resource::<Assets<TitleText>>()
         .add_message::<AppExit>();
     let texture = app.add_asset(surface_image(format.width, format.height));
     app.insert_resource(Playback {
         active: true,
-        // Exercise the two-frame lookahead at 4K with small decoded pictures.
-        asset: Some(Format {
-            width: 3840,
-            height: 2160,
-            ..format
-        }),
+        asset: Some(prepared.stream.format),
         texture,
-        decoder: Some((decoder, VecDeque::new())),
+        stream: Some(prepared.stream),
+        frames: prepared.frames,
         ..Default::default()
     });
     let surface = app.spawn_node((
@@ -633,7 +642,13 @@ fn check_replacement_after_audio(capture: bool) -> Result<()> {
         assert!(started.elapsed() < Duration::from_secs(5));
         thread::sleep(Duration::from_millis(1));
     }
+    Ok(surface)
+}
 
+fn check_replacement_after_audio(capture: bool) -> Result<()> {
+    let mut app = App::new();
+    let surface = start_replacement(&mut app)?;
+    let started = Instant::now();
     // Simulate the last two pictures falling after the 80 ms audio clock.
     // The decoder's EOF event is still behind the full presentation queue.
     observe!(app.component::<Transform>(surface).scale => Vec3::new(640., 360., 1.));

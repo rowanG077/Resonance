@@ -1,4 +1,5 @@
 mod assets;
+mod boundaries;
 mod native_values;
 mod screen_interface;
 mod stdlib;
@@ -68,7 +69,7 @@ fn reject_cases(cases: &str, natives: &[Native]) {
         let (expected, source) = line.split_once('\t').expect("diagnostic and source");
         let error = compile_main(source, natives).unwrap_err();
         assert!(error.message.contains(expected), "{source}: {error}");
-        assert_eq!(error.location.file, "main", "{source}");
+        assert_eq!(error.location.file.as_ref(), "main", "{source}");
         assert!(
             error.location.line > 0 && error.location.column > 0,
             "{source}"
@@ -148,34 +149,32 @@ fn readable_task_keeps_its_call_frames_and_locals_across_native_waits() {
 
 #[test]
 fn named_bindings_allocate_free_opcodes_and_keep_their_handlers() {
-    use crate::observe;
+    use crate::{observe, vm::NativeHandler};
     const RESERVED: Native =
         Native::function("wait", 1, &[Type::Ticks], Some(Type::I32)).suspending();
     struct NamedHost;
     impl Host for NamedHost {
         const AUTHORED_NATIVES: AuthoredBindings<Self> = AuthoredBindings::new()
             .register_typed(RESERVED, |_, _, _| Ok(NativeResult::Suspend))
-            .named_function(
+            .function(
                 "add",
-                &["left", "right"],
+                Some(&["left", "right"]),
                 &[Type::I32, Type::I32],
                 Some(Type::I32),
                 false,
-                |_, a, _| Ok(NativeResult::Continue(Some(a[0] + a[1]))),
+                NativeHandler::Scalar(|_, a, _| Ok(NativeResult::value(a[0] + a[1]))),
             )
-            .named_function_values(
+            .function(
                 "double",
-                &["value"],
+                Some(&["value"]),
                 &[Type::I32],
                 Some(Type::I32),
                 false,
-                |_, a, _| Ok(NativeResult::Continue(Some(a[0].as_scalar()? * 2))),
+                NativeHandler::Values(|_, a, _| Ok(NativeResult::value(a[0].as_scalar()? * 2))),
             );
     }
     let natives: Vec<_> = NamedHost::AUTHORED_NATIVES.declarations().collect();
-    let names = NamedHost::AUTHORED_NATIVES
-        .signatures()
-        .map(|(_, names)| names);
+    let names = natives.iter().map(|native| native.parameter_names);
     let opcodes = natives.iter().map(|d| (d.name, d.opcode));
     observe!("named bindings";
         natives[1] => RESERVED;
@@ -224,6 +223,16 @@ task double(input:i32) -> i32 {
             trace[1].location.as_ref().unwrap().line => 3;
         );
     }
+    let mut cancelled = vms[0].clone();
+    observe!("cancel pending native";
+        cancelled.cancel();
+        !cancelled.cancel();
+        cancelled.complete(Some(5), &mut memory).unwrap_err().fault => Fault::Cancelled;
+        cancelled.run(&mut host, &mut memory, 100).unwrap_err().fault => Fault::Cancelled;
+        cancelled.value_depth() => 0;
+        cancelled.argument_depth() => 0;
+        cancelled.result() => None;
+    );
     for (vm, response) in vms.iter_mut().zip([3, 99]) {
         vm.complete(Some(response), &mut memory).unwrap();
     }
@@ -547,9 +556,16 @@ fn spawned_tasks_join_through_host_hooks_with_typed_aggregate_results() {
     let mut child = Vm::with_values(program.clone(), entry, arguments).unwrap();
     assert_eq!(event(&mut child, &mut host), RunEvent::Halted);
     assert_eq!(child.result(), Some(vec![8, 9]));
-    parent
-        .complete_task_values(&child.result_values().unwrap())
-        .unwrap();
+    let values = child.result_values().unwrap();
+    let mut cancelled = parent.clone();
+    crate::observe!("complete a join exactly once";
+        cancelled.cancel();
+        cancelled.complete_task_values(&values).unwrap_err().fault => Fault::Cancelled;
+        parent.complete_task_values(&values[..1]).unwrap_err().fault => Fault::CallShape;
+        parent.value_depth() => 0;
+        parent.complete_task_values(&values).is_ok();
+        parent.complete_task_values(&values).unwrap_err().fault => Fault::TaskCompletion;
+    );
     // A completed unit child can join immediately without inventing a wait tick.
     host.ready = Some(vec![]);
     crate::observe!("immediate unit join";
@@ -657,10 +673,8 @@ fn imported_templates_are_fixed_values_returned_from_functions_and_checked_at_na
     struct Messages(Vec<Vec<i32>>);
     impl Host for Messages {
         const AUTHORED_NATIVES: AuthoredBindings<Self> = AuthoredBindings::<Self>::new()
-            .register_typed(CHARACTER, |_, args, _| {
-                Ok(NativeResult::Continue(Some(args[0])))
-            })
-            .register_typed(ITEM, |_, args, _| Ok(NativeResult::Continue(Some(args[0]))))
+            .register_typed(CHARACTER, |_, args, _| Ok(NativeResult::value(args[0])))
+            .register_typed(ITEM, |_, args, _| Ok(NativeResult::value(args[0])))
             .register_typed(REPORT, |host, args, _| {
                 host.0.push(args.to_vec());
                 Ok(NativeResult::Continue(None))
@@ -772,13 +786,13 @@ fn host_collection_iteration_retains_one_view_and_propagates_lifetime_and_bounds
         const AUTHORED_NATIVES: AuthoredBindings<Self> = AuthoredBindings::<Self>::new()
             .register_typed(VIEW_ALL, |host, _, _| {
                 host.created += 1;
-                Ok(NativeResult::Continue(Some(42)))
+                Ok(NativeResult::value(42))
             })
             .register_typed(VIEW_COUNT, |host, args, _| {
                 host.check(args[0])?;
                 host.counted += 1;
                 let count = i32::try_from(host.values.len()).map_err(|_| "view too large")?;
-                Ok(NativeResult::Continue(Some(count)))
+                Ok(NativeResult::value(count))
             })
             .register_typed(VIEW_GET, |host, args, _| {
                 host.check(args[0])?;
@@ -787,7 +801,7 @@ fn host_collection_iteration_retains_one_view_and_propagates_lifetime_and_bounds
                     .values
                     .get(args[1] as usize)
                     .ok_or("view index out of range")?;
-                Ok(NativeResult::Continue(Some(*value)))
+                Ok(NativeResult::value(*value))
             })
             .register_typed(WAIT, |_, _, _| Ok(NativeResult::Suspend));
     }
@@ -941,7 +955,7 @@ fn imports_respect_script_kinds_and_libraries_use_the_entry_hosts_natives() {
                             .contains(&format!("{root} script cannot use {imported} module")),
                         "{error}"
                     );
-                    assert_eq!(error.location.file, "main");
+                    assert_eq!(error.location.file.as_ref(), "main");
                 }
             }
         }
@@ -1119,10 +1133,10 @@ fn menu_restrictions_apply_in_imported_libraries() {
         let err = Target::Painter(&[])
             .compile("screen", &scripts)
             .unwrap_err();
-        assert_eq!(err.location.file, "shared");
+        assert_eq!(err.location.file.as_ref(), "shared");
         assert!(err.message.contains("read-only"), "{err}");
         let err = compile("field", &scripts, &[]).unwrap_err();
-        assert_eq!(err.location.file, "shared");
+        assert_eq!(err.location.file.as_ref(), "shared");
         assert!(err.message.contains("menu"), "{err}");
     }
     let read = sources("", "let n = saved;");
@@ -1138,7 +1152,7 @@ fn menu_restrictions_apply_in_imported_libraries() {
         compile("field", &scripts, &[]).unwrap();
         let error = compile("screen", &scripts, &[]).unwrap_err();
         assert!(error.message.contains(expected), "{error}");
-        assert_eq!(error.location.file, "shared");
+        assert_eq!(error.location.file.as_ref(), "shared");
     }
 }
 
@@ -1184,6 +1198,30 @@ fn enum_discriminants_preserve_types_matching_and_checked_entry_arguments() {
     }
     let formatted = formatted("main", source);
     build(&formatted);
+
+    // Both paths share the tag sequence, even though a scenario cannot name B.
+    let sources = [
+        (
+            "std::story",
+            "script library; pub enum StoryFlag { A = 5, B(i32) = 20, C }",
+        ),
+        (
+            "field",
+            "script field; use std::story::StoryFlag; pub fn run() -> StoryFlag { return StoryFlag::C; }",
+        ),
+        (
+            "scene",
+            "script scenario; use std::story; events { entry start; }
+          task start() { native::set_event_bit(story::StoryFlag::C); end; }",
+        ),
+    ];
+    for root in ["field", "scene"] {
+        let program = compile(root, &sources, &[]).unwrap().program;
+        assert!(matches!(
+            program.instruction(program.entry()),
+            Some((crate::Op::Push(21), _))
+        ));
+    }
 }
 
 #[test]

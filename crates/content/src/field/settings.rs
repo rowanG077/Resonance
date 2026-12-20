@@ -32,10 +32,10 @@ impl SavePointText {
         let notices = [&self.tutorial.0, &self.unlock.0, &self.no_gem.0];
         let required = bindings.contains_key(&SAVE_POINT_RESOURCE);
         for (name, spans) in ["tutorial", "unlock", "no_gem"].into_iter().zip(notices) {
-            requirements! {
-                "missing memory-circle {name} notice" => !required || !spans.is_empty();
-                "memory-circle {name} notice is too long" => spans.len() <= 128;
-            }
+            (!required || !spans.is_empty())
+                .require_with(|| format!("missing memory-circle {name} notice"))?;
+            (spans.len() <= 128)
+                .require_with(|| format!("memory-circle {name} notice is too long"))?;
             for span in spans {
                 span.validate_system()?;
             }

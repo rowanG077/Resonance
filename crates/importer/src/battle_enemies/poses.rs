@@ -1,5 +1,5 @@
 //! Decode the enemy's 12-byte motion rows on their animation clock.
-use super::section;
+use super::Enemy;
 use crate::prelude::*;
 use resonance_content::battle_action::Command as Op;
 use resonance_content::{
@@ -13,10 +13,9 @@ type TimedPose = (u16, EnemyEvent, u8);
 
 fn pose(row: &Row, blend: u8) -> Result<ActionPose> {
     let mut pose = crate::battle_party_native::action_pose(row)?;
-    ensure!(
-        pose.rate.is_finite(),
-        "non-finite native enemy number at 0x8"
-    );
+    pose.rate
+        .is_finite()
+        .require("non-finite native enemy number at 0x8")?;
     pose.blend = blend;
     Ok(pose)
 }
@@ -42,16 +41,17 @@ fn partial_groups(mut source: &[u8]) -> Result<Vec<TimedPose>> {
         let covered = next(&mut source, "truncated covered pose")?;
         let body = next(&mut source, "truncated body pose")?;
         let time = signed(first, 0)?;
-        requirements!("unsupported partial enemy pose group" =>
-            time >= 0,
-            first[..4] == covered[..4], first[..2] == body[..2], first[6..8] == [0, 5],
-            covered[6..8] == [1, 7],
-            body[6..8] == [6, 255],
-            first[2] < 254,
-            body[2] < 254,
-            first[3] == 1,
-            body[3] > 0
-        );
+        (time >= 0
+            && first[..4] == covered[..4]
+            && first[..2] == body[..2]
+            && first[6..8] == [0, 5]
+            && covered[6..8] == [1, 7]
+            && body[6..8] == [6, 255]
+            && first[2] < 254
+            && body[2] < 254
+            && first[3] == 1
+            && body[3] > 0)
+            .require("unsupported partial enemy pose group")?;
         let at = (time as u16)
             .checked_add(delay)
             .context("partial pose time overflow")?;
@@ -71,13 +71,16 @@ fn partial_groups(mut source: &[u8]) -> Result<Vec<TimedPose>> {
     Ok(events)
 }
 
-fn duration(event: &EnemyEvent, library: &Path, preview: &ModelPreview) -> Result<u16> {
+fn duration(
+    event: &EnemyEvent,
+    library: output::Inputs<'_>,
+    preview: &ModelPreview,
+) -> Result<u16> {
     let EnemyEvent::Pose(pose) = event else {
         bail!("enemy pose continuation needs a body motion");
     };
-    requirements!("enemy pose continuation needs a finite forward motion" =>
-        pose.rate > 0., !pose.repeat
-    );
+    (pose.rate > 0. && !pose.repeat)
+        .require("enemy pose continuation needs a finite forward motion")?;
     let end = if let Some(end) = pose.end {
         end
     } else {
@@ -87,34 +90,34 @@ fn duration(event: &EnemyEvent, library: &Path, preview: &ModelPreview) -> Resul
             .flat_map(|part| &part.scene.clips)
             .find(|motion| motion.resource_slot == pose.clip)
             .context("missing continued enemy motion")?;
-        let selected = crate::animation::resolve(library, &clip.motion)?;
-        let bytes = authoring::read_document(library, selected.source.as_str())?;
+        let selected = crate::animation::resolve(&library, &clip.motion)?;
+        let bytes = library.bytes(selected.source.as_str())?;
         Bank::parse(&bytes)?
             .motion(selected.clip.as_deref())?
             .duration_frames
     };
     let frames = (end - pose.start) / pose.rate;
-    requirements!("invalid continued enemy motion length" =>
-        frames.is_finite(), frames >= 0., frames < f32::from(u16::MAX)
-    );
+    (frames.is_finite() && frames >= 0. && frames < f32::from(u16::MAX))
+        .require("invalid continued enemy motion length")?;
     Ok(frames.floor() as u16)
 }
 
 fn poses(
-    data: &[u8],
+    data: &Enemy<'_>,
     start: u16,
-    library: &Path,
+    library: output::Inputs<'_>,
     preview: &ModelPreview,
     physical: bool,
 ) -> Result<Vec<TimedPose>> {
-    let mut source = section(data, 18)?
+    let mut source = data
+        .section(18)?
         .get(usize::from(start) * 12..)
         .context("truncated enemy pose")?;
-    let body_motion_disabled = word(section(data, 4)?, 0x5c)? & 0x0800_0000 != 0;
+    let body_motion_disabled = word(data.section(4)?, 0x5c)? & 0x0800_0000 != 0;
     if source.get(6..8) == Some(&[0, 5]) && source.get(18..20) == Some(&[1, 7]) {
         return partial_groups(source);
     }
-    let motions = lookup!(data[0x20..0x1dc] => "truncated enemy motion table")?
+    let motions = lookup!(data.bytes[0x20..0x1dc] => "truncated enemy motion table")?
         .as_chunks::<4>()
         .0;
     let mut events: Vec<TimedPose> = Vec::new();
@@ -125,7 +128,8 @@ fn poses(
         let is_partial = matches!(row[6] & !0x40, 0 | 2) && row[7] != 255;
         if time == -2 {
             if events.is_empty() {
-                requirements!("special initial enemy pose: {row:02x?}" => row[2] < 254, is_partial);
+                (row[2] < 254 && is_partial)
+                    .require_with(|| format!("special initial enemy pose: {row:02x?}"))?;
                 events.push((0, partial(row, row[3])?, row[3]));
             }
             break;
@@ -137,14 +141,15 @@ fn poses(
                 .and_then(|at| at.checked_add(1 + u16::from(events.len() > 1 && *blend > 0)))
                 .context("enemy pose continuation exceeds timeline limit")?,
             _ => {
-                ensure!(time >= 0, "special enemy pose control: {row:02x?}");
+                (time >= 0).require_with(|| format!("special enemy pose control: {row:02x?}"))?;
                 (time as u16)
                     .checked_add(delay)
                     .context("enemy pose time overflow")?
             }
         };
         if row[2] == 254 {
-            requirements!("special enemy animation rate: {row:02x?}" => row[3..8] == [0; 5]);
+            (row[3..8] == [0; 5])
+                .require_with(|| format!("special enemy animation rate: {row:02x?}"))?;
             events.push((
                 at,
                 EnemyEvent::Command(Op::AnimationRate(float(row, 8)?)),
@@ -153,15 +158,13 @@ fn poses(
             continue;
         }
         if is_partial {
-            requirements!("unsupported multi-row partial enemy pose" =>
-                events.is_empty(), signed(source, 0)? == -2
-            );
+            (events.is_empty() && signed(source, 0)? == -2)
+                .require("unsupported multi-row partial enemy pose")?;
             events.push((at, partial(row, row[3])?, row[3]));
             break;
         }
-        requirements!("special enemy pose needs a decoder: {row:02x?}" =>
-            row[6] & !0x40 == 8, matches!(row[7], 0 | 255)
-        );
+        (row[6] & !0x40 == 8 && matches!(row[7], 0 | 255))
+            .require_with(|| format!("special enemy pose needs a decoder: {row:02x?}"))?;
         let member = lookup!(motions[usize::from(row[2])] => "enemy pose exceeds motion table")?;
         let blend = if *member == [0; 4] || body_motion_disabled && row[2] < 30 {
             0
@@ -204,9 +207,9 @@ impl Timing {
     }
 
     pub fn read(
-        data: &[u8],
+        data: &Enemy<'_>,
         start: u16,
-        library: &Path,
+        library: output::Inputs<'_>,
         preview: &ModelPreview,
         physical: bool,
     ) -> Result<Self> {

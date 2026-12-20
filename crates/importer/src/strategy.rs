@@ -5,19 +5,17 @@ use resonance_content::{
     items::Characters,
     strategy::{self, Caption, Choice, Document, Lane, Preset, STRATEGY_COUNTS},
 };
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
-    let menu = source.menu()?;
+pub(crate) fn cook(job: Import<'_>) -> Result<()> {
+    let menu = job.source.menu()?;
     let image = menu.image;
     let (default_ids, lanes) = formation(image, 0x52aff5)?;
-    requirements!("strategy preview formation rules differ" =>
-        (default_ids, lanes) == formation(image, 0x52c3bb)?
-    );
+    ((default_ids, lanes) == formation(image, 0x52c3bb)?)
+        .require("strategy preview formation rules differ")?;
     let mut default_positions = BTreeMap::new();
     for (index, id) in default_ids.into_iter().enumerate() {
-        ensure!(
-            (1..=6).contains(&id),
-            "invalid default strategy position {id}"
-        );
+        (1..=6)
+            .contains(&id)
+            .require_with(|| format!("invalid default strategy position {id}"))?;
         default_positions.insert(
             characters::source_key(index as u32 + 1)?,
             Lane::from_index(lanes[usize::from(id - 1)])?,
@@ -29,7 +27,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let [a, b, c, _, _, delete, confirm, cancel, mut initial]: [String; 9] =
         menu.strings(0x8b8734, 9)?.try_into().unwrap();
     // French puts Delete in the Cancel slot and leaves symbols in the other two.
-    let (delete, confirm, cancel) = if source.language == Language::French {
+    let (delete, confirm, cancel) = if job.source.language == Language::French {
         (cancel, "Confirmer".into(), "Annuler".into())
     } else {
         (delete, confirm, cancel)
@@ -57,7 +55,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             "default": labels[3], "orders": labels[4],
         }),
     };
-    library.save(strategy::PATH, &document)
+    job.output.save(strategy::PATH, &document)
 }
 
 // Both previews store nine selectors followed by six lane values.
@@ -91,7 +89,7 @@ fn choices(menu: &Menu<'_>) -> Result<[Vec<Choice>; 3]> {
             let mask = u16::from(row[12]);
             // The source shares Zelos's availability bit with Kratos.
             let mask = mask | ((mask & 0x20) << 3);
-            ensure!(mask > 0 && mask < 512, "invalid strategy character mask");
+            (mask > 0 && mask < 512).require("invalid strategy character mask")?;
             let description = [caption(4)?, caption(8)?]
                 .into_iter()
                 .filter(|line| !line.is_empty())

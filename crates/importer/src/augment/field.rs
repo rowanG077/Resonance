@@ -2,7 +2,11 @@
 use crate::prelude::*;
 use crate::{compression, field_settings};
 
-pub(super) fn install(source: &mut super::Disc, _: &Path, output: &Path) -> Result<usize> {
+pub(super) fn install(
+    source: &mut super::Disc,
+    _: output::Inputs<'_>,
+    output: &Path,
+) -> Result<usize> {
     let effects = compression::cabinet(&source.read("effect.cab")?)?;
     let sand = source.read("sand.tpl")?;
     write_atlas(output, "dust", &sand, 0)?;

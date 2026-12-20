@@ -1,3 +1,4 @@
+use resonance_content::Required;
 #[path = "common/benchmark.rs"]
 mod benchmark;
 use resonance_presentation::PerformanceProbe;
@@ -22,7 +23,7 @@ fn main() -> anyhow::Result<()> {
         .next()
         .map(|path| -> anyhow::Result<_> { Ok(serde_json::from_slice(&std::fs::read(path)?)?) })
         .transpose()?;
-    anyhow::ensure!(args.next().is_none(), "unexpected argument");
+    args.next().is_none().require("unexpected argument")?;
     PerformanceProbe {
         benchmark: Some(benchmark),
         checkpoint,

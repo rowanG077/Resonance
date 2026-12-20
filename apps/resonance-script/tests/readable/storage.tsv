@@ -1,0 +1,47 @@
+story_limits	result = (globals[story::GlobalId::Story] < 20000000);	Story] < story::StoryStage::LightPactEraBoundary
+story_limits	result = (globals[story::GlobalId::Story] <= 20000000);	Story] <= story::StoryStage::LightPactEraBoundary
+story_limits	if ((globals[story::GlobalId::Story] >= 20000000) && (globals[story::GlobalId::Story] < 21306000)) { result = 1; }	Story] >= story::StoryStage::LightPactEraBoundary	Story] < story::StoryStage::RuneCrestMaterialsSynopsisBoundary
+story_limits	result = (globals[story::GlobalId::Story] >= 21306000);	Story] >= story::StoryStage::RuneCrestMaterialsSynopsisBoundary
+story_limits	result = (globals[story::GlobalId::Story] < (19999999 + 1));	encoded(story::StoryStage::LightPactEraBoundary, 19999999 + 1)
+story_limits	result = (globals[story::GlobalId::Story] <= 12400000);	Story] <= story::StoryStage::FlyingDragonWorldVisibilityUpperBound
+story_limits	result = (globals[story::GlobalId::ColetteAngelProgress] = 20000000);	ColetteAngelProgress] = 20000000
+story_limits	result = (memory::i32[0x0810] = 21306000);	memory::i32[0x0810] = 21306000
+global_counters	result = (memory::i32[0x0100] = (memory::i32[0x0100] + 1));	SeveredManaLinkCount] = globals[story::GlobalId::SeveredManaLinkCount] + 1
+global_counters	result = (memory::i32[0x0100] == 3);	SeveredManaLinkCount] == 3
+global_counters	result = (memory::i32[0x0104] = -525);	TowerOfManaLightPuzzle0X] = -525
+global_counters	result = (memory::i32[0x0108] = 225);	TowerOfManaLightPuzzle0Y] = 225
+global_counters	result = (memory::i32[0x010C] = memory::i32[0x0104] + 150);	TowerOfManaLightPuzzle1X] = globals[story::GlobalId::TowerOfManaLightPuzzle0X] + 150
+global_counters	result = (memory::i32[0x0110] = memory::i32[0x0108]);	TowerOfManaLightPuzzle1Y] = globals[story::GlobalId::TowerOfManaLightPuzzle0Y]
+global_counters	result = (memory::i32[0x0114] = memory::i32[0x010C]);	TowerOfManaLightPuzzle2X] = globals[story::GlobalId::TowerOfManaLightPuzzle1X]
+global_counters	result = (memory::i32[0x0118] = memory::i32[0x0110]);	TowerOfManaLightPuzzle2Y] = globals[story::GlobalId::TowerOfManaLightPuzzle1Y]
+global_counters	result = (memory::i32[0x011C] = memory::i32[0x0114]);	TowerOfManaLightPuzzle3X] = globals[story::GlobalId::TowerOfManaLightPuzzle2X]
+global_counters	result = (memory::i32[0x0120] = memory::i32[0x0118]);	TowerOfManaLightPuzzle3Y] = globals[story::GlobalId::TowerOfManaLightPuzzle2Y]
+global_counters	result = (memory::i32[0x0138] |= (1 << memory::i32[0x0828]));	PalmacostaOrienteeringCheckpointMask] |= 1 << memory::i32[0x0828]
+global_counters	result = (memory::i32[0x0138] = 0);	PalmacostaOrienteeringCheckpointMask] = 0
+global_counters	result = ((memory::i32[0x0054])[memory::i32[0x0828]] = s32(36000));	globals[story::GlobalId::KatzExpeditionStatusBase][memory::i32[0x0828]] = s32(36000)
+global_counters	result = ((memory::i32[0x0054])[memory::i32[0x0828]] > 1);	globals[story::GlobalId::KatzExpeditionStatusBase][memory::i32[0x0828]] > 1
+global_counters	result = (memory::i16[0x0100] == 3);	memory::i16[0x0100] == 3
+global_counters	result = (memory::i16[0x0134])++;	memory::i16[story::HalfwordOffset::PalmacostaOrienteeringCheckpointCount]++
+global_counters	result = (memory::i16[0x0136] = 15);	memory::i16[story::HalfwordOffset::PalmacostaOrienteeringCurrentCheckpoint] = 15
+narrow_memory	result = (memory::i8[0x0150] = -1);	memory::i8[story::ByteOffset::SavedFormation0] = -1
+narrow_memory	result = (memory::i8[0x0154] = s32(300));	memory::i8[story::ByteOffset::SavedFormation4] = s32(300)
+narrow_memory	result = (memory::i8[0x0158] = memory::i8[0x0150]);	memory::i8[story::ByteOffset::SavedFieldLeader] = memory::i8[story::ByteOffset::SavedFormation0]
+narrow_memory	result = ((memory::i8[0x00A4])[memory::i32[0x0810]] |= 128);	memory::i8[story::ByteOffset::KatzExpeditionResultBase][memory::i32[0x0810]] |= 128
+narrow_memory	result = ((memory::i8[0x0180])[memory::i32[0x0810]] = 0);	memory::i8[story::ByteOffset::SecondarySavedFormationBase][memory::i32[0x0810]] = 0
+narrow_memory	result = (memory::i16[0x0134])++;	memory::i16[story::HalfwordOffset::PalmacostaOrienteeringCheckpointCount]++
+narrow_memory	result = (memory::i16[0x0136] = 15);	memory::i16[story::HalfwordOffset::PalmacostaOrienteeringCurrentCheckpoint] = 15
+narrow_memory	result = (memory::i16[0x0146] = 8);	memory::i16[story::HalfwordOffset::HeimdallCompanionActor] = 8
+narrow_memory	result = (memory::i16[0x0150] = 2);	memory::i16[0x0150] = 2
+narrow_memory	result = (memory::i8[0x0134] = 3);	memory::i8[0x0134] = 3
+narrow_memory	result = (memory::i32[0x0150] = 4);	memory::i32[0x0150] = 4
+narrow_memory	result = (memory::i32[0x0134] = 5);	memory::i32[0x0134] = 5
+narrow_memory	result = 336;	result = 336;
+narrow_memory	result = 308;	result = 308;
+portrait_handles	result = (native::load_portrait(851968) == 851968);	native::load_portrait(resource_id: skits::PortraitId::LloydNeutral) == 851968
+portrait_handles	result = (native::load_portrait(851968) == -131072);	native::load_portrait(resource_id: skits::PortraitId::LloydNeutral) == -131072
+portrait_handles	result = (memory::i32[0x019C] = native::load_portrait(851968));	TestSkitLloydNeutralHandle] = native::load_portrait(resource_id: skits::PortraitId::LloydNeutral)
+portrait_handles	result = (memory::i32[0x019C] == 851968);	TestSkitLloydNeutralHandle] == 851968
+portrait_handles	result = (memory::i32[0x0308] = s32(0));	BattleCameraEyeX] = s32(0)
+portrait_handles	result = (memory::i32[0x030C] = 1000);	BattleCameraEyeY] = 1000
+portrait_handles	result = (memory::i32[0x0310] = 4000);	BattleCameraEyeZ] = 4000
+portrait_handles	result = native::configure_battle_camera(2, memory::i32[0x0308], memory::i32[0x030C], memory::i32[0x0310], 0, 0, 0);	battle::BattleCameraCommand::SetPose

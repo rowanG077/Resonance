@@ -19,13 +19,8 @@ fn catalogue() -> LearningFixture {
     data
 }
 
-fn member(
-    data: LearningFixture,
-    current: &[u16],
-    balance: i8,
-    counts: &[(u16, u16)],
-) -> LearningMember {
-    let mut learner = data.member(ActorId(0), current, counts).unwrap();
+fn member(data: LearningFixture, current: &[u16], balance: i8, counts: &[(u16, u16)]) -> Training {
+    let mut learner = data.member(current, counts).unwrap();
     learner.entry.level = 10;
     learner.entry.balance = balance;
     learner
@@ -39,7 +34,7 @@ fn attempt(current: Option<u16>) -> LearningAttempt {
     }
 }
 
-impl LearningMember {
+impl Training {
     fn select(
         &self,
         attempt: LearningAttempt,
@@ -137,10 +132,18 @@ scenarios! {
         let strike = member(catalogue(), &[1], 10, &[(1, 50)]);
         assert_eq!(strike.choose(Some(1))?, Some(3));
         learner.mark_acquired(TechniqueId(2))?;
+        assert_eq!(learner.choose(Some(1))?, None);
+        assert!(learner.forget(TechniqueId(2))?);
+        assert!(!learner.current().contains(&TechniqueId(2)));
+        // A forgotten arte releases its assignments. Relearning it restores
+        // its original place in shortcut order without a second assignment.
+        assert!(learner.forgotten().eq([&key(2)]));
+        assert!(learner.acquired().eq([&key(1)]));
+        learner.mark_acquired(TechniqueId(3))?;
+        learner.mark_acquired(TechniqueId(2))?;
     } => [
-        learner.choose(Some(1))? => None,
-        learner.forget(TechniqueId(2))?,
-        !learner.current().contains(&TechniqueId(2)),
+        learner.forgotten().next() => None,
+        learner.acquired().eq([&key(1), &key(2), &key(3)]),
     ];
 
     learning_requires_eligible_actions(
@@ -212,7 +215,7 @@ fn elemental_variant_learns_on_its_fiftieth_use_only_when_enabled() -> Result<()
     for enabled in [false, true] {
         data.elemental_learning = enabled;
         let counts = [(6, 999), (LIGHTNING_TIGER, LEARNING_USES - 1)];
-        let mut learner = data.clone().member(ActorId(0), &[6], &counts)?;
+        let mut learner = data.clone().member(&[6], &counts)?;
         learner.entry.angel_progress = 0;
         // Variants never enter ordinary rolls, including after the base's 999 uses.
         for current in [None, Some(6), Some(LIGHTNING_TIGER)] {

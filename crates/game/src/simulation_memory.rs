@@ -7,14 +7,12 @@
 //! Arena exhaustion uses emergency System storage to finish unwinding ordinary
 //! infallible collections. The scope then drops its result and returns OutOfMemory;
 //! prediction is disabled by its caller instead of aborting the game.
+use crate::prelude::*;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
     ptr::{self, NonNull},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);

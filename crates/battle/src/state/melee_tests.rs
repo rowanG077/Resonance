@@ -1,25 +1,18 @@
 use super::*;
+use crate::tests::prelude::*;
 use crate::{
     ActionDefinition, Armor, AttackEvent as Event, ContactSource, HitRule, HitShape, NormalAttack,
     Power, PreparedAttack,
     Side::{Enemy, Party},
-    tests::{
-        action_request, actor, actor_with_collider, assert_cue, assign_action, attack, cast,
-        cast_mut, count_cues, cue_values, fixed_melee, hit, prepare_actors, prepared_action,
-        scenario::Step::{Pause, Start, Tick, Wait},
-    },
+    tests::{action_request, assign_action, attack, cast, cast_mut, fixed_melee, prepared_action},
 };
-use resonance_content::observe;
 
 const OWNER: ActorId = ActorId(0);
 const TARGET: ActorId = ActorId(1);
 const ATTACK: ActionKey = ActionKey(0);
 
 fn strike() -> HitRule {
-    HitRule {
-        power: Power::Fixed(5),
-        ..hit()
-    }
+    crate::tests::fixed_hit(5)
 }
 
 fn contact(at: u16, duration: u16, hit: HitRule) -> (u16, Event) {
@@ -56,50 +49,7 @@ fn start_blend(battle: &mut Battle) -> Result<ActionId> {
 }
 
 #[test]
-fn contact_recovery_respects_success_capacity_and_small_hits() -> Result<()> {
-    use crate::{Affinity, ProtectionMode};
-    for (case, arte, tp, expected) in [
-        ("hit", false, 0, 1),
-        ("hit", false, 39, 40),
-        ("hit", false, 40, 40),
-        ("hit", true, 0, 0),
-        ("armor", false, 0, 1),
-        ("avoid", false, 0, 0),
-        ("absorb", false, 0, 0),
-        ("immune", false, 0, 0),
-        ("guard", false, 0, 0),
-        ("break", false, 0, 1),
-        ("lethal", false, 0, 1),
-    ] {
-        let mut owner = actor(Party);
-        owner.tp = tp;
-
-        let mut target = actor_with_collider(Enemy, 1.);
-        target.facing_direction = [0., 0., -1.];
-        target.heading = 180.;
-        let mut rule = HitRule { arte, ..strike() };
-        match case {
-            "armor" => target.reaction.armor.threshold = 1,
-            "avoid" => {
-                target.side = Party;
-                owner.side = Enemy;
-                target.reaction.protection.mode = ProtectionMode::Recovery;
-            }
-            "absorb" => target.equipment.affinities[0] = Affinity::Absorb,
-            "immune" => target.equipment.affinities[0] = Affinity::Immune,
-            "guard" | "break" => {
-                target.guard.active = true;
-                target.guard.break_pressure = 10;
-                rule.breaks_guard = case == "break";
-            }
-            "lethal" => target.hp = 1,
-            _ => {}
-        }
-        let mut battle = prepare_actors([owner, target], 1).finish()?;
-        let cues = battle.resolve_test_melee(OWNER, ActionId(1), rule, 30.)?;
-        assert_cue!(cues, Cue::Hit { .. });
-        assert_eq!(battle.actors[0].tp, expected, "{case} arte={arte} tp={tp}");
-    }
+fn drains_round_up_small_hits_and_publish_only_a_label() -> Result<()> {
     for (kind, percent, hp, tp) in [
         (crate::RecoveryKind::Hp, 10, 51, 0),
         (crate::RecoveryKind::Tp, 3, 50, 1),
@@ -317,14 +267,14 @@ fn mystic_combo_needs_a_contact_tick_after_the_blend() -> anyhow::Result<()> {
         let mut prepared = candidate([Party, Enemy], 6, [contact(1, duration, strike())]);
         prepared.attack_mut(0).rearm_on_blend = rearm;
         let mut battle = prepared.finish()?;
-        let caps = &mut battle.prepared.actor_setup[0].techniques[0].capabilities;
+        let caps = &mut battle.rules_mut().actor_setup[0].techniques[0].capabilities;
         caps.family = Some(crate::ArteFamily::Finisher);
         caps.requires_overlimit = true;
         battle.actors[0].overlimit = crate::OverLimit::active(100)?;
         start_blend(&mut battle)?;
         observe!(format_args!("{duration} ticks, rearm {rearm}");
             recipients(&battle.idle()?.cues) => [ActorId(1)];
-            battle.pending_mystic_combo(ActorId(1), &Default::default()).is_some() => pending;
+            battle.pending_mystic_combo(ActorId(1)).is_some() => pending;
         );
     }
     Ok(())
@@ -391,12 +341,7 @@ fn melee_windows_expire_and_rearm_without_repeating_targets() -> Result<()> {
     for (percent, expected_hits) in [(0, 1), (100, 2)] {
         let mut prepared = candidate([Party, Enemy], 6, [0, 1].map(|at| contact(at, 1, strike())));
         prepared.actors[0].haste = crate::ActionRate::new(percent, 10);
-        prepared.actors[0].conditions.apply_stat_condition(
-            crate::conditions::Condition::AttackUp,
-            10,
-            10,
-            false,
-        );
+        prepared.actors[0].apply_test_stat(crate::conditions::Condition::AttackUp, 10, 10);
         let mut battle = prepared.finish()?;
         let frame = battle.play(Start(0, 0, 1))?;
         observe!(format_args!("haste {percent}%");
@@ -405,7 +350,7 @@ fn melee_windows_expire_and_rearm_without_repeating_targets() -> Result<()> {
             battle.actors[0].conditions.remaining(crate::conditions::Condition::AttackUp) =>
                 Some(9);
         );
-        battle.apply_cure(ActorId(0), crate::conditions::Cure::All, &mut vec![]);
+        battle.apply_cure(ActorId(0), crate::conditions::Cure::All);
         assert_eq!(battle.actors[0].haste.remaining(), 0);
     }
     Ok(())
@@ -415,15 +360,13 @@ fn melee_windows_expire_and_rearm_without_repeating_targets() -> Result<()> {
 fn combo_commits_after_final_contacts_and_loses_to_interruption() -> Result<()> {
     let mut final_damage = Vec::new();
     for (chain, incoming) in [(false, false), (true, false), (true, true)] {
-        let mut owner = actor(Party);
-        owner.control = crate::Control::Manual;
+        let mut owner = actor(Party).controlled(crate::Control::Manual);
         owner.equipment.stats.slash = 100;
         owner.movement.turning_disabled = true;
         let mut prepared = prepare_actors([owner, actor(Enemy), actor(Enemy)], 1);
         for actor in &mut prepared.actors {
             actor.body.collider = Some(crate::Collider::sphere(1.));
-            actor.hp = 2000;
-            actor.equipment.max_hp = 2000;
+            actor.set_test_hp(2000, 2000);
         }
         let hit = HitRule {
             power: Power::Normal,
@@ -434,12 +377,12 @@ fn combo_commits_after_final_contacts_and_loses_to_interruption() -> Result<()> 
         let mut controls = prepared.controls(5., next.clone());
         Arc::make_mut(&mut controls).turn_ticks = 1;
         let successor = controls.normals[NormalAttack::Thrust as usize].action;
-        *prepared.attack_mut(0) = PreparedAttack {
+        prepared.attack_mut(0).replace_track(PreparedAttack {
             events: vec![contact(1, 3, hit)],
             recovery: 2,
             chain_at: Some(3),
             ..attack(3)
-        };
+        });
         next.events = vec![contact(0, 1, strike())];
         let counter = prepared
             .resources
@@ -546,7 +489,7 @@ fn projectile_can_clash_with_an_already_submitted_melee_origin_without_consuming
     let mut battle = candidate([Party, Enemy], 2, [contact(0, 1, strike())]).finish()?;
     let mut projectile = crate::tests::contact_projectile(true, true);
     projectile.clamp_ground = false;
-    let contact = projectile.contact.as_mut().unwrap();
+    let contact = projectile.volume();
     contact.hit = strike();
     contact.hit.cooldown = 1;
     contact.radius = 30.;

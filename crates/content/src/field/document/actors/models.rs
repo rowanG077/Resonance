@@ -1,5 +1,6 @@
 //! Model order, imported selectors and visibility share one roster.
 use super::*;
+use crate::Required;
 
 pub const MODEL_GROUPS: &str = "bindings/field-model-groups.jsonc";
 pub type ModelMappings = crate::resources::NativeBindings<Model>;
@@ -45,9 +46,8 @@ impl Actors {
     }
 
     pub fn bind_model(&mut self, id: u32, model: ModelKey) -> Result<()> {
-        requirements!("duplicate native selector {id}" =>
-            !self.local_routes().any(|(selector, _)| selector == id)
-        );
+        (!self.local_routes().any(|(selector, _)| selector == id))
+            .require_with(|| format!("duplicate native selector {id}"))?;
         self.models
             .push(ModelBinding::Local(Actor::mapped(id, model)));
         Ok(())
@@ -64,9 +64,8 @@ impl Actors {
         let mut add =
             |model: &'a ModelKey, hidden: Option<&'a [String]>, local: bool| -> Result<()> {
                 if let Some(previous) = models.insert(model, hidden) {
-                    requirements!("conflicting model selection {model}" =>
-                        local || previous == hidden
-                    );
+                    (local || previous == hidden)
+                        .require_with(|| format!("conflicting model selection {model}"))?;
                 }
                 Ok(())
             };
@@ -86,11 +85,13 @@ impl Actors {
                     for actor in members {
                         add(&actor.model, actor.hidden_geometry.as_deref(), false)?;
                         if let Some((id, key)) = actor.route() {
-                            ensure!(seen.insert(id), "duplicate native selector {id} in {group}");
+                            seen.insert(id).require_with(|| {
+                                format!("duplicate native selector {id} in {group}")
+                            })?;
                             if let Some(previous) = routes.insert(id, key.clone()) {
-                                requirements!("model groups disagree on native selector {id}" =>
-                                    previous == *key
-                                );
+                                (previous == *key).require_with(|| {
+                                    format!("model groups disagree on native selector {id}")
+                                })?;
                             }
                         }
                     }
@@ -100,7 +101,8 @@ impl Actors {
         // Local selectors redirect shared routes regardless of declaration order.
         seen.clear();
         for (id, key) in self.local_routes() {
-            ensure!(seen.insert(id), "duplicate native selector {id}");
+            seen.insert(id)
+                .require_with(|| format!("duplicate native selector {id}"))?;
             routes.insert(id, key.clone());
         }
         Ok((models, routes))

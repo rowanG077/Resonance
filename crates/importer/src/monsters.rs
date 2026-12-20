@@ -1,7 +1,10 @@
 //! Native Monster Book records and model owners in the shared catalogue format.
 use crate::prelude::*;
-use crate::preview_model;
 use crate::{battle_enemy_media, le::signed};
+use crate::{
+    preview_model,
+    source::{Cached, cached},
+};
 use resonance_content::{
     battle_enemy::document as enemy,
     menu_data::{Element, MONSTER_BOOK_PATH},
@@ -16,10 +19,10 @@ pub(crate) fn count(image: &PeImage) -> Result<usize> {
     instruction!(image, 0x514405, "unsupported enemy catalogue bound";
         [0x3d] => count: u32, [0x7c] => _: u8);
     let count = count as usize;
-    requirements! {
-        "invalid enemy catalogue count" => (1..=4096).contains(&count);
-        "unterminated enemy directory" => image.word(0x8e5b50 + count as u32 * 4)? == 0;
-    }
+    (1..=4096)
+        .contains(&count)
+        .require("invalid enemy catalogue count")?;
+    (image.word(0x8e5b50 + count as u32 * 4)? == 0).require("unterminated enemy directory")?;
     Ok(count)
 }
 
@@ -62,40 +65,104 @@ pub(crate) fn package(image: &PeImage, id: u16) -> Result<&str> {
     image.pointer(0x8e5b50 + u32::from(id) * 4)
 }
 
-/// All three development cooks use the catalogue's order and ignore duplicate IDs.
-pub(crate) struct Selection<'a> {
-    source: &'a Source,
-    ids: Vec<u16>,
+/// All conversions for a single EM8 share these checked, borrowed records.
+/// Leave unrelated sections unopened during focused model or effect updates.
+pub(crate) struct Enemy<'a> {
+    pub id: u16,
+    pub name: String,
+    pub bytes: &'a [u8],
+    pub metadata: &'a [u8],
+    sections: [Cached<&'a [u8]>; 8],
+    carried: [Cached<Option<Package<'a>>>; 8],
+    attached: Cached<&'a [[u8; 40]]>,
 }
 
-impl<'a> Selection<'a> {
-    pub fn new(
-        source: &'a Source,
-        selected: Option<&[u16]>,
-        invalid: &'static str,
-    ) -> Result<Self> {
-        let end = u16::try_from(count(&source.executable)?)?;
-        ensure!(
-            selected.is_none_or(|ids| ids.iter().all(|&id| id < end)),
-            invalid
-        );
-        let ids = (0..end)
-            .filter(|id| selected.is_none_or(|ids| ids.contains(id)))
-            .collect();
-        Ok(Self { source, ids })
+impl<'a> Enemy<'a> {
+    pub(crate) fn read(id: u16, bytes: &'a [u8]) -> Result<Self> {
+        Ok(Self {
+            id,
+            name: symbol(id),
+            bytes,
+            metadata: metadata(bytes)?,
+            sections: Default::default(),
+            carried: Default::default(),
+            attached: Default::default(),
+        })
     }
 
-    /// The effects and rule passes report all failures before rejecting the stage.
-    pub fn visit(self, owner: &str, mut emit: impl FnMut(u16, &[u8]) -> Result<()>) -> Vec<u16> {
-        let mut failures = Vec::new();
-        for id in self.ids {
-            if let Err(error) = self.source.enemy(id).and_then(|bytes| emit(id, &bytes)) {
-                eprintln!("  Enemy {id} {owner}: {error:#}");
-                failures.push(id);
-            }
-        }
-        failures
+    pub(crate) fn body(&self) -> Result<&'a str> {
+        reference(self.bytes, 0x18)?.context("enemy has no body")
     }
+
+    pub(crate) fn section(&self, field: usize) -> Result<&'a [u8]> {
+        cached(&self.sections[(field - 4) / 2], || {
+            let start = usize::from(half(self.bytes, field)?);
+            (start >= 0x1f8).require("enemy section overlaps header")?;
+            span(self.bytes, start, 20)
+        })
+        .copied()
+    }
+
+    pub(crate) fn carried(&self, slot: u8) -> Result<Option<&Package<'a>>> {
+        let entry =
+            lookup!(self.carried[usize::from(slot)] => "enemy ribbon slot exceeds directory")?;
+        Ok(cached(entry, || {
+            member(self.bytes, 0x160 + usize::from(slot) * 4)?
+                .map(Package::parse)
+                .transpose()
+        })?
+        .as_ref())
+    }
+
+    pub(crate) fn attachments(&self) -> Result<&'a [[u8; 40]]> {
+        cached(&self.attached, || {
+            let count = usize::from(self.metadata[0x1f2]);
+            if count == 0 {
+                return Ok(&[][..]);
+            }
+            member(self.bytes, 0x1d8)?
+                .context("missing attached-model table")?
+                .as_chunks::<40>()
+                .0
+                .get(..count)
+                .context("truncated attached-model table")
+        })
+        .copied()
+    }
+
+    /// The count omits some standard reaction slots retained in the table.
+    pub(crate) fn motion_table(&self) -> Result<&'a [[u8; 4]]> {
+        let count = (word(self.bytes, 0x14)? as usize).max(31);
+        (count <= 80).require("enemy motion count exceeds directory")?;
+        Ok(self.bytes[0x20..0x20 + count * 4].as_chunks::<4>().0)
+    }
+}
+
+/// Always use catalogue order, even when the caller supplied duplicate IDs.
+/// Keep processing independent owners for diagnostics before rejecting a stage.
+pub(crate) fn visit(
+    source: &Source,
+    selected: Option<&[u16]>,
+    owner: &str,
+    mut emit: impl FnMut(&Enemy<'_>) -> Result<()>,
+) -> Result<()> {
+    let end = u16::try_from(count(source.image())?)?;
+    selected
+        .is_none_or(|ids| ids.iter().all(|&id| id < end))
+        .require_with(|| format!("enemy {owner} selection exceeds catalogue"))?;
+    let mut failures = Vec::new();
+    for id in (0..end).filter(|id| selected.is_none_or(|ids| ids.contains(id))) {
+        if let Err(error) = source
+            .enemy(id)
+            .and_then(|bytes| emit(&Enemy::read(id, &bytes)?))
+        {
+            eprintln!("  Enemy {id} {owner}: {error:#}");
+            failures.push(id);
+        }
+    }
+    failures
+        .is_empty()
+        .require_with(|| format!("enemy {owner} remain unconverted: {failures:?}"))
 }
 
 // Variants place the rewards between the vitals and combat stats. The base
@@ -119,8 +186,8 @@ fn stats(vitals: &[u8], combat: &[u8], rewards: &[u8], level: u8) -> Result<mons
     })
 }
 
-pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
-    let menu = source.menu()?;
+pub(crate) fn catalogue(job: Import<'_>) -> Result<()> {
+    let menu = job.source.menu()?;
     let names = menu.directory(0x8e4008)?;
     let locations = menu.directory(0x8e3ff0)?;
     let categories = menu.directory(CATEGORY_NAMES)?;
@@ -128,7 +195,7 @@ pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
     for (index, key) in bindings.iter() {
         let id = u16::try_from(index)?;
         let row = menu.image.slice(0x8e4020 + index * 12, 12)?;
-        let bytes = source.enemy(id)?;
+        let bytes = job.source.enemy(id)?;
         let metadata = metadata(&bytes)?;
         let stats_at = usize::from(half(&bytes, 6)?);
         let base = lookup!(bytes[stats_at..stats_at + 57] => "enemy statistics exceed package")?;
@@ -141,7 +208,7 @@ pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
         native!(le metadata; variants: size @ 0x1f3 => variants < 16, "too many enemy variants");
         if variants != 0 {
             let start = word(&bytes, 0x1e0)? as usize;
-            ensure!(start >= 0x1f8, "enemy variants overlap header");
+            (start >= 0x1f8).require("enemy variants overlap header")?;
             for row in lookup!(bytes[start..start + variants * 36] => "truncated enemy variants")?
                 .as_chunks::<36>()
                 .0
@@ -150,7 +217,7 @@ pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
             }
         }
         let family = half(metadata, 0x2a)?;
-        ensure!(family < 13 && row[9] < 54, "invalid enemy family/location");
+        (family < 13 && row[9] < 54).require("invalid enemy family/location")?;
         native!(attack = metadata[0] => attack <= 8, "invalid attack element");
         let affinities: [i8; 9] = std::array::from_fn(|i| metadata[1 + i] as i8);
         let elements = |test: fn(i8) -> bool| {
@@ -187,7 +254,7 @@ pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
             },
             preview: preview_key(id)?,
         };
-        library.publish(key, &record)?;
+        job.output.publish(key, &record)?;
     }
     native!(reader menu; directory { captions: 0x8b943c, ranks: 0x8b93dc });
     let mut labels = captions! {
@@ -198,8 +265,9 @@ pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
         26 => [battle_rank],
     }?;
     labels.extend(captions!(|i| menu.caption(ranks, i); 0 => [normal, hard, mania])?);
-    library.save(monster::BINDINGS, &bindings)?;
-    library.save(MONSTER_BOOK_PATH, &monster::Labels { labels })
+    job.output.save(monster::BINDINGS, &bindings)?;
+    job.output
+        .save(MONSTER_BOOK_PATH, &monster::Labels { labels })
 }
 
 /// Enemy package resources use absolute little-endian offsets to filenames.
@@ -215,7 +283,7 @@ pub(crate) fn reference(bytes: &[u8], at: usize) -> Result<Option<&str>> {
     )?;
     let name = std::str::from_utf8(name)?;
     crate::source::validate_name(name)?;
-    ensure!(!name.is_empty(), "empty enemy filename");
+    (!name.is_empty()).require("empty enemy filename")?;
     Ok(Some(name))
 }
 
@@ -241,63 +309,38 @@ fn span(bytes: &[u8], start: usize, half_end: usize) -> Result<&[u8]> {
     lookup!(bytes[start..end] => "enemy section exceeds package")
 }
 
-pub(crate) fn section(bytes: &[u8], field: usize) -> Result<&[u8]> {
-    native!(le bytes; start: index @ field => start >= 0x1f8, "enemy section overlaps header");
-    span(bytes, start, 20)
-}
-
 pub(crate) fn member(bytes: &[u8], field: usize) -> Result<Option<&[u8]>> {
     let start = word(bytes, field)? as usize;
     if start == 0 {
         return Ok(None);
     }
-    ensure!(
-        (0x1f8..bytes.len()).contains(&start),
-        "enemy member exceeds package"
-    );
+    (0x1f8..bytes.len())
+        .contains(&start)
+        .require("enemy member exceeds package")?;
     span(bytes, start, 8).map(Some)
 }
 
-pub(crate) fn attachments<'a>(bytes: &'a [u8], metadata: &[u8]) -> Result<&'a [[u8; 40]]> {
-    let count = usize::from(metadata[0x1f2]);
-    if count == 0 {
-        return Ok(&[]);
-    }
-    member(bytes, 0x1d8)?
-        .context("missing attached-model table")?
-        .as_chunks::<40>()
-        .0
-        .get(..count)
-        .context("truncated attached-model table")
-}
-
 pub(crate) fn metadata(bytes: &[u8]) -> Result<&[u8]> {
-    ensure!(bytes.starts_with(b"em8\0"), "invalid enemy package");
+    bytes
+        .starts_with(b"em8\0")
+        .require("invalid enemy package")?;
     native!(le bytes; at: index @ 4 => at >= 0x1f8, "enemy metadata overlaps header");
     lookup!(bytes[at..at + 0x200] => "truncated enemy metadata")
 }
 
-pub(crate) fn models(source: &Source, library: &Path) -> Result<()> {
-    models_selected(source, library, None)
-}
-
-pub(crate) fn models_selected(
-    source: &Source,
-    library: &Path,
-    selected: Option<&[u16]>,
-) -> Result<()> {
-    let selection = Selection::new(source, selected, "enemy model selection exceeds catalogue")?;
-    for id in selection.ids {
-        eprintln!("  Monster model: {} ({id})", symbol(id));
-        let bytes = source.enemy(id)?;
-        let metadata = metadata(&bytes)?;
-        let owner = format!("meshes/monsters/{}", symbol(id));
-        let body = reference(&bytes, 0x18)?.context("enemy has no body")?;
-        let outline = reference(&bytes, 0x1c)?.unwrap_or_default();
-        let motions = battle_motions(&bytes)?;
-        let (mut preview, _) = source
-            .model(library, &owner)
-            .preview([body, outline], &motions)?;
+impl Enemy<'_> {
+    /// The full pass consumes the same prepared scene that was just published.
+    /// A focused model refresh can drop it immediately.
+    pub(crate) fn model(&self, job: Import<'_>) -> Result<model_preview::ModelPreview> {
+        let metadata = self.metadata;
+        let owner = format!("meshes/monsters/{}", self.name);
+        let outline = reference(self.bytes, 0x1c)?.unwrap_or_default();
+        let motions = preview_model::motions(self.motion_table()?.len(), |slot| {
+            reference(self.bytes, 0x20 + slot * 4)
+        })?;
+        let (mut preview, _) = job
+            .model(&owner)
+            .preview([self.body()?, outline], &motions)?;
         for part in &mut preview.parts {
             select_idle(part, 0);
         }
@@ -305,15 +348,7 @@ pub(crate) fn models_selected(
             &mut preview.parts,
             metadata[0x104..0x10c].try_into()?,
         )?;
-        components(
-            source,
-            library,
-            &bytes,
-            metadata,
-            &owner,
-            &motions,
-            &mut preview,
-        )?;
+        components(job, self, &owner, &motions, &mut preview)?;
         preview.scale = f32::from_bits(word(metadata, 0x128)?);
         preview.elevation = f32::from_bits(word(metadata, 0x12c)?);
         preview.hidden_geometry.extend(
@@ -330,19 +365,13 @@ pub(crate) fn models_selected(
         );
         preview.hidden_geometry.sort();
         preview.hidden_geometry.dedup();
-        if let Some(monster) = known(id) {
-            preview.behavior = battle_enemy_media::preview_behavior(monster)?;
+        if let Some(monster) = known(self.id) {
+            preview.behavior = preview_model::Subject::Monster(monster).behavior()?;
         }
-        library.publish(&preview_key(id)?, &preview)?;
+        crate::corrections::Owner::Monster(self.id).preview(&mut preview);
+        job.output.publish(&preview_key(self.id)?, &preview)?;
+        Ok(preview)
     }
-    Ok(())
-}
-
-/// The source count excludes some standard reaction slots retained by the table.
-fn battle_motions(bytes: &[u8]) -> Result<Vec<(u16, &str)>> {
-    let count = (word(bytes, 0x14)? as usize).max(31);
-    ensure!(count <= 80, "enemy motion count exceeds directory");
-    preview_model::motions(count, |slot| reference(bytes, 0x20 + slot * 4))
 }
 
 fn select_idle(part: &mut model_preview::PreviewPart, slot: u16) {
@@ -357,14 +386,14 @@ fn select_idle(part: &mut model_preview::PreviewPart, slot: u16) {
 
 // Carried bodies retain their ordinary bone attachments; no menu-only renderer.
 fn components(
-    source: &Source,
-    library: &Path,
-    bytes: &[u8],
-    metadata: &[u8],
+    job: Import<'_>,
+    enemy: &Enemy<'_>,
     owner: &str,
     body_motions: &[(u16, &str)],
     preview: &mut resonance_content::model_preview::ModelPreview,
 ) -> Result<()> {
+    let bytes = enemy.bytes;
+    let metadata = enemy.metadata;
     let anchor = |prefix: &str| -> Result<String> {
         let matches = preview.parts[0]
             .scene
@@ -372,7 +401,8 @@ fn components(
             .iter()
             .filter(|name| name.to_ascii_lowercase().starts_with(prefix))
             .collect::<Vec<_>>();
-        requirements!("missing or ambiguous monster anchor {prefix}" => matches.len() == 1);
+        (matches.len() == 1)
+            .require_with(|| format!("missing or ambiguous monster anchor {prefix}"))?;
         Ok(matches[0].clone())
     };
     native!(le metadata; count: size @ 0x1f0 => count <= 8, "too many carried monster bodies");
@@ -380,21 +410,21 @@ fn components(
     let flags = half(metadata, 0xb8)?;
     // Carried and secondary effects use half-range RGB and only an explicit
     // second resource adds an outline. Extra shells darken translucent water.
-    let component = |bodies: [&str; 2],
-                     owner: &str,
-                     motions: &[(u16, &str)],
-                     weapon: bool|
-     -> Result<_> {
-        let (mut model, mut native) =
-            source
-                .model(library, owner)
-                .preview_with_outline(bodies, motions, |_, _| Ok(false))?;
-        if weapon {
-            crate::equipment::weapon_light(&mut model.parts[0].scene, &native);
-        }
-        crate::battle_effects::normalize_model_color(library, &model.parts[0].scene, &mut native)?;
-        Ok(model.parts)
-    };
+    let component =
+        |bodies: [&str; 2], owner: &str, motions: &[(u16, &str)], weapon: bool| -> Result<_> {
+            let (mut model, mut native) =
+                job.model(owner)
+                    .preview_with_outline(bodies, motions, |_, _| Ok(false))?;
+            if weapon {
+                crate::equipment::weapon_light(&mut model.parts[0].scene, &native);
+            }
+            crate::battle_effects::normalize_model_color(
+                job.output,
+                &model.parts[0].scene,
+                &mut native,
+            )?;
+            Ok(model.parts)
+        };
     let mut added = Vec::new();
     if !before_body && flags & 0x8400 != 0 {
         let body = reference(bytes, 0x180)?.context("missing secondary monster body")?;
@@ -430,11 +460,10 @@ fn components(
     for slot in 0..count {
         native!(le metadata; flags: u8 @ 0x130 + slot * 24 =>
             before_body == (flags & 1 != 0), "mixed carried-body submission order");
-        let Some(member) = member(bytes, 0x160 + slot * 4)? else {
+        let Some(package) = enemy.carried(slot as u8)? else {
             continue;
         };
-        native!(package = Package::parse(member)? =>
-            matches!(package.len(), 5 | 6), "invalid carried-body directory");
+        matches!(package.len(), 5 | 6).require("invalid carried-body directory")?;
         let Some(body) = package.reference(1)? else {
             continue;
         };
@@ -462,10 +491,8 @@ fn components(
             && let Some(variant) = package.reference(5)?
         {
             let (scene, mut native, _) =
-                source
-                    .model(library, &component_owner)
-                    .part(variant, "variant", &[])?;
-            crate::battle_effects::normalize_model_color(library, &scene, &mut native)?;
+                job.model(&component_owner).part(variant, "variant", &[])?;
+            crate::battle_effects::normalize_model_color(job.output, &scene, &mut native)?;
             added.push(resonance_content::model_preview::PreviewPart {
                 scene,
                 animation: None,

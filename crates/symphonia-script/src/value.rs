@@ -1,5 +1,4 @@
 //! Managed metadata values share the VM's ordinary locals and call frames.
-use crate::{managed::PathStep, schema::Graph};
 use serde_json::{Number, Value as Json};
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
@@ -9,7 +8,7 @@ const TEXT_LIMIT: usize = 64 * 1024 * 1024;
 const INTEGERS: std::ops::RangeInclusive<i128> = i64::MIN as i128..=u64::MAX as i128;
 
 /// Cloning a container retains its children. A write copies only its edited path.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(untagged)]
 pub enum Value {
     Null,
@@ -339,53 +338,6 @@ impl Value {
                     .ok_or_else(|| format!("missing key {key:?}"))
             }
             _ => Err("indexing requires a list or map".into()),
-        }
-    }
-    pub fn get_path(&self, path: &[PathStep<Self>], graph: &Graph) -> Result<Self, String> {
-        path.iter()
-            .try_fold(self.clone(), |value, step| match step {
-                PathStep::Project(ty) => Ok(Self::from(graph.project(*ty, &value.into())?)),
-                PathStep::Member(key) => value.get(key).cloned(),
-            })
-    }
-    pub fn set_path(
-        &mut self,
-        path: &[PathStep<Self>],
-        value: Self,
-        graph: &Graph,
-    ) -> Result<(), String> {
-        let Some((step, tail)) = path.split_first() else {
-            *self = value;
-            return Ok(());
-        };
-        let key = match step {
-            PathStep::Project(ty) => {
-                let mut payload = Self::from(graph.project(*ty, &self.clone().into())?);
-                payload.set_path(tail, value, graph)?;
-                *self = Self::from(graph.construct(*ty, payload.into())?);
-                return Ok(());
-            }
-            PathStep::Member(key) => key,
-        };
-        match self {
-            Self::List(values) => Arc::make_mut(values)
-                .get_mut(key.index()?)
-                .ok_or_else(|| "list index out of bounds".to_owned())?
-                .set_path(tail, value, graph),
-            Self::Map(values) => {
-                let key = key.key()?.into_owned();
-                let values = Arc::make_mut(values);
-                if tail.is_empty() {
-                    values.insert(key, value);
-                    Ok(())
-                } else {
-                    values
-                        .get_mut(&key)
-                        .ok_or_else(|| format!("missing key {key:?}"))?
-                        .set_path(tail, value, graph)
-                }
-            }
-            _ => Err("assignment requires a list or map".into()),
         }
     }
 }

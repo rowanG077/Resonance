@@ -1,17 +1,9 @@
 //! Validated orders and localized preset names for field and battle rosters.
 use super::{read::Read, *};
 use crate::menu::strategy::replace_cell;
-use resonance_content::menu_data::{MenuData, STRATEGY_NAME_CHARACTERS};
-use resonance_events::party::Party;
+use resonance_content::menu_data::STRATEGY_NAME_CHARACTERS;
 
 const MAX_CHOICES: usize = 9;
-
-fn commit(h: &mut Host<'_>, edit: impl FnOnce(&mut Party, &MenuData) -> Reply<bool>) -> Reply<()> {
-    let menu = h.stage_service(Service::Strategy)?;
-    let data = menu.resources.as_ref().unwrap().session.rules.clone();
-    menu.party_changed |= edit(menu.party_mut(), &data)?;
-    Ok(())
-}
 
 fn preset(value: i32) -> Reply<usize> {
     reject!(!(0..3).contains(&value), "invalid Strategy preset");
@@ -86,21 +78,21 @@ menu_api! {
         let page = h.roster(Service::Strategy)?;
         let target = target(preset)?;
         let option = page.option_id(position, group, row).script()?;
-        commit(h, |party, data| {
+        h.stage_service(Service::Strategy)?.edit_party(|party, session| {
             let character = party.formation.get(position).ok_or("invalid Strategy slot")?;
             let member = party.member_index(character)?;
-            party.set_strategy(&data.strategy, member, group, option, target)
+            party.set_strategy(&session.rules.strategy, member, group, option, target)
         })?;
     };
     strategy::reset(preset) => |h| {
         h.roster(Service::Strategy)?;
         let index = self::preset(preset)?;
-        commit(h, |party, data| {
+        h.stage_service(Service::Strategy)?.edit_party(|party, session| {
             let Some(presets) = &mut party.strategy_presets else {
                 return Ok(false);
             };
             let target = &mut presets[index];
-            let defaults = &data.strategy.presets[index];
+            let defaults = &session.rules.strategy.presets[index];
             let changed = target.name.is_some() || target.members != *defaults;
             target.name = None;
             target.members.clone_from(defaults);
@@ -146,10 +138,10 @@ menu_api! {
         if name.is_empty() || !valid_name(&name) {
             return scalar(0);
         }
-        commit(h, |party, data| {
-            let changed = party.preset_name(data, index, None).script()? != name;
+        h.stage_service(Service::Strategy)?.edit_party(|party, session| {
+            let changed = party.preset_name(&session.rules, index, None).script()? != name;
             if changed {
-                party.preset_mut(&data.strategy, index).name = Some(name);
+                party.preset_mut(&session.rules.strategy, index).name = Some(name);
             }
             Ok(changed)
         })?;
@@ -170,7 +162,7 @@ mod tests {
         let mut field = field_menu(Page::Strategy, crate::menu_fixture::fixture(), None);
         field.install_scripts(catalog)?;
         let mut battle = field.clone();
-        let mut draft = Some(Box::new(battle.party().clone()));
+        let mut draft = Some(battle.party().clone());
         battle.checkpoint = None;
         let original = field.party().members[0].strategy;
         assert_ne!(original[0], 1);

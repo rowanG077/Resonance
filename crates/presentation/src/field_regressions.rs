@@ -1,5 +1,6 @@
 //! Device-free gameplay regressions using test-only progression fixtures.
 //! Runtime menus and destination shortcuts do not participate in these tests.
+use crate::test_support::prelude::*;
 use resonance_events::input::Button;
 mod crafting;
 mod exploration;
@@ -11,7 +12,6 @@ mod progression;
 mod scenes;
 use crate::field_test::{SCENE_TIMEOUT, Scene, dialogue_input};
 use crate::new_game;
-use crate::test_support::{Install, observe, scenarios};
 use resonance_events::{
     effect::StunEffect,
     ring::{self, SorcerersRing},
@@ -40,7 +40,7 @@ fn fixed_camera_save_rebuilds_the_room_view() -> Result<()> {
     assert!(saved.camera.is_none());
     let package = new_game::FieldPackage::prepare(&root, &saved.field, &mut Default::default())?;
     let (mut restored, checkpoint) =
-        package.restore(&saved, package.menu.files.catalogue()?.clone())?;
+        package.restore(&saved, package.menu().files.catalogue()?.clone())?;
     crate::saves::assert_checkpoint(&checkpoint.unwrap(), &saved)?;
     let camera = restored.events.world.field_camera.as_ref().unwrap();
     assert!(!camera.current().anchor_to_actor);
@@ -101,14 +101,14 @@ impl Scene {
     }
     fn check_field(&self, map: u32) -> Result<()> {
         let target: FieldKey = self.namespace()?.native_key(map)?;
-        anyhow::ensure!(
-            self.target_field() == Some(&target),
-            "field {} at {:?}: expected {target}, got {:?}",
-            self.field.field,
-            self.player().position,
-            self.target_field()
-        );
-        Ok(())
+        (self.target_field() == Some(&target)).require_with(|| {
+            format!(
+                "field {} at {:?}: expected {target}, got {:?}",
+                self.field.field,
+                self.player().position,
+                self.target_field()
+            )
+        })
     }
     fn enemies(&self) -> impl Iterator<Item = (i32, &resonance_events::Enemy)> {
         self.world()
@@ -117,12 +117,9 @@ impl Scene {
             .filter_map(|(&id, a)| Some((id, a.enemy.as_ref()?)))
     }
     fn trigger(&mut self, key: u32, confirm: bool) -> Result<()> {
-        anyhow::ensure!(
-            self.events.trigger(key, confirm)?,
-            "trigger {key} unavailable in {}",
-            self.field.field
-        );
-        Ok(())
+        self.events
+            .trigger(key, confirm)?
+            .require_with(|| format!("trigger {key} unavailable in {}", self.field.field))
     }
     fn enemy(&self, id: i32) -> &resonance_events::Enemy {
         self.actor(id).enemy.as_ref().unwrap()
@@ -296,10 +293,8 @@ fn sylvarant_electrified_drones_open_the_panel_door() -> Result<()> {
             let actor = field.actor(id);
             let enemy = actor.enemy.as_ref().unwrap();
             let distance = (actor.position[0] - before[0]).hypot(actor.position[1] - before[1]);
-            anyhow::ensure!(
-                distance <= enemy.alert_speed.max(enemy.normal_speed) + 1.,
-                "drone {id} jumped {distance} while opening the door"
-            );
+            (distance <= enemy.alert_speed.max(enemy.normal_speed) + 1.)
+                .require_with(|| format!("drone {id} jumped {distance} while opening the door"))?;
             *before = actor.position;
         }
         Ok(field.player_has_control() && !field.world().actors.contains_key(&200))
@@ -504,10 +499,8 @@ fn story_scenes_reach_their_next_stage() -> Result<()> {
             if done || field.target_field().is_some() {
                 break;
             }
-            anyhow::ensure!(
-                tick + 1 < SCENE_TIMEOUT,
-                "scene {map}: cutscene skip timed out"
-            );
+            (tick + 1 < SCENE_TIMEOUT)
+                .require_with(|| format!("scene {map}: cutscene skip timed out"))?;
         }
         assert!(
             field.story_progress()? >= after,
@@ -522,9 +515,9 @@ fn story_scenes_reach_their_next_stage() -> Result<()> {
                     .party()
                     .member(&field.namespace()?.native_key(id)?)
                     .unwrap();
-                assert_eq!(member.ex_gems[0], 1, "member {id}");
+                assert_eq!(member.training.ex_gems[0], 1, "member {id}");
                 assert_eq!(
-                    member.ex_skills[0],
+                    member.training.ex_skills[0],
                     Some(field.namespace()?.native_key(skill)?),
                     "member {id}"
                 );

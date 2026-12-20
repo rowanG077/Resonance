@@ -1,16 +1,13 @@
 //! Defensive skill interactions.
 use super::cases::Combat;
 use super::*;
-use crate::{
-    Activity, ChargeLevel, Control, HitProtection, Locomotion, ProtectionMode, Side,
-    conditions::ConditionLabel, tests::actor,
-};
+use crate::tests::prelude::*;
+use crate::{ChargeLevel, HitProtection, Locomotion, ProtectionMode, conditions::ConditionLabel};
 use DamageKind::{Magic, Slash};
 use Draw::{ElementalReduction, Stability};
 use GuardKind::{Normal, Special};
 use HitElement::{Inherited, Neutral};
 use Locomotion::{Idle, Run};
-use resonance_content::observe;
 
 const FIRE: HitElement = HitElement::Element(Element::Fire);
 const FIRE_SLOT: usize = Element::Fire as usize + 1;
@@ -31,8 +28,6 @@ fn defender() -> Actor {
     defense(Slash, Neutral).target
 }
 
-use resonance_content::scenarios;
-
 scenarios! {
     stability_checks_contact_kind_element_guard_and_probability(
         c = defense(kind, element); (kind, element, guard, roll, stable) in [
@@ -46,8 +41,7 @@ scenarios! {
         ]
     ) {
         {
-            c.target.equipment.damage.physical_stability = true;
-            c.target.equipment.damage.elemental_stability = true;
+            c.target.equip_ex([Ex::PhysicalStability, Ex::ElementalStability]);
             c.guard(guard);
             c.rolls.push((Stability, roll));
             let i = c.strike();
@@ -57,7 +51,7 @@ scenarios! {
         {
             c.context.incoming = [0.; 3];
             c.owner.equipment.base_element = Some(Element::Fire);
-            c.target.equipment.damage.elemental_stability = true;
+            c.target.equip_ex([Ex::ElementalStability]);
             c.target.reaction.armor.threshold = 3;
             c.rolls.push((Stability, 0));
         } => [c.strike().hit.protection => HitProtection::Armored,
@@ -70,8 +64,8 @@ fn elemental_reduction_and_stability_have_independent_probability_boundaries() {
     let mut c = defense(Magic, FIRE);
     c.target.equipment.affinities[FIRE_SLOT] = Affinity::Weak;
     let full = c.probe().amount;
-    c.target.equipment.damage.elemental_damage_reduction = true;
-    c.target.equipment.damage.elemental_stability = true;
+    c.target
+        .equip_ex([Ex::ElementalDamageReduction, Ex::ElementalStability]);
     for (reduction, stability, amount, stable, label) in [
         (4, 10, full / 2, false, true),
         (5, 9, full, true, true),
@@ -90,7 +84,7 @@ fn elemental_reduction_and_stability_have_independent_probability_boundaries() {
         c.target.hp = 500;
         c.target.equipment.affinities[FIRE_SLOT] = affinity;
         let baseline = c.probe();
-        c.target.equipment.damage.elemental_damage_reduction = true;
+        c.target.equip_ex([Ex::ElementalDamageReduction]);
         c.rolls.push((ElementalReduction, 0));
         assert_eq!(c.strike().hit.hp_change, baseline.hp_change);
     }
@@ -99,12 +93,11 @@ fn elemental_reduction_and_stability_have_independent_probability_boundaries() {
 #[test]
 fn casting_and_dash_stability_follow_gameplay_state_independently_of_portraits() {
     let mut c = defense(Slash, Neutral);
-    c.target.equipment.damage.run_magic_stability = true;
+    c.target.equip_ex([Ex::RunMagicStability]);
     c.target.movement.locomotion = Run;
     assert!(!c.strike().hit.suppresses_reaction());
     let mut target = defender();
-    target.equipment.damage.casting_stability = true;
-    target.equipment.damage.run_magic_stability = true;
+    target.equip_ex([Ex::CastingStability, Ex::RunMagicStability]);
     for (activity, motion, expected) in [
         (Activity::Casting { held: false }, Idle, true),
         (Activity::Casting { held: true }, Idle, false),
@@ -126,10 +119,10 @@ fn stored_spell_and_charge_protection_require_live_state_and_contact_element() {
     use ChargeLevel::{Normal, Strong};
     for charged in [false, true] {
         let mut stored = defense(Slash, Neutral);
-        stored.target.equipment.damage.stored_spell_stability = true;
+        stored.target.equip_ex([Ex::StoredSpellStability]);
         stored.target.stored_spell = charged.then_some(crate::ActionKey(102));
         let mut neutral = defense(Magic, Neutral);
-        neutral.target.equipment.damage.charged_neutral_stability = true;
+        neutral.target.equip_ex([Ex::ChargedNeutralStability]);
         if charged {
             neutral.target.control_ex_state.charge = Strong;
         }
@@ -143,7 +136,7 @@ fn stored_spell_and_charge_protection_require_live_state_and_contact_element() {
         }
     }
     let mut c = defense(Slash, FIRE);
-    c.target.equipment.damage.charged_run_stability = true;
+    c.target.equip_ex([Ex::ChargedRunStability]);
     for (charge, motion, expected) in [
         (ChargeLevel::None, Run, false),
         (Normal, Idle, false),
@@ -165,7 +158,7 @@ scenarios! {
         c = defense(Slash, Neutral)
     ) {
         {
-            c.target.equipment.damage.stability = true;
+            c.target.equip_ex([Ex::Stability]);
             let mut down = c.clone();
             down.target.reaction.protection.mode = ProtectionMode::Down;
             down.target.reaction.stagger.window = 5;
@@ -243,7 +236,7 @@ scenarios! {
         (hp, amount, avoided) in [(100, 0, true), (101, 0, true), (109, 0, true), (110, 40, false)]
     ) {
         {
-            c.target.equipment.damage.low_hp_special_guard = true;
+            c.target.equip_ex([Ex::LowHpSpecialGuard]);
             c.guard(Some(Special));
             c.target.hp = hp;
             let i = c.strike();
@@ -260,7 +253,7 @@ scenarios! {
     ) {
         {
             c.target.hp = 1;
-            c.target.equipment.damage.special_guard_survival = true;
+            c.target.equip_ex([Ex::SpecialGuardSurvival]);
             c.target.guard.kind = kind;
             c.target.guard.active = active;
             let hit = c.strike().hit;
@@ -273,11 +266,11 @@ scenarios! {
     ) {
         {
             c.context.incoming = [0.; 3];
-            c.owner.equipment.damage.guard_damage_boost = true;
+            c.owner.equip_ex([Ex::GuardDamageBoost]);
             c.target.overlimit = crate::OverLimit::active(1000)?;
             c.guard(Some(kind));
             c.target.guard.reduction = reduction;
-            c.target.equipment.damage.special_guard_reduction = true;
+            c.target.equip_ex([Ex::SpecialGuardReduction]);
             c.target.control_ex_state.guard_ready = true;
         } => [c.strike().hit.amount => amount];
     }
@@ -299,8 +292,8 @@ fn rear_guard_blocks_direction_and_direct_g_breaker_blocks_charge() {
         let mut target = defender();
         target.guard.active = true;
         target.guard.reduction = 75;
-        target.equipment.damage.rear_guard = rear;
-        target.equipment.damage.charge_guard_break = charge_guard;
+        target.equipment.ex.set(Ex::RearGuard, rear);
+        target.equipment.ex.set(Ex::ChargeGuardBreak, charge_guard);
         owner.control_ex_state.charge = if charge {
             ChargeLevel::Normal
         } else {
@@ -339,7 +332,7 @@ fn aerial_guard_requires_airborne_guard_intent_and_uses_random_policy_for_auto()
         (10., true, false, false, true, true),
     ] {
         let mut target = defender();
-        target.equipment.control_ex.aerial_guard = true;
+        target.equip_ex([Ex::AerialGuard]);
         target.position[1] = height;
         target.input = InputIntent {
             motion: if guarding {
@@ -349,6 +342,7 @@ fn aerial_guard_requires_airborne_guard_intent_and_uses_random_policy_for_auto()
             },
             action: attack.then_some(crate::action_selection::ActionCandidate {
                 action: crate::ActionKey(0),
+                selection: None,
                 range: [0., 100.],
             }),
             jump,
@@ -363,7 +357,7 @@ fn aerial_guard_requires_airborne_guard_intent_and_uses_random_policy_for_auto()
         for enabled in [false, true] {
             let mut target = defender();
             target.control = control;
-            target.equipment.control_ex.aerial_guard = enabled;
+            target.equipment.ex.set(Ex::AerialGuard, enabled);
             target.guard.auto_chance = 58;
             assert_eq!(
                 guard::attempt(&mut target, Activity::Jumping, || 0),

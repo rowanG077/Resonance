@@ -296,10 +296,7 @@ fn asgard_crates_can_be_pushed_and_pulled_to_reach_the_backdoor() -> Result<()> 
     let mut field = ASGARD_RANCH.prepared(&install.field(208)?, |entry| {
         set_mission(entry, 0xe0, 3200)?;
         let party = entry.persistent.party.as_mut().unwrap();
-        party.formation = [5, 2, 3]
-            .into_iter()
-            .map(|id| install.base.native_key(id))
-            .collect::<Result<_>>()?;
+        party.formation = crate::test_support::formation(&install.base, [5, 2, 3])?;
         party.field_leader = Some(install.base.native_key(5)?);
         Ok(())
     })?;

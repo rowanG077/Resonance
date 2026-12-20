@@ -1,5 +1,5 @@
 //! Live testing controls. Event skipping executes scripts and keeps their progress.
-use crate::field_ui::pause as overlay;
+use crate::{audio_output::Recovery, field_ui::pause as overlay};
 use bevy::prelude::*;
 use resonance_audio::playback::Speed;
 use resonance_content::input::StandardAction;
@@ -14,6 +14,18 @@ pub(super) struct Controls {
     pub paused: bool,
     pub skipping: bool,
     pub speed: Speed,
+}
+
+pub(super) fn reset(world: &mut World) {
+    if let Some(mut controls) = world.get_resource_mut::<Controls>() {
+        *controls = default();
+        let recovering = world.contains_resource::<Recovery>();
+        let mut time = world.resource_mut::<Time<Virtual>>();
+        if !recovering {
+            time.unpause();
+        }
+        time.set_relative_speed(1.);
+    }
 }
 
 pub(super) fn install(app: &mut App) {
@@ -40,6 +52,7 @@ pub(super) fn controls(
     input: Res<crate::input::HostInput>,
     options: Option<Res<super::RunOptions>>,
     session: Option<Res<super::new_game::Session>>,
+    recovery: Option<Res<Recovery>>,
     mut controls: ResMut<Controls>,
     mut time: ResMut<Time<Virtual>>,
     mut commands: Commands,
@@ -57,7 +70,13 @@ pub(super) fn controls(
     let can_skip = session.is_field() && session.field().can_skip_event();
     for action in [SpeedToggle, Pause, SkipEvent] {
         if input.pressed(action) {
-            toggle(&mut controls, &mut time, action, can_skip);
+            toggle(
+                &mut controls,
+                &mut time,
+                action,
+                can_skip,
+                recovery.as_deref(),
+            );
         }
     }
 }
@@ -67,6 +86,7 @@ fn toggle(
     time: &mut Time<Virtual>,
     action: StandardAction,
     can_skip: bool,
+    recovery: Option<&Recovery>,
 ) {
     match action {
         StandardAction::SpeedToggle => {
@@ -79,7 +99,7 @@ fn toggle(
         }
         StandardAction::Pause => {
             controls.paused = !controls.paused;
-            if controls.paused {
+            if controls.paused || recovery.is_some() {
                 time.pause();
             } else {
                 time.unpause();
@@ -123,7 +143,7 @@ pub(super) fn audio(world: &mut World) {
 
 fn advance(world: &mut World) {
     let controls = world.resource::<Controls>();
-    let skipping = controls.skipping && !controls.paused;
+    let skipping = controls.skipping && !controls.paused && !world.contains_resource::<Recovery>();
     let result = (|| -> anyhow::Result<()> {
         if let Some(audio) = world.get_resource::<super::field_audio::Control>() {
             audio.set_skipping(skipping)?;

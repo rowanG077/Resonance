@@ -1,8 +1,7 @@
 //! Attached models use the bone's rigid frame without changing script origins.
-use crate::{GameWorld, ResourceLibrary, world::Attachment};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::world::Attachment;
 use resonance_content::animation::{Matrix, Transform, matrix_rotation, multiply, transform_point};
-use std::collections::BTreeMap;
 
 #[derive(Debug)]
 struct MissingOwner(i32);
@@ -26,7 +25,7 @@ impl Frames<'_> {
             return Ok(*matrix);
         }
         let actor = self.world.actors.get(&id).ok_or(MissingOwner(id))?;
-        ensure!(depth < self.world.actors.len(), "cyclic model attachment");
+        (depth < self.world.actors.len()).require("cyclic model attachment")?;
         let local = actor.local_matrix();
         let root = match &actor.attachment {
             Some(attachment) => multiply(self.parent(attachment, depth + 1)?, local),
@@ -172,7 +171,7 @@ mod tests {
             joints.bind(None, 12, Arc::new(motion)).unwrap();
         }
         ResourceLibrary {
-            models: [(1, model)].into(),
+            models: [(1, model.into())].into(),
             ..Default::default()
         }
     }
@@ -297,11 +296,7 @@ mod tests {
     fn nested_collision_follows_animated_bones_and_detaches_without_moving_script_coordinates() {
         use resonance_content::animation::{Channel, Interpolation, NodeTrack, Track};
         fn keys<const N: usize>(interpolation: Interpolation, values: [[f32; N]; 2]) -> Channel<N> {
-            Channel {
-                interpolation,
-                times: vec![0., 0.066_666_67],
-                values: values.into(),
-            }
+            resonance_content::animation::keys(interpolation, [0., 0.066_666_67], values)
         }
         let socket_track = NodeTrack {
             visibility: None,
@@ -315,10 +310,7 @@ mod tests {
         };
         let motion = Motion {
             duration_frames: 2.,
-            tracks: vec![Track {
-                bone: 0,
-                nodes: vec![Arc::new(socket_track)],
-            }],
+            tracks: vec![Track::single(0, socket_track)],
         };
         let animated = |position, scale| {
             let mut actor = Actor::new(1, position);

@@ -1,9 +1,9 @@
 //! Steam ADX streams retain their authored sample clock and loop boundaries.
 use crate::prelude::lookup;
 use crate::prelude::native;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
+use resonance_content::Required;
 use resonance_content::field_audio::speech::Clock;
-use resonance_content::requirements;
 use std::ops::Range;
 
 pub(super) struct Adx<'a> {
@@ -18,7 +18,7 @@ pub(super) struct Adx<'a> {
 impl<'a> Adx<'a> {
     /// Muted recordings need a validated clock and payload extent, without PCM.
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
-        requirements!("invalid ADX header" => bytes.len() >= 20, bytes[..2] == [0x80, 0]);
+        (bytes.len() >= 20 && bytes[..2] == [0x80, 0]).require("invalid ADX header")?;
         let start = usize::from(u16::from_be_bytes(bytes[2..4].try_into()?)) + 4;
         let clock = Clock {
             channels: u16::from(bytes[7]),
@@ -34,9 +34,8 @@ impl<'a> Adx<'a> {
                 && u32::from(cutoff) < clock.sample_rate / 2,
             "unsupported ADX profile");
         let minimum = if version == 0x0400 { 0x20 } else { 0x14 };
-        requirements!("invalid ADX data offset" =>
-            start >= minimum + 6, bytes.get(start - 6..start) == Some(b"(c)CRI")
-        );
+        (start >= minimum + 6 && bytes.get(start - 6..start) == Some(b"(c)CRI"))
+            .require("invalid ADX data offset")?;
         let header = &bytes[..start - 6];
         let mut history = [[0; 2]; 2];
         if version == 0x0400 {
@@ -99,11 +98,11 @@ impl<'a> Adx<'a> {
                         (i32::from(header & 0x1fff) + 1, filter)
                     }
                     4 => {
-                        ensure!(header <= 12, "invalid ADX scale");
+                        (header <= 12).require("invalid ADX scale")?;
                         (1 << (12 - header), coefficients)
                     }
                     _ => {
-                        ensure!(header < 0x8000, "early ADX end marker");
+                        (header < 0x8000).require("early ADX end marker")?;
                         (i32::from(header) + 1, coefficients)
                     }
                 };

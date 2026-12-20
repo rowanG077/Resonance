@@ -1,13 +1,12 @@
 //! Editable camera position, orientation and aim in ordinary glTF animations.
 //! GLB uses Y-up and seconds; gameplay uses Z-up and 30-Hz resource frames.
+use crate::prelude::*;
 use crate::{
     CameraKey,
     animation::{
         Channel, FRAME_HZ, Interpolation, Motion, NodeTrack, Skeleton, Track, from_gltf, to_gltf,
     },
 };
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 
 const NAMES: [&str; 2] = ["Camera position", "Camera target"];
 
@@ -71,20 +70,21 @@ fn linear<const N: usize>(
 
 impl CameraMotion {
     pub fn from_keys(keys: &[CameraKey]) -> Result<Self> {
-        requirements!("invalid source camera trajectory" =>
-            !keys.is_empty(), keys.len() <= 100_000,
-            keys.iter().all(|key| key.time.is_finite()
-                && key.time >= 0.
-                && key
-                    .position
-                    .iter()
-                    .chain(&key.target)
-                    .chain(&key.orientation)
-                    .all(|v| v.is_finite())
-                && (glam::Quat::from_array(key.orientation).length_squared() - 1.).abs()
-                    < 0.001),
-            keys.windows(2).all(|pair| pair[0].time < pair[1].time)
-        );
+        (!keys.is_empty()
+            && keys.len() <= 100_000
+            && keys.iter().all(|key| {
+                key.time.is_finite()
+                    && key.time >= 0.
+                    && key
+                        .position
+                        .iter()
+                        .chain(&key.target)
+                        .chain(&key.orientation)
+                        .all(|v| v.is_finite())
+                    && (glam::Quat::from_array(key.orientation).length_squared() - 1.).abs() < 0.001
+            })
+            && keys.windows(2).all(|pair| pair[0].time < pair[1].time))
+        .require("invalid source camera trajectory")?;
         let orientation = |key: &CameraKey| {
             (basis() * glam::Quat::from_array(key.orientation))
                 .normalize()
@@ -96,10 +96,7 @@ impl CameraMotion {
                 rotation,
                 ..Default::default()
             };
-            Track {
-                bone,
-                nodes: vec![node.into()],
-            }
+            Track::single(bone, node)
         };
         let eye = track(
             0,
@@ -138,14 +135,16 @@ impl CameraMotion {
     }
 
     pub fn validate(&self) -> Result<()> {
-        requirements! {
-            "invalid camera duration" =>
-                self.duration_frames().is_finite(), self.duration_frames() >= 0.;
-            "camera needs position and target trajectories" =>
-                self.0.tracks.iter().map(|track| track.bone).eq(0..2);
-        }
+        (self.duration_frames().is_finite() && self.duration_frames() >= 0.)
+            .require("invalid camera duration")?;
+        self.0
+            .tracks
+            .iter()
+            .map(|track| track.bone)
+            .eq(0..2)
+            .require("camera needs position and target trajectories")?;
         for track in &self.0.tracks {
-            ensure!(!track.nodes.is_empty(), "empty camera transform chain");
+            (!track.nodes.is_empty()).require("empty camera transform chain")?;
             for node in &track.nodes {
                 node.validate()?;
             }
@@ -154,7 +153,7 @@ impl CameraMotion {
     }
 
     pub fn sample(&self, frame: f32) -> Result<CameraKey> {
-        ensure!(frame.is_finite(), "invalid camera time");
+        frame.is_finite().require("invalid camera time")?;
         let matrix = |track: &Track| -> Result<glam::Mat4> {
             let matrix = track
                 .sample_matrix_at(frame.clamp(0., self.duration_frames()), track.nodes[0].bind)?;
@@ -162,13 +161,18 @@ impl CameraMotion {
         };
         let point = |matrix: glam::Mat4| -> Result<[f32; 3]> {
             let result = from_gltf(matrix.w_axis.truncate().to_array());
-            requirements!("invalid camera position" => result.iter().all(|v| v.is_finite()));
+            result
+                .iter()
+                .all(|v| v.is_finite())
+                .require("invalid camera position")?;
             Ok(result)
         };
         let eye = matrix(&self.0.tracks[0])?;
         let (_, rotation, _) = eye.to_scale_rotation_translation();
         let orientation = (basis().conjugate() * rotation).normalize();
-        ensure!(orientation.is_finite(), "invalid camera orientation");
+        orientation
+            .is_finite()
+            .require("invalid camera orientation")?;
         Ok(CameraKey {
             time: frame,
             position: point(eye)?,

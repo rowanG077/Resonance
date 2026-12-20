@@ -18,44 +18,36 @@ const PULSING: u8 = 2;
 const COLLAPSE: u8 = 3;
 pub(super) const DONE: u8 = 4;
 
-parameters! {
-    Seal {
-        0 => palette: u16 => PALETTE_GROUP,
-        1 => size: f32,
-        2 => spark_size: f32,
-        3 => spark_lifetime: u32 => NONNEGATIVE,
-        4 => spark_speed: f32,
-    }
-}
-
-impl Seal {
-    pub fn emit(&mut self, Visit { src, rng, out }: Visit<'_, '_>, phase: &mut u8) {
-        let (size, lifetime, alpha, growth, fade) = match *phase {
+impl super::Emitter {
+    pub(super) fn seal(&mut self, Visit { src, rng, out }: Visit<'_, '_>) {
+        let palette = self.args[0] as u16;
+        let size = self.args[1] as f32;
+        let (size, lifetime, alpha, growth, fade) = match self.phase {
             IDLE => {
-                let size = self.size + rng.sample(16);
-                out.push(src.glow(self.palette, 5, size, 143, 0.));
-                let pulse = self.size + 30. + (src.clock as f32).to_radians().sin() * 20.;
-                out.push(src.glow(self.palette + 3, 2, pulse, 32, 0.));
+                let flicker = size + rng.sample(16);
+                out.push(src.glow(palette, 5, flicker, 143, 0.));
+                let pulse = size + 30. + (src.clock as f32).to_radians().sin() * 20.;
+                out.push(src.glow(palette + 3, 2, pulse, 32, 0.));
                 // The recurring spark has its own birth sample before color and motion.
                 random(rng);
-                let (mut spark, direction) = self.spark(src, STAR_SPRITE, self.spark_lifetime, rng);
+                let (mut spark, direction) = self.spark(src, STAR_SPRITE, self.args[3] as u32, rng);
                 spark.velocity = direction;
-                spark.speed = self.spark_speed / 100.;
+                spark.speed = self.args[4] as f32 / 100.;
                 spark.normalize_velocity = true;
                 out.push(spark);
                 if src.clock.is_multiple_of(IDLE_BURST_INTERVAL) {
-                    self.burst(Visit { src, rng, out }, false);
+                    self.seal_burst(Visit { src, rng, out }, false);
                 }
                 return;
             }
-            RELEASE => (self.size, 181, 200, GLOW_GROWTH, Fade::Linear(-2.)),
+            RELEASE => (size, 181, 200, GLOW_GROWTH, Fade::Linear(-2.)),
             PULSING if src.clock.is_multiple_of(PULSE_INTERVAL) => {
-                (self.size, 31, 100, GLOW_GROWTH, Fade::tail(30))
+                (size, 31, 100, GLOW_GROWTH, Fade::tail(30))
             }
-            COLLAPSE => (self.size * 5., 301, 150, -3., Fade::Linear(0.)),
+            COLLAPSE => (size * 5., 301, 150, -3., Fade::Linear(0.)),
             _ => return,
         };
-        for color in [WHITE_PALETTE, self.palette] {
+        for color in [WHITE_PALETTE, palette] {
             let mut glow = src.particle(color, lifetime);
             glow.size = [size; 2];
             glow.rgba[3] = alpha;
@@ -63,11 +55,11 @@ impl Seal {
             glow.fade = fade;
             out.push(glow);
         }
-        if *phase == RELEASE {
-            self.burst(Visit { src, rng, out }, true);
-            *phase = PULSING;
-        } else if *phase == COLLAPSE {
-            *phase = DONE;
+        if self.phase == RELEASE {
+            self.seal_burst(Visit { src, rng, out }, true);
+            self.phase = PULSING;
+        } else if self.phase == COLLAPSE {
+            self.phase = DONE;
         }
     }
 
@@ -81,28 +73,21 @@ impl Seal {
         let color = 65 + (random(rng) & 31) as u16;
         let spin = rng.signed(3.);
         let direction = rng.tumble([1.; 3]);
-        let mut p = src.particle(color, lifetime + 1);
-        p.recipe = sprite;
-        p.size = [self.spark_size; 2];
-        p.rotation[2] = if sprite == STAR_SPRITE { 45. } else { 0. };
+        let mut p = src.light(sprite, color, lifetime + 1, self.args[2] as f32, 255);
         p.angular_velocity[2] = spin;
         (p, direction)
     }
 
-    fn burst(&self, Visit { src, rng, out }: Visit<'_, '_>, release: bool) {
+    fn seal_burst(&self, Visit { src, rng, out }: Visit<'_, '_>, release: bool) {
         for _ in 0..if release { RELEASE_SPARKS } else { IDLE_SPARKS } {
-            let sprite = if random(rng).is_multiple_of(2) {
-                SEAL_SPARK_SPRITE
-            } else {
-                STAR_SPRITE
-            };
+            let sprite = rng.pick([SEAL_SPARK_SPRITE, STAR_SPRITE]);
             let (mut p, direction) = self.spark(
                 src,
                 sprite,
-                if release { self.spark_lifetime } else { 30 },
+                if release { self.args[3] as u32 } else { 30 },
                 rng,
             );
-            let distance = rng.spread((self.size / 2.) as u32) as f32;
+            let distance = rng.spread((self.args[1] as f32 / 2.) as u32) as f32;
             for (position, direction) in p.position.iter_mut().zip(direction) {
                 *position += direction * distance;
             }
@@ -110,7 +95,7 @@ impl Seal {
                 // The release scatters ten times faster than the travelling tail.
                 // Periodic idle bursts only scatter their starting positions.
                 p.velocity = direction;
-                p.speed = self.spark_speed / 10.;
+                p.speed = self.args[4] as f32 / 10.;
                 p.normalize_velocity = true;
             }
             out.push(p);

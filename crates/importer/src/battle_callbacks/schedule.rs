@@ -2,6 +2,7 @@
 //! that callback use the same action clock. Read them once in source
 //! order for both party and enemy animations.
 use super::*;
+use resonance_content::Required;
 
 pub(super) struct Callback<'a> {
     pub image: &'a PeImage,
@@ -116,13 +117,11 @@ impl<'a> Callback<'a> {
                 [0x81, 0xc1 | 0xc2, ..] => word(after, 2)?,
                 _ => bail!("unknown projectile hit selector"),
             };
-            ensure!(
-                matches!(
-                    prefix,
-                    [.., 0x05, _, _, _, _] | [.., 0x8d, 0x82, _, _, _, _]
-                ) && hit.is_multiple_of(28),
-                "invalid projectile selector"
-            );
+            (matches!(
+                prefix,
+                [.., 0x05, _, _, _, _] | [.., 0x8d, 0x82, _, _, _, _]
+            ) && hit.is_multiple_of(28))
+            .require("invalid projectile selector")?;
             launches.push(Launch {
                 age: self.age(call)?,
                 offset: word(prefix, call - 4)? as usize,
@@ -133,7 +132,7 @@ impl<'a> Callback<'a> {
                     .any(|w| w == [0xd9, 0xee]),
             });
         }
-        ensure!(!launches.is_empty(), "missing callback projectiles");
+        (!launches.is_empty()).require("missing callback projectiles")?;
         Ok(launches)
     }
 
@@ -159,7 +158,7 @@ impl<'a> Callback<'a> {
                 party_only,
             });
         }
-        ensure!(!notices.is_empty(), "missing finisher notices");
+        (!notices.is_empty()).require("missing finisher notices")?;
         Ok(notices)
     }
 }

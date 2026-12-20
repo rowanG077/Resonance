@@ -1,6 +1,6 @@
 //! Resolve optional authored presentation into the existing action event stream.
 use crate::battle::encounter::resources::Resources;
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_battle::{AttackEvent, AttackOrigin, ModelDefinition, SpellCamera, StageTint};
 use resonance_content::battle_action::Command as Op;
 use resonance_content::battle_martial::Presentation;
@@ -15,7 +15,7 @@ impl Resources<'_> {
     ) -> Result<AttackEvent> {
         Ok(match event {
             Presentation::Notice { text, duration } => {
-                ensure!(duration > 0 && !text.is_empty(), "empty martial notice");
+                (duration > 0 && !text.is_empty()).require("empty martial notice")?;
                 AttackEvent::EffectNotice { text, duration }
             }
             Presentation::SkillEffect { member, bone } => {
@@ -24,7 +24,7 @@ impl Resources<'_> {
                     .scenes
                     .artes
                     .get(&resonance_battle::ArteScene::Skill(skill))
-                    .and_then(|scene| scene.bank.as_ref())
+                    .and_then(|scene| scene.bank)
                     .context("authored presentation has no stored skill artwork")?;
                 let appearance = self.prepared.effect_member(bank, member)?;
                 if let Some(name) = bone {
@@ -42,12 +42,12 @@ impl Resources<'_> {
                 }
             }
             Presentation::StageTint { color, duration } => {
-                ensure!(duration > 0, "empty authored stage tint");
+                (duration > 0).require("empty authored stage tint")?;
                 AttackEvent::StageTint(StageTint { color, duration })
             }
             Presentation::Camera { bounds, duration } => {
                 bounds.validate()?;
-                ensure!(duration > 0, "empty authored scene camera");
+                (duration > 0).require("empty authored scene camera")?;
                 AttackEvent::SceneCamera(SpellCamera { bounds, duration })
             }
             Presentation::Cutin {
@@ -61,16 +61,14 @@ impl Resources<'_> {
                     .and_then(|owner| costume_images.get(owner.costume))
                     .copied()
                     .unwrap_or(image);
-                ensure!(
-                    self.scenes
-                        .artes
-                        .get(&resonance_battle::ArteScene::Skill(skill))
-                        .and_then(|scene| scene.choreography.cutin.as_ref())
-                        .and_then(|cutin| cutin.images.get(usize::from(image)))
-                        .is_some(),
-                    "skill {skill} cut-in image {image} is missing"
-                );
-                ensure!(duration > 0, "empty authored cut-in");
+                self.scenes
+                    .artes
+                    .get(&resonance_battle::ArteScene::Skill(skill))
+                    .and_then(|scene| scene.choreography.cutin.as_ref())
+                    .and_then(|cutin| cutin.images.get(usize::from(image)))
+                    .is_some()
+                    .require_with(|| format!("skill {skill} cut-in image {image} is missing"))?;
+                (duration > 0).require("empty authored cut-in")?;
                 AttackEvent::Cutin {
                     scene: resonance_battle::ArteScene::Skill(skill),
                     image,

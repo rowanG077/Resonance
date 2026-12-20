@@ -226,19 +226,16 @@ fn constrain(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::TestApp;
+    use crate::test_support::{TestApp, required_library};
     use crate::{display, field_audio, field_view, new_game::Session, saves::title::TitleMenu};
-    use resonance_content::{
-        input::{PhysicalInput, StandardAction},
-        library::Library,
-    };
+    use resonance_content::input::{PhysicalInput, StandardAction};
     use resonance_game::menu::{Menu, Mode, Page, input_capture::Capture};
 
     fn polling_world(source: impl Resource) -> World {
         let mut world = World::new();
         world.insert_resource(source);
         world.init_resource::<ButtonInput<KeyCode>>();
-        world.init_resource::<field_view::Controls>();
+        world.init_resource::<crate::input::Controls>();
         world.init_resource::<display::InteractiveDisplay>();
         world.insert_resource(Capabilities {
             choices: vec![GraphicsBackend::Automatic, GraphicsBackend::Vulkan],
@@ -251,13 +248,8 @@ mod tests {
     fn game_world(session: Session) -> anyhow::Result<World> {
         let mut world = polling_world(session);
         world.init_resource::<crate::loading::Resident>();
-        world.init_resource::<Assets<field_audio::FieldSource>>();
         assert!(field_audio::prepare_handoff(&mut world)?);
         Ok(world)
-    }
-
-    fn installed() -> anyhow::Result<Library> {
-        Library::open(&crate::test_support::installed_assets()?, &[])
     }
 
     /// Check the same resource version on every pass, including the final one.
@@ -271,7 +263,7 @@ mod tests {
         for _ in 0..frames {
             world.increment_change_tick();
             world.run_once(constrain);
-            world.run_once(field_view::gather_controls);
+            world.run_once(crate::input::gather);
             world.run_once(display::preview_preferences);
             if world.contains_resource::<Session>() {
                 assert!(field_audio::prepare_handoff(world)?);
@@ -316,10 +308,10 @@ mod tests {
         world
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::F10);
-        world.run_once(field_view::gather_controls);
+        world.run_once(crate::input::gather);
         assert_ne!(world.resource_mut::<TitleMenu>().last_changed(), source);
         *world.resource_mut::<ButtonInput<KeyCode>>() = Default::default();
-        world.run_once(field_view::gather_controls);
+        world.run_once(crate::input::gather);
         let menu = &world.resource::<TitleMenu>().0;
         assert!(menu.drafts().key_capture.is_none());
         assert!(
@@ -336,7 +328,7 @@ mod tests {
             .0
             .drafts_mut()
             .binding_error = Some("invalid binding".into());
-        world.run_once(field_view::gather_controls);
+        world.run_once(crate::input::gather);
         assert_eq!(
             world.resource::<TitleMenu>().0.notice.as_deref(),
             Some("invalid binding")
@@ -349,17 +341,17 @@ mod tests {
         gameplay_menu_polling_reuses_predictions_until_input_or_simulation_changes {
             use field_view::prediction::{Endpoint, Key, Prediction};
 
-            let session = Session::iselia(&installed()?, true)?;
+            let session = Session::iselia(&required_library()?, true)?;
             let mut world = game_world(session)?;
             let key = |world: &mut World| {
                 Key::Field(
                     world.resource_mut::<Session>().last_changed(),
-                    world.resource::<field_view::Controls>().current(),
+                    world.resource::<crate::input::Controls>().field,
                 )
             };
             let predict = |world: &mut World, prediction: &mut Prediction| {
                 let key = key(world);
-                let input = world.resource::<field_view::Controls>().current();
+                let input = world.resource::<crate::input::Controls>().field;
                 prediction.predict(key, |sources| {
                     let field = world.resource::<Session>().field();
                     Ok(field
@@ -379,7 +371,7 @@ mod tests {
                 world.resource_mut::<Session>().field_mut().menu = menu;
                 *world.resource_mut::<ButtonInput<KeyCode>>() = Default::default();
                 world.run_once(constrain);
-                world.run_once(field_view::gather_controls);
+                world.run_once(crate::input::gather);
                 let source = key(&mut world);
                 let mut prediction = Prediction::default();
                 prediction.reserve()?;
@@ -394,8 +386,8 @@ mod tests {
                 world
                     .resource_mut::<ButtonInput<KeyCode>>()
                     .press(KeyCode::ArrowRight);
-                world.run_once(field_view::gather_controls);
-                let input = world.resource::<field_view::Controls>().current();
+                world.run_once(crate::input::gather);
+                let input = world.resource::<crate::input::Controls>().field;
                 predict(&mut world, &mut prediction);
                 assert_eq!(prediction.counts(), [2, 60]);
                 world.resource_mut::<Session>().field_mut().step(input)?;
@@ -406,7 +398,7 @@ mod tests {
 
         rheairds_menu_polling_preserves_the_world_source_and_committed_state {
             use resonance_content::overworld::{Mount, Position, TravelState, World as Map};
-            let library = installed()?;
+            let library = required_library()?;
             let package = crate::overworld::Selection::default().capture(
                 &library,
                 &mut Default::default(),
@@ -414,8 +406,8 @@ mod tests {
                 Default::default(),
             )?;
             let prepared = &package.world;
-            let mut persistent = crate::new_game::story_progress(&prepared.menu.session, 14_000_000)?;
-            let namespace = prepared.resource_library()?;
+            let mut persistent = crate::new_game::story_progress(&prepared.menu().session, 14_000_000)?;
+            let namespace = prepared.namespace();
             persistent.party.as_mut().unwrap().formation = (1..=4)
                 .map(|id| namespace.native_key(id))
                 .collect::<anyhow::Result<_>>()?;
@@ -432,6 +424,7 @@ mod tests {
                 resonance_game::Checkpoint::World(session.checkpoint()?),
                 &mut Default::default(),
                 || false,
+                None,
             )?;
             let mut world = game_world(owner)?;
             let checkpoint = |world: &World| -> anyhow::Result<serde_json::Value> {

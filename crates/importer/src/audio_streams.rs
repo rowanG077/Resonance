@@ -1,14 +1,9 @@
 //! Executable bank selections become named FLAC music, speech and effects.
 mod adx;
-use crate::parallel;
 use crate::prelude::*;
 use crate::{audio_effects, awb, battle_voices};
 use adx::Adx;
-use resonance_content::{
-    field_audio::{document, speech},
-    media::Binding,
-    music, sound,
-};
+use resonance_content::{field_audio::speech, media::Binding, music, sound};
 use std::{fs, ops::Range, sync::Mutex};
 use symphonia_constants::MusicId;
 
@@ -85,7 +80,7 @@ fn record_bank<K: Send>(
     record: impl Fn(u16, &[u8]) -> Result<K> + Sync,
 ) -> Result<Vec<(u16, K)>> {
     let input = Mutex::new(input);
-    parallel::map(entries, |_, entry| {
+    parallel(entries.iter(), entries.len(), |entry| {
         let bytes = entry.read(*input.lock().unwrap())?;
         let key =
             record(entry.id, &bytes).with_context(|| format!("decode recording {}", entry.id))?;
@@ -94,10 +89,14 @@ fn record_bank<K: Send>(
 }
 
 pub(crate) fn cook(
-    source: &Source,
-    library: &Path,
-) -> Result<(audio_effects::Effects, SoundBindings)> {
-    let image = source.executable.as_ref();
+    job: Import<'_>,
+) -> Result<(
+    audio_effects::Effects,
+    SoundBindings,
+    NativeBindings<music::Definition>,
+)> {
+    let library = job.output;
+    let image = job.source.image();
     let mut speech_bases = BTreeMap::new();
     let muted = muted_slots(image)?;
     native!(directory = image.rows::<12>(0x8adc78, 18)? =>
@@ -126,7 +125,7 @@ pub(crate) fn cook(
     let mut songs = BTreeMap::new();
     let mut effects = audio_effects::Effects::default();
     let mut resources = BTreeSet::new();
-    let raw = source.root.join(RAW);
+    let raw = job.source.root().join(RAW);
     for row in image.rows::<8>(0x8acf98, 20)? {
         let name = image.text(word(row, 0)?)?;
         crate::source::validate_name(name)?;
@@ -180,20 +179,17 @@ pub(crate) fn cook(
             base.is_some() || resource == 130, "unbound speech bank {resource}");
         let (mut original, entries) = open(&raw.join(name))?;
         let (mut dub, japanese) = open(&raw.join("VOICE_JP").join(name))?;
-        ensure!(
+        entries
+            .iter()
+            .map(|e| e.id)
+            .eq(japanese.iter().map(|e| e.id))
+            .require_with(|| format!("different speech rows for {name}"))?;
+        if matches!(resource, 120 | 130) {
             entries
                 .iter()
-                .map(|e| e.id)
-                .eq(japanese.iter().map(|e| e.id)),
-            "different speech rows for {name}"
-        );
-        if matches!(resource, 120 | 130) {
-            requirements!("unordered battle stream IDs" =>
-                entries
-                    .iter()
-                    .enumerate()
-                    .all(|(id, entry)| usize::from(entry.id) == id)
-            );
+                .enumerate()
+                .all(|(id, entry)| usize::from(entry.id) == id)
+                .require("unordered battle stream IDs")?;
             if resource == 120 {
                 battle_count = Some(entries.len());
             }
@@ -201,10 +197,7 @@ pub(crate) fn cook(
         // Legacy BTLVOICE rows only extend the primary BTLSTR table.
         let start = if resource == 130 {
             let count = battle_count.context("legacy voices precede battle streams")?;
-            ensure!(
-                entries.len() > count,
-                "legacy voices do not extend battle streams"
-            );
+            (entries.len() > count).require("legacy voices do not extend battle streams")?;
             count
         } else {
             0
@@ -241,11 +234,10 @@ pub(crate) fn cook(
     if !music_ids.is_empty() {
         eprintln!("  Music declarations without bank recordings: {music_ids:?}");
     }
-    library.save(document::MUSIC, &NativeBindings::new(songs)?)?;
     battle_voices::bind_shared_streams(image, &mut voices)?;
     correct_speech(library, &voices, &mut recordings)?;
     recordings.write(library)?;
-    Ok((effects, voices))
+    Ok((effects, voices, NativeBindings::new(songs)?))
 }
 
 fn correct_speech(
@@ -307,9 +299,8 @@ fn ossa_reply(library: &Path) -> Result<Vec<u8>> {
     let mut mix: Vec<_> = raine.into_iter().map(i32::from).collect();
     for id in [130, 129] {
         let (other, samples) = decode(id)?;
-        requirements!("incompatible Japanese Ossa Trail voice {id}" =>
-            other.channels == clock.channels, other.sample_rate == clock.sample_rate
-        );
+        (other.channels == clock.channels && other.sample_rate == clock.sample_rate)
+            .require_with(|| format!("incompatible Japanese Ossa Trail voice {id}"))?;
         mix.resize(mix.len().max(samples.len()), 0);
         for (sum, sample) in mix.iter_mut().zip(samples) {
             *sum += i32::from(sample);
@@ -331,7 +322,7 @@ fn muted_slots(image: &PeImage) -> Result<std::ops::RangeInclusive<usize>> {
          0xb9, 0x40, 0xfc, 0xff, 0xff, 0xeb, 0x35]);
     let first = usize::try_from(-i32::from(offset))?;
     let last = first + usize::from(span);
-    ensure!(first > 0 && last < 17, "invalid muted speech bank range");
+    (first > 0 && last < 17).require("invalid muted speech bank range")?;
     Ok(first..=last)
 }
 

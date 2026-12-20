@@ -1,5 +1,7 @@
 use crate::*;
 
+const PROGRAMS: &str = include_str!("flow.tsv");
+
 const BATTLE_REQUEST: &str = "result = native::start_battle_simple(4, 13, 1);";
 const CAPTURE_STORY: &str = "result = (memory::i32[0x0810] = globals[story::GlobalId::Story]);";
 const CHECK_STORY: &str = "memory::i32[0x0810] == 1304000";
@@ -311,24 +313,7 @@ fn global_snapshots_stop_at_aliasing_writes_calls_and_changed_values() {
 
 #[test]
 fn global_snapshots_keep_captured_domains_after_source_and_unrelated_writes() {
-    let result = render_plain(
-        "result = (memory::i32[0x0810] = globals[story::GlobalId::Story]);
-        result = (globals[story::GlobalId::Story] = 1305000);
-        result = (memory::i8[0x0814] = 0);
-        result = (memory::i32[0x0810] == 1304000);
-        result = (memory::i32[0x0818] = globals[story::GlobalId::ColetteAngelProgress]);
-        result = (memory::i32[0x0818] == 301);
-        result = (memory::i32[0x0820] = globals[story::GlobalId::WindSealProgress]);
-        result = (memory::i32[0x0820] == s32(21000));
-        result = (memory::i32[0x0824] = globals[story::GlobalId::WaterSealProgress]);
-        result = (memory::i32[0x0824] == 21000);",
-    )
-    .shows(&[
-        "memory::i32[0x0810] == story::StoryStage::FirstAngelNightCampPending",
-        "memory::i32[0x0818] == story::ColetteAngelStage::FourthSealNightComplete",
-        "memory::i32[0x0820] == s32(story::WindSealStage::SealReleaseConversationComplete)",
-        "memory::i32[0x0824] == story::WaterSealStage::SealReleaseConversationComplete",
-    ]);
+    let result = projections(PROGRAMS, "snapshots", 10).render(Unspecified);
     result.calls("memory::snapshot32", 4);
 }
 
@@ -351,35 +336,13 @@ fn global_snapshots_do_not_leak_into_external_event_entries_or_callees() {
 
 #[test]
 fn copied_item_and_flag_literals_gain_names_without_folding_memory_reads() {
-    let result = render_plain(
-        "result = (memory::i32[0x0808] = u16(115));
-        result = (memory::i32[0x080c] = memory::i32[0x0808]);
-        result = native::get_item_count(memory::i32[0x080c]);
-        result = (memory::i32[0x0810] = s16(104));
-        native::set_event_bit(memory::i32[0x0810]);",
-    )
-    .shows(&[
-        "memory::i32[0x0808] = u16(items::ItemId::Kirima)",
-        "memory::i32[0x080C] = memory::i32[0x0808]",
-        "get_item_count(item_id: memory::i32[0x080C])",
-        "memory::i32[0x0810] = s16(story::StoryFlag::ManualMovementLearned)",
-        "set_event_bit(bit: memory::i32[0x0810])",
-    ]);
+    let result = projections(PROGRAMS, "copies", 5).render(Unspecified);
     result.matching(2, |id| id.native == "memory::copy" && id.symbolic);
 }
 
 #[test]
 fn calculated_ids_copied_to_memory_retain_their_calculator_encoding() {
-    render_plain(
-        "result = (memory::i32[0x0808] = (110 + 5));
-        result = native::get_item_count(memory::i32[0x0808]);
-        result = (memory::i32[0x0810] = -(s16(-104)));
-        native::set_event_bit(memory::i32[0x0810]);",
-    )
-    .shows(&[
-        "encoded(items::ItemId::Kirima, 110 + 5)",
-        "encoded(story::StoryFlag::ManualMovementLearned, -s16(-104))",
-    ]);
+    projections(PROGRAMS, "calculated_ids", 4).render(Unspecified);
 }
 
 #[test]

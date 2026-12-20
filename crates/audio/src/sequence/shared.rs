@@ -5,7 +5,7 @@
 use super::{
     BusFrame, LiveControls,
     kernel::Kernel,
-    stream::{Output, Stream},
+    stream::{Stream, Track},
 };
 #[cfg(test)]
 use crate::data::Note;
@@ -110,7 +110,7 @@ struct State {
     entries: Vec<Entry>,
     frame: u64,
     releases: Vec<crate::release::Release>,
-    release_frame: BusFrame,
+    mixed: BusFrame,
     failures: Vec<String>,
 }
 self_cell::self_cell!(
@@ -123,7 +123,8 @@ self_cell::self_cell!(
 
 struct Entry {
     state: Owned,
-    output: Arc<Mutex<Output>>,
+    track: Arc<Track>,
+    last: Option<BusFrame>,
     inputs: [LiveControls; CONTROLS_PER_BLOCK],
     complete: bool,
 }
@@ -139,18 +140,18 @@ impl Entry {
     /// Controls are submitted for a whole transport block. Latch them once so
     /// allocation and rendering see the same priority in every control pass.
     fn begin_block(&mut self) {
-        let mut output = self.output.lock().expect("shared stream lock poisoned");
-        self.inputs = output.controls;
+        let mut request = self.track.request.lock().unwrap();
+        self.inputs = request.controls;
         let mut released = false;
-        for (input, next) in self.inputs.iter_mut().zip(&mut output.controls) {
+        for (input, next) in self.inputs.iter_mut().zip(&mut request.controls) {
             input.release &= !released;
             released |= input.release;
             next.release = false;
         }
-        let owned = Arc::strong_count(&self.output) > 1;
+        let owned = Arc::strong_count(&self.track) > 1;
         self.complete = self.state.with_dependent_mut(|_, kernel| {
             if owned {
-                kernel.pause(output.paused);
+                kernel.pause(request.paused);
             } else {
                 kernel.stop();
             }
@@ -158,20 +159,23 @@ impl Entry {
         });
     }
 
-    fn publish(&mut self) {
-        let mut output = self.output.lock().expect("shared stream lock poisoned");
-        let length = self
-            .state
-            .with_dependent_mut(|_, kernel| kernel.finish_block(&mut output.block));
-        output.length = if self.complete { 0 } else { length };
-        output.started = true;
+    fn publish(&mut self, start: u64) {
+        let len = self.update(|kernel| kernel.finish_block());
+        self.complete |= len == 0;
+        self.last = (!self.complete).then(|| self.kernel().block[BLOCK_FRAMES - 1]);
+        let end = if self.complete {
+            start
+        } else {
+            start + len as u64
+        };
+        self.track.submitted.store(end, Ordering::Release);
     }
 }
 
 impl State {
     fn render_block(&mut self) {
         self.entries.retain(|entry| {
-            Arc::strong_count(&entry.output) > 1 || !entry.kernel().output_complete()
+            Arc::strong_count(&entry.track) > 1 || !entry.kernel().output_complete()
         });
         for entry in &mut self.entries {
             entry.begin_block();
@@ -192,7 +196,7 @@ impl State {
             }
         }
         for entry in &mut self.entries {
-            entry.publish();
+            entry.publish(self.frame);
         }
     }
 
@@ -304,14 +308,9 @@ impl State {
     fn fail(&mut self, index: usize, error: anyhow::Error) {
         let entry = &mut self.entries[index];
         entry.update(|kernel| kernel.abort());
-        let mut output = entry.output.lock().expect("shared stream lock poisoned");
-        let (_, cursor) = output.position();
-        if output.started && cursor < output.length {
-            self.releases
-                .push(crate::release::Release::new(output.block[cursor], 0));
+        if let Some(last) = entry.last.take() {
+            self.releases.push(crate::release::Release::new(last, 0));
         }
-        output.length = 0;
-        output.started = true;
         self.failures.push(format!(
             "audio {:?} entry at source frame {}: {error:#}",
             entry.state.borrow_owner().score().origin,
@@ -373,25 +372,23 @@ impl Synthesizer {
         let state = Owned::try_new(loaded, |loaded| {
             Kernel::new(loaded, looping, random, record)
         })?;
-        let output = Arc::new(Mutex::new(Output {
-            controls: [LiveControls::default(); CONTROLS_PER_BLOCK],
-            block: super::silent_block(),
-            length: 0,
-            playhead: self.playhead.clone(),
-            last_read: None,
-            started: false,
-            paused: false,
-            sequence: state.borrow_owner().score().origin == crate::data::ScoreOrigin::Sequence,
-        }));
+        let sequence = state.borrow_owner().score().origin == crate::data::ScoreOrigin::Sequence;
+        let track = Arc::new(Track {
+            request: Mutex::default(),
+            submitted: AtomicU64::new(u64::MAX),
+        });
         shared.entries.push(Entry {
             state,
-            output: output.clone(),
-            inputs: [LiveControls::default(); CONTROLS_PER_BLOCK],
+            track: track.clone(),
+            inputs: Default::default(),
+            last: None,
             complete: false,
         });
         Ok(Stream {
-            output,
-            clock: None,
+            track,
+            clock: self.clone(),
+            standalone: false,
+            sequence,
         })
     }
 
@@ -399,20 +396,20 @@ impl Synthesizer {
         self.state()
             .entries
             .iter_mut()
-            .find(|entry| Arc::ptr_eq(&entry.output, &stream.output))
+            .find(|entry| Arc::ptr_eq(&entry.track, &stream.track))
             .expect("standalone stream belongs to its synthesizer")
             .update(read)
     }
 
     /// Set all players' controls before this call, then read their current frame.
     /// Call once for every source-rate frame, including silence between cues.
-    pub fn advance(&self) -> Result<()> {
-        self.submit(1).map(drop)
+    pub fn advance(&self) -> Result<BusFrame> {
+        self.submit(1).map(|(_, buses)| buses)
     }
 
     /// The live mixer advances by one frame, while an offline stream consumes
     /// a block at a time. Never cross a control boundary or step past a fault.
-    pub(super) fn submit(&self, limit: usize) -> Result<std::ops::Range<usize>> {
+    pub(super) fn submit(&self, limit: usize) -> Result<(std::ops::Range<usize>, BusFrame)> {
         let mut shared = self.state();
         let cursor = (shared.frame % BLOCK_FRAMES as u64) as usize;
         if cursor == 0 {
@@ -433,14 +430,21 @@ impl Synthesizer {
             }
             shared.releases.retain(crate::release::Release::active);
         }
-        shared.release_frame = release_frame;
+        // Seal one bus sum. A dropped or paused player retains exactly its
+        // submitted block. Control handles can never mix it a second time.
+        for entry in &shared.entries {
+            if !entry.complete {
+                super::add_frame(&mut release_frame, entry.kernel().block[cursor + count - 1]);
+            }
+        }
+        shared.mixed = release_frame;
         shared.frame += count as u64;
         self.playhead.store(shared.frame, Ordering::Release);
         if !shared.failures.is_empty() {
             let failures = std::mem::take(&mut shared.failures);
             anyhow::bail!("{}", failures.join("\n"));
         }
-        Ok(cursor..cursor + count)
+        Ok((cursor..cursor + count, release_frame))
     }
 
     /// Fade a stopped source after its already queued frames have played.
@@ -450,22 +454,9 @@ impl Synthesizer {
             .push(crate::release::Release::new(samples, queued_frames));
     }
 
-    /// Read after all players: deliver queued PCM exactly once, including a
-    /// dropped or paused player's already submitted block and release tails.
-    pub fn unread_frame(&self) -> BusFrame {
-        let shared = self.state();
-        let Some(frame) = shared.frame.checked_sub(1) else {
-            return [[0; 2]; 3];
-        };
-        let mut buses = shared.release_frame;
-        let cursor = (frame % BLOCK_FRAMES as u64) as usize;
-        for entry in &shared.entries {
-            let output = entry.output.lock().expect("shared stream lock poisoned");
-            if output.last_read != Some(frame) && cursor < output.length {
-                super::add_frame(&mut buses, output.block[cursor]);
-            }
-        }
-        buses
+    /// Dry and auxiliary buses for the submitted score frame and release tails.
+    pub fn mixed_frame(&self) -> BusFrame {
+        self.state().mixed
     }
 
     /// Diagnostics for deterministic offline runs; never resets the stream.

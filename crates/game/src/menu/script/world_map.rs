@@ -2,10 +2,9 @@
 use super::*;
 use resonance_content::{
     items::Key as ItemKey,
-    menu_data::{MenuData, world_map::ShopKey},
+    menu_data::world_map::ShopKey,
     overworld::{Landmark, WORLD_DEPTH, WORLD_WIDTH, landmarks},
 };
-use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub(super) struct Cache {
@@ -112,7 +111,7 @@ menu_reads! {
                     [(x / 200.).trunc() as i16, (z / 200.).trunc() as i16]
                 }),
             crate::Checkpoint::Field(_) => travel.current_location.as_ref()
-                .and_then(|id| data.world_map.locations.get(id))
+                .and_then(|id| data.world_map.locations.get(id).ok())
                 .filter(|location| location.world.index() == world)
                 .map(Landmark::map_point),
         };

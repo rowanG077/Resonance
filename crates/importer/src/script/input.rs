@@ -1,8 +1,12 @@
 //! Adapt source input masks using ordinary GC bytecode and its existing native.
 //! The engine continues to sample logical GameCube actions.
-use super::Script;
+use super::{
+    Binary,
+    patch::{RESULT, expression_end, literal},
+};
 use crate::prelude::*;
 use crate::source::Language;
+use std::sync::LazyLock;
 use symphonia_constants::{
     DialogueAnchor, DialogueFlag, DialogueGrid, DialogueSlot, EventKind, MessageControl,
 };
@@ -10,12 +14,11 @@ use symphonia_script::compiler::scenario::Context as ScriptContext;
 use symphonia_script::scenario::calls::Call;
 use symphonia_script::{NativeCall, Op};
 
-const RESULT: u16 = 0x20;
 // The first 0x2000 bytes hold variables. The message buffer follows.
 // Skits and fields copy only the variable region, so reserve GC-only
 // transient storage outside it. Each skit starts with input context
 // zero because the variable copy excludes this byte.
-const SOURCE_VARIABLE_BYTES: u32 = 0x2000;
+pub(super) const SOURCE_VARIABLE_BYTES: u32 = 0x2000;
 const INPUT_CONTEXT: u16 = symphonia_script::COMPILER_TRANSIENT_BYTE;
 const MAPPED: &[(u16, u32)] = &[
     (1, 4),
@@ -71,19 +74,18 @@ const TAPPING: &[(u16, u32)] = &[
 pub(crate) struct RecorderHelp(BTreeSet<usize>);
 
 impl RecorderHelp {
-    fn detect(script: &Script, calls: &[Call]) -> Result<Self> {
+    fn detect(script: &Binary, calls: &[Call]) -> Result<Self> {
         if script
-            .program
+            .program()
             .event(EventKind::Spawned.raw().into(), 4445)
             .is_none()
         {
             return Ok(Self::default());
         }
-        requirements!("missing skit recorder catalogue" =>
-            calls
-                .iter()
-                .any(|call| call.native == NativeCall::GetReplaySkit)
-        );
+        calls
+            .iter()
+            .any(|call| call.native == NativeCall::GetReplaySkit)
+            .require("missing skit recorder catalogue")?;
         // The four progress displays all use the same fixed window. Their
         // secondary messages contain the controls, with field-local indices.
         let flags = DialogueFlag::AutoSide.raw() | DialogueFlag::AutoPages.raw();
@@ -108,7 +110,7 @@ impl RecorderHelp {
                 )?);
             }
         }
-        ensure!(slots.len() == 4, "unexpected skit recorder help windows");
+        (slots.len() == 4).require("unexpected skit recorder help windows")?;
         Ok(Self(slots))
     }
 
@@ -130,9 +132,8 @@ impl RecorderHelp {
         let region = &bytes[start..];
         let table = symphonia_script::message::offset_table(region)?
             .context("missing skit recorder messages")?;
-        requirements!("invalid skit recorder message table" =>
-            table.entry_bytes == 4, self.0.iter().all(|&slot| slot < table.offsets.len())
-        );
+        (table.entry_bytes == 4 && self.0.iter().all(|&slot| slot < table.offsets.len()))
+            .require("invalid skit recorder message table")?;
         let help = skit_recorder(language);
         let last = *table.offsets.last().unwrap();
         let messages = super::NativeMessages::at(bytes, start, table);
@@ -190,199 +191,171 @@ fn skit_recorder(language: Language) -> Vec<u8> {
     body
 }
 
-pub(super) fn normalize(context: ScriptContext, script: &mut Script) -> Result<RecorderHelp> {
-    super::actor_coordinates::normalize(script)?;
-    let program = &script.program;
-    let calls = script.resolved(
-        &[
-            NativeCall::ReadMappedInput,
-            NativeCall::SpawnEvent,
-            NativeCall::ReleaseEvent,
-            NativeCall::GetReplaySkit,
-            NativeCall::ConfigureDialogue,
-        ],
-        Some(SOURCE_VARIABLE_BYTES),
-    )?;
-    let recorder = RecorderHelp::detect(script, &calls)?;
+pub(super) const NATIVE: [NativeCall; 5] = [
+    NativeCall::ReadMappedInput,
+    NativeCall::SpawnEvent,
+    NativeCall::ReleaseEvent,
+    NativeCall::GetReplaySkit,
+    NativeCall::ConfigureDialogue,
+];
+pub(super) fn patch(
+    context: ScriptContext,
+    calls: &[Call],
+    replacements: &mut super::patch::Edits,
+) -> Result<RecorderHelp> {
+    let script = replacements.script;
+    let program = script.program();
+    let recorder = RecorderHelp::detect(script, calls)?;
     // Only this program's input reads can observe its transient context.
     if !calls
         .iter()
         .any(|call| call.native == NativeCall::ReadMappedInput)
     {
-        ensure!(recorder.is_empty(), "missing skit recorder input reads");
+        recorder
+            .is_empty()
+            .require("missing skit recorder input reads")?;
         return Ok(recorder);
     }
     let mut recorder_modes = Vec::new();
-    let recorder_mask = SKIT_RECORDER.map(|(button, mask, _)| (button, mask));
-    let mut replacements = BTreeMap::new();
-    // Instrument the argument's existing scalar, before expression-end consumes
-    // it. Assignment * 0 + the original scalar preserves its reference, number,
-    // stack depth, expression register and pending outer native arguments.
+    use NativeCall::{ReadMappedInput, ReleaseEvent, SpawnEvent};
     for call in calls {
-        if !matches!(
-            call.native,
-            NativeCall::SpawnEvent | NativeCall::ReleaseEvent | NativeCall::ReadMappedInput
-        ) {
-            continue;
-        }
-        let arguments = call
-            .arguments
-            .context("input lifecycle arguments cross a branch")?;
-        let argument = if call.native == NativeCall::ReadMappedInput {
-            &arguments[0]
-        } else {
-            arguments.last().unwrap()
+        let context_value = match call.native {
+            SpawnEvent => Some(5),
+            ReleaseEvent => Some(0),
+            ReadMappedInput => None,
+            _ => continue,
         };
-        native!(producer = argument.end.context("input lifecycle has no expression")? =>
-            program.instruction(producer) == Some((Op::Calculate(0), argument.pc)),
-            "input lifecycle expression is not adjacent to its argument");
-        if call.native != NativeCall::ReadMappedInput {
-            let context = if call.native == NativeCall::SpawnEvent {
-                5
-            } else {
-                0
-            };
-            // Store context without consuming the sampled event argument.
-            replacements.insert(
-                producer,
-                vec![
-                    0x1000,
-                    INPUT_CONTEXT,
-                    context,
-                    0x3010,
-                    0,
-                    0x3033,
-                    0x3031,
-                    0x3000,
-                ],
-            );
+        let args = call
+            .arguments
+            .as_deref()
+            .context("input lifecycle arguments cross a branch")?;
+        let argument = match context_value {
+            Some(_) => args.last().unwrap(),
+            None => &args[0],
+        };
+        let producer = expression_end(program, argument, "input lifecycle")?;
+        if let Some(value) = context_value {
+            // Assignment * 0 + the original scalar stores the context while
+            // preserving the event argument and pending outer native arguments.
+            let mut store = vec![0x1000, INPUT_CONTEXT, value, 0x3010];
+            store.extend([0, 0x3033, 0x3031, 0x3000]);
+            replacements.insert(producer, store.into())?;
             continue;
         }
         // Keep the source scalar on the value stack while passing zero.
-        replacements.insert(producer, vec![0, 0x3000, 0x4000, 0x3000]);
-        replacements.insert(argument.pc, vec![]);
+        replacements.insert(producer, (&[0, 0x3000, 0x4000, 0x3000][..]).into())?;
+        replacements.insert(argument.pc, Default::default())?;
         // Modes may be composed with a pause flag. Raw mode alone requires
         // a literal, because its producer must be rewritten in place.
         let pc = call.pc;
-        let mode = arguments[1]
+        let mode = args[1]
             .value
             .with_context(|| format!("input mode at PC {pc:#x} is dynamic"))?;
-        requirements!("unknown input mode {mode:#x}" =>
-            matches!(mode, 0 | 1 | 2 | 0x8000 | 0x8001)
-        );
-        let mut code = Code::default();
-        if mode == 2 {
-            let literal = arguments[1]
-                .literal_pc(program)
-                .filter(|_| program.instruction(arguments[1].pc) == Some((Op::Argument, pc)))
-                .context("raw input mode needs a direct literal")?;
-            let producer = script.analysis.instructions[&literal];
-            // Steam mode 2 means raw presses; GC mode 1 means presses. Retain
-            // the source expression register after passing the changed argument.
-            let mut replacement = Vec::new();
-            producer.encoding.write(1, 0, &mut replacement)?;
-            replacements.insert(
-                producer.pc,
-                replacement
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .copied()
-                    .map(u16::from_be_bytes)
-                    .collect(),
-            );
-            code.push(mode as u32);
-            code.words.push(0x3000);
-        }
-        code.words
-            .extend([0, 0x1200, RESULT, 0x2000 | call.native as u16]);
-        // Only the interactive sequences bypass the pause gate in these fields.
-        let fixed = match (context, mode) {
-            (_, 2) => Some(RAW),
-            (_, 0x8000 | 0x8001) if !recorder.is_empty() => {
+        let profile = match mode {
+            2 => {
+                let at = args[1]
+                    .literal_pc(script.analysis())
+                    .filter(|_| program.instruction(args[1].pc) == Some((Op::Argument, pc)))
+                    .context("raw input mode needs a direct literal")?;
+                // Steam mode 2 means raw presses. Pass GC mode 1 using the
+                // original literal width, then restore the expression register.
+                let mut bytes = Vec::new();
+                script
+                    .analysis()
+                    .instruction(at)
+                    .context("missing input mode literal")?
+                    .encoding
+                    .write(1, 0, &mut bytes)?;
+                replacements.insert(
+                    at,
+                    map_rows(bytes.as_chunks::<2>().0, |&b| u16::from_be_bytes(b)).into(),
+                )?;
+                &RAW_READ
+            }
+            0x8000 | 0x8001 if !recorder.is_empty() => {
                 recorder_modes.push(mode);
-                Some(&recorder_mask[..])
+                &RECORDER_READ
             }
-            (ScriptContext::FieldScene(77 | 478), 0x8000 | 0x8001) => Some(TAPPING),
-            _ => None,
+            // Only the interactive sequences bypass the pause gate here.
+            0x8000 | 0x8001 if matches!(context, ScriptContext::FieldScene(77 | 478)) => {
+                &TAPPING_READ
+            }
+            0 | 1 | 0x8000 | 0x8001 => &MAPPED_READ,
+            _ => bail!("unknown input mode {mode:#x}"),
         };
-        code.mask(fixed.unwrap_or(MAPPED));
-        if fixed.is_none() {
-            // Only these three physical controls depend on native global context.
-            // a0 is ignored by the original input service; it is not a context ID.
-            for (from, to, contexts, invert) in [
-                (0x400, 0x10, &[1, 3, 5][..], true),
-                (0x400, 0x40, &[1, 3, 5][..], false),
-                (0x800, 0x40, &[1, 3, 5][..], true),
-                (0x800, 0x10, &[5][..], false),
-                (0x20, 0x200000, &[1, 3, 5][..], false),
-            ] {
-                code.bit(from, to);
-                code.context(contexts);
-                if invert {
-                    code.words.push(0x3008);
-                }
-                code.words.extend([0x3033, 0x3037]);
-            }
-        }
-        // Preserve the implicit return cell and one scalar, leaving the
-        // caller's expression and pending arguments untouched.
-        code.words.extend([0x3010, 0x3031]);
-        replacements.insert(pc, code.words);
+        replacements.insert(pc, profile.as_slice().into())?;
     }
     // The listener waits for release, then polls presses or held buttons.
-    requirements!("unexpected skit recorder input reads" =>
-        recorder.is_empty() || recorder_modes == [0x8000, 0x8001, 0x8000]
-    );
-    script.apply(replacements)?;
+    (recorder.is_empty() || recorder_modes == [0x8000, 0x8001, 0x8000])
+        .require("unexpected skit recorder input reads")?;
     Ok(recorder)
 }
 
-#[derive(Default)]
-struct Code {
-    words: Vec<u16>,
-}
-impl Code {
-    fn push(&mut self, value: u32) {
-        self.words.extend(super::audio::literal(value as i32));
-    }
-    fn context(&mut self, values: &[u16]) {
-        for (index, &value) in values.iter().enumerate() {
-            self.words.extend([0x1000, INPUT_CONTEXT, value, 0x3020]);
-            if index != 0 {
-                self.words.push(0x3027);
-            }
-        }
-    }
-    fn bit(&mut self, from: u16, to: u32) {
-        self.words.extend([0x1200, RESULT]);
-        self.push(u32::from(from));
-        self.words.push(0x3036);
+// All installed scripts use the same four expansions. Resolve the physical
+// controls once, including the recorder buttons shared with its help text.
+static RAW_READ: LazyLock<Vec<u16>> = LazyLock::new(|| compile(RAW, true, false));
+static TAPPING_READ: LazyLock<Vec<u16>> = LazyLock::new(|| compile(TAPPING, false, false));
+static RECORDER_READ: LazyLock<Vec<u16>> = LazyLock::new(|| {
+    compile(
+        &SKIT_RECORDER.map(|(button, mask, _)| (button, mask)),
+        false,
+        false,
+    )
+});
+static MAPPED_READ: LazyLock<Vec<u16>> = LazyLock::new(|| compile(MAPPED, false, true));
+
+fn compile(buttons: &[(u16, u32)], raw: bool, contextual: bool) -> Vec<u16> {
+    let mut words = if raw { vec![2, 0x3000] } else { Vec::new() };
+    words.extend([
+        0,
+        0x1200,
+        RESULT,
+        0x2000 | NativeCall::ReadMappedInput as u16,
+    ]);
+    words.extend([0, 0x3036]); // Clear the accumulator, leaving RESULT intact.
+    // These three physical controls depend on native global context. The
+    // input service ignores the player argument, even in a spawned event.
+    let restricted = [
+        (0x400, 0x10, &[1, 3, 5][..], true),
+        (0x400, 0x40, &[1, 3, 5][..], false),
+        (0x800, 0x40, &[1, 3, 5][..], true),
+        (0x800, 0x10, &[5][..], false),
+        (0x20, 0x200000, &[1, 3, 5][..], false),
+    ];
+    let fixed = buttons.iter().map(|&(from, to)| (from, to, &[][..], false));
+    for (from, to, contexts, invert) in fixed.chain(restricted.into_iter().filter(|_| contextual)) {
+        words.extend([0x1200, RESULT]);
+        words.extend(literal(i32::from(from)));
+        words.push(0x3036);
         let shift = to.trailing_zeros() as i32 - from.trailing_zeros() as i32;
         if shift != 0 {
-            self.push(shift.unsigned_abs());
-            self.words.push(if shift > 0 { 0x3039 } else { 0x303a });
+            words.extend(literal(shift.abs()));
+            words.push(if shift > 0 { 0x3039 } else { 0x303a });
         }
-    }
-    fn mask(&mut self, mappings: &[(u16, u32)]) {
-        self.words.extend([0, 0x3036]); // Clear the scalar accumulator, leaving RESULT intact.
-        for &(from, to) in mappings {
-            self.bit(from, to);
-            self.words.push(0x3037);
+        for (index, &value) in contexts.iter().enumerate() {
+            words.extend([0x1000, INPUT_CONTEXT, value, 0x3020]);
+            if index != 0 {
+                words.push(0x3027);
+            }
         }
+        if invert {
+            words.push(0x3008);
+        }
+        if !contexts.is_empty() {
+            words.push(0x3033);
+        }
+        words.push(0x3037);
     }
+    // Preserve the implicit return cell and one scalar, leaving the
+    // caller's expression and pending arguments untouched.
+    words.extend([0x3010, 0x3031]);
+    words
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::script::trial::*;
-
-    fn normalize(bytes: &[u8]) -> Result<Vec<u8>> {
-        let mut script = Script::read(bytes)?;
-        super::normalize(ScriptContext::Field, &mut script)?;
-        Ok(script.analysis.data.to_vec())
-    }
 
     fn program(bytes: &[u8]) -> Result<Arc<Program>> {
         Ok(Arc::new(Program::decode_utf8(&normalize(bytes)?)?))
@@ -449,18 +422,12 @@ mod tests {
             (2, 0x1000, 0x10),                // raw press of start
         ] {
             let bytes = normalize(&source(0, mode))?;
-            let (path, source) = crate::script::definitions()?.scenario_file_utf8(
-                "fields/input",
-                &bytes,
-                ScriptContext::Field,
-            )?;
-            let (program, mut analysis) =
-                crate::script::definitions()?.compile(&path, std::str::from_utf8(&source)?)?;
+            let (program, mut analysis) = round_trip("fields/input", &bytes, ScriptContext::Field)?;
             let target = program.event(1, 43).unwrap();
             let program = Arc::new(program);
             observe!(format_args!("lifted input mode {mode:#x}");
                 analysis.recover_retained().contains(&(target - 2));
-                analysis.instructions[&(target - 2)].target() => Some(target);
+                analysis.instruction(target - 2).unwrap().target() => Some(target);
                 program.messages()[0].tokens => [crate::script::trial::text("Buttons")];
                 program.instruction(target).unwrap().0 => Op::End;
             );
@@ -514,13 +481,13 @@ mod tests {
             (SpawnEvent, &[1500]),
         ];
         let (host, memory, vm) = execute(&program, memory, 1000, 0, calls)?;
-        observe!(
-            host.contexts => [5,0,5],
-            memory.read(0x108, Width::S32)? => 43,
-        ); // Source postfix runs once.
-        assert_eq!(memory.read(0x100, Width::S32)?, 5678);
-        assert_eq!(memory.read(RESULT, Width::S32)?, 777);
-        assert_eq!(memory.read(INPUT_CONTEXT, Width::S8)?, 5);
+        observe!("native context writes";
+            host.contexts => [5, 0, 5];
+            memory.read(0x108, Width::S32)? => 43; // Source postfix runs once.
+            memory.read(0x100, Width::S32)? => 5678;
+            memory.read(RESULT, Width::S32)? => 777;
+            memory.read(INPUT_CONTEXT, Width::S8)? => 5;
+        );
         caller(&vm, 2, 1500);
         Ok(())
     }

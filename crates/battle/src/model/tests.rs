@@ -1,19 +1,15 @@
 use super::*;
+use crate::tests::prelude::*;
 use crate::{
-    Activity,
     Activity::{GettingUp, Guarding, Idle, KnockedDown, Recovering},
-    AttackEvent, AttackPose, Battle, BattleClock, BattleFrame, ResourceId, Side,
-    tests::{
-        assert_close, assert_cue, assert_vector_close, attack_pose, check_steps, models,
-        prepare_actors,
-        scenario::Step::{self, Pause, Start, Tick, Wait},
-    },
+    AttackEvent, AttackPose, BattleClock, BattleFrame, ResourceId,
+    tests::{attack_pose, check_steps, models, scenario::Step},
 };
 use resonance_content::animation::{
     Bone, Channel, FRAME_HZ, Interpolation, NodeTrack, Track, Transform, fixture::keys,
 };
+use resonance_content::diagnostics::Diagnostics;
 use resonance_content::secondary_motion::Chain;
-use resonance_content::{observe, scenarios};
 
 pub(super) fn pose(frame: f32, rate: f32, blend: u8) -> Pose {
     Pose::new(frame, rate, false, blend)
@@ -62,7 +58,9 @@ impl ModelDefinition {
     }
 
     pub(crate) fn add_bone(&mut self, name: &str, parent: u16, translation: [f32; 3]) {
-        self.skeleton.bones.push(bone(name, parent, translation));
+        self.skeleton
+            .bones_mut()
+            .push(bone(name, parent, translation));
     }
 
     pub(crate) fn clip_mut(&mut self, clip: u16) -> &mut Motion {
@@ -94,12 +92,21 @@ impl ModelDefinition {
         Ok(())
     }
 
-    fn attach_body(&mut self, offset: u16, scroll: bool) -> Result<()> {
+    pub(crate) fn attach_body(
+        &mut self,
+        resource_slot: u8,
+        offset: u16,
+        scroll: bool,
+    ) -> Result<()> {
         let initial = Playback {
             clip: self.initial.clip + offset,
             ..self.initial
         };
-        let mut layer = weapon_layer(self, 0, WeaponPlayback::Body { offset, initial });
+        let mut layer = weapon_layer(
+            self,
+            resource_slot,
+            WeaponPlayback::Body { offset, initial },
+        );
         if offset != 0 {
             layer.motions = layer
                 .motions
@@ -108,8 +115,12 @@ impl ModelDefinition {
                 .collect();
         }
         layer.texture_animation = scroll.then(scroll_animation);
-        self.weapons
-            .push(Arc::new(WeaponDefinition::body(None, vec![layer])?));
+        let profile = resonance_content::test_support::enemy_profile_body();
+        self.weapons.push(Arc::new(WeaponDefinition::body(
+            None,
+            vec![layer],
+            &profile,
+        )?));
         Ok(())
     }
 
@@ -189,15 +200,15 @@ impl Models {
 
 impl Battle {
     fn with_body(actor: Actor, body: ModelDefinition) -> Result<Self> {
-        let mut battle = prepare_actors([actor], 1).finish()?;
-        battle.show_owner(body)?;
-        Ok(battle)
+        let mut prepared = prepare_actors([actor], 1);
+        prepared.resources.actor_setup[0].model = Some(body.into());
+        prepared.finish()
     }
 
     #[track_caller]
     pub(crate) fn motion(&self, actor: ActorId) -> MotionClock {
-        self.models()
-            .and_then(|models| models.main_motion_observation(actor))
+        self.models
+            .main_motion_observation(actor)
             .unwrap_or_else(|| panic!("no motion for actor {actor:?}"))
     }
 
@@ -209,11 +220,20 @@ impl Battle {
         &mut self,
         bodies: impl IntoIterator<Item = (ActorId, impl Into<Arc<ModelDefinition>>)>,
     ) -> Result<()> {
+        self.show_models_with(bodies, Diagnostics::new(true))
+    }
+
+    /// Supply the host's diagnostics for scenarios that exercise fallback behavior.
+    pub(crate) fn show_models_with(
+        &mut self,
+        bodies: impl IntoIterator<Item = (ActorId, impl Into<Arc<ModelDefinition>>)>,
+        diagnostics: Diagnostics,
+    ) -> Result<()> {
         let mut definitions = vec![None; self.actors().len()];
         for (actor, body) in bodies {
             definitions[actor.index()] = Some(body.into());
         }
-        self.set_models(models(self.actors(), definitions)?);
+        self.set_models(Models::new(self.actors(), definitions, diagnostics)?);
         Ok(())
     }
 
@@ -263,7 +283,7 @@ impl Model {
     fn assert_chains(&self, control: &Model) {
         assert_eq!(self.secondary.len(), control.secondary.len());
         for (chain, expected) in self.secondary.iter().zip(&control.secondary) {
-            assert_eq!(chain.positions(), expected.positions());
+            assert_eq!(chain.positions, expected.positions);
         }
     }
 
@@ -339,7 +359,6 @@ fn single_model(actor: &Actor, definition: Arc<ModelDefinition>) -> Result<Model
         std::slice::from_ref(actor),
         vec![Some(definition)],
         Default::default(),
-        Default::default(),
     )
 }
 
@@ -350,10 +369,7 @@ pub(crate) fn linear_track(bone: u16, duration: f32, values: [[f32; 3]; 2]) -> T
         [0., duration / FRAME_HZ],
         values,
     ));
-    Track {
-        bone,
-        nodes: vec![Arc::new(node)],
-    }
+    Track::single(bone, node)
 }
 
 fn definition() -> ModelDefinition {
@@ -559,15 +575,14 @@ fn entry_pose_and_attachments_begin_at_final_placement_and_pause_without_drift()
     actor.heading = 90.;
     actor.body.scale = 2.;
     let enemy = crate::tests::actor(Side::Enemy).at([200., 0., 100.]);
-    let prepared =
-        prepare_actors([actor, enemy], 1).with_entry_choices(&[crate::TargetPolicy::Nearest; 2])?;
+    let prepared = prepare_actors([actor, enemy], 1).with_entry_choices()?;
     let actor = &prepared.actors[0];
     let mut model = definition.bind_actor(actor)?;
     let initial = model.shown.clone();
     let weapon = model.weapon_frames()[0].clone();
     assert_eq!(initial.world, world(actor));
     let chain = &model.secondary[0];
-    assert!(chain.positions().iter().all(|p| p.is_finite()));
+    assert!(chain.positions.iter().all(|p| p.is_finite()));
     assert_eq!(model.draw(actor, false)?, &initial);
     assert_eq!(model.weapon_frames()[0], weapon);
     for _ in 0..3 {
@@ -575,7 +590,7 @@ fn entry_pose_and_attachments_begin_at_final_placement_and_pause_without_drift()
         let mut coordinates = model.shown.bones.iter().flatten().flatten();
         assert!(coordinates.all(|value| value.is_finite()));
         let origin = glam::Vec3::from_array(actor.position);
-        let joints = model.secondary[0].positions();
+        let joints = &model.secondary[0].positions;
         assert!(joints.iter().all(|joint| joint.distance(origin) < 50.));
     }
     // Two poses drawn at the same place give the carried chain the same motion,
@@ -662,14 +677,14 @@ fn secondary_motion_keeps_history_and_leaves_terminal_guides_at_the_sampled_pose
     assert_eq!(position(&animated, 2), position(&sampled, 2));
 
     let mut resumed = animated.clone();
-    let positions = animated.secondary[0].positions().to_vec();
-    let velocity = animated.secondary[0].velocity().to_vec();
+    let positions = animated.secondary[0].positions.clone();
+    let velocity = animated.secondary[0].velocity.clone();
     let anchors = [0, 1, 2].map(|bone| position(&animated, bone));
     subject.position[0] += 10.;
     for _ in 0..60 {
         animated.step(&subject, false)?;
-        assert_eq!(animated.secondary[0].positions(), positions);
-        assert_eq!(animated.secondary[0].velocity(), velocity);
+        assert_eq!(animated.secondary[0].positions, positions);
+        assert_eq!(animated.secondary[0].velocity, velocity);
         // Driven joints retain world positions, while the undriven terminal
         // guide follows the recomposed actor transform.
         assert!((position(&animated, 1)[0] - anchors[1][0]).abs() < 0.00001);
@@ -715,8 +730,8 @@ fn secondary_chains_follow_the_sampled_clip_through_pose_changes() -> Result<()>
     selected.play(selected_clip, pose(0., 0., 0))?;
     selected.step(&actor, true)?;
     assert_eq!(
-        selected.secondary[0].positions(),
-        selected.secondary[1].positions()
+        selected.secondary[0].positions,
+        selected.secondary[1].positions
     );
 
     let mut control = selected.clone();
@@ -727,8 +742,8 @@ fn secondary_chains_follow_the_sampled_clip_through_pose_changes() -> Result<()>
     control.step(&actor, true)?;
     selected.assert_chains(&control);
     assert_ne!(
-        selected.secondary[0].positions(),
-        selected.secondary[1].positions()
+        selected.secondary[0].positions,
+        selected.secondary[1].positions
     );
 
     // A selected chain takes the authored target on the first positive
@@ -829,11 +844,12 @@ fn sole_contacts_raise_only_the_drawing_and_leave_airborne_poses_alone() -> Resu
 fn detached_flash_uses_the_pose_sampled_on_its_emission_tick() -> Result<()> {
     use crate::Cue;
     let mut model = secondary_definition();
+    let hand = model.skeleton.bones[1].clone();
     model.initial.rate = 1.;
     // Give the animated foot its own track while the hand follows secondary motion.
-    model.skeleton.bones.push(Bone {
+    model.skeleton.bones_mut().push(Bone {
         name: "foot".into(),
-        ..model.skeleton.bones[1].clone()
+        ..hand
     });
     model.sole_points = Some(Arc::from([(3, [0., 0., -8.])]));
     model.clip_mut(0).tracks[0] = linear_track(3, 10., [[2., 0., 3.], [12., 0., 13.]]);
@@ -866,8 +882,8 @@ fn detached_flash_uses_the_pose_sampled_on_its_emission_tick() -> Result<()> {
         (2, flash),
         (2, immediate),
     ];
+    prepared.resources.actor_setup[0].model = Some(model.into());
     let mut battle = prepared.finish()?;
-    battle.show_owner(model)?;
     for input in [Start(0, 0, 1), Tick, Tick, Tick, Tick] {
         let frame = battle.model_step(input, false)?;
         for pair in frame.cues.windows(2) {
@@ -933,10 +949,10 @@ fn carried_body_inherits_host_sole_correction_until_release() -> Result<()> {
                 pair[1].sole_points.is_none();
             );
         }
-        let models = battle.models.as_mut().unwrap();
+        let models = &mut battle.models;
         assert_eq!(models.body_placements()[1].unwrap()[3][1], 28.);
         models.release_hosted_body(nested.actor, nested.released_hurt)?;
-        battle.prepared.hosted_participants.remove(0);
+        battle.hosted_participants.remove(0);
         battle.advance_models(&mut frame, BattleClock::Held, false)?;
         observe!(frame.models[2].grounded_host => None, frame.models[2].world[3][1] => child_lift);
     }
@@ -1021,7 +1037,10 @@ fn affine_root_policy_preserves_translation_observation_and_shear() -> Result<()
         node([10., 20., 30.], first, scale),
         node([0.; 3], last, [1.; 3]),
     ];
-    definition.clip_mut(0).tracks[0] = Track { bone: 0, nodes };
+    definition.clip_mut(0).tracks[0] = Track {
+        bone: 0,
+        nodes: nodes.into(),
+    };
     definition.suppress_root_translation = [false, true, false];
     let subject = actor();
     let model = definition.bind_actor(&subject)?;
@@ -1139,7 +1158,7 @@ fn check_airborne_reactions(actor: &Actor, definition: &ModelDefinition) -> Resu
         let mut definition = definition.clone();
         definition.reactions.falling_blend = falling_blend;
         let mut battle = Battle::with_body(owner, definition)?;
-        battle.begin_hurt(ActorId(0), 100, &mut Vec::new());
+        battle.begin_hurt(ActorId(0), 100);
         battle.actors[0].reaction.recoil.kind = kind;
         battle.actors[0].movement.vertical = vertical;
         battle.actors[0].movement.gravity = 0.;
@@ -1185,7 +1204,7 @@ fn check_airborne_reactions(actor: &Actor, definition: &ModelDefinition) -> Resu
         battle.actors[0].reaction.recoil.pending = [6., 0.];
         battle.actors[0].reaction.direction = [1., 0., 0.];
         let start_x = battle.actors[0].position[0];
-        let model = battle.models.as_mut().unwrap().subject_mut();
+        let model = battle.models.subject_mut();
         let motion = binding(41);
         let start = if finished { 10. } else { 0. };
         model.play(motion, pose(start, 0.5, 0))?;
@@ -1283,7 +1302,7 @@ fn reaction_poses_follow_native_state_and_keep_active_clocks() -> Result<()> {
 }
 
 fn check_common_poses(mut body: ModelDefinition, actor: Actor) -> Result<()> {
-    body.attach_body(60, false)?;
+    body.attach_body(0, 60, false)?;
     let (mut models, base) = model_scene([actor], body)?;
     for (pose, clip) in [
         (CommonPose::Jump, 44),
@@ -1341,7 +1360,7 @@ fn sparse_clips_retain_omitted_channels_and_restore_untracked_secondary_targets(
     // The hand and cloth guide start at the same authored offset.
     let mut guide = definition.skeleton.bones[1].clone();
     guide.name = "cloth guide".into();
-    definition.skeleton.bones.push(guide);
+    definition.skeleton.bones_mut().push(guide);
     definition
         .secondary_motion
         .push(secondary_chain([0, 2], 1., 0.7));
@@ -1453,7 +1472,7 @@ fn selected_clip_holds_its_start_frame_through_blending() -> Result<()> {
 }
 
 fn with_linked_body(mut body: ModelDefinition) -> Result<Arc<ModelDefinition>> {
-    body.attach_body(0, true)?;
+    body.attach_body(0, 0, true)?;
     Ok(Arc::new(body))
 }
 
@@ -1506,16 +1525,16 @@ fn linked_body_follows_late_replacements_and_extra_action_visits() -> Result<()>
         // Each ordinary visit advances texture time once. A request between the
         // two contact passes must use the geometry visit's outgoing sample.
         let initial_tick = models.subject().shown.texture_tick;
-        for (start, finish, early, late, expected, ticks) in [
-            (PoseOnly, FinishPose, Some(8.), None, 2., 1),
-            (PoseOnly, FinishPose, None, Some(1.), 3.6, 2),
-            (ActionPose, ActionFinish, None, None, action_pose, 2),
-            (PoseOnly, FinishPose, None, None, next_pose, 3),
+        for (extra, early, late, expected, ticks) in [
+            (false, Some(8.), None, 2., 1),
+            (false, None, Some(1.), 3.6, 2),
+            (true, None, None, action_pose, 2),
+            (false, None, None, next_pose, 3),
         ] {
-            if start == PoseOnly {
+            if !extra {
                 frame.update += 1;
             }
-            for (phase, request) in [(start, early), (finish, late)] {
+            for (phase, request) in [(PoseOnly, early), (FinishPose, late)] {
                 frame.model_requests.extend(request.map(play));
                 models.advance_phase(&mut frame, BattleClock::Running, false, phase, &[], None)?;
             }
@@ -1596,7 +1615,7 @@ resonance_content::scenarios! {
         let mut models = single_model(&actor, body)?;
         let ordinary = models.subject().weapon_frames();
         models.begin_unison_weapons();
-        models.override_weapons(ActorId(0), &[Arc::new(temporary)])?;
+        models.override_action_weapons(ActorId(0), crate::ActionId(2), &[Arc::new(temporary)])?;
         let model = models.subject_mut();
         model.play(attack_clip, pose(8., 0., 1))?;
         model.step(&actor, true)?;
@@ -1891,10 +1910,10 @@ resonance_content::scenarios! {
         let layers = [10, 4, 0, 0];
         let mut prepared = prepare_actors([subject], 1);
         prepared.resources.actor_setup[0].knockout_expression = Some(layers);
+        prepared.resources.actor_setup[0].model = Some(body.into());
         let mut battle = prepared.finish()?;
-        battle.show_owner(body)?;
         // Sample the active face while its blink would otherwise cover the eyes.
-        battle.models.as_mut().unwrap().subject_mut().blink_ticks = BLINK_PERIOD_TICKS - 1;
+        battle.models.subject_mut().blink_ticks = BLINK_PERIOD_TICKS - 1;
         let actor = ActorId(0);
         let face = |battle: &mut crate::Battle| -> Result<_> {
             let mut frame = battle.publish(Vec::new());
@@ -1902,16 +1921,16 @@ resonance_content::scenarios! {
             Ok(frame.models[0].texture_layers)
         };
         assert_eq!(face(&mut battle)?, [15, 0, 0, 0]);
-        crate::tests::revive(&mut battle, actor, 50, &mut Vec::new())?;
+        crate::tests::revive(&mut battle, actor, 50)?;
         battle
             .model_requests
             .push(ModelRequest::ActiveExpression { actor });
         assert_eq!(face(&mut battle)?, [15, 6, 0, 0]);
 
         battle.actors[0].hp = 0;
-        battle.enter_death(actor, &mut Vec::new());
+        battle.enter_death(actor);
         assert_eq!(face(&mut battle)?, layers);
-        crate::tests::revive(&mut battle, actor, 50, &mut Vec::new())?;
+        crate::tests::revive(&mut battle, actor, 50)?;
         assert_eq!(battle.activity(actor), GettingUp);
         assert_eq!(face(&mut battle)?, layers);
 
@@ -1944,16 +1963,16 @@ resonance_content::scenarios! {
 fn melee_groups_select_each_carried_weapon_without_combining_their_blades() -> Result<()> {
     use resonance_content::battle_action::ContactAttachments::Groups;
     let mut model = definition();
-    model.skeleton.bones[1].name = "at03_hand".into();
+    model.skeleton.bones_mut()[1].name = "at03_hand".into();
     for slot in 0..2 {
         let mut skeleton = model.skeleton.clone();
-        for bone in &mut skeleton.bones {
+        for bone in skeleton.bones_mut() {
             bone.name = "at00_blade".into();
         }
         if slot == 1 {
             let mut tip = skeleton.bones[1].clone();
             tip.name = "at20_tip".into();
-            skeleton.bones.push(tip);
+            skeleton.bones_mut().push(tip);
         }
         let mut layer = model.rigid_layer(slot);
         layer.skeleton = skeleton;
@@ -2012,8 +2031,8 @@ fn opening(
     attack.opening = Some(pose);
     attack.recovery = recovery;
     attack.events = vec![(1, event)];
+    prepared.resources.actor_setup[0].model = Some(body.into());
     let mut battle = prepared.finish()?;
-    battle.show_owner(body)?;
     let first = battle.play(Start(0, 0, 1))?;
     Ok((battle, first))
 }
@@ -2021,7 +2040,7 @@ fn opening(
 #[test]
 fn melee_uses_this_updates_pose_and_drawing_does_not_advance_it_twice() -> Result<()> {
     let mut definition = definition();
-    definition.skeleton.bones[1].name = "at00_hand".into();
+    definition.skeleton.bones_mut()[1].name = "at00_hand".into();
     use resonance_content::battle_action::ContactAttachments::{BodyBone, Groups};
     let anchors = definition.contact_anchors(&Groups(vec![0, 0]))?;
     let direct = definition.contact_anchors(&BodyBone(1))?;
@@ -2035,8 +2054,7 @@ fn melee_uses_this_updates_pose_and_drawing_does_not_advance_it_twice() -> Resul
     let hp = target.hp;
     let mut pose = attack_pose(7, 1, 1., 0);
     pose.end = Some(5.);
-    let mut hit = crate::tests::hit();
-    hit.power = crate::Power::Fixed(1);
+    let hit = crate::tests::fixed_hit(1);
     let event = swing(anchors, 3, 0.1, 0.1, hit);
     let (mut battle, _) = opening(definition, target, pose, 1, event)?;
     assert_eq!(battle.actors()[1].hp, hp);
@@ -2076,7 +2094,7 @@ fn bone_projectile_uses_current_pose_and_moves_on_its_authored_update() -> Resul
         ..Default::default()
     });
     let target = crate::tests::actor(Side::Enemy).at([1000., 0., 0.]);
-    let event = AttackEvent::Projectile(projectile);
+    let event = AttackEvent::projectile(projectile);
     let (mut battle, first) = opening(definition(), target, attack_pose(7, 1, 0.5, 0), 0, event)?;
     assert!(first.projectiles.is_empty());
     let mut frame = battle.idle()?;
@@ -2217,7 +2235,7 @@ fn reception_markers_follow_current_placement_for_both_sides() -> Result<()> {
     definition.add_bone("dm8_upper", 0, [0.; 3]);
     definition.reception_spheres = Some(vec![sphere(1, 20.), sphere(2, 160.)]);
     battle.show_owner(definition)?;
-    let model = battle.models.as_mut().unwrap().subject_mut();
+    let model = battle.models.subject_mut();
     let markers = [[-1000.; 3], [-10., 10., -4.], [30., 110., 8.]];
     model.shown.bones = Arc::new(pose::Palette::independent(markers.map(translated).to_vec()));
     let points = |b: &Battle, placement| {
@@ -2234,21 +2252,21 @@ fn reception_markers_follow_current_placement_for_both_sides() -> Result<()> {
             [([80., 12., -50.], 10.), ([160., 36., -250.], 80.)]
         );
     }
-    let placement = battle.models.as_ref().unwrap().body_placements()[0];
+    let placement = battle.models.body_placements()[0];
     battle.actors[0].position[0] += 7.;
     assert_eq!(points(&battle, None)[0].0, [87., 12., -50.]);
     // Ordinary contacts retain placement while using the completed pose.
-    let model = battle.models.as_mut().unwrap().subject_mut();
+    let model = battle.models.subject_mut();
     Arc::make_mut(&mut model.shown.bones).global[1][3][0] += 4.;
     for side in [Side::Party, Side::Enemy] {
         battle.actors[0].side = side;
         assert_eq!(points(&battle, placement)[0].0, [88., 12., -50.]);
     }
 
-    let model = battle.models.as_mut().unwrap().subject_mut();
+    let model = battle.models.subject_mut();
     Arc::make_mut(&mut model.definition).reception_spheres = Some(vec![]);
     assert!(points(&battle, None).is_empty());
-    battle.models = None;
+    battle.models = Models::default();
     assert_eq!(points(&battle, None)[0].1, 42.);
     battle.actors[0].body.collider = None;
     assert!(points(&battle, None).is_empty());

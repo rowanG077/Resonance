@@ -46,10 +46,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<BTreeMap<u8, SceneAction>> {
     let streams = Streams::read(bytes, false)?;
     let mut actions = BTreeMap::new();
     for (index, row) in streams.variants.iter().enumerate() {
-        ensure!(
-            word(row, 12)? == 0,
-            "participant hit-rule base is not prepared"
-        );
+        (word(row, 12)? == 0).require("participant hit-rule base is not prepared")?;
         if half(row, 0)? != 0 {
             let action = match variant(row, &streams) {
                 Ok(attack) => SceneAction::Prepared(Box::new(attack)),
@@ -60,7 +57,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<BTreeMap<u8, SceneAction>> {
             actions.insert(index as u8, action);
         }
     }
-    ensure!(!actions.is_empty(), "combination has no actions");
+    (!actions.is_empty()).require("combination has no actions")?;
     Ok(actions)
 }
 

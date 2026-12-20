@@ -1,5 +1,5 @@
 //! Thin CPAL output. Stream callbacks only consume the playback ring.
-use super::{Callback, Clock, Output};
+use super::{Callback, Clock, Output, output::MIN_DEVICE_RATE};
 use anyhow::{Context, Result, ensure};
 use cpal::{
     FromSample, SampleFormat, SizedSample,
@@ -61,7 +61,7 @@ impl Device {
         let mut config = supported.config();
         config.buffer_size = requested.map_or(cpal::BufferSize::Default, cpal::BufferSize::Fixed);
         ensure!(
-            config.channels > 0 && (8000..=192000).contains(&config.sample_rate),
+            config.channels > 0 && (MIN_DEVICE_RATE..=192000).contains(&config.sample_rate),
             "unsupported device configuration"
         );
         let description = Configuration {

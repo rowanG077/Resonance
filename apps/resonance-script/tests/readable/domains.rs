@@ -1,5 +1,7 @@
 use crate::*;
 
+const PROGRAMS: &str = include_str!("domains.tsv");
+
 // Fixed cases use tab-separated columns to keep script inputs and the two
 // independent observations together. The complete script appears on failure.
 fn cases(table: &str) -> impl Iterator<Item = (&str, &str, &str)> {
@@ -13,38 +15,14 @@ fn cases(table: &str) -> impl Iterator<Item = (&str, &str, &str)> {
 
 #[test]
 fn formation_slot_encodings_and_conditional_native_results_keep_their_domains() {
-    render_plain(
-        "if ((native::find_party_member((-65536 | 1)) == 2)) { result = 1; }
-        if ((native::get_title(2, 0) == 257)) { result = 1; }
-        if ((native::field_system(13, 0) == 9)) { result = 1; }
-        if ((native::field_system(14, 1) == 7)) { result = 1; }
-        result = native::field_system(17, 5);
-        result = native::field_system(17, 0);
-        result = native::field_system(14, 10);",
-    )
-    .shows(&[
-        "encoded(scenario::FormationSlotSelector::Slot1, -65536 | 1)",
-        "characters::CharacterId::Colette",
-        "characters::TitleId::ColetteFledglingChosen",
-        "characters::CharacterId::Kratos",
-        "argument: characters::CharacterId::Lloyd",
-        "characters::CharacterId::Presea",
-        "argument: characters::CharacterId::Sheena",
-        "argument: 10",
-    ])
-    .omits(&["CharacterId::Reserved0", "CharacterId::Noishe"]);
+    projections(PROGRAMS, "formation_slots", 7)
+        .render(Unspecified)
+        .omits(&["CharacterId::Reserved0", "CharacterId::Noishe"]);
 }
 
 #[test]
 fn ring_modes_colors_and_query_results_use_distinct_operand_domains() {
-    let (_, result) = projections! {
-        Unspecified, "result = native::configure_sorcerers_ring({});",
-        "if ((native::configure_sorcerers_ring(-1, 0) == 14)) { result = 1; }";
-        "13, 2" => "RingLightningColor::Red";
-        "18, 2" => "RingCallColor::Blue";
-        "19, 1" => "RingBubblePhase::Float";
-    };
-    result.prefixed("SorcerersRingMode::", &["Lightning", "Query", "Ice"]);
+    projections(PROGRAMS, "ring_modes", 4).render(Unspecified);
 }
 
 #[test]
@@ -90,27 +68,7 @@ fn global_stage_audits_distinguish_literals_from_deltas_counters_and_narrow_memo
 
 #[test]
 fn book_linkite_and_luin_stages_keep_equal_values_in_their_own_quest_words() {
-    let result = render_plain("result = (globals[story::GlobalId::BookOfRegeneration] = 40000);
-        result = (globals[story::GlobalId::LinkiteTree] = 40000);
-        result = (globals[story::GlobalId::LuinRebuilding] = 40000);
-        if ((globals[story::GlobalId::BookOfRegeneration] < 50001)) { result = 0; }
-        if (((9000 + 1000) == globals[story::GlobalId::BookOfRegeneration])) { result = 0; }
-        result = (globals[story::GlobalId::LinkiteTree] = s32(30000));
-        result = (globals[story::GlobalId::LinkiteTree] = 1500);
-        result = (globals[story::GlobalId::LinkiteTree] = (globals[story::GlobalId::LinkiteTree] + 30000));
-        result = (globals[story::GlobalId::BookOfRegeneration] += 1000);
-        result = (globals[story::GlobalId::LuinDonationProgress] = 40000);").shows(&[
-            "BookOfRegeneration] = story::BookOfRegenerationStage::ThodaStatueRetrievalPhase",
-            "LinkiteTree] = story::LinkiteTreeStage::LinkiteOcarinaReceived",
-            "LuinRebuilding] = story::LuinRebuildingStage::WorldModelRestoredBoundary",
-            "story::BookOfRegenerationStage::ConsultationSynopsisUpperBound",
-            "encoded(story::BookOfRegenerationStage::HakonesiaImposterPursuitAgreed, 9000 + 1000)",
-            "LinkiteTree] = s32(story::LinkiteTreeStage::FluteConstructionPlanAgreed)",
-            "LinkiteTree] = 1500",
-            "LinkiteTree] = globals[story::GlobalId::LinkiteTree] + 30000",
-            "BookOfRegeneration] += 1000",
-            "LuinDonationProgress] = 40000",
-        ]);
+    let result = projections(PROGRAMS, "quest_words", 10).render(Unspecified);
     for (address, domain) in [
         ("0xe4", "story::BookOfRegenerationStage"),
         ("0x130", "story::LinkiteTreeStage"),
@@ -200,21 +158,10 @@ fn actor_audio_in_battle_keeps_ignored_arguments_numeric_without_requiring_domai
 
 #[test]
 fn equipped_title_character_index_does_not_acquire_the_controlled_actor_alias() {
-    let bytes = compile_body(
-        "result = native::set_equipped_title(999999, -1);
-        result = native::set_equipped_title(2, 257);
-        if (native::set_equipped_title(2, -1) == 257) { result = 1; }
-        result = native::get_actor_property(999999, 10);",
-    );
+    let program = projections(PROGRAMS, "equipped_titles", 4);
     for context in [Field, FieldScene(373), Battle, World, Skit, Unspecified] {
-        let result = render(context, &bytes)
-            .shows(&[
-                "character_id: 999999",
-                "actor_id: scenario::ActorSelector::Controlled",
-                "characters::CharacterId::Colette",
-                "title_id: characters::TitleId::ColetteFledglingChosen",
-                "== characters::TitleId::ColetteFledglingChosen",
-            ])
+        let result = program
+            .render(context)
             .omits(&["character_id: scenario::ActorSelector::Controlled"]);
         let index = result
             .ids()
@@ -236,7 +183,7 @@ fn equipped_title_character_index_does_not_acquire_the_controlled_actor_alias() 
         "pub enum CharacterId {",
         "pub enum CharacterId { ExplicitRecordIndex = 999999,",
     );
-    render_with(Unspecified, &bytes, &modules.definitions())
+    render_with(Unspecified, &program.bytes, &modules.definitions())
         .shows(&["character_id: characters::CharacterId::ExplicitRecordIndex"]);
 }
 
@@ -438,37 +385,9 @@ fn emitter_recipes_name_only_the_constructor_selector_and_follow_supplied_defini
 
 #[test]
 fn trigger_geometry_arguments_keep_record_keys_and_coordinates_numeric() {
-    let bytes = compile_body(
-        "native::create_automatic_line_trigger(491, u16(491), s32(73), s16(-1), (360 + 3), 13, 90, u16(850));
-        native::create_touch_line_trigger(999999, 491, 73, 13, 363, 90, 0, -1);
-        native::create_confirmed_line_trigger(73, u16(491), s32(850), -1, 1, 2, 3, 4, 5, 6, 200);
-        native::create_triangle_trigger(1, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100);
-        native::remove_automatic_event_triggers(491);
-        native::remove_touch_triggers(999999);
-        native::remove_confirmed_triggers(73);",
-    );
+    let program = projections(PROGRAMS, "trigger_geometry", 7);
     for context in [Field, FieldScene(511), Unspecified] {
-        let result = render(context, &bytes).shows(&[
-            "record_key: 491",
-            "record_key: 999999",
-            "record_key: 73",
-            "record_key: 1",
-            "x0: u16(491)",
-            "y0: s32(73)",
-            "z0: s16(-1)",
-            "x1: 360 + 3",
-            "height: u16(850)",
-            "value_10: u16(491)",
-            "value_12: s32(850)",
-            "value_14: -1",
-            "x2: 70",
-            "y2: 80",
-            "z2: 90",
-            "height: 100",
-            "native::remove_automatic_event_triggers(record_key: 491)",
-            "native::remove_touch_triggers(record_key: 999999)",
-            "native::remove_confirmed_triggers(record_key: 73)",
-        ]);
+        let result = program.render(context);
         assert!(result.identities.is_empty(), "{:?}", result.identities);
     }
 }

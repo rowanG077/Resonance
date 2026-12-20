@@ -1,5 +1,6 @@
 //! Temporary Rheaird playground; deliberately separate from normal new-game state.
 use super::*;
+use resonance_content::Required;
 use resonance_content::overworld::{Mount, Position, TravelState, World};
 use std::{fs, path::Path, sync::Arc};
 
@@ -8,7 +9,7 @@ pub fn prepare_overworld_test_fixture(
     mods: &[std::path::PathBuf],
     output: &Path,
 ) -> Result<()> {
-    ensure!(!output.exists(), "overworld test fixture already exists");
+    (!output.exists()).require("overworld test fixture already exists")?;
     let library = resonance_content::library::Library::open_paths(root, mods)?;
     let mut cache = crate::loading::Cache::default();
     let package = crate::overworld::Selection::default()
@@ -19,7 +20,7 @@ pub fn prepare_overworld_test_fixture(
             resonance_content::diagnostics::Diagnostics::new(true),
         )?
         .world;
-    let mut persistent = crate::new_game::story_progress(&package.menu.session, 1_101_000)?;
+    let mut persistent = crate::new_game::story_progress(&package.menu().session, 1_101_000)?;
     persistent.event_flags.insert(22);
     let party = persistent
         .party
@@ -136,10 +137,10 @@ mod tests {
             ];
             {
                 let package = crate::test_support::capture_world(&i.base)?.world;
-                let data = &package.menu.session;
+                let data = &package.menu().session;
                 let persistent = checkpoint.progress.clone().into_state(data)?;
                 let story = i64::from(persistent.memory.read(0x40, symphonia_script::Width::S32)?);
-                let catalog = package.resources.skits.as_ref().unwrap();
+                let catalog = package.resources().skits.as_ref().unwrap();
                 let later_key = catalog.native_skit(829)?.clone();
                 let later = catalog.definitions.get(&later_key)?.notification.as_ref()
                     .context("later skit notification missing")?;
@@ -177,10 +178,6 @@ pub fn run_overworld_field_probe(
     field_override: Option<u32>,
     output: &Path,
 ) -> Result<()> {
-    let library = resonance_content::library::Library::open(root, &[])?;
-    let field_override = field_override
-        .map(|id| library.native_key::<resonance_content::field::document::Definition>(id))
-        .transpose()?;
     let temporary = tempfile::tempdir()?;
     let checkpoint = temporary.path().join("world.json");
     prepare_overworld_test_fixture(root, &[], &checkpoint)?;
@@ -188,108 +185,94 @@ pub fn run_overworld_field_probe(
     let mut options = app.world_mut().resource_mut::<crate::RunOptions>();
     options.skip_battles = true;
     options.allow_incomplete_scripts = true;
-    use bevy::prelude::World as AppWorld;
     use resonance_content::overworld::landmarks::Landmark;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    enum Stage {
-        Waiting,
-        Entering,
-        Field,
-        Exiting,
-    }
     let started = Instant::now();
-    let output = output.to_owned();
-    let completed = Arc::new(AtomicBool::new(false));
-    let finished = completed.clone();
-    let mut stage = Stage::Waiting;
+    let mut offline = replay::Offline::start(&mut app)?;
+    while !crate::overworld::ready(app.world_mut()) {
+        (started.elapsed().as_secs() < 240).require("world field probe timed out")?;
+        offline.advance(&mut app, None)?;
+    }
+    {
+        let world = app.world_mut();
+        let mut session = world.resource_mut::<new_game::Session>();
+        let scene = &mut session.overworld_mut().context("world missing")?.session;
+        let namespace = scene
+            .events
+            .resources()
+            .namespace()
+            .map_err(anyhow::Error::msg)?;
+        let location = namespace.native_key::<Landmark>(u32::from(landmark))?;
+        let field_override = field_override
+            .map(|id| namespace.native_key(id))
+            .transpose()?;
+        scene
+            .events
+            .enter_landmark(&location, direction)?
+            .require("landmark unavailable")?;
+        if let Some(map) = field_override {
+            for _ in 0..600 {
+                if scene.events.world.field_transition.is_some() {
+                    break;
+                }
+                scene.step(Default::default())?;
+            }
+            let transition = scene
+                .events
+                .world
+                .field_transition
+                .as_mut()
+                .context("landmark did not request a field")?;
+            transition.map = map;
+            transition.position = [0.; 3];
+            transition.heading = 0.;
+            transition.camera = None;
+        }
+    }
+    let mut entered = false;
+    let mut returning = false;
     let mut settled = 0;
     let mut updates = 0u32;
-    let mut step = move |world: &mut AppWorld| -> Result<()> {
+    let mut held = &[][..];
+    loop {
         updates += 1;
-        ensure!(
-            started.elapsed().as_secs() < 240,
-            "world field probe timed out"
-        );
-        ensure!(
-            !world.contains_resource::<new_game::TransitionFailure>(),
-            "field preparation failed"
-        );
-        if matches!(stage, Stage::Waiting) {
-            if !crate::overworld::ready(world) {
-                return Ok(());
-            }
-            let mut session = world.resource_mut::<new_game::Session>();
-            let scene = &mut session.overworld_mut().context("world missing")?.session;
-            let namespace = scene
-                .events
-                .resources()
-                .namespace()
-                .map_err(anyhow::Error::msg)?;
-            let location = namespace.native_key::<Landmark>(u32::from(landmark))?;
-            ensure!(
-                scene.events.enter_landmark(&location, direction)?,
-                "landmark unavailable"
-            );
-            if let Some(map) = &field_override {
-                for _ in 0..600 {
-                    if scene.events.world.field_transition.is_some() {
-                        break;
-                    }
-                    scene.step(Default::default())?;
-                }
-                let transition = scene
-                    .events
-                    .world
-                    .field_transition
-                    .as_mut()
-                    .context("landmark did not request a field")?;
-                transition.map = map.clone();
-                transition.position = [0.; 3];
-                transition.heading = 0.;
-                transition.camera = None;
-            }
-            stage = Stage::Entering;
-            return Ok(());
-        }
+        (started.elapsed().as_secs() < 240).require("world field probe timed out")?;
+        offline.advance(&mut app, None)?;
+        let world = app.world_mut();
+        (!world.contains_resource::<new_game::TransitionFailure>())
+            .require("field preparation failed")?;
         let owner = world.resource::<new_game::Session>();
-        let in_world = owner.overworld().is_some();
-        if !in_world && matches!(stage, Stage::Entering) {
-            stage = Stage::Field;
+        let in_world = !owner.is_field();
+        if in_world && !entered {
+            continue;
         }
+        entered = true;
         let dialogue = !in_world && owner.field().dialogue.values().any(|d| !d.closed);
         let controlled = !in_world && owner.field().player_has_control();
-        let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
-        if dialogue && updates.is_multiple_of(4) {
-            keys.press(KeyCode::Enter);
+        let keys = if dialogue && updates.is_multiple_of(4) {
+            &[replay::Key::Interact][..]
         } else {
-            keys.release(KeyCode::Enter);
-        }
-        if matches!(stage, Stage::Entering) {
-            return Ok(());
-        }
+            &[]
+        };
+        replay::send_input(world, held, keys, None);
+        held = keys;
         if let Some(trigger) = exit_trigger {
             if !in_world {
-                if controlled && crate::field_view::ready(world) && matches!(stage, Stage::Field) {
+                if controlled && !returning {
                     settled += 1;
                     if settled == 30 {
                         let mut session = world.resource_mut::<new_game::Session>();
-                        ensure!(
-                            session.field_mut().events.trigger(trigger, true)?,
-                            "exit trigger missing"
-                        );
-                        stage = Stage::Exiting;
+                        session
+                            .field_mut()
+                            .events
+                            .trigger(trigger, true)?
+                            .require("exit trigger missing")?;
+                        returning = true;
                         settled = 0;
                     }
                 }
-                return Ok(());
+                continue;
             }
-            ensure!(
-                matches!(stage, Stage::Exiting),
-                "field returned before requested exit"
-            );
-        }
-        if in_world && !crate::overworld::ready(world) {
-            return Ok(());
+            returning.require("field returned before requested exit")?;
         }
         let state = match super::scene_checkpoint(world) {
             Ok(state) => serde_json::to_value(state)?,
@@ -310,35 +293,20 @@ pub fn run_overworld_field_probe(
                     if updates.is_multiple_of(300) {
                         info!("Waiting for field control: {error:#}");
                     }
-                    return Ok(());
+                    continue;
                 }
             }
         };
         settled += 1;
         if settled != 30 {
-            return Ok(());
+            continue;
         }
-        fs::write(
-            output.join("field.json"),
-            serde_json::to_vec_pretty(&state)?,
+        replay::screenshot_held(
+            &mut app,
+            output.join("field.png"),
+            &Arc::new(crate::screenshot::Writes::default()),
+            Some(state),
         )?;
-        let target = world.resource::<crate::Framebuffer>().0.clone();
-        let path = output.join("field.png");
-        let completed = finished.clone();
-        world
-            .spawn(bevy::render::view::screenshot::Screenshot(target))
-            .observe(crate::screenshot::Delivery::Exit(completed).to(path));
-        Ok(())
-    };
-    app.add_systems(Update, move |world: &mut AppWorld| {
-        if let Err(error) = step(world) {
-            error!("World field probe failed: {error:#}");
-            world.write_message(AppExit::error());
-        }
-    });
-    ensure!(
-        app.run() == AppExit::Success && completed.load(Ordering::Acquire),
-        "world field probe did not finish"
-    );
-    Ok(())
+        return Ok(());
+    }
 }

@@ -54,3 +54,23 @@ pub fn reject_abi(natives: &[NativeDeclaration], message: &str) {
     let error = compile_main("script field; fn main() {}", natives).unwrap_err();
     assert!(error.message.contains(message), "{natives:?}: {error}");
 }
+
+/// Corrupt just the operand under test after successful source lowering.
+/// There is no runtime interface for publishing a hand-assembled module.
+pub fn patched(program: &Program, edit: impl FnOnce(&mut Vec<crate::Op>)) -> Arc<Program> {
+    let mut module = program.authored().unwrap().clone();
+    edit(&mut module.code);
+    Arc::new(Program::compiled(module))
+}
+
+pub fn bad_arguments(program: &Program, native: NativeDeclaration, words: &[i32]) -> Arc<Program> {
+    use crate::Op::*;
+    patched(program, |code| {
+        *code = words.iter().copied().map(Push).collect();
+        code.extend([
+            ArgumentValues(words.len() as u16),
+            AuthoredNative(native.opcode),
+            ReturnValues(0),
+        ]);
+    })
+}

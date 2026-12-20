@@ -1,20 +1,17 @@
 //! Shared GLB geometry I/O. Domain readers interpret mesh-object custom properties.
+use crate::prelude::*;
 use crate::{
     animation::{from_gltf, to_gltf},
     field::CollisionGroup,
 };
-use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Vec3};
-use resonance_formats::gltf::{align4, bounds, float_attribute, pack_glb};
+use resonance_formats::gltf::Buffer;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 
 pub(crate) fn encode<'a>(
     groups: impl IntoIterator<Item = (&'a CollisionGroup, String, Value)>,
 ) -> Result<Vec<u8>> {
-    let mut binary = Vec::new();
-    let mut views = Vec::<Value>::new();
-    let mut accessors = Vec::<Value>::new();
+    let mut buffer = Buffer::default();
     let mut meshes = Vec::<Value>::new();
     let mut nodes = Vec::<Value>::new();
     for (order, (group, name, mut properties)) in groups.into_iter().enumerate() {
@@ -23,57 +20,40 @@ pub(crate) fn encode<'a>(
         let mut node = json!({"name":name,"extras":properties});
         if !group.triangles.is_empty() {
             let positions: Vec<_> = group.vertices.iter().copied().map(to_gltf).collect();
-            let position = float_attribute(&mut binary, &mut views, &mut accessors, &positions);
-            let (min, max) = bounds(&positions);
-            accessors[position]["min"] = json!(min);
-            accessors[position]["max"] = json!(max);
-            align4(&mut binary);
-            let offset = binary.len();
-            binary.extend(
-                group
-                    .triangles
-                    .as_flattened()
-                    .iter()
-                    .flat_map(|i| i.to_le_bytes()),
-            );
-            let view = views.len();
-            views.push(json!({"buffer":0,"byteOffset":offset,"byteLength":group.triangles.len()*6,"target":34963}));
-            let indices = accessors.len();
-            accessors.push(json!({"bufferView":view,"componentType":5123,"count":group.triangles.len()*3,"type":"SCALAR"}));
             node["mesh"] = json!(meshes.len());
-            meshes.push(json!({"name":name,"primitives":[{"attributes":{"POSITION":position},"indices":indices,"mode":4}]}));
+            meshes.push(buffer.collision(&name, &positions, &group.triangles));
         } else {
-            ensure!(
-                group.vertices.is_empty(),
-                "collision group has vertices but no faces"
-            );
+            group
+                .vertices
+                .is_empty()
+                .require("collision group has vertices but no faces")?;
         }
         nodes.push(node);
     }
     let mut document = json!({"asset":{"version":"2.0"},"scene":0,
         "scenes":[{"nodes":(0..nodes.len()).collect::<Vec<_>>()}],"nodes":nodes});
     if !meshes.is_empty() {
-        document["meshes"] = json!(meshes);
-        document["buffers"] = json!([{"byteLength":binary.len()}]);
-        document["bufferViews"] = json!(views);
-        document["accessors"] = json!(accessors);
+        document["meshes"] = Value::Array(meshes);
     }
-    pack_glb(&document, &binary)
+    buffer.pack(document)
 }
 
 pub(crate) fn decode(bytes: &[u8], property_key: &str) -> Result<Vec<(Value, CollisionGroup)>> {
-    ensure!(bytes.starts_with(b"glTF"), "collision must be a GLB");
-    let glb = gltf::Gltf::from_slice(bytes).context("decode collision GLB")?;
-    requirements! {
-        "unsupported required collision extension" => glb.extensions_required().next().is_none();
-        "collision must be static" => glb.animations().len() == 0, glb.skins().len() == 0;
-        "collision needs an embedded GLB buffer" =>
-            glb.buffers().len() <= 1,
-            glb
-                .buffers()
-                .all(|b| matches!(b.source(), gltf::buffer::Source::Bin));
-    }
-    let binary = glb.blob.as_deref().unwrap_or_default();
+    bytes
+        .starts_with(b"glTF")
+        .require("collision must be a GLB")?;
+    let (glb, blob) = crate::media::gltf_document(bytes).context("decode collision GLB")?;
+    glb.extensions_required()
+        .next()
+        .is_none()
+        .require("unsupported required collision extension")?;
+    (glb.animations().len() == 0 && glb.skins().len() == 0).require("collision must be static")?;
+    (glb.buffers().len() <= 1
+        && glb
+            .buffers()
+            .all(|b| matches!(b.source(), gltf::buffer::Source::Bin)))
+    .require("collision needs an embedded GLB buffer")?;
+    let binary = blob.unwrap_or_default();
     let scene = glb
         .default_scene()
         .or_else(|| glb.scenes().next())
@@ -107,12 +87,13 @@ fn read_node(
     visited: &mut BTreeSet<usize>,
     groups: &mut Vec<(u32, Value, CollisionGroup)>,
 ) -> Result<()> {
-    ensure!(
-        visited.insert(node.index()),
-        "collision node is repeated or cyclic"
-    );
+    visited
+        .insert(node.index())
+        .require("collision node is repeated or cyclic")?;
     let transform = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
-    ensure!(transform.is_finite(), "nonfinite collision transform");
+    transform
+        .is_finite()
+        .require("nonfinite collision transform")?;
     let properties: Option<Value> = node
         .extras()
         .as_ref()
@@ -126,9 +107,8 @@ fn read_node(
         .transpose()?
         .unwrap_or(u32::MAX);
     let mesh = node.mesh();
-    requirements!("collision mesh needs a {property_key} custom property" =>
-        mesh.is_none() || properties.is_some()
-    );
+    (mesh.is_none() || properties.is_some())
+        .require_with(|| format!("collision mesh needs a {property_key} custom property"))?;
     if let Some(properties) = properties {
         let mut group = CollisionGroup {
             surface: 0,
@@ -136,9 +116,8 @@ fn read_node(
             triangles: Vec::new(),
         };
         for primitive in mesh.iter().flat_map(|m| m.primitives()) {
-            requirements!("collision primitives must be triangles" =>
-                primitive.mode() == gltf::mesh::Mode::Triangles
-            );
+            (primitive.mode() == gltf::mesh::Mode::Triangles)
+                .require("collision primitives must be triangles")?;
             let reader = primitive.reader(|b| (b.index() == 0).then_some(binary));
             let positions: Vec<_> = reader
                 .read_positions()
@@ -148,10 +127,10 @@ fn read_node(
                 Some(values) => values.into_u32().collect(),
                 None => (0..u32::try_from(positions.len())?).collect(),
             };
-            ensure!(
-                indices.len().is_multiple_of(3),
-                "incomplete collision triangle"
-            );
+            indices
+                .len()
+                .is_multiple_of(3)
+                .require("incomplete collision triangle")?;
             let base = group.vertices.len();
             let reflected = transform.determinant() < 0.;
             for position in positions.iter().copied() {
@@ -165,10 +144,7 @@ fn read_node(
             for triangle in indices.as_chunks::<3>().0 {
                 let mut face = [0; 3];
                 for (slot, &index) in triangle.iter().enumerate() {
-                    ensure!(
-                        (index as usize) < positions.len(),
-                        "collision index outside mesh"
-                    );
+                    ((index as usize) < positions.len()).require("collision index outside mesh")?;
                     face[slot] = u16::try_from(base + index as usize)
                         .context("collision group exceeds 65536 vertices")?;
                 }

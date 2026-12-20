@@ -7,7 +7,7 @@ pub(crate) struct Resources {
 
 impl Resources {
     pub fn read(source: &Source) -> Result<Self> {
-        native!(image = source.executable.as_ref() =>
+        native!(image = source.image() =>
             image.matches(0x578a6c, &[0x83, 0xff, 13])?, "unknown global bank count");
         let mut entries = BTreeMap::new();
         for index in 0..13u32 {
@@ -15,7 +15,7 @@ impl Resources {
             instruction!(image, at, "unknown global bank registration";
                 [0xba] => extension: u32, [0xb9] => base: u32);
             let extension = image.text(extension)?;
-            ensure!(extension == "TOSBIN", "unknown global bank extension");
+            (extension == "TOSBIN").require("unknown global bank extension")?;
             let name = format!("{}.{extension}", image.text(base)?);
             let package = source.package(&name)?;
             for slot in 0..package.len() {
@@ -33,10 +33,7 @@ impl Resources {
     }
 
     pub fn loaded(&self, resource: u32) -> Result<&str> {
-        let entry = self
-            .entries
-            .get(&resource)
-            .context("script resource exceeds native directory")?;
+        let entry = lookup!(self.entries[&resource] => "script resource exceeds native directory")?;
         entry
             .as_deref()
             .or_else(|| {

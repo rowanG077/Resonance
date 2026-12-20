@@ -4,11 +4,9 @@ use super::{
     field_effects::{Artwork, effect_rotation},
     field_view::State,
 };
+use crate::prelude::*;
 use bevy::{prelude::*, render::RenderApp};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Resource, Clone, Default)]
 pub(crate) struct Ready(Arc<AtomicBool>);

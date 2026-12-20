@@ -1,10 +1,6 @@
-use crate::tests::{
-    actor, attack, prepare_actors,
-    scenario::Step::{Interrupt, Start, Wait},
-    technique,
-};
+use crate::tests::prelude::*;
+use crate::tests::{attack, technique};
 use crate::*;
-use resonance_content::observe;
 
 const BASIC: ActionKey = ActionKey(7);
 const SECOND_BASIC: ActionKey = ActionKey(8);
@@ -13,8 +9,7 @@ const ARCANE: ActionKey = ActionKey(10);
 const SPELL: ActionKey = ActionKey(11);
 
 fn prepared_fixture() -> PreparedBattle {
-    let mut leader = actor(Side::Party);
-    leader.control = Control::Manual;
+    let mut leader = actor(Side::Party).controlled(Control::Manual);
     leader.tp = 20;
     let enemy = actor(Side::Enemy).at([300., 0., 0.]);
     let mut prepared = prepare_actors([leader, enemy], 17);
@@ -64,7 +59,9 @@ fn previews_do_not_spend_or_reserve_a_combo_and_interruption_resets_it() -> anyh
         (crate::ActionKey(0), [0., 30.], [0., 25.]),
     ] {
         for _ in 0..2 {
-            let candidate = battle.action_candidate(ActorId(0), action, range).unwrap();
+            let candidate = battle
+                .approach_candidate(ActorId(0), action, range, false, None)
+                .unwrap();
             assert_eq!(candidate.range, expected);
         }
     }
@@ -73,11 +70,11 @@ fn previews_do_not_spend_or_reserve_a_combo_and_interruption_resets_it() -> anyh
     let started = frame.actions[0].0;
     assert_eq!(battle.actors[0].tp, 18);
     assert_eq!(
-        battle.action_candidate(ActorId(0), SECOND_BASIC, [0., 120.]),
+        battle.approach_candidate(ActorId(0), SECOND_BASIC, [0., 120.], false, None),
         Err(Rejection::Unavailable)
     );
     battle.play(Interrupt(started))?;
-    let candidate = battle.action_candidate(ActorId(0), BASIC, [0., 120.]);
+    let candidate = battle.approach_candidate(ActorId(0), BASIC, [0., 120.], false, None);
     assert!(candidate.is_ok());
     Ok(())
 }
@@ -99,13 +96,13 @@ fn enemy_scene_blocks_elemental_finishers_on_selection_and_approach() -> anyhow:
         let command = ActorId(0).request(BASIC, ActorId(1));
         let scene = battle.allocate_action_id()?;
         battle.begin_action_scene(scene, ActorId(1), 30);
-        assert_eq!(battle.action_rejection(command)?, None);
+        assert_eq!(battle.admit_command(command, None, false).err(), None);
         battle.actors[0].equipment.base_element = Some(Element::Fire);
         observe!(
-            battle.action_rejection(command)? => Some(Rejection::Busy),
-            battle.action_rejection_inner(command, Some(BASIC), false)? => Some(Rejection::Busy),
+            battle.admit_command(command, None, false).err() => Some(Rejection::Busy),
+            battle.admit_command(command, Some(BASIC), false).err() => Some(Rejection::Busy),
         );
-        battle.end_action_scene(scene);
+        battle.end_action_scene(ActorId(1), scene);
         battle.play(Wait(2))?;
         let frame = battle.step(command.into())?;
         observe!(battle.action_definition(frame.actions[0].0) => Some(SECOND_BASIC));
@@ -130,7 +127,7 @@ fn ground_only_form_finisher_leaves_an_aerial_command_intact() -> anyhow::Result
     battle.actors[0].overlimit = OverLimit::active(100)?;
     assert_eq!(battle.attack_finisher(actor, ARCANE), Some(SECOND_BASIC));
     battle.actors[0].position[1] = 200.;
-    battle.actors[0].equipment.combo_traits.aerial_arte = true;
+    battle.actors[0].equip_ex([Ex::AerialArte]);
     let frame = battle.play(Start(0, ARCANE.0, 1))?;
     assert_eq!(battle.action_definition(frame.actions[0].0), Some(ARCANE));
     assert!(battle.actors[0].overlimit.is_active());
@@ -149,7 +146,7 @@ fn admission_distinguishes_airborne_ineligibility_from_insufficient_tp() -> anyh
         let mut battle = fixture();
         battle.actors[0].position[1] = height;
         battle.actors[0].tp = tp;
-        battle.actors[0].equipment.combo_traits.aerial_arte = skill;
+        battle.actors[0].equipment.ex.set(Ex::AerialArte, skill);
         let frame = battle.play(Start(0, action.0, 1))?;
         let mut rejections = tests::cue_values!(frame.cues, Cue::Rejected {reason, ..} => *reason);
         observe!(

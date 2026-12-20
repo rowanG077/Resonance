@@ -336,7 +336,7 @@ its locals and instance values intact. A painter sees the last published
 snapshot, even if a prediction has already advanced the controller.
 See [typed menu state](../apps/website/modding/src/language-reference.md#menu-state).
 
-The [compiler](../crates/symphonia-script-compiler/src/compile/declarations.rs)
+The [compiler](../crates/symphonia-script/src/compiler/compile/declarations.rs)
 gives each field and array element a module-qualified name so independently
 compiled programs agree on the same value. It rejects writes in painters.
 The [menu runtime](../crates/game/src/menu/script/ui.rs) keeps these values
@@ -685,10 +685,10 @@ a recording without changing the saved chord.
 - Clear only this command with
   `tech::edit(caster, id, tech::Operation::ClearBinding(owner))`.
 
-Save version 32 requires an `arte_bindings` list for each character, doll
-and inactive loadout, even with the standard editor. Saves with only the
-old directional and assist arrays are rejected without conversion. Unison keeps its own
-choice.
+Save version 33 groups each character's artes, bindings, use counts and EX
+skills under `training`. Dolls keep a separate training record that travels
+with the item. Each record and inactive loadout requires an `arte_bindings`
+list, even with the standard editor. Unison keeps its own choice.
 
 ## Regression checks
 

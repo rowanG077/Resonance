@@ -3,7 +3,7 @@
 use crate::cook::{dsp, read};
 pub use crate::sample::Sample;
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -29,26 +29,34 @@ read::records! {
         volume: u8 = 6, pan: u8 = 7, key: u8 = 8, volume_group: u8 = 9,
     }
 
-    #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+    #[derive(Clone, Copy, Debug)]
     pub struct Page {
         object: u16 = 0, priority: u8 = 2, max_voices: u8 = 3,
     }
 
-    #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+    #[derive(Clone, Copy, Debug, Default)]
     pub struct Channel {
         program: u8 = 0, volume: u8 = 1, pan: u8 = 2, reverb: u8 = 3, chorus: u8 = 4,
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-pub struct MusicSetup {
-    pub group: u16,
+/// All tracks in a group share instrument pages. Only the sixteen initial
+/// channel settings vary by arrangement.
+pub struct MusicGroup {
+    pub id: u16,
     pub normal: BTreeMap<u8, Page>,
     pub drums: BTreeMap<u8, Page>,
-    pub channels: [Channel; 16],
+    pub(super) setups: BTreeMap<u16, [Channel; 16]>,
 }
 
-impl MusicSetup {
+impl MusicGroup {
+    pub fn channels(&self, id: u16) -> Result<[Channel; 16]> {
+        self.setups
+            .get(&id)
+            .copied()
+            .with_context(|| format!("music setup {id} is missing in group {}", self.id))
+    }
+
     pub fn page(&self, channel: u8, program: u8) -> Option<Page> {
         if channel == 9 {
             &self.drums
@@ -86,7 +94,7 @@ fn next_sample<'a>(entries: &mut &'a [u8]) -> Result<Option<(u16, &'a [u8])>> {
 
 #[cfg_attr(test, derive(Default))]
 pub struct Bank<'a> {
-    sections: [&'a [u8]; 4],
+    project: &'a [u8],
     sample_banks: Vec<[&'a [u8]; 2]>,
     objects: [BTreeMap<u16, Object<'a>>; 4],
     sounds: BTreeMap<u16, Sound>,
@@ -119,7 +127,7 @@ impl<'a> Bank<'a> {
 
     /// The same bank tables can be embedded separately from their PCM payload.
     pub fn from_sections(sections: [&'a [u8]; 4]) -> Result<Self> {
-        let [project, pool, ..] = sections;
+        let [project, pool, directory, payload] = sections;
         let mut objects: [BTreeMap<u16, Object<'a>>; 4] = Default::default();
         for (kind, table) in objects.iter_mut().enumerate() {
             if pool.is_empty() {
@@ -192,8 +200,8 @@ impl<'a> Bank<'a> {
             at = next as usize;
         }
         Ok(Self {
-            sections,
-            sample_banks: Vec::new(),
+            project,
+            sample_banks: vec![[directory, payload]],
             objects,
             sounds,
             music_groups,
@@ -207,38 +215,12 @@ impl<'a> Bank<'a> {
             .with_context(|| format!("sound {id} is missing"))
     }
 
-    pub fn group(&self) -> Result<u16> {
-        read::u16(self.sections[0], 4)
-    }
-
-    pub fn with_sample_payload(mut self, payload: &'a [u8]) -> Self {
-        self.sections[3] = payload;
-        self
-    }
-
-    pub fn music_setups(&self) -> Result<BTreeMap<u16, BTreeMap<u16, MusicSetup>>> {
-        self.music_groups
-            .keys()
-            .map(|&id| Ok((id, self.setups(id, None)?)))
-            .collect()
-    }
-
     pub fn sound_ids(&self) -> impl Iterator<Item = u16> + '_ {
         self.sounds.keys().copied()
     }
 
     pub fn object_ids(&self, kind: ObjectKind) -> impl Iterator<Item = u16> + '_ {
         self.objects[kind as usize].keys().copied()
-    }
-
-    /// Local source IDs only; inventory does not decode sample payloads.
-    pub fn sample_ids(&self) -> Result<BTreeSet<u16>> {
-        let mut ids = BTreeSet::new();
-        let mut directory = self.sections[2];
-        while let Some((id, _)) = next_sample(&mut directory)? {
-            ensure!(ids.insert(id), "duplicate sample ID");
-        }
-        Ok(ids)
     }
 
     /// Event sound banks can reference envelope tables from the resident common
@@ -292,8 +274,6 @@ impl<'a> Bank<'a> {
     /// Resident common and instrument samples are visible to event macros too.
     /// Keep each directory paired with its own payload and retain local IDs.
     pub fn inherit_samples(&mut self, resident: &Bank<'a>) {
-        self.sample_banks
-            .push([resident.sections[2], resident.sections[3]]);
         self.sample_banks.extend_from_slice(&resident.sample_banks);
     }
 
@@ -327,28 +307,14 @@ impl<'a> Bank<'a> {
         read::slice(self.entry(ObjectKind::Table, id)?.pool, 0, length)
     }
 
-    /// Resolve a music group and setup into program pages and sixteen channel states.
-    pub fn music_setup(&self, group: u16, setup: u16) -> Result<MusicSetup> {
-        self.setups(group, Some(setup))?
-            .remove(&setup)
-            .with_context(|| format!("music setup {setup} is missing in group {group}"))
-    }
-
-    // A group shares its pages. Read them once even when enumerating the
-    // entire directory. A single lookup still stops at the requested setup.
-    fn setups(&self, group: u16, wanted: Option<u16>) -> Result<BTreeMap<u16, MusicSetup>> {
+    pub fn music_group(&self, group: u16) -> Result<MusicGroup> {
         let start = *self
             .music_groups
             .get(&group)
             .with_context(|| format!("music group {group} is missing"))?;
-        let project = self.sections[0];
+        let project = self.project;
         let descriptor = read::slice(project, start, 40)?;
         let mut at = read::u32(descriptor, 36)? as usize;
-        let mut setups = BTreeMap::new();
-        // An empty directory has no setup and need not provide page tables.
-        if wanted.is_none() && read::u16(project, at)? == u16::MAX {
-            return Ok(setups);
-        }
         let pages = |offset| -> Result<_> {
             let mut cursor = read::u32(descriptor, offset)? as usize;
             let mut result = BTreeMap::new();
@@ -366,42 +332,37 @@ impl<'a> Bank<'a> {
                 cursor += 6;
             }
         };
-        let mut setup = MusicSetup {
-            group,
+        let mut music = MusicGroup {
+            id: group,
             normal: pages(28)?,
             drums: pages(32)?,
-            channels: [Channel::default(); 16],
+            setups: BTreeMap::new(),
         };
         loop {
             let id = read::u16(project, at)?;
             if id == u16::MAX {
-                break;
+                return Ok(music);
             }
-            ensure!(!setups.contains_key(&id), "duplicate music setup {id}");
             let record = read::slice(project, at, 84)?;
             at += 84;
-            if wanted.is_some_and(|target| target != id) {
-                continue;
-            }
-            for (channel, bytes) in setup.channels.iter_mut().zip(record[4..].chunks_exact(5)) {
-                ensure!(
-                    bytes.iter().all(|v| *v <= 127),
-                    "invalid music setup control"
-                );
+            let mut channels = [Channel::default(); 16];
+            let controls = &record[4..];
+            ensure!(
+                controls.iter().all(|v| *v <= 127),
+                "invalid music setup control"
+            );
+            for (channel, bytes) in channels.iter_mut().zip(controls.as_chunks::<5>().0) {
                 *channel = Channel::read(bytes)?;
             }
-            setups.insert(id, setup.clone());
-            if wanted.is_some() {
-                break;
-            }
+            ensure!(
+                music.setups.insert(id, channels).is_none(),
+                "duplicate music setup {id}"
+            );
         }
-        Ok(setups)
     }
 
     fn sample_entry(&self, id: u16) -> Result<(&'a [u8], &'a [u8], &'a [u8])> {
-        for [directory, payload] in std::iter::once([self.sections[2], self.sections[3]])
-            .chain(self.sample_banks.iter().copied())
-        {
+        for &[directory, payload] in &self.sample_banks {
             let mut entries = directory;
             while let Some((key, entry)) = next_sample(&mut entries)? {
                 if key == id {
@@ -410,10 +371,6 @@ impl<'a> Bank<'a> {
             }
         }
         anyhow::bail!("sample {id} is missing")
-    }
-
-    pub fn sample_frames(&self, id: u16) -> Result<u32> {
-        Ok(read::u32(self.sample_entry(id)?.2, 16)? & 0x00ff_ffff)
     }
 
     pub fn sample_format(&self, id: u16) -> Result<u8> {
@@ -624,7 +581,7 @@ mod tests {
     }
 
     fn first(a: u32, b: u32) -> Result<Command> {
-        Ok(compile(436, &[(a, b), (0, 0)])?.programs[&436][0])
+        Ok(compile(436, &[(a, b), (0, 0)])?.programs[&436][0].clone())
     }
 
     #[test]
@@ -682,7 +639,7 @@ mod tests {
             0xff,
         ];
         let make = |directory, payload| Bank {
-            sections: [&[], &[], directory, payload],
+            sample_banks: vec![[directory, payload]],
             ..Default::default()
         };
         let mut local = make(&local_directory, &local_payload);
@@ -738,24 +695,31 @@ mod tests {
         }
         project.extend([0, 1, 0, 0]);
         project.extend([31, 127, 64, 25, 0].repeat(16));
+        project.extend([0, 0, 0, 0]);
+        project.extend([12, 0, 64, 0, 0].repeat(16));
         project.extend(u16::MAX.to_be_bytes());
         let bank = Bank::from_sections([&project, &[], &[], &[]])?;
-        let setup = bank.music_setup(0, 1)?;
-        assert_eq!(setup.page(0, 31).unwrap().object, 7);
-        assert_eq!(setup.page(9, 0).unwrap().object, 8);
-        assert!(setup.page(0, 0).is_none());
+        let group = bank.music_group(0)?;
+        assert_eq!(group.page(0, 31).unwrap().object, 7);
+        assert_eq!(group.page(9, 0).unwrap().object, 8);
+        assert!(group.page(0, 0).is_none());
         assert!(
-            setup
-                .channels
+            group
+                .channels(1)?
                 .iter()
                 .all(|c| (c.program, c.volume, c.pan, c.reverb, c.chorus) == (31, 127, 64, 25, 0))
         );
-        assert!(bank.music_setup(0, 2).is_err());
-        assert!(bank.music_setup(1, 1).is_err());
+        assert_eq!(group.channels(0)?[15].program, 12);
+        assert!(group.channels(2).is_err());
+        assert!(bank.music_group(1).is_err());
         drop(bank);
         project[69] = 128;
         let bank = Bank::from_sections([&project, &[], &[], &[]])?;
-        assert!(bank.music_setup(0, 1).is_err());
+        assert!(bank.music_group(0).is_err());
+        project[69] = 127;
+        project[65] = 0;
+        let bank = Bank::from_sections([&project, &[], &[], &[]])?;
+        crate::fixtures::expect_error(bank.music_group(0), "duplicate music setup 0");
         Ok(())
     }
 

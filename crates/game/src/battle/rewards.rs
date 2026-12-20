@@ -1,17 +1,15 @@
 //! Ordinary victory rewards. The session applies these to its candidate party
 //! once, before publishing results; presentation ticks never recalculate them.
 use super::results::ResultNotice;
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_battle::ActorAvailability;
-use resonance_content::requirements;
 use resonance_content::{characters::Key as CharacterKey, items::Key as ItemKey};
 use resonance_content::{
     grade::Benefit,
     monster::{BonusDrop, BonusDrops, Monster},
-    session::{MAX_EXPERIENCE, MAX_GALD, SessionData},
+    session::{MAX_EXPERIENCE, MAX_GALD},
 };
-use resonance_events::{GameplayRandom, party::Party};
-use std::collections::BTreeMap;
+use resonance_events::GameplayRandom;
 
 const GALD_FINDER_PERCENT_RANGE: u32 = 20;
 
@@ -198,7 +196,7 @@ pub fn award(
 
 /// Each extra formation adds 50%; two halves represent an ordinary battle.
 pub(super) fn combined_multiplier_halves(formation_count: usize) -> Result<u32> {
-    ensure!(formation_count > 0, "empty reward encounter");
+    (formation_count > 0).require("empty reward encounter")?;
     u32::try_from(formation_count)?
         .checked_add(1)
         .context("combined reward multiplier overflow")
@@ -294,10 +292,10 @@ impl Rewards {
                 .zip(enemy.drop_chances)
                 .all(|(item, chance)| item.is_none() || chance <= 100)
         };
-        requirements!("invalid victory reward inputs" =>
-            (-8..=8).contains(&level_difference),
-            input.technical_smash_bonus <= 100, input.enemies.iter().copied().all(valid)
-        );
+        ((-8..=8).contains(&level_difference)
+            && input.technical_smash_bonus <= 100
+            && input.enemies.iter().copied().all(valid))
+        .require("invalid victory reward inputs")?;
         let mut reward = Self::default();
         for &enemy in &input.enemies {
             let drops = enemy.drops.iter().enumerate().filter_map(|(slot, item)| {
@@ -346,7 +344,7 @@ impl Rewards {
         } else if modifiers.gald_one_and_a_half {
             gald += gald >> 1;
         }
-        requirements!("Gald reward multiplier overflow" => gald <= u64::from(u32::MAX));
+        (gald <= u64::from(u32::MAX)).require("Gald reward multiplier overflow")?;
         if modifiers.gald_finder
             && gald < u64::from(MAX_GALD)
             && gald * u64::from(GALD_FINDER_PERCENT_RANGE - 1) / 100 != 0
@@ -377,6 +375,7 @@ impl Awarded {
             notices,
         } = self;
         let experience = rewards.experience.saturating_add(rewards.combo_experience);
+        let party = &mut **party;
         // Roll all growth first, then Happiness, then advancement, always in
         // formation order. Skipped and guaranteed effects consume no draws.
         for &(index, bonus) in recipients {
@@ -422,7 +421,6 @@ impl Awarded {
             if member.hp == 0 || member.ailments.petrified {
                 continue;
             }
-            let key = &member.character;
             let extra = |percent: u8| u64::from(rewards.experience) * u64::from(percent) / 100;
             let total = u64::from(member.experience)
                 + u64::from(experience)
@@ -447,7 +445,7 @@ impl Awarded {
                 let gald = roll(rewards.gald, party.gald < MAX_GALD);
                 if experience != 0 {
                     notices.push(ResultNotice::HappinessExperience {
-                        character: key.clone(),
+                        character: member.character.clone(),
                         amount: experience,
                     });
                     member.experience = member
@@ -457,7 +455,7 @@ impl Awarded {
                 }
                 if gald != 0 {
                     notices.push(ResultNotice::HappinessGald {
-                        character: key.clone(),
+                        character: member.character.clone(),
                         amount: gald,
                     });
                     party.add_gald(
@@ -852,17 +850,21 @@ pub(super) mod tests {
     #[test]
     fn drops_record_discoveries_even_at_capacity_and_levels_preserve_vitals() {
         let (mut f, mut party) = fixture();
-        // Future and already learned active techniques need no catalogue row.
+        // Future and already learned active techniques need no battle learning policy.
         let active = f.session.characters.get_mut(&key(1)).unwrap();
-        active.allowed_techniques.extend([key(300), key(301)]);
-        f.session
-            .automatic_levels
-            .extend([(key(300), 3), (key(301), 2)]);
-        party.members[0].techniques.insert(key(301));
+        std::sync::Arc::make_mut(&mut active.allowed_techniques).extend([key(300), key(301)]);
+        party.members[0].training.techniques.insert(key(301));
         // Reserve learning uses session level data without battle learning policy.
         let reserve = f.session.characters.get_mut(&key(5)).unwrap();
-        reserve.allowed_techniques.push(key(302));
-        f.session.automatic_levels.insert(key(302), 2);
+        std::sync::Arc::make_mut(&mut reserve.allowed_techniques).push(key(302));
+        for (id, level) in [(300, 3), (301, 2), (302, 2)] {
+            std::sync::Arc::make_mut(&mut f.session.rules)
+                .techniques
+                .insert(
+                    key(id),
+                    resonance_content::arte::document::Entry::fixture(0, level),
+                );
+        }
         for member in &mut party.members {
             member.hp = 73;
             member.tp = 12;
@@ -909,8 +911,8 @@ pub(super) mod tests {
             [Some(key(2)), Some(key(1)), Some(key(302)), None]
         );
         observe!("learned skill and vitals";
-            !awarded.party.members[0].techniques.contains(&key(300));
-            awarded.party.members[0].techniques.contains(&key(301));
+            !awarded.party.members[0].training.techniques.contains(&key(300));
+            awarded.party.members[0].training.techniques.contains(&key(301));
             (awarded.party.members[0].hp, awarded.party.members[0].tp) => (73, 12);
         );
         let levels: Vec<_> = resonance_content::matching_values!(
@@ -954,10 +956,10 @@ pub(super) mod tests {
     #[test]
     fn happiness_and_maximum_vitals_apply_only_to_eligible_active_members() {
         let (mut f, mut party) = fixture();
-        use resonance_content::menu_data::{ExActivation, ExTendency, ex_effect};
+        use resonance_content::menu_data::{ExActivation, ExEffect, ExTendency};
         // Give every member the same Happiness board. The award still needs
         // to exclude unavailable characters and reserves.
-        let happiness = effect(ex_effect::HAPPINESS);
+        let happiness = effect(ExEffect::Happiness);
         let mut rules = native_session().rules.clone();
         let data = &mut std::sync::Arc::make_mut(&mut rules).ex_skills;
         let row = data.skills.get_mut(&happiness).unwrap();
@@ -973,7 +975,7 @@ pub(super) mod tests {
         party.members[0].base_stats[..2].copy_from_slice(&[9990, 995]);
         unavailable_members_and_reserve(&mut party);
         for member in &mut party.members {
-            member.ex_skills[0] = Some(happiness.clone());
+            member.training.ex_skills[0] = Some(happiness.clone());
         }
         let enemies = [enemy(100, 200)];
         let mut request = RewardInput::new(&enemies);

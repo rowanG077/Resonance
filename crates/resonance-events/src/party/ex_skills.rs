@@ -1,25 +1,22 @@
 use super::*;
-use resonance_content::menu_data::{CharacterExSkills, ExEffect, ExSkill, ExSkillData, ex_effect};
+use resonance_content::Required;
+use resonance_content::menu_data::{CharacterExSkills, ExEffect, ExSet, ExSkill, ExSkillData};
 
-pub(super) fn skill_allowed(choices: &[[ExSkillKey; 4]; 4], level: u8, skill: &ExSkillKey) -> bool {
-    match level {
-        1..=4 => choices[usize::from(level - 1)].contains(skill),
-        5 => choices.iter().flatten().any(|key| key == skill),
-        _ => false,
+impl Training {
+    fn accepts_skill(
+        &self,
+        board: &CharacterExSkills,
+        slot: usize,
+        level: u8,
+        skill: &ExSkillKey,
+    ) -> bool {
+        board.choices(level).contains(skill)
+            && self
+                .ex_skills
+                .iter()
+                .enumerate()
+                .all(|(i, other)| i == slot || other.as_ref() != Some(skill))
     }
-}
-fn accepts_skill(
-    board: &CharacterExSkills,
-    skills: &[Option<ExSkillKey>; 4],
-    slot: usize,
-    level: u8,
-    skill: &ExSkillKey,
-) -> bool {
-    skill_allowed(&board.levels, level, skill)
-        && skills
-            .iter()
-            .enumerate()
-            .all(|(i, other)| i == slot || other.as_ref() != Some(skill))
 }
 
 impl Member {
@@ -35,19 +32,15 @@ impl Member {
     ) -> impl Iterator<Item = &'a ExSkillKey> {
         self.ex_board(data)
             .into_iter()
-            .flat_map(|board| board.equipped_compounds(self.active_skills()))
+            .flat_map(|board| board.equipped_compounds(&self.active_training().ex_skills))
             .map(|(key, _)| key)
     }
 
     pub fn discover_compounds(&mut self, data: &ExSkillData) -> bool {
         let rows: Vec<_> = self.equipped_compounds(data).cloned().collect();
-        let (known, recent) = match &mut self.doll_progress {
-            Some(doll) => (&mut doll.compounds, &mut doll.recent),
-            None => (
-                &mut self.compound_ex_skills,
-                &mut self.recent_compound_ex_skills,
-            ),
-        };
+        let training = self.active_training_mut();
+        let known = &mut training.compound_ex_skills;
+        let recent = &mut training.recent_compound_ex_skills;
         let before = known.len();
         recent.extend(rows.into_iter().filter(|row| known.insert(row.clone())));
         known.len() != before
@@ -55,7 +48,7 @@ impl Member {
 
     pub fn active_compound_ex(&self, data: &ExSkillData) -> Vec<ExSkillKey> {
         self.equipped_compounds(data)
-            .filter(|id| self.known_compounds().contains(*id))
+            .filter(|id| self.active_training().compound_ex_skills.contains(*id))
             .cloned()
             .collect()
     }
@@ -64,7 +57,8 @@ impl Member {
         &'a self,
         data: &'a ExSkillData,
     ) -> impl Iterator<Item = &'a ExSkillKey> {
-        self.active_skills()
+        self.active_training()
+            .ex_skills
             .iter()
             .flatten()
             .chain(self.equipped_compounds(data))
@@ -76,24 +70,48 @@ impl Member {
         self.equipped_ex(data).map(|key| (key, &data.skills[key]))
     }
 
-    /// A keyed projection lets battle effects keep the source of each bonus.
-    pub fn ex_sources(&self) -> impl Iterator<Item = (ExEffect, &ExSkillKey)> {
-        self.rules
-            .iter()
-            .flat_map(|rules| self.equipped_skills(&rules.ex_skills))
-            .flat_map(|(key, skill)| skill.effects.iter().map(move |&effect| (effect, key)))
+    /// Evaluate the current board, including matching recipes before discovery.
+    /// Report sources in slot then recipe order, so the first source can own a notice.
+    pub fn resolve_ex(&self, mut source: impl FnMut(ExEffect, &ExSkillKey)) -> ExSet {
+        let mut active = ExSet::default();
+        let Some(rules) = &self.rules else {
+            return active;
+        };
+        for (key, skill) in self.equipped_skills(&rules.ex_skills) {
+            for &effect in &skill.effects {
+                // G. Breaker checks only the defender's four directly equipped slots.
+                if effect == ExEffect::ChargeGuardBreak
+                    && !self
+                        .active_training()
+                        .ex_skills
+                        .iter()
+                        .flatten()
+                        .any(|slot| slot == key)
+                {
+                    continue;
+                }
+                source(effect, key);
+                active.insert(effect);
+            }
+        }
+        active
+    }
+
+    pub fn active_ex(&self) -> ExSet {
+        self.resolve_ex(|_, _| {})
     }
 
     pub fn has_ex_effect(&self, effect: ExEffect) -> bool {
-        self.ex_sources().any(|(e, _)| e == effect)
+        self.active_ex().has(effect)
     }
 
     pub fn validate_ex(&self, data: &ExSkillData) -> anyhow::Result<()> {
-        use anyhow::{Context, ensure};
-        if self.ex_gems == [0; 4]
-            && self.ex_skills.iter().all(Option::is_none)
-            && self.compound_ex_skills.is_empty()
-            && self.recent_compound_ex_skills.is_empty()
+        use anyhow::Context;
+        let training = &self.training;
+        if training.ex_gems == [0; 4]
+            && training.ex_skills.iter().all(Option::is_none)
+            && training.compound_ex_skills.is_empty()
+            && training.recent_compound_ex_skills.is_empty()
         {
             return Ok(());
         }
@@ -101,41 +119,38 @@ impl Member {
             .characters
             .get(&self.character)
             .context("missing character EX rules")?;
-        for key in self
+        for key in training
             .ex_skills
             .iter()
             .flatten()
-            .chain(&self.compound_ex_skills)
+            .chain(&training.compound_ex_skills)
         {
-            ensure!(
-                data.skills.contains_key(key),
-                "invalid saved EX skills for {}: missing EX skill {key}",
-                self.character
-            );
+            data.skills.contains_key(key).require_with(|| {
+                format!(
+                    "invalid saved EX skills for {}: missing EX skill {key}",
+                    self.character
+                )
+            })?;
         }
         let valid = |i: usize| {
-            let level = self.ex_gems[i];
+            let level = training.ex_gems[i];
             level <= 5
-                && self.ex_skills[i]
+                && training.ex_skills[i]
                     .as_ref()
-                    .is_none_or(|id| accepts_skill(owner, &self.ex_skills, i, level, id))
+                    .is_none_or(|id| training.accepts_skill(owner, i, level, id))
         };
-        ensure!(
-            (0..self.ex_gems.len()).all(valid)
-                && self
-                    .compound_ex_skills
-                    .iter()
-                    .all(|key| owner.compounds.contains_key(key))
-                && self
-                    .recent_compound_ex_skills
-                    .is_subset(&self.compound_ex_skills),
-            "invalid saved EX skills for {}",
-            self.character
-        );
-        Ok(())
+        ((0..training.ex_gems.len()).all(valid)
+            && training
+                .compound_ex_skills
+                .iter()
+                .all(|key| owner.compounds.contains_key(key))
+            && training
+                .recent_compound_ex_skills
+                .is_subset(&training.compound_ex_skills))
+        .require_with(|| format!("invalid saved EX skills for {}", self.character))
     }
 }
-impl Party {
+impl PartyData {
     pub fn has_ex_effect(&self, effect: ExEffect) -> bool {
         self.active_members()
             .any(|member| member.has_ex_effect(effect))
@@ -146,16 +161,19 @@ impl Party {
         random: &mut impl FnMut() -> u32,
     ) -> bool {
         self.active_members()
-            .find(|member| member.has_ex_effect(ex_effect::ENCOUNTER_EVASION))
+            .find(|member| member.has_ex_effect(ExEffect::EncounterEvasion))
             .is_some_and(|member| (random() % 101) * 3 < u32::from(member.stats(data).luck) * 2)
     }
+}
+
+impl Party {
     pub fn step_encounter_modifier(&mut self, tick: u32) {
         let Some(modifier) = &self.encounter_modifier else {
             return;
         };
         if modifier.rate == 1
             && !tick.is_multiple_of(2)
-            && self.has_ex_effect(ex_effect::HOLY_BOTTLE_DURATION)
+            && self.has_ex_effect(ExEffect::HolyBottleDuration)
         {
             return;
         }
@@ -171,19 +189,20 @@ impl Party {
         field: &resonance_content::field::document::Key,
         random: &mut impl FnMut() -> u32,
     ) -> Result<Option<ItemKey>, String> {
-        use resonance_content::menu_data::ex_effect::{FIELD_FORAGING, FIELD_RECOVERY};
+        use resonance_content::menu_data::ExEffect::{FieldForaging, FieldRecovery};
         self.field_steps = (self.field_steps + 1) % 4096;
-        if self.field_steps.is_multiple_of(256) {
-            for member in &mut self.members {
-                if self.formation.contains(&member.character)
-                    && member.has_ex_effect(FIELD_RECOVERY)
+        if self.field_steps.is_multiple_of(256) && self.has_ex_effect(FieldRecovery) {
+            let party = &mut **self;
+            for member in &mut party.members {
+                if party.formation.contains(&member.character)
+                    && member.has_ex_effect(FieldRecovery)
                 {
                     let maximum = member.maximum_vitals()[0];
                     stats::recover(&mut member.hp, maximum, 1);
                 }
             }
         }
-        if !matches!(self.field_steps, 0 | 512) || !self.has_ex_effect(FIELD_FORAGING) {
+        if !matches!(self.field_steps, 0 | 512) || !self.has_ex_effect(FieldForaging) {
             return Ok(None);
         }
         let forage = &data.rules.ex_skills.foraging;
@@ -198,8 +217,11 @@ impl Party {
         let item = &pool[random() as usize % pool.len()];
         Ok(self.change_item(data, item, 1)?.then(|| item.clone()))
     }
+}
+
+impl PartyData {
     pub fn field_movement_multiplier(&self) -> f32 {
-        if self.has_ex_effect(ex_effect::FIELD_MOBILITY) {
+        if self.has_ex_effect(ExEffect::FieldMobility) {
             1.35
         } else {
             1.
@@ -220,7 +242,8 @@ impl Party {
         let rules = &session.rules.ex_skills;
         let target = self.members.get(member).ok_or("unknown party member")?;
         let old = *target
-            .active_gems()
+            .active_training()
+            .ex_gems
             .get(slot)
             .ok_or("unknown EX gem slot")?;
         if target.ex_board(rules).is_none() || !(1..=5).contains(&level) || old == level {
@@ -233,8 +256,9 @@ impl Party {
         self.change_item(session, item, -1)?;
         self.bind_rules(session);
         let target = &mut self.members[member];
-        target.active_gems_mut()[slot] = level;
-        target.active_skills_mut()[slot] = None;
+        let training = target.active_training_mut();
+        training.ex_gems[slot] = level;
+        training.ex_skills[slot] = None;
         target.clamp_vitals();
         Ok(true)
     }
@@ -245,22 +269,19 @@ impl Party {
         slot: usize,
         skill: &ExSkillKey,
     ) -> Result<bool, String> {
-        let target = self.members.get(member).ok_or("unknown party member")?;
-        let level = *target
-            .active_gems()
-            .get(slot)
-            .ok_or("unknown EX skill slot")?;
-        if target.active_skills()[slot].as_ref() == Some(skill) {
+        let target = self.members.get_mut(member).ok_or("unknown party member")?;
+        let training = target.active_training();
+        let level = *training.ex_gems.get(slot).ok_or("unknown EX skill slot")?;
+        if training.ex_skills[slot].as_ref() == Some(skill) {
             return Ok(false);
         }
         let board = target
             .ex_board(&session.rules.ex_skills)
             .ok_or("missing EX skill rules")?;
-        if !accepts_skill(board, target.active_skills(), slot, level, skill) {
+        if !training.accepts_skill(board, slot, level, skill) {
             return Ok(false);
         }
-        let target = &mut self.members[member];
-        target.active_skills_mut()[slot] = Some(skill.clone());
+        target.active_training_mut().ex_skills[slot] = Some(skill.clone());
         target.clamp_vitals();
         Ok(true)
     }
@@ -275,7 +296,7 @@ impl Party {
         skill: Option<ExSkillKey>,
     ) -> Result<bool, String> {
         let target = self.members.get(member).ok_or("unknown party member")?;
-        if slot >= target.ex_gems.len() || level > 5 {
+        if slot >= target.training.ex_gems.len() || level > 5 {
             return Err("invalid EX gem slot or level".into());
         }
         if level != 0 || skill.is_some() {
@@ -286,15 +307,15 @@ impl Party {
                 .get(&target.character)
                 .ok_or("missing character EX rules")?;
             if let Some(key) = &skill
-                && !accepts_skill(owner, &target.ex_skills, slot, level, key)
+                && !target.training.accepts_skill(owner, slot, level, key)
             {
                 return Ok(false);
             }
         }
         self.bind_rules(session);
         let target = &mut self.members[member];
-        target.ex_gems[slot] = level;
-        target.ex_skills[slot] = skill;
+        target.training.ex_gems[slot] = level;
+        target.training.ex_skills[slot] = skill;
         target.clamp_vitals();
         Ok(true)
     }
@@ -308,13 +329,13 @@ mod tests {
     fn exploration_data() -> SessionData {
         let mut data = super::super::tests::data();
         let menu = std::sync::Arc::make_mut(&mut data.rules);
-        use resonance_content::menu_data::ex_effect as ex;
+        use resonance_content::menu_data::ExEffect;
         for (id, effect) in [
-            (8, ex::FIELD_MOBILITY),
-            (18, ex::HOLY_BOTTLE_DURATION),
-            (34, ex::ENCOUNTER_EVASION),
-            (44, ex::FIELD_FORAGING),
-            (53, ex::FIELD_RECOVERY),
+            (8, ExEffect::FieldMobility),
+            (18, ExEffect::HolyBottleDuration),
+            (34, ExEffect::EncounterEvasion),
+            (44, ExEffect::FieldForaging),
+            (53, ExEffect::FieldRecovery),
         ] {
             let mut skill = menu.ex_skills.skills[&key(31)].clone();
             skill.effects = [effect].into();
@@ -344,8 +365,8 @@ mod tests {
 
     fn equip(party: &mut Party, member: usize, skill: u16) {
         let member = &mut party.members[member];
-        member.ex_gems[0] = 5;
-        member.ex_skills[0] = Some(key(skill));
+        member.training.ex_gems[0] = 5;
+        member.training.ex_skills[0] = Some(key(skill));
     }
 
     #[test]
@@ -364,7 +385,7 @@ mod tests {
         assert!(party.encounter_modifier.is_none());
         for (rate, present, equipped) in [(2, true, true), (1, false, true), (1, true, false)] {
             party.formation = if present { vec![key(1)] } else { vec![key(0)] };
-            party.members[1].ex_skills[0] = equipped.then(|| key(18));
+            party.members[1].training.ex_skills[0] = equipped.then(|| key(18));
             party.encounter_modifier = Some(EncounterModifier { rate, remaining: 1 });
             party.step_encounter_modifier(1);
             assert!(party.encounter_modifier.is_none());
@@ -440,7 +461,7 @@ mod tests {
         party.formation = vec![key(1)];
         assert_eq!(party.field_movement_multiplier(), 1.);
         party.formation.push(key(0));
-        party.members[0].ex_skills[0] = None;
+        party.members[0].training.ex_skills[0] = None;
         assert_eq!(party.field_movement_multiplier(), 1.);
     }
 }

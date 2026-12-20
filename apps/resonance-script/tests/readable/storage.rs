@@ -1,5 +1,7 @@
 use crate::*;
 
+const PROGRAMS: &str = include_str!("storage.tsv");
+
 #[test]
 fn globals_stop_at_the_field_local_memory_boundary() {
     assert_eq!(
@@ -110,7 +112,7 @@ fn unused_global_stage_writes_keep_their_original_pc_and_scoped_name() {
     assert!(Program::decode(&bytes).unwrap().instruction(1).is_none());
     let (load, diagnostics) = binary::decode_at(&bytes, 1).unwrap();
     assert!(diagnostics.is_empty() && !load.encoding.is_raw());
-    assert_eq!(load.encoding.mnemonic, "load.s32");
+    assert_eq!(load.encoding.mnemonic(), "load.s32");
     assert_eq!(load.operand, 64);
     let result =
         render(FieldScene(370), &bytes).shows(&["story::Field0370StoryStage::DirkFoundAlive"]);
@@ -126,24 +128,7 @@ fn unused_global_stage_writes_keep_their_original_pc_and_scoped_name() {
 
 #[test]
 fn main_story_reader_bounds_preserve_inclusive_timer_overlap() {
-    let result = render_plain("result = (globals[story::GlobalId::Story] < 20000000);
-        result = (globals[story::GlobalId::Story] <= 20000000);
-        if ((globals[story::GlobalId::Story] >= 20000000) && (globals[story::GlobalId::Story] < 21306000)) { result = 1; }
-        result = (globals[story::GlobalId::Story] >= 21306000);
-        result = (globals[story::GlobalId::Story] < (19999999 + 1));
-        result = (globals[story::GlobalId::Story] <= 12400000);
-        result = (globals[story::GlobalId::ColetteAngelProgress] = 20000000);
-        result = (memory::i32[0x0810] = 21306000);").shows(&[
-            "Story] < story::StoryStage::LightPactEraBoundary",
-            "Story] <= story::StoryStage::LightPactEraBoundary",
-            "Story] >= story::StoryStage::LightPactEraBoundary",
-            "Story] < story::StoryStage::RuneCrestMaterialsSynopsisBoundary",
-            "Story] >= story::StoryStage::RuneCrestMaterialsSynopsisBoundary",
-            "encoded(story::StoryStage::LightPactEraBoundary, 19999999 + 1)",
-            "Story] <= story::StoryStage::FlyingDragonWorldVisibilityUpperBound",
-            "ColetteAngelProgress] = 20000000",
-            "memory::i32[0x0810] = 21306000",
-        ]);
+    let result = projections(PROGRAMS, "story_limits", 8).render(Unspecified);
     for (value, operator) in [
         (20000000, "0x25"),
         (20000000, "0x22"),
@@ -162,38 +147,7 @@ fn main_story_reader_bounds_preserve_inclusive_timer_overlap() {
 
 #[test]
 fn named_global_counters_coordinates_and_indexed_status_keep_scalar_operations() {
-    let (_, result) = projections! {
-        Unspecified, "result = {};", "";
-        "(memory::i32[0x0100] = (memory::i32[0x0100] + 1))" =>
-            "SeveredManaLinkCount] = globals[story::GlobalId::SeveredManaLinkCount] + 1";
-        "(memory::i32[0x0100] == 3)" => "SeveredManaLinkCount] == 3";
-        "(memory::i32[0x0104] = -525)" => "TowerOfManaLightPuzzle0X] = -525";
-        "(memory::i32[0x0108] = 225)" => "TowerOfManaLightPuzzle0Y] = 225";
-        "(memory::i32[0x010C] = memory::i32[0x0104] + 150)" =>
-            "TowerOfManaLightPuzzle1X] = globals[story::GlobalId::TowerOfManaLightPuzzle0X] + 150";
-        "(memory::i32[0x0110] = memory::i32[0x0108])" =>
-            "TowerOfManaLightPuzzle1Y] = globals[story::GlobalId::TowerOfManaLightPuzzle0Y]";
-        "(memory::i32[0x0114] = memory::i32[0x010C])" =>
-            "TowerOfManaLightPuzzle2X] = globals[story::GlobalId::TowerOfManaLightPuzzle1X]";
-        "(memory::i32[0x0118] = memory::i32[0x0110])" =>
-            "TowerOfManaLightPuzzle2Y] = globals[story::GlobalId::TowerOfManaLightPuzzle1Y]";
-        "(memory::i32[0x011C] = memory::i32[0x0114])" =>
-            "TowerOfManaLightPuzzle3X] = globals[story::GlobalId::TowerOfManaLightPuzzle2X]";
-        "(memory::i32[0x0120] = memory::i32[0x0118])" =>
-            "TowerOfManaLightPuzzle3Y] = globals[story::GlobalId::TowerOfManaLightPuzzle2Y]";
-        "(memory::i32[0x0138] |= (1 << memory::i32[0x0828]))" =>
-            "PalmacostaOrienteeringCheckpointMask] |= 1 << memory::i32[0x0828]";
-        "(memory::i32[0x0138] = 0)" => "PalmacostaOrienteeringCheckpointMask] = 0";
-        "((memory::i32[0x0054])[memory::i32[0x0828]] = s32(36000))" =>
-            "globals[story::GlobalId::KatzExpeditionStatusBase][memory::i32[0x0828]] = s32(36000)";
-        "((memory::i32[0x0054])[memory::i32[0x0828]] > 1)" =>
-            "globals[story::GlobalId::KatzExpeditionStatusBase][memory::i32[0x0828]] > 1";
-        "(memory::i16[0x0100] == 3)" => "memory::i16[0x0100] == 3";
-        "(memory::i16[0x0134])++" =>
-            "memory::i16[story::HalfwordOffset::PalmacostaOrienteeringCheckpointCount]++";
-        "(memory::i16[0x0136] = 15)" =>
-            "memory::i16[story::HalfwordOffset::PalmacostaOrienteeringCurrentCheckpoint] = 15";
-    };
+    let result = projections(PROGRAMS, "global_counters", 17).render(Unspecified);
     result.all(|id| {
         !matches!(
             id.native.as_str(),
@@ -204,29 +158,8 @@ fn named_global_counters_coordinates_and_indexed_status_keep_scalar_operations()
 
 #[test]
 fn narrow_address_names_preserve_signed_widths_indices_and_scalar_values() {
-    let (bytes, result) = projections! {
-        Unspecified, "result = {};", "";
-        "(memory::i8[0x0150] = -1)" => "memory::i8[story::ByteOffset::SavedFormation0] = -1";
-        "(memory::i8[0x0154] = s32(300))" =>
-            "memory::i8[story::ByteOffset::SavedFormation4] = s32(300)";
-        "(memory::i8[0x0158] = memory::i8[0x0150])" =>
-            "memory::i8[story::ByteOffset::SavedFieldLeader] = memory::i8[story::ByteOffset::SavedFormation0]";
-        "((memory::i8[0x00A4])[memory::i32[0x0810]] |= 128)" =>
-            "memory::i8[story::ByteOffset::KatzExpeditionResultBase][memory::i32[0x0810]] |= 128";
-        "((memory::i8[0x0180])[memory::i32[0x0810]] = 0)" =>
-            "memory::i8[story::ByteOffset::SecondarySavedFormationBase][memory::i32[0x0810]] = 0";
-        "(memory::i16[0x0134])++" =>
-            "memory::i16[story::HalfwordOffset::PalmacostaOrienteeringCheckpointCount]++";
-        "(memory::i16[0x0136] = 15)" =>
-            "memory::i16[story::HalfwordOffset::PalmacostaOrienteeringCurrentCheckpoint] = 15";
-        "(memory::i16[0x0146] = 8)" => "memory::i16[story::HalfwordOffset::HeimdallCompanionActor] = 8";
-        "(memory::i16[0x0150] = 2)" => "memory::i16[0x0150] = 2";
-        "(memory::i8[0x0134] = 3)" => "memory::i8[0x0134] = 3";
-        "(memory::i32[0x0150] = 4)" => "memory::i32[0x0150] = 4";
-        "(memory::i32[0x0134] = 5)" => "memory::i32[0x0134] = 5";
-        "336" => "result = 336;";
-        "308" => "result = 308;";
-    };
+    let program = projections(PROGRAMS, "narrow_memory", 14);
+    let result = program.render(Unspecified);
     result.all(|id| !id.native.starts_with("memory::"));
 
     let mut modules = ModuleEdits::default();
@@ -235,7 +168,7 @@ fn narrow_address_names_preserve_signed_widths_indices_and_scalar_values() {
         .edit("std::story")
         .push_str("\npub enum ArbitraryAddress { SameByte = 336, SameHalf = 308 }\n");
     let selected = modules.definitions();
-    let raw = render_with(Unspecified, &bytes, &selected)
+    let raw = render_with(Unspecified, &program.bytes, &selected)
         .shows(&["memory::i8[0x0150] = -1", "memory::i16[0x0134]++"]);
     assert!(!raw.source.contains("ByteOffset::") && !raw.source.contains("HalfwordOffset::"));
     assert!(!raw.source.contains("ArbitraryAddress::"));
@@ -280,22 +213,7 @@ fn narrow_offsets_follow_mod_definitions_and_keep_partial_write_snapshot_invalid
 
 #[test]
 fn portrait_input_ids_stay_named_while_returned_handle_comparisons_stay_scalar() {
-    let result = render_body(Battle, "result = (native::load_portrait(851968) == 851968);
-         result = (native::load_portrait(851968) == -131072);
-         result = (memory::i32[0x019C] = native::load_portrait(851968));
-         result = (memory::i32[0x019C] == 851968);
-         result = (memory::i32[0x0308] = s32(0));
-         result = (memory::i32[0x030C] = 1000); result = (memory::i32[0x0310] = 4000);
-         result = native::configure_battle_camera(2, memory::i32[0x0308], memory::i32[0x030C], memory::i32[0x0310], 0, 0, 0);").shows(&[
-            "native::load_portrait(resource_id: skits::PortraitId::LloydNeutral) == 851968",
-            "native::load_portrait(resource_id: skits::PortraitId::LloydNeutral) == -131072",
-            "TestSkitLloydNeutralHandle] = native::load_portrait(resource_id: skits::PortraitId::LloydNeutral)",
-            "TestSkitLloydNeutralHandle] == 851968",
-            "BattleCameraEyeX] = s32(0)",
-            "BattleCameraEyeY] = 1000",
-            "BattleCameraEyeZ] = 4000",
-            "battle::BattleCameraCommand::SetPose",
-        ]);
+    let result = projections(PROGRAMS, "portrait_handles", 8).render(Battle);
     let portraits = result.domain("skits::PortraitId");
     let loader = symphonia_script::semantics::NativeProcedure::get(0x58).unwrap();
     symphonia_script::observe!("portrait loader";

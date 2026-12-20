@@ -1,8 +1,8 @@
-use crate::{Activity, ActorAvailability, ActorId, Battle, Cue, conditions::Cure};
+use crate::{Activity, ActorAvailability, ActorId, Battle, conditions::Cure};
 
 impl Battle {
-    pub(crate) fn enter_petrified(&mut self, target: ActorId, cues: &mut Vec<Cue>) {
-        if let crate::state::ActorTask::Action { sequence, .. } = self.runtime[target].task()
+    pub(crate) fn enter_petrified(&mut self, target: ActorId) {
+        if let crate::state::ActorTask::Action(sequence) = self.runtime[target].task()
             && sequence.traversal.is_some()
         {
             // Petrifying contacts skip recoil, so stop the interrupted pass's
@@ -11,12 +11,12 @@ impl Battle {
             movement.forward = 0.;
             movement.acceleration = 0.;
         }
-        self.disable_actor(target, ActorAvailability::Petrified, cues);
+        self.disable_actor(target, ActorAvailability::Petrified);
     }
 
-    pub(crate) fn apply_cure(&mut self, target: ActorId, cure: Cure, cues: &mut Vec<Cue>) {
+    pub(crate) fn apply_cure(&mut self, target: ActorId, cure: Cure) {
         if self.actors[target].is_petrified() && cure.thaws_petrify() {
-            self.interrupt_actor(target, cues);
+            self.interrupt_actor(target);
             let actor = &mut self.actors[target];
             actor.availability = ActorAvailability::Active;
         }
@@ -29,8 +29,8 @@ impl Battle {
         }
     }
 
-    pub(crate) fn advance_petrified(&mut self, index: usize) {
-        let actor = &mut self.actors[index];
+    pub(crate) fn advance_petrified(&mut self, id: ActorId) {
+        let actor = &mut self.actors[id];
         actor
             .movement
             .integrate_along(&mut actor.position, actor.reaction.direction);

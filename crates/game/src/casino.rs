@@ -15,7 +15,6 @@ pub(crate) const MAX_HAND_CARDS: usize = 7;
 
 #[derive(Clone)]
 pub struct Casino {
-    pub scripts: Option<crate::menu::script::External>,
     pub chips: u32,
     pub game: Game,
     pub leader: PartyCharacterId,
@@ -65,7 +64,6 @@ impl Casino {
 
     fn new(chips: u32, leader: PartyCharacterId, game: Game) -> Self {
         Self {
-            scripts: None,
             chips,
             game,
             leader,

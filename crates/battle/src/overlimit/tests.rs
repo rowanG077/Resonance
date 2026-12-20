@@ -1,9 +1,6 @@
 use super::*;
-use crate::tests::scenario::Step::Pause;
-use crate::{
-    Actor, ActorAvailability, BattleClock, PreparedBattle,
-    tests::{actor, actor_with_collider, assert_cue, scenario::Step::Tick},
-};
+use crate::BattleClock;
+use crate::tests::prelude::*;
 
 impl Battle {
     pub(crate) fn overlimit_charges(&self) -> Vec<u16> {
@@ -16,7 +13,7 @@ fn candidate(actors: Vec<Actor>) -> PreparedBattle {
     for setup in &mut prepared.resources.actor_setup {
         setup.overlimit_gain = 15;
     }
-    prepared.with_overlimit_boost(false)
+    prepared
 }
 
 pub(crate) fn battle(gauges: &[u16]) -> Battle {
@@ -50,7 +47,7 @@ fn gain_applies_the_boost_and_keeps_the_gauge_within_bounds() {
     ] {
         let mut candidate = candidate(vec![actor(Side::Party)]);
         candidate.resources.actor_setup[0].overlimit_gain = gain;
-        candidate.resources.overlimit_boosted_gain = boosted;
+        candidate.settings.overlimit_boosted_gain = boosted;
         let mut battle = candidate.finish().unwrap();
         battle.actors[0].overlimit = OverLimit::new(gauge).unwrap();
         battle.gain_overlimit(ActorId(0), delta);
@@ -103,22 +100,25 @@ fn extended_duration_expires_before_another_ally_can_enter_overlimit() -> Result
     candidate.actors[1].overlimit = OverLimit::new(1000)?;
     candidate.resources.actor_setup[0].extended_overlimit = true;
     let mut battle = candidate.finish()?;
-    battle.advance_actor_common(0, &mut vec![])?;
+    battle.advance_actor_common(crate::ActorId(0))?;
     assert_eq!(battle.actors[0].overlimit.remaining(), 1250);
     while battle.timed_hold.is_some() {
         battle.advance_timed_hold();
     }
     battle.actors[0].overlimit = OverLimit::active(2)?;
-    let mut cues = vec![];
-    battle.advance_actor_common(0, &mut cues)?;
+    battle.advance_actor_common(crate::ActorId(0))?;
     assert_eq!(battle.actors[0].overlimit, OverLimit::default());
     assert!(!battle.actors[0].overlimit.is_active());
-    assert!(cues.contains(&Cue::OverLimitExpired { actor: ActorId(0) }));
+    assert!(
+        battle
+            .cues
+            .contains(&Cue::OverLimitExpired { actor: ActorId(0) })
+    );
 
-    battle.advance_actor_common(1, &mut cues)?;
+    battle.advance_actor_common(crate::ActorId(1))?;
     assert!(battle.actors[1].overlimit.is_active());
     assert_cue!(
-        cues,
+        battle.cues,
         Cue::OverLimitEntered {
             actor: ActorId(1),
             ..
@@ -142,19 +142,6 @@ fn results_keep_partial_charge_and_discard_full_charge_and_active_duration() -> 
         assert!(!actor.overlimit.is_active());
     }
     assert_eq!(battle.actors[2].availability, ActorAvailability::Petrified);
-    Ok(())
-}
-
-#[test]
-fn equipment_refresh_preserves_active_duration_and_contact_exhausts_it() -> Result<()> {
-    let mut battle = battle(&[0, 0]);
-    battle.actors[0].overlimit = OverLimit::active(5)?;
-    let mut replacement = battle.actors[0].clone();
-    replacement.equipment.max_hp += 1;
-    crate::tests::equip(&mut battle, ActorId(0), replacement)?;
-    assert_eq!(battle.actors[0].overlimit.remaining(), 5);
-    battle.contact_overlimit(ActorId(0), true);
-    assert_eq!(battle.actors[0].overlimit, OverLimit::default());
     Ok(())
 }
 

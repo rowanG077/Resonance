@@ -19,7 +19,7 @@ pub(crate) fn cook(
     pending: &mut BTreeSet<String>,
 ) -> Result<()> {
     super::legacy::actors(models, fields, pending)?;
-    let (source, library, resources) = (models.source, models.library, &models.resources);
+    let (library, resources) = (models.job.output, &models.resources);
     library.save(document::MODELS, &models.mappings)?;
     let mut mappings = AnimationMappings::default();
     // A local numeric ID can name different models in different fields. Only
@@ -81,10 +81,10 @@ pub(crate) fn cook(
             .sum::<usize>()
     );
     library.save(document::ANIMATIONS, &mappings)?;
-    cameras(source, library, resources)
+    cameras(models.job, resources)
 }
 
-fn cameras(source: &Source, library: &Path, resources: &Resources) -> Result<()> {
+fn cameras(job: Import<'_>, resources: &Resources) -> Result<()> {
     let mut mappings = BTreeMap::new();
     let mut owners = BTreeMap::<String, String>::new();
     for (&resource, entry) in &resources.entries {
@@ -92,13 +92,16 @@ fn cameras(source: &Source, library: &Path, resources: &Resources) -> Result<()>
         if !extension(name, "cam") {
             continue;
         }
-        if !source.contains(name)? {
+        if !job.source.contains(name)? {
             eprintln!("  Shared camera source is absent: {resource:#x} ({name})");
             continue;
         }
         let path = output::shared_path(&mut owners, name.to_ascii_lowercase(), |_| {
             let path = format!("cameras/event-{resource:08x}.glb");
-            library.save_bytes(&path, &crate::field_scene::camera(&source.require(name)?)?)?;
+            job.output.save_bytes(
+                &path,
+                &crate::field_scene::camera(&job.source.require(name)?)?,
+            )?;
             Ok(path)
         })?;
         mappings.insert(resource, path);
@@ -107,5 +110,5 @@ fn cameras(source: &Source, library: &Path, resources: &Resources) -> Result<()>
         "  Shared field cameras: {} resource bindings",
         mappings.len()
     );
-    library.save("bindings/cameras.jsonc", &mappings)
+    job.output.save("bindings/cameras.jsonc", &mappings)
 }

@@ -66,17 +66,14 @@ pub fn note_event(tick: u32, source: VoiceSource, length: u16, note: Note) -> Ev
     }
 }
 
-/// Owned, typed instructions for test scores. Importer tests use their own
-/// explicit named-field commands and the editable wire format as oracles.
-pub(crate) type Step = crate::data::Op<crate::data::VolumeCurve>;
-pub fn jump(program: u16, instruction: usize) -> Command {
-    Step::Jump(program, instruction).build()
-}
+// Importers and playback scenarios construct the same named commands.
+pub(crate) use crate::data::op as Step;
+pub use crate::data::op::{
+    Interpolation as interpolation, Jump as jump, ReceiveMessage as receive, SetVariable as set,
+};
+
 pub fn level(offset: u8) -> Command {
-    Step::SetVolume(0, offset, None, false).build()
-}
-pub fn interpolation(mode: Interpolation, coefficients: u8) -> Command {
-    Step::Interpolation(mode, coefficients).build()
+    Step::SetVolume(0, offset, None, false)
 }
 pub fn copy_register(destination: Variable, source: Variable) -> Command {
     Step::Calculate(
@@ -85,15 +82,14 @@ pub fn copy_register(destination: Variable, source: Variable) -> Command {
         source,
         Operand::Constant(0),
     )
-    .build()
 }
 
-pub const DIRECT: Command = Step::Interpolation(Interpolation::Direct, 0).build();
-pub const START_SAMPLE: Command = Step::StartSample(2).build();
-pub const WAIT_KEY_OFF: Command = Step::Wait(None, false, true, false).build();
-pub const WAIT_FOREVER: Command = Step::Wait(None, false, false, false).build();
+pub const DIRECT: Command = Step::Interpolation(Interpolation::Direct, 0);
+pub const START_SAMPLE: Command = Step::StartSample(2);
+pub const WAIT_KEY_OFF: Command = Step::Wait(None, false, true, false);
+pub const WAIT_FOREVER: Command = Step::Wait(None, false, false, false);
 pub fn wait_ms(milliseconds: u16) -> Command {
-    Step::Wait(Some(milliseconds), false, false, false).build()
+    Step::Wait(Some(milliseconds), false, false, false)
 }
 
 /// The editable command format is also the oracle for imported programs.
@@ -264,25 +260,19 @@ pub fn with_tables(
 }
 
 pub fn select(target: ControlTarget) -> Command {
-    Step::SelectControl(target, Operand::Constant(0), 0).build()
-}
-pub fn set(destination: Variable, value: i16) -> Command {
-    Command::SetVariable { destination, value }
+    Step::SelectControl(target, Operand::Constant(0), 0)
 }
 pub fn branch_equal(left: Variable, right: Variable, instruction: usize) -> Command {
-    Step::Branch(Comparison::Equal, left, right, false, instruction).build()
+    Step::Branch(Comparison::Equal, left, right, false, instruction)
 }
 pub fn spawn(program: u16, priority: u8, max_voices: u8) -> Command {
-    Step::SpawnMacro(program, 0, 0, priority, max_voices).build()
+    Step::SpawnMacro(program, 0, 0, priority, max_voices)
 }
 pub fn message_trap(program: u16) -> Command {
-    Step::MessageTrap(program, 0).build()
+    Step::MessageTrap(program, 0)
 }
 pub fn send(program: u16) -> Command {
-    Step::SendMessage(MessageTarget::Macro(program), Variable::Local(0)).build()
-}
-pub fn receive(destination: Variable) -> Command {
-    Command::ReceiveMessage { destination }
+    Step::SendMessage(MessageTarget::Macro(program), Variable::Local(0))
 }
 
 pub fn audible<T: Default + PartialEq>(pcm: &[T]) -> bool {
@@ -297,7 +287,6 @@ pub const fn envelope(attack_ms: u16, sustain: u16, release_ms: u16) -> Command 
         sustain,
         release_ms,
     }))
-    .build()
 }
 
 pub fn priority(value: u16) -> LiveControls {

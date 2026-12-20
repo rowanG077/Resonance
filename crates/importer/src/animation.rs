@@ -17,9 +17,9 @@ mod stream;
 
 /// Inspect a model produced by an earlier import pass, including its private
 /// clip selector when several motions share a GLB.
-pub(crate) fn resolve(library: &std::path::Path, motion: &str) -> Result<MotionRef> {
+pub(crate) fn resolve(library: &(impl ReadAssets + ?Sized), motion: &str) -> Result<MotionRef> {
     let binding = if motion.contains('#') {
-        crate::media::read(library, motion)?
+        library.binding(motion)?
     } else {
         media::Binding::file(motion)
     };
@@ -124,9 +124,8 @@ impl Animation {
             check count <= MAX_KEYS && count == streams, "invalid Steam animation channel count";
         }
         if count == 0 {
-            requirements!("invalid empty Steam animation" =>
-                targets == 12, directory == 20, bytes.len() == 32
-            );
+            (targets == 12 && directory == 20 && bytes.len() == 32)
+                .require("invalid empty Steam animation")?;
             return Ok(Self {
                 duration_frames,
                 targets: Vec::new(),
@@ -178,9 +177,8 @@ impl Animation {
             Ok(curve)
         })?;
         for target in &targets {
-            requirements!("animation target and vector width differ" =>
-                target.kind & 15 == curves[target.curve].dimensions as u32
-            );
+            (target.kind & 15 == curves[target.curve].dimensions as u32)
+                .require("animation target and vector width differ")?;
         }
         Ok(Self {
             duration_frames,
@@ -204,10 +202,7 @@ impl<'a> Cursor<'a> {
             .at
             .checked_add(length)
             .context("animation offset overflow")?;
-        let data = self
-            .bytes
-            .get(self.at..end)
-            .context("truncated Steam animation")?;
+        let data = lookup!(self.bytes[self.at..end] => "truncated Steam animation")?;
         self.at = end;
         Ok(data)
     }
@@ -222,7 +217,9 @@ impl<'a> Cursor<'a> {
     }
     fn float(&mut self) -> Result<f32> {
         let value = f32::from_bits(self.word()?);
-        ensure!(value.is_finite(), "non-finite Steam animation value");
+        value
+            .is_finite()
+            .require("non-finite Steam animation value")?;
         Ok(value)
     }
     fn relative(&mut self) -> Result<usize> {
@@ -280,7 +277,7 @@ mod tests {
             animation_bindings: [(3, 7), (0x10014, 7), (0x20003, 7)].into(),
         };
         let mut skeleton = Skeleton::single("root");
-        skeleton.bones[0].bind = coordinates::transform(rest);
+        skeleton.bones_mut()[0].bind = coordinates::transform(rest);
         let motion = Animation::read(&bytes)?.bind(&native, &skeleton)?;
         let decoded = Motion::decode_for_skeleton(&motion.encode(&skeleton)?, &skeleton)?;
         assert_eq!(decoded.duration_frames, 30.);

@@ -1,8 +1,9 @@
 //! Sample player intent once. Choosing a target can then change facing before
 //! the actor commits the selected movement or action.
-use crate::{Actor, control::Controller};
+use crate::control::Controller;
+use crate::prelude::*;
 use crate::{
-    ActorId, Battle, Control, ControlInput, Cue, Rejection,
+    ControlInput, Rejection,
     action_selection::{ActionCandidate, GroundMotion, InputIntent},
     control::{
         Locomotion, MOVEMENT_STICK_THRESHOLD, NormalAttack, RUN_FACING_MARGIN, RUN_FLICK_THRESHOLD,
@@ -25,7 +26,7 @@ impl GroundVisit {
             || input.action.is_some()
             || input.jump
             || input.motion == GroundMotion::Guard
-            || owner.equipment.quick_turn
+            || owner.has_ex(Ex::QuickTurn)
                 && matches!(input.motion, GroundMotion::Walk | GroundMotion::Run)
     }
 }
@@ -51,29 +52,22 @@ impl Battle {
     pub(crate) fn ground_visit(&self, actor: ActorId) -> Option<GroundVisit> {
         use crate::Activity::*;
         use GroundVisit::*;
-        let i = actor.index();
         match self.activity(actor) {
             Idle if self.actors[actor].movement.locomotion == Locomotion::Stop => Some(Stopping),
             Idle => Some(Free),
-            Approaching if self.recovery_return_stopping(i) => Some(Stopping),
-            Approaching if self.approach_moving(i) => Some(Pursuing),
+            Approaching if self.recovery_return_stopping(actor) => Some(Stopping),
+            Approaching if self.approach_moving(actor) => Some(Pursuing),
             _ => None,
         }
     }
 
-    pub(crate) fn sample_ground(
-        &mut self,
-        visit: GroundVisit,
-        input: ControlInput,
-        cues: &mut Vec<Cue>,
-    ) {
+    pub(crate) fn sample_ground(&mut self, visit: GroundVisit, input: ControlInput) {
         use GroundMotion::*;
         let actor = input.actor;
-        let i = actor.index();
         let owner = &self.actors[actor];
         let pursuing = visit == GroundVisit::Pursuing;
         let stopping = visit == GroundVisit::Stopping;
-        let target = self.runtime[actor].target;
+        let target = self.actors[actor].opponent();
         let mut intent = InputIntent::default();
         if !pursuing && !owner.ground_commands() {
             self.actors[actor].input = intent;
@@ -81,7 +75,7 @@ impl Battle {
         }
         if !pursuing
             && input.taunt.pressed
-            && owner.equipment.taunt_enabled
+            && owner.has_ex(Ex::Taunt)
             && self.unison_gauge < crate::MAX_UNISON_GAUGE
         {
             self.actors[actor].input = InputIntent {
@@ -91,7 +85,8 @@ impl Battle {
             return;
         }
         let allow_normal = !pursuing && self.runtime[actor].combo.history.is_empty();
-        intent.action = self.player_action_candidate(input, allow_normal, cues);
+        intent.action = self.player_action_candidate(input, allow_normal);
+        let owner = &self.actors[actor];
         let restricted = pursuing && owner.heavy();
         if pursuing {
             // An assigned arte takes the whole edge, even if its admission fails.
@@ -99,7 +94,7 @@ impl Battle {
                 let left = self.ground_screen_delta(actor) < 0.;
                 let away = input.horizontal_pressed != 0 && left == (input.horizontal_pressed > 0);
                 intent.motion = match (input.guard.held, away) {
-                    (true, _) if !self.pursuing_ground_normal(i) => Guard,
+                    (true, _) if !self.pursuing_ground_normal(actor) => Guard,
                     (true, _) | (_, true) => Stop,
                     _ => Idle,
                 };
@@ -107,7 +102,9 @@ impl Battle {
         } else if let Some(candidate) = intent.action {
             if owner.control == Control::SemiAuto {
                 let moving = &owner.movement;
-                let normal = self.prepared.actions[candidate.action].normal.is_some();
+                let normal = self.prepared.actions[candidate.action]
+                    .normal_attack()
+                    .is_some();
                 if normal && stopping {
                     let toward = crate::distance::planar_direction(
                         self.actors[target].position,
@@ -136,31 +133,29 @@ impl Battle {
     }
 
     pub(crate) fn player_action_candidate(
-        &self,
+        &mut self,
         input: ControlInput,
         allow_normal: bool,
-        cues: &mut Vec<Cue>,
     ) -> Option<ActionCandidate> {
         let actor = input.actor;
         if let Some(arte) = input.assigned_arte {
             let action = self.assigned_action(actor, arte)?;
-            return self.project_technique_selection(actor, action, None, cues);
+            return self.project_technique_selection(actor, action, None);
         }
         if !allow_normal || !input.attack.pressed {
             return None;
         }
         let direction = NormalAttack::from_input(input.stick, self.actors[actor].airborne());
         let normal = self.controls_for(actor).normals[direction as usize];
-        self.action_candidate(actor, normal.action, [0., normal.reach])
+        self.approach_candidate(actor, normal.action, [0., normal.reach], false, None)
             .ok()
     }
 
     pub(crate) fn project_technique_selection(
-        &self,
+        &mut self,
         actor: ActorId,
         action: crate::ActionKey,
         selection: Option<crate::ActionKey>,
-        cues: &mut Vec<Cue>,
     ) -> Option<ActionCandidate> {
         let height = self.actors[actor].position[1];
         let result = self
@@ -179,7 +174,7 @@ impl Battle {
         match result {
             Ok(candidate) => Some(candidate),
             Err(reason) => {
-                cues.push(Cue::Rejected { actor, reason });
+                self.cues.push(Cue::Rejected { actor, reason });
                 None
             }
         }
@@ -190,14 +185,14 @@ impl Battle {
             let [x, _, z] = self.actors[id].position;
             self.screen_x([x, 0., z])
         };
-        project(self.runtime[actor].target) - project(actor)
+        project(self.actors[actor].opponent()) - project(actor)
     }
 
     fn locomotion_intent(&mut self, index: ActorId, stick: i8, stopping: bool) -> GroundMotion {
         use GroundMotion::*;
         let control = self.controller(index).unwrap();
         let owner = &self.actors[index];
-        if stopping && !owner.equipment.quick_turn {
+        if stopping && !owner.has_ex(Ex::QuickTurn) {
             return Stop;
         }
         let running = !stopping && owner.movement.locomotion == Locomotion::Run;

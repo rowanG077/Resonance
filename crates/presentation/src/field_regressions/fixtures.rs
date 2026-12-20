@@ -2,7 +2,7 @@
 use crate::field_test::Scene;
 use crate::test_support::Install;
 use anyhow::{Context, Result};
-use resonance_events::{PersistentState, ResourceLibrary, ring::SorcerersRing};
+use resonance_events::{PersistentState, ring::SorcerersRing};
 use resonance_game::field::{FieldEntry, FieldSession};
 use symphonia_script::Width;
 
@@ -143,11 +143,10 @@ impl StoryFixture {
             entry.heading = self.heading;
             let state = &mut entry.persistent;
             let party = state.party.as_mut().unwrap();
-            party.formation = self
-                .party
-                .iter()
-                .map(|&id| namespace.native_key(id.into()))
-                .collect::<Result<_>>()?;
+            party.formation = crate::test_support::formation(
+                namespace,
+                self.party.iter().copied().map(u32::from),
+            )?;
             party.field_leader = Some(namespace.native_key(1)?);
             party.travel.saved_formation = party.formation.clone();
             if self.ring {
@@ -171,25 +170,23 @@ impl StoryFixture {
 
 /// Each character stores a group bit and a two-bit position within that group.
 fn split_party(state: &mut PersistentState, size: usize, originals: &[u8]) -> Result<()> {
-    let party = state.party.as_ref().unwrap();
+    let party = state.story.party.as_ref().unwrap();
     let leader = party
         .field_leader
         .as_ref()
         .context("fixture leader missing")?;
     state
         .memory
-        .write_value(0x158, Width::S8, &ResourceLibrary::asset(leader))?;
+        .write_value(0x158, Width::S8, &leader.script_value())?;
     assert_eq!(
         originals.len(),
         party.formation.len(),
         "fixture formation mismatch"
     );
     for (index, (&id, key)) in originals.iter().zip(&party.formation).enumerate() {
-        state.memory.write_value(
-            0x150 + index as u16,
-            Width::S8,
-            &ResourceLibrary::asset(key),
-        )?;
+        state
+            .memory
+            .write_value(0x150 + index as u16, Width::S8, &key.script_value())?;
         let slot = index % size;
         let base = 150 + u16::from(id) * 3;
         for (offset, set) in [index >= size, slot & 2 != 0, slot & 1 != 0]
@@ -197,7 +194,7 @@ fn split_party(state: &mut PersistentState, size: usize, originals: &[u8]) -> Re
             .enumerate()
         {
             if set {
-                state.event_flags.insert(base + offset as u16);
+                state.story.event_flags.insert(base + offset as u16);
             }
         }
     }

@@ -4,7 +4,6 @@ mod common;
 use common::{FIXTURE_FILES, image};
 
 const BASE: &str = "local/steam-assets";
-const EXAMPLE: &str = "local/mods/000100-ghost-wolf";
 const BASE_DISC: &str = "local/steam-assets/disc.rvz";
 const DISC: &str = "local/mods/000001-gamecube-augmentation/disc.rvz";
 
@@ -69,13 +68,6 @@ installed! {
             rejects(root, args, "overlaps protected input");
         }
         rejects(root, &["steam", "installation"], "read Steam executable");
-    }
-
-    reimport_preserves_installed_example_edits(root,
-        &format!("{EXAMPLE}/overlay.sym") => b"author edits",
-    ) {
-        let installed = resonance_importer::install_ghost_wolf(&root.join(BASE), &root.join(EXAMPLE));
-        assert!(!installed.unwrap());
     }
 
     prevents_replacing_directories_containing_the_requested_disc(root,

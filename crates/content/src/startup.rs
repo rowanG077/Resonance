@@ -1,7 +1,6 @@
 //! Editable title artwork, background selection and menu audio references.
-use crate::{BootAssets, library::Snapshot, preparation};
-use anyhow::{Result, ensure};
-use std::collections::BTreeMap;
+use crate::prelude::*;
+use crate::{BootAssets, preparation};
 
 pub const PATH: &str = "ui/title/title.jsonc";
 pub const BOOT: &str = "ui/boot/sequence.jsonc";
@@ -61,16 +60,16 @@ impl Definition {
     pub fn validate(&self) -> Result<()> {
         crate::library::validate_path(&self.cues)?;
         if let Some(id) = self.alternate_opening {
-            requirements!("invalid alternate opening selector {id}" =>
-                id > 0, i32::try_from(id).is_ok()
-            );
+            (id > 0 && i32::try_from(id).is_ok())
+                .require_with(|| format!("invalid alternate opening selector {id}"))?;
         }
         for artwork in &self.artwork {
-            requirements! {
-                "invalid title image position" => artwork.top.is_finite();
-                "a selected title image needs a menu choice" =>
-                    artwork.selected_image.is_none() || artwork.choice.is_some();
-            }
+            artwork
+                .top
+                .is_finite()
+                .require("invalid title image position")?;
+            (artwork.selected_image.is_none() || artwork.choice.is_some())
+                .require("a selected title image needs a menu choice")?;
             artwork.image.validate()?;
             if let Some(image) = &artwork.selected_image {
                 image.validate()?;
@@ -106,28 +105,21 @@ pub struct Cues<Entry = crate::sound::Key> {
     pub cues: BTreeMap<String, Entry>,
 }
 
-pub fn capture(
-    snapshot: &mut Snapshot,
-    boot: bool,
-    cancelled: &impl Fn() -> bool,
-) -> Result<(Definition, Option<BootAssets>)> {
-    ensure!(!cancelled(), "title preparation cancelled");
+pub fn capture(snapshot: &mut Snapshot, boot: bool) -> Result<(Definition, Option<BootAssets>)> {
     let definition = snapshot.document::<Definition>(PATH)?.clone();
     for path in definition.artwork.iter().flat_map(Artwork::images) {
-        ensure!(!cancelled(), "title preparation cancelled");
         snapshot.read(path, preparation::ASSET_LIMIT)?;
     }
     let boot = if boot {
         let boot = snapshot.document::<BootAssets>(BOOT)?.clone();
         for logo in &boot.0 {
-            ensure!(!cancelled(), "title preparation cancelled");
             snapshot.read(&logo.image, preparation::ASSET_LIMIT)?;
         }
         Some(boot)
     } else {
         None
     };
-    ensure!(!cancelled(), "title preparation cancelled");
+    snapshot.check()?;
     Ok((definition, boot))
 }
 

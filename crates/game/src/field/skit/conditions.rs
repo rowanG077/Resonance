@@ -1,9 +1,8 @@
-use anyhow::{Context as _, Result};
+use crate::prelude::*;
 use resonance_content::{
     overworld::Terrain,
     skit::document::{Condition, Value},
 };
-use resonance_events::{EventRuntime, party::Party};
 use symphonia_constants::{EquipmentSlot, GlobalId};
 
 pub(super) struct Context<'a> {
@@ -108,6 +107,7 @@ impl Context<'_> {
                     .rules()?
                     .items
                     .get(item)
+                    .ok()
                     .map(|item| i64::from(item.category.raw()))
             }),
             RingMode => {

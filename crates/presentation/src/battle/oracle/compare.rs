@@ -1,18 +1,17 @@
+use super::Event;
 use super::{
-    Observation, Trace, Witness, attached_effects, ballistic_particles,
+    Observation, Trace, Witness, attached_effects,
     contact_damage::Bounds,
     effect_pitch,
-    observation::{Clock, TraceIndex},
+    observation::{Clock, effect_key, particle_matches},
     projectile_random, reaction, recoil, support,
 };
-use anyhow::{Context as ContextExt, Result, ensure};
+use crate::battle::prelude::*;
+use anyhow::{Context as ContextExt, Result};
 use resonance_battle::conditions::{Condition, ConditionSet, MAGICAL_AILMENTS, PHYSICAL_AILMENTS};
 use resonance_content::battle_action::HitCondition;
-use resonance_content::observe;
-use resonance_content::requirements;
 use serde::Deserialize;
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use serde_json::Value;
 
 #[derive(Deserialize)]
 struct Baseline {
@@ -161,28 +160,26 @@ fn baseline_particles(frame: &Value, baseline: &[Baseline], final_frame: bool) -
                 member = entry.member
             )
         }) else {
-            ensure!(
-                !final_frame,
-                "visible particle cleanup not observed outside the proven baseline"
-            );
+            (!final_frame)
+                .require("visible particle cleanup not observed outside the proven baseline")?;
             continue;
         };
         if !particle["model"].is_null() {
-            requirements!("baseline model lacks a matching complete effect observation" =>
-                particle["model"]["world"].as_array().is_some_and(|world|
-                    world.len() == 12 && world.iter().all(Value::is_number)),
-                frame["effect_models"].as_array().is_some_and(|models|
-                    models.iter().any(|model| particle_matches(particle, model)))
-            );
+            (particle["model"]["world"]
+                .as_array()
+                .is_some_and(|world| world.len() == 12 && world.iter().all(Value::is_number))
+                && frame["effect_models"].as_array().is_some_and(|models| {
+                    models.iter().any(|model| particle_matches(particle, model))
+                }))
+            .require("baseline model lacks a matching complete effect observation")?;
         }
         if particle["initialized"] == true {
             counts[index] += 1;
         } else {
             pending[index] += 1;
             let allowance: usize = entry.ages(frame).map(|age| entry.pending(age)).sum();
-            requirements!("uninitialized baseline particle is outside its proven birth phase" =>
-                pending[index] <= allowance, observes!(particle, initialized = false, age = 0)
-            );
+            (pending[index] <= allowance && observes!(particle, initialized = false, age = 0))
+                .require("uninitialized baseline particle is outside its proven birth phase")?;
         }
     }
     Ok(counts)
@@ -192,21 +189,21 @@ fn baseline_particles(frame: &Value, baseline: &[Baseline], final_frame: bool) -
 /// Cosmetic random distributions, rendered pixels and audio are outside this scope.
 /// Body bone geometry is also diagnostic: the source's last completed display
 /// matrix has no publication timestamp tying it to the observed gameplay update.
-pub(super) fn equivalent(source: &Trace, native: &Trace) -> Result<()> {
-    ensure!(source.case == native.case, "different arte identities");
-    for (label, trace) in [("Dolphin", source), ("native", native)] {
-        ensure!(
-            trace.incomplete_observations.is_empty(),
-            "{label} observations incomplete: {}",
-            trace.incomplete_observations.join(", ")
-        );
+pub(super) fn compare(runs: [Trace; 2]) -> Result<()> {
+    let [source, native] = &runs;
+    (source.case == native.case).require("different arte identities")?;
+    for (label, trace) in ["Dolphin", "native"].into_iter().zip(&runs) {
+        trace.incomplete_observations.is_empty().require_with(|| {
+            format!(
+                "{label} observations incomplete: {}",
+                trace.incomplete_observations.join(", ")
+            )
+        })?;
         if let Some(failures) = trace.assessment.get("execution_failures") {
             let failures: Vec<String> = serde_json::from_value(failures.clone())?;
-            ensure!(
-                failures.is_empty(),
-                "{label} execution differs: {}",
-                failures.join(", ")
-            );
+            failures
+                .is_empty()
+                .require_with(|| format!("{label} execution differs: {}", failures.join(", ")))?;
         }
         validate_execution(trace).with_context(|| label)?;
     }
@@ -217,27 +214,28 @@ pub(super) fn equivalent(source: &Trace, native: &Trace) -> Result<()> {
             &format!("setup.{field}"),
         )?;
     }
-    let rules = Rules::admit(source, native)?;
-    ensure!(
-        source.frames.len() <= native.frames.len(),
-        "native observation is shorter than the source: {} / {} frames",
-        source.frames.len(),
-        native.frames.len()
-    );
+    let rules = Rules::admit(runs)?;
+    let [source, native] = &rules.runs;
+    (source.frames.len() <= native.frames.len()).require_with(|| {
+        format!(
+            "native observation is shorter than the source: {} / {} frames",
+            source.frames.len(),
+            native.frames.len()
+        )
+    })?;
     if native.frames.len() > source.frames.len() {
         let cleanup = &native.assessment["cleanup"];
-        requirements!("native tail lacks observed complete cleanup" =>
-            cleanup["source_frames"] == source.frames.len(),
-            cleanup["tail_frames"] == native.frames.len() - source.frames.len(),
-            observes!(cleanup, complete = true, budget_exhausted = false),
-            [
-                    "remaining_projectiles",
-                    "remaining_programs",
-                    "remaining_particles"
-                ]
-                .iter()
-                .all(|key| cleanup[*key] == 0)
-        );
+        (cleanup["source_frames"] == source.frames.len()
+            && cleanup["tail_frames"] == native.frames.len() - source.frames.len()
+            && observes!(cleanup, complete = true, budget_exhausted = false)
+            && [
+                "remaining_projectiles",
+                "remaining_programs",
+                "remaining_particles",
+            ]
+            .iter()
+            .all(|key| cleanup[*key] == 0))
+        .require("native tail lacks observed complete cleanup")?;
     }
     for index in 0..source.frames.len() {
         let expected = rules.frame(0, index)?;
@@ -252,18 +250,14 @@ pub(super) fn equivalent(source: &Trace, native: &Trace) -> Result<()> {
         native.assessment.required("outcome")?,
         "outcome",
     )?;
-    let (left, right) = contact_events_with_projectiles(source, native, &rules.shots)?;
-    equal(
-        &rules.events(0, left)?,
-        &rules.events(1, right)?,
-        "semantic.events",
-    )
+    rules.compare_events()
 }
 
 /// Resolve exemptions once per trace pair. No per-event retiming or per-frame
 /// rematching. Both sides go through the same projection before strict comparison.
-struct Rules<'a> {
-    traces: [&'a Trace; 2],
+struct Rules {
+    runs: [Trace; 2],
+    drains: [Vec<Value>; 2],
     onset: [Clock; 2],
     shots: projectile_random::Validated,
     stationary: BTreeSet<u64>,
@@ -271,15 +265,14 @@ struct Rules<'a> {
     reactions: reaction::QualifiedReactions,
     hidden: BTreeSet<u64>,
     models: effect_pitch::Validated,
-    ballistic: [ballistic_particles::Validated; 2],
     baseline: Vec<Baseline>,
 }
 
-impl<'a> Rules<'a> {
-    fn admit(source: &'a Trace, native: &'a Trace) -> Result<Self> {
+impl Rules {
+    fn admit(runs: [Trace; 2]) -> Result<Self> {
+        let [source, native] = &runs;
         let shots = projectile_random::validate(source, native)?;
         Ok(Self {
-            traces: [source, native],
             onset: [source.onset()?, native.onset()?],
             // Incomplete recoil evidence keeps strict world-position comparison.
             recoil: recoil::validate(source, native, &shots).ok(),
@@ -288,31 +281,38 @@ impl<'a> Rules<'a> {
             reactions: reaction::validate(source, native)?,
             hidden: hidden_fixture_actors(source, native),
             models: effect_pitch::validate(source, native)?,
-            ballistic: ballistic_particles::validate(source, native)?,
             baseline: registered_emitters(source)?,
+            drains: runs
+                .each_ref()
+                .map(|trace| trace.events_of(Event::TpDrained).cloned().collect()),
+            runs,
         })
     }
 
-    fn events(&self, side: usize, mut events: Vec<Value>) -> Result<Value> {
-        self.shots.retain_events(side, &mut events)?;
-        events.retain_mut(|event| {
-            if !self.reactions.retain_event(side, event) {
-                return false;
-            }
-            projectile_random::canonicalize_stored_target(event, &self.stationary);
-            event["kind"] != "projectile_expired" || !self.retired(event)
-        });
-        Ok(Value::Array(events))
-    }
-
-    fn retired(&self, event: &Value) -> bool {
-        event["projectile"]
-            .as_u64()
-            .is_some_and(|id| self.shots.boundary_retirements.contains(&id))
+    fn compare_events(self) -> Result<()> {
+        let [source, native] = contact_events_with_projectiles(self.runs, &self.shots)?;
+        let canonical = |side, mut events: Vec<Value>| -> Result<Value> {
+            self.shots.retain_events(side, &mut events)?;
+            events.retain_mut(|event| {
+                projectile_random::canonicalize_stored_target(event, &self.stationary);
+                self.reactions.retain_event(side, event)
+                    && !(event["kind"] == Event::ProjectileExpired
+                        && self
+                            .shots
+                            .path(&event["projectile"])
+                            .is_some_and(|path| path.boundary))
+            });
+            Ok(Value::Array(events))
+        };
+        equal(
+            &canonical(0, source)?,
+            &canonical(1, native)?,
+            "semantic.events",
+        )
     }
 
     fn frame(&self, side: usize, index: usize) -> Result<Value> {
-        let trace = self.traces[side];
+        let trace = &self.runs[side];
         let frame = &trace.frames[index];
         let elapsed = frame.frame_clock()?.elapsed(self.onset[side])?;
         let counts = baseline_particles(frame, &self.baseline, index + 1 == trace.frames.len())?;
@@ -321,7 +321,9 @@ impl<'a> Rules<'a> {
         // Omitted optional model lists compare exactly like empty observations.
         for field in ["secondary_models", "partial_models"] {
             let rows = frame.optional_rows(field)?;
-            requirements!("invalid {field} observation" => rows.iter().all(Value::is_object));
+            rows.iter()
+                .all(Value::is_object)
+                .require_with(|| format!("invalid {field} observation"))?;
             result[field] = Value::Array(rows.to_vec());
         }
         let mut actors = frame.rows("actors")?.to_vec();
@@ -331,7 +333,7 @@ impl<'a> Rules<'a> {
         result["actors"] = Value::Array(actors);
         let mut models = frame.rows("models")?.to_vec();
         for model in &mut models {
-            let other = model["actor"] != self.traces[0].setup["owner"];
+            let other = model["actor"] != self.runs[0].setup["owner"];
             let hide_clip = model["actor"].as_u64().is_some_and(|id| {
                 self.hidden.contains(&id) || other && self.reactions.permits(index, id)
             });
@@ -366,8 +368,8 @@ impl<'a> Rules<'a> {
             actor["position"][1] = 0.into();
         }
         // Every TP change remains observable except a validated drain already received.
-        let drained = self.traces[side]
-            .events_of("tp_drained")
+        let drained = self.drains[side]
+            .iter()
             .filter(|e| {
                 e["target"] == actor["actor"]
                     && e.event_clock().is_ok_and(|(combat, presentation)| {
@@ -387,20 +389,19 @@ impl<'a> Rules<'a> {
     fn projectiles(&self, frame: &Value) -> Result<Value> {
         let mut rows = Vec::new();
         for shot in frame.rows("projectiles")? {
-            let id = shot["id"].as_u64();
-            if id.is_some_and(|id| self.shots.boundary_retirements.contains(&id)) {
+            let path = self.shots.path(&shot["id"]);
+            if path.is_some_and(|path| path.boundary) {
                 continue;
             }
             let mut shot = shot.clone();
             projectile_random::canonicalize_stored_target(&mut shot, &self.stationary);
-            let random = id.filter(|id| self.shots.ids.contains(id));
             shot.as_object_mut()
                 .context("invalid projectile")?
                 .retain(|key, _| match key.as_str() {
                     // These counters describe different update phases.
                     "age" | "contact_active" => false,
-                    "position" | "velocity" => random.is_none(),
-                    "disarmed" => !random.is_some_and(|id| self.shots.ricochets.contains(&id)),
+                    "position" | "velocity" => path.is_none(),
+                    "disarmed" => !path.is_some_and(|path| path.ricochet),
                     _ => true,
                 });
             rows.push(shot);
@@ -409,12 +410,12 @@ impl<'a> Rules<'a> {
     }
 
     fn effects(&self, side: usize, index: usize, frame: &Value) -> Result<Value> {
-        let source = self.traces[0];
         let mut rows = Vec::new();
-        for observed in effect_models(frame)? {
-            if observed["attachment"]["projectile"]
-                .as_u64()
-                .is_some_and(|id| self.shots.model_lifetimes.contains(&id))
+        for observed in frame.rows("effect_models")? {
+            if self
+                .shots
+                .path(&observed["attachment"]["projectile"])
+                .is_some_and(|path| path.owned_model)
             {
                 continue;
             }
@@ -424,13 +425,8 @@ impl<'a> Rules<'a> {
             }
             self.shots
                 .canonicalize_trail_model(side, frame, &mut model)?;
-            attached_effects::canonicalize(source, index, side == 0, &mut model)?;
-            let ordinal = self.models.attached[side].get(&effect_key(&model)?);
-            effect_pitch::canonicalize(&mut model, &self.models.rotations[side], index)?;
-            ballistic_particles::canonicalize(&mut model, &self.ballistic[side], index)?;
-            if let Some(&ordinal) = ordinal {
-                model["ordinal"] = ordinal.into();
-            }
+            attached_effects::canonicalize(&self.runs[0], index, side == 0, &mut model)?;
+            self.models.project(side, index, &mut model)?;
             rows.push(model);
         }
         // The observers enumerate different containers. Instance identity is stable.
@@ -450,45 +446,45 @@ impl<'a> Rules<'a> {
 fn registered_emitters(source: &Trace) -> Result<Vec<Baseline>> {
     let baseline: Vec<Baseline> = source.setup.list("effect_baseline")?;
     for entry in &baseline {
-        requirements! {
-            "periodic baseline lacks independent finite recurrence observations" =>
-                entry.lifetime > 0, entry.interval > 0,
-                (entry.observed_starts.len() >= 3
-                    || (entry.observed_starts.len() >= 2
-                        && registered_baseline(entry, &source.setup))),
-                entry
-                    .observed_starts
-                    .windows(2)
-                    .all(|pair| pair[1].checked_sub(pair[0]) == Some(entry.interval)),
-                entry.bank.len() == 64, entry.bank.bytes().all(|byte| byte.is_ascii_hexdigit());
-            "periodic baseline lacks a compared program emission" =>
-                source
-                    .program_starts(entry.owner, &entry.bank, entry.program)
-                    .next()
-                    .is_some()
-                    || entry.active_at_start(source);
-        }
+        (entry.lifetime > 0
+            && entry.interval > 0
+            && (entry.observed_starts.len() >= 3
+                || (entry.observed_starts.len() >= 2
+                    && registered_baseline(entry, &source.setup)))
+            && entry
+                .observed_starts
+                .windows(2)
+                .all(|pair| pair[1].checked_sub(pair[0]) == Some(entry.interval))
+            && entry.bank.len() == 64
+            && entry.bank.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .require("periodic baseline lacks independent finite recurrence observations")?;
+        (source
+            .program_starts(entry.owner, &entry.bank, entry.program)
+            .next()
+            .is_some()
+            || entry.active_at_start(source))
+        .require("periodic baseline lacks a compared program emission")?;
         if let Some(scenery) = &entry.scenery {
             let ready = source.setup.required("ready_ambient_effect")?;
-            requirements!("scenery baseline differs from its finite ready declaration" =>
-                entry.owner == 0,
-                observes!(
+            (entry.owner == 0
+                && observes!(
                     ready,
                     bank = entry.bank,
                     program = entry.program,
                     interval = entry.interval,
                     program_end = scenery.program_end
-                ),
-                scenery.program_end > 0, !scenery.spawn_offsets.is_empty(),
-                scenery
+                )
+                && scenery.program_end > 0
+                && !scenery.spawn_offsets.is_empty()
+                && scenery
                     .spawn_offsets
                     .iter()
-                    .all(|&at| at <= scenery.program_end),
-                scenery
+                    .all(|&at| at <= scenery.program_end)
+                && scenery
                     .spawn_offsets
                     .windows(2)
-                    .all(|pair| pair[0] <= pair[1])
-            );
+                    .all(|pair| pair[0] <= pair[1]))
+            .require("scenery baseline differs from its finite ready declaration")?;
         }
     }
     Ok(baseline)
@@ -532,31 +528,11 @@ fn hidden_fixture_actors(source: &Trace, native: &Trace) -> BTreeSet<u64> {
         .collect()
 }
 
-pub(super) fn effect_models(frame: &Value) -> Result<&[Value]> {
-    frame.rows("effect_models")
-}
-
-pub(super) fn particle_matches(particle: &Value, model: &Value) -> bool {
-    particle.agrees(model, &["owner", "bank", "member", "model"])
-}
-
-pub(super) type EffectKey = (u64, String, u64, u64);
-
-pub(super) fn effect_key(model: &Value) -> Result<EffectKey> {
-    Ok((
-        model.uint("owner")?,
-        model.text("bank")?.into(),
-        model.uint("member")?,
-        model.uint("ordinal")?,
-    ))
-}
-
-fn canonical_events(events: &[Value]) -> Result<Vec<Value>> {
-    let mut ordered = events
-        .iter()
-        .cloned()
+fn canonical_events(events: &mut Vec<Value>) -> Result<Vec<Value>> {
+    let mut ordered = std::mem::take(events)
+        .into_iter()
         .map(|event| {
-            let identity = event_identity(&event)?;
+            let identity = event_identity(event.clone(), false)?;
             let key = (event.event_clock()?, serde_json::to_string(&identity)?);
             Ok((key, event))
         })
@@ -565,19 +541,26 @@ fn canonical_events(events: &[Value]) -> Result<Vec<Value>> {
     Ok(ordered.into_iter().map(|(_, event)| event).collect())
 }
 
-// Include earlier contacts when their reactions or projectiles survive admission.
-// Only vitals are needed here; selected-action geometry keeps its original scope.
-fn contact_history(trace: &Trace) -> Result<Option<(Trace, Value)>> {
-    let Some(history) = trace.setup.get("chain_history") else {
-        return Ok(None);
+// Both runs have already passed their full geometry comparisons. Extend
+// their owned timelines in place with earlier contacts and vital snapshots.
+// A chain projectile can survive admission and still own a later callback.
+fn contact_history(trace: &mut Trace) -> Result<Value> {
+    let Some(history) = trace.setup.get_mut("chain_history") else {
+        return Ok(Value::Null);
     };
-    let mut frames = history.rows("frames")?.to_vec();
-    ensure!(!frames.is_empty(), "empty chain vital history");
+    let history = history.as_object_mut().context("invalid chain history")?;
+    let (Some(Value::Array(frames)), Some(Value::Array(events))) =
+        (history.remove("frames"), history.remove("events"))
+    else {
+        anyhow::bail!("missing or invalid chain frames or events")
+    };
     let start = trace.onset()?;
-    let first = frames[0].frame_clock()?;
-    requirements!("chain history does not precede admission" =>
-        first.presentation < start.presentation, first.combat < start.combat
-    );
+    let first = frames
+        .first()
+        .context("empty chain vital history")?
+        .frame_clock()?;
+    (first.presentation < start.presentation && first.combat < start.combat)
+        .require("chain history does not precede admission")?;
     // Historical HP varies with damage rolls. The clocks, TP and every other
     // actor column still belong to the exact comparison.
     let mut vitals = Vec::new();
@@ -601,16 +584,10 @@ fn contact_history(trace: &Trace) -> Result<Option<(Trace, Value)>> {
             "actors":actors
         }));
     }
-    frames.extend(trace.frames.iter().map(|frame| {
-        serde_json::json!({
-            "presentation_tick":frame["presentation_tick"], "combat_tick":frame["combat_tick"],
-            "actors":frame["actors"],
-        })
-    }));
-    let mut events = history.rows("events")?.to_vec();
-    events.extend_from_slice(&trace.events);
+    trace.frames.splice(..0, frames);
+    trace.events.splice(..0, events);
     let columns = start.elapsed(first)?.event_columns();
-    for event in &mut events {
+    for event in &mut trace.events {
         for (_, clock, offset) in columns {
             if let Some(value) = event.get_mut(clock) {
                 let value_at = value
@@ -618,101 +595,100 @@ fn contact_history(trace: &Trace) -> Result<Option<(Trace, Value)>> {
                     .context("invalid historical event clock")?
                     .checked_add(i64::try_from(offset)?)
                     .context("historical clock overflow")?;
-                ensure!(value_at >= 0, "contact precedes retained history");
+                (value_at >= 0).require("contact precedes retained history")?;
                 *value = value_at.into();
             }
         }
     }
-    let extended = Trace {
-        case: trace.case.clone(),
-        setup: trace.setup.clone(),
-        frames,
-        events,
-        ..Trace::default()
-    };
-    Ok(Some((extended, Value::Array(vitals))))
+    Ok(Value::Array(vitals))
+}
+
+// Mutation tests reuse each capture for several independent counterexamples.
+// Real replay passes ownership directly, leaving its on-disk evidence intact.
+fn equivalent(source: &Trace, native: &Trace) -> Result<()> {
+    compare([source.clone(), native.clone()])
+}
+
+fn contact_events(source: &Trace, native: &Trace) -> Result<[Vec<Value>; 2]> {
+    contact_events_with_projectiles(
+        [source.clone(), native.clone()],
+        &projectile_random::Validated::default(),
+    )
 }
 
 // Validate each random damage branch before comparing deterministic events. Only
 // the critical feedback justified by those actual outcomes may differ.
-fn contact_events(source: &Trace, native: &Trace) -> Result<(Vec<Value>, Vec<Value>)> {
-    contact_events_with_projectiles(source, native, &projectile_random::Validated::default())
-}
-
 fn contact_events_with_projectiles(
-    source: &Trace,
-    native: &Trace,
+    [mut source, mut native]: [Trace; 2],
     projectiles: &projectile_random::Validated,
-) -> Result<(Vec<Value>, Vec<Value>)> {
-    let histories = [contact_history(source)?, contact_history(native)?];
-    let (source, native) = match &histories {
-        [None, None] => (source, native),
-        [Some((source, left)), Some((native, right))] => {
-            equal(left, right, "chain prelude vitals")?;
-            (source, native)
-        }
-        _ => anyhow::bail!("chain history scope differs"),
-    };
-    requirements!("native contact inputs lack independent envelope normalization" =>
-        observes!(native.setup, contact_damage_observations=true, contact_damage_normalized=true)
-    );
-    let recipient_input = source.setup.get("recipient_input");
-    requirements!("recipient input differs" =>
-        recipient_input == native.setup.get("recipient_input")
-    );
-    let mut events = [
-        canonical_events(&source.events)?,
-        canonical_events(&native.events)?,
-    ];
-    super::acid_rain::retain_gameplay(source, native, &mut events)?;
-    requirements!("condition catalogue differs" =>
-        source.setup["catalogue"] == native.setup["catalogue"]
-    );
-    for (trace, rows) in [source, native].into_iter().zip(&mut events) {
-        let index = trace.index();
-        validate_contact_outcomes(&index, rows)?;
-        validate_poison_pulses(&index, rows)?;
-        optional_enemy_conditions(trace, rows)?;
-    }
-    optional_seal_conditions(source, native, &mut events)?;
-    for program in source
+) -> Result<[Vec<Value>; 2]> {
+    let history = contact_history(&mut source)?;
+    equal(
+        &history,
+        &contact_history(&mut native)?,
+        "chain prelude vitals",
+    )?;
+    observes!(
+        native.setup,
+        contact_damage_observations = true,
+        contact_damage_normalized = true
+    )
+    .require("native contact inputs lack independent envelope normalization")?;
+    (source.setup.get("recipient_input") == native.setup.get("recipient_input"))
+        .require("recipient input differs")?;
+    let rain = super::acid_rain::validate(&source, &native)?;
+    let immediate = source
         .setup
         .optional_rows("immediate_end_programs")
-        .context("invalid immediate-END programs")?
-    {
+        .context("invalid immediate-END programs")?;
+    for program in immediate {
         let bank = program.required("bank")?;
         let member = program.required("program")?;
-        requirements!("program lacks an exact immediate-END instruction" =>
-            bank.as_str()
-                .is_some_and(|bank| bank.len() == 64
-                    && bank.bytes().all(|byte| byte.is_ascii_hexdigit())),
-            member.is_u64(),
-            program.required("first_command")?
-                == &serde_json::json!([0, 0, 254, 0, 0, 0])
-        );
-        let allocation = |event: &Value| {
-            event["kind"] == "program_started"
-                && &event["bank"] == bank
-                && &event["program"] == member
-        };
-        requirements!("immediate-END program has no observed start" =>
-            source.events.iter().any(allocation)
-        );
-        // Source bytes prove this allocation has no operation. Keep all
-        // emissions, actor state, timing and complete-retirement checks.
-        for events in &mut events {
-            events.retain(|event| !allocation(event));
+        (bank.as_str().is_some_and(|bank| {
+            bank.len() == 64 && bank.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) && member.is_u64()
+            && program.required("first_command")? == &serde_json::json!([0, 0, 254, 0, 0, 0]))
+            .require("program lacks an exact immediate-END instruction")?;
+        source
+            .events_of(Event::ProgramStarted)
+            .any(|event| event.agrees(program, &["bank", "program"]))
+            .require("immediate-END program has no observed start")?;
+    }
+    let mut events = [
+        canonical_events(&mut source.events)?,
+        canonical_events(&mut native.events)?,
+    ];
+    let recipient_input = source.setup.get("recipient_input");
+    (source.setup["catalogue"] == native.setup["catalogue"])
+        .require("condition catalogue differs")?;
+    for (trace, rows) in [&source, &native].into_iter().zip(&mut events) {
+        if let Some(rain) = &rain {
+            rows.retain(|row| !rain.matches(row));
         }
+        validate_contact_outcomes(trace, rows)?;
+        validate_poison_pulses(trace, rows)?;
+        optional_enemy_conditions(trace, rows)?;
+    }
+    optional_seal_conditions(&source, &native, &mut events)?;
+    // Source bytes prove these allocations have no operation. Keep every
+    // emission, actor state, timing and complete-retirement check.
+    for rows in &mut events {
+        rows.retain(|row| {
+            row["kind"] != Event::ProgramStarted
+                || !immediate
+                    .iter()
+                    .any(|program| row.agrees(program, &["bank", "program"]))
+        });
     }
     let qualified = |event: &Value| {
-        histories[0].is_none()
-            && event["kind"] == "hit"
-            && event["projectile"]
-                .as_u64()
-                .is_some_and(|id| projectiles.contact_timings.contains(&id))
+        history.is_null()
+            && event["kind"] == Event::Hit
+            && projectiles
+                .path(&event["projectile"])
+                .is_some_and(|path| path.retimed)
     };
     let hits = events.each_ref().map(|rows| {
-        let mut hits = select!(rows, kind = "hit").collect::<Vec<_>>();
+        let mut hits = select!(rows, kind = Event::Hit).collect::<Vec<_>>();
         hits.sort_by_cached_key(|hit| {
             let time = (hit["clock"].as_u64(), hit["presentation_clock"].as_u64());
             // Only projectiles with independently proved trajectories can
@@ -723,7 +699,7 @@ fn contact_events_with_projectiles(
         });
         hits
     });
-    requirements!("attributed contact count differs" => hits[0].len() == hits[1].len());
+    (hits[0].len() == hits[1].len()).require("attributed contact count differs")?;
     let key = |event: &Value| -> Result<_> { Ok((event.uint("owner")?, event.event_clock()?)) };
     // Each simultaneous critical hit emits one feedback event. Group by
     // source attacker and time after pairing independently timed native hits.
@@ -739,25 +715,20 @@ fn contact_events_with_projectiles(
     for (&source, &native) in hits[0].iter().zip(&hits[1]) {
         if let Some(input) = recipient_input {
             let mode: super::fixture_control::Mode = input.read("mode")?;
-            requirements!("contact did not observe the requested recipient guard" =>
-                input["mode"].is_string(), mode.permits(source.required("guard")?),
-                source.required("target")? == input.required("actor")?
-            );
+            (input["mode"].is_string()
+                && mode.permits(source.required("guard")?)
+                && source.required("target")? == input.required("actor")?)
+            .require("contact did not observe the requested recipient guard")?;
         } else {
-            ensure!(
-                source.get("guard").is_none(),
-                "guard contact lacks its input fixture"
-            );
+            source
+                .get("guard")
+                .is_none()
+                .require("guard contact lacks its input fixture")?;
         }
         let guarded = !source["guard"].is_null();
         let protected = source.get("protection").is_some();
         if protected {
-            requirements!("protected contact lacks matched observed protection and exact zero damage bounds" =>
-                matches!(source["protection"].as_str(), Some("recovery" | "down_window_closed")),
-                native["protection"] == source["protection"],
-                select!(actors, actor=source["target"], side=0).next().is_some(),
-                !guarded, source["critical"] == false, native["critical"] == false
-            );
+            (matches!(source["protection"].as_str(), Some("recovery" | "down_window_closed")) && native["protection"] == source["protection"] && select!(actors, actor=source["target"], side=0).next().is_some() && !guarded && source["critical"] == false && native["critical"] == false).require("protected contact lacks matched observed protection and exact zero damage bounds")?;
         }
         // Independent contact-time inputs are mandatory. Never judge a native
         // contact against the source envelope, even when both branches overlap.
@@ -765,30 +736,28 @@ fn contact_events_with_projectiles(
             |hit: &Value| Bounds::observe(hit)?.infer(-hit.number("hp_change")?, protected);
         let inferred = branch(source)?;
         let observed: Option<bool> = source.read("critical")?;
-        requirements!("source critical feedback disagrees with its contact outcome" =>
-            observed == if guarded { Some(false) } else { inferred }
-        );
+        (observed == if guarded { Some(false) } else { inferred })
+            .require("source critical feedback disagrees with its contact outcome")?;
         let actual = branch(native)?;
         let native_critical = native.read::<bool>("critical")?;
-        requirements!("native damage disagrees with its critical or guard outcome" =>
-            native["damage_inputs"].is_object(),
-            if guarded { !native_critical } else { actual.is_none_or(|value| value == native_critical) }
-        );
-        let mut identities = [event_identity(source)?, event_identity(native)?];
-        if qualified(source) && qualified(native) {
-            for identity in &mut identities {
-                let object = identity.as_object_mut().unwrap();
-                object.remove("clock");
-                object.remove("presentation_clock");
-            }
-        }
-        equal(&identities[0], &identities[1], "attributed contact")?;
+        (native["damage_inputs"].is_object()
+            && (if guarded {
+                !native_critical
+            } else {
+                actual.is_none_or(|value| value == native_critical)
+            }))
+        .require("native damage disagrees with its critical or guard outcome")?;
+        let retimed = qualified(source) && qualified(native);
+        equal(
+            &event_identity(source.clone(), retimed)?,
+            &event_identity(native.clone(), retimed)?,
+            "attributed contact",
+        )?;
         let source_key = key(source)?;
-        requirements!("ambiguous randomized contact feedback pairing" =>
-            native_keys
-                .insert(key(native)?, source_key)
-                .is_none_or(|old| old == source_key)
-        );
+        native_keys
+            .insert(key(native)?, source_key)
+            .is_none_or(|old| old == source_key)
+            .require("ambiguous randomized contact feedback pairing")?;
         let group = feedback.entry(source_key).or_default();
         group.expected[0] += usize::from(observed == Some(true));
         group.expected[1] += usize::from(native_critical);
@@ -796,10 +765,10 @@ fn contact_events_with_projectiles(
     }
     if !feedback.is_empty() {
         let common = source.setup.required("common_effect_bank")?;
-        ensure!(
-            common.as_str().is_some_and(|bank| !bank.is_empty()),
-            "unknown common effect bank"
-        );
+        common
+            .as_str()
+            .is_some_and(|bank| !bank.is_empty())
+            .require("unknown common effect bank")?;
         equal(
             common,
             native.setup.required("common_effect_bank")?,
@@ -809,7 +778,7 @@ fn contact_events_with_projectiles(
             for event in std::mem::take(rows) {
                 if observes!(
                     event,
-                    kind = "program_started",
+                    kind = Event::ProgramStarted,
                     bank = *common,
                     program = 16
                 ) {
@@ -833,182 +802,166 @@ fn contact_events_with_projectiles(
             }
         }
         for (contact, group) in feedback {
-            ensure!(
-                group.observed[1] == group.expected[1]
-                    && (group.uncertain || group.observed[0] == group.expected[0]),
-                "critical feedback count disagrees with observed contact outcome at {contact:?}"
-            );
+            (group.observed[1] == group.expected[1]
+                    && (group.uncertain || group.observed[0] == group.expected[0])).require_with(|| format!("critical feedback count disagrees with observed contact outcome at {contact:?}"))?;
         }
     }
-    let [source, native] = events.map(|events| {
-        events
-            .iter()
-            // Matched recipient multiplicities and every other contact identity
-            // were retained above; each own clock was validated before pairing.
-            .filter(|event| !qualified(event))
-            .map(event_identity)
-            .collect::<Result<Vec<_>>>()
+    // Retimed hit multiplicities and identities have already been checked
+    // above. Everything else keeps its scheduler position and exact schema.
+    let [left, right] = events.map(|rows| {
+        rows.into_iter()
+            .filter(|row| !qualified(row))
+            .map(|row| event_identity(row, false))
+            .collect::<Result<_>>()
     });
-    Ok((source?, native?))
+    Ok([left?, right?])
 }
 
-fn event_identity(event: &Value) -> Result<Value> {
-    let mut identity = event.clone();
-    let object = identity.as_object_mut().context("invalid semantic event")?;
-    if event["kind"] == "hit" {
-        for field in [
+fn event_identity(mut row: Value, retimed: bool) -> Result<Value> {
+    use Event::*;
+    let omitted: &[&str] = match Event::from_row(&row) {
+        Some(Hit) => &[
             "hp_change",
             "damage_range",
             "critical",
             "damage_branches",
             "damage_inputs",
-        ] {
-            object.remove(field);
-        }
-    } else if matches!(
-        event["kind"].as_str(),
-        Some("knockdown_impact" | "hp_drained" | "tp_drained" | "poison_pulse")
-    ) {
-        object.remove("amount");
+        ],
+        Some(KnockdownImpact | HpDrained | TpDrained | PoisonPulse) => &["amount"],
+        _ => &[],
+    };
+    let fields = row.as_object_mut().context("invalid semantic event")?;
+    for &name in omitted {
+        fields.remove(name);
     }
-    Ok(identity)
+    if retimed {
+        fields.remove("clock");
+        fields.remove("presentation_clock");
+    }
+    Ok(row)
 }
 
 fn vital(frame: &Value, id: &Value, field: &str) -> Option<i64> {
     frame.actor(id.clone())?[field].as_i64()
 }
 
-/// Only adjacent samples on both observed clocks can witness a change.
-fn vital_transition(
-    timeline: &TraceIndex,
-    target: &Value,
-    field: &str,
-    at: (u64, u64),
-) -> Result<(i64, i64)> {
-    let index = timeline
-        .at(at)
-        .filter(|&index| index > 0)
-        .context("missing adjacent observations")?;
-    let read = |index: usize| {
-        vital(&timeline.trace.frames[index], target, field)
-            .with_context(|| format!("missing actor {target} {field} at frame {index}"))
+/// All supplemental HP/TP changes need adjacent observations on both
+/// clocks. Landing and poison run before collision processing; later hits
+/// may consume the recipient's remaining HP in the same update.
+fn vital_change(trace: &Trace, row: &Value, delta: Change, simultaneous: &[Value]) -> Result<()> {
+    let at = row.event_clock()?;
+    let target = &row["target"];
+    let amount = row.signed("amount")?;
+    let (field, cap) = match delta {
+        Change::DrainTp(_) => ("tp", "max_tp"),
+        _ => ("hp", "max_hp"),
     };
-    Ok((read(index - 1)?, read(index)?))
-}
-
-fn concurrent_damage(events: &[Value], target: &Value, at: (u64, u64), hp: i64) -> Result<i64> {
-    select!(events, kind = "hit", target = *target)
-        .filter(|event| event.event_clock().ok() == Some(at))
-        .try_fold(hp, |hp, hit| {
-            let change = hit
-                .required("hp_change")?
-                .as_i64()
-                .filter(|value| *value < 0)
-                .context("invalid concurrent contact damage")?;
-            hp.checked_add(change)
-                .context("concurrent contact damage overflow")
-        })
-}
-
-fn validate_contact_outcomes(timeline: &TraceIndex, events: &[Value]) -> Result<()> {
-    let trace = timeline.trace;
-    for (index, outcome) in events.iter().enumerate().filter(|(_, event)| {
-        matches!(
-            event["kind"].as_str(),
-            Some("knockdown_impact" | "hp_drained" | "tp_drained")
-        )
-    }) {
-        let tp_drain = outcome["kind"] == "tp_drained";
-        let drain = outcome["kind"] == "hp_drained" || tp_drain;
-        requirements!("contact outcome lacks its supported observation" =>
-            if drain {
-                trace.drain().is_some_and(|(_, kind)| outcome["kind"] == kind)
-                    && observes!(outcome, target = outcome["owner"], owner = trace.setup["owner"])
-            } else {
-                trace.setup["knockdown_impacts"] == true
-            }
-        );
-        let contact = events[..index]
-            .iter()
-            .rev()
-            .find(|event| {
-                if drain {
-                    event["owner"] == outcome["owner"]
-                        && matches!(
-                            event["kind"].as_str(),
-                            Some("hit" | "hp_drained" | "tp_drained")
-                        )
-                } else {
-                    event["target"] == outcome["target"]
-                        && matches!(event["kind"].as_str(), Some("hit" | "knockdown_impact"))
-                }
-            })
-            .context("outcome has no preceding contact")?;
-        let cause = (
-            outcome.uint("contact_clock")?,
-            outcome.uint("contact_presentation_clock")?,
-        );
-        let clock = outcome.event_clock()?;
-        requirements! {
-            "outcome does not follow its latest attributed contact" =>
-                observes!(
-                    contact,
-                    kind = "hit",
-                    owner = outcome["owner"],
-                    action = outcome["action"]
-                ),
-                contact.get("invocation") == outcome.get("invocation"),
-                contact.event_clock()? == cause,
-                cause < clock;
-            "outcome contact is ambiguous" =>
-                select!(events, kind = "hit")
-                    .filter(|event| (!drain || event["owner"] == contact["owner"])
-                        && event["target"] == contact["target"]
-                        && event.event_clock().ok() == Some(cause))
-                    .count()
-                    == 1;
+    let frame = trace
+        .at(at)
+        .filter(|&i| i > 0)
+        .context("missing adjacent observations")?;
+    let read = |i: usize| {
+        vital(&trace.frames[i], target, field)
+            .with_context(|| format!("missing actor {target} {field} at frame {i}"))
+    };
+    let (before, observed) = (read(frame - 1)?, read(frame)?);
+    let maximum = || vital(&trace.setup, target, cap).context("missing recipient capacity");
+    let expected = match delta {
+        Change::DrainHp(damage) => (damage / 10).max(1).min(maximum()?.saturating_sub(before)),
+        Change::DrainTp(damage) => (damage.checked_mul(3).context("TP drain overflow")? / 100)
+            .max(1)
+            .min(maximum()?.saturating_sub(before)),
+        Change::Impact(damage) => damage / 4,
+        Change::Poison(percent) => {
+            let maximum = maximum()?;
+            ((1..=i64::from(i32::MAX)).contains(&maximum) && before > 1)
+                .require("poison amount differs from its percentage and nonlethal HP cap")?;
+            (maximum * percent / 100).max(1).min(before - 1)
         }
+    };
+    (before >= i64::from(field == "hp") && amount > 0 && amount == expected)
+        .require_with(|| format!("{delta:?} amount differs from its own damage or cap"))?;
+    let after = match delta {
+        Change::DrainHp(_) | Change::DrainTp(_) => before + amount,
+        _ => select!(simultaneous, kind = Event::Hit, target = *target)
+            .filter(|hit| hit.event_clock().ok() == Some(at))
+            .try_fold((before - amount).max(1), |hp, hit| {
+                Event::damaging(hit).require("invalid concurrent contact damage")?;
+                hp.checked_add(hit.signed("hp_change")?)
+                    .context("concurrent contact damage overflow")
+            })?,
+    };
+    (observed == after)
+        .require_with(|| format!("{delta:?} differs from its observed {field} transition"))
+}
+
+#[derive(Debug)]
+enum Change {
+    DrainHp(i64),
+    DrainTp(i64),
+    Impact(i64),
+    Poison(i64),
+}
+
+/// A hit opens two independent callback opportunities. Only the newest hit
+/// for the attacker (drain) or victim (landing) may supply a callback, once.
+fn validate_contact_outcomes(trace: &Trace, events: &[Value]) -> Result<()> {
+    let mut drains = BTreeMap::new();
+    let mut impacts = BTreeMap::new();
+    for (index, row) in events.iter().enumerate() {
+        let kind = Event::from_row(row);
+        let contact = match kind {
+            Some(Event::Hit) => {
+                drains.insert(row["owner"].as_u64(), row);
+                impacts.insert(row["target"].as_u64(), row);
+                continue;
+            }
+            Some(Event::HpDrained | Event::TpDrained) => {
+                (trace
+                    .drain()
+                    .is_some_and(|(_, expected)| kind == Some(expected))
+                    && observes!(row, target = row["owner"], owner = trace.setup["owner"]))
+                .require("drain lacks its supported observation")?;
+                drains.remove(&row["owner"].as_u64())
+            }
+            Some(Event::KnockdownImpact) => {
+                (trace.setup["knockdown_impacts"] == true)
+                    .require("impact lacks its supported observation")?;
+                impacts.remove(&row["target"].as_u64())
+            }
+            _ => continue,
+        }
+        .context("outcome has no preceding contact")?;
+        let cause = (
+            row.uint("contact_clock")?,
+            row.uint("contact_presentation_clock")?,
+        );
+        let drain = kind != Some(Event::KnockdownImpact);
+        (contact.agrees(row, &["owner", "action"])
+            && (drain || contact["target"] == row["target"])
+            && contact.get("invocation") == row.get("invocation")
+            && contact.event_clock()? == cause
+            && cause < row.event_clock()?)
+        .require("outcome does not follow its latest attributed contact")?;
+        select!(events, kind = Event::Hit, target = contact["target"])
+            .filter(|hit| {
+                (!drain || hit["owner"] == contact["owner"])
+                    && hit.event_clock().ok() == Some(cause)
+            })
+            .only()
+            .is_some()
+            .require("outcome contact is ambiguous")?;
         let damage = contact
-            .required("hp_change")?
-            .as_i64()
-            .and_then(i64::checked_neg)
+            .signed("hp_change")?
+            .checked_neg()
+            .filter(|amount| *amount > 0)
             .context("invalid outcome contact damage")?;
-        let amount = outcome.signed("amount")?;
-        let target = &outcome["target"];
-        let field = if tp_drain { "tp" } else { "hp" };
-        let (before, observed) = vital_transition(timeline, target, field, clock)
-            .context("outcome vital transition was not observed")?;
-        let expected = if drain {
-            let maximum = vital(
-                &trace.setup,
-                target,
-                if tp_drain { "max_tp" } else { "max_hp" },
-            )
-            .context("missing drain capacity")?;
-            (damage * if tp_drain { 3 } else { 10 } / 100)
-                .max(1)
-                .min(maximum - before)
-        } else {
-            damage / 4
+        let delta = match kind {
+            Some(Event::HpDrained) => Change::DrainHp(damage),
+            Some(Event::TpDrained) => Change::DrainTp(damage),
+            _ => Change::Impact(damage),
         };
-        requirements!("contact outcome amount differs from its own damage" =>
-            damage > 0, amount > 0, amount == expected
-        );
-        let after = if drain {
-            before + amount
-        } else {
-            // Landing precedes collision processing; another contact can consume
-            // HP during the same observed update.
-            concurrent_damage(
-                &events[index + 1..],
-                target,
-                clock,
-                (before - amount).max(1),
-            )?
-        };
-        requirements!("contact outcome differs from its observed vital transition" =>
-            before >= i64::from(!tp_drain), observed == after
-        );
+        vital_change(trace, row, delta, &events[index + 1..])?;
     }
     Ok(())
 }
@@ -1018,9 +971,8 @@ fn applies(change: &Value, pulse: &Value) -> bool {
         && change.condition_transition(&pulse["condition"]) == Some((false, true))
 }
 
-fn validate_poison_pulses(timeline: &TraceIndex, events: &[Value]) -> Result<()> {
-    let trace = timeline.trace;
-    for pulse in select!(events, kind = "poison_pulse") {
+fn validate_poison_pulses(trace: &Trace, events: &[Value]) -> Result<()> {
+    for pulse in select!(events, kind = Event::PoisonPulse) {
         let at = pulse.event_clock()?;
         let condition = pulse.text("condition")?;
         let percent = match condition {
@@ -1028,42 +980,33 @@ fn validate_poison_pulses(timeline: &TraceIndex, events: &[Value]) -> Result<()>
             "poison_severe" => 2,
             _ => anyhow::bail!("invalid poison kind"),
         };
-        let applied = select!(events, kind = "condition_changed", target = pulse["target"])
-            .filter(|event| {
-                event.event_clock().is_ok_and(|value| value < at)
-                    && event
-                        .condition_transition(&pulse["condition"])
-                        .is_none_or(|(before, after)| before != after)
-            })
-            .max_by_key(|event| event.event_clock().ok())
-            .context("poison pulse lacks its application")?;
-        requirements! {
-            "poison pulse is not bound to its condition application" => applies(applied, pulse);
-            "poison pulse lacks its independent feedback emission" =>
-                select!(
-                        events,
-                        kind = "program_started",
-                        owner = pulse["target"],
-                        bank = trace.setup["common_effect_bank"],
-                        program = 44
-                    )
-                    .filter(|event| event.event_clock().ok() == Some(at))
-                    .count()
-                        == 1;
-        }
-        let target = &pulse["target"];
-        let (before, observed) = vital_transition(timeline, target, "hp", at)
-            .context("poison pulse lacks adjacent HP observations")?;
-        let maximum = vital(&trace.setup, target, "max_hp").context("missing poison maximum HP")?;
-        let amount = pulse.signed("amount")?;
-        requirements!("poison amount differs from its percentage and nonlethal HP cap" =>
-            maximum > 0, maximum <= i64::from(i32::MAX),
-            before > 1,
-            amount > 0, amount == (maximum * percent / 100).max(1).min(before - 1)
-        );
-        let after = concurrent_damage(events, target, at, before - amount)
-            .context("invalid concurrent poison contact")?;
-        requirements!("poison pulse differs from its observed HP transition" => observed == after);
+        let applied = select!(
+            events,
+            kind = Event::ConditionChanged,
+            target = pulse["target"]
+        )
+        .filter(|event| {
+            event.event_clock().is_ok_and(|value| value < at)
+                && event
+                    .condition_transition(&pulse["condition"])
+                    .is_none_or(|(before, after)| before != after)
+        })
+        .max_by_key(|event| event.event_clock().ok())
+        .context("poison pulse lacks its application")?;
+        applies(applied, pulse)
+            .require("poison pulse is not bound to its condition application")?;
+        (select!(
+            events,
+            kind = Event::ProgramStarted,
+            owner = pulse["target"],
+            bank = trace.setup["common_effect_bank"],
+            program = 44
+        )
+        .filter(|event| event.event_clock().ok() == Some(at))
+        .count()
+            == 1)
+            .require("poison pulse lacks its independent feedback emission")?;
+        vital_change(trace, pulse, Change::Poison(percent), events)?;
     }
     Ok(())
 }
@@ -1089,9 +1032,8 @@ fn optional_seal_conditions(
     {
         return Ok(());
     }
-    requirements!("seal callback witnesses differ" =>
-        source.setup["chance_effects"] == native.setup["chance_effects"]
-    );
+    (source.setup["chance_effects"] == native.setup["chance_effects"])
+        .require("seal callback witnesses differ")?;
     // Strike-route seals are guaranteed. A registration cannot turn them into
     // optional outcomes, even if a malformed fixture supplies one.
     let index: u16 = source.case.rsplit(':').next().unwrap().parse()?;
@@ -1099,12 +1041,10 @@ fn optional_seal_conditions(
     if definition["learning"]["route"] == "strike" || definition["capabilities"]["spell"] != false {
         return Ok(());
     }
-    requirements!("overlapping seal recipes need separate attribution" => bindings.len() == 1);
+    (bindings.len() == 1).require("overlapping seal recipes need separate attribution")?;
     let binding = &bindings[0];
-    ensure!(
-        observes!(binding, owner = source.setup["owner"], bank = SEAL_BANK),
-        "seal callback has the wrong owner or authored bank"
-    );
+    observes!(binding, owner = source.setup["owner"], bank = SEAL_BANK)
+        .require("seal callback has the wrong owner or authored bank")?;
     let (condition, recipe): (Condition, &[(u64, u64, u64)]) = match binding["program"].as_u64() {
         Some(134) => (
             Condition::DefenseDown,
@@ -1173,10 +1113,11 @@ fn validate_seal_callbacks(
         .filter(|attempts| !attempts.is_empty())
         .context("missing seal callback attempts")?;
     let is_program = |event: &Value| {
-        event["kind"] == "program_started" && event.agrees(binding, &["owner", "bank", "program"])
+        event["kind"] == Event::ProgramStarted
+            && event.agrees(binding, &["owner", "bank", "program"])
     };
     let is_declaration = |event: &Value| {
-        event["kind"] == "declaration_started"
+        event["kind"] == Event::DeclarationStarted
             && event.agrees(binding, &["owner", "bank"])
             && recipe
                 .iter()
@@ -1184,10 +1125,9 @@ fn validate_seal_callbacks(
     };
     let mut programs = BTreeSet::new();
     for program in events.iter().filter(|e| is_program(e)) {
-        ensure!(
-            programs.insert(program.event_clock()?),
-            "duplicate seal success program"
-        );
+        programs
+            .insert(program.event_clock()?)
+            .require("duplicate seal success program")?;
     }
     let actor = |id: &Value| trace.setup.actor(id.clone());
     let owner = actor(&binding["owner"]).context("missing seal actor")?;
@@ -1196,12 +1136,13 @@ fn validate_seal_callbacks(
     let mut seen = BTreeSet::new();
     for attempt in attempts {
         let clock = attempt.event_clock()?;
-        ensure!(seen.insert(clock), "duplicate seal callback attempt");
+        seen.insert(clock)
+            .require("duplicate seal callback attempt")?;
         let target = actor(&attempt["target"]).context("missing seal victim")?;
-        requirements!("seal callback targets an ally" => target["side"] != owner["side"]);
+        (target["side"] != owner["side"]).require("seal callback targets an ally")?;
         let hit = select!(
             events,
-            kind = "hit",
+            kind = Event::Hit,
             owner = binding["owner"],
             target = attempt["target"],
             clock = attempt["contact_clock"]
@@ -1210,27 +1151,29 @@ fn validate_seal_callbacks(
         .witness("seal callback lacks its unique damaging contact")?;
         let contact = hit.event_clock()?;
         let melee = hit["projectile"].is_null();
-        requirements! {
-            "seal callback has the wrong contact phase" =>
-                contact.0 < clock.0, contact.1 < clock.1,
-                (melee || clock == (contact.0 + 1, contact.1 + 1));
-            "seal callback lacks its action admission" =>
-                events.iter().any(|event| observes!(
+        (contact.0 < clock.0
+            && contact.1 < clock.1
+            && (melee || clock == (contact.0 + 1, contact.1 + 1)))
+            .require("seal callback has the wrong contact phase")?;
+        events
+            .iter()
+            .any(|event| {
+                observes!(
                     event,
-                    kind = "started",
+                    kind = Event::Started,
                     owner = binding["owner"],
                     action = hit["action"],
                     clock = 0
-                ));
-        }
+                )
+            })
+            .require("seal callback lacks its action admission")?;
         let emitted = programs.remove(&clock);
-        requirements!("seal source success differs from its callback witness" =>
-            !source || attempt["emitted"].as_bool() == Some(emitted)
-        );
+        (!source || attempt["emitted"].as_bool() == Some(emitted))
+            .require("seal source success differs from its callback witness")?;
         let changes = || {
             select!(
                 events,
-                kind = "condition_changed",
+                kind = Event::ConditionChanged,
                 target = attempt["target"]
             )
         };
@@ -1249,11 +1192,10 @@ fn validate_seal_callbacks(
             .observed_when(before != after)
             .context("seal condition and success program disagree")?
         {
-            requirements!("seal changed the wrong condition or attribution" =>
-                observes!(change, owner = binding["owner"], action = hit["action"]),
-                change.read::<ConditionSet>("before")? == before,
-                change.read::<ConditionSet>("after")? == after
-            );
+            (observes!(change, owner = binding["owner"], action = hit["action"])
+                && change.read::<ConditionSet>("before")? == before
+                && change.read::<ConditionSet>("after")? == after)
+                .require("seal changed the wrong condition or attribution")?;
             removed.push(change.clone());
         }
         if emitted {
@@ -1268,26 +1210,22 @@ fn validate_seal_callbacks(
             }
         }
     }
-    ensure!(
-        programs.is_empty(),
-        "seal program has no witnessed callback"
-    );
+    programs
+        .is_empty()
+        .require("seal program has no witnessed callback")?;
     validate_seal_feedback(trace, binding, recipe, &births)?;
     // Declaration observations coalesce simultaneous particles to one per
     // member and clock. Consume each expected declaration exactly once.
     for event in events.iter().filter(|e| is_declaration(e)) {
         let (combat, presentation) = event.event_clock()?;
-        ensure!(
-            births
-                .remove(&(combat, presentation, event.uint("member")?))
-                .is_some(),
-            "seal feedback declaration has no success-program birth"
-        );
+        births
+            .remove(&(combat, presentation, event.uint("member")?))
+            .is_some()
+            .require("seal feedback declaration has no success-program birth")?;
     }
-    ensure!(
-        births.is_empty(),
-        "seal feedback declaration is missing or duplicated"
-    );
+    births
+        .is_empty()
+        .require("seal feedback declaration is missing or duplicated")?;
     events.retain(|event| !is_program(event) && !is_declaration(event) && !removed.contains(event));
     Ok(())
 }
@@ -1306,36 +1244,22 @@ fn validate_seal_feedback(
     })?;
     let mut actual = BTreeMap::<(u64, u64, u64), usize>::new();
     for life in lives.values() {
-        let life = &life.samples;
-        let initialized = life
-            .iter()
-            .position(|sample| sample.row["initialized"] == true)
-            .context("seal feedback never initializes")?;
-        requirements!("seal feedback has repeated uninitialized visits" => initialized <= 1);
-        let clock = life[initialized].clock;
-        let first = life[initialized].row;
+        let live = life
+            .initialized(true)
+            .context("seal feedback allocation or timing differs")?;
+        let clock = live[0].clock;
+        let first = live[0].row;
         let member = first.uint("member")?;
         let key = (clock.0, clock.1, member);
         let &(_, lifetime) = expected
             .get(&key)
             .context("seal feedback has no success-program birth")?;
-        if initialized == 1 {
-            requirements!("seal feedback has an unbound allocation phase" =>
-                life[0].clock == (clock.0 - 1, clock.1 - 1), life[0].row["age"] == 0
-            );
-        }
-        let live = &life[initialized..];
-        requirements!("seal feedback has the wrong finite lifetime" =>
-            live.len() as u64 == lifetime
-        );
-        for (index, sample) in live.iter().enumerate() {
+        (live.len() as u64 == lifetime).require("seal feedback has the wrong finite lifetime")?;
+        for sample in live {
             let particle = sample.row;
-            let age = index as u64 + 1;
-            requirements!("seal feedback identity, age or model changed" =>
-                sample.clock == (clock.0 + age - 1, clock.1 + age - 1),
-                observes!(particle, age, initialized = true, member),
-                particle["model"].is_null()
-            );
+            particle["model"]
+                .is_null()
+                .require("seal feedback has an unexpected model")?;
             equal(
                 &first["origin"],
                 &particle["origin"],
@@ -1344,14 +1268,12 @@ fn validate_seal_feedback(
         }
         *actual.entry(key).or_default() += 1;
     }
-    requirements!("seal feedback births differ from its success programs" =>
-        actual
-            == expected
-                .iter()
-                .map(|(&key, &(count, _))| (key, count))
-                .collect()
-    );
-    Ok(())
+    (actual
+        == expected
+            .iter()
+            .map(|(&key, &(count, _))| (key, count))
+            .collect())
+    .require("seal feedback births differ from its success programs")
 }
 
 #[test]
@@ -1428,7 +1350,13 @@ fn optional_enemy_conditions(trace: &Trace, events: &mut Vec<Value>) -> Result<(
     }
     let row: usize = trace.case.rsplit(':').next().unwrap().parse()?;
     let enemy = super::content_evidence::selected_enemy(trace)?;
-    let Some(super::EnemyExecution::Attack(attack)) = enemy.track(row)? else {
+    // A physical track can also apply conditions through arte callbacks.
+    // These have no independent chance binding here and remain exact.
+    let Some(attack) = enemy
+        .track(row)?
+        .and_then(super::EnemyExecution::attack)
+        .filter(|attack| attack.physical.is_none())
+    else {
         return Ok(());
     };
     use super::{EnemyEvent::*, Op};
@@ -1475,7 +1403,7 @@ fn chance_hit(
             }
             None => {
                 !hit["projectile"].is_null()
-                    && select!(events, kind = "projectile_started", clock = at)
+                    && select!(events, kind = Event::ProjectileStarted, clock = at)
                         .any(|birth| birth.agrees(hit, &["owner", "action", "projectile"]))
             }
         }
@@ -1513,7 +1441,7 @@ fn first_poison_cycle(trace: &Trace, events: &[Value], change: &Value) -> Option
     });
     let cured = select!(
         events,
-        kind = "condition_changed",
+        kind = Event::ConditionChanged,
         target = change["target"]
     )
     .filter(|later| later["clock"].as_u64() > Some(applied))
@@ -1533,8 +1461,8 @@ fn optional_contact_conditions(
     let owner = &trace.setup["owner"];
     let side = |actor: &Value| trace.setup.actor(actor.clone()).map(|row| &row["side"]);
     let mut applications = Vec::new();
-    for change in select!(events, kind = "condition_changed", owner = *owner) {
-        if !select!(events, kind = "started", owner = *owner, clock = 0)
+    for change in select!(events, kind = Event::ConditionChanged, owner = *owner) {
+        if !select!(events, kind = Event::Started, owner = *owner, clock = 0)
             .any(|start| start["action"] == change["action"])
         {
             continue;
@@ -1549,7 +1477,7 @@ fn optional_contact_conditions(
         else {
             continue;
         };
-        let permitted = select!(events, kind = "hit").any(|hit| {
+        let permitted = select!(events, kind = Event::Hit).any(|hit| {
             hit.agrees(
                 change,
                 &["owner", "target", "action", "clock", "presentation_clock"],
@@ -1560,16 +1488,14 @@ fn optional_contact_conditions(
                 && chance_hit(hit, added, authored, events)
         });
         if permitted {
-            ensure!(
-                !applications.contains(change),
-                "optional condition transition is duplicated"
-            );
+            (!applications.contains(change))
+                .require("optional condition transition is duplicated")?;
             applications.push(change.clone());
         }
     }
     applications.extend(authored_condition_groups(trace, authored, events)?);
     applications.retain(|change| first_poison_cycle(trace, events, change) == Some(true));
-    let pulses: Vec<_> = select!(events, kind = "poison_pulse")
+    let pulses: Vec<_> = select!(events, kind = Event::PoisonPulse)
         .filter(|pulse| applications.iter().any(|change| applies(change, pulse)))
         .cloned()
         .collect();
@@ -1589,22 +1515,21 @@ fn optional_contact_conditions(
             && event.agrees(pulse, &["clock", "presentation_clock"])
     };
     let declaration = |event: &Value| {
-        event["kind"] == "declaration_started" && event["member"].as_u64() == poison_member
+        event["kind"] == Event::DeclarationStarted && event["member"].as_u64() == poison_member
     };
     for pulse in &pulses {
-        ensure!(
-            events
-                .iter()
-                .filter(|event| declaration(event) && feedback(event, pulse))
-                .only()
-                .is_some(),
-            "poison pulse lacks its single feedback declaration"
-        );
+        events
+            .iter()
+            .filter(|event| declaration(event) && feedback(event, pulse))
+            .only()
+            .is_some()
+            .require("poison pulse lacks its single feedback declaration")?;
     }
     events.retain(|event| {
         !applications.contains(event)
             && !pulses.contains(event)
-            && !((observes!(event, kind = "program_started", program = 44) || declaration(event))
+            && !((observes!(event, kind = Event::ProgramStarted, program = 44)
+                || declaration(event))
                 && pulses.iter().any(|pulse| feedback(event, pulse)))
     });
     Ok(())
@@ -1648,8 +1573,8 @@ fn authored_condition_groups(
         if frame >= trace.frames.len() {
             continue;
         }
-        ensure!(frame > 0, "affliction lacks preceding recipient state");
-        let start = select!(events, kind = "started", owner = *owner, clock = 0)
+        (frame > 0).require("affliction lacks preceding recipient state")?;
+        let start = select!(events, kind = Event::Started, owner = *owner, clock = 0)
             .next()
             .context("affliction lacks action admission")?;
         for target in opponents {
@@ -1659,12 +1584,11 @@ fn authored_condition_groups(
             if before == 0 && after == 0 {
                 continue;
             }
-            requirements!("affliction recipient lacks unchanged living HP" =>
-                before > 0, before == after
-            );
+            (before > 0 && before == after)
+                .require("affliction recipient lacks unchanged living HP")?;
             let change = select!(
                 events,
-                kind = "condition_changed",
+                kind = Event::ConditionChanged,
                 owner = *owner,
                 target = target["actor"],
                 action = start["action"],
@@ -1675,17 +1599,17 @@ fn authored_condition_groups(
             let choices: Vec<Condition> = change.read("after")?;
             // A bijection excludes both ambiguous choices and repeated groups.
             let mut selected = BTreeSet::new();
-            requirements!(
-                "affliction does not select exactly one condition from each authored group" =>
-                change["before"].as_array().is_some_and(Vec::is_empty),
-                choices.len() == groups.len(),
-                choices.iter().all(|choice| groups
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, group)| group.contains(choice))
-                    .only()
-                    .is_some_and(|(slot, _)| selected.insert(slot)))
-            );
+            (change["before"].as_array().is_some_and(Vec::is_empty)
+                && choices.len() == groups.len()
+                && choices.iter().all(|choice| {
+                    groups
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, group)| group.contains(choice))
+                        .only()
+                        .is_some_and(|(slot, _)| selected.insert(slot))
+                }))
+            .require("affliction does not select exactly one condition from each authored group")?;
             applications.push(change.clone());
         }
     }
@@ -1707,7 +1631,7 @@ fn validate_optional_poison_cadence(
         .context("missing poison end")?
         - onset;
     let active = |target: &Value, condition: &str, clock: u64| {
-        select!(events, kind = "condition_changed", target = *target)
+        select!(events, kind = Event::ConditionChanged, target = *target)
             .filter(|event| event["clock"].as_u64().is_some_and(|at| at <= clock))
             .max_by_key(|event| event["clock"].as_u64())
             .and_then(|event| event["after"].as_array())
@@ -1733,11 +1657,10 @@ fn validate_optional_poison_cadence(
                     .uint("clock")?
                     .checked_sub(applied)
                     .context("poison precedes application")?;
-                requirements!("poison pulse cadence or severity differs from its application" =>
-                    elapsed >= 31,
-                    (elapsed - 31) % 30 == 0,
-                    active(&pulse["target"], condition, applied + elapsed)
-                );
+                (elapsed >= 31
+                    && (elapsed - 31) % 30 == 0
+                    && active(&pulse["target"], condition, applied + elapsed))
+                .require("poison pulse cadence or severity differs from its application")?;
             }
             for clock in (applied + 31..=end).step_by(30) {
                 if active(&change["target"], condition, clock) {
@@ -1750,9 +1673,8 @@ fn validate_optional_poison_cadence(
                     if hp <= 1 {
                         continue;
                     }
-                    requirements!("active poison is missing its scheduled pulse" =>
-                        select!(pulses, target = change["target"], condition, clock).count() == 1
-                    );
+                    (select!(pulses, target = change["target"], condition, clock).count() == 1)
+                        .require("active poison is missing its scheduled pulse")?;
                 }
             }
         }
@@ -1900,14 +1822,19 @@ fn optional_poison_requires_every_scheduled_pulse() {
 }
 
 fn validate_execution(trace: &Trace) -> Result<()> {
-    requirements!("unattributed HP change cannot establish a matched fixture" =>
-        !trace.events.iter().any(|event| matches!(
-            event["kind"].as_str(),
-            Some("unattributed_hp_loss" | "unattributed_hp_gain")
-        ))
-    );
+    (!trace.events.iter().any(|event| {
+        matches!(
+            Event::from_row(event),
+            Some(Event::UnattributedHpLoss | Event::UnattributedHpGain)
+        )
+    }))
+    .require("unattributed HP change cannot establish a matched fixture")?;
     if let Some((_, kind)) = trace.drain() {
-        requirements!("seal drain was not observed" => trace.events_of(kind).next().is_some());
+        trace
+            .events_of(kind)
+            .next()
+            .is_some()
+            .require("seal drain was not observed")?;
     }
     let owner = trace.setup.uint("owner")?;
     let target = trace.setup.uint("target")?;
@@ -1918,7 +1845,7 @@ fn validate_execution(trace: &Trace) -> Result<()> {
     for actor in actors {
         actor.rows("conditions")?;
         if stop {
-            requirements!("time stop already active at admission" => actor["time_stop"] == 0);
+            (actor["time_stop"] == 0).require("time stop already active at admission")?;
         }
     }
     let bindings = trace.setup.optional_rows("secondary_bodies")?;
@@ -1936,29 +1863,26 @@ fn validate_execution(trace: &Trace) -> Result<()> {
         if outcome == "capture" {
             let capture = recipient.required("capture")?;
             if !capture.is_null() {
-                requirements! {
-                    "invalid capture ownership" =>
-                        capture.as_array().is_some_and(|link| link.len() == 2
-                            && link[0] == owner
-                            && link[1].is_boolean());
-                    "captured recipient was not released" => !final_frame;
-                }
+                capture
+                    .as_array()
+                    .is_some_and(|link| link.len() == 2 && link[0] == owner && link[1].is_boolean())
+                    .require("invalid capture ownership")?;
+                (!final_frame).require("captured recipient was not released")?;
                 capture_observed = true;
             }
         }
         for actor in frame.rows("actors")? {
             for field in ["actor", "side", "hp", "tp", "position", "heading"] {
-                ensure!(!actor[field].is_null(), "unknown actor {field}");
+                (!actor[field].is_null()).require_with(|| format!("unknown actor {field}"))?;
             }
             if stop {
                 let ticks = actor.uint("time_stop")?;
-                requirements!("time stop lacks observed countdown or complete thaw" =>
-                    ticks <= u64::from(u16::MAX), (!final_frame || ticks == 0)
-                );
+                (ticks <= u64::from(u16::MAX) && (!final_frame || ticks == 0))
+                    .require("time stop lacks observed countdown or complete thaw")?;
             }
         }
         let models = frame.rows("models")?;
-        ensure!(!models.is_empty(), "empty model observations");
+        (!models.is_empty()).require("empty model observations")?;
         for model in models {
             model.number("actor")?;
             model.number("clip")?;
@@ -1967,13 +1891,11 @@ fn validate_execution(trace: &Trace) -> Result<()> {
             }
         }
         let secondary = frame.optional_rows("secondary_models")?;
-        requirements!("secondary controller count differs from its ready registration" =>
-            secondary.len() == bindings.len()
-        );
+        (secondary.len() == bindings.len())
+            .require("secondary controller count differs from its ready registration")?;
         for (model, binding) in secondary.iter().zip(bindings) {
-            requirements!("secondary controller identity differs" =>
-                model["actor"] == binding["actor"]
-            );
+            (model["actor"] == binding["actor"])
+                .require("secondary controller identity differs")?;
             model.number("clip")?;
             model.number("frame")?;
             model.read::<bool>("visible")?;
@@ -1983,46 +1905,56 @@ fn validate_execution(trace: &Trace) -> Result<()> {
             effect_key(effect)?;
             effect.required("attachment")?;
             let world = effect["model"].rows("world")?;
-            requirements!("missing effect model transform" =>
-                world.len() == 12, world.iter().all(Value::is_number)
-            );
+            (world.len() == 12 && world.iter().all(Value::is_number))
+                .require("missing effect model transform")?;
         }
     }
-    requirements!("selected action did not capture its recipient" =>
-        outcome != "capture" || capture_observed
-    );
+    (outcome != "capture" || capture_observed)
+        .require("selected action did not capture its recipient")?;
     let events = &trace.events;
-    let started = select!(events, kind = "started", owner)
+    let started = select!(events, kind = Event::Started, owner)
         .next()
         .context("no attributed action admission")?;
     let action = started.required("action")?;
-    ensure!(!action.is_null(), "unknown admitted action");
+    (!action.is_null()).require("unknown admitted action")?;
     let scripted_defeat = trace.setup.get("self_defeat").is_some();
     let self_defeated = scripted_defeat
         || support_observation.is_some_and(|o| o.terminal == support::Terminal::SelfDefeated);
     if self_defeated {
-        requirements! {
-            "self-defeat terminal requires an authored attack or support action" =>
-                outcome == "support" || scripted_defeat && outcome == "attack";
-            "action did not reach its observed self-defeated terminal" =>
-                select!(events, kind="self_defeated",owner, action=*action).next().is_some();
-            "self-defeated support action lacks an attributed caster cost" =>
-                scripted_defeat || select!(events, kind="self_cost", owner, target=owner, action=*action)
-                    .any(|event|event["amount"].as_u64().is_some_and(|amount| amount>0));
-            "self-defeated actor did not remain defeated through cleanup" =>
-                select!(last.rows("actors")?,actor=owner).any(|actor| if scripted_defeat {
+        (outcome == "support" || scripted_defeat && outcome == "attack")
+            .require("self-defeat terminal requires an authored attack or support action")?;
+        select!(events, kind = Event::SelfDefeated, owner, action = *action)
+            .next()
+            .is_some()
+            .require("action did not reach its observed self-defeated terminal")?;
+        (scripted_defeat
+            || select!(
+                events,
+                kind = Event::SelfCost,
+                owner,
+                target = owner,
+                action = *action
+            )
+            .any(|event| event["amount"].as_u64().is_some_and(|amount| amount > 0)))
+        .require("self-defeated support action lacks an attributed caster cost")?;
+        select!(last.rows("actors")?, actor = owner)
+            .any(|actor| {
+                if scripted_defeat {
                     actor["defeated"] == true
                 } else {
                     actor["hp"] == 0
-                });
-        }
+                }
+            })
+            .require("self-defeated actor did not remain defeated through cleanup")?;
     } else if outcome != "departure" {
-        requirements! {
-            "admitted action never recovered" =>
-                select!(events,kind="recovery_started",action=*action).next().is_some();
-            "actor never returned after recovery" =>
-                select!(events,kind="returned",owner).next().is_some();
-        }
+        select!(events, kind = Event::RecoveryStarted, action = *action)
+            .next()
+            .is_some()
+            .require("admitted action never recovered")?;
+        select!(events, kind = Event::Returned, owner)
+            .next()
+            .is_some()
+            .require("actor never returned after recovery")?;
     }
     let mut observed_outcome = capture_observed
         || (scripted_defeat && trace.setup["self_defeat"]["terminal_only"] == true)
@@ -2030,28 +1962,23 @@ fn validate_execution(trace: &Trace) -> Result<()> {
         || (outcome == "presentation" && presented_during_action(trace)?);
     for event in &trace.events {
         event.event_clock()?;
-        match event["kind"].as_str() {
-            Some(kind @ ("program_started" | "declaration_started")) => {
-                ensure!(!event.text("bank")?.is_empty(), "empty bank for {kind}");
-                event.uint(if kind == "program_started" {
-                    "program"
-                } else {
-                    "member"
-                })?;
-            }
-            Some("projectile_started") => {
-                let id = event.required("projectile")?;
-                requirements!("gameplay projectile never retired" =>
-                    select!(events,kind="projectile_expired",projectile=*id).next().is_some()
-                );
-            }
-            _ => {}
+        let kind = Event::from_row(event);
+        if let Some(slot) = kind.and_then(Event::effect_slot) {
+            (!event.text("bank")?.is_empty())
+                .require_with(|| format!("empty bank for {}", event["kind"]))?;
+            event.uint(slot)?;
+        } else if kind == Some(Event::ProjectileStarted) {
+            let id = event.required("projectile")?;
+            select!(events, kind = Event::ProjectileExpired, projectile = *id)
+                .next()
+                .is_some()
+                .require("gameplay projectile never retired")?;
         }
         let valid_recipient = outcome == "departure"
             || event["target"] == target
             || support_observation.is_some()
                 && select!(actors, actor = event["target"]).any(|actor| {
-                    &actor["side"] == owner_side || stop && event["kind"] == "time_stop_started"
+                    &actor["side"] == owner_side || stop && event["kind"] == Event::TimeStopStarted
                 });
         let attributed = valid_recipient
             && event.agrees(started, &["owner", "action"])
@@ -2059,30 +1986,24 @@ fn validate_execution(trace: &Trace) -> Result<()> {
         observed_outcome |= attributed
             && match outcome {
                 "attack" | "aerial" => {
-                    event["kind"] == "hit" && event["hp_change"].as_i64().is_some_and(|hp| hp < 0)
-                        || owned_harmful_condition(event, &trace.setup, action)?
+                    Event::damaging(event) || owned_harmful_condition(event, &trace.setup, action)?
                 }
                 "support" => support::beneficial(event)?,
-                "revival" => event["kind"] == "revived",
-                "counter" => event["kind"] == "countered" || event["kind"] == "guarded",
-                "departure" => event["kind"] == "departed",
+                "revival" => event["kind"] == Event::Revived,
+                "counter" => matches!(kind, Some(Event::Countered | Event::Guarded)),
+                "departure" => event["kind"] == Event::Departed,
                 _ => false,
             };
     }
-    ensure!(
-        observed_outcome,
-        "intended {outcome} outcome was not observed"
-    );
-    Ok(())
+    observed_outcome.require_with(|| format!("intended {outcome} outcome was not observed"))
 }
 
 pub(super) fn presented_during_action(trace: &Trace) -> Result<bool> {
     let expected = trace.setup.required("presentation")?;
     let poses = expected.rows("poses")?;
     let effects = expected.rows("effects")?;
-    requirements!("empty authored presentation" =>
-        !poses.is_empty() || !effects.is_empty() || expected["retained_pose"] == true
-    );
+    (!poses.is_empty() || !effects.is_empty() || expected["retained_pose"] == true)
+        .require("empty authored presentation")?;
     let owner = trace.setup.required("owner")?;
     // A retained pose is the first body clip in every active sample. Authored
     // poses need only be present long enough for that same clip to advance.
@@ -2132,7 +2053,7 @@ pub(super) fn presented_during_action(trace: &Trace) -> Result<bool> {
     Ok(effects.iter().all(|effect| {
         select!(
             trace.events,
-            kind = "program_started",
+            kind = Event::ProgramStarted,
             owner = *owner,
             program = *effect
         )
@@ -2171,7 +2092,7 @@ pub(super) fn owned_harmful_condition(
     if !action.is_u64()
         || !observes!(
             event,
-            kind = "condition_changed",
+            kind = Event::ConditionChanged,
             owner,
             target,
             action = *action
@@ -2197,10 +2118,8 @@ pub(super) fn owned_harmful_condition(
 /// coordinates directly so nonfinite arithmetic cannot serialize to null.
 pub(super) fn near(actual: impl Into<f64>, expected: impl Into<f64>, label: &str) -> Result<()> {
     let (actual, expected) = (actual.into(), expected.into());
-    requirements!("{label}: {actual} != {expected}" =>
-        actual.is_finite(), expected.is_finite(), (actual - expected).abs() <= 0.01
-    );
-    Ok(())
+    (actual.is_finite() && expected.is_finite() && (actual - expected).abs() <= 0.01)
+        .require_with(|| format!("{label}: {actual} != {expected}"))
 }
 
 pub(super) fn axes<T: Into<f64>, const N: usize>(
@@ -2215,6 +2134,19 @@ pub(super) fn axes<T: Into<f64>, const N: usize>(
 }
 
 pub(super) fn equal(source: &Value, native: &Value, path: &str) -> Result<()> {
+    compare_fields(source, native, path, false)
+}
+
+/// Pinned content requires exact values. Trace-only numeric exemptions never
+/// apply to the definition that proves those exemptions.
+pub(super) fn exact(source: &Value, native: &Value, path: &str) -> Result<()> {
+    compare_fields(source, native, path, true)
+}
+
+fn compare_fields(source: &Value, native: &Value, path: &str, exact: bool) -> Result<()> {
+    if source == native {
+        return Ok(());
+    }
     let heading = path == "heading" || path.ends_with(".heading");
     let actor_position = path.contains(".actors[")
         && [".position[0]", ".position[1]", ".position[2]"]
@@ -2222,27 +2154,32 @@ pub(super) fn equal(source: &Value, native: &Value, path: &str) -> Result<()> {
             .any(|suffix| path.ends_with(suffix));
     match (source, native) {
         (Value::Object(source), Value::Object(native)) => {
-            ensure!(
-                source.keys().eq(native.keys()),
-                "{path}: observation fields differ"
-            );
+            if !source.keys().eq(native.keys()) {
+                let key = source
+                    .keys()
+                    .chain(native.keys())
+                    .find(|key| !source.contains_key(*key) || !native.contains_key(*key))
+                    .context("observation key order differs")?;
+                anyhow::bail!(
+                    "{path}.{key}: observation fields differ, {:?} != {:?}",
+                    source.get(key),
+                    native.get(key)
+                );
+            }
             for (key, value) in source {
-                equal(value, &native[key], &format!("{path}.{key}"))?;
+                compare_fields(value, &native[key], &format!("{path}.{key}"), exact)?;
             }
         }
         (Value::Array(source), Value::Array(native)) => {
-            ensure!(
-                source.len() == native.len(),
-                "{path}: count differs {} / {}",
-                source.len(),
-                native.len()
-            );
+            (source.len() == native.len()).require_with(|| {
+                format!("{path}: count differs {} / {}", source.len(), native.len())
+            })?;
             for (index, (source, native)) in source.iter().zip(native).enumerate() {
-                equal(source, native, &format!("{path}[{index}]"))?;
+                compare_fields(source, native, &format!("{path}[{index}]"), exact)?;
             }
         }
         (Value::Number(source), Value::Number(native))
-            if source.is_f64() || native.is_f64() || heading =>
+            if !exact && (source.is_f64() || native.is_f64() || heading) =>
         {
             // Portable direction arithmetic can accumulate sub-unit recoil drift.
             // Keep animation, heading, contact clocks and other quantities strict.
@@ -2255,9 +2192,9 @@ pub(super) fn equal(source: &Value, native: &Value, path: &str) -> Result<()> {
                 difference = difference.min(360. - difference);
             }
             let tolerance = if actor_position { 0.25 } else { 0.01 };
-            ensure!(difference <= tolerance, "{path}: {source} != {native}");
+            (difference <= tolerance).require_with(|| format!("{path}: {source} != {native}"))?;
         }
-        _ => ensure!(source == native, "{path}: {source} != {native}"),
+        _ => anyhow::bail!("{path}: {source} != {native}"),
     }
     Ok(())
 }
@@ -2340,7 +2277,7 @@ impl FixtureFrame for Value {
 }
 
 fn birth_matrix([pitch, yaw, roll]: [f32; 3], position: [f32; 3], scale: [f32; 3]) -> Value {
-    use bevy::math::{EulerRot::ZYX, Mat4, Quat, Vec3};
+    use glam::{EulerRot::ZYX, Mat4, Quat, Vec3};
     let [x, y, z] = [pitch, yaw, roll].map(f32::to_radians);
     let matrix = Mat4::from_scale_rotation_translation(
         Vec3::from_array(scale),
@@ -3412,14 +3349,9 @@ fn random_projectile_pitch_preserves_trajectory_and_retirement() {
                 } else {
                     ((if shifted { 270. } else { 120. }) - 6. * tick as f64).to_radians()
                 };
-                let world = bevy::math::Mat4::from_rotation_translation(
-                    bevy::math::Quat::from_euler(
-                        bevy::math::EulerRot::YXZ,
-                        yaw as f32,
-                        pitch as f32,
-                        0.,
-                    ),
-                    bevy::math::Vec3::from_array(position.map(|value| value as f32)),
+                let world = glam::Mat4::from_rotation_translation(
+                    glam::Quat::from_euler(glam::EulerRot::YXZ, yaw as f32, pitch as f32, 0.),
+                    glam::Vec3::from_array(position.map(|value| value as f32)),
                 );
                 frame["projectiles"] = json!([{"id":1,"owner":0,"target":1,"age":tick+1,
                     "position":position,"velocity":velocity,"disarmed":tick>0,"contact_active":tick==0}]);
@@ -3459,7 +3391,7 @@ fn random_projectile_pitch_preserves_trajectory_and_retirement() {
     let retirement = boundary
         .events
         .iter()
-        .position(|event| event["kind"] == "projectile_expired")
+        .position(|event| event["kind"] == Event::ProjectileExpired)
         .unwrap();
     boundary.events[retirement]["clock"] = json!(2);
     for (tick, frame) in boundary.frames.iter_mut().enumerate() {
@@ -3472,8 +3404,9 @@ fn random_projectile_pitch_preserves_trajectory_and_retirement() {
             json!([])
         };
     }
+    let check = projectile_random::validate;
     replay! {
-        projectile_random::validate, boundary;
+        check, boundary;
         both {
             {
                 both.events[retirement]["clock"] = json!(1);
@@ -3573,12 +3506,12 @@ fn variable_damage_retains_stun_protection_and_impact_checks() {
     hit["presentation_clock"] = json!(2);
     simultaneous.push(hit);
     impact.frames[2]["actors"][1]["hp"] = json!(28);
-    assert!(validate_contact_outcomes(&impact.index(), &simultaneous).is_ok());
+    assert!(validate_contact_outcomes(&impact, &simultaneous).is_ok());
     impact.frames[2]["actors"][1]["hp"] = json!(27);
-    assert!(validate_contact_outcomes(&impact.index(), &simultaneous).is_err());
+    assert!(validate_contact_outcomes(&impact, &simultaneous).is_err());
     impact.frames[2]["actors"][1]["hp"] = json!(28);
     simultaneous.last_mut().unwrap()["clock"] = json!(3);
-    assert!(validate_contact_outcomes(&impact.index(), &simultaneous).is_err());
+    assert!(validate_contact_outcomes(&impact, &simultaneous).is_err());
 }
 
 #[test]
@@ -3596,18 +3529,18 @@ fn poison_pulses_require_active_conditions_damage_and_feedback() {
         json!({"kind":"poison_pulse", "owner":0, "target":1, "action":1,
             "condition":"poison_mild", "amount":1, "clock":1, "presentation_clock":1}),
     ]);
-    assert!(validate_poison_pulses(&poison.index(), &poison.events).is_ok());
+    assert!(validate_poison_pulses(&poison, &poison.events).is_ok());
     let application = poison.events.len() - 3;
     let unrelated = json!({"kind":"condition_changed", "owner":0, "target":1, "action":1,
         "before":["poison_mild"], "after":["poison_mild","paralysis"],
         "clock":0, "presentation_clock":1});
     poison.events.insert(application + 1, unrelated);
-    assert!(validate_poison_pulses(&poison.index(), &poison.events).is_ok());
+    assert!(validate_poison_pulses(&poison, &poison.events).is_ok());
     let feedback = poison.events.len() - 2;
     rejects!(
         poison,
         changed,
-        validate_poison_pulses(&changed.index(), &changed.events),
+        validate_poison_pulses(&changed, &changed.events),
         changed.events[application + 1]["after"] = json!(["paralysis"]),
         changed.events[application + 1]["after"] = Value::Null,
         {

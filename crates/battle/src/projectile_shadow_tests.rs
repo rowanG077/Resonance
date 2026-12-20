@@ -1,15 +1,9 @@
 use super::*;
-use crate::tests::scenario::Step::Pause;
-use crate::{
-    Battle, BattleFrame, Side,
-    tests::{actor, attack, prepare_actors, scenario::Step::Tick},
-};
-use resonance_content::scenarios;
-use std::sync::Arc;
+use crate::tests::prelude::*;
+use crate::{BattleFrame, tests::attack};
 
 fn battle() -> Battle {
-    let mut owner = actor(Side::Party);
-    owner.control = crate::Control::Manual;
+    let mut owner = actor(Side::Party).controlled(crate::Control::Manual);
     owner.equipment.normal_combo_limit = 1;
     let mut target = actor(Side::Enemy);
     target.position[0] = 1000.;

@@ -1,60 +1,31 @@
 //! Native casino text uses inline layout commands instead of normal menu controls.
 use crate::prelude::*;
 
-pub(super) fn read(menu: &Menu<'_>, labels: &mut BTreeMap<String, String>) -> Result<()> {
-    let mut game = |prefix: &str, directory, keys: &[&str]| -> Result<()> {
-        for (key, text) in keys.iter().zip(menu.strings(directory, keys.len() as u32)?) {
-            labels.insert(format!("{prefix}_{key}"), caption(&text, prefix == "slots"));
-        }
-        Ok(())
-    };
-    game("blackjack", 0x8b5b44, &["topics"])?;
-    game(
-        "blackjack",
-        0x8b5ae4,
-        &[
-            "menu",
-            "choose_topic",
-            "set_bet",
-            "ask_split",
-            "ask_insurance",
-            "ask_hit",
-            "continue",
-            "insurance_lost",
-            "lose",
-            "win",
-            "draw",
-            "payout",
-            "scores",
-            "insurance_won",
-            "dealer_bust",
-            "player_bust",
-            "both_bust",
-            "insurance_void",
-            "bust",
-            "record",
-            "split_funds",
-            "split_result",
-            "left",
-            "right",
-            "no_chips",
+pub(super) fn read(menu: &Menu<'_>) -> Result<BTreeMap<String, String>> {
+    let mut labels = captions! {
+        directories |key, dir, i| {
+            let text = menu.caption(menu.directory(dir)?, i)?;
+            Ok(caption(&text, key.starts_with("slots_")))
+        };
+        0x8b5b44, 0, "blackjack_" => [topics],
+        0x8b5ae4, 0, "blackjack_" => [
+            menu, choose_topic, set_bet, ask_split, ask_insurance, ask_hit, continue,
+            insurance_lost, lose, win, draw, payout, scores, insurance_won, dealer_bust,
+            player_bust, both_bust, insurance_void, bust, record, split_funds, split_result,
+            left, right, no_chips,
         ],
-    )?;
-    game(
-        "blackjack",
-        0x8b5b2c,
-        &["hit", "stay", "split", "insurance"],
-    )?;
-    game("blackjack", 0x8b5b14, &["bet", "chips"])?;
-    game("blackjack", 0x8b5afc, &["yes", "no"])?;
-    game("slots", 0x8b5708, &["continue", "set_bet", "instructions"])?;
-    game("slots", 0x8b5738, &["bet", "chips"])?;
-    game("slots", 0x8b5720, &["yes", "no"])?;
-    game("slots", 0x8b5780, &["help"])?;
+        0x8b5b2c, 0, "blackjack_" => [hit, stay, split, insurance],
+        0x8b5b14, 0, "blackjack_" => [bet, chips],
+        0x8b5afc, 0, "blackjack_" => [yes, no],
+        0x8b5708, 0, "slots_" => [continue, set_bet, instructions],
+        0x8b5738, 0, "slots_" => [bet, chips],
+        0x8b5720, 0, "slots_" => [yes, no],
+        0x8b5780, 0, "slots_" => [help],
+    }?;
     for (index, text) in menu.strings(0x8b5b5c, 12)?.into_iter().enumerate() {
         labels.insert(format!("blackjack_help_{index}"), caption(&text, false));
     }
-    Ok(())
+    Ok(labels)
 }
 
 // Keep the original line breaks and variable order. The player supplies

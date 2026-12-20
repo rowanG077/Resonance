@@ -1,4 +1,5 @@
 use super::*;
+use resonance_content::Required;
 
 pub(super) fn read(bytes: &[u8]) -> Result<Curve> {
     let mut source = Cursor::new(bytes);
@@ -9,13 +10,12 @@ pub(super) fn read(bytes: &[u8]) -> Result<Curve> {
     native!(dimensions = (format >> 12) as usize =>
         (1..=4).contains(&dimensions) && scalar <= 1,
         "unsupported Steam animation vector format {format:#x}");
-    requirements!("unsupported Steam curve encoding {format:#x}" =>
-        matches!((mode, clock), (3, 0) | (0 | 2 | 8 | 9, 1..=4))
-    );
+    matches!((mode, clock), (3, 0) | (0 | 2 | 8 | 9, 1..=4))
+        .require_with(|| format!("unsupported Steam curve encoding {format:#x}"))?;
     let normalized = scalar == 1;
     if mode == 3 {
         let value = source.vector(dimensions, normalized)?;
-        ensure!(source.at == bytes.len(), "unexpected constant curve extent");
+        (source.at == bytes.len()).require("unexpected constant curve extent")?;
         return Ok(Curve {
             dimensions,
             interpolation: Interpolation::Step,
@@ -24,10 +24,12 @@ pub(super) fn read(bytes: &[u8]) -> Result<Curve> {
         });
     }
     let count = source.word()? as usize;
-    ensure!((1..=MAX_KEYS).contains(&count), "invalid Steam key count");
+    (1..=MAX_KEYS)
+        .contains(&count)
+        .require("invalid Steam key count")?;
     // All installed streams use native frame units. Reject a new clock profile
     // until its interpretation is verified, rather than dropping its multiplier.
-    ensure!(source.float()? == 1., "unsupported Steam curve time factor");
+    (source.float()? == 1.).require("unsupported Steam curve time factor")?;
     let times = read_rows(0..count, |i| match clock {
         1 => source.float(),
         2 => Ok(f32::from(source.half()?)),
@@ -35,24 +37,26 @@ pub(super) fn read(bytes: &[u8]) -> Result<Curve> {
         4 => Ok(i as f32),
         _ => unreachable!(),
     })?;
-    requirements!("invalid Steam key timeline" =>
-        times[0] == 0., times.windows(2).all(|t| t[0] < t[1])
-    );
+    (times[0] == 0. && times.windows(2).all(|t| t[0] < t[1]))
+        .require("invalid Steam key timeline")?;
     source.align()?;
     let values = if mode < 3 {
         read_rows(0..count, |_| source.vector(dimensions, normalized))?
     } else {
         dct::read(&mut source, mode == 9, count, dimensions, normalized)?
     };
-    ensure!(
-        source.at == bytes.len(),
-        "unexpected Steam curve extent: {} != {}",
-        source.at,
-        bytes.len()
-    );
-    requirements!("invalid decoded Steam curve value" =>
-        values.iter().flatten().all(|v| v.is_finite())
-    );
+    (source.at == bytes.len()).require_with(|| {
+        format!(
+            "unexpected Steam curve extent: {} != {}",
+            source.at,
+            bytes.len()
+        )
+    })?;
+    values
+        .iter()
+        .flatten()
+        .all(|v| v.is_finite())
+        .require("invalid decoded Steam curve value")?;
     Ok(Curve {
         dimensions,
         interpolation: if mode == 2 {

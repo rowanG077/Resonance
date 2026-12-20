@@ -60,7 +60,7 @@ mod tests {
     use super::*;
     use crate::{
         MenuInput, TitleSession,
-        menu::script::{Catalog, External},
+        menu::{Menu, script::Catalog},
     };
 
     #[test]
@@ -81,7 +81,7 @@ mod tests {
             clock.advance();
         }
         let mut title = TitleSession::default();
-        let mut controller = External::open_title(Catalog::stock()?, title, Default::default())?;
+        let mut controller = Menu::open_title(Catalog::stock()?, title, Default::default())?;
         for _ in 0..53 {
             clock.advance();
             controller.advance_title(&mut title, MenuInput::default(), Default::default(), None)?;

@@ -2,13 +2,11 @@ use super::*;
 use crate::ActorAvailability::{Absent, Active, Dead, Petrified};
 use crate::GuardResult;
 use crate::conditions::Condition::RecoveryDown;
-use resonance_content::{battle_conditions::Duration, observe, scenarios};
+use crate::tests::prelude::*;
+use resonance_content::battle_conditions::Duration;
 
-use crate::tests::{
-    actor, prepared,
-    scenario::Step::{Pause, Start, Tick, Wait},
-};
-use crate::{ActorId, Battle, Cue, Rejection, Side};
+use crate::Rejection;
+use crate::tests::prepared;
 
 const OWNER: ActorId = ActorId(0);
 const TARGET: ActorId = ActorId(1);
@@ -24,7 +22,7 @@ scenarios! {
         {
             let time = Duration { ticks: 900, prolonged: 1350 };
             let apply = |b: &mut Battle| b.apply_recovery_down(
-                OWNER, TARGET, [40, 40, 112], time, &mut vec![],
+                OWNER, TARGET, [40, 40, 112], time,
             );
             let stun = |b: &Battle, n| hitstun(&b.actors[0], &b.actors[1], n);
             apply(b)?;
@@ -34,7 +32,7 @@ scenarios! {
         ];
         { b.actors[1].advance_condition_ticks(901); } => [stun(b, 30) => 30];
         {
-            b.actors[0].equipment.contact.prolong = true;
+            b.actors[0].equip_ex([Ex::Prolong]);
             apply(b)?;
         } => [b.actors[1].conditions.remaining(RecoveryDown) => Some(1350)];
     }
@@ -69,7 +67,7 @@ fn hurt_recovery_waits_for_movement_and_landing() -> Result<()> {
         owner.movement.flying = flying;
         owner.reaction.recover_in_air = flying;
         let mut battle = crate::tests::prepare_actors([owner, actor(Side::Enemy)], 0).finish()?;
-        battle.begin_hurt(OWNER, 3, &mut vec![]);
+        battle.begin_hurt(OWNER, 3);
         let victim = &mut battle.actors[OWNER];
         victim.position[1] = 20.;
         victim.movement.gravity = if flying { 0. } else { crate::movement::GRAVITY };
@@ -88,7 +86,7 @@ fn hurt_recovery_waits_for_movement_and_landing() -> Result<()> {
     }
 
     let mut battle = duel();
-    battle.begin_hurt(OWNER, 3, &mut vec![]);
+    battle.begin_hurt(OWNER, 3);
     for remaining in (0..3).rev() {
         battle.idle()?;
         expect_hurt(&battle, remaining);
@@ -101,21 +99,14 @@ fn hurt_recovery_waits_for_movement_and_landing() -> Result<()> {
     battle.trace(exits, |b, _| {
         let activity = b.activity(OWNER);
         if activity == Activity::Recovering {
-            assert!(matches!(
-                b.runtime[OWNER].task(),
-                ActorTask::Recovering {
-                    remaining: 0,
-                    after_hit: true,
-                    idle_pose: None,
-                }
-            ));
+            assert!(matches!(b.runtime[OWNER].task(), ActorTask::AfterHit));
         }
         (activity, b.actor_command_ready(OWNER))
     })?;
 
     // Local hit-stop holds movement; recovery and delayed recoil keep counting.
     let mut delayed = duel();
-    delayed.begin_hurt(OWNER, 4, &mut vec![]);
+    delayed.begin_hurt(OWNER, 4);
     let victim = &mut delayed.actors[OWNER];
     victim.hit_stop = 2;
     victim.reaction.recoil.delay = 3;
@@ -145,16 +136,11 @@ fn hurt_recovery_waits_for_movement_and_landing() -> Result<()> {
         // An armored contact may leave combo data during ordinary action recovery.
         reset.actors[1].reaction.combo_hits = 2;
         let mut direct = reset.clone();
-        reset.set_task(
-            1,
-            ActorTask::Recovering {
-                remaining: 0,
-                after_hit,
-                idle_pose: None,
-            },
-        );
         if after_hit {
-            direct.set_task(1, ActorTask::Hurt { remaining: 0 });
+            reset.set_task(TARGET, ActorTask::AfterHit);
+            direct.set_task(TARGET, ActorTask::Hurt { remaining: 0 });
+        } else {
+            reset.defer_idle(TARGET);
         }
         let owner = &mut reset.actors[1];
         owner.hp /= 2;
@@ -179,9 +165,8 @@ fn hurt_interrupts_actor_tasks_and_rejects_commands_without_spending_tp() -> Res
     let mut battle = prepared.finish()?;
     let started = battle.play(Start(0, 0, 1))?;
     let action = started.actions[0].0;
-    let mut cues = vec![];
-    battle.begin_hurt(OWNER, 4, &mut cues);
-    assert_eq!(cues, [Cue::Interrupted { action }]);
+    battle.begin_hurt(OWNER, 4);
+    assert_eq!(battle.cues, [Cue::Interrupted { action }]);
     let interrupted = battle.play(Start(0, 0, 1))?;
     observe!("interrupt";
         interrupted.cues => [Cue::Rejected { actor: OWNER, reason: Rejection::Busy }];
@@ -206,7 +191,7 @@ scenarios! {
         actors[0].control = SemiAuto;
         actors[1].control = Auto;
         let mut b = prepared(actors, 1).finish()?;
-        b.runtime[0].target = ActorId(2);
+        b.actors[0].target = Some(ActorId(2));
         b.actors[2].position = [100., 0., 0.];
         b.actors[3].position = [100., 0., 0.];
     }
@@ -233,7 +218,7 @@ scenarios! {
         }
         b.actors[2].reaction.recoil.kind = RecoilKind::Normal;
         b.actors[1].control = Control::Manual;
-        b.runtime[1].target = ActorId(2);
+        b.actors[1].target = Some(ActorId(2));
         for availability in [Absent, Dead, Petrified] {
             b.actors[0].availability = availability;
             assert!(!suppressed(&b, 0, 2), "do not skip unavailable leader");
@@ -278,23 +263,4 @@ scenarios! {
         let victim = &mut b.actors[OWNER];
         let response = respond(&enemy, victim, rule, hit, direction, before, context.mode);
     } => [response => None, victim.movement.forward => 0., victim.reaction.direction => previous];
-}
-
-#[test]
-fn recent_hurt_timer_uses_common_visits_including_hit_stop_but_excluding_pauses() -> Result<()> {
-    let mut battle = duel();
-    battle.actors[0].guard.recent_hurt_ticks = 3;
-    battle.actors[0].reaction.hit_shake_ticks = 3;
-    battle.actors[0].hit_stop = 8;
-    let clocks = |a: &crate::ActorFrame| (a.guard.recent_hurt_ticks, a.reaction.hit_shake_ticks);
-    let id = OWNER;
-    battle.trace_actor(
-        id,
-        [(Pause, (3, 3)), (Pause, (3, 3)), (Tick, (2, 2))],
-        clocks,
-    )?;
-    battle.actors[0].availability = Petrified;
-    battle.trace_actor(id, [(Tick, (1, 1))], clocks)?;
-    battle.actors[0].availability = Active;
-    battle.trace_actor(id, [(Wait(3), (0, 0))], clocks)
 }

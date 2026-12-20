@@ -66,30 +66,13 @@ impl Store {
         read_bounded(&path).with_context(|| format!("reading save {}", path.display()))
     }
     pub fn write(&self, slot: &SlotId, bytes: &[u8]) -> Result<()> {
-        self.persist(slot, bytes, true)
+        decode::<serde::de::IgnoredAny>(bytes)?;
+        replace_file(&self.path(slot), bytes).context("replace save slot")
     }
     /// Atomically claim a vacant slot without replacing an existing file.
     pub fn write_new(&self, slot: &SlotId, bytes: &[u8]) -> Result<()> {
-        self.persist(slot, bytes, false)
-    }
-    fn persist(&self, slot: &SlotId, bytes: &[u8], replace: bool) -> Result<()> {
         decode::<serde::de::IgnoredAny>(bytes)?;
-        let path = self.path(slot);
-        let parent = path.parent().unwrap();
-        fs::create_dir_all(parent).context("create save directory")?;
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        temporary.write_all(bytes)?;
-        temporary.as_file().sync_all()?;
-        if replace {
-            temporary.persist(&path).context("replace save slot")?;
-        } else {
-            temporary
-                .persist_noclobber(&path)
-                .context("create save slot")?;
-        }
-        #[cfg(unix)]
-        fs::File::open(parent)?.sync_all()?;
-        Ok(())
+        publish(&self.path(slot), bytes, false).context("create save slot")
     }
     /// The owner keeps this task until completion before writing the same slot again.
     pub fn write_async(&self, slot: SlotId, bytes: Vec<u8>) -> Result<WriteTask> {
@@ -105,6 +88,30 @@ impl Store {
             })?;
         Ok(WriteTask(receiver))
     }
+}
+
+/// Publish a complete save or configuration after syncing its temporary file.
+pub fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish(path, bytes, true)
+}
+
+fn publish(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    if replace {
+        temporary.persist(path)?;
+    } else {
+        temporary.persist_noclobber(path)?;
+    }
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 pub struct WriteTask(mpsc::Receiver<Result<()>>);

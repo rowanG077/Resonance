@@ -1,11 +1,8 @@
 //! Fail closed when the presentation layer drops a live visual request.
 use super::field_view::{Art, State};
-use anyhow::{Result, ensure};
+use crate::prelude::*;
+use anyhow::Result;
 use bevy::prelude::*;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::{Duration, Instant},
-};
 
 const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -228,11 +225,9 @@ fn validate(tick: u32, applied: &Applied, now: Instant) -> Result<()> {
                 .is_none_or(|since| now.saturating_duration_since(*since) >= LOAD_TIMEOUT)
         })
         .collect();
-    ensure!(
-        missing.is_empty(),
-        "unapplied VM presentation requests at tick {tick}: {missing:?}"
-    );
-    Ok(())
+    missing
+        .is_empty()
+        .require_with(|| format!("unapplied VM presentation requests at tick {tick}: {missing:?}"))
 }
 pub(super) fn check(state: State, applied: Res<Applied>) {
     if !cfg!(debug_assertions) || !applied.armed {

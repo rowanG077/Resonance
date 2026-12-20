@@ -42,7 +42,7 @@ fn synthesized_effects_read_numeric_program_and_sample_ids_through_the_kind_tag(
     let wait = json!({"operation":"wait","sample_end":true});
     assert_eq!(
         serde_json::from_value::<crate::data::Command>(wait)?,
-        Step::Wait(None, false, false, true).build()
+        Step::Wait(None, false, false, true)
     );
     Ok(())
 }
@@ -75,8 +75,7 @@ fn shared_programs_expand_current_code_and_reject_conflicting_sample_bindings() 
     edit["instructions"][0] = json!({"operation":"wait","milliseconds":20});
     let second = expand(definition.clone(), edit)?;
     assert_eq!(first.resources().programs[&1][0], START_SAMPLE);
-    let edited = second.resources().programs[&1][0].operation();
-    assert!(matches!(edited, crate::data::Op::Wait(Some(20), ..)));
+    assert_eq!(second.resources().programs[&1][0], wait_ms(20));
     let mut duplicate = definition.clone();
     duplicate["samples"] = shared["samples"].clone();
     assert!(expand(duplicate.clone(), shared.clone()).is_ok());
@@ -134,7 +133,7 @@ fn named_battle_recordings_play_and_finish() -> Result<()> {
     use resonance_content::{battle_audio::document::Catalogue, library::Library};
     let root = std::env::var_os("RESONANCE_TEST_ASSETS").context("assets required")?;
     let mut snapshot = Library::open(std::path::Path::new(&root), &[])?.snapshot();
-    let catalogue = Catalogue::capture(&mut snapshot, &|| false)?;
+    let catalogue = Catalogue::capture(&mut snapshot)?;
     for id in [73, 80, 132] {
         let key = catalogue.bindings.sounds.target(id)?;
         let definition: Definition = snapshot.json(
@@ -156,7 +155,7 @@ fn named_battle_recordings_play_and_finish() -> Result<()> {
             assert!(frames < 5 * SOURCE_RATE, "cue {id} did not finish");
         }
         assert!(audible, "cue {id} must contain audible samples");
-        assert_eq!(player.synth.unread_frame(), SILENCE);
+        assert_eq!(player.synth.mixed_frame(), SILENCE);
     }
     Ok(())
 }

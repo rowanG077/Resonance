@@ -1,9 +1,9 @@
 //! Steam field callbacks with pauses, one-shot endings or column-major atlases.
 use super::controllers::Callback;
 use crate::prelude::map_rows;
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use resonance_content::{
-    TextureAnimation, TextureInterpolation, TextureSequence,
+    Required, TextureAnimation, TextureInterpolation, TextureSequence,
     field::{
         FieldTextureAnimation, RenderValue, TextureClock, TextureControl, TextureMotion,
         scenery_actor,
@@ -22,7 +22,7 @@ fn steps(offsets: Vec<[f32; 2]>) -> Result<TextureAnimation<()>> {
 
 // These counters advance V before U. The last column can be incomplete.
 fn columns(rows: u8, length: u8, step: f32) -> Result<TextureAnimation<()>> {
-    ensure!(rows > 0, "empty field atlas");
+    (rows > 0).require("empty field atlas")?;
     steps(map_rows(0..length, |frame| {
         [
             f32::from(frame / rows) * step,
@@ -41,7 +41,7 @@ pub(super) fn accumulated_scroll(velocity: [f32; 2]) -> Result<TextureAnimation<
     let mut offsets = vec![[0., 0.]];
     let mut offset = [0., 0.];
     while offset[0] < 1. {
-        ensure!(offsets.len() < 36000, "field scroll never wraps");
+        (offsets.len() < 36000).require("field scroll never wraps")?;
         offset[0] += velocity[0];
         offset[1] += velocity[1];
         offsets.push(offset);
@@ -65,7 +65,9 @@ pub(super) fn append(
     let number = |at| callback.number(at);
     let count = |at| -> Result<u32> {
         let n = number(at)?;
-        ensure!((1.0..=255.0).contains(&n), "invalid timeline frame count");
+        (1.0..=255.0)
+            .contains(&n)
+            .require("invalid timeline frame count")?;
         Ok(n as u32)
     };
     let layer = || Fixed(scenery_actor(2));
@@ -183,7 +185,7 @@ pub(super) fn append(
             let mut offsets = vec![[0., 0.]];
             let mut v = 0.;
             while v < limit {
-                ensure!(offsets.len() < 36000, "field scroll never finishes");
+                (offsets.len() < 36000).require("field scroll never finishes")?;
                 v = (v + speed).min(limit);
                 offsets.push([0., v]);
             }

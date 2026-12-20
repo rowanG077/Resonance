@@ -3,10 +3,8 @@ use super::{
     BillboardEffect, Fade, RefractionImage, RefractionPulse, SpriteOrientation,
     emission::{ParticleRandom, spin, sprite},
 };
-use crate::{
-    GameWorld, Operation,
-    ring::{LightningColor, SorcerersRing},
-};
+use crate::prelude::*;
+use crate::ring::{LightningColor, SorcerersRing};
 
 const PROJECTILE_GLOW_UV: [f32; 4] = [0., 64. / 256., 64. / 256., 128. / 256.];
 fn projectile_glow(size: f32, lifetime: u32, [r, g, b]: [u8; 3]) -> BillboardEffect {
@@ -38,7 +36,7 @@ impl Visuals<'_> {
         let mut visuals = Visuals {
             shot,
             operation,
-            rng: &mut world.random_state,
+            rng: &mut world.story.random_state,
             clock: world.effect_tick,
             out: world.effects.batch(world.tick),
         };

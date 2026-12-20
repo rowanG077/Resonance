@@ -40,9 +40,16 @@ impl<'de> Deserialize<'de> for Unique {
             fn visit_map<A: MapAccess<'de>>(self, mut object: A) -> Result<Unique, A::Error> {
                 let mut result = serde_json::Map::new();
                 while let Some((key, Unique(value))) = object.next_entry::<String, Unique>()? {
-                    if result.insert(key.clone(), value).is_some() {
-                        return Err(de::Error::custom(format!("duplicate JSON key {key}")));
-                    }
+                    use serde_json::map::Entry;
+                    match result.entry(key) {
+                        Entry::Occupied(e) => {
+                            return Err(de::Error::custom(format!(
+                                "duplicate JSON key {}",
+                                e.key()
+                            )));
+                        }
+                        Entry::Vacant(e) => e.insert(value),
+                    };
                 }
                 Ok(Unique(Value::Object(result)))
             }

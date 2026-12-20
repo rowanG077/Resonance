@@ -69,15 +69,15 @@ mod tests {
             reward: resonance_events::TreasureReward::Item(source::item(3)),
             kind: resonance_events::TreasureKind::Chest,
         });
-        let (services, mut events) = service_runtime(world);
-        let data = events.resources().session_data.as_ref().unwrap();
+        let mut events = service_runtime(world);
+        let data = events.resources().session().unwrap();
         let mut party = Party::new(data, Default::default()).unwrap();
         party.items.clear();
         if full {
             party.items.insert(source::item(3), 20);
         }
         events.world.party = Some(party);
-        (FieldObjects::new(Some(services)), events)
+        (FieldObjects::default(), events)
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Bind the title's retained texture slots to one read-only paint pass.
 use super::*;
 use crate::{Art, HEIGHT, MeshMaterial2d, TitleQuad, TitleText, WIDTH};
+use resonance_content::Required;
 use resonance_game::menu::script::paint::art::Texture;
 use resonance_game::menu::script::paint::query;
 use resonance_game::menu::script::{
@@ -84,10 +85,7 @@ impl query::View for Pass<'_> {
             .slots
             .get(i as usize)
             .context("invalid title slot")?;
-        ensure!(
-            (slot.images[1] as usize) < self.art.images.len(),
-            "invalid title image"
-        );
+        ((slot.images[1] as usize) < self.art.images.len()).require("invalid title image")?;
         Ok(slot)
     }
 }
@@ -113,7 +111,7 @@ impl Canvas for Pass<'_> {
         else {
             anyhow::bail!("invalid title texture")
         };
-        ensure!(rect[2] > 0. && rect[3] > 0., "invalid title geometry");
+        (rect[2] > 0. && rect[3] > 0.).require("invalid title geometry")?;
         let sprite = self
             .sprites
             .get_mut(slot as usize)

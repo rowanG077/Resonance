@@ -1,6 +1,6 @@
 use crate::{DirectionRepeat, field::FieldInput};
-use anyhow::{Result, ensure};
-use resonance_content::{font::BitmapFont, game_over::Art, prepared::Files};
+use anyhow::Result;
+use resonance_content::{Required, font::BitmapFont, game_over::Art, prepared::Files};
 
 #[derive(Clone)]
 pub struct Assets {
@@ -16,13 +16,11 @@ impl Assets {
         let font: BitmapFont = files.json(&art.font)?;
         font.validate()?;
         files.read(&font.texture)?;
-        ensure!(
-            std::iter::once(&art.caption)
-                .chain(&art.choices)
-                .flat_map(|s| s.chars())
-                .all(|c| font.glyphs.contains_key(&c)),
-            "game-over text uses a missing font glyph"
-        );
+        std::iter::once(&art.caption)
+            .chain(&art.choices)
+            .flat_map(|s| s.chars())
+            .all(|c| font.glyphs.contains_key(&c))
+            .require("game-over text uses a missing font glyph")?;
         Ok(Self { art, font, files })
     }
 }

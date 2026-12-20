@@ -1,9 +1,7 @@
 //! Entry positions in formation order, grouped by each member's strategy row.
 use super::Spawn;
-use anyhow::{Context, Result, ensure};
-use resonance_content::requirements;
-use resonance_content::{battle_enemy::EntryRow, menu_data::MenuData};
-use resonance_events::party::Party;
+use crate::prelude::*;
+use resonance_content::battle_enemy::EntryRow;
 
 const LEADING_ROW_Z: [f32; 8] = [0., -250., 250., -450., -650., 450., 650., -800.];
 
@@ -75,23 +73,29 @@ fn enemy_rows(lanes: &[usize]) -> Vec<[f32; 2]> {
 }
 
 pub(super) fn party_positions(menus: &MenuData, party: &Party) -> Result<Vec<(usize, [f32; 3])>> {
-    ensure!(!party.formation.is_empty(), "empty battle formation");
+    (!party.formation.is_empty()).require("empty battle formation")?;
     let mut lanes = Vec::new();
     let mut members = Vec::new();
-    for character in party.formation.iter().take(4) {
+    for character in party
+        .formation
+        .iter()
+        .take(resonance_battle::PARTY_CAPACITY)
+    {
         let index = party
             .member_index(character)
             .map_err(anyhow::Error::msg)
             .context("missing party member")?;
         let strategy = party.members[index].strategy[2];
-        requirements! {
-            "duplicate battle character {character}" => !members.contains(&index);
-            "missing character battle position strategy" =>
-                menus.strategy.default_positions.contains_key(character);
-            "invalid battle position strategy" => strategy < 7;
-        }
+        (!members.contains(&index))
+            .require_with(|| format!("duplicate battle character {character}"))?;
+        menus
+            .strategy
+            .default_positions
+            .contains_key(character)
+            .require("missing character battle position strategy")?;
+        (strategy < 7).require("invalid battle position strategy")?;
         let lane = menus.strategy.lane(character, strategy);
-        ensure!(lane < 3, "invalid party lane");
+        (lane < 3).require("invalid party lane")?;
         members.push(index);
         lanes.push(lane);
     }
@@ -106,15 +110,13 @@ pub(super) fn enemy_positions(
     choices: &[EntryRow],
     mut roll: impl FnMut() -> u16,
 ) -> Result<Vec<[f32; 2]>> {
-    requirements!("invalid enemy placement roster" =>
-        !spawns.is_empty(), spawns.len() == choices.len()
-    );
+    (!spawns.is_empty() && spawns.len() == choices.len())
+        .require("invalid enemy placement roster")?;
     let automatic = spawns[0].position.is_none();
-    requirements!("mixed automatic and explicit enemy placement" =>
-        spawns
-            .iter()
-            .all(|spawn| spawn.position.is_none() == automatic)
-    );
+    spawns
+        .iter()
+        .all(|spawn| spawn.position.is_none() == automatic)
+        .require("mixed automatic and explicit enemy placement")?;
     if !automatic {
         // Keep explicit entry positions; movement applies arena constraints.
         return Ok(spawns

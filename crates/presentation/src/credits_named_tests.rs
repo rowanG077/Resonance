@@ -1,10 +1,8 @@
 use super::*;
-use crate::test_support::{Overlay, capture, observe};
-use resonance_content::{
-    credits::document, diagnostics::Diagnostics, game_over, library::Library, prepared::Files,
-};
+use crate::test_support::prelude::*;
+use crate::test_support::{Overlay, capture};
+use resonance_content::{credits::document, game_over, prepared::Files};
 use resonance_game::{game_over::Assets as GameOver, screen_resources::capture_program};
-use serde_json::json;
 
 const SCENARIO: &str = "fields/ending/scenario.sym";
 const TEAM: &str = "ui/credits/team.ktx2";
@@ -33,7 +31,9 @@ fn script(command: &str) -> String {
 
 fn fixture() -> Result<Overlay> {
     let root = Overlay::base()?;
-    resonance_importer::cook_scripts(&root.path())?;
+    for (name, source) in resonance_script_content::definitions() {
+        root.write(format!("scripts/{name}"), source)?;
+    }
     let characters: String = (32u8..=126).map(char::from).collect();
     root.save(
         FONT,
@@ -69,9 +69,9 @@ fn fixture() -> Result<Overlay> {
     Ok(root)
 }
 fn prepare(library: &Library, diagnostics: Diagnostics) -> Result<Files> {
-    let mut snapshot = library.snapshot();
-    capture_program(&mut snapshot, SCENARIO, &diagnostics, &|| false)?;
-    Files::from_snapshot(snapshot, || false, diagnostics)
+    let mut snapshot = library.prepare(diagnostics, &|| false);
+    capture_program(&mut snapshot, SCENARIO)?;
+    Files::from_snapshot(snapshot)
 }
 #[test]
 fn named_screens_capture_mod_text_art_and_current_recording_clocks() -> Result<()> {
@@ -130,11 +130,11 @@ fn reentry_rechecks_screen_dependencies_with_the_edited_program() -> Result<()> 
     let root = fixture()?;
     let library = root.library()?;
     let load = |reuse: Option<Arc<Files>>| {
-        capture(&library, |snapshot, diagnostics| {
+        capture(&library, |snapshot| {
             if let Some(files) = reuse {
                 snapshot.reuse(files)?;
             }
-            capture_program(snapshot, SCENARIO, diagnostics, &|| false)
+            capture_program(snapshot, SCENARIO)
         })
     };
     let (files, original) = load(None)?;
@@ -202,19 +202,9 @@ fn screen_capture_rejects_invalid_media_and_preserves_optional_background_policy
     let tolerant = prepare(&library, diagnostics.clone())?;
     assert_eq!(diagnostics.entries()[0].scope, "game-over background");
     assert!(GameOver::from_prepared(tolerant).is_ok());
-    let calls = std::cell::Cell::new(0);
-    assert!(
-        capture_program(
-            &mut library.snapshot(),
-            SCENARIO,
-            &Diagnostics::new(false),
-            &|| {
-                calls.set(calls.get() + 1);
-                calls.get() > 3
-            }
-        )
-        .is_err()
-    );
+    crate::test_support::check_cancellation(|stop| {
+        capture_program(&mut library.prepare(Default::default(), stop), SCENARIO)
+    })?;
     Ok(())
 }
 
@@ -222,18 +212,21 @@ fn screen_capture_rejects_invalid_media_and_preserves_optional_background_policy
 #[ignore = "requires a complete current named library; prepares the original ending route without devices"]
 fn original_ending_route_captures_credits_and_game_over_content() -> Result<()> {
     let install = crate::test_support::Install::new()?;
-    let (files, _) = capture(&install.base, |snapshot, diagnostics| {
+    let (files, _) = capture(&install.base, |snapshot| {
         let entry = snapshot.field(534)?;
         let ending: resonance_content::field::document::Definition =
             snapshot.json(&entry, 1024 * 1024)?;
-        capture_program(snapshot, &ending.script, diagnostics, &|| false)
+        capture_program(snapshot, &ending.script)
     })?;
     let credits = Manifest::load(&files)?;
-    observe!("selected credits";
+    // Steam's PS2END roll uses 21-pixel lines and holds for 180 frames at 30 Hz.
+    observe!("Steam credits";
         credits.pictures.len() => 2;
-        credits.roll.scroll.height_pixels => 20325;
-        credits.roll.final_hold_ticks => 180;
-        credits.music.frames>0;
+        credits.roll.background.is_some();
+        credits.roll.scroll.height_pixels => 29_829;
+        credits.roll.scroll.speed_divisor_ticks => 21_758;
+        credits.roll.final_hold_ticks => 360;
+        credits.music.frames > 0;
     );
     let font: BitmapFont = files.json(FONT)?;
     let meshes = layout(&credits, &font, &Default::default())?;

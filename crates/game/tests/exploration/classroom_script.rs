@@ -1,52 +1,30 @@
 //! Original assets remain local. This is behavior evidence, not image/audio acceptance.
 use super::*;
 use common::{STORY_OFFSET, capture_skit, cooked, scene_files};
-use resonance_content::{field::FieldAssets, menu_data::MenuData, prepared::Files};
-use resonance_events::input::{Button, Buttons};
+use resonance_content::{Required, arte::document as artes, characters, costumes, items, titles};
+use resonance_content::{menu_data::MenuData, prepared::Files};
+use resonance_events::party::{Ailments, Poison, StatBuff};
+use resonance_events::{AudioCommand, EventRuntime, GameWorld, NamedAudioCommand, ResourceLibrary};
 use resonance_events::{
-    PersistentState,
-    party::{Ailments, Poison, StatBuff},
+    Fork,
+    input::{Button, Buttons},
 };
-use resonance_game::field::{FieldAction, FieldCheckpoint, PreparedProgram};
-use resonance_game::menu::{
-    Menu, Page, Resources,
-    script::{Catalog, UiState},
-};
+use resonance_game::field::{FieldAction, FieldCheckpoint, Prepared};
+use resonance_game::menu::{Menu, Page, Resources, preview::PreviewId};
+use resonance_game::skit;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
+use symphonia_script::{NativeCall, Width};
 
 // All classroom scenarios share one immutable capture and script catalogue.
 // Party, menu drafts, event operations and replay inputs belong to each run.
-static SCHOOL: LazyLock<Arc<Resources>> = LazyLock::new(|| {
+static SCHOOL: LazyLock<Resources> = LazyLock::new(|| {
     let files = common::captured(&common::library(), &[common::original(340)]).unwrap();
-    common::menu_resources(files).unwrap()
+    Resources::prepare(files).unwrap()
 });
-struct Classroom {
-    assets: FieldAssets,
-    script: PreparedProgram,
-    models: Arc<resonance_events::ResourceLibrary>,
-}
-
-fn school_models(
-    assets: &FieldAssets,
-    files: &Files,
-    session: Arc<SessionData>,
-) -> Arc<resonance_events::ResourceLibrary> {
-    Arc::new(resonance_events::ResourceLibrary {
-        text: Arc::new(resonance_content::session::GameText::load(files).unwrap()),
-        session_data: Some(session),
-        ..resonance_game::field::prepare_resource(assets, files).unwrap()
-    })
-}
-
-static CLASSROOM: LazyLock<Classroom> = LazyLock::new(|| {
-    let files = &SCHOOL.files;
-    let assets = files.field(&common::original(340)).unwrap();
-    let script = resonance_content::scenario::program(files, &assets.script).unwrap();
-    Classroom {
-        models: school_models(&assets, files, SCHOOL.session.clone()),
-        script: PreparedProgram::new(Arc::unwrap_or_clone(script)),
-        assets,
-    }
+static CLASSROOM: LazyLock<Prepared> = LazyLock::new(|| {
+    let assets = SCHOOL.files.field(&common::original(340)).unwrap();
+    Prepared::captured(assets, SCHOOL.clone()).unwrap()
 });
 // Independent loader for rules checks against the session's prepared catalogue.
 static RULES: LazyLock<Arc<MenuData>> = LazyLock::new(|| Arc::new(common::menu()));
@@ -61,11 +39,11 @@ fn menu_fixture(members: &[u32]) -> (Arc<SessionData>, Arc<MenuData>, Party) {
     )
 }
 
-fn character(id: u32) -> resonance_content::characters::Key {
+fn character(id: u32) -> characters::Key {
     common::original(id)
 }
 #[track_caller]
-fn bindings<T: resonance_content::characters::CharacterBound>(
+fn bindings<T: characters::CharacterBound>(
     data: &SessionData,
     owner: u32,
 ) -> &resonance_content::resources::NativeBindings<T> {
@@ -75,10 +53,10 @@ fn bindings<T: resonance_content::characters::CharacterBound>(
         .unwrap()
 }
 
-fn item(id: u32) -> resonance_content::items::Key {
+fn item(id: u32) -> items::Key {
     common::original(id)
 }
-fn arte(id: u32) -> resonance_content::arte::document::Key {
+fn arte(id: u32) -> artes::Key {
     common::original(id)
 }
 fn recipe(id: u32) -> resonance_content::cooking::Key {
@@ -90,7 +68,7 @@ fn ui_item(data: &MenuData, original: u32) -> u16 {
 fn ui_arte(data: &MenuData, original: u32) -> u16 {
     data.arte_ui_handle(&arte(original)).unwrap()
 }
-fn formation(ids: &[u32]) -> Vec<resonance_content::characters::Key> {
+fn formation(ids: &[u32]) -> Vec<characters::Key> {
     ids.iter().copied().map(character).collect()
 }
 fn new_party(data: &SessionData, members: &[u32]) -> Party {
@@ -108,28 +86,11 @@ fn fields(ids: &[u32]) -> resonance_content::field::document::Catalogue {
         .unwrap()
 }
 fn classroom(mut entry: FieldEntry) -> FieldSession {
-    let source = &*CLASSROOM;
     entry
         .persistent
         .party
         .get_or_insert_with(|| new_party(&SCHOOL.session, &[]));
-    entry.prepared.get_or_insert_with(|| source.models.clone());
-    FieldSession::enter_prepared(&source.script, &source.assets, SCHOOL.clone(), entry).unwrap()
-}
-
-fn enter_scene(
-    assets: &FieldAssets,
-    files: Arc<Files>,
-    session: Arc<SessionData>,
-    entry: FieldEntry,
-) -> FieldSession {
-    let scripts = Arc::new(Catalog::prepare(&files).unwrap());
-    FieldSession::enter_captured(
-        assets,
-        Resources::prepared(files, session, Some(scripts)),
-        entry,
-    )
-    .unwrap()
+    CLASSROOM.enter(entry).unwrap()
 }
 
 /// Callers choose when initialization has reached their checkpoint.
@@ -148,9 +109,7 @@ fn playable_classroom(party: Party, story: i32) -> FieldSession {
 }
 
 fn saved_lesson(saved: FieldCheckpoint) -> FieldEntry {
-    saved
-        .entry(&CLASSROOM.assets, &SCHOOL.session, fields(&[340]))
-        .unwrap()
+    saved.entry(&CLASSROOM, fields(&[340])).unwrap()
 }
 
 #[track_caller]
@@ -164,7 +123,7 @@ fn reload_after_menu(session: &FieldSession) -> (FieldCheckpoint, Party) {
 }
 
 fn native_calls<const N: usize>(
-    calls: impl IntoIterator<Item = (symphonia_script::NativeCall, [i32; N])>,
+    calls: impl IntoIterator<Item = (NativeCall, [i32; N])>,
 ) -> Arc<symphonia_script::Program> {
     let mut code = Vec::new();
     for (call, arguments) in calls {
@@ -180,11 +139,6 @@ fn roundtrip<T: serde::Serialize + serde::de::DeserializeOwned>(value: &T) -> T 
 #[track_caller]
 fn snapshot(value: impl serde::Serialize) -> serde_json::Value {
     serde_json::to_value(value).unwrap()
-}
-
-#[track_caller]
-fn assert_saved_eq(a: &impl serde::Serialize, b: &impl serde::Serialize) {
-    assert_eq!(snapshot(a), snapshot(b));
 }
 
 fn checkpoint_menu(page: Page, checkpoint: FieldCheckpoint) -> Menu {
@@ -203,7 +157,7 @@ trait FieldControls {
     fn play(&mut self, keys: impl IntoIterator<Item = Action>) -> &Self;
     fn menu(&self) -> &Menu;
     fn tap(&mut self, key: Action);
-    fn value(&self, panel: &str, field: &str) -> i32;
+    fn value(&self, name: &str, field: &str) -> i32;
 }
 
 impl FieldControls for FieldSession {
@@ -233,10 +187,8 @@ impl FieldControls for FieldSession {
         settle_menu_motion(self);
     }
 
-    fn value(&self, panel: &str, field: &str) -> i32 {
-        self.menu()
-            .ui
-            .get(&format!("menu::{panel}_state::{field}"), -1)
+    fn value(&self, name: &str, field: &str) -> i32 {
+        panel(name)(self.menu(), field)
     }
 }
 
@@ -257,16 +209,21 @@ fn book_value(menu: &Menu, field: &str) -> i32 {
         .unwrap()
 }
 
-fn list_position(ui: &UiState, page: &str) -> (i32, i32) {
-    let list = match page {
-        "figurines" => "menu::book_state::view.",
-        "synopsis" => "menu::synopsis_state::view.",
-        _ => panic!("unexpected list {page}"),
+fn panel(name: &str) -> impl Fn(&Menu, &str) -> i32 {
+    move |menu, field| menu.ui.get(&format!("menu::{name}_state::{field}"), -1)
+}
+
+fn view(name: &str) -> impl Fn(&Menu, &str) -> i32 {
+    move |menu, field| panel(name)(menu, &format!("view.{field}"))
+}
+
+fn list_position(menu: &Menu, name: &str) -> (i32, i32) {
+    let read = |key| {
+        menu.ui
+            .value(&format!("menu::{name}_state::view.{key}"))
+            .unwrap()
     };
-    (
-        ui.value(&format!("{list}row")).unwrap(),
-        ui.value(&format!("{list}first")).unwrap(),
-    )
+    (read("row"), read("first"))
 }
 
 // Preview models keep animating independently of the page transition.
@@ -311,20 +268,17 @@ fn settle_menu_motion(session: &mut FieldSession) {
 #[ignore = "requires locally cooked school grounds and menus; no devices"]
 fn party_order_and_field_leader_survive_menu_close_and_field_restart() {
     let data = SCHOOL.session.clone();
-    let menus = RULES.clone();
     let assets = common::field(332);
-    let enter = |entry| {
-        let mut session = data.clone();
-        Arc::make_mut(&mut session).rules = menus.clone();
-        enter_scene(&assets, scene_files(&assets.key), session, entry)
-    };
+    let mut menu = SCHOOL.recapture(scene_files(&assets.key)).unwrap();
+    *menu.rules_mut() = (**RULES).clone();
+    let scene = Prepared::captured(assets, menu).unwrap();
+    let enter = |entry| scene.enter(entry).unwrap();
     let party = new_party(&data, &[1, 2, 3]);
     let available_fields = fields(&[330, 332, 340]);
+    let mut persistent = common::progress(party, 2500).unwrap();
+    persistent.event_flags.insert(520); // The memory-circle tutorial has been read.
     let mut field = enter(FieldEntry {
-        persistent: PersistentState {
-            event_flags: [520].into(), // The memory-circle tutorial has been read.
-            ..common::progress(party, 2500).unwrap()
-        },
+        persistent,
         position: [1968., 1005., 0.],
         heading: 276.,
         available_fields,
@@ -345,58 +299,50 @@ fn party_order_and_field_leader_survive_menu_close_and_field_restart() {
         [] field.actor(3).character => Some(character(3));
     );
     let costume = &field.party().member(&character(3)).unwrap().costume;
-    assert_eq!(
-        field.actor(3).model_resource(),
-        Some(field.events.resources().costume_model(costume).unwrap())
-    );
     let checkpoint = field.checkpoint().unwrap();
-    observe!(checkpoint.position => [1968., 1005., 0.], checkpoint.heading => 276.);
+    observe!("party after closing";
+        field.actor(3).model_resource() => Some(field.events.resources().costume_model(costume).unwrap());
+        checkpoint.position => [1968., 1005., 0.];
+        checkpoint.heading => 276.;
+    );
     let checkpoint: FieldCheckpoint = roundtrip(&checkpoint);
     let restore = |saved: FieldCheckpoint| {
-        let entry = saved
-            .entry(&assets, &data, fields(&[330, 332, 340]))
-            .unwrap();
+        let entry = saved.entry(&scene, fields(&[330, 332, 340])).unwrap();
         let mut restored = enter(entry);
         wait_for_checkpoint(&mut restored);
         restored
     };
-    let camera_actor = |field: &FieldSession| {
-        let camera = field.camera();
-        camera.current().actor
-    };
     let restored = restore(checkpoint.clone());
-    assert_eq!(restored.world().controlled_actor, 3);
-    let restored_save = restored.checkpoint().unwrap();
-    let party = &restored_save.progress.party;
-    assert_eq!(party.formation, formation(&[2, 1, 3]));
-    assert_eq!(party.field_leader, Some(character(3)));
-    assert_eq!(camera_actor(&restored), 3);
+    let mut restored_save = restored.checkpoint().unwrap();
+    let party = &mut restored_save.progress.party;
+    observe!("restored leader";
+        restored.world().controlled_actor => 3;
+        party.formation => formation(&[2, 1, 3]);
+        party.field_leader => Some(character(3));
+        restored.camera().current().actor => 3;
+    );
 
     // Loading an incapacitated leader selects the first mobile member, even
     // when manual selection is locked. Revival does not undo that selection.
-    let mut knocked_out_save = restored_save;
-    let party = &mut knocked_out_save.progress.party;
     party.leader_locked = true;
     party.members[2].hp = 0;
     party.members[1].ailments.petrified = true;
-    let mut restored = restore(knocked_out_save);
+    let mut restored = restore(restored_save);
     restored.idle().unwrap();
     assert_eq!(restored.world().controlled_actor, 1);
     let saved = restored.checkpoint().unwrap();
     assert_eq!(saved.progress.party.field_leader, Some(character(1)));
     assert_eq!(saved.position, checkpoint.position);
     assert_eq!(saved.heading, checkpoint.heading);
-    assert_eq!(camera_actor(&restored), 1);
-    let party = restored.party_mut();
-    party.members[2].hp = 1;
-    restored.idle().unwrap();
+    assert_eq!(restored.camera().current().actor, 1);
+    restored.party_mut().members[2].hp = 1;
+    restored.send(Idle);
     assert_eq!(restored.world().controlled_actor, 1);
-    // If nobody can lead, keep the current actor rather than inventing one.
-    let party = restored.party_mut();
-    for member in &mut party.members {
+    // Without a mobile member the current actor stays in control.
+    for member in &mut restored.party_mut().members {
         member.ailments.petrified = true;
     }
-    restored.idle().unwrap();
+    restored.send(Idle);
     assert_eq!(restored.world().controlled_actor, 1);
 
     // Reserve members scroll independently of the battle's four active slots.
@@ -404,11 +350,7 @@ fn party_order_and_field_leader_survive_menu_close_and_field_restart() {
     let party = checkpoint_party_mut(&mut menu);
     party.formation = (1..=8).map(character).collect();
     party.validate(&data).unwrap();
-    let press = |menu: &mut Menu, action: Action| {
-        let cue = menu.step(action.input());
-        menu.step(Default::default());
-        cue
-    };
+    let press = |menu: &mut Menu, action: Action| action::press_for(menu, action, 1);
     run_steps!(|key| press(&mut menu, key);
         [Next => Some(0x26)] menu.character => 4;
         [] menu.ui.get("menu::main_state::first", -1) => 4;
@@ -463,16 +405,14 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
     );
     // Display preview and editor navigation have their own integration tests.
     session.play([Down, Right, Down, Right]);
-    let row = |s: &FieldSession| s.menu().ui.get("menu::customize_state::row", -1) as usize;
+    let row = |s: &FieldSession| s.value("customize", "row") as usize;
     for target in [
         menu_data::FLEXIBLE_BATTLE_PARTY_OPTION,
         menu_data::COMBINED_BATTLES_OPTION,
         menu_data::LEARN_ELEMENTAL_ARTES_OPTION,
         menu_data::LEARN_BOTH_ARTE_PATHS_OPTION,
     ] {
-        for _ in row(&session)..target {
-            session.play([Down]);
-        }
+        session.play((row(&session)..target).map(|_| Down));
         assert_eq!(row(&session), target);
         session.play([Left]);
     }
@@ -494,30 +434,36 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
     for (index, member) in learned.members.iter_mut().enumerate() {
         let definition = &data.characters[&member.character];
         let mut shortcuts = member.active_shortcuts();
-        for id in &definition.allowed_techniques {
-            if menus.techniques[id].elemental {
-                member.techniques.insert(id.clone());
+        for id in definition.allowed_techniques.iter() {
+            if menus.techniques[id].menu.elemental_base.is_some() {
+                member.training.techniques.insert(id.clone());
                 member
+                    .training
                     .technique_uses
                     .insert(id.clone(), elemental::LEARNING_USES);
                 shortcuts[0] = Some(id.clone());
                 forgotten.push((index, id.clone(), elemental::LEARNING_USES));
             }
         }
-        let opposite = if member.technique_balance <= 0 { 2 } else { 1 };
+        use resonance_content::arte::LearningRoute;
+        let opposite = if member.training.technique_balance <= 0 {
+            LearningRoute::Strike
+        } else {
+            LearningRoute::Technical
+        };
         if let Some(id) = definition
             .allowed_techniques
             .iter()
-            .find(|id| menus.techniques[*id].route == opposite)
+            .find(|id| menus.techniques[*id].rules.learning.route == Some(opposite))
         {
-            member.techniques.insert(id.clone());
-            member.technique_uses.insert(id.clone(), 50);
+            member.training.techniques.insert(id.clone());
+            member.training.technique_uses.insert(id.clone(), 50);
             shortcuts[1] = Some(id.clone());
             forgotten.push((index, id.clone(), 50));
             assist.get_or_insert((member.character.clone(), id.clone()));
         }
         member.set_active_shortcuts(shortcuts);
-        member.arte_bindings.push(ArteBinding {
+        member.training.arte_bindings.push(ArteBinding {
             chord: InputChord::shortcut(4).unwrap(),
             caster: Some(character(1)),
             technique: arte(elemental::LIGHTNING_TIGER.into()),
@@ -525,16 +471,14 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
     }
     let (owner, opposite) = assist.unwrap();
     for member in &mut learned.members {
-        member.arte_bindings.push(ArteBinding {
+        member.training.arte_bindings.push(ArteBinding {
             chord: InputChord::shortcut(5).unwrap(),
             caster: Some(owner.clone()),
             technique: opposite.clone(),
         });
     }
-    assert!(
-        forgotten
-            .iter()
-            .any(|(i, _, _)| { !learned.formation.contains(&learned.members[*i].character) })
+    resonance_content::assert_member!(
+        forgotten, (i, _, _) if !learned.formation.contains(&learned.members[*i].character)
     );
     learned.validate(&data).unwrap();
     session.events.world.party = Some(learned.clone());
@@ -552,14 +496,11 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
     let party = session.party();
     assert!(party.settings.preferences.learn_elemental_artes);
     for (index, id, _) in &forgotten {
-        assert!(party.members[*index].techniques.contains(id));
+        assert!(party.members[*index].training.techniques.contains(id));
     }
-    assert!(
-        party
-            .members
-            .iter()
-            .all(|member| member.shortcut(4).is_some())
-    );
+    for member in &party.members {
+        assert!(member.shortcut(4).is_some());
+    }
     session.play([Left, Accept, Cancel, Accept, Down, Down, Accept]);
     for confirm in [false, true] {
         let draft = &mut session.menu.as_mut().unwrap().customize.draft;
@@ -582,38 +523,32 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
     assert!(!party.settings.preferences.learn_both_arte_paths);
     for (index, id, uses) in &forgotten {
         let member = &party.members[*index];
-        assert!(!member.techniques.contains(id));
+        assert!(!member.training.techniques.contains(id));
         assert!(!member.active_shortcuts().contains(&Some(id.clone())));
-        assert_eq!(member.technique_uses[id], *uses);
+        assert_eq!(member.training.technique_uses[id], *uses);
     }
-    assert!(
-        party
-            .members
-            .iter()
-            .all(|member| member.assist_shortcuts() == [None, None])
-    );
+    for member in &party.members {
+        assert_eq!(member.assist_shortcuts(), [None, None]);
+    }
     session.send(Cancel);
     settle_menu_motion(&mut session);
-    let checkpoint = session.checkpoint().unwrap();
-    let restored: FieldCheckpoint = roundtrip(&checkpoint);
+    let mut invalid = roundtrip(&session.checkpoint().unwrap()).progress.party;
     assert_eq!(
-        restored.progress.party.settings.preferences.battle_rank,
+        invalid.settings.preferences.battle_rank,
         expected.battle_rank
     );
-    restored.progress.party.validate(&data).unwrap();
-    let mut invalid = restored.progress.party;
-    let bindings = &mut invalid.settings.preferences.keymap.bindings[0];
+    invalid.validate(&data).unwrap();
+    let bindings = &mut invalid.settings.preferences.keymap.bindings_mut()[0];
     bindings.push(bindings[0].clone());
     assert!(
         invalid.validate(&data).is_err(),
-        "duplicate bindings must be rejected on load"
+        "duplicate bindings on load"
     );
 
     // Title preferences also affect existing saves when they are loaded later.
     let mut title = Menu::title_customize(expected, options).unwrap();
-    title
-        .install_scripts(SCHOOL.scripts.clone().unwrap())
-        .unwrap();
+    let scripts = SCHOOL.scripts.clone().unwrap();
+    title.install_scripts(scripts).unwrap();
     press_menu(&mut title, Idle);
     title.customize.draft.learn_both_arte_paths = false;
     run_steps!(|key| press_menu(&mut title, key);
@@ -640,13 +575,7 @@ fn rested_luck_survives_save_and_improves_cooking_odds() {
     let data: SessionData = common::session();
     let menus = RULES.clone();
     let mut hungry = Party::new(&data, Default::default()).unwrap();
-    let luck = |party: &Party| {
-        party
-            .members
-            .iter()
-            .map(|member| member.luck)
-            .collect::<Vec<_>>()
-    };
+    let luck = |p: &Party| p.members.iter().map(|m| m.luck).collect::<Vec<_>>();
     let initial_luck = luck(&hungry);
     let mut random = resonance_events::GameplayRandom::new(41);
     hungry.heal(|| random.next_u32());
@@ -665,8 +594,8 @@ fn rested_luck_survives_save_and_improves_cooking_odds() {
     hungry.change_item(&data, &item(121), 3).unwrap();
     let chef = &mut hungry.members[0];
     chef.equipment = [Some(item(135)), Some(item(274)), None, None, None, None];
-    chef.ex_skills = std::array::from_fn(|_| None);
-    chef.compound_ex_skills.clear();
+    chef.training.ex_skills = std::array::from_fn(|_| None);
+    chef.training.compound_ex_skills.clear();
     chef.overlimit = 0;
 
     // Compare outcomes across the roll domain without coupling the test to
@@ -693,34 +622,40 @@ fn rested_luck_survives_save_and_improves_cooking_odds() {
 #[ignore = "requires locally cooked GQSEAF recipes; no devices"]
 fn cooking_consumption_recovery_training_and_recipe_scripts() {
     use resonance_content::menu_data::MealEffect;
-    use resonance_events::{EventRuntime, GameWorld, ResourceLibrary, party::CookingError};
-    use symphonia_script::{NativeCall, Width};
+    use resonance_events::party::CookingError;
     let (data, menus, mut party) = menu_fixture(&[1, 2, 3]);
-    assert_eq!(
-        party
-            .cook(&menus, || panic!("rejected meal drew RNG"))
-            .unwrap_err(),
-        CookingError::MissingIngredients
-    );
+    let rejected = party.cook(&menus, || panic!("rejected meal drew RNG"));
+    assert_eq!(rejected.unwrap_err(), CookingError::MissingIngredients);
     party.change_item(&data, &item(121), 3).unwrap();
     for member in &mut party.members {
         member.hp = 1;
         member.luck = 0;
     }
     let hungry = party.clone();
-    let mut draws = 0;
-    let meal = party
-        .cook(&menus, || {
-            draws += 1;
-            0
-        })
-        .unwrap();
-    assert_eq!(draws, 3);
-    assert!(meal.success);
-    assert_eq!(meal.ingredients, [item(121)]);
-    assert_eq!(meal.effects, [(MealEffect::HpRecovery, 7)].into());
-    assert_eq!(party.items[&item(121)], 2);
-    assert_eq!(party.members[0].cooking[&recipe(0)], 1);
+    // Use the same three controlled draws for successful and failed recipes.
+    // The failed third draw determines how much recovery survives the mistake.
+    for (roll, last, expected) in [
+        (0, 0, Some(7)),
+        (99, 0, None),
+        (99, 20, Some(1)),
+        (99, 99, Some(4)),
+    ] {
+        let mut attempt = hungry.clone();
+        let mut draws = [roll, 0, last].into_iter();
+        let meal = attempt.cook(&menus, || draws.next().unwrap()).unwrap();
+        observe!(format_args!("recipe draws {roll}, 0, {last}");
+            draws.len() => 0;
+            meal.success => roll == 0;
+            meal.effects.get(&MealEffect::HpRecovery).copied() => expected;
+            attempt.members[0].cooking[&recipe(0)] => if meal.success {1} else {2};
+            attempt.items[&item(121)] => 2;
+        );
+        if meal.success {
+            assert_eq!(meal.ingredients, [item(121)]);
+            assert_eq!(meal.effects, [(MealEffect::HpRecovery, 7)].into());
+            party = attempt;
+        }
+    }
     for id in &party.formation {
         let member = party.member(id).unwrap();
         assert_eq!(member.hp, 1 + member.maximum_vitals()[0] * 7 / 100);
@@ -733,18 +668,9 @@ fn cooking_consumption_recovery_training_and_recipe_scripts() {
     let loaded: Party = serde_json::from_value(saved).unwrap();
     loaded.validate(&data).unwrap();
     observe!(loaded.cooking.full, loaded.members[0].cooking[&recipe(0)] => 1);
-    for (last_draw, expected) in [(0, None), (20, Some(1)), (99, Some(4))] {
-        let mut failed = hungry.clone();
-        let mut random = [99, 0, last_draw].into_iter();
-        let meal = failed.cook(&menus, || random.next().unwrap()).unwrap();
-        assert!(!meal.success);
-        assert_eq!(meal.effects.get(&MealEffect::HpRecovery).copied(), expected);
-        assert_eq!(failed.members[0].cooking[&recipe(0)], 2);
-        assert_eq!(failed.items[&item(121)], 2);
-    }
     let mut bonus = hungry.clone();
-    bonus.members[2].ex_gems[0] = 2;
-    bonus.members[2].ex_skills[0] = menus.cooking.bonus_skill.clone();
+    bonus.members[2].training.ex_gems[0] = 2;
+    bonus.members[2].training.ex_skills[0] = menus.cooking.bonus_skill.clone();
     for (formation_ids, recovery) in [(&[1, 2, 3][..], 12), (&[1, 2], 7)] {
         bonus.cooking.full = false;
         bonus.formation = formation(formation_ids);
@@ -759,26 +685,24 @@ fn cooking_consumption_recovery_training_and_recipe_scripts() {
     // category alternatives, revival/cures and effects for the next battle.
     let mut stock = hungry.clone();
     stock.cooking.known = menus.cooking.recipes.keys().cloned().collect();
-    for (id, entry) in &menus.items {
+    for (id, entry) in menus.items.iter() {
         if entry.category.inventory_tab() == Some(symphonia_constants::InventoryTab::Food) {
             stock.change_item(&data, id, 10).unwrap();
         }
     }
     for recipe in menus.cooking.recipes.keys() {
         for chef in 0..9 {
-            for grade in 0..3 {
+            let mut selected = stock.clone();
+            selected.cooking.recipe = Some(recipe.clone());
+            selected.cooking.chef = character(chef as u32 + 1);
+            selected.formation = vec![selected.cooking.chef.clone()];
+            selected.field_leader = Some(selected.cooking.chef.clone());
+            for grade in [0, 3, 6] {
+                selected.members[chef].cooking.insert(recipe.clone(), grade);
                 for roll in [0, 99] {
-                    let mut attempt = stock.clone();
-                    attempt.cooking.recipe = Some(recipe.clone());
-                    attempt.cooking.chef = character(chef as u32 + 1);
-                    attempt.formation = vec![character(chef as u32 + 1)];
-                    attempt.field_leader = Some(character(chef as u32 + 1));
-                    attempt.members[chef]
-                        .cooking
-                        .insert(recipe.clone(), grade * 3);
+                    let mut attempt = selected.clone();
                     let meal = attempt.cook(&menus, || roll).unwrap();
-                    assert!(!meal.ingredients.is_empty());
-                    assert!(attempt.cooking.full);
+                    observe!(!meal.ingredients.is_empty(), attempt.cooking.full);
                     attempt.validate(&data).unwrap();
                 }
             }
@@ -794,7 +718,7 @@ fn cooking_consumption_recovery_training_and_recipe_scripts() {
     let template = base.catalogue().unwrap().get(&recipe(0)).unwrap();
     common::write_mod(layer.path(), &extra.entry_path(), template).unwrap();
     let binding_path = "bindings/recipes.jsonc";
-    let mut bindings: std::collections::BTreeMap<_, _> = base
+    let mut bindings: BTreeMap<_, _> = base
         .document::<NativeBindings<Recipe>>(binding_path)
         .unwrap()
         .iter()
@@ -804,7 +728,7 @@ fn cooking_consumption_recovery_training_and_recipe_scripts() {
     common::write_mod(layer.path(), binding_path, &bindings).unwrap();
     let library = common::mod_library("sign-bit", layer.path()).unwrap();
     let files = common::gameplay(&library, true).unwrap();
-    let data = Arc::new(SessionData::load(&files).unwrap());
+    let resources = Resources::load(files).unwrap();
     let program = native_calls([
         (NativeCall::ForgetRecipe, [0]),
         (NativeCall::LearnRecipe, [2]),
@@ -813,20 +737,10 @@ fn cooking_consumption_recovery_training_and_recipe_scripts() {
     ]);
     let mut world = GameWorld::default();
     world.party = Some(hungry);
-    let events = EventRuntime::with_state(
-        program,
-        Arc::new(ResourceLibrary {
-            library: Some(library),
-            session_data: Some(data.clone()),
-            ..Default::default()
-        }),
-        world,
-        Default::default(),
-    )
-    .unwrap();
+    let events = common::menu_events(&resources, program, world, []).unwrap();
     let party = events.world.party.as_ref().unwrap();
     observe!(party.cooking.known => [recipe(2), extra].into(), party.cooking.recipe.is_none());
-    party.validate(&data).unwrap();
+    party.validate(&resources.session).unwrap();
     assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), i32::MIN);
 }
 
@@ -869,22 +783,14 @@ fn cooking_menu_commits_party_and_rng_and_preserves_them_in_saves() {
     // restore the field generator captured when the menu opened.
     session.events.world.random();
     let field_random = session.events.world.random_state;
-    let check_rng = |s: &FieldSession| {
-        assert_eq!(s.events.world.random_state, field_random);
-        assert_eq!(s.events.world.gameplay_random, expected.gameplay_random);
-    };
-    run_steps!(|key|session.tap(key);
+    let rng = (field_random, expected.gameplay_random);
+    run_steps!(|key| session.tap(key);
         [Alternate] session.value("cooking", "view.popup") => 1, "meal";
-    );
-    check_rng(&session);
-    assert_saved_eq(session.party(), &expected.party);
-    let displayed = session.menu().drafts().cooked_meal.as_ref().unwrap();
-    assert_saved_eq(displayed, &meal);
-    run_steps!(|key|session.tap(key);
+        [] session.random_state() => rng;
+        [] snapshot(session.party()) => snapshot(&expected.party);
+        [] snapshot(session.menu().drafts().cooked_meal.as_ref().unwrap()) => snapshot(&meal);
         [Accept, Alternate] session.value("cooking", "view.popup") => 2, "full";
-    );
-    check_rng(&session);
-    run_steps!(|key|session.tap(key);
+        [] session.random_state() => rng;
         [Accept,Cancel] session.menu().page() => Page::Main;
         [Accept] session.menu().page() => Page::Cooking;
         [] session.menu().ui.get("menu::cooking_state::choose_recipe",0) => 1;
@@ -892,25 +798,18 @@ fn cooking_menu_commits_party_and_rng_and_preserves_them_in_saves() {
     );
     session.send(Cancel);
     settle_menu_motion(&mut session);
-    let saved = session.checkpoint().unwrap();
-    let loaded: FieldCheckpoint = roundtrip(&saved);
-    assert_eq!(loaded.progress.random_state, field_random);
-    assert_eq!(loaded.progress.gameplay_random, expected.gameplay_random);
-    assert_saved_eq(&loaded.progress.party, &expected.party);
-    let (world, _) = loaded.progress.into_state(&data).unwrap().into_world();
+    let progress = roundtrip(&session.checkpoint().unwrap()).progress;
+    assert_eq!((progress.random_state, progress.gameplay_random), rng);
+    assert_eq!(snapshot(&progress.party), snapshot(&expected.party));
+    let (world, _) = progress.into_state(&data).unwrap().into_world();
     assert_eq!(world.gameplay_random, expected.gameplay_random);
 }
 
 #[test]
 #[ignore = "requires locally cooked Steam synopsis/classroom; no devices"]
 fn synopsis_script_records_variants_paging_and_saved_metadata() {
-    let synopsis = |menu: &Menu, field: &str| {
-        menu.ui
-            .get(&format!("menu::synopsis_state::view.{field}"), -1)
-    };
+    let synopsis = view("synopsis");
     use resonance_content::menu_data::SYNOPSIS_TEXT_ROWS;
-    use resonance_events::{EventRuntime, GameWorld, ResourceLibrary};
-    use symphonia_script::NativeCall;
     let data = SCHOOL.session.clone();
     let party = new_party(&data, &[1, 2, 3]);
     let level = party.members[0].level;
@@ -927,33 +826,26 @@ fn synopsis_script_records_variants_paging_and_saved_metadata() {
     world.event_records.insert(
         25,
         resonance_events::EventRecord {
-            value: 1,
             extra: 7,
-            tick: 90,
-            level: None,
-            recorded_at: None,
+            ..common::field_menu::record(90)
         },
     );
     let resources = ResourceLibrary {
-        library: Some(common::library()),
+        content: common::library().into(),
         ..Default::default()
     };
     let mut events = EventRuntime::with_state(program, Arc::new(resources), world, memory).unwrap();
-    let record = &events.world.event_records[&4];
-    assert_eq!(events.world.event_records[&25].tick, 90);
-    assert_eq!(events.world.event_records[&24].tick, 101);
-    assert_eq!(
-        (record.value, record.extra, record.level, record.recorded_at),
-        (2, 7, Some(level), Some(1_700_000_000))
+    let records = &events.world.event_records;
+    let record = &records[&4];
+    let time = Some(1_700_000_000);
+    observe!("native event record";
+        records[&25].tick => 90;
+        records[&24].tick => 101;
+        (record.value, record.extra, record.level, record.recorded_at) => (2, 7, Some(level), time);
     );
-    events
-        .world
-        .party
-        .as_mut()
-        .unwrap()
-        .raise_level(&data, 0, level + 1, None, || 0)
-        .unwrap();
-    let progress = roundtrip::<resonance_events::SavedProgress>(&events.save_progress().unwrap());
+    let party = events.world.party.as_mut().unwrap();
+    party.raise_level(&data, 0, level + 1, None, || 0).unwrap();
+    let progress = roundtrip(&events.save_progress().unwrap());
     let mut session = classroom(FieldEntry {
         persistent: progress.into_state(&data).unwrap(),
         position: [-52., -619., 0.],
@@ -964,16 +856,12 @@ fn synopsis_script_records_variants_paging_and_saved_metadata() {
     let menu = session
         .play([OpenMenu, Right, Right, Right, Right, Accept])
         .menu();
-    assert_eq!(menu.page(), Page::Synopsis);
-    assert_eq!(menu.synopsis_records().len(), 25);
-    assert!(!menu.synopsis_records().contains(&1));
-    assert_eq!(
-        menu.synopsis_entry_at(synopsis(menu, "row") as usize)
-            .unwrap()
-            .1
-            .level,
-        Some(level),
-        "journal level followed the current party level"
+    let row = synopsis(menu, "row") as usize;
+    observe!("journal before opening";
+        menu.page() => Page::Synopsis;
+        menu.synopsis_records().len() => 25;
+        !menu.synopsis_records().contains(&1);
+        menu.synopsis_entry_at(row).unwrap().1.level => Some(level), "journal followed current level";
     );
     session.send(Accept);
     session.send(Next);
@@ -982,7 +870,7 @@ fn synopsis_script_records_variants_paging_and_saved_metadata() {
         [Idle, Next] synopsis(session.menu(), "line") => 13;
         [Next] synopsis(session.menu(), "line") => 13;
         [Up, Previous] synopsis(session.menu(), "line") => 0;
-        [Cancel, Next] list_position(&session.menu().ui, "synopsis") => (12, 12);
+        [Cancel, Next] list_position(session.menu(), "synopsis") => (12, 12);
         [Next, Next] synopsis(session.menu(), "row") => 24;
     );
     let menu = session
@@ -999,31 +887,24 @@ fn synopsis_script_records_variants_paging_and_saved_metadata() {
         [Next] synopsis(session.menu(),"line") as usize => SYNOPSIS_TEXT_ROWS;
         [] session.events.tick() => tick, "reading the journal advanced the field";
         [Cancel];
-    );
-    let before = list_position(&session.menu().ui, "synopsis");
-    run_steps!(|key| session.tap(key);
-        [Cancel,Accept] list_position(&session.menu().ui,"synopsis") => before;
+        let before = list_position(session.menu(), "synopsis");
+        [Cancel, Accept] list_position(session.menu(), "synopsis") => before;
         [Cancel,Cancel];
     );
     let saved = session.checkpoint().unwrap();
     let record = &saved.progress.event_records[&4];
     assert_eq!(
         (record.level, record.recorded_at, record.tick),
-        (Some(level), Some(1_700_000_000), 101)
+        (Some(level), time, 101)
     );
     let restored = classroom(saved_lesson(saved));
-    assert_eq!(
-        restored.events.world.event_records[&4].recorded_at,
-        Some(1_700_000_000)
-    );
+    assert_eq!(restored.world().event_records[&4].recorded_at, time);
 }
 
 #[test]
 #[ignore = "requires locally cooked GQSEAF strategy/classroom; no devices"]
 fn strategy_edit_pauses_the_field_and_survives_reload() {
-    let data = SCHOOL.session.clone();
-    let menus = RULES.clone();
-    let mut party = new_party(&data, &[]);
+    let (_, menus, mut party) = menu_fixture(&[]);
     party.set_strategy(&menus.strategy, 0, 0, 1, None).unwrap();
     let mut session = playable_classroom(party, 2000);
     let tick = session.world().tick;
@@ -1044,15 +925,14 @@ fn technique_actions_shortcuts_and_ai_settings_survive_reload() {
     use resonance_events::party::TechniqueShortcut;
     use tech::{Focus, TestTech};
     let (data, menus, mut party) = menu_fixture(&[1, 2, 3, 4]);
-    let learn = |party: &mut Party, member: usize, techniques: &[u16]| {
-        party.members[member]
-            .techniques
-            .extend(techniques.iter().map(|id| arte(u32::from(*id))));
-    };
-    learn(&mut party, 0, &[1, 2, 3]);
-    learn(&mut party, 1, &[35]);
-    learn(&mut party, 2, &[66]);
-    party.members[0].technique_uses.insert(arte(2), 500);
+    for (member, ids) in [(0usize, &[1, 2, 3][..]), (1, &[35]), (2, &[66])] {
+        let training = &mut party.members[member].training;
+        training.techniques.extend(ids.iter().copied().map(arte));
+    }
+    party.members[0]
+        .training
+        .technique_uses
+        .insert(arte(2), 500);
     party.members[0].disabled_techniques.insert(arte(2));
     let shortcut = |owner: usize, technique: u16| {
         Some(TechniqueShortcut {
@@ -1071,9 +951,10 @@ fn technique_actions_shortcuts_and_ai_settings_survive_reload() {
     party
         .assign_arte_binding(0, binding.technique.clone(), binding.chord.clone())
         .unwrap();
-    learn(&mut party, 3, &[98, 101, 121]);
-    party.members[3].base_stats[1] = 100;
-    party.members[3].tp = 100;
+    let healer = &mut party.members[3];
+    healer.training.techniques.extend([98, 101, 121].map(arte));
+    healer.base_stats[1] = 100;
+    healer.tp = 100;
     party.formation = formation(&[1, 2, 3]);
     party.validate(&data).unwrap();
     let mut session = playable_classroom(party, 2000);
@@ -1088,22 +969,20 @@ fn technique_actions_shortcuts_and_ai_settings_survive_reload() {
         [] !session.menu().needs_physical_capture();
     );
 
+    let row_of = |menu: &Menu, id| {
+        menu.technique_list()
+            .iter()
+            .position(|&key| key == id)
+            .unwrap()
+    };
     let select = |session: &mut FieldSession, character: usize, technique: u16| {
         let menu = session.menu();
-        let row = menu
-            .technique_list()
-            .iter()
-            .position(|&id| id == ui_arte(&menus, technique.into()))
-            .unwrap();
+        let row = row_of(menu, ui_arte(&menus, technique.into()));
         let current = menu.ui.get("menu::tech_state::row", 0) as usize;
         let direction = if row < current { Left } else { Right };
-        for _ in 0..row.abs_diff(current) {
-            session.play([direction]);
-        }
-        assert_eq!(
-            session.menu().selected_technique(),
-            shortcut(character, technique)
-        );
+        session.play(std::iter::repeat_n(direction, row.abs_diff(current)));
+        let selected = session.menu().selected_technique();
+        assert_eq!(selected, shortcut(character, technique));
     };
     session.play([Down, Accept]);
     select(&mut session, 0, 1);
@@ -1133,27 +1012,24 @@ fn technique_actions_shortcuts_and_ai_settings_survive_reload() {
     );
     settle_menu_motion(&mut session);
     let (_, party) = reload_after_menu(&session);
-    // Both stock directions and the physical chord can invoke the same arte.
+    // Check the physical chord and every direction, including the assist caster.
     let owner = &party.members[0];
-    assert!(owner.recorded_bindings().eq([&binding]));
-    for slot in [0, 1] {
-        assert_eq!(owner.shortcut(slot), shortcut(0, 1));
-        assert!(owner.arte_bindings.contains(&ArteBinding {
+    observe!("reloaded techniques";
+        owner.recorded_bindings().eq([&binding]);
+        party.members[1].disabled_techniques.contains(&arte(35));
+        party.settings.battle_controls[1] => 1;
+        owner.training.technique_uses[&arte(2)] => 500;
+        !owner.training.techniques.contains(&arte(2));
+    );
+    for (slot, caster, technique) in [(0, 0, 1), (1, 0, 1), (4, 1, 35)] {
+        assert_eq!(owner.shortcut(slot), shortcut(caster, technique));
+        let expected = ArteBinding {
+            caster: (caster == 1).then(|| character(2)),
+            technique: arte(technique.into()),
             chord: InputChord::shortcut(slot).unwrap(),
-            ..binding.clone()
-        }));
+        };
+        assert!(owner.training.arte_bindings.contains(&expected));
     }
-    assert!(party.members[1].disabled_techniques.contains(&arte(35)));
-    assert_eq!(party.settings.battle_controls[1], 1);
-    assert_eq!(party.members[0].technique_uses[&arte(2)], 500);
-
-    assert!(!party.members[0].techniques.contains(&arte(2)));
-    assert_eq!(owner.shortcut(4), shortcut(1, 35));
-    assert!(owner.arte_bindings.contains(&ArteBinding {
-        caster: Some(character(2)),
-        technique: arte(35),
-        chord: InputChord::shortcut(4).unwrap(),
-    }));
 
     let mut checkpoint = session.checkpoint().unwrap();
     let party = &mut checkpoint.progress.party;
@@ -1177,19 +1053,8 @@ fn technique_actions_shortcuts_and_ai_settings_survive_reload() {
         [Up => None, Accept => Some(104), Down, Accept => Some(4), Cancel]
             menu.selected_technique() => Some(healing);
     );
-    let row = menu
-        .technique_list()
-        .iter()
-        .position(|&id| {
-            menu.resources
-                .as_ref()
-                .unwrap()
-                .session
-                .rules
-                .arte_ui_key(id)
-                == Some(&arte(121))
-        })
-        .unwrap();
+    let id = ui_arte(&menu.resources.as_ref().unwrap().session.rules, 121);
+    let row = row_of(&menu, id);
     menu.ui.set_instance("menu::tech_state::row", row as i32);
     run_steps!(|key| press_menu(&mut menu, key);
         [Accept] target(&menu) => (Focus::Target, 1);
@@ -1205,9 +1070,7 @@ fn technique_actions_shortcuts_and_ai_settings_survive_reload() {
 #[ignore = "requires locally cooked GQSEAF equipment/classroom; no devices"]
 fn equipment_preview_optimization_and_menu_transfers_survive_reload() {
     use resonance_game::menu::equipment::equipment_items_for;
-    let data = SCHOOL.session.clone();
-    let menus = RULES.clone();
-    let mut party = new_party(&data, &[1, 2, 3]);
+    let (data, menus, mut party) = menu_fixture(&[1, 2, 3]);
     for id in [155, 156, 275, 454] {
         party.change_item(&data, &item(id), 1).unwrap();
     }
@@ -1263,15 +1126,12 @@ fn equipment_preview_optimization_and_menu_transfers_survive_reload() {
         [Accept] session.value("equip", "focus") => 2, "equipment list";
     );
     let menu = session.menu();
+    let slot = session.value("equip", "slot") as usize;
+    let parameter = menu.ui.get("menu::equip_state::parameter", 0) != 0;
+    let list = equipment_items_for(menu.party(), &menus, menu.member_index(), slot, parameter);
     assert_eq!(
-        equipment_items_for(
-            menu.party(),
-            &menus,
-            menu.member_index(),
-            menu.ui.get("menu::equip_state::slot", -1) as usize,
-            menu.ui.get("menu::equip_state::parameter", 0) != 0,
-        ),
-        [ui_item(&menus, 275), ui_item(&menus, 274)],
+        list,
+        [275, 274].map(|id| ui_item(&menus, id)),
         "alphabetical list order"
     );
     run_steps!(|key| session.tap(key);
@@ -1341,10 +1201,8 @@ fn inventory_actions_preserve_party_state_and_menu_healing_survives_reload() {
     let revived = &party.members[1];
     let recovered =
         |i: usize, percent: u32| (u32::from(revived.base_stats[i]) * percent / 100) as u16;
-    assert_eq!(
-        (revived.hp, revived.tp),
-        (recovered(0, 30), recovered(1, 15))
-    );
+    let recovery = (recovered(0, 30), recovered(1, 15));
+    assert_eq!((revived.hp, revived.tp), recovery);
     party.members[1].ailments = Ailments {
         poison: Poison::Both,
         paralysis: true,
@@ -1397,11 +1255,12 @@ fn inventory_actions_preserve_party_state_and_menu_healing_survives_reload() {
     party.items.insert(item(1), 2);
     let mut session = playable_classroom(party, 2000);
     let field_tick = session.world().tick;
-    run_steps!(|key|session.tap(key);
-        [OpenMenu, Down, Accept] session.menu().page() => Page::Items;
-    );
-    let before_discard = session.party().items.clone();
+    let recovered_hp = |party: &Party, index: usize| {
+        1 + (u32::from(party.members[index].base_stats[0]) * 30 / 100) as u16
+    };
     run_steps!(|key| session.tap(key);
+        [OpenMenu, Down, Accept] session.menu().page() => Page::Items;
+        let before_discard = session.party().items.clone();
         [Alternate] session.value("items", "focus") => DISCARD_NO;
         [Accept] session.value("items", "focus") => LIST;
         [] session.party().items => before_discard, "confirming the default No must preserve the item";
@@ -1413,7 +1272,7 @@ fn inventory_actions_preserve_party_state_and_menu_healing_survives_reload() {
         [] session.menu().character => 0;
         [Accept];
     );
-    let reserve_hp = 1 + (u32::from(session.party().members[4].base_stats[0]) * 30 / 100) as u16;
+    let reserve_hp = recovered_hp(session.party(), 4);
     run_steps!(|key| session.tap(key);
         [] session.party().members[4].hp => reserve_hp;
         [Down] session.value("items", "target") => 4;
@@ -1425,7 +1284,7 @@ fn inventory_actions_preserve_party_state_and_menu_healing_survives_reload() {
     );
     let party = session.party();
     assert!(!party.items.contains_key(&item(1)));
-    let restored_hp = 1 + (u32::from(party.members[0].base_stats[0]) * 30 / 100) as u16;
+    let restored_hp = recovered_hp(party, 0);
     assert_eq!(party.members[0].hp, restored_hp);
     assert_eq!(party.members[4].hp, reserve_hp);
     assert_eq!(session.world().tick, field_tick);
@@ -1461,12 +1320,13 @@ fn inventory_actions_preserve_party_state_and_menu_healing_survives_reload() {
             .filter(|(_, entry)| entry.inventory_category().is_some())
             .map(|(id, _)| id.clone()),
     );
-    let figurine_book = menus
+    use resonance_content::menu_data::ItemView::FigurineBook;
+    let (key, _) = menus
         .items
         .iter()
-        .find(|(_, entry)| entry.view == Some(resonance_content::menu_data::ItemView::FigurineBook))
-        .map(|(key, _)| menus.item_ui_handle(key).unwrap())
+        .find(|(_, entry)| entry.view == Some(FigurineBook))
         .unwrap();
+    let figurine_book = menus.item_ui_handle(key).unwrap();
     assert!(!book.collection_items(7).0[..6].contains(&figurine_book));
     checkpoint_party_mut(&mut book)
         .figurines
@@ -1486,21 +1346,18 @@ fn inventory_actions_preserve_party_state_and_menu_healing_survives_reload() {
         assert!(!items.is_empty());
         press_menu(&mut book, Next);
     }
-    press_menu(&mut book, Cancel);
-    press_menu(&mut book, Cancel);
-    observe!(book.page() => Page::Items, snapshot(&book.checkpoint) => before);
+    run_steps!(|key| press_menu(&mut book, key);
+        [Cancel, Cancel] book.page() => Page::Items;
+        [] snapshot(&book.checkpoint) => before;
+    );
 
     let mut rune = key_item_menu(70);
     rune.ui.set("menu::items_state::category", 1);
+    let cap = data.rules.items[&item(2)].stack_limit();
     let party = checkpoint_party_mut(&mut rune);
-    party.items = [
-        (item(1), 1),
-        (item(2), data.rules.items[&item(2)].stack_limit()),
-        (item(22), 2),
-    ]
-    .into();
+    party.items = [(item(1), 1), (item(2), cap), (item(22), 2)].into();
     rune.ui.set("menu::items_state::row", 2);
-    let value = |m: &Menu, field: &str| m.ui.get(&format!("menu::items_state::{field}"), -1);
+    let value = panel("items");
     let before = rune.party().items.clone();
     run_steps!(|key| press_menu(&mut rune, key);
         [Accept] listed_inventory(&rune) => [ui_item(&menus, 1)];
@@ -1514,11 +1371,7 @@ fn inventory_actions_preserve_party_state_and_menu_healing_survives_reload() {
         .change_item(&data, &item(2), -1)
         .unwrap();
     let before = rune.party().items.clone();
-    let transformed = [
-        (item(2), data.rules.items[&item(2)].stack_limit()),
-        (item(22), 1),
-    ]
-    .into();
+    let transformed = [(item(2), cap), (item(22), 1)].into();
     run_steps!(|key| press_menu(&mut rune, key);
         [Accept => Some(2)] value(&rune, "result") => i32::from(ui_item(&menus, 1));
         [] rune.party().items => before, "transformation committed before acknowledgment";
@@ -1559,7 +1412,7 @@ fn inventory_actions_preserve_party_state_and_menu_healing_survives_reload() {
 #[test]
 #[ignore = "requires locally cooked menu/classroom data; no devices"]
 fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
-    use resonance_events::{EventRuntime, GameWorld, ResourceLibrary, dialogue::TextToken};
+    use resonance_events::dialogue::TextToken;
     let mut menu = key_item_menu(70);
     let rename_gem = item(499);
     let data = menu.resources.as_ref().unwrap().session.clone();
@@ -1568,14 +1421,14 @@ fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
         menu.step(action.input())
     };
     let type_keys = |menu: &mut Menu, keys: &[Action]| {
+        let mut cue = None;
         for &key in keys {
-            press(menu, key);
+            cue = press(menu, key);
         }
-    };
-    let settle = |menu: &mut Menu| {
         for _ in 0..30 {
             menu.step(Idle.input());
         }
+        cue
     };
     menu.start_at(Page::Status);
     observe!(!menu.can_rename(), press(&mut menu, Accept) => None);
@@ -1584,17 +1437,16 @@ fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
         .unwrap();
 
     let mut modded = menu.clone();
-    let resources = Arc::make_mut(modded.resources.as_mut().unwrap());
+    let resources = modded.resources.as_mut().unwrap();
     let name = "ÉLLoydTheSecond";
-    Arc::make_mut(&mut Arc::make_mut(&mut resources.session).rules)
+    resources
+        .rules_mut()
         .initial_names
         .insert(character(1), name.into());
     let mut rename = |keys: &[Action]| {
-        press(&mut modded, Accept);
-        settle(&mut modded);
+        type_keys(&mut modded, &[Accept]);
         assert_eq!(modded.drafts().rename.value, name);
         type_keys(&mut modded, keys);
-        settle(&mut modded);
     };
     rename(&[Up, Accept]);
     rename(&[Right, Alternate, Up, Right, Right, Accept]);
@@ -1602,39 +1454,36 @@ fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
     assert_eq!(modded.character_name(0), "ÉMoydTheSeco");
     modded.party().validate(&data).unwrap();
 
-    assert_eq!(press(&mut menu, Accept), Some(2));
-    settle(&mut menu);
-    assert_eq!(menu.page(), Page::Rename);
-    type_keys(&mut menu, &[Accept, Right, Accept]);
-    assert_eq!(menu.drafts().rename.value, "Mloyd");
-    type_keys(&mut menu, &[Cancel, Up, Accept]);
-    settle(&mut menu);
-    assert_eq!(menu.page(), Page::Status);
-    assert_eq!(menu.character_name(0), "Mloyd");
-    assert_eq!(menu.full_name(0).unwrap(), "Mloyd Irving");
-    let saved = snapshot(menu.checkpoint.as_ref().unwrap());
-    press(&mut menu, Accept);
-    settle(&mut menu);
-    type_keys(&mut menu, &[Alternate; 6]);
-    assert_eq!(menu.drafts().rename.value, "");
+    assert_eq!(type_keys(&mut menu, &[Accept]), Some(2));
     run_steps!(|key| press(&mut menu, key);
-        [Up, Accept => Some(4)] menu.ui.get("menu::rename_state::view.focus", -1) => 2, "commands";
+        [] menu.page() => Page::Rename;
+        [Accept, Right, Accept] menu.drafts().rename.value => "Mloyd";
+    );
+    type_keys(&mut menu, &[Cancel, Up, Accept]);
+    observe!("renamed character";
+        menu.page() => Page::Status;
+        menu.character_name(0) => "Mloyd";
+        menu.full_name(0).unwrap() => "Mloyd Irving";
+    );
+    let saved = snapshot(menu.checkpoint.as_ref().unwrap());
+    type_keys(&mut menu, &[Accept]);
+    run_steps!(|key| press(&mut menu, key);
+        [Alternate, Alternate, Alternate, Alternate, Alternate, Alternate] menu.drafts().rename.value => "";
+        [Up, Accept => Some(4)] view("rename")(&menu, "focus") => 2, "commands";
     );
     type_keys(&mut menu, &[Right, Accept, Right, Accept]);
-    settle(&mut menu);
     assert_eq!(snapshot(menu.checkpoint.as_ref().unwrap()), saved);
     menu.start_at(Page::Items);
     select_inventory_item(&mut menu, 0, &rename_gem);
     for _ in 0..2 {
-        press(&mut menu, Accept);
-        settle(&mut menu);
+        type_keys(&mut menu, &[Accept]);
     }
     assert_eq!(menu.page(), Page::Rename);
-    type_keys(&mut menu, &[OpenMenu, Accept]);
-    type_keys(&mut menu, &[Accept; 12]);
-    assert_eq!(menu.ui.get("menu::rename_state::view.position", -1), 5);
+    for key in [OpenMenu, Accept].into_iter().chain([Accept; 12]) {
+        press(&mut menu, key);
+    }
+    assert_eq!(view("rename")(&menu, "position"), 5);
     type_keys(&mut menu, &[Cancel, Up, Right, Right, Accept]);
-    settle(&mut menu);
     assert_eq!(menu.page(), Page::Items);
     let resonance_game::Checkpoint::Field(restored) = serde_json::from_value(saved).unwrap() else {
         panic!("field menu must retain its field checkpoint");
@@ -1652,8 +1501,7 @@ fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
     .unwrap();
     let program = Arc::new(program);
     let library = ResourceLibrary {
-        library: Some(common::library()),
-        text: Arc::new(common::game_text()),
+        content: common::library().into(),
         ..Default::default()
     };
     let mut world = GameWorld::default();
@@ -1669,9 +1517,7 @@ fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
     assert!(invalid.validate(&data).is_err());
 }
 
-// Exercise the actual paint program without a renderer. Only inventory labels
-// and Tech descriptions receive text handles. Unrelated primitives return zero.
-fn select_inventory_item(menu: &mut Menu, category: usize, item: &resonance_content::items::Key) {
+fn select_inventory_item(menu: &mut Menu, category: usize, item: &items::Key) {
     let data = &menu.resources.as_ref().unwrap().session.rules;
     let row = menu
         .inventory_items(category, false)
@@ -1688,10 +1534,11 @@ fn key_item_menu(original: u16) -> Menu {
     let session = playable_classroom(new_party(&data, &[]), 2000);
     let checkpoint = roundtrip(&session.checkpoint().unwrap());
     let mut menu = checkpoint_menu(Page::Items, checkpoint);
+    let key = item(original.into());
     checkpoint_party_mut(&mut menu)
-        .change_item(&data, &item(original.into()), 1)
+        .change_item(&data, &key, 1)
         .unwrap();
-    select_inventory_item(&mut menu, 8, &item(original.into()));
+    select_inventory_item(&mut menu, 8, &key);
     menu
 }
 
@@ -1705,11 +1552,10 @@ fn figurine_book_filters_saved_ownership_and_preserves_the_checkpoint() {
         .map(common::original)
         .collect();
     let before = snapshot(&menu.checkpoint);
-    use resonance_game::menu::preview::PreviewId;
-    let row = |m: &Menu| m.ui.get("menu::book_state::view.row", -1) as usize;
+    let row = |m: &Menu| view("book")(m, "row") as usize;
     run_steps!(|key| press_preview(&mut menu, key);
         [Accept] menu.figurine_records()[row(&menu)].name => "Lloyd Irving";
-        [PageDown => Some(38)] list_position(&menu.ui, "figurines") => (12, 12);
+        [PageDown => Some(38)] list_position(&menu, "book") => (12, 12);
         [PageDown => None, Down, Down, Down, Down, Down, Down]
             menu.figurine_records()[row(&menu)].number => 288;
         [] menu.preview().unwrap().id => PreviewId::Figurine(common::original(287));
@@ -1747,10 +1593,7 @@ fn training_manual_filters_learned_topics_and_bounds_each_reading_page() {
 #[test]
 #[ignore = "requires locally cooked GQSEAF menu/classroom data; no devices"]
 fn world_map_directory_uses_saved_visits_and_preserves_inventory() {
-    let map = |menu: &Menu, field: &str| {
-        menu.ui
-            .get(&format!("menu::world_map_state::view.{field}"), -1)
-    };
+    let map = view("world_map");
     let mut menu = key_item_menu(69);
     let locations = |menu: &Menu| {
         let world = menu.ui.get("menu::world_map_state::world", 0) as usize;
@@ -1773,10 +1616,8 @@ fn world_map_directory_uses_saved_visits_and_preserves_inventory() {
         [Accept => None];
     );
     run_steps!(|key| press_menu(&mut menu, key); [Idle, Accept => Some(4)];);
-    checkpoint_party_mut(&mut menu)
-        .travel
-        .visited_shops
-        .insert(common::original(1));
+    let travel = &mut checkpoint_party_mut(&mut menu).travel;
+    travel.visited_shops.insert(common::original(1));
     let before = snapshot(&menu.checkpoint);
     run_steps!(|key| press_menu(&mut menu, key);
         [Accept => Some(2)] map(&menu, "focus") => 2, "items";
@@ -1794,34 +1635,26 @@ fn world_map_directory_uses_saved_visits_and_preserves_inventory() {
     }
     let towns: Vec<resonance_content::overworld::landmarks::Key> =
         (1..=6).map(common::original).collect();
-    checkpoint_party_mut(&mut menu)
-        .travel
-        .visited_locations
-        .extend(towns.iter().cloned());
+    let travel = &mut checkpoint_party_mut(&mut menu).travel;
+    travel.visited_locations.extend(towns.iter().cloned());
     assert_eq!(locations(&menu), towns);
 }
 
 #[test]
 #[ignore = "requires locally cooked GQSEAF menu/classroom data; no devices"]
 fn monster_list_filters_discoveries_and_scanned_variants() {
-    let book =
-        |menu: &Menu, field: &str| menu.ui.get(&format!("menu::book_state::view.{field}"), -1);
+    let book = view("book");
     use resonance_events::party::MonsterKnowledge;
     let mut menu = key_item_menu(71);
-    let party = checkpoint_party_mut(&mut menu);
-    party.monsters = (0..16)
-        .map(|id| (common::original(id), MonsterKnowledge::default()))
+    let monsters = &mut checkpoint_party_mut(&mut menu).monsters;
+    let removed = resonance_content::monster::Key::new("monsters/removed-mod").unwrap();
+    *monsters = (0..16)
+        .map(common::original)
+        .chain([removed])
+        .map(|key| (key, MonsterKnowledge::default()))
         .collect();
-    party.monsters.insert(
-        resonance_content::monster::Key::new("monsters/removed-mod").unwrap(),
-        MonsterKnowledge::default(),
-    );
-    party
-        .monsters
-        .get_mut(&common::original(3))
-        .unwrap()
-        .variant = 1;
-    use resonance_game::menu::preview::PreviewId;
+    let fourth = common::original(3);
+    monsters.get_mut(&fourth).unwrap().variant = 1;
     let row = |menu: &Menu| book(menu, "row") as usize;
     run_steps!(|key| press_preview(&mut menu, key);
         [Accept => Some(2)] menu.page() => Page::Monsters;
@@ -1829,11 +1662,8 @@ fn monster_list_filters_discoveries_and_scanned_variants() {
         [] menu.preview().unwrap().id => PreviewId::Monster(common::original(3));
         [Down => None]; // Unscanned repeat statistics stay hidden.
     );
-    checkpoint_party_mut(&mut menu)
-        .monsters
-        .get_mut(&common::original(3))
-        .unwrap()
-        .scanned = true;
+    let monsters = &mut checkpoint_party_mut(&mut menu).monsters;
+    monsters.get_mut(&fourth).unwrap().scanned = true;
     let before = snapshot(&menu.checkpoint);
     run_steps!(|key| press_preview(&mut menu, key);
         [Down => Some(1)] book(&menu, "variant") => 1;
@@ -1853,20 +1683,13 @@ fn monster_list_filters_discoveries_and_scanned_variants() {
 fn status_title_changes_survive_menu_close_and_save_reload_and_change_growth() {
     use resonance_content::menu_data::Element;
     let (data, menus, mut party) = menu_fixture(&[1, 2, 3]);
-    use resonance_content::{costumes, titles};
-    let second_title = bindings::<titles::Entry>(&data, 1)
-        .target(2)
-        .unwrap()
-        .clone();
-    let second_costume = bindings::<costumes::Entry>(&data, 1)
-        .target(2)
-        .unwrap()
-        .clone();
-    let labels = &menus.items_text().unwrap().items;
+    let second_title = bindings::<titles::Entry>(&data, 1).target(2).unwrap();
+    let second_costume = bindings::<costumes::Entry>(&data, 1).target(2).unwrap();
     let item = |name| {
-        labels
+        menus
+            .items
             .iter()
-            .find_map(|(key, caption)| (caption.as_ref()?.name == name).then(|| key.clone()))
+            .find_map(|(key, item)| (item.text.as_ref()?.name == name).then(|| key.clone()))
             .unwrap()
     };
     let mut equipped = party.members[0].clone();
@@ -1900,7 +1723,7 @@ fn status_title_changes_survive_menu_close_and_save_reload_and_change_growth() {
             let effects = equipped.equipment_captions(&menus).unwrap();
             observe!("localized equipment effect";
                 effects.len() => 1;
-                menus.status_text().unwrap().equipment_effects[effects[0]] => effect;
+                menus.effect_text(effects[0]).unwrap() => effect;
             );
         }
     }
@@ -1913,27 +1736,25 @@ fn status_title_changes_survive_menu_close_and_save_reload_and_change_growth() {
     run_steps!(|key|session.tap(key);
         [OpenMenu,Right,Right,Right,Accept] common::selected_main_page(session.menu()) => Page::Status;
         [Accept,Down,Accept] session.menu().page() => Page::Titles;
-        [Down,Accept] session.party().members[0].title => second_title;
+        [Down, Accept] &session.party().members[0].title => second_title;
         [] session.world().tick => field_tick, "field scripts advanced under the menu";
         [] u64::from(session.effect_clock.tick()-effect_tick) => session.play_time.total()-played,
             "effect phase must advance while field scripts are paused";
         [Cancel,Cancel] session.world().tick => field_tick;
     );
     let (saved, mut party) = reload_after_menu(&session);
-    observe!(party.members[0].title => second_title, party.members[0].costume => second_costume);
+    observe!(&party.members[0].title => second_title, &party.members[0].costume => second_costume);
     let before = party.members[0].base_stats;
-    let growth = menus.titles[&second_title].growth;
+    let growth = menus.titles[second_title].growth;
+    let level = party.members[0].level + 1;
     party
-        .raise_level(&data, 0, party.members[0].level + 1, Some(growth), || 0)
+        .raise_level(&data, 0, level, Some(growth), || 0)
         .unwrap();
-    for i in 0..7 {
-        assert_eq!(
-            party.members[0].base_stats[i],
-            before[i]
-                + u16::from(data.characters[&party.members[0].character].growth[i].base)
-                + u16::from(growth[i])
-        );
-    }
+    let member = &party.members[0];
+    let base = &data.characters[&member.character].growth;
+    let gains: [u16; 7] =
+        std::array::from_fn(|i| before[i] + u16::from(base[i].base) + u16::from(growth[i]));
+    assert_eq!(member.base_stats, gains);
     party.validate(&data).unwrap();
 
     // The title and costume selectors must commit independently, including
@@ -1990,6 +1811,13 @@ fn after_lesson(accept: impl FnMut(&FieldSession, u32) -> bool) -> FieldSession 
     let mut session = classroom(Default::default());
     advance_to(&mut session, |s| s.world().input_enabled, accept);
     session
+}
+
+/// Run the shared opening once, then give each path its own copy of the pending
+/// operations. Tests of specific dialogue cadences still drive the opening themselves.
+fn lesson_exit() -> FieldSession {
+    static EXIT: LazyLock<FieldSession> = LazyLock::new(|| after_lesson(|s, _| ready(s)));
+    EXIT.fork(&mut Default::default())
 }
 
 fn toward_player(session: &FieldSession, id: i32) -> f32 {
@@ -2059,14 +1887,9 @@ fn skit_playback_suspends_field_and_persists_viewed_state() {
     let skits = Arc::new(common::skits());
     let data = SCHOOL.session.clone();
     let party = new_party(&data, &[1, 2, 3]);
-    let mut resources = CLASSROOM.models.clone();
-    Arc::make_mut(&mut resources).skits = Some(skits.clone());
-    let enter = |entry| {
-        classroom(FieldEntry {
-            prepared: Some(resources.clone()),
-            ..entry
-        })
-    };
+    let mut scene = CLASSROOM.clone();
+    scene.install_skits(skits.clone());
+    let enter = |entry| scene.enter(entry).unwrap();
     let mut session = enter(classroom_entry(party, 2000));
     wait_for_checkpoint(&mut session);
     assert!(session.skit_prompt().is_none());
@@ -2078,12 +1901,12 @@ fn skit_playback_suspends_field_and_persists_viewed_state() {
     let prompt = session.skit_prompt().expect("skit button stays visible");
     assert!(
         !prompt.title_visible,
-        "disabled setting hides only the title"
+        "notification setting hides only the title"
     );
     session.party_mut().settings.preferences.skit_notifications = true;
     assert!(session.skit_prompt().unwrap().title_visible);
     wait(&mut session, |s| {
-        s.skit_prompt().is_some_and(|prompt| prompt.opacity == 255)
+        s.skit_prompt().is_some_and(|p| p.opacity == 255)
     });
     assert_eq!(session.skit_prompt().unwrap().opacity, 255);
 
@@ -2096,11 +1919,8 @@ fn skit_playback_suspends_field_and_persists_viewed_state() {
     settle_menu_motion(&mut session);
     assert_eq!(session.skit_prompt().unwrap().opacity, 255);
     session.party_mut().formation.pop();
-    session.idle().unwrap();
-    assert!(
-        session.skit_prompt().is_none(),
-        "required party member is absent"
-    );
+    session.send(Idle);
+    assert!(session.skit_prompt().is_none(), "required member missing");
 
     let reload = |checkpoint| enter(saved_lesson(checkpoint));
     let mut restored = reload(checkpoint);
@@ -2111,31 +1931,17 @@ fn skit_playback_suspends_field_and_persists_viewed_state() {
     );
     wait(&mut restored, |s| s.skit_prompt().is_some());
     let before_playback = restored.checkpoint().unwrap();
-    let open = Skit.input();
-    restored.send(open);
+    restored.send(Skit);
     observe!(restored.active_skit.is_none(), restored.pending_skit().unwrap().key => key);
     let (selected, program, files) = capture_skit(&key).unwrap();
+    let resources = restored.events.resources();
     let load = |catalog, files: &Files| {
-        resonance_game::skit::Prepared::load_one(
-            catalog,
-            files,
-            restored.events.resources(),
-            &key,
-            program.clone(),
-        )
+        skit::Prepared::load_one(catalog, files, resources, &key, program.clone())
     };
-    assert!(
-        load(skits.clone(), &SCHOOL.files)
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("media scope"),
-        "metadata without selected media must not activate a skit"
-    );
-    assert_eq!(
-        restored.pending_skit().unwrap().key,
-        key,
-        "a failed preparation must retain the pending request"
+    let error = load(skits.clone(), &SCHOOL.files).err().unwrap();
+    observe!("missing selected media";
+        error.to_string().contains("media scope");
+        restored.pending_skit().unwrap().key => key, "failed preparation lost the pending request";
     );
     let prepared = load(selected, &files).unwrap();
     restored.party_mut().settings.preferences.skit_notifications = false;
@@ -2146,26 +1952,25 @@ fn skit_playback_suspends_field_and_persists_viewed_state() {
     );
     let field_tick = restored.events.tick();
     let mut subtitles = Vec::new();
-    let done = restored.poll(
-        2400,
-        |s| s.active_skit.is_none(),
-        |restored, _| {
-            restored.send(Idle);
-            assert_eq!(
-                restored.events.tick(),
-                field_tick,
-                "field advanced during skit"
-            );
-            if let Some(skit) = &restored.active_skit {
-                let scene = skit.events.world.skit.as_ref().unwrap();
-                if !scene.subtitle.is_empty() && subtitles.last() != Some(&scene.subtitle) {
-                    subtitles.push(scene.subtitle.clone());
-                }
-                assert_eq!(scene.portraits.len(), 3);
+    for _ in 0..2400 {
+        if restored.active_skit.is_none() {
+            break;
+        }
+        restored.send(Idle);
+        assert_eq!(
+            restored.events.tick(),
+            field_tick,
+            "field advanced during skit"
+        );
+        if let Some(skit) = &restored.active_skit {
+            let scene = skit.events.world.skit.as_ref().unwrap();
+            if !scene.subtitle.is_empty() && subtitles.last() != Some(&scene.subtitle) {
+                subtitles.push(scene.subtitle.clone());
             }
-        },
-    );
-    assert!(done, "skit never completed");
+            assert_eq!(scene.portraits.len(), 3);
+        }
+    }
+    assert!(restored.active_skit.is_none(), "skit never completed");
     // Skit 600 shows all five localized lines once, in message-table order.
     assert_eq!(subtitles.len(), 5);
     for (index, subtitle) in subtitles.iter().enumerate() {
@@ -2176,39 +1981,37 @@ fn skit_playback_suspends_field_and_persists_viewed_state() {
         };
         assert_eq!(subtitle, text, "skit 600 message {index}");
     }
-    let saved = restored.checkpoint().unwrap();
-    let viewed = &saved.progress.party.viewed_skits;
-    assert!(viewed.contains(&common::original(600)));
+    let saved_party = |s: &FieldSession| s.checkpoint().unwrap().progress.party;
+    assert!(
+        saved_party(&restored)
+            .viewed_skits
+            .contains(&common::original(600))
+    );
     restored.advance(1200, Idle);
     assert!(
         restored.skit_prompt().is_none(),
-        "viewed skit was announced again"
+        "viewed skit announced again"
     );
+
     let mut skipped = reload(before_playback);
     wait(&mut skipped, |s| s.skit_prompt().is_some());
-    skipped.send(open);
+    skipped.send(Skit);
     skipped.activate_skit(prepared).unwrap();
-    let skip = OpenMenu.input();
-    skipped.send(skip);
-    assert!(
-        skipped.active_skit.is_some(),
-        "skip was accepted before the opening guard"
+    run_steps!(|key| skipped.send(key);
+        [OpenMenu] skipped.active_skit.is_some(), "skip accepted before opening guard";
     );
     skipped.advance(119, Idle);
-    skipped.send(skip);
-    assert!(skipped.active_skit.is_none());
-    let saved = skipped.checkpoint().unwrap();
-    assert!(saved.progress.party.viewed_skits.contains(&key));
+    run_steps!(|key| skipped.send(key);
+        [OpenMenu] skipped.active_skit.is_none();
+        [] saved_party(&skipped).viewed_skits.contains(&key);
+    );
 }
 
 #[test]
 #[ignore = "requires locally cooked GQSEAF classroom assets; no devices"]
 fn classroom_examination_and_rewards_survive_repeated_interaction_and_reload() {
-    use std::collections::BTreeMap;
     let data = SCHOOL.session.clone();
-    let reward_title = bindings::<resonance_content::titles::Entry>(&data, 2)
-        .target(3)
-        .unwrap();
+    let reward_title = bindings::<titles::Entry>(&data, 2).target(3).unwrap();
     let interact = |session: &mut FieldSession, id| {
         let position = session.actor(id).position;
         let approach = [position[0], position[1] - 80., position[2]];
@@ -2220,34 +2023,19 @@ fn classroom_examination_and_rewards_survive_repeated_interaction_and_reload() {
         assert_eq!(session.interaction_target(), Some(id));
         // Teleporting to a probe can queue an aisle touch handler. Let it
         // retire before sending the interaction that this fixture measures.
-        for _ in 0..4 {
-            session.send(Idle);
-            if session.player_has_control() {
-                break;
-            }
-        }
-        assert!(
-            session.player_has_control(),
-            "probe {id}, story {} did not settle: {:?}",
-            session.story_progress().unwrap(),
-            session.events.pending_operations()
-        );
-        assert_eq!(session.interaction_target(), Some(id), "settled probe {id}");
-        if id == 202 {
-            assert_eq!(
-                session.action_prompt().map(|p| p.action),
-                Some(FieldAction::Examine),
-                "the hole must advertise its interaction before confirmation"
-            );
-        }
-        session.send(Accept);
-        assert!(
-            !session.player_has_control(),
-            "probe {id}, story {} did not start at {:?}",
-            session.story_progress().unwrap(),
+        session.until(4, Idle.input(), FieldSession::player_has_control);
+        let story = session.story_progress().unwrap();
+        let context = format!(
+            "probe {id}, story {story}, at {:?}",
             session.player().position
         );
-        assert!(session.action_prompt().is_none());
+        assert_eq!(session.interaction_target(), Some(id), "{context}");
+        if id == 202 {
+            let prompt = session.action_prompt().map(|p| p.action);
+            assert_eq!(prompt, Some(FieldAction::Examine), "{context}");
+        }
+        session.send(Accept);
+        observe!(context; !session.player_has_control(); session.action_prompt().is_none(););
         let mut pages = BTreeMap::new();
         for tick in 0..2000 {
             for p in session.dialogue.values().filter(|p| !p.closed) {
@@ -2300,47 +2088,30 @@ fn classroom_examination_and_rewards_survive_repeated_interaction_and_reload() {
 #[test]
 #[ignore = "requires locally imported Steam skits; scenario/resource coverage, no devices"]
 fn cooked_skit_scenarios_have_complete_native_and_portrait_resources() {
-    use resonance_events::{EventRuntime, GameWorld, ResourceLibrary};
-    let library = common::library();
-    let catalog = Arc::new(common::skits());
+    let catalog = common::skits();
     // Steam supplies 471 scenarios with native bindings.
     observe!(catalog.bindings.iter().count() => 471, catalog.definitions.len() => 471);
-    let traitors_key = catalog
-        .native_skit(symphonia_constants::SkitId::Traitors as u32)
-        .unwrap();
+    use symphonia_constants::SkitId;
+    let traitors_key = catalog.native_skit(SkitId::Traitors as u32).unwrap();
     assert_eq!(traitors_key.as_str(), "skits/traitors");
-    let debugger_key = catalog
-        .native_skit(symphonia_constants::SkitId::EmptyId5 as u32)
-        .unwrap();
-    let text: Arc<resonance_content::session::GameText> = Arc::new(common::game_text());
+    let debugger_key = catalog.native_skit(SkitId::EmptyId5 as u32).unwrap();
+    let resources = ResourceLibrary {
+        content: SCHOOL.session.clone().into(),
+        actor_names: ResourceLibrary::character_names(),
+        ..Default::default()
+    };
     let mut failures = Vec::new();
-    let data = SCHOOL.session.clone();
-    let idle = common::empty_program();
+    let blocks = |[width, height]: [u32; 2]| {
+        let size = resonance_content::skit::TILE_SIZE;
+        width.div_ceil(size) * height.div_ceil(size)
+    };
     for (key, _) in catalog.definitions.iter() {
         let result = (|| -> anyhow::Result<()> {
             let (selected, program, files) = capture_skit(key)?;
-            let resources = Arc::new(ResourceLibrary {
-                library: Some(library.clone()),
-                skits: Some(selected.clone()),
-                text: text.clone(),
-                session_data: Some(data.clone()),
-                actor_names: ResourceLibrary::character_names(),
-                ..Default::default()
-            });
-            let prepared = resonance_game::skit::Prepared::load_one(
-                selected.clone(),
-                &files,
-                &resources,
-                key,
-                program,
-            )?;
-            let mut world = GameWorld::default();
-            world.skit = Some(Default::default());
-            world.party = Some(Party::new(&data, Default::default())?);
-            let mut parent =
-                EventRuntime::with_state(idle.clone(), resources, world, Default::default())?;
-            let mut playback =
-                resonance_game::skit::Playback::start(&prepared, &mut parent, true, false, None)?;
+            let prepared =
+                skit::Prepared::load_one(selected.clone(), &files, &resources, key, program)?;
+            let mut parent = prepared.preview_parent()?;
+            let mut playback = skit::Playback::start(&prepared, &mut parent, true, false, None)?;
             if key == debugger_key {
                 // The interactive portrait debugger polls held Right to exit.
                 playback.events.world.input.held = [Button::Right].into();
@@ -2350,20 +2121,15 @@ fn cooked_skit_scenarios_have_complete_native_and_portrait_resources() {
             let mut zelos_departed = None;
             let mut zelos_arrived = None;
             for tick in 0..36_000 {
-                if playback.step(
-                    &mut parent,
-                    resonance_game::skit::Input {
-                        confirm: tick % 30 == 10,
-                        ..Default::default()
-                    },
-                )? {
-                    anyhow::ensure!(
-                        !traitors
+                let input = skit::Input {
+                    confirm: tick % 30 == 10,
+                    ..Default::default()
+                };
+                if playback.step(&mut parent, input)? {
+                    (!traitors
                             || zelos_departed
                                 .zip(zelos_arrived)
-                                .is_some_and(|(first, last)| last - first + 1 == 30),
-                        "Zelos must reach (1040, 200) over 30 updates, observed {zelos_departed:?} to {zelos_arrived:?}"
-                    );
+                                .is_some_and(|(first, last)| last - first + 1 == 30)).require_with(|| format!("Zelos must reach (1040, 200) over 30 updates, observed {zelos_departed:?} to {zelos_arrived:?}"))?;
                     return Ok(());
                 }
                 parent.world.audio_commands.clear();
@@ -2379,22 +2145,14 @@ fn cooked_skit_scenarios_have_complete_native_and_portrait_resources() {
                         }
                     }
                     let asset = selected.portrait(portrait.resource).unwrap();
-                    let blocks = |[width, height]: [u32; 2]| {
-                        let size = resonance_content::skit::TILE_SIZE;
-                        width.div_ceil(size) * height.div_ceil(size)
-                    };
-                    anyhow::ensure!(
-                        portrait.tiles.len() == blocks(asset.size()) as usize,
-                        "incorrect number of portrait tiles"
-                    );
+                    (portrait.tiles.len() == blocks(asset.size()) as usize)
+                        .require("incorrect number of portrait tiles")?;
                     for tile in &portrait.tiles {
                         let image = asset.images.get(usize::from(tile.image)).ok_or_else(|| {
                             anyhow::anyhow!("unknown portrait image {}", tile.image)
                         })?;
-                        anyhow::ensure!(
-                            tile.block < blocks(image.size),
-                            "portrait references an uncooked image block"
-                        );
+                        (tile.block < blocks(image.size))
+                            .require("portrait references an uncooked image block")?;
                     }
                 }
             }
@@ -2418,65 +2176,66 @@ fn steady_keyboard_walking_keeps_the_walk_clip_across_loops() {
     let player = session.world().controlled_actor;
     session.place(player, [-52., -619., 0.]);
     session.advance(240, Idle);
-    let mut binding = None;
+    // Recorded near-camera Dolphin route. Each pass must use one continuous walk.
     let mut previous_sample = 0.;
     let mut loops = 0;
-    for update in 0..535 {
-        // Recorded near-camera Dolphin route: down to the front wall, then
-        // repeated left/right passes across the classroom's guarded triggers.
-        let direction = match update {
-            10..40 => Down,
-            90..150 | 310..430 => Right,
-            170..290 | 450..535 => Left,
-            _ => Idle,
-        };
-        session.silent(direction);
-        if matches!(direction, Idle | Down) {
-            binding = None;
-            continue;
-        }
-        assert!(
-            session.world().input_enabled,
-            "spurious input lock at update {update}"
-        );
-        let animation = session.animation(player);
-        assert_eq!(animation.slot, 36, "walk interrupted at update {update}");
-        if let Some(start) = binding {
-            assert_eq!(
-                animation.start_tick, start,
-                "walk restarted at update {update}"
+    for (direction, ticks) in [
+        (Idle, 10),
+        (Down, 30),
+        (Idle, 50),
+        (Right, 60),
+        (Idle, 20),
+        (Left, 120),
+        (Idle, 20),
+        (Right, 120),
+        (Idle, 20),
+        (Left, 85),
+    ] {
+        let mut binding = None;
+        for update in 0..ticks {
+            session.silent(direction);
+            if matches!(direction, Idle | Down) {
+                continue;
+            }
+            let animation = session.animation(player);
+            observe!(format_args!("{direction:?} step {update}");
+                session.world().input_enabled, "spurious input lock";
+                animation.slot => 36, "walk interrupted";
+                animation.start_tick => *binding.get_or_insert(animation.start_tick), "walk restarted";
             );
+            let sample =
+                animation.sample(session.events.tick(), 0, animation.duration_ticks as f32);
+            loops += u32::from(sample < previous_sample);
+            previous_sample = sample;
         }
-        binding = Some(animation.start_tick);
-        let sample = animation.sample(session.events.tick(), 0, animation.duration_ticks as f32);
-        loops += u32::from(sample < previous_sample);
-        previous_sample = sample;
     }
     assert!(loops >= 6);
+}
+
+fn sounds(session: &FieldSession, key: &resonance_content::sound::Key) -> usize {
+    resonance_content::count_matches!(
+        session.audio(), AudioCommand::Named(NamedAudioCommand::Sound { sound, .. }) if sound == key
+    )
 }
 
 #[test]
 #[ignore = "requires locally imported Steam classroom assets; no devices"]
 fn eraser_impact_plays_sound_and_dust_grows_fades_and_expires() {
-    use resonance_events::{AudioCommand, NamedAudioCommand};
-    let impact_sound: resonance_content::sound::Key = common::original(2317);
-    let is_impact = |command: &AudioCommand| matches!(command, AudioCommand::Named(NamedAudioCommand::Sound { sound, .. }) if sound == &impact_sound);
+    let impact = common::original(2317);
     let mut session = classroom(Default::default());
     for _ in 0..20_000 {
         skip_movie(&mut session);
         let interact = ready(&session);
         session.events.world.audio_commands.clear();
         session.send(confirm_if(interact));
-        if session.world().audio_commands.iter().any(is_impact)
-            || !session.world().effects.billboards.is_empty()
-        {
+        if sounds(&session, &impact) != 0 || !session.world().effects.billboards.is_empty() {
             break;
         }
     }
     let world = session.world();
     observe!("eraser impact";
         world.effects.billboards.len() => 8;
-        world.audio_commands.iter().filter(|command| is_impact(command)).count() => 1;
+        sounds(&session, &impact) => 1;
     );
     let dust = world.effects.billboards.clone();
     let impact_tick = world.tick;
@@ -2495,19 +2254,13 @@ fn eraser_impact_plays_sound_and_dust_grows_fades_and_expires() {
     }
 
     session.advance(10, Idle);
-    assert!(dust.iter().any(|(id, initial)| {
-        session
-            .events
-            .world
-            .effects
-            .billboards
-            .get(id)
-            .is_some_and(|p| {
-                p.position != initial.position
-                    || p.size != initial.size
-                    || p.rotation != initial.rotation
-            })
-    }));
+    let moved = dust.iter().any(|(id, initial)| {
+        let Some(p) = session.world().effects.billboards.get(id) else {
+            return false;
+        };
+        (p.position, p.size, p.rotation) != (initial.position, initial.size, initial.rotation)
+    });
+    assert!(moved, "all dust remained still");
     session.advance(10, Idle);
     let world = session.world();
     let animation = session.animation(100);
@@ -2549,12 +2302,10 @@ fn raine_walk_reaches_the_walk_targets_and_climbs_the_ramp() {
     let ramp_target = [-60., 445., 27.];
     for target in [first_target, ramp_target] {
         let started = |s: &FieldSession| {
-            s.events
-                .world
-                .actors
-                .get(&4)
-                .and_then(|actor| actor.motion.as_ref())
-                .is_some_and(|motion| motion.target == target)
+            let actor = s.world().actors.get(&4);
+            actor
+                .and_then(|a| a.motion.as_ref())
+                .is_some_and(|m| m.target == target)
         };
         advance_to(&mut session, started, |s, _| ready(s));
     }
@@ -2611,7 +2362,7 @@ fn conversations_wait_for_facing_then_return_smoothly_for_colette_and_a_classmat
         before != after
     };
     for (id, position) in [(2, [-88., -229., 0.]), (305, [-60., -619., 0.])] {
-        let mut session = after_lesson(|s, _| ready(s));
+        let mut session = lesson_exit();
         assert!(session.world().input_enabled);
         let previous = session.actor(id).target_heading;
         let initial_heading = session.actor(id).heading;
@@ -2645,8 +2396,7 @@ fn conversations_wait_for_facing_then_return_smoothly_for_colette_and_a_classmat
         assert!(outbound_moved, "speaker never turned toward the player");
         assert_eq!(session.actor(id).heading, facing);
         // The held conversation uses Lloyd's event idle, which lasts 30 authored frames.
-        let player_clip = |session: &FieldSession| session.animation(1).slot;
-        assert_eq!(player_clip(&session), 116);
+        assert_eq!(session.animation(1).slot, 116);
         assert!(opened, "conversation with {id} never opened");
         // Let the normal page player reveal, hold, and dismiss the line.
         assert!(session.poll(
@@ -2669,7 +2419,7 @@ fn conversations_wait_for_facing_then_return_smoothly_for_colette_and_a_classmat
                 turn(s, id, previous);
             },
         );
-        observe!(session.actor(id).heading => previous, player_clip(&session) => 12);
+        observe!(session.actor(id).heading => previous, session.animation(1).slot => 12);
     }
 }
 
@@ -2678,26 +2428,26 @@ fn conversations_wait_for_facing_then_return_smoothly_for_colette_and_a_classmat
 fn walking_to_the_door_runs_both_choices_and_joins_the_party_once() {
     let fanfare: resonance_content::sound::Key = common::original(2318);
     let assets = &CLASSROOM.assets;
-    for stay in [false, true] {
-        let mut session = after_lesson(|s, _| ready(s));
-        assert_eq!(session.story_progress().unwrap(), 1000);
-        // Ordinary camera-relative input across the aisle and up to the door.
-        // This must detect the registered line; no direct trigger invocation.
-        for (direction, updates) in [(Left, 138), (Up, 90), (Left, 60)] {
-            for _ in 0..updates {
-                session.silent(direction);
-            }
+    let mut doorway = lesson_exit();
+    assert_eq!(doorway.story_progress().unwrap(), 1000);
+    // Walk the aisle with camera-relative input, crossing the registered line.
+    for (direction, updates) in [(Left, 138), (Up, 90), (Left, 60)] {
+        for _ in 0..updates {
+            doorway.silent(direction);
         }
-        assert!(
-            !session.world().input_enabled,
-            "door never acquired control"
-        );
+    }
+    assert!(
+        !doorway.world().input_enabled,
+        "door never acquired control"
+    );
+    for stay in [false, true] {
+        let mut session = doorway.fork(&mut Default::default());
         let mut saw_question = false;
         let mut saw_choice = false;
         let mut joins = 0;
         let mut pastor_pan_moved = false;
         let mut pastor_pan_complete = false;
-        let mut checked_clips = std::collections::BTreeSet::new();
+        let mut checked_clips = BTreeSet::new();
         for _ in 0..20000 {
             let choices = session
                 .world()
@@ -2709,10 +2459,10 @@ fn walking_to_the_door_runs_both_choices_and_joins_the_party_once() {
                 && choices
                     .filter_map(|c| c.selection.lines())
                     .any(|lines| lines.selected_line < lines.last_line);
-            for p in session.dialogue.values() {
-                let text: String = p.current().text();
-                saw_question |= text.contains("Where are you going?");
-            }
+            saw_question |= session
+                .dialogue
+                .values()
+                .any(|p| p.current().text().contains("Where are you going?"));
             let input = if move_choice {
                 Down.input()
             } else {
@@ -2764,14 +2514,8 @@ fn walking_to_the_door_runs_both_choices_and_joins_the_party_once() {
                     }
                 }
             }
-            for command in session.events.world.audio_commands.drain(..) {
-                if matches!(
-                    command,
-                    resonance_events::AudioCommand::Named(resonance_events::NamedAudioCommand::Sound { sound, .. }) if sound == fanfare
-                ) {
-                    joins += 1;
-                }
-            }
+            joins += sounds(&session, &fanfare);
+            session.world_mut().audio_commands.clear();
             if session.story_progress().unwrap() == 2000 && session.player_has_control() {
                 break;
             }
@@ -2798,16 +2542,14 @@ fn walking_to_the_door_runs_both_choices_and_joins_the_party_once() {
                 ))
                 .collect::<Vec<_>>()
         );
-        let camera = session.camera();
-        assert!(
-            camera.motion.is_none(),
-            "doorway camera path was not released"
+        observe!("party joined at doorway";
+            session.camera().motion.is_none(), "doorway camera path was not released";
+            session.story_progress().unwrap() => 2000;
+            session.party().formation => formation(&[1, 2, 3]);
+            joins => 1;
+            !session.world().actors.contains_key(&2);
+            !session.world().actors.contains_key(&3);
         );
-        assert_eq!(session.story_progress().unwrap(), 2000);
-        assert_eq!(session.party().formation, formation(&[1, 2, 3]));
-        assert_eq!(joins, 1);
-        assert!(!session.world().actors.contains_key(&2));
-        assert!(!session.world().actors.contains_key(&3));
         session.advance(120, Idle);
         observe!("completed doorway";
             session.player_has_control(), "completed doorway scene retriggered";
@@ -2819,52 +2561,45 @@ fn walking_to_the_door_runs_both_choices_and_joins_the_party_once() {
 #[test]
 #[ignore = "requires locally cooked GQSEAF classroom assets"]
 fn original_chosen_answer_waits_for_its_complete_spoken_audio() {
-    let library = common::library();
-    let mut snapshot = library.snapshot();
+    use resonance_content::{
+        field::document::Definition,
+        field_audio::{Voice, speech::Source},
+    };
+    let mut snapshot = common::library().snapshot();
     let field = snapshot
-        .capture_resource(&common::original::<
-            resonance_content::field::document::Definition,
-        >(340))
+        .capture_resource(&common::original::<Definition>(340))
         .unwrap();
     let resolved = field.audio.resolve(&mut snapshot).unwrap();
     let mut session = classroom(Default::default());
-    let durations = resolved
-        .sounds
+    let mut durations = BTreeMap::new();
+    for (key, sound) in resolved.sounds.iter() {
+        let Some((source, rate)) = sound.voice() else {
+            continue;
+        };
+        let override_rate = resolved.speech_rates.get(key).copied().or(rate);
+        let (frames, rate) = match source.resolve(&mut snapshot).unwrap() {
+            Source::Silence { silence } => {
+                (silence.frames, override_rate.unwrap_or(silence.sample_rate))
+            }
+            Source::Wave(path) => {
+                let bytes = snapshot.read(&path, 129 * 1024 * 1024).unwrap();
+                let voice = Voice::from_wave(&path, override_rate, &bytes).unwrap();
+                (voice.frames, voice.sample_rate)
+            }
+        };
+        let ticks = f64::from(frames) / f64::from(rate) * resonance_game::clock::UPDATE_HZ;
+        durations.insert(key.clone(), ticks.ceil() as u32);
+    }
+    let voices = &resolved.bindings.voices;
+    let native = voices
         .iter()
-        .filter_map(|(key, sound)| sound.voice().map(|voice| (key, voice)))
-        .map(|(key, (source, sample_rate))| {
-            let selected = source.resolve(&mut snapshot).unwrap();
-            let (frames, rate) = match &selected {
-                resonance_content::field_audio::speech::Source::Silence { silence } => {
-                    (silence.frames, sample_rate.unwrap_or(silence.sample_rate))
-                }
-                resonance_content::field_audio::speech::Source::Wave(path) => {
-                    let bytes = snapshot.read(path, 129 * 1024 * 1024).unwrap();
-                    let voice =
-                        resonance_content::field_audio::Voice::from_wave(path, sample_rate, &bytes)
-                            .unwrap();
-                    (voice.frames, voice.sample_rate)
-                }
-            };
-            (
-                key.clone(),
-                (f64::from(frames) / f64::from(rate) * resonance_game::clock::UPDATE_HZ).ceil()
-                    as u32,
-            )
-        })
-        .collect::<std::collections::BTreeMap<_, _>>();
-    session.events.world.voice_durations = Arc::new(
-        resolved
-            .bindings
-            .voices
-            .iter()
-            .filter_map(|(id, key)| durations.get(key).map(|duration| (id, *duration)))
-            .collect(),
-    );
-    session.events.world.voice_key_durations = Arc::new(durations);
-    let required = session.events.world.voice_durations[&655379];
-    let colette = resolved.bindings.voices.target(655379).unwrap();
-    let raine = resolved.bindings.voices.target(655380).unwrap();
+        .filter_map(|(id, key)| Some((id, *durations.get(key)?)));
+    let world = session.world_mut();
+    world.voice_durations = Arc::new(native.collect());
+    world.voice_key_durations = Arc::new(durations);
+    let required = world.voice_durations[&655379];
+    let colette = voices.target(655379).unwrap();
+    let raine = voices.target(655380).unwrap();
     let mut started = None;
     let mut mouth_moved = false;
     for _ in 0..20000 {
@@ -2877,12 +2612,8 @@ fn original_chosen_answer_waits_for_its_complete_spoken_audio() {
         }
         for command in session.events.world.audio_commands.drain(..) {
             let sound = match &command {
-                resonance_events::AudioCommand::Voice { resource, .. } => {
-                    resolved.bindings.voices.target(*resource).unwrap()
-                }
-                resonance_events::AudioCommand::Named(
-                    resonance_events::NamedAudioCommand::Voice { sound, .. },
-                ) => sound,
+                AudioCommand::Voice { resource, .. } => voices.target(*resource).unwrap(),
+                AudioCommand::Named(NamedAudioCommand::Voice { sound, .. }) => sound,
                 _ => continue,
             };
             if sound == colette {
@@ -3013,15 +2744,12 @@ fn asgard_second_party_keeps_its_scripted_character_and_can_open_the_menu() {
     let key = common::original(211);
     let files = scene_files(&key);
     let assets = files.field(&key).unwrap();
-    let data = Arc::new(SessionData::load(&files).unwrap());
-    let mut party = new_party(&data, &[1, 2, 9, 4, 3, 5]);
+    let menu = Resources::prepare(files).unwrap();
+    let mut party = new_party(&menu.session, &[1, 2, 9, 4, 3, 5]);
     party.travel.saved_formation = party.formation.clone();
     let mut persistent = common::progress(party, 4_000_000).unwrap();
     for (address, value) in [(0x4c, 1), (0xe0, 3100)] {
-        persistent
-            .memory
-            .write(address, symphonia_script::Width::S32, value)
-            .unwrap();
+        persistent.memory.write(address, Width::S32, value).unwrap();
     }
     for (index, id) in [1_u16, 2, 9, 4, 3, 5].into_iter().enumerate() {
         let slot = index % 3;
@@ -3034,18 +2762,15 @@ fn asgard_second_party_keeps_its_scripted_character_and_can_open_the_menu() {
             }
         }
     }
-    let mut field = enter_scene(
-        &assets,
-        files.clone(),
-        data.clone(),
-        FieldEntry {
-            prepared: Some(school_models(&assets, &files, data)),
+    let scene = Prepared::captured(assets, menu).unwrap();
+    let mut field = scene
+        .enter(FieldEntry {
             persistent,
             position: [0., -1500., -100.],
             available_fields: common::library().catalogue().unwrap().clone(),
             ..Default::default()
-        },
-    );
+        })
+        .unwrap();
     for tick in 0..7200 {
         field.send(FieldInput {
             pressed_buttons: Buttons::default().with(Button::Accept, tick % 2 == 0),
@@ -3056,9 +2781,8 @@ fn asgard_second_party_keeps_its_scripted_character_and_can_open_the_menu() {
             break;
         }
     }
-    let memory = field.events.memory();
     observe!("Asgard second party";
-        memory.read(0xe0, symphonia_script::Width::S32).unwrap() => 3110;
+        field.read_i32(0xe0) => 3110;
         field.world().controlled_actor => 4;
     );
     field.advance(60, Idle);

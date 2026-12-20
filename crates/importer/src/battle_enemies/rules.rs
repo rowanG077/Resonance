@@ -3,8 +3,7 @@ use super::{poses::Timing, *};
 use crate::battle_callbacks::Instructions as Callback;
 use crate::{
     battle_callbacks,
-    battle_enemy_projectiles::{projectile, with_model_effect},
-    battle_martial::Binding,
+    battle_enemy_projectiles::Projectiles,
     battle_party_native::{
         ContactKind, HitRules, Timeline, TrackClock, damage_kind, hit_condition, whole_clip,
     },
@@ -12,6 +11,7 @@ use crate::{
 };
 use resonance_content::battle_action::Command as Op;
 use resonance_content::{
+    Required,
     battle_action::{
         ActionHit, AffinityNormalization, Condition, EnemyAction, EnemyActionVoices, EnemyApproach,
         EnemyAttack, EnemyBackRow, EnemyBehavior, EnemyChoiceId, EnemyPolicy, EnemyPredicate,
@@ -50,9 +50,9 @@ pub(super) struct Callbacks {
     pub update: u32,
 }
 
-pub(super) fn callbacks(image: &PeImage, package: &[u8]) -> Result<Callbacks> {
+pub(super) fn callbacks(image: &PeImage, package: &Enemy<'_>) -> Result<Callbacks> {
     let code = Callback(image, "enemy callback");
-    let selector = byte(section(package, 12)?, 8)?;
+    let selector = byte(package.section(12)?, 8)?;
     let table = code.word(0x484e42, &[0x8b, 0x14, 0x8d])?;
     let dispatch = word(image.slice(table, 28 * 4)?, usize::from(selector) * 4)?;
     let (init, update) = if dispatch == 0 {
@@ -73,17 +73,16 @@ fn predicates(flags: u32, count: u8, target: u16) -> Result<Vec<EnemyPredicate>>
     let has = |mask: u32| flags & mask != 0;
     // Eligibility occupies the low five bits, bits 11–24 and the top nibble.
     const ELIGIBILITY: u32 = 0xf1ff_f81f;
-    requirements! {
-        "unknown enemy eligibility flags {flags:#x}" =>
-            !has(!(ELIGIBILITY | 0x20 | 0x40 | 0x100 | 0x200 | 0x0200_0000));
-        "nonzero nearby or targeting count needs a decoder" =>
-            !has(0x800000 | 0x1000000) || count == 0;
-        "enemy target state {target} needs a decoder" => !has(0x10000) || matches!(target, 3 | 5);
-        "negative minimum enemy count" => !has(0x1000) || count <= i8::MAX as u8;
-        "negative origin distance" => !has(0x90000000) || target <= i16::MAX as u16;
-        "negative opponent count" => !has(0xa000) || count <= i8::MAX as u8;
-        "negative maximum enemy count" => !has(0x4000) || count <= i8::MAX as u8;
-    }
+    (!has(!(ELIGIBILITY | 0x20 | 0x40 | 0x100 | 0x200 | 0x0200_0000)))
+        .require_with(|| format!("unknown enemy eligibility flags {flags:#x}"))?;
+    (!has(0x800000 | 0x1000000) || count == 0)
+        .require("nonzero nearby or targeting count needs a decoder")?;
+    (!has(0x10000) || matches!(target, 3 | 5))
+        .require_with(|| format!("enemy target state {target} needs a decoder"))?;
+    (!has(0x1000) || count <= i8::MAX as u8).require("negative minimum enemy count")?;
+    (!has(0x90000000) || target <= i16::MAX as u16).require("negative origin distance")?;
+    (!has(0xa000) || count <= i8::MAX as u8).require("negative opponent count")?;
+    (!has(0x4000) || count <= i8::MAX as u8).require("negative maximum enemy count")?;
     Ok([
         has(0x1000).then_some(AlliesAtLeast(count)),
         has(0x40000).then_some(SceneAvailable),
@@ -121,7 +120,7 @@ fn requirements(row: &Choice, flags: u32, code: Callback<'_>) -> Result<EnemyReq
     if has(0x20000000) {
         maximum = difficulty(0x433a1c)?;
     }
-    ensure!(minimum <= maximum, "empty enemy difficulty range");
+    (minimum <= maximum).require("empty enemy difficulty range")?;
     // All enabled health checks must pass. Steam compares truncated HP
     // percentages, so the strictest inclusive upper bound wins.
     let mut hp_percent = None;
@@ -176,9 +175,8 @@ fn choice(
         .then(|| crate::battle_party_rules::target_policy(code.0, target))
         .transpose()?;
     let native_weight = row[0];
-    requirements!("negative enemy action weight without priority" =>
-        native_weight <= i8::MAX as u8 || requirements.priority
-    );
+    (native_weight <= i8::MAX as u8 || requirements.priority)
+        .require("negative enemy action weight without priority")?;
     let spell = technique >= FIRST_SPELL_ACTION;
     let cast = half(row, 14)?;
     let required = half(row, 58)?;
@@ -219,22 +217,18 @@ fn physical_callbacks(
     bindings: &ActionBindings<'_>,
     technique: u16,
     timing: &Timing,
+    common: &resonance_content::battle_martial::Attack,
 ) -> Result<Physical> {
-    let common = bindings.martial.variant(Binding::enemy(technique))?;
     // The shared releases include the party opener. Store them once on
     // the same elapsed clock as this enemy's own attack events.
     let mut callbacks = common.callbacks.clone();
-    if callbacks.seal.is_some() || callbacks.contact_burst.is_some() {
-        let opening_blend =
-            crate::battle_martial::opening_blends(&common.events).fold(0, u16::saturating_add);
-        for launch in &mut callbacks.launches {
-            launch.at = timing.elapsed(launch.at.saturating_sub(opening_blend));
-        }
-    } else {
-        callbacks.launches.clear();
+    let opening_blend =
+        crate::battle_martial::opening_blends(&common.events).fold(0, u16::saturating_add);
+    for tick in callbacks.releases_mut() {
+        *tick = timing.elapsed(tick.saturating_sub(opening_blend));
     }
     Ok(Physical {
-        arte: bindings.keys.target(u32::from(technique))?.clone(),
+        arte: bindings.artes.primary.target(u32::from(technique))?.clone(),
         callbacks,
     })
 }
@@ -242,27 +236,33 @@ fn physical_callbacks(
 /// Decode actions on the enemy's own animation and gameplay clocks. Spells
 /// follow the named arte. Each other row owns an editable track.
 pub(super) fn decode(
-    data: &[u8],
-    enemy_id: u16,
+    data: &Enemy<'_>,
     bindings: &mut ActionBindings<'_>,
     callbacks: Callbacks,
     preview: &resonance_content::model_preview::ModelPreview,
+    effects: Option<resonance_content::battle_effect::document::Definition>,
 ) -> Result<Decoded> {
-    let installation = bindings.source;
-    let name = crate::monsters::symbol(enemy_id);
-    let (source, tail) = section(data, 10)?.as_chunks::<72>();
-    requirements!("invalid enemy choices" => !source.is_empty(), tail.is_empty());
-    let policy = section(data, 12)?
+    let installation = bindings.job.source;
+    let enemy_id = data.id;
+    let name = data.name.as_str();
+    let inputs = bindings.job.inputs();
+    let mut shots = Projectiles {
+        package: None,
+        read: &mut inputs.reader(),
+        name,
+        effects,
+    };
+    let (source, tail) = data.section(10)?.as_chunks::<72>();
+    (!source.is_empty() && tail.is_empty()).require("invalid enemy choices")?;
+    let policy = data
+        .section(12)?
         .first_chunk::<28>()
         .context("truncated enemy policy")?;
     native! { le policy;
         u8 { selector: 8, rows: 25, count: 26 }
     }
     let reserved = [policy[11], policy[24], policy[27]];
-    requirements! {
-        "special enemy action policy needs a decoder: selector {selector}, reserved {reserved:?}, rows {rows}/{}, back row {count}", source.len() =>
-            usize::from(rows) == source.len(), count <= 4, reserved == [0; 3]
-    }
+    (usize::from(rows) == source.len() && count <= 4 && reserved == [0; 3]).require_with(|| format!("special enemy action policy needs a decoder: selector {selector}, reserved {reserved:?}, rows {rows}/{}, back row {count}", source.len()))?;
     let back_row = map_rows(
         policy[16..20]
             .iter()
@@ -270,25 +270,23 @@ pub(super) fn decode(
             .take(usize::from(count)),
         |(&action, &weight)| EnemyBackRow { action, weight },
     );
-    let code = Callback(&installation.executable, "enemy callback");
+    let code = Callback(installation.image(), "enemy callback");
     let mut decoded = decision(code, enemy_id, callbacks, source.len(), back_row)?;
     let policy = &mut decoded.actions.policy;
-    let local_hits = section(data, 8)?;
-    requirements!("invalid enemy hit-rule table" =>
-        !local_hits.is_empty(), local_hits.len().is_multiple_of(28)
-    );
-    let contact_source = section(data, 16)?;
-    let templates = member(data, 0x1c8)?.unwrap_or_default();
+    let local_hits = data.section(8)?;
+    (!local_hits.is_empty() && local_hits.len().is_multiple_of(28))
+        .require("invalid enemy hit-rule table")?;
+    let contact_source = data.section(16)?;
+    let templates = member(data.bytes, 0x1c8)?.unwrap_or_default();
     if !templates.is_empty() {
-        let start = word(data, 0x1c8)? as usize;
+        let start = word(data.bytes, 0x1c8)? as usize;
         let end = templates.len() / 400 * 400;
-        requirements!("invalid enemy projectile padding" =>
-            end != 0,
-            (end == templates.len()
-                || (start + end).next_multiple_of(16) == start + templates.len())
-        );
+        (end != 0
+            && (end == templates.len()
+                || (start + end).next_multiple_of(16) == start + templates.len()))
+        .require("invalid enemy projectile padding")?;
     }
-    let modifiers = member(data, 0x1dc)?;
+    let modifiers = member(data.bytes, 0x1dc)?;
     let rows = &mut decoded.actions.rows;
     for (index, row) in source.iter().enumerate() {
         native! { le row;
@@ -301,17 +299,11 @@ pub(super) fn decode(
             crate::monsters::enemy_key,
         )?;
         let publish = |track| -> Result<_> {
-            let key = action_key(&name, index)?;
+            let key = action_key(name, index)?;
             let execution = action::Execution::Enemy {
                 track: Box::new(track),
             };
-            battle_callbacks::publish_action(
-                installation,
-                bindings.output,
-                &key,
-                technique,
-                execution,
-            )?;
+            battle_callbacks::publish_action(bindings.job, &key, technique, execution)?;
             Ok(Execution::Action(key))
         };
         if flags & 0x0200_0000 != 0 {
@@ -321,6 +313,7 @@ pub(super) fn decode(
         }
         if technique >= FIRST_SPELL_ACTION {
             let spell = bindings
+                .artes
                 .spells
                 .get(&technique)
                 .cloned()
@@ -330,19 +323,24 @@ pub(super) fn decode(
             continue;
         }
         let physical = action.physical_arte;
-        let (hit, recovery_ticks) = if physical {
-            crate::battle_martial::enemy_rules(technique, &bindings.common)?
+        let mut timing = Timing::read(data, poses, inputs, preview, physical)?;
+        let (hit, recovery_ticks, physical_track) = if physical {
+            let (common, hit, ticks) = bindings.martial.enemy(technique)?;
+            (
+                hit,
+                ticks,
+                Some(physical_callbacks(bindings, technique, &timing, common)?),
+            )
         } else {
-            (HitRules::local(local_hits), row[2])
+            (HitRules::local(local_hits), row[2], None)
         };
-        let mut timing = Timing::read(data, poses, bindings.inputs, preview, physical)?;
-        let physical_track = physical
-            .then(|| physical_callbacks(bindings, technique, &timing))
-            .transpose()?;
-        let (mut events, native_duration) =
-            timing.commands(data, commands, deadline, &bindings.keys, |stream| {
-                bindings.banks.silent(installation, stream)
-            })?;
+        let (mut events, native_duration) = timing.commands(
+            data,
+            commands,
+            deadline,
+            &bindings.artes.primary,
+            |stream| bindings.banks.silent(installation, stream),
+        )?;
         match &mut policy.behavior {
             Some(EnemyBehavior::ReplaceWeapon {
                 action,
@@ -375,7 +373,7 @@ pub(super) fn decode(
                 && let Some(effect) = hit.effect
                 && !track.callbacks.skill_effects
             {
-                hit.effect = Some(physical_effect(data, effect)?);
+                hit.effect = Some(physical_effect(data.bytes, effect)?);
             }
             Ok(())
         };
@@ -388,8 +386,7 @@ pub(super) fn decode(
             let at = contact_at + contact_delay;
             let start = timing.contact(at);
             if contact[2] == 254 {
-                let mut shot =
-                    projectile(templates, modifiers, contact, hit, bindings.inputs, &name)?;
+                let mut shot = shots.projectile(templates, modifiers, contact, hit)?;
                 bind_hit(&mut shot.hit)?;
                 events.push((
                     start,
@@ -433,7 +430,7 @@ pub(super) fn decode(
             let start = u16::from(code.byte(start, &[0x66, 0x83, 0xf8])?);
             let end = u16::from(code.byte(end, &[0x66, 0x83, 0xf8])?);
             let member = u16::from(code.byte(push, &[0x6a])?);
-            ensure!(start > 0 && start <= end, "invalid Seles effect interval");
+            (start > 0 && start <= end).require("invalid Seles effect interval")?;
             // The positive action clock is tested with a signed remainder mask.
             let step = u16::from(code.byte(mask, &[0x25])?) + 1;
             for at in (start.next_multiple_of(step)..=end).step_by(usize::from(step)) {
@@ -453,13 +450,13 @@ pub(super) fn decode(
                 le::chunk::<400>(templates, offset).context("missing ground eruption template")?;
             let hit = hit.decode(0, damage_kind(template[0x11])?, template[0x13])?;
             let member = code.byte(0x404129, &[0x80, 0xc2])?;
-            let shot = |id| with_model_effect(template, id, bindings.inputs, &name);
+            let mut shot = |id| shots.with_model_effect(template, id);
             let definitions = Box::new([shot(member)?, shot(member + 1)?]);
             let at = timing
                 .elapsed(code.age(0x403fe9, 0xbb)?)
                 .checked_sub(1)
                 .context("invalid eruption tick")?;
-            ensure!(at < duration, "ground eruption exceeds attack duration");
+            (at < duration).require("ground eruption exceeds attack duration")?;
             events.push((
                 at,
                 EnemyEvent::GroundProjectiles {
@@ -476,7 +473,7 @@ pub(super) fn decode(
                 .elapsed(code.age(0x405c64, 0xbe)?)
                 .checked_sub(1)
                 .context("invalid affliction tick")?;
-            ensure!(at < duration, "opponent affliction exceeds attack duration");
+            (at < duration).require("opponent affliction exceeds attack duration")?;
             events.push((
                 at,
                 EnemyEvent::Command(Op::AfflictOpponents {
@@ -490,16 +487,13 @@ pub(super) fn decode(
             ));
         }
         for (at, event) in battle_callbacks::enemy_finisher(
-            &installation.executable,
-            &bindings.martial,
+            installation.image(),
+            bindings.martial,
             technique,
             enemy_id,
         )? {
             let at = timing.elapsed(at);
-            ensure!(
-                at <= duration,
-                "physical callback exceeds enemy action duration"
-            );
+            (at <= duration).require("physical callback exceeds enemy action duration")?;
             events.push((at, event));
         }
         // Some retail tracks end before their last commands. Publish only
@@ -527,9 +521,10 @@ pub(super) fn decode(
             whole_clip(row[3], float(row, 4)?, 0, false)
         };
         let chain_tick = half(row, 30)?;
-        let chain_at = (action.followup_chance > 0 && chain_tick <= half(row, 14)?)
+        let chain_at = (action.followup_chance > 0 && chain_tick <= deadline)
             .then(|| timing.elapsed(chain_tick));
         let attack = EnemyAttack {
+            physical: physical_track.map(Box::new),
             duration,
             chain_at,
             recovery_ticks,
@@ -542,15 +537,7 @@ pub(super) fn decode(
             armor: row[49],
             events,
         };
-        let track = if let Some(physical) = physical_track {
-            EnemyExecution::Physical {
-                physical: Box::new(physical),
-                attack,
-            }
-        } else {
-            EnemyExecution::Attack(attack)
-        };
-        action.execution = Some(publish(track)?);
+        action.execution = Some(publish(EnemyExecution::Attack(attack))?);
         rows.push(action);
     }
     Ok(decoded)
@@ -559,7 +546,9 @@ pub(super) fn decode(
 impl Callback<'_> {
     fn load(self, at: u32) -> Result<f32> {
         let value = self.0.float(self.word(at, &[0xd9, 0x05])?)?;
-        ensure!(value.is_finite(), "non-finite enemy constant at {at:#x}");
+        value
+            .is_finite()
+            .require_with(|| format!("non-finite enemy constant at {at:#x}"))?;
         Ok(value)
     }
 
@@ -576,7 +565,9 @@ impl Callback<'_> {
 
     fn double(self, at: u32, opcode: &[u8]) -> Result<f32> {
         let value = self.0.double_as_float(self.word(at, opcode)?)?;
-        ensure!(value.is_finite(), "non-finite enemy constant at {at:#x}");
+        value
+            .is_finite()
+            .require_with(|| format!("non-finite enemy constant at {at:#x}"))?;
         Ok(value)
     }
 
@@ -600,7 +591,7 @@ impl Callback<'_> {
 
     fn hp_percent(self, at: u32) -> Result<u8> {
         let value = self.byte(at, &[0x83, 0xf8])?;
-        ensure!(value <= 100, "invalid enemy HP threshold at {at:#x}");
+        (value <= 100).require_with(|| format!("invalid enemy HP threshold at {at:#x}"))?;
         Ok(value)
     }
 
@@ -609,7 +600,9 @@ impl Callback<'_> {
     // select the usable entries, excluding the last slot of each array.
     fn afflictions(self, table: u32, roll: u32) -> Result<Vec<Condition>> {
         let count = self.word(roll, &[0xb9])?;
-        ensure!((1..=4).contains(&count), "invalid affliction group size");
+        (1..=4)
+            .contains(&count)
+            .require("invalid affliction group size")?;
         read_table(0..count, |index| {
             let store = self.operand::<5>(table + index * 12, &[0xc7, 0x44, 0x24])?;
             hit_condition(word(&store, 1)?)
@@ -648,16 +641,15 @@ fn decision(
             // before committing that tick, with pose holds added by decode.
             let hide = u16::from(code.byte(0x4025c4, &[0x66, 0x83, 0xf8])?);
             let replace = u16::try_from(code.word(0x4025d1, &[0xb9])?)?;
-            ensure!(hide > 0 && hide < replace, "invalid Vidarr weapon timings");
+            (hide > 0 && hide < replace).require("invalid Vidarr weapon timings")?;
             let reduction = code.byte(0x4024cb, &[0x66, 0xc1, 0xfe])?;
             let hold_ticks = code.word(0x402573, &[0x81, 0xba, 0xe0, 0x90, 0, 0])?;
             // Slash and thrust use matching arithmetic shifts. The HP floor
             // stays at half health until the same rescue timer expires.
-            requirements!("inconsistent rescue modifiers" =>
-                reduction == code.byte(0x4024e0, &[0x66, 0xc1, 0xfe])?,
-                code.0.slice(0x402567, 2)? == [0xd1, 0xf9],
-                hold_ticks == code.word(0x402549, &[0x81, 0xba, 0xe0, 0x90, 0, 0])?
-            );
+            (reduction == code.byte(0x4024e0, &[0x66, 0xc1, 0xfe])?
+                && code.0.slice(0x402567, 2)? == [0xd1, 0xf9]
+                && hold_ticks == code.word(0x402549, &[0x81, 0xba, 0xe0, 0x90, 0, 0])?)
+            .require("inconsistent rescue modifiers")?;
             policy.event_hp_hold = Some(resonance_content::battle_action::EventHpHold {
                 hold_ticks,
                 hp_floor_percent: 100 >> 1,
@@ -681,7 +673,9 @@ fn decision(
             let base = code.word(0x4b3533, &[0x8a, 0x8c, 0x18])?;
             let element = |at| -> Result<Element> {
                 let field = code.byte(at, &[0x88, 0x4f])?;
-                ensure!((2..=9).contains(&field), "invalid Mithos affinity");
+                (2..=9)
+                    .contains(&field)
+                    .require("invalid Mithos affinity")?;
                 Ok(Element::ALL[usize::from(field - 2)])
             };
             let mut flags = Vec::new();
@@ -692,9 +686,10 @@ fn decision(
             ] {
                 let field = code.word(test, &opcode)?;
                 let mask = code.0.byte(mask)?;
-                requirements!("invalid Mithos event flag" =>
-                    field >= base, field - base <= u32::from(u16::MAX) / 8, mask.is_power_of_two()
-                );
+                (field >= base
+                    && field - base <= u32::from(u16::MAX) / 8
+                    && mask.is_power_of_two())
+                .require("invalid Mithos event flag")?;
                 let flag = u16::try_from((field - base) * 8 + mask.trailing_zeros())?;
                 flags.push(flag);
                 policy.normalize_affinities.push(AffinityNormalization {
@@ -743,9 +738,8 @@ fn decision(
         (_, 0x401900) => {
             // Copy one motion over walk, then clear RUN_APPROACH in every choice.
             let walk = code.byte(0x401930, &[0x8d, 0x70])?;
-            requirements!("Botta walk override changed" =>
-                walk.is_multiple_of(76), code.0.slice(0x401950, 3)? == [0x83, 0x20, 0xbf]
-            );
+            (walk.is_multiple_of(76) && code.0.slice(0x401950, 3)? == [0x83, 0x20, 0xbf])
+                .require("Botta walk override changed")?;
             policy.walk_override = Some(EnemyWalkOverride {
                 hp_percent: code.hp_percent(0x40191e)?,
                 speed: code.load(0x401965)?,
@@ -753,9 +747,8 @@ fn decision(
             });
             // The cast check runs independently of the walk change.
             if u32::from(id) == code.word(0x401975, &[0xb9])? {
-                requirements!("Botta casting override changed" =>
-                    code.0.slice(0x4019a7, 6)? == [0x33, 0xc9, 0x66, 0x89, 0x48, 0x56]
-                );
+                (code.0.slice(0x4019a7, 6)? == [0x33, 0xc9, 0x66, 0x89, 0x48, 0x56])
+                    .require("Botta casting override changed")?;
                 policy.cast_override = Some(resonance_content::battle_action::EnemyCastOverride {
                     minimum_difficulty: code.byte(0x401989, &[0x80, 0xba, 0x51, 2, 0, 0])?,
                     allies_remaining: code.byte(0x401999, &[0x3c])?,
@@ -811,13 +804,12 @@ fn behavior(
             let motion_aliases = (0..motion_count)
                 .map(|clip| (clip, clip + offset))
                 .collect();
-            requirements!("unsupported enemy stage transition" =>
-                code.word(advance, &[0x81, 0x43, 0x50])? as usize
-                    == usize::from(first) * size_of::<Choice>(),
-                first > 0,
-                last > 0,
-                usize::from(first) + usize::from(last) == action_count
-            );
+            (code.word(advance, &[0x81, 0x43, 0x50])? as usize
+                == usize::from(first) * size_of::<Choice>()
+                && first > 0
+                && last > 0
+                && usize::from(first) + usize::from(last) == action_count)
+                .require("unsupported enemy stage transition")?;
             let initial_actions = EnemyChoiceId(0)..EnemyChoiceId(usize::from(first));
             let final_actions =
                 initial_actions.end..EnemyChoiceId(usize::from(u8::try_from(action_count)?));

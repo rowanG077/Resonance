@@ -1,12 +1,10 @@
 //! Shared song recordings, captured once with their effective mod-selected files.
-use anyhow::{Context as ContextExt, Result, ensure};
+use crate::prelude::*;
+use anyhow::{Context as ContextExt, Result};
 use resonance_audio::recording::{Player, Prepared};
 use resonance_audio::stream::{StreamIdentity, StreamReader};
 use resonance_content::{field_audio::mix, library::Snapshot, music};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Weak},
-};
+use std::sync::Weak;
 
 pub(crate) struct Recording {
     main: Arc<Prepared>,
@@ -21,9 +19,8 @@ impl Recording {
         recordings: &mut Recordings,
         snapshot: &mut Snapshot,
         path: &str,
-        cancelled: &impl Fn() -> bool,
     ) -> Result<Arc<Recording>> {
-        let file = music::capture(snapshot, path, cancelled)?;
+        let file = music::capture(snapshot, path)?;
         let identity = file.identity()?;
         let gains = mix::Mix::music_gains(snapshot)?;
         recordings.retain(|_, (_, track)| track.strong_count() > 0);
@@ -32,10 +29,10 @@ impl Recording {
             && let Some(recording) = track.upgrade()
             && recording.gains == gains
         {
-            ensure!(!cancelled(), "music preparation cancelled");
+            snapshot.check()?;
             return Ok(recording);
         }
-        let recording = Recording::prepare(file, gains, path, cancelled)?;
+        let recording = Recording::prepare(file, gains, path, snapshot.cancelled())?;
         if let Some(identity) = identity {
             recordings.insert(path.into(), (identity, Arc::downgrade(&recording)));
         }
@@ -62,25 +59,21 @@ impl Recording {
         ))
     }
 
-    pub(crate) fn capture(
-        snapshot: &mut Snapshot,
-        path: &str,
-        cancelled: &impl Fn() -> bool,
-    ) -> Result<Arc<Self>> {
-        let captured = music::capture(snapshot, path, cancelled)
-            .with_context(|| format!("music recording {path}"))?;
+    pub(crate) fn capture(snapshot: &mut Snapshot, path: &str) -> Result<Arc<Self>> {
+        let captured =
+            music::capture(snapshot, path).with_context(|| format!("music recording {path}"))?;
         let gains = mix::Mix::music_gains(snapshot)?;
-        Self::prepare(captured, gains, path, cancelled)
+        Self::prepare(captured, gains, path, snapshot.cancelled())
     }
 
     fn prepare(
         captured: StreamReader,
         gains: [f32; 128],
         path: &str,
-        cancelled: &impl Fn() -> bool,
+        cancelled: crate::loading::Cancelled<'_>,
     ) -> Result<Arc<Self>> {
         let main = Prepared::from_source(captured).with_context(|| format!("music FLAC {path}"))?;
-        ensure!(!cancelled(), "music preparation cancelled");
+        (!cancelled()).require("music preparation cancelled")?;
         Ok(Arc::new(Self { main, gains }))
     }
 

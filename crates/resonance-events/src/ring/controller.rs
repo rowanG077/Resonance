@@ -1,12 +1,11 @@
 //! One owner for ring timing, contacts, recovery and visual lifetimes.
 use super::{BubblePhase, CallColor, ElectricOrbKind, Hit, SorcerersRing as Ability};
-use crate::ScriptResult;
 use crate::animation::slot;
 use crate::effect::{StunEffect, ring::Visuals};
+use crate::prelude::*;
 use crate::projectile::{ChainImpulse, Shot, VisualLift};
-use crate::{Actor, Animation, EventRuntime, GameWorld, Operation, PlayerSize, ResourceLibrary};
+use crate::{Animation, EventRuntime, PlayerSize};
 use crate::{ResourceKind, camera::FogEffect, model_particle::ModelParticle};
-use anyhow::{Context, Result};
 use resonance_content::field::{RING_BEAM_RESOURCE, RING_BOMB_RESOURCE};
 use resonance_content::{
     field::{RingScenery, ServiceMotion},
@@ -164,7 +163,7 @@ impl EventRuntime {
         {
             return Ok(());
         }
-        let Some(party) = world.party.as_mut().filter(|p| !p.items.is_empty()) else {
+        let Some(party) = world.story.party.as_mut().filter(|p| !p.items.is_empty()) else {
             return Ok(());
         };
         let selector = symphonia_script::vm::NativeValue::Scalar(i32::from(super::ITEM));
@@ -284,7 +283,11 @@ impl Cast {
                 .character
                 .as_ref()
                 .context("Mana ring actor has no playable owner")?;
-            let party = world.party.as_mut().context("Mana ring requires a party")?;
+            let party = world
+                .story
+                .party
+                .as_mut()
+                .context("Mana ring requires a party")?;
             let index = party.member_index(owner).runtime()?;
             let member = &mut party.members[index];
             let Some(tp) = member.tp.checked_sub(TP_COST) else {
@@ -451,7 +454,7 @@ impl Cast {
                 self.callback(events, Hit::Pulse, false)?;
             }
             Phase::BubbleFloating
-                if world.party.as_ref().unwrap().travel.sorcerers_ring
+                if world.story.party.as_ref().unwrap().travel.sorcerers_ring
                     != Ability::Bubble(BubblePhase::Float) =>
             {
                 self.transition(Phase::BubbleFalling);
@@ -492,7 +495,7 @@ impl Cast {
     fn step_projectile(&mut self, events: &mut EventRuntime, profile: Projectile) -> Result<()> {
         let world = &mut events.world;
         if profile.hold.is_none() {
-            world.event_flags.remove(&RING_LAUNCH_FLAG);
+            world.story.event_flags.remove(&RING_LAUNCH_FLAG);
             self.emit(world, |fx| fx.shot(self.ability, self.age as i32, false))?;
         }
         if self.ability == Ability::Wind {
@@ -589,7 +592,7 @@ impl Cast {
             }
             world.service_sound(cue, volume);
             if self.ability == Fire {
-                world.event_flags.insert(RING_LAUNCH_FLAG);
+                world.story.event_flags.insert(RING_LAUNCH_FLAG);
             }
             Phase::Flight(Projectile {
                 lifetime,
@@ -875,7 +878,7 @@ impl Cast {
             && actor
                 .visual_lift
                 .as_ref()
-                .is_some_and(|lift| lift.operation.id() == self.operation.id())
+                .is_some_and(|lift| lift.operation.same_token(&self.operation))
         {
             actor.visual_lift = None;
         }
@@ -893,7 +896,7 @@ impl Cast {
             .filter_map(|p| p.operation.as_ref());
         sprites
             .chain(pulses)
-            .any(|op| op.id() == self.operation.id())
+            .any(|op| op.same_token(&self.operation))
     }
     fn model<'a>(
         &mut self,
@@ -908,7 +911,7 @@ impl Cast {
                 .effects
                 .emit_model_particle(particle, world.tick + 1)
                 .runtime()?;
-            anyhow::ensure!(handle != 0, "ring model effect pool is full");
+            (handle != 0).require("ring model effect pool is full")?;
             self.models.push(handle);
         }
         world
@@ -966,7 +969,7 @@ fn radar_fog(amount: f32) -> crate::camera::Fog {
 }
 fn sunlight_ready(world: &GameWorld) -> bool {
     world.ring_scenery == RingScenery::Sunlight
-        && world.party.as_ref().is_some_and(|p| {
+        && world.story.party.as_ref().is_some_and(|p| {
             p.travel.sorcerers_ring == Ability::Sunlight && p.travel.ring_timer > 0
         })
         && world.input.held.contains(crate::input::Button::Ring)
@@ -1049,10 +1052,7 @@ fn muzzle_height(
         model.attachment_pose_delay,
         animation.duration_ticks as f32,
     );
-    anyhow::ensure!(
-        sample.is_finite() && sample >= 0.,
-        "invalid attachment time"
-    );
+    (sample.is_finite() && sample >= 0.).require("invalid attachment time")?;
     let frame = resonance_content::field::attachments::Inputs::frame(motion, sample);
     let point = rig.skeleton.sample_point(motion, frame, bone, offset)?;
     Ok(point[2] * actor.scale_percent[2] as f32 / 100.)

@@ -1,9 +1,6 @@
 //! Exercise the real classroom start and the registry route through Iselia.
 use super::*;
 use crate::field_events::{Target as Action, prompt};
-use crate::loading::FieldPending;
-use crate::test_support::TestApp;
-use resonance_content::observe;
 
 fn classroom(root: &Path, library: &Library) -> Result<Session> {
     let classroom = library.native_key(340)?;
@@ -14,20 +11,19 @@ fn classroom(root: &Path, library: &Library) -> Result<Session> {
     resident.library = Some(library.clone());
     app.insert_resource(crate::test_support::run_options(root))
         .insert_resource(session)
-        .init_resource::<Assets<crate::field_audio::FieldSource>>()
         .insert_resource(resident)
         .add_systems(Update, transition);
     for tick in 0..3000 {
         if app.read_resource::<Session>().field_key() == Some(&classroom) {
             break;
         }
-        if !app.world().contains_resource::<FieldPending>() {
+        if !app.world().contains_resource::<Request>() {
             app.edit_resource::<Session>()
                 .field_mut()
                 .step(advance_story(tick))?;
         }
         app.update();
-        app.wait_for::<FieldPending>(false, App::update);
+        app.wait_for::<Request>(false, App::update);
     }
     let mut session = app.world_mut().remove_resource::<Session>().unwrap();
     assert_eq!(session.field_key(), Some(&classroom));
@@ -167,7 +163,7 @@ fn memory_circle(session: &mut Session) -> Result<()> {
     let saved = field.checkpoint()?;
     assert!(saved.progress.event_flags.contains(&0x208));
     session.reload(saved.clone())?;
-    let mut cold = Session::load_prepared(session.field_package().clone(), Some(&saved), None)?;
+    let mut cold = session.field_package().clone().resume(&saved)?;
     for field in [session.field_mut(), cold.field_mut()] {
         let published = field.checkpoint()?;
         assert_checkpoint(&published, &saved)?;
@@ -267,8 +263,7 @@ impl Route {
                 let entrance = matches!(goal, Goal::Choice(_))
                     && session.field_key() == Some(&self.library.native_key(332)?)
                     && request.map == self.library.native_key(331)?;
-                let package = capture_field(&self.library, &request.map, &mut self.cache)?;
-                session.change_field(Arc::new(package))?;
+                session.change_field(&mut self.cache)?;
                 assert_shared_definitions(session);
                 if entrance {
                     // The neighborhood script sets separate eye and target minima.
@@ -316,14 +311,14 @@ impl Route {
     }
 
     fn from_school() -> Result<Self> {
-        let library = Library::open(&asset_root(), &[])?;
+        let library = crate::test_support::installed_library()?;
         let mut cache = Cache::default();
         let classroom = library.native_key(340)?;
         let package = capture_field(&library, &classroom, &mut cache)?;
         let mut field = package.enter(FieldEntry {
-            persistent: story_progress(&package.menu.session, 1000)?,
+            persistent: story_progress(&package.menu().session, 1000)?,
             position: [-52., -619., 0.],
-            available_fields: package.menu.files.catalogue()?.clone(),
+            available_fields: package.menu().files.catalogue()?.clone(),
             ..default()
         })?;
         for _ in 0..1000 {
@@ -332,7 +327,7 @@ impl Route {
                 break;
             }
         }
-        let session = Session::load_prepared(Arc::new(package), Some(&field.checkpoint()?), None)?;
+        let session = Arc::new(package).resume(&field.checkpoint()?)?;
         Ok(Self {
             library,
             session,
@@ -442,7 +437,7 @@ scenarios! {
 #[ignore = "requires cooked classroom assets; no window or audio device"]
 fn checkpoint_restarts_live_session_and_rejects_invalid_loads_atomically() -> Result<()> {
     let root = asset_root();
-    let library = Library::open(&root, &[])?;
+    let library = crate::test_support::installed_library()?;
     let mut session = classroom(&root, &library)?;
     let checkpoint = session.field().checkpoint()?;
     check_menu_pause(session.field_mut(), &checkpoint)?;
@@ -464,7 +459,7 @@ fn checkpoint_restarts_live_session_and_rejects_invalid_loads_atomically() -> Re
     else {
         panic!("expected field save")
     };
-    let cold = Session::load_prepared(Arc::new(package), Some(&saved), None)?;
+    let cold = Arc::new(package).resume(&saved)?;
     assert_restored(&cold)?;
     session.replace_loaded(cold);
     assert_restored(&session)?;

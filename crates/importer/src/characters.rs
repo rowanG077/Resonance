@@ -17,13 +17,9 @@ const STRIDE: usize = 280;
 const EXPERIENCE: u32 = 0x8dffc8;
 const GROWTH: u32 = 0x8e03b8;
 
-pub(crate) fn cook(
-    library: &Path,
-    menu: &Menu<'_>,
-    ex: &NativeSkills,
-    learning: techniques::Learning,
-    titles: &titles::Bindings,
-) -> Result<()> {
+pub(crate) fn cook(job: Import<'_>, ex: &NativeSkills, titles: &titles::Bindings) -> Result<()> {
+    let library = job.output;
+    let menu = job.source.menu()?;
     let image = menu.image;
     native!(reader menu; directory { names: 0x8cf10c, formats: 0x8b87a0 });
     native!(growth_rows = image.rows::<14>(GROWTH, 9)? =>
@@ -76,16 +72,14 @@ pub(crate) fn cook(
         },
     );
     let bindings = authoring::native_bindings::<Entry, CharacterId>()?;
-    requirements!("missing character names" => characters.len() == bindings.iter().count());
+    (characters.len() == bindings.iter().count()).require("missing character names")?;
     for (id, character) in &characters {
-        requirements!("invalid character name {id}" =>
-            !character.name.is_empty(), !character.name.chars().any(char::is_control)
-        );
+        (!character.name.is_empty() && !character.name.chars().any(char::is_control))
+            .require_with(|| format!("invalid character name {id}"))?;
     }
     let mut experience = image.words::<252>(EXPERIENCE)?.to_vec();
     experience[0] = 0;
-    let fields: NativeBindings<resonance_content::field::document::Definition> =
-        library.load(resonance_content::library::FIELDS)?;
+    let fields = &job.source.fields()?.keys;
     // Both starts run the setup script. The clear-data story flag selects the Grade Shop.
     let setup = fields.target(symphonia_constants::FieldId::NewGameSettings.into())?;
     let initial = resonance_content::session::NewGameDefaults {
@@ -110,15 +104,11 @@ pub(crate) fn cook(
         initial,
         group_item_gate: Some(source_key(1)?),
     };
-    let lessons = read_rows(learning, |(owner, artes)| {
-        let learning: characters::Learning = output::ordered(artes)?;
-        Ok((
-            resonance_content::resources::Key::new(owner.as_str())?,
-            learning,
-        ))
-    })?;
-    output::family(library, characters)?;
-    output::family(library, lessons)?;
+    library.family(characters)?;
+    for (&owner, lessons) in &job.source.artes()?.lessons {
+        let key = resonance_content::resources::Key::new(source_key(owner.into())?.as_str())?;
+        library.publish(&key, lessons)?;
+    }
     library.save("bindings/characters.jsonc", &bindings)?;
     library.save(resonance_content::session::PARTY_RULES, &rules)
 }

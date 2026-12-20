@@ -1,8 +1,7 @@
 //! Prepare optional feedback for a confirmed defeat.
 use super::{feedback::Feedback, model::ModelSource, voice::Resolver};
-use anyhow::Result;
+use crate::prelude::*;
 use resonance_battle::{ActorId, Sound};
-use resonance_content::requirements;
 use symphonia_constants::BattleCue;
 
 /// Ties follow the explicitly declared cohort order, independent of party rows.
@@ -23,14 +22,14 @@ impl Feedback {
         party: &resonance_events::party::Party,
         mut resolve: impl FnMut(Sound) -> Result<Option<Sound>>,
     ) -> Result<()> {
-        requirements!("battle feedback roster mismatch" => self.actors.len() == actors.len());
+        (self.actors.len() == actors.len()).require("battle feedback roster mismatch")?;
         let table = voices.party_table();
         let pairs: std::collections::BTreeSet<_> = table
             .death_voice_pairs
             .iter()
             .map(|[a, b]| [a, b])
             .collect();
-        requirements!("duplicate death voice pair" => pairs.len() == table.death_voice_pairs.len());
+        (pairs.len() == table.death_voice_pairs.len()).require("duplicate death voice pair")?;
         let nearest = table.affinity_voice.as_ref().and_then(|policy| {
             closest(
                 policy

@@ -1,239 +1,150 @@
-//! Correct the shared scenario once, before writing the field's editable source.
+//! Game corrections use SymphoniaScript statements. Match their instructions
+//! before relocating jumps and emitting the editable field source.
 use crate::prelude::*;
-use std::fmt::Write;
 
-pub(crate) fn correct(id: u16, text: &mut String) -> Result<()> {
-    let edit: fn(&mut [String]) -> Result<()> = match id {
-        // Mirror the right Renegade (2501) to match the left guard's pose. Scaling
-        // all three axes by -100% flips the model. The half-turn around X cancels
-        // the Y and Z flips, leaving only the left-right reflection.
-        // Disable secondary motion to keep the pose symmetric and use heading 280
-        // both at spawn and whenever the scene turns the guard back into position.
-        143 => mirror_guard,
-        // This field has no local camera track. Leave its camera under the
-        // control of the region handlers when the player enters.
-        94 => |lines| {
-            let entry = task(lines, "entry")?;
-            let start = entry
-                .iter()
-                .position(|line| line.contains("::play_camera_track("))
-                .context("missing camera track")?;
-            let end = entry[start..]
-                .iter()
-                .position(|line| line.trim_end().ends_with(';'))
-                .context("unterminated camera call")?;
-            entry[start..=start + end].fill(String::new());
-            Ok(())
-        },
-        // Sword Dancer already uses actor 20. Give the enemy behind the bush its
-        // own ID so defeating it doesn't also remove Sword Dancer.
-        515 => |lines| {
-            let scene = task(lines, "sub_1054")?;
-            let actor = last_actor_call(scene, "spawn_enemy_actor", 20)? + 1;
-            scene[actor] = scene[actor].replace("20", "21");
-            Ok(())
-        },
-        // After Lloyd's banishment, villagers 27 and 28 walk away. Reset their
-        // reaction animations so they can walk normally. Resetting 23 and 24
-        // leaves the departing pair sliding across the ground in a fixed pose.
-        341 => |lines| {
-            let scene = task(lines, "sub_2CC8")?;
-            for (old, new) in [(23, 27), (24, 28)] {
-                let actor = last_actor_call(scene, "configure_actor_animation", old)? + 1;
-                scene[actor] = scene[actor].replace(&old.to_string(), &new.to_string());
+pub(crate) fn correct(
+    id: u16,
+    mut replace: impl FnMut(usize, &str, &str) -> Result<()>,
+) -> Result<()> {
+    match id {
+        // Raise the six passengers three units on both legs of the trip.
+        55 | 354 => {
+            let common = [
+                ("Lloyd", 0, "-560+100"),
+                ("Genis", -80, "-400+50"),
+                ("Sheena", -100, "-300+100"),
+            ];
+            let others = if id == 55 {
+                [
+                    ("Colette", 80, "-350"),
+                    ("Raine", 24, "-146"),
+                    ("Kratos", 0, "-230"),
+                ]
+            } else {
+                [
+                    ("Colette", 50, "-500+100"),
+                    ("Raine", 0, "-250+50"),
+                    ("Kratos", 50, "-350+50"),
+                ]
+            };
+            for (who, x, z) in common.into_iter().chain(others) {
+                let actor = format!("characters::CharacterId::{who}");
+                let position = |y| format!("native::set_actor_position({actor}, {x}, {y}, {z});");
+                replace(1, &position(-45), &position(-48))?;
             }
-            Ok(())
-        },
-        // Both branches of this villager's conversation leave the expression stack
-        // empty. Remove the stray negation and its terminator so the script can
-        // restore player input without trying to pop a missing operand.
-        346 => |lines| {
-            let conversation = task(lines, "actor_202")?;
-            let i = conversation
-                .windows(2)
-                .position(|pair| {
-                    pair[0].contains("(negate)") && pair[1].contains("(expression_end)")
-                })
-                .context("missing stray negation")?;
-            conversation[i..i + 2].fill(String::new());
-            Ok(())
-        },
-        // The six passengers sink into the deck as the boat leaves Izoold.
-        // Negative Y points up on the boat's attachment point, so moving from
-        // -45 to -48 raises their feet and shadows three units. Use the same
-        // offset when the boat arrives in Palmacosta (0055).
-        55 | 354 => passengers,
-        // Removing Presea at the castle leaves the log she carried in the scene.
-        // Despawn it before the script reuses actor 210 for the log on the ground
-        // so later interactions target a single log.
-        377 => |lines| {
-            let scene = task(lines, "sub_0FA5")?;
-            let i = last_actor_call(scene, "create_scene_actor", 210)?;
-            let actor = scene[i + 1].trim().trim_end_matches(',');
-            let despawn = format!("    native::despawn_actor({actor});\n");
-            scene[i].insert_str(0, &despawn);
-            Ok(())
-        },
-        // On widescreen, enemies can still be in view at the 1400-unit cutoff.
-        // The script already toggles DisableRingContact when it suspends and
-        // resumes enemies. Use that flag to track inactivity so the models stay
-        // visible while their movement and collisions are suspended.
-        //
-        // A combined encounter returns one victory for several enemy groups.
-        // Award 10 Soulfire (0x08C8) per group and charge elapsed time once.
-        // On red floors, subtract every defeated group from the remaining count
-        // (0x09C0) or the exit can stay locked after the last enemy falls.
-        524 => niflheim,
-        // Shadow's fragments can fall behind or drift off the map while the
-        // player pushes blocks. Anchor collected fragments to the player in both
-        // temple rooms (0126 and 0127). The script uses behavior 12 (ChasePlayer)
-        // to recognize followers, so update those checks too or the same fragment
-        // can trigger its pickup again.
-        126 => |lines| anchor_fragments(lines, 11, 6),
-        127 => |lines| anchor_fragments(lines, 15, 11),
-        _ => return Ok(()),
-    };
-    let mut lines: Vec<_> = text.split_inclusive('\n').map(str::to_owned).collect();
-    edit(&mut lines)?;
-    *text = lines.concat();
-    Ok(())
-}
-
-fn task<'a>(lines: &'a mut [String], name: &str) -> Result<&'a mut [String]> {
-    let header = format!("pub task {name}(");
-    let start = lines
-        .iter()
-        .position(|line| line.starts_with(&header))
-        .with_context(|| format!("missing task {name}"))?;
-    let body = &mut lines[start + 1..];
-    let end = body
-        .iter()
-        .position(|line| line.starts_with('}'))
-        .with_context(|| format!("unterminated task {name}"))?;
-    Ok(&mut body[..end])
-}
-
-// The earlier animation for villager 23 and the first creation of Presea's
-// log are both intentional. Find the final call with this actor argument.
-fn last_actor_call(lines: &[String], operation: &str, actor: u32) -> Result<usize> {
-    let function = format!("::{operation}(");
-    let argument = format!("actor_id: {actor},");
-    lines
-        .windows(2)
-        .rposition(|pair| pair[0].trim_end().ends_with(&function) && pair[1].trim() == argument)
-        .with_context(|| format!("missing {operation} for actor {actor}"))
-}
-
-fn mirror_guard(lines: &mut [String]) -> Result<()> {
-    let scene = task(lines, "sub_09BF")?;
-    let camera = scene
-        .iter()
-        .position(|line| line.contains("::select_camera("))
-        .context("missing guard scene camera")?;
-    // This actor ID is reused later in the same scene.
-    let spawn = last_actor_call(&scene[..camera], "spawn_actor", 2501)?;
-    let actor = scene[spawn + 1].trim().to_owned();
-    let yaw = scene[spawn..camera]
-        .iter_mut()
-        .take_while(|line| !line.trim_end().ends_with(';'))
-        .find(|line| line.contains("yaw: 260,"))
-        .context("missing initial guard heading")?;
-    *yaw = yaw.replace("260", "280");
-    for operation in ["set_actor_orientation", "set_actor_heading"] {
-        let call = format!("::{operation}({actor}");
-        let turn = scene
-            .iter_mut()
-            .find(|line| line.contains(&call) && line.contains("value: 260)"))
-            .with_context(|| format!("missing guard {operation}"))?;
-        *turn = turn.replace("260", "280");
-    }
-
-    let setter = scene[..spawn]
-        .iter()
-        .find(|line| line.trim_end().ends_with("::set_actor_property("))
-        .context("missing actor property setter")?
-        .trim_end();
-    let mut pose = String::new();
-    for (property, value) in [
-        ("ScaleX", -100),
-        ("ScaleY", -100),
-        ("ScaleZ", -100),
-        ("TiltX", 180),
-        ("DisableSecondaryMotion", 1),
-    ] {
-        let arg = format!("property: scenario::ActorProperty::{property},");
-        if property == "DisableSecondaryMotion" {
-            writeln!(
-                pose,
-                "{setter}\n        {actor}\n        {arg}\n        value: {value}\n    );"
+        }
+        // This room has no local camera track. Leave control with the region handlers.
+        94 => replace(1, "native::play_camera_track(-1179648,0,1);", "")?,
+        // Anchor Shadow's fragments to the player. Update the follower checks
+        // too, so collecting one can't trigger its pickup a second time.
+        126 | 127 => {
+            let get = |v| {
+                format!(
+                    "argument scenario::ActorProperty::Behavior; vm::native(get_actor_property); push scenario::ActorBehavior::{v}; vm::calculate(not_equal);"
+                )
+            };
+            let set = |v| {
+                format!(
+                    "argument scenario::ActorProperty::Behavior; argument scenario::ActorBehavior::{v}; vm::native(set_actor_property);"
+                )
+            };
+            let (gets, sets) = if id == 126 { (11, 6) } else { (15, 11) };
+            replace(gets, &get("ChasePlayer"), &get("AnchoredToPlayer"))?;
+            replace(sets, &set("ChasePlayer"), &set("AnchoredToPlayer"))?;
+        }
+        // Mirror the right Renegade. Negate the scale on all axes and cancel
+        // the Y and Z flips with a half turn. Keep the pose symmetric.
+        143 => {
+            let guard = |heading| {
+                [
+                    format!(
+                        "native::spawn_actor(2501,-553,1661,103,{heading},memory::i32[0x081C],0,0);"
+                    ),
+                    format!("native::set_actor_orientation(2501,2,{heading});"),
+                    format!("native::set_actor_heading(2501,{heading});"),
+                ]
+            };
+            for (before, after) in guard(260).into_iter().zip(guard(280)) {
+                replace(1, &before, &after)?;
+            }
+            let camera = "native::yield_command(0,3); result = native::select_camera(-2);";
+            let mirror = "native::yield_command(0,3);
+                result = native::set_actor_property(2501,scenario::ActorProperty::ScaleX,-100);
+                result = native::set_actor_property(2501,scenario::ActorProperty::ScaleY,-100);
+                result = native::set_actor_property(2501,scenario::ActorProperty::ScaleZ,-100);
+                result = native::set_actor_property(2501,scenario::ActorProperty::TiltX,180);
+                result = native::set_actor_property(2501,scenario::ActorProperty::DisableSecondaryMotion,1);
+                result = native::select_camera(-2);";
+            replace(1, camera, mirror)?;
+        }
+        // Reset the two villagers walking away after Lloyd's banishment.
+        341 => {
+            let pair = |a, b| {
+                format!(
+                    "native::configure_actor_animation({a},0,0,0,0); native::configure_actor_animation({b},0,0,0,0);"
+                )
+            };
+            replace(1, &pair(23, 24), &pair(27, 28))?;
+        }
+        // Both conversation branches leave the expression stack empty.
+        346 => replace(
+            1,
+            "vm::calculate(negate); vm::calculate(expression_end);",
+            "",
+        )?,
+        // Despawn Presea's log before the castle reuses the same actor ID.
+        377 => {
+            let log = "native::create_scene_actor(210,28,3768,323+65,178+90,-1179648,0,0);";
+            let detach = "vm::native(configure_actor_attachment);";
+            replace(
+                1,
+                &format!("{detach} {log}"),
+                &format!("{detach} native::despawn_actor(210); {log}"),
             )?;
-        } else {
-            writeln!(pose, "{setter}{actor} {arg} value: {value});")?;
         }
-    }
-    scene[camera].insert_str(0, &pose);
-    Ok(())
-}
-
-fn passengers(lines: &mut [String]) -> Result<()> {
-    let mut moved = 0;
-    for line in lines {
-        if line.contains("::set_actor_position(")
-            && line.contains("::CharacterId::")
-            && line.contains("y: -45,")
-        {
-            *line = line.replace("y: -45,", "y: -48,");
-            moved += 1;
+        // Defeating the enemy behind the bush must leave Sword Dancer alive.
+        515 => {
+            let enemy = |actor| {
+                format!(
+                    "native::spawn_enemy_actor({actor},123,46,1967,375,-9,315,1,8,8000,164,1,0,1,9999,0);"
+                )
+            };
+            replace(1, &enemy(20), &enemy(21))?;
         }
-    }
-    ensure!(moved == 6, "expected six boat passengers");
-    Ok(())
-}
-
-fn anchor_fragments(lines: &mut [String], tests: usize, assignments: usize) -> Result<()> {
-    let mut checked = 0;
-    let mut set = 0;
-    for line in lines {
-        if line.contains("::Behavior) != 12") {
-            *line = line.replace("!= 12", "!= scenario::ActorBehavior::AnchoredToPlayer");
-            checked += 1;
-        } else if line.contains("::ActorBehavior::ChasePlayer") {
-            *line = line.replace("ChasePlayer", "AnchoredToPlayer");
-            set += 1;
+        524 => {
+            // At the widescreen cutoff use ring contact to track suspension.
+            // Keep enemies visible even while movement is disabled.
+            for value in [0, 1] {
+                let read = |property| {
+                    format!(
+                        "result = native::get_actor_property(1065+memory::i32[0x082C],scenario::ActorProperty::{property}) == {value};"
+                    )
+                };
+                replace(1, &read("HideModel"), &read("DisableRingContact"))?;
+                replace(
+                    1,
+                    &format!(
+                        "result = native::set_actor_property(1065+memory::i32[0x082C],scenario::ActorProperty::HideModel,{value});"
+                    ),
+                    "",
+                )?;
+            }
+            // Award ten Soulfire per defeated group, charge elapsed time once,
+            // and count every group toward the red floor exit.
+            let groups =
+                "native::field_system(fields::FieldSystemCommand::LastBattleFormationCount,0)";
+            replace(
+                1,
+                "memory::i32[0x08C8]+=10;",
+                &format!("memory::i32[0x08C8]+=10*{groups};"),
+            )?;
+            replace(
+                1,
+                "memory::i32[0x09C0]--;",
+                &format!("memory::i32[0x09C0]-={groups};"),
+            )?;
         }
+        _ => (),
     }
-    requirements!("unexpected fragment behaviors" => (checked, set) == (tests, assignments));
-    Ok(())
-}
-
-fn niflheim(lines: &mut [String]) -> Result<()> {
-    let scene = task(lines, "sub_3E4C")?;
-    let mut changes = 0;
-    for i in 0..scene.len() {
-        if scene[i].contains("::HideModel)") {
-            let block = lookup!(mut scene[i..i + 6] => "incomplete visibility change")?;
-            requirements!("unexpected visibility change" =>
-                block[1].contains("::set_actor_property("), block[3].contains("::HideModel,"),
-                block[5].trim() == ");"
-            );
-            block[0] = block[0].replace("HideModel", "DisableRingContact");
-            block[1..].fill(String::new());
-            changes += 1;
-        }
-    }
-    ensure!(changes == 2, "expected enemy suspension and resumption");
-
-    let victory = task(lines, "actor_200")?;
-    let count = "native::field_system(command: fields::FieldSystemCommand::LastBattleFormationCount, argument: 0)";
-    let reward = victory
-        .iter_mut()
-        .find(|line| line.contains("[0x08C8] += 10;"))
-        .context("missing Soulfire reward")?;
-    *reward = reward.replace("10;", &format!("10 * {count};"));
-    let remaining = victory
-        .iter_mut()
-        .find(|line| line.contains("[0x09C0]--"))
-        .context("missing red-floor enemy counter")?;
-    *remaining = remaining.replace("--", &format!(" -= {count}"));
     Ok(())
 }

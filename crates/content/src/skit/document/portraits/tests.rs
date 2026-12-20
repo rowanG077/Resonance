@@ -54,7 +54,7 @@ fn portrait_dimensions_shared_selectors_and_mod_edits_follow_current_files() -> 
     f.base(TRACKS, &recipes);
     let prepare = |snapshot: &mut Snapshot| -> Result<_> {
         let doc = snapshot.capture_resource(&key)?;
-        let scale = doc.prepare(snapshot, &|| false)?;
+        let scale = doc.prepare(snapshot)?;
         Ok((doc, scale))
     };
     let library = open()?;

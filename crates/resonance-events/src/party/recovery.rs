@@ -1,5 +1,6 @@
 //! Adapt saved progress to the active content before validating live gameplay state.
 use super::*;
+use resonance_content::Required;
 
 mod inactive;
 pub(crate) use inactive::Inactive;
@@ -9,14 +10,11 @@ pub(super) use numbers::{array, counts, number};
 #[cfg(test)]
 mod tests;
 
-impl Party {
+impl PartyData {
     /// Clamp edited save values to gameplay limits, then validate the result.
     pub fn recover(&mut self, data: &SessionData) -> anyhow::Result<()> {
         // Scripts may briefly remove the last member, but a saved scene needs a leader.
-        anyhow::ensure!(
-            !self.formation.is_empty(),
-            "saved party has no active members"
-        );
+        (!self.formation.is_empty()).require("saved party has no active members")?;
         self.recover_content(data)?;
         self.bind_rules(data);
         self.recover_dolls(data);
@@ -25,7 +23,7 @@ impl Party {
         self.battles.recover();
 
         self.items.retain(|id, count| {
-            if let Some(item) = data.rules.items.get(id) {
+            if let Ok(item) = data.rules.items.get(id) {
                 *count = (*count).min(self.new_game_plus.item_limit(item));
             }
             *count != 0
@@ -42,14 +40,12 @@ impl Party {
         // calculating maxima so a broken save produces an error rather than a panic.
         self.recover_selections();
         let max_level = data.max_level();
-        anyhow::ensure!(max_level > 0, "missing experience levels");
+        (max_level > 0).require("missing experience levels")?;
         for member in &mut self.members {
             member.level = member.level.clamp(1, max_level);
             member.cap_amounts();
             member.overlimit = member.overlimit.min(MAX_OVERLIMIT);
-            member.technique_balance = member
-                .technique_balance
-                .clamp(-MAX_TECHNIQUE_BALANCE, MAX_TECHNIQUE_BALANCE);
+            member.training.clamp_progress();
             for mastery in member.cooking.values_mut() {
                 *mastery = (*mastery).min(MAX_COOKING_MASTERY);
             }

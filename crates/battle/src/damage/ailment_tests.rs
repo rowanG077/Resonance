@@ -25,7 +25,7 @@ fn ailment_chance_combines_luck_and_one_resistance_source() {
     ] {
         let mut c = ailment();
         c.target.equipment.luck = luck;
-        c.target.equipment.damage.ailment_resistance = skill;
+        c.target.equipment.ex.set(Ex::AilmentResistance, skill);
         if equipment {
             c.target.conditions = Conditions::from_intrinsic(Condition::AilmentResistance.into());
         }
@@ -48,7 +48,7 @@ fn ailment_chance_combines_luck_and_one_resistance_source() {
 resonance_content::scenarios! {
     impossible_ailments_do_not_apply_or_report_resistance(c = ailment(); immune in [true, false]) {
         {
-            c.target.equipment.damage.ailment_resistance = true;
+            c.target.equip_ex([Ex::AilmentResistance]);
             c.rolls = vec![(Ailment, 0), (AilmentResistance, 0)];
             if immune {
                 c.target.conditions = Conditions::immune_to(Paralysis);

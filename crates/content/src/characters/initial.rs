@@ -1,4 +1,5 @@
 use super::*;
+use crate::Required;
 
 #[symphonia_script::asset(sparse, strict)]
 pub struct Initial {
@@ -80,16 +81,17 @@ impl Initial {
                 32767,
             )?;
         }
-        requirements!("EX gem slots are numbered 1 through 4" =>
-            self.ex_gems.keys().all(|slot| (1..=4).contains(slot))
-        );
+        self.ex_gems
+            .keys()
+            .all(|slot| (1..=4).contains(slot))
+            .require("EX gem slots are numbered 1 through 4")?;
         let mut initial = self.clone();
         initial.titles.insert(self.title.clone());
         Ok(CharacterDefinition {
             initial,
             base_stats: stats,
             growth: Default::default(),
-            allowed_techniques: vec![],
+            allowed_techniques: Default::default(),
         })
     }
 

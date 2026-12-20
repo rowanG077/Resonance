@@ -1,20 +1,5 @@
 //! Charge, guard latches, and completed-taunt recovery.
-use crate::{ActorId, Battle, Cue};
-
-ex_traits! {
-    pub struct ControlExTraits {
-        pub counter: bool = COUNTER,
-        pub rebound: bool = REBOUND,
-        pub roll: bool = ROLL,
-        pub aerial_guard: bool = AERIAL_GUARD,
-        pub timed_guard: bool = TIMED_GUARD,
-        pub double_jump: bool = DOUBLE_JUMP,
-        pub charge: bool = CHARGE,
-        pub lucky_charge: bool = LUCKY_CHARGE,
-        pub taunt_hp: bool = TAUNT_HP,
-        pub taunt_vitals: bool = TAUNT_VITALS,
-    }
-}
+use crate::{ActorId, Battle, Cue, Ex};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ChargeLevel {
@@ -60,34 +45,34 @@ impl ControlExState {
 
 impl Battle {
     /// Timed guard continues charging during local hit-stop.
-    pub(crate) fn advance_guard_ex(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
+    pub(crate) fn advance_guard_ex(&mut self, actor: ActorId) {
         let owner = &mut self.actors[actor];
         let state = &mut owner.control_ex_state;
-        if owner.equipment.control_ex.timed_guard && !state.guard_ready {
+        if owner.equipment.ex.has(Ex::TimedGuard) && !state.guard_ready {
             state.guard_hold = state.guard_hold.wrapping_add(1).min(180);
             if state.guard_hold == 180 {
                 state.guard_ready = true;
-                cues.push(Cue::GuardReady { actor });
+                self.cues.push(Cue::GuardReady { actor });
             }
         }
     }
 
-    pub(crate) fn activate_counter(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
+    pub(crate) fn activate_counter(&mut self, actor: ActorId) {
         let owner = &mut self.actors[actor];
-        if owner.equipment.control_ex.counter && owner.guard.can_counter() {
+        if owner.has_ex(Ex::Counter) && owner.guard.can_counter() {
             owner.control_ex_state.counter_active = true;
             // Replace the preceding mode without its ordinary refusal.
             owner.reaction.protection.protect_transition(15);
-            cues.push(Cue::Countered { actor });
+            self.cues.push(Cue::Countered { actor });
             self.request_timed_hold(10, None);
         }
     }
 
     /// Run during grounded, flying and fixed-height idle after recovery departure.
-    pub(crate) fn advance_attack_charge(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
+    pub(crate) fn advance_attack_charge(&mut self, actor: ActorId) {
         let owner = &mut self.actors[actor];
-        let skills = owner.equipment.control_ex;
-        if !skills.charge {
+        let skills = owner.equipment.ex;
+        if !skills.has(Ex::Charge) {
             return;
         }
         let state = &mut owner.control_ex_state;
@@ -99,32 +84,32 @@ impl Battle {
                 return;
             }
             state.charge_hold = 0;
-            if !skills.lucky_charge || self.random.next_u16() & 1 != 0 {
-                state.charge = if skills.lucky_charge {
+            if !skills.has(Ex::LuckyCharge) || self.random.next_u16() & 1 != 0 {
+                state.charge = if skills.has(Ex::LuckyCharge) {
                     ChargeLevel::Strong
                 } else {
                     ChargeLevel::Normal
                 };
                 state.charge_remaining = 300;
             }
-            cues.push(Cue::Charged {
+            self.cues.push(Cue::Charged {
                 actor,
                 level: state.charge,
             });
         }
     }
 
-    pub(crate) fn complete_taunt_recovery(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
+    pub(crate) fn complete_taunt_recovery(&mut self, actor: ActorId) {
         use crate::RecoveryKind::{Hp, Tp};
         let owner = &mut self.actors[actor];
-        let skills = owner.equipment.control_ex;
+        let skills = owner.equipment.ex;
         // Each enabled trait restores its own amount without a Lucky Healing roll.
-        if skills.taunt_vitals {
-            cues.push(owner.recover_percent(actor, Hp, 2, false));
-            cues.push(owner.recover_percent(actor, Tp, 1, false));
+        if skills.has(Ex::TauntVitals) {
+            self.cues.push(owner.recover_percent(actor, Hp, 2, false));
+            self.cues.push(owner.recover_percent(actor, Tp, 1, false));
         }
-        if skills.taunt_hp {
-            cues.push(owner.recover_percent(actor, Hp, 8, false));
+        if skills.has(Ex::TauntHp) {
+            self.cues.push(owner.recover_percent(actor, Hp, 8, false));
         }
     }
 }

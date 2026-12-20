@@ -293,7 +293,7 @@ fn request_callout(battle: &mut resonance_battle::Battle) -> Result<Cue> {
 }
 
 #[test]
-fn battle_handoffs_retry_full_queues_without_losing_mixer_ownership() -> Result<()> {
+fn battle_handoffs_have_reserved_capacity_and_close_pending_voices() -> Result<()> {
     for paranoid in [false, true] {
         let diagnostics = Diagnostics::new(paranoid);
         let mut field = mixer();
@@ -314,37 +314,28 @@ fn battle_handoffs_retry_full_queues_without_losing_mixer_ownership() -> Result<
             frames.assert_music(&test_music_key(i16::from(battle)));
         };
 
-        // Consecutive round trips on the same decoder under queue pressure,
-        // followed by a round trip with immediate admission.
         for blocked in [true, false] {
             if blocked {
                 control.fill_queue();
             }
-            let mut playback = begin(&mut control)?;
-            if blocked {
-                owner(&frames, &control, false);
-                assert!(matches!(playback.handoff, Handoff::Beginning { .. }));
-                frames.frame()?;
-                assert!(!playback.retry(&mut control)?);
-            }
+            let playback = begin(&mut control)?;
             frames.frame()?;
             owner(&frames, &control, true);
 
             if blocked {
                 control.fill_queue();
             }
-            assert_eq!(playback.finish(&mut control, true)?, !blocked);
-            if blocked {
-                assert!(playback.returning());
-                owner(&frames, &control, true);
-                frames.frame()?;
-                assert!(playback.retry(&mut control)?);
-            }
+            playback.finish(&mut control, true)?;
             frames.frame()?;
             owner(&frames, &control, false);
         }
 
-        // Lose an actual decoder while End is waiting for its full queue.
+        // Even when neither command has run, the reservation admits the pair.
+        control.fill_queue();
+        begin(&mut control)?.finish(&mut control, true)?;
+        frames.frame()?;
+        owner(&frames, &control, false);
+
         let cue = |actor| stream_cue(actor, Action, 257, None);
         let mut lost = begin(&mut control)?;
         let mut tokens = Vec::new();
@@ -358,12 +349,11 @@ fn battle_handoffs_retry_full_queues_without_losing_mixer_ownership() -> Result<
             tokens.push(token);
         }
         control.fill_queue();
-        assert!(!lost.finish(&mut control, true)?);
         drop(frames);
         observe!("lost battle decoder";
             control.check().is_err();
-            lost.retry(&mut control).is_err();
-            lost.returning();
+            lost.centered(&[]).is_err();
+            lost.finish(&mut control, true).is_err();
             !control.in_field, "failed End cannot transfer mixer ownership";
         );
         for (state, token) in ["active", "queued"].into_iter().zip(tokens) {
@@ -372,7 +362,6 @@ fn battle_handoffs_retry_full_queues_without_losing_mixer_ownership() -> Result<
                 "retirement left {state} speech pending"
             );
         }
-        assert!(lost.centered(&[]).is_err());
         assert!(control.begin_battle(prepared, None).is_err());
     }
     Ok(())
@@ -381,7 +370,7 @@ fn battle_handoffs_retry_full_queues_without_losing_mixer_ownership() -> Result<
 #[test]
 #[ignore = "requires cooked Iselia fields; no window or audio device"]
 fn field_transition_waits_for_battle_audio_return() -> Result<()> {
-    use crate::{loading::FieldPending, new_game};
+    use crate::new_game;
     let root = asset_root()?;
     for stalled in [false, true] {
         let mut session = super::super::tests::handoff_session()?;
@@ -406,41 +395,38 @@ fn field_transition_waits_for_battle_audio_return() -> Result<()> {
             )
             .map_err(anyhow::Error::msg)?;
 
-        let (mut frames, mut control, mut playback) =
-            field_effect_in_battle(Diagnostics::default())?;
+        let (mut frames, mut control, playback) = field_effect_in_battle(Diagnostics::default())?;
         frames.frame()?;
         control.fill_queue();
-        assert!(!playback.finish(&mut control, true)?);
+        playback.finish(&mut control, true)?;
 
         let mut world = super::super::tests::handoff_world(session, control);
-        world.init_resource::<bevy::asset::Assets<FieldSource>>();
         world.insert_resource(crate::test_support::run_options(&root));
-        world.insert_resource(playback);
         new_game::transition(&mut world);
+        // Pick the decoder outcome now. Loading the destination can itself
+        // take longer than the queue stall deadline.
+        let session = world.resource::<new_game::Session>();
+        observe!("field cues must follow the reserved battle return";
+            session.field_key() => origin.as_ref();
+            matches!(session.events.world.audio_commands.as_slice(), [AudioCommand::StopSound(1)]);
+        );
+        if stalled {
+            world.resource_mut::<Control>().expire_queue();
+        } else {
+            frames.frame()?;
+        }
         use crate::test_support::TestApp;
         world.wait(
             30,
             "field preparation stalled",
-            |world| !world.resource::<FieldPending>().is_running(),
+            |world| !world.resource::<new_game::Request>().is_running(),
             |_| {},
         );
+        new_game::transition(&mut world);
         if stalled {
-            // The first failed finish already started the queue timeout.
-            // Expire it before the retry, regardless of field load time.
-            world.resource_mut::<Control>().expire_queue();
-        } else {
-            // The destination is ready and queue space opens before battle retries.
-            frames.frame()?;
+            assert!(!world.contains_resource::<Control>());
+            new_game::transition(&mut world);
         }
-        new_game::transition(&mut world);
-        let session = world.resource::<new_game::Session>();
-        observe!("battle still owns audio";
-            session.field_key() => origin.as_ref();
-            matches!(session.events.world.audio_commands.as_slice(), [AudioCommand::StopSound(1)]);
-        );
-        crate::battle::retry_audio(&mut world);
-        observe!(!world.contains_resource::<Playback>(), world.contains_resource::<Control>() => !stalled);
-        new_game::transition(&mut world);
         observe!(world.resource::<new_game::Session>().field_key() => Some(&destination));
         if !stalled {
             frames.frame()?;
@@ -465,28 +451,11 @@ fn field_effect_in_battle(diagnostics: Diagnostics) -> Result<(Frames, Control, 
 }
 
 scenarios! {
-    battle_begin_and_initial_music_need_only_one_queue_slot(
-        (frames, control) = test_session(mixer())
-    ) {
-        {
-            let mut prepared = assets();
-            bank_mut(&mut prepared).add_music(1, test_music(), Some(FIELD_REVERB));
-            control.fill_queue();
-            frames.message()?;
-            let mut playback = control.begin_battle(prepared, Some(1))?;
-        } => [matches!(playback.handoff, Handoff::Active)];
-        {
-            frames.frame()?;
-            frames.assert_music(&test_music_key(1));
-        } => [playback.finish(control, false)?];
-        { frames.frame()?; } => [frames.battle.is_none(), frames.background_music.is_none()];
-    }
-
     ending_without_resuming_retires_field_audio_and_routes_the_next_entry_cue(
-        (frames, control, playback) = field_effect_in_battle(Diagnostics::new(true))?
+        @owned (mut frames, mut control, playback) = field_effect_in_battle(Diagnostics::new(true))?
     ) {
-        { frames.frame()?; } => [frames.battle.is_some(), playback.finish(control, false)?];
-        { frames.frame()?; } => [
+        { frames.frame()?; } => [frames.battle.is_some()];
+        { playback.finish(&mut control, false)?; frames.frame()?; } => [
             frames.battle.is_none(), frames.music.is_none(), frames.sounds.is_empty(),
             frames.sound_bindings.iter().all(Option::is_none),
         ];
@@ -500,35 +469,24 @@ scenarios! {
         } => [frames.battle.is_some()];
     }
 
-    cancelling_pending_begin_preserves_or_retires_the_field_for_its_destination(
-        @owned diagnostics = Diagnostics::new(false);
-        resume in [true, false]
+    immediate_return_preserves_only_the_requested_field_music(
+        @owned mut field = voice_assets(Diagnostics::new(false), 64); resume in [true, false]
     ) {
         {
-            let mut field = voice_assets(diagnostics.clone(), 64);
             field.add_music(0, test_music(), Some(FIELD_REVERB));
             let (mut frames, mut control) = test_session(field);
             control.send(play(0))?;
-            control.send(AudioCommand::voice(7))?;
+            let voice = control.queue_voice(7)?;
             frames.frame()?;
             control.fill_queue();
-            let mut playback = control.begin_battle(assets_with(diagnostics), None)?;
-        } => [
-            matches!(playback.handoff, Handoff::Beginning { .. }),
-            playback.finish(&mut control, resume)? => resume,
-            control.in_field,
-        ];
-        {
+            let playback = control.begin_battle(assets(), None)?;
+            playback.finish(&mut control, resume)?;
             frames.frame()?;
-            if !resume {
-                assert!(playback.returning());
-                assert!(playback.retry(&mut control)?);
-                frames.frame()?;
-            }
+            control.acknowledge_frames(frames.frame);
             let music = resume.then(|| test_music_key(0));
         } => [
-            frames.battle.is_none(), control.in_field,
-            frames.track_keys() => [music.as_ref(); 2], frames.voice.is_some() => resume,
+            frames.battle.is_none(), control.in_field, frames.track_keys() => [music.as_ref(); 2],
+            frames.voice.is_none(), voice.load(Ordering::Acquire),
         ];
     }
 }
@@ -537,10 +495,9 @@ scenarios! {
 fn many_voice_completions_wait_for_each_consumed_frame() -> Result<()> {
     let (_source, control) = Arc::new(mixer()).session();
     let mut tokens = Vec::new();
-    let queue = &control.feedback.state.completions;
     for frame in 1..=96 {
         let token = Arc::new(AtomicBool::new(false));
-        complete(queue, frame, token.clone(), &control.diagnostics)?;
+        control.feedback.complete(frame, token.clone());
         tokens.push(token);
     }
     for consumed in [0, 48, 96] {
@@ -775,11 +732,11 @@ scenarios! {
             (Poll, &[stop(Action)], current, &[AfterSpeech]),
         ])?;
         frames.frame()?;
-        observe!(playback.busy_voices().contains(actor),
+        observe!(playback.voice_activity().announcements.contains(actor),
             frames.battle().voices[0].channel.playback => VoiceId(0));
         playback.speech(&mut frames, &[(Poll, &[stop(Announcement)], None, &[])])?;
         frames.frame()?;
-        observe!(!playback.busy_voices().contains(actor), frames.battle().voices.is_empty());
+        observe!(!playback.voice_activity().announcements.contains(actor), frames.battle().voices.is_empty());
         playback.speech(&mut frames, &[
             (Poll, &[cue(Announcement)], next, &[]),
             (Render(1), &[cue(Action)], next, &[Action]),
@@ -938,7 +895,7 @@ resonance_content::scenarios! {
             let timing = VoiceTiming::EnemyDefeat { final_enemy };
             let cue = voice_cue(actor, Announcement, Sound::Stream(1), None, timing);
             playback.centered(&[cue])?;
-            assert!(playback.busy_voices().contains(actor));
+            assert!(playback.voice_activity().announcements.contains(actor));
             let delay = ticks * u64::from(RATE) * UPDATE_RATE_DENOMINATOR / UPDATE_RATE_NUMERATOR;
             observe!(frames.peak(delay as usize)? => 0., frames.peak(2 * BLOCK_FRAMES)? > 0.);
         }
@@ -971,7 +928,16 @@ resonance_content::scenarios! {
                     playback.centered(second)?;
                 }
                 assert_eq!(playback.voices[0].priority, playing);
-                playback.consume(&mut frames, 1000)?;
+                let activity = playback.voice_activity();
+                assert!(activity.occupied.contains(actor));
+                assert_eq!(activity.announcements.contains(actor), playing >= Announcement);
+                frames.advance(1000)?;
+                playback.control.acknowledge_frames(frames.frame);
+                // After playback completes, queued speech alone reserves the channel.
+                let waiting = playback.voice_activity();
+                assert!(!waiting.announcements.contains(actor));
+                assert_eq!(waiting.occupied.contains(actor), kill_waits);
+                playback.centered(&[])?;
                 assert_eq!(
                     playback.voices.first().map(|voice| voice.priority),
                     kill_waits.then_some(Announcement),
@@ -1271,23 +1237,20 @@ fn battle_return_restores_the_suspended_reverb_parameters() -> Result<()> {
 #[ignore = "requires cooked battle music 85/95; no window or audio device"]
 fn music_replacement_and_same_track_calls_preserve_playback() -> Result<()> {
     let root = asset_root_or("cooked");
-    let library = resonance_content::library::Library::open(&root, &[])?;
+    let library = crate::test_support::Install::at(root)?.base;
     let song = |id| -> Result<music_resource::Key> {
         library.native_key::<resonance_content::music::Definition>(id)
     };
-    let mut snapshot = library.snapshot();
-    let catalogue =
-        resonance_content::battle_audio::document::Catalogue::capture(&mut snapshot, &|| false)?;
+    let mut snapshot = library.prepare(Diagnostics::new(true), &|| false);
+    let catalogue = resonance_content::battle_audio::document::Catalogue::capture(&mut snapshot)?;
     let battle_assets = Assets::capture_named(
         &catalogue,
-        &resonance_content::battle_audio::Selection {
+        &resonance_content::field_audio::Selection {
             music: [song(85)?, song(95)?].into(),
             ..Default::default()
         },
         &mut snapshot,
-        Diagnostics::new(true),
         &mut Cache::default(),
-        &|| false,
     )?;
     let position = |frames: &Frames| frames.track().player.position();
     let (mut frames, _control) = test_session(mixer());
@@ -1366,7 +1329,7 @@ fn battle_handoff_uses_existing_decoder_and_restores_field_settings() -> Result<
     assert_eq!(frames.sounds.len(), 3);
     assert!(!frames.sounds[2].battle_entry);
     assert_eq!(frames.sounds[2].controls.priority, None);
-    let mut playback = control.begin_battle(assets(), None)?;
+    let playback = control.begin_battle(assets(), None)?;
     frames.frame()?;
     assert_eq!(frames.levels, [91, 127, 127]);
     assert!(!frames.stereo);
@@ -1380,7 +1343,8 @@ fn battle_handoff_uses_existing_decoder_and_restores_field_settings() -> Result<
     assert_eq!(retained[0].volume, 44. / 127.);
     control.battle_entry()?;
     frames.frame()?;
-    observe!(frames.battle().effects.len() => 2, playback.finish(&mut control, true)?);
+    assert_eq!(frames.battle().effects.len(), 2);
+    playback.finish(&mut control, true)?;
     frames.frame()?;
     assert!(frames.battle.is_none());
     assert!(Arc::ptr_eq(&frames.assets, &field));
@@ -1428,14 +1392,13 @@ fn battle_return_replays_only_accepted_field_sound_bindings() -> Result<()> {
 
     // Preparing more media in this field must keep its earlier bindings.
     control.enter_field((*frames.assets).clone())?;
-    let mut playback = control.begin_battle(assets(), None)?;
+    let playback = control.begin_battle(assets(), None)?;
     playback.event_audio(vec![AudioCommand::StopSound(1)])?;
     assert_eq!(frames.pcm()?, [0.; 2]);
 
-    // A single queue slot must admit the whole return, including cue replay.
+    // The reserved return must include cue replay.
     control.fill_queue();
-    frames.message()?;
-    assert!(playback.finish(&mut control, true)?);
+    playback.finish(&mut control, true)?;
     frames.frame()?;
     let restored: Vec<_> = frames
         .sounds

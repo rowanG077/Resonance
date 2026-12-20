@@ -1,7 +1,7 @@
 use super::*;
 use crate::particle::{Particle, size_motion};
+use resonance_content::Required;
 use resonance_content::battle_effect::*;
-use resonance_content::requirements;
 use std::convert::identity;
 
 /// A muted sound takes no place in the order or duration of its timeline.
@@ -38,19 +38,26 @@ impl EffectDefinition {
             if muted(&event.operation, bound) {
                 continue;
             }
-            ensure!(event.at >= previous, "effect schedule is out of order");
+            (event.at >= previous).require("effect schedule is out of order")?;
             previous = event.at;
             match &event.operation {
                 EffectOperation::Unsupported { reason } => anyhow::bail!("{reason}"),
                 EffectOperation::Sound { .. } | EffectOperation::Shake { .. } => {}
                 EffectOperation::StageTint { duration, .. } => {
-                    ensure!(*duration > 0, "zero stage tint duration")
+                    (*duration > 0).require("zero stage tint duration")?
                 }
                 EffectOperation::Notice { text } => {
-                    ensure!(!text.is_empty(), "empty effect notice")
+                    (!text.is_empty()).require("empty effect notice")?
                 }
-                EffectOperation::SetMotion { spawn, motion } => {
-                    validate_motion(&spawned, *spawn, motion, models)?;
+                EffectOperation::SetMotion {
+                    previous_spawn,
+                    motion,
+                } => {
+                    let index = spawned
+                        .len()
+                        .checked_sub(*previous_spawn)
+                        .context("particle target precedes this program")?;
+                    validate_motion(&spawned, index, motion, models)?;
                 }
                 EffectOperation::Spawn {
                     particle,
@@ -101,70 +108,57 @@ impl Spawn<'_> {
         models: &mut impl FnMut(u8) -> Option<&'a crate::PreparedEffectModel>,
     ) -> Result<()> {
         let Self { definition, birth } = *self;
-        let data = &definition.data;
+        let data = definition.template();
         birth.validate()?;
-        ensure!(
-            has_size_motion(&data.state.geometry)
-                || !birth
-                    .size
-                    .iter()
-                    .any(|slot| matches!(slot, Some(Parameter::Sum(_)))),
-            "summed particle size requires size geometry"
-        );
-        ensure!(
-            birth.attachment_bone.is_none()
-                || (definition.model.is_none()
-                    && birth.origin_bone.is_none()
-                    && (data.owner_bone.is_some() != data.follow_bone.is_some())),
-            "bone override requires an existing particle attachment"
-        );
-        ensure!(
-            birth.origin_bone.is_none()
-                || (definition.model.is_none_or(|binding| {
-                    binding.animation.is_none()
-                        && !binding.program_animation
-                        && binding.attachment.is_none()
-                }) && birth.model_parent.is_none()
-                    && !data.follow_origin
-                    && !data.follow_orientation
-                    && (data.follow_bone.is_none()
-                        || (definition.model.is_some() && data.follow_bone == birth.origin_bone))
-                    && data.owner_bone.is_none()),
-            "bone birth requires a detached particle or a static model with matching bone follow"
-        );
-        ensure!(
-            definition
-                .model
-                .and_then(|binding| binding.attachment)
-                .map(|attachment| attachment.joint)
-                == birth.model_parent.map(|parent| parent.joint),
-            "model attachment has no matching parent binding"
-        );
+        (has_size_motion(&data.state.geometry)
+            || !birth
+                .size
+                .iter()
+                .any(|slot| matches!(slot, Some(Parameter::Sum(_)))))
+        .require("summed particle size requires size geometry")?;
+        (birth.attachment_bone.is_none()
+            || (definition.model.is_none()
+                && birth.origin_bone.is_none()
+                && (data.owner_bone.is_some() != data.follow_bone.is_some())))
+        .require("bone override requires an existing particle attachment")?;
+        (birth.origin_bone.is_none()
+            || (definition.model.is_none_or(|binding| {
+                binding.animation.is_none()
+                    && !binding.program_animation
+                    && binding.attachment.is_none()
+            }) && birth.model_parent.is_none()
+                && !data.follow_origin
+                && !data.follow_orientation
+                && (data.follow_bone.is_none()
+                    || (definition.model.is_some() && data.follow_bone == birth.origin_bone))
+                && data.owner_bone.is_none()))
+        .require(
+            "bone birth requires a detached particle or a static model with matching bone follow",
+        )?;
+        (definition
+            .model
+            .and_then(|binding| binding.attachment)
+            .map(|attachment| attachment.joint)
+            == birth.model_parent.map(|parent| parent.joint))
+        .require("model attachment has no matching parent binding")?;
         if let Some(parent) = birth.model_parent {
-            ensure!(
-                earlier
-                    .get(parent.spawn)
-                    .is_some_and(|spawn| spawn.definition.model.is_some()),
-                "model attachment requires an earlier model birth"
-            );
+            earlier
+                .len()
+                .checked_sub(parent.previous_spawn)
+                .and_then(|i| earlier.get(i))
+                .is_some_and(|spawn| spawn.definition.model.is_some())
+                .require("model attachment requires an earlier model birth")?;
         }
-        requirements!("effect group has no prepared binding" =>
-            birth.effect_group.is_none() || data.state.effect_group.is_some()
-        );
-        *draws = draws
-            .checked_add(birth.random_draws)
-            .context("too many particle random draws")?;
-        requirements! {
-            "unbound particle random draw" =>
-                birth.draw_references().all(|draw| draw >= 0 && draw < i64::from(*draws));
-            "invalid particle blend" => blend != Some(ParticleBlend::Subtractive);
-            "model appearance override is unsupported" =>
-                definition.model.is_none()
-                    || (blend.is_none()
-                        && palette.is_none()
-                        && birth.palette.is_none()
-                        && birth.alpha_palette.is_none());
-        }
+        (birth.effect_group.is_none() || data.state.effect_group.is_some())
+            .require("effect group has no prepared binding")?;
+        *draws = birth.next_draw(*draws)?;
+        (blend != Some(ParticleBlend::Subtractive)).require("invalid particle blend")?;
+        (definition.model.is_none()
+            || (blend.is_none()
+                && palette.is_none()
+                && birth.palette.is_none()
+                && birth.alpha_palette.is_none()))
+        .require("model appearance override is unsupported")?;
 
         validate_geometry(&data.state.geometry, birth)?;
         if let Some(animation) = birth.animation {
@@ -178,9 +172,8 @@ impl Spawn<'_> {
                 && animation.repeat
                 && binding.attachment.is_none()
                 && animation.rate == 0.;
-            requirements!("unbound program-owned model animation" =>
-                binding.program_animation || held_default
-            );
+            (binding.program_animation || held_default)
+                .require("unbound program-owned model animation")?;
         }
         if let Some(choice) = birth.model {
             let binding = definition
@@ -192,9 +185,8 @@ impl Spawn<'_> {
                     models(slot).with_context(|| format!("unprepared effect model {slot}"))?;
                 }
                 if let Some(animation) = birth.animation {
-                    requirements!("model animation selects a different model" =>
-                        animation.model == slot
-                    );
+                    (animation.model == slot)
+                        .require("model animation selects a different model")?;
                     models(slot)
                         .context("unprepared animated model")?
                         .validate_clip(animation.clip)?;
@@ -218,32 +210,32 @@ fn validate_geometry(geometry: &ParticleGeometry, birth: &ParticleBirth) -> Resu
     let ribbon = matches!(geometry, Ribbon { .. });
     let trail = matches!(geometry, BillboardTrail { .. });
     let sized = has_size_motion(geometry);
-    requirements! {
-        "vertex edits require a quad" =>
-            matches!(geometry, Quad { .. })
-            || birth.vertices.iter().chain(&birth.vertex_velocity).flatten().all(Option::is_none);
-        "depth modifier requires a ribbon" => !birth.ribbon_depth || ribbon;
-        "particle has no segmented displacement" =>
-            segmented || birth.segment_offset.iter().all(Option::is_none);
-        "particle has no size settings" =>
-            sized
-                || trail
-                || (ribbon && birth.size[2].is_none())
-                || birth.size.iter().all(Option::is_none);
-    }
+    (matches!(geometry, Quad { .. })
+        || birth
+            .vertices
+            .iter()
+            .chain(&birth.vertex_velocity)
+            .flatten()
+            .all(Option::is_none))
+    .require("vertex edits require a quad")?;
+    (!birth.ribbon_depth || ribbon).require("depth modifier requires a ribbon")?;
+    (segmented || birth.segment_offset.iter().all(Option::is_none))
+        .require("particle has no segmented displacement")?;
+    (sized
+        || trail
+        || (ribbon && birth.size[2].is_none())
+        || birth.size.iter().all(Option::is_none))
+    .require("particle has no size settings")?;
     // A billboard trail only integrates radius, encoded by the third velocity.
-    requirements! {
-        "particle has no size motion settings" =>
-            sized
-                || (birth.size_velocity[..2]
-                    .iter()
-                    .chain(&birth.size_acceleration)
-                    .all(Option::is_none)
-                    && (trail || birth.size_velocity[2].is_none()));
-        "particle has no segment angle" => segmented || birth.segment_angle_step.is_none();
-        "particle has no ribbon phase" => ribbon || birth.phase.is_none();
-    }
-    Ok(())
+    (sized
+        || (birth.size_velocity[..2]
+            .iter()
+            .chain(&birth.size_acceleration)
+            .all(Option::is_none)
+            && (trail || birth.size_velocity[2].is_none())))
+    .require("particle has no size motion settings")?;
+    (segmented || birth.segment_angle_step.is_none()).require("particle has no segment angle")?;
+    (ribbon || birth.phase.is_none()).require("particle has no ribbon phase")
 }
 
 fn validate_motion<'a>(
@@ -255,9 +247,8 @@ fn validate_motion<'a>(
     let source = earlier.get(spawn);
     if let Some(animation) = motion.animation {
         animation.validate()?;
-        requirements!("delayed animation requires the selected program-owned model" =>
-            source.and_then(Spawn::animated_slot) == Some(animation.model)
-        );
+        (source.and_then(Spawn::animated_slot) == Some(animation.model))
+            .require("delayed animation requires the selected program-owned model")?;
         models(animation.model)
             .context("unprepared animated model")?
             .validate_clip(animation.clip)?;
@@ -265,18 +256,16 @@ fn validate_motion<'a>(
     let definition = source
         .context("motion edit has no earlier birth")?
         .definition;
-    requirements!("particle motion does not integrate jerk" =>
-        motion.local_jerk.is_none() || definition.integrates_jerk()
-    );
+    (motion.local_jerk.is_none() || definition.integrates_jerk())
+        .require("particle motion does not integrate jerk")?;
     let sizes = [
         &motion.size,
         &motion.size_velocity,
         &motion.size_acceleration,
     ];
-    requirements!("size edit requires size geometry" =>
-        has_size_motion(&definition.data.state.geometry)
-            || sizes.into_iter().flatten().all(Option::is_none)
-    );
+    (has_size_motion(&definition.template().state.geometry)
+        || sizes.into_iter().flatten().all(Option::is_none))
+    .require("size edit requires size geometry")?;
     let components = [
         &motion.offset,
         &motion.velocity,
@@ -291,15 +280,18 @@ fn validate_motion<'a>(
         motion.angles_add,
         motion.angular_velocity_add,
     ];
-    requirements!("nonfinite particle motion edit" =>
-        components.into_iter().chain(sizes).flatten().flatten().all(|value| value.is_finite()),
-        vectors.into_iter().flatten().flatten().all(f32::is_finite),
-        motion.forward_motion.is_none_or(|forward| {
+    (components
+        .into_iter()
+        .chain(sizes)
+        .flatten()
+        .flatten()
+        .all(|value| value.is_finite())
+        && vectors.into_iter().flatten().flatten().all(f32::is_finite)
+        && motion.forward_motion.is_none_or(|forward| {
             forward.velocity.is_none_or(f32::is_finite)
                 && forward.acceleration.is_none_or(f32::is_finite)
-        })
-    );
-    Ok(())
+        }))
+    .require("nonfinite particle motion edit")
 }
 
 impl Active {
@@ -308,7 +300,6 @@ impl Active {
         &mut self,
         effects: &mut Effects,
         frame: &BattleFrame,
-        cues: &mut Vec<Cue>,
         initialize: Option<&EffectRequest>,
     ) -> Result<bool> {
         use EffectOperation::*;
@@ -332,16 +323,22 @@ impl Active {
             self.next += 1;
             match event.operation {
                 Unsupported { ref reason } => anyhow::bail!("{reason}"),
-                Notice { ref text } => cues.push(Cue::effect_notice(self.request.owner, text, 90)),
+                Notice { ref text } => {
+                    effects
+                        .cues
+                        .push(Cue::effect_notice(self.request.owner, text, 90))
+                }
                 Shake {
                     duration,
                     amplitude,
-                } => cues.push(Cue::Shake {
+                } => effects.cues.push(Cue::Shake {
                     duration,
                     amplitude,
                 }),
                 StageTint { color, duration } => {
-                    cues.push(Cue::StageTint(crate::StageTint { color, duration }));
+                    effects
+                        .cues
+                        .push(Cue::StageTint(crate::StageTint { color, duration }));
                 }
                 Sound { id, priority } => {
                     let EffectRequest {
@@ -351,11 +348,16 @@ impl Active {
                         ..
                     } = self.request;
                     if let Some(sound) = effects.banks[&appearance.resource].sound(id) {
-                        cues.push(Cue::sound(owner, sound, origin, priority));
+                        effects
+                            .cues
+                            .push(Cue::sound(owner, sound, origin, priority));
                     }
                 }
-                SetMotion { spawn, ref motion } => {
-                    if let Some(handle) = self.spawned[spawn]
+                SetMotion {
+                    previous_spawn,
+                    ref motion,
+                } => {
+                    if let Some(handle) = self.spawned[self.spawned.len() - previous_spawn]
                         && let Some(particle) = effects.particles.get_mut(&handle)
                     {
                         apply_motion(particle, motion)?;
@@ -415,7 +417,7 @@ impl Active {
             },
         };
         let bone_follow = definition
-            .data
+            .template()
             .follow_bone
             .map(|bone| bone_anchor(birth.attachment_bone.unwrap_or(bone)));
         let origin = if let Some(follow) = birth.origin_bone.map(bone_anchor).or(bone_follow) {
@@ -430,7 +432,6 @@ impl Active {
         };
         #[cfg(feature = "test-support")]
         let recorded = effects.recorded_births.take(self, particle, birth)?;
-        #[cfg(feature = "test-support")]
         let first_draw = self.samples.len();
         for _ in 0..birth.random_draws {
             self.samples.push(unit(&mut effects.random));
@@ -467,10 +468,11 @@ impl Active {
         particle.follow = bone_follow.or(self
             .request
             .follow
-            .filter(|_| definition.data.follow_origin));
+            .filter(|_| definition.template().follow_origin));
         let mut samples = BirthSamples {
             random: &mut effects.random,
             shared: &self.samples,
+            first_draw,
         };
         samples.apply(&mut particle, birth);
         let model = particle.model.is_some() || birth.model.is_some();
@@ -499,7 +501,7 @@ impl Active {
             particle.model = Some(selected);
         }
         if let Some(parent) = birth.model_parent {
-            let Some(handle) = self.spawned[parent.spawn] else {
+            let Some(handle) = self.spawned[self.spawned.len() - parent.previous_spawn] else {
                 return Ok(None);
             };
             particle.attach(effects, handle, parent.joint)?;
@@ -507,7 +509,7 @@ impl Active {
         let state = &mut particle.frame.state;
         crate::particle::apply_scale(state, self.request.scale)?;
         let tint = self.request.tint;
-        if tint.enabled && (definition.data.element_tint || birth.element_tint) {
+        if tint.enabled && (definition.template().element_tint || birth.element_tint) {
             state.palettes[0] = tint.palette;
             state.colors[1][..3].copy_from_slice(&tint.rgb.map(i16::from));
         }
@@ -580,11 +582,12 @@ fn unit(random: &mut crate::Random) -> f32 {
 struct BirthSamples<'a> {
     random: &'a mut crate::Random,
     shared: &'a [f32],
+    first_draw: usize,
 }
 impl BirthSamples<'_> {
     fn sample(&mut self, range: ValueRange) -> f32 {
         let value = match range.draw {
-            Some(index) => self.shared[index as usize],
+            Some(index) => self.shared[(self.first_draw as i64 + index) as usize],
             None if range.min == range.max => 0.,
             None => unit(self.random),
         };

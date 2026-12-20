@@ -1,9 +1,6 @@
 use super::*;
 use crate::Side::{Enemy, Party};
-use crate::{
-    conditions::{ConditionSet, Conditions},
-    tests::actor,
-};
+use crate::tests::prelude::*;
 
 #[test]
 fn casting_traits_respect_probability_boundaries_and_resumed_casts() {
@@ -20,8 +17,8 @@ fn casting_traits_respect_probability_boundaries_and_resumed_casts() {
     ] {
         let mut owner = actor(Party);
         owner.side = side;
-        owner.equipment.casting.quick = quick;
-        owner.equipment.casting.random = random;
+        owner.equipment.ex.set(Ex::QuickCast, quick);
+        owner.equipment.ex.set(Ex::RandomCast, random);
         let mut rolls = rolls.into_iter();
         let duration = initialize_random_clock(&owner, resumed, 30, || rolls.next().unwrap());
         assert_eq!(
@@ -30,8 +27,7 @@ fn casting_traits_respect_probability_boundaries_and_resumed_casts() {
             "{quick}/{random}/{side:?}/{resumed}"
         );
     }
-    let mut owner = actor(Party);
-    owner.equipment.casting.random = true;
+    let mut owner = actor(Party).with_ex([Ex::RandomCast]);
     let longest = initialize_random_clock(&owner, false, u32::MAX, || 5);
     assert_eq!(longest, u32::MAX);
     owner.equipment.luck = 999;
@@ -40,9 +36,7 @@ fn casting_traits_respect_probability_boundaries_and_resumed_casts() {
 
 #[test]
 fn lucky_casting_can_waive_the_final_tp_cost() {
-    let mut owner = actor(Party);
-    owner.equipment.casting.lucky_magic = true;
-    owner.equipment.tp_cost_reduction = true;
+    let mut owner = actor(Party).with_ex([Ex::LuckyMagic, Ex::TpCostReduction]);
     let rings = ConditionSet::of(&[Condition::TpHalf, Condition::TpThird]);
     owner.conditions = Conditions::equipped(rings);
     let ordinary = spell_quote(&owner, 13, true);

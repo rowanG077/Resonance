@@ -1,7 +1,7 @@
 //! Managed storage/type adapters for the existing authored compiler walk.
 use super::*;
-use symphonia_script::{
-    managed::{self, Instruction as M, PathStep, Selector},
+use crate::{
+    managed::{self, Instruction as M, PathStep},
     schema::{Field, Tag, Variant as Case},
     value::Value,
 };
@@ -15,9 +15,6 @@ pub(super) fn profile(graph: &Graph, root: TypeId, at: &Location) -> Checked<man
     Ok(managed::Module {
         graph: Arc::new(graph),
         result: root,
-        literals: vec![],
-        records: vec![],
-        paths: vec![],
     })
 }
 pub(super) fn external(graph: Option<&Graph>, import: &str) -> bool {
@@ -30,12 +27,6 @@ pub(super) fn external(graph: Option<&Graph>, import: &str) -> bool {
     })
 }
 impl Compiler<'_> {
-    pub(super) fn metadata_external(&self, import: &str) -> bool {
-        self.output
-            .managed
-            .as_ref()
-            .is_some_and(|m| external(Some(&m.graph), import))
-    }
     pub(super) fn named_id(&self, name: &str) -> TypeId {
         self.graph().exports()[name]
     }
@@ -158,9 +149,6 @@ impl Compiler<'_> {
     }
 }
 impl Body<'_, '_> {
-    fn managed(&mut self) -> &mut managed::Module {
-        self.compiler.output.managed.as_mut().unwrap()
-    }
     pub(super) fn graph(&self) -> &Graph {
         self.compiler.graph()
     }
@@ -174,14 +162,11 @@ impl Body<'_, '_> {
         ty: TypeId,
         at: &Location,
     ) -> Checked<Ty> {
-        let module = self.managed();
-        let value = module
-            .graph
+        let value = self
+            .graph()
             .normalize(ty, value)
             .map_err(|error| at.error(error))?;
-        let index = module.literals.len();
-        module.literals.push(Value::from(value));
-        self.emit(M::Literal(index as u32), at);
+        self.emit(M::Literal(Value::from(value)), at);
         Ok(Ty::Managed(ty))
     }
     pub(super) fn integer_literal(&mut self, value: i32, at: &Location) -> Checked {
@@ -324,7 +309,7 @@ impl Body<'_, '_> {
         id: TypeId,
         target: &Expr,
         at: &Location,
-        mut path: Option<&mut Vec<PathStep<Selector>>>,
+        mut path: Option<&mut Vec<PathStep>>,
     ) -> Checked<TypeId> {
         if self.graph().payload(id).is_some() {
             if let Some(path) = &mut path {
@@ -337,7 +322,7 @@ impl Body<'_, '_> {
             E::Field(_, name) => {
                 let child = self.member(id, name, at)?;
                 if let Some(path) = &mut path {
-                    path.push(PathStep::Member(Selector::Field(name.as_str().into())));
+                    path.push(PathStep::Field(Value::String(name.as_str().into())));
                 } else {
                     self.metadata_literal(
                         name.as_str().into(),
@@ -352,8 +337,8 @@ impl Body<'_, '_> {
                 self.typed(index, ty)?;
                 if let Some(path) = &mut path {
                     let slot = self.reserve(&Ty::Managed(ty), at)?;
-                    self.emit(Op::Write(Place::Local, slot), at);
-                    path.push(PathStep::Member(Selector::Index(slot)));
+                    self.emit(Op::Write(Place::Local, slot, 1), at);
+                    path.push(PathStep::Index(slot));
                 }
                 child
             }
@@ -381,9 +366,7 @@ impl Body<'_, '_> {
             for member in members.into_iter().rev() {
                 id = self.access(id, member, at, Some(&mut selectors))?;
             }
-            let paths = &mut self.managed().paths;
-            local.place = Place::Path(paths.len() as u32);
-            paths.push(selectors);
+            local.place = Place::Path(selectors.into());
             local.ty = Ty::Managed(id);
         }
         Ok(local)
@@ -411,9 +394,7 @@ impl Body<'_, '_> {
         }) {
             return at.reject(format!("missing field {:?}", field.name));
         }
-        let records = &mut self.managed().records;
-        let layout = records.len() as u32;
-        records.push(fields.iter().map(|(name, _)| name.clone()).collect());
+        let layout = fields.iter().map(|(name, _)| name.clone()).collect();
         self.emit(M::Record(layout), at);
         self.emit(M::Construct(id), at);
         Ok(Ty::Managed(id))

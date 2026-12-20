@@ -1,37 +1,45 @@
 use super::{Execution, Fault, NativeValue};
 use crate::{Width, authored::AssetReference};
-use std::{collections::BTreeMap, ops::Range};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AssetCell {
     pub offset: u16,
     pub width: Width,
-    pub asset: AssetReference,
+    pub asset: Arc<AssetReference>,
 }
 impl AssetCell {
-    fn end(&self) -> usize {
+    pub fn end(&self) -> usize {
         usize::from(self.offset) + self.width.bytes()
     }
 }
-/// Resource cells preserve exact original addresses and widths; their bytes are zero storage.
-#[derive(Clone)]
+type Bank = [u8; 65536];
+// A VM can first be created in a disposable prediction arena. No global
+// allocation may keep that arena alive after the prediction is dropped.
+static ZERO: Bank = [0; 65536];
+
+/// Resource cells preserve exact original addresses and widths. Their bytes read as zero.
+#[derive(Clone, Default)]
 pub struct Memory {
-    bytes: Box<[u8; 65536]>,
+    bytes: Option<Arc<Bank>>,
     assets: BTreeMap<usize, AssetCell>,
     // Missing resources read as ordinary zeros. Any write, even of zero to a
     // single byte, cancels restoration of the whole original cell.
     deferred: Vec<Range<usize>>,
 }
-impl Default for Memory {
-    fn default() -> Self {
-        Self {
-            bytes: Box::new([0; 65536]),
-            assets: BTreeMap::new(),
-            deferred: Vec::new(),
+impl Memory {
+    fn bytes(&self) -> &Bank {
+        self.bytes.as_deref().unwrap_or(&ZERO)
+    }
+
+    fn store(&mut self, range: Range<usize>, value: &[u8]) {
+        if &self.bytes()[range.clone()] != value {
+            let bank = self.bytes.get_or_insert_with(|| Arc::new(ZERO));
+            Arc::make_mut(bank)[range].copy_from_slice(value);
         }
     }
-}
-impl Memory {
+
     /// Retire importer-owned transient state at a nested scene boundary.
     pub fn reset_compiler_transient(&mut self) -> Execution {
         self.write(crate::COMPILER_TRANSIENT_BYTE, Width::S8, 0)
@@ -39,7 +47,9 @@ impl Memory {
 
     fn range(&self, offset: u16, width: Width) -> Execution<Range<usize>> {
         let range = usize::from(offset)..usize::from(offset) + width.bytes();
-        self.bytes.get(range.clone()).ok_or(Fault::Memory(offset))?;
+        self.bytes()
+            .get(range.clone())
+            .ok_or(Fault::Memory(offset))?;
         Ok(range)
     }
     fn whole_cells(&self, range: &Range<usize>) -> Execution {
@@ -75,13 +85,13 @@ impl Memory {
         self.whole_cells(&self.range(offset, width)?)
     }
     pub fn scalar_bytes(&self, range: Range<u16>) -> Execution<&[u8]> {
-        self.bytes
+        self.bytes()
             .get(usize::from(range.start)..usize::from(range.end))
             .ok_or(Fault::Memory(range.start))
     }
     pub fn asset_cells(&self, range: Range<u16>) -> Execution<impl Iterator<Item = &AssetCell>> {
         let range = usize::from(range.start)..usize::from(range.end);
-        self.bytes
+        self.bytes()
             .get(range.clone())
             .ok_or(Fault::Memory(range.start as u16))?;
         self.whole_cells(&range)?;
@@ -100,7 +110,7 @@ impl Memory {
                 .filter(|cell| cell.start >= bounds.start && cell.end <= bounds.end)
                 .cloned(),
         );
-        self.bytes[bounds].copy_from_slice(bytes);
+        self.store(bounds, bytes);
         self.assets
             .extend(cells.map(|cell| (usize::from(cell.offset), cell.clone())));
         Ok(())
@@ -115,7 +125,7 @@ impl Memory {
             }
             return Err(Fault::ResourceValue("resource cell width differs".into()));
         }
-        let bytes = &self.bytes[range];
+        let bytes = &self.bytes()[range];
         Ok(NativeValue::Scalar(match width {
             Width::S8 => i32::from(bytes[0] as i8),
             Width::S16 => i32::from(i16::from_be_bytes(bytes.try_into().unwrap())),
@@ -133,10 +143,10 @@ impl Memory {
         self.remove_cells(range.clone());
         match value {
             NativeValue::Scalar(value) => {
-                self.bytes[range].copy_from_slice(&value.to_be_bytes()[4 - width.bytes()..])
+                self.store(range, &value.to_be_bytes()[4 - width.bytes()..])
             }
             NativeValue::Asset(asset) => {
-                self.bytes[range].fill(0);
+                self.store(range, &ZERO[..width.bytes()]);
                 self.assets.insert(
                     usize::from(offset),
                     AssetCell {

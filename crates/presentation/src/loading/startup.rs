@@ -4,6 +4,7 @@ use super::{
     field::{self, Warm as Field},
     graphics,
 };
+use crate::prelude::*;
 use crate::{
     battle_view::startup::Warm as Battle,
     diagnostics::{fatal, policy},
@@ -11,23 +12,14 @@ use crate::{
     field_ui::resident::Warm as Ui,
     overworld::warm::{self as overworld, Warm as Terrain},
 };
-use resonance_content::{
-    diagnostics::Diagnostics,
-    font::UiTexture,
-    library::Snapshot,
-    session::{GameText, SessionData},
-    skit::SkitCatalog,
-};
+use resonance_content::{font::UiTexture, library::Snapshot, skit::SkitCatalog};
 type CommonInputs = (Arc<Common>, AudioCache);
 
-use resonance_content::{library::Library, preparation};
-use resonance_game::menu::script::Catalog;
+use resonance_content::preparation;
+use resonance_game::menu::Resources;
 
 pub(crate) struct Common {
-    pub files: Arc<Files>,
-    menu_scripts: Arc<Catalog>,
-    pub data: Arc<SessionData>,
-    pub text: Arc<GameText>,
+    pub menu: Resources,
     pub skits: Arc<SkitCatalog>,
     pub battle: Option<Arc<resonance_game::battle::encounter::Common>>,
     pub battle_ui: resonance_content::battle_ui::Art,
@@ -39,17 +31,6 @@ pub(crate) struct Common {
 }
 
 impl Common {
-    /// A mod can edit any imported library between entries. Only share the
-    /// compiled programs when this capture selected the same code and language.
-    pub(crate) fn menu_scripts(common: Option<&Self>, files: &Files) -> Result<Arc<Catalog>> {
-        if let Some(common) = common
-            && common.files.same_script_sources(files)
-        {
-            return Ok(common.menu_scripts.clone());
-        }
-        Ok(Arc::new(Catalog::prepare(files)?))
-    }
-
     #[cfg(test)]
     pub(crate) fn audio_owners(&self) -> Vec<std::sync::Weak<dyn std::any::Any + Send + Sync>> {
         self._sounds
@@ -68,50 +49,43 @@ impl Common {
         diagnostics: Diagnostics,
         cancelled: Cancelled<'_>,
     ) -> Result<(Arc<Self>, AudioCache)> {
-        let mut snapshot = library.snapshot();
-        let has_world = diagnostics
-            .preload("startup world", &cancelled, || {
-                resonance_content::overworld::document::present(&mut snapshot)
-            })?
+        let mut snapshot = library.prepare(diagnostics.clone(), cancelled);
+        let has_world = snapshot
+            .preload(
+                "startup world",
+                resonance_content::overworld::document::present,
+            )?
             .unwrap_or(false);
         let capture = snapshot.concurrent();
         std::thread::scope(|scope| -> Result<_> {
             // Each worker owns a view of the same capture. Join all of the
             // model workers before propagating their errors in priority order.
             macro_rules! preload {
-                ($name:literal, $enabled:expr, |$view:ident,$policy:ident| $job:expr) => {{
+                ($name:literal, $enabled:expr, $job:expr) => {{
                     let mut view = capture.view();
-                    let diagnostics = diagnostics.clone();
                     scope.spawn(move || {
                         profile_span!(concat!("startup ", $name, " capture"));
                         if !$enabled {
                             return Ok(None);
                         }
-                        let ($view, $policy) = (&mut view, &diagnostics);
-                        diagnostics.preload(concat!("startup ", $name), &cancelled, || $job)
+                        view.preload(concat!("startup ", $name), $job)
                     })
                 }};
             }
-            let world = preload!("world", has_world, |view, policy| {
-                crate::overworld::Inputs::capture(
-                    view,
-                    &mut AudioCache::default(),
-                    &cancelled,
-                    policy,
-                )
+            let world = preload!("world", has_world, |view| {
+                crate::overworld::Inputs::capture(view, &mut AudioCache::default(), None)
             });
             let mut snapshot = capture.view();
-            preparation::records(&mut snapshot, &cancelled)?;
-            preparation::catalogue_models(&mut snapshot, &diagnostics, &cancelled)?;
-            preparation::ui(&mut snapshot, &diagnostics, &cancelled)?;
-            let battle = preload!("battle", true, |view, policy| {
-                resonance_game::battle::encounter::Common::capture(view, policy, &cancelled)
-                    .map(Arc::new)
+            snapshot.check()?;
+            library.check_menu()?;
+            preparation::ui(&mut snapshot)?;
+            let battle = preload!("battle", true, |view| {
+                resonance_game::battle::encounter::Common::capture(view).map(Arc::new)
             });
-            let field = preload!("field", true, |view, policy| {
-                resonance_content::field::document::Common::capture(view, policy, &cancelled)
+            let field = preload!("field", true, |view| {
+                resonance_content::field::document::Common::capture(view)
             });
-            let ui = Self::capture_ui(capture.view(), &diagnostics, &cancelled);
+            let ui = Self::capture_ui(capture.view());
             let battle = joined(battle, "startup battle");
             let field = joined(field, "startup field");
             let (battle, field) = (battle?, field?);
@@ -120,11 +94,7 @@ impl Common {
             // battle rules/models. A failed preload stays a cold encounter.
             let battle_ui = match &battle {
                 Some(battle) => battle.ui.clone(),
-                None => resonance_content::battle_ui::document::capture(
-                    &mut snapshot,
-                    &diagnostics,
-                    &cancelled,
-                )?,
+                None => resonance_content::battle_ui::document::capture(&mut snapshot)?,
             };
             profile_span!(startup_profile = "startup audio warm");
             let mut audio = AudioCache::default();
@@ -134,9 +104,8 @@ impl Common {
                     selected.sounds.iter().chain(&selected.streams),
                     battle,
                     &mut snapshot,
-                    &cancelled,
                 )?;
-                (sounds, audio.warm_music(battle, &mut snapshot, &cancelled)?)
+                (sounds, audio.warm_music(battle, &mut snapshot)?)
             } else {
                 Default::default()
             };
@@ -150,48 +119,24 @@ impl Common {
                     .catalogue::<resonance_content::menu_screen::Screen>()?
                     .is_empty()
             {
-                preparation::scripts(&mut snapshot, &cancelled)?;
+                preparation::scripts(&mut snapshot)?;
             }
-            anyhow::ensure!(!cancelled(), "startup preparation cancelled");
+            (!cancelled()).require("startup preparation cancelled")?;
             drop(snapshot);
-            let files = Arc::new(Files::from_snapshot(
-                capture.finish()?,
-                cancelled,
-                diagnostics.clone(),
-            )?);
-            let menu_scripts = Arc::new(Catalog::prepare(&files)?);
+            let menu = Resources::prepare(Files::from_snapshot(capture.finish()?)?)?;
             let world = match world {
                 Some(inputs) => diagnostics.preload("startup world", &cancelled, || {
-                    inputs.prepare(
-                        files.clone(),
-                        skits.clone(),
-                        menu_scripts.clone(),
-                        &cancelled,
-                    )
+                    inputs.prepare(menu.clone(), skits.clone(), &cancelled)
                 })?,
                 None => None,
             };
-            // Share the assembled session resources with fields too.
-            let (data, text) = match &world {
-                Some(world) => {
-                    let resources = &world.world.resources;
-                    let data = resources
-                        .session_data
-                        .clone()
-                        .context("startup world data missing")?;
-                    (data, resources.text.clone())
-                }
-                None => {
-                    let data = Arc::new(SessionData::load(&files)?);
-                    let text = Arc::new(data.game_text(files.diagnostics())?);
-                    (data, text)
-                }
-            };
+            if world.is_none() {
+                menu.session
+                    .namespace
+                    .validate_message_names(menu.files.diagnostics())?;
+            }
             let common = Self {
-                files,
-                menu_scripts,
-                data,
-                text,
+                menu,
                 skits,
                 battle,
                 battle_ui,
@@ -205,30 +150,19 @@ impl Common {
             Ok((Arc::new(common), audio))
         })
     }
-    fn capture_ui(
-        mut snapshot: Snapshot,
-        diagnostics: &Diagnostics,
-        cancelled: &(impl Fn() -> bool + Sync),
-    ) -> Result<(Arc<SkitCatalog>, Vec<UiTexture>)> {
+    fn capture_ui(mut snapshot: Snapshot) -> Result<(Arc<SkitCatalog>, Vec<UiTexture>)> {
         profile_span!("startup skit and cutin capture");
-        let skits = Arc::new(resonance_content::skit::document::capture(
-            &mut snapshot,
-            cancelled,
-        )?);
-        let cutins = capture_cutins(&mut snapshot, diagnostics, cancelled)?;
+        let skits = Arc::new(resonance_content::skit::document::capture(&mut snapshot)?);
+        let cutins = capture_cutins(&mut snapshot)?;
         Ok((skits, cutins))
     }
 }
 
 // Warmup failures follow the same policy as optional encounter artwork. Keep
 // cancellation outside recovery so it cannot publish a partially warmed set.
-fn capture_cutins(
-    snapshot: &mut Snapshot,
-    diagnostics: &Diagnostics,
-    cancelled: &impl Fn() -> bool,
-) -> Result<Vec<UiTexture>> {
+fn capture_cutins(snapshot: &mut Snapshot) -> Result<Vec<UiTexture>> {
     use resonance_content::battle_scene::document::Definition;
-    let Some(scenes) = diagnostics.preload("common battle cut-ins", cancelled, || {
+    let Some(scenes) = snapshot.preload("common battle cut-ins", |snapshot| {
         snapshot.catalogue::<Definition>().cloned()
     })?
     else {
@@ -239,12 +173,11 @@ fn capture_cutins(
         let Some(cutin) = &scene.cutin else {
             continue;
         };
-        let images = diagnostics.preload(
+        let images = snapshot.preload(
             &format!("common battle cut-in {key}"),
-            cancelled,
-            || -> Result<_> {
+            |snapshot| -> Result<_> {
                 snapshot.read(&key.entry_path(), preparation::JSON_LIMIT)?;
-                anyhow::ensure!(!cutin.images.is_empty(), "empty scene cut-in");
+                (!cutin.images.is_empty()).require("empty scene cut-in")?;
                 let mut images = cutin.images.clone();
                 for image in &mut images {
                     [image.width, image.height] = resonance_formats::texture::dimensions(
@@ -263,11 +196,12 @@ fn capture_cutins(
 }
 
 #[derive(Resource)]
-enum Startup {
+pub(crate) struct Startup(Stage);
+
+enum Stage {
     Opening(Task<Opening>),
     Cpu(Task<CommonInputs>),
     Gpu(Box<GpuStartup>),
-    Ready,
     Failed,
 }
 
@@ -277,22 +211,6 @@ struct GpuStartup {
     field: Option<Field>,
     battle: Option<Battle>,
     worlds: Option<Terrain>,
-}
-
-impl Startup {
-    fn ready(&self) -> bool {
-        matches!(self, Self::Ready)
-    }
-}
-
-#[derive(bevy::ecs::system::SystemParam)]
-pub(crate) struct Status<'w> {
-    startup: Option<Res<'w, Startup>>,
-}
-impl Status<'_> {
-    pub(crate) fn ready(&self) -> bool {
-        self.startup.as_ref().is_none_or(|state| state.ready())
-    }
 }
 
 /// The desktop can render before the content library exists. Captures and
@@ -327,7 +245,7 @@ pub(crate) fn begin(
         );
         let library = Library::open_paths_with_languages(&assets, &options.mods, &text, &audio)
             .with_context(|| format!("opening content library {}", assets.display()))?;
-        anyhow::ensure!(!cancelled(), "startup cancelled");
+        (!cancelled()).require("startup cancelled")?;
         let common = {
             let library = library.clone();
             let diagnostics = diagnostics.clone();
@@ -352,16 +270,16 @@ pub(crate) fn begin(
         })
     };
     let startup = if interactive {
-        Startup::Opening(Task::spawn("opening game assets", open)?)
+        Stage::Opening(Task::spawn("opening game assets", open)?)
     } else {
         open(&|| false)?.publish(app.world_mut())?
     };
-    app.insert_resource(startup);
+    app.insert_resource(Startup(startup));
     Ok(())
 }
 
 impl Opening {
-    fn publish(self, world: &mut World) -> Result<Startup> {
+    fn publish(self, world: &mut World) -> Result<Stage> {
         let mut preferences = world.resource_mut::<crate::config::Preferences>();
         crate::language::restore_choices(&mut preferences.settings, &self.library);
         preferences.use_library_defaults(&self.library)?;
@@ -389,22 +307,21 @@ impl Opening {
         world.insert_resource(self.movie);
         world.insert_resource(boot);
         world.insert_resource(title.scene);
-        Ok(Startup::Cpu(self.common))
+        Ok(Stage::Cpu(self.common))
     }
 }
 
 pub(crate) fn receive(world: &mut World) {
-    let Startup::Opening(task) = world.resource::<Startup>() else {
+    let Some(Startup(Stage::Opening(task))) = world.get_resource::<Startup>() else {
         return;
     };
     let Some(opening) = task.result() else { return };
-    match opening.and_then(|data| data.publish(world)) {
-        Ok(startup) => world.insert_resource(startup),
-        Err(error) => {
-            world.insert_resource(Startup::Failed);
+    world.resource_mut::<Startup>().0 = opening
+        .and_then(|data| data.publish(world))
+        .unwrap_or_else(|error| {
             fatal(world, "opening game assets", error);
-        }
-    }
+            Stage::Failed
+        });
 }
 
 pub(crate) fn install(app: &mut App) {
@@ -413,18 +330,18 @@ pub(crate) fn install(app: &mut App) {
     app.add_systems(
         Update,
         update
-            .before(crate::new_game::enter)
+            .before(crate::new_game::transition)
             .before(crate::timing::prepare),
     );
 }
 
 pub(crate) fn ready(world: &World) -> bool {
-    world.get_resource::<Startup>().is_none_or(Startup::ready)
+    !world.contains_resource::<Startup>()
 }
 
 #[cfg(all(test, feature = "preparation-trace"))]
 pub(crate) fn pipelines_building(world: &World) -> bool {
-    matches!(world.get_resource::<Startup>(), Some(Startup::Gpu(gpu)) if gpu.battle.as_ref().is_some_and(|battle| battle.pipelines_building()))
+    matches!(world.get_resource::<Startup>(), Some(Startup(Stage::Gpu(gpu))) if gpu.battle.as_ref().is_some_and(|battle| battle.pipelines_building()))
 }
 
 const BATTLE: &str = "startup battle graphics";
@@ -504,34 +421,33 @@ impl GpuStartup {
     }
 }
 
-impl Startup {
-    fn advance(self, world: &mut World) -> Result<Self> {
-        match self {
-            Self::Cpu(task) => match task.result() {
-                None => Ok(Self::Cpu(task)),
-                Some(result) => Ok(Self::Gpu(Box::new(GpuStartup::begin(world, result?)?))),
-            },
-            Self::Gpu(mut gpu) => {
-                if !gpu.poll(world)? {
-                    return Ok(Self::Gpu(gpu));
-                }
-                info!(
-                    "Common UI, field effects, world and GPU residency ready; gameplay admission released"
-                );
-                Ok(Self::Ready)
-            }
-            state => Ok(state),
-        }
-    }
-}
-
 fn update(world: &mut World) {
-    let current = world.remove_resource::<Startup>().unwrap();
-    let next = current.advance(world).unwrap_or_else(|error| {
-        fatal(world, "startup residency", error);
-        Startup::Failed
-    });
-    world.insert_resource(next);
+    // Removing the gate is the only signal that gameplay can start, including
+    // for headless apps which never needed the interactive startup sequence.
+    let result =
+        world.try_resource_scope(|world, mut startup: Mut<Startup>| match &mut startup.0 {
+            Stage::Cpu(task) => {
+                if let Some(inputs) = task.result() {
+                    startup.0 = Stage::Gpu(Box::new(GpuStartup::begin(world, inputs?)?));
+                }
+                Ok(false)
+            }
+            Stage::Gpu(gpu) => gpu.poll(world),
+            Stage::Opening(_) | Stage::Failed => Ok(false),
+        });
+    match result {
+        Some(Ok(true)) => {
+            world.remove_resource::<Startup>();
+            info!(
+                "Common UI, field effects, world and GPU residency ready; gameplay admission released"
+            );
+        }
+        Some(Err(error)) => {
+            world.resource_mut::<Startup>().0 = Stage::Failed;
+            fatal(world, "startup residency", error);
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -541,46 +457,37 @@ pub(crate) fn check_audio_reuse(world: &World) -> Result<()> {
         .common
         .get()
         .context("startup common inputs missing")?;
-    anyhow::ensure!(
-        common
+    (common
+        ._sounds
+        .iter()
+        .any(|source| matches!(source, PreparedSound::Score(_)))
+        && common
             ._sounds
             .iter()
-            .any(|source| matches!(source, PreparedSound::Score(_)))
-            && common
-                ._sounds
-                .iter()
-                .any(|source| matches!(source, PreparedSound::Stream(_))),
-        "startup player audio is empty"
-    );
+            .any(|source| matches!(source, PreparedSound::Stream(_))))
+    .require("startup player audio is empty")?;
     let (models, programs, validations) = common
         .battle
         .as_ref()
         .context("startup battle inputs missing")?
         .factory_reuse();
-    anyhow::ensure!(
-        models > 0 && programs > 0 && validations > 0,
-        "battle did not reuse prepared common model/program validation"
-    );
+    (models > 0 && programs > 0 && validations > 0)
+        .require("battle did not reuse prepared common model/program validation")?;
     let cache = resident.cache.lock().unwrap();
-    anyhow::ensure!(
-        cache.audio.effect_cache_hits() > 0 && cache.audio.voice_cache_hits() > 0,
-        "battle did not reuse startup audio"
-    );
-    Ok(())
+    (cache.audio.effect_cache_hits() > 0 && cache.audio.voice_cache_hits() > 0)
+        .require("battle did not reuse startup audio")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::prelude::*;
     use crate::{
         FieldAssets, RenderReady,
         materials::TitleOutput,
-        test_support::{Overlay, TestApp, installed_assets},
+        test_support::{Overlay, installed_assets},
         timing::Ready,
     };
-    use resonance_content::diagnostics::Diagnostics;
-    use resonance_content::observe;
-    use serde_json::json;
 
     #[test]
     fn interactive_title_can_start_while_gameplay_loads() -> Result<()> {
@@ -608,22 +515,23 @@ mod tests {
         });
         let coverage = |app: &App| app.asset(&output).brightness.z;
         for state in [
-            Startup::Cpu(Task::spawn("startup hold test", |_| {
+            Stage::Cpu(Task::spawn("startup hold test", |_| {
                 anyhow::bail!("unused result")
             })?),
-            Startup::Gpu(Box::default()),
-            Startup::Failed,
-            Startup::Ready,
+            Stage::Gpu(Box::default()),
+            Stage::Failed,
         ] {
-            let ready = state.ready();
-            app.insert_resource(state);
+            app.insert_resource(Startup(state));
             app.update();
-            observe!(app.read_resource::<Ready>().0 => ready, coverage(&app) => f32::from(!ready));
+            observe!(!app.read_resource::<Ready>().0, coverage(&app) => 1.);
         }
+        app.world_mut().remove_resource::<Startup>();
+        app.update();
+        observe!(app.read_resource::<Ready>().0, coverage(&app) => 0.);
         // A live title can appear as soon as its own assets are ready.
         // Confirming New Game still covers it until gameplay can take over.
         app.init_resource::<crate::display::InteractiveDisplay>();
-        app.insert_resource(Startup::Gpu(Box::default()));
+        app.insert_resource(Startup(Stage::Gpu(Box::default())));
         app.edit_resource::<Ready>().0 = false;
         app.edit_resource::<FieldAssets>().ready = false;
 
@@ -633,7 +541,7 @@ mod tests {
         app.update();
         assert!(app.read_resource::<Ready>().0);
         assert!(coverage(&app) == 0.);
-        app.insert_resource(crate::new_game::Request(None));
+        app.insert_resource(crate::new_game::Request::Start(None));
         app.update();
         assert!(coverage(&app) != 0.);
         Ok(())
@@ -707,9 +615,9 @@ mod tests {
     fn battle_audio_preloads_preserve_the_diagnostic_policy() -> Result<()> {
         use resonance_game::battle::encounter::Common as BattleCommon;
         let root = installed_assets()?;
-        let library = Library::open(&root, &[])?;
+        let library = crate::test_support::installed_library()?;
         let common =
-            BattleCommon::capture(&mut library.snapshot(), &Diagnostics::new(true), &|| false)?;
+            BattleCommon::capture(&mut library.prepare(Diagnostics::new(true), &|| false))?;
         let selected = common.audio_selection()?;
         let (entry, recipe) = selected
             .sounds
@@ -746,12 +654,12 @@ mod tests {
         let library = overlay.open(&root)?;
         for paranoid in [false, true] {
             let diagnostics = Diagnostics::new(paranoid);
-            let mut snapshot = library.snapshot();
-            let common = BattleCommon::capture(&mut snapshot, &diagnostics, &|| false)?;
+            let mut snapshot = library.prepare(diagnostics.clone(), &|| false);
+            let common = BattleCommon::capture(&mut snapshot)?;
             let mut audio = crate::field_audio::Cache::default();
             let selected = common.audio_selection()?;
             for keys in [&selected.sounds, &selected.streams] {
-                let warmed = audio.warm_sounds(keys, &common, &mut snapshot, &|| false);
+                let warmed = audio.warm_sounds(keys, &common, &mut snapshot);
                 assert_eq!(warmed.is_err(), paranoid);
             }
             for scope in ["common battle sound ", "common battle speech "] {
@@ -790,8 +698,8 @@ mod tests {
         )?;
         let library = root.library()?;
         let diagnostics = Diagnostics::default();
-        let mut snapshot = library.snapshot();
-        let cutins = capture_cutins(&mut snapshot, &diagnostics, &|| false)?;
+        let mut snapshot = library.prepare(diagnostics.clone(), &|| false);
+        let cutins = capture_cutins(&mut snapshot)?;
         observe!(
             snapshot.contains_key("battle/scenes/healthy/scene.jsonc"),
             !snapshot.contains_key("battle/scenes/unrelated/scene.jsonc"),
@@ -799,7 +707,7 @@ mod tests {
             cutins.len() => 1,
             (&*cutins[0].path,cutins[0].width,cutins[0].height) => ("healthy.ktx2",1,1),
             diagnostics.entries().len() => 2,
-            capture_cutins(&mut library.snapshot(), &Diagnostics::new(true), &|| false).is_err(),
+            capture_cutins(&mut library.prepare(Diagnostics::new(true), &|| false)).is_err(),
         );
         Ok(())
     }

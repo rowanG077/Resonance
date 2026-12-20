@@ -1,12 +1,13 @@
 //! Indignation Judgment and Tetraspell share five contacts and retain their own artwork.
 use super::*;
+use resonance_content::Required;
 
 pub(super) fn read(image: &PeImage, voice: &Voice<'_>) -> Result<SpellRecipe> {
     let descriptor = image.word(0x8e9b08 + 298 * 4)?;
-    requirements!("Tetraspell native handler changed" =>
-        image.word(descriptor)? == 0x41a310, image.word(descriptor + 4)? == 0x4280b0,
-        image.word(descriptor + 8)? == 0x41a880
-    );
+    (image.word(descriptor)? == 0x41a310
+        && image.word(descriptor + 4)? == 0x4280b0
+        && image.word(descriptor + 8)? == 0x41a880)
+        .require("Tetraspell native handler changed")?;
     image.verify(
         "Tetraspell callback",
         &[

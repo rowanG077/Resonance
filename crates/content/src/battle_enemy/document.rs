@@ -1,15 +1,12 @@
 //! Named enemies reference the same action documents as party members.
 use super::*;
-use crate::{diagnostics::Diagnostics, library::Snapshot};
-use anyhow::{Context, Result, ensure};
-use std::collections::BTreeMap;
+use crate::battle_effect::SourceBank;
+use crate::prelude::*;
 pub const MAPPINGS: &str = "bindings/enemies.jsonc";
 pub type Key = crate::resources::Key<Entry>;
 pub type EffectsKey = crate::resources::Key<crate::battle_effect::document::Definition>;
 impl crate::resources::Resource for crate::battle_effect::document::Definition {
-    const FAMILY: &'static str = "native_enemy_effects";
-    const ROOT: &'static str = "battle/enemies";
-    const ENTRY: &'static str = "effects.jsonc";
+    resource_paths!("native_enemy_effects", "battle/enemies", "effects.jsonc");
 }
 #[symphonia_script::asset(strict)]
 pub struct Effect {
@@ -17,9 +14,7 @@ pub struct Effect {
     pub program: u16,
 }
 impl crate::resources::Resource for Entry {
-    const FAMILY: &'static str = "enemy";
-    const ROOT: &'static str = "battle/enemies";
-    const ENTRY: &'static str = "enemy.jsonc";
+    resource_paths!("enemy", "battle/enemies");
     fn validate(&self) -> Result<()> {
         self.rules.body_collider.validate()
     }
@@ -85,40 +80,64 @@ pub struct Entry {
     pub effects: Option<EffectsKey>,
 }
 pub use super::rules::Rules;
+/// Periodic releases need artwork, but only executable rows install model clips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionUse {
+    Performed,
+    Periodic,
+}
+
+pub type Actions = BTreeMap<crate::action::Key, ActionUse>;
+
 #[derive(Debug)]
 pub struct Captured {
     pub monster: crate::monster::Key,
     pub definition: Rules,
     pub artwork: Option<crate::battle_model::document::enemy::Captured>,
-    pub effects: Option<(EffectsKey, crate::battle_effect::SourceBank)>,
-    /// The encounter captures action media once across enemies and party members.
-    pub actions: crate::resources::Catalogue<crate::action::Definition>,
-    pub presentation_effects: BTreeMap<EffectsKey, crate::battle_effect::SourceBank>,
+    pub effects: Option<Arc<SourceBank>>,
+    pub actions: Actions,
 }
+/// Resources shared by every reserve in this encounter.
+#[derive(Default)]
+pub struct Dependencies {
+    pub actions: crate::action::Selection,
+    pub entrances: BTreeMap<EffectsKey, Arc<SourceBank>>,
+}
+
 pub fn capture(
     snapshot: &mut Snapshot,
     key: &Key,
-    diagnostics: &Diagnostics,
-    cancelled: &impl Fn() -> bool,
+    dependencies: &mut Dependencies,
 ) -> Result<Captured> {
-    ensure!(!cancelled(), "enemy preparation cancelled");
+    let selected = &mut dependencies.actions;
+    let entrances = &mut dependencies.entrances;
     let entry: Entry = snapshot.capture_resource(key)?;
     snapshot.resource(&entry.monster)?;
     let definition = entry.rules;
-    let mut keys = definition
-        .spells()
-        .map(|arte| Ok(snapshot.resource(arte)?.action.clone()))
-        .collect::<Result<Vec<_>>>()?;
-    keys.extend(
-        definition
-            .actions
-            .rows
-            .iter()
-            .filter_map(|row| row.execution.as_ref()?.action().cloned()),
-    );
-    let actions = snapshot.catalogue()?.select(keys)?;
-    for (key, _) in actions.iter() {
-        snapshot.read(&key.entry_path(), crate::preparation::JSON_LIMIT)?;
+    // Retain executable keys for this model. The encounter owns one action
+    // catalogue across all combatants, including periodic spell releases.
+    let library = snapshot.library().clone();
+    let mut spell_action = |key: &crate::arte::document::Key| {
+        snapshot.resource(key)?;
+        selected.include(&library, key, None).cloned()
+    };
+    let mut actions = Actions::new();
+    for row in &definition.actions.rows {
+        let action = match &row.execution {
+            Some(rules::Execution::Action(key)) => key.clone(),
+            Some(rules::Execution::Spell { spell }) => spell_action(spell)?,
+            None => continue,
+        };
+        actions.insert(action, ActionUse::Performed);
+    }
+    if let Some(periodic) = &definition.periodic_spell {
+        for spell in &periodic.choices {
+            let key = spell_action(spell)?;
+            actions.entry(key).or_insert(ActionUse::Periodic);
+        }
+    }
+    for key in actions.keys() {
+        selected.enemy(&library, key, snapshot.resource(key)?)?;
     }
     let artwork = if let Some(artwork) = entry.artwork {
         crate::battle_model::document::enemy::capture(
@@ -126,64 +145,51 @@ pub fn capture(
             &key.entry_path(),
             artwork,
             &definition.null_motions,
-            diagnostics,
-            cancelled,
         )?
     } else {
         None
     };
-    let effects = entry
-        .effects
-        .map(|key| -> Result<_> {
-            snapshot.resource(&key)?;
-            let bank = crate::battle_effect::document::capture(
-                snapshot,
-                &key.entry_path(),
-                diagnostics,
-                cancelled,
-            )?;
-            Ok((key, bank))
-        })
-        .transpose()?;
-    let mut presentation_effects = BTreeMap::new();
+    let mut bank = |key: &EffectsKey| -> Result<_> {
+        snapshot.resource(key)?;
+        crate::battle_effect::document::capture(snapshot, &key.entry_path()).map(Arc::new)
+    };
+    let effects = match &entry.effects {
+        Some(key) => Some(match entrances.get(key) {
+            Some(shared) => shared.clone(),
+            None => bank(key)?,
+        }),
+        None => None,
+    };
     if let Some(Opening::Entrance(entrance)) = definition
         .presentation
         .as_ref()
-        .and_then(|presentation| presentation.opening.as_ref())
+        .and_then(|p| p.opening.as_ref())
     {
         for (_, cue) in &entrance.cues {
-            if let EntranceCue::Effect(effect) = cue {
-                if !presentation_effects.contains_key(&effect.bank) {
-                    snapshot.resource(&effect.bank)?;
-                    let bank = match &effects {
-                        Some((key, bank)) if key == &effect.bank => bank.clone(),
-                        _ => crate::battle_effect::document::capture(
-                            snapshot,
-                            &effect.bank.entry_path(),
-                            diagnostics,
-                            cancelled,
-                        )?,
-                    };
-                    presentation_effects.insert(effect.bank.clone(), bank);
-                }
-                ensure!(
-                    presentation_effects[&effect.bank]
-                        .programs
-                        .get(usize::from(effect.program))
-                        .is_some(),
-                    "missing entrance effect program {}",
-                    effect.program
-                );
+            let EntranceCue::Effect(effect) = cue else {
+                continue;
+            };
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                entrances.entry(effect.bank.clone())
+            {
+                let shared = effects
+                    .as_ref()
+                    .filter(|_| entry.effects.as_ref() == Some(&effect.bank));
+                slot.insert(match shared {
+                    Some(shared) => shared.clone(),
+                    None => bank(&effect.bank)?,
+                });
             }
+            (usize::from(effect.program) < entrances[&effect.bank].programs.len())
+                .require_with(|| format!("missing entrance effect program {}", effect.program))?;
         }
     }
-    ensure!(!cancelled(), "enemy preparation cancelled");
+    snapshot.check()?;
     Ok(Captured {
         monster: entry.monster,
         definition,
         artwork,
         effects,
         actions,
-        presentation_effects,
     })
 }

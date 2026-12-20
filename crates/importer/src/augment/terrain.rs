@@ -1,11 +1,17 @@
 //! Add the sharper Sylvarant pages without touching Steam materials or UVs.
 use crate::prelude::*;
-use crate::{media, native_archive, parallel, world_texture};
-use resonance_formats::{ktx2, texture};
+use crate::{media, native_archive, world_texture};
+use resonance_formats::texture;
 
-pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) -> Result<usize> {
+pub(super) fn install(
+    source: &mut super::Disc,
+    assets: output::Inputs<'_>,
+    output: &Path,
+) -> Result<usize> {
     const BANK: &str = "world/sylvarant/terrain";
-    let mut members = media::read_bank(assets, BANK)?;
+    let members = assets
+        .members
+        .context("missing installed terrain bindings")?;
     let mut pages = BTreeSet::new();
     let tiles = read_rows(TILES, |&Tile(row, column, alternate, slots)| {
         let suffix = if alternate { "a" } else { "" };
@@ -14,17 +20,19 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) ->
         let cell = format!("column-{column:02}-row-{row:02}");
         let mut upgrades = Vec::new();
         for &(gc, steam) in slots {
-            let key = format!("{cell}-{prefix}part-0-slot-{steam}");
-            let entry = lookup!(members[&key] => "missing {BANK}#{key}")?;
-            requirements!("expected a distinct whole texture for {BANK}#{key}" =>
-                entry.source.as_str().ends_with(".ktx2"), entry.region().is_none(),
-                pages.insert(entry.source.clone())
-            );
+            let key = format!("{BANK}#{cell}-{prefix}part-0-slot-{steam}");
+            let entry = members
+                .media(&key)
+                .with_context(|| format!("missing {key}"))?;
+            (entry.source.as_str().ends_with(".ktx2")
+                && entry.region().is_none()
+                && pages.insert(entry.source.as_str()))
+            .require_with(|| format!("expected a distinct whole texture for {key}"))?;
             upgrades.push((gc, entry.source.as_str()));
         }
         Ok((tile, upgrades))
     })?;
-    parallel::for_each(&tiles, |_, (tile, upgrades)| {
+    parallel(tiles.iter(), tiles.len(), |(tile, upgrades)| {
         let model = native_archive::member(tile, 0, 5)?.context("missing terrain surface")?;
         let tpl = world_texture::model_palette(model)?;
         for &(gc, path) in upgrades {
@@ -32,30 +40,36 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) ->
         }
         Ok(())
     })?;
-    // Publish every slot that uses an enhanced page. A later mod can still
-    // replace any one of these slots without changing the others.
-    members.retain(|_, entry| pages.contains(&entry.source));
-    media::write(output, BANK, &members)?;
+    // Keep every alias of an enhanced page. A loose page already declares
+    // its own slot, so only the collection-backed names need explicit rows.
+    let prefix = format!("{BANK}#");
+    let rows = members
+        .bindings()
+        .filter(|(name, entry)| {
+            name.starts_with(&prefix)
+                && pages.contains(entry.source.as_str())
+                && members.supplier(name) != Some(entry.source.as_str())
+        })
+        .collect::<BTreeMap<_, _>>();
+    output.save(format!("{BANK}{}", media::SUFFIX), &rows)?;
     Ok(pages.len())
 }
 
 /// The disc has only the top level. Keep Steam's original mip chain below it.
 pub(super) fn upgrade_texture(
-    assets: &Path,
+    assets: output::Inputs<'_>,
     output: &Path,
     path: &str,
     tpl: &[u8],
     index: usize,
 ) -> Result<()> {
-    let top = world_texture::tpl_base_image(tpl, index)?;
-    native!(levels = texture::ktx2(&output::read(&assets.join(path))?)? =>
+    let top = world_texture::Texture::read(tpl, index)?.base()?;
+    native!(levels = texture::ktx2(&output::read(&assets.root.join(path))?)? =>
         top.width == 2 * levels[0].width && top.height == 2 * levels[0].height,
         "unexpected texture dimensions for {path}");
-    let pixels = map_rows(std::iter::once(&top).chain(&levels), |level| {
-        level.rgba.as_slice()
-    });
-    let bytes = ktx2::encode_levels(top.width, top.height, &pixels)?;
-    output.save_bytes(path, &bytes)
+    let mut levels = levels;
+    levels.insert(0, top);
+    output.save_bytes(path, &crate::texture::lossless(&levels)?)
 }
 
 // Row, column, alternate, and (TPL index, Steam texture slot) on the first

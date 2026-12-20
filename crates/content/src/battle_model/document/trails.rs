@@ -1,6 +1,5 @@
 //! Explicit ribbon bindings and a shared, editable material palette.
 use super::*;
-use std::sync::Arc;
 
 pub const MATERIALS: &str = "battle/trails.jsonc";
 
@@ -24,10 +23,9 @@ impl TrailDefinition {
         skeleton: &Skeleton,
         mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
     ) -> Result<Trail> {
-        ensure!(
-            (2..=3).contains(&self.joints.len()),
-            "trail requires two or three joints"
-        );
+        (2..=3)
+            .contains(&self.joints.len())
+            .require("trail requires two or three joints")?;
         let bones = self
             .joints
             .iter()
@@ -37,7 +35,7 @@ impl TrailDefinition {
             TrailStyle::Inline(material) => material,
             TrailStyle::Named(name) => {
                 let bytes = read(MATERIALS)?;
-                requirements!("trail materials exceed size limit" => bytes.len() <= JSON_LIMIT);
+                (bytes.len() <= JSON_LIMIT).require("trail materials exceed size limit")?;
                 let materials: BTreeMap<String, TrailMaterial> = serde_json::from_slice(&bytes)
                     .with_context(|| format!("decode {MATERIALS}"))?;
                 *materials
@@ -45,16 +43,18 @@ impl TrailDefinition {
                     .with_context(|| format!("unknown trail material {name}"))?
             }
         };
-        requirements!("invalid weapon trail color" =>
-            material.color.iter().all(|v| v.is_finite() && *v >= 0.)
-        );
+        material
+            .color
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.)
+            .require("invalid weapon trail color")?;
         Ok(Trail { bones, material })
     }
 }
 
 pub(super) fn prepare_trails(
     definitions: BTreeMap<u8, TrailDefinition>,
-    parts: &BTreeMap<u8, ModelPart>,
+    parts: &BTreeMap<u8, impl std::borrow::Borrow<ModelPart>>,
     diagnostics: &Diagnostics,
     mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
 ) -> Result<BTreeMap<u8, Trail>> {
@@ -64,7 +64,7 @@ pub(super) fn prepare_trails(
             let part = parts
                 .get(&slot)
                 .with_context(|| format!("trail refers to absent part {slot}"))?;
-            definition.prepare(&part.rig.skeleton, &mut read)
+            definition.prepare(&part.borrow().rig.skeleton, &mut read)
         })();
         if let Some(trail) = diagnostics.attempt("battle weapon trail", result)? {
             trails.insert(slot, trail);

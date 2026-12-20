@@ -1,13 +1,14 @@
 //! Session-owned party state. Rendering and event bytecode do not own inventory.
-use anyhow::{Context, ensure};
-use resonance_content::requirements;
+use crate::prelude::*;
 pub use resonance_content::session::MAX_EXPERIENCE;
 use resonance_content::{
     arte::MAX_USES,
     font::BitmapFont,
     input::ArteBinding,
-    menu_data::{CustomizeSettings, MenuData, Title},
+    menu_data::{CustomizeSettings, MenuData},
+    resources::Catalogue,
     session::{CharacterDefinition, NewGameDefaults},
+    titles::Entry as Title,
 };
 use resonance_content::{
     arte::document::Key as ArteKey, characters::Key as CharacterKey, cooking::Key as RecipeKey,
@@ -21,8 +22,7 @@ use resonance_content::{
         MAX_TECHNIQUE_BALANCE, SessionData,
     },
 };
-use std::collections::{BTreeMap, BTreeSet};
-use std::{borrow::Cow, sync::Arc};
+use std::borrow::Cow;
 mod assignments;
 #[cfg(test)]
 mod battle_flags_tests;
@@ -34,7 +34,7 @@ mod cooking;
 mod crafting;
 pub use crafting::CraftError;
 mod dolls;
-pub use dolls::DollProgress;
+pub use dolls::Doll;
 mod ex_skills;
 pub use bestiary::MonsterKnowledge;
 mod items;
@@ -62,7 +62,7 @@ fn fits(data: &SessionData, owner: &CharacterKey, slot: usize, key: &ItemKey) ->
     data.rules
         .items
         .get(key)
-        .is_some_and(|item| item.fits_slot(owner, slot))
+        .is_ok_and(|item| item.fits_slot(owner, slot))
 }
 
 fn valid_formation(formation: &[CharacterKey]) -> bool {
@@ -77,11 +77,69 @@ fn owns_title(rules: &MenuData, owner: &CharacterKey, key: &TitleKey) -> bool {
     rules
         .titles
         .get(key)
-        .is_some_and(|title| &title.character == owner)
+        .is_ok_and(|title| &title.character == owner)
 }
 
 fn player_name<'a>(name: &'a str, font: Option<&BitmapFont>) -> Cow<'a, str> {
     font.map_or_else(|| name.into(), |font| font.player_text(name))
+}
+
+/// Detach only the part of a checkpoint being edited. Changing one member
+/// copies the roster of handles and that member, leaving the other members,
+/// books and inventory shared. Saves contain the ordinary values.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct Shared<T>(Arc<T>);
+
+fn share<T>(value: T) -> Shared<T> {
+    Shared(Arc::new(value))
+}
+
+impl<T> std::ops::Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Clone> std::ops::DerefMut for Shared<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<T, V: From<[T; N]>, const N: usize> From<[T; N]> for Shared<V> {
+    fn from(values: [T; N]) -> Self {
+        share(V::from(values))
+    }
+}
+
+impl<T, V: FromIterator<T>> FromIterator<T> for Shared<V> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        share(V::from_iter(iter))
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Shared<T>
+where
+    &'a T: IntoIterator,
+{
+    type Item = <&'a T as IntoIterator>::Item;
+    type IntoIter = <&'a T as IntoIterator>::IntoIter;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.as_ref().into_iter()
+    }
+}
+
+impl<'a, T: Clone> IntoIterator for &'a mut Shared<T>
+where
+    &'a mut T: IntoIterator,
+{
+    type Item = <&'a mut T as IntoIterator>::Item;
+    type IntoIter = <&'a mut T as IntoIterator>::IntoIter;
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::make_mut(&mut self.0).into_iter()
+    }
 }
 
 // Keep the initial value next to each saved field, as in scene_state!. A field
@@ -129,9 +187,42 @@ macro_rules! party_record {
 use party_record;
 
 party_record! {
-    Member(data: &SessionData, key: &CharacterKey, base: &resonance_content::characters::Initial,
-           stats: [u16; 7],
-           costume: CostumeKey, unison: Option<ArteKey>) {
+    /// A permanent character and an equipped doll each keep one independent loadout.
+    #[derive(Default, PartialEq, Eq)]
+    Training(base: &resonance_content::characters::Initial, unison: Option<ArteKey>) {
+        pub techniques: BTreeSet<ArteKey> = base.techniques.iter().cloned().collect(),
+        pub unison_arte: Option<ArteKey> = unison,
+        pub arte_bindings: Vec<ArteBinding> = assignments::initial_bindings(&base.shortcuts()),
+        /// Negative favors technical arts; positive favors strike arts.
+        pub technique_balance: i8 = base.technique_balance => "recovery::number",
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pub technique_uses: BTreeMap<ArteKey, u16> => "recovery::counts" <= MAX_USES,
+        pub ex_skills: [Option<ExSkillKey>; 4] = base.gem_slots().map(|g| g.and_then(|g| g.skill.clone())),
+        pub ex_gems: [u8; 4] = base.gem_slots().map(|g| g.map_or(0, |g| g.level)),
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        pub compound_ex_skills: BTreeSet<ExSkillKey> = base.compound_ex_skills.iter().cloned().collect(),
+        /// Highlights for recently learned compound skills.
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        pub recent_compound_ex_skills: BTreeSet<ExSkillKey> = base.recent_compound_ex_skills.iter().cloned().collect(),
+    }
+}
+
+impl Training {
+    fn clamp_progress(&mut self) {
+        self.cap_amounts();
+        self.technique_balance = self
+            .technique_balance
+            .clamp(-MAX_TECHNIQUE_BALANCE, MAX_TECHNIQUE_BALANCE);
+    }
+}
+
+/// An independently editable member of a saved or live party.
+pub type Member = Shared<MemberData>;
+
+party_record! {
+    MemberData(data: &SessionData, key: &CharacterKey,
+               base: &resonance_content::characters::Initial, stats: [u16; 7],
+               costume: CostumeKey, unison: Option<ArteKey>) {
         pub character: CharacterKey = key.clone(),
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub name: Option<String>,
@@ -142,8 +233,6 @@ party_record! {
         /// Events may temporarily equip a title that has not been learned.
         pub title: TitleKey = base.title.clone(),
         pub titles: BTreeSet<TitleKey> = base.titles.clone(),
-        /// Negative favors technical arts; positive favors strike arts.
-        pub technique_balance: i8 = base.technique_balance => "recovery::number",
         pub affinity: i32 = base.affinity,
         pub level: u8 = base.level => "recovery::number",
         pub experience: u32 = base.experience => "recovery::number" <= MAX_EXPERIENCE,
@@ -156,30 +245,26 @@ party_record! {
         pub overlimit: u8 = base.overlimit => "recovery::number",
         pub equipment: [Option<ItemKey>; 6] = base.equipment(),
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub narikiri_doll: Option<ItemKey>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub doll_progress: Option<DollProgress>,
-        pub techniques: BTreeSet<ArteKey> = base.techniques.iter().cloned().collect(),
-        pub unison_arte: Option<ArteKey> = unison,
-        pub arte_bindings: Vec<ArteBinding> = assignments::initial_bindings(&base.shortcuts()),
+        pub doll: Option<Box<Doll>>,
+        pub training: Training = Training::initial(base, unison),
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         pub disabled_techniques: BTreeSet<ArteKey>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        pub technique_uses: BTreeMap<ArteKey, u16> => "recovery::counts" <= MAX_USES,
         /// Action, skill/magic policy, and starting position.
         pub strategy: [u8; 3],
         pub cooking: BTreeMap<RecipeKey, u8> = base.cooking.clone() => "recovery::counts",
-        pub ex_skills: [Option<ExSkillKey>; 4] = base.gem_slots().map(|g| g.and_then(|g| g.skill.clone())),
-        pub ex_gems: [u8; 4] = base.gem_slots().map(|g| g.map_or(0, |g| g.level)),
-        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-        pub compound_ex_skills: BTreeSet<ExSkillKey> = base.compound_ex_skills.iter().cloned().collect(),
-        /// Highlights for recently learned compound skills.
-        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-        pub recent_compound_ex_skills: BTreeSet<ExSkillKey> = base.recent_compound_ex_skills.iter().cloned().collect(),
     }
 }
 
 impl Member {
+    pub fn active_training(&self) -> &Training {
+        self.doll.as_ref().map_or(&self.training, |d| &d.training)
+    }
+
+    pub fn active_training_mut(&mut self) -> &mut Training {
+        let MemberData { doll, training, .. } = &mut **self;
+        doll.as_mut().map_or(training, |d| &mut d.training)
+    }
+
     pub fn saved_name<'a, 'f>(
         &'a self,
         font: impl Into<Option<&'f BitmapFont>>,
@@ -227,14 +312,14 @@ impl Member {
             .allowed_techniques
             .iter()
             .find(|id| initial.techniques.contains(id) && data.rules.can_assign_unison(key, id));
-        let member = Self::initial(
+        let member = share(MemberData::initial(
             data,
             key,
             initial,
             character.base_stats,
             costume.clone(),
             unison.cloned(),
-        );
+        ));
         member.validate_loadout(data)?;
         Ok(member)
     }
@@ -250,24 +335,19 @@ impl Member {
         self.validate_ex(&data.rules.ex_skills)?;
         for (slot, key) in self.equipment.iter().enumerate() {
             let Some(key) = key else { continue };
-            ensure!(
-                fits(data, &self.character, slot, key),
-                "invalid saved equipment {key} in slot {slot} for {}",
-                self.character
-            );
+            fits(data, &self.character, slot, key).require_with(|| {
+                format!(
+                    "invalid saved equipment {key} in slot {slot} for {}",
+                    self.character
+                )
+            })?;
         }
         for key in self.titles.iter().chain([&self.title]) {
-            ensure!(
-                owns_title(&data.rules, &self.character, key),
-                "invalid saved title {key} for {}",
-                self.character
-            );
+            owns_title(&data.rules, &self.character, key)
+                .require_with(|| format!("invalid saved title {key} for {}", self.character))?;
         }
         let costume = data.catalogue()?.get(&self.costume)?;
-        requirements!("costume belongs to another character" =>
-            costume.character == self.character
-        );
-        Ok(())
+        (costume.character == self.character).require("costume belongs to another character")
     }
 
     /// Use the same equipment and EX calculations for save admission and strict checks.
@@ -279,44 +359,40 @@ impl Member {
 
     fn validate_progress(&self, data: &SessionData) -> anyhow::Result<()> {
         let definition = self.definition(data)?;
-        for key in &self.techniques {
-            ensure!(
-                definition.allowed_techniques.contains(key),
-                "invalid saved arte {key} for {}",
-                self.character
-            );
+        let training = &self.training;
+        for key in &training.techniques {
+            definition
+                .allowed_techniques
+                .contains(key)
+                .require_with(|| format!("invalid saved arte {key} for {}", self.character))?;
         }
-        requirements!("saved Over Limit percentage exceeds 100" => self.overlimit <= MAX_OVERLIMIT);
+        (self.overlimit <= MAX_OVERLIMIT).require("saved Over Limit percentage exceeds 100")?;
         let mut strategy = self
             .strategy
             .iter()
             .zip(resonance_content::menu_data::STRATEGY_COUNTS);
-        ensure!(
-            (1..=data.max_level()).contains(&self.level)
+        ((1..=data.max_level()).contains(&self.level)
                 && strategy.all(|(&value, count)| usize::from(value) < count)
-                && (-MAX_TECHNIQUE_BALANCE..=MAX_TECHNIQUE_BALANCE).contains(&self.technique_balance)
-                && self.amounts_valid()
-                && self.disabled_techniques.iter().all(|id| self.can_bind_arte(data, id))
+                && (-MAX_TECHNIQUE_BALANCE..=MAX_TECHNIQUE_BALANCE).contains(&training.technique_balance)
+                && self.amounts_valid() && training.amounts_valid()
+                && self.disabled_techniques.iter().all(|id| training.can_bind_arte(data, id))
                 // A saved choice can outlive its member's opener or its placement.
-                && self.unison_arte.as_ref().is_none_or(|id| self.techniques.contains(id)),
-            "invalid saved party member"
-        );
-        Ok(())
+                && training.unison_arte.as_ref().is_none_or(|id| training.techniques.contains(id))).require("invalid saved party member")
     }
 
-    pub fn ordered_titles(&self, titles: &BTreeMap<TitleKey, Title>) -> Vec<&TitleKey> {
+    pub fn ordered_titles(&self, titles: &Catalogue<Title>) -> Vec<&TitleKey> {
         let mut owned: Vec<_> = self.titles.iter().collect();
-        owned.sort_by_key(|&key| (titles.get(key).map(|title| title.order), key));
+        owned.sort_by_key(|&key| (titles.get(key).ok().map(|title| title.order), key));
         owned
     }
 
-    pub fn costume_title(&self, titles: &BTreeMap<TitleKey, Title>) -> Option<TitleKey> {
+    pub fn costume_title(&self, titles: &Catalogue<Title>) -> Option<TitleKey> {
         self.ordered_titles(titles)
             .into_iter()
             .find(|key| {
                 titles
                     .get(*key)
-                    .is_some_and(|title| title.costume.as_ref() == Some(&self.costume))
+                    .is_ok_and(|title| title.costume.as_ref() == Some(&self.costume))
             })
             .cloned()
     }
@@ -386,21 +462,40 @@ impl From<SavedSettings> for Settings {
     }
 }
 
+fn item_counts<'de, D: serde::Deserializer<'de>>(
+    data: D,
+) -> std::result::Result<Shared<BTreeMap<ItemKey, u8>>, D::Error> {
+    recovery::counts(data).map(share)
+}
+
+/// Checkpoints, menu rollback and predicted frames share progress until an edit.
+pub type Party = Shared<PartyData>;
+
 party_record! {
-    Party(start: &NewGameDefaults, members: Vec<Member>, settings: Settings) {
+    PartyData(start: &NewGameDefaults, members: Vec<Member>, settings: Settings) {
+        /// Movement phase survives field transitions and resets on load.
+        #[serde(skip)]
+        pub(crate) field_steps: u16,
+        /// The ending temporarily enables event voices across several fields.
+        /// Config writes always use the player's original preference.
+        #[serde(skip)]
+        pub(crate) event_voiceover_override: Option<bool>,
+        /// Steam starts on movie 13, then replays alternate from movie zero.
+        #[serde(skip)]
+        pub(crate) use_second_opening: bool,
         /// Progress for unavailable content travels with the party, outside live gameplay.
         #[serde(default, skip_serializing_if = "recovery::Inactive::is_empty")]
-        pub(crate) inactive: Arc<recovery::Inactive>,
+        pub(crate) inactive: Shared<recovery::Inactive>,
         /// Saved Unison gauge; battle units are this value shifted left four.
         pub unison_gauge: u8 => "recovery::number" <= MAX_UNISON_GAUGE,
-        pub battles: BattleStatistics,
+        pub battles: Shared<BattleStatistics>,
         pub new_game_plus: new_game_plus::State,
         /// Completed playthroughs, queried by original field scripts.
         pub game_clears: u8 => "recovery::number",
         pub battle_rules: crate::battle::Rules,
-        pub figurines: BTreeSet<resonance_content::figurine::Key>,
+        pub figurines: Shared<BTreeSet<resonance_content::figurine::Key>>,
         pub figurine_reserved_flags: BTreeSet<u16>,
-        pub monsters: BTreeMap<resonance_content::monster::Key, MonsterKnowledge>,
+        pub monsters: Shared<BTreeMap<resonance_content::monster::Key, MonsterKnowledge>>,
         pub travel: Travel,
         pub cooking: Cooking = Cooking {
             known: start.recipes.clone(),
@@ -414,25 +509,15 @@ party_record! {
         pub strategy_presets: Option<[SavedStrategyPreset; 3]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub encounter_modifier: Option<EncounterModifier>,
-        /// Movement phase survives field transitions, but is not saved progression.
-        #[serde(skip)]
-        pub(crate) field_steps: u16,
-        /// The ending temporarily enables event voices across several fields.
-        /// Config writes always use the player's original preference.
-        #[serde(skip)]
-        pub(crate) event_voiceover_override: Option<bool>,
-        /// Steam starts on movie 13, then replays alternate from movie zero.
-        #[serde(skip)]
-        pub(crate) use_second_opening: bool,
-        pub viewed_skits: BTreeSet<resonance_content::skit::document::Key>,
-        pub members: Vec<Member> = members,
+        pub viewed_skits: Shared<BTreeSet<resonance_content::skit::document::Key>>,
+        pub members: Shared<Vec<Member>> = share(members),
         pub formation: Vec<CharacterKey> = start.formation.clone(),
         pub field_leader: Option<CharacterKey> = Some(start.leader.clone()),
         pub leader_locked: bool,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        pub stored_dolls: BTreeMap<ItemKey, DollProgress>,
-        pub items: BTreeMap<ItemKey, u8> = start.items.clone() => "recovery::counts",
-        pub found_items: BTreeSet<ItemKey> = start.items.keys().cloned().collect(),
+        pub stored_dolls: Shared<BTreeMap<ItemKey, Training>>,
+        pub items: Shared<BTreeMap<ItemKey, u8>> = share(start.items.clone()) => "item_counts",
+        pub found_items: Shared<BTreeSet<ItemKey>> = start.items.keys().cloned().collect(),
         pub recent_items: Vec<ItemKey>,
         pub gald: u32 = start.gald => "recovery::number" <= MAX_GALD,
         /// Grade is stored in hundredths; script purchases use whole Grade amounts.
@@ -445,6 +530,16 @@ party_record! {
     }
 }
 impl Party {
+    pub fn new(data: &SessionData, settings: Settings) -> anyhow::Result<Self> {
+        let start = &data.initial;
+        let members = start
+            .members
+            .iter()
+            .map(|key| Member::new(data, key))
+            .collect::<anyhow::Result<_>>()?;
+        Ok(share(PartyData::initial(start, members, settings)))
+    }
+
     pub fn event_voiceover(&self) -> bool {
         self.event_voiceover_override
             .unwrap_or(self.settings.preferences.event_voiceover)
@@ -462,12 +557,12 @@ impl Party {
             },
         ]
     }
+}
 
+impl PartyData {
     fn validate_battle_flags(flags: u16) -> anyhow::Result<()> {
-        requirements!("unsupported saved battle flags {flags:#06x}" =>
-            flags & !crate::battle::Rules::SUPPORTED_MODIFIERS == 0
-        );
-        Ok(())
+        (flags & !crate::battle::Rules::SUPPORTED_MODIFIERS == 0)
+            .require_with(|| format!("unsupported saved battle flags {flags:#06x}"))
     }
 
     /// Replace stored battle flags and return their previous value.
@@ -571,7 +666,7 @@ impl Party {
         self.validate_state(data)?;
         for member in &self.members {
             let [hp, tp] = member.checked_vitals(data)?;
-            requirements!("invalid saved party member" => member.hp <= hp, member.tp <= tp);
+            (member.hp <= hp && member.tp <= tp).require("invalid saved party member")?;
         }
         Ok(())
     }
@@ -581,35 +676,34 @@ impl Party {
     fn validate_state(&self, data: &SessionData) -> anyhow::Result<()> {
         let roster: BTreeMap<_, _> = self.members.iter().map(|m| (&m.character, m)).collect();
         let mut names = self.members.iter().filter_map(|m| m.name.as_deref());
-        requirements!("invalid saved character name" => names.all(Member::valid_name));
+        names
+            .all(Member::valid_name)
+            .require("invalid saved character name")?;
         self.settings.preferences.validate()?;
         self.battles.validate()?;
         self.travel.validate()?;
-        requirements!("invalid saved game clear count" => self.game_clears <= MAX_GAME_CLEARS);
+        (self.game_clears <= MAX_GAME_CLEARS).require("invalid saved game clear count")?;
         if !self.monsters.is_empty() {
             let catalogue = data.catalogue::<resonance_content::monster::Monster>()?;
             for (key, knowledge) in &self.monsters {
                 if let Ok(definition) = catalogue.get(key) {
-                    ensure!(
-                        usize::from(knowledge.variant) < definition.statistics.len(),
-                        "invalid saved monster variant for {key}"
-                    );
+                    (usize::from(knowledge.variant) < definition.statistics.len())
+                        .require_with(|| format!("invalid saved monster variant for {key}"))?;
                 }
             }
         }
         let cooking = &self.cooking;
-        requirements!("invalid saved cooking state" =>
-            roster.contains_key(&cooking.chef),
-            cooking
+        (roster.contains_key(&cooking.chef)
+            && cooking
                 .recipe
                 .as_ref()
-                .is_none_or(|key| cooking.known.contains(key)),
-            self
+                .is_none_or(|key| cooking.known.contains(key))
+            && self
                 .members
                 .iter()
                 .flat_map(|m| m.cooking.values())
-                .all(|&v| v <= MAX_COOKING_MASTERY)
-        );
+                .all(|&v| v <= MAX_COOKING_MASTERY))
+        .require("invalid saved cooking state")?;
         if let Some(presets) = &self.strategy_presets {
             for (index, preset) in presets.iter().enumerate() {
                 resonance_content::menu_data::StrategyPreset::validate_parts(
@@ -617,12 +711,16 @@ impl Party {
                     &preset.members,
                 )?;
                 for member in &self.members {
-                    ensure!(
-                        preset.members.contains_key(&member.character),
-                        "saved strategy preset {} lacks orders for {}",
-                        index + 1,
-                        member.character
-                    );
+                    preset
+                        .members
+                        .contains_key(&member.character)
+                        .require_with(|| {
+                            format!(
+                                "saved strategy preset {} lacks orders for {}",
+                                index + 1,
+                                member.character
+                            )
+                        })?;
                 }
             }
         }
@@ -631,41 +729,41 @@ impl Party {
             .field_leader
             .as_ref()
             .map_or(formation.is_empty(), |key| formation.contains(key));
-        requirements!("invalid saved party" =>
-            !roster.is_empty(), roster.len() == self.members.len(),
-            valid_formation(formation),
-            leader,
-            formation.iter().all(|key| roster.contains_key(key)),
-            self.settings.battle_controls.iter().all(|v| *v <= 2), self.amounts_valid()
-        );
+        (!roster.is_empty()
+            && roster.len() == self.members.len()
+            && valid_formation(formation)
+            && leader
+            && formation.iter().all(|key| roster.contains_key(key))
+            && self.settings.battle_controls.iter().all(|v| *v <= 2)
+            && self.amounts_valid())
+        .require("invalid saved party")?;
         if !self.figurines.is_empty() {
             let figures = data.catalogue::<resonance_content::figurine::Figurine>()?;
             for key in &self.figurines {
                 figures.get(key)?;
             }
         }
-        requirements! {
-            "invalid native figurine bank flag" =>
-                self.figurine_reserved_flags
-                    .iter()
-                    .all(|id| (288..328).contains(id));
-            "invalid saved encounter modifier" =>
-                self.encounter_modifier
-                    .as_ref()
-                    .is_none_or(|m| (1..=2).contains(&m.rate)
-                        && (1..=EncounterModifier::DURATION).contains(&m.remaining));
-        }
+        self.figurine_reserved_flags
+            .iter()
+            .all(|id| (288..328).contains(id))
+            .require("invalid native figurine bank flag")?;
+        self.encounter_modifier
+            .as_ref()
+            .is_none_or(|m| {
+                (1..=2).contains(&m.rate)
+                    && (1..=EncounterModifier::DURATION).contains(&m.remaining)
+            })
+            .require("invalid saved encounter modifier")?;
         for (key, count) in &self.items {
             let item = data
                 .rules
                 .items
                 .get(key)
                 .with_context(|| format!("missing saved item {key}"))?;
-            requirements!("invalid saved count {count} for {key}" =>
-                *count > 0, *count <= self.item_limit(item)
-            );
+            (*count > 0 && *count <= self.item_limit(item))
+                .require_with(|| format!("invalid saved count {count} for {key}"))?;
         }
-        ensure!(self.recent_items.len() <= 32, "too many recent items");
+        (self.recent_items.len() <= 32).require("too many recent items")?;
         if !cooking.known.is_empty() {
             let recipes = data.catalogue::<resonance_content::cooking::Recipe>()?;
             for key in &cooking.known {
@@ -678,16 +776,6 @@ impl Party {
             member.validate_bindings(data, &roster)?;
         }
         Ok(())
-    }
-
-    pub fn new(data: &SessionData, settings: Settings) -> anyhow::Result<Self> {
-        let start = &data.initial;
-        let members = start
-            .members
-            .iter()
-            .map(|key| Member::new(data, key))
-            .collect::<anyhow::Result<_>>()?;
-        Ok(Self::initial(start, members, settings))
     }
 
     pub fn add_gald(&mut self, amount: i32) -> u32 {
@@ -726,6 +814,7 @@ impl Party {
     pub fn adjust_vitals_percent(&mut self, percent: [i16; 2]) {
         for member in &mut self.members {
             let maximum = member.maximum_vitals();
+            let member = &mut **member;
             for (index, current) in [&mut member.hp, &mut member.tp].into_iter().enumerate() {
                 if index == 0 && *current == 0 && percent[0] < 0 {
                     continue;

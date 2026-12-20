@@ -21,19 +21,19 @@ fn escape_command_exports_before_toggle_and_keeps_the_closing_visit_held() -> Re
     f.command(Input::open())?;
     assert_eq!(f.view(), View::Strip);
     f.command(Input::step(-1))?;
-    let strip = f.candidate.command_script().unwrap();
+    let strip = f.live().command_script().unwrap();
     assert_eq!(
         strip.ui.get("menu::battle_state::selected", 0),
         Command::Escape as i32
     );
-    f.candidate.party.members[4].hp = 1; // Stale candidate snapshot must refresh when the page opens.
+    f.lifecycle.live_mut().party.members[4].hp = 1; // Stale candidate snapshot must refresh when the page opens.
     let live_hp = f.battle.actors()[owner].hp as u16;
     let before = f.battle.escape_frame().unwrap();
     let mut confirm = Input::confirm();
     confirm.cancel_b = edge();
     let (frame, events) = f.command(confirm)?;
     assert!(f.lifecycle.commands().frame().is_none());
-    assert_eq!(f.candidate.party.members[4].hp, live_hp);
+    assert_eq!(f.live().party.members[4].hp, live_hp);
     let after = frame.escape.unwrap();
     assert!(after.requested);
     assert_eq!(after.gauge, before.gauge);
@@ -41,8 +41,8 @@ fn escape_command_exports_before_toggle_and_keeps_the_closing_visit_held() -> Re
     assert_eq!(events.iter().filter(|&&e| e == Event::Cue(2)).count(), 1);
     assert!(!events.contains(&Event::Cue(3)));
     assert_eq!(serde_json::to_value(&f.field)?, suspended);
-    assert!(!f.candidate.party.battles.ordinary_escape_used);
-    assert_eq!(f.candidate.party.battles.escaped, 0);
+    assert!(!f.live().party.battles.ordinary_escape_used);
+    assert_eq!(f.live().party.battles.escaped, 0);
     Ok(())
 }
 
@@ -54,8 +54,8 @@ fn ordinary_escape_history_precedes_once_only_total_and_never_constructs_rewards
         ready(&mut f)?;
         let suspended = serde_json::to_value(&f.field)?;
         let actor = f.leader();
-        f.candidate.party.battles.sheena_escapes = 49;
-        assert!(f.candidate.toggle_escape(&mut f.battle, actor)?);
+        f.lifecycle.live_mut().party.battles.sheena_escapes = 49;
+        assert!(f.lifecycle.live_mut().toggle_escape(&mut f.battle, actor)?);
         let mut observed_prefix = false;
         let mut outcome = None;
         for _ in 0..1800 {
@@ -64,14 +64,14 @@ fn ordinary_escape_history_precedes_once_only_total_and_never_constructs_rewards
                 observed_prefix = true;
                 observe!("escape initiator";
                     f.battle.ledger().ordinary_escape => Some(actor);
-                    f.candidate.party.battles.ordinary_escape_used;
-                    f.candidate.party.battles.sheena_escapes => if leader == 5 { 50 } else { 49 };
-                    f.candidate.party.battles.escaped => 0;
+                    f.live().party.battles.ordinary_escape_used;
+                    f.live().party.battles.sheena_escapes => if leader == 5 { 50 } else { 49 };
+                    f.live().party.battles.escaped => 0;
                 );
-                let history = f.candidate.party.battles.clone();
-                f.candidate.sync_escape_history(&f.battle)?;
-                f.candidate.sync_escape_history(&f.battle)?;
-                assert_eq!(f.candidate.party.battles, history);
+                let history = f.live().party.battles.clone();
+                f.lifecycle.live_mut().sync_escape_history(&f.battle)?;
+                f.lifecycle.live_mut().sync_escape_history(&f.battle)?;
+                assert_eq!(f.live().party.battles, history);
             }
             if frame.outcome.is_some() {
                 outcome = frame.outcome;
@@ -82,11 +82,11 @@ fn ordinary_escape_history_precedes_once_only_total_and_never_constructs_rewards
         let outcome = outcome.context("ordinary Escape lifecycle did not finish")?;
         assert_eq!(outcome.result, BattleResult::Escaped);
         assert!(!f.battle.forced_escape());
-        assert!(f.candidate.results.is_none());
-        assert_eq!(f.candidate.party.battles.escaped, 1);
+        assert!(f.lifecycle.pending_results().is_none());
+        assert_eq!(f.lifecycle.completed().unwrap().party.battles.escaped, 1);
         assert_eq!(serde_json::to_value(&f.field)?, suspended);
-        assert!(preserves!(f.command(Default::default()); f.party_value()?).is_err());
-        let completed = f.candidate.finish(&f.battle, &outcome)?;
+        assert!(preserves!(f.command(Default::default()); serde_json::to_value(&f.lifecycle.completed().unwrap().party)?).is_err());
+        let completed = f.lifecycle.take_completed().unwrap();
         assert_eq!(completed.party.battles.escaped, 1);
         assert_eq!(completed.party.items, f.field.items);
         assert_eq!(completed.party.gald, f.field.gald);
@@ -107,10 +107,12 @@ fn disabled_or_failed_escape_does_not_mutate_core_or_candidate() -> Result<()> {
         ready(&mut f)?;
         let actor = f.leader();
         if !restricted {
-            Arc::get_mut(&mut f.candidate.setup).unwrap().actors[1].0 =
-                ActorId::from_index(f.battle.actors().len())?;
+            Arc::get_mut(&mut f.lifecycle.live_mut().setup)
+                .unwrap()
+                .actors[1]
+                .0 = ActorId::from_index(f.battle.actors().len())?;
         }
-        let result = preserves!(f.candidate.toggle_escape(&mut f.battle, actor);
+        let result = preserves!(f.lifecycle.live_mut().toggle_escape(&mut f.battle, actor);
             f.party_value()?, f.battle.escape_frame(), f.battle.random_state(), f.battle.ledger(),
         );
         assert!(result.is_err(), "restricted={restricted}");

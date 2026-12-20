@@ -1,10 +1,10 @@
 //! Party bodies and field/service motions share model documents.
+use crate::field_models::Models;
 use crate::prelude::*;
 use crate::{
     actor_model,
     animation::{ActorRig, Animation, Clips},
 };
-use crate::{character_dynamics, field_models::Models, world_gpl};
 use resonance_content::{
     appearance::costume_resource,
     field::{
@@ -17,30 +17,8 @@ use serde::Deserialize;
 use std::sync::LazyLock;
 use symphonia_constants::PartyCharacterId;
 
-/// The field costume table is also the source of battle body aliases.
-pub(crate) fn field_package(image: &PeImage, character: u32, costume: u8) -> Result<&str> {
-    requirements!("invalid party costume" => (1..=9).contains(&character), costume < 7);
-    let index = (character - 1) * 7 + u32::from(costume);
-    image.pointer(0x8cfe80 + index * 4)
-}
-
-/// Keep the shared field names, including story selectors which reuse a body.
-/// The Steam table also declares outfits absent from the original catalogue.
-pub(crate) fn source_key(character: u8, variant: u8) -> Result<ModelKey> {
-    ensure!(variant < 7, "invalid party costume");
-    if costumes()?
-        .get(&character)
-        .is_some_and(|rows| rows.contains_key(&variant))
-    {
-        return named_key(character, variant);
-    }
-    let base = named_key(character, 0)?;
-    let name = crate::titles::costume_name(character, variant)?;
-    ModelKey::new(format!("{base}/{name}"))
-}
-
 pub(crate) fn source_start_idle() -> Result<ServiceMotionBinding> {
-    let base = source_key(PartyCharacterId::Lloyd.raw(), 0)?;
+    let base = named_key(PartyCharacterId::Lloyd.raw(), 0)?;
     let slot = 116;
     Ok(ServiceMotionBinding {
         motion: format!("{base}/motions#{}", motion_name(slot, false)),
@@ -48,26 +26,28 @@ pub(crate) fn source_start_idle() -> Result<ServiceMotionBinding> {
     })
 }
 
-pub(crate) fn cook<'a>(source: &'a Source, library: &'a Path) -> Result<Models<'a>> {
-    let image = source.executable.as_ref();
+pub(crate) fn cook<'a>(job: Import<'a>) -> Result<Models<'a>> {
+    let source = job.source;
+    let image = source.image();
     let mut roster = Vec::new();
-    let mut models = Models::new(source, library)?;
-    for character in PartyCharacterId::ALL {
+    let mut models = Models::new(job)?;
+    for member in source.roster()? {
+        let character = member.role;
         let id = character.raw();
         let motions = bank(source, image.text(0x870990 + u32::from(id - 1) * 12)?)?;
         let services = bank(source, image.text(0x870df8 + u32::from(id - 1) * 16)?)?;
-        for variant in 0..7u8 {
+        for row in &member.costumes {
+            let variant = row.slot;
             let selector = costume_resource(u32::from(id), variant);
-            let target = source_key(id, variant)?;
-            ensure!(
-                !models.targets.contains_key(&target),
-                "duplicate party model {target}"
-            );
-            let package = field_package(image, u32::from(id), variant)?;
+            let target = row.field.clone();
+            (!models.targets.contains_key(&target))
+                .require_with(|| format!("duplicate party model {target}"))?;
+            let package = image.pointer(row.field_pointer)?;
 
             // Each selector has its own editable model entry. Identical packages
             // share the first entry's media and service clip paths.
-            models.publish(package, selector, &target, |writer| {
+            let owner = crate::corrections::Owner::Costume(id, variant);
+            models.publish(package, selector, &target, owner, |writer| {
                 eprintln!("  Party model: {target}");
                 cook_body(writer, package, character, &motions, &services)
             })?;
@@ -83,7 +63,8 @@ pub(crate) fn cook<'a>(source: &'a Source, library: &'a Path) -> Result<Models<'
         .mappings
         .bind(COLETTE_WINGS_RESOURCE, wings.clone())?;
     roster.push(Actor::mapped(COLETTE_WINGS_RESOURCE, wings));
-    library.save(document::MODEL_GROUPS, &BTreeMap::from([("party", roster)]))?;
+    job.output
+        .save(document::MODEL_GROUPS, &BTreeMap::from([("party", roster)]))?;
     Ok(models)
 }
 
@@ -94,7 +75,7 @@ fn cook_body(
     motions: &BTreeMap<u16, Animation>,
     services: &BTreeMap<u16, Animation>,
 ) -> Result<actor_model::Actor> {
-    let (library, target) = (writer.library, writer.owner);
+    let (library, target) = (writer.job.output, writer.owner);
     let mut cooked = writer.actor(package, actor_model::Origin::Party)?;
     let document = &mut cooked.document;
     document.character = Some(authoring::source_key(character)?);
@@ -104,7 +85,7 @@ fn cook_body(
         .split_first_mut()
         .context("party model lacks a body")?;
     let (_, native, skeleton) = &cooked.body;
-    let actor = ActorRig::new(&native.rig, skeleton, &body.secondary_motion);
+    let actor = ActorRig::new(native, skeleton, &body.secondary_motion);
     let ordinary = motions.iter().map(|(&slot, motion)| (slot, None, motion));
     let service = ServiceMotion::ALL.into_iter().filter_map(|role| {
         let slot = role as u16;
@@ -127,11 +108,12 @@ fn cook_body(
         body.clips.push(clip);
     }
     clips.write(library)?;
-    if character == PartyCharacterId::Lloyd && target == source_key(id, 0)?.as_str() {
+    if character == PartyCharacterId::Lloyd && target == named_key(id, 0)?.as_str() {
         let initial = source_start_idle()?;
-        requirements!("native initial party pose is absent" =>
-            body.clips.iter().any(|clip| initial.matches(clip))
-        );
+        body.clips
+            .iter()
+            .any(|clip| initial.matches(clip))
+            .require("native initial party pose is absent")?;
     }
     for part in layers {
         part.secondary_motion = body.secondary_motion.clone();
@@ -158,17 +140,18 @@ fn bank(source: &Source, name: &str) -> Result<BTreeMap<u16, Animation>> {
 }
 
 fn resident_wings(models: &mut Models) -> Result<ModelKey> {
-    let (source, library) = (models.source, models.library);
-    let image = source.executable.as_ref();
+    let source = models.job.source;
+    let image = source.image();
     instruction!(image, 0x4c3104, "resident field wing package load changed"; [0x68] => file: u32);
     let package = source.package(image.text(file)?)?;
-    ensure!(package.len() == 31, "resident field wing directory changed");
+    (package.len() == 31).require("resident field wing directory changed")?;
     native!(motions = package.motions().collect::<Result<Vec<_>>>()? =>
         motions.iter().any(|(slot, _)| *slot == 12), "resident field wings have no idle motion");
     let owner = models.names.target(COLETTE_WINGS_RESOURCE)?.clone();
     let descriptor = package.name(0, "resident field wings have no body")?;
-    let (mut scene, native, skeleton) = source
-        .model(library, owner.as_str())
+    let (mut scene, native, skeleton) = models
+        .job
+        .model(owner.as_str())
         .part(descriptor, "body", &motions)?;
     scene.autoplay = true;
     let model = Model {
@@ -184,24 +167,18 @@ fn resident_wings(models: &mut Models) -> Result<ModelKey> {
         &owner,
         actor_model::Actor {
             document: model,
-            body: (descriptor.to_owned(), native, skeleton),
+            body: (descriptor.to_owned(), native.rig, skeleton),
             outline: None,
         },
     )?;
     Ok(owner)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Default)]
 pub struct Costume {
     pub name: String,
     field: Option<String>,
-    battle: Option<String>,
-}
-
-impl Costume {
-    pub fn battle_name(&self) -> &str {
-        self.battle.as_deref().unwrap_or(&self.name)
-    }
+    pub battle: Option<String>,
 }
 
 pub type Costumes = BTreeMap<u8, BTreeMap<u8, Costume>>;
@@ -212,29 +189,30 @@ pub fn costumes() -> Result<&'static Costumes> {
     NAMES.as_ref().map_err(anyhow::Error::new)
 }
 
-pub fn costume(character: u8, variant: u8) -> Result<&'static Costume> {
+/// Named variants are shared with the disc importer. Only the extra Steam
+/// slots use their selector number as the name.
+pub fn costume(character: u8, variant: u8) -> Result<Costume> {
+    ((1..=9).contains(&character) && variant < 7).require("invalid Steam costume")?;
+    if variant >= 5 || (character, variant) == (9, 4) {
+        return Ok(Costume {
+            name: format!("costume-{variant}"),
+            ..Default::default()
+        });
+    }
     costumes()?
         .get(&character)
-        .and_then(|rows| rows.get(&variant))
+        .and_then(|row| row.get(&variant))
+        .cloned()
         .context("unnamed party costume")
-}
-
-pub(crate) fn dynamics(
-    mesh: &[u8],
-    bindings: &[(u16, String)],
-    bones: &[String],
-) -> Result<resonance_content::secondary_motion::Definition> {
-    let names = map_rows(bindings, |(_, name)| name.clone());
-    character_dynamics::bind(&world_gpl::glb_json(mesh)?, &names, bones)
 }
 
 pub(crate) fn named_key(character: u8, variant: u8) -> Result<ModelKey> {
     let base = crate::characters::source_key(u32::from(character))?;
-    let costume = costume(character, variant)?;
     if variant == 0 {
         return ModelKey::new(format!("models/field/{base}"));
     }
-    let field = costume.field.as_deref().unwrap_or(&costume.name);
+    let names = costume(character, variant)?;
+    let field = names.field.unwrap_or(names.name);
     ModelKey::new(format!("models/field/{base}/{field}"))
 }
 

@@ -6,10 +6,10 @@ use resonance_content::font::{BitmapFont, Glyph, Key, uses_proportional_advance}
 
 pub(crate) const PATH: &str = "fonts/dialogue/font.jsonc";
 
-pub(crate) fn cook(source: &Source, output: &Path) -> Result<BitmapFont> {
-    let (font, pixels) = atlas(source)?;
-    ui_images::write(output, &font.texture, &pixels)?;
-    output.publish(&Key::from_entry_path(PATH)?, &font)?;
+pub(crate) fn cook(job: Import<'_>) -> Result<BitmapFont> {
+    let (font, pixels) = atlas(job.source)?;
+    ui_images::write(job.output, &font.texture, &pixels)?;
+    job.output.publish(&Key::from_entry_path(PATH)?, &font)?;
     Ok(font)
 }
 
@@ -17,7 +17,7 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<BitmapFont> {
 pub(crate) fn latin(source: &Source) -> Result<(RgbaImage, BTreeMap<char, u32>)> {
     native!(latin = ui_images::read(source, "PAL_FONTB0.TOTEXB_D")? =>
         latin.dimensions() == (768, 1728), "unsupported Latin font atlas");
-    let mut slots = western_slots(&source.executable)?;
+    let mut slots = western_slots(source.image())?;
     // Western slots 305 and 306 are blank. Use the Shift-JIS quote cells
     // for the artwork while retaining the Western widths for dialogue.
     slots.insert('‘', 37);
@@ -52,7 +52,7 @@ pub(crate) fn glyph_widths(executable: &PeImage) -> Result<BTreeMap<char, u16>> 
     let widths = executable.slice(0x8ad970, 416)?;
     read_table(western_slots(executable)?, |(character, slot)| {
         let &width = lookup!(widths[slot as usize] => "missing Steam dialogue glyph width")?;
-        requirements!("invalid Steam dialogue width for {character:?}" => width <= 48);
+        (width <= 48).require_with(|| format!("invalid Steam dialogue width for {character:?}"))?;
         Ok((character, if width == 0 { 24 } else { u16::from(width) }))
     })
 }
@@ -65,11 +65,11 @@ fn shift_jis(pair: &[u8; 2]) -> Option<char> {
 }
 
 pub(crate) fn atlas(source: &Source) -> Result<(BitmapFont, RgbaImage)> {
-    let executable = source.executable.as_ref();
+    let executable = source.image();
     let (latin, slots) = latin(source)?;
     let pages = read_rows(0..20, |page| {
         let pixels = ui_images::read(source, &format!("FONTDATA_PIC{page:03}.TOTEXB_D"))?;
-        requirements!("unsupported dialogue font page" => pixels.dimensions() == (384, 288));
+        (pixels.dimensions() == (384, 288)).require("unsupported dialogue font page")?;
         Ok(pixels)
     })?;
     let mut tiles = BTreeMap::new();

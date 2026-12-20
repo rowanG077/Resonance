@@ -1,14 +1,16 @@
 //! Check the destination before materializing an editable replacement.
 use super::*;
+use crate::Required;
 
 pub(super) fn preflight(asset: &Asset, root: &Path) -> Result<PathBuf> {
     let output = root.join(&asset.replacement);
     reject_links(&output)?;
-    ensure!(
-        root.is_dir(),
-        "choose an existing mod root. Create one with `resonance mod init {}`",
-        root.display()
-    );
+    root.is_dir().require_with(|| {
+        format!(
+            "choose an existing mod root. Create one with `resonance mod init {}`",
+            root.display()
+        )
+    })?;
 
     let index = &asset.library.index;
     let destination = Source::directory(root)?.origin();
@@ -16,14 +18,14 @@ pub(super) fn preflight(asset: &Asset, root: &Path) -> Result<PathBuf> {
         .layers
         .iter()
         .position(|layer| layer.source.origin() == destination);
-    requirements!("choose a mod directory outside the base library" => position != Some(0));
+    (position != Some(0)).require("choose a mod directory outside the base library")?;
     // A disabled mod still owns its declarations, but none of its scripts
     // need to run. Enabled mods already have a complete inventory.
     let disabled;
     let package = if let Some(position) = position {
         &asset.packages[position]
     } else {
-        disabled = selection::Choices::default().scan(Layer::package(root)?)?;
+        disabled = selection::Choices::default().scan(None, Layer::package(root)?)?;
         check_translation(asset, &disabled.layer, &disabled.package)?;
         &disabled.package
     };
@@ -47,14 +49,13 @@ pub(super) fn preflight(asset: &Asset, root: &Path) -> Result<PathBuf> {
         }
     }
     if asset.replacement != asset.name {
-        ensure!(
-            package.supplier(&asset.replacement)?.is_none(),
-            "{} already exists",
-            output.display()
-        );
+        package
+            .supplier(&asset.replacement)?
+            .is_none()
+            .require_with(|| format!("{} already exists", output.display()))?;
     }
     if let Some(position) = position {
-        let file = &index.files[&asset.owner];
+        let file = &index.files[asset.owner.as_str()];
         // A full replacement erases the previous property writers. An export
         // before it could still change what intervening overlays read.
         if let Some(owner) = file.layer.filter(|&ordinal| ordinal > position) {
@@ -71,14 +72,15 @@ pub(super) fn preflight(asset: &Asset, root: &Path) -> Result<PathBuf> {
                 .overrides()
                 .first()
                 .map_or(&asset.source.layer, |entry| &entry.previous);
-            ensure!(
-                index.layers[..=position]
-                    .iter()
-                    .any(|entry| &entry.name == first),
-                "{} needs {} from {first}. Choose a mod that loads after it",
-                asset.name,
-                asset.owner
-            );
+            index.layers[..=position]
+                .iter()
+                .any(|entry| &entry.name == first)
+                .require_with(|| {
+                    format!(
+                        "{} needs {} from {first}. Choose a mod that loads after it",
+                        asset.name, asset.owner
+                    )
+                })?;
         }
         // Translations load after this layer's edits.
         check_order(asset, position + usize::from(asset.name != asset.owner))?;
@@ -95,7 +97,7 @@ fn check_translation(asset: &Asset, layer: &Layer, package: &PackageInventory) -
         layer
             .translations
             .get(&asset.owner)
-            .map(String::as_str)
+            .map(Arc::as_ref)
             .filter(|path| path.ends_with(".patch") || *path == asset.name)
     };
     if let Some(path) = conflict {

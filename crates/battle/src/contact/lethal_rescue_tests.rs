@@ -1,16 +1,16 @@
 use super::*;
-use crate::{Activity, ActorAvailability, Power, RescueKind, tests::assert_cue};
+use crate::{Activity, ActorAvailability, Ex, Power, RescueKind, tests::assert_cue};
 
 #[test]
 fn rescued_contact_keeps_the_target_and_awards_no_kill_rewards() -> Result<()> {
     let mut victim = crate::tests::actor(Side::Enemy);
     victim.hp = 1;
-    victim.equipment.recovery.lethal.angel_tear = true;
+    victim.equip_ex([Ex::AngelTear]);
     victim.overlimit = crate::OverLimit::new(501).unwrap();
     let mut battle = crate::lethal_rescue::tests::prepared(victim, 19).finish()?;
     battle.set_diagnostics(resonance_content::diagnostics::Diagnostics::new(false));
     let mut definition = crate::tests::contact_projectile(false, false);
-    definition.contact.as_mut().unwrap().hit.power = Power::Fixed(54);
+    definition.volume().hit.power = Power::Fixed(54);
     crate::tests::fire(&mut battle, definition, 1, 0, [0.; 3])?;
     let birth = battle.idle()?;
     assert!(!birth.projectiles[0].contact_active);
@@ -21,9 +21,9 @@ fn rescued_contact_keeps_the_target_and_awards_no_kill_rewards() -> Result<()> {
     assert_eq!(battle.actors[1].availability, ActorAvailability::Active);
     assert_ne!(battle.activity(ActorId(1)), Activity::Defeated);
     assert_eq!(battle.actors[1].overlimit.charge(), 501);
-    assert_eq!(battle.ledger.kills, [0, 0]);
+    assert_eq!(battle.ledger.kills(), [0, 0]);
     assert_eq!(battle.target(ActorId(0)), Some(ActorId(1)));
-    assert_eq!(battle.ledger.deaths, [0, 0]);
+    assert_eq!(battle.ledger.deaths(), [0, 0]);
     assert!(!battle.angel_tear_armed(ActorId(1))?);
     assert_cue!(
         frame.cues,

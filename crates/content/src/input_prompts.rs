@@ -1,6 +1,5 @@
 //! Required cooked input icon atlas and its editable layout.
-use anyhow::Result;
-use std::collections::BTreeMap;
+use crate::prelude::*;
 
 pub const IMAGE_PATH: &str = "ui/controls/input-prompts.ktx2";
 pub const MANIFEST_PATH: &str = "ui/controls/input-prompts.jsonc";
@@ -94,16 +93,16 @@ pub struct Atlas {
 }
 impl Atlas {
     pub fn validate(&self) -> Result<()> {
-        requirements! {
-            "invalid input atlas dimensions" =>
-                self.size.into_iter().all(|v| (1..=16384).contains(&v));
-            "input atlas needs a fallback button icon" => self.icons.contains_key("button");
-        }
+        self.size
+            .into_iter()
+            .all(|v| (1..=16384).contains(&v))
+            .require("invalid input atlas dimensions")?;
+        self.icons
+            .contains_key("button")
+            .require("input atlas needs a fallback button icon")?;
         for (name, &[x, y, w, h]) in self.icons.iter().chain(&self.pressed) {
-            anyhow::ensure!(
-                crate::contains_rect(self.size, [x, y, w, h]),
-                "input icon {name} is outside its atlas"
-            );
+            crate::contains_rect(self.size, [x, y, w, h])
+                .require_with(|| format!("input icon {name} is outside its atlas"))?;
         }
         Ok(())
     }

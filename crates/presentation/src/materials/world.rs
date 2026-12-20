@@ -51,6 +51,7 @@ impl WorldSurface {
                     .truncate()
                     .extend(if view_fog { 2. } else { 0. }),
                 alpha_cutoff: f32::from(surface.alpha_cutoff) / 255.,
+                padding: [0; 2],
                 flags: u32::from(surface.red_channel)
                     | (u32::from(surface.vertex_color) << 2)
                     | if receives_shadow { SHADOW } else { 0 },
@@ -67,7 +68,8 @@ impl WorldSurface {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, ShaderType)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct WorldUniform {
     pub uv_offsets: Vec4,
     pub uv_motion: Vec4,
@@ -79,6 +81,7 @@ pub(crate) struct WorldUniform {
     pub fog_range: Vec4,
     alpha_cutoff: f32,
     flags: u32,
+    padding: [u32; 2],
 }
 
 impl WorldUniform {
@@ -133,5 +136,7 @@ mod tests {
         assert_eq!(SurfaceUniform::min_size().get(), 256);
         assert_eq!(WorldUniform::min_size().get(), 144);
         assert_eq!(UVec4::min_size().get(), 16);
+        assert_eq!(size_of::<SurfaceUniform>(), 256);
+        assert_eq!(size_of::<WorldUniform>(), 144);
     }
 }

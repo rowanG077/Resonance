@@ -1,8 +1,7 @@
 //! UV instructions remain editable all the way to the sampler. A cumulative
 //! end tick per instruction allows random access without expanding the timeline.
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize, Serializer};
-use std::sync::Arc;
+use crate::prelude::*;
+use serde::Serializer;
 
 pub(crate) fn no_target<T>(_: &T) -> bool {
     std::mem::size_of::<T>() == 0
@@ -51,27 +50,23 @@ impl TextureStep {
                 frames,
                 ..
             } => {
-                requirements!("empty texture atlas" =>
-                    grid.into_iter().all(|n| n > 0), interval > 0
-                );
+                (grid.into_iter().all(|n| n > 0) && interval > 0).require("empty texture atlas")?;
                 u64::from(interval)
                     .checked_mul(frames.map_or(u64::from(grid[0]) * u64::from(grid[1]), u64::from))
                     .context("texture atlas duration overflow")?
             }
         };
-        ensure!(
-            (1..=36000).contains(&ticks),
-            "texture sequence duration must be 1..=36000 ticks"
-        );
+        (1..=36000)
+            .contains(&ticks)
+            .require("texture sequence duration must be 1..=36000 ticks")?;
         // Only a linear scroll can overflow between authored positions. Its
         // extrema are the endpoints, including with a negative step.
         let ticks = ticks as usize;
-        requirements!("nonfinite texture offset" =>
-            self.offset(0)
-                .into_iter()
-                .chain(self.offset(ticks - 1))
-                .all(f32::is_finite)
-        );
+        self.offset(0)
+            .into_iter()
+            .chain(self.offset(ticks - 1))
+            .all(f32::is_finite)
+            .require("nonfinite texture offset")?;
         Ok(ticks)
     }
 
@@ -107,12 +102,12 @@ pub struct TextureSequence(Arc<[(usize, TextureStep)]>);
 impl TryFrom<Vec<TextureStep>> for TextureSequence {
     type Error = anyhow::Error;
     fn try_from(steps: Vec<TextureStep>) -> Result<Self> {
-        ensure!(!steps.is_empty(), "empty texture sequence");
+        (!steps.is_empty()).require("empty texture sequence")?;
         let mut end = 0;
         let mut timeline = Vec::with_capacity(steps.len());
         for step in steps {
             end += step.ticks()?;
-            ensure!(end <= 36000, "texture sequence is too long");
+            (end <= 36000).require("texture sequence is too long")?;
             timeline.push((end, step));
         }
         Ok(Self(timeline.into()))
@@ -129,7 +124,7 @@ impl TextureSequence {
     /// Keep exact frame tables from native controllers, including accumulated
     /// rounding. Only identical samples are interchangeable with a hold.
     pub fn sampled(offsets: Vec<[f32; 2]>) -> Result<Self> {
-        ensure!(offsets.len() <= 36000, "texture sequence is too long");
+        (offsets.len() <= 36000).require("texture sequence is too long")?;
         offsets
             .chunk_by(|a, b| a.map(f32::to_bits) == b.map(f32::to_bits))
             .map(|run| match run {

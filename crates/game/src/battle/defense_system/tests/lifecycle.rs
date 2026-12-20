@@ -15,15 +15,11 @@ pub(super) fn check_repeated_contact_deaths(
     let leader = ActorId::from_index(0)?;
     let id = technique(&source.session, 1)?;
     let prepare = || -> Result<_> {
-        let mut selected = resonance_content::battle_audio::Selection::default();
+        let mut selected = resonance_content::field_audio::Selection::default();
         let mut battle = assets
             .prepare_fixture(
                 options()?,
-                |sound| {
-                    assets
-                        .audio
-                        .collect(&mut selected, assets.files.diagnostics(), sound)
-                },
+                |sound| assets.audio.collect(&mut selected, sound),
                 |actors| {
                     actors[leader.index()].0.equipment.max_tp = 999;
                     actors[leader.index()].0.tp = 999;

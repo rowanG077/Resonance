@@ -1,6 +1,6 @@
 //! Validated playback data, current editable programs and decoded sample sharing.
 use crate::{
-    data::{Command, Op, Resources, Score},
+    data::{Resources, Score},
     music_voice::Tables,
     sample::Sample,
 };
@@ -25,8 +25,7 @@ impl<const SAMPLE: bool> AssetSchema for RecordingReference<SAMPLE> {
                 "media:sample"
             } else {
                 "media:recording"
-            }
-            .into(),
+            },
         })
     }
 }
@@ -49,7 +48,13 @@ impl Loaded {
         tables: Tables,
         reverbs: [[f32; 5]; 2],
     ) -> Result<Self> {
-        validate_playback(&resources, &score, &tables)?;
+        tables.validate()?;
+        let spatial = resources.check_programs()?;
+        score.validate(&resources)?;
+        ensure!(
+            !spatial || tables.mix.spatial.is_some(),
+            "instrument requires uncooked spatial audio tables"
+        );
         for reverb in reverbs {
             crate::reverb::validate_parameters(reverb)?;
         }
@@ -73,22 +78,6 @@ impl Loaded {
     pub fn reverbs(&self) -> [[f32; 5]; 2] {
         self.reverbs
     }
-}
-
-pub(crate) fn validate_playback(
-    resources: &Resources,
-    score: &Score,
-    tables: &Tables,
-) -> Result<()> {
-    tables.validate()?;
-    resources.validate()?;
-    score.validate(resources)?;
-    let needs_delay = |command: &Command| matches!(command.operation(), Op::VolumeCurve(_, true));
-    ensure!(
-        tables.mix.spatial.is_some() || !resources.programs.values().flatten().any(needs_delay),
-        "instrument requires uncooked spatial audio tables"
-    );
-    Ok(())
 }
 
 type CachedSample = (std::sync::Weak<[u8]>, std::sync::Weak<Sample>);

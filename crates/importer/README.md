@@ -30,7 +30,17 @@ A category update stages only the selected outputs. It requires a complete
 Steam library with separate bindings for native and shared battle voices.
 The `tables`, `menu-scripts` and `field-scripts` categories also require
 matching Steam script definitions so existing scenarios keep their native selectors.
-The `martial-attacks` category leaves the profile rules unchanged.
+The `tables` category refreshes treasure messages while leaving installed
+script modules and menu screens in place. Use `menu-scripts` to replace
+the menu code. The `martial-attacks` category leaves profile rules unchanged.
+
+A category refresh can replace edits to its own entries. Keep durable
+changes in a mod. The importer looks up existing documents in their
+installed collections. Updating one field's script preserves the entry
+task and translations of unrelated settings. When another bank or language
+shares a file, the updated bank can use new bytes without replacing that
+file. Refer to the public media name in a mod, since private storage paths
+can change on refresh.
 
 Category updates apply the same corrections as a full import to the
 selected owners and refresh all five translations.
@@ -94,8 +104,11 @@ Recook `enemy-rules` to update the corresponding boss schedules.
   enemy attacks share contact decoding. The Steam importer and GameCube mod
   share the effect compiler, with each supplying its own decoded sections.
 - Full imports and category updates both start with an empty staging directory.
-  Writers emit the files they own. The publication step handles replacement
-  and retirement of files in the installed library.
+  An [Import](src/source.rs) tells each converter where to read prerequisites
+  and where to write its results. Full imports read earlier passes from the
+  stage. Category updates can read the installed library. Translations read
+  the new English results. Only [publication](src/publication.rs) replaces
+  or retires files in the installed library.
 - Preserve native gameplay rules and action timing. GameCube fidelity guides
   rendering while Steam scripts and tracks control timing.
 - Scripts normalize input, sound and native identifiers while preserving branch,

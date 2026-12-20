@@ -38,8 +38,8 @@ fn entry(h: &mut impl read::Read, row: i32) -> Reply<(&PreviewId, Record<'_>)> {
         PreviewId::Monster(key) => {
             let resources = menu.resources.as_ref().ok_or("missing catalogue data")?;
             let data = &resources.session.rules;
-            let book = data.monsters().script()?;
-            Record::Monster(data, &book.records[key], &menu.party().monsters[key])
+            data.monster_labels().script()?;
+            Record::Monster(data, &data.monsters[key], &menu.party().monsters[key])
         }
         PreviewId::Figurine(key) => Record::Figurine(
             menu.figurines_data()
@@ -58,8 +58,9 @@ menu_reads! {
         let (count, total) = match menu.page() {
             Page::Monsters => (
                 menu.seen_monsters().count(),
-                menu.resources.as_ref().and_then(|r| r.session.rules.presentation.monsters.as_ref())
-                    .map_or(0, |book| book.records.len()),
+                menu.resources.as_ref().map(|r| &r.session.rules)
+                    .filter(|data| data.presentation.monsters.is_some())
+                    .map_or(0, |data| data.monsters.len()),
             ),
             Page::Figurines => (
                 menu.owned_figurines().count(),

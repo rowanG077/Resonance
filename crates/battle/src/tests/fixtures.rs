@@ -5,6 +5,20 @@ use resonance_content::animation::Skeleton;
 use resonance_content::battle_effect::{EffectOperation, ParticleBirth, ScheduledEvent};
 use std::sync::{Arc, LazyLock};
 
+impl Ledger {
+    pub(crate) fn kills(&self) -> Vec<u16> {
+        self.achievements.iter().map(|facts| facts.kills).collect()
+    }
+
+    pub(crate) fn deaths(&self) -> Vec<u8> {
+        self.achievements.iter().map(|facts| facts.deaths).collect()
+    }
+
+    pub(crate) fn items(&self) -> Vec<u8> {
+        self.achievements.iter().map(|facts| facts.items).collect()
+    }
+}
+
 pub(crate) fn actor(side: Side) -> Actor {
     Actor {
         hp: 50,
@@ -27,17 +41,58 @@ impl From<Side> for Actor {
 }
 
 impl Actor {
+    /// Add to a fixture's current loadout without resetting unrelated effects.
+    pub(crate) fn equip_ex(&mut self, effects: impl IntoIterator<Item = Ex>) {
+        for effect in effects {
+            self.equipment.ex.insert(effect);
+        }
+    }
+
+    pub(crate) fn with_ex(mut self, effects: impl IntoIterator<Item = Ex>) -> Self {
+        self.equip_ex(effects);
+        self
+    }
+
     pub(crate) fn at(mut self, position: [f32; 3]) -> Self {
         self.position = position;
+        self
+    }
+
+    pub(crate) fn set_test_vitals(&mut self, hp: (i32, i32), tp: (u16, u16)) {
+        self.set_test_hp(hp.0, hp.1);
+        self.set_test_tp(tp.0, tp.1);
+    }
+
+    /// Set the final state without running the death sequence. Tests of
+    /// that transition can still set HP or availability independently.
+    pub(crate) fn mark_dead(&mut self) {
+        self.hp = 0;
+        self.availability = ActorAvailability::Dead;
+    }
+
+    pub(crate) fn set_vertical_motion(&mut self, height: f32, velocity: f32) {
+        self.position[1] = height;
+        self.movement.vertical = velocity;
+    }
+
+    pub(crate) fn set_test_hp(&mut self, current: i32, maximum: i32) {
+        self.hp = current;
+        self.equipment.max_hp = maximum;
+    }
+
+    pub(crate) fn set_test_tp(&mut self, current: u16, maximum: u16) {
+        self.tp = current;
+        self.equipment.max_tp = maximum;
+    }
+
+    pub(crate) fn controlled(mut self, control: Control) -> Self {
+        self.control = control;
         self
     }
 }
 
 pub(crate) fn base_condition(condition: Condition) -> crate::conditions::Conditions {
-    crate::conditions::Conditions::new(crate::conditions::Layers {
-        base: condition.into(),
-        ..Default::default()
-    })
+    crate::conditions::Conditions::from_base(condition.into())
 }
 
 pub(crate) fn actor_with_collider(side: Side, radius: f32) -> Actor {
@@ -54,12 +109,14 @@ impl PreparedBattle {
     }
 
     pub(crate) fn trained(
-        self,
+        mut self,
         actor: ActorId,
         current: &[u16],
         counts: &[(u16, u16)],
     ) -> anyhow::Result<Self> {
-        self.with_technique_learning_members(vec![counted_techniques(actor, current, counts)])
+        let training = counted_techniques(current, counts);
+        self.resources.actor_setup[actor].repertoire.training = Some(Box::new(training));
+        Ok(self)
     }
 
     pub(crate) fn controls(
@@ -77,7 +134,7 @@ impl PreparedBattle {
     }
 
     pub(crate) fn action_mut(&mut self, index: usize) -> &mut ActionDefinition {
-        Arc::make_mut(&mut self.resources.actions.entries[index])
+        &mut self.resources.actions.entries[index]
     }
 
     pub(crate) fn attack_mut(&mut self, index: usize) -> &mut PreparedAttack {
@@ -89,15 +146,7 @@ pub(crate) fn prepare_actors(
     actors: impl IntoIterator<Item = impl Into<Actor>>,
     seed: u64,
 ) -> PreparedBattle {
-    PreparedBattle::new(
-        actors
-            .into_iter()
-            .map(|actor| (actor.into(), Default::default()))
-            .collect(),
-        Default::default(),
-        seed,
-    )
-    .unwrap()
+    PreparedBattle::from_actors(actors, seed).unwrap()
 }
 
 pub(crate) fn prepared(
@@ -134,9 +183,8 @@ impl Battle {
         &mut self,
         target: ActorId,
         slot: SpellSlot,
-        cues: &mut Vec<Cue>,
     ) -> anyhow::Result<Option<ActionId>> {
-        self.release_volley(Arc::new(volley()), ActorId(0), target, slot, None, cues)
+        self.release_volley(Arc::new(volley()), ActorId(0), target, slot, None)
     }
 }
 
@@ -179,6 +227,20 @@ impl crate::prepare::BattleResources {
 
 pub(crate) fn technique(action: ActionKey, catalogue: u16) -> PreparedTechnique {
     PreparedTechnique::new(action, TechniqueId(catalogue))
+}
+
+pub(crate) fn arte(
+    action: ActionKey,
+    catalogue: u16,
+    range: [f32; 2],
+    capabilities: TechniqueCapabilities,
+) -> PreparedTechnique {
+    PreparedTechnique {
+        player_range: range,
+        ai_range: range,
+        capabilities,
+        ..technique(action, catalogue)
+    }
 }
 
 pub(crate) fn enemy_choice(action: ActionKey) -> EnemyChoice {
@@ -224,16 +286,11 @@ pub(crate) fn assign_action(prepared: &mut PreparedBattle, owner: usize, action:
     }
 }
 
-pub(crate) fn revive(
-    battle: &mut Battle,
-    actor: ActorId,
-    percent: i16,
-    cues: &mut Vec<Cue>,
-) -> anyhow::Result<()> {
+pub(crate) fn revive(battle: &mut Battle, actor: ActorId, percent: i16) -> anyhow::Result<()> {
     let dead = battle.actor(actor)?.availability == ActorAvailability::Dead;
-    battle.recover_vitals(actor, percent, false, true, cues)?;
+    battle.recover_vitals(actor, percent, false, true)?;
     if dead {
-        battle.enter_revival(actor, cues);
+        battle.enter_revival(actor);
     }
     Ok(())
 }
@@ -243,15 +300,14 @@ pub(crate) fn action(end_at: u16) -> ActionDefinition {
 }
 
 pub(crate) fn cast(duration: u32, cost: u16) -> ActionDefinition {
-    ActionDefinition {
-        normal: None,
-        tp_cost: cost,
-        execution: ActionExecution::Casting(Arc::new(CastingDefinition {
+    ActionDefinition::casting(
+        CastingDefinition {
             duration_override: Some(duration),
             profile_ticks: i16::try_from(duration).unwrap(),
             ..CastingDefinition::new(TechniqueTarget::Enemy, Arc::new(volley()))
-        })),
-    }
+        },
+        cost,
+    )
 }
 
 pub(crate) fn normal_controls(
@@ -261,11 +317,13 @@ pub(crate) fn normal_controls(
 ) -> [NormalControl; 7] {
     NormalAttack::ALL.map(|kind| NormalControl {
         continuation: normal_continuation(kind),
-        action: actions.insert(ActionDefinition {
-            normal: Some(kind),
-            tp_cost: 0,
-            execution: ActionExecution::Attack(attack.clone()),
-        }),
+        action: actions.insert(ActionDefinition::attack(
+            PreparedAttack {
+                normal: Some(kind),
+                ..attack.clone()
+            },
+            0,
+        )),
         minimum_reach: range[0],
         reach: range[1],
     })
@@ -288,17 +346,43 @@ pub(crate) fn normal_continuation(kind: NormalAttack) -> NormalContinuation {
 }
 
 pub(crate) fn cast_mut(action: &mut ActionDefinition) -> &mut CastingDefinition {
-    let ActionExecution::Casting(cast) = &mut action.execution else {
+    let ActionDefinition::Casting(cast) = action else {
         panic!("fixture requires a casting action")
     };
     Arc::make_mut(cast)
 }
 
 pub(crate) fn attack_mut(action: &mut ActionDefinition) -> &mut PreparedAttack {
-    let ActionExecution::Attack(attack) = &mut action.execution else {
+    let ActionDefinition::Attack(attack) = action else {
         panic!("fixture requires a native attack")
     };
-    attack
+    Arc::make_mut(attack)
+}
+
+impl ActionDefinition {
+    pub(crate) fn set_cost(&mut self, cost: u16) {
+        match self {
+            Self::Attack(track) => Arc::make_mut(track).tp_cost = cost,
+            Self::Casting(cast) => Arc::make_mut(cast).tp_cost = cost,
+            Self::LeaveArena => panic!("a departure has no TP cost"),
+        }
+    }
+
+    pub(crate) fn track(self) -> Arc<PreparedAttack> {
+        let Self::Attack(track) = self else {
+            panic!("expected an attack")
+        };
+        track
+    }
+}
+
+impl PreparedAttack {
+    /// Replace the timeline without changing the controls or price being exercised.
+    pub(crate) fn replace_track(&mut self, mut track: Self) {
+        track.tp_cost = self.tp_cost;
+        track.normal = self.normal;
+        *self = track;
+    }
 }
 
 pub(crate) fn attack(end_at: u16) -> PreparedAttack {
@@ -336,6 +420,13 @@ pub(crate) fn hit() -> HitRule {
     HitRule {
         element: HitElement::Neutral,
         ..Default::default()
+    }
+}
+
+pub(crate) fn fixed_hit(amount: u16) -> HitRule {
+    HitRule {
+        power: Power::Fixed(amount),
+        ..hit()
     }
 }
 
@@ -429,8 +520,8 @@ pub(crate) fn effect_frame() -> BattleFrame {
 }
 
 pub(crate) fn particle_definition(member: u16) -> ParticleDefinition {
-    use resonance_content::battle_effect::{ParticleTemplate, declaration::Declaration};
-    static TEMPLATE: LazyLock<ParticleTemplate> = LazyLock::new(|| {
+    use resonance_content::battle_effect::{SourceBank, declaration::Declaration};
+    static SOURCE: LazyLock<Arc<SourceBank>> = LazyLock::new(|| {
         #[derive(serde::Deserialize)]
         struct Fixture {
             declaration: Declaration,
@@ -439,13 +530,16 @@ pub(crate) fn particle_definition(member: u16) -> ParticleDefinition {
             "../../tests/fixtures/stun-particle-source.json"
         ))
         .unwrap();
-        fixture.declaration.particle().unwrap()
+        let source = SourceBank {
+            actors: vec![fixture.declaration],
+            ..Default::default()
+        };
+        source.particle(0).unwrap();
+        Arc::new(source)
     });
-    ParticleDefinition {
-        member,
-        model: None,
-        data: TEMPLATE.clone(),
-    }
+    let mut definition = ParticleDefinition::bind(&SOURCE, 0);
+    definition.member = member;
+    definition
 }
 
 pub(crate) fn particle_spawn(at: u32, particle: u8, birth: ParticleBirth) -> ScheduledEvent {
@@ -455,7 +549,7 @@ pub(crate) fn particle_spawn(at: u32, particle: u8, birth: ParticleBirth) -> Sch
             particle,
             blend: None,
             palette: None,
-            birth: Box::new(birth),
+            birth: birth.into(),
         },
     }
 }
@@ -510,7 +604,6 @@ pub(crate) fn models(
     Models::new(
         actors,
         definitions.into_iter().collect(),
-        Default::default(),
         resonance_content::diagnostics::Diagnostics::new(true),
     )
 }
@@ -553,19 +646,19 @@ impl LearningFixture {
 
     pub fn member(
         self,
-        actor: ActorId,
         current: &[u16],
         counts: &[(u16, u16)],
-    ) -> anyhow::Result<crate::learning::LearningMember> {
-        use crate::learning::{LearningCatalogue, LearningEntry};
+    ) -> anyhow::Result<crate::learning::Training> {
+        use crate::learning::{LearningEntry, Training};
 
         let enabled = self.elemental_learning;
-        LearningCatalogue::new(&self.build())?.prepare_member(
-            actor,
+        let catalogue = Arc::new(self.build());
+        Training::new(
+            &catalogue,
+            catalogue.learned_by(&learning_owner())?,
             LearningEntry {
                 learn_elemental_artes: enabled,
                 learn_both_arte_paths: false,
-                character: learning_owner(),
                 level: 1,
                 balance: 0,
                 angel_progress: 1,
@@ -593,7 +686,7 @@ impl LearningFixture {
         });
         resonance_content::arte::Catalogue::new(
             resonance_content::resources::Catalogue::new(entries).unwrap(),
-            [(learning_owner(), self.allowed)].into(),
+            [(learning_owner(), self.allowed.into())].into(),
         )
         .unwrap()
     }
@@ -608,10 +701,9 @@ pub(crate) fn learning_catalogue(count: usize, allowed: &[u16]) -> LearningFixtu
 }
 
 pub(crate) fn counted_techniques(
-    actor: ActorId,
     current: &[u16],
     counts: &[(u16, u16)],
-) -> crate::learning::LearningMember {
+) -> crate::learning::Training {
     let ids: std::collections::BTreeSet<_> = current
         .iter()
         .copied()
@@ -621,7 +713,7 @@ pub(crate) fn counted_techniques(
         usize::from(ids.last().copied().unwrap_or(0)) + 1,
         &ids.into_iter().collect::<Vec<_>>(),
     );
-    catalogue.member(actor, current, counts).unwrap()
+    catalogue.member(current, counts).unwrap()
 }
 
 pub(crate) fn companion_profile(

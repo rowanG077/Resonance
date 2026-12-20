@@ -1,9 +1,6 @@
 //! Independently named effects and spoken sources share the existing audio codecs.
-use crate::{
-    field_audio::speech,
-    resources::{Key as ResourceKey, Resource},
-};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::{field_audio::speech, resources::Key as ResourceKey};
 use symphonia_script::schema::{AssetSchema, Graph, Shape, TypeId};
 
 pub type Key = ResourceKey<Definition>;
@@ -26,7 +23,7 @@ impl<T: AssetSchema> AssetSchema for EffectKey<T> {
         if slot == graph.register::<Key>() {
             graph.declare::<Self>(|graph| Shape::StringReference {
                 string: graph.register::<Key>(),
-                family: EFFECT.into(),
+                family: EFFECT,
             })
         } else if slot == graph.register::<Option<Key>>() {
             graph.register::<Option<EffectKey>>()
@@ -40,7 +37,7 @@ impl AssetSchema for RecordedKey {
     fn register(graph: &mut Graph) -> TypeId {
         graph.declare::<Self>(|graph| Shape::StringReference {
             string: graph.register::<Key>(),
-            family: RECORDED.into(),
+            family: RECORDED,
         })
     }
 }
@@ -91,11 +88,9 @@ impl Resource for Definition {
                 sample_rate,
             } => {
                 source.validate()?;
-                ensure!(
-                    sample_rate.is_none_or(|rate| crate::field_audio::VOICE_RATES.contains(&rate)),
-                    "invalid voice playback rate"
-                );
-                Ok(())
+                sample_rate
+                    .is_none_or(|rate| crate::field_audio::VOICE_RATES.contains(&rate))
+                    .require("invalid voice playback rate")
             }
         }
     }
@@ -107,9 +102,7 @@ pub fn register(registry: &mut crate::resources::Registry) -> Result<()> {
     registry.register::<Definition>("sounds", "assets::Sound")?;
     registry.alias_checked::<Definition>(EFFECT, |sound| Role::Effect.require(sound))?;
     registry.alias_checked::<Definition>(RECORDED, |sound| Role::RecordedVoice.require(sound))?;
-    registry.alias_checked::<Definition>("game::audio::Voice", |sound| {
-        Role::ActionVoice.require(sound)
-    })?;
+    registry.alias::<Definition>("game::audio::Voice")?;
     registry.bindings::<Definition>(
         "sound",
         "sound",

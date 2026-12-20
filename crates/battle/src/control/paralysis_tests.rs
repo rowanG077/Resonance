@@ -1,9 +1,7 @@
 use super::*;
-use crate::tests::scenario::Step::Start;
 use crate::{
     Activity::{Action, Approaching, Hurt, Idle},
     TechniqueId,
-    conditions::Condition,
 };
 
 fn paralyzed(mut b: Battle) -> Battle {
@@ -16,8 +14,7 @@ fn paralyzed(mut b: Battle) -> Battle {
 
 fn enemy_hit(lethal: bool) -> Result<Battle> {
     let mut p = shortcuts_prepared(Manual);
-    let mut rule = crate::tests::hit();
-    rule.power = crate::Power::Fixed(if lethal { 100 } else { 5 });
+    let mut rule = crate::tests::fixed_hit(if lethal { 100 } else { 5 });
     rule.bypass_guard = true;
     rule.hitstun = 5;
     let contact = crate::tests::fixed_melee(rule, 200., 200.);
@@ -93,14 +90,14 @@ commands! {
             // Removing the discount makes the arte ineligible before the paralysis roll.
             let owner = &mut discount.actors[PLAYER];
             let ordinary = owner.conditions.layers();
-            owner.conditions.reload_layers(crate::conditions::Layers {
+            owner.reload_layers(crate::conditions::Layers {
                 intrinsic: Condition::TpHalf.into(), ..ordinary
             });
             owner.tp = 3;
             discount.actors[FIRST].position[0] = 1000.;
         } => [discount.step(arte_input(1))?.actors[PLAYER].activity => Approaching];
         {
-            discount.actors[PLAYER].conditions.reload_layers(ordinary);
+            discount.actors[PLAYER].reload_layers(ordinary);
             discount.actors[FIRST].position[0] = 100.;
             let mut expected = discount.random;
             expected.next_u16(); // Idle refreshes the automatic guard chance.

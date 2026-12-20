@@ -1,5 +1,6 @@
 //! The descriptor's pose-buffer channels select which motion targets it consumes.
 use super::*;
+use resonance_content::Required;
 use resonance_content::animation::Transform;
 
 #[derive(Clone)]
@@ -16,14 +17,13 @@ pub(super) fn read(source: &Reader<'_>, section: usize) -> Result<Pose> {
     let mut dimensions = 0usize;
     let bindings = read_rows(channels, |at| {
         let [kind, binding] = source.words(at)?;
-        ensure!(
-            (1..=4).contains(&(kind & 15)),
-            "invalid model animation channel width"
-        );
+        (1..=4)
+            .contains(&(kind & 15))
+            .require("invalid model animation channel width")?;
         dimensions += (kind & 15) as usize;
         Ok((kind, binding))
     })?;
-    requirements!("model animation value count mismatch" => dimensions == values.len());
+    (dimensions == values.len()).require("model animation value count mismatch")?;
     let mut scales = BTreeMap::new();
     let mut rotations = BTreeMap::new();
     let mut translations = BTreeMap::new();
@@ -37,24 +37,22 @@ pub(super) fn read(source: &Reader<'_>, section: usize) -> Result<Pose> {
             0x20003 => translations.insert(binding, source.floats(at)?).is_none(),
             0x80001 => {
                 let [value] = source.floats(at)?;
-                ensure!(matches!(value, 0. | 1.), "non-binary model rest visibility");
+                matches!(value, 0. | 1.).require("non-binary model rest visibility")?;
                 declare!(visible, binding => (offset, value != 0.),
                     "duplicate model visibility channel");
                 true
             }
             _ => true,
         };
-        ensure!(unique, "duplicate model transform channel");
+        unique.require("duplicate model transform channel")?;
         offset += (kind & 15) as usize;
     }
-    requirements!("incomplete model transform channels" =>
-        scales.keys().eq(rotations.keys()), scales.keys().eq(translations.keys())
-    );
+    (scales.keys().eq(rotations.keys()) && scales.keys().eq(translations.keys()))
+        .require("incomplete model transform channels")?;
     let rest = read_table(scales, |(id, scale)| {
         let rotation = glam::Quat::from_array(rotations[&id]);
-        requirements!("invalid model rest quaternion" =>
-            rotation.is_finite(), (rotation.length_squared() - 1.).abs() < 0.00001
-        );
+        (rotation.is_finite() && (rotation.length_squared() - 1.).abs() < 0.00001)
+            .require("invalid model rest quaternion")?;
         let transform = Transform {
             scale,
             rotation: rotation.normalize().to_array(),

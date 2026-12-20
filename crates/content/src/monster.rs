@@ -1,11 +1,7 @@
 //! Named monster records; previews remain metadata until the viewer selects one.
+use crate::prelude::*;
 use crate::{items, menu_data::Element, model_preview::Key as PreviewKey};
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    ops::{Deref, DerefMut},
-};
+use std::ops::{Deref, DerefMut};
 pub const MONSTER_COUNT: usize = 251;
 pub const BINDINGS: &str = "bindings/monsters.jsonc";
 pub type Key = crate::resources::Key<Monster>;
@@ -29,11 +25,7 @@ impl crate::resources::Resource for Monster {
 pub struct Labels {
     pub labels: BTreeMap<String, String>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MonsterBook {
-    pub records: BTreeMap<Key, Monster>,
-    pub labels: BTreeMap<String, String>,
-}
+pub type Records = crate::resources::Catalogue<Monster>;
 #[symphonia_script::asset(strict)]
 pub struct Monster<P = PreviewKey> {
     #[serde(flatten)]
@@ -96,30 +88,16 @@ pub struct MonsterStats {
 
 impl Data {
     fn validate(&self) -> Result<()> {
-        requirements!("invalid monster record" =>
-            !self.name.is_empty(),
-            (1..=16).contains(&self.statistics.len()),
-            self.statistics[0].hp > 0, self.drop_chances.iter().all(|chance| *chance <= 100),
-            self.steal_chance <= 100
-        );
-        Ok(())
+        (!self.name.is_empty()
+            && (1..=16).contains(&self.statistics.len())
+            && self.statistics[0].hp > 0
+            && self.drop_chances.iter().all(|chance| *chance <= 100)
+            && self.steal_chance <= 100)
+            .require("invalid monster record")
     }
 }
-impl MonsterBook {
-    pub(crate) fn from_labels(labels: &Labels, files: &crate::prepared::Files) -> Result<Self> {
-        Ok(Self {
-            records: files
-                .catalogue::<Monster>()?
-                .iter()
-                .map(|(key, entry)| (key.clone(), entry.clone()))
-                .collect(),
-            labels: labels.labels.clone(),
-        })
-    }
-    pub fn validate(&self, _item_count: usize) -> Result<()> {
-        for record in self.records.values() {
-            record.data.validate()?;
-        }
+impl Labels {
+    pub fn validate(&self) -> Result<()> {
         for key in [
             "title",
             "number",
@@ -142,29 +120,20 @@ impl MonsterBook {
             "unknown_stat",
             "unknown_item",
         ] {
-            ensure!(self.labels.contains_key(key), "missing monster label {key}");
+            self.labels
+                .contains_key(key)
+                .require_with(|| format!("missing monster label {key}"))?;
         }
         Ok(())
     }
-    pub fn texts(&self) -> impl Iterator<Item = &str> {
+    pub fn texts<'a>(&'a self, records: &'a Records) -> impl Iterator<Item = &'a str> {
         self.labels
             .values()
             .chain(
-                self.records
+                records
                     .values()
                     .flat_map(|record| [&record.name, &record.location, &record.category]),
             )
             .map(String::as_str)
     }
-}
-pub fn capture(
-    snapshot: &mut crate::library::Snapshot,
-    cancelled: &impl Fn() -> bool,
-) -> Result<()> {
-    crate::model_preview::document::capture_catalogue::<Monster>(
-        snapshot,
-        crate::menu_data::MONSTER_BOOK_PATH,
-        |entry| &entry.preview,
-        cancelled,
-    )
 }

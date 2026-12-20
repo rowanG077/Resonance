@@ -1,5 +1,6 @@
 //! Persistent portrait canvas shared by native and authored animation.
 use super::*;
+use crate::Required;
 
 pub fn initial_tiles(size: [u32; 2]) -> Vec<PortraitTile> {
     (0..size[0].div_ceil(TILE_SIZE) * size[1].div_ceil(TILE_SIZE))
@@ -10,10 +11,10 @@ pub fn initial_tiles(size: [u32; 2]) -> Vec<PortraitTile> {
 pub(super) fn check_position(size: [u32; 2], shape: [u32; 2], position: [i16; 2]) -> Result<()> {
     for axis in 0..2 {
         let start = i64::from(position[axis]);
-        requirements!("portrait layer must fit inside the canvas on the tile grid" =>
-            start >= 0, start % i64::from(TILE_SIZE) == 0,
-            start + i64::from(shape[axis]) <= i64::from(size[axis])
-        );
+        (start >= 0
+            && start % i64::from(TILE_SIZE) == 0
+            && start + i64::from(shape[axis]) <= i64::from(size[axis]))
+        .require("portrait layer must fit inside the canvas on the tile grid")?;
     }
     Ok(())
 }
@@ -105,49 +106,41 @@ pub fn pixel_runs(
     scale: [u32; 2],
     block: [u32; 2],
 ) -> Result<Vec<PixelRun>> {
-    requirements!("empty portrait scale or block" => !scale.contains(&0), !block.contains(&0));
+    (!scale.contains(&0) && !block.contains(&0)).require("empty portrait scale or block")?;
     let stored_size =
         |[w, h]: [u32; 2]| w.checked_mul(scale[0]).is_some() && h.checked_mul(scale[1]).is_some();
-    ensure!(stored_size(size), "portrait canvas size overflow");
+    stored_size(size).require("portrait canvas size overflow")?;
     let [columns, rows] = size.map(|v| v.div_ceil(TILE_SIZE));
-    requirements!("incomplete portrait block map" =>
-        columns > 0, rows > 0, u64::from(columns) * u64::from(rows) == tiles.len() as u64
-    );
+    (columns > 0 && rows > 0 && u64::from(columns) * u64::from(rows) == tiles.len() as u64)
+        .require("incomplete portrait block map")?;
     let mut runs = Vec::<PixelRun>::new();
     for (index, tile) in tiles.iter().enumerate() {
         let image = usize::from(tile.image);
         let [source_width, source_height] =
             source_size(image).context("portrait block image is absent")?;
-        ensure!(
-            stored_size([source_width, source_height]),
-            "portrait source size overflow"
-        );
+        stored_size([source_width, source_height]).require("portrait source size overflow")?;
         let source_columns = source_width.div_ceil(TILE_SIZE);
-        ensure!(
-            u64::from(tile.block)
-                < u64::from(source_columns) * u64::from(source_height.div_ceil(TILE_SIZE)),
-            "portrait block exceeds source image"
-        );
+        (u64::from(tile.block)
+            < u64::from(source_columns) * u64::from(source_height.div_ceil(TILE_SIZE)))
+        .require("portrait block exceeds source image")?;
         let sx = tile.block % source_columns * TILE_SIZE;
         let sy = tile.block / source_columns * TILE_SIZE;
         let dx = index as u32 % columns * TILE_SIZE;
         let dy = index as u32 / columns * TILE_SIZE;
         let w = TILE_SIZE.min(size[0] - dx);
         let h = TILE_SIZE.min(size[1] - dy);
-        requirements!("portrait block requests uncooked source padding" =>
-            w <= source_width - sx, h <= source_height - sy
-        );
+        (w <= source_width - sx && h <= source_height - sy)
+            .require("portrait block requests uncooked source padding")?;
         let run = PixelRun {
             image,
             from: [sx * scale[0], sy * scale[1]],
             to: [dx * scale[0], dy * scale[1]],
             size: [w * scale[0], h * scale[1]],
         };
-        requirements!("portrait tiles must cover whole texture blocks" =>
-            [run.from, run.to, run.size]
-                .iter()
-                .all(|v| v[0] % block[0] == 0 && v[1] % block[1] == 0)
-        );
+        [run.from, run.to, run.size]
+            .iter()
+            .all(|v| v[0] % block[0] == 0 && v[1] % block[1] == 0)
+            .require("portrait tiles must cover whole texture blocks")?;
         match runs.last_mut() {
             Some(last)
                 if last.image == image

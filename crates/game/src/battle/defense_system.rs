@@ -1,9 +1,9 @@
 //! Resolve the Defense System's component identities and body attachments once.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use resonance_battle::{
     ActorId, DefenseArm, DefenseParts, DefenseSystemDefinition, ModelDefinition, Sound,
 };
-use resonance_content::{battle_defense_system::Definition, battle_enemy::document::Key};
+use resonance_content::{Required, battle_defense_system::Definition, battle_enemy::document::Key};
 
 #[cfg(test)]
 mod tests;
@@ -24,12 +24,10 @@ pub fn definition<A: Clone>(
     let parts = &content.parts;
     let arms = instances(&parts.arm);
     let orbits = instances(&parts.orbit);
-    ensure!(
-        arms.len() == 4
-            && orbits.len() == usize::from(parts.orbit_count)
-            && members.iter().all(|(_, enemy)| content.contains(enemy)),
-        "Defense System members do not match its composition"
-    );
+    (arms.len() == 4
+        && orbits.len() == usize::from(parts.orbit_count)
+        && members.iter().all(|(_, enemy)| content.contains(enemy)))
+    .require("Defense System members do not match its composition")?;
     let mut anchors = Vec::new();
     for (actor, joint) in arms.into_iter().zip(&parts.arm_joints) {
         let mut bones = core_model
@@ -67,9 +65,9 @@ pub fn definition<A: Clone>(
             })
         },
     )?;
-    ensure!(
-        core_model.motions.contains_key(&bound.deployment.clip),
-        "Defense System deployment motion is not prepared"
-    );
+    core_model
+        .motions
+        .contains_key(&bound.deployment.clip)
+        .require("Defense System deployment motion is not prepared")?;
     Ok(bound)
 }

@@ -2,21 +2,18 @@
 use crate::prelude::*;
 use resonance_content::battle_recoil::{self, GuardRecovery, Table};
 
-pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
-    let image = source.executable.as_ref();
+pub(crate) fn cook(job: Import<'_>) -> Result<()> {
+    let image = job.source.image();
     let strategy = strategy_defaults(image)?;
     let guard_recovery = guard_recovery(image)?;
-    let double = |address| -> Result<f32> {
-        let value = image.double_as_float(address)?;
-        ensure!(value.is_finite(), "non-finite Steam recoil constant");
-        Ok(value)
-    };
+    let double = |at| image.finite_double(at, "non-finite Steam recoil constant");
     let table = Table {
         impulses: read_rows(image.rows::<8>(0x918f98, 19)?, |row| {
             let value = [f32::from_bits(word(row, 0)?), f32::from_bits(word(row, 4)?)];
-            requirements!("invalid Steam recoil impulse" =>
-                value.iter().all(|v| v.is_finite())
-            );
+            value
+                .iter()
+                .all(|v| v.is_finite())
+                .require("invalid Steam recoil impulse")?;
             Ok(value)
         })?,
         suppression_distance: double(0x882e08)?,
@@ -33,7 +30,7 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
             })
             .collect::<Result<_>>()?,
     };
-    output.save(battle_recoil::PATH, &table)
+    job.output.save(battle_recoil::PATH, &table)
 }
 
 pub(crate) fn guard_recovery(image: &PeImage) -> Result<GuardRecovery> {

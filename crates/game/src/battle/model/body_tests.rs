@@ -1,7 +1,7 @@
 use super::*;
 use crate::battle::{self, fixtures::native_battle};
 use crate::menu_fixture as source;
-use resonance_battle::{Affinity, Battle, BattleInput, Collider, Difficulty, ResourceId};
+use resonance_battle::{Actor, Affinity, Battle, BattleInput, Collider, Difficulty, ResourceId};
 use resonance_content::animation::fixture::clip as animation;
 use resonance_content::test_support::enemy_profile_body as profile;
 use resonance_content::{
@@ -18,7 +18,7 @@ fn enemy_key() -> enemy::Key {
 }
 fn body_skeleton() -> Skeleton {
     let mut skeleton = Skeleton::roots(["root", "body"]);
-    skeleton.bones[1].parent = Some(0);
+    skeleton.bones_mut()[1].parent = Some(0);
     skeleton
 }
 
@@ -51,9 +51,9 @@ impl Opponent {
             rig,
             scene,
             &self.rules.profile,
-            motions(&self.files, scene, &rig.skeleton)?,
-            &actor,
-            ModelSetup::new(ResourceId(7), looping(0, 0.5)),
+            Some(motions(&self.files, scene, &rig.skeleton)?),
+            (actor.side, actor.body.scale),
+            (ResourceId(7), looping(0, 0.5)),
         )?;
         Ok((actor, Arc::new(model)))
     }
@@ -125,7 +125,7 @@ fn capture_opponent() -> Result<Opponent> {
             "scale":1., "elevation":0., "parts":[{"mesh":mesh_path}]
         }))?;
         let scene = &mut preview.parts[0].scene;
-        scene.prepare_bones(&mesh)?;
+        scene.prepare_bones(mesh.clone().into())?;
         let skeleton = body_skeleton();
         for resource_slot in [0, 2, 3, 4, 7, 9, 21, 300, 301] {
             let motion = animation(if resource_slot == 301 { 0. } else { 30. }, []);
@@ -161,13 +161,13 @@ fn capture_opponent() -> Result<Opponent> {
         )
     })?;
     let mut snapshot = library.snapshot();
-    let captured = enemy::capture(&mut snapshot, &enemy_key(), &Default::default(), &|| false)?;
+    let captured = enemy::capture(&mut snapshot, &enemy_key(), &mut Default::default())?;
     snapshot.read(
         resonance_content::battle_recoil::PATH,
         resonance_content::preparation::JSON_LIMIT,
     )?;
     Ok(Opponent {
-        files: Files::from_snapshot(snapshot, || false, Default::default())?,
+        files: Files::from_snapshot(snapshot)?,
         monster: library.catalogue()?.get(&captured.monster)?.clone(),
         art: captured.artwork.context("fixture enemy artwork")?,
         rules: captured.definition,
@@ -177,8 +177,8 @@ fn capture_opponent() -> Result<Opponent> {
 #[test]
 fn body_spacing_uses_scaled_body_markers_without_hurt_only_bones() -> Result<()> {
     let mut source = snapshot().art.body.skeleton;
-    source.bones[0].name = "Mo07one_tail05".into();
-    source.bones[1].name = "dm3_Bone_head".into();
+    source.bones_mut()[0].name = "Mo07one_tail05".into();
+    source.bones_mut()[1].name = "dm3_Bone_head".into();
     let mut radii = BTreeMap::new();
     let spheres = marker_spheres(&source, &radii, 1.5, &[b"mo"])?;
     assert_eq!(spheres.len(), 1);
@@ -190,9 +190,9 @@ fn body_spacing_uses_scaled_body_markers_without_hurt_only_bones() -> Result<()>
     assert_eq!(reception[0].radius, 135.);
     assert_eq!((reception[1].bone, reception[1].radius), (1, 45.));
 
-    source.bones[0].name = "mon_hair".into();
+    source.bones_mut()[0].name = "mon_hair".into();
     assert!(marker_spheres(&source, &radii, 1.5, &[b"mo"])?.is_empty());
-    source.bones[0].name = "mo16_Bone_body".into();
+    source.bones_mut()[0].name = "mo16_Bone_body".into();
     assert!(marker_spheres(&source, &radii, 1.5, &[b"mo"]).is_err());
     Ok(())
 }
@@ -229,19 +229,20 @@ fn normal_attack_and_recovery_only_skip_declared_empty_slots() -> Result<()> {
         "recovery_pose": {"clip": "slot-47"}
     }))?;
     let recoil = resonance_content::battle_rules::recoil(&fixture.files)?;
-    let prepare = |null_motions| {
+    let prepare = |null_motions: std::collections::BTreeSet<u16>| {
         battle::normal::prepare(
-            &battle::normal::Resources {
-                voices_enabled: false,
+            &battle::normal::Track {
+                voices: false,
+                manual_trails: false,
                 model: Some(&model),
-                null_motions: &null_motions,
-                common: &battle::EffectResource::empty(10),
-                tints: None,
-                recoil: &recoil,
+                empty: &|pose| null_motions.contains(&pose.clip),
             },
             &track,
-            &mut battle::ActionResources::default(),
+            &mut battle::EffectBanks::mock([10]),
             &mut |_| Ok(None),
+            resonance_battle::ResourceId(10),
+            &recoil,
+            None,
         )
     };
     assert!(prepare([46].into()).is_err());
@@ -309,6 +310,7 @@ resonance_content::scenarios! {
 #[test]
 fn explicit_aerial_guard_requires_a_mapped_clip_on_each_secondary_layer() -> Result<()> {
     let Opponent { files, art, .. } = snapshot();
+    let mut profile = profile();
     let mut secondary = battle_model::SecondaryBody {
         model_slot: 1,
         motion_offset: 1,
@@ -318,7 +320,8 @@ fn explicit_aerial_guard_requires_a_mapped_clip_on_each_secondary_layer() -> Res
             layers: vec![art.preview.parts[0].clone(); 2],
         },
     };
-    let prepare = |body: &battle_model::SecondaryBody, guard| {
+    let mut prepare = |body: &battle_model::SecondaryBody, guard| {
+        profile.aerial_guard_motion = guard;
         let mut ids = [ResourceId(8), ResourceId(9)].into_iter();
         battle::weapon::secondary_body(
             &files,
@@ -326,7 +329,7 @@ fn explicit_aerial_guard_requires_a_mapped_clip_on_each_secondary_layer() -> Res
             |_, _| ids.next().unwrap(),
             None,
             looping(0, 0.5),
-            guard,
+            &profile,
         )
     };
     prepare(&secondary, None)?; // No mapped slot 5 for the implicit guard.
@@ -358,7 +361,6 @@ fn body_motion_disabled_preserves_controller_pose_when_returning_to_idle() -> Re
         battle.set_models(resonance_battle::Models::new(
             battle.actors(),
             vec![None, Some(model)],
-            BTreeMap::new(),
             fixture.files.diagnostics().clone(),
         )?);
         use resonance_battle::{ActorId, CommonPose, ModelRequest::*, MotionBinding, Pose};
@@ -433,7 +435,7 @@ fn low_health_enemy_entry_never_selects_the_party_weak_pose() -> Result<()> {
         replacement_motion_rate: 0.5,
         ..Default::default()
     };
-    let select = |side, motions: &BTreeMap<u16, Arc<Motion>>| {
+    let select = |side, motions: &Motions| {
         battle::entry::initial_playback(
             &mut resonance_battle::Random::new(1),
             &entry,
@@ -503,7 +505,7 @@ fn enemy_art_validates_its_skeleton_and_omits_bad_blink_feedback() -> Result<()>
         |bone: &mut Bone| bone.parent = Some(1),
     ] {
         let mut fixture = snapshot();
-        change(&mut fixture.art.body.skeleton.bones[1]);
+        change(&mut fixture.art.body.skeleton.bones_mut()[1]);
         assert!(fixture.load().is_err());
     }
     let mut fixture = snapshot();
@@ -518,15 +520,15 @@ fn enemy_art_validates_its_skeleton_and_omits_bad_blink_feedback() -> Result<()>
 fn effect_pose_sharing_uses_indices_without_ignoring_transform_differences() {
     let primary = body_skeleton();
     let mut outline = primary.clone();
-    outline.bones[1].name = "outline".into();
+    outline.bones_mut()[1].name = "outline".into();
     assert!(shares_indexed_pose(&primary, &outline));
-    outline.bones[1].bind.translation[0] = 0.000001;
-    outline.bones[1].bind.scale[1] += f32::EPSILON;
+    outline.bones_mut()[1].bind.translation[0] = 0.000001;
+    outline.bones_mut()[1].bind.scale[1] += f32::EPSILON;
     assert!(shares_indexed_pose(&primary, &outline));
-    outline.bones[1].parent = None;
+    outline.bones_mut()[1].parent = None;
     assert!(!shares_indexed_pose(&primary, &outline));
-    outline.bones[1].parent = Some(0);
-    outline.bones[1].bind.translation[0] = 1.;
+    outline.bones_mut()[1].parent = Some(0);
+    outline.bones_mut()[1].bind.translation[0] = 1.;
     assert!(!shares_indexed_pose(&primary, &outline));
 }
 
@@ -535,20 +537,23 @@ fn effect_pose_sharing_uses_indices_without_ignoring_transform_differences() {
 fn differently_named_effect_outline_uses_the_verified_indexed_pose() -> Result<()> {
     let library = crate::battle::fixtures::installed_assets()?;
     let key = library.native_key::<enemy::Entry>(134)?;
-    let mut snapshot = library.snapshot();
-    let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
-    let captured = enemy::capture(&mut snapshot, &key, &diagnostics, &|| false)?;
+    let mut snapshot = library.prepare(
+        resonance_content::diagnostics::Diagnostics::new(true),
+        &|| false,
+    );
+    let captured = enemy::capture(&mut snapshot, &key, &mut Default::default())?;
     let art = captured
         .effects
+        .as_ref()
         .context("missing effect bank")?
-        .1
         .art
+        .as_ref()
         .context("missing effect art")?;
-    let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
+    let files = Files::from_snapshot(snapshot)?;
     for part in art.models.values() {
         effect(&files, part, ResourceId(0), false)?;
-        let mut invalid = part.clone();
-        invalid.rig.skeleton.bones[0].bind.translation[0] += 1.;
+        let mut invalid = part.as_ref().clone();
+        invalid.rig.skeleton.bones_mut()[0].bind.translation[0] += 1.;
         assert!(effect(&files, &invalid, ResourceId(0), false).is_err());
     }
     Ok(())

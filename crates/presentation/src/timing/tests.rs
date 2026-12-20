@@ -1,4 +1,5 @@
 use super::*;
+use crate::input::Controls;
 use crate::saves::title::selector_tests;
 use crate::test_support::TestApp;
 
@@ -15,7 +16,7 @@ pub(crate) fn title(session: TitleSession) -> App {
         .init_resource::<FieldAssets>()
         .init_resource::<movie::Playback>()
         .init_resource::<boot::Playback>()
-        .init_resource::<PendingInput>()
+        .init_resource::<Controls>()
         .init_resource::<audio::MenuSounds>();
     app
 }
@@ -28,7 +29,6 @@ fn fixture() -> App {
     ));
     app.add_plugins(AssetPlugin::default())
         .init_resource::<RenderReady>()
-        .init_resource::<Assets<GameAudio>>()
         .insert_resource(PendingAudio(None))
         .insert_resource(Clock(PresentationClock::new(2365)))
         .insert_resource(Replay(Some(
@@ -108,7 +108,7 @@ fn loading_duration_does_not_change_replay_or_presentation_clock() {
         assert_eq!(selector_tests::sample(app.world(), "selected"), 0);
         assert_eq!(selector_tests::sample(app.world(), "pulse"), 111);
         // An interactive title can request New Game before loading can start.
-        app.insert_resource(new_game::Request(None));
+        app.insert_resource(new_game::Request::Start(None));
         assert_frozen(&mut app, delay);
     }
 }
@@ -164,7 +164,7 @@ fn startup_counts_authored_frames_and_releases_title_input_after_completion() {
     app.edit_resource::<boot::Playback>().logos = Some(crate::test_support::boot_logos());
     app.edit_resource::<movie::Playback>().active = true;
     // An earlier press must not remain queued until the Namco skip window.
-    app.edit_resource::<PendingInput>().pressed.accept = true;
+    app.edit_resource::<Controls>().title.pressed.accept = true;
     for _ in 0..976 {
         app.world_mut().run_schedule(FixedUpdate);
         assert_eq!(app.read_resource::<Menu>().0.tick, 0);
@@ -175,7 +175,7 @@ fn startup_counts_authored_frames_and_releases_title_input_after_completion() {
     app.edit_resource::<movie::Playback>().active = false;
     app.edit_resource::<Replay>().0 = None;
     app.insert_resource(selector_tests::revealed(0));
-    app.edit_resource::<PendingInput>().pressed.down = true;
+    app.edit_resource::<Controls>().title.pressed.down = true;
     app.world_mut().run_schedule(FixedUpdate);
     assert_eq!(
         selector_tests::sample(app.world(), "selected"),

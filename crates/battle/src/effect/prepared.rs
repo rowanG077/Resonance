@@ -2,63 +2,21 @@
 //! Programs keep their captured source alive. Only the particle bindings,
 //! sound order and model dependencies need indexing.
 use super::*;
-use crate::{ParticleDefinition, PreparedEffectModel, Sound};
-use resonance_content::battle_effect::declaration::Declaration;
+use crate::{PreparedEffectModel, Sound};
 use std::collections::{BTreeSet, btree_map::Entry};
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 type Models = BTreeMap<u8, PreparedEffectModel>;
-type Particles = BTreeMap<u8, Arc<ParticleDefinition>>;
 
 #[derive(Default)]
 pub struct EffectLibrary {
-    banks: BTreeMap<usize, Resident>,
+    // A cached program owns its source, so no other capture can reuse its address.
+    programs: BTreeMap<(usize, u16), Arc<EffectDefinition>>,
     #[cfg(any(test, feature = "test-support"))]
     hits: AtomicU64,
     #[cfg(any(test, feature = "test-support"))]
     validations: AtomicU64,
-}
-
-struct Resident {
-    // Keep this allocation distinct even when all schedules fail validation.
-    source: Arc<SourceBank>,
-    models: Models,
-    particles: Particles,
-    programs: BTreeMap<u16, Recipe>,
-}
-
-struct Recipe {
-    program: Arc<EffectDefinition>,
-    models: BTreeSet<u8>,
-}
-
-impl EffectDefinition {
-    fn read(source: &Arc<SourceBank>, member: u16, shared: &mut Particles) -> Result<Arc<Self>> {
-        let mut program = Self::new(source, member);
-        for event in source.program(usize::from(member))? {
-            let Some(particle) = program.index(event) else {
-                continue;
-            };
-            let definition = match shared.entry(particle) {
-                Entry::Occupied(slot) => slot.into_mut(),
-                Entry::Vacant(slot) => {
-                    let declaration = &source.actors[usize::from(particle)];
-                    let model = match declaration {
-                        Declaration::ModelParticle { binding, .. } => Some(*binding),
-                        _ => None,
-                    };
-                    slot.insert(Arc::new(ParticleDefinition {
-                        member: particle.into(),
-                        model,
-                        data: declaration.template()?.clone(),
-                    }))
-                }
-            };
-            program.particles.insert(particle, definition.clone());
-        }
-        Ok(Arc::new(program))
-    }
 }
 
 impl EffectLibrary {
@@ -70,42 +28,44 @@ impl EffectLibrary {
         models: &Models,
         cancelled: &impl Fn() -> bool,
     ) {
-        let bank = self
-            .banks
-            .entry(Arc::as_ptr(source) as usize)
-            .or_insert_with(|| Resident {
-                source: source.clone(),
-                models: models.clone(),
-                particles: Particles::new(),
-                programs: BTreeMap::new(),
-            });
+        let key = Arc::as_ptr(source) as usize;
         for (member, _) in (0..=u16::MAX).zip(&source.programs) {
             if cancelled() {
                 break;
             }
-            let Entry::Vacant(entry) = bank.programs.entry(member) else {
+            let Entry::Vacant(entry) = self.programs.entry((key, member)) else {
                 continue;
             };
-            let Ok(program) = EffectDefinition::read(source, member, &mut bank.particles) else {
+            let Ok(mut program) = EffectDefinition::read(source, member) else {
                 continue;
             };
-            let mut used = BTreeSet::new();
+            let mut checked = BTreeMap::new();
             if program
                 .validate(
                     &mut |slot| {
-                        used.insert(slot);
-                        bank.models.get(&slot)
+                        let model = models.get(&slot)?;
+                        checked
+                            .entry(slot)
+                            .or_insert_with(|| model.definition().clone());
+                        Some(model)
                     },
                     &|_| true,
                 )
                 .is_ok()
             {
-                entry.insert(Recipe {
-                    program,
-                    models: used,
-                });
+                program.checked_models = checked;
+                entry.insert(Arc::new(program));
             }
         }
+    }
+
+    /// Look up the programs admitted for this exact capture during warm-up.
+    pub fn lookup<'a>(
+        &'a self,
+        source: &Arc<SourceBank>,
+    ) -> impl Fn(u16) -> Option<&'a Arc<EffectDefinition>> {
+        let key = Arc::as_ptr(source) as usize;
+        move |member| self.programs.get(&(key, member))
     }
 
     pub fn prepare(
@@ -118,36 +78,26 @@ impl EffectLibrary {
         diagnostics: &Diagnostics,
     ) -> Result<EffectBank> {
         let members = members.iter().copied().collect::<BTreeSet<_>>();
-        let resident = self
-            .banks
-            .get(&(Arc::as_ptr(source) as usize))
-            .filter(|bank| {
-                Arc::ptr_eq(&bank.source, source)
-                    && members
-                        .iter()
-                        .all(|member| bank.programs.contains_key(member))
-            });
-        let mut shared = Particles::new();
+        let lookup = self.lookup(source);
         let mut selected = Vec::with_capacity(members.len());
         for member in members {
-            if let Some(bank) = resident {
-                let recipe = &bank.programs[&member];
-                let same = recipe.models.iter().all(|slot| {
+            if let Some(program) = lookup(member) {
+                let same = program.checked_models.iter().all(|(slot, expected)| {
                     models
                         .get(slot)
-                        .is_some_and(|model| bank.models[slot].same_definition(model))
+                        .is_some_and(|model| Arc::ptr_eq(expected, model.definition()))
                 });
                 #[cfg(any(test, feature = "test-support"))]
                 {
                     self.hits.fetch_add(1, Relaxed);
                     self.validations.fetch_add(u64::from(same), Relaxed);
                 }
-                selected.push((member, recipe.program.clone(), same));
+                selected.push((member, program.clone(), same));
             } else if let Some(program) = diagnostics.attempt(
                 &format!("battle effect {resource}:{member}"),
-                EffectDefinition::read(source, member, &mut shared),
+                EffectDefinition::read(source, member),
             )? {
-                selected.push((member, program, false));
+                selected.push((member, Arc::new(program), false));
             }
         }
         EffectBank::select(resource, models, selected, sound, diagnostics)
@@ -165,13 +115,13 @@ impl EffectLibrary {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::prelude::*;
     use crate::{
         effect::tests::model_binding,
-        tests::{effect_model, model_definition, particle_spawn},
+        tests::{effect_model, particle_spawn},
     };
-    use resonance_content::{
-        battle_effect::{EffectOperation, visual::ModelVisual},
-        observe,
+    use resonance_content::battle_effect::{
+        EffectOperation, declaration::Declaration, visual::ModelVisual,
     };
 
     fn model(clip: Option<u16>) -> Result<PreparedEffectModel> {
@@ -238,7 +188,7 @@ mod tests {
         }
 
         fn count(&self) -> usize {
-            self.library.banks.values().map(|b| b.programs.len()).sum()
+            self.library.programs.len()
         }
 
         fn select(

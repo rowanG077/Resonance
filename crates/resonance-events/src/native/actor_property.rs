@@ -3,34 +3,67 @@ use super::*;
 use ActorProperty::*;
 
 impl NativeHost<'_> {
-    pub(super) fn actor_property(&mut self, a: &[i32], args: &[NativeValue]) -> Reply {
+    /// Decoding a character as an actor requires a live instance. Party
+    /// selectors also work while the character is absent from the scene.
+    pub(super) fn actor_property(
+        &mut self,
+        op: NativeCall,
+        args: &[NativeValue],
+        from_shade: bool,
+    ) -> Reply {
+        let selector = ActorProperty::try_from(args[1].as_scalar()?);
+        if let Some(NativeValue::Asset(asset)) = args.get(2) {
+            let expected = match selector {
+                Ok(EnemyEventParameter0) => "encounter-pool",
+                Ok(EnemyEventParameter1) => "arena",
+                _ => return Err("this actor property requires a scalar".into()),
+            };
+            require(asset.family == expected, "wrong enemy event parameter type")?;
+        }
+        // A character operand permits scalar properties only. Enemy assets
+        // require an actor slot, even when the character has a live instance.
+        if matches!(args[0], NativeValue::Asset(_)) {
+            let value = args.get(2).map(NativeValue::as_scalar).transpose()?;
+            if let Ok(property) = selector
+                && party::is_party_property(property)
+            {
+                let owner = self.character(&args[0])?;
+                let live = self.world.party_actor(&owner)?.is_some();
+                return self.party_property(&owner, property, value, live);
+            }
+        }
+        self.decode(op, args, Some(0), |host, words| {
+            let property = selector.map_err(|_| "actor property shim is not implemented")?;
+            host.field_property(property, words, args, from_shade)
+        })
+    }
+
+    fn field_property(
+        &mut self,
+        selector: ActorProperty,
+        a: &[i32],
+        args: &[NativeValue],
+        from_shade: bool,
+    ) -> Reply {
         let id = a[0];
-        let mut actor = self.world.actors.get_mut(&id);
-        let mut owner = actor.as_ref().and_then(|a| a.character.clone());
-        if owner.is_none() && self.resources.library.is_some() {
-            use resonance_content::{characters, resources::Resource};
-            owner = self
-                .resources
-                .namespace()?
-                .native_asset_if_bound(characters::Entry::FAMILY, id as u32)
-                .script()?
-                .map(|asset| characters::Key::new(asset.key))
-                .transpose()
-                .script()?;
-        }
-        let selector =
-            ActorProperty::try_from(a[1]).map_err(|_| "actor property shim is not implemented")?;
         let write = a.get(2).copied();
-        if let (Some(actor), Some(overlay)) =
-            (actor.as_deref_mut(), self.world.overlays.get_mut(&id))
-            && let Some(previous) = sprite_property(actor, overlay, selector, write)
-        {
-            return answer(previous);
-        }
+        let actor = self.world.actors.get_mut(&id);
+        let sprite = match self.world.overlays.get_mut(&id) {
+            Some(Overlay {
+                kind: OverlayKind::Sprite(sprite),
+                rgba,
+                ..
+            }) if actor.is_some() => Some((sprite, rgba)),
+            _ => None,
+        };
         // Some selectors have no live actor or use the party even while a model is present.
         match selector {
             Reserved0 | Reserved6 => return answer(0),
-            SpriteImage | PortraitTimeline | PortraitEyes | PortraitMouth => {
+            SpriteImage => {
+                let (sprite, _) = sprite.ok_or("actor property shim is not implemented")?;
+                return answer(exchange(&mut sprite.image, write.map(|v| v as u8)));
+            }
+            PortraitTimeline | PortraitEyes | PortraitMouth => {
                 return Err("actor property shim is not implemented".into());
             }
             Luck if write.is_some() => return Err("actor property shim is not implemented".into()),
@@ -42,7 +75,20 @@ impl NativeHost<'_> {
                 return answer(block.unwrap_or(0));
             }
             property if party::is_party_property(property) => {
-                let Some(owner) = owner else { return answer(0) };
+                let owner = match actor.as_ref().and_then(|a| a.character.clone()) {
+                    Some(owner) => owner,
+                    None => {
+                        let Ok(library) = self.resources.namespace() else {
+                            return answer(0);
+                        };
+                        let Some(owner) =
+                            library.native_binding("character", id as u32).script()?
+                        else {
+                            return answer(0);
+                        };
+                        owner.clone()
+                    }
+                };
                 let live = actor.is_some();
                 return self.party_property(&owner, property, write, live);
             }
@@ -82,7 +128,12 @@ impl NativeHost<'_> {
             HeadingWithTurn | ImmediateHeading => {
                 let previous = actor.heading;
                 if let Some(heading) = number {
-                    if selector == HeadingWithTurn {
+                    if sprite.is_some() {
+                        actor.target_heading = heading;
+                        if selector == ImmediateHeading {
+                            actor.heading = heading;
+                        }
+                    } else if selector == HeadingWithTurn {
                         actor.target_heading = heading.rem_euclid(360.);
                     } else {
                         actor.set_script_heading(heading);
@@ -107,7 +158,11 @@ impl NativeHost<'_> {
             }
             Opacity => {
                 if let Some(opacity) = byte {
-                    actor.visible = opacity != 0;
+                    if let Some((_, rgba)) = sprite {
+                        rgba[3] = opacity;
+                    } else {
+                        actor.visible = opacity != 0;
+                    }
                 }
                 i32::from(exchange(&mut actor.opacity, byte))
             }
@@ -125,11 +180,17 @@ impl NativeHost<'_> {
                 i32::from(previous)
             }
             WanderRadius => {
-                let ai = actor
-                    .autonomy
-                    .as_mut()
-                    .ok_or("actor wandering state is missing")?;
-                exchange(&mut ai.radius, number) as i32
+                let radius = match sprite {
+                    Some((sprite, _)) => &mut sprite.alpha_step,
+                    None => {
+                        &mut actor
+                            .autonomy
+                            .as_mut()
+                            .ok_or("actor wandering state is missing")?
+                            .radius
+                    }
+                };
+                exchange(radius, number) as i32
             }
             Expression => i32::from(exchange(&mut actor.appearance.expression, byte)),
             TextureVariantLayout => {
@@ -163,10 +224,15 @@ impl NativeHost<'_> {
             }
             ContactEvent => toggle(&mut actor.contact_event),
             ScaleX | ScaleY | ScaleZ => {
-                if write.is_some() && tick >= actor.first_update_tick {
-                    actor.rendered_scale.get_or_insert(actor.scale_percent);
+                let axis = index(ScaleX);
+                if let Some((sprite, _)) = sprite {
+                    (exchange(&mut sprite.scale[axis], number.map(|v| v / 100.)) * 100.) as i32
+                } else {
+                    if write.is_some() && tick >= actor.first_update_tick {
+                        actor.rendered_scale.get_or_insert(actor.scale_percent);
+                    }
+                    exchange(&mut actor.scale_percent[axis], write)
                 }
-                exchange(&mut actor.scale_percent[index(ScaleX)], write)
             }
             Behavior => {
                 let previous = actor
@@ -208,13 +274,9 @@ impl NativeHost<'_> {
                 let channel = index(TintRed);
                 // A sprite starts with its own RGB, then accepts
                 // the same tint writes as a model.
-                let component = match self.world.overlays.get_mut(&id) {
-                    Some(Overlay {
-                        kind: OverlayKind::Sprite(_),
-                        rgba,
-                        ..
-                    }) => &mut rgba[channel],
-                    _ => &mut actor.script_tint[channel],
+                let component = match sprite {
+                    Some((_, rgba)) => &mut rgba[channel],
+                    None => &mut actor.script_tint[channel],
                 };
                 let previous = *component;
                 if let Some(value) = write {
@@ -222,7 +284,18 @@ impl NativeHost<'_> {
                     // property reads and the low byte for the model.
                     let divisor = 1 + i32::from(self.resources.halve_actor_tint_writes);
                     *component = (value / divisor) as u8;
-                    actor.tint[channel] = value as u8 / divisor as u8;
+                    // A direct shade copy retains its script value, while
+                    // equipment uses its own material under the field light.
+                    let equipment = from_shade
+                        && divisor == 2
+                        && actor.native_resource.is_some_and(|id| {
+                            symphonia_constants::FieldEquipmentModelId::try_from(id).is_ok()
+                        });
+                    actor.tint[channel] = if equipment {
+                        crate::effect::NEUTRAL_TINT
+                    } else {
+                        value as u8 / divisor as u8
+                    };
                 }
                 i32::from(previous)
             }
@@ -273,7 +346,7 @@ fn enemy_property(
             };
             return match previous {
                 NativeValue::Scalar(n) => answer(i32::from(n as u16)),
-                asset => Ok(NativeResult::Resource(asset)),
+                asset => Ok(NativeResult::value(asset)),
             };
         }
         EnemyNormalSpeed => exchange(&mut enemy.normal_speed, write.map(|v| v as f32)) as i32,

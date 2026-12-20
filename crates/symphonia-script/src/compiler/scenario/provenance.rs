@@ -1,7 +1,8 @@
 //! Proven origins of 32-bit scenario words. Global snapshots meet at control-flow
 //! joins. Literal copies are attributed only inside one straight-line region.
-use std::collections::{BTreeMap, BTreeSet};
-use symphonia_script::{Op, Width, scenario, semantics};
+use crate::{Op, Width, scenario, semantics};
+use std::collections::BTreeMap;
+use symphonia_constants::{BattleOutcome, ItemId, StoryFlag};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Origin {
@@ -151,7 +152,8 @@ impl State {
             Some(Op::Native(op)) if snapshots.is_some() => {
                 *self = Self::default();
                 // Battle waits return the outcome and update the shared result slot.
-                if semantics::NativeProcedure::get(op)?.result_type != Some("battle::BattleOutcome")
+                if semantics::NativeProcedure::get(op)?.result_type
+                    != Some(BattleOutcome::SCRIPT_DOMAIN)
                 {
                     return None;
                 }
@@ -181,12 +183,12 @@ impl State {
     fn copy_call(&mut self, use_pc: u32, op: u8, copies: &mut Vec<CopyUse>) -> Option<()> {
         let native = semantics::NativeProcedure::get(op)?;
         let start = self.arguments.len().checked_sub(native.arguments.len())?;
-        for (index, v) in self.arguments.drain(start..).enumerate() {
+        for (v, operand) in self.arguments.drain(start..).zip(native.arguments) {
             if v.copied
                 && let Some(Fact::Literal { pc, number }) = v.fact
                 && let Some((address, Width::S32)) = v.reference
-                && let Some(&domain @ ("items::ItemId" | "story::StoryFlag")) =
-                    native.argument_types.get(index)
+                && let Some(domain @ (ItemId::SCRIPT_DOMAIN | StoryFlag::SCRIPT_DOMAIN)) =
+                    operand.ty
             {
                 copies.push(CopyUse {
                     constant_pc: pc,
@@ -194,7 +196,7 @@ impl State {
                     use_pc,
                     address: i32::from(address),
                     native: native.name,
-                    parameter: native.arguments[index],
+                    parameter: operand.name,
                     domain,
                 });
             }
@@ -213,42 +215,17 @@ impl State {
 
 pub(super) fn analyze(
     analysis: &scenario::Analysis,
-    labels: &super::Labels,
     globals: &BTreeMap<i32, &'static str>,
     roles: &BTreeMap<u32, &'static str>,
 ) -> (BTreeMap<u32, Origin>, Vec<CopyUse>) {
-    // Byte-for-byte rendering includes disabled code and holes. Start a fresh
-    // block there even though the runtime cannot enter it.
-    let mut next = None;
-    let starts = analysis.instructions.values().filter_map(|i| {
-        let start = next != Some(i.pc) || labels.contains_key(&i.offset);
-        next = (i.encoding.control == scenario::Control::Fallthrough).then(|| i.end_pc());
-        start.then_some(i.pc)
-    });
-    let blocks = analysis.basic_blocks_with_starts(starts);
-    let incoming: BTreeSet<_> = blocks
-        .values()
-        .flat_map(|b| b.successors.iter().copied())
-        .collect();
-    let roots = blocks
-        .keys()
-        .copied()
-        .filter(|pc| {
-            !incoming.contains(pc)
-                || analysis.roots.contains(pc)
-                || labels
-                    .get(&analysis.instructions[pc].offset)
-                    .is_some_and(|label| label.task)
-        })
-        .collect();
     let snapshots = Some(&Snapshots { globals, roles });
     let mut copies = Vec::new();
-    let mut entries = scenario::BasicBlock::memory_entries(&blocks, &roots, |block, memory| {
+    let mut entries = analysis.memory_entries(|block, memory| {
         let mut state = State {
             memory,
             ..State::default()
         };
-        for i in &block.instructions {
+        for i in block {
             state.step(i, snapshots, &mut copies);
         }
         state.memory
@@ -257,13 +234,13 @@ pub(super) fn analyze(
     // Attribute uses only after the intersection of all paths stabilizes.
     // Literal stacks and copies never cross a branch, join or task entry.
     let mut origins = BTreeMap::new();
-    for (pc, block) in blocks {
+    for pc in analysis.labels() {
         let mut state = State {
             memory: entries.remove(&pc).unwrap_or_default(),
             ..State::default()
         };
         let mut literals = State::default();
-        for instruction in block.instructions {
+        for instruction in analysis.block(pc) {
             if let Some(origin) = state.step(instruction, snapshots, &mut copies) {
                 origins.insert(instruction.pc, origin);
             }

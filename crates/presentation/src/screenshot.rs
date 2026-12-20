@@ -1,13 +1,10 @@
 //! Image output, delivery and completion signals shared by the capture tools.
+use crate::prelude::*;
 use anyhow::Result;
 use bevy::{prelude::*, render::view::screenshot::ScreenshotCaptured};
 use std::{
     fs,
-    path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 /// Writes may arrive after a timeout. Track failures and the total successful
@@ -20,7 +17,6 @@ pub(super) struct Writes {
 pub(super) enum Delivery {
     Required(&'static str),
     Probe,
-    Exit(Arc<AtomicBool>),
     Window(Arc<Writes>),
     Held(Arc<Writes>, Arc<AtomicBool>, serde_json::Value),
 }
@@ -34,11 +30,6 @@ impl Delivery {
             let result = write(&event.image, &path, metadata);
             match &self {
                 Self::Required(context) => result.expect(context),
-                Self::Exit(completed) => {
-                    result.unwrap();
-                    completed.store(true, Ordering::Release);
-                    exit.write(AppExit::Success);
-                }
                 Self::Held(writes, completed, _) => match result {
                     Ok(()) => {
                         writes.written.fetch_add(1, Ordering::Release);

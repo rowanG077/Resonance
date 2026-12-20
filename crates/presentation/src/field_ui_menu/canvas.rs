@@ -1,11 +1,11 @@
 //! A paint task borrows the exact same immutable sample as the other scene
 //! layers. The VM, text handles and lazily evaluated data all die with the pass.
 use super::*;
-use anyhow::{bail, ensure};
+use anyhow::bail;
 use paint::query;
 use paint_art::{at, dimension};
+use resonance_content::Required;
 use resonance_content::menu_screen::Access as Service;
-use resonance_content::requirements;
 use resonance_events::party::{Member, Party};
 use resonance_game::menu::{
     script::{Draw, Pose, paint},
@@ -38,7 +38,10 @@ impl<'a, 'b> Canvas<'a, 'b> {
     }
     pub(super) fn run(mut self) -> Result<()> {
         self.frame.run_paint(&mut self)?;
-        ensure!(self.draw.clips.is_empty(), "unclosed menu clipping scope");
+        self.draw
+            .clips
+            .is_empty()
+            .require("unclosed menu clipping scope")?;
         // Panel sprites share the viewport's plane, offset and foreground fade.
         if let Some(panel) = &self.frame.panel {
             self.draw.plane = script::PANEL;
@@ -64,7 +67,7 @@ impl<'a, 'b> Canvas<'a, 'b> {
             bail!("invalid binding icons");
         };
         let [x, y, w, h] = paint_art::rect(x, y, w, h)?;
-        ensure!(w > 0. && h > 0., "invalid binding dimensions");
+        (w > 0. && h > 0.).require("invalid binding dimensions")?;
         let separator = self.text.text(separator)?;
         let inputs: Vec<_> = match paint_art::binding_source(tag, index, caster, id)? {
             Action(action) => {
@@ -96,12 +99,11 @@ impl<'a, 'b> Canvas<'a, 'b> {
     // VM instructions and string allocations are bounded separately. Reusing
     // a large string handle must not cause unbounded batches of glyph quads.
     fn check_geometry(&self) -> Result<()> {
-        requirements!("menu paint geometry budget exceeded" => self.draw.quads <= 65_536);
-        Ok(())
+        (self.draw.quads <= 65_536).require("menu paint geometry budget exceeded")
     }
 
     fn clip(&mut self, clip: Clip, scroll: Option<f32>) -> Result<()> {
-        ensure!(self.draw.clips.len() < 8, "invalid clipping scope");
+        (self.draw.clips.len() < 8).require("invalid clipping scope")?;
         self.draw.clips.push((clip, scroll));
         Ok(())
     }
@@ -283,19 +285,19 @@ impl paint::Canvas for Canvas<'_, '_> {
         };
         match op {
             Plane([n]) => {
-                ensure!((0..=7).contains(&n), "invalid drawing plane");
+                (0..=7).contains(&n).require("invalid drawing plane")?;
                 self.draw.plane = n as usize;
             }
             Opacity([alpha]) => self.draw.opacity = alpha.try_into()?,
             Offset([x, y]) => self.draw.offset = at(x, y)?,
             Scroll([top, bottom, shift]) => {
                 let [top, bottom] = at(top, bottom)?;
-                ensure!(top <= bottom, "invalid clipping scope");
+                (top <= bottom).require("invalid clipping scope")?;
                 self.clip(Clip::rows(top, bottom), Some(self.draw.offset[1]))?;
                 self.draw.offset[1] += at(0, shift)?[1];
             }
             Fit(a) => {
-                requirements!("invalid canvas fit" => !self.fitted, self.draw.clips.is_empty());
+                (!self.fitted && self.draw.clips.is_empty()).require("invalid canvas fit")?;
                 self.draw.fit(&a)?;
                 self.fitted = true;
             }
@@ -343,7 +345,7 @@ impl paint::Canvas for Canvas<'_, '_> {
             Button([id, x, y]) => self.draw.button(usize::try_from(id)?, at(x, y)?)?,
             Line([x0, y0, x1, y1, thickness]) => {
                 let thickness = dimension(thickness)?;
-                ensure!(thickness > 0., "invalid line thickness");
+                (thickness > 0.).require("invalid line thickness")?;
                 shapes::line(self.draw, at(x0, y0)?, at(x1, y1)?, thickness);
             }
             Portrait([source, i, j, x, y]) => {
@@ -351,8 +353,9 @@ impl paint::Canvas for Canvas<'_, '_> {
                     paint_art::Portrait::Party(slot) => self.formation_member(slot)?,
                     paint_art::Portrait::Doll(slot) => {
                         let [x, y] = at(x, y)?;
-                        if let Some(key) = &self.formation_member(slot)?.narikiri_doll {
-                            self.draw.doll_portrait(key, [x, y, x + 64., y + 64.]);
+                        if let Some(doll) = &self.formation_member(slot)?.doll {
+                            self.draw
+                                .doll_portrait(&doll.item, [x, y, x + 64., y + 64.]);
                         }
                         return Ok(0);
                     }

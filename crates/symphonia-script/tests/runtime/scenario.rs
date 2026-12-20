@@ -46,7 +46,7 @@ fn control_flow_uses_absolute_word_pc_labels() {
     let (rendered, analysis) = round_trip(&data);
     assert!(rendered.contains("branch_false L_0003"));
     assert!(rendered.contains("L_0003:"));
-    assert_eq!(analysis.instructions[&0].operand, 3);
+    assert_eq!(analysis.instruction(0).unwrap().operand, 3);
 }
 
 #[test]
@@ -54,7 +54,7 @@ fn registry_is_an_overlay() {
     let data = bytes(OVERLAY);
     let (rendered, analysis) = round_trip(&data);
     assert!(analysis.records[0].active());
-    assert_eq!(analysis.instructions[&6].encoding.mnemonic, "end");
+    assert_eq!(analysis.instruction(6).unwrap().encoding.mnemonic(), "end");
     assert!(rendered.contains("registry[0]: kind=1"));
 }
 
@@ -105,7 +105,7 @@ fn retained_loads_keep_their_width_and_stop_at_auxiliary_or_truncated_bytes() {
         let (load, diagnostics) = scenario::decode_at(&bytes, pc).unwrap();
         assert!(diagnostics.is_empty());
         assert!(!load.encoding.is_raw());
-        assert_eq!((load.encoding.mnemonic, load.operand), (width, address));
+        assert_eq!((load.encoding.mnemonic(), load.operand), (width, address));
     }
     let truncated = bytes[..11].to_vec();
     bytes[4..6].copy_from_slice(&5_u16.to_be_bytes());
@@ -131,12 +131,14 @@ fn audit_arguments_can_include_retained_calls_without_making_them_executable() {
     let (runtime, mut audit) = Program::decode_with_analysis(&bytes).unwrap();
     assert!(calls::arguments(&bytes, call).unwrap().is_empty());
     let mut pc = 1;
-    audit.roots.insert(pc);
+    audit.roots.extend([pc, pc + 1]); // The second entry points inside the wide literal.
+    let retained = audit.recover_retained();
     while audit.header.code_base() + pc as usize * 2 < audit.code_end() {
         let (instruction, diagnostics) = scenario::decode_at(&bytes, pc).unwrap();
         assert!(diagnostics.is_empty());
         let next = instruction.end_pc();
-        std::sync::Arc::make_mut(&mut audit.instructions).insert(pc, instruction);
+        assert!(retained.contains(&pc));
+        assert_eq!(audit.instruction(pc), Some(&instruction));
         pc = next;
     }
     let setters = calls::decoded_arguments(&audit, call).unwrap();

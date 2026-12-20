@@ -13,8 +13,7 @@ fn scaled_contact(
     let mut owner = actor(side);
     owner.equipment.damage.weapon_species = None;
     let mut target = actor_with_collider(victim, 1.);
-    target.hp = 40_000;
-    target.equipment.max_hp = 100_000;
+    target.set_test_hp(40_000, 100_000);
     target.equipment.stats.intelligence = 0;
     target.equipment.stats.level = 0;
     target.equipment.affinities[0] = affinity;

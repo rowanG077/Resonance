@@ -36,7 +36,7 @@ fn title_uses_explicit_artwork_and_retains_mod_snapshots() -> Result<()> {
     f.write("base/selected.ktx2", b"selected");
     let library = f.open(&[])?;
     let mut retained = library.snapshot();
-    let (title, boot) = capture(&mut retained, false, &|| false)?;
+    let (title, boot) = capture(&mut retained, false)?;
     let art = title.artwork;
     assert!(boot.is_none());
     assert_eq!(art.len(), 1);
@@ -49,7 +49,7 @@ fn title_uses_explicit_artwork_and_retains_mod_snapshots() -> Result<()> {
     f.publish("title", PATH, &definition);
     f.write("title/replacement.ktx2", b"replacement");
     let mut snapshot = f.snapshot(&["title"])?;
-    let (changed, _) = capture(&mut snapshot, false, &|| false)?;
+    let (changed, _) = capture(&mut snapshot, false)?;
     let changed = changed.artwork;
     assert_eq!(changed[0].top, 300.);
     assert_eq!(changed[0].choice.unwrap().row(), 0);
@@ -57,9 +57,9 @@ fn title_uses_explicit_artwork_and_retains_mod_snapshots() -> Result<()> {
     assert_eq!(art[0].top, 100.);
     assert_eq!(art[0].image.path, "normal.ktx2");
     fs::remove_file(f.path("base/selected.ktx2"))?;
-    assert!(capture(&mut library.snapshot(), false, &|| false).is_err());
+    assert!(capture(&mut library.snapshot(), false).is_err());
     assert_eq!(&*retained.read("selected.ktx2", 1024)?, b"selected");
-    assert!(capture(&mut retained, false, &|| true).is_err());
+    assert!(capture(&mut retained.scoped(Default::default(), &|| true)?, false).is_err());
     Ok(())
 }
 

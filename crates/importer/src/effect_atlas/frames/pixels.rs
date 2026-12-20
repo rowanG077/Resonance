@@ -1,5 +1,6 @@
 use super::*;
 use crate::effect_atlas::Table;
+use resonance_content::Required;
 use resonance_formats::texture::{MAX_BYTES, MAX_DIMENSION, Pixels};
 
 fn texel(source: &Pixels, x: i32, y: i32) -> [u8; 4] {
@@ -11,9 +12,12 @@ fn texel(source: &Pixels, x: i32, y: i32) -> [u8; 4] {
 // Some palette remaps move only RGB. For an in-bounds translation, keep
 // the original mask if the entire new cell lacks alpha and the original
 // mask covers some of the new color. Even one covered texel rules this out.
-fn uses_original_mask(source: &Pixels, [x, y, w, h]: [i32; 4], mapped: &[[f32; 2]; 4]) -> bool {
-    let [u, v] = mapped[0];
-    if u.fract() != 0. || v.fract() != 0. || mapped[3] != [u + w as f32, v + h as f32] {
+fn uses_original_mask(
+    source: &Pixels,
+    [x, y, w, h]: [i32; 4],
+    [u, v, right, bottom]: [f32; 4],
+) -> bool {
+    if u.fract() != 0. || v.fract() != 0. || [right, bottom] != [u + w as f32, v + h as f32] {
         return false;
     }
     let mut visible = false;
@@ -36,67 +40,51 @@ impl Plan {
         table: Option<&Table>,
         palette: u16,
     ) -> Result<Pixels> {
-        requirements!("invalid source sprite pixels" =>
-            source.width > 0, source.height > 0,
-            source.rgba.len() == source.width as usize * source.height as usize * 4
-        );
+        (source.width > 0
+            && source.height > 0
+            && source.rgba.len() == source.width as usize * source.height as usize * 4)
+            .require("invalid source sprite pixels")?;
         let mut patches = Vec::new();
         let mut density = [1_i32; 2];
-        for &rect in &self.rectangles {
+        for (&rect, quads) in &self.cells {
             let target = self.rectangle(rect)?;
             let shift = [
                 i32::from(target[0]) - i32::from(rect[0]),
                 i32::from(target[1]) - i32::from(rect[1]),
             ];
-            for [x, y, w, h] in self.quads(rect)? {
-                let mut quad = [[
-                    [x as f32, y as f32],
-                    [(x + w) as f32, y as f32],
-                    [x as f32, (y + h) as f32],
-                    [(x + w) as f32, (y + h) as f32],
-                ]];
+            for &quad @ [_, _, w, h] in quads {
+                let original = corners(quad);
+                let mut mapped = table.map_or(original, |t| t.remap(palette, original));
+                // Some tables still point at an extra page absent from the
+                // shipped DDS. Prefer the original cell to a strip of edge pixels.
+                let fits = |[x, y, right, bottom]: [f32; 4]| {
+                    [x, right]
+                        .into_iter()
+                        .all(|u| (0.0..=source.width as f32).contains(&u))
+                        && [y, bottom]
+                            .into_iter()
+                            .all(|v| (0.0..=source.height as f32).contains(&v))
+                };
                 let mut original_mask = false;
-                if let Some(table) = table {
-                    let original = quad;
-                    table.remap(palette, &mut quad);
-                    // Some tables still point at an extra page absent from
-                    // the shipped DDS. Use the original cell if it exists,
-                    // before clamping turns the draw into a strip of edge pixels.
-                    let fits = |corners: &[[f32; 2]; 4]| {
-                        corners.iter().all(|&[u, v]| {
-                            (0.0..=source.width as f32).contains(&u)
-                                && (0.0..=source.height as f32).contains(&v)
-                        })
-                    };
-                    if quad != original && fits(&original[0]) {
-                        if !fits(&quad[0]) {
-                            quad = original;
-                        } else if self.separate_mask {
-                            original_mask = uses_original_mask(source, [x, y, w, h], &quad[0]);
-                        }
+                if mapped != original && fits(original) {
+                    if !fits(mapped) {
+                        mapped = original;
+                    } else if self.separate_mask {
+                        original_mask = uses_original_mask(source, quad, mapped);
                     }
                 }
-                native!(mapped = quad[0] =>
-                    mapped.iter().flatten().all(|v| v.is_finite())
-                        && (w != 0 || mapped[3][0] == mapped[0][0])
-                        && (h != 0 || mapped[3][1] == mapped[0][1]),
-                    "sprite mapping expands a zero-size UV axis");
-                let scale = [
-                    if w == 0 {
-                        1.
-                    } else {
-                        (mapped[3][0] - mapped[0][0]) / w as f32
-                    },
-                    if h == 0 {
-                        1.
-                    } else {
-                        (mapped[3][1] - mapped[0][1]) / h as f32
-                    },
-                ];
-                for axis in 0..2 {
+                let mut scale = [1.; 2];
+                for (axis, extent) in [w, h].into_iter().enumerate() {
+                    let start = mapped[axis];
+                    let end = mapped[axis + 2];
+                    (start.is_finite() && end.is_finite() && (extent != 0 || start == end))
+                        .require("sprite mapping expands a zero-size UV axis")?;
+                    if extent != 0 {
+                        scale[axis] = (end - start) / extent as f32;
+                    }
                     density[axis] = density[axis].max(scale[axis].abs().ceil() as i32);
                 }
-                patches.push(([x, y, w, h], shift, mapped[0], scale, original_mask));
+                patches.push((quad, shift, mapped, scale, original_mask));
             }
         }
         // The template and its UV animation stay in authored layout units.
@@ -108,11 +96,10 @@ impl Plan {
         let height = self.size[1]
             .checked_mul(dy as u32)
             .context("sprite atlas height overflow")?;
-        requirements!("native sprite atlas exceeds texture limits" =>
-            width <= MAX_DIMENSION,
-            height <= MAX_DIMENSION,
-            u64::from(width) * u64::from(height) * 4 <= MAX_BYTES as u64
-        );
+        (width <= MAX_DIMENSION
+            && height <= MAX_DIMENSION
+            && u64::from(width) * u64::from(height) * 4 <= MAX_BYTES as u64)
+            .require("native sprite atlas exceeds texture limits")?;
         let mut rgba = vec![0; width as usize * height as usize * 4];
         // Neighbouring remapped panels can have incompatible outer margins.
         // A panel's interior always takes priority at a shared seam.
@@ -133,9 +120,8 @@ impl Plan {
                     {
                         continue;
                     }
-                    requirements!("sprite patch exceeds its frame cell" =>
-                        (0..width as i32).contains(&tx), (0..height as i32).contains(&ty)
-                    );
+                    ((0..width as i32).contains(&tx) && (0..height as i32).contains(&ty))
+                        .require("sprite patch exceeds its frame cell")?;
                     let sx = origin[0] + ((px - x0) as f32 + 0.5) * scale[0] / dx as f32;
                     let sy = origin[1] + ((py - y0) as f32 + 0.5) * scale[1] / dy as f32;
                     let mut color = texel(source, sx.floor() as i32, sy.floor() as i32);
@@ -145,10 +131,7 @@ impl Plan {
                     let index = ty as usize * width as usize + tx as usize;
                     let output = &mut rgba[index * 4..][..4];
                     let priority = if interior { 2 } else { 1 };
-                    ensure!(
-                        occupied[index] != 2 || priority != 2 || output == color,
-                        "sprite palette {palette} has incompatible panel interiors at ({px},{py})"
-                    );
+                    (occupied[index] != 2 || priority != 2 || output == color).require_with(|| format!("sprite palette {palette} has incompatible panel interiors at ({px},{py})"))?;
                     if priority > occupied[index] {
                         output.copy_from_slice(&color);
                         occupied[index] = priority;

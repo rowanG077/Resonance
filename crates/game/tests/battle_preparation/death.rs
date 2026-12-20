@@ -7,7 +7,8 @@ fn death_feedback_uses_affinity_and_configured_pairs() -> Result<()> {
     use resonance_content::battle_voice;
     let (files, mut table) = voice::snapshot(true)?;
     for (id, lines, gain) in [(1, [531, 532], 15), (2, [50, 51], 11), (3, [571, 572], 12)] {
-        let member = table.members.get_mut(&voice::character(id)).unwrap();
+        let member =
+            std::sync::Arc::make_mut(table.members.get_mut(&voice::character(id)).unwrap());
         member.profile = profile::profile();
         member.profile.voices = Some(battle_voice::Voices {
             ally_defeated: lines.map(|line| Some(voice::sound(line))),
@@ -15,13 +16,14 @@ fn death_feedback_uses_affinity_and_configured_pairs() -> Result<()> {
         });
         member.profile.overlimit_gain = gain;
     }
-    table.common.death_voice_pairs = [[1, 2], [1, 3], [2, 3]]
+    std::sync::Arc::make_mut(&mut table.common).death_voice_pairs = [[1, 2], [1, 3], [2, 3]]
         .map(|ids| ids.map(voice::character))
         .into();
-    table.common.affinity_voice = Some(resonance_content::battle_rules::AffinityVoice {
-        center: voice::character(1),
-        among: (2..=9).map(voice::character).collect(),
-    });
+    std::sync::Arc::make_mut(&mut table.common).affinity_voice =
+        Some(resonance_content::battle_rules::AffinityVoice {
+            center: voice::character(1),
+            among: (2..=9).map(voice::character).collect(),
+        });
     let data = resonance_content::session::SessionData::load(&files)?;
     let mut party = resonance_events::party::Party::new(&data, Default::default())?;
     for member in &mut party.members {

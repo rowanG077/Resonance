@@ -209,10 +209,5 @@ pub fn library_with_roster(
 
 #[allow(dead_code)] // Some script fixtures exercise only the source library.
 pub fn files(library: &Library) -> Result<Arc<Files>> {
-    let snapshot = library.metadata_snapshot()?;
-    Ok(Arc::new(Files::from_snapshot(
-        snapshot,
-        || false,
-        resonance_content::diagnostics::Diagnostics::new(false),
-    )?))
+    Ok(Arc::new(Files::from_snapshot(library.snapshot())?))
 }

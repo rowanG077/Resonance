@@ -68,6 +68,17 @@ pub trait Scene: DerefMut<Target = Live> {
         panic!("condition not reached in {limit} scene updates");
     }
 
+    // A script can pause its clock. Always advance the owner so movement,
+    // input and UI run on the same updates as in the game.
+    fn tick(&self) -> u32 {
+        self.events.tick()
+    }
+
+    #[track_caller]
+    fn after(&mut self, updates: usize) {
+        self.advance(updates, Self::Input::default());
+    }
+
     fn world_mut(&mut self) -> &mut GameWorld {
         &mut self.events.world
     }

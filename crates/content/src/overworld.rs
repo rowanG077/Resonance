@@ -1,7 +1,6 @@
 //! World terrain and travel tables shared by cooking and gameplay.
 //! Coordinates use the original world plane: horizontal X/Z followed by height.
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use crate::prelude::*;
 pub mod collision_mesh;
 pub mod encounters;
 pub use encounters::EncounterTables;

@@ -1,6 +1,6 @@
 //! Live condition layers, stat modifiers, and expiry clocks.
 //! Save-format conversion belongs to the game. Availability and enchantment remain actor state.
-use crate::{Actor, ActorId, Battle, Cue, Element, HitCondition, damage::Draw};
+use crate::{Actor, ActorId, Battle, Cue, Element, Ex, ExSet, HitCondition, damage::Draw};
 
 use Condition::*;
 use resonance_content::battle_conditions::{
@@ -30,20 +30,6 @@ pub struct GearRegeneration {
     pub tp_percent: u8,
 }
 
-ex_traits! {
-    /// Active EX recipes, independent of mutable condition layers and clocks.
-    pub struct Traits {
-        /// EX58/94 reject physical ailments before the chance roll.
-        pub physical_ailment_guard: bool =
-            PHYSICAL_AILMENT_GUARD_COMPOUND | PHYSICAL_AILMENT_GUARD,
-        /// EX99/94 reject magical ailments before the chance roll.
-        pub magical_ailment_guard: bool =
-            PHYSICAL_AILMENT_GUARD_COMPOUND | MAGICAL_AILMENT_GUARD,
-        /// Extend condition duration by 25% on the actual recipient.
-        pub extended_duration: bool = EXTENDED_CONDITIONS,
-    }
-}
-
 /// Mutable conditions own their complete lifetime and magnitude.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct ActiveEffect {
@@ -71,7 +57,6 @@ pub struct Conditions {
     layers: Layers,
     profile_intrinsic: ConditionSet,
     profile_immunity: ConditionSet,
-    traits: Traits,
     gear_regeneration: GearRegeneration,
 }
 
@@ -128,6 +113,22 @@ pub(crate) enum AilmentRoll {
 }
 
 impl Actor {
+    /// Only newly installed effects use the recipient's current EX duration.
+    pub fn reload_layers(&mut self, layers: Layers) {
+        self.conditions.reload_layers(layers, self.equipment.ex);
+    }
+
+    /// Scripted changes and seals use the specified strength even with Boost.
+    pub(crate) fn apply_script_stat(
+        &mut self,
+        condition: Condition,
+        value: i16,
+        duration: u32,
+    ) -> bool {
+        self.conditions
+            .apply_stat_condition(condition, value, duration, false, self.equipment.ex)
+    }
+
     pub(crate) fn condition_label(&self, actor: ActorId, kind: ConditionLabel) -> Cue {
         Cue::ConditionLabel {
             actor,
@@ -149,12 +150,14 @@ impl Actor {
         if contact && chance == 0 {
             return Miss;
         }
-        if self.conditions.contact_ailment_guard(condition) {
+        if (self.has_ex(Ex::PhysicalAilmentGuard) && PHYSICAL_AILMENTS.contains(condition))
+            || (self.has_ex(Ex::MagicalAilmentGuard) && MAGICAL_AILMENTS.contains(condition))
+        {
             return Resisted(ConditionLabel::ExSkillEffect);
         }
         let mut chance = i32::from(chance);
         if contact {
-            if self.conditions.rejects(condition)
+            if self.conditions.rejects(condition, self.equipment.ex)
                 || (condition == Sleep && self.reaction.stun.resistance >= 100)
             {
                 return Miss;
@@ -165,7 +168,7 @@ impl Actor {
             return Miss;
         }
         if PHYSICAL_AILMENTS.contains(condition) {
-            let label = if self.equipment.damage.ailment_resistance {
+            let label = if self.has_ex(Ex::AilmentResistance) {
                 ConditionLabel::ExSkillEffect
             } else if self.conditions.effective().contains(AilmentResistance) {
                 ConditionLabel::EquipmentEffect
@@ -217,7 +220,7 @@ const ENCHANTMENT: ConditionSet = ConditionSet::of(&[Quartz, Enchanted]);
 
 impl Conditions {
     /// Imported conditions and successful hits enter through the same clock policy.
-    fn apply_initial(&mut self, condition: Condition, persistent: bool, resistance: u8) {
+    fn apply_initial(&mut self, condition: Condition, persistent: bool, resistance: u8, ex: ExSet) {
         let (ticks, magnitude) = match condition {
             Sleep => (Some(crate::stun::duration(self)), 0),
             Paralysis | Heavy => (Some(600), 0),
@@ -239,11 +242,11 @@ impl Conditions {
         let remaining = match condition {
             // Sleep is always timed. Resistance applies after duration extension.
             Sleep => ticks.map(|n| {
-                let n = self.duration(n);
+                let n = Self::duration(n, ex);
                 n - n * u32::from(resistance) / 100
             }),
             _ if persistent => None,
-            _ => ticks.map(|n| self.duration(n)),
+            _ => ticks.map(|n| Self::duration(n, ex)),
         };
         self.set_effect(ActiveEffect {
             condition,
@@ -254,17 +257,10 @@ impl Conditions {
 
     pub fn new(layers: Layers) -> Self {
         let mut conditions = Self::default();
-        conditions.reload_layers(layers);
+        conditions.reload_layers(layers, ExSet::default());
         conditions
     }
 
-    pub fn traits(&self) -> Traits {
-        self.traits
-    }
-    pub fn with_traits(mut self, traits: Traits) -> Self {
-        self.traits = traits;
-        self
-    }
     pub fn active_effects(&self) -> &[ActiveEffect] {
         &self.effects
     }
@@ -327,17 +323,21 @@ impl Conditions {
         initial: ConditionSet,
         intrinsic: ConditionSet,
         immunity: ConditionSet,
+        ex: ExSet,
     ) {
         self.profile_intrinsic = intrinsic;
         self.profile_immunity = immunity;
-        self.reload_layers(Layers {
-            base: self.base().union(initial),
-            ..self.layers
-        });
+        self.reload_layers(
+            Layers {
+                base: self.base().union(initial),
+                ..self.layers
+            },
+            ex,
+        );
     }
 
     /// Keep retained mutable effects intact; equipment never becomes mutable state.
-    pub fn reload_layers(&mut self, layers: Layers) {
+    pub fn reload_layers(&mut self, layers: Layers, ex: ExSet) {
         let base = self.base();
         let removed = base.without(layers.base);
         if !removed.is_empty() {
@@ -345,7 +345,7 @@ impl Conditions {
             self.remove(removed);
         }
         for condition in layers.base.without(base).iter() {
-            self.apply_initial(condition, false, 0);
+            self.apply_initial(condition, false, 0, ex);
         }
         debug_assert_eq!(self.layers.base, layers.base);
         self.layers = layers;
@@ -364,10 +364,10 @@ impl Conditions {
         }
     }
 
-    fn install(&mut self, condition: Condition, duration: Option<u32>, magnitude: i16) {
+    fn install(&mut self, condition: Condition, duration: Option<u32>, magnitude: i16, ex: ExSet) {
         self.set_effect(ActiveEffect {
             condition,
-            remaining: duration.map(|ticks| self.duration(ticks)),
+            remaining: duration.map(|ticks| Self::duration(ticks, ex)),
             magnitude,
         });
     }
@@ -426,11 +426,7 @@ impl Conditions {
         self.profile_intrinsic = self.profile_intrinsic.without(Revive.into());
     }
 
-    pub(crate) fn contact_ailment_guard(&self, condition: Condition) -> bool {
-        (self.traits.physical_ailment_guard && PHYSICAL_AILMENTS.contains(condition))
-            || (self.traits.magical_ailment_guard && MAGICAL_AILMENTS.contains(condition))
-    }
-    pub(crate) fn rejects(&self, condition: Condition) -> bool {
+    pub(crate) fn rejects(&self, condition: Condition, ex: ExSet) -> bool {
         let active = self.effective();
         self.immunity().contains(condition)
             || (condition == Sleep && self.immunity().contains(Stun))
@@ -438,11 +434,11 @@ impl Conditions {
                 && PHYSICAL_AILMENTS.contains(condition))
             || ((active.contains(MagicalProtection)
                 || active.contains(MagicalBarrier)
-                || self.traits.magical_ailment_guard)
+                || ex.has(Ex::MagicalAilmentGuard))
                 && MAGICAL_AILMENTS.contains(condition))
     }
-    fn duration(&self, ticks: u32) -> u32 {
-        if self.traits.extended_duration {
+    fn duration(ticks: u32, ex: ExSet) -> u32 {
+        if ex.has(Ex::ExtendedConditions) {
             ticks.saturating_add(ticks / 4)
         } else {
             ticks
@@ -450,7 +446,7 @@ impl Conditions {
     }
     #[cfg(test)]
     pub(crate) fn apply_hit(&mut self, hit: HitCondition) -> Option<ConditionLabel> {
-        self.apply_ailment(hit.condition, hit.value, false, 0)
+        self.apply_ailment(hit.condition, hit.value, false, 0, ExSet::default())
     }
 
     fn apply_ailment(
@@ -459,17 +455,18 @@ impl Conditions {
         value: i8,
         persistent: bool,
         resistance: u8,
+        ex: ExSet,
     ) -> Option<ConditionLabel> {
         if STAT_CONDITIONS.contains(condition) {
             let duration = (!persistent).then_some(DEFAULT_STAT_CONDITION_DURATION);
             return self
-                .apply_stat(condition, value.into(), duration, false)
+                .apply_stat(condition, value.into(), duration, false, ex)
                 .then_some(ConditionLabel::StatusDown);
         }
-        if self.rejects(condition) || (condition == Sleep && resistance >= 100) {
+        if self.rejects(condition, ex) || (condition == Sleep && resistance >= 100) {
             return None;
         }
-        self.apply_initial(condition, persistent, resistance);
+        self.apply_initial(condition, persistent, resistance, ex);
         Some(if matches!(condition, Weak | Heavy | ReduceItemEffect) {
             ConditionLabel::StatusDown
         } else {
@@ -477,11 +474,11 @@ impl Conditions {
         })
     }
 
-    pub(crate) fn apply_recovery_down(&mut self, ticks: u32) -> bool {
-        if self.rejects(RecoveryDown) {
+    pub(crate) fn apply_recovery_down(&mut self, ticks: u32, ex: ExSet) -> bool {
+        if self.rejects(RecoveryDown, ex) {
             return false;
         }
-        self.install(RecoveryDown, Some(ticks), 0);
+        self.install(RecoveryDown, Some(ticks), 0, ex);
         true
     }
 
@@ -491,13 +488,14 @@ impl Conditions {
         value: i16,
         duration: u32,
         strength_boost: bool,
+        ex: ExSet,
     ) -> bool {
         let duration = if duration == 0 {
             DEFAULT_STAT_CONDITION_DURATION
         } else {
             duration
         };
-        self.apply_stat(condition, value, Some(duration), strength_boost)
+        self.apply_stat(condition, value, Some(duration), strength_boost, ex)
     }
 
     pub(crate) fn apply_stat(
@@ -506,8 +504,9 @@ impl Conditions {
         value: i16,
         duration: Option<u32>,
         strength_boost: bool,
+        ex: ExSet,
     ) -> bool {
-        if !STAT_CONDITIONS.contains(condition) || self.rejects(condition) {
+        if !STAT_CONDITIONS.contains(condition) || self.rejects(condition, ex) {
             return false;
         }
         if let Some(pair) = OPPOSING_STATS
@@ -539,17 +538,17 @@ impl Conditions {
         } else {
             sign * boosted.max(self.magnitude(condition).saturating_abs())
         };
-        self.install(condition, duration, magnitude);
+        self.install(condition, duration, magnitude, ex);
         true
     }
 
-    pub(crate) fn bless_stat(&mut self, condition: Condition, amount: u8) {
-        self.apply_stat(condition, i16::from(amount), None, false);
+    pub(crate) fn bless_stat(&mut self, condition: Condition, amount: u8, ex: ExSet) {
+        self.apply_stat(condition, i16::from(amount), None, false, ex);
     }
 
     pub(crate) fn bless_speed(&mut self) {
         if !self.immunity().contains(MovementBoost) {
-            self.install(MovementBoost, None, 0);
+            self.install(MovementBoost, None, 0, ExSet::default());
         }
     }
 
@@ -698,10 +697,12 @@ impl Actor {
             Buff::PhysicalBoost { percent, .. } => i16::from(percent),
             _ => 0,
         };
-        self.conditions.install(condition, duration, magnitude);
+        self.conditions
+            .install(condition, duration, magnitude, self.equipment.ex);
         if let Some(element) = element {
             self.elements.enchantment = Some(element);
-            self.conditions.install(Enchanted, None, 0);
+            self.conditions
+                .install(Enchanted, None, 0, self.equipment.ex);
         }
         Some(if condition == Revive {
             ConditionLabel::RevivalEffect
@@ -721,8 +722,13 @@ impl Actor {
         value: i8,
         persistent: bool,
     ) -> Option<ConditionLabel> {
-        self.conditions
-            .apply_ailment(condition, value, persistent, self.reaction.stun.resistance)
+        self.conditions.apply_ailment(
+            condition,
+            value,
+            persistent,
+            self.reaction.stun.resistance,
+            self.equipment.ex,
+        )
     }
 
     fn tick_conditions(&mut self, combat: bool) -> ConditionSet {

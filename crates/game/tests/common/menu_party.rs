@@ -11,14 +11,14 @@ pub fn fixture() -> (Arc<SessionData>, Party) {
     let data = SOURCE
         .get_or_init(|| {
             let (_, library) = library_with(|_| Ok(())).unwrap();
-            Arc::new(SessionData::load(&files(&library).unwrap()).unwrap())
+            Arc::new(SessionData::prepare(&library, &Default::default()).unwrap())
         })
         .clone();
     let mut party = Party::new(&data, Default::default()).unwrap();
     party.formation = (1..=8).map(character).collect();
-    party.members[0].technique_uses.insert(arte(3), 7);
+    party.members[0].training.technique_uses.insert(arte(3), 7);
     for member in &mut party.members {
-        member.unison_arte = None;
+        member.training.unison_arte = None;
     }
     (data, party)
 }

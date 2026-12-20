@@ -84,9 +84,7 @@ enum Adjacent {
 struct Link(String);
 impl symphonia_script::schema::AssetSchema for Link {
     fn register(graph: &mut Graph) -> TypeId {
-        graph.declare::<Self>(|_| Shape::Reference {
-            family: "link".into(),
-        })
+        graph.declare::<Self>(|_| Shape::Reference { family: "link" })
     }
 }
 
@@ -134,7 +132,7 @@ fn links(g: &Graph, root: TypeId, input: Value, expected: &[(&str, &str)]) {
     found.sort_by(|a, b| a.2.cmp(&b.2));
     let expected: Vec<_> = expected
         .iter()
-        .map(|&(key, path)| ("link".into(), key.into(), path.into()))
+        .map(|&(key, path)| ("link", key.into(), path.into()))
         .collect();
     assert_eq!(found, expected);
 }

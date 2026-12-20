@@ -1,5 +1,6 @@
 //! Storage only: every backend enters the same library index and snapshot.
 use super::*;
+use crate::Required;
 
 /// Read independent paths concurrently. Keep results and errors in input
 /// order so that scheduling cannot affect the assembled library.
@@ -12,12 +13,13 @@ pub(super) fn read_paths<P: Send, T: Send>(
 
 /// Each worker takes a batch and fills its slots. Keep both error precedence
 /// and publication order independent of the order in which the jobs complete.
-pub(crate) fn ordered<P: Send, T: Send>(
+pub fn ordered<P: Send, T: Send>(
     paths: impl Iterator<Item = P>,
     (threshold, max_workers, batch_size): (usize, usize, usize),
     panic: &'static str,
     read: impl Fn(P) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
+    (batch_size != 0).require("empty work batch")?;
     // Most scene loads and small layer scans can run straight through
     // the iterator. A parallel slot consumes its input exactly once.
     if paths.size_hint().1.is_some_and(|count| count < threshold) {
@@ -52,8 +54,7 @@ pub(crate) fn ordered<P: Send, T: Send>(
         let handles: Vec<_> = (0..workers).map(|_| scope.spawn(worker)).collect();
         // Always join every worker before returning or mutating any target.
         let failures = handles.into_iter().filter_map(|h| h.join().err()).count();
-        ensure!(failures == 0, "{panic}");
-        Ok(())
+        (failures == 0).require_with(|| format!("{panic}"))
     })?;
     jobs.into_iter().filter_map(|(_, result)| result).collect()
 }
@@ -91,7 +92,7 @@ fn directory_root(path: &Path) -> Result<PathBuf> {
     let path = std::path::absolute(path)?;
     reject_links(&path)?;
     let path = fs::canonicalize(path)?;
-    ensure!(path.is_dir(), "content source is not a directory");
+    path.is_dir().require("content source is not a directory")?;
     Ok(path)
 }
 
@@ -104,9 +105,8 @@ impl Source {
 
     pub fn memory(name: impl Into<String>, files: BTreeMap<String, Arc<[u8]>>) -> Result<Self> {
         let name = name.into();
-        requirements!("invalid in-memory source name" =>
-            !name.trim().is_empty(), !name.chars().any(char::is_control)
-        );
+        (!name.trim().is_empty() && !name.chars().any(char::is_control))
+            .require("invalid in-memory source name")?;
         for path in files.keys() {
             validate_path(path)?;
         }
@@ -184,24 +184,34 @@ impl Source {
     }
 }
 
-/// Check every existing component, including the ancestors of a new export.
-pub fn reject_links(path: &Path) -> Result<()> {
+/// Resolve an absolute path, rejecting links along the way. Check the prefix
+/// before each parent traversal. Missing output directories may be followed
+/// by `..` and further existing components that must also be checked.
+pub fn reject_links(path: &Path) -> Result<PathBuf> {
+    use std::path::Component;
     let mut current = PathBuf::new();
     for part in std::path::absolute(path)?.components() {
-        current.push(part);
+        match part {
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                current.pop();
+            }
+            _ => current.push(part),
+        }
         // A Windows drive prefix such as \\?\C: names a device until the root separator.
-        if matches!(part, std::path::Component::Prefix(_)) {
+        if matches!(part, Component::Prefix(_)) {
             continue;
         }
         match fs::symlink_metadata(&current) {
-            Ok(metadata) => ensure!(
-                !metadata.file_type().is_symlink(),
-                "symbolic links are not supported in content: {}",
-                current.display()
-            ),
-            Err(error) if error.kind() == ErrorKind::NotFound => break,
+            Ok(metadata) => (!metadata.file_type().is_symlink()).require_with(|| {
+                format!(
+                    "symbolic links are not supported in content: {}",
+                    current.display()
+                )
+            })?,
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(())
+    Ok(current)
 }

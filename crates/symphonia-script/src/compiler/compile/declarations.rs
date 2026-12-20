@@ -4,7 +4,7 @@ use authored::{ScreenInterface, ScreenType};
 
 impl<'source> Compiler<'source> {
     pub(super) fn register_native_aggregates(&mut self) {
-        for &ty in self.natives.types().values() {
+        for &ty in self.natives.types.values() {
             match ty {
                 Scalar::Enum { name, variants } => {
                     self.enums.insert(
@@ -32,20 +32,27 @@ impl<'source> Compiler<'source> {
             }
         }
     }
-    pub(super) fn candidates(&self, module: &str, name: &str) -> Vec<String> {
-        let mut candidates = vec![format!("{module}::{name}")];
-        for (import, _) in &self.modules[module].imports {
-            let short = import.rsplit("::").next().unwrap();
-            if name == short {
-                candidates.push(import.clone());
-            }
-            if let Some(rest) = name.strip_prefix(&format!("{short}::")) {
-                candidates.push(format!("{import}::{rest}"));
-            }
-        }
-        candidates.push(name.into());
-        candidates
+    /// Try a local declaration, the imported prefix, then an absolute name.
+    /// No source-tree or import-list scan is needed at an expression site.
+    pub(super) fn candidates(
+        &self,
+        module: &str,
+        name: &str,
+    ) -> impl Iterator<Item = String> + use<> {
+        let short = name.split("::").next().unwrap();
+        let imported = self
+            .aliases
+            .get(&(module, short))
+            .map(|path| format!("{path}{}", &name[short.len()..]));
+        [
+            Some(format!("{module}::{name}")),
+            imported,
+            Some(name.to_owned()),
+        ]
+        .into_iter()
+        .flatten()
     }
+
     pub(super) fn visible(
         &self,
         module: &str,
@@ -119,7 +126,7 @@ impl<'source> Compiler<'source> {
             }
             Ok(Some(Ty::Managed(id)))
         } else {
-            Ok(self.natives.types().get(name).copied().map(native_ty))
+            Ok(self.natives.types.get(name).copied().map(native_ty))
         }
     }
 
@@ -253,57 +260,55 @@ impl<'source> Compiler<'source> {
     /// Named declarations are checked once, then reused by every local and
     /// expression. A task handle is one local slot and has no external layout.
     pub(super) fn storage(&self, ty: &Ty, at: &Location) -> Checked<(u16, bool)> {
-        let layout = match ty {
-            Ty::Task(_) => return Ok((1, false)),
-            Ty::Record(name) | Ty::Enum(name) if let Some(layout) = self.layouts.get(name) => {
-                layout
-            }
-            _ => &self.layout(ty, at)?,
-        };
+        if matches!(ty, Ty::Task(_)) {
+            return Ok((1, false));
+        }
+        let layout = self.layout(ty, at)?;
         Ok((layout.slots().unwrap() as u16, layout.contains_text()))
     }
     pub(super) fn width(&self, ty: &Ty, at: &Location) -> Checked<u16> {
         Ok(self.storage(ty, at)?.0)
     }
-
     pub(super) fn layout(&self, ty: &Ty, at: &Location) -> Checked<ValueLayout> {
-        self.expand(ty, &mut BTreeSet::new())
+        self.expand(ty)
             .ok_or_else(|| at.error("recursive or oversized value layout"))
     }
 
-    fn expand<'a>(&'a self, ty: &'a Ty, path: &mut BTreeSet<&'a str>) -> Option<ValueLayout> {
-        use ValueLayout::*;
+    fn expand(&self, ty: &Ty) -> Option<ValueLayout> {
+        use ValueLayout as Layout;
         let layout = match ty {
-            Ty::Unit => Sequence(Vec::new()),
-            Ty::Managed(id) => Managed(*id),
-            Ty::Scalar(ty) => Scalar(*ty),
-            Ty::Screen(..) => Scalar(SCREEN_ASSET),
-            Ty::Array(item, len) => Array {
-                element: Box::new(self.expand(item, path)?),
+            Ty::Unit => Layout::sequence(Vec::new()),
+            Ty::Managed(id) => Layout::Managed(*id),
+            Ty::Scalar(ty) => Layout::Scalar(*ty),
+            Ty::Screen(..) => Layout::Scalar(SCREEN_ASSET),
+            Ty::Array(item, len) => Layout::Array {
+                element: Box::new(self.expand(item)?),
                 len: *len,
             },
-            Ty::Option(item) => Variants(BTreeMap::from([
-                (0, Sequence(Vec::new())),
-                (1, self.expand(item, path)?),
+            Ty::Option(item) => Layout::variants(BTreeMap::from([
+                (0, Layout::sequence(Vec::new())),
+                (1, self.expand(item)?),
             ])),
             Ty::Record(name) | Ty::Enum(name) => {
-                if let Some(layout) = self.layouts.get(name) {
-                    return Some(layout.clone());
+                // None marks an incomplete definition on the current expansion path.
+                if let Some(layout) = self.layouts.borrow().get(name) {
+                    return layout.clone();
                 }
-                if !path.insert(name) {
-                    return None;
-                }
+                self.layouts.borrow_mut().insert(name.clone(), None);
                 let layout = if let Some(fields) = self.records.get(name) {
-                    self.sequence(fields.iter().map(|(_, ty)| ty), path)?
+                    self.sequence(fields.iter().map(|(_, ty)| ty))?
                 } else {
                     let mut cases = BTreeMap::new();
                     for case in self.enums.get(name)? {
-                        cases.insert(case.tag, self.sequence(case.payload.iter(), path)?);
+                        cases.insert(case.tag, self.sequence(case.payload.iter())?);
                     }
-                    Variants(cases)
+                    Layout::variants(cases)
                 };
-                path.remove(name.as_str());
-                layout
+                u16::try_from(layout.slots()?).ok()?;
+                self.layouts
+                    .borrow_mut()
+                    .insert(name.clone(), Some(layout.clone()));
+                return Some(layout);
             }
             Ty::Task(_) => return None,
         };
@@ -312,39 +317,35 @@ impl<'source> Compiler<'source> {
         Some(layout)
     }
 
-    // Stop before cloning the rest of an oversized record or enum payload.
-    fn sequence<'a>(
-        &'a self,
-        fields: impl Iterator<Item = &'a Ty>,
-        path: &mut BTreeSet<&'a str>,
-    ) -> Option<ValueLayout> {
-        let mut width = 0u16;
-        let mut layouts = Vec::new();
-        for ty in fields {
-            let field = self.expand(ty, path)?;
-            width = width.checked_add(field.slots()? as u16)?;
-            layouts.push(field);
-        }
-        Some(ValueLayout::Sequence(layouts))
+    fn sequence<'a>(&self, fields: impl Iterator<Item = &'a Ty>) -> Option<ValueLayout> {
+        fields
+            .map(|ty| self.expand(ty))
+            .collect::<Option<_>>()
+            .map(ValueLayout::sequence)
     }
 
-    fn check_imports(&self, module: &str, ast: &syntax::Module) -> Checked {
+    fn check_imports(
+        &mut self,
+        module: &'source str,
+        ast: &'source syntax::Module,
+        schema: Option<&Graph>,
+    ) -> Checked {
         let modules = self.modules;
         let mut names = BTreeSet::new();
         for (name, _, at) in ast.declarations() {
             if !names.insert(name)
                 || self
                     .natives
-                    .types()
+                    .types
                     .contains_key(format!("{module}::{name}").as_str())
             {
                 return at.reject(format!("duplicate declaration '{name}'"));
             }
         }
-        let mut aliases = BTreeSet::new();
+        // Diagnose in source order while building the lookup used by lowering.
         for (import, at) in &ast.imports {
             let alias = import.rsplit("::").next().unwrap();
-            if names.contains(alias) || !aliases.insert(alias) {
+            if names.contains(alias) || self.aliases.insert((module, alias), import).is_some() {
                 return at.reject(format!("duplicate imported name '{alias}'"));
             }
             if modules.contains_key(import) {
@@ -359,7 +360,7 @@ impl<'source> Compiler<'source> {
             match public {
                 Some(false) => return at.reject(format!("import '{import}' is private")),
                 Some(true) => (),
-                None if self.metadata_external(import) || self.natives.imports(import) => {
+                None if metadata::external(schema, import) || self.natives.imports(import) => {
                     if self.output.managed.is_some() {
                         self.qualified_type(module, import, at)?;
                     }
@@ -382,38 +383,19 @@ impl<'source> Compiler<'source> {
             self.define_record(format!("{module}::{}", record.name), fields);
         }
         for enumeration in &ast.enums {
-            let variants: BTreeSet<_> = enumeration
-                .variants
-                .iter()
-                .map(|(name, _, _)| name)
-                .collect();
-            if variants.len() != enumeration.variants.len() || variants.is_empty() {
-                return enumeration
-                    .at
-                    .reject("enum variants must be unique and nonempty");
-            }
-            let mut variants = Vec::new();
-            let mut tags = BTreeSet::new();
-            let mut next = Some(0i32);
-            for (name, parameters, explicit) in &enumeration.variants {
-                let tag = if let Some(literal) = explicit {
-                    let (ty, value) = number_value(literal, &enumeration.at)?;
-                    self.same(&INT, &ty, &enumeration.at)?;
-                    value
-                } else {
-                    next.ok_or_else(|| enumeration.at.error("enum discriminant overflows i32"))?
-                };
-                if !tags.insert(tag) {
-                    return enumeration.at.reject("duplicate enum discriminant");
-                }
-                next = tag.checked_add(1);
+            enumeration.at.require(
+                !enumeration.variants.is_empty(),
+                "enum variants must be nonempty",
+            )?;
+            let mut variants = Vec::with_capacity(enumeration.variants.len());
+            for (name, parameters, tag) in &enumeration.variants {
                 let payload = parameters
                     .iter()
                     .map(|ty| self.value_ty(module, ty, &enumeration.at))
                     .collect::<Checked<_>>()?;
                 variants.push(Variant {
                     name: name.clone(),
-                    tag,
+                    tag: *tag,
                     payload,
                 });
             }
@@ -476,7 +458,7 @@ impl<'source> Compiler<'source> {
                 u16::try_from(slots)
                     .map_err(|_| at.error("recursive or oversized value layout"))?;
             } else {
-                self.layouts.insert(qualified, self.layout(ty, at)?);
+                self.layout(ty, at)?;
             }
         }
         Ok(())
@@ -485,11 +467,12 @@ impl<'source> Compiler<'source> {
     pub(super) fn declarations(
         &mut self,
         root: &str,
+        schema: Option<&Graph>,
     ) -> Checked<BTreeMap<String, Function<'source>>> {
         let mut signatures = BTreeMap::new();
         let modules = self.modules;
         for (module, ast) in modules {
-            self.check_imports(module, ast)?;
+            self.check_imports(module, ast, schema)?;
             self.define_types(module, ast)?;
         }
         // Fields may refer to later declarations and imported types.
@@ -543,7 +526,7 @@ impl<'source> Compiler<'source> {
         }
         Ok(signatures)
     }
-    pub(super) fn intern(&mut self, value: &str, message: bool) -> i32 {
+    pub(super) fn intern(&mut self, value: &str, message: bool, at: &Location) -> Checked<i32> {
         let table = if message {
             &mut self.output.texts
         } else {
@@ -554,10 +537,12 @@ impl<'source> Compiler<'source> {
             .iter()
             .enumerate()
             .position(|(i, text)| text == value && literal(i));
-        index.unwrap_or_else(|| {
-            table.push(value.into());
-            table.len() - 1
-        }) as i32
+        if let Some(index) = index {
+            return Ok(index as i32);
+        }
+        let index = i32::try_from(table.len()).map_err(|_| at.error("too many string literals"))?;
+        table.push(value.into());
+        Ok(index)
     }
     pub(super) fn binding(
         &self,
@@ -593,10 +578,7 @@ impl<'source> Compiler<'source> {
             let E::Text(path) = &binding.value.kind else {
                 return at.reject("asset declaration needs a literal logical resource path");
             };
-            if path.is_empty()
-                || path.starts_with('/')
-                || path.split('/').any(|part| part == ".." || part.is_empty())
-            {
+            if kind.is_empty() || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
                 return at.reject("asset path must be a nonempty logical resource path");
             }
             let index = if let Some(asset) = self
@@ -611,7 +593,7 @@ impl<'source> Compiler<'source> {
                 asset.index
             } else {
                 let index = self.output.assets.len() as u32;
-                self.output.assets.push(AssetReference {
+                self.output.assets.push(authored::AssetDeclaration {
                     index,
                     kind: kind.into(),
                     path: path.clone(),
@@ -799,7 +781,6 @@ impl<'source> Compiler<'source> {
                 mutable: true,
                 scope: Some(scope),
                 place: Place::State,
-                index: None,
             },
         );
         Ok(())

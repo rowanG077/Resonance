@@ -1,30 +1,27 @@
 //! Verify a selected arena's complete dependency closure before activation.
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 use resonance_content::{
     animation::{
         Motion, Skeleton,
         pose::{self, Palette},
     },
     battle_stage::{self, Stage},
-    prepared::Files,
 };
-use std::collections::BTreeMap;
 
 /// Prepare a named arena independently. Its capture operation also accepts a
 /// caller-owned snapshot for the full encounter preparation boundary.
 pub fn prepare_named(
     library: &resonance_content::library::Library,
     arena: &battle_stage::document::Key,
-
     diagnostics: resonance_content::diagnostics::Diagnostics,
-    cancelled: impl Fn() -> bool,
+    cancelled: impl Fn() -> bool + Sync,
 ) -> Result<(Files, Stage)> {
-    let mut snapshot = library.snapshot();
-    let stage = battle_stage::document::capture(&mut snapshot, arena, &diagnostics, &cancelled)?;
+    let mut snapshot = library.prepare(diagnostics, &cancelled);
+    let stage = battle_stage::document::capture(&mut snapshot, arena)?;
     if let Some(reason) = &stage.unsupported_reason {
         anyhow::bail!("battle stage {arena} presentation is not prepared: {reason}");
     }
-    let files = Files::from_snapshot(snapshot, cancelled, diagnostics)?;
+    let files = Files::from_snapshot(snapshot)?;
     Model::load(&files, &stage)?;
     Ok((files, stage))
 }
@@ -41,11 +38,10 @@ impl Model {
         for (index, layer) in stage.layers.iter().enumerate() {
             let slot = u8::try_from(index)?;
             let scene = &layer.model.scene;
-            let skeleton = Skeleton::from_glb(&files.read(&scene.mesh)?)?;
-            ensure!(
-                scene.matches_skeleton(&skeleton),
-                "stage bone indices differ from its mesh"
-            );
+            let skeleton = scene.skeleton(&files.read(&scene.mesh)?)?;
+            scene
+                .matches_skeleton(&skeleton)
+                .require("stage bone indices differ from its mesh")?;
             let motion = if let Some((_, clip)) = layer.model.selected_clip()? {
                 let motion = clip.read_for_skeleton(files, &skeleton)?;
                 motion.validate(&skeleton)?;
@@ -98,10 +94,9 @@ mod tests {
         let mut joints = 0;
         let mut thoda_foreground = Vec::new();
         for (id, key) in mappings.iter() {
-            let mut snapshot = library.snapshot();
-            let stage =
-                battle_stage::document::capture(&mut snapshot, key, &diagnostics, &|| false)?;
-            let files = Files::from_snapshot(snapshot, || false, diagnostics.clone())?;
+            let mut snapshot = library.prepare(diagnostics.clone(), &|| false);
+            let stage = battle_stage::document::capture(&mut snapshot, key)?;
+            let files = Files::from_snapshot(snapshot)?;
             let models = Model::load(&files, &stage)?;
             for tick in [0, 1, 120] {
                 let poses = models
@@ -109,10 +104,11 @@ mod tests {
                     .map(|(&slot, model)| Ok((slot, model.pose(tick)?)))
                     .collect::<Result<BTreeMap<_, _>>>()?;
                 for (&slot, pose) in &poses {
-                    ensure!(
-                        pose.iter().flatten().flatten().all(|v| v.is_finite()),
-                        "nonfinite arena pose"
-                    );
+                    pose.iter()
+                        .flatten()
+                        .flatten()
+                        .all(|v| v.is_finite())
+                        .require("nonfinite arena pose")?;
                     assert_eq!(
                         pose.len(),
                         stage.layers[usize::from(slot)].model.scene.bone_names.len()

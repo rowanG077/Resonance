@@ -3,16 +3,15 @@
 use super::*;
 pub(super) use crate::field::service::Request;
 use crate::{
-    casino::{Casino, Game},
-    field::{crafting, shop},
+    casino::Game,
+    field::{Activity, Controller},
 };
 use resonance_events::{input::Button, party::Party};
 
 #[derive(Clone, Copy)]
-pub enum ServiceView<'a> {
-    Shop(&'a shop::Shop, &'a Party),
-    Crafting(&'a crafting::Crafting, &'a Party),
-    Casino(&'a Casino),
+pub(super) struct Vendor<'a> {
+    pub(super) activity: &'a Activity,
+    pub(super) party: &'a Party,
 }
 
 const KIND: Type = variants! {
@@ -27,24 +26,24 @@ pub(super) fn number(value: impl TryInto<i32>) -> Reply<i32> {
 }
 
 impl<'a> Host<'a> {
-    pub(super) fn service_view(&self) -> Reply<ServiceView<'a>> {
+    pub(super) fn vendor(&self) -> Reply<Vendor<'a>> {
         self.service.ok_or_else(|| "no active field service".into())
     }
 }
 
 menu_reads! {
-    service::summary() => |service = service_view(), t| {
-        let (kind, count, name) = match service {
-            ServiceView::Shop(s, _) => {
-                let name = s.resources.session.rules.shop_text(&s.id).script()?;
+    service::summary() => |service = vendor(), t| {
+        let data = &service.activity.resources.session.rules;
+        let (kind, count, name) = match &service.activity.controller {
+            Controller::Shop(s) => {
+                let name = data.shop_text(&s.id).script()?;
                 (0, s.rows.len(), t.insert(name)?)
             }
-            ServiceView::Crafting(c, _) => {
-                let vendor = c.resources.session.rules.crafting.vendors.get(&c.vendor)
-                    .ok_or("crafting vendor is not prepared")?;
+            Controller::Crafting(c) => {
+                let vendor = data.crafting.vendors.get(&c.vendor).script()?;
                 (1, c.recipes().len(), t.insert(&vendor.name)?)
             }
-            ServiceView::Casino(c) => match c.game {
+            Controller::Casino(c) => match c.game {
                 Game::Blackjack(_) => (2, 0, -1),
                 Game::Slots(_) => (3, 0, -1),
             },
@@ -56,15 +55,11 @@ menu_reads! {
 
 menu_api! {
     service::directions() => |h| {
-        let service = h.service_view()?;
-        let directions = match service {
-            ServiceView::Shop(s, _) => s.directions(h.input),
-            ServiceView::Crafting(c, _) => c.directions(h.input),
-            ServiceView::Casino(c) => c.directions(h.input),
-        };
+        let service = h.vendor()?;
+        let directions = service.activity.directions(h.input);
         // A vendor consumes its repeat sample when the task yields,
         // even if there is no trade to commit. Tables have their own orders.
-        if h.pass != Pass::Layout && !matches!(service, ServiceView::Casino(_))
+        if h.pass != Pass::Layout && service.activity.casino().is_none()
             && matches!(h.effects.order, Request::Idle)
         {
             h.effects.order = Request::Sampled;

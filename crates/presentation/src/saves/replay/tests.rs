@@ -1,33 +1,15 @@
 use super::{
     events::{current_menu, dialogue_can_advance},
-    input::send_input,
     observation::menu_observation,
     *,
 };
-use crate::test_support::TestApp;
-use crate::{
-    menu_fixture as replay_party_source,
-    test_support::{observe, scenarios},
-};
-use resonance_content::diagnostics::Diagnostics;
+use crate::menu_fixture as replay_party_source;
+use crate::test_support::prelude::*;
 use resonance_game::clock::UPDATE_STEP;
-use std::{
-    sync::{Arc, atomic::AtomicU32},
-    time::Duration,
-};
-
-fn wait_app(ready: bool) -> App {
-    let mut app = App::new();
-    app.insert_resource(crate::diagnostics::Diagnostics(Diagnostics::new(true)))
-        .insert_resource(crate::timing::Ready(ready))
-        .insert_resource(Persistence {
-            store: Store::new(std::env::temp_dir()),
-        });
-    app
-}
+use std::sync::atomic::AtomicU32;
 
 scenarios! {
-    preparation_waits_without_updates_then_delivers_worker_result(app = wait_app(false)) {
+    preparation_waits_without_updates_then_delivers_worker_result(app = replay_app(false)) {
         {
             let updates = Arc::new(AtomicU32::new(0));
             let observed = updates.clone();
@@ -36,13 +18,11 @@ scenarios! {
                 assert_eq!(observed.load(Ordering::Relaxed), 0);
                 Err(anyhow::anyhow!("prepared error"))
             })?;
-            app.insert_resource(crate::TitleActive)
-                .insert_resource(Clock::default())
-                .insert_resource(pending)
+            app.insert_resource(new_game::Request::Preparing(new_game::Source::Title, pending))
                 .add_systems(Update, move |world: &mut World| {
                     updates.fetch_add(1, Ordering::Relaxed);
-                    let task = world.remove_resource::<loading::Pending>().unwrap();
-                    let result = task.poll().unwrap().expect("worker result ready before update");
+                    let new_game::Request::Preparing(_,task) = world.remove_resource::<new_game::Request>().unwrap() else { unreachable!() };
+                    let result = task.result().expect("worker result ready before update");
                     let error = result.err().unwrap();
                     observe!(
                         error.root_cause().to_string() => "prepared error",
@@ -53,12 +33,12 @@ scenarios! {
             let mut timed_out = false;
             wait_ready(app, &mut timed_out)?;
         } => [
-            !timed_out, !app.world().contains_resource::<loading::Pending>(),
+            !timed_out, !app.world().contains_resource::<new_game::Request>(),
             app.read_resource::<Clock>().0.tick() => 0,
         ];
     }
 
-    ready_scene_does_not_run_an_extra_update(app = wait_app(true)) {
+    ready_scene_does_not_run_an_extra_update(app = replay_app(true)) {
         {
             let mut boot = crate::boot::Playback::default();
             boot.logos = Some(crate::test_support::boot_logos());
@@ -207,9 +187,7 @@ scenarios! {
             let (session, party) = replay_party_source::fixture();
             let checkpoint = SceneCheckpoint::Field(checkpoint_fixture(party));
             let mut menu = Menu::new(Page::Items, Some(checkpoint), false);
-            menu.resources = Some(Arc::new(Resources {
-                session, files: default(), scripts: Some(Catalog::stock()?),
-            }));
+            menu.resources = Some(Resources::editor(session, Some(Catalog::stock()?)));
             menu.prime_page()?;
             world.insert_resource(Clock::default());
             world.insert_resource(title::TitleMenu(menu));
@@ -279,7 +257,7 @@ scenarios! {
             let session = resonance_game::TitleSession { has_saves: true, ..default() };
             app.insert_resource(crate::Menu(session));
             app.insert_resource(title::selector_tests::prepared(None, None, session, &[])?);
-            install_cursor(app, steps, None)?;
+            install_cursor(app, Arc::new(steps), None)?;
             let ui = app.read_resource::<title::Selector>().ui();
         } => [ui.get("menu::title_state::selected", -1) => selected];
     }
@@ -288,10 +266,10 @@ scenarios! {
         replay = CheckpointReplay::new(vec![Step::wait(Event::Title, 36_000); 4])
     ) {
         {
-            replay.steps.push(Step::AdvanceDialogue { until: Event::Title, max_updates: 36_000 });
-            replay.steps.push(Step::capture("complete"));
+            Arc::make_mut(&mut replay.steps).push(Step::AdvanceDialogue { until: Event::Title, max_updates: 36_000 });
+            Arc::make_mut(&mut replay.steps).push(Step::capture("complete"));
             replay.validate()?; // Exactly 180,000 updates.
-            replay.steps.push(Step::hold([], 1));
+            Arc::make_mut(&mut replay.steps).push(Step::hold([], 1));
         } => [replay.validate().unwrap_err().to_string().contains("recording limits")];
     }
 
@@ -336,7 +314,7 @@ fn scenario_has_one_ordered_input_and_capture_language() {
         ]
     })).unwrap();
     replay.validate().unwrap();
-    replay.steps.push(Step::capture("main"));
+    Arc::make_mut(&mut replay.steps).push(Step::capture("main"));
     assert!(replay.validate().is_err());
     assert!(
         serde_json::from_value::<CheckpointReplay>(serde_json::json!({
@@ -356,12 +334,10 @@ fn new_game_scenario_uses_the_same_events_and_controller_keys() {
     ] {
         let spec: CheckpointReplay = serde_json::from_str(scenario).unwrap();
         spec.prepare(true).unwrap();
-        for step in spec.steps {
-            if let Step::Hold { keys, .. } | Step::Wait { keys, .. } = step {
-                assert!(keys.into_iter().all(|key| key.button().is_some()));
-            }
-        }
     }
+    let keyboard = CheckpointReplay::new(vec![Step::hold([Key::Walk], 1), Step::capture("walk")]);
+    keyboard.validate().unwrap();
+    assert!(keyboard.prepare(true).is_err());
 }
 
 fn replay_app(ready: bool) -> App {
@@ -372,60 +348,12 @@ fn replay_app(ready: bool) -> App {
         .init_resource::<Clock>()
         .insert_resource(crate::TitleActive)
         .insert_resource(crate::Menu(Default::default()))
-        .insert_resource(crate::timing::Ready(ready));
+        .insert_resource(crate::timing::Ready(ready))
+        .insert_resource(crate::diagnostics::Diagnostics(Diagnostics::new(true)))
+        .insert_resource(Persistence {
+            store: Store::new(std::env::temp_dir()),
+        });
     app
-}
-
-#[test]
-fn benchmark_markers_observe_each_native_boundary_during_render_catch_up() {
-    let output = tempfile::tempdir().unwrap();
-    let mut app = replay_app(true);
-    app.add_systems(
-        FixedUpdate,
-        |mut clock: ResMut<Clock>,
-         mut menu: ResMut<crate::Menu>,
-         mut input: ResMut<ScenarioInput>| {
-            clock.0.advance();
-            menu.0.tick += 1;
-            input.acknowledge_input();
-        },
-    );
-    let hold = |updates| Step::hold([], updates);
-    let spec = CheckpointReplay::new(vec![
-        hold(2),
-        Step::capture("first"),
-        hold(2),
-        Step::capture("second"),
-        hold(100),
-    ]);
-    install_benchmark_replay(
-        &mut app,
-        &spec,
-        output.path(),
-        Arc::new(AtomicBool::new(false)),
-    )
-    .unwrap();
-    app.update();
-    update(&mut app, UPDATE_STEP * 8);
-    assert_eq!(app.read_resource::<crate::Menu>().0.tick, 8);
-    assert_eq!(app.read_resource::<ScenarioInput>().updates, 8);
-    drop(app); // Flush the marker writer without completing the scenario.
-    let markers: Vec<serde_json::Value> = fs::read_to_string(output.path().join("markers.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(markers.len(), 2);
-    for (marker, tick) in markers.iter().zip([2, 4]) {
-        assert_eq!(marker["updates"], tick);
-        assert_eq!(marker["scene"]["title"]["tick"], tick);
-        assert_eq!(marker["boundary"], "fixed_post_update");
-    }
-}
-
-fn update(app: &mut App, elapsed: Duration) {
-    app.insert_resource(TimeUpdateStrategy::ManualDuration(elapsed));
-    app.update();
 }
 
 type Sample = ([f32; 2], bool, bool);
@@ -436,15 +364,12 @@ struct Consumed {
     world: Vec<Sample>,
 }
 
-/// Sample all three input owners together at the native clock boundary.
+/// Sample the title, field and world together at the native clock boundary.
 fn consume(
     ready: Res<crate::timing::Ready>,
     mut clock: ResMut<Clock>,
     mut menu: ResMut<crate::Menu>,
-    mut pending: ResMut<crate::PendingInput>,
-    mut field: ResMut<crate::field_view::Controls>,
-    mut travel: ResMut<crate::overworld::Controls>,
-    mut scenario: ResMut<ScenarioInput>,
+    mut controls: ResMut<crate::input::Controls>,
     mut consumed: ResMut<Consumed>,
 ) {
     if !ready.0 {
@@ -452,30 +377,102 @@ fn consume(
     }
     clock.0.advance();
     menu.0.tick += 1;
-    let title = pending.consume(clock.0);
-    let field = field.consume();
-    let travel = travel.consume();
+    let title = controls.title.consume(clock.0);
+    let travel = controls.consume_travel();
+    // Overlapping owners must not spend two updates of the same chord.
+    controls.accept();
+    controls.accept();
+    let field = controls.consume();
     consumed
         .world
         .push((travel.travel.stick, travel.confirm, travel.travel.throttle));
-    scenario.acknowledge_input();
     let accept = field.pressed(resonance_events::input::Button::Accept);
     consumed.field.push((field.direction, accept, title.accept));
 }
 
-fn input_fixture(gamepad: bool) -> Result<App> {
-    let mut app = replay_app(false);
-    app.init_resource::<crate::PendingInput>()
-        .init_resource::<crate::field_view::Controls>()
+fn input_fixture(ready: bool) -> App {
+    let mut app = replay_app(ready);
+    app.init_resource::<crate::input::Controls>()
         .init_resource::<Consumed>()
-        .add_systems(
-            FixedPreUpdate,
-            (crate::gather_input, crate::field_view::gather_controls)
-                .after(bevy::input::InputSystems),
-        )
         .add_systems(FixedUpdate, consume);
-    crate::overworld::install_controls(&mut app);
+    crate::input::install_players(&mut app);
+    app
+}
+
+#[test]
+fn movie_pause_holds_time_but_accepts_release_and_resume() -> Result<()> {
+    let steps = Arc::new(vec![
+        Step::hold([Key::Menu], 1),
+        Step::hold([], 1),
+        Step::hold([Key::Menu], 1),
+        Step::hold([], 1),
+        Step::capture("resumed"),
+    ]);
+    for controller in [false, true] {
+        let mut app = replay_app(true);
+        crate::movie::tests::start_replacement(&mut app)?;
+        let (mixer, mut output) = resonance_audio::playback::Offline::new();
+        crate::audio_output::attach_players(app.world_mut(), &mixer)?;
+        crate::input::install_players(&mut app);
+        app.add_systems(FixedUpdate, crate::timing::advance_clock)
+            .add_systems(
+                FixedPostUpdate,
+                crate::movie::controls.before(scenario_consumed),
+            )
+            .add_systems(Update, crate::movie::update);
+        let pad = controller.then(|| app.spawn_node(Gamepad::default()));
+        install_cursor(&mut app, steps.clone(), pad)?;
+        tick_app(&mut app, Duration::ZERO)?;
+        for (playing, updates) in [(false, 1), (false, 1), (true, 1), (true, 2)] {
+            tick_app(&mut app, UPDATE_STEP)?;
+            assert!(scene::ready(app.world_mut(), scene::Phase::Movie));
+            observe!(
+                app.read_resource::<crate::movie::Playback>().is_presenting() => playing,
+                app.read_resource::<ScenarioInput>().updates => updates,
+                output.next().is_some(),
+            );
+        }
+        assert_eq!(settle_cursor(app.world_mut()), None);
+        assert_eq!(
+            app.read_resource::<ScenarioInput>().capture(),
+            Some("resumed")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn benchmark_markers_observe_each_native_boundary_during_render_catch_up() -> Result<()> {
+    let output = tempfile::tempdir()?;
+    let mut app = input_fixture(true);
+    let hold = |updates| Step::hold([], updates);
     let spec = CheckpointReplay::new(vec![
+        hold(2),
+        Step::capture("first"),
+        hold(2),
+        Step::capture("second"),
+        hold(100),
+    ]);
+    assert_eq!(crate::saves::calendar_time(app.world()), None);
+    install_benchmark_replay(&mut app, &spec, output.path(), default())?;
+    assert_eq!(crate::saves::calendar_time(app.world()), Some(946_684_800));
+    tick_app(&mut app, Duration::ZERO)?;
+    tick_app(&mut app, UPDATE_STEP * 8)?;
+    observe!(app.read_resource::<crate::Menu>().0.tick => 8, app.read_resource::<ScenarioInput>().updates => 8);
+    drop(app); // Flush the marker writer without completing the scenario.
+    let markers = fs::read_to_string(output.path().join("markers.jsonl"))?;
+    assert_eq!(markers.lines().count(), 2);
+    for (line, tick) in markers.lines().zip([2, 4]) {
+        let marker: Value = serde_json::from_str(line)?;
+        observe!(marker["updates"] => tick, marker["scene"]["title"]["tick"] => tick,
+            marker["boundary"] => "fixed_post_update");
+    }
+    Ok(())
+}
+
+#[test]
+fn scenario_input_is_consumed_once_per_native_update_at_irregular_render_rates() -> Result<()> {
+    let steps = Arc::new(vec![
         Step::hold([Key::Up, Key::Interact], 1),
         Step::hold([Key::Up], 1),
         Step::hold([Key::Down], 1),
@@ -486,25 +483,7 @@ fn input_fixture(gamepad: bool) -> Result<App> {
             tap_every: Some(2),
             max_updates: 2,
         },
-        Step::capture("complete"),
     ]);
-    spec.prepare(gamepad)?;
-    let pad = gamepad.then(|| app.spawn_node(Gamepad::default()));
-    let mut steps = spec.steps;
-    steps.retain(|step| !matches!(step, Step::Capture { .. }));
-    install_cursor(&mut app, steps, pad)?;
-    app.update();
-    update(&mut app, UPDATE_STEP * 3);
-    observe!(
-        app.read_resource::<Consumed>().field.is_empty(),
-        app.read_resource::<ScenarioInput>().updates => 0,
-    );
-    app.edit_resource::<crate::timing::Ready>().0 = true;
-    Ok(app)
-}
-
-#[test]
-fn scenario_input_is_consumed_once_per_native_update_at_irregular_render_rates() -> Result<()> {
     let step = UPDATE_STEP;
     let irregular = [
         step / 2,
@@ -528,23 +507,31 @@ fn scenario_input_is_consumed_once_per_native_update_at_irregular_render_rates()
         (false, &irregular),
         (true, &irregular),
     ] {
-        let mut app = input_fixture(gamepad)?;
+        let mut app = input_fixture(false);
+        let pad = gamepad.then(|| app.spawn_node(Gamepad::default()));
+        install_cursor(&mut app, steps.clone(), pad)?;
+        tick_app(&mut app, Duration::ZERO)?;
+        tick_app(&mut app, step * 3)?;
+        observe!(app.read_resource::<Consumed>().field.is_empty(), app.read_resource::<ScenarioInput>().updates => 0);
+        app.edit_resource::<crate::timing::Ready>().0 = true;
         for &duration in schedule {
-            update(&mut app, duration);
+            tick_app(&mut app, duration)?;
         }
         let input = app.read_resource::<ScenarioInput>();
         let consumed = app.read_resource::<Consumed>();
-        assert!(
-            input.complete() && input.updates == 6,
-            "pad={gamepad}, schedule={schedule:?}"
-        );
+        use crate::input_icons::{DeviceTracker, PromptDevice};
+        let prompts = app.read_resource::<DeviceTracker>().device();
         assert_eq!(
-            consumed.field, expected,
-            "field, pad={gamepad}, schedule={schedule:?}"
+            prompts,
+            if gamepad {
+                PromptDevice::Controller
+            } else {
+                PromptDevice::Keyboard
+            }
         );
-        assert_eq!(
-            consumed.world, expected,
-            "travel, pad={gamepad}, schedule={schedule:?}"
+        observe!(format_args!("pad={gamepad}, schedule={schedule:?}");
+            input.complete(); input.updates => 6;
+            consumed.field => expected; consumed.world => expected;
         );
     }
     Ok(())
@@ -558,39 +545,36 @@ fn title_world() -> World {
 }
 
 scenarios! {
-    scenario_wait_repeats_input_and_checks_its_event_at_the_deadline(world = title_world()) {
+    scenario_wait_repeats_input_and_checks_its_event_at_the_deadline(
+        world = title_world(); dialogue in [false, true]
+    ) {
         {
-            let step = Step::Wait {
-                until: Event::TitleTick { tick: 10 },
-                keys: vec![Key::Interact], tap_every: Some(2), max_updates: 4,
+            let step = if dialogue {
+                serde_json::from_value(json!({
+                    "do":"advance_dialogue","until":{"kind":"title_tick","tick":10},"max_updates":4
+                }))?
+            } else {
+                Step::Wait {
+                    until: Event::TitleTick { tick: 10 },
+                    keys: vec![Key::Interact], tap_every: Some(2), max_updates: 4,
+                }
             };
+            let mut replay = CheckpointReplay::new(vec![step, Step::capture("complete")]);
+            replay.validate()?;
+            let step = &replay.steps[0];
+            let press = if dialogue { &[][..] } else { &[Key::Interact][..] };
         } => [
-            step.input(world, 0)? => Some(&[Key::Interact][..]),
-            step.input(world, 1)? => Some(&[][..]),
-            step.input(world, 2)? => Some(&[Key::Interact][..]),
-            step.input(world, 4).is_err(),
+            step.input(world, 0)? => Some(press), step.input(world, 1)? => Some(&[][..]),
+            step.input(world, 2)? => Some(press), step.input(world, 4).is_err(),
         ];
         { world.resource_mut::<crate::Menu>().0.tick = 10; } => [step.input(world, 4)?.is_none()];
-    }
-
-    dialogue_advance_observes_events_and_the_shared_update_budget(world = title_world()) {
         {
-            let mut replay: CheckpointReplay = serde_json::from_value(serde_json::json!({
-                "version":2,"steps":[
-                    {"do":"advance_dialogue","until":{"kind":"title_tick","tick":10},"max_updates":4},
-                    {"do":"capture","name":"complete"}
-                ]
-            }))?;
-            replay.validate()?;
-        } => [replay.steps[0].input(world, 0)? => Some(&[][..]), replay.steps[0].input(world, 4).is_err()];
-        { world.resource_mut::<crate::Menu>().0.tick = 10; } => [replay.steps[0].input(world, 4)?.is_none()];
-        {
-            replay.steps[0] = Step::AdvanceDialogue {
+            Arc::make_mut(&mut replay.steps)[0] = Step::AdvanceDialogue {
                 until: Event::Dialogue { contains: String::new() }, max_updates: 4,
             };
         } => [replay.validate().is_err()];
         {
-            replay.steps[0] = Step::AdvanceDialogue { until: Event::Title, max_updates: 36_001 };
+            Arc::make_mut(&mut replay.steps)[0] = Step::AdvanceDialogue { until: Event::Title, max_updates: 36_001 };
         } => [replay.validate().unwrap_err().to_string().contains("duration")];
     }
 }

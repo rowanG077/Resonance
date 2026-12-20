@@ -1,47 +1,30 @@
 //! Bind stored and resident spell patterns to the release clock.
 use super::{
-    ActionResources, EffectResource,
+    EffectBanks,
     stored_spells::{self, CONTACT_INITIALIZATION_TICKS, SpellScene, TRANSITION_TICKS},
 };
-use anyhow::{Context, Result, ensure};
-use resonance_battle::{PreparedSpell, SpellEffect, SpellEffectPlacement, SpellOrigin};
+use crate::prelude::*;
+use resonance_battle::{
+    PreparedSpell, SpellEffect, SpellEffectPlacement, SpellOrigin, SpellProjectile,
+};
 use resonance_content::battle_scene::{PatternContact, PatternEffect, PatternPolicy, PatternSpell};
 
 pub(super) fn prepare(
     selected: &SpellScene,
     pattern: &PatternSpell,
-    banks: &[(u8, &EffectResource)],
     resources: &mut stored_spells::SpellResources<'_>,
 ) -> Result<PreparedSpell> {
     let scene = &selected.choreography;
-    let bank = selected.bank.as_ref();
+    let bank = selected.bank;
     let mut spell = stored_spells::scene_spell(scene, pattern.origin)?;
     let active = TRANSITION_TICKS + stored_spells::ACTIVE_START_TICKS;
-    use resonance_battle::{SpellPolicy, SpellStartup};
-    spell.policy = match pattern.policy {
-        PatternPolicy::Static => SpellPolicy::Static,
-        PatternPolicy::TransferRecovery { .. } => {
-            anyhow::bail!("transfer recovery requires a support spell")
-        }
-        PatternPolicy::CasterPose { tick, lift, .. } => SpellPolicy::CasterPose {
-            tick: active + tick,
-            gesture: None,
-            lift: lift.map(|lift| resonance_battle::SpellLift {
-                rise_speed: lift.rise_speed,
-                rise_until: active + lift.rise_until,
-                fall_tick: active + lift.fall_tick,
-            }),
-        },
-        PatternPolicy::TrackGround { start, end, speed } => SpellPolicy::TrackGround {
-            start: active + start,
-            end: active + end,
-            speed,
-        },
-        PatternPolicy::CaptureRecipient { at, radius } => SpellPolicy::CaptureRecipient {
-            at: active + at,
-            radius,
-        },
-    };
+    use resonance_battle::SpellStartup;
+    // The actor's own copy resolves its gesture in cast_spell.
+    spell.policy = pattern.policy.try_map(
+        |_| Ok(None),
+        |_| anyhow::bail!("transfer recovery requires a support spell"),
+        |tick| Ok(active + tick),
+    )?;
     if pattern.startup_member != 0 {
         let appearance = resources
             .effects
@@ -69,8 +52,10 @@ pub(super) fn prepare(
             });
         }
     }
-    spell.projectiles =
-        selected.scheduled_projectiles(resources, active, launches(&pattern.contacts), banks)?;
+    spell.projectiles = schedule(
+        &pattern.contacts,
+        selected.launches(resources, active, pattern.resident_banks),
+    )?;
     place(
         &mut spell,
         active,
@@ -83,16 +68,14 @@ pub(super) fn prepare(
     Ok(spell)
 }
 
-pub(super) fn launches(
+pub(super) fn schedule(
     contacts: &[PatternContact],
-) -> impl Iterator<Item = (u16, usize, Option<usize>)> {
-    contacts.iter().map(|contact| {
-        (
-            contact.tick,
-            usize::from(contact.projectile),
-            contact.hit_variant.map(usize::from),
-        )
-    })
+    mut launch: impl FnMut(u16, u16, Option<u8>) -> Result<SpellProjectile>,
+) -> Result<Vec<SpellProjectile>> {
+    contacts
+        .iter()
+        .map(|c| launch(c.tick, c.projectile.into(), c.hit_variant))
+        .collect()
 }
 
 pub(super) fn place(
@@ -101,8 +84,8 @@ pub(super) fn place(
     heading_offset: f32,
     contacts: &[PatternContact],
     effects: &[PatternEffect],
-    bank: &EffectResource,
-    resources: &mut ActionResources,
+    bank: resonance_battle::ResourceId,
+    resources: &mut EffectBanks,
 ) -> Result<()> {
     spell.heading_offset = heading_offset;
     let (sin, cos) = heading_offset.to_radians().sin_cos();
@@ -117,12 +100,7 @@ pub(super) fn place(
         {
             let projectile = std::sync::Arc::make_mut(&mut shot.definition);
             if let Some(velocity) = contact.velocity {
-                ensure!(
-                    !projectile.motion.aim_at_target && projectile.motion.bone_direction.is_none(),
-                    "spell contact at tick {} cannot set velocity for projectile {} with aim_at_target or bone_direction",
-                    contact.tick,
-                    contact.projectile
-                );
+                (!projectile.motion.aim_at_target && projectile.motion.bone_direction.is_none()).require_with(|| format!("spell contact at tick {} cannot set velocity for projectile {} with aim_at_target or bone_direction", contact.tick, contact.projectile))?;
                 projectile.velocity = velocity;
             }
             projectile.offset[1] += contact.height_offset;
@@ -189,8 +167,8 @@ pub(crate) mod tests {
                 0.,
                 &[contact],
                 &[],
-                &EffectResource::empty(1),
-                &mut ActionResources::default(),
+                resonance_battle::ResourceId(1),
+                &mut EffectBanks::mock([1]),
             )?;
             Ok(spell.projectiles[0].definition.velocity)
         };
@@ -209,18 +187,13 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    pub(in crate::battle) enum Entry {
-        Scene,
-        Pattern,
-    }
-    use Entry::{Pattern, Scene};
     use resonance_content::diagnostics::Diagnostics;
 
     pub(in crate::battle) struct Cooked {
         files: Files,
         recoil: resonance_content::battle_recoil::Table,
         scene: SpellScene,
-        effects: ActionResources,
+        effects: EffectBanks,
         diagnostics: Diagnostics,
     }
 
@@ -228,22 +201,18 @@ pub(crate) mod tests {
         pub(in crate::battle) fn load(id: u16) -> Result<Self> {
             use resonance_content::{battle_scene::document, resources::NativeBindings};
             let library = crate::battle::fixtures::installed_assets()?;
-            let mut snapshot = library.snapshot();
+            let mut snapshot = library.prepare(Diagnostics::new(true), &|| false);
             snapshot.read(
                 resonance_content::battle_recoil::PATH,
                 resonance_content::preparation::JSON_LIMIT,
             )?;
-            let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
             let key = library
                 .document::<NativeBindings<document::Definition>>(document::TECHNIQUES)?
                 .target(id.into())?;
-            let (scene, source_bank) =
-                document::capture(&mut snapshot, key, &diagnostics, &|| false)?;
+            let (scene, source_bank) = document::capture(&mut snapshot, key)?;
             let source_bank = source_bank.with_context(|| format!("missing effects for {key}"))?;
-            let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
-            let bank = EffectResource {
-                resource: ResourceId(1),
-                members: Vec::new(),
+            let files = Files::from_snapshot(snapshot)?;
+            let bank = crate::battle::EffectSelection {
                 models: source_bank
                     .art
                     .iter()
@@ -260,24 +229,25 @@ pub(crate) mod tests {
                         ))
                     })
                     .collect::<Result<_>>()?,
-                bank: Some(Arc::new(source_bank)),
+                source: Some(Arc::new(source_bank)),
+                ..Default::default()
             };
             Ok(Self {
                 recoil: resonance_content::battle_rules::recoil(&files)?,
                 files,
                 scene: SpellScene {
                     choreography: Arc::new(scene),
-                    bank: Arc::new(bank),
+                    bank: ResourceId(1),
                 },
-                effects: Default::default(),
+                effects: EffectBanks([(ResourceId(1), bank)].into()),
                 diagnostics: Diagnostics::new(true),
             })
         }
 
         /// Keep edited scene input but start every preparation with empty effect bindings.
-        pub(in crate::battle) fn compile(&mut self, entry: Entry) -> Result<PreparedSpell> {
-            let bank = self.scene.bank.as_ref();
-            self.effects = Default::default();
+        pub(in crate::battle) fn compile(&mut self) -> Result<PreparedSpell> {
+            let bank = self.scene.bank;
+            self.effects.0.get_mut(&bank).unwrap().members.clear();
             let bindings = &mut stored_spells::SpellResources {
                 files: &self.files,
                 recoil: &self.recoil,
@@ -286,22 +256,7 @@ pub(crate) mod tests {
                 common: bank,
                 techniques: bank,
             };
-            match entry {
-                Scene => stored_spells::prepare(&self.scene, bindings),
-                Pattern => {
-                    let scene = &self.scene.choreography;
-                    let Some(SpellRecipe::FixedPattern(pattern)) = &scene.spell_recipe else {
-                        anyhow::bail!("missing fixed pattern")
-                    };
-                    pattern.validate_scene(scene)?;
-                    super::prepare(
-                        &self.scene,
-                        pattern,
-                        &[(0, bank), (2, bank), (6, bank)],
-                        bindings,
-                    )
-                }
-            }
+            stored_spells::prepare(&self.scene, bindings)
         }
 
         fn pattern(&mut self) -> &mut PatternSpell {
@@ -313,10 +268,11 @@ pub(crate) mod tests {
         }
 
         pub(in crate::battle) fn check_effects(&self) -> Result<()> {
-            self.effects.prepare_effects(
+            self.effects.clone().prepare_effects(
                 &Default::default(),
                 &mut |_| Ok(None),
                 &self.diagnostics,
+                None,
             )?;
             Ok(())
         }
@@ -340,7 +296,7 @@ pub(crate) mod tests {
             offset: [0., 20., 0.],
             ..PatternContact::new(198, 1, Some(0))
         });
-        let spell = fixture.compile(Scene)?;
+        let spell = fixture.compile()?;
         let resonance_battle::SpellPolicy::CasterPose {
             tick,
             lift: Some(lift),
@@ -374,7 +330,7 @@ pub(crate) mod tests {
     #[ignore = "requires cooked Sacred Light at RESONANCE_TEST_ASSETS"]
     fn sacred_light_retains_live_aim_without_a_duplicate_creation_effect() -> Result<()> {
         let mut fixture = Cooked::load(263)?;
-        let spell = fixture.compile(Pattern)?;
+        let spell = fixture.compile()?;
         assert_eq!(spell.projectiles.len(), 1);
         assert!(matches!(spell.projectiles[0].launch, SpellLaunch::Live));
         assert_eq!(spell.effects.len(), 1);
@@ -389,7 +345,7 @@ pub(crate) mod tests {
         rules.guard_speed += 1.;
         let guard_speed = rules.guard_speed;
         fixture.recoil = rules;
-        let baseline = fixture.compile(Pattern)?;
+        let baseline = fixture.compile()?;
         let contact = baseline.projectiles[0].definition.contact.as_ref().unwrap();
         assert_eq!(contact.hit.recoil.guard_speed, guard_speed);
         fixture.check_effects()?;
@@ -400,7 +356,7 @@ pub(crate) mod tests {
         pattern.contacts[0].tick += 3;
         pattern.contacts[0].offset = [100., 0., 0.];
         pattern.contacts[0].effect_members = vec![pattern.startup_member];
-        let altered = fixture.compile(Pattern)?;
+        let altered = fixture.compile()?;
         observe!("edited spell timing";
             altered.duration => baseline.duration + 10;
             altered.camera.unwrap().duration => baseline.camera.unwrap().duration + 10;
@@ -413,12 +369,12 @@ pub(crate) mod tests {
             altered.heading_offset => 90.;
         );
         fixture.pattern().contacts[0].effect_members = vec![u16::MAX];
-        fixture.compile(Pattern)?;
+        fixture.compile()?;
         assert!(fixture.check_effects().is_err());
         Arc::make_mut(&mut fixture.scene.choreography)
             .projectiles
             .clear();
-        assert!(fixture.compile(Pattern).is_err());
+        assert!(fixture.compile().is_err());
         Ok(())
     }
 }

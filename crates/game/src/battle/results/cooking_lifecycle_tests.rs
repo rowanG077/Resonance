@@ -60,7 +60,8 @@ fn required_slots_cannot_spend_the_same_ingredient_twice() -> Result<()> {
     menus.cooking.groups.insert(
         group.clone(),
         resonance_content::menu_data::IngredientGroup {
-            category: 0,
+            icon: resonance_content::cooking::Icon::Carbs,
+            name: "bread".into(),
             items: vec![bread.clone(), other.clone()],
         },
     );
@@ -177,7 +178,7 @@ fn result_meal_publishes_once_after_all_recipients_are_ready() -> Result<()> {
     native.party.members[0].luck = 200;
     native.party.members[0].base_stats[1] = 250;
     let Scenario {
-        mut candidate,
+        lifecycle,
         mut battle,
         field,
         ..
@@ -192,6 +193,7 @@ fn result_meal_publishes_once_after_all_recipients_are_ready() -> Result<()> {
                 ..Default::default()
             });
     })?;
+    let mut candidate = lifecycle.into_candidate();
     assert_eq!(battle.recognize_result(), Some(BattleResult::Victory));
     battle.retire_combat()?;
     let (chef, character) = candidate.setup.actors[0].clone();
@@ -220,7 +222,7 @@ fn result_meal_publishes_once_after_all_recipients_are_ready() -> Result<()> {
     let frame = battle.snapshot();
     assert!(
         candidate
-            .cook(&mut battle)
+            .update_cooking(&mut battle)
             .unwrap_err()
             .to_string()
             .contains("invalid cooking reload vitals")

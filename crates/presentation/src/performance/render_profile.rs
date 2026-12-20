@@ -1,5 +1,6 @@
 //! Opt-in wall timings around render stages, paired with Bevy GPU diagnostics.
 //! These samples are asynchronous relative to main-loop frames.
+use crate::prelude::*;
 use bevy::{
     prelude::*,
     render::{
@@ -10,10 +11,7 @@ use bevy::{
         texture::GpuImage,
     },
 };
-use std::{
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use std::sync::Mutex;
 
 #[derive(Resource, Clone, Default)]
 pub(super) struct Shared(Arc<Mutex<Sample>>);

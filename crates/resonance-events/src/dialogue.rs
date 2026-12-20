@@ -1,4 +1,4 @@
-use crate::Operation;
+use crate::prelude::*;
 use symphonia_constants::MessageControl;
 
 /// Dialogue style and behavior bits supplied by script bindings.
@@ -20,9 +20,7 @@ pub mod flags {
     pub const PLACEMENT: u16 = AUTO_SIDE | ABOVE | BELOW;
 }
 pub const DIALOGUE_SLOTS: u8 = 3;
-use std::collections::BTreeMap;
 use symphonia_script::message::Message;
-use symphonia_script::vm::Memory;
 
 #[cfg(test)]
 use crate::menu_fixture as source;
@@ -54,21 +52,21 @@ fn editable_message_controls_resolve_saved_names_numbers_and_voice_cues() {
         .native_key::<resonance_content::characters::Entry>(1)
         .unwrap();
     let names = Names {
-        actors: [(1, "Traveler".into())].into(),
-        characters: [(owner.clone(), "Traveler".into())].into(),
-        owners: [(1, owner)].into(),
+        renamed: [(owner.clone(), "Traveler".into())].into(),
+        owners: [(1, owner), (2, source::character(99))].into(),
     };
-    let text =
-        resonance_content::session::GameText::load(&source::files(&library).unwrap()).unwrap();
     let resources = crate::ResourceLibrary {
-        library: Some(library),
-        text: std::sync::Arc::new(text),
+        content: library.into(),
         ..Default::default()
     };
     let mut evaluate = |expression: &_, memory: &mut Memory| {
         symphonia_script::vm::message::evaluate_value(expression, memory)
             .map_err(|error| error.to_string())
     };
+    assert_eq!(
+        resolve(message, &mut memory, &names, &resources, 2, &mut evaluate).unwrap_err(),
+        "message character name is not cooked"
+    );
     let resolved = resolve(message, &mut memory, &names, &resources, 1, &mut evaluate).unwrap();
     let prose: String = resolved
         .tokens
@@ -211,31 +209,51 @@ impl crate::GameWorld {
                     .is_none_or(|d| !d.operation.is_pending())
             })
             .ok_or("all dialogue slots are occupied")?;
-        let operation = self.operations.begin()?;
+        let notice = self.create_dialogue(slot, body, flags)?;
+        let operation = notice.operation.clone();
         self.cancel_choice(slot);
-        self.dialogue.insert(
-            slot,
-            Dialogue {
-                operation: operation.clone(),
-                status: DialogueStatus::Waiting,
-                speaker: ResolvedMessage { tokens: Vec::new() },
-                body,
-                anchor: DialogueAnchor::Screen([0., 0.]),
-                speaker_actor: None,
-                opening_actor: None,
-                flags,
-                dimensions: None,
-                height_offset: 0,
-            },
-        );
+        self.dialogue.insert(slot, notice);
         Ok((slot, operation))
+    }
+
+    pub(crate) fn create_dialogue(
+        &mut self,
+        slot: u8,
+        body: ResolvedMessage,
+        flags: u16,
+    ) -> Result<Dialogue, String> {
+        Ok(Dialogue {
+            operation: self.operations.begin()?,
+            // Prediction and replay open this slot on the same scene tick.
+            flash_seed: (u64::from(self.tick) << 8) | u64::from(slot),
+            status: DialogueStatus::Waiting,
+            speaker: ResolvedMessage { tokens: Vec::new() },
+            body,
+            anchor: DialogueAnchor::Screen([0., 0.]),
+            speaker_actor: None,
+            opening_actor: None,
+            flags,
+            dimensions: None,
+            height_offset: 0,
+        })
     }
 }
 /// A caption snapshot for one dialogue evaluation; renamed owners keep their full keys.
 pub(crate) struct Names {
-    pub actors: BTreeMap<i32, String>,
-    pub characters: BTreeMap<resonance_content::characters::Key, String>,
+    pub renamed: BTreeMap<resonance_content::characters::Key, String>,
     pub owners: BTreeMap<i32, resonance_content::characters::Key>,
+}
+impl Names {
+    pub fn character<'a>(
+        &'a self,
+        resources: &'a crate::ResourceLibrary,
+        key: &resonance_content::characters::Key,
+    ) -> Option<&'a str> {
+        self.renamed
+            .get(key)
+            .map(String::as_str)
+            .or_else(|| resources.character_name(key))
+    }
 }
 pub(crate) fn resolve(
     message: &Message,
@@ -256,8 +274,8 @@ pub(crate) fn resolve(
     };
     use MessageControl::*;
     use resonance_content::{arte, characters, titles};
-    let label = |name: Option<&String>, kind: &str| {
-        name.cloned()
+    let label = |name: Option<&str>, kind: &str| {
+        name.map(str::to_owned)
             .ok_or_else(|| format!("message {kind} name is not cooked"))
     };
     let character_name = |value: &NativeValue| {
@@ -267,8 +285,13 @@ pub(crate) fn resolve(
             } else {
                 *id
             };
-            if let Some(name) = names.actors.get(&actor) {
-                return Ok(name.clone());
+            if let Some(name) = names
+                .owners
+                .get(&actor)
+                .and_then(|owner| names.character(resources, owner))
+                .or_else(|| resources.actor_names.get(&actor).map(String::as_str))
+            {
+                return Ok(name.to_owned());
             }
         }
         let owner = if *value == NativeValue::Scalar(crate::CONTROLLED_ACTOR) {
@@ -280,9 +303,8 @@ pub(crate) fn resolve(
         } else {
             resources.key::<characters::Entry>(value)?
         };
-        label(names.characters.get(&owner), "character")
+        label(names.character(resources, &owner), "character")
     };
-    let text = &resources.text;
     let mut tokens = Vec::with_capacity(message.tokens.len());
     for token in &message.tokens {
         let (opcode, value) = match token {
@@ -295,14 +317,14 @@ pub(crate) fn resolve(
         };
         let text = match MessageControl::try_from(opcode) {
             Ok(CharacterName) => character_name(&value)?,
-            Ok(ItemName) => label(text.items.get(&resources.item(&value)?), "item")?,
+            Ok(ItemName) => label(resources.caption_name(&resources.item(&value)?), "item")?,
             Ok(TitleName) => {
                 let key = resources.key::<titles::Entry>(&value)?;
-                label(text.titles.get(&key), "title")?
+                label(resources.caption_name(&key), "title")?
             }
             Ok(TechniqueName) => {
                 let key = resources.key::<arte::document::Entry>(&value)?;
-                label(text.techniques.get(&key), "arte")?
+                label(resources.caption_name(&key), "arte")?
             }
             Ok(Number) => number(&value)?.to_string(),
             Ok(Delay | Color | Control7 | NumberInput | InputGlyph | Voice) => {
@@ -335,6 +357,7 @@ pub enum DialogueAnchor {
 #[derive(Debug, Clone)]
 pub struct Dialogue {
     pub operation: Operation,
+    pub flash_seed: u64,
     pub status: DialogueStatus,
     pub speaker: ResolvedMessage,
     pub body: ResolvedMessage,

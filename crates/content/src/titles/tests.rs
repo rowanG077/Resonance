@@ -1,6 +1,7 @@
 use super::*;
 use crate::diagnostics::Diagnostics;
-use crate::{library::tests::Fixture, resources::Resource};
+use crate::library::tests::Fixture;
+use crate::menu::Captioned;
 use serde_json::json;
 
 fn character(id: u8) -> crate::characters::Key {
@@ -26,8 +27,8 @@ fn fixture() -> Fixture {
     );
     f
 }
-fn prepared(f: &Fixture) -> Result<Prepared> {
-    load(&f.files(Diagnostics::new(false))?)
+fn prepared(f: &Fixture) -> Result<crate::resources::Catalogue<Entry>> {
+    Ok(f.open(&[])?.catalogue::<Entry>()?.clone())
 }
 crate::scenarios! {
     setup { let f = fixture(); }
@@ -36,20 +37,22 @@ crate::scenarios! {
         let prepared = prepared(&f)?;
         assert!(
             prepared
-                .rules
                 .values()
                 .all(|r| r.growth == [2, 0, 2, 0, 0, 0, 0])
         );
-        let names = prepared.entries.captions(&Diagnostics::new(true))?;
-        assert_eq!(names.len(), 9);
-        assert_eq!(names[&title(9)].as_ref().unwrap().name, "Shared");
-        assert_eq!(prepared.rules[&title(9)].character, character(9));
+        prepared.validate_captions(&Diagnostics::new(true))?;
+        assert_eq!(prepared.len(), 9);
+        assert_eq!(prepared[&title(9)].text.as_ref().unwrap().name, "Shared");
+        assert_eq!(prepared[&title(9)].character, character(9));
         let entry = f.row(&title(1))?;
         for stat in Statistic::ALL {
             for value in 0..=255u8 {
-                let mut changed = entry.clone();
-                changed.growth.insert(stat, f64::from(value) / stat.scale());
-                assert_eq!(changed.growth()?[stat as usize], value);
+                let mut changed = serde_json::to_value(&entry)?;
+                changed["growth"][serde_json::to_value(stat)?.as_str().unwrap()] =
+                    json!(f64::from(value) / stat.scale());
+                let title: Entry = serde_json::from_value(changed)?;
+                assert_eq!(title.growth[stat as usize], value);
+                assert_eq!(serde_json::from_value::<Entry>(serde_json::to_value(&title)?)?.growth, title.growth);
             }
         }
     }
@@ -63,7 +66,7 @@ crate::scenarios! {
             crate::costumes::Entry::BINDINGS => json {character(1).as_str(): {"255": costume}};
         }
         f.replace(&title(1), &entry);
-    } => [prepared(&f)?.rules[&title(1)].costume => Some(costume)];
+    } => [prepared(&f)?[&title(1)].costume => Some(costume)];
 
     named_awards_preserve_order_recipients_slots_and_item_alternatives {
         let requirements =
@@ -88,7 +91,7 @@ crate::scenarios! {
             f.replace(&title(id), &entry);
         }
         assert_eq!(
-            serde_json::to_value(prepared(&f)?.awards)?,
+            serde_json::to_value(awards(&prepared(&f)?))?,
             json!([
                 {"character": character(9), "title": title(9), "priority": null, "award": {"order": 0, "kind": "level", "minimum": 40}},
                 {"character": character(1), "title": title(1), "priority": null, "award": {"order": 1, "kind": "level", "minimum": 20}},
@@ -122,23 +125,25 @@ crate::scenarios! {
     bad_captions_are_optional_but_invalid_rules_and_references_are_errors {
         for id in 1..=9 {
             let mut entry = f.row(&title(id))?;
-            entry.text["description"] = false.into();
+            entry.text = serde_json::from_value(json!({"name":"Shared","description":false}))?;
             f.replace(&title(id), &entry);
         }
         let prepared = prepared(&f)?;
         let diagnostics = Diagnostics::new(false);
+        prepared.validate_captions(&diagnostics)?;
         crate::observe!("admitted title names and captions";
-            prepared.entries.captions(&diagnostics)?.values().all(Option::is_none);
+            prepared.values().all(|title| title.text.as_ref().is_none());
             diagnostics.has_errors();
-            prepared.entries.captions(&Diagnostics::new(true)).is_err();
-            prepared.entries.names(&Diagnostics::new(true))?[&title(1)] => "Shared";
+            prepared.validate_captions(&Diagnostics::new(true)).is_err();
+            prepared.get(&title(1))?.display_name() => Some("Shared");
         );
         let mut entry = f.row(&title(1))?;
         for value in [-1., 0.05, 25.6, f64::NAN] {
-            entry.growth.insert(Statistic::Strength, value);
-            assert!(entry.validate().is_err());
+            let mut invalid = serde_json::to_value(&entry)?;
+            invalid["growth"]["strength"] = json!(value);
+            assert!(serde_json::from_value::<Entry>(invalid).is_err());
         }
-        entry.growth.clear();
+        entry.growth = [0; 7];
         entry.costume = Some(crate::costumes::Key::new("costumes/unknown")?);
         f.replace(&title(1), &entry);
         assert!(f.open(&[]).is_err());

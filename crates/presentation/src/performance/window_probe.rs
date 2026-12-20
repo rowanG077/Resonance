@@ -1,17 +1,11 @@
 //! Finite, muted window-loop diagnostics using ordinary keyboard input systems.
+use crate::prelude::*;
 use crate::{Resolution, saves::CheckpointReplay, screenshot::Delivery};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use bevy::{prelude::*, render::view::screenshot::Screenshot, window::PrimaryWindow};
 use resonance_content::menu_data::AntiAliasing;
 use resonance_events::battle::Setup;
-use std::{
-    path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Instant,
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// One workload for a finite window or offscreen run. With no measurement
 /// interval the probe exercises title or desktop diagnostics.
@@ -41,7 +35,7 @@ impl PerformanceProbe<'_> {
         } else {
             "field seconds"
         };
-        ensure!(seconds >= 30, "benchmark requires at least 30 {unit}");
+        (seconds >= 30).require_with(|| format!("benchmark requires at least 30 {unit}"))?;
         let (save, encounter) = checkpoint.unzip();
         let encounter = encounter.flatten();
         let slots = output.join("slots");
@@ -49,11 +43,8 @@ impl PerformanceProbe<'_> {
         let probe_path = output.join("probe.json");
         let diagnostics = !enabled("RESONANCE_PROBE_GPU_ONLY");
         let republish = enabled("RESONANCE_BENCH_REPUBLISH");
-        ensure!(
-            replay.is_none() || save.is_some(),
-            "replay requires a saved scene"
-        );
-        ensure!(!output.exists(), "window probe output already exists");
+        (replay.is_none() || save.is_some()).require("replay requires a saved scene")?;
+        (!output.exists()).require("window probe output already exists")?;
         std::fs::create_dir_all(output)?;
         if let Some(anti_aliasing) = anti_aliasing {
             let settings = resonance_content::menu_data::CustomizeSettings {
@@ -204,15 +195,12 @@ impl PerformanceProbe<'_> {
             drive
                 .after(bevy::input::InputSystems)
                 .before(crate::testing::controls)
-                .before(crate::gather_input)
-                .before(crate::field_view::gather_controls),
+                .before(crate::input::gather),
         );
-        ensure!(app.run() == AppExit::Success, "window probe failed");
-        ensure!(
-            completed.load(Ordering::Acquire),
-            "window probe exited before completing its workload"
-        );
-        Ok(())
+        (app.run() == AppExit::Success).require("window probe failed")?;
+        completed
+            .load(Ordering::Acquire)
+            .require("window probe exited before completing its workload")
     }
 }
 

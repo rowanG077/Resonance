@@ -1,10 +1,10 @@
 //! Saved chef and recipe queries, explicit assignments and meal transactions.
 use super::*;
 use resonance_content::{
-    cooking::{Key as RecipeKey, Recipe as RecipeAsset},
-    menu_data::{Ingredient as RecipeIngredient, MealEffect, MenuData, Recipe},
+    cooking::Key as RecipeKey,
+    menu_data::{Ingredient as RecipeIngredient, MealEffect, Recipe},
 };
-use resonance_events::party::{CookingError, Meal, Party};
+use resonance_events::party::{CookingError, Meal};
 
 const EFFECT: Type = record!("game::cooking::Effect", name: TEXT, recovery);
 const SOURCE: Type = variants!("game::cooking::Source", Recipe(I32, I32) = 0, Meal = 1);
@@ -55,22 +55,21 @@ fn chef<'a>(
     let extras = cook
         .and_then(|c| c.grades.get(usize::from(grade)))
         .map_or(&[][..], |g| g.extras.as_slice());
-    Ok((cook.map_or(0, |c| c.base_stars), grade, extras))
+    Ok((cook.map_or(0, |c| c.stars), grade, extras))
 }
 
 fn recipes_using(data: &MenuData, party: &Party, id: i32) -> Reply<Vec<(RecipeKey, bool)>> {
     let item = items::item_key(data, id)?;
     let cooking = &data.cooking;
     let contains = |ingredient: &RecipeIngredient| match ingredient {
-        RecipeIngredient::None => false,
         RecipeIngredient::Item(key) => key == item,
         RecipeIngredient::Any(group) => cooking
             .groups
             .get(group)
-            .is_some_and(|g| g.items.contains(item)),
+            .is_ok_and(|g| g.items.contains(item)),
     };
     let mut matches = Vec::new();
-    for (key, recipe) in &cooking.recipes {
+    for (key, recipe) in cooking.recipes.iter() {
         if !party.cooking.knows(key) {
             continue;
         }
@@ -125,7 +124,7 @@ menu_reads! {
         };
         for (slot, (&effect, &amount)) in effects.iter_mut().zip(&meal.effects) {
             let name = match captions {
-                Some(c) => t.insert(c.effect(effect).script()?)?,
+                Some(c) => t.insert(c.effect(effect))?,
                 None => -1,
             };
             let recovery = match effect {
@@ -145,13 +144,10 @@ menu_reads! {
             let missing: Recipe = [0, 0, -1, -1, -1, 0, 0, 0, 0];
             return values(missing);
         }
-        let resources = menu.resources.as_ref().ok_or("missing cooking data")?;
-        let data = &resources.session.rules;
-        let recipe = data.cooking.recipes.get(key).ok_or("recipe is not prepared")?;
+        let data = menu.data();
+        let (icon, recipe) = data.cooking.recipes.lookup(key).script()?;
         let (stars, grade, extras) = chef(party, key, recipe, chef_slot)?;
-        let text = data.cooking_text().and_then(|c| c.recipe(key)).script()?;
-        let icon = resources.session.catalogue::<RecipeAsset>()
-            .and_then(|c| c.resolve(key)).script()?;
+        let text = data.recipe_text(key).script()?;
         let required = recipe.required.len();
     } -> Recipe {
         known: Bool = 1,
@@ -164,7 +160,7 @@ menu_reads! {
     };
     cooking::ingredient(source: [SOURCE], index: usize) =>
         |(menu, cache) = cached_service(Service::Cooking), t| {
-        let data = &menu.resources.as_ref().ok_or("missing cooking data")?.session.rules;
+        let data = menu.data();
         let party = menu.party();
         // A meal records the actual items consumed, including substitutions for groups.
         let ingredient = if source[0] == 1 {
@@ -172,22 +168,20 @@ menu_reads! {
             &RecipeIngredient::Item(item.clone())
         } else {
             let key = cache.cooking.recipe(menu, source[1])?;
-            let recipe = data.cooking.recipes.get(key).ok_or("recipe is not prepared")?;
+            let recipe = data.cooking.recipes.get(key).script()?;
             let (_, _, extras) = chef(party, key, recipe, source[2])?;
             recipe.required.iter().chain(extras).nth(index).ok_or("invalid recipe ingredient")?
         };
         let (name, category) = match ingredient {
-            RecipeIngredient::None => ("", 0),
             RecipeIngredient::Item(id) => {
-                let item = data.items.get(id).ok_or("cooking item is not prepared")?;
+                let item = data.items.get(id).map_err(|_| "cooking item is not prepared")?;
                 let text = data.item_text(id).script()?;
                 (text.name.as_str(), item.category.raw())
             }
             RecipeIngredient::Any(id) => {
-                let group = data.cooking.groups.get(id).ok_or("ingredient group is not prepared")?;
-                let captions = data.cooking_text().script()?;
-                let name = captions.groups.get(id).ok_or("ingredient caption was not prepared")?;
-                (name.as_str(), group.category)
+                let group = data.cooking.groups.get(id).script()?;
+                data.cooking_text().script()?;
+                (group.name.as_str().ok_or("ingredient caption was not prepared")?, group.icon.index())
             }
         };
     } -> Ingredient {
@@ -206,7 +200,7 @@ menu_reads! {
             let missing: IngredientRecipe = [-1, 0];
             return values(missing);
         };
-        let text = h.data()?.cooking_text().and_then(|c| c.recipe(&key)).script()?;
+        let text = h.data()?.recipe_text(&key).script()?;
     } -> IngredientRecipe {
         name: TEXT = t.insert(&text.name)?, required: Bool,
     };
@@ -216,7 +210,7 @@ menu_api! {
     cooking::set_chef(chef_slot: usize) -> Bool => |menu = edit_cooking()| {
         let party = menu.party_mut();
         let Some(chef) = party.formation.get(chef_slot) else { return scalar(false) };
-        party.cooking.chef.clone_from(chef);
+        party.cooking.chef = chef.clone();
         menu.party_changed = true;
         true
     };

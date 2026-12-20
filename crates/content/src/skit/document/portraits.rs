@@ -1,5 +1,6 @@
 //! A pose is an ordered set of textures. The first is the base canvas.
 use super::*;
+use crate::Required;
 
 mod copy;
 pub use copy::{PixelRun, initial_tiles, pixel_runs};
@@ -48,26 +49,23 @@ impl Resource for Document {
         let base = self.images.first().context("portrait needs a base image")?;
         let mut images = BTreeMap::new();
         for cutout in &self.images {
-            ensure!(
-                !cutout.name.is_empty() && images.insert(&cutout.name, cutout.size).is_none(),
-                "empty or duplicate portrait layer name {:?}",
-                cutout.name
-            );
-            ensure!(
-                cutout
-                    .size
-                    .iter()
-                    .all(|&v| (1..=1024).contains(&v) && v % TILE_SIZE == 0),
-                "invalid portrait tile dimensions for {}",
-                cutout.image
-            );
+            (!cutout.name.is_empty() && images.insert(&cutout.name, cutout.size).is_none())
+                .require_with(|| {
+                    format!("empty or duplicate portrait layer name {:?}", cutout.name)
+                })?;
+            cutout
+                .size
+                .iter()
+                .all(|&v| (1..=1024).contains(&v) && v % TILE_SIZE == 0)
+                .require_with(|| {
+                    format!("invalid portrait tile dimensions for {}", cutout.image)
+                })?;
         }
         for (name, track) in &self.tracks {
-            requirements!("empty portrait track {name}" =>
-                !name.is_empty(), !track.frames.is_empty()
-            );
+            (!name.is_empty() && !track.frames.is_empty())
+                .require_with(|| format!("empty portrait track {name}"))?;
             for frame in &track.frames {
-                ensure!(frame.duration_ticks > 0, "invalid portrait frame duration");
+                (frame.duration_ticks > 0).require("invalid portrait frame duration")?;
                 if let Some(layer) = &frame.layer {
                     let shape = images
                         .get(&layer.image)
@@ -96,24 +94,21 @@ impl Document {
         for cutout in &self.images {
             let (physical, format) = inspect(cutout)?;
             let scale = [physical[0] / cutout.size[0], physical[1] / cutout.size[1]];
-            ensure!(
-                !scale.contains(&0)
-                    && [cutout.size[0] * scale[0], cutout.size[1] * scale[1]] == physical
-                    && *layout.get_or_insert((scale, format)) == (scale, format),
-                "{} must match the portrait's texture format and whole-number scale",
-                cutout.image
-            );
+            (!scale.contains(&0)
+                && [cutout.size[0] * scale[0], cutout.size[1] * scale[1]] == physical
+                && *layout.get_or_insert((scale, format)) == (scale, format))
+                .require_with(|| {
+                    format!(
+                        "{} must match the portrait's texture format and whole-number scale",
+                        cutout.image
+                    )
+                })?;
         }
         layout.context("portrait needs a base image")
     }
 
-    pub(super) fn prepare(
-        &self,
-        snapshot: &mut Snapshot,
-        cancelled: &impl Fn() -> bool,
-    ) -> Result<[u32; 2]> {
+    pub(super) fn prepare(&self, snapshot: &mut Snapshot) -> Result<[u32; 2]> {
         self.layout(|cutout| {
-            ensure!(!cancelled(), "skit preparation cancelled");
             let bytes = snapshot.read(&cutout.image, 64 << 20)?;
             Ok((
                 resonance_formats::texture::dimensions(&bytes)?,
@@ -141,7 +136,7 @@ impl Bindings {
         self.recipes.contains_key(&timeline).then_some(timeline)
     }
 
-    pub(super) fn load(source: &mut Metadata<'_>) -> Result<Self> {
+    pub(super) fn load(source: &mut Metadata<'_, '_>) -> Result<Self> {
         Ok(Self {
             portraits: source.optional(PATH)?,
             recipes: source.optional(TRACKS)?,
@@ -168,7 +163,7 @@ pub(crate) fn check_selected(
     for (key, doc) in library.catalogue::<Document>()?.iter() {
         let path = key.entry_path();
         if target == path || consumers.contains(&path) {
-            doc.prepare(&mut snapshot, &|| false)
+            doc.prepare(&mut snapshot)
                 .with_context(|| key.to_string())?;
         } else if !matches!(target, PATH | TRACKS) {
             continue;

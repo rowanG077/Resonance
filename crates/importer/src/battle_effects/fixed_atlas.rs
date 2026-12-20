@@ -1,5 +1,6 @@
 //! Fixed GC atlas cells used by equipment trails and wing sparkles, outside programs.
 use super::*;
+use resonance_content::Required;
 use resonance_content::battle_effect::EffectTexture;
 
 /// Layout coordinates are 512 square even for the HUD's double-density art.
@@ -15,14 +16,11 @@ impl Cell {
         bounds: [f32; 4],
     ) -> Option<Self> {
         let [x, y, right, bottom] = bounds;
-        let mut quad = [[[x, y], [right, y], [x, bottom], [right, bottom]]];
-        if let Some(table) = table {
-            table.remap(palette, &mut quad);
-        }
-        let [origin, _, _, end] = quad[0];
+        let mapped = table.map_or(bounds, |t| t.remap(palette, bounds));
+        let [u, v, u2, v2] = mapped;
         let aligned = bounds
             .iter()
-            .chain(quad[0].iter().flatten())
+            .chain(mapped.iter())
             .all(|n| n.is_finite() && n.fract() == 0.);
         (aligned
             && x >= 0.
@@ -31,11 +29,11 @@ impl Cell {
             && bottom <= 512.
             && right > x
             && bottom > y
-            && end[0] - origin[0] == right - x
-            && end[1] - origin[1] == bottom - y)
+            && u2 - u == right - x
+            && v2 - v == bottom - y)
             .then(|| Self {
                 bounds: bounds.map(|n| n as i32),
-                origin: origin.map(|n| n as i32),
+                origin: [u, v].map(|n| n as i32),
             })
     }
 
@@ -64,7 +62,8 @@ impl Cell {
                         1
                     };
                     let prior = &mut occupied[(py * width + px) as usize];
-                    ensure!(*prior != 2 || priority != 2 || *pixel == color, "{reason}");
+                    (*prior != 2 || priority != 2 || *pixel == color)
+                        .require_with(|| format!("{reason}"))?;
                     if *prior >= priority {
                         continue;
                     }
@@ -78,17 +77,16 @@ impl Cell {
 }
 
 pub(super) fn append(
-    source: &Source,
-    library: &Path,
+    job: Import<'_>,
     resource: &str,
     table: Option<&effect_atlas::Table>,
     owner: &str,
     texture: &mut EffectTexture,
 ) -> Result<()> {
-    let pixels = crate::ui_images::read(source, resource)?;
-    requirements!("resident fixed atlas is smaller than GC UV space" =>
-        pixels.width() >= 512, pixels.height() >= 512
-    );
+    let library = job.output;
+    let pixels = crate::ui_images::read(job.source, resource)?;
+    (pixels.width() >= 512 && pixels.height() >= 512)
+        .require("resident fixed atlas is smaller than GC UV space")?;
     let pages = &mut texture.palette_sets[0];
     let table = table.context("missing native weapon trail remaps")?;
     // Both blade shapes use selector 1 for an arte, then the active weapon's
@@ -150,14 +148,12 @@ fn trail_page(
             {
                 continue;
             }
-            let mut quad = [[[x1, y1], [x2, y1], [x1, y2], [x2, y2]]];
-            table.remap(selector, &mut quad);
-            let mapped = quad[0];
-            let shift = [mapped[0][0] - x1, mapped[0][1] - y1];
-            requirements!("weapon trail remap changes texel scale" =>
-                shift.iter().all(|n| n.is_finite() && n.fract() == 0.),
-                mapped[3][0] - x2 == shift[0], mapped[3][1] - y2 == shift[1]
-            );
+            let [u, v, right, bottom] = table.remap(selector, row.source);
+            let shift = [u - x1, v - y1];
+            (shift.iter().all(|n| n.is_finite() && n.fract() == 0.)
+                && right - x2 == shift[0]
+                && bottom - y2 == shift[1])
+                .require("weapon trail remap changes texel scale")?;
             native!(shift = shift.map(|value| value as i32) =>
                 offset.is_none_or(|previous| previous == shift), "weapon trail strips disagree");
             offset = Some(shift);
@@ -165,9 +161,8 @@ fn trail_page(
         let [dx, dy] = offset.context("missing blade trail cell")?;
         let w = pixels.width() as i32;
         let h = pixels.height() as i32;
-        requirements!("weapon trail cell exceeds packed atlas" =>
-            x + dx >= 0, y + dy >= 0, x + dx + width <= w, y + dy + height <= h
-        );
+        (x + dx >= 0 && y + dy >= 0 && x + dx + width <= w && y + dy + height <= h)
+            .require("weapon trail cell exceeds packed atlas")?;
         Cell {
             bounds: [x, y, x + width, y + height],
             origin: [x + dx, y + dy],
@@ -196,18 +191,9 @@ mod tests {
             ],
         );
         let image = trail_page(&pixels, &table, 1)?;
-        for (x, y) in [(470, 32), (500, 160)] {
-            assert_eq!(
-                image.get_pixel(x, y),
-                &highlight,
-                "missing highlighted cell ({x}, {y})"
-            );
+        for (x, y, expected) in [(470, 32, highlight), (500, 160, highlight), (50, 50, base)] {
+            assert_eq!(image.get_pixel(x, y), &expected, "palette cell ({x}, {y})");
         }
-        assert_eq!(
-            image.get_pixel(50, 50),
-            &base,
-            "unrelated atlas region changed"
-        );
         Ok(())
     }
 }

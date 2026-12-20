@@ -1,13 +1,13 @@
 //! One installed integration gate for the actual save, preview and load workers.
 use super::*;
-use crate::test_support::{Install, TestApp, observe, scenarios, write_layer};
+use crate::test_support::prelude::*;
+use crate::test_support::write_layer;
 use resonance_content::sound;
 use resonance_content::{
-    library::{Library, Mod},
+    library::Mod,
     resources::{Key, Resource},
 };
 use resonance_game::menu::Mode;
-use std::{path::Path, sync::Arc};
 
 fn publish<T: Resource>(root: &std::path::Path, name: &str, definition: &T) -> Result<Key<T>> {
     let key = Key::new(name)?;
@@ -29,7 +29,9 @@ fn first<T: Resource>(library: &Library) -> Result<&T> {
 
 fn load(app: &mut App) -> Result<new_game::Session> {
     super::start(app.world_mut(), Command::Load(0))?;
-    let Some(Pending::Load(task)) = app.world_mut().remove_resource::<Pending>() else {
+    let Some(new_game::Request::Preparing(new_game::Source::Menu, task)) =
+        app.world_mut().remove_resource::<new_game::Request>()
+    else {
         anyhow::bail!("load worker missing");
     };
     crate::test_support::await_preparation(&task)
@@ -44,16 +46,15 @@ fn refresh_metadata(app: &App, library: &Library) -> Result<()> {
     let resident = app.read_resource::<loading::Resident>();
     resident
         .files
-        .install(Arc::new(loading::records(library, default())?));
+        .install(Arc::new(resonance_content::prepared::Files::from_snapshot(
+            library.snapshot(),
+        )?));
     Ok(())
 }
 
 fn shifted<T: Resource>(before: &Library, after: &Library, key: &Key<T>) -> Result<()> {
-    ensure!(
-        before.catalogue::<T>()?.resolve(key)? != after.catalogue::<T>()?.resolve(key)?,
-        "fixture did not shift {key}"
-    );
-    Ok(())
+    (before.catalogue::<T>()?.resolve(key)? != after.catalogue::<T>()?.resolve(key)?)
+        .require_with(|| format!("fixture did not shift {key}"))
 }
 /// Wait for save and preview jobs without advancing the simulation clock.
 fn finish_menu(app: &mut App) {
@@ -109,14 +110,12 @@ fn check_audio(
         sample_rate: Some(24000),
         completion: None,
     };
-    ensure!(
-        session
-            .audio_assets()
-            .owners()
-            .iter()
-            .any(|(key, _)| key == effect_key.as_str()),
-        "expected the saved effect in the restored bank"
-    );
+    session
+        .audio_assets()
+        .owners()
+        .iter()
+        .any(|(key, _)| key == effect_key.as_str())
+        .require("expected the saved effect in the restored bank")?;
     for (command, expected_error) in [
         (effect(shifted_effect), None),
         (
@@ -133,10 +132,8 @@ fn check_audio(
         if let Some((key, role)) = expected_error {
             let error = result.expect_err("wrong playback role was accepted");
             let diagnostic = format!("{error:#}");
-            ensure!(
-                diagnostic.contains(key.as_str()) && diagnostic.contains(role),
-                "invalid audio role was not diagnosed: {diagnostic}"
-            );
+            (diagnostic.contains(key.as_str()) && diagnostic.contains(role))
+                .require_with(|| format!("invalid audio role was not diagnosed: {diagnostic}"))?;
         } else {
             result?;
         }
@@ -168,7 +165,7 @@ scenarios! {
     packed_keys_survive_catalogue_reallocation_in_preview_and_full_loading(i = Install::new()?) {
         {
             use resonance_content::{movie, music, overworld::document::cinematics};
-            use resonance_events::{SavedAssetCell, SavedProgress};
+            use resonance_events::{AssetCell, SavedProgress};
             use symphonia_script::{Width::*, authored::{AssetReference, ScriptValue}};
             let sounds = i.base.catalogue::<sound::Definition>()?;
             let effect = sounds.values().find(|s| s.is_effect()).context("effect")?;
@@ -185,8 +182,9 @@ scenarios! {
             let cinematic_key = publish(root, "world/cinematics/zz-save-worker", &cinematic)?;
             let open = || Library::open(&i.root, &[Mod {name: "save-worker".into(), root: root.into()}]);
             let before = open()?;
-            let files = Arc::new(loading::records(&before, default())?);
-            let mut checkpoint = crate::test_support::field_checkpoint(&files)?;
+            let files = Arc::new(resonance_content::prepared::Files::from_snapshot(before.snapshot())?);
+            let data = resonance_content::session::SessionData::load(&files)?;
+            let mut checkpoint = crate::test_support::field_checkpoint(&data)?;
 
             // A removed mod can leave history after the last copy of its item was used.
             let spent = resonance_content::items::Key::new("items/retired")?;
@@ -198,15 +196,15 @@ scenarios! {
             party.viewed_skits.insert(viewed.clone());
             party.monsters.insert(seen.clone(), default());
             let cells = [
-                (0x340, 1, "sound", effect_key.as_str()),
-                (0x341, 1, "sound", voice_key.as_str()),
-                (0x342, 2, "music", music_key.as_str()),
-                (0x344, 4, "movie", movie_key.as_str()),
-                (0x349, 1, "world_cinematic", cinematic_key.as_str()),
+                (0x340, S8, "sound", effect_key.as_str()),
+                (0x341, S8, "sound", voice_key.as_str()),
+                (0x342, S16, "music", music_key.as_str()),
+                (0x344, S32, "movie", movie_key.as_str()),
+                (0x349, S8, "world_cinematic", cinematic_key.as_str()),
             ];
             let progress = &mut checkpoint.progress;
-            progress.script_assets = cells.iter().map(|&(offset, width, family, key)| SavedAssetCell {
-                offset, width, asset: AssetReference { family: family.into(), key: key.into() },
+            progress.script_assets = cells.iter().map(|&(offset, width, family, key)| AssetCell {
+                offset, width, asset: AssetReference { family: family.into(), key: key.into() }.into(),
             }).collect();
             progress.script_state.insert("worker/film".into(), ScriptValue::Asset(progress.script_assets[3].asset.clone()));
             let mut session = new_game::Session::start(&before, Some(&checkpoint))?;
@@ -264,7 +262,6 @@ scenarios! {
         ];
         {
             for (offset, width, family, key) in cells {
-                let width = match width { 1 => S8, 2 => S16, _ => S32 };
                 let value = loaded.events.memory().read_value(offset, width)?;
                 let asset = value.asset_ref().context("field entry erased a packed resource")?;
                 observe!(asset.family => family, asset.key => key);
@@ -284,11 +281,22 @@ scenarios! {
         } => [progress.script_assets.len() => 4, !progress.script_state.contains_key("worker/film")];
         {
             let mut restored: SavedProgress = serde_json::from_slice(&serde_json::to_vec(&progress)?)?;
-            let returned = resonance_content::session::SessionData::load(&loading::records(&after, default())?)?;
+            let returned = resonance_content::session::SessionData::prepare(&after, &default())?;
             restored.recover(&returned)?;
         } => [
             restored.script_assets.len() => 5,
             restored.script_state["worker/film"].asset_ref().unwrap().key => movie_key.as_str(),
+        ];
+        {
+            // Fixture preparation must reactivate both forms of the movie key
+            // before selecting scene assets and settling the loaded field.
+            publish(root, "movies/zz-save-worker", movie)?;
+            let bytes = crate::saves::fixture::field(&open()?, loaded.field().checkpoint()?)?;
+            let fixture = resonance_formats::save::decode::<SceneCheckpoint>(&bytes)?;
+            let captured = fixture.state.progress();
+        } => [
+            captured.script_assets => restored.script_assets,
+            captured.script_state => restored.script_state,
         ];
         {
             // A real zero write to an unavailable movie must defeat later restoration.
@@ -296,5 +304,45 @@ scenarios! {
             let mut cleared = loaded.field().checkpoint()?.progress;
             cleared.recover(&returned)?;
         } => [cleared.script_assets.len() => 4, cleared.script_state.contains_key("worker/film")];
+    }
+
+    #[ignore = "requires RESONANCE_TEST_ASSETS; load a clear slot through the browser"]
+    clear_slot_uses_current_grade_shop_when_the_old_setup_field_disappears(i = Install::new()?) {
+        {
+            use resonance_events::{SavedProgress, party::Party};
+            use resonance_game::field::{FieldInput, tap};
+            let data = resonance_content::session::SessionData::prepare(&i.base, &default())?;
+            let mut progress = SavedProgress::new(Party::new(&data, default())?);
+            progress.party.new_game_plus.cleared = true;
+            progress.party.game_clears = 1;
+            progress.party.grade_hundredths = 100_000;
+            progress.write_global(&data, 0x10, 1)?;
+            let clear = FieldCheckpoint {
+                field: Key::new("fields/retired-setup")?,
+                new_game_plus: true, position: [0.; 3], heading: 0., camera: None,
+                progress, played_ticks: 9000, allow_incomplete_scripts: false,
+            };
+            let store = Store::new(i.work.path());
+            store.write_new(&slot_id(0)?, &crate::test_support::encode_field_save("Clear", "Game cleared", clear)?)?;
+            let mut app = app(&i.root, store);
+            refresh_metadata(&app, &i.base)?;
+            app.insert_resource(title::TitleMenu::load(&default()));
+            super::current(app.world_mut()).unwrap().prime_page()?;
+            let menu = list(&mut app)?;
+        } => [matches!(menu.save_slot(0).unwrap(), Slot::Saved { .. })];
+        {
+            let mut session = load(&mut app)?;
+        } => [session.field_key() => Some(&data.initial.new_game_plus_field)];
+        {
+            let field = session.field_mut();
+            let accept = FieldInput {
+                skip_dialogue: true,
+                ..tap(resonance_events::input::Button::Accept)
+            };
+            for _ in 0..600 {
+                if field.menu.is_some() { break; }
+                field.step(accept)?;
+            }
+        } => [field.menu.as_ref().map(Menu::page) => Some(Page::GradeShop)];
     }
 }

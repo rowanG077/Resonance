@@ -2,8 +2,8 @@
 //! Meshes, textures and shaders share the battle renderer's asset handles.
 //! Each appearance owns its pose and mutable material leases.
 use super::*;
-use crate::{battle::appearance, loading::Resident, model_preview::material::Transition};
-use resonance_content::model_preview::document::TOON_RAMP;
+use crate::{loading::Resident, model_preview::material::Transition};
+use resonance_game::battle::appearance;
 use resonance_game::{
     battle::encounter::preview::{ARTE_HEIGHT, Player, Prepared},
     menu::script::Pose,
@@ -16,13 +16,13 @@ pub(crate) struct Renderer<'w, 's> {
     pub(crate) server: Res<'w, AssetServer>,
     pub(crate) resident: Option<Res<'w, Resident>>,
     pub(crate) commands: Commands<'w, 's>,
-    pub(crate) globals: Query<'w, 's, &'static mut GlobalTransform>,
+    pub(crate) batches: Query<'w, 's, &'static mut Batch>,
     sampled: ResMut<'w, crate::scene::SampledImages>,
 }
 
 pub(crate) struct Actor {
     pub(crate) audio: crate::battle_audio::Preview,
-    models: BTreeMap<resonance_battle::ResourceId, Model>,
+    models: Models,
     wings: Option<accessories::State>,
     effects: Option<effects::Effects>,
     appearance: appearance::Appearance,
@@ -41,18 +41,23 @@ pub(crate) struct Actor {
 // Average a cycle so turning the entire actor never cancels idle head motion.
 fn front_yaw(player: &Player) -> Result<f32> {
     let (skeleton, idle) = player.idle_motion();
-    let Some(head) = skeleton.bone("head").map(usize::from) else {
+    let Some(head) = skeleton.bone("head") else {
         return Ok(0.);
     };
-    let rest = Mat4::from_cols_array_2d(&skeleton.bind_pose()?.global[head]);
+    let rest = Mat4::from_cols_array_2d(&skeleton.sample_adjusted_matrix(
+        &[],
+        head,
+        false,
+        &|_, _, bone| bone,
+    )?);
     if rest.determinant().abs() < f32::EPSILON {
         return Ok(0.);
     }
     let local = rest.inverse().transform_vector3(Vec3::NEG_Y);
     let mut direction = Vec2::ZERO;
     for i in 0..8 {
-        let frame = skeleton.sample(idle, idle.duration_frames * (i as f32 / 8.))?;
-        let head_pose = Mat4::from_cols_array_2d(&frame.global[head]);
+        let frame = idle.duration_frames * (i as f32 / 8.);
+        let head_pose = Mat4::from_cols_array_2d(&skeleton.sample_matrix(idle, frame, head)?);
         direction += head_pose
             .transform_vector3(local)
             .truncate()
@@ -109,37 +114,21 @@ impl Actor {
             .resident
             .as_deref()
             .context("missing party asset reader")?;
-        // Tickets on the loaders outlive a rapid close or equipment change.
-        // Never replace the files of the suspended field or world.
-        let loads = resident.scope(prepared.files);
-        let (models, particles) = Model::load(
-            prepared.models,
-            &renderer.server,
-            &resident.diagnostics,
-            Some(&loads),
-        )?;
+        let loader = Loader::new(resident, &renderer.server, prepared.files);
+        let (models, particles) = Models::load(prepared.models, &loader, &resident.diagnostics)?;
         let effects = if prepared.effects.is_empty() && prepared.wings.is_none() {
             None
         } else {
-            let startup = resident.common.get();
-            let common = startup.as_ref().and_then(|s| s.battle.as_deref());
-            let mut effects = effects::Effects::load_with(
+            let mut effects = effects::Effects::load(
                 prepared.effects,
                 prepared.wings.as_ref(),
+                &loader,
                 resident.diagnostics.clone(),
-                |page| {
-                    Ok(effects::load_sprite(
-                        &renderer.server,
-                        common,
-                        page,
-                        Some(&loads),
-                    ))
-                },
             )?;
             effects.models = particles;
             Some(effects)
         };
-        let toon = crate::model_asset::linear_image(&renderer.server, TOON_RAMP, Some(&loads));
+        let toon = loader.toon();
         Ok(Self {
             audio,
             models,
@@ -159,23 +148,21 @@ impl Actor {
         })
     }
 
-    fn parts(&self) -> impl Iterator<Item = &Part> {
-        self.models
-            .values()
-            .flat_map(|m| &m.instances)
-            .flat_map(|i| &i.parts)
-    }
-
     fn prepare(&mut self, renderer: &mut Renderer) -> Result<bool> {
         let images = std::iter::once(&self.toon)
-            .chain(self.parts().flat_map(|p| p.source.files.images()))
+            .chain(
+                self.models
+                    .pending
+                    .iter()
+                    .flat_map(|(_, source)| source.images()),
+            )
             .chain(self.effects.iter().flat_map(effects::Effects::images));
         for image in images {
             if !crate::field_view::image_ready(&renderer.server, &renderer.assets.images, image)? {
                 return Ok(false);
             }
         }
-        Preparation {
+        let ready = Preparation {
             commands: &mut renderer.commands,
             server: &renderer.server,
             assets: &mut renderer.assets,
@@ -184,12 +171,14 @@ impl Actor {
             layer: self.layer,
             battle: None,
         }
-        .prepare(std::iter::empty(), &mut self.models)?;
+        .prepare(&mut self.models)?;
         // Newly queued instances start hidden. Wait for deferred spawns
         // before publishing any pose, including weapon attachments.
-        let mut ready = self
-            .parts()
-            .all(|part| part.root.is_some_and(|e| renderer.globals.contains(e)));
+        let mut ready = ready
+            && self
+                .models
+                .parts()
+                .all(|part| renderer.batches.contains(part.root));
         if ready && let Some(effects) = &mut self.effects {
             ready = effects.prepare(
                 &renderer.server,
@@ -239,6 +228,9 @@ impl Actor {
                     self.stage = stage_color::State::new([64, 64, 64, 255]);
                     self.appearance = default();
                 }
+                if let Some(wings) = &mut self.wings {
+                    wings.advance(frame)?;
+                }
                 self.audio.dispatch(frame, transform, size)?;
                 self.stage.advance(frame.clock, &frame.cues);
                 let paused = frame.clock.feedback_paused();
@@ -256,13 +248,19 @@ impl Actor {
         self.order.ranks.fill(order * 2);
         let performer = bodies.first().context("missing menu performer")?;
         let layers = match (&mut self.wings, self.player.battle_frame()) {
-            (Some(wings), Some(frame)) => wings.sample_menu(frame)?,
-            (Some(wings), None) => wings.sample_idle(performer, tick)?,
+            (Some(wings), Some(frame)) => wings.sample(frame)?,
+            (Some(wings), None) => {
+                let mut history = None;
+                wings.sample_idle(performer, tick, |birth| {
+                    let player = history.get_or_insert_with(|| self.player.clone());
+                    Ok(player.sample_idle(matches!(pose, Pose::WeakIdle), birth)?.0)
+                })?
+            }
             _ => Vec::new(),
         };
         let accessories = self.wings.iter().flat_map(|wings| {
             layers.iter().map(move |wing| {
-                let key = Key::Accessory(wings.source.owner, wing.pass, false);
+                let key = wings.attached_key(wing.pass);
                 (wings.source.resource, key, wing)
             })
         });
@@ -289,7 +287,7 @@ impl Actor {
         }
         let light = (transform.w_axis.truncate() + Vec3::new(-500., 800., 1000.)).to_array();
         let mut draw = ModelDraw {
-            models: &mut self.models,
+            models: &mut self.models.fixed,
             diagnostics: &self.diagnostics,
             light,
             order: &self.order,
@@ -308,7 +306,7 @@ impl Actor {
                     .any(|body| body.actor == actor && body.visible)
             },
             &mut renderer.commands,
-            &mut renderer.globals,
+            &mut renderer.batches,
             &mut renderer.assets.surfaces,
         )?;
         if let Some(effects) = &mut self.effects {
@@ -318,15 +316,16 @@ impl Actor {
             };
             effects.apply(
                 effects::View::Menu(&bodies, placement),
-                &self.models,
+                &self.models.fixed,
                 &particles,
                 self.wings
                     .as_ref()
-                    .map(accessories::State::sparkles)
+                    .map(|wings| wings.sparkles(&layers))
                     .unwrap_or_default(),
                 light,
                 &self.order,
                 &mut renderer.commands,
+                &mut renderer.batches,
                 &mut renderer.assets.surfaces,
             )?;
         }
@@ -339,7 +338,7 @@ impl Actor {
 
     pub(crate) fn hide(&mut self, renderer: &mut Renderer) {
         self.audio.stop();
-        for part in self.parts() {
+        for part in self.models.parts() {
             part.visible(&mut renderer.commands, false);
         }
         if let Some(effects) = &self.effects {
@@ -348,14 +347,8 @@ impl Actor {
     }
 
     pub(crate) fn release(self, renderer: &mut Renderer) {
-        for part in self.parts() {
-            for lease in &part.resident_materials {
-                lease.reset(&mut renderer.assets.surfaces);
-            }
-            if let Some(root) = part.root {
-                renderer.commands.entity(root).try_despawn();
-            }
-        }
+        self.models
+            .release(&mut renderer.commands, &mut renderer.assets.surfaces);
         if let Some(effects) = self.effects {
             effects.despawn(&mut renderer.commands);
         }
@@ -366,11 +359,10 @@ impl Actor {
 mod tests {
     use super::*;
     use crate::battle::fixtures::actor_id;
-    use crate::test_support::TestApp;
+    use crate::test_support::prelude::*;
     use bevy::ecs::system::RunSystemOnce;
     use resonance_battle::{ResourceId, WeaponSlot};
     use resonance_content::animation::pose::Palette;
-    use resonance_content::observe;
 
     #[test]
     fn training_shot_stays_still_in_reach_and_tracks_long_dashes_and_jumps() {
@@ -398,37 +390,26 @@ mod tests {
         let mut world = World::new();
         let mut surfaces = Assets::<TitleSurface>::default();
         let mut part = super::super::tests::test_part(serde_json::json!([{"draw_order":0}]))?;
-        let root = world.spawn_node(GlobalTransform::IDENTITY);
-        part.root = Some(root);
-        part.materials.push(surfaces.add(TitleSurface::default()));
-        let [blade, hidden, suppressed] = std::array::from_fn(|_| {
-            world.spawn_node((GlobalTransform::IDENTITY, Visibility::Inherited))
-        });
-        for (entity, bone) in [(blade, 0), (hidden, 1), (suppressed, 0)] {
-            part.nodes.push((
-                entity,
-                Joint {
-                    bone: Some(bone),
-                    suffix: Mat4::IDENTITY,
-                },
-            ));
-            part.draws.push(MeshDraw::bind(
-                world.commands().entity(entity),
-                0,
-                Some(bone as u16),
-                entity == suppressed,
-            ));
+        let slots = vec![Slot::new(surfaces.add(TitleSurface::default()))];
+        // Suppress a parent's own mesh without hiding the carried blade beneath it.
+        let mut data = Data::fixture([0, 0, 0]);
+        for (bone, node) in data.nodes.iter_mut().enumerate() {
+            node.bone = Some(bone);
         }
-        world.flush();
+        data.nodes[0].parent = Some(2);
+        let root = world.spawn_node((Visibility::Hidden, Batch::sampled(Arc::new(data), slots)));
+        part.root = root;
         let model = Model {
-            bone_count: 2,
+            bone_count: 3,
             effect_groups: default(),
-            shadow_bounds: shadows::Bounds::prepare(&Skeleton { bones: vec![] }),
+            shadow_bounds: shadows::Bounds::prepare(&Skeleton {
+                bones: Default::default(),
+            }),
             target_anchor: None,
             lit: false,
             texture_channels: vec![],
             weapon_style: None,
-            suppressed_nodes: default(),
+            suppressed_nodes: [2].into(),
             instances: vec![Instance {
                 key: None,
                 parts: vec![part],
@@ -437,7 +418,7 @@ mod tests {
         let mut models = BTreeMap::from([(ResourceId(0), model)]);
         let visible = world
             .run_system_once(
-                move |mut commands: Commands, mut globals: Query<&mut GlobalTransform>| {
+                move |mut commands: Commands, mut batches: Query<&mut Batch>| {
                     let mut visible = Vec::new();
                     let mut draw = ModelDraw {
                         models: &mut models,
@@ -459,6 +440,7 @@ mod tests {
                             Palette::independent(vec![
                                 Mat4::from_translation(Vec3::X * 3.).to_cols_array_2d(),
                                 Mat4::IDENTITY.to_cols_array_2d(),
+                                Mat4::IDENTITY.to_cols_array_2d(),
                             ])
                             .with_hidden(vec![1]),
                         ),
@@ -475,7 +457,7 @@ mod tests {
                             None,
                             |_| true,
                             &mut commands,
-                            &mut globals,
+                            &mut batches,
                             &mut surfaces,
                         )
                         .unwrap();
@@ -485,13 +467,13 @@ mod tests {
                 },
             )
             .unwrap();
+        let batch = world.component::<Batch>(root);
         observe!("carried weapon after retirement";
-            visible => [blade];
+            visible => [root];
             world.component::<Visibility>(root) => &Visibility::Hidden;
-            world.global_pose(blade).translation() => Vec3::new(56., 8., 0.);
-            world.component::<DrawOrder>(blade).0 => Layer::Actor(3, ActorLayer::FrontWeapon(1, false));
-            world.component::<Visibility>(hidden) => &Visibility::Hidden;
-            world.component::<RenderLayers>(suppressed) => &RenderLayers::none();
+            batch.transforms[0].translation() => Vec3::new(56., 8., 0.);
+            batch.slots[0].order.0 => Layer::Actor(3, ActorLayer::FrontWeapon(1,false));
+            batch.visible => [true,false,false];
         );
         Ok(())
     }

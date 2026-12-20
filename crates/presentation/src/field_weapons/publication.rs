@@ -6,7 +6,8 @@ pub(crate) fn publish(
     cache: Res<EquipmentCache>,
     actors: Query<(Entity, &ActorPart)>,
     mut roots: Query<(&mut Instance, &mut Visibility)>,
-    mut visibility: Query<&mut Visibility, Without<Instance>>,
+    visibility: Query<&Visibility, Without<Instance>>,
+    mut batches: Query<&mut Batch>,
 ) {
     let world = &state.events.world;
     let layers: Vec<_> = roots.iter().map(|(root, _)| root).collect();
@@ -41,22 +42,18 @@ pub(crate) fn publish(
         let visible = visibility
             .get(owner)
             .is_ok_and(|v| *v != Visibility::Hidden)
-            && part.geometry.iter().any(|draw| {
-                visibility
-                    .get(draw.entity)
-                    .is_ok_and(|v| *v != Visibility::Hidden)
-            });
+            && batches
+                .get(owner)
+                .is_ok_and(|batch| batch.visible.contains(&true));
         selected.insert(owner, (next, visible));
         // A pending item has no generic fallback. An already drawn slot keeps
         // its previous model; a new draw holds at its birth tick until ready.
-        for (_, source) in actors
-            .iter()
-            .filter(|(_, source)| source.actor == part.actor && source.pass == part.pass)
-        {
-            for draw in &source.geometry {
-                if let Ok(mut visible) = visibility.get_mut(draw.entity) {
-                    *visible = Visibility::Hidden;
-                }
+        for (root, source) in &actors {
+            if source.actor == part.actor
+                && source.pass == part.pass
+                && let Ok(mut batch) = batches.get_mut(root)
+            {
+                batch.visible.fill(false);
             }
         }
     }

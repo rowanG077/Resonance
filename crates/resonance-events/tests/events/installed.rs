@@ -7,10 +7,11 @@ pub fn asset_root(default: &str) -> std::path::PathBuf {
 }
 
 pub fn files(root: &std::path::Path) -> Files {
-    let mut snapshot = Library::open(root, &[]).unwrap().snapshot();
-    let diagnostics = Diagnostics::new(true);
-    preparation::gameplay(&mut snapshot, &diagnostics, &|| false).unwrap();
-    Files::from_snapshot(snapshot, || false, diagnostics).unwrap()
+    let mut snapshot = Library::open(root, &[])
+        .unwrap()
+        .prepare(Diagnostics::new(true), &|| false);
+    preparation::gameplay(&mut snapshot).unwrap();
+    Files::from_snapshot(snapshot).unwrap()
 }
 
 pub fn session(root: &std::path::Path) -> resonance_content::session::SessionData {

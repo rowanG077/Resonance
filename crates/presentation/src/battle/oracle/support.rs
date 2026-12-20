@@ -1,10 +1,12 @@
 //! Observable support benefits. Timed magnitudes and damage mitigation need separate evidence.
+use super::Event;
 use anyhow::Result;
+use resonance_battle::Ex;
 use resonance_battle::{
     Actor, Element, GuardKind,
     conditions::{Condition, ConditionSet, MAGICAL_AILMENTS, PHYSICAL_AILMENTS},
 };
-use resonance_content::requirements;
+use resonance_content::Required;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 
@@ -55,28 +57,26 @@ impl State {
     }
 
     pub fn validate_initial(self, actor: &Actor) -> Result<()> {
-        requirements! {
-            "support initial state differs from the prepared actor" => self == Self::observe(actor);
-            "initial enchantment or special guard needs its observed lifetime/input state" =>
-                self.enchantment.is_none(), !self.special_guard;
-        }
-        Ok(())
+        (self == Self::observe(actor))
+            .require("support initial state differs from the prepared actor")?;
+        (self.enchantment.is_none() && !self.special_guard)
+            .require("initial enchantment or special guard needs its observed lifetime/input state")
     }
 
     pub fn changes(self, before: Self) -> Vec<Value> {
         let mut events = Vec::new();
         if self.conditions != before.conditions {
-            events.push(json!({"kind":"condition_changed",
+            events.push(json!({"kind":Event::ConditionChanged,
                 "before":json!(before)["conditions"],"after":json!(self)["conditions"]}));
         }
         if self.tp > before.tp {
-            events.push(json!({"kind":"tp_recovered","amount":self.tp-before.tp}));
+            events.push(json!({"kind":Event::TpRecovered,"amount":self.tp-before.tp}));
         }
         if self.enchantment != before.enchantment {
-            events.push(json!({"kind":"enchantment_changed","before":before.enchantment,"after":self.enchantment}));
+            events.push(json!({"kind":Event::EnchantmentChanged,"before":before.enchantment,"after":self.enchantment}));
         }
         if self.special_guard && !before.special_guard {
-            events.push(json!({"kind":"special_guard_started"}));
+            events.push(json!({"kind":Event::SpecialGuardStarted}));
         }
         events
     }
@@ -92,16 +92,25 @@ pub(super) fn attributable(actor: &Actor) -> bool {
             .all(|effect| effect.remaining.is_none())
         && regeneration.hp_percent == 0
         && regeneration.tp_percent == 0
-        && actor.equipment.recovery.common == Default::default()
+        && ![
+            Ex::LowHpRecovery,
+            Ex::LastHitRecovery,
+            Ex::SelfCure,
+            Ex::IdleHpTp,
+            Ex::IdleHp,
+            Ex::IdleTp,
+        ]
+        .into_iter()
+        .any(|effect| actor.has_ex(effect))
 }
 
 pub(super) fn beneficial(event: &Value) -> Result<bool> {
-    Ok(match event["kind"].as_str() {
-        Some("time_stop_started") => event["ticks"].as_u64().is_some_and(|ticks| ticks > 0),
-        Some("recovered" | "tp_recovered") => {
+    Ok(match Event::from_row(event) {
+        Some(Event::TimeStopStarted) => event["ticks"].as_u64().is_some_and(|ticks| ticks > 0),
+        Some(Event::Recovered | Event::TpRecovered) => {
             event["amount"].as_u64().is_some_and(|amount| amount > 0)
         }
-        Some("condition_changed") => {
+        Some(Event::ConditionChanged) => {
             let before: ConditionSet = serde_json::from_value(event["before"].clone())?;
             let after: ConditionSet = serde_json::from_value(event["after"].clone())?;
             let buffs = ConditionSet::of(&[
@@ -121,12 +130,12 @@ pub(super) fn beneficial(event: &Value) -> Result<bool> {
                 .intersects(PHYSICAL_AILMENTS.union(MAGICAL_AILMENTS))
                 || after.without(before).intersects(buffs)
         }
-        Some("enchantment_changed") => {
+        Some(Event::EnchantmentChanged) => {
             let before: Option<Element> = serde_json::from_value(event["before"].clone())?;
             let after: Option<Element> = serde_json::from_value(event["after"].clone())?;
             after.is_some() && before != after
         }
-        Some("special_guard_started" | "revived") => true,
+        Some(Event::SpecialGuardStarted | Event::Revived) => true,
         _ => false,
     })
 }

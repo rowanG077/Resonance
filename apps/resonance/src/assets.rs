@@ -152,7 +152,7 @@ fn save(path: &Path, base: &Path, asset: &Asset) -> Result<()> {
 fn check_mods(args: &Args, requested: Option<&str>) -> Result<()> {
     let mut reported = false;
     let mut report = |library: &Library| -> Result<()> {
-        resonance_game::menu::script::check(library)?;
+        resonance_game::check_library(library)?;
         if !reported {
             for (index, (root, package)) in args.mods.iter().zip(library.manifests()).enumerate() {
                 eprintln!(

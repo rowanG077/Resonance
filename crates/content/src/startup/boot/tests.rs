@@ -49,9 +49,8 @@ fn startup_capture_follows_mod_order_and_can_remove_all_logos() -> Result<()> {
         "first.ktx2" => bytes(b"first");
         "second.ktx2" => bytes(b"second");
     }
-    let capture = |snapshot: &mut Snapshot| -> Result<_> {
-        Ok(startup::capture(snapshot, true, &|| false)?.1.unwrap())
-    };
+    let capture =
+        |snapshot: &mut Snapshot| -> Result<_> { Ok(startup::capture(snapshot, true)?.1.unwrap()) };
     let library = f.open(&[])?;
     let mut retained = library.snapshot();
     assert_eq!(capture(&mut retained)?.duration()?, 428);
@@ -71,12 +70,12 @@ fn startup_capture_follows_mod_order_and_can_remove_all_logos() -> Result<()> {
     assert_eq!(changed.0[0].background, [255; 3]);
     fs::remove_file(f.path("base/first.ktx2"))?;
     retained.verify("first.ktx2", 1024, "first")?;
-    assert!(startup::capture(&mut library.snapshot(), true, &|| false).is_err());
+    assert!(startup::capture(&mut library.snapshot(), true).is_err());
     f.publish("logos", startup::BOOT, json!([]));
     assert_eq!(capture(&mut modified.snapshot())?.duration()?, 24);
     assert_eq!(capture(&mut f.snapshot(&["logos"])?)?.duration()?, 0);
     fs::remove_file(f.path("base").join(startup::BOOT))?;
-    let (_, skipped) = startup::capture(&mut library.snapshot(), false, &|| false)?;
+    let (_, skipped) = startup::capture(&mut library.snapshot(), false)?;
     assert!(skipped.is_none());
     Ok(())
 }

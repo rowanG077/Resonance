@@ -421,7 +421,7 @@ mod tests {
         let mut atlas = default_atlas().clone();
         let mut map = Keymap::default();
         // Deterministic keyboard prompts, independent of the active device.
-        for row in &mut map.bindings {
+        for row in map.bindings_mut() {
             row.retain(PhysicalInput::keyboard);
         }
         let draw = |atlas: &Atlas, map: &Keymap, id, pressed| {
@@ -629,7 +629,7 @@ mod loading_tests {
 mod device_tests {
     use super::*;
     use crate::input::fixture::{Change, Devices};
-    use crate::test_support::TestApp;
+    use crate::test_support::prelude::*;
     use Change::{Button, Press, Tilt};
     use GamepadAxis::LeftStickX;
     use GamepadButton::{East, South};
@@ -637,7 +637,6 @@ mod device_tests {
     use PromptDevice::{Controller, Keyboard};
     use StandardAction::Confirm;
     use resonance_content::input::fixture::{chord, key, pad};
-    use resonance_content::observe;
 
     #[derive(Default)]
     struct Trace {
@@ -662,7 +661,7 @@ mod device_tests {
                 .configured
                 .as_ref()
                 .map(std::slice::from_ref)
-                .unwrap_or(&self.map.bindings);
+                .unwrap_or(self.map.bindings.as_slice());
             self.tracker.sample(
                 &self.state.keys,
                 pads,
@@ -884,17 +883,14 @@ mod device_tests {
             let mut app = App::new();
             app.init_resource::<ButtonInput<KeyCode>>()
                 .init_resource::<DeviceTracker>()
-                .init_resource::<crate::field_view::Controls>()
+                .init_resource::<crate::input::Controls>()
                 .init_resource::<crate::config::Preferences>()
                 .insert_resource(crate::saves::title::TitleMenu(menu))
-                .add_systems(
-                    Update,
-                    (track_device, crate::field_view::gather_controls).chain(),
-                );
+                .add_systems(Update, (track_device, crate::input::gather).chain());
             app.edit_resource::<ButtonInput<KeyCode>>().press(code);
             app.update();
             let device = app.read_resource::<DeviceTracker>().device;
-            let input = app.edit_resource::<crate::field_view::Controls>().consume();
+            let input = app.edit_resource::<crate::input::Controls>().consume();
             observe!(format_args!("focus {focus}, key {code:?}");
                 device==Keyboard => accepted;
                 input.pressed(resonance_events::input::Button::Accept) => accepted;
@@ -911,10 +907,10 @@ mod device_tests {
         map.assign(Confirm, button.clone());
         assert_eq!(action_input(&map, Confirm, Keyboard), Some(&key));
         assert_eq!(action_input(&map, Confirm, Controller), Some(&button));
-        map.bindings[Confirm as usize].retain(PhysicalInput::keyboard);
+        map.bindings_mut()[Confirm as usize].retain(PhysicalInput::keyboard);
         assert_eq!(action_input(&map, Confirm, Controller), Some(&key));
         let south = pad("South");
-        map.bindings[Confirm as usize] = vec![south.clone()];
+        map.bindings_mut()[Confirm as usize] = vec![south.clone()];
         assert_eq!(action_input(&map, Confirm, Keyboard), Some(&south));
     }
 }

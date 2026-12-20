@@ -1,6 +1,6 @@
 //! Current typed observations. Canonical metadata copies belong to external evidence.
-use anyhow::{Context, Result, ensure};
-use resonance_content::requirements;
+use anyhow::{Context, Result};
+use resonance_content::Required;
 use resonance_content::{
     self as content,
     battle_action::EnemyEvent,
@@ -63,11 +63,8 @@ fn catalogue<T: Resource>(snapshot: &mut Snapshot) -> Result<Value> {
 pub(super) fn inputs(root: &Path) -> Result<BTreeMap<String, Value>> {
     fn walk(path: &Path, result: &mut BTreeMap<String, Value>) -> Result<()> {
         let kind = fs::symlink_metadata(path)?.file_type();
-        ensure!(
-            !kind.is_symlink(),
-            "symbolic links are unsupported: {}",
-            path.display()
-        );
+        (!kind.is_symlink())
+            .require_with(|| format!("symbolic links are unsupported: {}", path.display()))?;
         if kind.is_dir() {
             for entry in fs::read_dir(path)? {
                 walk(&entry?.path(), result)?;
@@ -76,7 +73,7 @@ pub(super) fn inputs(root: &Path) -> Result<BTreeMap<String, Value>> {
             .extension()
             .is_some_and(|extension| extension == "jsonc" || extension == "sym")
         {
-            ensure!(kind.is_file(), "nonregular metadata input");
+            kind.is_file().require("nonregular metadata input")?;
             result.insert(
                 path.to_string_lossy().into(),
                 json!({"path":path,"sha256":super::pair::file_hash(path)?}),
@@ -91,12 +88,10 @@ pub(super) fn inputs(root: &Path) -> Result<BTreeMap<String, Value>> {
 pub fn observe(root: &Path, read: impl FnOnce(&mut Snapshot) -> Result<Value>) -> Result<()> {
     let before = inputs(root)?;
     let library = Library::open(root, &[])?;
-    let mut snapshot = library.snapshot();
+    let mut snapshot = library.prepare(Diagnostics::new(true), &|| false);
     let mut value = read(&mut snapshot)?;
-    requirements!("metadata source generation changed during observation" =>
-        inputs(root)? == before
-    );
-    let files = Files::from_snapshot(snapshot, || false, Diagnostics::new(true))?;
+    (inputs(root)? == before).require("metadata source generation changed during observation")?;
+    let files = Files::from_snapshot(snapshot)?;
     let media = files.bindings().collect::<BTreeMap<_, _>>();
     let mut pins = BTreeMap::new();
     let mut documents = BTreeMap::<_, Value>::new();
@@ -105,7 +100,7 @@ pub fn observe(root: &Path, read: impl FnOnce(&mut Snapshot) -> Result<Value>) -
         // need one byte pin and an independent selector pin per public name.
         let path = media
             .get(name)
-            .map_or(name.as_str(), |binding| binding.source.as_str());
+            .map_or(name, |binding| binding.source.as_str());
         if pins.contains_key(path) {
             continue;
         }
@@ -133,7 +128,8 @@ pub fn document(snapshot: &mut Snapshot, path: &str) -> Result<Value> {
     if path.contains('#') {
         return Ok(json!({"value":snapshot.resolve(path)?}));
     }
-    ensure!(path.ends_with(".jsonc"), "metadata entry must be JSONC");
+    path.ends_with(".jsonc")
+        .require("metadata entry must be JSONC")?;
     content::library::validate_path(path)?;
     if !snapshot.library().contains_key(path) {
         return Ok(json!({"value":null}));
@@ -152,10 +148,12 @@ pub fn enemy(snapshot: &mut Snapshot, original: u8) -> Result<Value> {
         .document::<NativeBindings<enemy::Entry>>(enemy::MAPPINGS)?
         .target(u32::from(original))?
         .clone();
-    let captured = enemy::capture(snapshot, &key, &Diagnostics::new(true), &|| false)?;
+    let captured = enemy::capture(snapshot, &key, &mut Default::default())?;
     // Poses use named clips in documents and numeric slots in native observations.
-    let motion_slots = captured
-        .actions
+    let actions = snapshot
+        .catalogue::<content::action::Definition>()?
+        .select(captured.actions.into_keys())?;
+    let motion_slots = actions
         .values()
         .filter_map(content::action::Definition::enemy)
         .flat_map(|track| track.events())
@@ -170,7 +168,7 @@ pub fn enemy(snapshot: &mut Snapshot, original: u8) -> Result<Value> {
         "entry": key.entry_path(),
         "rules": normalized(&captured.definition)?,
         "actions": normalized_as::<BTreeMap<content::action::Key, content::action::Definition>>(
-            captured.actions.iter().collect::<BTreeMap<_, _>>()
+            actions.iter().collect::<BTreeMap<_, _>>()
         )?,
         "motion_slots": motion_slots,
         "body": captured.artwork,
@@ -179,10 +177,10 @@ pub fn enemy(snapshot: &mut Snapshot, original: u8) -> Result<Value> {
 pub fn rules(snapshot: &mut Snapshot, domain: Domain) -> Result<Value> {
     Ok(match domain {
         Domain::Techniques => {
-            snapshot.capture_catalogue::<content::arte::document::Entry>(&|| false)?;
-            snapshot.capture_catalogue::<content::characters::Entry>(&|| false)?;
-            snapshot.capture_catalogue::<content::characters::Learning>(&|| false)?;
-            let catalogue = content::arte::Catalogue::from_library(snapshot.library())?;
+            snapshot.capture_catalogue::<content::arte::document::Entry>()?;
+            snapshot.capture_catalogue::<content::characters::Entry>()?;
+            snapshot.capture_catalogue::<content::characters::Learning>()?;
+            let catalogue = snapshot.library().artes()?;
             let mut definitions = BTreeMap::new();
             for (key, entry) in catalogue.entries().iter() {
                 let mut rules = normalized(&entry.rules)?;
@@ -194,8 +192,7 @@ pub fn rules(snapshot: &mut Snapshot, domain: Domain) -> Result<Value> {
                 "artes":bindings::<content::arte::document::Entry>(snapshot,"bindings/artes.jsonc")?})
         }
         Domain::Formations => {
-            let formations =
-                snapshot.capture_catalogue::<content::battle_rules::Formation>(&|| false)?;
+            let formations = snapshot.capture_catalogue::<content::battle_rules::Formation>()?;
             let mut records = BTreeMap::new();
             for (key, formation) in formations.iter() {
                 let slots = formation.slots()?;
@@ -218,8 +215,7 @@ pub fn rules(snapshot: &mut Snapshot, domain: Domain) -> Result<Value> {
                     json!({"settings":formation.settings(),"resources":resources,"actors":actors}),
                 );
             }
-            let pools =
-                snapshot.capture_catalogue::<content::battle_rules::FormationPool>(&|| false)?;
+            let pools = snapshot.capture_catalogue::<content::battle_rules::FormationPool>()?;
             json!({"records":records,"pools":pools.iter().collect::<BTreeMap<_, _>>(),
                 "formations":bindings::<content::battle_rules::Formation>(snapshot,"bindings/formations.jsonc")?,
                 "enemies":bindings::<enemy::Entry>(snapshot,enemy::MAPPINGS)?})
@@ -286,20 +282,19 @@ fn entry_key<T: Resource>(path: &str) -> Result<content::resources::Key<T>> {
     )
 }
 fn bank_value(bank: content::battle_effect::SourceBank) -> Result<Value> {
-    Ok(json!({"programs":bank.programs,"actors":normalized(&bank.actors)?,"art":bank.art}))
+    Ok(
+        json!({"programs":bank.observed_programs()?,"actors":normalized(&bank.actors)?,"art":bank.art}),
+    )
 }
 pub fn entry(snapshot: &mut Snapshot, kind: EntryKind, path: &str) -> Result<Value> {
-    let diagnostics = Diagnostics::new(true);
     let value = match kind {
         EntryKind::Effects => {
-            let bank =
-                content::battle_effect::document::capture(snapshot, path, &diagnostics, &|| false)?;
+            let bank = content::battle_effect::document::capture(snapshot, path)?;
             bank_value(bank)?
         }
         EntryKind::Scene => {
             let key = entry_key::<content::battle_scene::document::Definition>(path)?;
-            let (scene, bank) =
-                content::battle_scene::document::capture(snapshot, &key, &diagnostics, &|| false)?;
+            let (scene, bank) = content::battle_scene::document::capture(snapshot, &key)?;
             json!({"scene":scene,"effects":bank.map(bank_value).transpose()?})
         }
         EntryKind::Model => {

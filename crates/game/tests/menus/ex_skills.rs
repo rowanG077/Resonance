@@ -50,8 +50,12 @@ fn gems_stats_compounds_and_save_restore() -> Result<()> {
     assert_eq!(serde_json::to_value(&party)?, before);
     assert!(party.set_ex_skill(&data, 0, 1, &skill(2)).unwrap());
     assert!(active(&party).is_empty());
-    party.members[0].compound_ex_skills.insert(compound.clone());
     party.members[0]
+        .training
+        .compound_ex_skills
+        .insert(compound.clone());
+    party.members[0]
+        .training
         .recent_compound_ex_skills
         .insert(compound.clone());
     assert_eq!(active(&party), std::slice::from_ref(&compound));
@@ -60,7 +64,7 @@ fn gems_stats_compounds_and_save_restore() -> Result<()> {
         party.set_ex_gem(&data, 0, 0, 2).unwrap();
         party.items[&item(40)] => 1, "replacement destroys the old gem";
         party.items[&item(41)] => 1;
-        party.members[0].ex_skills[0] => None;
+        party.members[0].training.ex_skills[0] => None;
         party.members[0].stats(menu).strength => 44;
         active(&party).is_empty();
         party.set_ex_gem(&data, 0, 0, 5).unwrap();
@@ -79,9 +83,9 @@ fn gems_stats_compounds_and_save_restore() -> Result<()> {
     let json = serde_json::to_value(&progress)?;
     assert!(json["party"]["members"][0].get("rules").is_none());
     let restored: SavedProgress = serde_json::from_value(json)?;
-    let mut party = restored.into_state(&data)?.party.unwrap();
+    let mut party = restored.into_state(&data)?.story.party.unwrap();
     resonance_content::observe!("restored compound skills";
-        party.members[0].recent_compound_ex_skills => [compound.clone()].into();
+        party.members[0].training.recent_compound_ex_skills => [compound.clone()].into();
         party.members[0].maximum_vitals() => [210, 27];
         party.set_ex_skill(&data, 0, 0, &skill(1)).unwrap();
         party.set_ex_gem(&data, 0, 2, 4).unwrap();
@@ -89,7 +93,7 @@ fn gems_stats_compounds_and_save_restore() -> Result<()> {
         active(&party) => std::slice::from_ref(&compound);
     );
     party.validate(&data)?;
-    party.members[0].ex_skills[2] = Some(skill(1));
+    party.members[0].training.ex_skills[2] = Some(skill(1));
     assert!(
         party.validate(&data).is_err(),
         "invalid saved selection must fail"
@@ -132,7 +136,7 @@ fn gems_stats_compounds_and_save_restore() -> Result<()> {
     ];
     common::write_mod(edits.path(), &skill(1).entry_path(), &strong)?;
     let modified = Library::open_paths(&common::asset_root(), &[edits.path().into()])?;
-    let mut data = SessionData::load(&gameplay(&modified, true)?)?;
+    let mut data = common::rules(&modified)?;
     let expanded = Party::new(&data, Default::default())?;
     expanded.validate(&data)?;
     let rules = &mut Arc::make_mut(&mut data.rules).ex_skills;

@@ -1,26 +1,289 @@
-//! Polling, prefetch and activation share one transition boundary. The source
-//! session retains its operation until the destination can take ownership.
+//! A scene change owns one worker. Until its complete session is admitted,
+//! the source retains its event, slot menu, or title for recovery and retry.
 use super::*;
 use crate::{
-    diagnostics, field_audio,
-    loading::{FieldPending, FieldPrefetch, Resident, Task, WorldPending},
-    overworld::{
-        Package,
-        warm::{Candidate, Commit},
-    },
-    saves,
+    field_audio,
+    loading::{self, FieldPrefetch, Prefetch},
+    overworld::warm::Candidate,
     transition_metrics::{self, Place},
 };
+use resonance_content::Required;
+use resonance_events::Operation;
 use std::sync::atomic::Ordering;
+
+#[derive(Resource)]
+pub(crate) enum Request {
+    Start(Option<Vec<u8>>),
+    Preparing(Source, Pending),
+    Warming(Source, Box<Candidate>),
+}
+pub(crate) enum Source {
+    Title,
+    Menu,
+    Field(Prefetch),
+    World(Option<Operation>),
+}
+
+impl Request {
+    pub(crate) fn source(&self) -> &Source {
+        match self {
+            Self::Start(_) => &Source::Title,
+            Self::Preparing(source, _) | Self::Warming(source, _) => source,
+        }
+    }
+
+    pub fn candidate(&self) -> Option<&overworld::Scene> {
+        match self {
+            Self::Warming(_, candidate) => candidate.session.overworld(),
+            _ => None,
+        }
+    }
+    pub fn is_running(&self) -> bool {
+        matches!(self, Self::Preparing(_, worker) if worker.is_running())
+    }
+    pub fn starting(&self) -> bool {
+        matches!(self.source(), Source::Title)
+    }
+    pub fn warming(request: Option<Res<Self>>) -> bool {
+        request.is_some_and(|r| matches!(*r, Self::Warming(..)))
+    }
+    pub fn warms_field(&self, map: &resonance_content::field::document::Key) -> bool {
+        matches!(self.source(), Source::Field(pending) if pending.map == *map)
+    }
+    pub fn hold(&self) -> bool {
+        matches!(self.source(), Source::Title | Source::Field(_))
+    }
+    pub fn restoring(&self) -> bool {
+        matches!(self.source(), Source::Menu)
+    }
+    pub fn cancel(world: &mut World) {
+        world.remove_resource::<FieldPrefetch>();
+        if let Some(Self::Warming(..)) = world.remove_resource::<Self>() {
+            Candidate::abort(world);
+        }
+    }
+
+    /// Keep a waiting candidate's ECS change tick until the renderer confirms
+    /// its first draw. Consume only an admitted stage, never a partial session.
+    fn receive(world: &mut World) -> Result<()> {
+        let request = world.resource::<Self>();
+        if let Self::Start(_) = request
+            && !loading::startup::ready(world)
+        {
+            return Ok(());
+        }
+        let source = request.source();
+        if let Some(session) = world.get_resource::<Session>() {
+            source.validate(session)?;
+        }
+        if matches!(source, Source::World(_)) {
+            if scene_fade::outgoing(world) {
+                return Ok(());
+            }
+            world
+                .resource::<Resident>()
+                .active
+                .store(false, Ordering::Release);
+        }
+        let ready = match request {
+            Self::Warming(_, candidate) => candidate.ready(world)?,
+            _ => !request.is_running(),
+        };
+        // Geometry is available before compilation finishes. Check after the
+        // worker state so its final publication cannot be lost at admission.
+        let release_audio = match source {
+            Source::Field(field) => {
+                if let Some(graphics) = field.take_graphics() {
+                    world.insert_resource(graphics);
+                }
+                true
+            }
+            Source::World(_) => ready && matches!(request, Self::Warming(..)),
+            _ => false,
+        };
+        if release_audio && !field_audio::leave_field(world)? || !ready {
+            return Ok(());
+        }
+        match world.remove_resource::<Self>().unwrap() {
+            Self::Start(checkpoint) => {
+                let task = Pending::request(world, checkpoint)?;
+                world.insert_resource(Self::Preparing(Source::Title, task));
+            }
+            Self::Preparing(source, worker) => {
+                let session = worker.result().expect("finished scene worker")?;
+                if session.overworld().is_some() {
+                    let candidate = Candidate::begin(world, session)?;
+                    world.insert_resource(Self::Warming(source, candidate));
+                } else {
+                    source.commit(world, session);
+                }
+            }
+            Self::Warming(source, candidate) => {
+                Candidate::finish(world);
+                source.commit(world, candidate.session);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Source {
+    fn validate(&self, session: &Session) -> Result<()> {
+        let events = &session.events.world;
+        let (name, operation, current) = match self {
+            Self::Field(field) => (
+                "field",
+                &field.source,
+                events.field_transition.as_ref().map(|r| &r.operation),
+            ),
+            Self::World(Some(operation)) => (
+                "world",
+                operation,
+                events.world_transition.as_ref().map(|r| &r.operation),
+            ),
+            _ => return Ok(()),
+        };
+        (operation.is_pending() && current.is_some_and(|op| op.same_token(operation)))
+            .require_with(|| format!("{name} entry request was cancelled or replaced"))
+    }
+
+    fn commit(self, world: &mut World, candidate: Session) {
+        match self {
+            Self::Title if candidate.is_field() && candidate.restored_checkpoint.is_none() => {
+                activate(world, candidate);
+                return;
+            }
+            Self::Title | Self::Menu => {
+                saves::install_loaded(world, candidate);
+                return;
+            }
+            Self::Field(_) => {}
+            Self::World(_) => scene_fade::cover(world),
+        }
+        world.resource_mut::<Session>().commit_transition(candidate);
+        let session = world.resource::<Session>();
+        world.resource::<Resident>().files.install(session.files());
+        info!("Entered {} through SymphoniaScript", session.scene_name());
+        diagnostics::record(world, true);
+    }
+}
+
+pub(crate) fn transition(world: &mut World) {
+    if let Some(request) = world.get_resource::<Request>() {
+        let failure = match request.source() {
+            Source::Title => entry_failed,
+            Source::Menu => saves::menu::failed,
+            _ if world.contains_resource::<Session>() => transition_failed,
+            _ => return Request::cancel(world),
+        };
+        if let Err(error) = Request::receive(world) {
+            Request::cancel(world);
+            failure(world, error);
+        }
+        return;
+    }
+    if world.contains_resource::<TransitionFailure>() {
+        if !world
+            .resource::<ButtonInput<KeyCode>>()
+            .just_pressed(KeyCode::Enter)
+            && !world
+                .query::<&Gamepad>()
+                .iter(world)
+                .any(|pad| pad.just_pressed(GamepadButton::South))
+        {
+            return;
+        }
+        world.remove_resource::<TransitionFailure>();
+    }
+    let Some(owner) = world.get_resource::<Session>() else {
+        return;
+    };
+    let destination = if owner.events.world.world_transition.is_some()
+        || owner
+            .overworld()
+            .is_some_and(|s| s.session.world_destination().is_some())
+    {
+        Place::World
+    } else if let Some(request) = &owner.events.world.field_transition {
+        Place::Field(request.map.clone())
+    } else {
+        return;
+    };
+    if let Err(error) = begin(world, destination) {
+        transition_failed(world, error);
+    }
+}
+
+fn begin(world: &mut World, destination: Place) -> Result<()> {
+    info!(
+        "Preparing transition from {}",
+        world.resource::<Session>().scene_name()
+    );
+    diagnostics::record(world, true);
+    world.remove_resource::<FieldPrefetch>();
+    let to_world = destination == Place::World;
+    if let Some(from) = Place::current(world) {
+        transition_metrics::begin(world, from, destination);
+    }
+    if to_world {
+        scene_fade::begin(world);
+    } else {
+        field_audio::leave_field(world)?;
+    }
+    if !to_world || !scene_fade::outgoing(world) {
+        world
+            .resource::<Resident>()
+            .active
+            .store(false, Ordering::Release);
+    }
+    let owner = world.resource::<Session>();
+    let (source, worker) = if to_world {
+        let operation = owner
+            .events
+            .world
+            .world_transition
+            .as_ref()
+            .map(|r| r.operation.clone());
+        (
+            Source::World(operation),
+            owner.world_worker(world.resource::<Resident>())?,
+        )
+    } else {
+        let (prefetch, worker) = Prefetch::begin(world, FieldArrival::stage(owner)?)?;
+        (Source::Field(prefetch), worker)
+    };
+    world.insert_resource(Request::Preparing(source, worker));
+    Ok(())
+}
+
+impl Session {
+    fn world_worker(&self, resident: &Resident) -> Result<Pending> {
+        let library = self.data().namespace.clone();
+        let selection = overworld::Selection::transition(&library, &self.events)?;
+        let prepared = self.world_package().filter(|package| {
+            let visuals = &package.world.definition.visuals;
+            let compatible = match &selection.cinematic {
+                Some(key) => visuals.cinematics.contains_key(key),
+                None => visuals.cinematics.is_empty(),
+            };
+            compatible && selection.ready(&package.world)
+        });
+        let entry = self.world_entry()?;
+        Pending::cached("world entry", resident, move |cache, diagnostics, stop| {
+            let package = match prepared {
+                Some(package) => package,
+                None => selection.capture(&library, cache, stop, diagnostics)?,
+            };
+            Self::world_session(entry.start(&package.world)?, package, cache, stop)
+        })
+    }
+}
 
 pub(super) fn transition_failed(world: &mut World, error: anyhow::Error) {
     transition_metrics::failed(world);
     diagnostics::remember_failure("area transition", &format_args!("{error:#}"));
     diagnostics::record(world, true);
     error!("Area transition failed: {error:#}");
-    world.remove_resource::<FieldPending>();
-    world.remove_resource::<FieldPrefetch>();
-    world.remove_resource::<WorldPending>();
     world.insert_resource(TransitionFailure);
     let resident = world.resource::<Resident>();
     resident.active.store(true, Ordering::Release);
@@ -30,217 +293,5 @@ pub(super) fn transition_failed(world: &mut World, error: anyhow::Error) {
     );
     for mut window in world.query::<&mut Window>().iter_mut(world) {
         window.title.clone_from(&title);
-    }
-}
-
-pub(crate) fn transition(world: &mut World) {
-    if world.contains_resource::<Candidate>() {
-        return;
-    }
-    if world.contains_resource::<TransitionFailure>() {
-        let retry = world
-            .resource::<ButtonInput<KeyCode>>()
-            .just_pressed(KeyCode::Enter)
-            || world
-                .query::<&Gamepad>()
-                .iter(world)
-                .any(|pad| pad.just_pressed(GamepadButton::South));
-        if !retry {
-            return;
-        }
-        world.remove_resource::<TransitionFailure>();
-    }
-    let Some(owner) = world.get_resource::<Session>() else {
-        return;
-    };
-    let scene = &owner.events.world;
-    let to_world = scene.world_transition.is_some()
-        || owner
-            .overworld()
-            .is_some_and(|s| s.session.world_destination().is_some());
-    let result = if to_world {
-        begin(world, Place::World);
-        enter_world(world)
-    } else if let Some(request) = scene.field_transition.clone() {
-        begin(world, Place::Field(request.map.clone()));
-        enter_field(world, request)
-    } else {
-        return;
-    };
-    if let Err(error) = result {
-        transition_failed(world, error);
-    }
-}
-
-fn begin(world: &mut World, destination: Place) {
-    let fading = matches!(destination, Place::World);
-    if let Some(from) = Place::current(world) {
-        transition_metrics::begin(world, from, destination);
-    }
-    if fading {
-        scene_fade::begin(world);
-        if scene_fade::outgoing(world) {
-            return;
-        }
-    }
-    world
-        .resource::<Resident>()
-        .active
-        .store(false, Ordering::Release);
-}
-
-fn enter_field(world: &mut World, request: resonance_events::FieldTransition) -> Result<()> {
-    let audio_ready = field_audio::leave_field(world)?;
-    let Some(pending) = world.get_resource::<FieldPending>() else {
-        let owner = world.resource::<Session>();
-        info!(
-            "Preparing field transition: {} -> {}; request={request:?}",
-            owner.scene_name(),
-            request.map
-        );
-        diagnostics::record(world, true);
-        let events = &world.resource::<Session>().events;
-        let pending = FieldPending::prefetch(
-            world.resource::<RunOptions>().assets.clone(),
-            request.map,
-            world.resource::<Resident>(),
-            world.get_resource::<AssetServer>().cloned(),
-            events.world.party.clone(),
-            events.persistent_assets()?,
-        )?;
-        world.insert_resource(pending);
-        return Ok(());
-    };
-    if !audio_ready {
-        return Ok(());
-    }
-    let next = {
-        profile_span!("field handoff poll");
-        let Some(result) = pending.poll()? else {
-            return Ok(());
-        };
-        let pending = world.remove_resource::<FieldPending>().unwrap();
-        if let Some(graphics) = pending.take_graphics() {
-            world.insert_resource(graphics);
-        }
-        result?
-    };
-    profile_span!(profile = "field session activation");
-    world.resource_mut::<Session>().change_field(next)?;
-    profile_span!(end profile);
-    let files = world.resource::<Session>().files();
-    world.resource::<Resident>().files.install(files);
-    info!("Entered field {} through SymphoniaScript", request.map);
-    diagnostics::record(world, true);
-    Ok(())
-}
-
-fn enter_world(world: &mut World) -> Result<()> {
-    if let Some(task) = world.resource_mut::<Session>().pending_world.take() {
-        let Some(result) = task.poll()? else {
-            world.resource_mut::<Session>().pending_world = Some(task);
-            return Ok(());
-        };
-        let entry = result?;
-        let source = entry.source.clone();
-        let mut candidate = Session::world_session(entry)?;
-        candidate.allow_incomplete_scripts = world.resource::<Session>().allow_incomplete_scripts;
-        Candidate::begin(world, candidate, Commit::Transition(source))?;
-        return Ok(());
-    }
-    let Some(package) = world_package(world)? else {
-        return Ok(());
-    };
-    let entry = world.resource::<Session>().prepare_world(package)?;
-    let task = Task::cached(
-        "selected world entry",
-        world.resource::<Resident>(),
-        move |cache, _, stop| entry.capture(cache, stop),
-    )?;
-    world.resource_mut::<Session>().pending_world = Some(task);
-    Ok(())
-}
-
-fn world_package(world: &mut World) -> Result<Option<Package>> {
-    let owner = world.resource::<Session>();
-    let files = owner.files();
-    let library = files
-        .library()
-        .context("world transition namespace missing")?;
-    let selection = overworld::Selection::transition(library, &owner.events)?;
-    if let Some(package) = owner.world_package() {
-        let visuals = &package.world.definition.visuals;
-        let compatible = match &selection.cinematic {
-            Some(key) => visuals.cinematics.contains_key(key),
-            None => visuals.cinematics.is_empty(),
-        };
-        if compatible && selection.ready(&package.world) {
-            return Ok(Some(package));
-        }
-    }
-    if let Some(pending) = world.get_resource::<WorldPending>() {
-        if scene_fade::outgoing(world) {
-            return Ok(None);
-        }
-        let Some(result) = pending.poll()? else {
-            return Ok(None);
-        };
-        world.remove_resource::<WorldPending>();
-        return result.map(Some);
-    }
-    info!(
-        "Preparing overworld transition from map {}",
-        owner.scene_name()
-    );
-    diagnostics::record(world, true);
-    let pending = selection.pending(library, world.resource::<Resident>())?;
-    world.insert_resource(pending);
-    Ok(None)
-}
-
-pub(super) fn finish_world_candidate(world: &mut World) {
-    let commit = world.resource::<Candidate>().commit().clone();
-    if matches!(commit, Commit::Transition(_)) && !world.contains_resource::<Session>() {
-        Candidate::abort(world);
-        return;
-    }
-    let result = (|| -> Result<()> {
-        if let Commit::Transition(Some(source)) = &commit {
-            ensure!(
-                source.is_pending()
-                    && world
-                        .resource::<Session>()
-                        .events
-                        .world
-                        .world_transition
-                        .as_ref()
-                        .is_some_and(|request| request.operation.id() == source.id()),
-                "world entry request was cancelled or replaced"
-            );
-        }
-        if !world.resource::<Candidate>().ready(world)? {
-            return Ok(());
-        }
-        if matches!(commit, Commit::Transition(_)) && !field_audio::leave_field(world)? {
-            return Ok(());
-        }
-        let (candidate, commit) = Candidate::take(world);
-        match commit {
-            Commit::Loaded => saves::install_loaded_ready(world, candidate),
-            Commit::Transition(_) => {
-                scene_fade::cover(world);
-                world.resource_mut::<Session>().replace_loaded(candidate);
-                info!("Entered overworld through SymphoniaScript");
-                diagnostics::record(world, true);
-            }
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        Candidate::abort(world);
-        match commit {
-            Commit::Loaded => saves::load_failed(world, error),
-            Commit::Transition(_) => transition_failed(world, error),
-        }
     }
 }

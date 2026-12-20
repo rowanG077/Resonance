@@ -2,7 +2,7 @@ use crate::{OVERLAY, bytes};
 use symphonia_script::{
     NativeCall::{self, *},
     Op, Program,
-    scenario::{self, calls},
+    scenario::calls,
 };
 #[test]
 fn execution_rejects_unverified_control_flow_and_headers() {
@@ -50,26 +50,23 @@ fn native_argument_discovery_returns_the_same_validated_code_and_observes_edits(
         4, 0, 0, 0, 0x0200, 18, 0, 0x3000, 0x4000, 0x0200, 3, 0, 0x3000, 0x4000, 0x206d, 0x20ff,
     ]);
     let (mut program, analysis) = Program::decode_with_analysis(&original).unwrap();
-    let observed = |program: &Program, analysis: &scenario::Analysis| {
-        calls::analyzed_arguments(program, analysis, ConfigureSession).unwrap()
-    };
+    let observed = |analysis| calls::decoded_arguments(analysis, ConfigureSession).unwrap();
     let original_call = Op::Native(ConfigureSession as u8);
-    assert_eq!(observed(&program, &analysis)[&10], [Some(18), Some(3)]);
+    assert_eq!(observed(&analysis)[&10], [Some(18), Some(3)]);
     assert_eq!(program.instruction(0).unwrap().0, Op::Push(18));
     assert_eq!(program.instruction(10).unwrap().0, original_call);
     let mut edited = original;
     edited[11] = 19;
-    let edited_program = Program::decode(&edited).unwrap();
-    let edited_analysis = scenario::analyze(&edited).unwrap();
-    assert_eq!(
-        observed(&edited_program, &edited_analysis)[&10],
-        [Some(19), Some(3)]
-    );
+    let (edited_program, edited_analysis) = Program::decode_with_analysis(&edited).unwrap();
+    assert_eq!(edited_program.instruction(0).unwrap().0, Op::Push(19));
+    assert_eq!(observed(&edited_analysis)[&10], [Some(19), Some(3)]);
     assert_eq!(program.instruction(0).unwrap().0, Op::Push(18));
-    program.specialize_native(ConfigureSession as u8, 0xff, &[Op::End]);
+    program.specialize_natives(|id, site| {
+        (id == ConfigureSession as u8 && site.precedes(&[Op::End])).then_some(0xff)
+    });
     assert_eq!(program.instruction(10).unwrap().0, Op::Native(0xff));
     assert_eq!(
-        analysis.instructions[&10].operation().unwrap(),
+        analysis.instruction(10).unwrap().operation().unwrap(),
         original_call
     );
     for (call, count) in [

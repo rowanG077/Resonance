@@ -6,6 +6,7 @@ use Action::{
 };
 use bevy::prelude::*;
 use resonance_battle::ControllerPort;
+use resonance_battle::Ex;
 use resonance_battle::{Activity, BattlePhase, TechniqueId, UnisonFrame, UnisonInput};
 use resonance_battle::{Actor, ActorId, ButtonInput as BattleButton, Control, ControlInput, Side};
 use resonance_content::arte::document::Key as ArteKey;
@@ -18,6 +19,7 @@ use resonance_game::{
     menu::{Input as SharedMenuInput, MenuAction},
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 // Battle movement uses signed controller units; navigation reads the same range.
 const STICK_RANGE: f32 = 70.;
@@ -300,9 +302,9 @@ impl ControllerSample {
                 ..ControlInput::neutral(id)
             });
         }
-        let rhythm = actor.equipment.casting.rhythm && matches!(activity, Activity::Casting { .. });
-        let charge = actor.equipment.control_ex.charge;
-        let jump = actor.equipment.control_ex.double_jump
+        let rhythm = actor.has_ex(Ex::Rhythm) && matches!(activity, Activity::Casting { .. });
+        let charge = actor.has_ex(Ex::Charge);
+        let jump = actor.has_ex(Ex::DoubleJump)
             && activity == Activity::Jumping
             && self.directions[1].pressed > 0;
         if self[Previous] == BattleButton::default()
@@ -333,9 +335,21 @@ struct Assignment {
 pub(crate) struct Frame {
     slots: [ControllerSample; 4],
     connected: [bool; 4],
-    assigned_artes: Vec<Assignment>,
+    assigned_artes: Arc<[Assignment]>,
 }
 impl Frame {
+    fn sample(
+        slots: &mut [LocalControls; 4],
+        pads: [Option<Entity>; 4],
+        assigned_artes: Arc<[Assignment]>,
+    ) -> Self {
+        Self {
+            slots: slots.each_mut().map(LocalControls::sample),
+            connected: pads.map(|pad| pad.is_some()),
+            assigned_artes,
+        }
+    }
+
     pub fn unison_input(
         &self,
         actors: &[Actor],
@@ -443,12 +457,12 @@ impl Frame {
 /// reordering and other pads disconnecting. Consumer HID devices can be exposed
 /// as idle gamepads and must not reserve the leader's port.
 /// Keyboard always shares the first controller slot.
-#[derive(Resource, Default, Clone)]
-pub(super) struct Controls {
+#[derive(Default)]
+pub(crate) struct Controls {
     slots: [LocalControls; 4],
     pads: [Option<Entity>; 4],
     keyboard: LocalControls,
-    assigned_artes: Vec<Assignment>,
+    assigned_artes: Arc<[Assignment]>,
     held_bindings: crate::input::HeldBindings,
     consumed_inputs: [BTreeSet<PhysicalInput>; 4],
     keyboard_presses: BTreeMap<PhysicalInput, bool>,
@@ -474,17 +488,27 @@ impl Controls {
     }
 
     pub fn discard(&mut self) {
-        self.assigned_artes.clear();
+        self.assigned_artes = Arc::default();
         self.devices_mut().for_each(LocalControls::discard);
     }
 
     pub fn sample(&mut self) -> Frame {
         self.keyboard.discard();
-        Frame {
-            slots: self.slots.each_mut().map(LocalControls::sample),
-            connected: self.pads.map(|pad| pad.is_some()),
-            assigned_artes: std::mem::take(&mut self.assigned_artes),
-        }
+        Frame::sample(
+            &mut self.slots,
+            self.pads,
+            std::mem::take(&mut self.assigned_artes),
+        )
+    }
+
+    /// Preview the next fixed sample without consuming edges or advancing
+    /// repeats. Binding history and device routing belong to the live host.
+    pub(super) fn peek(&self) -> Frame {
+        Frame::sample(
+            &mut self.slots.clone(),
+            self.pads,
+            self.assigned_artes.clone(),
+        )
     }
 
     fn resolve<'a, B: IntoIterator<Item = &'a ArteBinding>>(
@@ -519,7 +543,7 @@ impl Controls {
         accepting: bool,
     ) {
         if !accepting {
-            self.assigned_artes.clear();
+            self.assigned_artes = Arc::default();
         }
         let consumed = &mut self.consumed_inputs[port];
         physical.retain_held(consumed);
@@ -533,11 +557,19 @@ impl Controls {
                 .iter()
                 .any(|a| a.issuer == selected.actor || a.caster == selected.caster)
         {
-            self.assigned_artes.push(Assignment {
+            // Only a new chord changes this list. Repeated renders and the
+            // committed visit can all retain the same immutable assignments.
+            let assignment = Assignment {
                 issuer: selected.actor,
                 caster: selected.caster,
                 technique: selected.binding.technique.clone(),
-            });
+            };
+            self.assigned_artes = self
+                .assigned_artes
+                .iter()
+                .cloned()
+                .chain([assignment])
+                .collect();
         }
         // Arte chords use the dominant direction of each stick. A diagonal
         // that triggers an Up shortcut also claims that stick's sideways tilt.
@@ -604,16 +636,15 @@ impl Controls {
             .filter_map(|(input, menu)| menu.then_some(input))
     }
 
-    fn assign_pads(&mut self, connected: &[Entity]) {
+    fn assign_pads(&mut self, mut connected: Vec<Entity>) {
         for (index, pad) in self.pads.iter_mut().enumerate() {
             if pad.is_some_and(|entity| !connected.contains(&entity)) {
                 *pad = None;
                 self.slots[index].disconnected((index == 0).then_some(&self.keyboard));
             }
         }
-        let mut incoming = connected.to_vec();
-        incoming.sort_unstable_by_key(|entity| entity.to_bits());
-        for entity in incoming {
+        connected.sort_unstable_by_key(|entity| entity.to_bits());
+        for entity in connected {
             if self.pads.contains(&Some(entity)) {
                 continue;
             }
@@ -660,23 +691,19 @@ pub(crate) fn arte_actions(
     [tech.then_some(Tech), movement, camera]
 }
 
-pub(super) fn gather(
-    keys: Res<ButtonInput<KeyCode>>,
-    pads: Query<(Entity, &Gamepad)>,
-    mut controls: ResMut<Controls>,
-    session: Option<Res<crate::new_game::Session>>,
-    preferences: Option<Res<crate::config::Preferences>>,
+pub(crate) fn gather(
+    controls: &mut Controls,
     mut owner: Option<ResMut<super::Owner>>,
+    map: &Keymap,
+    keyboard_physical: &PhysicalState,
+    pads: &[(Entity, &Gamepad, PhysicalState)],
 ) {
-    let settings = crate::input::settings(session.as_deref(), preferences.as_deref());
-    let map = &settings.keymap;
-    let keyboard_physical = PhysicalState::keyboard(&keys);
     controls
         .keyboard
-        .gather(ControllerSample::physical(&keyboard_physical, map));
+        .gather(ControllerSample::physical(keyboard_physical, map));
     let connected: Vec<_> = pads
         .iter()
-        .filter(|(entity, pad)| {
+        .filter(|(entity, pad, _)| {
             controls.pads.contains(&Some(*entity))
                 || pad
                     .get_pressed()
@@ -684,9 +711,9 @@ pub(super) fn gather(
                 || pad.left_stick().abs().max_element() > 0.3
                 || pad.right_stick().abs().max_element() > 0.3
         })
-        .map(|(entity, _)| entity)
+        .map(|(entity, _, _)| *entity)
         .collect();
-    controls.assign_pads(&connected);
+    controls.assign_pads(connected);
     let menu_port = owner
         .as_deref()
         .and_then(super::Owner::scene)
@@ -694,22 +721,23 @@ pub(super) fn gather(
         .map(|port| port.index());
     let mut physical_ports: [_; 4] = std::array::from_fn(|_| PhysicalState::default());
     keyboard_physical.track_menu_presses(&mut controls.keyboard_presses, menu_port.is_some());
-    physical_ports[0] = keyboard_physical;
+    physical_ports[0] = keyboard_physical.clone();
     // A pad can begin a partial tilt before its first button press claims a
     // port. Track every device even while the Tech recorder owns the menu.
-    controls.pad_presses.retain(|pad, _| pads.contains(*pad));
-    for (entity, pad) in &pads {
-        let physical = PhysicalState::gamepad(pad);
+    controls
+        .pad_presses
+        .retain(|pad, _| pads.iter().any(|(entity, _, _)| entity == pad));
+    for &(entity, _, ref physical) in pads {
         physical.track_menu_presses(
             controls.pad_presses.entry(entity).or_default(),
             menu_port.is_some(),
         );
         if let Some(port) = controls.pads.iter().position(|pad| *pad == Some(entity)) {
-            physical_ports[port].merge(&physical);
+            physical_ports[port].merge(physical);
         }
     }
     if let Some(scene) = owner.as_deref_mut().and_then(super::Owner::scene_mut)
-        && let Some(candidate) = &mut scene.sim.candidate
+        && let Some(candidate) = scene.sim.lifecycle.candidate_mut()
         && candidate.capturing_arte_binding()
         && candidate
             .capture_arte_binding(&physical_ports[menu_port.unwrap_or(0)].capture_inputs(map))
@@ -719,13 +747,14 @@ pub(super) fn gather(
         for slot in &mut controls.slots {
             *slot = LocalControls::default();
         }
-        scene.published_tick = None;
+        // Recording changes the command candidate between fixed visits.
+        scene.source.edit();
         return;
     }
     let mut held_bindings = BTreeSet::new();
     for (index, physical) in physical_ports.into_iter().enumerate() {
         if let Some(scene) = owner.as_deref().and_then(super::Owner::scene)
-            && let Some(candidate) = &scene.sim.candidate
+            && let Some(candidate) = scene.sim.lifecycle.candidate()
         {
             let party = candidate.persistent_party();
             let member = |id: ActorId| party.member(scene.characters.get(id.index())?);
@@ -771,12 +800,13 @@ pub(super) fn gather(
 mod tests {
     use super::*;
     use crate::battle::fixtures::actor_id;
+    use crate::input::Controls as PlayerInput;
     use crate::input::fixture::{
         self, Change,
         Change::{Button as Push, Lift, Press, Release, Tilt},
         Devices, actor,
     };
-    use crate::test_support::TestApp;
+    use crate::test_support::prelude::*;
     use Control::{Auto, Manual, SemiAuto};
     use ControllerPort::{Four, One, Three, Two};
     use GamepadButton::East;
@@ -784,14 +814,11 @@ mod tests {
         ArrowRight, ArrowUp, Digit0, Digit1, Digit2, Digit3, Enter, Escape, F11, Home, KeyA, KeyD,
         KeyE, KeyQ, KeyS, KeyT, KeyV, KeyW, KeyX, KeyZ, PageDown, PageUp, ShiftLeft, Space, Tab,
     };
-    use resonance_content::{
-        input::{
-            AxisDirection::LeftRight,
-            InputChord,
-            PhysicalInput::Axis,
-            fixture::{chord, key, pad},
-        },
-        observe,
+    use resonance_content::input::{
+        AxisDirection::LeftRight,
+        InputChord,
+        PhysicalInput::Axis,
+        fixture::{chord, key, pad},
     };
 
     fn device(
@@ -813,8 +840,8 @@ mod tests {
     fn input_app() -> App {
         let mut app = App::new();
         app.init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<Controls>()
-            .add_systems(Update, gather);
+            .init_resource::<PlayerInput>()
+            .add_systems(Update, crate::input::gather);
         app
     }
 
@@ -825,7 +852,7 @@ mod tests {
             input.press(key);
         }
         app.update();
-        app.edit_resource::<Controls>().sample()
+        app.edit_resource::<PlayerInput>().battle.sample()
     }
 
     #[test]
@@ -834,12 +861,15 @@ mod tests {
         let hid = app.spawn_node(Gamepad::default());
         let controller = app.spawn_node(Gamepad::default());
         app.update();
-        assert_eq!(app.read_resource::<Controls>().devices(), [None; 4]);
+        assert_eq!(
+            app.read_resource::<PlayerInput>().battle.devices(),
+            [None; 4]
+        );
         let mut idle_pad = app.edit_component::<Gamepad>(hid);
         idle_pad.digital_mut().press(GamepadButton::Other(123));
         idle_pad.analog_mut().set(GamepadAxis::LeftStickX, 0.25);
         app.update();
-        let controls = app.read_resource::<Controls>();
+        let controls = &app.read_resource::<PlayerInput>().battle;
         assert_eq!(controls.devices(), [None; 4]);
         // This tilt is large enough for an arte but too small to claim a port.
         let right = Axis(LeftRight);
@@ -849,7 +879,7 @@ mod tests {
         pad.analog_mut().set(GamepadAxis::LeftStickX, 1.);
         pad.digital_mut().press(GamepadButton::South);
         app.update();
-        let controls = &mut app.edit_resource::<Controls>();
+        let controls = &mut app.edit_resource::<PlayerInput>().battle;
         assert_eq!(controls.devices(), [Some(controller), None, None, None]);
         let frame = controls.sample();
         let leader = actor(One, Manual);
@@ -861,7 +891,7 @@ mod tests {
         pad.digital_mut().reset_all();
         app.update();
         assert_eq!(
-            app.read_resource::<Controls>().devices()[0],
+            app.read_resource::<PlayerInput>().battle.devices()[0],
             Some(controller)
         );
         let second = app.spawn_node(Gamepad::default());
@@ -870,7 +900,7 @@ mod tests {
             .press(GamepadButton::East);
         app.update();
         assert_eq!(
-            app.read_resource::<Controls>().devices(),
+            app.read_resource::<PlayerInput>().battle.devices(),
             [Some(controller), Some(second), None, None]
         );
     }
@@ -888,10 +918,7 @@ mod tests {
     }
 
     fn resolve_arte(key: &ArteKey) -> anyhow::Result<TechniqueId> {
-        anyhow::ensure!(
-            key.as_str() == "battle/artes/assigned",
-            "unknown fixture arte"
-        );
+        (key.as_str() == "battle/artes/assigned").require("unknown fixture arte")?;
         Ok(TechniqueId(0))
     }
 
@@ -959,7 +986,10 @@ mod tests {
 
         fn frame(&mut self, context: Context, changes: impl IntoIterator<Item = Change>) -> Frame {
             self.gather(context, changes);
-            self.controls.sample()
+            let predicted = self.controls.peek();
+            let consumed = self.controls.sample();
+            assert_eq!(consumed, predicted);
+            consumed
         }
 
         fn combat(&mut self, changes: impl IntoIterator<Item = Change>) -> Frame {
@@ -1215,26 +1245,26 @@ mod tests {
             (Vec2::ZERO, Vec2::ZERO, true, MenuAction::Left),
         ] {
             let sample = device(stick, c_stick, left.then_some(OrderLeft));
-            let mut controls = LocalControls::default();
-            controls.gather(sample);
-            let predicted = controls.clone().sample();
+            let mut controls = Controls::default();
+            controls.slots[0].gather(sample);
+            let predicted = controls.peek().slots[0];
             assert_eq!(predicted.menu().0, Some(expected));
             for _ in 0..60 {
-                controls.gather(ControllerSample::default());
-                assert_eq!(controls.clone().sample().menu().0, Some(expected));
+                controls.slots[0].gather(ControllerSample::default());
+                assert_eq!(controls.peek().slots[0].menu().0, Some(expected));
             }
-            let actual = controls.sample();
+            let actual = controls.sample().slots[0];
             resonance_content::observe!(
                 actual.menu().0 => predicted.menu().0,
                 actual.directions.map(|d| d.pressed) => predicted.directions.map(|d| d.pressed),
             );
             for _ in 0..60 {
-                assert_eq!(controls.sample().menu().0, None);
+                assert_eq!(controls.sample().slots[0].menu().0, None);
             }
-            controls.gather(sample);
+            controls.slots[0].gather(sample);
             controls.discard();
-            controls.gather(ControllerSample::default());
-            assert_eq!(controls.sample().menu().0, None);
+            controls.slots[0].gather(ControllerSample::default());
+            assert_eq!(controls.sample().slots[0].menu().0, None);
         }
     }
 
@@ -1406,7 +1436,10 @@ mod tests {
             assert_eq!(actor_input.target_step, 0);
             assert_eq!(frame.command_input(Some(One), &[]).step, 0);
             for _ in 0..60 {
-                assert_eq!(app.edit_resource::<Controls>().sample().order(), None);
+                assert_eq!(
+                    app.edit_resource::<PlayerInput>().battle.sample().order(),
+                    None
+                );
             }
         }
         let mut controls = Controls::default();
@@ -1634,9 +1667,9 @@ mod tests {
         let mut world = World::new();
         let pads: [_; 5] = std::array::from_fn(|_| world.spawn_empty().id());
         let mut controls = Controls::default();
-        controls.assign_pads(&pads[..4]);
+        controls.assign_pads(pads[..4].to_vec());
         let assigned = controls.devices();
-        controls.assign_pads(&[pads[3], pads[1], pads[0], pads[2]]);
+        controls.assign_pads(vec![pads[3], pads[1], pads[0], pads[2]]);
         assert_eq!(controls.devices(), assigned);
         let key = device(Vec2::ZERO, Vec2::ZERO, [Confirm]);
         controls.keyboard.gather(key);
@@ -1645,14 +1678,14 @@ mod tests {
         controls.slots[1].current[Alternate].held = true;
         // Device identity ordering is opaque; disconnect the assigned slots.
         let retained = [assigned[2].unwrap(), assigned[3].unwrap()];
-        controls.assign_pads(&retained);
+        controls.assign_pads(retained.to_vec());
         let frame = controls.sample();
         assert!(frame.confirm());
         assert!(frame.slots[0][Confirm].released && frame.slots[0][Cancel].released);
         assert!(!frame.slots[0][Cancel].held);
         assert!(!frame.connected[0] && !frame.connected[1]);
         assert_eq!(&controls.devices()[2..], &assigned[2..]);
-        controls.assign_pads(&[retained[1], retained[0], pads[4]]);
+        controls.assign_pads(vec![retained[1], retained[0], pads[4]]);
         assert_eq!(controls.devices()[0], Some(pads[4]));
         controls.slots[0].gather(key);
         assert!(controls.sample().confirm());
@@ -1662,10 +1695,10 @@ mod tests {
     fn automatic_actors_read_only_enabled_interactions_without_consuming_manual_input() {
         use resonance_battle::RecoilKind;
         let mut actors: [_; 6] = std::array::from_fn(|_| actor(Three, Auto));
-        actors[1].equipment.casting.rhythm = true;
-        actors[2].equipment.control_ex.charge = true;
-        actors[3].equipment.control_ex.double_jump = true;
-        actors[4].equipment.spell_revenge = true;
+        actors[1].equipment.ex.insert(Ex::Rhythm);
+        actors[2].equipment.ex.insert(Ex::Charge);
+        actors[3].equipment.ex.insert(Ex::DoubleJump);
+        actors[4].equipment.ex.insert(Ex::SpellRevenge);
         actors[4].reaction.recoil.kind = RecoilKind::Down;
         actors[5].control = Manual;
         let mut controls = Controls::default();
@@ -1712,7 +1745,7 @@ mod tests {
         assert_eq!(next.len(), 2); // Charge tracks release; the manual actor remains active.
         assert!(!next[0].attack.held);
         for actor in &mut actors[..5] {
-            actor.equipment.control_ex.charge = false;
+            actor.equipment.ex.set(Ex::Charge, false);
         }
         assert_eq!(inputs(&frame, &actors).len(), 6); // Delay Spell remains independently readable.
         let mut no_delay = frame;

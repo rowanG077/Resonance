@@ -1,14 +1,12 @@
 //! The active screen lends exactly one source of gameplay data. An editor in
 //! combat uses the battle's committed roster. A vendor keeps the event party,
 //! and a battle inventory never lends it to a script.
-use super::super::{Frame, Menu, Page, Service, ServiceView};
+use super::super::{Frame, Menu, Page, Service, Vendor};
+use crate::prelude::*;
 use crate::{
     field::Service as FieldService,
     menu::{Resources, Roster, items::ItemRow},
 };
-use anyhow::{Context, Result, ensure};
-use resonance_content::menu_data::MenuData;
-use resonance_events::party::Party;
 
 #[derive(Clone, Copy)]
 pub enum BattlePage<'a> {
@@ -63,29 +61,27 @@ impl<'a> MenuScene<'a> {
 
     pub fn script(self) -> Option<&'a Frame> {
         match self {
-            Self::Service(service, _) => service.scripts()?.frame(),
+            Self::Service(service, _) => service.scripts.script_frame(),
             _ => self.player_menu()?.script_frame(),
         }
     }
 
-    pub fn service(self) -> Option<ServiceView<'a>> {
+    pub(in crate::menu::script) fn vendor(self) -> Option<Vendor<'a>> {
         match self {
-            Self::Service(FieldService::Shop(s), p) => Some(ServiceView::Shop(s, p)),
-            Self::Service(FieldService::Crafting(c), p) => Some(ServiceView::Crafting(c, p)),
-            Self::Service(FieldService::Casino(c), _) => Some(ServiceView::Casino(c)),
+            Self::Service(service, party) => Some(Vendor {
+                activity: &service.activity,
+                party,
+            }),
             _ => None,
         }
     }
 
     pub fn resources(self) -> Result<&'a Resources> {
         match self {
-            Self::Service(FieldService::Shop(s), _) => Ok(&s.resources),
-            Self::Service(FieldService::Crafting(c), _) => Ok(&c.resources),
-            _ => self
-                .menu()?
-                .resources
-                .as_deref()
-                .context("missing menu data"),
+            Self::Service(service, _) if service.activity.casino().is_none() => {
+                Ok(&service.activity.resources)
+            }
+            _ => self.menu()?.resources.as_ref().context("missing menu data"),
         }
     }
 
@@ -111,24 +107,20 @@ impl<'a> MenuScene<'a> {
         let roster = if let Self::Battle(BattlePage::Editor(_, roster)) = self {
             roster
         } else {
-            ensure!(
-                menu.checkpoint.is_some() && menu.resources.is_some(),
-                "missing field roster"
-            );
+            (menu.checkpoint.is_some() && menu.resources.is_some())
+                .require("missing field roster")?;
             menu.roster()
         };
         if let Some(service) = service {
-            ensure!(
-                menu.supports_service(service, roster.combat),
-                "{service:?} service unavailable"
-            );
+            menu.supports_service(service, roster.combat)
+                .require_with(|| format!("{service:?} service unavailable"))?;
         }
         Ok(roster)
     }
 
     /// The equipped slots and stats are visible even when editing is locked.
     pub fn equipment(self, require_access: bool) -> Result<Roster<'a>> {
-        if let Some(page) = self.service().and_then(ServiceView::vendor_equipment) {
+        if let Some(page) = self.vendor().and_then(Vendor::vendor_equipment) {
             return Ok(page);
         }
         self.roster(require_access.then_some(Service::Equip))

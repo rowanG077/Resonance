@@ -1,9 +1,8 @@
 //! Encounter-owned scenario playback. The field caller stays suspended throughout.
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_battle::{ActorId, Battle, BattleFrame};
 use resonance_content::{battle_action::EventHpHold, battle_event::Scene};
-use resonance_events::{EventRuntime, GameWorld, ResourceLibrary, party::Party};
-use std::sync::Arc;
+use resonance_events::ResourceLibrary;
 use symphonia_script::Program;
 use symphonia_script::vm::Memory;
 
@@ -17,8 +16,12 @@ pub struct Prepared {
 
 impl Prepared {
     /// Bind the already captured event script, dialogue and actor motion banks.
-    pub fn load(files: &resonance_content::prepared::Files, scene: Arc<Scene>) -> Result<Self> {
-        super::encounter::event_assets::load(files, scene)
+    pub fn load(files: &Files, scene: Arc<Scene>) -> Result<Self> {
+        Ok(Self {
+            program: scene.program.clone(),
+            resources: Arc::new(ResourceLibrary::battle_event(&scene, files)?),
+            scene: Some(scene),
+        })
     }
 
     pub fn new(program: Arc<Program>, resources: Arc<ResourceLibrary>) -> Self {
@@ -27,11 +30,6 @@ impl Prepared {
             resources,
             scene: None,
         }
-    }
-
-    pub fn with_scene(mut self, scene: Arc<Scene>) -> Self {
-        self.scene = Some(scene);
-        self
     }
 
     pub fn enter(&self, party: &Party) -> Result<Playback> {
@@ -82,11 +80,10 @@ impl Playback {
         self.events.step()?;
         let world = &mut self.events.world;
         crate::dialogue::step_scene(world, &mut self.dialogue, confirm, confirm, true)?;
-        ensure!(
-            world.battle_request.is_none(),
-            "nested battle event request"
-        );
-        Ok(())
+        world
+            .battle_request
+            .is_none()
+            .require("nested battle event request")
     }
 
     fn finished(&self) -> bool {
@@ -105,7 +102,7 @@ impl Playback {
 #[derive(Clone)]
 struct Rescue {
     program: Prepared,
-    party: Arc<Party>,
+    party: Party,
     start: Trigger,
 }
 
@@ -191,7 +188,7 @@ impl Sequence {
         let opening = plan.opening.enter(&party)?;
         let rescue = Rescue {
             program: plan.rescue,
-            party: Arc::new(party),
+            party,
             start: Trigger::CombatTick(plan.rescue_ticks),
         };
         Ok(Self::ready(opening, rescue, boss, scenes, reserve, battle))

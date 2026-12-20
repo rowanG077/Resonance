@@ -1,9 +1,9 @@
 use super::*;
-use resonance_content::observe;
+use crate::test_support::prelude::*;
 use resonance_content::{
-    battle_audio::{Selection, document},
-    field_audio::document as field,
-    library::{Library, Snapshot},
+    battle_audio::document,
+    field_audio::{Selection, document as field},
+    library::Snapshot,
 };
 
 fn battle_definition() -> document::Definition {
@@ -28,7 +28,8 @@ fn stereo(music: u8, effects: u8, voice: u8) -> Settings {
 
 fn prepared_music(root: &Overlay) -> Result<Arc<Assets>> {
     let library = root.library()?;
-    let mixer = Cache::default().capture_fixture(&mut library.snapshot())?;
+    let mixer = Cache::default()
+        .capture_fixture(&mut library.prepare(Diagnostics::new(true), &|| false))?;
     let mut assets = Assets::with_mixer(mixer, Diagnostics::new(true));
     assets.sounds = library
         .catalogue::<resonance_content::sound::Definition>()?
@@ -46,10 +47,8 @@ fn health_conversations_bind_party_branches_and_play_original_audio() -> Result<
     use resonance_game::battle::encounter::{
         Assets as EncounterAssets, PrepareOptions, fixtures::native_formation,
     };
-    let root = asset_root()?;
-    let library = Library::open(&root, &[])?;
-    let (files, data) = crate::test_support::gameplay(&library)?;
-    let diagnostics = files.diagnostics().clone();
+    let game = crate::test_support::gameplay(&crate::test_support::required_library()?)?;
+    let library = &game.session.namespace;
     let mut cache = Cache::default();
     for (formation, members, expected) in [
         (
@@ -60,22 +59,17 @@ fn health_conversations_bind_party_branches_and_play_original_audio() -> Result<
         (79, vec![1, 3], vec![2050, 2051, 2052, 2035, 2036, 2037]),
         (86, vec![3, 4], vec![2064, 2065, 2066, 2067]),
     ] {
-        let mut party = Party::new(&data, Default::default())?;
-        party.formation = members
-            .into_iter()
-            .map(|id| library.native_key::<resonance_content::characters::Entry>(id))
-            .collect::<Result<Vec<_>>>()?;
-        let mut snapshot = library.snapshot();
+        let mut party = Party::new(&game.session, Default::default())?;
+        party.formation = crate::test_support::formation(library, members)?;
+        let mut snapshot = crate::battle::fixtures::snapshot(&game);
         let inputs = EncounterAssets::capture(
             &mut snapshot,
-            &data,
-            &party,
+            &game.session,
+            party,
             Setup {
                 music: Some(library.native_key(93)?),
-                ..native_formation(&library, formation, 60, DefeatPolicy::GameOver)?
+                ..native_formation(library, formation, 60, DefeatPolicy::GameOver)?
             },
-            diagnostics.clone(),
-            &|| false,
         )?;
         let (assets, mut prepared, selected) = inputs.prepare_named(PrepareOptions {
             random_seed: 17,
@@ -93,14 +87,7 @@ fn health_conversations_bind_party_branches_and_play_original_audio() -> Result<
             requested.streams.insert(key.clone());
             lines.push((catalogue.bind(key, sound::Role::RecordedVoice)?, id));
         }
-        let audio = Assets::capture_named(
-            catalogue,
-            &requested,
-            &mut snapshot,
-            diagnostics.clone(),
-            &mut cache,
-            &|| false,
-        )?;
+        let audio = Assets::capture_named(catalogue, &requested, &mut snapshot, &mut cache)?;
         let boss = prepared
             .core
             .actor_ids()
@@ -122,7 +109,7 @@ fn health_conversations_bind_party_branches_and_play_original_audio() -> Result<
         let mut speaking = None;
         for update in 1..=10000 {
             let frame = prepared.core.step(resonance_battle::BattleInput {
-                voice_busy: Some(playback.busy_voices()),
+                voices: Some(playback.voice_activity()),
                 ..Default::default()
             })?;
             for cue in &frame.cues {
@@ -138,14 +125,14 @@ fn health_conversations_bind_party_branches_and_play_original_audio() -> Result<
                 }
             }
             playback.centered(&frame.cues)?;
-            if frames.render_update(&playback.control, update)? > 0.
+            if frames.render_update(update)? > 0.
                 && let Some(id) = speaking
             {
                 audible.insert(id);
             }
             if heard.len() == expected.len()
                 && audible.len() == expected.len()
-                && playback.busy_voices() == ActorSet::default()
+                && playback.voice_activity().announcements == ActorSet::default()
             {
                 break;
             }
@@ -153,8 +140,8 @@ fn health_conversations_bind_party_branches_and_play_original_audio() -> Result<
         observe!("conversation";
             heard => expected;
             audible => expected.into_iter().collect();
-            playback.busy_voices() => ActorSet::default(), "final dialogue stream did not finish";
-            !diagnostics.has_errors();
+            playback.voice_activity().announcements => ActorSet::default(), "final dialogue stream did not finish";
+            !game.files.diagnostics().has_errors();
         );
     }
     Ok(())
@@ -248,7 +235,7 @@ resonance_content::scenarios! {
         root.save(document::PATH, &battle_definition())?;
         let library = root.library()?;
         let mut pinned = library.snapshot();
-        let before = document::Catalogue::capture(&mut pinned, &|| false)?;
+        let before = document::Catalogue::capture(&mut pinned)?;
         let mut document: serde_json::Value =
             pinned.json(PATH, resonance_content::preparation::JSON_LIMIT)?;
         for (bus, decay) in [("field_reverbs", 3.), ("battle_reverbs", 4.)] {
@@ -262,8 +249,8 @@ resonance_content::scenarios! {
         let music_reverb = [0.5, 0.5, 5., 0.5, 0.];
         let key = layer.define_song("test-song", Some(music_reverb))?;
         let edited = root.modded("shared-mix", &layer)?;
-        let mut snapshot = edited.snapshot();
-        let battle = document::Catalogue::capture(&mut snapshot, &|| false)?;
+        let mut snapshot = edited.prepare(Diagnostics::new(true), &|| false);
+        let battle = document::Catalogue::capture(&mut snapshot)?;
         let field = Cache::default().capture_fixture(&mut snapshot)?;
         observe!(
             battle.audio.reverbs => mix.battle_reverbs(), field.reverbs => mix.field_reverbs(),
@@ -272,7 +259,7 @@ resonance_content::scenarios! {
             battle.music.get(&key)?.reverb.map(Into::<[f32; 5]>::into) => Some(music_reverb),
             before.music.get(&key)?.reverb.is_none(),
             before.audio.reverbs[0][2] => 2.,
-            document::Catalogue::capture(&mut pinned, &|| false)?.audio.reverbs[0][2] => 2.,
+            document::Catalogue::capture(&mut pinned)?.audio.reverbs[0][2] => 2.,
         );
         let mut choices = snapshot
             .json::<resonance_content::field::document::Definition>(
@@ -352,7 +339,7 @@ resonance_content::scenarios! {
         root.save(document::PATH, &definition)?;
         let library = root.library()?;
         let mut cache = Cache::default();
-        let field = cache.capture_fixture(&mut library.snapshot())?;
+        let field = cache.capture_fixture(&mut library.prepare(Diagnostics::new(true), &|| false))?;
         let selected = Selection {
             music: [song("test-song")].into(),
             sounds: [sound_key(3)].into(),
@@ -362,16 +349,15 @@ resonance_content::scenarios! {
         // Retain the snapshot together with the catalogue it resolved. Fresh
         // captures share the weak cache without changing retained recordings.
         let layer = |library: &Library| -> Result<_> {
-            let mut snapshot = library.snapshot();
-            Ok((document::Catalogue::capture(&mut snapshot, &|| false)?, snapshot))
+            let mut snapshot = library.prepare(Diagnostics::new(true), &|| false);
+            Ok((document::Catalogue::capture(&mut snapshot)?, snapshot))
         };
         let mut capture = |(catalogue, snapshot): &mut (document::Catalogue, Snapshot),
-                           selection: &Selection, diagnostics, cancelled| {
-            Assets::capture_named(catalogue, selection, snapshot, diagnostics, &mut cache, &|| cancelled)
+                           selection: &Selection| {
+            Assets::capture_named(catalogue, selection, snapshot, &mut cache)
         };
         let mut pinned = layer(&library)?;
-        let strict = || Diagnostics::new(true);
-        let before = capture(&mut pinned, &selected, strict(), false)?;
+        let before = capture(&mut pinned, &selected)?;
         let field_cue = field.native_sound(3)?;
         let before_cue = before.mixer.native_sound(3)?;
         observe!(
@@ -393,23 +379,24 @@ resonance_content::scenarios! {
             .decay_seconds = 3.;
         root.save(document::PATH, &definition)?;
         let fresh = || layer(&root.library()?);
-        let changed = capture(&mut fresh()?, &selected, strict(), false)?;
+        let changed = capture(&mut fresh()?, &selected)?;
         observe!(
             changed.mixer.native_sound(3)?.reverbs() => <[[f32; 5];2]>::from(definition.reverbs.unwrap()),
             before_cue.reverbs()[0][2] => 2.,
         );
         root.mono(INSTRUMENT, &[9000, 8000], 22050)?;
         root.mono(FIRST_LINE, &[7000, 6000], 22050)?;
-        let current = capture(&mut fresh()?, &selected, strict(), false)?;
+        let current = capture(&mut fresh()?, &selected)?;
         observe!("replaced files";
             current.mixer.instrument()?.pcm => [9000, 8000];
             before.mixer.instrument()?.pcm => [16384];
             current.mixer.native_voice(7)?.value(0) => 7000;
             before.mixer.native_voice(7)?.value(0) => 12000;
         );
-        let retained = capture(&mut pinned, &selected, strict(), false)?;
+        let retained = capture(&mut pinned, &selected)?;
         retained.mixer.assert_voice(7, 32028, &[12000]);
-        assert!(capture(&mut pinned, &selected, Diagnostics::default(), true).is_err());
+        pinned.1 = pinned.1.scoped(Default::default(), &|| true)?;
+        assert!(capture(&mut pinned, &selected).is_err());
         fs::remove_file(root.path().join(INSTRUMENT))?;
         // An unrequested effect stays cold. Selecting it must fail under either
         // diagnostic policy. The independent voice-only capture remains valid.
@@ -418,16 +405,16 @@ resonance_content::scenarios! {
             streams: [sound_key(65543)].into(),
             ..Default::default()
         };
-        let voice_only = capture(&mut voice_layer, &voices, strict(), false)?;
+        let voice_only = capture(&mut voice_layer, &voices)?;
         observe!(voice_only.mixer.native_voice(7)?.value(0) => 7000, voice_only.mixer.counts().1 => 0);
         let diagnostics = Diagnostics::default();
-        voice_layer.1 = library.snapshot();
+        voice_layer.1 = library.prepare(diagnostics.clone(), &|| false);
         rejected(
-            capture(&mut voice_layer, &selected, diagnostics.clone(), false),
+            capture(&mut voice_layer, &selected),
             INSTRUMENT,
         );
         assert!(!diagnostics.has_errors(), "selected failures must return to the caller");
-        assert!(capture(&mut fresh()?, &selected, strict(), false).is_err());
+        assert!(capture(&mut fresh()?, &selected).is_err());
     }
 
     recorded_effects_follow_battle_entry_priority_and_return_to_field_ownership {
@@ -514,14 +501,13 @@ impl Assets {
             if let Some(playing) = playing {
                 assert_eq!(playing.priority, VoicePriority::Announcement);
             }
-            audible |= frames.render_update(&playback.control, update)? > 0.;
+            audible |= frames.render_update(update)? > 0.;
         }
         playback.centered(&[])?;
         assert_eq!(audible, voiced);
-        ensure!(
-            playback.voices.is_empty(),
-            "defeat voice unfinished at victory"
-        );
-        Ok(())
+        playback
+            .voices
+            .is_empty()
+            .require("defeat voice unfinished at victory")
     }
 }

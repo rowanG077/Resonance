@@ -41,6 +41,11 @@ macro_rules! commands {
     ($code:ident; $($call:ident $args:tt),+ $(,)?) => {{
         $(commands!(@append $code $call $args);)+
     }};
+    // A native fault must reach the VM, even if it has no declared call name.
+    (@append $code:ident opcode ($op:expr)) => { $code.push(0x2000 | $op) };
+    (@append $code:ident assign_u16 ($address:expr, $value:expr)) => {
+        $crate::bytecode::store_expr(&mut $code, $address, |stack| stack.extend([0x0200, $value, 0]))
+    };
     // Expand case-specific sequences while assembling, before the VM runs.
     (@append $code:ident repeat ($item:pat in $range:expr; $($ops:tt)+)) => {
         for $item in $range { commands!($code; $($ops)+); }
@@ -48,14 +53,28 @@ macro_rules! commands {
     (@append $code:ident when ($include:expr; $($ops:tt)+)) => {
         if $include { commands!($code; $($ops)+); }
     };
-    (@append $code:ident store ($addr:expr, $call:ident($($arg:expr),*))) => {
+    // An optional selector comparison executes in the VM before the store,
+    // exercising its conversion between resource keys and native selectors.
+    (@append $code:ident store ($addr:expr, $call:ident($($arg:expr),*) $(== $selector:expr)?)) => {
         $crate::bytecode::store_expr(&mut $code, $addr, |stack| {
             let op = symphonia_script::NativeCall::$call;
             $crate::bytecode::native(stack, op, &[$($arg),*]);
+            $(stack.extend([0x0200, $selector, 0, 0x3020]);)?
         })
     };
     (@append $code:ident properties ($actor:expr; $($id:expr => $value:expr),+)) => {{
         $(commands!(@append $code SetActorProperty($actor, $id, $value));)+
+    }};
+    // A native call can overwrite the result register. Save each answer in the
+    // real VM before the next call and keep expected values on the test side.
+    (@append $code:ident capture ($cases:ident; $($call:ident($($arg:expr),*) => $expect:expr),+ $(,)?)) => {{
+        $(
+            let op = symphonia_script::NativeCall::$call;
+            let args = vec![$($arg),*];
+            $crate::bytecode::native(&mut $code, op, &args);
+            $crate::bytecode::save_result(&mut $code, 0x100 + $cases.len() as u16 * 4);
+            $cases.push((op, args, symphonia_script::vm::NativeValue::from($expect)));
+        )+
     }};
     // The VM pops the top stack value into its expression register on Calculate(0).
     (@append $code:ident evaluate ()) => { $code.push(0x3000) };

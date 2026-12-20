@@ -44,7 +44,6 @@ pub(super) struct Cache {
     pub scenery: BTreeMap<u8, Scenery>,
     attachments: Vec<Accessory>,
     pub order: ActorOrder,
-    pose_tick: u64,
     pub next_uv_tick: u64,
     sparkles: Vec<SparklePair>,
 }
@@ -59,12 +58,7 @@ impl Cache {
     pub fn sparkles(&self) -> impl Iterator<Item = &accessories::Sparkle> + Clone {
         self.sparkles.iter().map(|p| &p.sample)
     }
-    pub fn sample(
-        &mut self,
-        view: &mut View,
-        input: &Input<'_>,
-        rendered: &BattleFrame,
-    ) -> Result<()> {
+    pub fn sample(&mut self, view: &View, input: &Input<'_>, rendered: &BattleFrame) -> Result<()> {
         if self.key != Some((input.revision, input.next.is_some())) {
             self.prepare(view, input)?;
         }
@@ -109,85 +103,66 @@ impl Cache {
         }
         Ok(())
     }
-    fn prepare(&mut self, view: &mut View, input: &Input<'_>) -> Result<()> {
-        let source = input.source;
-        let elapsed = view.scenery_clock.pose - self.pose_tick;
-        self.pose_tick = view.scenery_clock.pose;
-        let mut next_clock = view.scenery_clock.clone();
-        if let Some(next) = input.next {
-            next_clock.advance(next);
-        }
-        let next = input.next.unwrap_or(source);
-        self.next_uv_tick = next_clock.uv;
+    fn prepare_scenery(
+        &mut self,
+        stage: &Stage,
+        models: &Models,
+        current: &SceneryFrame,
+        source: &BattleFrame,
+        forecast: Option<&BattleFrame>,
+    ) -> Result<()> {
+        let forecast = forecast
+            .map(|next| current.next(stage, models, next))
+            .transpose()?;
+        let next = forecast.as_ref().unwrap_or(current);
+        self.next_uv_tick = next.uv;
         self.scenery.clear();
-        self.attachments.clear();
-        self.sparkles.clear();
-        // Attached layers follow the first layer, which is always prepared first.
-        for (slot, _) in &view.scenery {
-            let model = &view.scenery_models[slot];
-            let from = model.pose(self.pose_tick)?;
-            let to = (next_clock.pose != self.pose_tick)
-                .then(|| model.pose(next_clock.pose))
-                .transpose()?;
-            let matrices = Matrices::new(&from, to.as_ref().unwrap_or(&from));
-            let layer = &view.stage.layers[usize::from(*slot)];
-            let phase = if layer.foreground {
+        for (&slot, from) in &current.layers {
+            let to = &next.layers[&slot];
+            let layer = &stage.layers[usize::from(slot)];
+            let phase = if layer.minimum_alpha.is_some() && current.near(stage, source, slot)? {
+                Layer::CameraSideScenery
+            } else if layer.foreground {
                 Layer::Foreground
             } else {
                 Layer::Scene(0)
             };
-            let mut scenery = Scenery {
-                bones: matrices,
-                pose: from.global,
-                phase,
-                from: view.stage_color(),
-                to: next_clock.tint.color(),
+            let tint = |time: &SceneryFrame, opacity| {
+                let mut color = time.tint.color();
+                color[3] = (u16::from(color[3]) * u16::from(opacity) / 255) as u8;
+                color
             };
-            if let Some(minimum) = layer.minimum_alpha {
-                let alpha = view.scenery_alpha.entry(*slot).or_insert(u8::MAX);
-                let point = |future: bool| {
-                    let world = stage_world(&view.stage, if future { next } else { source });
-                    let world = layer_world(world, layer, |bone| {
-                        self.scenery[&0].bones.endpoint(bone, future)
-                    });
-                    let root = if scenery.pose.is_empty() {
-                        Vec3::ZERO
-                    } else {
-                        Vec3::from_slice(&scenery.bones.endpoint(0, future)[3])
-                    };
-                    world.transform_point3(root)
-                };
-                // Interpolate the fade while keeping the committed camera's draw pass.
-                let near = camera_side(source, point(false))?;
-                *alpha = fade_alpha(*alpha, minimum, view.stage.fade_step, elapsed, near);
-                let future = fade_alpha(
-                    *alpha,
-                    minimum,
-                    view.stage.fade_step,
-                    next_clock.pose - self.pose_tick,
-                    camera_side(next, point(true))?,
-                );
-                if near {
-                    scenery.phase = Layer::CameraSideScenery;
-                }
-                for (color, opacity) in [(&mut scenery.from, *alpha), (&mut scenery.to, future)] {
-                    color[3] = (u16::from(color[3]) * u16::from(opacity) / 255) as u8;
-                }
-            }
-            self.scenery.insert(*slot, scenery);
+            self.scenery.insert(
+                slot,
+                Scenery {
+                    bones: Matrices::new(&from.bones, &to.bones),
+                    pose: from.bones.global.clone(),
+                    phase,
+                    from: tint(current, from.alpha),
+                    to: tint(next, to.alpha),
+                },
+            );
         }
+        Ok(())
+    }
+
+    fn prepare(&mut self, view: &View, input: &Input<'_>) -> Result<()> {
+        let source = input.source;
+        self.prepare_scenery(&view.stage, &view.models, &view.scenery, source, input.next)?;
+        self.attachments.clear();
+        self.sparkles.clear();
         let mut independent = 0;
-        for state in &mut view.accessories {
+        for state in &view.accessories {
             let from = state.sample(source)?;
             let prediction = input
                 .next
                 .map(|next| state.predict(source, next))
                 .transpose()?;
             if state.source.sparkle_texture().is_some() {
-                let current = state.sparkles();
+                let current = state.sparkles(&from);
                 let future = prediction
                     .as_ref()
-                    .map_or(current, |(state, _)| state.sparkles());
+                    .map_or(current, |(state, poses)| state.sparkles(poses));
                 for [i, j] in pairs(current, future, |s| s.id) {
                     let a = i.map(|i| &current[i]);
                     let b = j.map(|j| &future[j]);
@@ -215,14 +190,7 @@ impl Cache {
                     independent += 1;
                     key
                 } else {
-                    Key::Accessory(
-                        state.source.owner,
-                        frame.pass,
-                        matches!(
-                            state.source.style,
-                            resonance_game::battle::encounter::AccessoryStyle::Ordinary
-                        ),
-                    )
+                    state.attached_key(frame.pass)
                 };
                 let uv = frame
                     .uv
@@ -261,23 +229,6 @@ pub(crate) fn pairs<T, K: Ord>(
 pub(crate) fn color(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
     std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8)
 }
-fn camera_side(frame: &BattleFrame, point: Vec3) -> Result<bool> {
-    let camera = frame.camera.context("battle scenery has no camera")?;
-    Ok(scenery_in_foreground(
-        Vec2::new(camera.eye[0], camera.eye[2]),
-        Vec2::new(camera.focus[0], camera.focus[2]),
-        Vec2::new(point.x, point.z),
-    ))
-}
-fn fade_alpha(alpha: u8, minimum: u8, step: u8, elapsed: u64, near: bool) -> u8 {
-    let target = if near { minimum } else { u8::MAX };
-    let step = (u64::from(step) * elapsed).min(255) as u8;
-    if alpha > target {
-        alpha.saturating_sub(step).max(target)
-    } else {
-        alpha.saturating_add(step).min(target)
-    }
-}
 
 /// Attached swords can travel farther than the actor's root during a swing.
 pub(crate) fn continuous_weapon(
@@ -309,4 +260,66 @@ pub(crate) fn continuous_model(
         && a.grounded_host == b.grounded_host
         && a.bones.len() == b.bones.len()
         && crate::battle::nearby(Vec3::from_slice(&a.world[3]), Vec3::from_slice(&b.world[3]))
+}
+
+#[test]
+#[ignore = "requires Martel Temple 1 scenery at RESONANCE_TEST_ASSETS; CPU only"]
+fn scenery_fades_follow_committed_cameras_even_when_draws_are_skipped() -> Result<()> {
+    use resonance_battle::{BattleClock, CameraPose};
+    use resonance_game::battle::stage;
+
+    let library = crate::test_support::required_library()?;
+    let key = battle_stage::document::Key::new("battle/arenas/martel-temple-1")?;
+    let (files, stage) = stage::prepare_named(&library, &key, Diagnostics::new(true), || false)?;
+    let mut models = Models::default();
+    for (slot, animation) in stage::Model::load(&files, &stage)? {
+        models.scenery.insert(
+            slot,
+            super::Scenery {
+                animation,
+                part: None,
+            },
+        );
+    }
+    // A one-degree turn puts the first attached pillar in front of the camera.
+    let frame = |yaw| {
+        let mut camera = CameraPose {
+            eye: [0.; 3],
+            focus: [0., 40., 0.],
+            pitch: 12.,
+            yaw,
+            radius: 1000.,
+        };
+        camera.place_eye();
+        BattleFrame {
+            camera: Some(camera),
+            ..default()
+        }
+    };
+    let (far, near) = (frame(27.), frame(28.));
+    let held = BattleFrame {
+        clock: BattleClock::Held,
+        ..near.clone()
+    };
+    let mut cache = Cache::default();
+    for draw_every_visit in [false, true] {
+        let mut current = SceneryFrame::opening(&stage, &models)?;
+        cache.prepare_scenery(&stage, &models, &current, &far, Some(&near))?;
+        assert_eq!(cache.scenery[&1].color(0.5)[3], 191);
+        for (frame, expected) in [
+            (&far, 255),
+            (&near, 127),
+            (&held, 127),
+            (&near, 0),
+            (&near, 0),
+            (&far, 128),
+        ] {
+            current = current.next(&stage, &models, frame)?;
+            if draw_every_visit || matches!(expected, 127 | 128) {
+                cache.prepare_scenery(&stage, &models, &current, frame, None)?;
+                assert_eq!(cache.scenery[&1].color(0.)[3], expected);
+            }
+        }
+    }
+    Ok(())
 }

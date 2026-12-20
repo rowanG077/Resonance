@@ -1,28 +1,23 @@
 //! Named formations retain enemy identities; slots are private to each encounter.
-use crate::{
-    battle_enemy::document::Key as EnemyKey,
-    battle_formation as runtime,
-    resources::{Key, Resource},
-};
-use anyhow::Result;
-use std::collections::BTreeSet;
+use crate::prelude::*;
+use crate::{battle_enemy::document::Key as EnemyKey, battle_formation as runtime, resources::Key};
 
 pub type FormationKey = Key<Formation>;
 pub type PoolKey = Key<Pool>;
 impl Resource for Formation {
-    const FAMILY: &'static str = "formation";
-    const ROOT: &'static str = "battle/formations";
-    const ENTRY: &'static str = "formation.jsonc";
+    resource_paths!("formation", "battle/formations");
     fn validate(&self) -> Result<()> {
-        requirements! {
-            "formation has an empty actor group" => self.actors.iter().all(|actor| actor.count > 0);
-            "formation exceeds actor capacity" =>
-                self.actors
-                    .iter()
-                    .map(|actor| usize::from(actor.count))
-                    .sum::<usize>()
-                    <= usize::from(u8::MAX) + 1;
-        }
+        self.actors
+            .iter()
+            .all(|actor| actor.count > 0)
+            .require("formation has an empty actor group")?;
+        (self
+            .actors
+            .iter()
+            .map(|actor| usize::from(actor.count))
+            .sum::<usize>()
+            <= usize::from(u8::MAX) + 1)
+            .require("formation exceeds actor capacity")?;
         let limit = usize::from(u8::MAX) + 1;
         if self.actors.len() + self.reserves.len() > limit {
             let resources = self
@@ -31,20 +26,16 @@ impl Resource for Formation {
                 .map(|a| (&a.enemy, a.hidden_name))
                 .chain(self.reserves.iter().map(|r| (&r.enemy, r.hidden_name)))
                 .collect::<BTreeSet<_>>();
-            requirements!("too many formation resource slots" => resources.len() <= limit);
+            (resources.len() <= limit).require("too many formation resource slots")?;
         }
         Ok(())
     }
 }
 impl Resource for Pool {
-    const FAMILY: &'static str = "encounter-pool";
-    const ROOT: &'static str = "battle/encounter-pools";
-    const ENTRY: &'static str = "pool.jsonc";
+    resource_paths!("encounter-pool", "battle/encounter-pools", "pool.jsonc");
     fn validate(&self) -> Result<()> {
-        requirements!("empty encounter pool choice" =>
-            !self.choices.is_empty(), self.choices.iter().all(|choice| choice.weight > 0)
-        );
-        Ok(())
+        (!self.choices.is_empty() && self.choices.iter().all(|choice| choice.weight > 0))
+            .require("empty encounter pool choice")
     }
 }
 

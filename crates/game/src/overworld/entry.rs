@@ -5,7 +5,7 @@ use super::{
     landmarks::{Locations, center},
     travel::State,
 };
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::overworld::{EntryPlacement, Interaction, MovementParameters};
 use std::f32::consts::TAU;
 
@@ -61,10 +61,9 @@ pub(super) fn resolve(
                     parameters.camera_yaw_quantization,
                 );
             } else {
-                ensure!(
-                    previous.is_some(),
-                    "disabled world return has no saved location"
-                );
+                previous
+                    .is_some()
+                    .require("disabled world return has no saved location")?;
             }
         }
     }

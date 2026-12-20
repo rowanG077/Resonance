@@ -1,8 +1,6 @@
 use super::*;
-use crate::tests::scenario::Step::Pause;
-use crate::{ActorAvailability, Control, Cue, ProtectionMode, Sound, tests::actor};
-use resonance_content::observe;
-use resonance_content::scenarios;
+use crate::ProtectionMode;
+use crate::tests::prelude::*;
 #[path = "ex71_tests.rs"]
 mod ex71_tests;
 
@@ -32,7 +30,7 @@ fn battle(party: usize, difference: i8) -> Battle {
     let mut actors = vec![actor(Side::Party); party];
     actors.push(actor(Side::Enemy));
     let mut battle = crate::tests::prepare_actors(actors, 17).finish().unwrap();
-    battle.prepared.escape = Some(definition(party, difference));
+    battle.rules_mut().escape = Some(definition(party, difference));
     battle
 }
 
@@ -123,7 +121,7 @@ fn progress_is_bounded_and_requires_escape_capability() {
     battle.escape.gauge = i16::MAX;
     battle.advance_escape();
     assert_eq!(battle.escape.gauge, MAX_ESCAPE_GAUGE);
-    battle.prepared.escape.as_mut().unwrap().allowed = false;
+    battle.rules_mut().escape.as_mut().unwrap().allowed = false;
     battle.advance_escape();
     assert_eq!(battle.escape.gauge, MAX_ESCAPE_GAUGE);
 }
@@ -239,7 +237,7 @@ fn prepared_escape_rejects_missing_bindings_without_mutating_runtime() {
     assert!(prepared().with_escape(definition(0, 0)).finish().is_err());
     assert!(prepared().with_escape(definition(1, 9)).finish().is_err());
     let mut battle = battle(1, 0);
-    battle.prepared.escape.as_mut().unwrap().allowed = false;
+    battle.rules_mut().escape.as_mut().unwrap().allowed = false;
     assert!(battle.toggle_escape(ActorId(0)).is_err());
     assert!(!battle.escape.requested);
     assert_eq!(battle.ledger.escape_cancellations, 0);

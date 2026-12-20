@@ -1,5 +1,6 @@
 //! Render choices resolved while importing an effect.
 
+use crate::Required;
 #[symphonia_script::asset(snake_case, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ParticleBlend {
     Alpha,
@@ -55,11 +56,8 @@ pub enum UvLayout {
 
 impl UvLayout {
     pub fn validate(self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !matches!(self, Self::AlternatingHalves { panels_per_half: 0 }),
-            "particle UV layout has no panels per half"
-        );
-        Ok(())
+        (!matches!(self, Self::AlternatingHalves { panels_per_half: 0 }))
+            .require("particle UV layout has no panels per half")
     }
 
     /// The atlas packer and live renderer must select the same signed

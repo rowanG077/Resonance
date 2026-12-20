@@ -1,5 +1,6 @@
 //! Action notices using the prepared frame, icon, portrait, and font artwork.
 use super::*;
+use resonance_content::Required;
 
 const FADE_IN_TICKS: u64 = 8;
 const FADE_OUT_TICKS: u64 = 16;
@@ -41,7 +42,7 @@ pub(super) fn layers(art: &Art, enemies: &[EnemyHud], palette: &mut Palette) -> 
         .chain(&art.notices.faces)
         .enumerate()
     {
-        let definition = palette.hud(texture, Depth::Notice, true).nearest();
+        let definition = palette.hud(texture, Depth::Notice, true).nearest(palette);
         definitions.push(if index == FILL - FRAME {
             definition
         } else {
@@ -59,7 +60,7 @@ pub(super) fn layers(art: &Art, enemies: &[EnemyHud], palette: &mut Palette) -> 
         {
             palette
                 .texture(&icon.texture, Depth::Notice, false, true)
-                .nearest()
+                .nearest(palette)
                 .offset_depth(1.)
         } else {
             palette.solid.at(Depth::Notice, 0.)
@@ -75,7 +76,7 @@ pub(super) fn face_art(character: Character) -> (f32, [f32; 4]) {
     (width, [x, y, x + width, y + height])
 }
 
-fn draw_face(character: Character, destination: [f32; 4], alpha: u8, batches: &mut [Batch]) {
+fn draw_face(character: Character, destination: [f32; 4], alpha: u8, batches: &mut [HudLayer]) {
     batches[FACES + character.index()].quad(
         destination,
         face_art(character).1,
@@ -87,7 +88,7 @@ fn subdued(alpha: u8) -> u8 {
     alpha / 2 + alpha / 4
 }
 
-fn draw_frame(left: f32, top: f32, tiles: u32, tint: [u8; 4], alpha: u8, batches: &mut [Batch]) {
+fn draw_frame(left: f32, top: f32, tiles: u32, tint: [u8; 4], alpha: u8, batches: &mut [HudLayer]) {
     let color = hud_color([128, 128, 128, alpha]);
     let fill = hud_color([tint[0] / 2, tint[1] / 2, tint[2] / 2, subdued(alpha)]);
     let emblem_left = left + 56. + (tiles * TILE_WIDTH) as f32;
@@ -259,7 +260,7 @@ impl Artwork {
                 (icon, text.to_owned())
             }
         };
-        ensure!(duration != 0, "empty battle notice lifetime");
+        (duration != 0).require("empty battle notice lifetime")?;
         let side = frame
             .actors
             .get(actor.index())
@@ -281,16 +282,16 @@ impl Artwork {
     }
 
     fn draw_notice(
-        &self,
+        (font, art): (&BitmapFont, &Art),
         text: &str,
         icon: Icon,
         [offset, top]: [f32; 2],
         tint: [u8; 4],
         alpha: u8,
-        batches: &mut [Batch],
+        batches: &mut [HudLayer],
     ) -> Result<f32> {
         let width = text.chars().try_fold(0, |sum, ch| {
-            let glyph = self.font.glyphs.get(&ch).context("missing notice glyph")?;
+            let glyph = font.glyphs.get(&ch).context("missing notice glyph")?;
             Ok::<_, anyhow::Error>(sum + glyph.advance)
         })?;
         let text_width = width * GLYPH_WIDTH / TILE_WIDTH;
@@ -298,7 +299,7 @@ impl Artwork {
         let left = 320. - 48. - (((width / TILE_WIDTH + 1) * GLYPH_WIDTH + 4) / 2) as f32 + offset;
         draw_frame(left, top, tiles, tint, alpha, batches);
         batches[TEXT].caption(
-            &self.font,
+            font,
             text,
             [
                 left + 66. - ((text_width % TILE_WIDTH) / 2) as f32,
@@ -312,7 +313,7 @@ impl Artwork {
             [[128, 128, 128, alpha]; 2],
         )?;
         let icon = icon as usize;
-        let [u, v] = self.art.notices.icon_origins[icon].map(f32::from);
+        let [u, v] = art.notices.icon_origins[icon].map(f32::from);
         let right = left + 56. + (tiles * TILE_WIDTH) as f32;
         batches[ICONS + icon].tile(
             [right + 5., top + 21.],
@@ -322,152 +323,157 @@ impl Artwork {
         Ok(left)
     }
 
+    pub(super) fn render_notices(
+        &mut self,
+        frame: &BattleFrame,
+        party: &[resonance_content::characters::Key],
+        fraction: f32,
+    ) -> Result<()> {
+        layers::paint(&mut self.ui.notice, |batches| {
+            use resonance_battle::BattleResult::Escaped;
+            if let Some(result) = &self.results {
+                if let Some(chef) = &result.model.cook_prompt
+                    && let Some(role) = character_role(&self.session, &chef.character)?
+                {
+                    draw_face(role, [480., 416., 512., 448.], 255, batches);
+                }
+                for (character, offset) in result.page_characters(fraction) {
+                    if let Some(role) = character_role(&self.session, character)? {
+                        draw_face(
+                            role,
+                            [104. + offset, 357., 136. + offset, 389.],
+                            255,
+                            batches,
+                        );
+                    }
+                }
+            }
+            // Every slot shares the same banner and portrait anchor. Enemy icons
+            // live after the three slots because formations can have any group count.
+            let mut banner = |start,
+                              actor: Option<ActorId>,
+                              text: &str,
+                              icon,
+                              [offset, top]: [f32; 2],
+                              tint,
+                              alpha|
+             -> Result<()> {
+                let left = Self::draw_notice(
+                    (&self.font, &self.art),
+                    text,
+                    icon,
+                    [offset, top],
+                    tint,
+                    alpha,
+                    &mut batches[start..start + FACES],
+                )?;
+                let [x, y] = [left + 20., top + 11.];
+                let rect = [x, y, left + 52., top + 43.];
+                let color = hud_color([128, 128, 128, alpha]);
+                match actor {
+                    None => {
+                        batches[start + FRAME].quad(rect, [384., 384., 416., 416.], color);
+                    }
+                    Some(actor) if start == ENEMY_NOTICE => {
+                        if let Some((group, icon)) = self.combat.enemies.iter().find_map(|e| {
+                            (e.actor == actor).then_some((usize::from(e.group), e.icon.as_ref()?))
+                        }) {
+                            batches[ENEMY_ICONS + group].quad(rect, icon.notice_uv, color);
+                        }
+                    }
+                    Some(actor) => {
+                        let slot = frame.actors[..actor.index()]
+                            .iter()
+                            .filter(|a| a.side == Side::Party)
+                            .count();
+                        let key = party.get(slot).context("notice party character missing")?;
+                        if let Some(character) = character_role(&self.session, key)? {
+                            let width = if character == Character::Presea {
+                                40.
+                            } else {
+                                32.
+                            };
+                            draw_face(
+                                character,
+                                [x, y, x + width, y + 32.],
+                                alpha,
+                                &mut batches[start..],
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            };
+            if matches!(frame.recognized_result, None | Some(Escaped)) {
+                let first_top = if self.notices.outcome.is_some() {
+                    OUTCOME_TOP + ROW_SPACING
+                } else {
+                    15.
+                };
+                for (side, message) in self.notices.messages.iter().enumerate() {
+                    let Some(message) = message else { continue };
+                    let newest = side == self.notices.newest;
+                    let (alpha, fading) = message.opacity_and_offset(fraction);
+                    let alpha = if newest { alpha } else { subdued(alpha) };
+                    let party_side = side == Side::Party as usize;
+                    let top = first_top + if newest { 0. } else { ROW_SPACING };
+                    let (offset, start, tint) = if party_side {
+                        (-fading, 0, self.settings.colors.dialogue)
+                    } else {
+                        (fading, ENEMY_NOTICE, self.settings.colors.choice)
+                    };
+                    banner(
+                        start,
+                        Some(message.actor),
+                        &message.text,
+                        message.icon,
+                        [offset, top],
+                        tint,
+                        alpha,
+                    )?;
+                }
+            }
+            if let Some((result, age)) = self.notices.outcome {
+                let alpha = ((age as f32 + fraction) * 256. / FADE_IN_TICKS as f32) as u8;
+                let (leader, text) = if result == Escaped {
+                    let leader = resonance_battle::preferred_party_leader(
+                        frame.actors.iter().map(|actor| &actor.state),
+                    );
+                    (leader, &self.art.notices.escaped)
+                } else {
+                    (None, &self.art.notices.defeated)
+                };
+                banner(
+                    OUTCOME_NOTICE,
+                    leader,
+                    text,
+                    Icon::Outcome,
+                    [0., OUTCOME_TOP],
+                    self.settings.colors.popup,
+                    alpha,
+                )?;
+            }
+            for (index, layer) in batches.iter_mut().enumerate() {
+                layer.depth = layer_depth(index, self.notices.newest, self.results.is_some());
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn draw_notices(
         &mut self,
         frame: &BattleFrame,
         party: &[resonance_content::characters::Key],
         fraction: f32,
     ) -> Result<Vec<Batch>> {
-        let mut batches = layers::begin(&mut self.ui.notice);
-        use resonance_battle::BattleResult::Escaped;
-        if let Some(result) = &self.results {
-            if let Some(chef) = &result.model.cook_prompt
-                && let Some(role) = self.character_role(&chef.character)?
-            {
-                draw_face(role, [480., 416., 512., 448.], 255, &mut batches);
-            }
-            for (character, offset) in result.page_characters(fraction) {
-                if let Some(role) = self.character_role(character)? {
-                    draw_face(
-                        role,
-                        [104. + offset, 357., 136. + offset, 389.],
-                        255,
-                        &mut batches,
-                    );
-                }
-            }
-        }
-        // Every slot shares the same banner and portrait anchor. Enemy icons
-        // live after the three slots because formations can have any group count.
-        let mut banner = |start,
-                          actor: Option<ActorId>,
-                          text: &str,
-                          icon,
-                          [offset, top]: [f32; 2],
-                          tint,
-                          alpha|
-         -> Result<()> {
-            let left = self.draw_notice(
-                text,
-                icon,
-                [offset, top],
-                tint,
-                alpha,
-                &mut batches[start..start + FACES],
-            )?;
-            let [x, y] = [left + 20., top + 11.];
-            let rect = [x, y, left + 52., top + 43.];
-            let color = hud_color([128, 128, 128, alpha]);
-            match actor {
-                None => {
-                    batches[start + FRAME].quad(rect, [384., 384., 416., 416.], color);
-                }
-                Some(actor) if start == ENEMY_NOTICE => {
-                    if let Some((group, icon)) = self.combat.enemies.iter().find_map(|e| {
-                        (e.actor == actor).then_some((usize::from(e.group), e.icon.as_ref()?))
-                    }) {
-                        batches[ENEMY_ICONS + group].quad(rect, icon.notice_uv, color);
-                    }
-                }
-                Some(actor) => {
-                    let slot = frame.actors[..actor.index()]
-                        .iter()
-                        .filter(|a| a.side == Side::Party)
-                        .count();
-                    let key = party.get(slot).context("notice party character missing")?;
-                    if let Some(character) = self.character_role(key)? {
-                        let width = if character == Character::Presea {
-                            40.
-                        } else {
-                            32.
-                        };
-                        draw_face(
-                            character,
-                            [x, y, x + width, y + 32.],
-                            alpha,
-                            &mut batches[start..],
-                        );
-                    }
-                }
-            }
-            Ok(())
-        };
-        if matches!(frame.recognized_result, None | Some(Escaped)) {
-            let first_top = if self.notices.outcome.is_some() {
-                OUTCOME_TOP + ROW_SPACING
-            } else {
-                15.
-            };
-            for (side, message) in self.notices.messages.iter().enumerate() {
-                let Some(message) = message else { continue };
-                let newest = side == self.notices.newest;
-                let (alpha, fading) = message.opacity_and_offset(fraction);
-                let alpha = if newest { alpha } else { subdued(alpha) };
-                let party_side = side == Side::Party as usize;
-                let top = first_top + if newest { 0. } else { ROW_SPACING };
-                let (offset, start, tint) = if party_side {
-                    (-fading, 0, self.settings.colors.dialogue)
-                } else {
-                    (fading, ENEMY_NOTICE, self.settings.colors.choice)
-                };
-                banner(
-                    start,
-                    Some(message.actor),
-                    &message.text,
-                    message.icon,
-                    [offset, top],
-                    tint,
-                    alpha,
-                )?;
-            }
-        }
-        if let Some((result, age)) = self.notices.outcome {
-            let alpha = ((age as f32 + fraction) * 256. / FADE_IN_TICKS as f32) as u8;
-            let (leader, text) = if result == Escaped {
-                let leader = resonance_battle::preferred_party_leader(
-                    frame.actors.iter().map(|actor| &actor.state),
-                );
-                (leader, &self.art.notices.escaped)
-            } else {
-                (None, &self.art.notices.defeated)
-            };
-            banner(
-                OUTCOME_NOTICE,
-                leader,
-                text,
-                Icon::Outcome,
-                [0., OUTCOME_TOP],
-                self.settings.colors.popup,
-                alpha,
-            )?;
-        }
-        Ok(batches)
-    }
-
-    pub(super) fn render_notices(
-        &mut self,
-        frame: &BattleFrame,
-        party: &[resonance_content::characters::Key],
-        fraction: f32,
-        commands: &mut Commands,
-    ) -> Result<()> {
-        let batches = self.draw_notices(frame, party, fraction)?;
-        for (index, (layer, batch)) in self.ui.notice.iter_mut().zip(batches).enumerate() {
-            let depth = layer_depth(index, self.notices.newest, self.results.is_some());
-            layer.set_depth(depth, commands);
-            layer.upload(batch, commands)?;
-        }
-        Ok(())
+        self.render_notices(frame, party, fraction)?;
+        Ok(self
+            .ui
+            .notice
+            .iter()
+            .map(|layer| layer.batch.clone())
+            .collect())
     }
 }
 
@@ -479,7 +485,7 @@ mod tests {
 
     resonance_content::scenarios! {
         setup {
-            let (mut hud, _, _app) = test_artwork()?;
+            let (mut hud, _app) = test_artwork()?;
             let frame = fixtures::frame(1, 0);
         }
         #[ignore = "requires cooked HUD artwork; CPU optional-caption playback only"]
@@ -514,14 +520,8 @@ mod tests {
                 let name = hud.session.rules.technique_text(&key)?.name.clone();
                 hud.notice(actor_id(0), Notice::Technique(&name), 90, &frame)?;
                 hud.notices.advance(&frame, 8);
-                ensure!(
-                    hud.party_notice_text() == Some(name.as_str()),
-                    "lost mystic caption during playback"
-                );
-                ensure!(
-                    !hud.draw_notices(&frame, party, 0.)?[TEXT].is_empty(),
-                    "mystic caption has no glyph geometry"
-                );
+                (hud.party_notice_text() == Some(name.as_str())).require("lost mystic caption during playback")?;
+                (!hud.draw_notices(&frame, party, 0.)?[TEXT].is_empty()).require("mystic caption has no glyph geometry")?;
             }
         }
     }
@@ -577,7 +577,7 @@ mod tests {
         use resonance_battle::{BattleResult, Control};
         use resonance_game::battle::lifecycle::Request;
 
-        let (mut hud, _, _app) = test_artwork()?;
+        let (mut hud, _app) = test_artwork()?;
         let mut frame = fixtures::frame(2, 1);
         frame.actors[0].control = Control::Auto;
         frame.actors[1].control = Control::Manual;
@@ -651,7 +651,7 @@ mod tests {
             fixtures::asset_root().join(&art.notices.fill.texture.path),
         )?)?
         .remove(0);
-        let mut batches = (0..FACES).map(|_| Batch::default()).collect::<Vec<_>>();
+        let mut batches: [HudLayer; FACES] = default();
         draw_frame(180., 15., 1, [128; 4], 255, &mut batches);
         // The HUD addresses logical atlas units. Check each decoded texel,
         // including higher-resolution pages and independently packed fills.
@@ -661,9 +661,9 @@ mod tests {
                     image.width as f32 / region.texture.width as f32,
                     image.height as f32 / region.texture.height as f32,
                 );
-                batches[index].translate_uv(region.offset);
+                let offset = Vec2::from_array(region.offset.map(f32::from));
                 for uv in batches[index].iter_mut().flat_map(|cell| &mut cell.uv) {
-                    *uv = (Vec2::from_array(*uv) * scale).to_array();
+                    *uv = ((Vec2::from_array(*uv) + offset) * scale).to_array();
                 }
                 scale
             };
@@ -685,21 +685,20 @@ mod tests {
             for x in left..=right {
                 let point = origin + Vec2::new(x as f32 + 0.5, -(y as f32 + 0.5)) / scale;
                 let fills = covered(&batches[FILL], &fill, point);
-                ensure!(fills <= 1, "overlapping emblem fill at {x},{y}");
+                (fills <= 1).require_with(|| format!("overlapping emblem fill at {x},{y}"))?;
                 if covered(border, &frame, point) == 0 {
-                    ensure!(fills == 1, "empty emblem interior at {x},{y}");
+                    (fills == 1).require_with(|| format!("empty emblem interior at {x},{y}"))?;
                     visible_fill = true;
                 }
             }
         }
-        ensure!(visible_fill, "no visible fill inside the emblem border");
-        Ok(())
+        visible_fill.require("no visible fill inside the emblem border")
     }
 
     #[test]
     #[ignore = "requires cooked HUD artwork; CPU composition only"]
     fn notices_keep_the_full_emblem_and_composite_in_recency_order() -> Result<()> {
-        let (mut hud, _, _app) = test_artwork()?;
+        let (mut hud, _app) = test_artwork()?;
         let mut frame = fixtures::frame(1, 1);
         let party = &fixtures::party_keys(&hud, &[Character::Genis])?;
         hud.settings.colors.dialogue = [60, 140, 180, 232];
@@ -721,8 +720,8 @@ mod tests {
             );
             assert_eq!(batches[TEXT][0].positions[0], [text_left - 320., 214., 0.]);
             assert_eq!(batches[FILL][0].colors[0], hud_color([30, 70, 90, 190]));
-            assert!(hud.ui.notice[FRAME].nearest);
-            assert!(!hud.ui.notice[TEXT].nearest);
+            assert!(hud.ui.notice[FRAME].material.sampling.is_some());
+            assert!(hud.ui.notice[TEXT].material.sampling.is_none());
         }
         hud.notice(actor_id(1), Notice::Effect("Poisonous Pollen"), 12, &frame)?;
         hud.notices.advance(&frame, 8);
@@ -747,8 +746,8 @@ mod tests {
         assert_eq!(remaining[FRAME].positions(), paired[FRAME].positions());
         assert_eq!(remaining[FRAME].colors(), paired[FRAME].colors());
 
-        let library = resonance_content::library::Library::open(&fixtures::asset_root(), &[])?;
-        let rules = resonance_content::battle_rules::capture(&mut library.snapshot(), &|| false)?;
+        let library = crate::test_support::installed_library()?;
+        let rules = resonance_content::battle_rules::capture(&mut library.snapshot())?;
         hud.configure_unison_names(&rules.unison)?;
         let actor = actor_id(0);
         frame.unison = Some(resonance_battle::UnisonFrame {

@@ -14,7 +14,7 @@ fn grade_shop_large_stacks_allow_item_use_and_magic_lens() -> Result<()> {
         .insert(resonance_content::grade::Benefit::ThirtyItems);
     native.stock(&[(1, 30), (37, 30)])?;
     let mut fixture = native.start()?;
-    let candidate = &mut fixture.candidate;
+    let candidate = fixture.lifecycle.live_mut();
     let (gel, gel_id) = native_item_with_id(&candidate.session, 1)?;
     let (lens, lens_id) = native_item_with_id(&candidate.session, 37)?;
     let user = candidate.setup.actors[0].0;
@@ -46,11 +46,8 @@ resonance_content::scenarios! {
 
     candidate_item_loans_preserve_authoritative_storage {
         native.stock(&[(1, 2), (37, 4)])?;
-        let Scenario {
-            mut candidate,
-            field,
-            ..
-        } = native.start()?;
+        let Scenario { lifecycle, field, .. } = native.start()?;
+        let mut candidate = lifecycle.into_candidate();
         let (gel, gel_id) = native_item_with_id(&candidate.session, 1)?;
         let (lens, lens_id) = native_item_with_id(&candidate.session, 37)?;
         let user = candidate.actor_for(4)?;
@@ -131,7 +128,7 @@ resonance_content::scenarios! {
         native.stock(&[(37, 4)])?;
         // A second spawn shares the first enemy’s species.
         native.bindings.push(Default::default());
-        let Scenario { mut candidate, .. } = native.start()?;
+        let mut candidate = native.start()?.lifecycle.into_candidate();
         let (lens, lens_id) = native_item_with_id(&candidate.session, 37)?;
         let first = candidate.setup.enemies[0].actor;
         let second = candidate.setup.enemies[1].actor;
@@ -172,20 +169,19 @@ resonance_content::scenarios! {
     #[ignore = "requires current Items/profile/script publications; CPU only"]
     synchronous_item_release_spends_once_and_finish_maps_usage_to_character {
         let (gel, gel_id) = f.item(1)?;
-        let raine = native_key::<CharacterEntry>(&f.candidate.session, 4)?;
-        assert_eq!(f.candidate.setup.actors[0].1, raine);
-        let lloyd = native_key::<CharacterEntry>(&f.candidate.session, 1)?;
+        let raine = native_key::<CharacterEntry>(&f.live().session, 4)?;
+        assert_eq!(f.live().setup.actors[0].1, raine);
+        let lloyd = native_key::<CharacterEntry>(&f.live().session, 1)?;
         let hp = f.actor(user).hp;
         let grade = f.battle.ledger().grade();
         f.use_item(user, gel_id)?;
         assert_eq!(f.actor(user).hp, hp); // Full-vitals gel still spends.
-        assert_eq!(f.candidate.party.items[&gel], 1);
-        assert_eq!(f.candidate.party.battles.items, f.field.battles.items);
-        assert_eq!(f.battle.ledger().items[user.index()], 1);
+        assert_eq!(f.live().party.items[&gel], 1);
+        assert_eq!(f.live().party.battles.items, f.field.battles.items);
+        assert_eq!(f.battle.ledger().achievements[user].items, 1);
         assert_eq!(f.battle.ledger().grade(), grade - 5);
         assert!(!f.battle.is_diagnostic());
-        let outcome = f.candidate.finish_as_escaped(&mut f.battle)?;
-        let completed = f.candidate.finish(&f.battle, &outcome)?;
+        let completed = f.settle_escape()?;
         assert_eq!(completed.party.items[&gel], 1);
         assert!(completed.party.battles.battle_gel_used);
         assert_eq!(
@@ -203,24 +199,22 @@ resonance_content::scenarios! {
     #[ignore = "requires current Items/profile/script publications; CPU only"]
     diagnostic_after_successful_item_cannot_produce_a_committable_candidate {
         let (gel, gel_id) = f.item(1)?;
-        let raine = native_key::<CharacterEntry>(&f.candidate.session, 4)?;
+        let raine = native_key::<CharacterEntry>(&f.live().session, 4)?;
         f.use_item(user, gel_id)?;
-        assert_eq!(f.candidate.party.items[&gel], 1);
-        assert_eq!(f.battle.ledger().items[user.index()], 1);
+        assert_eq!(f.live().party.items[&gel], 1);
+        assert_eq!(f.battle.ledger().achievements[user].items, 1);
         // A second use is queued against a stale quantity. The live core must
         // cancel at preflight, mark the skipped simulation diagnostic and continue.
         f.advance_until(300, |f| f.battle.can_queue_item(user))?;
-        f.candidate.party.items.remove(&gel);
+        f.lifecycle.live_mut().party.items.remove(&gel);
         let diagnostics = Diagnostics::new(false);
         f.battle.set_diagnostics(diagnostics.clone());
         f.use_item(user, gel_id)?;
         assert!(f.battle.is_diagnostic());
         assert!(!diagnostics.entries().is_empty());
-        assert_eq!(f.battle.ledger().items[user.index()], 1);
-        let outcome = f.candidate.finish_as_escaped(&mut f.battle)?;
+        assert_eq!(f.battle.ledger().achievements[user].items, 1);
         assert_eq!(
-            f.candidate
-                .finish(&f.battle, &outcome)
+            f.settle_escape()
                 .err()
                 .unwrap()
                 .to_string(),
@@ -241,8 +235,9 @@ resonance_content::scenarios! {
             },
         };
         for original in [14, 18, 44] {
-            let item = native_item_id(&f.candidate.session, original)?;
-            give_item(&mut f.candidate.party, &f.candidate.session, original, 1)?;
+            let item = native_item_id(&f.live().session, original)?;
+            let candidate = f.lifecycle.live_mut();
+            give_item(&mut candidate.party, &candidate.session, original, 1)?;
             f.advance_until(300, |f| f.battle.can_queue_item(user))?;
             f.use_item(user, item)?;
         }
@@ -252,13 +247,13 @@ resonance_content::scenarios! {
         observe!("temporary combat buffs";
             actor.conditions.base().intersection(effects) => effects;
             actor.elements.enchantment => Some(Element::Water);
-            f.candidate.conditions(&f.battle)[0] => actor.conditions.effective();
+            f.live().conditions(&f.battle)[0] => actor.conditions.effective();
         );
         let raine = f.member_index(4)?;
-        f.candidate.party.members[raine].ailments.paralysis = true; // Controlled stale saved data.
-        f.candidate.sync_party(&f.battle)?;
+        f.lifecycle.live_mut().party.members[raine].ailments.paralysis = true; // Controlled stale saved data.
+        f.lifecycle.live_mut().sync_party(&f.battle)?;
         assert_eq!(
-            f.candidate.party.members[raine].ailments,
+            f.live().party.members[raine].ailments,
             Default::default()
         );
     }
@@ -268,10 +263,10 @@ resonance_content::scenarios! {
 #[ignore = "requires current Items/profile/script publications; CPU only"]
 fn all_divide_and_hourglass_inventory_return_queues_selected_user_and_spends_at_release()
 -> Result<()> {
-    use crate::battle::command::{self, Input, InputKind, View};
-
-    fn visit(owner: &mut command::Owner, f: &mut Scenario, input: Input) -> Result<command::Step> {
-        owner.step_with_candidate(input, None, &mut f.battle, &mut f.candidate)
+    fn hold(f: &mut Scenario, input: Input) -> Result<Vec<Event>> {
+        let (frame, events) = f.command(input)?;
+        assert!(frame.clock.paused(), "{input:?}");
+        Ok(events)
     }
 
     let pad = |input| Input {
@@ -279,107 +274,91 @@ fn all_divide_and_hourglass_inventory_return_queues_selected_user_and_spends_at_
         ..input
     };
     for item in [38, 39] {
-        let mut installed = Installed::new(&[4, 1], 2, &[])?;
+        // Admit the third pad through its own manual actor, then consume
+        // inventory input from another pad on behalf of the leader.
+        let mut installed = Installed::new(&[4, 3, 1], 2, &[])?;
+        installed.party.settings.battle_controls[2] = 0;
         installed.party.items.clear();
         give_item(&mut installed.party, &installed.source.session, item, 2)?;
-        let mut f = installed.start()?;
-        let item_key = native_item(&f.candidate.session, item)?;
-        let ui_item = f.candidate.session.rules.item_ui_handle(&item_key)?;
-        f.enter()?;
+        let mut f = installed.enter()?;
+        let item_key = native_item(&f.live().session, item)?;
+        let ui_item = f.live().session.rules.item_ui_handle(&item_key)?;
         let user = f.leader();
-        let menu_actor = f.actor_id(1);
+        let menu_actor = f.actor_id(2);
         assert_ne!(user, menu_actor);
         assert!(f.battle.can_queue_item(user)?);
         let random = f.battle.random_state();
         let grade = f.battle.ledger().grade();
-        let party_before = serde_json::to_value(&f.candidate.party)?;
-        let mut owner = command::Owner::default();
-        let admission = command::Frame::strip(menu_actor, ControllerPort::Three, 0xff);
-        let opened = owner.step_with_candidate(
-            pad(Input::open()),
-            Some(admission),
-            &mut f.battle,
-            &mut f.candidate,
-        )?;
-        assert!(opened.paused);
-        assert_eq!(owner.controller(), Some(ControllerPort::Three));
-        assert!(matches!(owner.frame().unwrap().view, View::Strip));
+        let party_before = f.party_value()?;
+        hold(&mut f, pad(Input::open()))?;
+        assert_eq!(
+            f.lifecycle.commands().controller(),
+            Some(ControllerPort::Three)
+        );
+        assert_eq!(f.view(), View::Strip);
         for _ in 0..2 {
-            visit(&mut owner, &mut f, pad(Input::step(-1)))?;
+            hold(&mut f, pad(Input::step(-1)))?;
         }
         let confirm = pad(Input::confirm());
-        visit(&mut owner, &mut f, confirm)?;
-        let frame = owner.frame().unwrap();
+        hold(&mut f, confirm)?;
+        let frame = f.lifecycle.commands().frame().unwrap();
         assert_eq!(frame.actor, menu_actor);
-        assert!(matches!(
-            frame.view,
-            View::User(actors, _) if actors[0].actor == user && actors[0].eligible
-        ));
-        let strip = f.candidate.command_script().unwrap();
+        assert!(
+            matches!(&frame.view, View::User(actors, _) if actors[0].actor == user && actors[0].eligible)
+        );
+        let strip = f.live().command_script().unwrap();
         assert_eq!(strip.ui.get("menu::battle_state::actor", 0), 0);
-        let entered = visit(&mut owner, &mut f, confirm)?;
-        assert!(entered.events.contains(&command::Event::Cue(2)));
-        assert!(entered.paused);
-        assert_eq!(owner.input_kind(), InputKind::SharedMenu);
-        assert!(matches!(owner.frame().unwrap().view, View::Inventory(..)));
-        assert_eq!(f.battle.pending_item(), None);
+        assert!(hold(&mut f, confirm)?.contains(&Event::Cue(2)));
+        assert_eq!(f.lifecycle.commands().input_kind(), InputKind::SharedMenu);
+        assert!(matches!(f.view(), View::Inventory(..)));
+        assert!(f.battle.pending_item().is_none());
 
-        let mut ready = false;
-        for _ in 0..20 {
-            let opened = visit(&mut owner, &mut f, Input::default())?;
-            assert!(opened.paused);
-            let View::Inventory(list, _) = owner.frame().unwrap().view else {
+        for tick in 1..=20 {
+            hold(&mut f, Input::default())?;
+            let View::Inventory(list, _) = f.view() else {
                 panic!("item{item} lost inventory during opening");
             };
             assert_eq!(list.len(), 1);
             assert_eq!(list[0].id, ui_item);
-            assert_eq!(f.battle.pending_item(), None);
-            let strip = f.candidate.command_script().unwrap();
+            assert!(f.battle.pending_item().is_none());
+            let strip = f.live().command_script().unwrap();
             if strip.ui.get("menu::items_state::page_fade", 255) == 0 {
-                ready = true;
                 break;
             }
+            assert!(tick < 20, "inventory did not open for item {item}");
         }
-        assert!(ready, "item inventory should finish opening");
-        // Shared inventory accepts the merged menu action from another pad.
-        let accepted = visit(&mut owner, &mut f, Input::shared(MenuAction::Confirm))?;
-        assert!(accepted.events.contains(&command::Event::Cue(2)));
-        assert!(accepted.paused);
-        assert_eq!(f.battle.pending_item(), None);
-        let mut closed = false;
-        for _ in 0..20 {
-            let returned = visit(&mut owner, &mut f, Input::default())?;
-            if owner.controller().is_none() {
-                assert!(returned.paused);
-                assert_eq!(returned.events, [command::Event::VoiceStreamsPaused(false)]);
-                assert!(owner.frame().is_none());
-                closed = true;
+        assert!(hold(&mut f, Input::shared(MenuAction::Confirm))?.contains(&Event::Cue(2)));
+        assert!(f.battle.pending_item().is_none());
+        for tick in 1..=20 {
+            let events = hold(&mut f, Input::default())?;
+            if f.lifecycle.commands().controller().is_none() {
+                assert_eq!(events, [Event::VoiceStreamsPaused(false)]);
+                assert!(f.lifecycle.commands().frame().is_none());
                 break;
             }
-            assert!(returned.paused);
-            assert!(matches!(owner.frame().unwrap().view, View::Inventory(..)));
-            assert_eq!(f.battle.pending_item(), None);
+            assert!(matches!(f.view(), View::Inventory(..)));
+            assert!(f.battle.pending_item().is_none());
+            assert!(tick < 20, "inventory did not close for item {item}");
         }
-        assert!(closed, "item selection should finish its transition");
         let request = use_on_self(user, ui_item);
         assert_eq!(f.battle.pending_item(), Some(request));
         assert_eq!(f.battle.random_state(), random);
         assert_eq!(f.battle.ledger().grade(), grade);
-        assert_eq!(serde_json::to_value(&f.candidate.party)?, party_before);
+        assert_eq!(f.party_value()?, party_before);
         assert!(!f.battle.all_divide_active());
         assert_eq!(f.battle.hourglass_remaining(), 0);
 
-        let resumed = visit(&mut owner, &mut f, Input::default())?;
-        assert!(!resumed.paused);
-        assert!(owner.frame().is_none());
+        let (resumed, _) = f.command(Input::default())?;
+        assert!(!resumed.clock.paused());
+        assert!(f.lifecycle.commands().frame().is_none());
         assert_eq!(f.battle.pending_item(), Some(request));
         f.finish_release(300)?;
         assert_eq!(f.battle.pending_item(), None);
-        assert_eq!(f.candidate.party.items[&item_key], 1);
+        assert_eq!(f.live().party.items[&item_key], 1);
         assert_eq!(f.field.items[&item_key], 2);
-        assert_eq!(f.candidate.party.battles.items, f.field.battles.items);
-        assert_eq!(f.battle.ledger().items[user.index()], 1);
-        assert_eq!(f.battle.ledger().items[menu_actor.index()], 0);
+        assert_eq!(f.live().party.battles.items, f.field.battles.items);
+        assert_eq!(f.battle.ledger().achievements[user].items, 1);
+        assert_eq!(f.battle.ledger().achievements[menu_actor].items, 0);
         assert_eq!(f.battle.ledger().grade(), grade - 5);
         assert_eq!(f.battle.all_divide_active(), item == 38);
         assert_eq!(f.battle.hourglass_remaining() > 0, item == 39);
@@ -387,8 +366,8 @@ fn all_divide_and_hourglass_inventory_return_queues_selected_user_and_spends_at_
         for _ in 0..10 {
             f.step()?;
         }
-        assert_eq!(f.candidate.party.items[&item_key], 1);
-        assert_eq!(f.battle.ledger().items[user.index()], 1);
+        assert_eq!(f.live().party.items[&item_key], 1);
+        assert_eq!(f.battle.ledger().achievements[user].items, 1);
     }
     Ok(())
 }
@@ -409,54 +388,54 @@ fn colette_critical_up_activation_and_finish_preserve_discovery_once() -> Result
         let mut installed = Installed::new(&[2, 1], 2, &[])?;
         let index = native_member(&installed.party, &installed.source.session, 2)?;
         let member = &mut installed.party.members[index];
-        member.ex_gems = [1, 1, 0, 0];
-        member.ex_skills = equipped.clone();
+        member.training.ex_gems = [1, 1, 0, 0];
+        member.training.ex_skills = equipped.clone();
         if remembered {
-            member.compound_ex_skills.insert(recipe.clone());
+            member.training.compound_ex_skills.insert(recipe.clone());
         }
         if recent {
-            member.recent_compound_ex_skills.insert(recipe.clone());
+            member
+                .training
+                .recent_compound_ex_skills
+                .insert(recipe.clone());
         }
         let mut f = installed.start()?;
-        let owner = native_key::<CharacterEntry>(&f.candidate.session, 2)?;
-        let actor = f
-            .candidate
-            .setup
-            .actor(&owner)
-            .context("missing EX owner")?;
+        let owner = native_key::<CharacterEntry>(&f.live().session, 2)?;
+        let actor = f.live().setup.actor(&owner).context("missing EX owner")?;
         let member_index = f.member_index(2)?;
         let field_before = serde_json::to_value(&f.field)?;
         let expected = (!remembered)
             .then_some(actor)
             .into_iter()
             .collect::<ActorSet>();
-        assert_eq!(f.candidate.new_ex_skills, expected);
+        assert_eq!(f.live().new_ex_skills, expected);
         let check_discovery = |party: &Party| {
             let member = &party.members[member_index];
             observe!("compound EX discovery";
-                member.compound_ex_skills.contains(&recipe);
-                member.recent_compound_ex_skills.contains(&recipe) => !remembered || recent;
+                member.training.compound_ex_skills.contains(&recipe);
+                member.training.recent_compound_ex_skills.contains(&recipe) => !remembered || recent;
             );
         };
-        check_discovery(&f.candidate.party);
+        check_discovery(&f.live().party);
         assert_eq!(
             f.field.members[member_index]
+                .training
                 .compound_ex_skills
                 .contains(&recipe),
             remembered
         );
-        let colette = f.candidate.actor_for(2)?;
+        let colette = f.live().actor_for(2)?;
         let equipment = f.field.members[member_index]
-            .equipment_traits(&f.candidate.session.rules)
+            .equipment_traits(&f.live().session.rules)
             .critical_chance_bonus;
         assert_eq!(
             f.actor(colette).equipment.damage.critical_chance_bonus,
             equipment.saturating_add(5).min(100)
         );
         f.advance_until(300, |f| Ok(f.battle.phase() != BattlePhase::Entry))?;
-        let restored = f.candidate.escape_save(&mut f.battle)?;
+        let restored = f.escape_save()?;
         check_discovery(&restored);
-        assert_eq!(restored.members[member_index].ex_skills, equipped);
+        assert_eq!(restored.members[member_index].training.ex_skills, equipped);
         assert_eq!(serde_json::to_value(&f.field)?, field_before);
     }
     Ok(())
@@ -470,30 +449,28 @@ fn stealing_consumes_each_enemy_once_even_when_inventory_is_full() -> Result<()>
     native.party.found_items.clear();
     native.party.recent_items.clear();
     let item = native_item(native_session(), 10)?;
-    native.menus.items.get_mut(&item).unwrap().category =
-        symphonia_constants::ItemCategory::Unclassified;
+    let bottle = native.menus.items.get_mut(&item)?;
+    bottle.category = symphonia_constants::ItemCategory::Unclassified;
+    bottle.text = resonance_content::menu::Caption::Ready(resonance_content::menu_data::ItemText {
+        name: "Panacea Bottle".into(),
+        description: Default::default(),
+        details: Default::default(),
+    });
     native.menus.presentation.items = Some(resonance_content::menu_data::ItemCaptions {
-        items: [(
-            item,
-            Some(resonance_content::menu_data::ItemText {
-                name: "Panacea Bottle".into(),
-                description: Default::default(),
-                details: Default::default(),
-            }),
-        )]
-        .into(),
         item_categories: vec![],
         inventory_categories: vec![],
         item_group_prompt: None,
         item_bottle_count: None,
     });
-    let item = native_item(native_session(), 10)?;
-    let Scenario { mut candidate, .. } = native.stage(|_, setup| {
-        for enemy in &mut setup.enemies {
-            enemy.steal = Some(item.clone());
-            enemy.steal_chance = 21;
-        }
-    })?;
+    let mut candidate = native
+        .stage(|_, setup| {
+            for enemy in &mut setup.enemies {
+                enemy.steal = Some(item.clone());
+                enemy.steal_chance = 21;
+            }
+        })?
+        .lifecycle
+        .into_candidate();
     let first = candidate.setup.enemies[0].actor;
     let second = candidate.setup.enemies[1].actor;
     let monster = candidate.setup.enemies[0].reward.monster.clone();
@@ -585,7 +562,7 @@ fn hourglass_stage_sample_survives_lifecycle_release_and_expiry() -> Result<()> 
             (0, 300) => {
                 assert!(!released, "the item released more than once");
                 assert_eq!(f.battle.snapshot().hourglass_remaining, 300);
-                assert!(!f.candidate.party.items.contains_key(&hourglass));
+                assert!(!f.live().party.items.contains_key(&hourglass));
                 released = true;
             }
             (1, 0) => {

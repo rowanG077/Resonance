@@ -1,8 +1,9 @@
 use super::*;
-use crate::tests::{actor, assert_cue, equip, prepare_actors};
+use crate::tests::equip;
+use crate::tests::prelude::*;
 use crate::{
-    Activity, Actor, ActorAvailability, PreparedBattle, ProtectionMode,
-    conditions::{ConditionLabel, Conditions, Layers},
+    ProtectionMode,
+    conditions::{ConditionLabel, Layers},
 };
 use RescueEquipment::{Chance, Consumable, Consumed};
 use RescueKind::{AngelTear, Doll, Resurrect, Ring};
@@ -11,9 +12,7 @@ use Side::{Enemy, Party};
 const VICTIM: ActorId = ActorId(1);
 
 fn armed_victim() -> Actor {
-    let mut victim = actor(Party);
-    victim.equipment.recovery.lethal.angel_tear = true;
-    victim
+    actor(Party).with_ex([Ex::AngelTear])
 }
 
 pub(crate) fn battle(victim: Actor, seed: u64) -> Battle {
@@ -28,53 +27,54 @@ pub(crate) fn prepared(mut victim: Actor, seed: u64) -> PreparedBattle {
 
 #[test]
 fn rescue_priority_respects_traits_side_and_luck() {
-    let all = LethalRescueTraits {
-        resurrect: true,
-        angel_tear: true,
-        equipment: [Some(Chance), Some(Consumable(5)), Some(Consumable(3))],
-    };
+    let mut all = armed_victim();
+    all.equip_ex([Ex::Resurrect]);
+    all.equipment.rescue = [Some(Chance), Some(Consumable(5)), Some(Consumable(3))];
+    all.equipment.luck = 255;
 
     for (armed, expected) in [(true, AngelTear), (false, RescueKind::Revive)] {
         let no_roll = || panic!("guaranteed rescue must not roll");
         let revive = Condition::Revive.into();
-        let rescue = select(armed, revive, Party, all, 255, no_roll);
+        let rescue = select(armed, revive, &all, no_roll);
         assert_eq!(rescue, Some(expected), "armed={armed}");
     }
-    let choose =
-        |side, traits, luck, roll| select(false, ConditionSet::EMPTY, side, traits, luck, || roll);
-    assert_eq!(choose(Party, all, 255, 99), Some(Doll(1)));
-    let no_resurrect = LethalRescueTraits {
-        resurrect: false,
-        ..all
-    };
-    let dolls = LethalRescueTraits {
-        equipment: [Some(Consumable(5)), Some(Consumable(3)), None],
-        ..Default::default()
-    };
-    for (side, traits, expected) in [
-        (Party, all, Some(Resurrect)),
-        (Party, no_resurrect, Some(Ring)),
+    assert_eq!(
+        select(false, ConditionSet::EMPTY, &all, || 99),
+        Some(Doll(1))
+    );
+    let mut no_resurrect = all.clone();
+    no_resurrect.equipment.ex.set(Ex::Resurrect, false);
+    let mut dolls = actor(Party);
+    dolls.equipment.rescue = [Some(Consumable(5)), Some(Consumable(3)), None];
+    for (side, mut victim, expected) in [
+        (Party, all.clone(), Some(Resurrect)),
+        (Party, no_resurrect.clone(), Some(Ring)),
         (Enemy, all, Some(Resurrect)),
         (Enemy, no_resurrect, None),
         (Party, dolls, Some(Doll(0))),
     ] {
-        assert_eq!(choose(side, traits, 0, 0), expected, "{side:?} {traits:?}");
+        victim.side = side;
+        victim.equipment.luck = 0;
+        assert_eq!(
+            select(false, ConditionSet::EMPTY, &victim, || 0),
+            expected,
+            "{side:?} {:?}",
+            victim.equipment
+        );
     }
-    let skill = LethalRescueTraits {
-        resurrect: true,
-        ..Default::default()
-    };
+    let mut skill = actor(Party).with_ex([Ex::Resurrect]);
     for (luck, success) in [(0, false), (15, false), (16, true), (255, true)] {
-        let rescue = choose(Party, skill, luck, 2);
+        skill.equipment.luck = luck;
+        let rescue = select(false, ConditionSet::EMPTY, &skill, || 2);
         assert_eq!(rescue.is_some(), success, "luck={luck}");
     }
 }
 
 #[track_caller]
 fn rescue(b: &mut Battle, cached: ConditionSet) -> Result<Vec<Cue>> {
-    let mut cues = vec![];
-    assert!(b.try_lethal_rescue(VICTIM, cached, &mut cues)?);
-    Ok(cues)
+    b.cues.clear();
+    assert!(b.try_lethal_rescue(VICTIM, cached)?);
+    Ok(std::mem::take(&mut b.cues))
 }
 
 resonance_content::scenarios! {
@@ -83,13 +83,12 @@ resonance_content::scenarios! {
     ) {
         {
             let weak = ConditionSet::from(Condition::Weak);
-            victim.equipment.recovery.boost = true;
-            victim.equipment.recovery.lucky = true;
+            victim.equip_ex([Ex::Boost, Ex::LuckyRecovery]);
             victim.overlimit = crate::OverLimit::new(543)?;
             victim.conditions = Conditions::from_base(weak);
             let mut b = battle(victim, 19);
             b.actors[VICTIM].hp = 0;
-            b.enter_knockdown(VICTIM, &mut vec![]);
+            b.enter_knockdown(VICTIM);
             b.actors[VICTIM].reaction.protection.remaining = 240;
             let random = b.random_state();
             let cues = rescue(&mut b, weak)?;
@@ -110,7 +109,7 @@ resonance_content::scenarios! {
     ) {
         {
             let mut replacement = actor(Party);
-            replacement.equipment.recovery.lethal.equipment =
+            replacement.equipment.rescue =
                 [Some(Consumable(5)), Some(Consumable(3)), Some(Chance)];
             equip(b, VICTIM, replacement.clone())?;
         } => [b.angel_tear_armed(VICTIM)?];
@@ -124,10 +123,10 @@ resonance_content::scenarios! {
             b.random = crate::state::Random::new(0);
             let cues = rescue(b, ConditionSet::EMPTY)?;
             assert_cue!(cues, Cue::Rescued { kind: Doll(0), .. });
-        } => [b.actors[VICTIM].hp => 50, b.actors[VICTIM].equipment.recovery.lethal.equipment
+        } => [b.actors[VICTIM].hp => 50, b.actors[VICTIM].equipment.rescue
               => [Some(Consumed(5)), Some(Consumable(3)), Some(Chance)]];
         {
-            replacement.equipment.recovery.lethal.angel_tear = true;
+            replacement.equip_ex([Ex::AngelTear]);
             equip(b, VICTIM, replacement)?;
         } => [!b.angel_tear_armed(VICTIM)?];
     }
@@ -149,7 +148,7 @@ resonance_content::scenarios! {
             // Cached entry condition, independently of the post-hit live layer.
             b.actors[VICTIM].conditions = Default::default();
             b.actors[VICTIM].hp = 0;
-        } => [b.try_lethal_rescue(VICTIM, flag, &mut vec![])?];
+        } => [b.try_lethal_rescue(VICTIM, flag)?];
     }
     rescue_hold_preserves_actor_common_timers(b = battle(armed_victim(), 19)) {
         {

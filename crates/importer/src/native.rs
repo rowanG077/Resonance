@@ -83,7 +83,7 @@ macro_rules! native {
     (@get pe $r:ident u32 $at:expr) => { $r.word($at)? };
     (@get pe $r:ident double $at:expr) => { $r.double_as_float($at)? };
     (@get pe $r:ident $method:ident $at:expr) => { $r.$method($at)? };
-    (@get archive $r:ident $kind:ident $at:expr) => { $crate::archive::$kind($r, $at)? };
+    (@get le $r:ident u64 $at:expr) => { $crate::le::double_word($r, $at)? };
     (@get le $r:ident u16 $at:expr) => { $crate::le::half($r, $at)? };
     (@get le $r:ident u32 $at:expr) => { $crate::le::word($r, $at)? };
     (@get be $r:ident u16 $at:expr) => { $crate::dol::u16($r, $at)? };
@@ -93,6 +93,28 @@ macro_rules! native {
     };
 }
 pub(crate) use native;
+
+/// Project named document fields directly from a native record. Each column
+/// group shares its source, indexing convention and reader. Groups and fields
+/// run in declaration order, so the first invalid reference stays observable.
+macro_rules! columns {
+    ($($record:ident)::+ from $format:ident $source:ident {
+        $($name:ident : $kind:ident @ $at:expr),+ $(,)?
+    } $(with { $($rest:tt)* })?) => {
+        $($record)::+ { $($name: $crate::native::native!(@get $format $source $kind $at),)+
+            $($($rest)*)? }
+    };
+    ($($record:ident)::+ { $($kind:ident $source:expr => { $($name:ident : $at:expr),+ $(,)? };)+ }
+        $(with { $($rest:tt)* })?) => {
+        $($record)::+ { $($( $name: $crate::native::columns!(@$kind $source, $at), )+)+
+            $($($rest)*)? }
+    };
+    (@bits $source:expr, $mask:expr) => { $source & $mask != 0 };
+    (@bytes $source:expr, $offset:expr) => { $source[$offset] };
+    (@select $source:expr, $index:expr) => { ($source)($index) };
+    (@read $source:expr, $index:expr) => { ($source)($index)? };
+}
+pub(crate) use columns;
 
 /// Decode only within this field, even when the next record begins with zero.
 pub(crate) fn terminated<'a>(bytes: &'a [u8], missing: &'static str) -> anyhow::Result<&'a [u8]> {

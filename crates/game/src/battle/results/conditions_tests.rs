@@ -12,7 +12,7 @@ use resonance_events::party::Poison;
 impl Scenario {
     fn poisoned(&self, character: &CharacterKey) -> Result<bool> {
         Ok(self
-            .candidate
+            .live()
             .victory_context(&self.battle)?
             .party
             .iter()
@@ -32,7 +32,7 @@ impl Scenario {
         let conditions = layers.map_or_else(
             || {
                 let mut active = actor.conditions.clone();
-                active.reload_layers(active.layers());
+                active.reload_layers(active.layers(), Default::default());
                 active
             },
             Conditions::new,
@@ -75,7 +75,7 @@ fn strategy_and_equipment_preserve_live_conditions_and_enchantment() -> Result<(
             && f.actor(actor).conditions.remaining(Paralysis) < initial.remaining(Paralysis))
     })?;
     // A live water enchantment must survive the same menu round trip as saved ailments.
-    let item = native_item_id(&f.candidate.session, WATER_ENCHANTMENT_ITEM)?;
+    let item = native_item_id(&f.live().session, WATER_ENCHANTMENT_ITEM)?;
     f.use_item(actor, item)?;
     let before = f.actor(actor).conditions.clone();
     for condition in [Paralysis, AttackUp] {
@@ -88,9 +88,9 @@ fn strategy_and_equipment_preserve_live_conditions_and_enchantment() -> Result<(
     for page in [crate::menu::Page::Strategy, crate::menu::Page::Equip] {
         if page == crate::menu::Page::Strategy {
             f.open(page, 0)?;
-            f.candidate.finish_strategy(&mut f.battle)?;
+            f.lifecycle.live_mut().finish_strategy(&mut f.battle)?;
         } else {
-            refresh_equipment(&mut f.candidate, &mut f.battle)?;
+            refresh_equipment(f.lifecycle.live_mut(), &mut f.battle)?;
         }
         assert_eq!(f.actor(actor).conditions, before, "{page:?}");
         assert_eq!(f.actor(actor).elements, elements, "{page:?}");
@@ -110,8 +110,8 @@ resonance_content::scenarios! {
         {
             native.party.members[2].ailments.petrified = true;
             let mut f = native.stage(|actors, _| actors[0].hp -= 1)?;
-            f.candidate.sync_party(&f.battle)?;
-            let saved = f.candidate.escape_save(&mut f.battle)?;
+            f.lifecycle.live_mut().sync_party(&f.battle)?;
+            let saved = f.escape_save()?;
         } => [
             saved.members[2].ailments.petrified,
             saved.members[0].hp => f.field.members[0].hp - 1,
@@ -131,7 +131,7 @@ resonance_content::scenarios! {
         ];
         {
             let original = serde_json::to_value(&f.field)?;
-            let saved = f.candidate.escape_save(&mut f.battle)?;
+            let saved = f.escape_save()?;
         } => [
             saved.members[3].ailments.poison => Poison::Both,
             serde_json::to_value(&f.field)? => original,
@@ -143,7 +143,7 @@ resonance_content::scenarios! {
             actor.conditions.base().intersection(POISON) => POISON,
             actor.conditions.periodic_effects().len() => 2,
             actor.availability => ActorAvailability::Active,
-            next.poisoned(&native_key(&next.candidate.session, 4)?)?,
+            next.poisoned(&native_key(&next.live().session, 4)?)?,
             !next.battle.actors()[1].conditions.base().intersects(POISON),
         ];
     }
@@ -155,10 +155,11 @@ resonance_content::scenarios! {
         {
             installed.party.members[0].ailments.poison = Poison::Both;
             let mut f = installed.enter()?;
-            let (user, owner) = f.candidate.setup.actors[0].clone();
-            let (target, character) = f.candidate.setup.actors[1].clone();
+            let (user, owner) = f.live().setup.actors[0].clone();
+            let (target, character) = f.live().setup.actors[1].clone();
             let (key, item) = f.item(selector)?;
-            give_item(&mut f.candidate.party, &f.candidate.session, selector, 1)?;
+            let candidate = f.lifecycle.live_mut();
+            give_item(&mut candidate.party, &candidate.session, selector, 1)?;
             let uses = |p: &Party| p.battles.items.get(&owner).copied().unwrap_or(0);
             let poison = |p: &Party| p.member(&character).expect("missing participant").ailments.poison;
             let before = uses(f.party());
@@ -177,11 +178,11 @@ resonance_content::scenarios! {
             !f.poisoned(&character)?,
             f.battle.ledger().achievements[target].poisoned_at_entry,
             !f.party().items.contains_key(&key),
-            f.battle.ledger().items[user.index()] => 1,
+            f.battle.ledger().achievements[user].items => 1,
             uses(f.party()) => before,
         ];
-        { f.candidate.sync_party(&f.battle)?; } => [poison(f.party()) => Poison::None];
-        { let saved = f.candidate.escape_save(&mut f.battle)?; } => [
+        { f.lifecycle.live_mut().sync_party(&f.battle)?; } => [poison(f.party()) => Poison::None];
+        { let saved = f.escape_save()?; } => [
             uses(&saved) => before + 1,
             poison(&saved) => Poison::None,
             poison(&f.field) => Poison::Both,
@@ -204,14 +205,14 @@ resonance_content::scenarios! {
                 equipment_overlay: if equipment_overlay { POISON } else { Default::default() },
                 ..Default::default()
             };
-            let (id, character) = f.candidate.setup.actors[0].clone();
+            let (id, character) = f.live().setup.actors[0].clone();
             f.reload_actor(0, Some(layers), None)?;
         } => [f.poisoned(&character)? => query];
         {
             f.award()?;
             let member = f.party().member(&character).context("result member is missing")?;
         } => [
-            f.candidate.results.as_ref().unwrap().grade => grade,
+            f.live().results.as_ref().unwrap().grade => grade,
             member.ailments.poison => saved,
             f.actor(id).conditions.layers() => layers,
         ];
@@ -248,19 +249,19 @@ fn construct_rewards_keeps_partial_charge_and_clears_full_or_active_overlimit() 
         f.reload_actor(slot, None, Some(*gauge))?;
     }
     f.award()?;
-    for ((id, character), (_, live, saved)) in f.candidate.setup.actors.iter().zip(gauges) {
+    for ((id, character), (_, live, saved)) in f.live().setup.actors.iter().zip(gauges) {
         let gauge = f.actor(*id).overlimit;
         assert_eq!(gauge.charge(), live, "{character}");
         assert!(!gauge.is_active());
         let member = f
-            .candidate
+            .live()
             .party
             .member(character)
             .context("missing recipient")?;
         assert_eq!(member.overlimit, saved, "{character}");
     }
     assert!(
-        preserves!(f.candidate.construct_rewards(&mut f.battle);
+        preserves!(f.lifecycle.live_mut().construct_rewards(&mut f.battle);
             f.battle.random_state(), f.party_value()?,
         )
         .is_err()

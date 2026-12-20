@@ -1,14 +1,10 @@
 use super::cases::Combat;
 use super::*;
-use crate::{
-    Activity, ChargeLevel, Control, HitProtection, ProtectionMode, Side,
-    conditions::{ConditionLabel, Conditions},
-    tests::actor,
-};
+use crate::tests::prelude::*;
+use crate::{ChargeLevel, HitProtection, ProtectionMode, conditions::ConditionLabel};
 use DamageKind::{Magic, Slash};
 use Draw::{Avoidance, Critical, CriticalChance, Variance};
 use Power::{Fixed, Normal};
-use resonance_content::observe;
 
 fn physical(power: Power) -> Combat {
     let mut c = Combat::new(Slash, power);
@@ -20,8 +16,7 @@ fn physical(power: Power) -> Combat {
 
 #[test]
 fn variable_uses_hp_quarters_before_proficiency() {
-    let mut owner = actor(Side::Party);
-    owner.equipment.damage.variable_attack = true;
+    let mut owner = actor(Side::Party).with_ex([Ex::VariableAttack]);
     owner.equipment.max_hp = 2000;
     owner.equipment.stats.slash = 200;
     for (hp, expected) in [
@@ -49,7 +44,7 @@ fn variable_uses_hp_quarters_before_proficiency() {
 fn counter_guarantees_physical_criticals_against_attacking_opponents() {
     let mut c = physical(Normal);
     c.owner.equipment.stats.slash = 200;
-    c.owner.equipment.damage.physical_counter = true;
+    c.owner.equip_ex([Ex::PhysicalCounter]);
     let baseline = c.probe();
     assert!(!baseline.critical);
     c.context.activity = Activity::Action;
@@ -82,9 +77,9 @@ fn late_physical_bonuses_compound_without_consuming_charge() {
     let mut c = physical(Normal);
     c.owner.equipment.stats.slash = 200;
     c.owner.equipment.stats.accuracy = 25;
-    c.owner.equipment.contact.technique_balance = 100;
+    c.owner.equipment.technique_balance = 100;
     c.owner.control_ex_state.charge = ChargeLevel::Strong;
-    c.owner.equipment.damage.elemental_physical_boost = true;
+    c.owner.equip_ex([Ex::ElementalPhysicalBoost]);
     c.owner.equipment.damage.weapon_species = Some(crate::Species::Human);
     c.target.species = crate::Species::Human;
     c.rule.element = HitElement::Element(Element::Fire);
@@ -95,7 +90,7 @@ fn late_physical_bonuses_compound_without_consuming_charge() {
     };
     for (reduced, amount) in [(false, 181), (true, 163)] {
         let mut case = c.clone();
-        case.target.equipment.damage.damage_reduction = reduced;
+        case.target.equipment.ex.set(Ex::DamageReduction, reduced);
         let i = case.strike();
         assert_eq!(bonus(&case, i), (amount, true), "{reduced}");
     }
@@ -114,7 +109,7 @@ fn late_physical_bonuses_compound_without_consuming_charge() {
         let mut case = c.clone();
         case.rule.kind = kind;
         case.rule.power = Fixed(power);
-        case.target.equipment.damage.damage_reduction = reduced;
+        case.target.equipment.ex.set(Ex::DamageReduction, reduced);
         let i = case.strike();
         assert_eq!(
             bonus(&case, i),
@@ -131,7 +126,7 @@ resonance_content::scenarios! {
         ]
     ) {
         {
-            c.target.equipment.damage.nullify_damage = true;
+            c.target.equip_ex([Ex::NullifyDamage]);
             c.rolls.push((Avoidance, roll));
             let i = c.strike();
         } => [(i.hit.protection == HitProtection::Avoided) => avoided,
@@ -139,7 +134,7 @@ resonance_content::scenarios! {
     }
     nullification_preserves_defenses_and_blocks_ailments(c = physical(Fixed(64))) {
         {
-            c.target.equipment.damage.nullify_damage = true;
+            c.target.equip_ex([Ex::NullifyDamage]);
             c.target.reaction.armor.threshold = 10;
             c.target.reaction.protection.mode = ProtectionMode::Down;
             c.target.reaction.stagger.window = 1;
@@ -164,7 +159,7 @@ resonance_content::scenarios! {
         ]
     ) {
         {
-            c.target.equipment.damage.suppress_small_hits = true;
+            c.target.equip_ex([Ex::SuppressSmallHits]);
             c.target.guard.active = true;
             c.target.guard.reduction = 80;
             c.rule.guard_pressure = 1;

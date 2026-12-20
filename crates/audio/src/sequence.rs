@@ -12,8 +12,7 @@ pub mod stream;
 /// Dry, auxiliary A and auxiliary B, each in unclipped stereo PCM units.
 pub type BusFrame = [[i32; 2]; 3];
 
-// A stream owns exactly two transport buffers. Publish by exchanging pointers,
-// leaving the previous block available as scratch for the next render pass.
+// Only the kernel writes PCM. Publishing seals this block until the next render.
 type Block = Box<[BusFrame; BLOCK_FRAMES]>;
 fn silent_block() -> Block {
     Box::new([[[0; 2]; 3]; BLOCK_FRAMES])

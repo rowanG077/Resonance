@@ -17,23 +17,11 @@ pub(in crate::battle) fn defeat(
 }
 
 pub(crate) fn native_battle(actors: Vec<resonance_battle::Actor>) -> Result<Battle> {
-    resonance_battle::PreparedBattle::new(
-        actors
-            .into_iter()
-            .map(|actor| (actor, Default::default()))
-            .collect(),
-        Default::default(),
-        1,
-    )?
-    .finish()
+    resonance_battle::PreparedBattle::from_actors(actors, 1)?.finish()
 }
 
 use crate::menu_fixture as native_source;
-use resonance_content::{
-    ex_skills::Key as Skill,
-    menu_data::{ExEffect, ex_effect as ex},
-    session::StatGrowth,
-};
+use resonance_content::{ex_skills::Key as Skill, menu_data::ExEffect, session::StatGrowth};
 
 pub(in crate::battle) fn skill(id: u16) -> Skill {
     Skill::new(format!("ex-skills/projection-{id}")).unwrap()
@@ -70,7 +58,7 @@ pub(in crate::battle) fn doll(
     form.ex_skills.initial = [2, 75, 101, 102].map(skill);
     item.category = symphonia_constants::ItemCategory::Doll;
     item.stack_limit = Some(1);
-    item.properties.battle_form = Some(form);
+    item.properties.battle_form = Some(form.into());
     Ok(())
 }
 
@@ -84,9 +72,16 @@ pub(in crate::battle) fn reward_session() -> SessionData {
             random: 1,
             title_bonus: 0,
         });
-        character.allowed_techniques = vec![key(2), key(1)];
+        character.allowed_techniques = vec![key(2), key(1)].into();
     }
-    session.automatic_levels = [(key(1), 2), (key(2), 2)].into();
+    for id in [1, 2] {
+        std::sync::Arc::make_mut(&mut session.rules)
+            .techniques
+            .insert(
+                key(id),
+                resonance_content::arte::document::Entry::fixture(0, 2),
+            );
+    }
     session
 }
 
@@ -115,9 +110,9 @@ fn write_native(root: &std::path::Path) -> Result<()> {
     for (id, capability) in [
         (1, None),
         (2, None),
-        (6, Some(ex::DASH)),
-        (69, Some(ex::CRITICAL_BONUS)),
-        (75, Some(ex::TP_COST_REDUCTION)),
+        (6, Some(ExEffect::Dash)),
+        (69, Some(ExEffect::CriticalBonus)),
+        (75, Some(ExEffect::TpCostReduction)),
     ]
     .into_iter()
     .chain((100..106).map(|id| (id, None)))
@@ -129,11 +124,11 @@ fn write_native(root: &std::path::Path) -> Result<()> {
         )?;
     }
     for capability in [
-        ex::SPELL_CHARGE,
-        ex::LIFE_DRAIN,
-        ex::SPIRIT_DRAIN,
-        ex::AERIAL_SPELL,
-        ex::CHARGE_GUARD_BREAK,
+        ExEffect::SpellCharge,
+        ExEffect::LifeDrain,
+        ExEffect::SpiritDrain,
+        ExEffect::AerialSpell,
+        ExEffect::ChargeGuardBreak,
     ] {
         write(
             root,
@@ -154,13 +149,13 @@ fn write_native(root: &std::path::Path) -> Result<()> {
     // Generate both from the same rows while assembling each owner once.
     let mut compounds: BTreeMap<u8, Vec<Skill>> = BTreeMap::new();
     for (capability, owners, required) in [
-        (ex::HP_GROWTH, &[1][..], [1, 2]),
-        (ex::TP_GROWTH, &[1], [1, 6]),
-        (ex::ITEM_FINDER, &[2], [1, 2]),
-        (ex::GALD_FINDER, &[2], [1, 6]),
-        (ex::SPIRIT_HEALER, &[5], [1, 2]),
-        (ex::INCREASE_EXPERIENCE, &[6, 9], [1, 2]),
-        (ex::TOUGH_EXPERIENCE, &[7], [1, 2]),
+        (ExEffect::HpGrowth, &[1][..], [1, 2]),
+        (ExEffect::TpGrowth, &[1], [1, 6]),
+        (ExEffect::ItemFinder, &[2], [1, 2]),
+        (ExEffect::GaldFinder, &[2], [1, 6]),
+        (ExEffect::SpiritHealer, &[5], [1, 2]),
+        (ExEffect::IncreaseExperience, &[6, 9], [1, 2]),
+        (ExEffect::ToughExperience, &[7], [1, 2]),
     ] {
         let key = effect(capability);
         write(
@@ -179,7 +174,6 @@ fn write_native(root: &std::path::Path) -> Result<()> {
             compounds.entry(id).or_default().push(key.clone());
         }
     }
-    let mut titles = BTreeMap::new();
     for owner in 1..=9 {
         let path = character(owner).entry_path();
         let mut row = read(&path)?;
@@ -196,9 +190,9 @@ fn write_native(root: &std::path::Path) -> Result<()> {
         });
         row["ex"] = json!({"levels":{
                 "1":[skill(1),skill(2),skill(6),skill(69)],
-                "2":[effect(ex::SPELL_CHARGE),skill(75),effect(ex::LIFE_DRAIN),effect(ex::SPIRIT_DRAIN)],
-                "3":[effect(ex::AERIAL_SPELL),effect(ex::CHARGE_GUARD_BREAK),skill(100),skill(101)],
-                "4":[skill(102),skill(103),skill(104),if owner==4 { effect(ex::HAPPINESS) } else { skill(105) }]
+                "2":[effect(ExEffect::SpellCharge),skill(75),effect(ExEffect::LifeDrain),effect(ExEffect::SpiritDrain)],
+                "3":[effect(ExEffect::AerialSpell),effect(ExEffect::ChargeGuardBreak),skill(100),skill(101)],
+                "4":[skill(102),skill(103),skill(104),if owner==4 { effect(ExEffect::Happiness) } else { skill(105) }]
             }, "compounds":compounds.remove(&owner).unwrap_or_default()});
         write(root, &path, &row)?;
         write(
@@ -206,23 +200,8 @@ fn write_native(root: &std::path::Path) -> Result<()> {
             &format!("{}/learning.jsonc", character(owner)),
             &json!({(arte(2).to_string()):0,(arte(1).to_string()):1}),
         )?;
-        let mut awards = BTreeMap::new();
-        for id in 0..=28 {
-            let key = if id == 0 {
-                format!("titles/test-{owner}")
-            } else {
-                format!("titles/test-{owner}-{id:02}")
-            };
-            write(
-                root,
-                &format!("{key}/title.jsonc"),
-                &json!({"character":character(owner),"text":{"name":format!("Title {id}"),"description":""}}),
-            )?;
-            awards.insert(id, key);
-        }
-        titles.insert(character(owner), awards);
     }
-    let items = (1..=50).chain([238, 239, 288, 330, 366, 375, 444]);
+    let items = 1..=50;
     for id in items.clone() {
         let entry = item(id).entry_path();
         let mut value: serde_json::Value = if root.join(&entry).is_file() {
@@ -296,12 +275,16 @@ fn write_native(root: &std::path::Path) -> Result<()> {
         )?;
     }
     let cooks: BTreeMap<_, _> = (1..=9)
-        .map(|id| (character(id), json!({"stars":1,"recovery":[40,40,40]})))
+        .map(|id| {
+            (
+                character(id),
+                json!({"stars":1,"grades":vec![json!({"recovery":40}); 3]}),
+            )
+        })
         .collect();
     publish(
         root,
         json!({
-            "bindings/titles.jsonc": titles,
             "bindings/items.jsonc": bindings(items, item),
             "bindings/artes.jsonc": bindings((1..=12).chain([223,224]), arte),
             "bindings/arenas.jsonc": {"13":"battle/arenas/test"},
@@ -309,15 +292,15 @@ fn write_native(root: &std::path::Path) -> Result<()> {
             "bindings/monsters.jsonc": {"0":"monsters/test-0"},
             "costumes/projection-alt/costume.jsonc": {"character":character(1)},
             "costumes/reward-inactive-alt/costume.jsonc": {"character":character(4)},
-            (effect(ex::HAPPINESS).entry_path()): {
-                "text":{"name":"Happiness","description":""}, "effects":[ex::HAPPINESS]
+            (effect(ExEffect::Happiness).entry_path()): {
+                "text":{"name":"Happiness","description":""}, "effects":[ExEffect::Happiness]
             },
             "battle/arenas/test/arena.jsonc": {
                 "light_position":[0,1,0], "layers":[{"name":"fixture","model":{"mesh":"fixture/arena.glb"}}]
             },
             "cooking/recipes/test-0/recipe.jsonc": {
                 "order":0, "text":{"name":"Meal","description":""}, "cooks":cooks,
-                "effects":resonance_content::menu_data::MealEffect::ALL, "required":[item(1)]
+                "effects":resonance_content::menu_data::MealEffect::ALL, "required":[{"item":item(1)}]
             },
             "models/previews/test/model.jsonc": {"parts":[{"mesh":"models/previews/test/model.glb"}]},
             "monsters/test-0/monster.jsonc": {
@@ -336,9 +319,7 @@ fn write_native(root: &std::path::Path) -> Result<()> {
 /// Capture the immutable metadata once. Cases clone only the values they edit.
 pub(crate) fn native_session() -> &'static SessionData {
     static DATA: std::sync::OnceLock<SessionData> = std::sync::OnceLock::new();
-    DATA.get_or_init(|| {
-        SessionData::load(&native_source::files(native_library()).unwrap()).unwrap()
-    })
+    DATA.get_or_init(|| SessionData::prepare(native_library(), &Default::default()).unwrap())
 }
 
 /// Small native encounter shared by result arithmetic and lifecycle boundary tests.
@@ -365,6 +346,26 @@ impl Native {
             actions: Default::default(),
             policies: Default::default(),
         })
+    }
+
+    pub fn unison(&mut self, slot: usize, ids: &[u32]) -> Result<()> {
+        let member = &mut self.party.members[slot];
+        self.menus.unison_members.insert(member.character.clone());
+        for &id in ids {
+            let key = native_key::<resonance_content::arte::document::Entry>(native_session(), id)?;
+            let placement = resonance_content::battle_unison::Placement {
+                matches: None,
+                duration: 1,
+                distance: 0,
+                altitude: 0,
+                draw_resolved_start: false,
+            };
+            self.menus
+                .unison_artes
+                .insert(key.clone(), (key.clone(), placement));
+            member.training.techniques.insert(key);
+        }
+        Ok(())
     }
 
     pub fn stock(&mut self, items: &[(u16, u8)]) -> Result<()> {
@@ -457,7 +458,7 @@ impl Native {
         };
         edit(&mut actors, &mut setup);
         let mut prepared = resonance_battle::PreparedBattle::new(
-            actors.into_iter().zip(self.bindings).collect(),
+            actors.into_iter().zip(self.bindings),
             self.actions,
             1,
         )?;

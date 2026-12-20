@@ -1,15 +1,13 @@
 use super::*;
 use crate::loading::Resident;
 use crate::new_game::tests::{drive_field, expect_flags, updates};
+use crate::test_support::prelude::*;
 use crate::test_support::{
-    Install, await_preparation, capture_field, encode_field_save, field_checkpoint,
-    installed_assets, load_save, observe, scenarios, write_layer,
+    await_preparation, capture_field, encode_field_save, field_checkpoint, installed_assets,
+    load_save, write_layer,
 };
 use resonance_content::field::document::EntryWhen;
-use resonance_content::{
-    diagnostics::Diagnostics,
-    library::{Library, Mod, init_mod},
-};
+use resonance_content::library::{Mod, init_mod};
 use std::fs;
 
 const ISELIA_MESSAGES: &str = "localization/english/fields/iselia-0332/scenario.messages";
@@ -34,7 +32,7 @@ fn restore(
     checkpoint: &FieldCheckpoint,
 ) -> Result<(FieldSession, Option<FieldCheckpoint>)> {
     let fields = package
-        .menu
+        .menu()
         .files
         .catalogue()?
         .select([package.assets.key.clone()])?;
@@ -43,8 +41,8 @@ fn restore(
 
 fn check_skits(base: &Library, first: &FieldPackage) -> Result<usize> {
     use resonance_content::skit::document::{capture, capture_scenario};
-    let baseline = capture(&mut base.snapshot(), &|| false)?;
-    let skits = first.resources.skits.as_ref().unwrap();
+    let baseline = capture(&mut base.snapshot())?;
+    let skits = first.resources().skits.as_ref().unwrap();
     observe!(
         skits.preview_order => baseline.preview_order,
         skits.definitions.len() => baseline.definitions.len(),
@@ -59,9 +57,11 @@ fn check_skits(base: &Library, first: &FieldPackage) -> Result<usize> {
             prepared.title => original.title;
             prepared.script => original.script;
         );
-        let mut selected = base.snapshot_with(&first.menu.files)?;
-        let (captured, _) = capture_scenario(&mut selected, key, &|| false)?;
-        let files = Files::from_snapshot(selected, || false, Diagnostics::new(true))?;
+        let mut selected = base
+            .prepare(Diagnostics::new(true), &|| false)
+            .with_common(&first.menu().files)?;
+        let (captured, _) = capture_scenario(&mut selected, key)?;
+        let files = Files::from_snapshot(selected)?;
         assert_eq!(captured.selected.as_ref(), Some(key));
         assert!(!files.read(&prepared.script)?.is_empty(), "skit {key}");
         voices += captured.voices.len();
@@ -90,13 +90,13 @@ scenarios! {
         package = Install::new()?.field(332)?
     ) {
         {
-            let mut checkpoint = field_checkpoint(&package.menu.files)?;
+            let mut checkpoint = field_checkpoint(&package.menu().session)?;
             let party = &mut checkpoint.progress.party;
             party.gald = u32::MAX;
             party.members[0].hp = u16::MAX;
             party.members[0].tp = u16::MAX;
             party.members[0].overlimit = u8::MAX;
-            let session = Session::load_prepared(Arc::new(package.clone()), Some(&checkpoint), None)?;
+            let session = Arc::new(package.clone()).resume(&checkpoint)?;
             let live = session.field().checkpoint()?;
             let party = &live.progress.party;
             let member = &party.members[0];
@@ -115,23 +115,23 @@ scenarios! {
             let first = capture_field(&i.base, &key, &mut cache)?;
         } => [
             i.base.catalogue()?.resolve(&key).is_ok(),
-            first.menu.files.keys().all(|p| !p.starts_with("assets/") && !p.ends_with(".preload.json")),
+            first.menu().files.keys().all(|p| !p.starts_with("assets/") && !p.ends_with(".preload.json")),
             !i.root.join("shared.preload.json").exists(), !i.root.join("game/skits.json").exists(),
         ];
         {
-            let checkpoint = field_checkpoint(&first.menu.files)?;
-            let session = Session::load_prepared(Arc::new(first.clone()), Some(&checkpoint), None)?;
+            let checkpoint = field_checkpoint(&first.menu().session)?;
+            let session = Arc::new(first.clone()).resume(&checkpoint)?;
             let saved = encode_field_save("Named field", "Iselia", checkpoint.clone())?;
             let resident = Resident::default();
-            resident.files.install(first.menu.files.clone());
+            resident.files.install(first.menu().files.clone());
             let loaded = load_save(&i.root, &resident, &saved)?;
             let (field, restored) = restore(&first, &checkpoint)?;
             let voices = check_skits(&i.base, &first)?;
         } => [
             session.field_key() => Some(&key), loaded.field_key() => Some(&key),
-            std::ptr::eq(session.events.resources(), first.resources.as_ref()),
+            Arc::ptr_eq(session.events.resources(), first.resources()),
             field.events.resources().fields.len() => 1,
-            first.resources.fields.len() => i.base.catalogue::<resonance_content::field::document::Definition>()?.len(),
+            first.resources().fields.len() => i.base.catalogue::<resonance_content::field::document::Definition>()?.len(),
             field.player_has_control(), voices > 0,
             serde_json::to_value(restored.as_ref().context("missing restored checkpoint")?)? =>
                 serde_json::to_value(&field.checkpoint()?)?,
@@ -145,7 +145,7 @@ scenarios! {
             let (field, _) = restore(&second, &checkpoint)?;
         } => [
             field.events.program().string(18).as_deref() => Some("Edited village dialogue."),
-            first.menu.files.read(&first.assets.script)? != second.menu.files.read(&second.assets.script)?,
+            first.menu().files.read(&first.assets.script)? != second.menu().files.read(&second.assets.script)?,
             library.provenance(ISELIA_MESSAGES, "$").is_some_and(|writer| writer.layer == "dialogue"),
         ];
         {
@@ -157,7 +157,7 @@ scenarios! {
             write_layer(&gameplay, "fields/unrelated/field.jsonc", serde_json::to_vec_pretty(&declaration)?)?;
             write_layer(&gameplay, "items/unnamed/item.jsonc", r#"{"category":"gel"}"#)?;
             let edited = i.open(std::slice::from_ref(&gameplay))?;
-            let reader = Files::from_snapshot(edited.snapshot(), || false, Diagnostics::new(true))?;
+            let reader = Files::from_snapshot(edited.prepare(Diagnostics::new(true), &|| false))?;
             resident.files.install(Arc::new(reader));
         } => [load_save(&i.root, &resident, &saved)?.field_key() => Some(&key)];
         {
@@ -180,15 +180,18 @@ scenarios! {
             let write = |text| patch_iselia_line(&mods[1], "First translation", text);
             write("Selected translation")?;
             let first = capture_field(&i.open(&mods)?, &key, &mut Default::default())?;
-            let checkpoint = field_checkpoint(&first.menu.files)?;
+            let checkpoint = field_checkpoint(&first.menu().session)?;
             let (active, _) = restore(&first, &checkpoint)?;
         } => [active.events.program().string(18).as_deref() => Some("Selected translation")];
         {
             let saved = encode_field_save("Mod fixture", "Iselia", checkpoint.clone())?;
             let resident = Resident::default();
-            resident.files.install(first.menu.files.clone());
+            resident.files.install(first.menu().files.clone());
             write("Newly edited translation")?;
-            let task = crate::loading::FieldPending::field(i.root.clone(), key, &resident)?;
+            let namespace = resident.library(&i.root)?;
+            let task = crate::loading::Task::cached("revisit", &resident, move |cache, _, _| {
+                capture_field(&namespace, &key, cache)
+            })?;
             let fresh = await_preparation(&task)?;
             let (revisited, _) = restore(&fresh, &checkpoint)?;
         } => [
@@ -196,7 +199,7 @@ scenarios! {
             active.events.program().string(18).as_deref() => Some("Selected translation"),
         ];
         {
-            resident.files.install(fresh.menu.files.clone());
+            resident.files.install(fresh.menu().files.clone());
             write("Save restored")?;
             let restored = load_save(&i.root, &resident, &saved)?;
         } => [restored.field().events.program().string(18).as_deref() => Some("Save restored")];
@@ -211,7 +214,7 @@ scenarios! {
             let library = i.open(std::slice::from_ref(&layer))?;
             let mut cache = Cache::default();
             let package = capture_field(&library, &key, &mut cache)?;
-            let saved = encode_field_save("Field entry fixture", "Iselia", field_checkpoint(&package.menu.files)?)?;
+            let saved = encode_field_save("Field entry fixture", "Iselia", field_checkpoint(&package.menu().session)?)?;
             let mut initial = i.load(&library, &saved)?;
         } => [initial.field_key() => Some(&key)];
         {
@@ -225,8 +228,8 @@ scenarios! {
                 (package, 41, 42),
                 (capture_field(&library, &key, &mut cache)?, 42, 41),
             ] {
-                let checkpoint = field_checkpoint(&package.menu.files)?;
-                let (mut field, _) = package.restore(&checkpoint, package.menu.files.catalogue()?.clone())?;
+                let checkpoint = field_checkpoint(&package.menu().session)?;
+                let (mut field, _) = package.restore(&checkpoint, package.menu().files.catalogue()?.clone())?;
                 expect_flags(&mut field, 8, present, absent)?;
             }
             fs::write(&script, format!("// Modder's notes\n{source}"))?;
@@ -254,14 +257,14 @@ scenarios! {
             let trail = document::Key::new("fields/ossa-trail-0350")?;
             let pass = document::Key::new("fields/moonlit-pass")?;
             let start = capture_field(&library, &trail, cache).context("capture trail")?;
-            let source = start.menu.files.read("fields/ossa-trail-0350/scenario.sym")?;
+            let source = start.menu().files.read("fields/ossa-trail-0350/scenario.sym")?;
             // Run the patched battle call itself without replaying the preceding dialogue.
             let (_, battle) = std::str::from_utf8(&source)?.split_once("native::start_battle(")
                 .context("Sheena battle")?;
             let (arguments, _) = battle.split_once(");").context("battle arguments")?;
         } => [arguments.contains("ClumsyAssassinAndGuardianWind")];
         {
-            let mut files = (*start.menu.files).clone();
+            let mut files = (*start.menu().files).clone();
             let test_script = "fields/ossa-trail-0350/test.sym";
             let script = format!(
                 r#"script scenario;
@@ -276,9 +279,9 @@ scenarios! {
             );
             files.insert(test_script.into(), Arc::from(script.into_bytes()));
             let program = scenario::program(&files, test_script)?;
-            let progress = field_checkpoint(&start.menu.files)?.progress;
+            let progress = field_checkpoint(&start.menu().session)?.progress;
             let mut field = start.enter(FieldEntry {
-                persistent: progress.into_state(&start.menu.session)?,
+                persistent: progress.into_state(&start.menu().session)?,
                 available_fields: fields.clone(),
                 position: [-586., 366., -149.],
                 ..Default::default()
@@ -306,7 +309,7 @@ scenarios! {
             let id = world.controlled_actor;
             let leader = &world.actors[&id];
             assert!(!leader.scripted_animation, "greeting must release locomotion");
-            let part = crate::field_view::ActorPart::new(id, leader, 0, 0, vec![]);
+            let part = crate::field_view::ActorPart::new(id, leader, 0, 0);
             let model = start.assets.actors.iter().find(|m| m.resource == part.resource)
                 .context("Traveller field model")?;
             let animation = leader.animation.as_ref().context("automatic animation")?;
@@ -319,21 +322,20 @@ scenarios! {
             let mut world = GameWorld::default();
             world.party = Some(party.clone());
             let duel = EventRuntime::with_state(
-                program, Arc::new(field.events.resources().clone()), world, Default::default(),
+                program, field.events.resources().clone(), world, Default::default(),
             )?;
             let party = duel.world.party.as_ref().unwrap();
             let wolf = arte::document::Key::new("battle/artes/ghost-wolf")?;
         } => [
             party.items.get(&items::Key::new("items/momentum-ring")?) => Some(&1),
-            party.member(&lloyd).unwrap().techniques.contains(&wolf),
+            party.member(&lloyd).unwrap().training.techniques.contains(&wolf),
         ];
         {
             let setup = &duel.world.battle_request.as_ref().context("missing duel")?.setup;
             let battle = |field: &FieldPackage, party: &Party, setup| {
-                let mut snapshot = library.snapshot_with(&field.menu.files)?;
-                let assets = Assets::capture(
-                    &mut snapshot, &field.menu.session, party, setup, Diagnostics::new(true), &|| false,
-                )?;
+                let mut snapshot = library.prepare(Diagnostics::new(true), &|| false)
+                    .with_common(&field.menu().files)?;
+                let assets = Assets::capture(&mut snapshot, &field.menu().session, party.clone(), setup)?;
                 assets.prepare_named(PrepareOptions::default())
             };
             let (_, prepared, selection) = battle(&start, party, setup.clone())?;
@@ -345,19 +347,12 @@ scenarios! {
             drive_field(&mut field, 120, Default::default(), |f| f.events.world.field_transition.is_some())?;
         } => [field.events.world.field_transition.as_ref().unwrap().map => pass];
         {
-            let state = FieldState {
-                party: field.events.world.party.as_ref(),
-                assets: &field.events.persistent_assets()?,
-            };
-            let next = FieldPackage::capture_publishing(
-                &library, &pass, cache, || false, Diagnostics::new(true), |_, _, _| Ok(()), state,
-            ).context("capture pass")?;
-            let mut field = next.transition(&field).context("enter pass")?;
+            let (next, mut field) = FieldArrival::follow(&field, cache).context("enter pass")?;
             let beacon = field.events.world.effects.billboards.values().next().context("missing beacon")?;
             let sprite = &next.effects.sprites[&beacon.recipe];
         } => [sprite.texture => "effects/moonlit-pass/beacon/star.ktx2"];
         {
-            resonance_formats::texture::ktx2(&next.menu.files.read(&sprite.texture)?)?;
+            resonance_formats::texture::ktx2(&next.menu().files.read(&sprite.texture)?)?;
             drive_field(&mut field, 120, Default::default(), FieldSession::player_has_control)?;
             let progress = field.events.save_progress()?;
         } => [field.events.trigger(2000, false)?];
@@ -373,7 +368,7 @@ scenarios! {
             let reopened = Library::open_paths(&root, &mods)?;
             let reloaded = capture_field(&reopened, &pass, &mut Cache::default())?;
             let saved: resonance_events::SavedProgress = serde_json::from_slice(&saved)?;
-            let party = saved.into_state(&reloaded.menu.session)?.party.unwrap();
+            let party = saved.into_state(&reloaded.menu().session)?.story.party.unwrap();
         } => [party.member(&lloyd).unwrap().costume.as_str() => "costumes/lloyd/traveller"];
     }
 }

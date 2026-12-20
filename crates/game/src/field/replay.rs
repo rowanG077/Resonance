@@ -1,7 +1,7 @@
 //! Development input registration against a naturally reached actor pose.
 //! Replays supply controls only; they never overwrite scene state or assets.
 use super::FieldSession;
-use anyhow::Result;
+use crate::prelude::*;
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -20,17 +20,18 @@ fn default_duration() -> u32 {
 impl InputReplay {
     pub fn validate(&self) -> Result<()> {
         let updates = 1..=self.duration_updates;
-        resonance_content::requirements! {
-            "invalid replay anchor" =>
-                self.position.iter().all(|v| v.is_finite()),
-                self.animation_sample.is_finite(), self.animation_sample >= 0.;
-            "invalid replay input range" =>
-                (1..=30000).contains(&self.duration_updates), self.accept_updates.len() <= 30000,
-                self.accept_updates.iter().all(|t| updates.contains(t));
-            "replay inputs must be strictly ordered" =>
-                self.accept_updates.windows(2).all(|w| w[0] < w[1])
-        }
-        Ok(())
+        (self.position.iter().all(|v| v.is_finite())
+            && self.animation_sample.is_finite()
+            && self.animation_sample >= 0.)
+            .require("invalid replay anchor")?;
+        ((1..=30000).contains(&self.duration_updates)
+            && self.accept_updates.len() <= 30000
+            && self.accept_updates.iter().all(|t| updates.contains(t)))
+        .require("invalid replay input range")?;
+        self.accept_updates
+            .windows(2)
+            .all(|w| w[0] < w[1])
+            .require("replay inputs must be strictly ordered")
     }
     pub fn matches(&self, session: &FieldSession) -> bool {
         let Some(actor) = session.events.world.actors.get(&self.actor) else {

@@ -29,7 +29,7 @@ crate::scenarios! {
         assert_ne!(other, group);
         let files = writer.finish()?;
         assert_eq!(files.len(), 2);
-        let bank = Bank::parse(&files[group])?;
+        let mut bank = Bank::parse(&files[group])?;
         assert_eq!(bank.motion(Some("idle"))?, idle);
         assert_eq!(bank.for_skeleton(Some("stop"), &skeleton)?, stop);
         let named = bank.named(Some("run"))?;
@@ -44,7 +44,7 @@ crate::scenarios! {
             assert_eq!(Motion::decode(&standalone)?, stop);
             assert!(Bank::parse(&standalone)?.named(Some("run")).is_err());
             let binary = |bytes: &[u8]| -> Result<usize> {
-                Ok(resonance_formats::gltf::Glb::read(bytes)?.binary()?.len())
+                Ok(resonance_formats::gltf::glb_chunks(bytes)?.1.unwrap().len())
             };
             assert!(binary(&standalone)? < binary(&files[group])?);
         }
@@ -162,10 +162,10 @@ crate::scenarios! {
 #[test]
 fn relative_motion_resolves_a_local_pose_without_changing_interpolation() -> Result<()> {
     let mut skeleton = Skeleton::roots(["root", "unkeyed"]);
-    skeleton.bones[0].bind.translation = [2., 3., 4.];
-    skeleton.bones[0].bind.scale = [2., 0., 4.];
-    skeleton.bones[1].parent = Some(0);
-    skeleton.bones[1].bind.translation = [0., 5., 0.];
+    skeleton.bones_mut()[0].bind.translation = [2., 3., 4.];
+    skeleton.bones_mut()[0].bind.scale = [2., 0., 4.];
+    skeleton.bones_mut()[1].parent = Some(0);
+    skeleton.bones_mut()[1].bind.translation = [0., 5., 0.];
     let reference = clip(
         30.,
         [NodeTrack {
@@ -186,7 +186,7 @@ fn relative_motion_resolves_a_local_pose_without_changing_interpolation() -> Res
         }],
     );
     let mut flat = skeleton.clone();
-    for bone in &mut flat.bones {
+    for bone in flat.bones_mut() {
         bone.parent = None;
         bone.bind = Transform::default();
     }
@@ -199,7 +199,7 @@ fn relative_motion_resolves_a_local_pose_without_changing_interpolation() -> Res
     for frame in [0., 7.5, 15., 30.] {
         assert_eq!(output.tracks[0].hidden(frame), frame >= 15.);
         let fraction = frame / 30.;
-        let actual = skeleton.sample(&output, frame)?.local;
+        let actual = skeleton.sample_trs(&output, frame)?;
         let expected = Transform {
             translation: [2. + fraction, 3. + fraction, 4. + fraction],
             rotation: (Quat::from_rotation_y(0.6) * Quat::from_rotation_x(0.9 * fraction))

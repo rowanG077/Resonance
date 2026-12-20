@@ -1,7 +1,8 @@
 //! Physical geometry and texture recipes retained independently of renderer
 //! support. Paths name owned files; material table labels are authored symbols.
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, de::Error};
+use crate::library::Documents as _;
+use crate::prelude::*;
+use serde::de::Error;
 #[cfg(test)]
 mod tests;
 
@@ -183,16 +184,12 @@ impl Scene {
     pub fn validate(&self) -> Result<()> {
         self.validate_metadata()?;
         for draw in &self.draws {
-            ensure!(
-                draw.node.as_ref().is_none_or(|node| self
-                    .bone_names
-                    .iter()
-                    .filter(|bone| *bone == node)
-                    .count()
-                    == 1),
-                "unknown or ambiguous physical draw joint {:?}",
-                draw.node
-            );
+            draw.node
+                .as_ref()
+                .is_none_or(|node| self.bone_names.iter().filter(|bone| *bone == node).count() == 1)
+                .require_with(|| {
+                    format!("unknown or ambiguous physical draw joint {:?}", draw.node)
+                })?;
         }
         Ok(())
     }
@@ -206,32 +203,28 @@ impl Scene {
         let mut meshes = std::collections::BTreeSet::new();
         for draw in &self.draws {
             if let Some(mesh) = draw.mesh {
-                ensure!(
-                    meshes.insert(mesh),
-                    "duplicate physical mesh assignment {mesh}"
-                );
+                meshes
+                    .insert(mesh)
+                    .require_with(|| format!("duplicate physical mesh assignment {mesh}"))?;
             }
-            ensure!(
-                draw.recipe.operations().len() <= 16
-                    && draw.recipe.textures().all(|texture| texture < 16),
-                "invalid material recipe for mesh {:?}",
-                draw.mesh
-            );
+            (draw.recipe.operations().len() <= 16
+                && draw.recipe.textures().all(|texture| texture < 16))
+            .require_with(|| format!("invalid material recipe for mesh {:?}", draw.mesh))?;
             let mut stages = std::collections::BTreeSet::new();
             for texture in &draw.textures {
-                ensure!(
-                    texture.stage < 8 && stages.insert(texture.stage),
-                    "duplicate or invalid texture stage for mesh {:?}",
-                    draw.mesh
-                );
-                ensure!(
-                    matches!(
-                        texture.mag_filter,
-                        crate::texture::Filter::Nearest | crate::texture::Filter::Linear
-                    ),
-                    "invalid magnification filter for mesh {:?}",
-                    draw.mesh
-                );
+                (texture.stage < 8 && stages.insert(texture.stage)).require_with(|| {
+                    format!(
+                        "duplicate or invalid texture stage for mesh {:?}",
+                        draw.mesh
+                    )
+                })?;
+                matches!(
+                    texture.mag_filter,
+                    crate::texture::Filter::Nearest | crate::texture::Filter::Linear
+                )
+                .require_with(|| {
+                    format!("invalid magnification filter for mesh {:?}", draw.mesh)
+                })?;
             }
         }
         Ok(())
@@ -257,10 +250,8 @@ impl TextureCatalogue {
                 })],
             }
         } else {
-            ensure!(
-                path.ends_with(".jsonc"),
-                "image bank must be KTX2 or JSONC: {path}"
-            );
+            path.ends_with(".jsonc")
+                .require_with(|| format!("image bank must be KTX2 or JSONC: {path}"))?;
             crate::library::decode(bytes.as_ref())?
         };
         bank.validate()?;
@@ -276,12 +267,12 @@ impl TextureCatalogue {
 
     pub fn validate(&self) -> Result<()> {
         for texture in self.textures.iter().flatten() {
-            ensure!(!texture.images.is_empty(), "empty physical texture");
+            (!texture.images.is_empty()).require("empty physical texture")?;
             texture.sampler.validate()?;
             if let Some(size) = texture.size {
-                requirements!("invalid image bank coordinates" =>
-                    size.iter().all(|v| (1..=4096).contains(v))
-                );
+                size.iter()
+                    .all(|v| (1..=4096).contains(v))
+                    .require("invalid image bank coordinates")?;
             }
             for path in &texture.images {
                 crate::library::validate_path(path)?;
@@ -300,13 +291,8 @@ impl TextureCatalogue {
 
 /// Follow current physical-scene references, including edited local palettes.
 /// Caller texture tables are symbols, so they must never be opened as filenames.
-pub fn capture(
-    snapshot: &mut crate::library::Snapshot,
-    path: &str,
-    cancelled: &impl Fn() -> bool,
-) -> Result<()> {
+pub fn capture(snapshot: &mut crate::library::Snapshot, path: &str) -> Result<()> {
     use crate::preparation::{ASSET_LIMIT, JSON_LIMIT};
-    ensure!(!cancelled(), "physical scene preparation cancelled");
     let mut scene =
         std::sync::Arc::unwrap_or_clone(snapshot.selected_json::<Scene>(path, JSON_LIMIT)?);
     let mesh = snapshot
@@ -318,12 +304,10 @@ pub fn capture(
     scene.validate().with_context(|| path.to_owned())?;
     if let TextureSource::Local(catalogue) = &scene.textures {
         for image in catalogue.references() {
-            ensure!(!cancelled(), "physical scene preparation cancelled");
             snapshot
                 .read(image, ASSET_LIMIT)
                 .with_context(|| format!("{path} image {image}"))?;
         }
     }
-    ensure!(!cancelled(), "physical scene preparation cancelled");
-    Ok(())
+    snapshot.check()
 }

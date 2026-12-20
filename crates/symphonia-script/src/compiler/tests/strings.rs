@@ -2,7 +2,7 @@ use super::support::{compile_for, run, run_with};
 use crate::compiler::{compile, format};
 use crate::vm::{AuthoredBindings, Fault, Host, NativeResult, Vm};
 use crate::{
-    Op, Program,
+    Op,
     authored::{NativeDeclaration, Type},
 };
 use std::sync::Arc;
@@ -109,7 +109,7 @@ fn immutable_strings_validate_separately_from_messages_across_calls_and_native_r
         const AUTHORED_NATIVES: AuthoredBindings<Self> =
             AuthoredBindings::new().register_typed(ECHO, |host: &mut Self, args, _| {
                 host.calls += 1;
-                Ok(NativeResult::Continue(Some(host.result.unwrap_or(args[0]))))
+                Ok(NativeResult::value(host.result.unwrap_or(args[0])))
             });
     }
     let source = r#"script field;
@@ -122,16 +122,13 @@ fn immutable_strings_validate_separately_from_messages_across_calls_and_native_r
         }
     "#;
     let program = Arc::new(compile_for::<Echo>(source).program);
-    let module = || program.authored().unwrap().clone();
     assert_eq!(program.authored().unwrap().strings[1], "模型");
     let invalid_string = Fault::Type(Type::String);
     for value in [-1, 2] {
         let error = Vm::validate_values(&program, 0, &[value.into()], |_, _| Ok(())).unwrap_err();
         assert_eq!(error.fault, invalid_string, "input {value}");
     }
-    let mut invalid = module();
-    invalid.code[0] = Op::Push(2);
-    let invalid = Arc::new(Program::from_authored(invalid).unwrap());
+    let invalid = super::support::patched(&program, |code| code[0] = Op::Push(2));
     for (program, input, result, calls, expected) in [
         (&program, 1, None, 1, Ok(vec![1])),
         (&program, 1, Some(-1), 1, Err(invalid_string.clone())),
@@ -143,7 +140,5 @@ fn immutable_strings_validate_separately_from_messages_across_calls_and_native_r
         assert_eq!(observed, expected, "input {input}, result {result:?}");
         assert_eq!(host.calls, calls);
     }
-    let mut duplicate = module();
-    duplicate.strings.push("模型".into());
-    assert!(Program::from_authored(duplicate).is_err());
+    assert_eq!(program.authored().unwrap().strings, ["dialogue", "模型"]);
 }

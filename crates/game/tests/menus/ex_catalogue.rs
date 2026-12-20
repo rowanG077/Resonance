@@ -5,8 +5,8 @@ use resonance_events::ScriptResult;
 #[ignore = "requires current EX library; metadata-only mods"]
 fn named_ex_combinations_starting_state_captions_and_foraging_are_editable() -> Result<()> {
     use resonance_content::{characters::Entry, ex_skills::Key, items};
-    let retained = gameplay(&common::library(), true)?;
-    let original = SessionData::load(&retained)?;
+    let retained = common::library();
+    let original = common::rules(&retained)?;
     let strong_key = Key::new("ex-skills/strong")?;
     let dodge = Key::new("ex-skills/dodge")?;
     let compound = Key::new("ex-skills/ex-attack")?;
@@ -14,7 +14,7 @@ fn named_ex_combinations_starting_state_captions_and_foraging_are_editable() -> 
     let lemon = items::Key::new("items/lemon")?;
     let mut strong = retained.catalogue()?.get(&strong_key)?.clone();
     strong.stat_bonuses[0].percent = 10;
-    strong.text["name"] = "Mighty".into();
+    strong.text.as_mut().unwrap().name = "Mighty".into();
     let mut skill = retained.catalogue()?.get(&compound)?.clone();
     let shared = skill
         .combinations
@@ -63,10 +63,9 @@ fn named_ex_combinations_starting_state_captions_and_foraging_are_editable() -> 
     common::write_mod(edits.path(), &compound.entry_path(), &skill)?;
     common::write_mod(edits.path(), &lloyd.entry_path(), &character)?;
     common::write_mod(edits.path(), resonance_content::foraging::PATH, &forage)?;
-    let files = gameplay(&common::mod_library("EX edits", edits.path())?, true)?;
-    let data = SessionData::load(&files)?;
+    let data = common::rules(&common::mod_library("EX edits", edits.path())?)?;
     let menu = data.rules.as_ref();
-    assert_eq!(menu.ex_skill_text()?.skills[&strong_key].name, "Mighty");
+    assert_eq!(menu.ex_caption(&strong_key)?.name, "Mighty");
     for character in [&lloyd, &sheena, &regal] {
         assert_eq!(
             menu.ex_skills.characters[character].compounds[&compound].required,
@@ -86,14 +85,14 @@ fn named_ex_combinations_starting_state_captions_and_foraging_are_editable() -> 
     party.validate(&data)?;
     resonance_content::observe!("compound skill selection";
         party.members[0].active_compound_ex(&menu.ex_skills) => std::slice::from_ref(&compound);
-        party.members[0].recent_compound_ex_skills => [compound].into();
+        party.members[0].training.recent_compound_ex_skills => [compound].into();
         party.members[0].stats(menu).strength => 48;
     );
     party.formation = vec![presea.clone()];
     party.field_leader = Some(presea.clone());
     let index = party.member_index(&presea).runtime()?;
-    party.members[index].ex_gems[0] = 2;
-    party.members[index].ex_skills[0] =
+    party.members[index].training.ex_gems[0] = 2;
+    party.members[index].training.ex_skills[0] =
         Some(common::original::<resonance_content::ex_skills::Skill>(44));
     // After 511 steps the first field only draws an item. Two-pool fields draw a pool first.
     // The berry has no native selector.
@@ -116,8 +115,8 @@ fn named_ex_combinations_starting_state_captions_and_foraging_are_editable() -> 
     observe!(gathered.items[&berry] => 1, gathered.found_items.contains(&berry));
     let saved = common::existing_save(&original, &data)?;
     observe!(
-        saved.members[0].ex_skills => std::array::from_fn(|_| None),
-        SessionData::load(&retained)?.rules.ex_skill_text()?.skills[&strong_key].name => "Strong",
+        saved.members[0].training.ex_skills => std::array::from_fn(|_| None),
+        common::rules(&retained)?.rules.ex_caption(&strong_key)?.name => "Strong",
     );
     Ok(())
 }

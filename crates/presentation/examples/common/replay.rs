@@ -1,5 +1,6 @@
 //! Both entry points exercise the same replay parser and scene driver.
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result};
+use resonance_content::Required;
 use resonance_presentation::CheckpointRecordingOptions;
 use std::path::PathBuf;
 
@@ -12,12 +13,12 @@ pub fn parse(
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--window" if checkpoint => {
-                ensure!(!options.window, "duplicate --window");
+                (!options.window).require("duplicate --window")?;
                 options.window = true;
             }
             "--gamepad" if !checkpoint => options.gamepad = true,
             "--paranoid" => {
-                ensure!(!checkpoint || !options.paranoid, "duplicate --paranoid");
+                (!checkpoint || !options.paranoid).require("duplicate --paranoid")?;
                 options.paranoid = true;
             }
             "--mod" | "--save-directory" if checkpoint || arg == "--mod" => {
@@ -28,15 +29,16 @@ pub fn parse(
                 if arg == "--mod" {
                     options.mods.push(path.into());
                 } else {
-                    ensure!(
-                        options.saves.directory.is_none(),
-                        "duplicate --save-directory"
-                    );
+                    options
+                        .saves
+                        .directory
+                        .is_none()
+                        .require("duplicate --save-directory")?;
                     options.saves.directory = Some(path.into());
                 }
             }
             _ => {
-                ensure!(!arg.starts_with("--"), "unknown option {arg}");
+                (!arg.starts_with("--")).require_with(|| format!("unknown option {arg}"))?;
                 positional.push(arg);
             }
         }
@@ -60,11 +62,12 @@ pub fn parse(
     if let Some(resolution) = args.next() {
         options.resolution = resolution.parse().map_err(anyhow::Error::msg)?;
     }
-    ensure!(
-        args.next().is_none(),
-        "unexpected {} argument",
-        if checkpoint { "replay" } else { "scenario" }
-    );
+    args.next().is_none().require_with(|| {
+        format!(
+            "unexpected {} argument",
+            if checkpoint { "replay" } else { "scenario" }
+        )
+    })?;
     Ok((options, spec.into()))
 }
 

@@ -1,96 +1,16 @@
 //! Terrain queries preserve source face order and the ship's water-only overlap rule.
 use super::{Position, TileCoordinate};
-use anyhow::{Context, Result, ensure};
-use resonance_content::requirements;
-use resonance_content::{
-    field::CollisionGroup,
-    overworld::{CollisionSettings, TILE_SIZE, TerrainSurface},
+use crate::prelude::*;
+pub use resonance_content::overworld::collision_mesh::{Mesh, Surface};
+use resonance_content::overworld::{
+    CollisionSettings, TILE_SIZE, TerrainSurface, collision_mesh::Face,
 };
-use std::{
-    collections::BTreeMap,
-    f32::consts::{FRAC_PI_2, FRAC_PI_3, PI, TAU},
-};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_3, PI, TAU};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Ground,
     Ship,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Face {
-    points: [[f32; 3]; 3],
-    surface: TerrainSurface,
-}
-impl Face {
-    fn contains(self, point: [f32; 3]) -> bool {
-        // Original queries accept only upward winding and include shared edges.
-        let [a, b, c] = self.points;
-        if (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) <= 0. {
-            return false;
-        }
-        (0..3).all(|i| {
-            let a = self.points[i];
-            let b = self.points[(i + 1) % 3];
-            (b[0] - a[0]) * (point[1] - a[1]) >= (b[1] - a[1]) * (point[0] - a[0])
-        })
-    }
-    fn normal(self) -> [f32; 3] {
-        let [a, b, c] = self.points.map(|p| p.map(f64::from));
-        let u: [f64; 3] = std::array::from_fn(|i| b[i] - a[i]);
-        let v: [f64; 3] = std::array::from_fn(|i| c[i] - a[i]);
-        let normal = [
-            u[1] * v[2] - u[2] * v[1],
-            u[2] * v[0] - u[0] * v[2],
-            u[0] * v[1] - u[1] * v[0],
-        ];
-        let length = normal.iter().map(|v| v * v).sum::<f64>().sqrt();
-        normal.map(|v| (v / length) as f32)
-    }
-    fn correction(self, point: [f32; 3]) -> f32 {
-        let n = self.normal().map(f64::from);
-        let distance = (0..3)
-            .map(|i| n[i] * (f64::from(self.points[0][i]) - f64::from(point[i])))
-            .sum::<f64>();
-        (n[2] * distance / n.iter().map(|v| v * v).sum::<f64>()) as f32
-    }
-    fn ground(self, point: [f32; 3]) -> Surface {
-        let normal = self.normal();
-        let height = self.points[0][2]
-            - (normal[0] * (point[0] - self.points[0][0])
-                + normal[1] * (point[1] - self.points[0][1]))
-                / normal[2];
-        Surface {
-            kind: self.surface,
-            height,
-            normal,
-        }
-    }
-}
-
-/// A prepared terrain tile. No file or resource discovery occurs during queries.
-pub struct Mesh {
-    faces: Vec<Face>,
-}
-impl Mesh {
-    pub fn new(groups: &[CollisionGroup]) -> Result<Self> {
-        let mut faces = Vec::new();
-        for group in groups {
-            group.validate()?;
-            let surface = TerrainSurface::from_index(group.surface)?;
-            for triangle in &group.triangles {
-                let points = triangle.map(|i| group.vertices[usize::from(i)]);
-                let [a, b, c] = points;
-                // The broad phase excludes faces whose horizontal vertices all
-                // coincide. Retain other faces, including downward faces, since
-                // they still occupy slots in the source's 2048-face budget.
-                if a[..2] != b[..2] || b[..2] != c[..2] {
-                    faces.push(Face { points, surface });
-                }
-            }
-        }
-        Ok(Self { faces })
-    }
 }
 
 pub struct Terrain {
@@ -108,12 +28,12 @@ impl Terrain {
         settings.validate()?;
         let mut prepared = BTreeMap::new();
         for (coordinate, mesh) in tiles {
-            ensure!(
-                prepared.insert(coordinate, mesh).is_none(),
-                "duplicate world terrain tile"
-            );
+            prepared
+                .insert(coordinate, mesh)
+                .is_none()
+                .require("duplicate world terrain tile")?;
         }
-        ensure!(!prepared.is_empty(), "world has no terrain tiles");
+        (!prepared.is_empty()).require("world has no terrain tiles")?;
         Ok(Self {
             tiles: prepared,
             settings,
@@ -133,9 +53,8 @@ impl Terrain {
     }
 
     fn collect(&self, origin: Position, radius: f32, camera: bool) -> Result<Query<'_>> {
-        requirements!("invalid world terrain query radius" =>
-            radius.is_finite(), radius > 0., radius < TILE_SIZE / 2.
-        );
+        (radius.is_finite() && radius > 0. && radius < TILE_SIZE / 2.)
+            .require("invalid world terrain query radius")?;
         let p = origin.local();
         // A radius below half a tile can reach only one neighbor per axis.
         let side = |value| {
@@ -166,7 +85,7 @@ impl Terrain {
                 -f32::from(offset[1]) * TILE_SIZE,
             ];
             let local = [p[0] - dx, p[1] - dy];
-            for face in &mesh.faces {
+            for face in mesh.faces() {
                 let [a, b, c] = face.points;
                 // The native broad phase uses the midpoint between C and AB's
                 // midpoint, not the centroid. Keep that selection and face order.
@@ -198,13 +117,6 @@ impl Terrain {
             origin: p,
         })
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct Surface {
-    pub kind: TerrainSurface,
-    pub height: f32,
-    pub normal: [f32; 3],
 }
 
 pub struct Query<'a> {
@@ -277,9 +189,8 @@ impl Query<'_> {
     /// One native movement update: proposed heading, then +60°, then -60°.
     /// A rejected move still resolves vertical correction from containing faces.
     pub fn motion(&self, distance: f32, heading: f32, mode: Mode) -> Result<Motion> {
-        requirements!("invalid world motion" =>
-            distance.is_finite(), distance >= 0., heading.is_finite()
-        );
+        (distance.is_finite() && distance >= 0. && heading.is_finite())
+            .require("invalid world motion")?;
         let heading = heading.rem_euclid(TAU);
         for angle in [heading, heading + FRAC_PI_3, heading - FRAC_PI_3] {
             let [x, z] = radial(distance, angle.rem_euclid(TAU));

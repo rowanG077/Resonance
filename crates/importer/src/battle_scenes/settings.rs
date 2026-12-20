@@ -1,5 +1,6 @@
 use super::*;
 use points::strike_points;
+use resonance_content::Required;
 
 mod angel_support;
 mod paths;
@@ -33,7 +34,7 @@ pub(super) fn localize_caption(source: &Source, id: u16, rules: &mut Definition)
         }
         _ => bail!("missing scene caption for spell {id}"),
     };
-    let handler = crate::techniques::spell_handler(&source.executable, id)?;
+    let handler = crate::techniques::spell_handler(source.image(), id)?;
     *caption = title(source, handler)?;
     Ok(())
 }
@@ -101,13 +102,14 @@ fn protection(image: &PeImage, id: u16, rules: &mut Definition) -> Result<()> {
         296 => (0x41ea6c, 0x41eb71, 0x41ed4a),
         _ => return Ok(()),
     };
-    requirements!("spell scene {id} reservation changed" =>
-        image.matches(caster - 14, &[0x24, 0xfc, 0x0c, 0x0c])?,
-        matches!(image.byte(caster)?, 0xb9 | 0xba),
-        image.word(caster + 8)? == 0x29c, image.matches(party, &[0x68])?,
-        image.matches(party + 7, &[0xe8])?, image.word(party + 8)? == 0x463310 - (party + 12),
-        matches!(image.byte(release)?, 0xb8..=0xba)
-    );
+    (image.matches(caster - 14, &[0x24, 0xfc, 0x0c, 0x0c])?
+        && matches!(image.byte(caster)?, 0xb9 | 0xba)
+        && image.word(caster + 8)? == 0x29c
+        && image.matches(party, &[0x68])?
+        && image.matches(party + 7, &[0xe8])?
+        && image.word(party + 8)? == 0x463310 - (party + 12)
+        && matches!(image.byte(release)?, 0xb8..=0xba))
+    .require_with(|| format!("spell scene {id} reservation changed"))?;
     rules.caster_protection = Some(Transition(image.narrow(caster + 1)?));
     rules.spell_reservation = Some(battle_scene::SpellReservation {
         party_protection: image.narrow(party + 1)?,
@@ -122,7 +124,7 @@ pub(super) fn bind(
     rules: &mut Definition,
     audio: &Audio<'_>,
 ) -> Result<()> {
-    let image = source.executable.as_ref();
+    let image = source.image();
     if !(symphonia_constants::FIRST_SPELL_ACTION..300).contains(&id) {
         rules.effect_paths = paths::read(image, id, rules.duration)?;
         return Ok(());
@@ -131,9 +133,8 @@ pub(super) fn bind(
     let spell = spell_style(image, id, rules)?;
     protection(image, id, rules)?;
     if id == 271 {
-        requirements!("Grand Cross handlers changed" =>
-            spell.init == 0x418f60, image.word(0x41901e)? == 0x419030
-        );
+        (spell.init == 0x418f60 && image.word(0x41901e)? == 0x419030)
+            .require("Grand Cross handlers changed")?;
         image.verify(
             "Grand Cross callback",
             &[
@@ -239,7 +240,7 @@ fn steam_spell_durations_distinguish_slot_occupancy_and_stat_persistence() -> Re
         SupportSpellId::{self, *},
     };
     let source = crate::tests::english_source()?;
-    let image = source.executable.as_ref();
+    let image = source.image();
     let spells = crate::battle_projectiles::spells(source)?;
     let resident = |id: ResidentSpellId| match &spells[&id.raw()] {
         Release::Resident { spell } => spell,
@@ -256,9 +257,10 @@ fn steam_spell_durations_distinguish_slot_occupancy_and_stat_persistence() -> Re
     ] {
         let spell = resident(id);
         spell.validate()?;
-        assert!(spell.contacts.iter().all(|c| c.projectile == projectile));
-        let ticks: Vec<_> = spell.contacts.iter().map(|c| c.tick + 1).collect();
-        assert_eq!(ticks, launches, "{id}");
+        observe!(id;
+            spell.contacts.iter().all(|c| c.projectile == projectile);
+            map_rows(&spell.contacts, |c| c.tick + 1) => launches;
+        );
     }
     let icicle = resident(Icicle);
     assert_eq!(icicle.contacts[1].hit_variant, Some(1));
@@ -271,24 +273,19 @@ fn steam_spell_durations_distinguish_slot_occupancy_and_stat_persistence() -> Re
         assert_eq!(support(id).duration, ticks, "{id}");
     }
     for id in [Sharpness, Barrier] {
-        observe!(matches!(
-            support(id).benefit,
-            Recovery(Stat {
-                percent: 10,
-                duration: Some(1800),
-                ..
-            })
-        ));
+        observe!(id;
+            matches!(support(id).benefit, Recovery(Stat { percent: 10, duration: Some(1800), .. }));
+        );
     }
     let pulse = |id| -> Result<_> {
         let mut scene: Definition = serde_json::from_value(serde_json::json!({"duration": 0}))?;
         spell_style(image, id, &mut scene)?;
-        ensure!(scene.recovery.len() == 1, "expected one schedule for {id}");
+        (scene.recovery.len() == 1).require_with(|| format!("expected one schedule for {id}"))?;
         Ok(scene.recovery.pop().unwrap())
     };
     let benefit = |id| -> Result<_> {
         let row = pulse(id)?;
-        ensure!(row.benefits.len() == 1, "expected one benefit for {id}");
+        (row.benefits.len() == 1).require_with(|| format!("expected one benefit for {id}"))?;
         Ok(row.benefits[0])
     };
     for (id, condition, percent, duration) in [

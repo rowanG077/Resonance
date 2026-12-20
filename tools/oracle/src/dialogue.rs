@@ -1,7 +1,7 @@
 //! Appearance matrix over naturally reached dialogue; no playback device.
 use super::*;
+use resonance_content::Required;
 use resonance_content::menu_data::CustomizeSettings;
-use resonance_content::requirements;
 use serde_json::json;
 use std::{collections::BTreeSet, process::Command};
 
@@ -32,13 +32,11 @@ impl Capture {
         command.arg(image);
         match self {
             Self::Dialogue { prefix, hold_ticks } => {
-                requirements!("invalid dialogue capture" =>
-                    !prefix.is_empty(), *hold_ticks <= 3600
-                );
+                (!prefix.is_empty() && *hold_ticks <= 3600).require("invalid dialogue capture")?;
                 command.arg(prefix).arg(hold_ticks.to_string());
             }
             Self::Setup { tick } => {
-                ensure!((1..=3600).contains(tick), "invalid setup capture");
+                (1..=3600).contains(tick).require("invalid setup capture")?;
                 command.arg(tick.to_string());
             }
         }
@@ -64,31 +62,27 @@ struct Variant {
 
 pub(super) fn run(case_path: &Path, output: &Path, native: Option<&Path>) -> Result<()> {
     let case: Case = read_json(case_path)?;
-    requirements! {
-        "invalid dialogue case" =>
-            case.version == 3, !case.regions.is_empty(), (1..=18).contains(&case.variants.len());
-        "dialogue output already exists" => !output.exists();
-    }
+    (case.version == 3 && !case.regions.is_empty() && (1..=18).contains(&case.variants.len()))
+        .require("invalid dialogue case")?;
+    (!output.exists()).require("dialogue output already exists")?;
     let mut regions = BTreeSet::new();
     for region in &case.regions {
-        requirements!("invalid or duplicate region name" =>
-            !region.name.is_empty(),
-            region
+        (!region.name.is_empty()
+            && (region
                 .name
                 .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'-'),
-            regions.insert(&region.name)
-        );
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+            && regions.insert(&region.name))
+        .require("invalid or duplicate region name")?;
     }
     fs::create_dir_all(output)?;
     let mut seen = BTreeSet::new();
     let mut results = Vec::new();
     for variant in case.variants {
-        requirements! {
-            "duplicate appearance" => seen.insert((variant.window, variant.background));
-            "reference image hash differs" =>
-                pair::file_hash(&variant.reference)? == variant.sha256;
-        }
+        seen.insert((variant.window, variant.background))
+            .require("duplicate appearance")?;
+        (pair::file_hash(&variant.reference)? == variant.sha256)
+            .require("reference image hash differs")?;
         let preferences = CustomizeSettings {
             window: variant.window,
             background: variant.background,
@@ -112,10 +106,9 @@ pub(super) fn run(case_path: &Path, output: &Path, native: Option<&Path>) -> Res
         pair::run_logged(&mut command, &log)
             .with_context(|| format!("dialogue capture failed: {name}"))?;
         let observation: serde_json::Value = read_json(image.with_extension("json"))?;
-        requirements!("capture did not apply the requested preferences: {name}" =>
-            observation["audio_device"] == false,
-            observation["dialogue_preferences"] == serde_json::to_value(&preferences)?
-        );
+        (observation["audio_device"] == false
+            && observation["dialogue_preferences"] == serde_json::to_value(&preferences)?)
+        .require_with(|| format!("capture did not apply the requested preferences: {name}"))?;
         let images = Images::open(
             &variant.reference,
             &image,
@@ -141,6 +134,5 @@ pub(super) fn run(case_path: &Path, output: &Path, native: Option<&Path>) -> Res
         output.join("report.json"),
         serde_json::to_vec_pretty(&report)?,
     )?;
-    ensure!(passed, "dialogue appearance comparison failed");
-    Ok(())
+    passed.require("dialogue appearance comparison failed")
 }

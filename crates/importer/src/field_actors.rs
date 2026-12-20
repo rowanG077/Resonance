@@ -3,6 +3,7 @@ use crate::prelude::*;
 use crate::{
     actor_model,
     animation::{Animation, Binding, Clips},
+    corrections::Owner,
     field_core::Field,
     field_extra,
     field_models::{Models, Selections},
@@ -15,11 +16,12 @@ use resonance_content::field::{
 use std::collections::btree_map::Entry;
 use symphonia_constants::FieldAnimationId;
 use symphonia_constants::{FIRST_SHARED_FIELD_RESOURCE, FieldModelId};
-use symphonia_script::{NativeCall, Op, Program, scenario};
 
 const DIRK_MOTIONS: std::ops::RangeInclusive<u32> = 68368..=68375;
 
-pub(crate) fn cook(source: &Source, library: &Path, models: &mut Models) -> Result<Vec<Field>> {
+pub(crate) fn cook(models: &mut Models) -> Result<Vec<Field>> {
+    let job = models.job;
+    let source = job.source;
     let mut pending = BTreeSet::new();
     let mut clips = EventClips::default();
     let mut shared = BTreeMap::<u32, (ModelKey, String)>::new();
@@ -28,12 +30,12 @@ pub(crate) fn cook(source: &Source, library: &Path, models: &mut Models) -> Resu
     let mut scenery_bindings = 0;
     let mut retained_banks = 0;
     let mut fields = Vec::new();
-    for (id, key) in crate::field_directory::bindings(library)?.iter() {
+    for (id, key) in source.fields()?.keys.iter() {
         let root = key.as_str();
         eprintln!("  Field: {root} ({id})");
-        let bytes = crate::field_directory::archive(source, id)?;
+        let bytes = source.field(id)?;
         let package = Package::parse(bytes.as_ref())?;
-        let mut field = crate::field_core::prepare(source, library, id, key, &package)
+        let mut field = crate::field_core::prepare(job, id, key, &package)
             .with_context(|| format!("field {id} scenario and collision"))?;
         let mut selections = models.party.clone();
         let mut local = BTreeMap::new();
@@ -67,7 +69,7 @@ pub(crate) fn cook(source: &Source, library: &Path, models: &mut Models) -> Resu
         for geometry in &scenery.scene.unbound_geometry {
             local.remove(&geometry.resource);
         }
-        for &resource in &field.declared {
+        for &resource in &field.selectors.declared {
             if local_ids.contains(&resource) {
                 continue;
             }
@@ -118,8 +120,10 @@ pub(crate) fn cook(source: &Source, library: &Path, models: &mut Models) -> Resu
             }
             // MAP sections can reuse the same numeric ID for unrelated models.
             // Bind that selector only in this field, never in the shared lookup.
+            let mut owner = Owner::Field(resource);
             let key = if LOCAL_MODEL_RESOURCES.contains(&resource) {
                 let index = resource - LOCAL_MODEL_RESOURCES.start + 1;
+                owner = Owner::Local(id, index);
                 ModelKey::new(format!("models/field/{root}/unidentified-{index}"))?
             } else if let Some((key, previous)) = shared.get(&resource) {
                 if previous.eq_ignore_ascii_case(&source_name) {
@@ -141,7 +145,7 @@ pub(crate) fn cook(source: &Source, library: &Path, models: &mut Models) -> Resu
                 actor_model::Origin::Shared
             };
             models
-                .publish(&source_name, resource, &key, |writer| {
+                .publish(&source_name, resource, &key, owner, |writer| {
                     writer.actor(&source_name, origin)
                 })
                 .with_context(|| format!("field {id} actor {resource:#x}: {source_name}"))?;
@@ -152,7 +156,7 @@ pub(crate) fn cook(source: &Source, library: &Path, models: &mut Models) -> Resu
                 actors.bind_model(resource, key.clone())?;
             }
         }
-        for &id in &field.services {
+        for &id in &field.selectors.services {
             actors.bind_model(id, models.names.target(id)?.clone())?;
         }
         // Retained curves win on actors, but scenery controllers replace
@@ -188,8 +192,8 @@ pub(crate) fn cook(source: &Source, library: &Path, models: &mut Models) -> Resu
                 scenery_bindings += clips.bind_scenery(&mut scenery, root, resource, motion)?;
             }
         }
-        clips.write(library)?;
-        library.save(&field.definition.scene, &scenery.scene)?;
+        clips.write(job.output)?;
+        job.output.save(&field.definition.scene, &scenery.scene)?;
         fields.push(field);
     }
     let shared_clips = animations.values().map(|m| m.scenery.len()).sum::<usize>();
@@ -228,6 +232,9 @@ pub(crate) fn cook(source: &Source, library: &Path, models: &mut Models) -> Resu
                 eprintln!("    {resource}");
             }
         }
+    }
+    if let Some(owner) = models.pending_filters.keys().next() {
+        bail!("missing field actor for texture filtering: {owner:?}");
     }
     Ok(fields)
 }
@@ -288,10 +295,8 @@ impl EventClips {
         let animation = &event.animation;
         let mut added = 0;
         for part in &mut field.scene.parts {
-            let (descriptor, rig, skeleton) = field
-                .rigs
-                .get(&part.resource)
-                .context("scenery has no source descriptor")?;
+            let (descriptor, rig, skeleton) =
+                lookup!(field.rigs[&part.resource] => "scenery has no source descriptor")?;
             if animation.binding(rig) == Binding::Unmatched {
                 continue;
             }
@@ -375,45 +380,16 @@ fn bank_entries(source: &Source, bank: &Package<'_>) -> Result<BTreeMap<u32, Str
 
 fn ids_table(bytes: &[u8], count: usize) -> Result<Vec<u32>> {
     let size = (count - 1) * 2;
-    requirements!("invalid field actor ID padding" =>
-        lookup!(bytes[size..] => "truncated field actor IDs")?
-            .iter()
-            .all(|b| matches!(b, 0 | 0xfe))
-    );
+    lookup!(bytes[size..] => "truncated field actor IDs")?
+        .iter()
+        .all(|b| matches!(b, 0 | 0xfe))
+        .require("invalid field actor ID padding")?;
     let mut seen = BTreeSet::new();
     read_rows(0..count - 1, |i| {
         native!(le bytes; id: wide @ i * 2 =>
             id > 9 && id != 24 && seen.insert(id), "duplicate or reserved field actor ID {id}");
         Ok(id)
     })
-}
-
-pub(crate) fn service_models(program: &Program, analysis: &scenario::Analysis) -> Vec<u32> {
-    use NativeCall::*;
-    let mut save = false;
-    let mut chest = false;
-    for &pc in analysis.instructions.keys() {
-        let Some((Op::Native(code), _)) = program.instruction(pc) else {
-            continue;
-        };
-        match NativeCall::from_opcode(code) {
-            Some(CreateSavePoint | CreateSealedSavePoint) => save = true,
-            Some(CreateTreasureChest) => chest = true,
-            _ => {}
-        }
-        if save && chest {
-            break;
-        }
-    }
-    let groups = &crate::field_services::RESOURCES;
-    let mut result = Vec::new();
-    if save {
-        result.push(groups[0]);
-    }
-    if chest {
-        result.extend_from_slice(&groups[1..]);
-    }
-    result
 }
 
 pub fn animation_name(id: u32) -> String {

@@ -6,17 +6,10 @@ use resonance_content::input::{Keymap, StandardAction::*};
 impl Artwork {
     // The prompt and damage digits share a filtered copy of the dialogue symbols.
     pub(super) fn prompt_surface(&self) -> Surface {
-        let mut atlas = self.dialogue.surface(0);
-        atlas.sampling = self.dialogue.images[FONT_ATLAS].clone();
-        atlas
-    }
-
-    pub(super) fn refresh_prompt(&self, materials: &mut Assets<Surface>) {
-        if let Some(hud) = &self.hud {
-            let atlas = self.prompt_surface();
-            if let Some(mut surface) = materials.get_mut(&hud.prompts[0].material) {
-                *surface = atlas;
-            }
+        let symbols = &self.dialogue.surfaces[0];
+        Surface {
+            sampling: Some(self.font_image().clone()),
+            ..Surface::new(symbols.source.clone(), symbols.size)
         }
     }
 
@@ -154,7 +147,7 @@ impl Artwork {
     pub(super) fn render_prompt(
         &mut self,
         source: Source,
-        prediction: Option<&mut Prediction>,
+        mut prediction: Option<&mut Prediction>,
         commands: &mut Commands,
     ) -> Result<()> {
         // Menus and skits retain the last field presentation, including its
@@ -163,7 +156,7 @@ impl Artwork {
             return Ok(());
         }
         let mut batches = self.sample_prompt(source)?;
-        if let Some(prediction) = prediction
+        if let Some(prediction) = prediction.as_deref_mut()
             && let Some(Some((next, alpha))) = prediction.try_scratch(
                 |e| Some(e),
                 |e, a| {
@@ -178,17 +171,20 @@ impl Artwork {
                 batch.interpolate(target, alpha);
             }
         }
-        let skin = self.menu.skin();
-        let texture = &skin.dialogue.textures[0];
-        let Some(hud) = &mut self.hud else {
-            return Ok(());
+        let damage = match source {
+            Source::Field(session) => self.sample_damage(session, prediction.as_deref()),
+            Source::World(..) | Source::Title(_) => Batch::default(),
         };
-        for ((layer, batch), size) in hud.prompts.iter_mut().zip(batches).zip([
-            [texture.width, texture.height],
-            [skin.font.width, skin.font.height],
-            self.menu.input_atlas().size,
-        ]) {
-            layer.publish_ref(&batch, size, commands);
+        let [symbols, text, controls] = &batches;
+        let atlas = self.prompt_surface();
+        if let Some(hud) = &mut self.hud {
+            hud.damage_visible = !damage.is_empty();
+            hud.notifications.paint(commands, |draw| {
+                draw(3., &atlas, symbols);
+                draw(3.03, self.dialogue.font(), text);
+                draw(3.02, self.menu.input_material(), controls);
+                draw(damage::DEPTH, &atlas, &damage);
+            });
         }
         Ok(())
     }
@@ -255,7 +251,7 @@ mod tests {
         atlas.icons.insert("key_f11".into(), [12, 34, 256, 256]);
         atlas.pressed.insert("key_f11".into(), [512, 768, 256, 256]);
         // Remove controller alternatives so the check is independent of active device preference.
-        map.bindings[StandardAction::Skit as usize].retain(PhysicalInput::keyboard);
+        map.bindings_mut()[StandardAction::Skit as usize].retain(PhysicalInput::keyboard);
         for (pressed, [u, v]) in [(false, [12., 34.]), (true, [512., 768.])] {
             let mut batches: [Batch; 3] = Default::default();
             draw_skit_prompt(

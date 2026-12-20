@@ -1,22 +1,13 @@
 use super::*;
-use crate::conditions::{Condition, ConditionSet};
-use crate::tests::scenario::{
-    Step::{Hold, Pause, Tick, Wait},
-    formation,
-};
-use crate::{ActionDefinition, BattleInput, ButtonInput, PreparedBattle, Side, tests::actor};
+use crate::Control::{Auto, Manual, SemiAuto};
+use crate::tests::prelude::*;
+use crate::tests::scenario::{Step::Hold, formation};
+use crate::{ActionDefinition, BattleInput, ButtonInput};
 use crate::{
-    ActionKey,
-    Control::{Auto, Manual, SemiAuto},
-    tests::{assert_close, assert_cue},
-};
-use crate::{
-    Activity,
     Activity::{Action, Approaching, Guarding, Idle, Jumping, Recovering},
     NormalAttack::{AerialSlash, AerialThrust},
     tests::scenario::commands,
 };
-use std::sync::Arc;
 
 #[path = "backstep_guard_tests.rs"]
 mod backstep_guard_tests;
@@ -80,18 +71,6 @@ pub(crate) fn incoming_hit(
         .expect("contact must reach the player")
 }
 
-fn set_model(battle: &mut Battle, model: crate::ModelDefinition) {
-    battle.set_models(
-        crate::Models::new(
-            battle.actors(),
-            vec![Some(Arc::new(model)), None],
-            Default::default(),
-            Default::default(),
-        )
-        .unwrap(),
-    );
-}
-
 fn airborne_attack(stick: [i8; 2]) -> BattleInput {
     let mut attack = input(stick, false, 0);
     attack.controllers[0].attack.pressed = true;
@@ -124,7 +103,7 @@ fn jump_and_landing_recover_without_artwork() -> Result<()> {
 fn descending() -> Result<Battle> {
     let mut b = battle();
     b.actors[PLAYER].control = Manual;
-    b.actors[PLAYER].equipment.control_ex.double_jump = true;
+    b.actors[PLAYER].equip_ex([Ex::DoubleJump]);
     b.play(Hold(input([0, 80], false, 0), 8))?;
     b.play(Wait(39))?;
     assert_eq!(b.actors[PLAYER].position[1], 20.5);
@@ -206,8 +185,7 @@ commands! {
             let direction = [0.6, 0., 0.8];
             let owner = &mut b.actors[PLAYER];
             owner.position[1] = 100.;
-            owner.movement.direction = direction;
-            owner.facing_direction = direction;
+            owner.move_and_face(direction);
             owner.movement.forward = 7.;
             owner.movement.vertical = 4.;
         }
@@ -220,7 +198,7 @@ commands! {
         Tick [p] => [
             b.activity(PLAYER) => Action, p.movement.airborne_action,
             p.position => [selected[0] * 2., 107., selected[2] * 2.],
-            b.actor_sequence(PLAYER).unwrap().1.definition.normal => Some(normal),
+            b.actor_sequence(PLAYER).unwrap().definition.normal_attack() => Some(normal),
         ];
         {
             let mut visits = 0;
@@ -242,9 +220,8 @@ commands! {
 
     last_airborne_normal_shows_one_attack_update_before_landing(b[PLAYER] = battle()) {
         {
-            b.set_task(0, ActorTask::Mobility(Mobility::Jump));
-            b.actors[PLAYER].position[1] = JUMP_SPEED;
-            b.actors[PLAYER].movement.vertical = -JUMP_SPEED;
+            b.set_task(crate::ActorId(0), ActorTask::Mobility(Mobility::Jump));
+            b.actors[PLAYER].set_vertical_motion(JUMP_SPEED, -JUMP_SPEED);
         }
         airborne_attack([0; 2]) -> f => [
             f.actors[PLAYER].activity => Approaching, f.actors[PLAYER].position[1] => 0.,
@@ -302,7 +279,7 @@ mod aerial_command_tests;
 fn landing_trait_shortens_recovery_and_menu_pause_holds_it() {
     let recover = |quick| {
         let mut battle = battle();
-        battle.actors[0].equipment.combo_traits.landing = quick;
+        battle.actors[0].equipment.ex.set(Ex::Landing, quick);
         battle.actors[1].position[0] = -1000.;
         battle
             .play(Hold(input([0, 70], true, 0), JUMP_CHARGE_UPDATES.into()))

@@ -2,7 +2,6 @@ use super::*;
 use crate::{
     diagnostics::Diagnostics,
     library::{Library, tests::Fixture},
-    prepared::Files,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -16,25 +15,19 @@ fn installed(extra: &[PathBuf]) -> Result<Library> {
         .collect::<Vec<_>>();
     Library::open_paths(&root, &mods)
 }
-fn fixture(extra: &[PathBuf]) -> Result<Files> {
-    let diagnostics = Diagnostics::new(true);
-    let mut snapshot = installed(extra)?.snapshot();
-    crate::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
-    Files::from_snapshot(snapshot, || false, diagnostics)
-}
-
 crate::scenarios! {
-    setup { let files = fixture(&[])?; }
+    setup {
+        let library = installed(&[])?;
+        let diagnostics = Diagnostics::new(true);
+    }
 
     #[ignore = "requires named menu library; checks catalogue references without media conversion"]
     current_menu_references_follow_supplied_catalogue_sizes {
-        let namespace = files.library().context("missing prepared library")?;
-        let session = crate::session::SessionData::load(&files)?;
-        assert_eq!(
-            serde_json::to_value(session.game_text(files.diagnostics())?)?,
-            serde_json::to_value(crate::session::GameText::load(&files)?)?,
-        );
-        let mut menu = MenuData::load(&files)?;
+        let namespace = &library;
+        let session = crate::session::SessionData::prepare(namespace, &diagnostics)?;
+        assert!(session.namespace.same_namespace(namespace));
+        namespace.validate_message_names(&diagnostics)?;
+        let mut menu = Arc::unwrap_or_clone(session.rules);
         let first = menu
             .techniques
             .keys()
@@ -44,13 +37,13 @@ crate::scenarios! {
         let outside = crate::arte::document::Key::new("battle/artes/outside-test-catalogue")?;
         let original = menu.techniques[&first].clone();
         menu.validate_gameplay()?;
-        menu.techniques.get_mut(&first).unwrap().prerequisite = Some(outside.clone());
+        menu.techniques.get_mut(&first).unwrap().rules.learning.parent = Some(outside.clone());
         assert!(menu.validate_gameplay().is_err());
-        menu.techniques.get_mut(&first).unwrap().prerequisite = None;
-        menu.techniques.get_mut(&first).unwrap().alternatives = vec![outside.clone()];
+        menu.techniques.get_mut(&first).unwrap().rules.learning.parent = None;
+        menu.techniques.get_mut(&first).unwrap().menu.forget_with = vec![outside.clone()];
         assert!(menu.validate_gameplay().is_err());
-        menu.techniques.insert_sorted(outside.clone(), original);
-        menu.techniques.get_mut(&first).unwrap().prerequisite = Some(outside);
+        menu.techniques.insert(outside.clone(), original);
+        menu.techniques.get_mut(&first).unwrap().rules.learning.parent = Some(outside);
         menu.validate_gameplay()?;
         let item = menu
             .items
@@ -63,19 +56,18 @@ crate::scenarios! {
         let item_count = menu.items.len();
         menu.items.get_mut(&item).unwrap().transforms_to = Some(present);
         menu.validate_gameplay()?;
-        menu.monsters()?.validate(item_count)?;
+        menu.monster_labels()?.validate()?;
         menu.items.get_mut(&item).unwrap().transforms_to = Some(missing.clone());
         assert!(menu.validate_gameplay().is_err());
         let added = menu.items[&item].clone();
-        menu.items.insert_sorted(missing, added);
+        menu.items.insert(missing, added);
         menu.validate_gameplay()?;
-        menu.monsters()?.validate(menu.items.len())?;
+        menu.monster_labels()?.validate()?;
 
         // The book's persistent item references are admitted through actual source
         // metadata, including an installed item with no native selector.
         let monster_key = menu
-            .monsters()?
-            .records
+            .monsters
             .keys()
             .next()
             .context("empty monster fixture")?
@@ -100,8 +92,8 @@ crate::scenarios! {
             |path| view.read(path, crate::preparation::ASSET_LIMIT),
             namespace,
         )?;
-        let recipes = files.catalogue::<crate::cooking::Recipe>()?.len();
-        let characters = files.catalogue::<crate::characters::Entry>()?.len();
+        let recipes = library.catalogue::<crate::cooking::Recipe>()?.len();
+        let characters = library.catalogue::<crate::characters::Entry>()?.len();
         art.validate(item_count, recipes, characters)?;
         assert!(art.validate(menu.items.len(), recipes, characters).is_err());
         let sprites = art
@@ -121,8 +113,7 @@ crate::scenarios! {
 
     #[ignore = "requires named menu library; checks authored edits and isolated captions"]
     named_menu_edits_retain_ids_order_and_independent_presets {
-        let library = files.library().context("missing prepared library")?;
-        let original = serde_json::to_value(files.document::<Presentation>(PRESENTATION_PATH)?)?;
+        let original = serde_json::to_value(library.document::<Presentation>(PRESENTATION_PATH)?)?;
         let sections = [
             "/strategy",
             "/cooking",
@@ -145,7 +136,7 @@ crate::scenarios! {
         let selected = library.entry(&vendor)?.recipes()[0].clone();
         let mut recipe = library.entry(&selected)?.clone();
         recipe.ingredients = [(item1.clone(), 2)].into();
-        let mut world_map = files
+        let mut world_map = library
             .document::<world_map::document::Document>(WORLD_MAP_PATH)?
             .clone();
         world_map.names[0] = "Home world".into();
@@ -154,16 +145,15 @@ crate::scenarios! {
         layer.publish("journal", &shop.entry_path(), &changed_shop);
         layer.publish("journal", &selected.entry_path(), &recipe);
         layer.publish("journal", WORLD_MAP_PATH, &world_map);
-        let changed_files = fixture(&mods)?;
-        let changed = MenuData::load(&changed_files)?;
+        let changed = MenuData::prepare(&installed(&mods)?, &diagnostics)?;
         crate::observe!("edited shop and vendor catalogues";
             changed.world_map.shops[&shop].items() => [item3, item1.clone()];
-            changed.presentation.shops.as_ref().unwrap()[&shop] => "A merchant";
+            changed.shop_text(&shop)? => "A merchant";
             changed.presentation.world_map.as_ref().unwrap().names[0] => "Home world";
             changed.crafting.recipes[&selected].ingredients => [(item1, 2)].into();
             changed.crafting.vendors[&vendor].recipes().len() => 3;
         );
-        let retained = MenuData::load(&files)?;
+        let retained = MenuData::prepare(&library, &diagnostics)?;
         assert_ne!(
             retained.world_map.shops[&shop].items(),
             changed.world_map.shops[&shop].items()
@@ -175,7 +165,7 @@ crate::scenarios! {
             installed(&mods).is_err(),
             "typed shop metadata is required even when captions are optional"
         );
-        let mut journal: Value = files.json(SYNOPSIS_PATH)?;
+        let mut journal: Value = serde_json::to_value(library.document::<SynopsisData>(SYNOPSIS_PATH)?)?;
         let key = journal["mappings"]["0"].as_str().unwrap().to_owned();
         journal["entries"][&key]["text"] = json!(["A modded journal."]);
         let renamed = journal["entries"]
@@ -194,7 +184,7 @@ crate::scenarios! {
             journal.record(0)?.lines(1)[0].text().texts().next(),
             Some("A modded journal.")
         );
-        let mut rename: Value = files.json(RENAME_PATH)?;
+        let mut rename: Value = serde_json::to_value(library.document::<RenameData>(RENAME_PATH)?)?;
         rename["defaults"][character.as_str()] = "Reset preset".into();
         rename["commands"][0] = "Apply".into();
         let mut keys: Vec<_> = rename["keyboard"].as_str().unwrap().chars().collect();

@@ -26,6 +26,7 @@ rust-version = "1.99"
 license = "MIT"
 
 [workspace.dependencies]
+gltf = { version = "=1.4.1", default-features = false, features = ["utils", "names", "extras"] }
 resonance-formats = { path = "crates/formats" }
 symphonia-constants = { path = "crates/symphonia-constants" }
 resonance-battle = { path = "crates/battle" }
@@ -42,9 +43,9 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 time = { version = "0.3.55", default-features = false, features = ["std"] }
 sha2 = "0.11.1"
-glam = { version = "0.34.1", default-features = false, features = ["std"] }
+glam = { version = "0.33.12", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-bevy = { version = "=0.20.1", default-features = false, features = ["std", "reflect_auto_register", "async_executor", "multi_threaded", "bevy_asset", "bevy_winit", "bevy_window", "bevy_render", "bevy_core_pipeline", "bevy_camera", "bevy_color", "bevy_image", "bevy_log", "bevy_gilrs", "bevy_gltf", "ktx2", "zstd_rust", "x11"] }
+bevy = { version = "=0.20.1", default-features = false, features = ["std", "reflect_auto_register", "async_executor", "multi_threaded", "bevy_asset", "bevy_winit", "bevy_window", "bevy_render", "bevy_camera", "bevy_color", "bevy_image", "bevy_log", "bevy_gilrs", "ktx2", "zstd_rust", "x11"] }
 raw-window-handle = "0.6"
 resonance-content = { path = "crates/content" }
 resonance-game = { path = "crates/game" }

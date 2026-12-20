@@ -1,7 +1,7 @@
 //! Atomic inventory operations shared by item and equipment menus.
-use super::{ItemKey, Member, Party, stats::recover};
-use crate::ScriptResult;
-use anyhow::{Context, bail};
+use super::{ItemKey, Member, Party, PartyData, stats::recover};
+use crate::prelude::*;
+use anyhow::bail;
 use resonance_content::{
     menu_data::{ItemUse, MenuData},
     session::{NARIKIRI_SLOT, SessionData},
@@ -29,9 +29,16 @@ impl EncounterModifier {
     pub const DURATION: u16 = 3600;
 }
 impl Member {
+    /// Weapon and shield, in model attachment order. A battle form hides these
+    /// items but leaves them available for transfers and story scenes.
+    pub fn carried_items(&self) -> [Option<&ItemKey>; 2] {
+        [EquipmentSlot::Weapon, EquipmentSlot::Arm]
+            .map(|slot| self.equipment[slot.index()].as_ref())
+    }
+
     pub fn equipped(&self, slot: usize) -> Option<&ItemKey> {
         if slot == NARIKIRI_SLOT {
-            self.narikiri_doll.as_ref()
+            self.doll.as_ref().map(|d| &d.item)
         } else {
             self.equipment.get(slot)?.as_ref()
         }
@@ -94,15 +101,15 @@ pub(crate) enum EquipSource {
     Items,
 }
 
-impl Party {
+impl PartyData {
     pub fn item_count(&self, id: &ItemKey) -> u8 {
         self.items.get(id).copied().unwrap_or(0)
     }
 
-    pub(super) fn wears_doll(&self, id: &ItemKey) -> bool {
+    pub fn wears_doll(&self, id: &ItemKey) -> bool {
         self.members
             .iter()
-            .any(|m| m.narikiri_doll.as_ref() == Some(id))
+            .any(|m| m.equipped(NARIKIRI_SLOT) == Some(id))
     }
 
     /// Cooking and crafting debit existing stacks without adding recent discoveries.
@@ -123,7 +130,7 @@ impl Party {
         id: &ItemKey,
         delta: i32,
     ) -> Result<bool, String> {
-        let item = data.rules.items.get(id).ok_or("unknown item")?;
+        let item = data.rules.items.get(id).map_err(|_| "unknown item")?;
         let previous = self.item_count(id);
         let limit = self.item_limit(item);
         if delta > 0 && (previous == limit || self.wears_doll(id)) || delta <= 0 && previous == 0 {
@@ -144,28 +151,6 @@ impl Party {
         Ok(true)
     }
 
-    pub(crate) fn equip(
-        &mut self,
-        data: &SessionData,
-        member: usize,
-        id: &ItemKey,
-        source: EquipSource,
-    ) -> anyhow::Result<bool> {
-        let item = data.rules.items.get(id).context("unknown item")?;
-        let wearer = self.members.get(member).context("unknown party member")?;
-        let Some(kind) = item.equipment_kind() else {
-            return Ok(false);
-        };
-        if source == EquipSource::Scenario && self.item_count(id) == 0 {
-            return Ok(false);
-        }
-        let slot = wearer.preferred_equipment_slot(kind);
-        if source == EquipSource::Items && wearer.equipped(slot) == Some(id) {
-            return Ok(true);
-        }
-        self.equip_slot(data, member, slot, Some(id))
-    }
-
     pub fn preview_loadout(
         &self,
         character: usize,
@@ -180,11 +165,7 @@ impl Party {
             return member.with_equipment(slot, id);
         }
         let mut preview = member.clone();
-        preview.narikiri_doll = id.cloned();
-        preview.doll_progress = id
-            .and_then(|key| self.doll_progress(key))
-            .cloned()
-            .or_else(|| preview.battle_form().map(super::DollProgress::new));
+        preview.doll = id.and_then(|key| self.preview_doll(member, key));
         preview
     }
 
@@ -211,6 +192,57 @@ impl Party {
             changed |= apply(&mut self.members[i]);
         }
         Ok(changed)
+    }
+
+    pub fn can_use_group_item(&self, menus: &MenuData, id: &ItemKey) -> bool {
+        let action = menus
+            .items
+            .get(id)
+            .ok()
+            .and_then(|item| item.field_action());
+        let Some(ItemUse::Recover {
+            hp,
+            tp,
+            party: true,
+        }) = action
+        else {
+            return false;
+        };
+        // Eligibility counts missing vitals even on knocked-out members; applying
+        // recovery skips them. Lloyd's condition gates the group action itself.
+        let gate = menus.group_item_gate.as_ref();
+        gate.is_none_or(|key| self.member(key).is_some_and(|m| !m.knocked_out()))
+            && self.formation.iter().any(|id| {
+                let member = self.member(id).expect("validated formation");
+                let [max_hp, max_tp] = member.vitals_with_rules(Some(menus));
+                hp != 0 && member.hp != max_hp || tp != 0 && member.tp != max_tp
+            })
+    }
+}
+
+// Trial swaps, transfers and automatic upgrades stage the same party handle.
+// Checks read shared records until the first change to the loadout.
+impl Party {
+    pub(crate) fn equip(
+        &mut self,
+        data: &SessionData,
+        member: usize,
+        id: &ItemKey,
+        source: EquipSource,
+    ) -> anyhow::Result<bool> {
+        let item = data.rules.items.get(id).context("unknown item")?;
+        let wearer = self.members.get(member).context("unknown party member")?;
+        let Some(kind) = item.equipment_kind() else {
+            return Ok(false);
+        };
+        if source == EquipSource::Scenario && self.item_count(id) == 0 {
+            return Ok(false);
+        }
+        let slot = wearer.preferred_equipment_slot(kind);
+        if source == EquipSource::Items && wearer.equipped(slot) == Some(id) {
+            return Ok(true);
+        }
+        self.equip_slot(data, member, slot, Some(id))
     }
 
     /// Improve weapon and armor by their attack/defense values. Accessories
@@ -249,12 +281,7 @@ impl Party {
                 .filter(|key| {
                     menus.items[*key].fits_slot(&wearer.character, slot) && value(key) > equipped
                 })
-                .min_by_key(|key| {
-                    (
-                        std::cmp::Reverse(value(key)),
-                        menus.items[*key].sort_priority(),
-                    )
-                })
+                .min_by_key(|key| (std::cmp::Reverse(value(key)), menus.item_priority(key)))
                 .cloned();
             if let Some(key) = upgrade {
                 changed |= next.replace_equipment(data, member, slot, Some(&key))?;
@@ -291,7 +318,7 @@ impl Party {
         id: Option<&ItemKey>,
     ) -> anyhow::Result<bool> {
         let target = self.members.get(member).context("unknown party member")?;
-        anyhow::ensure!(slot <= NARIKIRI_SLOT, "unknown equipment slot");
+        (slot <= NARIKIRI_SLOT).require("unknown equipment slot")?;
         let old = target.equipped(slot).cloned();
         let transfer = id
             .filter(|_| slot == NARIKIRI_SLOT)
@@ -322,7 +349,7 @@ impl Party {
             bail!("equipped item is no longer in the inventory");
         }
         if slot == NARIKIRI_SLOT {
-            self.swap_doll(data, member, old.as_ref(), id)?;
+            self.swap_doll(data, member, id)?;
         } else {
             self.members[member].equipment[slot] = id.cloned();
         }
@@ -343,27 +370,6 @@ impl Party {
         Ok(true)
     }
 
-    pub fn can_use_group_item(&self, menus: &MenuData, id: &ItemKey) -> bool {
-        let action = menus.items.get(id).and_then(|item| item.field_use);
-        let Some(ItemUse::Recover {
-            hp,
-            tp,
-            party: true,
-        }) = action
-        else {
-            return false;
-        };
-        // Eligibility counts missing vitals even on knocked-out members; applying
-        // recovery skips them. Lloyd's condition gates the group action itself.
-        let gate = menus.group_item_gate.as_ref();
-        gate.is_none_or(|key| self.member(key).is_some_and(|m| !m.knocked_out()))
-            && self.formation.iter().any(|id| {
-                let member = self.member(id).expect("validated formation");
-                let [max_hp, max_tp] = member.vitals_with_rules(Some(menus));
-                hp != 0 && member.hp != max_hp || tp != 0 && member.tp != max_tp
-            })
-    }
-
     pub fn use_item(
         &mut self,
         data: &SessionData,
@@ -377,11 +383,11 @@ impl Party {
         if self.item_count(id) == 0 {
             return Ok(None);
         }
-        let item = menus.items.get(id).ok_or("unknown inventory item")?;
+        let item = menus.items.get(id).map_err(|_| "unknown inventory item")?;
         if item.view.is_some() {
             return Ok(None);
         }
-        let Some(action) = item.field_use else {
+        let Some(action) = item.field_action() else {
             if self.members[member].knocked_out() {
                 return Ok(None);
             }
@@ -453,11 +459,11 @@ impl Party {
         id: &ItemKey,
     ) -> Result<bool, String> {
         let menus = &data.rules;
-        let item = menus.items.get(id).ok_or("unknown item")?;
+        let item = menus.items.get(id).map_err(|_| "unknown item")?;
         let Some(target) = &item.transforms_to else {
             return Ok(false);
         };
-        let use_bottle = menus.items.get(bottle).and_then(|i| i.field_use);
+        let use_bottle = menus.items.get(bottle).ok().and_then(|i| i.field_action());
         if !matches!(use_bottle, Some(ItemUse::Transform))
             || self.item_count(bottle) == 0
             || self.item_count(id) == 0
@@ -467,7 +473,10 @@ impl Party {
         {
             return Ok(false);
         }
-        let result = menus.items.get(target).ok_or("unknown inventory item")?;
+        let result = menus
+            .items
+            .get(target)
+            .map_err(|_| "unknown inventory item")?;
         if self.item_count(target) >= self.item_limit(result) {
             return Ok(false);
         }

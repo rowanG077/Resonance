@@ -1,5 +1,21 @@
 //! General native-function shims and event scheduling for SymphoniaScript.
 //! No Bevy, title sequence, disc format, or GameCube address-space dependency.
+
+/// Scene state and service boundaries shared by event handlers.
+mod prelude {
+    pub(crate) use crate::{Actor, GameWorld, Operation, ResourceLibrary, ScriptResult};
+    pub(crate) use anyhow::{Context as _, Result};
+    pub(crate) use resonance_content::Required;
+    pub(crate) use std::{
+        collections::{BTreeMap, BTreeSet},
+        sync::Arc,
+    };
+    pub(crate) use symphonia_script::{
+        NativeCall,
+        vm::{Memory, NativeValue},
+    };
+}
+
 #[cfg(test)]
 extern crate self as resonance_events;
 /// Declare scene fields with their initial values. Unspecified fields use
@@ -83,10 +99,12 @@ pub use wait::{EventInstanceObservation, WaitObservation};
 pub use wings::{WingEcho, WingStyle, Wings};
 mod world;
 pub use animation::Animation;
+pub use authored::FieldScripts;
 pub use resources::{
     ModelKind, ModelResource, ParticleKind, ResourceKind, ResourceLibrary, ResourceRequest,
+    SceneContent,
 };
-pub use scheduler::EventRuntime;
+pub use scheduler::{EventRuntime, FieldTask};
 
 /// Convert errors only where services cross the VM boundary. Scripts receive
 /// plain diagnostics so the VM can attach its call site. Runtime callers get
@@ -137,7 +155,7 @@ pub mod menu;
 pub mod session_screen;
 pub mod skit;
 pub mod stride;
-pub use persistent::{PersistentState, SavedAssetCell, SavedProgress, script_global};
+pub use persistent::{AssetCell, PersistentState, SavedProgress, Story, script_global};
 
 /// Script operand meaning “the currently controlled party member”.
 pub const CONTROLLED_ACTOR: i32 = symphonia_constants::ActorSelector::Controlled.raw();

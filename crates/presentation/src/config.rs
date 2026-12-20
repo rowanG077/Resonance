@@ -3,13 +3,22 @@ use crate::new_game::Session;
 use anyhow::{Context as ContextExt, Result};
 use bevy::prelude::*;
 use resonance_content::{library::Library, menu_data::CustomizeSettings, options};
-use std::{fs, io::ErrorKind, path::PathBuf};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 #[derive(Resource)]
 pub(crate) struct Preferences {
     /// At the title, battle_rank is the default difficulty for New Game.
     pub settings: CustomizeSettings,
     file: Option<PathBuf>,
+    /// Once the library is open, Customize can request a translation that
+    /// hasn't loaded yet. All writes, including retries, use this working pair.
+    applied_languages: Option<(String, String)>,
+    retry_at: Option<Instant>,
     /// Until the player saves preferences, loading a slot can temporarily
     /// override New Game's learning options.
     implicit: Option<LearningDefaults>,
@@ -28,6 +37,8 @@ impl Default for Preferences {
         Self {
             settings: CustomizeSettings::default(),
             file: None,
+            applied_languages: None,
+            retry_at: None,
             implicit: Some(LearningDefaults::default()),
         }
     }
@@ -48,6 +59,8 @@ impl Preferences {
         Ok(Self {
             settings,
             file: Some(file),
+            applied_languages: None,
+            retry_at: None,
             implicit,
         })
     }
@@ -56,6 +69,7 @@ impl Preferences {
     /// The library has already selected its languages. Graphics changes must
     /// still go through the player's display and backend controls.
     pub(super) fn use_library_defaults(&mut self, library: &Library) -> Result<()> {
+        self.remember_languages();
         if let Some(learning) = &mut self.implicit
             && library.contains_key(options::PATH)
         {
@@ -84,12 +98,49 @@ impl Preferences {
         // Keep the applied settings for this session even if the disk is unavailable.
         self.settings = settings;
         self.implicit = None;
-        if let Some(file) = &self.file {
-            fs::create_dir_all(file.parent().unwrap())?;
-            fs::write(file, toml::to_string_pretty(&self.settings)?)
-                .context("write config.toml")?;
+        self.persist()
+    }
+
+    fn remember_languages(&mut self) {
+        self.applied_languages = Some((
+            self.settings.text_language.clone(),
+            self.settings.audio_language.clone(),
+        ));
+    }
+
+    pub(super) fn accept_languages(&mut self, current: &Library) -> Result<()> {
+        crate::language::restore_choices(&mut self.settings, current);
+        self.remember_languages();
+        if self.retry_at.is_some() {
+            // The original commit has already reported a disk failure.
+            return Ok(());
         }
-        Ok(())
+        self.persist()
+    }
+
+    pub(super) fn reject_languages(&mut self, current: &Library) {
+        crate::language::restore_choices(&mut self.settings, current);
+    }
+
+    fn persist(&mut self) -> Result<()> {
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        let mut settings = self.settings.clone();
+        if let Some((text, audio)) = &self.applied_languages {
+            settings.text_language.clone_from(text);
+            settings.audio_language.clone_from(audio);
+        }
+        let result = toml::to_string_pretty(&settings)
+            .context("serialize config.toml")
+            .and_then(|text| {
+                resonance_formats::save::replace_file(file, text.as_bytes())
+                    .context("write config.toml")
+            });
+        self.retry_at = result
+            .is_err()
+            .then(|| Instant::now() + Duration::from_secs(30));
+        result
     }
 
     fn global_settings(&self, settings: &CustomizeSettings) -> CustomizeSettings {
@@ -119,8 +170,8 @@ impl Preferences {
                     party
                         .members
                         .iter()
-                        .flat_map(|m| &m.techniques)
-                        .any(|id| rules.techniques[id].elemental)
+                        .flat_map(|m| &m.training.techniques)
+                        .any(|id| rules.techniques[id].menu.elemental_base.is_some())
                 }
             });
         }
@@ -162,22 +213,22 @@ pub(crate) fn update(world: &mut World) {
     let Some(preferences) = world.get_resource::<Preferences>() else {
         return;
     };
-    let Some(settings) = world
+    let settings = world
         .get_resource::<Session>()
         .and_then(|session| session.events.world.party.as_ref())
         .map(|party| preferences.global_settings(&party.settings.preferences))
-    else {
-        return;
-    };
-    if settings == preferences.settings {
-        return;
-    }
-    let result = world.resource_mut::<Preferences>().commit(settings);
-    if let Err(error) = result {
-        crate::saves::report(
-            world,
-            Err(error.context("Settings applied, but config.toml could not be saved")),
-        );
+        .filter(|settings| settings != &preferences.settings);
+    if let Some(settings) = settings {
+        if let Err(error) = world.resource_mut::<Preferences>().commit(settings) {
+            crate::saves::report(
+                world,
+                Err(error.context("Settings applied, but config.toml could not be saved")),
+            );
+        }
+    } else if preferences.retry_at.is_some_and(|at| Instant::now() >= at) {
+        // The player saw the original error. Retry even at the title, where
+        // no party exists, without reporting the same failure on every attempt.
+        let _ = world.resource_mut::<Preferences>().persist();
     }
 }
 
@@ -231,6 +282,59 @@ mod input_tests {
             preferences.commit(settings.clone())?;
             assert_eq!(Preferences::load(path.clone())?.settings, settings);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pending_language_is_saved_only_after_application_and_retried_at_title() -> Result<()> {
+        use std::io::Read;
+        let assets = crate::test_support::Overlay::base()?;
+        assets.write(
+            "localization/french/language.jsonc",
+            br#"{"label":"French"}"#,
+        )?;
+        let english = assets.library()?;
+        let french = Library::open_with_languages(&assets.path(), &[], "french", "english")?;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("config.toml");
+        let mut prefs = Preferences::load(path.clone())?;
+        prefs.use_library_defaults(&english)?;
+        let initial = prefs.settings.clone();
+        prefs.commit(initial.clone())?;
+        let mut reader = fs::File::open(&path)?;
+        let changed = CustomizeSettings {
+            text_language: "french".into(),
+            message_speed: 7,
+            ..initial.clone()
+        };
+        prefs.commit(changed.clone())?;
+        // A reader already holding the previous file sees a complete old snapshot.
+        let mut old = String::new();
+        reader.read_to_string(&mut old)?;
+        drop(reader);
+        assert_eq!(toml::from_str::<CustomizeSettings>(&old)?, initial);
+        let saved = Preferences::load(path.clone())?.settings;
+        assert_eq!(saved.text_language, "english");
+        assert_eq!(saved.message_speed, 7);
+        prefs.reject_languages(&english);
+        assert_eq!(prefs.settings, saved);
+
+        prefs.commit(changed.clone())?;
+        let backup = root.path().join("backup");
+        fs::rename(&path, &backup)?;
+        fs::create_dir(&path)?;
+        assert!(prefs.accept_languages(&french).is_err());
+        fs::remove_dir(&path)?;
+        fs::rename(backup, &path)?;
+        let mut world = World::new();
+        world.insert_resource(prefs);
+        update(&mut world);
+        assert_eq!(Preferences::load(path.clone())?.settings, saved);
+        assert!(world.resource::<Preferences>().retry_at.is_some());
+        world.resource_mut::<Preferences>().retry_at = Some(Instant::now());
+        update(&mut world);
+        assert!(world.resource::<Preferences>().retry_at.is_none());
+        assert_eq!(Preferences::load(path)?.settings, changed);
         Ok(())
     }
 

@@ -2,13 +2,11 @@
 //! Its AI, attacks, entrance sequence and private effect banks stay unloaded.
 use super::{Artwork, Common};
 use crate::battle::{self, encounter::preparation::EnemyArt};
-use anyhow::{Context, Result};
+use crate::prelude::*;
 use resonance_battle::{Actor, Difficulty, ModelDefinition};
 use resonance_content::{
     battle_enemy::document as enemy, battle_model::document::enemy as artwork,
-    diagnostics::Diagnostics, library::Snapshot,
 };
-use std::sync::Arc;
 
 pub(super) struct Input {
     key: enemy::Key,
@@ -16,12 +14,7 @@ pub(super) struct Input {
 }
 
 impl Input {
-    pub(super) fn capture(
-        snapshot: &mut Snapshot,
-        key: &enemy::Key,
-        diagnostics: &Diagnostics,
-        cancelled: &impl Fn() -> bool,
-    ) -> Result<Self> {
+    pub(super) fn capture(snapshot: &mut Snapshot, key: &enemy::Key) -> Result<Self> {
         let entry = snapshot.capture_resource(key)?;
         snapshot.resource(&entry.monster)?;
         let mut body = entry
@@ -29,15 +22,9 @@ impl Input {
             .with_context(|| format!("missing artwork for {key}"))?;
         body.weapon_variants.clear();
         body.trails.clear();
-        let artwork = artwork::capture(
-            snapshot,
-            &key.entry_path(),
-            body,
-            &entry.rules.null_motions,
-            diagnostics,
-            cancelled,
-        )?
-        .with_context(|| format!("missing menu opponent model for {key}"))?;
+        let artwork =
+            artwork::capture(snapshot, &key.entry_path(), body, &entry.rules.null_motions)?
+                .with_context(|| format!("missing menu opponent model for {key}"))?;
         Ok(Self {
             key: key.clone(),
             artwork,

@@ -1,9 +1,6 @@
 //! Victory clips belong to a selected character/costume, independently of the
 //! bytes of its model. Group selection keeps its original gameplay identities.
 use super::*;
-use crate::{diagnostics::Diagnostics, library::Snapshot, preparation::JSON_LIMIT};
-use anyhow::Context;
-use std::collections::BTreeMap;
 
 pub type NamedEvent = Event<crate::sound::Key, crate::sound::Key>;
 
@@ -47,19 +44,69 @@ pub struct Timeline {
     pub unsupported_reason: Option<String>,
 }
 
+impl Selection {
+    // Only decode the selected costume. Even a malformed performance for
+    // another outfit must leave these entries usable.
+    fn read(
+        &self,
+        snapshot: &mut Snapshot,
+    ) -> Result<(
+        BTreeMap<u8, Performance>,
+        BTreeMap<String, serde_json::Value>,
+    )> {
+        let path = &self.file;
+        let mut definition = snapshot
+            .json::<Definition<serde_json::Value, serde_json::Value>>(path, JSON_LIMIT)
+            .with_context(|| format!("selected victory {path}"))?;
+        let owner = || format!("{path} costume {}", self.costume);
+        let value = definition
+            .costumes
+            .remove(&self.costume)
+            .with_context(|| format!("missing victory costume {}", self.costume))
+            .with_context(owner)?;
+        let rows: BTreeMap<String, serde_json::Value> =
+            serde_json::from_value(value).with_context(owner)?;
+        let mut selected = BTreeMap::new();
+        for (key, value) in rows {
+            snapshot.check()?;
+            let selector = SELECTORS
+                .iter()
+                .position(|&name| name == key)
+                .with_context(|| format!("unknown victory selector {key} in {path}"))?
+                as u8;
+            let performance = serde_json::from_value(value)
+                .with_context(|| format!("{} performance {key}", owner()))?;
+            selected.insert(selector, performance);
+        }
+        Ok((selected, definition.timelines))
+    }
+
+    /// Speculation can decode the model's curves without choosing a wearer,
+    /// importing a dialogue timeline or admitting a victory for play.
+    pub fn motions(&self, snapshot: &mut Snapshot) -> Result<Vec<String>> {
+        let (performances, _) = self.read(snapshot)?;
+        performances
+            .into_values()
+            .map(|performance| {
+                crate::animation::capture(snapshot, &performance.motion)?;
+                Ok(performance.motion)
+            })
+            .collect()
+    }
+}
+
 pub fn capture<'a>(
     snapshot: &mut Snapshot,
     selections: impl IntoIterator<Item = (crate::characters::Key, crate::costumes::Key, &'a Selection)>,
-    diagnostics: &Diagnostics,
-    cancelled: &impl Fn() -> bool,
 ) -> Result<Performances> {
-    ensure!(!cancelled(), "victory preparation cancelled");
-    let groups = snapshot.json::<Vec<serde_json::Value>>(GROUPS, JSON_LIMIT);
+    let groups = snapshot.preload(GROUPS, |input| {
+        input.json::<Vec<serde_json::Value>>(GROUPS, JSON_LIMIT)
+    })?;
     let mut result: Performances = Performances::default();
-    if let Some(groups) = diagnostics.attempt(GROUPS, groups)? {
+    if let Some(groups) = groups {
         for (index, row) in groups.into_iter().enumerate() {
-            ensure!(!cancelled(), "victory preparation cancelled");
-            if let Some(group) = diagnostics.attempt(
+            snapshot.check()?;
+            if let Some(group) = snapshot.diagnostics.attempt(
                 &format!("{GROUPS} row {index}"),
                 serde_json::from_value::<Group>(row)
                     .map_err(anyhow::Error::from)
@@ -75,44 +122,18 @@ pub fn capture<'a>(
     let mut selected = std::collections::BTreeSet::new();
     for (character, costume, selection) in selections {
         let path = &selection.file;
-        ensure!(!cancelled(), "victory preparation cancelled");
-        ensure!(
-            selected.insert((character.clone(), costume.clone())),
-            "invalid or duplicate victory owner"
-        );
-        // Decode only the selected costume and each selected timeline. A broken
-        // unused costume must not suppress another costume's celebrations.
-        let mut definition = snapshot
-            .json::<Definition<serde_json::Value, serde_json::Value>>(path, JSON_LIMIT)
-            .with_context(|| format!("selected victory {path}"))?;
-        let performances = (|| -> Result<BTreeMap<String, serde_json::Value>> {
-            let value = definition
-                .costumes
-                .remove(&selection.costume)
-                .with_context(|| format!("missing victory costume {}", selection.costume))?;
-            Ok(serde_json::from_value(value)?)
-        })();
+        snapshot.check()?;
+        selected
+            .insert((character.clone(), costume.clone()))
+            .require("invalid or duplicate victory owner")?;
         let owner = format!("{path} costume {}", selection.costume);
-        let performances = performances.with_context(|| owner.clone())?;
-        let mut performances: Vec<_> = performances.into_iter().collect();
-        performances.sort_by_key(|(key, _)| {
-            SELECTORS
-                .iter()
-                .position(|name| name == key)
-                .unwrap_or(usize::MAX)
-        });
-        for (key, value) in performances {
-            ensure!(!cancelled(), "victory preparation cancelled");
+        let (performances, timelines) = selection.read(snapshot)?;
+        for (selector, performance) in performances {
+            snapshot.check()?;
+            let key = selector_name(selector)?;
             let captured = (|| -> Result<Ordinary> {
-                let selector = SELECTORS
-                    .iter()
-                    .position(|&name| name == key)
-                    .with_context(|| format!("unknown victory selector {key} in {path}"))?
-                    as u8;
-                let performance: Performance = serde_json::from_value(value)?;
                 let timeline: Timeline = serde_json::from_value(
-                    definition
-                        .timelines
+                    timelines
                         .get(&performance.timeline)
                         .with_context(|| {
                             format!("missing victory timeline {}", performance.timeline)
@@ -153,6 +174,6 @@ pub fn capture<'a>(
                 .push(captured.with_context(|| format!("{owner} performance {key}"))?);
         }
     }
-    ensure!(!cancelled(), "victory preparation cancelled");
+    snapshot.check()?;
     Ok(result)
 }

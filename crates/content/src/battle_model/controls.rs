@@ -1,6 +1,5 @@
 //! Editable appearance controls, independent of the source release's storage.
-use anyhow::{Result, ensure};
-use serde::Serialize;
+use crate::prelude::*;
 use std::num::NonZeroU16;
 
 #[symphonia_script::asset(omit_none, strict, Default, PartialEq)]
@@ -34,10 +33,7 @@ impl AttachmentAnimation {
             frames.extend(0..*rows);
         }
         let texture = channel.validate()?;
-        ensure!(
-            texture < scene.textures.len(),
-            "weapon texture animation binding is missing"
-        );
+        (texture < scene.textures.len()).require("weapon texture animation binding is missing")?;
         Ok(Some(channel))
     }
 
@@ -119,10 +115,9 @@ impl AttachmentTextureAnimation {
                 step_milli_uv,
                 offset_milli_uv,
             } => {
-                requirements!("invalid weapon texture scroll" =>
-                    offset_milli_uv.iter().all(|v| (-999..=999).contains(v)),
-                    step_milli_uv.iter().all(|v| (-1000..=1000).contains(v))
-                );
+                (offset_milli_uv.iter().all(|v| (-999..=999).contains(v))
+                    && step_milli_uv.iter().all(|v| (-1000..=1000).contains(v)))
+                .require("invalid weapon texture scroll")?;
                 texture
             }
             Self::Atlas {
@@ -131,9 +126,8 @@ impl AttachmentTextureAnimation {
                 frames,
                 ..
             } => {
-                requirements!("invalid weapon texture atlas" =>
-                    *rows > 0, !frames.is_empty(), frames.iter().all(|row| row < rows)
-                );
+                (*rows > 0 && !frames.is_empty() && frames.iter().all(|row| row < rows))
+                    .require("invalid weapon texture atlas")?;
                 texture
             }
         };

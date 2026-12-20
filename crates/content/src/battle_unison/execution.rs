@@ -1,8 +1,7 @@
 //! Each recipe ingredient supplies one action or a choice of scene phases.
+use crate::battle_action::AttackOrigin;
+use crate::prelude::*;
 use crate::{battle_normal::Event, battle_voice::Sound, characters};
-use anyhow::{Result, ensure};
-use serde::Deserialize;
-use std::collections::BTreeMap;
 use symphonia_script::TryMap;
 
 #[symphonia_script::asset(strict, sparse(voices), omit_none, PartialEq, TryMap)]
@@ -39,13 +38,6 @@ pub enum RoleSource {
 }
 
 impl RoleSource {
-    pub fn action(&self) -> Option<&crate::action::Key> {
-        match self {
-            Self::Action(key) => Some(key),
-            Self::Phases(_) => None,
-        }
-    }
-
     fn accepts(&self, owner: &characters::Key) -> bool {
         match self {
             Self::Action(_) => true,
@@ -86,51 +78,24 @@ pub struct PairVoice<V = Sound> {
     pub sound: V,
 }
 
-#[symphonia_script::asset(snake_case, strict, Copy, PartialEq, TryMap)]
-pub enum Origin<B = ()> {
-    World([f32; 3]),
-    ActorRoot,
-    ActorAim,
-    TargetRoot,
-    TargetAim,
-    TargetAimHeight {
-        minimum_height: f32,
-    },
-    TargetRootOffset {
-        offset: [f32; 3],
-        rotated: bool,
-    },
-    TargetAimOffset {
-        offset: [f32; 3],
-        rotated: bool,
-    },
-    WorldOffset {
-        offset: [f32; 3],
-        rotated: bool,
-    },
-    /// A bound joint lives on the prepared actor, never in authored scene coordinates.
-    #[serde(skip)]
-    Bone(B),
-}
-
 #[symphonia_script::asset(snake_case, strict, PartialEq)]
 pub enum Callback {
     Effect {
         member: u16,
-        origin: Origin,
+        origin: AttackOrigin,
         scale: Option<f32>,
         follow: bool,
     },
     CommonEffect {
         member: u16,
-        origin: Origin,
+        origin: AttackOrigin,
         scale: Option<f32>,
         follow: bool,
     },
     Projectile {
         member: u8,
         hit_variant: u8,
-        origin: Origin,
+        origin: AttackOrigin,
         heading: Option<f32>,
         height: Option<f32>,
     },
@@ -171,16 +136,17 @@ impl<V> Execution<V> {
     pub(crate) fn validate_at(&self, path: &str) -> Result<()> {
         for (role_index, role) in self.roles.iter().enumerate() {
             match &role.source {
-                RoleSource::Phases(phases) => ensure!(!phases.is_empty(), "empty Unison role"),
-                RoleSource::Action(_) => ensure!(
-                    role.form_phase.is_none() && role.temporary_weapons.is_none(),
-                    "Unison form phases and temporary weapons require a scene track"
-                ),
+                RoleSource::Phases(phases) => (!phases.is_empty()).require("empty Unison role")?,
+                RoleSource::Action(_) => (role.form_phase.is_none()
+                    && role.temporary_weapons.is_none())
+                .require("Unison form phases and temporary weapons require a scene track")?,
             }
             if let Some(weapons) = &role.temporary_weapons {
-                requirements!("empty Unison weapon release bone" =>
-                    weapons.release_bones.iter().all(|bone| !bone.is_empty())
-                );
+                weapons
+                    .release_bones
+                    .iter()
+                    .all(|bone| !bone.is_empty())
+                    .require("empty Unison weapon release bone")?;
             }
             for (index, (tick, event)) in role.events.iter().enumerate() {
                 let fits = |duration: u16| duration > 0 && tick.checked_add(duration - 1).is_some();
@@ -198,15 +164,13 @@ impl<V> Execution<V> {
                         velocity,
                         radius,
                         ..
-                    } => ensure!(
-                        fits(*duration)
-                            && *contact_interval > 0
-                            && *directions > 0
-                            && velocity.iter().all(|v| v.is_finite())
-                            && radius.is_finite()
-                            && *radius > 0.,
-                        "invalid Unison projectile ring"
-                    ),
+                    } => (fits(*duration)
+                        && *contact_interval > 0
+                        && *directions > 0
+                        && velocity.iter().all(|v| v.is_finite())
+                        && radius.is_finite()
+                        && *radius > 0.)
+                        .require("invalid Unison projectile ring")?,
                     Callback::Scatter {
                         duration,
                         members,
@@ -214,32 +178,29 @@ impl<V> Execution<V> {
                         offset,
                         step,
                         ..
-                    } => ensure!(
-                        fits(*duration)
-                            && !members.is_empty()
-                            && *range > 0
-                            && offset.iter().chain(step).all(|v| v.is_finite()),
-                        "invalid Unison projectile scatter"
-                    ),
+                    } => (fits(*duration)
+                        && !members.is_empty()
+                        && *range > 0
+                        && offset.iter().chain(step).all(|v| v.is_finite()))
+                    .require("invalid Unison projectile scatter")?,
                     _ => {}
                 }
             }
             if let Some(placement) = role.placement {
-                requirements!("invalid authored Unison placement" =>
-                    super::Host::valid_direction(&placement.direction),
-                    placement.distance.is_finite(), placement.distance >= 0.
-                );
+                (super::Host::valid_direction(&placement.direction)
+                    && placement.distance.is_finite()
+                    && placement.distance >= 0.)
+                    .require("invalid authored Unison placement")?;
             }
         }
         for voice in &self.voices {
-            requirements!("invalid authored Unison pair voice" =>
-                voice.speaker < 2,
-                voice.characters.as_ref().is_none_or(|[first, second]| {
+            (voice.speaker < 2
+                && voice.characters.as_ref().is_none_or(|[first, second]| {
                     first != second
                         && self.roles[0].source.accepts(first)
                         && self.roles[1].source.accepts(second)
-                })
-            );
+                }))
+            .require("invalid authored Unison pair voice")?;
         }
         Ok(())
     }

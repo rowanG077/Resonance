@@ -2,7 +2,8 @@
 //! Read their comparison operands and short-circuit branches. The only loops are
 //! searches in the affinity ranking and the active party, each a single predicate.
 use crate::pe::{Image, word};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
+use resonance_content::Required;
 
 pub(super) fn read(image: &Image, id: u16) -> Result<Rule> {
     // Entry and exploration use a byte dispatch table before the jump table.
@@ -176,7 +177,7 @@ fn branch(image: &Image, mut ip: u32, mut regs: [Input; 8], budget: &mut usize) 
                     [0xf, 0x84, ..] => (ip + 6).wrapping_add(value(jump + 2)?),
                     _ => bail!("unknown affinity branch at {ip:#x}"),
                 };
-                ensure!(image.byte(ip)? == 0x40, "expected one-based rank");
+                (image.byte(ip)? == 0x40).require("expected one-based rank")?;
                 regs[0] = Affinity(member);
                 ip += 1;
                 continue;

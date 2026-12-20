@@ -1,9 +1,7 @@
 //! Resolve companion defaults and tactics from the owner's battle profile.
-use anyhow::{Context, Result};
+use crate::prelude::*;
 use resonance_battle::CompanionDefinition;
 use resonance_content::{battle_profile, strategy::TechniqueStrategy};
-use resonance_events::party::Member;
-use std::collections::BTreeMap;
 
 fn policies<K: Ord, V: Copy, const N: usize>(
     table: &BTreeMap<K, V>,

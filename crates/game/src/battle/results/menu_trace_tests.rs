@@ -28,8 +28,8 @@ fn stock_battle_menu_replay() -> Result<()> {
     let mut visit = |input: Input, expected: Screen, cues: &[Event]| -> Result<()> {
         tick += 1;
         let (frame, events) = f.command(input)?;
-        let ui = || &f.candidate.command_script().unwrap().ui;
-        let view = match f.lifecycle.commands().frame().map(|v| v.view) {
+        let ui = || &f.live().command_script().unwrap().ui;
+        let view = match f.lifecycle.commands().frame().map(|v| v.visible()) {
             None => Closed,
             Some(View::Strip) => Strip(ui().get("menu::battle_state::selected", 0)),
             Some(View::Editor(Page::Tech)) => Tech(f.ui_value("menu::tech_state::focus")),
@@ -53,7 +53,7 @@ fn stock_battle_menu_replay() -> Result<()> {
             (expected, true, cues),
             "menu tick {tick}"
         );
-        assert_eq!(f.candidate.party.items[&lens], 2);
+        assert_eq!(f.live().party.items[&lens], 2);
         Ok(())
     };
 
@@ -114,10 +114,10 @@ fn stock_battle_menu_replay() -> Result<()> {
     visit(accept, Closed, &[Cue(2), VoiceStreamsPaused(false)])?;
 
     assert_eq!(f.battle.actors()[0].control, Control::SemiAuto);
-    assert_eq!(f.candidate.party.settings.battle_controls, [1, 0, 0, 0]);
-    assert_eq!(f.candidate.party.members[0].strategy, [1, 0, 0]);
+    assert_eq!(f.live().party.settings.battle_controls, [1, 0, 0, 0]);
+    assert_eq!(f.live().party.members[0].strategy, [1, 0, 0]);
     assert_eq!(f.battle.companion_choices(f.leader()), Some([1, 0, 0]));
-    let enemy = &f.candidate.setup.enemies[1];
+    let enemy = &f.live().setup.enemies[1];
     let monster = enemy.reward.monster.clone();
     let queued = item::Release {
         user: f.actor_id(1),
@@ -125,13 +125,13 @@ fn stock_battle_menu_replay() -> Result<()> {
         item: lens_id,
     };
     for _ in 0..20 {
-        observe!(f.battle.pending_item() => Some(queued), f.candidate.party.items[&lens] => 2);
+        observe!(f.battle.pending_item() => Some(queued), f.live().party.items[&lens] => 2);
         let (frame, events) = f.command(idle)?;
         assert!(!frame.clock.paused() && events.is_empty());
     }
     assert_eq!(f.battle.pending_item(), None);
-    assert_eq!(f.candidate.party.items[&lens], 1);
-    assert!(f.candidate.party.monsters[&monster].scanned);
+    assert_eq!(f.live().party.items[&lens], 1);
+    assert!(f.live().party.monsters[&monster].scanned);
     assert_eq!(f.field.items[&lens], 2);
     Ok(())
 }
@@ -146,7 +146,7 @@ fn pick_next() -> Input {
 fn open_items(effect: item::Effect, from: &str, to: &str) -> Result<Scenario> {
     let mut f = fixture_with_effect(effect, u8::MAX, |_, _| Ok(()))?;
     let catalog = test_controller("battle_controls", from, to)?;
-    f.candidate.set_menu_scripts(Arc::new(catalog));
+    f.lifecycle.live_mut().set_menu_scripts(Arc::new(catalog));
     f.open_command(command::Command::Items)?;
     Ok(f)
 }
@@ -218,7 +218,7 @@ fn script_can_choose_inventory_before_user_and_still_needs_live_stock() -> Resul
     assert!(matches!(f.view(), View::Enemy { .. }));
     assert_eq!(f.command(Input::step(1))?.1, [Cue(108)]);
     let user = f.actor_id(1);
-    let target = f.candidate.setup.enemies[1].actor;
+    let target = f.live().setup.enemies[1].actor;
     assert_eq!(
         f.view(),
         View::Enemy {
@@ -228,16 +228,16 @@ fn script_can_choose_inventory_before_user_and_still_needs_live_stock() -> Resul
     );
 
     // A validated draft cannot reserve an item after its stack disappears.
-    f.candidate.party.items.remove(&lens);
+    f.lifecycle.live_mut().party.items.remove(&lens);
     observe!(f.command(accept)?.1 => [Cue(4)], f.battle.pending_item().is_none());
-    f.candidate.party.items.insert(lens.clone(), 2);
+    f.lifecycle.live_mut().party.items.insert(lens.clone(), 2);
     observe!("restored Lens stack";
         f.command(accept)?.1 => [Cue(2), VoiceStreamsPaused(false)];
         f.battle.pending_item() => Some(item::Release { user, target, item });
-        f.candidate.party.items[&lens] => 2;
+        f.live().party.items[&lens] => 2;
     );
     f.idle(20)?;
-    observe!(f.candidate.party.items[&lens] => 1, f.battle.item_cooldown() > 0);
+    observe!(f.live().party.items[&lens] => 1, f.battle.item_cooldown() > 0);
     f.command(Input::open())?;
     assert_eq!(f.command(accept)?.1, [Cue(4)]);
     assert_eq!(f.view(), View::Strip);

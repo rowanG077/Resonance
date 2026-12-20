@@ -11,19 +11,14 @@ fn wooden_blade_fixture() -> Result<Scenario> {
 fn change_weapons(f: &mut Scenario, weapons: &[u16]) -> Result<()> {
     f.open(Page::Equip, 0)?;
     for &weapon in weapons {
-        equip(&mut f.candidate, weapon)?;
+        equip(f.lifecycle.live_mut(), weapon)?;
     }
-    close_equipment(&mut f.candidate, &mut f.battle)
+    cancel_editor(f.lifecycle.live_mut(), &mut f.battle)
 }
 
 fn equip(candidate: &mut Candidate, weapon: u16) -> Result<()> {
     let weapon = native_item(&candidate.session, weapon)?;
-    let draft = candidate.menu_party.as_mut().unwrap();
-    ensure!(
-        draft.equip_slot(&candidate.session, 0, 0, Some(&weapon))?,
-        "weapon edit did not change inventory"
-    );
-    Ok(())
+    candidate.stage_weapon(0, &weapon)
 }
 
 #[test]
@@ -41,7 +36,7 @@ fn zelos_entry_award_takes_priority_over_completed_equipment_set() -> Result<()>
         member.equipment[slot] = Some(ItemKey::new(item)?);
     }
     let mut fixture = installed.enter()?;
-    let candidate = &mut fixture.candidate;
+    let candidate = fixture.lifecycle.live_mut();
     let battle = &mut fixture.battle;
     let zelos = candidate.setup.actors[0].1.clone();
     for (actor, _) in &candidate.setup.actors {
@@ -60,12 +55,17 @@ fn zelos_entry_award_takes_priority_over_completed_equipment_set() -> Result<()>
     for _ in 0..4000 {
         fixture
             .lifecycle
-            .step(battle, Default::default(), candidate, &mut Display)?;
-        if candidate.results().is_some() {
+            .step(battle, Default::default(), &mut Display)?;
+        if fixture
+            .lifecycle
+            .candidate()
+            .is_some_and(|c| c.results().is_some())
+        {
             break;
         }
     }
-    let results = candidate
+    let results = fixture
+        .live()
         .results()
         .context("victory did not reach the result screen")?;
     let titles: Vec<_> = resonance_content::matching_values!(
@@ -82,17 +82,17 @@ resonance_content::scenarios! { "requires current prepared battle assets; CPU on
         fixture.enter()?;
         let random = fixture.battle.random_state();
         change_weapons(&mut fixture, &[136, 135])?;
-        assert!(!fixture.candidate.party.battles.lloyd_non_wooden_blade_used);
+        assert!(!fixture.live().party.battles.lloyd_non_wooden_blade_used);
         assert_eq!(fixture.battle.ledger().achievements[0].weapon_changes, 0);
         change_weapons(&mut fixture, &[136])?;
-        assert!(fixture.candidate.party.battles.lloyd_non_wooden_blade_used);
+        assert!(fixture.live().party.battles.lloyd_non_wooden_blade_used);
         change_weapons(&mut fixture, &[135])?;
-        assert!(fixture.candidate.party.battles.lloyd_non_wooden_blade_used);
+        assert!(fixture.live().party.battles.lloyd_non_wooden_blade_used);
         assert_eq!(fixture.battle.ledger().achievements[0].weapon_changes, 2);
         assert!(!fixture.field.battles.lloyd_non_wooden_blade_used);
         assert_eq!(
             fixture.field.members[0].equipment[0],
-            Some(native_item(&fixture.candidate.session, 135)?)
+            Some(native_item(&fixture.live().session, 135)?)
         );
         assert_eq!(fixture.battle.random_state(), random);
     }
@@ -102,7 +102,8 @@ resonance_content::scenarios! { "requires current prepared battle assets; CPU on
             let mut f = wooden_blade_fixture()?;
             f.battle.set_diagnostics(Diagnostics::new(paranoid));
             f.enter()?;
-            let Scenario {mut candidate,mut battle,field,..} = f;
+            let Scenario { lifecycle, mut battle, field } = f;
+            let mut candidate = lifecycle.into_candidate();
             candidate.open_editor(&battle, Page::Equip, 0)?;
             let party = serde_json::to_value(&candidate.party)?;
             let field_before = serde_json::to_value(&field)?;
@@ -110,13 +111,13 @@ resonance_content::scenarios! { "requires current prepared battle assets; CPU on
             let actors = battle.actors().to_vec();
             equip(&mut candidate, 136)?;
             // Invalid data on the later actor must reject the entire draft.
-            candidate.menu_party.as_mut().unwrap().members[1].ex_skills = [
+            candidate.menu_party.as_mut().unwrap().members[1].training.ex_skills = [
                 Some(resonance_content::ex_skills::Key::new("ex-skills/missing")?),
                 None,
                 None,
                 None,
             ];
-            let closed = close_equipment(&mut candidate, &mut battle);
+            let closed = cancel_editor(&mut candidate, &mut battle);
             assert_eq!(closed.is_err(), paranoid);
             assert!(
                 battle

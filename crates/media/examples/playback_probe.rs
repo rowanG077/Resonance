@@ -1,7 +1,7 @@
 //! Real device stress test, unconditionally muted. Never writes to speakers.
 use anyhow::{Result, ensure};
 use resonance_audio::playback::{Mixer, SOURCE_RATE, Worker};
-use resonance_media::{MovieDecoder, MovieStream};
+use resonance_media::MovieStream;
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -49,9 +49,10 @@ fn main() -> Result<()> {
     let mut rounds = 0;
     while !remaining().is_zero() {
         let id = rounds % 2;
-        let decoder = MovieDecoder::load(&mut library.snapshot(), &movies[id as usize])?;
-        let lookahead = decoder.format().video_lookahead();
-        let stream = MovieStream::start(decoder, VecDeque::new(), SOURCE_RATE)?;
+        let source =
+            resonance_content::movie::capture(&mut library.snapshot(), &movies[id as usize])?;
+        let stream = MovieStream::from_source(source.stream, source.audio, Some(SOURCE_RATE))?;
+        let lookahead = stream.format.video_lookahead();
         let pcm = stream.audio();
         let mut frames = VecDeque::new();
         let started = Instant::now();

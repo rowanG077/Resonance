@@ -1,5 +1,5 @@
 use crate::animation::{Animation, slot};
-use crate::{Operation, ResourceLibrary};
+use crate::prelude::*;
 use resonance_content::{
     characters::Key as CharacterKey,
     field::{CollisionGroup, CollisionQuery, document::Key as FieldKey},
@@ -10,7 +10,6 @@ use resonance_content::{
     },
     resources::{Key, NativeBindings},
 };
-use std::collections::{BTreeMap, BTreeSet};
 use symphonia_constants::{MusicControl, MusicId};
 
 /// Field entry resets the player's size. Scripts can use SetPlayerSize
@@ -240,7 +239,7 @@ pub struct Actor {
     pub ambient_sound: Option<crate::AmbientSound> => clone,
     pub enemy: Option<Enemy> => clone,
     pub(crate) enemy_source: Option<crate::enemy_source::EnemySource> => clone,
-    pub(crate) emitter: Option<crate::emitter::Emitter> => clone,
+    pub(crate) emitter: Option<Box<crate::emitter::Emitter>> => clone,
     pub ring_station: bool => copy,
     pub attachment: Option<Attachment> => clone,
     pub(crate) attachment_uses_model_axes: bool => copy,
@@ -981,6 +980,7 @@ pub use crate::camera::CameraTrack;
 
 scene_state! {
 pub struct GameWorld {
+    pub story: crate::Story => clone,
     /// Distinct nonfatal lookup failures, retained for diagnostics and logged once.
     pub warnings: BTreeSet<String> => clone,
     pub(crate) ring: crate::ring::Controller => fork,
@@ -1028,7 +1028,6 @@ pub struct GameWorld {
     pub screen_copy_depth: [f32; 2] => copy,
     pub dialogue: BTreeMap<u8, crate::dialogue::Dialogue> => fork,
     pub choices: BTreeMap<u8, crate::dialogue::Choice> => fork,
-    pub party: Option<crate::party::Party> => clone,
     pub field_transition: Option<FieldTransition> => fork,
     pub world_transition: Option<WorldTransition> => fork,
     pub(crate) field_exit: Option<crate::field_exit::DoorExit> => fork,
@@ -1051,9 +1050,6 @@ pub struct GameWorld {
     /// Block retained by the player's grab action, independent of script targets.
     pub grabbed_block: Option<i32> => copy,
     pub player_size: PlayerSize => copy,
-    pub event_flags: BTreeSet<u16> => clone,
-    pub script_state: symphonia_script::authored::ScriptState => clone,
-    pub event_records: BTreeMap<u8, EventRecord> => clone,
     /// Optional Unix time supplied by a replay; live events use the system clock.
     pub calendar_time: Option<i64> => copy,
     pub triggers: Vec<Trigger> => clone,
@@ -1064,7 +1060,7 @@ pub struct GameWorld {
     pub door_interaction_radius: Option<f32> => copy,
     /// Explicit scenery door for scripted exits, independent of proximity.
     pub exit_door: Option<u16> => copy,
-    pub audio_commands: Vec<AudioCommand> => clone,
+    pub audio_commands: Vec<AudioCommand> => fork,
     pub rumble: Option<crate::rumble::Rumble> => copy,
     pub(crate) ambient_voices: [Option<crate::ambient::Voice>; 2] => clone,
     pub voice_banks: [Option<u16>; 2] => copy,
@@ -1075,8 +1071,6 @@ pub struct GameWorld {
     pub effects: crate::effect::Pool => fork,
     pub(crate) station_transfers: Vec<crate::effect::station::Transfer> => fork,
     pub effect_textures: BTreeMap<u8, (u32, u8)> => clone,
-    pub random_state: u32 => copy,
-    pub gameplay_random: crate::GameplayRandom => copy,
     pub battle_request: Option<crate::battle::Request> => fork,
     /// Brief contact/movement grace after battle; independent of ring stun and tint.
     pub(crate) enemy_encounter_cooldown: u8 => copy,
@@ -1158,6 +1152,12 @@ pub enum SceneDestination {
 }
 
 impl GameWorld {
+    pub fn with_party(party: crate::party::Party) -> Self {
+        Self {
+            story: crate::Story::new(party),
+            ..Self::default()
+        }
+    }
     pub fn party_actor(&self, owner: &CharacterKey) -> Result<Option<i32>, String> {
         let mut actors = self.actors.iter().filter(|(_, actor)| {
             actor.party_member && !actor.retiring && actor.character.as_ref() == Some(owner)
@@ -1661,7 +1661,7 @@ impl GameWorld {
             let actor = self.actors.remove(&id);
             let clear_particles = actor
                 .as_ref()
-                .and_then(|a| a.emitter.as_ref())
+                .and_then(|a| a.emitter.as_deref())
                 .is_none_or(crate::emitter::Emitter::clear_particles);
             for particle in self.effects.billboards.values_mut() {
                 if particle.owner != Some(id) {

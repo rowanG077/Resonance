@@ -44,24 +44,7 @@ impl Body<'_, '_> {
         if op != "=" {
             self.binary(op.strip_suffix('=').unwrap(), &local.ty, at)?;
         }
-        let write = |offset| Op::Write(local.place, local.base + offset);
-        if let Some(index) = local.index {
-            // Preserve declaration order when writing an indexed aggregate.
-            let temp = self.reserve(&local.ty, at)?;
-            self.store(temp, &local.ty, at)?;
-            for offset in 0..width {
-                self.emit_all(
-                    [
-                        Op::Read(Place::Local, index),
-                        Op::Read(Place::Local, temp + offset),
-                        write(offset),
-                    ],
-                    at,
-                );
-            }
-        } else {
-            self.emit_all((0..width).rev().map(write), at);
-        }
+        self.emit(Op::Write(local.place, local.base, width), at);
         Ok(())
     }
 
@@ -86,7 +69,7 @@ impl Body<'_, '_> {
             }
             E::Index(value, index) => {
                 let mut local = self.place(value)?;
-                if local.index.is_some() {
+                if matches!(local.place, Place::Indexed { .. }) {
                     return expr
                         .at
                         .reject("nested dynamic indexing requires an intermediate local");
@@ -98,21 +81,22 @@ impl Body<'_, '_> {
                 let length = *length;
                 self.expr(index, Some(&INT))?;
                 let stride = self.compiler.width(&item, &expr.at)?;
-                self.scale_index(stride, &expr.at);
-                let slot = self.reserve(&INT, &expr.at)?;
-                self.emit(Op::Write(Place::Local, slot), &expr.at);
+                // Compute the displacement before evaluating the RHS. Overflow
+                // must fault before an assignment can suspend or invoke a host.
+                let offset = self.reserve(&INT, &expr.at)?;
+                self.emit_all(
+                    [
+                        Op::Push(i32::from(stride)),
+                        Op::Binary(B::MulI32),
+                        Op::Write(Place::Local, offset, 1),
+                    ],
+                    &expr.at,
+                );
                 local.ty = item;
-                // The base already includes the field's offset within its element.
-                let len = if stride == 0 || length == 0 {
-                    0
-                } else {
-                    (length - 1) * stride + 1
-                };
-                local.index = Some(slot);
-                local.place = if local.scope.is_some() {
-                    Place::StateAt(len)
-                } else {
-                    Place::LocalAt(len)
+                local.place = Place::Indexed {
+                    offset,
+                    bound: length * stride,
+                    state: local.scope.is_some(),
                 };
                 Ok(local)
             }
@@ -125,12 +109,8 @@ impl Body<'_, '_> {
         }
     }
     fn read_place(&mut self, local: &Local, at: &Location) -> Checked {
-        for offset in 0..self.compiler.width(&local.ty, at)? {
-            if let Some(index) = local.index {
-                self.emit(Op::Read(Place::Local, index), at);
-            }
-            self.emit(Op::Read(local.place, local.base + offset), at);
-        }
+        let width = self.compiler.width(&local.ty, at)?;
+        self.emit(Op::Read(local.place.clone(), local.base, width), at);
         Ok(())
     }
     pub(super) fn expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> Checked<Ty> {
@@ -149,7 +129,7 @@ impl Body<'_, '_> {
             }
             E::Text(value) => {
                 let message = expected == Some(&Ty::Scalar(Scalar::Message));
-                let index = self.compiler.intern(value, message);
+                let index = self.compiler.intern(value, message, at)?;
                 self.emit(Op::Push(index), at);
                 if message {
                     self.pad(MAX_MESSAGE_ARGUMENTS, at);
@@ -328,7 +308,7 @@ impl Body<'_, '_> {
         expected: Option<&Ty>,
         at: &Location,
     ) -> Checked<Ty> {
-        use symphonia_script::schema::Shape;
+        use crate::schema::Shape;
         let managed = self.compiler.output.managed.is_some();
         let hint = match expected {
             Some(ty) if managed => self
@@ -733,19 +713,10 @@ impl Body<'_, '_> {
         let [argument] = payload else {
             return at.reject("a typed screen requires exactly one request");
         };
-        let signature = self.compiler.screen_interface(&request, &reply, at)?;
+        let interface = self.compiler.screen_interface(&request, &reply, at)?;
         // CallScreen consumes both operands directly. Nested requests never
         // borrow space from an enclosing call's native argument list.
         self.expr(argument, Some(&request))?;
-        let calls = &mut self.compiler.output.screen_calls;
-        let index = calls
-            .iter()
-            .position(|existing| existing == &signature)
-            .unwrap_or_else(|| {
-                calls.push(signature);
-                calls.len() - 1
-            });
-        let interface = u16::try_from(index).map_err(|_| at.error("too many screen interfaces"))?;
         self.emit(Op::CallScreen { opcode, interface }, at);
         Ok(*reply)
     }

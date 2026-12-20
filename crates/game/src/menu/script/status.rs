@@ -2,13 +2,8 @@
 //! the member's current unlocks both when listing them and when committing.
 use super::*;
 use crate::menu::status::Choice;
-use resonance_content::{
-    items::DescriptionKey,
-    menu_data::{ConditionText, MenuData},
-    titles,
-};
-use resonance_events::party::{Party, StatBuff::*};
-use std::collections::BTreeMap;
+use resonance_content::{items::DescriptionKey, menu_data::ConditionText, titles};
+use resonance_events::party::StatBuff::*;
 use symphonia_script::stdlib::TextStore;
 
 const RENAME: Type = variants!(
@@ -53,7 +48,7 @@ menu_record! {
     TITLE = party::Title;
     fn title(data: &MenuData, key: &titles::Key, texts: &mut TextStore) {
         let text = data.title_text(key).script()?;
-        let title = data.titles.get(key).ok_or("unknown title")?;
+        let title = data.titles.get(key).map_err(|_| "unknown title")?;
     } -> {
         name: TEXT = texts.insert(&text.name)?,
         description: TEXT = texts.insert(&text.description)?,
@@ -136,8 +131,7 @@ menu_reads! {
     };
     party::effect(actor: [gameplay::ACTOR], row: usize) -> TEXT => |h, t| {
         let id = effects(h, actor)?.get(row).ok_or("invalid equipment effect")?.clone();
-        let caption = h.data()?.status_text().script()?
-            .equipment_effects.get(&id).ok_or("equipment effect caption was not prepared")?;
+        let caption = h.data()?.effect_text(&id).script()?;
         t.insert(caption)?
     };
     status::choices(costumes: Bool) => |h| {

@@ -1,13 +1,10 @@
 use super::*;
+use crate::tests::prelude::*;
 use crate::{
     Side::{Enemy, Party},
-    tests::{
-        actor, assert_vector_close, check_steps, contact_projectile, model_definition, models,
-        prepared,
-    },
+    tests::{check_steps, contact_projectile, prepared},
 };
 use resonance_content::battle_projectile::ProjectileTurn;
-use resonance_content::observe;
 
 impl ProjectileFrame {
     pub(crate) fn fixture(position: [f32; 3], heading: f32) -> Self {
@@ -136,18 +133,22 @@ fn contact_floor_requires_a_melee_follow_up() -> Result<()> {
         .push((0, AttackEvent::projectile(Arc::clone(&shot))));
     attack.validate()?;
     for event in [
-        AttackEvent::Projectile(Arc::clone(&shot)),
+        AttackEvent::Projectile {
+            definition: Arc::clone(&shot),
+            shot: Default::default(),
+        },
         AttackEvent::HammerProjectile(Arc::new(HammerProjectile {
             fallback: Arc::clone(&shot),
             variants: vec![],
             ring: None,
         })),
-        AttackEvent::ProjectileShot(Arc::new(ProjectileShot {
+        AttackEvent::Projectile {
             definition: shot,
-            offset: [0.; 3],
-            heading_offset: 0.,
-            scatter: None,
-        })),
+            shot: ProjectileShot {
+                heading: crate::ShotHeading::Turn(45.),
+                ..Default::default()
+            },
+        },
     ] {
         attack.events[0].1 = event;
         let error = attack.validate().unwrap_err().to_string();
@@ -179,8 +180,7 @@ fn floor_origin_preserves_airborne_owner_horizontal_placement_and_offset() -> Re
         (ProjectileOrigin::Actor, 110.),
         (ProjectileOrigin::ActorFloor, -10.),
     ] {
-        let mut owner = actor(Party);
-        owner.position = [100., 120., 50.];
+        let mut owner = actor(Party).at([100., 120., 50.]);
         owner.heading = -90.;
         let mut battle = prepared(vec![owner, actor(Enemy)], 1).finish()?;
         let id = emit_offset(
@@ -208,15 +208,13 @@ fn launch_policy_samples_target_or_bones_once_and_retains_actor_offset() -> Resu
         (ProjectileOrigin::Bone(1), bone_direction, [90., 30., 70.]),
         (ProjectileOrigin::Actor, bone_direction, [90., -10., 50.]),
     ] {
-        let mut owner = actor(Party);
-        owner.position = [100., 0., 50.];
+        let mut owner = actor(Party).at([100., 0., 50.]);
         owner.heading = -90.;
         owner.body.scale = 2.;
-        let mut target = actor(Enemy);
-        target.position = [300., 80., -40.];
+        let target = actor(Enemy).at([300., 80., -40.]);
         let mut battle = prepared(vec![owner, target], 1).finish()?;
         let mut body = model_definition(7, [(0, 30.)]);
-        body.skeleton.bones.push(Bone {
+        body.skeleton.bones_mut().push(Bone {
             name: "tip".into(),
             parent: Some(0),
             parent_transform: None,
@@ -226,7 +224,7 @@ fn launch_policy_samples_target_or_bones_once_and_retains_actor_offset() -> Resu
                 ..Default::default()
             },
         });
-        battle.set_models(models(battle.actors(), [Some(Arc::new(body)), None])?);
+        battle.show_owner(body)?;
         let id = emit_offset(
             &mut battle,
             ProjectileMotion {

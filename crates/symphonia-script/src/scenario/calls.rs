@@ -1,6 +1,6 @@
 //! Observe native arguments across every decoded event branch. Unknown values
 //! remain unknown; this analysis never executes a script or guesses saved state.
-use crate::{NativeCall, Op, Program, ProgramError, scenario};
+use crate::{NativeCall, Op, ProgramError, scenario};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod expressions;
@@ -53,47 +53,71 @@ pub fn sound_argument(call: NativeCall) -> usize {
     ))
 }
 
+/// A single point in the current basic block. Arguments are evaluated
+/// lazily so unselected calls can still cross block boundaries.
+pub struct Site<'a> {
+    pub pc: u32,
+    pub call: NativeCall,
+    state: &'a expressions::Expressions,
+}
+
+impl Site<'_> {
+    fn named(&self, index: usize) -> bool {
+        self.state
+            .named_argument(self.call.procedure().arguments.len(), index)
+    }
+    pub fn arguments(&self) -> Result<Vec<Option<i32>>, Error> {
+        self.state
+            .arguments(self.call.procedure().arguments.len())
+            .ok_or(Error::Arguments {
+                call: self.call,
+                pc: self.pc,
+            })
+    }
+}
+
 /// Observe script cues without guessing dynamic IDs. Skip named operands
 /// already in the asset table. Skits have no music catalogue.
-pub fn audio_selectors(
-    program: &Program,
-    analysis: &scenario::Analysis,
-    skit: bool,
-) -> Result<AudioSelectors, Error> {
-    use NativeCall::*;
+pub fn audio_selectors(analysis: &scenario::Analysis, skit: bool) -> Result<AudioSelectors, Error> {
     let mut audio = AudioSelectors::default();
-    observe(
-        &analysis.basic_blocks(),
-        Some(program),
-        None,
-        |pc, call, state| {
-            let index = match call {
-                PlayVoice => 0,
-                AudioCommand if !skit => 0,
-                _ if SOUNDS.contains(&call) => sound_argument(call),
-                _ => return Ok(()),
-            };
-            let count = call.procedure().arguments.len();
-            if !state.named_argument(count, index) {
-                let args = state
-                    .arguments(count)
-                    .ok_or(Error::Arguments { call, pc })?;
-                match call {
-                    PlayVoice => audio.voices.push(args[index]),
-                    AudioCommand => audio.music.push(args[index]),
-                    _ => match args[index] {
-                        Some(id) if id >= 0 => {
-                            audio.effects.insert(id as u32);
-                        }
-                        Some(_) => {} // Stop, suspend and resume.
-                        None => audio.dynamic_effects = true,
-                    },
-                }
-            }
-            Ok(())
-        },
-    )?;
+    visit(analysis, |site| audio.observe(site, skit))?;
     Ok(audio)
+}
+
+impl AudioSelectors {
+    pub fn observe(&mut self, site: Site<'_>, skit: bool) -> Result<(), Error> {
+        use NativeCall::*;
+        let call = site.call;
+        let index = match call {
+            PlayVoice => 0,
+            AudioCommand if !skit => 0,
+            _ if SOUNDS.contains(&call) => sound_argument(call),
+            _ => return Ok(()),
+        };
+        if !site.named(index) {
+            let value = site.arguments()?[index];
+            match call {
+                PlayVoice => self.voices.push(value),
+                AudioCommand => self.music.push(value),
+                _ => match value {
+                    Some(id) if id >= 0 => {
+                        self.effects.insert(id as u32);
+                    }
+                    Some(_) => {}
+                    None => self.dynamic_effects = true,
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Visit decoded calls in PC order with conservative values for each argument.
+pub fn visit(
+    analysis: &scenario::Analysis,
+    f: impl FnMut(Site<'_>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    observe(analysis, None, f)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -112,21 +136,6 @@ pub fn arguments(bytes: &[u8], call: NativeCall) -> Result<Arguments, Error> {
     decoded_arguments(&scenario::Analysis::decode(bytes)?, call)
 }
 
-/// `analysis` must describe the same validated scenario program as `program`.
-pub fn analyzed_arguments(
-    program: &Program,
-    analysis: &scenario::Analysis,
-    call: NativeCall,
-) -> Result<Arguments, Error> {
-    observed_arguments(
-        &analysis.basic_blocks(),
-        [(call, None)],
-        Some(program),
-        None,
-    )
-    .map(|[values]| values)
-}
-
 /// Observe a supplied canonical instruction view, including retained code when
 /// present. This does not make those instructions executable or prove their
 /// reachability. Basic-block entries start with unknown stack/memory values.
@@ -134,7 +143,7 @@ pub fn decoded_arguments(
     analysis: &scenario::Analysis,
     call: NativeCall,
 ) -> Result<Arguments, Error> {
-    observed_arguments(&analysis.basic_blocks(), [(call, None)], None, None).map(|[values]| values)
+    observed_arguments(analysis, [(call, None)], None).map(|[values]| values)
 }
 
 /// Observe the original skit's messages and closed spawned-script effects.
@@ -145,28 +154,20 @@ pub fn skit_selectors<const N: usize>(
     messages: &[crate::message::Message],
     queries: [(NativeCall, Option<usize>); N],
 ) -> Result<[Arguments; N], Error> {
-    let blocks = analysis.basic_blocks();
-    let effects = skit::Effects::read(analysis, messages, &blocks)?;
-    observed_arguments(&blocks, queries, None, Some(&effects))
+    let effects = skit::Effects::read(analysis, messages)?;
+    observed_arguments(analysis, queries, Some(&effects))
 }
 
 fn observed_arguments<const N: usize>(
-    blocks: &scenario::Blocks,
+    analysis: &scenario::Analysis,
     queries: [(NativeCall, Option<usize>); N],
-    program: Option<&Program>,
     effects: Option<&skit::Effects>,
 ) -> Result<[Arguments; N], Error> {
     let mut values = queries.map(|_| Arguments::new());
-    observe(blocks, program, effects, |pc, call, state| {
-        let count = call.procedure().arguments.len();
+    observe(analysis, effects, |site| {
         for ((target, selector), found) in queries.iter().zip(&mut values) {
-            if call == *target && !selector.is_some_and(|i| state.named_argument(count, i)) {
-                found.insert(
-                    pc,
-                    state
-                        .arguments(count)
-                        .ok_or(Error::Arguments { call, pc })?,
-                );
+            if site.call == *target && !selector.is_some_and(|i| site.named(i)) {
+                found.insert(site.pc, site.arguments()?);
             }
         }
         Ok(())
@@ -175,28 +176,28 @@ fn observed_arguments<const N: usize>(
 }
 
 fn observe(
-    blocks: &scenario::Blocks,
-    program: Option<&Program>,
+    analysis: &scenario::Analysis,
     effects: Option<&skit::Effects>,
-    mut visit: impl FnMut(u32, NativeCall, &expressions::Expressions) -> Result<(), Error>,
+    mut visit: impl FnMut(Site<'_>) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    for (start, block) in blocks {
+    for start in analysis.labels() {
         let mut expressions = expressions::Expressions::with_memory(
             effects
-                .and_then(|effects| effects.entries.get(start))
+                .and_then(|effects| effects.entries.get(&start))
                 .cloned()
                 .unwrap_or_default(),
         );
-        for i in &block.instructions {
+        for i in analysis.block(start) {
             let pc = i.pc;
-            let op = match program {
-                Some(program) => program.instruction(pc).unwrap().0,
-                None => i.operation()?,
-            };
+            let op = i.operation()?;
             if let Op::Native(opcode) = op
                 && let Some(call) = NativeCall::from_opcode(opcode)
             {
-                visit(pc, call, &expressions)?;
+                visit(Site {
+                    pc,
+                    call,
+                    state: &expressions,
+                })?;
             }
             if let Some(effects) = effects {
                 effects.step(&mut expressions, op, pc);

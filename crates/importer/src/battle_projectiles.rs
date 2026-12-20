@@ -1,5 +1,5 @@
 //! Steam projectiles and contacts used by resident spells and stored scenes.
-use crate::{battle_party_native::columns, prelude::*};
+use crate::prelude::*;
 use resonance_content::{
     action::Release,
     battle_action::ActionHit,
@@ -34,29 +34,30 @@ impl PeImage {
     }
 }
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
-    let package = source.battle()?;
-    let reset_scale = source.executable.double_as_float(0x882b38)?;
-    ensure!(reset_scale.is_finite(), "non-finite projectile reset scale");
+pub(crate) fn cook(job: Import<'_>) -> Result<()> {
+    let package = job.source.battle()?;
+    let reset_scale = job.source.image().double_as_float(0x882b38)?;
+    reset_scale
+        .is_finite()
+        .require("non-finite projectile reset scale")?;
     let records = read_table(rows(package)?.iter().enumerate(), |(index, row)| {
         scene_record(row, reset_scale).with_context(|| format!("resident projectile {index}"))
     })?;
-    library.save(battle_projectile::PATH, &Table { records })
+    job.output.save(battle_projectile::PATH, &Table { records })
 }
 
 fn rows(package: &crate::package::Resident) -> Result<&[Template]> {
     let source = package.data(7, "missing resident projectiles")?;
     let (rows, padding) = source.as_chunks::<400>();
     let length = source.len() - padding.len();
-    requirements!("invalid resident projectile padding" =>
-        length > 0, source.len() == length.next_multiple_of(64), padding.iter().all(|&b| b == 0)
-    );
+    (length > 0 && source.len() == length.next_multiple_of(64) && padding.iter().all(|&b| b == 0))
+        .require("invalid resident projectile padding")?;
     Ok(rows)
 }
 
 /// Imported actions receive their own copies of these spell schedules.
 pub(crate) fn spells(source: &Source) -> Result<BTreeMap<u16, Release>> {
-    let image = source.executable.as_ref();
+    let image = source.image();
     let package = source.battle()?;
     let rows = rows(package)?;
     let parameters = package.nested(9, "missing resident spell parameters")?;
@@ -90,18 +91,18 @@ fn slot_duration(row: &[u8]) -> Result<u16> {
 /// Decode the simple contact rule used by resident and stored spell scenes.
 /// The native effect-bank selector has no meaning when no effect is selected.
 pub(crate) fn scene_hit(row: &[u8], recoil: u8, skill: bool) -> Result<ActionHit> {
-    ensure!(row.len() >= 28, "truncated resident spell hit");
+    (row.len() >= 28).require("truncated resident spell hit")?;
     native! { le row;
         flags: u16 @ 0;
         condition: u32 @ 8;
     }
-    requirements! {
-        "unsupported resident spell hit" =>
-            flags & !0x622f == 0, row[13] == 1, matches!(condition, 0 | 0x200);
-        "unsupported resident spell effect" =>
-            row[23] == 0, row[25..28] == [0; 3], row[18..20] == [0; 2],
-            (matches!(row[24], 0 | 6) || (skill && row[24] == 8));
-    }
+    (flags & !0x622f == 0 && row[13] == 1 && matches!(condition, 0 | 0x200))
+        .require("unsupported resident spell hit")?;
+    (row[23] == 0
+        && row[25..28] == [0; 3]
+        && row[18..20] == [0; 2]
+        && (matches!(row[24], 0 | 6) || (skill && row[24] == 8)))
+        .require("unsupported resident spell effect")?;
     let mut hit = crate::battle_party_native::decode_hit(row, DamageKind::Magic, recoil)?;
     hit.arte = true;
     Ok(hit)
@@ -252,7 +253,7 @@ fn resident_spell(
 }
 
 pub(crate) fn call(image: &PeImage, at: u32) -> Result<u32> {
-    requirements!("expected Steam support call at {at:#x}" => image.byte(at)? == 0xe8);
+    (image.byte(at)? == 0xe8).require_with(|| format!("expected Steam support call at {at:#x}"))?;
     Ok((at + 5).wrapping_add(image.word(at + 1)?))
 }
 
@@ -273,7 +274,7 @@ pub(crate) fn stat_duration(
 }
 
 pub(crate) fn stat(image: &PeImage, at: u32) -> Result<RecoveryBenefit> {
-    requirements!("missing Steam stat application" => call(image, at)? == 0x43d350);
+    (call(image, at)? == 0x43d350).require("missing Steam stat application")?;
     let (condition, default) = match image.word(at - 6)? {
         0x1000 => (Condition::AttackUp, 0x43d6a0),
         0x2000 => (Condition::DefenseUp, 0x43d744),
@@ -441,40 +442,38 @@ pub fn decode(
     uses_bones: bool,
 ) -> Result<Projectile> {
     let values = le::Floats(row, "projectile value");
-    requirements!("projectile has unsupported instance state" =>
-        [0..8, 0x10..0x11, 0x18..0x24, 0x58..0x5c, 0x9e..400]
-            .into_iter()
-            .all(|range| row[range].iter().all(|&byte| byte == 0))
-    );
+    [0..8, 0x10..0x11, 0x18..0x24, 0x58..0x5c, 0x9e..400]
+        .into_iter()
+        .all(|range| row[range].iter().all(|&byte| byte == 0))
+        .require("projectile has unsupported instance state")?;
     let ground_lance = flags == 0xd0609 && mode == 4 && row[0x14..0x18] == [1, 0, 1, 0];
     let departure = flags == 0x0200_1049 && mode == 0 && row[0x14..0x18] == [1, 0, 0, 0];
     let clashing_flight = flags == 0x620a && mode == 2 && row[0x14] == 1;
-    ensure!(
+    (
         // 0x4000 allocates native point history; authored birth/trail effects
         // already carry the editable visual and the history is never submitted.
         // Enemy-local records use the same clash, steering and ricochet bits
         // that the direct fields below already represent.
-        flags & !(0x1f9_367f | 0x4000) == 0 || ground_lance || departure || clashing_flight,
-        "unsupported projectile controller {flags:#x}"
-    );
-    requirements!("unsupported projectile motion mode" =>
-        matches!(mode, 0 | 2 | 4), (uses_bones || row[0x9a..0x9c] == [0; 2])
-    );
+        flags & !(0x1f9_367f | 0x4000) == 0 || ground_lance || departure || clashing_flight
+    )
+        .require_with(|| format!("unsupported projectile controller {flags:#x}"))?;
+    (matches!(mode, 0 | 2 | 4) && (uses_bones || row[0x9a..0x9c] == [0; 2]))
+        .require("unsupported projectile motion mode")?;
     native! { le row;
         i16 { active_start: 0x84, active_duration: 0x86 };
         check active_start >= 0 && active_duration >= 0, "invalid projectile active interval";
     }
     let trail = effect(row, 0x5e);
     let trail_interval = if trail.member != 0 {
-        ensure!(row[0x92] == 4, "unsupported periodic effect mode");
+        (row[0x92] == 4).require("unsupported periodic effect mode")?;
         let interval = signed(row, 0x90)?;
-        ensure!(interval > 0, "invalid periodic effect interval");
+        (interval > 0).require("invalid periodic effect interval")?;
         Some(interval as u32)
     } else {
         None
     };
     let lifetime = signed(row, 0xc)?;
-    ensure!(lifetime >= 0, "invalid projectile lifetime");
+    (lifetime >= 0).require("invalid projectile lifetime")?;
     let radius = values.get(0x44)?;
     let shape = match row[0x15] {
         0 => HitShape::Box,

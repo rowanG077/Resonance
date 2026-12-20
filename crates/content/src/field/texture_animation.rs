@@ -1,7 +1,6 @@
 //! UV motion with an explicit scene or effect clock.
 use super::RenderValue;
-use anyhow::{Result, ensure};
-use std::collections::BTreeMap;
+use crate::prelude::*;
 
 #[symphonia_script::asset(omit_none)]
 pub struct FieldTextureAnimation {
@@ -67,7 +66,7 @@ impl FieldTextureAnimation {
     pub fn validate(&self) -> Result<()> {
         let shared = match &self.clock {
             TextureClock::SharedActors { actors } => {
-                ensure!(!actors.is_empty(), "empty texture clock actor group");
+                (!actors.is_empty()).require("empty texture clock actor group")?;
                 actors.as_slice()
             }
             _ => &[],
@@ -76,26 +75,22 @@ impl FieldTextureAnimation {
             interval, phase, ..
         } = self.clock
         {
-            requirements!("invalid texture clock pulse" => interval > 0, phase < interval);
+            (interval > 0 && phase < interval).require("invalid texture clock pulse")?;
         }
         for target in [&self.actor, &self.texture].into_iter().chain(shared) {
-            ensure!(
-                !matches!(target, RenderValue::Setting(slot) | RenderValue::SettingOffset { slot, .. } if *slot > 7),
-                "invalid texture target slot"
-            );
+            (!matches!(target, RenderValue::Setting(slot) | RenderValue::SettingOffset { slot, .. } if *slot > 7)).require("invalid texture target slot")?;
         }
         if let Some(control) = &self.control {
             if let TextureControl::ResetUnless { setting }
             | TextureControl::FinishWhen { setting, .. } = control
             {
-                ensure!(*setting <= 7, "invalid texture control slot");
+                (*setting <= 7).require("invalid texture control slot")?;
             }
-            requirements!("effect clock cannot be reset by a texture control" =>
-                !matches!(
-                    self.clock,
-                    TextureClock::Effect | TextureClock::UnconditionalEffect
-                )
-            );
+            (!matches!(
+                self.clock,
+                TextureClock::Effect | TextureClock::UnconditionalEffect
+            ))
+            .require("effect clock cannot be reset by a texture control")?;
         }
         match &self.motion {
             TextureMotion::Sampled { animation } => animation.validate()?,
@@ -104,24 +99,22 @@ impl FieldTextureAnimation {
                 wave,
                 restart_ticks,
             } => {
-                requirements! {
-                    "invalid texture restart interval" => *restart_ticks != Some(0);
-                    "invalid texture velocity" => velocity.iter().all(|v| v.is_finite());
-                }
+                (*restart_ticks != Some(0)).require("invalid texture restart interval")?;
+                velocity
+                    .iter()
+                    .all(|v| v.is_finite())
+                    .require("invalid texture velocity")?;
                 if let Some(wave) = wave {
-                    requirements!("invalid texture wave" =>
-                        wave.degrees_per_tick.is_finite(), wave.amplitude.is_finite()
-                    );
+                    (wave.degrees_per_tick.is_finite() && wave.amplitude.is_finite())
+                        .require("invalid texture wave")?;
                 }
             }
             TextureMotion::Atlas {
                 frames,
                 interval,
                 step,
-            } => ensure!(
-                *frames > 0 && *interval > 0 && step.iter().all(|v| v.is_finite()),
-                "invalid texture atlas"
-            ),
+            } => (*frames > 0 && *interval > 0 && step.iter().all(|v| v.is_finite()))
+                .require("invalid texture atlas")?,
         }
         Ok(())
     }

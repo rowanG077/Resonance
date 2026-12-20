@@ -1,8 +1,9 @@
 //! Completion tokens shared with presentation and other game services.
 //! Dropping a scene cancels its outstanding work; late callbacks cannot complete
 //! an operation belonging to a different scene or a reused dialogue slot.
+use crate::prelude::*;
 use std::sync::{
-    Arc, Mutex, Weak,
+    Mutex, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
@@ -29,11 +30,13 @@ pub struct Operation {
 }
 
 impl Operation {
+    /// Forks retain this number for observations. Check [token identity](Self::same_token)
+    /// before accepting a callback.
     pub fn id(&self) -> u64 {
         self.id
     }
     /// Predictions retain the ID, but have independent completion tokens.
-    pub(crate) fn same_token(&self, other: &Self) -> bool {
+    pub fn same_token(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.state, &other.state)
     }
     pub fn is_pending(&self) -> bool {
@@ -89,6 +92,12 @@ impl crate::Fork for OperationScope {
 impl OperationScope {
     pub(crate) fn inherit_allocator(&mut self, source: &Self) {
         self.prediction_ids.clone_from(&source.prediction_ids);
+    }
+
+    /// After a worker takes the request, its scene still tracks the completion token.
+    pub(crate) fn owns(&self, operation: &Operation) -> bool {
+        let state = Arc::downgrade(&operation.state);
+        self.active.iter().any(|tracked| tracked.ptr_eq(&state))
     }
 
     /// Also retain cancellation ownership for an operation published by a game service.
@@ -226,14 +235,37 @@ mod tests {
 
     #[test]
     fn voice_acknowledgements_are_isolated_and_invalidate_the_cache() {
-        let live = Arc::new(AtomicBool::new(false));
+        use crate::{AudioCommand::Named, GameWorld, NamedAudioCommand::Voice, VoiceCompletion};
+
+        let mut world = GameWorld::default();
+        let live = VoiceCompletion {
+            operation: world.operations.begin().unwrap(),
+            signal: Default::default(),
+        };
+        world.audio_commands.push(Named(Voice {
+            sound: resonance_content::sound::Key::new("audio/sounds/test/line").unwrap(),
+            sample_rate: None,
+            completion: Some(live.clone()),
+        }));
+        let mut wait = Wait::Signal(live.clone());
         let mut fork = OperationFork::default();
-        let branch = fork.fork_flag(&live);
-        assert!(Arc::ptr_eq(&branch, &fork.fork_flag(&live)));
-        branch.store(true, Ordering::Release);
-        assert!(!live.load(Ordering::Acquire));
+        let mut prediction = world.fork(&mut fork);
+        let mut predicted_wait = wait.fork(&mut fork);
+        let Some(Named(Voice {
+            completion: Some(branch),
+            ..
+        })) = prediction.audio_commands.pop()
+        else {
+            panic!("missing predicted voice");
+        };
+        assert!(Arc::ptr_eq(&branch.signal, &fork.fork_flag(&live.signal)));
+        branch.signal.store(true, Ordering::Release);
+        assert!(predicted_wait.poll(&mut prediction).unwrap());
+        assert!(!branch.operation.is_pending());
+        assert!(!live.signal.load(Ordering::Acquire));
+        assert!(!wait.poll(&mut world).unwrap());
         assert!(fork.sources_unchanged());
-        live.store(true, Ordering::Release);
+        live.signal.store(true, Ordering::Release);
         assert!(!fork.sources_unchanged());
     }
 

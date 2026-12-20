@@ -24,9 +24,8 @@ fn kill_voice_requires_two_surviving_enemies_and_observes_its_cooldown() -> Resu
             .into_iter()
             .enumerate()
     {
-        let mut cues = Vec::new();
         for _ in 0..updates {
-            battle.advance_actor_common(0, &mut cues)?;
+            battle.advance_actor_common(crate::ActorId(0))?;
         }
         let victim = ActorId::from_index(index + 1)?;
         let mut contact = contact_fixture(rule(100));
@@ -55,7 +54,7 @@ fn encounter_health_hold_prevents_kill_credit_until_released() -> Result<()> {
     let cues = strike(&mut battle, rule(700))?;
     assert_eq!(battle.actors[1].hp, 500);
     assert!(battle.actors[1].available());
-    assert_eq!(battle.ledger.kills, [0, 0]);
+    assert_eq!(battle.ledger.kills(), [0, 0]);
     assert_eq!(battle.ledger.technical_smash_bonus, 0);
     assert_eq!(battle.actors[0].vitals(), (100, 20));
     assert_cue!(not cues, Cue::Defeated { .. });
@@ -65,47 +64,13 @@ fn encounter_health_hold_prevents_kill_credit_until_released() -> Result<()> {
     battle.actors[1].hit_stop = 0;
     let cues = strike(&mut battle, rule(700))?;
     assert_eq!(battle.actors[1].availability, ActorAvailability::Dead);
-    assert_eq!(battle.ledger.kills, [1, 0]);
+    assert_eq!(battle.ledger.kills(), [1, 0]);
     assert_eq!(battle.ledger.technical_smash_bonus, 5);
     assert_cue!(cues, Cue::TechnicalSmash { bonuses, total_percent: 5 }
         if bonuses.no_damage && bonuses.skill);
     assert_cue!(cues, Cue::Defeated { actor: TARGET });
     assert_cue!(not strike(&mut battle, rule(700))?, Cue::TechnicalSmash { .. });
     assert_eq!(battle.ledger.technical_smash_bonus, 5);
-    Ok(())
-}
-
-#[test]
-fn finisher_grade_requires_a_confirmed_enemy_defeat() -> Result<()> {
-    for (side, hp, held, bonus) in [
-        (Side::Enemy, 1, false, 50),
-        (Side::Enemy, 1000, false, 0),
-        (Side::Enemy, 1, true, 0),
-        (Side::Party, 1, false, 0),
-    ] {
-        let mut ordinary = battle(killer(opposite(side), BOTH), target(side, hp))?;
-        if held {
-            ordinary.hold_event_boss_hp(Some((TARGET, HOLD)))?;
-        }
-        let mut finisher = ordinary.clone();
-        let mut hit = rule(700);
-        strike(&mut ordinary, hit)?;
-        hit.finisher_grade = true;
-        strike(&mut finisher, hit)?;
-        observe!(
-            finisher.ledger.grade() - ordinary.ledger.grade() => bonus,
-            finisher.actors[1].hp => ordinary.actors[1].hp,
-            finisher.actors[1].availability => ordinary.actors[1].availability,
-            finisher.ledger.kills => ordinary.ledger.kills,
-            finisher.random_state() => ordinary.random_state(),
-        );
-        if bonus != 0 {
-            // A contact against the same defeated actor cannot award the bonus again.
-            let grade = finisher.ledger.grade();
-            strike(&mut finisher, hit)?;
-            assert_eq!(finisher.ledger.grade(), grade);
-        }
-    }
     Ok(())
 }
 
@@ -128,111 +93,81 @@ fn battle(owner: Actor, victim: Actor) -> Result<Battle> {
 }
 
 #[test]
-fn contact_kills_recover_the_owners_equipped_vitals() -> Result<()> {
-    for (side, conditions, expected) in [
-        (Side::Party, BOTH, (200, 25)),
-        (Side::Enemy, Condition::KillHpRecovery.into(), (200, 20)),
-        (Side::Party, Condition::KillTpRecovery.into(), (100, 25)),
-        (Side::Enemy, ConditionSet::EMPTY, (100, 20)),
+fn only_confirmed_defeats_award_finisher_grade_and_the_owners_equipped_recovery() -> Result<()> {
+    use ActorAvailability::*;
+    use Condition::{KillHpRecovery, KillTpRecovery};
+    let none = ConditionSet::EMPTY;
+    for (side, hp, prevent, held, defeat, grade) in [
+        (Party, 1, false, false, true, 50),
+        (Party, 1000, false, false, false, 0),
+        (Party, 1, false, true, false, 0),
+        (Party, 1, true, false, false, 0),
+        (Enemy, 1, false, false, true, 0),
     ] {
-        let mut battle = battle(killer(side, conditions), target(opposite(side), 1))?;
-        battle.set_diagnostics(resonance_content::diagnostics::Diagnostics::new(false));
-
-        let cues = strike(&mut battle, rule(100))?;
-        assert_eq!(battle.actors[0].vitals(), expected);
-        assert_eq!(battle.actors[1].availability, ActorAvailability::Dead);
-        assert!(!battle.is_diagnostic());
-        for (kind, condition) in [
-            (RecoveryKind::Hp, Condition::KillHpRecovery),
-            (RecoveryKind::Tp, Condition::KillTpRecovery),
+        for (state, perks, reward) in [
+            (Active, BOTH, (200, 25)),
+            (Active, KillHpRecovery.into(), (200, 20)),
+            (Active, KillTpRecovery.into(), (100, 25)),
+            (Active, none, (100, 20)),
+            (Absent, BOTH, (100, 20)),
+            (Petrified, BOTH, (100, 20)),
+            (Dead, BOTH, (0, 20)),
         ] {
-            assert_eq!(
-                cues.iter().any(|cue| matches!(cue,
-                Cue::Recovered { actor: OWNER, kind: actual, .. } if *actual == kind)),
-                conditions.contains(condition)
+            let mut owner = killer(side, perks);
+            owner.availability = state;
+            if state == Dead {
+                owner.hp = 0;
+            }
+            let initial = owner.vitals();
+            // The defeated actor's own traits must never benefit the attacker.
+            let mut victim = target(opposite(side), hp);
+            victim.conditions = Conditions::from_intrinsic(BOTH);
+            let mut b = battle(owner, victim)?;
+            b.set_diagnostics(resonance_content::diagnostics::Diagnostics::new(false));
+            if held {
+                b.hold_event_boss_hp(Some((TARGET, HOLD)))?;
+            }
+            let mut ordinary = b.clone();
+            let mut hit = rule(700);
+            hit.prevents_defeat = prevent;
+            strike(&mut ordinary, hit)?;
+            hit.finisher_grade = true;
+            let cues = strike(&mut b, hit)?;
+            let expected = if defeat { reward } else { initial };
+            let mut rewards = cues
+                .iter()
+                .filter(|cue| matches!(cue, Cue::Recovered { .. }));
+            for (gained, kind, amount) in [
+                (expected.0 != initial.0, RecoveryKind::Hp, 100),
+                (expected.1 != initial.1, RecoveryKind::Tp, 5),
+            ] {
+                if gained {
+                    let cue = Cue::recovered(OWNER, kind, (amount, amount), false);
+                    assert_eq!(rewards.next(), Some(&cue));
+                }
+            }
+            observe!(format_args!("{side:?} {state:?} {perks:?}, hp={hp}, prevent={prevent}, held={held}");
+                b.actors[OWNER].vitals() => expected;
+                rewards.next() => None;
+                b.actors[TARGET].available() => !defeat;
+                cues.contains(&Cue::Defeated { actor: TARGET }) => defeat;
+                b.ledger.grade() - ordinary.ledger.grade() => grade;
+                b.actors => ordinary.actors;
+                b.ledger.kills() => ordinary.ledger.kills();
+                b.ledger.kills() => [u16::from(defeat && side == Party), 0];
+                b.random_state() => ordinary.random_state();
+                !b.is_diagnostic();
             );
+            if defeat {
+                let credited = b.ledger.grade();
+                assert!(strike(&mut b, hit)?.is_empty());
+                assert_eq!(b.ledger.grade(), credited);
+            }
         }
     }
-    Ok(())
-}
-
-#[test]
-fn contact_kill_recovery_skips_unavailable_killer_nonlethal_and_prevented_defeat() -> Result<()> {
-    for availability in [
-        ActorAvailability::Absent,
-        ActorAvailability::Dead,
-        ActorAvailability::Petrified,
-    ] {
-        let mut owner = killer(Side::Party, BOTH);
-        owner.availability = availability;
-        if availability == ActorAvailability::Dead {
-            owner.hp = 0;
-        }
-        let original = owner.vitals();
-        let mut battle = battle(owner, target(Side::Enemy, 1))?;
-        let cues = strike(&mut battle, rule(100))?;
-        assert_eq!(battle.actors[1].availability, ActorAvailability::Dead);
-        assert_eq!(battle.actors[0].vitals(), original);
-        assert_cue!(not cues, Cue::Recovered { .. });
-    }
-    for (hp, prevents_defeat) in [(1000, false), (1, true)] {
-        let mut battle = battle(killer(Side::Party, BOTH), target(Side::Enemy, hp))?;
-        let mut hit = rule(100);
-        hit.prevents_defeat = prevents_defeat;
-        strike(&mut battle, hit)?;
-        assert!(battle.actors[1].available());
-        assert_eq!(battle.actors[0].vitals(), (100, 20));
-        assert_eq!(battle.ledger.kills, [0, 0]);
-    }
-    Ok(())
-}
-
-#[test]
-fn contact_kill_recovery_is_not_owned_by_victim_or_generic_death() -> Result<()> {
-    let mut victim = target(Side::Enemy, 1);
-    victim.conditions = Conditions::from_intrinsic(BOTH);
-    let mut actual = battle(killer(Side::Party, ConditionSet::EMPTY), victim)?;
-    strike(&mut actual, rule(100))?;
-    observe!(actual.actors[0].vitals() => (100, 20), actual.actors[1].hp => 0);
-    let mut generic = battle(killer(Side::Party, BOTH), target(Side::Enemy, 0))?;
-    generic.enter_death(TARGET, &mut vec![]);
-    observe!(generic.actors[0].vitals() => (100, 20), generic.ledger.kills => [0, 0]);
-    Ok(())
-}
-
-fn last_hit(victim: Actor, ended: bool) -> Result<(HitResult, (i32, i32))> {
-    let mut battle = battle(killer(opposite(victim.side), ConditionSet::EMPTY), victim)?;
-    battle.runtime[1].recovery.last_hit_damage = 149;
-    battle.runtime[1].recovery.last_hit_recovery = 73;
-    if ended {
-        battle.recognize_escape(false)?;
-        battle.recognize_result();
-    }
-    let cues = strike(&mut battle, rule(101))?;
-    let recovery = &battle.runtime[1].recovery;
-    Ok((
-        hit_result(&cues),
-        (recovery.last_hit_damage, recovery.last_hit_recovery),
-    ))
-}
-
-#[test]
-fn last_hit_recovery_tracks_damage_but_ignores_absorption_and_contacts_after_combat() -> Result<()>
-{
-    for (affinity, ended, track) in [
-        (Affinity::Normal, false, true),
-        (Affinity::Resistant, false, true),
-        (Affinity::Absorb, false, false),
-        (Affinity::Immune, false, false),
-        (Affinity::Normal, true, false),
-    ] {
-        let mut victim = target(Side::Enemy, 400);
-        victim.equipment.affinities[0] = affinity;
-        let (hit, recovery) = last_hit(victim, ended)?;
-        let damage = (hit.amount, hit.amount >> 1);
-        let expected = if track { damage } else { (149, 73) };
-        assert_eq!(recovery, expected, "{affinity:?}, ended={ended}");
-    }
+    let mut generic = battle(killer(Party, BOTH), target(Enemy, 0))?;
+    generic.enter_death(TARGET);
+    observe!(generic.actors[0].vitals() => (100, 20), generic.ledger.kills() => [0, 0]);
     Ok(())
 }
 
@@ -245,20 +180,20 @@ fn contact_kill_recovery_uses_released_projectile_owner_and_skips_owner_dead_aft
         let victim = target(Side::Enemy, 1);
         let mut actual = prepare_actors([killer, victim, actor(Side::Party)], 1).finish()?;
         let mut projectile = contact_projectile(false, false);
-        projectile.contact.as_mut().unwrap().hit = HitRule {
+        projectile.volume().hit = HitRule {
             cooldown: 120,
             ..rule(100)
         };
         tests::fire(&mut actual, projectile, 99, 0, [0.; 3])?;
         if dead_after_emission {
             actual.actors[0].hp = 0;
-            actual.enter_death(OWNER, &mut vec![]);
+            actual.enter_death(OWNER);
         }
         actual.idle()?;
         let cues = actual.idle()?.cues;
         assert_eq!(actual.actors[1].availability, ActorAvailability::Dead);
         assert_eq!(actual.actors[0].vitals(), expected);
-        assert_eq!(actual.ledger.kills, [1, 0, 0]);
+        assert_eq!(actual.ledger.kills(), [1, 0, 0]);
         assert_cue!(
             cues,
             Cue::Hit {
@@ -267,33 +202,6 @@ fn contact_kill_recovery_uses_released_projectile_owner_and_skips_owner_dead_aft
                 ..
             }
         );
-    }
-    Ok(())
-}
-
-#[test]
-fn contact_half_damage_budget_updates_guard_and_skips_avoided_contact() -> Result<()> {
-    for avoided in [false, true] {
-        let mut victim = target(Side::Enemy, 1000);
-        if avoided {
-            // Party mode4 avoids; enemy mode4 instead takes reduced damage.
-            victim.side = Side::Party;
-            victim.reaction.protection.mode = crate::ProtectionMode::Recovery;
-        } else {
-            victim.guard.active = true;
-            victim.guard.break_pressure = 10;
-            victim.heading = 180.;
-            victim.facing_direction = crate::direction_from_heading(180.);
-        }
-        let (result, recovery) = last_hit(victim, false)?;
-        let expected = if avoided {
-            assert_eq!(result.protection, crate::HitProtection::Avoided);
-            (149, 73)
-        } else {
-            observe!(result.guard => GuardResult::FIRST_BLOCK, result.amount => 101);
-            (101, 50)
-        };
-        assert_eq!(recovery, expected, "avoided={avoided}");
     }
     Ok(())
 }

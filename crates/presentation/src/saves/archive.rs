@@ -1,11 +1,8 @@
 //! Real player slots exercise the same checkpoint and party restoration as Continue.
 use super::*;
-use crate::{
-    menu_fixture,
-    test_support::{load_save, observe},
-};
-use resonance_content::{characters, library::Library, session::SessionData};
-use serde_json::json;
+use crate::test_support::prelude::*;
+use crate::{menu_fixture, test_support::load_save};
+use resonance_content::{characters, session::SessionData};
 use symphonia_constants::PartyCharacterId;
 
 fn character(id: u8) -> characters::Key {
@@ -43,11 +40,11 @@ fn fixture() -> Result<SessionData> {
         }
         Ok(())
     })?;
-    SessionData::load(menu_fixture::files(&library)?.as_ref())
+    SessionData::prepare(&library, &Default::default())
 }
 
 #[test]
-#[ignore = "unpack tests/save-archive/v32.zip into RESONANCE_TEST_SAVES first"]
+#[ignore = "unpack tests/save-archive/v33.zip into RESONANCE_TEST_SAVES first"]
 fn load_save_archive() -> Result<()> {
     let store = Store::new(std::env::var_os("RESONANCE_TEST_SAVES").context("missing archive")?);
     let ids = store.list()?;
@@ -57,7 +54,7 @@ fn load_save_archive() -> Result<()> {
     let installed = std::env::var_os("RESONANCE_TEST_ASSETS").map(PathBuf::from);
     let resident = loading::Resident::default();
     let data = if let Some(root) = &installed {
-        let library = Library::open(root, &[])?;
+        let library = crate::test_support::installed_library()?;
         resident.files.install(menu_fixture::files(&library)?);
         resident.save_data(root)?
     } else {

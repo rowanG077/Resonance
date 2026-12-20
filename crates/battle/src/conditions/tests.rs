@@ -1,33 +1,12 @@
 use super::*;
+use crate::Side::Party;
 use crate::damage::certain_condition;
-use crate::tests::scenario::Step::Pause;
-use crate::{
-    ActorAvailability::{self, Absent, Active, Dead},
-    Side::Party,
-    tests::{actor, prepared},
-};
-use resonance_content::observe;
-use resonance_content::scenarios;
+use crate::tests::prelude::*;
 
-pub(super) const INACTIVE: [ActorAvailability; 3] = [Absent, Dead, ActorAvailability::Petrified];
 impl Actor {
-    #[track_caller]
-    pub(super) fn check_condition_hold(&mut self, inactive: [ActorAvailability; 3]) {
-        let before = self.conditions.clone();
-        self.advance_conditions(false);
-        for availability in inactive {
-            self.availability = availability;
-            assert!(!self.advance_conditions(true));
-            assert_eq!(self.conditions, before, "{availability:?}");
-        }
-        self.availability = Active;
-        self.hit_stop = 10;
-    }
-
     pub(crate) fn apply_test_stat(&mut self, condition: Condition, value: i16, duration: u32) {
         assert!(
-            self.conditions
-                .apply_stat_condition(condition, value, duration, false),
+            self.apply_script_stat(condition, value, duration),
             "{condition:?}"
         );
     }
@@ -80,30 +59,23 @@ fn boost(owner: &mut Actor, percent: u8) {
     });
 }
 
-fn extended() -> Conditions {
-    Conditions::default().with_traits(Traits {
-        extended_duration: true,
-        ..Default::default()
-    })
-}
-
 // Separate observations at zero and at expiry catch a one-visit shift in a clock.
 scenarios! {
     cure_erases_magnitude_and_lifetime_before_reapplication(c = Conditions::default()) {
-        { assert!(c.apply_stat_condition(DefenseDown, -10, 50, false)); }
+        { assert!(c.apply_stat_condition(DefenseDown, -10, 50, false, Default::default())); }
             => [c.defense_with_conditions(100) => 90];
         { c.cure(Cure::All); }
             => [c.active_effects().is_empty(), c.remaining(DefenseDown) => None,
                 c.magnitude(DefenseDown) => 0, c.defense_with_conditions(100) => 100];
-        { assert!(c.apply_stat_condition(DefenseDown, -5, 20, false)); }
+        { assert!(c.apply_stat_condition(DefenseDown, -5, 20, false, Default::default())); }
             => [c.defense_with_conditions(100) => 95, c.remaining(DefenseDown) => Some(20)];
     }
     stat_modifiers_keep_extreme_values_nonnegative_and_bounded(c = Conditions::default()) {
-        { c.apply_stat_condition(AttackUp, i16::MAX, 1, false); }
+        { c.apply_stat_condition(AttackUp, i16::MAX, 1, false, Default::default()); }
             => [c.attack_with_conditions(i32::MAX) => i32::MAX];
         {
             c.cure(Cure::All);
-            c.apply_stat_condition(DefenseDown, i16::MAX, 1, false);
+            c.apply_stat_condition(DefenseDown, i16::MAX, 1, false, Default::default());
         } => [c.defense_with_conditions(i32::MAX) => 0];
     }
     stronger_refresh_preserves_magnitude_and_restarts_lifetime(owner = actor(Party)) {
@@ -132,9 +104,9 @@ fn stat_pairs_cancel_or_coexist() {
         (MagicDefenseUp, MagicDefenseDown, true),
     ] {
         let mut conditions = Conditions::default();
-        assert!(conditions.apply_stat_condition(up, 10, 20, false));
+        assert!(conditions.apply_stat_condition(up, 10, 20, false, Default::default()));
         assert_eq!(
-            conditions.apply_stat_condition(down, 10, 20, false),
+            conditions.apply_stat_condition(down, 10, 20, false, Default::default()),
             coexist,
             "{up:?}"
         );
@@ -142,26 +114,26 @@ fn stat_pairs_cancel_or_coexist() {
             assert_eq!(conditions.base(), ConditionSet::of(&[up, down]));
         } else {
             assert!(conditions.active_effects().is_empty());
-            assert!(conditions.apply_stat_condition(down, 10, 20, false));
+            assert!(conditions.apply_stat_condition(down, 10, 20, false, Default::default()));
             assert_eq!(conditions.magnitude(down), -10);
         }
     }
 
     let mut owner = actor(Party);
     let conditions = &mut owner.conditions;
-    assert!(conditions.apply_stat_condition(AccuracyDown, 20, 2, false));
-    conditions.bless_stat(AccuracyUp, 15);
+    assert!(conditions.apply_stat_condition(AccuracyDown, 20, 2, false, Default::default()));
+    conditions.bless_stat(AccuracyUp, 15, Default::default());
     assert!(conditions.base().contains(AccuracyUp));
     assert!(conditions.base().contains(AccuracyDown));
     assert_eq!(conditions.remaining(AccuracyUp), None);
     assert_eq!(conditions.remaining(AccuracyDown), Some(2));
     assert_eq!(conditions.accuracy_with_conditions(100), 115);
     assert_eq!(conditions.magnitude(AccuracyDown), 15);
-    assert!(conditions.apply_stat_condition(AccuracyDown, 10, 2, true));
+    assert!(conditions.apply_stat_condition(AccuracyDown, 10, 2, true, Default::default()));
     assert_eq!(conditions.magnitude(AccuracyUp), -12);
     assert_eq!(conditions.accuracy_with_conditions(100), 88);
-    assert!(conditions.apply_stat_condition(AccuracyUp, 10, 3, true));
-    assert!(conditions.apply_stat_condition(AccuracyUp, 11, 3, true));
+    assert!(conditions.apply_stat_condition(AccuracyUp, 10, 3, true, Default::default()));
+    assert!(conditions.apply_stat_condition(AccuracyUp, 11, 3, true, Default::default()));
     assert_eq!(conditions.magnitude(AccuracyDown), 12);
     assert_eq!(conditions.accuracy_with_conditions(100), 112);
     owner.advance_condition_ticks(3);
@@ -236,7 +208,7 @@ scenarios! {
             c.effective() => ConditionSet::of(&[CastingSpeed, RegenerateHp, Curse, Heavy, MovementBoost]),
             c.periodic_effects() => periodic, !c.arte_queue_allowed(),
         ];
-        { c.reload_layers(Layers::default()); }
+        { c.reload_layers(Layers::default(), Default::default()); }
             => [c.effective().is_empty(), c.periodic_effects().is_empty(), c.arte_queue_allowed()];
     }
     ailment_cure_preserves_stronger_blessings_and_revival(c = Conditions::from_base(ConditionSet::of(&[
@@ -247,30 +219,29 @@ scenarios! {
     }
     reload_preserves_only_effects_that_remain_active(c = Conditions::default()) {
         {
-            c.apply_stat_condition(AttackUp, 15, 17, false);
+            c.apply_stat_condition(AttackUp, 15, 17, false, Default::default());
             let effects = c.active_effects().to_vec();
             let entry = Layers { base: AttackUp.into(), ..Default::default() };
-            c.reload_layers(Layers { intrinsic: CastingSpeed.into(), ..entry });
+            c.reload_layers(Layers { intrinsic: CastingSpeed.into(), ..entry }, Default::default());
         } => [c.active_effects() => effects];
         {
-            c.reload_layers(Layers::default());
-            c.reload_layers(entry);
+            c.reload_layers(Layers::default(), Default::default());
+            c.reload_layers(entry, Default::default());
         } => [c.magnitude(AttackUp) => 10, c.remaining(AttackUp) => Some(1800)];
     }
-    newly_imported_effects_use_recipient_duration_without_restarting_live_timers(c = extended()) {
+    newly_imported_effects_use_recipient_duration_without_restarting_live_timers(c = Conditions::default()) {
         {
             // Immunity only blocks future applications.
             let initial = ConditionSet::of(&[Paralysis, AttackUp]);
-            c.initialize_profile(initial, ConditionSet::EMPTY, Paralysis.into());
+            c.initialize_profile(initial, ConditionSet::EMPTY, Paralysis.into(), [Ex::ExtendedConditions].into());
         } => [c.remaining(Paralysis) => Some(750), c.remaining(AttackUp) => Some(2250)];
         {
             c.advance(&mut None);
             let retained = c.active_effects().to_vec();
-            *c = std::mem::take(c).with_traits(Traits::default());
-            c.initialize_profile(initial, CastingSpeed.into(), Paralysis.into());
-            c.reload_layers(c.layers());
+            c.initialize_profile(initial, CastingSpeed.into(), Paralysis.into(), Default::default());
+            c.reload_layers(c.layers(), Default::default());
         } => [c.active_effects() => retained, c.apply_hit(certain_condition(Paralysis)).is_none()];
-        { c.reload_layers(Layers { base: c.base().union(DefenseUp.into()), ..c.layers() }); }
+        { c.reload_layers(Layers { base: c.base().union(DefenseUp.into()), ..c.layers() }, Default::default()); }
             => [c.remaining(DefenseUp) => Some(DEFAULT_STAT_CONDITION_DURATION),
                 c.remaining(Paralysis) => Some(749)];
     }
@@ -278,15 +249,20 @@ scenarios! {
 
 #[test]
 fn recipient_traits_control_immunity_duration_and_strength() {
-    let mut conditions = extended();
+    let mut conditions = Conditions::default();
+    let ex = [Ex::ExtendedConditions].into();
     for condition in [Paralysis, Heavy] {
-        assert!(conditions.apply_hit(certain_condition(condition)).is_some());
+        assert!(
+            conditions
+                .apply_ailment(condition, 0, false, 0, ex)
+                .is_some()
+        );
         assert_eq!(conditions.remaining(condition), Some(750));
     }
-    assert!(conditions.apply_stat_condition(DefenseDown, -10, 100, true));
+    assert!(conditions.apply_stat_condition(DefenseDown, -10, 100, true, ex));
     assert_eq!(conditions.magnitude(DefenseDown), -12);
     assert_eq!(conditions.remaining(DefenseDown), Some(125));
-    assert!(conditions.apply_stat_condition(DefenseDown, -10, 70_000, true));
+    assert!(conditions.apply_stat_condition(DefenseDown, -10, 70_000, true, ex));
     assert_eq!(conditions.remaining(DefenseDown), Some(87_500));
     for _ in 0..87_500 {
         conditions.advance(&mut None);
@@ -297,19 +273,16 @@ fn recipient_traits_control_immunity_duration_and_strength() {
     );
     conditions.advance(&mut None);
     assert_eq!(conditions.defense_with_conditions(100), 100);
-    assert!(conditions.apply_stat_condition(DefenseDown, -10, u32::MAX, false));
+    assert!(conditions.apply_stat_condition(DefenseDown, -10, u32::MAX, false, ex));
     assert_eq!(conditions.remaining(DefenseDown), Some(u32::MAX));
     conditions.advance(&mut None);
     assert_eq!(conditions.remaining(DefenseDown), Some(u32::MAX - 1));
-    for conditions in [
-        Conditions::immune_to(DefenseDown),
-        Conditions::default().with_traits(Traits {
-            magical_ailment_guard: true,
-            ..Default::default()
-        }),
+    for (conditions, ex) in [
+        (Conditions::immune_to(DefenseDown), ExSet::default()),
+        (Conditions::default(), [Ex::MagicalAilmentGuard].into()),
     ] {
         let mut changed = conditions.clone();
-        assert!(!changed.apply_stat_condition(DefenseDown, -10, 100, false));
+        assert!(!changed.apply_stat_condition(DefenseDown, -10, 100, false, ex));
         assert_eq!(changed, conditions);
     }
 }
@@ -404,10 +377,7 @@ fn quartz_replacement_and_expiry_clear_the_enchantment_together() {
         owner.elements.enchantment => None,
         !owner.conditions.base().intersects(ConditionSet::of(&[Quartz, Enchanted])),
     );
-    owner.conditions = owner.conditions.with_traits(Traits {
-        extended_duration: true,
-        ..Default::default()
-    });
+    owner.equip_ex([Ex::ExtendedConditions]);
     let enchant = Buff::Enchant {
         element: Element::Wind,
         duration: resonance_content::battle_conditions::Duration {
@@ -419,19 +389,4 @@ fn quartz_replacement_and_expiry_clear_the_enchantment_together() {
     assert_eq!(owner.conditions.remaining(Quartz), Some(2250));
     assert!(owner.conditions.cure(Cure::All));
     assert!(owner.conditions.active_effects().is_empty());
-}
-
-#[test]
-fn conditions_hold_for_phase_availability_and_global_pauses_not_local_hit_stop() {
-    let mut owner = actor(Party);
-    owner.grant(Buff::Flare);
-    owner.check_condition_hold(INACTIVE);
-    assert_eq!(owner.conditions.remaining(Flare), Some(1200));
-    let mut battle = prepared([owner], 0).finish().unwrap();
-    let before = battle.actors[0].conditions.clone();
-    battle.play(Pause).unwrap();
-    assert_eq!(battle.actors[0].conditions, before);
-    battle.advance_actor_common(0, &mut vec![]).unwrap();
-    assert_eq!(battle.actors[0].conditions.remaining(Flare), Some(1199));
-    assert_eq!(battle.actors[0].hit_stop, 9);
 }

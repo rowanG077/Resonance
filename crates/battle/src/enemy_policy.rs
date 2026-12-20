@@ -1,18 +1,16 @@
 //! Persistent enemy behavior independent of the selected attack.
+use crate::prelude::*;
 use crate::{
-    Activity, Actor, ActorId, Battle, Cue, EnemyChoiceId, ModelRequest as Model, WeaponSlot,
-    enemy_transformation::State as Stage, state::ActorTask,
+    EnemyChoiceId, ModelRequest as Model, WeaponSlot, enemy_transformation::State as Stage,
 };
 #[cfg(test)]
 use crate::{PreparedBattle, ResourceId};
-use anyhow::{Context, Result};
 use resonance_content::battle_action::EnemyBehavior::*;
-use resonance_content::requirements;
 use resonance_content::{
     animation::Matrix,
     battle_action::{EnemyStation, WeaponDrop},
 };
-use std::{ops::Range, sync::Arc};
+use std::ops::Range;
 
 pub type EnemyWeapons = resonance_content::battle_action::EnemyWeapons<
     Arc<crate::WeaponDefinition>,
@@ -58,15 +56,13 @@ pub(crate) fn validate(behavior: &EnemyBehavior, count: usize) -> Result<()> {
     };
     match behavior {
         HealthRecoil { hp_percent, .. } => {
-            requirements!("invalid enemy recoil threshold" => *hp_percent <= 100);
+            (*hp_percent <= 100).require("invalid enemy recoil threshold")?;
         }
         Retreat {
             hp_percent,
             after_ticks,
         } => {
-            requirements!("invalid enemy retreat threshold" =>
-                *hp_percent <= 100, *after_ticks > 0
-            );
+            (*hp_percent <= 100 && *after_ticks > 0).require("invalid enemy retreat threshold")?;
         }
         HealthStage {
             hp_percent,
@@ -75,13 +71,13 @@ pub(crate) fn validate(behavior: &EnemyBehavior, count: usize) -> Result<()> {
             final_actions,
             ..
         } => {
-            requirements!("invalid enemy health stage" =>
-                *hp_percent <= 100, station(initial_station),
-                stages(initial_actions, final_actions)
-            );
+            (*hp_percent <= 100
+                && station(initial_station)
+                && stages(initial_actions, final_actions))
+            .require("invalid enemy health stage")?;
         }
         CarriedAnimationRate { rate, .. } => {
-            requirements!("invalid carried animation rate" => positive(*rate));
+            positive(*rate).require("invalid carried animation rate")?;
         }
         ReplaceWeapon {
             action,
@@ -91,10 +87,11 @@ pub(crate) fn validate(behavior: &EnemyBehavior, count: usize) -> Result<()> {
             hide_at,
             replace_at,
         } => {
-            requirements!("invalid enemy weapon replacement" =>
-                action.0 < count, disabled_action.0 < count,
-                source != destination, hide_at < replace_at
-            );
+            (action.0 < count
+                && disabled_action.0 < count
+                && source != destination
+                && hide_at < replace_at)
+                .require("invalid enemy weapon replacement")?;
         }
         ThreeStations {
             action,
@@ -102,9 +99,11 @@ pub(crate) fn validate(behavior: &EnemyBehavior, count: usize) -> Result<()> {
             change_at,
             stations,
         } => {
-            requirements!("invalid enemy station behavior" =>
-                action.0 < count, *rearm_ticks > 0, *change_at > 0, stations.iter().all(station)
-            );
+            (action.0 < count
+                && *rearm_ticks > 0
+                && *change_at > 0
+                && stations.iter().all(station))
+            .require("invalid enemy station behavior")?;
         }
         ActionWeapons(EnemyWeapons {
             groups,
@@ -136,15 +135,14 @@ pub(crate) fn validate(behavior: &EnemyBehavior, count: usize) -> Result<()> {
                         })
                     })
             });
-            requirements!("invalid enemy action weapon groups" =>
-                actions.len() == count, !anchors.is_empty(), drop_ok, bound, weapons
-            );
+            (actions.len() == count && !anchors.is_empty() && drop_ok && bound && weapons)
+                .require("invalid enemy action weapon groups")?;
         }
         ModelParts { bone_scales } => {
             let mut dimensions = bone_scales.iter().flat_map(|(_, scale)| scale);
-            requirements!("invalid enemy part scale" =>
-                dimensions.all(|v| v.is_finite() && *v >= 0.)
-            );
+            dimensions
+                .all(|v| v.is_finite() && *v >= 0.)
+                .require("invalid enemy part scale")?;
         }
         Transformation {
             reveal_hp_percent,
@@ -155,11 +153,13 @@ pub(crate) fn validate(behavior: &EnemyBehavior, count: usize) -> Result<()> {
             final_actions,
             ..
         } => {
-            requirements!("invalid enemy transformation" =>
-                *reveal_hp_percent <= 100, airborne_hp_percent <= reveal_hp_percent,
-                positive(*airborne_walk_speed), hover_height.is_finite(), *hover_height >= 0.,
-                stages(initial_actions, final_actions)
-            );
+            (*reveal_hp_percent <= 100
+                && airborne_hp_percent <= reveal_hp_percent
+                && positive(*airborne_walk_speed)
+                && hover_height.is_finite()
+                && *hover_height >= 0.
+                && stages(initial_actions, final_actions))
+            .require("invalid enemy transformation")?;
         }
     }
     Ok(())
@@ -174,14 +174,18 @@ impl Actor {
 
 impl ActorTask {
     fn enemy_attack(&self) -> Option<&crate::action::Sequence> {
-        let (_, sequence) = self.action()?;
+        let sequence = self.action()?;
         (sequence.activity() == Activity::Action).then_some(sequence)
     }
 }
 
 impl Battle {
-    pub(crate) fn advance_enemy_behavior(&mut self, i: usize, action_advanced: bool) -> Result<()> {
-        let Some(decision) = &self.prepared.actor_setup[i].enemy_decision else {
+    pub(crate) fn advance_enemy_behavior(
+        &mut self,
+        actor: ActorId,
+        action_advanced: bool,
+    ) -> Result<()> {
+        let Some(decision) = &self.prepared.actor_setup[actor].enemy_decision else {
             return Ok(());
         };
         let Some(behavior) = &decision.behavior else {
@@ -193,9 +197,8 @@ impl Battle {
             return Ok(());
         }
         let combat = self.phase() == crate::BattlePhase::Combat;
-        let actor = ActorId(i as u8);
-        let owner = &mut self.actors[i];
-        let runtime = &mut self.runtime[i];
+        let owner = &mut self.actors[actor];
+        let runtime = &mut self.runtime[actor];
         let models = &mut self.model_requests;
         let hit = !extra && std::mem::take(&mut runtime.enemy_behavior.hurt_pending);
         let hurt = hit || matches!(runtime.task(), ActorTask::Hurt { .. });
@@ -262,10 +265,7 @@ impl Battle {
                     *y = (*y + falling.vertical_speed).max(0.);
                     falling.vertical_speed += drop.gravity;
                 } else if hurt && owner.hp > 0 && owner.hp_percent() <= i16::from(drop.hp_percent) {
-                    let models = self
-                        .models
-                        .as_ref()
-                        .context("dropped weapon has no models")?;
+                    let models = self.models.require("dropped weapon has no models")?;
                     let position = models.draw_anchor(actor, *anchor)?;
                     let rotation = glam::Quat::from_euler(
                         glam::EulerRot::YXZ,
@@ -338,7 +338,7 @@ impl Battle {
         Ok(())
     }
 
-    pub(crate) fn advance_action_weapons(&mut self, cues: &mut Vec<Cue>) -> Result<()> {
+    pub(crate) fn advance_action_weapons(&mut self) -> Result<()> {
         for (i, setup) in self.prepared.actor_setup.iter().enumerate() {
             let Some(decision) = &setup.enemy_decision else {
                 continue;
@@ -373,10 +373,7 @@ impl Battle {
             }
             let owner = ActorId(i as u8);
             let actor = &self.actors[i];
-            let models = self
-                .models
-                .as_mut()
-                .context("action weapons have no models")?;
+            let models = self.models.require_mut("action weapons have no models")?;
             let quiet = group.is_some() && group == *idle_group;
             let origins = anchors
                 .iter()
@@ -391,7 +388,7 @@ impl Battle {
             for origin in origins {
                 let mut request = effect.at(owner, owner, origin, actor.heading);
                 request.scale = actor.effect_scale;
-                cues.push(Cue::InitializedEffect(request));
+                self.cues.push(Cue::InitializedEffect(request));
             }
         }
         Ok(())
@@ -401,12 +398,9 @@ impl Battle {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::{
-        ActionKey, BattleClock, Side,
-        tests::{actor, models, scenario::Step::Tick},
-    };
+    use crate::BattleClock;
+    use crate::tests::prelude::*;
     use resonance_content::animation::{Bone, Skeleton, Transform, multiply, transform_point};
-    use std::sync::Arc;
 
     pub(crate) fn opponent(enemy: Actor, ticks: &[u16], behavior: EnemyBehavior) -> PreparedBattle {
         let mut prepared = crate::tests::prepared([actor(Side::Party), enemy], ticks[0]);
@@ -429,7 +423,7 @@ pub(crate) mod tests {
             .actors
             .into_iter()
             .zip(prepared.resources.actor_setup);
-        PreparedBattle::new(actors.collect(), prepared.resources.actions, 1)
+        PreparedBattle::new(actors, prepared.resources.actions, 1)
     }
 
     #[test]
@@ -452,14 +446,14 @@ pub(crate) mod tests {
         assert_eq!(prepared.actors[owner].position, stations[0].position);
         let mut battle = prepared.finish()?;
         battle.idle()?;
-        battle.start_admitted_action(owner.request(changing, ActorId(0)), &mut Vec::new())?;
+        battle.start_admitted_action(owner.request(changing, ActorId(0)))?;
         let trace = |battle: &mut Battle, visits: &[(u32, usize)]| {
             let rows = visits
                 .iter()
                 .map(|&(age, slot)| (Tick, (age, stations[slot].position)));
             battle.trace(rows, |b, _| {
                 (
-                    b.actor_sequence(owner).unwrap().1.age,
+                    b.actor_sequence(owner).unwrap().age,
                     b.actors[owner].position,
                 )
             })
@@ -503,7 +497,7 @@ pub(crate) mod tests {
             },
         };
         let mut model = crate::tests::model_definition(7, [(0, 100.)]);
-        model.skeleton.bones.push(bone("hand", 20.));
+        model.skeleton.bones_mut().push(bone("hand", 20.));
         let first = vec![bone("at00_near", 10.), bone("at00_far", 20.)];
         let spare = vec![
             bone("root", 0.),
@@ -512,15 +506,17 @@ pub(crate) mod tests {
         ];
         for (slot, attachment, bones) in [(0, 1, first), (1, 0, spare)] {
             let mut layer = model.rigid_layer(slot);
-            layer.skeleton = Skeleton { bones };
+            layer.skeleton = Skeleton {
+                bones: bones.into(),
+            };
             let weapon =
                 crate::WeaponDefinition::new(WeaponSlot(slot), attachment, vec![layer], vec![])?;
             model.weapons.push(Arc::new(weapon));
         }
         let anchors = model.contact_group_anchors(0);
         assert_eq!(anchors.len(), 2);
-        battle.set_models(models(battle.actors(), [None, Some(Arc::new(model))])?);
-        battle.start_admitted_action(owner.request(breaking, ActorId(0)), &mut Vec::new())?;
+        battle.show_models([(owner, model)])?;
+        battle.start_admitted_action(owner.request(breaking, ActorId(0)))?;
         let check_spare = |b: &Battle, frame: &crate::BattleFrame| -> Result<()> {
             assert_eq!(frame.weapons.len(), 1);
             let weapon = &frame.weapons[0];
@@ -562,7 +558,7 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(battle.activity(owner), Activity::Idle);
-        battle.start_admitted_action(owner.request(next, ActorId(0)), &mut Vec::new())?;
+        battle.start_admitted_action(owner.request(next, ActorId(0)))?;
         for _ in 0..=20 {
             let mut frame = battle.model_step(Tick, false)?;
             check_spare(&battle, &frame)?;

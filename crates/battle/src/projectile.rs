@@ -1,8 +1,6 @@
 //! Projectile motion, contacts, and retirement.
-use crate::{ActionId, ActorId, Cue, HitShape};
-use anyhow::{Result, ensure};
-use resonance_content::requirements;
-use std::sync::Arc;
+use crate::HitShape;
+use crate::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProjectileId(pub(crate) u64);
@@ -136,9 +134,8 @@ impl ProjectileDefinition {
     pub(crate) fn validate_independent_launch(&self) -> Result<()> {
         let mut next = Some(self);
         while let Some(projectile) = next {
-            requirements!("contact_floor requires a melee follow-up" =>
-                projectile.motion.origin != ProjectileOrigin::ContactFloor
-            );
+            (projectile.motion.origin != ProjectileOrigin::ContactFloor)
+                .require("contact_floor requires a melee follow-up")?;
             projectile.validate_one()?;
             next = projectile.effects.rebound_projectile.as_deref();
         }
@@ -146,94 +143,93 @@ impl ProjectileDefinition {
     }
 
     fn validate_one(&self) -> Result<()> {
-        requirements! {
-            "invalid projectile clock interval" =>
-                self.lifetime.is_none_or(|duration| duration > 0),
-                self.active.is_none_or(|[start, end]| start <= end);
-            "invalid projectile transform" =>
-                finite(self.velocity), finite(self.acceleration), finite(self.offset);
-        }
+        (self.lifetime.is_none_or(|duration| duration > 0)
+            && self.active.is_none_or(|[start, end]| start <= end))
+        .require("invalid projectile clock interval")?;
+        (finite(self.velocity) && finite(self.acceleration) && finite(self.offset))
+            .require("invalid projectile transform")?;
         let motion = &self.motion;
         let collides = self.contact.is_some();
         motion.validate_velocity_jitter()?;
         if let Some(jump) = motion.departure {
             let speeds = [jump.return_speed, jump.jump_speed, jump.ground_speed];
-            requirements!("invalid projectile departure" =>
-                speeds.into_iter().all(positive),
-                finite(jump.ground_reference),
-                collides,
-                motion.response.is_none(), motion.speed.is_none(), motion.steering.is_none(),
-                self.clamp_ground
-            );
+            (speeds.into_iter().all(positive)
+                && finite(jump.ground_reference)
+                && collides
+                && motion.response.is_none()
+                && motion.speed.is_none()
+                && motion.steering.is_none()
+                && self.clamp_ground)
+                .require("invalid projectile departure")?;
         }
         if let Some(reset) = motion.velocity_reset {
-            requirements!("invalid projectile velocity reset" =>
-                reset.age > 0, reset.acceleration_scale.is_finite(), motion.speed.is_none()
-            );
+            (reset.age > 0 && reset.acceleration_scale.is_finite() && motion.speed.is_none())
+                .require("invalid projectile velocity reset")?;
         }
         if let Some(turn) = motion.turn {
-            requirements!("invalid projectile turn" =>
-                turn.ticks > 0, finite([turn.braking, turn.acceleration]), motion.speed.is_some()
-            );
+            (turn.ticks > 0 && finite([turn.braking, turn.acceleration]) && motion.speed.is_some())
+                .require("invalid projectile turn")?;
         }
         let path = &motion.contact_path;
-        requirements!("invalid projectile contact path" =>
-            (path.is_empty() || collides),
-            path.iter().all(|points| !points.is_empty() && points.iter().copied().all(finite))
-        );
+        ((path.is_empty() || collides)
+            && path
+                .iter()
+                .all(|points| !points.is_empty() && points.iter().copied().all(finite)))
+        .require("invalid projectile contact path")?;
         let jitter = self.velocity.into_iter().zip(motion.velocity_jitter);
-        requirements!("projectile velocity jitter overflows its velocity" =>
-            jitter.into_iter().all(|(v, a)| (v.abs() + a.abs()).is_finite())
-        );
+        jitter
+            .into_iter()
+            .all(|(v, a)| (v.abs() + a.abs()).is_finite())
+            .require("projectile velocity jitter overflows its velocity")?;
         if let Some(response) = motion.response {
             let ricochet = response.ricochet || response.ricochet_on_deflect;
-            requirements!("invalid projectile response" =>
-                (response.bounce || ricochet || response.ground_ricochet),
-                response.restitution.is_finite(),
-                (!ricochet || collides)
-            );
+            ((response.bounce || ricochet || response.ground_ricochet)
+                && response.restitution.is_finite()
+                && (!ricochet || collides))
+                .require("invalid projectile response")?;
         }
         if let Some(bones) = motion.bone_direction {
-            requirements!("invalid projectile bone direction" =>
-                bones.from != bones.to, !motion.aim_at_target
-            );
+            (bones.from != bones.to && !motion.aim_at_target)
+                .require("invalid projectile bone direction")?;
         }
         let valid_steering = motion
             .steering
             .is_none_or(|s| nonnegative(s.blend) && s.end.is_none_or(|end| s.start < end));
-        requirements!("invalid projectile steering" =>
-            motion.speed.is_none_or(positive), valid_steering
-        );
+        (motion.speed.is_none_or(positive) && valid_steering)
+            .require("invalid projectile steering")?;
         let effects = &self.effects;
-        requirements!("invalid projectile effect parameters" =>
-            effects.trail.is_none_or(|(_, interval)| interval > 0),
-            effects.shadow.is_none_or(|shadow| nonnegative(shadow.radius))
-        );
+        (effects.trail.is_none_or(|(_, interval)| interval > 0)
+            && effects
+                .shadow
+                .is_none_or(|shadow| nonnegative(shadow.radius)))
+        .require("invalid projectile effect parameters")?;
         if let Some(contact) = &self.contact {
             contact.hit.recoil.validate()?;
-            requirements!("invalid projectile contact" =>
-                nonnegative(contact.radius), nonnegative(contact.height),
-                finite(contact.growth),
-                !matches!(contact.shape, HitShape::Ring { width } if !width.is_finite()),
-                finite(contact.offset)
-            );
+            (nonnegative(contact.radius)
+                && nonnegative(contact.height)
+                && finite(contact.growth)
+                && !matches!(contact.shape, HitShape::Ring { width } if !width.is_finite())
+                && finite(contact.offset))
+            .require("invalid projectile contact")?;
         }
         if let Some(seal) = self.effects.seal {
             seal.validate()?;
-            ensure!(self.contact.is_some(), "projectile seal has no contact");
+            self.contact
+                .is_some()
+                .require("projectile seal has no contact")?;
         }
         if let Some(animation) = self.effects.departure_animation {
             animation.validate()?;
-            ensure!(
-                self.motion.departure.is_some(),
-                "projectile departure animation has no departure"
-            );
+            self.motion
+                .departure
+                .is_some()
+                .require("projectile departure animation has no departure")?;
         }
         if self.effects.rebound_projectile.is_some() {
-            ensure!(
-                motion.response.is_some_and(|response| response.ricochet),
-                "follow-up projectile requires a contact ricochet"
-            );
+            motion
+                .response
+                .is_some_and(|response| response.ricochet)
+                .require("follow-up projectile requires a contact ricochet")?;
         }
         Ok(())
     }
@@ -544,7 +540,7 @@ impl Projectile {
                 *velocity = [0.; 3];
             }
         }
-        requirements!("projectile motion overflow" => finite(*point), finite(*velocity));
+        (finite(*point) && finite(*velocity)).require("projectile motion overflow")?;
         self.frame.age = age;
         if let Some(reset) = motion.velocity_reset
             && age == reset.age
@@ -577,7 +573,7 @@ impl Projectile {
                     }
                     *velocity = horizontal.map(|v| v * if contact { -2. } else { 2. });
                     velocity[1] = 9.;
-                    ensure!(finite(*velocity), "projectile response overflow");
+                    finite(*velocity).require("projectile response overflow")?;
                     self.acceleration = [0., -0.3, 0.];
                     self.ricocheted = true;
                     self.bounce |= contact;
@@ -605,10 +601,7 @@ impl Projectile {
                 && !contact.survives_contact;
             self.radius += contact.growth[0];
             self.height += contact.growth[1];
-            ensure!(
-                finite([self.radius, self.height]),
-                "projectile contact growth overflow"
-            );
+            finite([self.radius, self.height]).require("projectile contact growth overflow")?;
             for victim in &mut self.victims {
                 victim.cooldown = victim.cooldown.saturating_sub(1);
             }

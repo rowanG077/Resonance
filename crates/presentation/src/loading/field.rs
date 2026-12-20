@@ -25,13 +25,7 @@ impl Warm {
         let (effects, shadows) = world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
             let mut surfaces = world.resource_mut::<Assets<TitleSurface>>();
             Ok::<_, anyhow::Error>((
-                field_effects::Shared::new(
-                    defaults,
-                    &server,
-                    &mut meshes,
-                    &mut surfaces,
-                    &common.files,
-                )?,
+                field_effects::Shared::new(defaults, &server, &mut surfaces, &common.menu.files)?,
                 SharedShadows::new(
                     &defaults.contact_shadow,
                     &server,
@@ -70,10 +64,9 @@ impl Warm {
             return Ok(false);
         }
         let surfaces = world.resource::<Assets<TitleSurface>>();
-        for (mesh, material) in effects.bindings().chain([shadows.binding()]) {
-            let surface = surfaces.get(&material).expect("prepared field material");
-            report.field(mesh.id(), surface, samples);
-        }
+        effects
+            .0
+            .warm(&mut report, surfaces, Some(shadows.binding()), samples);
         report.images.extend(textures().map(Handle::id));
         report.armed = true;
         Ok(false)

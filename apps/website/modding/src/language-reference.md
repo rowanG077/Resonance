@@ -266,8 +266,7 @@ Replace the `field.entry` assignment with this one.
 
 ```text
 field.entry = Some(Field::EntryTask {
-    module: "errand::hint",
-    task: "show",
+    task: "errand::hint::show",
     arguments: [
         Field::ScriptValue::Asset(Field::AssetReference {
             family: "item", key: "items/apple-gel",
@@ -282,8 +281,7 @@ In a complete `field.jsonc`, the equivalent `entry` value looks like this.
 
 ```json
 {
-  "module": "errand::hint",
-  "task": "show",
+  "task": "errand::hint::show",
   "arguments": [{"family": "item", "key": "items/apple-gel"}, 3],
   "on": "arrival"
 }
@@ -585,7 +583,8 @@ paint script, try the [steady glow example](interface.md#give-the-selected-title
 ## Model behavior
 
 [Inspect](resources.md#read-a-definition) `models/previews/monsters/sword-dancer-0191/model.jsonc`.
-Follow `behavior.module` to `scripts/preview/sword_dancer.sym`. Its `apply` function
+The `behavior` value `preview::sword_dancer::apply` points to the
+`apply` function in `scripts/preview/sword_dancer.sym`. The function
 takes no arguments and returns no value. This excerpt hides the tail until
 the second victory.
 

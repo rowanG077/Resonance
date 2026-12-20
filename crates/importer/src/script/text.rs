@@ -1,6 +1,6 @@
 //! Original scenario text becomes UTF-8 at import; executable words stay intact.
-use crate::prelude::requirements;
 use anyhow::{Context, Result};
+use resonance_content::Required;
 use symphonia_script::{
     message::{self, OffsetTable, TextEncoding},
     scenario,
@@ -50,7 +50,7 @@ pub(super) fn normalize(
     if !output.len().is_multiple_of(2) {
         output.push(0);
     }
-    requirements!("normalized scenario exceeds 4 MiB" => output.len() <= scenario::BINARY_LIMIT);
+    (output.len() <= scenario::BINARY_LIMIT).require("normalized scenario exceeds 4 MiB")?;
     Ok(output)
 }
 

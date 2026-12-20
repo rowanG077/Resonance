@@ -1,5 +1,5 @@
 //! Voices use named takes, standalone FLAC files or exact silence clocks.
-use anyhow::Result;
+use crate::prelude::*;
 
 #[symphonia_script::asset(PartialEq, Eq)]
 #[serde(untagged)]
@@ -31,7 +31,8 @@ impl Source {
             && name.contains('#')
         {
             let binding = reader.resolve(name)?;
-            requirements!("expected a voice recording at {name}" => binding.extension() == "flac");
+            (binding.extension() == "flac")
+                .require_with(|| format!("expected a voice recording at {name}"))?;
             if let Some(silence) = binding.silence() {
                 return Ok(Self::Silence { silence });
             }

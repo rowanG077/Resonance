@@ -54,12 +54,12 @@ fn fixture() -> Result<Fixture> {
 }
 
 fn metadata(snapshot: &mut Snapshot) -> Result<SkitCatalog> {
-    document::capture(snapshot, &|| false)
+    document::capture(snapshot)
 }
 
 fn capture(snapshot: &mut Snapshot) -> Result<SkitCatalog> {
     let key = document::Key::new("skits/arrival")?;
-    Ok(document::capture_scenario(snapshot, &key, &|| false)?.0)
+    Ok(document::capture_scenario(snapshot, &key)?.0)
 }
 fn voice(catalog: &SkitCatalog, selector: u32) -> &SkitMedia {
     &catalog.voices[catalog.voice_bindings.target(selector).unwrap()]
@@ -192,7 +192,7 @@ crate::scenarios! {
 
     invalid_skit_replacements_and_cancellation_do_not_reuse_old_media {
         let library = fixture.open(&[])?;
-        assert!(document::capture(&mut library.snapshot(), &|| true).is_err());
+        assert!(document::capture(&mut library.prepare(Default::default(), &|| true)).is_err());
         let mut active = library.snapshot();
         let original = capture(&mut active)?;
         let files = Arc::new(prepare(active, false)?);
@@ -222,7 +222,7 @@ lines: messages32 {
         let edit = |text| fixture.diff("mod", SCRIPT, source, &source.replace("Hello", text));
         edit("Bonjour");
         let library = fixture.open(&["mod"])?;
-        let load = || document::capture_scenario(&mut library.snapshot(), &key, &|| false);
+        let load = || document::capture_scenario(&mut library.snapshot(), &key);
         let (_, first) = load()?;
         edit("A longer greeting");
         let (_, next) = load()?;

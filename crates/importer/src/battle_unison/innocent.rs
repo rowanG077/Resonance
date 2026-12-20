@@ -1,7 +1,7 @@
 //! Innocent Edge's two native participant callbacks, without a family controller.
-use super::{effect, execution, projectile, role, voice};
+use super::{Origin, effect, execution, projectile, role, voice};
 use crate::prelude::*;
-use resonance_content::battle_unison::{Execution, Origin};
+use resonance_content::battle_unison::Execution;
 
 pub(super) fn read(image: &PeImage) -> Result<Execution> {
     let distance = image.float(0x8830a0)?;

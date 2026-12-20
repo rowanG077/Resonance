@@ -3,6 +3,7 @@
 use super::shapes::bounds;
 use super::*;
 use paint_art::Cursor as Pointer;
+use resonance_content::Required;
 use resonance_content::menu_screen::Screen;
 use resonance_game::menu::script::{Draw, MAX_COMMANDS};
 
@@ -106,29 +107,44 @@ impl Clip {
 /// Keep painter's order across commands. Within one command, the normal menu
 /// roles put the background behind its frame. Only consecutive uses of a
 /// material can share a canvas without changing alpha composition.
-struct Runs {
-    output: DrawBatches,
+#[derive(Default)]
+pub(super) struct Runs {
+    pieces: Vec<(DrawKey, Batch)>,
     previous: Option<DrawKey>,
 }
 
 impl Runs {
-    fn append(&mut self, command: usize, batches: DrawBatches, clip: Option<Clip>) {
-        for (piece, ((plane, _, material), mut batch)) in batches.into_iter().enumerate() {
+    pub(super) fn piece(&mut self, key: DrawKey) -> &mut Batch {
+        match self.pieces.iter().position(|(id, _)| *id == key) {
+            Some(i) => &mut self.pieces[i].1,
+            None => &mut self.pieces.push_mut((key, default())).1,
+        }
+    }
+    fn append(&mut self, command: usize, output: &mut DrawBatches, clip: Option<Clip>) {
+        self.pieces.sort_unstable_by_key(|&(key, _)| key);
+        let mut piece = 0;
+        self.pieces.retain_mut(|((plane, _, material), batch)| {
+            if batch.is_empty() {
+                return false;
+            }
             if let Some(clip) = clip {
                 for cell in batch.iter_mut() {
                     clip.apply(cell);
                 }
             }
-            if let Some(key) = self.previous
-                && key.2 == material
+            let key = (*plane, role(command, piece), *material);
+            piece += 1;
+            if let Some(last) = self.previous
+                && last.2 == *material
             {
-                self.output.get_mut(&key).unwrap().append(&mut batch);
+                output.get_mut(&last).unwrap().append(batch);
+                true
             } else {
-                let key = (plane, role(command, piece), material);
-                self.output.insert(key, batch);
                 self.previous = Some(key);
+                output.insert(key, std::mem::take(batch));
+                false
             }
-        }
+        });
     }
 }
 
@@ -235,15 +251,9 @@ impl<'a> Drawing<'a> {
     }
 
     pub(super) fn script_commands(&mut self, commands: &[Draw]) -> Result<()> {
-        anyhow::ensure!(
-            commands.len() <= MAX_COMMANDS,
-            "too many menu draw commands"
-        );
+        (commands.len() <= MAX_COMMANDS).require("too many menu draw commands")?;
         let mut clips = Vec::new();
-        let mut runs = Runs {
-            output: std::mem::take(&mut self.batches),
-            previous: None,
-        };
+        let mut runs = Runs::default();
         for (index, draw) in commands.iter().enumerate() {
             match draw {
                 Draw::Clip(rect) => {
@@ -256,16 +266,16 @@ impl<'a> Drawing<'a> {
                     // Its viewport is composited separately at scene_depth.
                     runs.previous = None;
                 }
-                command => self.primitive(command)?,
+                command => {
+                    self.runs = Some(runs);
+                    let result = self.primitive(command);
+                    runs = self.runs.take().unwrap();
+                    result?;
+                    runs.append(index, &mut self.batches, clips.last().copied());
+                }
             }
-            runs.append(
-                index,
-                std::mem::take(&mut self.batches),
-                clips.last().copied(),
-            );
         }
-        anyhow::ensure!(clips.is_empty(), "unclosed menu clip");
-        self.batches = runs.output;
+        clips.is_empty().require("unclosed menu clip")?;
         Ok(())
     }
 }
@@ -306,16 +316,13 @@ mod tests {
 
     #[test]
     fn material_runs_never_reorder_interleaved_translucent_content() {
-        let mut runs = Runs {
-            output: DrawBatches::new(),
-            previous: None,
-        };
+        let mut runs = Runs::default();
+        let mut output = DrawBatches::new();
         for (index, material) in [FONT, FONT, ATLAS, FONT].into_iter().enumerate() {
-            let draw = DrawBatches::from([((OVERLAY, DrawRole::Text, material), quad())]);
-            runs.append(index, draw, None);
+            *runs.piece((OVERLAY, DrawRole::Text, material)) = quad();
+            runs.append(index, &mut output, None);
         }
-        let order: Vec<_> = runs
-            .output
+        let order: Vec<_> = output
             .iter()
             .map(|(&(plane, layer, material), batch)| (plane, layer, material, batch.len()))
             .collect();

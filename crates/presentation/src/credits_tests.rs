@@ -7,12 +7,11 @@ use resonance_game::clock::{UPDATE_RATE_DENOMINATOR, UPDATE_RATE_NUMERATOR};
 #[test]
 #[ignore = "requires RESONANCE_TEST_ASSETS; runs credits audio without a device"]
 fn credits_finish_the_music_and_hold_before_resuming_and_cancel_cleanly() -> Result<()> {
-    let root = crate::test_support::installed_assets()?;
-    let mut session = Session::load(&root)?;
-    let resources = Arc::new(session.events.resources().clone());
+    let mut session = Session::installed()?;
+    let resources = session.events.resources().clone();
     let library = resources.namespace().map_err(anyhow::Error::msg)?;
-    let (files, _) = crate::test_support::capture(library, |snapshot, _| {
-        resonance_content::credits::document::capture(snapshot, &|| false)
+    let (files, _) = crate::test_support::capture(library, |snapshot| {
+        resonance_content::credits::document::capture(snapshot)
     })?;
     let dialogue: DialogueArt = files.json("ui/dialogue.jsonc")?;
     let font: BitmapFont = files.json(&dialogue.font)?;
@@ -47,10 +46,7 @@ fn credits_finish_the_music_and_hold_before_resuming_and_cancel_cleanly() -> Res
     let program = Arc::new(symphonia_script::Program::decode(&call)?);
     let mut world = World::new();
     world.init_resource::<crate::loading::Resident>();
-    world.init_resource::<Assets<crate::field_audio::FieldSource>>();
-    world.init_resource::<Assets<Audio>>();
     world.init_resource::<Assets<Image>>();
-    world.init_resource::<Assets<Surface>>();
     // Exercise cancellation first, then reuse the session and decoded music.
     for cancel in [true, false] {
         let mut state = GameWorld::default();
@@ -107,9 +103,11 @@ fn credits_finish_the_music_and_hold_before_resuming_and_cancel_cleanly() -> Res
             assert!(audible);
             assert_eq!(world.resource::<Playback>().tail, Some(0));
             if let Some(video) = &world.resource::<Playback>().background {
-                let image = world.asset(&video.texture);
+                let image = world.asset(&video.material.source);
                 assert!(image.data.as_ref().unwrap().iter().any(|&v| v != 0));
             }
+            let end_time = world.resource::<Session>().play_time.total()
+                + u64::from(manifest.roll.final_hold_ticks);
             for _ in 1..manifest.roll.final_hold_ticks {
                 advance(&mut world);
                 assert!(operation.is_pending());
@@ -118,7 +116,9 @@ fn credits_finish_the_music_and_hold_before_resuming_and_cancel_cleanly() -> Res
             advance(&mut world);
             let mut current = world.resource_mut::<Session>();
             assert!(current.events.world.screen_request.is_none());
-            current.events.step()?;
+            current.field_mut().step(default())?;
+            assert_eq!(current.play_time.total(), end_time);
+            assert_eq!(current.events.world.played_ticks, end_time);
             assert_eq!(current.events.active_instances(), 0);
             Outcome::Completed(Some(0))
         };

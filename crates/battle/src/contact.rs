@@ -1,19 +1,20 @@
+use crate::RecoveryKind::Hp;
+use crate::prelude::*;
 use crate::{
-    ActionId, ActorId, ActorSet, Affinity, Battle, ContactSource, Cue, GuardResult, HitProtection,
-    HitResult, HitRule, HitShape, MeleeDefinition, Side, damage,
-    damage::{ContactMode, HitContext},
+    ActorSet, Affinity, ContactSource, GuardResult, HitProtection, HitResult, HitRule, HitShape,
+    MeleeDefinition,
+    damage::{self, ContactMode, HitContext},
     geometry,
     projectile::Projectile as LiveProjectile,
     reaction::ContactReaction,
+    state::ActionPass,
 };
 use crate::{
-    Activity, MeleeAnchor,
+    MeleeAnchor,
     action::finite,
     conditions::Condition::{Invulnerable, Petrified},
 };
-use crate::{Actor, RecoveryKind::Hp};
 use ContactSource::*;
-use anyhow::{Context, Result, ensure};
 use resonance_content::animation::{Matrix, transform_point};
 
 #[cfg(test)]
@@ -69,18 +70,19 @@ impl Origin {
     }
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct Contacts(pub Vec<Contact>);
-
-impl Contacts {
+impl ActionPass {
     pub(crate) fn pending_melee(&self, action: ActionId, victim: ActorId) -> bool {
-        self.0.iter().any(|contact| {
+        self.contacts.iter().any(|contact| {
             matches!(contact.source, Melee { action: id, .. } if id == action)
                 && !contact.struck.contains(victim)
         })
     }
 
-    pub fn weapon(&mut self, owner: ActorId, flight: &crate::weapon_flight::Flight) -> Result<()> {
+    pub(crate) fn submit_weapon(
+        &mut self,
+        owner: ActorId,
+        flight: &crate::weapon_flight::Flight,
+    ) -> Result<()> {
         let definition = &flight.definition;
         self.push(Contact {
             source: Weapon {
@@ -98,7 +100,7 @@ impl Contacts {
         })
     }
 
-    pub fn submit(&mut self, projectile: &LiveProjectile) -> Result<()> {
+    pub(crate) fn submit_projectile(&mut self, projectile: &LiveProjectile) -> Result<()> {
         let Some(definition) = &projectile.definition.contact else {
             return Ok(());
         };
@@ -127,10 +129,10 @@ impl Contacts {
         action: ActionId,
         definition: &MeleeDefinition,
     ) -> Result<()> {
-        self.melee_at(actor, action, definition, ActorSet::default(), None)
+        self.submit_melee(actor, action, definition, ActorSet::default(), None)
     }
 
-    pub(crate) fn melee_at(
+    pub(crate) fn submit_melee(
         &mut self,
         actor: ActorId,
         action: ActionId,
@@ -166,59 +168,48 @@ impl Contacts {
     }
 
     fn push(&mut self, contact: Contact) -> Result<()> {
-        ensure!(
-            !contact.rule.capture || contact.origin.anchor().is_some(),
-            "capture requires a melee body attachment"
-        );
+        (!contact.rule.capture || contact.origin.anchor().is_some())
+            .require("capture requires a melee body attachment")?;
         if let Origin::World(point) | Origin::Melee(point) | Origin::FrozenBone(point, _) =
             contact.origin
         {
-            ensure!(finite(point), "contact position overflow");
+            finite(point).require("contact position overflow")?;
         }
-        self.0.push(contact);
+        self.contacts.push(contact);
         Ok(())
     }
 
-    pub fn resolve(
-        &mut self,
-        battle: &mut Battle,
-        cues: &mut Vec<Cue>,
-        placements: &[Option<Matrix>],
-    ) -> Result<()> {
+    pub(crate) fn resolve_contacts(&mut self, battle: &mut Battle) -> Result<()> {
         // Equipment requests take effect after submission. Expand only fresh
         // markers, leaving already sampled hit-stop positions unchanged.
-        if let Some(models) = &battle.models {
-            for index in (0..self.0.len()).rev() {
-                let contact = &self.0[index];
-                if let Origin::Bone(anchor) = contact.origin
-                    && let Some(markers) = models.replacement_markers(contact.owner, anchor)
-                {
-                    let template = *contact;
-                    let mapped = markers.iter().map(|&anchor| Contact {
-                        origin: Origin::Bone(anchor),
-                        ..template
-                    });
-                    self.0.splice(index..=index, mapped);
-                }
+        for index in (0..self.contacts.len()).rev() {
+            let contact = &self.contacts[index];
+            if let Origin::Bone(anchor) = contact.origin
+                && let Some(markers) = battle.models.replacement_markers(contact.owner, anchor)
+            {
+                let template = *contact;
+                let mapped = markers.iter().map(|&anchor| Contact {
+                    origin: Origin::Bone(anchor),
+                    ..template
+                });
+                self.contacts.splice(index..=index, mapped);
             }
         }
         // A hand's grouped swing is admitted before this update's catch. Store
         // only eligible origins when the action holds this pose for a hit.
         if !battle.weapon_flights.is_empty() {
             let flights = &battle.weapon_flights;
-            self.0.retain(|c| {
+            self.contacts.retain(|c| {
                 let group = c.origin.anchor().and_then(|anchor| anchor.group);
                 group.is_none_or(|id| !flights.contains_key(&(c.owner, crate::WeaponSlot(id))))
             });
         }
-        for contact in &mut self.0 {
+        for contact in &mut self.contacts {
             if let Melee { actor, action } = contact.source
                 && !matches!(contact.origin, Origin::World(_) | Origin::FrozenBone(_, _))
             {
-                let position = contact.position_at(
-                    battle,
-                    placements.get(contact.owner.index()).copied().flatten(),
-                )?;
+                let position = contact
+                    .position_at(battle, battle.runtime[contact.owner].geometry.placement)?;
                 contact.origin = match contact.origin {
                     Origin::Bone(anchor) => Origin::FrozenBone(position, anchor),
                     _ => Origin::World(position),
@@ -231,10 +222,10 @@ impl Contacts {
                 }
             }
         }
-        self.resolve_clashes(battle, cues)?;
+        self.resolve_clashes(battle)?;
         // Each victim accepts one contact per update; skipped attacks remain eligible.
         let mut accepted = ActorSet::default();
-        for contact in self.0.drain(..) {
+        for contact in self.contacts.drain(..) {
             if !contact.armed(battle) {
                 continue;
             }
@@ -243,9 +234,9 @@ impl Contacts {
                 if accepted.contains(actor) {
                     continue;
                 }
-                let placement = placements.get(actor.index()).copied().flatten();
+                let placement = battle.runtime[actor].geometry.placement;
                 if let Some(point) = contact.hit_point(battle, actor, position, placement)? {
-                    contact.apply(battle, actor, position, point, cues)?;
+                    contact.apply(battle, actor, position, point)?;
                     accepted.insert(actor);
                     break;
                 }
@@ -257,8 +248,8 @@ impl Contacts {
     /// Clash-capable projectiles cancel opposing projectiles within their radii.
     /// A melee or thrown weapon remains armed.
     /// Resolve every clash before searching for actor hits, without side priority.
-    fn resolve_clashes(&self, battle: &mut Battle, cues: &mut Vec<Cue>) -> Result<()> {
-        for contact in &self.0 {
+    fn resolve_clashes(&self, battle: &mut Battle) -> Result<()> {
+        for contact in &self.contacts {
             let Projectile(id) = contact.source else {
                 continue;
             };
@@ -268,7 +259,7 @@ impl Contacts {
             }
             let origin = contact.position_at(battle, None)?;
             let side = battle.actors[contact.owner].side;
-            for other in &self.0 {
+            for other in &self.contacts {
                 if battle.actors[other.owner].side == side || !other.armed(battle) {
                     continue;
                 }
@@ -285,12 +276,12 @@ impl Contacts {
                 if let Projectile(other) = other.source {
                     battle.projectiles.get_mut(&other).unwrap().clash();
                 }
-                cues.push(Cue::ProjectileClashed {
+                battle.cues.push(Cue::ProjectileClashed {
                     projectile: id,
                     other: other.source,
                     position,
                 });
-                cues.extend(effect.map(|effect| {
+                battle.cues.extend(effect.map(|effect| {
                     Cue::Effect(effect.at(contact.owner, contact.owner, position, 0.))
                 }));
                 break;
@@ -316,13 +307,13 @@ impl Contact {
                     owner.effect_origin()
                 }
             }
-            Origin::Bone(anchor) => battle
-                .models
-                .as_ref()
-                .context("missing melee playback")?
-                .anchor_at(self.owner, anchor, body_placement)?,
+            Origin::Bone(anchor) => battle.models.require("missing melee playback")?.anchor_at(
+                self.owner,
+                anchor,
+                body_placement,
+            )?,
         };
-        ensure!(finite(point), "contact position overflow");
+        finite(point).require("contact position overflow")?;
         Ok(point)
     }
 
@@ -379,7 +370,6 @@ impl Contact {
         actor: ActorId,
         position: [f32; 3],
         impact_position: [f32; 3],
-        cues: &mut Vec<Cue>,
     ) -> Result<()> {
         let source = self.source;
         let attacker = self.owner;
@@ -463,8 +453,8 @@ impl Contact {
             combat,
             party_attack,
         };
-        let result = impact.damage(battle, cues)?;
-        impact.react(battle, result, direction, suppressed, cues)?;
+        let result = impact.damage(battle)?;
+        impact.react(battle, result, direction, suppressed)?;
 
         let target = &mut battle.actors[actor];
         let damage = result.is_unblocked_damage();
@@ -474,16 +464,16 @@ impl Contact {
             .or(rule.effect.filter(|_| rule.effect_on_guard || damage));
         if let Some(effect) = effect {
             let request = effect.at(attacker, actor, impact_position, target.heading);
-            cues.push(Cue::DeferredEffect(request));
+            battle.cues.push(Cue::DeferredEffect(request));
         }
         let repeated = target.reaction.contact_feedback(result.guard);
         // A rescued victim receives the hit before the rescue feedback it triggered.
-        let hit_index = cues.len();
+        let hit_index = battle.cues.len();
         let defeated = battle.actors[actor].hp == 0
             && (!unison_defeat_pending || result.is_damage())
             && (unison_defeat_pending
                 || (!battle.restore_event_boss_hp(actor)
-                    && !battle.try_lethal_rescue(actor, rescue_conditions, cues)?))
+                    && !battle.try_lethal_rescue(actor, rescue_conditions)?))
             && !battle.defer_unison_defeat(actor, rule.finisher_grade);
         let (attacker_voice, defender_voice) =
             battle.contact_voices(attacker, actor, result, rule.arte, was_casting, defeated);
@@ -504,11 +494,11 @@ impl Contact {
             repeated,
             result,
         };
-        cues.insert(hit_index, hit);
+        battle.cues.insert(hit_index, hit);
         if defeated {
             // Only a confirmed defeat earns kill credit and recovery.
-            battle.record_technical_smash(actor, rule.arte, rule.finisher_grade, cues);
-            battle.enter_contact_death(actor, cues);
+            battle.record_technical_smash(actor, rule.arte, rule.finisher_grade);
+            battle.enter_contact_death(actor);
             if rule.finisher_grade && side == Side::Enemy {
                 battle.ledger.finisher();
             }
@@ -518,11 +508,13 @@ impl Contact {
                 if available[Side::Enemy as usize] >= 3
                     && battle.runtime[attacker].contact_voices.enemy_defeated()
                 {
-                    cues.push(Cue::EnemyDefeatedReaction { actor: attacker });
+                    battle
+                        .cues
+                        .push(Cue::EnemyDefeatedReaction { actor: attacker });
                 }
             }
             if battle.actors[attacker].available() {
-                battle.recover_after_kill(attacker, cues);
+                battle.recover_after_kill(attacker);
             }
             battle.retarget_after_defeat(actor)?;
         }
@@ -544,7 +536,7 @@ impl Impact<'_> {
             .expect("opposing contact actors")
     }
 
-    fn damage(self, battle: &mut Battle, cues: &mut Vec<Cue>) -> Result<HitResult> {
+    fn damage(self, battle: &mut Battle) -> Result<HitResult> {
         let actor = self.actor;
         let rule = self.attack.rule;
         let attacker = self.attack.owner;
@@ -602,7 +594,9 @@ impl Impact<'_> {
             )
             .context("contact power adjustment exceeds the actor power range")?;
         }
-        cues.extend(condition_label.map(|kind| target.condition_label(actor, kind)));
+        battle
+            .cues
+            .extend(condition_label.map(|kind| target.condition_label(actor, kind)));
         let nullified = result.nullified();
         let party_attack = self.party_attack;
         if self.combat {
@@ -618,10 +612,10 @@ impl Impact<'_> {
             if target.side == Side::Enemy && result.protection != HitProtection::Avoided {
                 if result.affinity == Affinity::Weak {
                     target.weakness_known = true;
-                    ledger.discovered_weaknesses.insert(actor);
+                    ledger.achievements[actor].discovered_weakness = true;
                 } else if nullified || result.affinity == Affinity::Resistant {
                     target.resistance_known = true;
-                    ledger.discovered_resistances.insert(actor);
+                    ledger.achievements[actor].discovered_resistance = true;
                 }
             }
             if result.guard == GuardResult::Broken {
@@ -642,18 +636,19 @@ impl Impact<'_> {
         result: HitResult,
         direction: [f32; 3],
         suppressed: bool,
-        cues: &mut Vec<Cue>,
     ) -> Result<()> {
         let rule = self.attack.rule;
         let attacker = self.attack.owner;
         let actor = self.actor;
         let party_attack = self.party_attack;
         let petrifying = battle.actors[actor].conditions.base().contains(Petrified);
-        battle.contact_retaliation(attacker, actor, result, cues)?;
+        battle.contact_retaliation(attacker, actor, result)?;
         let captured = battle.is_captured(actor);
         let [owner, target] = self.participants(&mut battle.actors);
         if rule.hp_drain && result.effective() {
-            cues.push(owner.recover_flat(attacker, Hp, result.amount, true));
+            battle
+                .cues
+                .push(owner.recover_flat(attacker, Hp, result.amount, true));
         }
         if !rule.arte && result.is_unblocked_damage() && !result.reaction_suppressed {
             owner.tp = owner.tp.saturating_add(1).min(owner.equipment.max_tp);
@@ -693,7 +688,7 @@ impl Impact<'_> {
         }
         if combo_hits != previous_combo {
             if self.combat && combo_hits > 1 {
-                cues.push(Cue::Combo {
+                battle.cues.push(Cue::Combo {
                     actor,
                     hits: combo_hits,
                     damage: target.reaction.combo_damage,
@@ -708,15 +703,7 @@ impl Impact<'_> {
         let current_contact = sequence.is_some();
         if let Some(sequence) = sequence {
             sequence.contact_made = true;
-            if combo_hits > previous_combo
-                && sequence.target == actor
-                && let Some(scene) = battle
-                    .action_scenes
-                    .iter_mut()
-                    .find(|s| s.action == self.action)
-            {
-                scene.hit_target = true;
-            }
+            sequence.hit_target |= combo_hits > previous_combo && sequence.target == actor;
         }
         if current_contact || !battle.prepared.actor_setup[attacker].battle_form {
             battle.confirm_actor_contact(attacker);
@@ -729,16 +716,16 @@ impl Impact<'_> {
                 || (result.is_unblocked_damage() && !result.suppresses_reaction()),
         );
         if petrifying {
-            battle.enter_petrified(actor, cues);
+            battle.enter_petrified(actor);
             battle.retarget_after_defeat(actor)?;
         } else if let Some(reaction) = reaction {
             match reaction {
-                ContactReaction::Guard => battle.interrupt_actor(actor, cues),
+                ContactReaction::Guard => battle.interrupt_actor(actor),
                 ContactReaction::Hurt {
                     remaining,
                     alternate,
                 } => {
-                    battle.hurt_with_pose(actor, remaining, alternate, cues);
+                    battle.hurt_with_pose(actor, remaining, alternate);
                     if rule.capture
                         && result.guard == GuardResult::None
                         && let Some(anchor) = self.attack.origin.anchor()
@@ -751,16 +738,16 @@ impl Impact<'_> {
         // An authored forced reaction also overrides protection from newly applied stone.
         let forced_reaction = rule.force_reaction && result.reaction_forced;
         if result.unprotected() && (!petrifying || forced_reaction) {
-            cues.push(Cue::ClearWeaponTrails { actor });
+            battle.cues.push(Cue::ClearWeaponTrails { actor });
         }
         // Unblocked party damage gains Unison, including armored and lethal hits.
         if result.is_unblocked_damage() && party_attack {
-            battle.add_unison_gauge(16, cues);
+            battle.add_unison_gauge(16);
         }
         battle.pause_overlimit_contact(actor, rule.overlimit_pause);
         // A petrified actor retains its pose.
         if !petrifying {
-            self.apply_status(battle, result, cues)?;
+            self.apply_status(battle, result)?;
         }
         Ok(())
     }
@@ -812,23 +799,18 @@ impl Impact<'_> {
             .with_context(|| format!("{draw} input requested by a detached weapon contact"))
     }
 
-    fn apply_status(
-        self,
-        battle: &mut Battle,
-        result: HitResult,
-        cues: &mut Vec<Cue>,
-    ) -> Result<()> {
+    fn apply_status(self, battle: &mut Battle, result: HitResult) -> Result<()> {
         let actor = self.actor;
         if battle.is_captured(actor) {
             return Ok(());
         }
         let target = &mut battle.actors[actor];
         if target.conditions.sleeping() {
-            battle.enter_sleep(actor, cues);
+            battle.enter_sleep(actor);
         } else if !result.reaction_suppressed && crate::knockdown::threshold_reached(target) {
             if target.reaction.profile.can_knock_down {
                 target.reaction.stagger.received = 0;
-                battle.enter_knockdown(actor, cues);
+                battle.enter_knockdown(actor);
             }
         } else {
             let stunned = crate::stun::roll(
@@ -848,7 +830,7 @@ impl Impact<'_> {
                 },
             )?;
             if stunned {
-                battle.enter_stun(actor, cues);
+                battle.enter_stun(actor);
             }
         }
         Ok(())

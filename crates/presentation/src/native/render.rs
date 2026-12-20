@@ -52,6 +52,7 @@ const STREAM_STRIDE: u64 = 64;
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PipelineKey {
     mesh: Option<MeshKey>,
+    fog: bool,
     target: TargetKey,
     material: Prepare,
 }
@@ -63,8 +64,6 @@ struct MeshKey {
     strip_index_format: Option<IndexFormat>,
     // Only surface draws specialize the shader with these inputs.
     skinned: bool,
-    streamed: bool,
-    fog: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -86,21 +85,14 @@ impl TargetKey {
     fn image(self, material: Prepare) -> PipelineKey {
         PipelineKey {
             mesh: None,
+            fog: false,
             target: self,
             material,
         }
     }
 }
 
-#[derive(Resource)]
-struct Shaders {
-    surface_vertex: Handle<Shader>,
-    surface_fragment: Handle<Shader>,
-    ui: Handle<Shader>,
-    flat: Handle<Shader>,
-    scene_sample: Handle<Shader>,
-    refraction: Handle<Shader>,
-}
+use crate::FrameShaders;
 
 const REFRACTION_BYTES: u64 = size_of::<crate::field_refraction::Settings>() as u64;
 const PULSE_BYTES: u64 = size_of::<crate::field_refraction::Pulse>() as u64;
@@ -437,20 +429,10 @@ struct Resolved {
 use std::ops::Range;
 
 pub(super) fn install(app: &mut App) {
-    let server = app.world().resource::<AssetServer>();
-    let shaders = Shaders {
-        surface_vertex: server.load("embedded://resonance_presentation/native_surface_vertex.wesl"),
-        surface_fragment: server.load("embedded://resonance_presentation/title_surface.wesl"),
-        ui: server.load("embedded://resonance_presentation/field_ui.wesl"),
-        flat: server.load("embedded://resonance_presentation/native_flat.wesl"),
-        scene_sample: server.load("embedded://resonance_presentation/native_scene_sample.wesl"),
-        refraction: server.load("embedded://resonance_presentation/field_refraction.wesl"),
-    };
     let Some(render) = app.get_sub_app_mut(RenderApp) else {
         return;
     };
     render
-        .insert_resource(shaders)
         .init_resource::<FrameState>()
         .init_resource::<Drawn>()
         .add_systems(RenderStartup, prepare_samples)
@@ -480,7 +462,7 @@ impl SamplePipelines {
 fn prepare_samples(
     mut commands: Commands,
     device: Res<RenderDevice>,
-    shaders: Res<Shaders>,
+    shaders: Res<FrameShaders>,
     cache: Res<PipelineCache>,
 ) {
     use BufferUsages as Usage;
@@ -758,7 +740,7 @@ fn flat_layout(
 ) -> Option<VertexBufferLayout> {
     let Some(mesh) = mesh else {
         names.push("VERTEX_COLORS");
-        return Some(streamed_layout(None));
+        return Some(streamed_layout());
     };
     let mut attributes = vec![
         Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
@@ -788,20 +770,18 @@ const CHANNELS: [(bevy::mesh::MeshVertexAttribute, u64, u32, &str); 4] = [
     (Mesh::ATTRIBUTE_COLOR, 48, 5, "VERTEX_COLORS"),
 ];
 
-fn streamed_layout(layout: Option<&MeshVertexBufferLayoutRef>) -> VertexBufferLayout {
+fn streamed_layout() -> VertexBufferLayout {
     let mut attributes = vec![VertexAttribute {
         format: VertexFormat::Float32x3,
         offset: 0,
         shader_location: 0,
     }];
     for (attribute, offset, shader_location, _) in CHANNELS {
-        if layout.is_none_or(|layout| layout.0.contains(attribute)) {
-            attributes.push(VertexAttribute {
-                format: attribute.format,
-                offset,
-                shader_location,
-            });
-        }
+        attributes.push(VertexAttribute {
+            format: attribute.format,
+            offset,
+            shader_location,
+        });
     }
     VertexBufferLayout {
         array_stride: STREAM_STRIDE,
@@ -825,18 +805,11 @@ impl MeshKey {
             attributes.push(Mesh::ATTRIBUTE_JOINT_WEIGHT.at_shader_location(7));
             names.push("SKINNED");
         }
-        if !self.streamed && layout.contains(SURFACE_CHANNELS) {
+        if layout.contains(SURFACE_CHANNELS) {
             attributes.push(SURFACE_CHANNELS.at_shader_location(8));
             names.push("SURFACE_LAYOUT");
         }
-        if self.fog {
-            names.push("DISTANCE_FOG");
-        }
-        if self.streamed {
-            Some(streamed_layout(Some(&self.layout)))
-        } else {
-            layout.get_layout(&attributes).ok()
-        }
+        layout.get_layout(&attributes).ok()
     }
 }
 
@@ -844,7 +817,7 @@ impl Renderer {
     fn pipeline(
         &mut self,
         key: PipelineKey,
-        shaders: &Shaders,
+        shaders: &FrameShaders,
         cache: &PipelineCache,
     ) -> Option<CachedRenderPipelineId> {
         if let Some(id) = self.pipelines.get(&key) {
@@ -890,8 +863,8 @@ impl Renderer {
                 if ripple {
                     entries = ["quad_vertex", "quad_fragment"];
                 } else {
-                    vertex = Some(&shaders.flat);
-                    entries[0] = "fullscreen";
+                    vertex = Some(&shaders.fullscreen);
+                    entries[0] = "fullscreen_vertex_shader";
                 }
                 ("refraction", ripple.then_some(BlendState::ALPHA_BLENDING))
             }
@@ -910,7 +883,15 @@ impl Renderer {
             Prepare::Surface(material) => {
                 let state = material.native_state();
                 names = state.defs;
-                buffers.push(key.mesh.as_ref()?.surface_layout(&mut names)?);
+                if key.fog {
+                    names.push("DISTANCE_FOG");
+                }
+                buffers.push(if let Some(mesh) = &key.mesh {
+                    mesh.surface_layout(&mut names)?
+                } else {
+                    names.extend(CHANNELS.map(|(_, _, _, name)| name));
+                    streamed_layout()
+                });
                 if self.immediate_slot {
                     names.push("NATIVE_IMMEDIATE_SLOT");
                     immediate_size = IMMEDIATE_BYTES;
@@ -931,7 +912,8 @@ impl Renderer {
                 ("ui", Some(state.blend))
             }
             Prepare::Blit | Prepare::Panel => {
-                entries = ["fullscreen", "blit"];
+                vertex = Some(&shaders.fullscreen);
+                entries = ["fullscreen_vertex_shader", "blit"];
                 depth_test = depth.then_some(overlay);
                 if key.material == Prepare::Panel {
                     ("panel", alpha)
@@ -940,7 +922,7 @@ impl Renderer {
                 }
             }
             flat => {
-                buffers.push(flat_layout(Some(key.mesh.as_ref()?), false, &mut names)?);
+                buffers.push(flat_layout(key.mesh.as_ref(), false, &mut names)?);
                 depth_test = match flat {
                     Prepare::Glow | Prepare::Water => {
                         Some((flat == Prepare::Water, CompareFunction::Greater))
@@ -1102,7 +1084,7 @@ impl Renderer {
 
 #[derive(bevy::ecs::system::SystemParam)]
 struct Resources<'w, 's> {
-    shaders: Res<'w, Shaders>,
+    shaders: Res<'w, FrameShaders>,
     samples: Res<'w, SamplePipelines>,
     device: Res<'w, RenderDevice>,
     queue: Res<'w, RenderQueue>,
@@ -1330,9 +1312,12 @@ fn prepare_draws(
         }
     }
 
+    // A model or canvas is a single admission unit even when several textures or
+    // pipelines contribute to it. Drop partial observations until all groups bind.
     for &index in &frame.order {
         let draw = &frame.draws[index];
         let (Some(item), Some(_)) = (&resolved[index], &groups[draw.material as usize]) else {
+            frame.incomplete.insert(draw.entity);
             continue;
         };
         if matches!(
@@ -1342,6 +1327,11 @@ fn prepare_draws(
             drawn.pending += 1;
         }
         drawn.draws.push((draw.entity.into(), item.pipeline));
+    }
+    if !frame.incomplete.is_empty() {
+        drawn
+            .draws
+            .retain(|(entity, _)| !frame.incomplete.contains(&entity.id()));
     }
 }
 
@@ -1868,42 +1858,48 @@ impl Recording<'_> {
         }
     }
 }
-/// The pipeline a draw of `material` with this mesh uses in a pass.
 /// Material and geometry needed to select the same pipeline during scene
-/// preparation and live drawing. UI uses a fixed layout without a mesh asset.
+/// preparation and live drawing. Dynamic geometry needs no mesh asset.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct DrawRecipe {
     pub mesh: Option<AssetId<Mesh>>,
     material: Prepare,
-    streamed: bool,
     fog: bool,
+    skinned: bool,
 }
 impl DrawRecipe {
     pub fn new(
         mesh: impl Into<Option<AssetId<Mesh>>>,
         material: impl Into<Prepare>,
-        streamed: bool,
         fog: bool,
     ) -> Self {
         Self {
             mesh: mesh.into(),
             material: material.into(),
-            streamed,
             fog,
+            // A standalone request follows the vertex attributes. A model
+            // also knows whether this primitive actually binds a skin.
+            skinned: true,
+        }
+    }
+
+    pub fn model(draw: &crate::model_asset::Draw, material: Prepare, fog: bool) -> Self {
+        Self {
+            skinned: draw.skin.is_some(),
+            ..Self::new(draw.mesh.id(), material, fog)
         }
     }
 
     fn key(
         self,
         meshes: &RenderAssets<RenderMesh>,
-        skinned: bool,
         target: TargetKey,
     ) -> Option<(PipelineKey, Option<&RenderMesh>)> {
         let Self {
             mesh,
             material,
-            streamed,
             fog,
+            skinned,
         } = self;
         let mesh = match mesh {
             Some(id) => Some(meshes.get(id)?),
@@ -1912,27 +1908,21 @@ impl DrawRecipe {
         let surface = matches!(material, Prepare::Surface(_));
         let sampled = matches!(material, Prepare::SceneSample { .. });
         let key = PipelineKey {
-            mesh: if matches!(material, Prepare::Ui(_)) || (sampled && streamed) {
-                None
-            } else {
-                mesh.map(|mesh| MeshKey {
-                    layout: mesh.layout.clone(),
-                    topology: mesh.primitive_topology(),
-                    skinned: surface
-                        && skinned
-                        && !streamed
-                        && mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
-                        && mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT),
-                    streamed: surface && streamed,
-                    fog: surface && fog,
-                    strip_index_format: match mesh.primitive_topology() {
-                        PrimitiveTopology::LineStrip | PrimitiveTopology::TriangleStrip => {
-                            mesh.index_format()
-                        }
-                        _ => None,
-                    },
-                })
-            },
+            fog: surface && fog,
+            mesh: mesh.map(|mesh| MeshKey {
+                layout: mesh.layout.clone(),
+                topology: mesh.primitive_topology(),
+                skinned: surface
+                    && skinned
+                    && mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
+                    && mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT),
+                strip_index_format: match mesh.primitive_topology() {
+                    PrimitiveTopology::LineStrip | PrimitiveTopology::TriangleStrip => {
+                        mesh.index_format()
+                    }
+                    _ => None,
+                },
+            }),
             target: TargetKey {
                 samples: if sampled {
                     if target.samples > 1 { 2 } else { 1 }
@@ -1948,39 +1938,70 @@ impl DrawRecipe {
     }
 }
 
-/// Build, ahead of time, the pipeline a preparation's draw will use in the
-/// scene pass; `None` until its mesh is uploaded.
-/// Skinned layouts are prepared skinned, as their draws are; without an
-/// explicit sample count the current scene pass's is used.
+/// Resolve pending recipes after upload. Many meshes have the same vertex
+/// layout: specialize a field's possible actor/particle passes once per layout,
+/// while every requested mesh still participates in upload readiness.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct Preparer<'w> {
     renderer: ResMut<'w, Renderer>,
     frame: Res<'w, FrameState>,
-    shaders: Res<'w, Shaders>,
+    shaders: Res<'w, FrameShaders>,
 }
 
 impl Preparer<'_> {
     pub(crate) fn prepare(
         &mut self,
-        request: &crate::gpu_prepare::Request,
+        report: &mut crate::gpu_prepare::Report,
         observer: &crate::gpu_prepare::Observer,
-    ) -> Option<CachedRenderPipelineId> {
-        let (recipe, samples) = *request;
-        let samples = samples.unwrap_or_else(|| {
-            self.frame
-                .frame
-                .passes
-                .iter()
-                .find(|pass| pass.destination == Destination::Scene)
-                .map_or(1, |pass| pass.samples)
+    ) {
+        use crate::gpu_prepare::Request;
+        let scene_samples = self
+            .frame
+            .frame
+            .passes
+            .iter()
+            .find(|pass| pass.destination == Destination::Scene)
+            .map_or(1, |pass| pass.samples);
+        let mut layouts = HashMap::<PipelineKey, bool>::default();
+        report.requests.retain(|&request| {
+            let (recipe, samples) = match request {
+                Request::Exact(recipe, samples) => (recipe, samples.unwrap_or(scene_samples)),
+                Request::FieldModel(recipe, samples) => (recipe, samples),
+            };
+            let target = TargetKey {
+                samples,
+                format: crate::renderer::SCENE_COLOR_FORMAT,
+                depth: true,
+            };
+            let Some((key, _)) = recipe.key(&observer.meshes, target) else {
+                return true;
+            };
+            let mut queue = |key| match self.renderer.pipeline(key, &self.shaders, &observer.cache)
+            {
+                Some(id) => {
+                    report.pipelines.insert(id);
+                    false
+                }
+                None => true,
+            };
+            if let Request::FieldModel(..) = request {
+                let Prepare::Surface(base) = key.material else {
+                    unreachable!("field model surface")
+                };
+                *layouts.entry(key).or_insert_with_key(|layout| {
+                    let mut pending = false;
+                    base.field_variants(|surface| {
+                        pending |= queue(PipelineKey {
+                            material: Prepare::Surface(surface),
+                            ..layout.clone()
+                        });
+                    });
+                    pending
+                })
+            } else {
+                queue(key)
+            }
         });
-        let target = TargetKey {
-            samples,
-            format: crate::renderer::SCENE_COLOR_FORMAT,
-            depth: true,
-        };
-        let (key, _) = recipe.key(&observer.meshes, true, target)?;
-        self.renderer.pipeline(key, &self.shaders, &observer.cache)
     }
 }
 
@@ -1999,11 +2020,16 @@ fn resolve(
         cache,
         ..
     } = resources;
-    let recipe = DrawRecipe::new(draw.mesh, material.key, draw.geometry.is_some(), fog);
-    let (key, mesh) = recipe.key(meshes, draw.skinned, target)?;
+    let recipe = DrawRecipe {
+        mesh: draw.mesh,
+        material: material.key,
+        fog,
+        skinned: draw.skinned,
+    };
+    let (key, mesh) = recipe.key(meshes, target)?;
     let pipeline = renderer.pipeline(key, shaders, cache)?;
     if let Some(range) = &draw.geometry {
-        let stream = if draw.mesh.is_none() {
+        let stream = if matches!(material.key, Prepare::Ui(_)) {
             &renderer.buffers.ui_vertices
         } else {
             &renderer.buffers.vertices

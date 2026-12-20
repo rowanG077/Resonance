@@ -1,15 +1,20 @@
 use super::common;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
+use resonance_content::Required;
+use resonance_content::field::document::EntryTask;
+use resonance_content::library::Library;
+use resonance_events::authored::PreparedEvent;
 use resonance_events::{EventRuntime, GameWorld};
-use resonance_game::authored::{Entry, PreparedEvent, Resources};
+use resonance_game::authored::{Resources, prepare_program};
 use std::collections::BTreeMap;
-use symphonia_script::authored::AssetReference;
+use std::sync::Arc;
+use symphonia_script::authored::{AssetReference, Type};
 use symphonia_script::vm::NativeValue;
 
 use common::field_menu as label_source;
 
 #[derive(Default)]
-struct Available(Option<resonance_content::library::Library>);
+struct Available(Option<Library>);
 impl Resources for Available {
     fn asset(&mut self, kind: &str, path: &str) -> Result<AssetReference> {
         match &self.0 {
@@ -18,16 +23,26 @@ impl Resources for Available {
         }
     }
     fn message(&mut self, text: &str) -> Result<()> {
-        ensure!(text.is_ascii(), "font does not contain required glyphs");
-        Ok(())
+        text.is_ascii()
+            .require("font does not contain required glyphs")
     }
-    fn substitution(&mut self, ty: symphonia_script::authored::Type) -> Result<()> {
-        ensure!(
-            ty == symphonia_script::authored::Type::I32,
-            "label glyphs are unavailable"
-        );
+    fn substitution(&mut self, ty: Type) -> Result<()> {
+        (ty == Type::I32).require("label glyphs are unavailable")?;
         self.message("0123456789-")
     }
+}
+
+fn event(
+    binding: &EntryTask,
+    sources: &impl symphonia_script::compiler::SourceResolver,
+    resources: &mut Available,
+) -> Result<Arc<PreparedEvent>> {
+    let program = prepare_program(
+        resonance_content::script_module(&binding.task)?,
+        sources,
+        resources,
+    )?;
+    PreparedEvent::bind(binding, &program, |kind, path| resources.asset(kind, path))
 }
 
 fn prepare(
@@ -35,18 +50,15 @@ fn prepare(
     source: &str,
     task: &str,
     arguments: &[NativeValue],
-    available: &mut Available,
-) -> Result<PreparedEvent> {
+    bank: Option<Library>,
+) -> Result<Arc<PreparedEvent>> {
     let sources = BTreeMap::<String, String>::from([(module.into(), source.into())]);
-    PreparedEvent::prepare(
-        &sources,
-        Entry {
-            module,
-            task,
-            arguments,
-        },
-        available,
-    )
+    let entry = EntryTask {
+        task: format!("{module}::{task}"),
+        arguments: arguments.into(),
+        on: Default::default(),
+    };
+    event(&entry, &sources, &mut Available(bank))
 }
 
 fn runtime() -> EventRuntime {
@@ -73,12 +85,12 @@ fn prepare_edit_and_activate_use_immutable_programs_without_recooking() -> Resul
     let original = "script field; use game::story; use game::field; pub task run() { await field::wait_ticks(ticks(2)); story::set_flag(41, true); }";
     let mut sources = BTreeMap::from([("field::example".into(), original.into())]);
     let compile = |sources: &BTreeMap<String, String>| {
-        let entry = Entry {
-            module: "field::example",
-            task: "run",
-            arguments: &[],
+        let entry = EntryTask {
+            task: "field::example::run".into(),
+            arguments: vec![],
+            on: Default::default(),
         };
-        PreparedEvent::prepare(sources, entry, &mut Available::default())
+        event(&entry, sources, &mut Available::default())
     };
     let prepared = compile(&sources)?;
     let mut events = runtime();
@@ -102,8 +114,7 @@ fn prepare_edit_and_activate_use_immutable_programs_without_recooking() -> Resul
 
 #[test]
 fn field_entries_require_a_public_task_in_a_field_module() {
-    let check =
-        |source: &str, task| prepare("notice", source, task, &[], &mut Available::default());
+    let check = |source: &str, task| prepare("notice", source, task, &[], None);
     let field = "script field; pub task run() { await helper(); } task helper() {}";
     check(field, "run").unwrap();
     for (task, reason) in [("missing", "was not found"), ("helper", "public task")] {
@@ -129,30 +140,17 @@ fn external_entry_arguments_are_validated_before_activation() {
         ("f32", 1.0f32.to_bits() as i32, f32::NAN.to_bits() as i32),
     ] {
         let source = format!("script field; pub task run(value: {ty}) {{}}");
-        let check = |value| {
-            let argument = NativeValue::Scalar(value);
-            prepare(
-                "entry",
-                &source,
-                "run",
-                &[argument],
-                &mut Available::default(),
-            )
-        };
+        let check = |value| prepare("entry", &source, "run", &[NativeValue::Scalar(value)], None);
         check(valid).unwrap();
-        let error = check(invalid).err().unwrap();
-        assert!(
-            error
-                .to_string()
-                .contains("invalid arguments for event entry"),
-            "{ty}: {error}"
-        );
+        let error = check(invalid).err().unwrap().to_string();
+        let reason = "invalid arguments for event entry";
+        assert!(error.contains(reason), "{ty}: {error}");
     }
 }
 
 #[test]
 fn message_preparation_checks_literals_and_typed_label_banks() {
-    let check = |source: &str, bank| prepare("message", source, "run", &[], &mut Available(bank));
+    let check = |source: &str, bank| prepare("message", source, "run", &[], bank);
     let count = "script field; use game::field; message count(value:i32) = \"Count: {value}\"; pub task run() { await field::notice(count(-2)); }";
     let found = "script field; use game::field; use game::text; use game::items; asset Item: items::Item = \"items/test-001\"; message found(value:text::Item) = \"Found: {value}\"; pub task run() { await field::notice(found(text::item(Item))); }";
     let cafe = "script field; use game::field; message count(value:i32) = \"Café {value}\"; pub task run() { await field::notice(count(2)); }";
@@ -165,12 +163,8 @@ fn message_preparation_checks_literals_and_typed_label_banks() {
 
 #[test]
 fn field_bindings_reload_edits_and_define_restore_timing() -> Result<()> {
-    use resonance_content::{
-        field::document,
-        library::{Library, Snapshot},
-        preparation,
-    };
-    use resonance_game::{authored::FieldEvent, field::EntryKind};
+    use resonance_content::{field::document, library::Snapshot, preparation};
+    use resonance_game::field::EntryKind;
     use serde_json::json;
     use std::fs;
     let field = document::Key::new("fields/test").unwrap();
@@ -181,47 +175,48 @@ fn field_bindings_reload_edits_and_define_restore_timing() -> Result<()> {
         let mut definition: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join(field.entry_path()))?)?;
         label_source::write(root, &other_field.entry_path(), &definition)?;
-        definition["entry"] = json!({"module":"entry", "task":"run", "arguments":[0]});
+        definition["entry"] = json!({"task":"entry::run", "arguments":[0]});
         label_source::write(root, &field.entry_path(), &definition)?;
         fs::create_dir_all(root.join("scripts/std"))?;
         fs::write(root.join("scripts/entry.sym"), source)?;
         fs::write(root.join("scripts/std/flags.sym"), standard)?;
         Ok(())
     })?;
-    let prepare = |snapshot: &mut Snapshot, key: &document::Key| -> Result<Option<FieldEvent>> {
-        let definition = document::Definition::read(snapshot, key)?;
-        let Some(binding) = definition.entry else {
-            return Ok(None);
+    let prepare =
+        |snapshot: &mut Snapshot, key: &document::Key| -> Result<Option<Arc<PreparedEvent>>> {
+            let definition = document::Definition::read(snapshot, key)?;
+            let Some(binding) = definition.entry else {
+                return Ok(None);
+            };
+            let sources = preparation::scripts(snapshot)?;
+            event(&binding, &sources, &mut Available::default()).map(Some)
         };
-        let sources = preparation::scripts(snapshot, &|| false)?;
-        FieldEvent::prepare(&binding, &sources, &mut Available::default()).map(Some)
-    };
     assert!(prepare(&mut library.snapshot(), &other_field)?.is_none());
     let mut captured = library.snapshot();
     let mut arrival = || -> Result<EventRuntime> {
         let binding = prepare(&mut captured, &field)?.context("missing captured entry")?;
         assert!(binding.for_entry(EntryKind::Restore).is_none());
         let mut events = runtime();
-        binding
+        let task = binding
             .for_entry(EntryKind::Arrival)
-            .context("missing arrival")?
-            .start(&mut events)?;
+            .context("missing arrival")?;
+        task.start(&mut events)?;
         Ok(events)
     };
     let mut events = arrival()?;
-    let entry = root.path().join("scripts/entry.sym");
-    let flags = root.path().join("scripts/std/flags.sym");
-    let write = |definition: &serde_json::Value| {
-        label_source::write(root.path(), &field.entry_path(), definition)
-    };
+    let root = root.path();
+    let entry = root.join("scripts/entry.sym");
+    let flags = root.join("scripts/std/flags.sym");
+    let write =
+        |definition: &serde_json::Value| label_source::write(root, &field.entry_path(), definition);
     fs::write(&entry, source.replace("First", "Second"))?;
     let mut definition: serde_json::Value =
-        serde_json::from_slice(&fs::read(root.path().join(field.entry_path()))?)?;
+        serde_json::from_slice(&fs::read(root.join(field.entry_path()))?)?;
     definition["entry"]["on"] = json!("entry");
     write(&definition)?;
     step_original(&mut arrival()?)?;
 
-    let reopen = || prepare(&mut Library::open(root.path(), &[])?.snapshot(), &field);
+    let reopen = || prepare(&mut Library::open(root, &[])?.snapshot(), &field);
     let restored = || {
         reopen()?
             .context("missing reopened entry")?
@@ -235,8 +230,8 @@ fn field_bindings_reload_edits_and_define_restore_timing() -> Result<()> {
     assert!(events.world.event_flags.contains(&42));
 
     // Unselected files cannot shadow the canonical scripts/std namespace.
-    fs::create_dir(root.path().join("std"))?;
-    fs::write(root.path().join("std/flags.sym"), [0xff, 0xfe])?;
+    fs::create_dir(root.join("std"))?;
+    fs::write(root.join("std/flags.sym"), [0xff, 0xfe])?;
     let current = restored()?;
     let mut fresh = runtime();
     current.start(&mut fresh)?;
@@ -251,18 +246,20 @@ fn field_bindings_reload_edits_and_define_restore_timing() -> Result<()> {
     fs::write(&entry, source)?;
     for (property, value) in [
         ("on", json!("silently_ignore_errors")),
-        ("module", json!("::entry")),
-        ("task", json!("run::other")),
+        ("module", json!("entry")),
+        ("task", json!("::entry::run")),
+        ("task", json!("run")),
+        ("task", json!("entry::")),
     ] {
         let mut invalid = definition.clone();
         invalid["entry"][property] = value;
         write(&invalid)?;
-        assert!(Library::open(root.path(), &[]).is_err());
+        assert!(Library::open(root, &[]).is_err());
     }
     definition["entry"]["arguments"] =
         json!([{"family":"item", "key":"items/missing-entry-argument"}]);
     write(&definition)?;
-    let error = Library::open(root.path(), &[]).err().unwrap();
+    let error = Library::open(root, &[]).err().unwrap();
     assert!(format!("{error:#}").contains("missing-entry-argument"));
     definition["entry"]["arguments"] = json!([{"family":"item", "key":label_source::item(1)}]);
     write(&definition)?;

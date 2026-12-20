@@ -1,6 +1,6 @@
 //! Converted catalogue models shared by item viewers.
 use crate::ScenePart;
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 
 pub type Key = crate::resources::Key<ModelPreview>;
 impl crate::resources::Resource for ModelPreview {
@@ -19,7 +19,7 @@ pub struct ModelPreview {
     pub parts: Vec<PreviewPart>,
     /// Hide geometry on attachment anchors without hiding their children.
     pub hidden_geometry: Vec<String>,
-    pub behavior: Option<crate::model_behavior::ModelBehaviorBinding>,
+    pub behavior: Option<String>,
 }
 
 pub mod document;
@@ -58,10 +58,10 @@ impl PreviewPart {
         let selected = clips
             .next()
             .with_context(|| format!("preview animation slot {slot} is absent"))?;
-        ensure!(
-            clips.next().is_none(),
-            "duplicate preview animation slot {slot}"
-        );
+        clips
+            .next()
+            .is_none()
+            .require_with(|| format!("duplicate preview animation slot {slot}"))?;
         Ok(Some(selected))
     }
 }
@@ -69,24 +69,23 @@ impl PreviewPart {
 impl ModelPreview {
     /// Validate catalogue metadata without opening the model media.
     pub fn validate_definition(&self) -> Result<()> {
-        requirements!("invalid model preview" =>
-            self.scale.is_finite(), self.scale > 0., self.elevation.is_finite(),
-            !self.parts.is_empty()
-        );
+        (self.scale.is_finite()
+            && self.scale > 0.
+            && self.elevation.is_finite()
+            && !self.parts.is_empty())
+        .require("invalid model preview")?;
         for part in &self.parts {
             if let Some((_, clip)) = part.selected_clip()? {
-                requirements!("invalid preview animation" =>
-                    clip.duration_seconds.is_finite(), clip.duration_seconds >= 0.
-                );
+                (clip.duration_seconds.is_finite() && clip.duration_seconds >= 0.)
+                    .require("invalid preview animation")?;
             }
             part.scene.validate_definition(|_| true)?;
-            requirements!("invalid preview part" =>
-                (part.uv_offsets.is_empty() || part.uv_offsets.len() == part.scene.materials.len()),
-                part.uv_offsets.iter().flatten().all(|v| v.is_finite())
-            );
+            ((part.uv_offsets.is_empty() || part.uv_offsets.len() == part.scene.materials.len())
+                && part.uv_offsets.iter().flatten().all(|v| v.is_finite()))
+            .require("invalid preview part")?;
         }
         if let Some(behavior) = &self.behavior {
-            behavior.validate()?;
+            crate::script_module(behavior).context("invalid model behavior entry")?;
         }
         Ok(())
     }
@@ -97,17 +96,15 @@ impl ModelPreview {
         let bones = &self.parts[0].scene.bone_names;
         for part in &self.parts {
             part.scene.validate_bindings()?;
-            ensure!(
-                part.attached_to
-                    .as_ref()
-                    .is_none_or(|bone| bones.contains(bone)),
-                "invalid preview attachment"
-            );
+            part.attached_to
+                .as_ref()
+                .is_none_or(|bone| bones.contains(bone))
+                .require("invalid preview attachment")?;
         }
-        requirements!("invalid preview bones" =>
-            self.hidden_geometry.iter().all(|bone| bones.contains(bone))
-        );
-        Ok(())
+        self.hidden_geometry
+            .iter()
+            .all(|bone| bones.contains(bone))
+            .require("invalid preview bones")
     }
 }
 

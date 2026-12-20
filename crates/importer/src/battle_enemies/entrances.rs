@@ -1,5 +1,6 @@
 //! Steam battle-entry camera, movement and feedback recipes.
 use super::*;
+use resonance_content::Required;
 use serde_json::json;
 use symphonia_constants::BattleCue;
 
@@ -27,14 +28,14 @@ fn gnome_ticks(image: &PeImage) -> Result<[u32; 5]> {
     Ok(ticks)
 }
 
-fn launches(package: &[u8], metadata: &[u8]) -> Result<Vec<(u16, f32)>> {
+fn launches(package: &Enemy<'_>) -> Result<Vec<(u16, f32)>> {
     let mut input = crate::battle_party_native::CommandReader(
-        section(package, 14)?,
-        usize::from(half(metadata, 0xf6)?) * 2,
+        package.section(14)?,
+        usize::from(half(package.metadata, 0xf6)?) * 2,
     );
     let mut launches = Vec::new();
     while let Some((tick, opcode)) = input.header()? {
-        ensure!(opcode == 1, "unsupported Steam entrance launch command");
+        (opcode == 1).require("unsupported Steam entrance launch command")?;
         launches.push((tick as u16, input.speed()?));
     }
     Ok(launches)
@@ -43,8 +44,7 @@ fn launches(package: &[u8], metadata: &[u8]) -> Result<Vec<(u16, f32)>> {
 pub(super) fn read(
     image: &PeImage,
     callback: u32,
-    package: &[u8],
-    metadata: &[u8],
+    package: &Enemy<'_>,
     durations: Durations<'_>,
     profile: &Profile,
 ) -> Result<Option<Opening>> {
@@ -52,7 +52,7 @@ pub(super) fn read(
         return Ok(None);
     }
     let voice = || -> Result<TimedVoice> {
-        let id = word(metadata, 0xfc)?;
+        let id = word(package.metadata, 0xfc)?;
         Ok(TimedVoice {
             sound: battle_voices::sound(id)?,
             ticks: durations.ticks(id)?,
@@ -146,7 +146,7 @@ pub(super) fn read(
             let [effect, land, speak, taunt, idle] = gnome_ticks(image)?;
             entrance["ticks"] = json!(image.word(0x4030b8)?);
             entrance["gravity"] = json!(-1.);
-            entrance["launches"] = json!(launches(package, metadata)?);
+            entrance["launches"] = json!(launches(package)?);
             entrance["cues"] = json!([
                 [1,{"height":single(0x882e64)?}],[1,pose(0x402c80, 0x72f3b8)?],
                 [1,{"expression":4}],[effect,{"effect":1}],

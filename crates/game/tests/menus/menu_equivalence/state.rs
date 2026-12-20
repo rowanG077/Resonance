@@ -62,7 +62,7 @@ fn selections(m: &Menu) -> Value {
     });
     let skill = m.ui.get("menu::ex_state::view.prior.skill", 0);
     let skill = (skill != 0).then(|| m.ex_skill_key(skill).unwrap());
-    let gems = (m.page() == Page::ExSkills).then(|| m.member().active_gems());
+    let gems = (m.page() == Page::ExSkills).then(|| &m.member().active_training().ex_gems);
     let basket = m.ui.get("menu::grade_shop_state::basket", 0);
     let shop = &m.resources.as_ref().unwrap().session.rules.grade_shop;
     let benefits = (basket != 0).then(|| grade_shop::benefits(shop, basket).unwrap());

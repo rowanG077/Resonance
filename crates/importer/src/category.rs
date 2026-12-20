@@ -1,5 +1,6 @@
 //! Focused development cooks write the same owners as the full importer.
 use super::*;
+use resonance_content::Required;
 
 macro_rules! categories {
     ($($name:ident => $spelling:literal),+ $(,)?) => {
@@ -47,75 +48,76 @@ pub fn cook_category(
     match category {
         Category::EnemyModels | Category::EnemyEffects | Category::EnemyRules => (),
         Category::FieldScripts => {
-            ensure!(ids.len() <= 1, "field categories accept at most one --id")
+            (ids.len() <= 1).require("field categories accept at most one --id")?
         }
-        _ => ensure!(ids.is_empty(), "this category does not accept --id"),
+        _ => ids
+            .is_empty()
+            .require("this category does not accept --id")?,
     }
     crate::publication::update_library(installation, output, |inputs, output| {
         if matches!(
             category,
             Category::Tables | Category::FieldScripts | Category::MenuScripts
         ) {
-            script::definitions()?.check_definitions(inputs).context(
-                "script definitions changed, run a full Steam import before updating scripts",
-            )?;
+            script::definitions()?
+                .check_definitions(inputs.root)
+                .context(
+                    "script definitions changed, run a full Steam import before updating scripts",
+                )?;
         }
-        battle_voices::check_stream_bindings(inputs).context(
+        let voices = battle_voices::check_stream_bindings(inputs).context(
             "category updates require a complete Steam library. Run a full Steam import first",
         )?;
-        ensure!(
-            inputs.join("localization/english").is_dir(),
-            "category updates require a full multilingual Steam import first"
-        );
+        inputs
+            .root
+            .join("localization/english")
+            .is_dir()
+            .require("category updates require a full multilingual Steam import first")?;
         let source = source::Source::open(installation)?;
-        let audio = crate::battle_audio::sound_keys(inputs)?;
+        let audio = crate::battle_audio::sound_keys(AudioBindings {
+            voices,
+            sounds: inputs.load(resonance_content::field_audio::document::EFFECTS)?,
+            ..Default::default()
+        });
+        let job = source.stage(output).with_inputs(inputs);
         let selected = (!ids.is_empty()).then_some(ids);
         let field = ids.first().copied().map(u32::from);
         let mut retired = Vec::new();
         match category {
-            Category::Tables => cook_tables(
-                &source,
-                output,
-                &audio,
-                &mut crate::pass_logger(TABLE_PASSES),
-            )
-            .map(drop),
+            Category::Tables => {
+                cook_tables(job, &audio, &mut crate::pass_logger(TABLE_PASSES)).map(drop)
+            }
             Category::MenuArt => {
-                dialogue::cook(&source, output)?;
-                menu_art::cook(&source, output, menu_art::sprites(&source)?)
+                dialogue::cook(job)?;
+                menu_art::cook(job, menu_art::sprites(&source)?)
             }
             Category::MenuScripts => script::cook_menu(output),
-            Category::BattleUi => battle_ui::cook(&source, output),
+            Category::BattleUi => battle_ui::cook(job),
             Category::FieldScripts => {
-                retired = field_core::update(&source, inputs, output, field)?;
+                retired = field_core::update(job, field)?;
                 Ok(())
             }
-            Category::FieldSettings => field_settings::cook(&source, output),
+            Category::FieldSettings => field_settings::cook(job),
             Category::PartyModels => {
-                battle_party_mappings::cook(&source, output)?;
-                battle_party_model::cook(&source, inputs, output)
+                battle_party_mappings::cook(job)?;
+                battle_party_model::cook(job).map(drop)
             }
-            Category::MartialAttacks => techniques::cook(&source, output, &audio).map(drop),
-            Category::EnemyModels => monsters::models_selected(&source, output, selected),
-            Category::EnemyEffects => {
-                battle_effects::cook_enemies(&source, inputs, output, selected)
-            }
+            Category::MartialAttacks => techniques::cook(job, &audio),
+            Category::EnemyModels => monsters::visit(&source, selected, "models", |enemy| {
+                enemy.model(job).map(drop)
+            }),
+            Category::EnemyEffects => battle_effects::cook_enemies(job, selected),
             Category::EnemyRules => {
-                let martial = battle_martial::read(&source)?;
-                retired = battle_enemies::cook(&source, inputs, output, selected, martial, &audio)?;
+                retired = battle_enemies::cook(job, selected, &audio)?;
                 Ok(())
             }
             Category::ResidentEffects => {
-                battle_projectiles::cook(&source, output)?;
-                techniques::casts(&source, output, None)?;
-                battle_effects::cook_resident(&source, output)
+                battle_projectiles::cook(job)?;
+                techniques::casts(job, None)?;
+                battle_effects::cook_resident(job)
             }
         }?;
-        localization::category(&source, output, category)?;
-        if matches!(category, Category::PartyModels | Category::EnemyModels) {
-            corrections::motion::apply(output)?;
-        }
-        translations::retire(inputs, output, &mut retired)?;
+        localization::category(job, category)?;
         Ok(retired)
     })
     .with_context(|| format!("Steam {category:?}"))

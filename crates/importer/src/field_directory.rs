@@ -1,7 +1,7 @@
 //! Native field declarations directly into named field mappings and foraging rules.
 use crate::field_core;
 use crate::prelude::*;
-use crate::source::validate_name;
+
 use resonance_content::{
     field::document::{Definition, Key},
     library::FIELDS,
@@ -19,28 +19,55 @@ const POOLS: [&str; 6] = [
     "other-food",
 ];
 
-pub(crate) fn bindings(library: &Path) -> Result<NativeBindings<Definition>> {
-    library.load(FIELDS)
+/// English package availability fixes the admitted phase set for all languages.
+/// Each native row owns its menu destination, controls and archive reference.
+pub(crate) struct Fields {
+    pub keys: NativeBindings<Definition>,
+    rows: Vec<[u8; 24]>,
 }
 
-fn count(image: &PeImage) -> Result<usize> {
-    instruction!(image, 0x4c37e2, "Steam field bound changed";
+impl Fields {
+    pub fn read(source: &Source) -> Result<Self> {
+        let image = source.image();
+        instruction!(image, 0x4c37e2, "Steam field bound changed";
         [0x3d] => last: u32, [0x77] => _: u8);
-    native!(count = last as usize + 1 => count <= 4096, "invalid Steam field count");
-    requirements!("missing Steam field terminator" => image.word(PHASES + count as u32 * 24)? == 0);
-    Ok(count)
+        native!(count = last as usize + 1 => count <= 4096, "invalid Steam field count");
+        (image.word(PHASES + count as u32 * 24)? == 0).require("missing Steam field terminator")?;
+        let rows = image.rows::<24>(PHASES, count)?;
+        let mut keys = NativeBindings::default();
+        let mut names = BTreeSet::new();
+        for (id, row) in rows.iter().enumerate() {
+            let pointer = word(row, 0)?;
+            if pointer == 0 {
+                continue;
+            }
+            let resource = image.text(pointer)?;
+            if !source.contains(resource)? {
+                eprintln!("  Field {id} package absent from installation: {resource}");
+                continue;
+            }
+            let name = field_core::field_name(id);
+            names
+                .insert(name.clone())
+                .require_with(|| format!("duplicate field name {name}"))?;
+            keys.bind(id as u32, Key::new(format!("fields/{name}"))?)?;
+        }
+        Ok(Self {
+            keys,
+            rows: rows.to_vec(),
+        })
+    }
+
+    pub fn row(&self, id: u32) -> Result<&[u8; 24]> {
+        lookup!(self.rows[id as usize] => "invalid Steam field ID {id}")
+    }
 }
 
-pub(crate) fn archive(source: &Source, id: u32) -> Result<std::sync::Arc<[u8]>> {
-    let image = source.executable.as_ref();
-    ensure!((id as usize) < count(image)?, "invalid Steam field ID {id}");
-    let pointer = image.word(PHASES + id * 24)?;
-    source.shared(image.text(pointer)?)
-}
-
-pub(crate) fn callbacks(image: &PeImage, id: u32) -> Result<(u32, u32)> {
-    let row = image.slice(PHASES + id * 24 + 16, 8)?;
-    Ok((word(row, 0)?, word(row, 4)?))
+impl Source {
+    pub fn field(&self, id: u32) -> Result<std::sync::Arc<[u8]>> {
+        let pointer = word(self.fields()?.row(id)?, 0)?;
+        self.shared(self.image().text(pointer)?)
+    }
 }
 
 fn pool_function(index: usize) -> u32 {
@@ -62,9 +89,8 @@ fn pool_choices(image: &PeImage, address: u32) -> Result<Vec<String>> {
     if code[0] == 0xe8 {
         return Ok(vec![pool(address)?]);
     }
-    requirements!("expected Item Finder random draw at {address:#x}" =>
-        code[..6] == [0xff, 0x15, 0xd4, 0x33, 0x70, 0]
-    );
+    (code[..6] == [0xff, 0x15, 0xd4, 0x33, 0x70, 0])
+        .require_with(|| format!("expected Item Finder random draw at {address:#x}"))?;
     let short =
         |next: u32| (address + next).wrapping_add_signed(i32::from(code[next as usize - 1] as i8));
     match &code[6..] {
@@ -117,39 +143,26 @@ fn selectors(image: &PeImage) -> Result<Vec<Vec<String>>> {
     Ok(choices)
 }
 
-fn convert(source: &Source) -> Result<(NativeBindings<Definition>, FieldForaging)> {
-    let image = source.executable.as_ref();
-    let count = count(image)?;
+pub(crate) fn cook(job: Import<'_>) -> Result<()> {
+    let image = job.source.image();
     let choices = selectors(image)?;
-    let mut fields = BTreeMap::new();
-    let mut names = BTreeSet::new();
+    let fields = job.source.fields()?;
     let mut selected_fields = BTreeMap::new();
-    for (id, row) in image.rows::<24>(PHASES, count)?.iter().enumerate() {
-        let pointer = word(row, 0)?;
-        if pointer == 0 {
-            continue;
-        }
-        let resource = image.text(pointer)?;
-        validate_name(resource)?;
-        if !source.contains(resource)? {
-            eprintln!("  Field {id} package absent from installation: {resource}");
-            continue;
-        }
-        let name = field_core::field_name(id);
-        ensure!(names.insert(name.clone()), "duplicate field name {name}");
-        let key = Key::new(format!("fields/{name}"))?;
-        fields.insert(id as u32, key.clone());
+    for (id, key) in fields.keys.iter() {
+        let row = fields.row(id)?;
         let selected = lookup!(choices[usize::from(row[5] >> 4)] =>
             "unknown Item Finder selector for field {id}")?;
         if !selected.is_empty() {
-            selected_fields.insert(key, selected.clone());
+            selected_fields.insert(key.clone(), selected.clone());
         }
     }
     let pools = read_table(POOLS.into_iter().enumerate(), |(index, name)| {
         instruction!(image, pool_function(index), "Steam Item Finder pool changed";
             [] => _: [u8; 7], [0xb9] => count: u32,
             [0xf7, 0xf9, 0x66, 0x8b, 4, 0x55] => address: u32; [0xc3]);
-        ensure!((1..=32).contains(&count), "invalid Item Finder pool size");
+        (1..=32)
+            .contains(&count)
+            .require("invalid Item Finder pool size")?;
         let values = read_rows(image.rows::<2>(address, count as usize)?, |row| {
             let id = half(row, 0)?;
             authoring::source_key(ItemId::try_from(id)?)
@@ -157,17 +170,12 @@ fn convert(source: &Source) -> Result<(NativeBindings<Definition>, FieldForaging
         })?;
         Ok((name.to_owned(), values))
     })?;
-    Ok((
-        NativeBindings::new(fields)?,
-        FieldForaging {
+    job.output.save(FIELDS, &fields.keys)?;
+    job.output.save(
+        "game/foraging.jsonc",
+        &FieldForaging {
             pools,
             fields: selected_fields,
         },
-    ))
-}
-
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
-    let (mappings, foraging) = convert(source)?;
-    library.save(FIELDS, &mappings)?;
-    library.save("game/foraging.jsonc", &foraging)
+    )
 }

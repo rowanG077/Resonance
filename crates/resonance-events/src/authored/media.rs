@@ -1,8 +1,7 @@
 //! Media services publish stable keys into the ordinary scene-scoped players.
 use super::*;
-use crate::{MusicMode, NamedAudioCommand};
+use crate::{MusicMode, NamedAudioCommand, VoiceCompletion};
 use resonance_content::{movie, music, sound};
-use std::sync::{Arc, atomic::AtomicBool};
 
 const SOUND: Type = Type::Asset("game::audio::Sound");
 const VOICE: Type = Type::Asset("game::audio::Voice");
@@ -43,17 +42,16 @@ field_api! {
             None
         };
         h.check_audio()?;
-        let operation = h.world.operations.begin()?;
-        let signal = Arc::new(AtomicBool::new(false));
+        let completion = VoiceCompletion {
+            operation: h.world.operations.begin()?,
+            signal: Default::default(),
+        };
         h.audio(NamedAudioCommand::Voice {
             sound: key,
             sample_rate,
-            completion: Some(crate::VoiceCompletion {
-                signal: signal.clone(),
-                operation: operation.clone(),
-            }),
+            completion: Some(completion.clone()),
         })?;
-        h.suspend(Wait::Signal { operation, signal })
+        h.suspend(Wait::Signal(completion))
     };
     #[values]
     audio::music(MUSIC) => |h, a, _| music(h, &a[0], MusicMode::Background);

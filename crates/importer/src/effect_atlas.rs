@@ -52,14 +52,10 @@ fn shared_strip(sheet: &str, uv: frames::Rect) -> Option<&'static str> {
     })
 }
 
-fn decode(source: &Source, name: &str) -> Result<texture::Decoded> {
-    let descriptor = texture::Descriptor::read(&source.require(name)?)?;
-    descriptor.decode(&source.require(&descriptor.payload)?)
-}
-
 /// Native loader bindings. These slot numbers never reach the renderer as
 /// edition-specific behavior; they select ordinary cooked artwork.
-pub(crate) fn residents(source: &Source, image: &PeImage) -> Result<BTreeMap<u8, String>> {
+pub(crate) fn residents(source: &Source) -> Result<BTreeMap<u8, String>> {
+    let image = source.image();
     image.verify(
         "Steam resident artwork consumer",
         &[
@@ -80,7 +76,7 @@ pub(crate) fn residents(source: &Source, image: &PeImage) -> Result<BTreeMap<u8,
     )?;
     let package = source.package(image.text(0x870970)?)?;
     let directory = package.nested(4, "missing resident textures")?;
-    ensure!(directory.len() == 5, "resident texture directory changed");
+    (directory.len() == 5).require("resident texture directory changed")?;
     read_table(
         [10, 0, 11, 21, 1].into_iter().enumerate(),
         |(member, slot)| {
@@ -102,7 +98,7 @@ pub(crate) fn cook(
     (name, suffix, fixed_image): (&str, &str, Option<UiTexture>),
 ) -> Result<EffectTexture> {
     let table = directory.get(name);
-    let decoded = decode(source, name)?;
+    let decoded = texture::base(source, name)?;
     let fixed_page = fixed_image.as_ref().map(|_| 0);
     let mut texture = EffectTexture {
         images: fixed_image.into_iter().map(Into::into).collect(),
@@ -140,13 +136,13 @@ pub(crate) fn cook(
         };
         let color_only = separate_mask && !visual.texture.dual() && visual.scene_sample.is_none();
         let shared = shared_strip(sheet, plan.original)
-            .map(|name| decode(source, name))
+            .map(|name| texture::base(source, name))
             .transpose()?;
         // Shared strips already occupy the original coordinates. The local
         // remap directory belongs only to the local image.
         let (image, table) = match &shared {
-            Some(shared) => (&shared.levels[0], None),
-            None => (&decoded.levels[0], table),
+            Some(shared) => (shared, None),
+            None => (&decoded, table),
         };
         // A zero native stride uses sixteen bytes per selector.
         let stride = match visual.texture.palette_set() {
@@ -180,10 +176,7 @@ pub(crate) fn cook(
             let mut indices = BTreeMap::new();
             let mut choices = Vec::with_capacity(256);
             let member_name = sheets.name(&bank.template_names[member]);
-            let palettes = table
-                .map(|t| t.palettes(plan))
-                .transpose()?
-                .unwrap_or_default();
+            let palettes = table.map(|t| plan.palettes(t)).unwrap_or_default();
             for selector in 0..256u16 {
                 let mut key = selector * stride / 16;
                 // Selectors without a remap all use the same original page.
@@ -231,10 +224,7 @@ pub(crate) fn cook(
         };
         texture.palette_sets.push(Palette::choices(choices));
     }
-    ensure!(
-        !texture.images.is_empty(),
-        "effect atlas has no sprite images"
-    );
+    (!texture.images.is_empty()).require("effect atlas has no sprite images")?;
     Ok(texture)
 }
 
@@ -270,16 +260,15 @@ impl Directory {
         // would also admit unrelated tables in this part of the executable.
         const START: u32 = 0x6fb458;
         const END: u32 = 0x6fbd2c;
-        ensure!(
-            image.matches(
+        image
+            .matches(
                 END,
                 &[
                     0x33, 0xc0, 0xa3, 0x78, 0x16, 0xd9, 1, 0xa3, 0x7c, 0x16, 0xd9, 1, 0x5f, 0x8b,
-                    0xe5, 0x5d, 0xc3
-                ]
-            )?,
-            "Steam atlas directory terminator changed"
-        );
+                    0xe5, 0x5d, 0xc3,
+                ],
+            )?
+            .require("Steam atlas directory terminator changed")?;
         image.verify(
             "Steam atlas consumer",
             &[
@@ -289,18 +278,16 @@ impl Directory {
                 (0x594cf5, &[0xc1, 0xe8, 4, 0x68, 0x98, 2, 0xb2, 0]),
             ],
         )?;
-        requirements!("Steam atlas rectangle tolerance changed" =>
-            f64::from_le_bytes(image.slice(0x882be8, 8)?.try_into()?) == f64::from(0.0001f32)
-        );
+        (f64::from_le_bytes(image.slice(0x882be8, 8)?.try_into()?) == f64::from(0.0001f32))
+            .require("Steam atlas rectangle tolerance changed")?;
         let mut directory = BTreeMap::new();
         for (index, address) in (START..END).step_by(20).enumerate() {
             instruction!(image, address, "Steam atlas initializer changed at {address:#x}";
                 [0x68] => table: u32, [0xb9] => name: u32,
                 [0xbf] => slot: u32, [0xe8] => offset: u32);
-            requirements!("Steam atlas initializer changed at {address:#x}" =>
-                slot == 0x1d912f0 + index as u32 * 8,
-                (address + 20).wrapping_add(offset) == 0x594560
-            );
+            (slot == 0x1d912f0 + index as u32 * 8
+                && (address + 20).wrapping_add(offset) == 0x594560)
+                .require_with(|| format!("Steam atlas initializer changed at {address:#x}"))?;
             native!(pe image; name: text @ name =>
                 name.ends_with(".TOTEXB_D"), "unexpected atlas resource {name}");
             let table = Table::read(image, table)?;
@@ -316,22 +303,6 @@ impl Directory {
 }
 
 impl Table {
-    /// Only remaps matching a source cell of this template introduce a variant.
-    fn palettes(&self, plan: &frames::Plan) -> Result<BTreeSet<u16>> {
-        let mut palettes = BTreeSet::new();
-        for &rect in &plan.rectangles {
-            for [x, y, w, h] in plan.quads(rect)? {
-                let quad = [x, y, x + w, y + h].map(|v| v as f32);
-                for row in &self.rows {
-                    if row.matches(quad) {
-                        palettes.insert(row.palette);
-                    }
-                }
-            }
-        }
-        Ok(palettes)
-    }
-
     fn read(image: &PeImage, address: u32) -> Result<Self> {
         let mut rows = Vec::new();
         // Largest installed table has 991 rows. Bound malformed input even
@@ -345,7 +316,7 @@ impl Table {
             let [source, packed] = read_array(|i| {
                 read_array(|j| {
                     let value = float(bytes, 4 + i * 16 + j * 4)?;
-                    ensure!(value.is_finite(), "nonfinite atlas rectangle");
+                    value.is_finite().require("nonfinite atlas rectangle")?;
                     Ok(value)
                 })
             })?;
@@ -358,21 +329,14 @@ impl Table {
         bail!("unterminated Steam atlas table at {address:#x}")
     }
 
-    /// Reference evaluator for cook-time normalization. Each row
-    /// matches only corners zero and three and rewrites all four.
-    /// A later row may match the result of an earlier row.
-    pub(crate) fn remap(&self, palette: u16, quads: &mut [[[f32; 2]; 4]]) {
+    /// Native rows compare opposite corners. Apply them in source order
+    /// because each destination may be the source of a later mapping.
+    pub(crate) fn remap(&self, palette: u16, mut bounds: [f32; 4]) -> [f32; 4] {
         for row in &self.rows {
-            if row.palette != palette {
-                continue;
-            }
-            for quad in &mut *quads {
-                let rectangle = [quad[0][0], quad[0][1], quad[3][0], quad[3][1]];
-                if row.matches(rectangle) {
-                    let [x1, y1, x2, y2] = row.packed;
-                    *quad = [[x1, y1], [x2, y1], [x1, y2], [x2, y2]];
-                }
+            if row.palette == palette && row.matches(bounds) {
+                bounds = row.packed;
             }
         }
+        bounds
     }
 }

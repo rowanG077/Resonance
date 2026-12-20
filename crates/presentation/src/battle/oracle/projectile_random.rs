@@ -1,13 +1,15 @@
 //! Validate ballistic launch variation without requiring identical random draws.
+use super::Event;
 use super::{
     Observation, Trace, Witness,
-    compare::{EffectKey, effect_key, near},
-    observation::{angle_basis, model_world, row_major},
+    compare::{axes, near},
+    observation::{
+        EffectKey, Emission, Emitter, Schedule, angle_basis, effect_key, model_world, row_major,
+    },
 };
-use anyhow::{Context as ContextExt, Result, ensure};
-use bevy::math::{DAffine3, DMat3, DVec3};
-use resonance_content::observe;
-use resonance_content::requirements;
+use crate::battle::prelude::*;
+use anyhow::{Context as ContextExt, Result};
+use glam::{DAffine3, DMat3, DVec3};
 use resonance_content::{
     battle_action::{ActionHit, EnemyEvent, EnemyExecution},
     battle_effect::{SourceBank, declaration::Declaration},
@@ -15,7 +17,6 @@ use resonance_content::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -105,9 +106,8 @@ pub(super) struct AuthoredAction {
 
 impl AuthoredAction {
     pub(super) fn verify_catalogue(&self, trace: &Trace) -> Result<()> {
-        requirements!("projectile does not belong to the selected enemy action" =>
-            trace.case == format!("enemy:{}:{}", self.enemy, self.index)
-        );
+        (trace.case == format!("enemy:{}:{}", self.enemy, self.index))
+            .require("projectile does not belong to the selected enemy action")?;
         self.content.validate()?;
         self.content.verify_catalogue(trace)
     }
@@ -156,24 +156,28 @@ struct RicochetModel {
     template: Template,
 }
 
+/// Proofs belong to the same admitted trajectory. A projectile never inherits
+/// a lifetime, contact or model exception from another shot.
+#[derive(Default)]
+pub(super) struct Trajectory {
+    pub ricochet: bool,
+    /// Only velocity-facing ricochets have their complete spin checked per run.
+    spin: bool,
+    /// Models face this update's movement, before acceleration or after a clamp.
+    acceleration: DVec3,
+    clamped: BTreeMap<String, [f64; 3]>,
+    /// An early exit must be proved at the first boundary crossing in that run.
+    pub boundary: bool,
+    /// Same recipient multiplicities with every contact independently qualified.
+    pub retimed: bool,
+    pub owned_model: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Validated {
     follow: Vec<FollowModel>,
-    pub ids: BTreeSet<u64>,
-    pub ricochets: BTreeSet<u64>,
-    /// Only velocity-facing ricochets have their complete spin checked per run.
-    spinning_ricochets: BTreeSet<u64>,
-    /// Models face the velocity used for this movement, before acceleration.
-    model_accelerations: BTreeMap<u64, [f64; 3]>,
-    /// A floor clamp changes movement without changing the stored velocity.
-    clamped_model_steps: BTreeMap<String, [f64; 3]>,
-    /// Each side retires at its own independently checked boundary crossing.
-    pub boundary_retirements: BTreeSet<u64>,
-    /// Same recipient multiplicities, with each contact independently qualified.
-    /// This never permits a hit in one run to replace a miss in the other.
-    pub contact_timings: BTreeSet<u64>,
-    pub model_lifetimes: BTreeSet<u64>,
-    trail_events: [BTreeMap<TrailEvent, usize>; 2],
+    paths: BTreeMap<u64, Trajectory>,
+    trail_events: [Schedule; 2],
     trail_model_origins: [BTreeMap<(u64, EffectKey), [f64; 3]>; 2],
 }
 
@@ -204,12 +208,12 @@ pub(super) fn stationary_area_targets(source: &Trace, native: &Trace) -> Result<
     {
         return Ok(ids);
     }
-    let Some(action) = select!(source.events, kind = "started", owner = *owner).only() else {
+    let Some(action) = select!(source.events, kind = Event::Started, owner = *owner).only() else {
         return Ok(ids);
     };
     select!(
         source.events,
-        kind = "projectile_started",
+        kind = Event::ProjectileStarted,
         owner = *owner,
         action = action["action"]
     )
@@ -304,150 +308,128 @@ pub(super) fn validate(source: &Trace, native: &Trace) -> Result<Validated> {
         ..Default::default()
     };
     for launch in &launches {
-        ensure!(
-            admitted.ids.insert(launch.projectile),
-            "duplicate projectile launch descriptor"
-        );
+        let id = launch.projectile;
         let motion = &launch.motion;
         let ricochet = motion.response.is_some_and(|response| response.ricochet);
-        requirements!("missing authored projectile provenance" =>
-            launch.lifetime > 0, launch.template.has_provenance()
-        );
+        let mut path = Trajectory {
+            ricochet,
+            spin: ricochet && motion.face_velocity,
+            ..Default::default()
+        };
+        (!admitted.paths.contains_key(&id)).require("duplicate projectile launch descriptor")?;
+        (launch.lifetime > 0 && launch.template.has_provenance())
+            .require("missing authored projectile provenance")?;
+        let flights = Flight::pair(source, native, launch)?;
         if motion.steering.is_some() {
-            validate_steering(source, native, launch)?;
-            continue;
+            validate_authored_action(launch)?;
+            validate_steering_history(&flights, launch)?;
+        } else {
+            validate_ballistic(&flights, launch, &mut path)?;
         }
-        requirements!("unsupported randomized projectile motion" =>
-            matches!(
-                motion.origin,
-                ProjectileOrigin::Actor | ProjectileOrigin::Bone(_)
-            ),
-            motion.bone_direction.is_none(), motion.departure.is_none(),
-            motion.velocity_reset.is_none(), !motion.aim_at_target, !motion.stop_on_ground,
-            motion.turn.is_none(), motion.contact_path.is_empty(), motion.speed.is_none(),
-            motion.steering.is_none()
-        );
-        if let Some(response) = motion.response {
-            requirements!("unsupported randomized projectile response" =>
-                !response.bounce, response.restitution == 0.75,
-                if ricochet {
-                    !response.ricochet_on_deflect
-                        && launch.survives_contact
-                        && launch.model.is_some()
-                } else {
-                    response.ricochet_on_deflect && !response.ground_ricochet
-                }
-            );
-            if ricochet {
-                admitted.ricochets.insert(launch.projectile);
-                if motion.face_velocity {
-                    admitted.spinning_ricochets.insert(launch.projectile);
-                }
-            }
+        let boundary = path.boundary;
+        admitted.paths.insert(id, path);
+        if boundary && validate_static_model_lifetime(source, native, launch, &admitted)? {
+            admitted.paths.get_mut(&id).unwrap().owned_model = true;
         }
-        if !motion.velocity_jitter.iter().any(|value| value.abs() >= 1.) {
-            requirements! {
-                "deterministic flight requires an unmodified registered scene template" =>
-                    motion.velocity_jitter == [0.; 3],
-                    launch.authored_action.is_none(), launch.contact.is_none();
-                "deterministic flight requires scene evidence" =>
-                    matches!(launch.template.kind, TemplateKind::Scene);
-            }
-            let pin = serde_json::to_value(&launch.template.content)?;
-            for trace in [source, native] {
-                requirements!("deterministic flight scene is not registered" =>
-                    trace.setup["stored_scenes"]["registrations"]
-                        .as_array()
-                        .is_some_and(|rows| rows.iter().any(|row| row["scene"] == pin))
-                );
-            }
-            ensure!(
-                launch.matches(&launch_definition(launch)?),
-                "deterministic flight differs from its registered template"
-            );
-        }
-        requirements!("invalid randomized projectile launch" =>
-            motion.velocity_jitter.iter().all(|value| value.is_finite()),
-            launch
-                .origin
-                .iter()
-                .chain(&launch.velocity)
-                .chain(&launch.acceleration)
-                .chain(std::iter::once(&launch.heading))
-                .all(|value| value.is_finite())
-        );
-        validate_authored_action(launch)?;
-        for (label, trace, reference) in
-            [("Dolphin", source, None), ("native", native, Some(source))]
-        {
-            validate_flight(trace, launch, reference, &mut admitted).with_context(|| {
-                format!(
-                    "{label} projectile {} ({} record {})",
-                    launch.projectile, launch.template.content.entry, launch.template.index
-                )
-            })?;
-        }
-        if launch.contact.is_some()
-            && launch.authored_action.is_some()
-            && native.setup["contact_damage_observations"] == true
-            && native.setup["contact_damage_normalized"] == true
-        {
-            let source_contacts = validate_contacts(source, launch, false)?;
-            let native_contacts = validate_contacts(native, launch, true)?;
-            if source_contacts == native_contacts && !source_contacts.is_empty() {
-                admitted.contact_timings.insert(launch.projectile);
+        for (ground, trail) in [(false, &launch.trail), (true, &launch.ground)] {
+            if let Some(trail) = trail {
+                validate_trail(&flights, launch, trail, ground, &mut admitted)?;
             }
         }
     }
-    for launch in &launches {
-        if admitted.boundary_retirements.contains(&launch.projectile)
-            && validate_static_model_lifetime(source, native, launch, &admitted)?
-        {
-            admitted.model_lifetimes.insert(launch.projectile);
-        }
-        if let Some(trail) = &launch.trail {
-            validate_trail(source, native, launch, trail, false, &mut admitted)?;
-        }
-        if let Some(ground) = &launch.ground {
-            validate_trail(source, native, launch, ground, true, &mut admitted)?;
-        }
+    for (side, trace) in [source, native].into_iter().enumerate() {
+        admitted.trail_events[side]
+            .observed(trace, None)
+            .require("authored trail birth is missing or incorrectly timed")?;
     }
     Ok(admitted)
 }
 
-// A blend above one amplifies portable launch rounding. Check each complete
-// recurrence locally; contact identity, timing and lifetime remain paired.
-fn validate_steering(source: &Trace, native: &Trace, launch: &Launch) -> Result<()> {
+fn validate_ballistic(flights: &[Flight; 2], launch: &Launch, path: &mut Trajectory) -> Result<()> {
+    let [source, native] = flights.each_ref().map(|flight| flight.trace);
     let motion = &launch.motion;
-    let steering = motion.steering.context("missing steering recipe")?;
-    let speed = motion.speed.context("missing fixed speed")?;
-    requirements!("unsupported extrapolating flight" =>
-        steering.planar, steering.blend > 1., steering.blend.is_finite(), steering.start == 0,
-        steering.end.is_none(),
-        speed > 0., speed.is_finite(),
-        launch.velocity == [0.; 3], launch.acceleration == [0.; 3], !launch.clamp_ground,
-        !launch.survives_contact, launch.authored_action.is_some(), launch.model.is_none(),
-        *motion
-        == ProjectileMotion {
-            origin: motion.origin,
-            speed: Some(speed),
-            steering: Some(steering),
-            ..Default::default()
+    let ricochet = path.ricochet;
+    (matches!(
+        motion.origin,
+        ProjectileOrigin::Actor | ProjectileOrigin::Bone(_)
+    ) && motion.bone_direction.is_none()
+        && motion.departure.is_none()
+        && motion.velocity_reset.is_none()
+        && !motion.aim_at_target
+        && !motion.stop_on_ground
+        && motion.turn.is_none()
+        && motion.contact_path.is_empty()
+        && motion.speed.is_none()
+        && motion.steering.is_none())
+    .require("unsupported randomized projectile motion")?;
+    if let Some(response) = motion.response {
+        (!response.bounce
+            && response.restitution == 0.75
+            && (if ricochet {
+                !response.ricochet_on_deflect && launch.survives_contact && launch.model.is_some()
+            } else {
+                response.ricochet_on_deflect && !response.ground_ricochet
+            }))
+        .require("unsupported randomized projectile response")?;
+    }
+    if !motion.velocity_jitter.iter().any(|value| value.abs() >= 1.) {
+        (motion.velocity_jitter == [0.; 3]
+            && launch.authored_action.is_none()
+            && launch.contact.is_none())
+        .require("deterministic flight requires an unmodified registered scene template")?;
+        matches!(launch.template.kind, TemplateKind::Scene)
+            .require("deterministic flight requires scene evidence")?;
+        let pin = serde_json::to_value(&launch.template.content)?;
+        for trace in [source, native] {
+            trace.setup["stored_scenes"]["registrations"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["scene"] == pin))
+                .require("deterministic flight scene is not registered")?;
         }
-    );
+        launch
+            .matches(&launch_definition(launch)?)
+            .require("deterministic flight differs from its registered template")?;
+    }
+    (motion.velocity_jitter.iter().all(|value| value.is_finite())
+        && launch
+            .origin
+            .iter()
+            .chain(&launch.velocity)
+            .chain(&launch.acceleration)
+            .chain(std::iter::once(&launch.heading))
+            .all(|value| value.is_finite()))
+    .require("invalid randomized projectile launch")?;
     validate_authored_action(launch)?;
-    validate_steering_history(source, native, launch)
+    for (side, flight) in flights.iter().enumerate() {
+        let reference = (side == 1).then_some(source);
+        validate_flight(flight, launch, reference, path).with_context(|| launch.label(side))?;
+    }
+    if launch.contact.is_some()
+        && launch.authored_action.is_some()
+        && native.setup["contact_damage_observations"] == true
+        && native.setup["contact_damage_normalized"] == true
+    {
+        let source_contacts = validate_contacts(source, launch, false)?;
+        let native_contacts = validate_contacts(native, launch, true)?;
+        if source_contacts == native_contacts && !source_contacts.is_empty() {
+            path.retimed = true;
+        }
+    }
+    Ok(())
 }
 
 /// Steering and ballistic shots share the same identity and visibility
 /// contract. Each keeps its own motion recurrence and retirement rules.
 struct Flight<'a> {
+    trace: &'a Trace,
+    hits: Vec<&'a Value>,
     birth_event: &'a Value,
     birth: u64,
     retirement: u64,
     samples: Vec<Shot<'a>>,
 }
 
+#[derive(Clone, Copy)]
 struct Shot<'a> {
     clock: u64,
     index: usize,
@@ -458,20 +440,42 @@ struct Shot<'a> {
     model: Option<&'a Value>,
 }
 
+impl Launch {
+    fn label(&self, side: usize) -> String {
+        format!(
+            "{} projectile {} ({} record {})",
+            ["Dolphin", "native"][side],
+            self.projectile,
+            self.template.content.entry,
+            self.template.index
+        )
+    }
+}
+
 impl<'a> Flight<'a> {
+    fn pair(source: &'a Trace, native: &'a Trace, launch: &Launch) -> Result<[Self; 2]> {
+        Ok([
+            Self::record(source, launch).with_context(|| launch.label(0))?,
+            Self::record(native, launch).with_context(|| launch.label(1))?,
+        ])
+    }
+
     fn record(trace: &'a Trace, launch: &Launch) -> Result<Self> {
         let id = launch.projectile;
         let event = |kind| {
-            projectile_events(trace, id, kind)
+            trace
+                .projectile(id, kind)
                 .only()
-                .with_context(|| format!("missing or duplicate {kind}"))
+                .with_context(|| format!("missing or duplicate {}", serde_json::json!(kind)))
         };
-        let birth_event = event("projectile_started")?;
+        let birth_event = event(Event::ProjectileStarted)?;
         let birth = birth_event.uint("clock")?;
-        let retirement = event("projectile_expired")?.uint("clock")?;
-        requirements!("projectile birth differs from its authored emission" =>
-            launch.authored_action.as_ref().is_none_or(|action|action.clock==birth)
-        );
+        let retirement = event(Event::ProjectileExpired)?.uint("clock")?;
+        launch
+            .authored_action
+            .as_ref()
+            .is_none_or(|action| action.clock == birth)
+            .require("projectile birth differs from its authored emission")?;
         let start = trace.start_tick()?;
         let ricochet = launch.motion.response.is_some_and(|r| r.ricochet);
         let mut samples = Vec::new();
@@ -498,11 +502,10 @@ impl<'a> Flight<'a> {
                 }
             };
             let Some(shot) = shot else { continue };
-            requirements! {
-                "projectile owner or target changed" => shot.agrees(birth_event,&["owner","target"]);
-                "projectile launch missing or observation clock skipped or repeated" =>
-                    clock==birth+samples.len() as u64;
-            }
+            shot.agrees(birth_event, &["owner", "target"])
+                .require("projectile owner or target changed")?;
+            (clock == birth + samples.len() as u64)
+                .require("projectile launch missing or observation clock skipped or repeated")?;
             samples.push(Shot {
                 index,
                 clock,
@@ -513,8 +516,10 @@ impl<'a> Flight<'a> {
                 velocity: shot.vector("velocity")?,
             });
         }
-        ensure!(!samples.is_empty(), "projectile launch not observed");
+        (!samples.is_empty()).require("projectile launch not observed")?;
         Ok(Self {
+            trace,
+            hits: trace.projectile(id, Event::Hit).collect(),
             birth_event,
             birth,
             retirement,
@@ -523,23 +528,40 @@ impl<'a> Flight<'a> {
     }
 }
 
-fn validate_steering_history(source: &Trace, native: &Trace, launch: &Launch) -> Result<()> {
-    let blend = f64::from(
-        launch
-            .motion
-            .steering
-            .context("missing steering recipe")?
-            .blend,
-    );
-    let speed = f64::from(launch.motion.speed.context("missing fixed speed")?);
-    ensure!(
-        launch.authored_action.is_some(),
-        "steering lacks authored emission"
-    );
+// A blend above one amplifies portable launch rounding. Check each complete
+// recurrence locally; contact identity, timing and lifetime remain paired.
+fn validate_steering_history(flights: &[Flight; 2], launch: &Launch) -> Result<()> {
+    let motion = &launch.motion;
+    let steering = motion.steering.context("missing steering recipe")?;
+    let speed = motion.speed.context("missing fixed speed")?;
+    (steering.planar
+        && steering.blend > 1.
+        && steering.blend.is_finite()
+        && steering.start == 0
+        && steering.end.is_none()
+        && speed > 0.
+        && speed.is_finite()
+        && launch.velocity == [0.; 3]
+        && launch.acceleration == [0.; 3]
+        && !launch.clamp_ground
+        && !launch.survives_contact
+        && launch.authored_action.is_some()
+        && launch.model.is_none()
+        && *motion
+            == ProjectileMotion {
+                origin: motion.origin,
+                speed: Some(speed),
+                steering: Some(steering),
+                ..Default::default()
+            })
+    .require("unsupported extrapolating flight")?;
+    let blend = f64::from(steering.blend);
+    let speed = f64::from(speed);
     let mut initial = None;
-    for trace in [source, native] {
-        let flight = Flight::record(trace, launch)?;
-        let hit = projectile_events(trace, launch.projectile, "hit")
+    for flight in flights {
+        let hit = flight
+            .hits
+            .iter()
             .unique()
             .context("one-shot steering projectile hit repeatedly")?;
         let end = if let Some(hit) = hit {
@@ -547,10 +569,10 @@ fn validate_steering_history(source: &Trace, native: &Trace, launch: &Launch) ->
         } else {
             flight.birth + u64::from(launch.lifetime) + 1
         };
-        requirements! {
-            "steering retirement differs from its contact or lifetime" => flight.retirement==end;
-            "steering trace omits its final update" => flight.birth+flight.samples.len() as u64==end;
-        }
+        (flight.retirement == end)
+            .require("steering retirement differs from its contact or lifetime")?;
+        (flight.birth + flight.samples.len() as u64 == end)
+            .require("steering trace omits its final update")?;
         let first = &flight.samples[0];
         let actor = first
             .frame
@@ -562,32 +584,32 @@ fn validate_steering_history(source: &Trace, native: &Trace, launch: &Launch) ->
             ("paired steering birth position", first.position, position),
             ("paired steering birth direction", first.velocity, velocity),
         ])?;
-        let mut prior: Option<([f64; 3], [f64; 3])> = None;
-        for Shot {
-            position, velocity, ..
-        } in flight.samples
-        {
-            let previous = if let Some((from, direction)) = prior {
-                let advanced = std::array::from_fn(|axis| from[axis] + speed * direction[axis]);
-                compare_axes(&[("steering position recurrence", position, advanced)])?;
-                direction
-            } else {
-                [0.; 3]
-            };
-            let offset = [target[0] - position[0], 0., target[2] - position[2]];
-            let distance = offset[0].hypot(offset[2]);
-            requirements!("steering target proximity needs a separate contract" => distance>=0.1);
-            let direction = std::array::from_fn::<_, 3, _>(|i| {
-                previous[i] * (1. - blend) + offset[i] / distance * blend
-            });
-            let length = direction[0].hypot(direction[1]).hypot(direction[2]);
-            requirements!("steering cancellation needs a separate contract" => length >= 0.1);
-            compare_axes(&[(
+        let target = DVec3::from_array(target);
+        let mut previous = DVec3::ZERO;
+        let mut next: Option<DVec3> = None;
+        for sample in &flight.samples {
+            if let Some(expected) = next {
+                axes(
+                    sample.position,
+                    expected.to_array(),
+                    "steering position recurrence",
+                )?;
+            }
+            let position = DVec3::from_array(sample.position);
+            let mut offset = target - position;
+            offset.y = 0.;
+            let distance = offset.x.hypot(offset.z);
+            (distance >= 0.1).require("steering target proximity needs a separate contract")?;
+            let direction = previous * (1. - blend) + offset / distance * blend;
+            let length = direction.x.hypot(direction.y).hypot(direction.z);
+            (length >= 0.1).require("steering cancellation needs a separate contract")?;
+            axes(
+                sample.velocity,
+                (direction / length).to_array(),
                 "steering direction recurrence",
-                velocity,
-                direction.map(|v| v / length),
-            )])?;
-            prior = Some((position, velocity));
+            )?;
+            previous = sample.velocity.into();
+            next = Some(position + speed * previous);
         }
     }
     Ok(())
@@ -595,10 +617,10 @@ fn validate_steering_history(source: &Trace, native: &Trace, launch: &Launch) ->
 
 fn validate_authored_action(launch: &Launch) -> Result<()> {
     let Some(action) = &launch.authored_action else {
-        ensure!(
-            launch.contact.is_none(),
-            "contact recipe lacks its authored action"
-        );
+        launch
+            .contact
+            .is_none()
+            .require("contact recipe lacks its authored action")?;
         return Ok(());
     };
     let (definition, hit) = action.emission()?;
@@ -607,10 +629,8 @@ fn validate_authored_action(launch: &Launch) -> Result<()> {
         repeat_limit: u64::from(definition.contact.repeat_limit),
         active: definition.active.map(|bounds| bounds.map(u64::from)),
     };
-    requirements!("launch parameters differ from the pinned authored action" =>
-        launch.matches(&definition), launch.contact.as_ref() == Some(&contact)
-    );
-    Ok(())
+    (launch.matches(&definition) && launch.contact.as_ref() == Some(&contact))
+        .require("launch parameters differ from the pinned authored action")
 }
 
 /// Contact timing may differ only after flight and each observed contact pass
@@ -618,7 +638,8 @@ fn validate_authored_action(launch: &Launch) -> Result<()> {
 /// runs: root positions cannot prove an unobserved animated reception overlap.
 fn validate_contacts(trace: &Trace, launch: &Launch, native: bool) -> Result<BTreeMap<u64, u64>> {
     let contact = launch.contact.as_ref().context("missing contact recipe")?;
-    let birth = projectile_events(trace, launch.projectile, "projectile_started")
+    let birth = trace
+        .projectile(launch.projectile, Event::ProjectileStarted)
         .next()
         .context("missing projectile birth")?;
     let born = birth.uint("clock")?;
@@ -627,49 +648,42 @@ fn validate_contacts(trace: &Trace, launch: &Launch, native: bool) -> Result<BTr
     let owner_side = &select!(actors, actor = owner)
         .next()
         .context("unknown projectile owner")?["side"];
-    let start = trace.start_tick()?;
     let mut counts = BTreeMap::new();
     let mut previous = BTreeMap::new();
-    for hit in projectile_events(trace, launch.projectile, "hit") {
+    for hit in trace.projectile(launch.projectile, Event::Hit) {
         let target = hit.uint("target")?;
         let clock = hit.uint("clock")?;
         let age = clock.checked_sub(born).context("contact precedes birth")?;
-        requirements!("projectile contact has invalid ownership, recipient or active age" =>
-            observes!(hit, owner = birth["owner"], action = birth["action"]),
-            actors
+        (observes!(hit, owner = birth["owner"], action = birth["action"])
+            && actors
                 .iter()
-                .any(|actor| actor["actor"] == target && &actor["side"] != owner_side),
-            age > 0,
-            contact
+                .any(|actor| actor["actor"] == target && &actor["side"] != owner_side)
+            && age > 0
+            && contact
                 .active
-                .is_none_or(|[first, last]| (first..=last).contains(&age))
-        );
+                .is_none_or(|[first, last]| (first..=last).contains(&age)))
+        .require("projectile contact has invalid ownership, recipient or active age")?;
         let frame = trace
-            .frames
-            .iter()
-            .find(|frame| frame["combat_tick"] == start + clock)
+            .combat_frame(clock)
             .context("contact lacks its observation frame")?;
         let shot = frame
             .shot(launch.projectile)
             .context("contact has no live projectile")?;
-        ensure!(shot["disarmed"] == false, "contact after projectile disarm");
+        (shot["disarmed"] == false).require("contact after projectile disarm")?;
         if native {
-            requirements!("native contact lacks active state or independent damage inputs" =>
-                shot["contact_active"] == true, hit["damage_inputs"].is_object()
-            );
+            (shot["contact_active"] == true && hit["damage_inputs"].is_object())
+                .require("native contact lacks active state or independent damage inputs")?;
         }
         if let Some(last) = previous.insert(target, clock) {
-            requirements!("projectile recipient cooldown violated" =>
-                clock
-                    .checked_sub(last)
-                    .is_some_and(|gap| gap >= contact.cooldown.max(1))
-            );
+            clock
+                .checked_sub(last)
+                .is_some_and(|gap| gap >= contact.cooldown.max(1))
+                .require("projectile recipient cooldown violated")?;
         }
         let count = counts.entry(target).or_insert(0);
         *count += 1;
-        requirements!("projectile recipient repeat limit exceeded" =>
-            contact.repeat_limit == 0 || *count <= contact.repeat_limit
-        );
+        (contact.repeat_limit == 0 || *count <= contact.repeat_limit)
+            .require("projectile recipient repeat limit exceeded")?;
         super::contact_damage::validate_projectile(hit)?;
     }
     for target in counts.keys() {
@@ -682,56 +696,53 @@ fn validate_contact_hp(trace: &Trace, target: u64) -> Result<()> {
     let start = trace.start_tick()?;
     let mut previous = None;
     for frame in &trace.frames {
-        let clock = frame.uint("combat_tick")? - start;
+        let clock = frame
+            .uint("combat_tick")?
+            .checked_sub(start)
+            .context("contact clock moved backwards")?;
         let actor = frame
             .actor(target)
             .context("contact recipient disappeared")?;
         let hp = actor.signed("hp")?;
         if let Some((before_clock, before_hp)) = previous {
             if clock == before_clock {
-                requirements!("recipient HP changed without a combat update" => hp == before_hp);
+                (hp == before_hp).require("recipient HP changed without a combat update")?;
             } else {
-                requirements!("contact HP observation skipped an update" =>
-                    clock == before_clock + 1
-                );
+                (clock == before_clock + 1).require("contact HP observation skipped an update")?;
                 // Each supplemental outcome is independently checked by the
                 // ordinary poison/contact-outcome validators. Include its
                 // observed HP transition here without admitting unexplained loss.
-                let expected = select!(trace.events, target, clock).try_fold(
-                    before_hp,
-                    |hp, event| -> Result<i64> {
-                        let amount = || {
-                            event["amount"]
-                                .as_i64()
-                                .filter(|amount| *amount > 0)
-                                .context("invalid supplemental HP amount")
-                        };
-                        match event["kind"].as_str() {
-                            Some("hit") => hp
-                                .checked_add(event.signed("hp_change")?)
-                                .context("contact HP overflow"),
-                            Some("poison_pulse") => {
-                                hp.checked_sub(amount()?).context("poison HP overflow")
-                            }
-                            Some("knockdown_impact") => Ok(hp
-                                .checked_sub(amount()?)
-                                .context("impact HP overflow")?
-                                .max(1)),
-                            Some("hp_drained") => {
-                                hp.checked_add(amount()?).context("drain HP overflow")
-                            }
-                            _ => Ok(hp),
-                        }
-                    },
-                )?;
-                requirements!("recipient HP change lacks matching observed contacts" =>
-                    hp == expected
-                );
+                let expected =
+                    select!(trace.events, target, clock).try_fold(before_hp, apply_hp)?;
+                (hp == expected).require("recipient HP change lacks matching observed contacts")?;
             }
         }
         previous = Some((clock, hp));
     }
     Ok(())
+}
+
+fn apply_hp(hp: i64, event: &Value) -> Result<i64> {
+    use Event::*;
+    let Some(kind @ (Hit | PoisonPulse | KnockdownImpact | HpDrained)) = Event::from_row(event)
+    else {
+        return Ok(hp);
+    };
+    let delta = if kind == Hit {
+        event.signed("hp_change")?
+    } else {
+        let amount = event.signed("amount")?;
+        (amount > 0).require("invalid supplemental HP amount")?;
+        if kind == HpDrained { amount } else { -amount }
+    };
+    let next = hp
+        .checked_add(delta)
+        .with_context(|| format!("{kind:?} HP overflow"))?;
+    Ok(if kind == KnockdownImpact {
+        next.max(1)
+    } else {
+        next
+    })
 }
 
 #[cfg(test)]
@@ -785,11 +796,10 @@ mod contact_tests {
         }});
         let attack = json!({"duration":5,"recovery_ticks":0,"recovery_pose":{"clip":"idle"},
             "events":[[2,event]]});
-        for value in [
-            json!({"attack":attack}),
-            json!({"physical":{"callbacks":{"arte":"battle/artes/test/strike"},"attack":attack}}),
-        ] {
-            let track = serde_json::from_value(value).unwrap();
+        let mut physical = attack.clone();
+        physical["physical"] = json!({"arte":"battle/artes/test/strike"});
+        for variant in [&attack, &physical] {
+            let track = serde_json::from_value(json!({"attack":variant})).unwrap();
             let (definition, hit) = emission_at(&track, 2).unwrap();
             let (_, mut launch) = sample();
             assert!(launch.matches(definition));
@@ -861,9 +871,8 @@ fn initial_velocity(
     source: bool,
     heading: f64,
 ) -> Result<[f64; 3]> {
-    requirements!("source launch must be observed after its first update" =>
-        !source || sample.shot.uint("age")?==1
-    );
+    (!source || sample.shot.uint("age")? == 1)
+        .require("source launch must be observed after its first update")?;
     let velocity = sample.velocity;
     // Both observers publish after the first position and velocity update.
     let first = std::array::from_fn(|axis| velocity[axis] - acceleration[axis]);
@@ -875,9 +884,8 @@ fn initial_velocity(
             near(delta, 0., "deterministic launch axis")?;
         } else {
             let divisor = (amplitude * 10.).trunc().abs() as f64;
-            requirements!("unsupported jitter divisor" =>
-                divisor.is_finite(), (1. ..=f64::from(i32::MAX)).contains(&divisor)
-            );
+            (divisor.is_finite() && (1. ..=f64::from(i32::MAX)).contains(&divisor))
+                .require("unsupported jitter divisor")?;
             let step = (delta * 10.).round();
             // Float rotation may introduce rounding; the accepted grid
             // resolution remains the existing 0.01 game-unit precision.
@@ -886,53 +894,50 @@ fn initial_velocity(
                 step / 10.,
                 "launch delta is not on the tenth-unit grid",
             )?;
-            requirements!("launch delta outside signed remainder range" =>
-                step >= -(divisor - 1.).min(32768.), step <= (divisor - 1.).min(32767.)
-            );
+            (step >= -(divisor - 1.).min(32768.) && step <= (divisor - 1.).min(32767.))
+                .require("launch delta outside signed remainder range")?;
         }
     }
     Ok(first)
 }
 
 fn validate_flight(
-    trace: &Trace,
+    flight: &Flight,
     launch: &Launch,
     reference: Option<&Trace>,
-    admitted: &mut Validated,
+    path: &mut Trajectory,
 ) -> Result<()> {
-    let Flight {
+    let &Flight {
+        trace,
         birth_event,
         birth,
         retirement,
-        samples,
-    } = Flight::record(trace, launch)?;
+        ref samples,
+        ref hits,
+    } = flight;
     let duration = retirement
         .checked_sub(birth)
         .context("retirement precedes launch")?;
-    requirements!("projectile exceeds authored lifetime" =>
-        duration > 0, duration <= u64::from(launch.lifetime) + 1
-    );
-    let ricochet = admitted.ricochets.contains(&launch.projectile);
-    let hits: Vec<_> = projectile_events(trace, launch.projectile, "hit").collect();
+    (duration > 0 && duration <= u64::from(launch.lifetime) + 1)
+        .require("projectile exceeds authored lifetime")?;
+    let ricochet = path.ricochet;
     if launch.motion.response.is_some() {
-        ensure!(
-            projectile_events(trace, launch.projectile, "projectile_clashed")
-                .next()
-                .is_none(),
-            "projectile clash requires a separately observed response"
-        );
+        trace
+            .projectile(launch.projectile, Event::ProjectileClashed)
+            .next()
+            .is_none()
+            .require("projectile clash requires a separately observed response")?;
     }
     if ricochet {
-        requirements!("ricochet lacks complete lifetime or owned contact observations" =>
-            hits.len() <= 1,
-            hits.iter().all(|hit| {
+        (hits.len() <= 1
+            && hits.iter().all(|hit| {
                 hit.agrees(birth_event, &["owner", "target"])
                     && hit["hp_change"].as_i64().is_some_and(|change| change < 0)
                     && hit["clock"]
                         .as_u64()
                         .is_some_and(|clock| (birth..retirement - 1).contains(&clock))
-            })
-        );
+            }))
+        .require("ricochet lacks complete lifetime or owned contact observations")?;
     }
     let heading = if launch.motion.world_direction {
         0.
@@ -948,9 +953,7 @@ fn validate_flight(
         heading,
     )?;
     if !ricochet {
-        admitted
-            .model_accelerations
-            .insert(launch.projectile, acceleration);
+        path.acceleration = acceleration.into();
     }
     let mut previous = launch.origin;
     let mut expected_position = launch.origin;
@@ -959,7 +962,7 @@ fn validate_flight(
     let mut angles = [0.; 2];
     let mut spin = -6.;
     let mut boundary_retirement = None;
-    for sample in samples {
+    for &sample in samples {
         let Shot {
             clock,
             position,
@@ -972,8 +975,8 @@ fn validate_flight(
             if launch.clamp_ground {
                 let step = std::array::from_fn(|i| position[i] - previous[i]);
                 let key = model_step_key(sample.frame, shot);
-                if let Some(other) = admitted.clamped_model_steps.insert(key, step) {
-                    compare_axes(&[("ambiguous clamped model movement", step, other)])?;
+                if let Some(other) = path.clamped.insert(key, step) {
+                    axes(step, other, "ambiguous clamped model movement")?;
                 }
                 previous = position;
             }
@@ -1011,14 +1014,11 @@ fn validate_flight(
             .response
             .is_some_and(|response| response.ground_ricochet)
             && expected_position[1] < 0.1;
-        requirements!("unsupported combined ground/contact response" =>
-            !(ground && (contact || contact_rebounded))
-        );
+        (!(ground && (contact || contact_rebounded)))
+            .require("unsupported combined ground/contact response")?;
         if contact || ground {
-            requirements! {
-                "ricochet has no observed orientation before response" => clock > birth;
-                "contact after projectile disarm" => !contact || !disarmed;
-            }
+            (clock > birth).require("ricochet has no observed orientation before response")?;
+            (!contact || !disarmed).require("contact after projectile disarm")?;
             let horizontal = expected_velocity[0].hypot(expected_velocity[2]);
             let scale =
                 if contact { -2. } else { 2. } / if horizontal >= 0.1 { horizontal } else { 1. };
@@ -1031,13 +1031,10 @@ fn validate_flight(
             disarmed = true;
             contact_rebounded |= contact;
         }
-        requirements!("projectile disarm disagrees with its response" =>
-            shot["disarmed"] == disarmed
-        );
+        (shot["disarmed"] == disarmed).require("projectile disarm disagrees with its response")?;
         if ricochet {
-            requirements!("hit after projectile disarm" =>
-                !disarmed || !hits.iter().any(|hit| hit["clock"] == clock)
-            );
+            (!disarmed || !hits.iter().any(|hit| hit["clock"] == clock))
+                .require("hit after projectile disarm")?;
             let world = ricochet_world(
                 model.context("missing ricochet model")?,
                 launch,
@@ -1057,7 +1054,7 @@ fn validate_flight(
                     angles[0] += spin;
                 } else {
                     let horizontal = orientation_velocity[0].hypot(orientation_velocity[2]);
-                    ensure!(horizontal >= 0.1, "unresolved model follow direction");
+                    (horizontal >= 0.1).require("unresolved model follow direction")?;
                     angles = [
                         -90. - orientation_velocity[1].atan2(horizontal).to_degrees(),
                         orientation_velocity[0]
@@ -1070,7 +1067,7 @@ fn validate_flight(
                     angle_basis([pitch, yaw, 0.]),
                     DVec3::from_array(expected_position),
                 );
-                compare_axes(&[("ricochet model transform", world, row_major(transform))])?;
+                axes(world, row_major(transform), "ricochet model transform")?;
             }
         }
         compare_axes(&[
@@ -1087,22 +1084,20 @@ fn validate_flight(
             boundary_retirement = Some(clock + 1);
         }
     }
-    requirements! {
-        "projectile retirement differs from its first boundary exit" =>
-            boundary_retirement.is_none_or(|clock| clock == retirement);
-    }
+    boundary_retirement
+        .is_none_or(|clock| clock == retirement)
+        .require("projectile retirement differs from its first boundary exit")?;
     if duration <= u64::from(launch.lifetime) {
-        requirements!("projectile retired early without an attributed contact or boundary exit" =>
-            boundary_retirement == Some(retirement)
-                || !launch.survives_contact
-                    && hits.iter().any(|event| event["clock"]
+        (boundary_retirement == Some(retirement)
+            || !launch.survives_contact
+                && hits.iter().any(|event| {
+                    event["clock"]
                         .as_u64()
-                        .is_some_and(|clock| clock.checked_add(2) == Some(retirement)))
-        );
+                        .is_some_and(|clock| clock.checked_add(2) == Some(retirement))
+                }))
+        .require("projectile retired early without an attributed contact or boundary exit")?;
     }
-    if boundary_retirement.is_some() {
-        admitted.boundary_retirements.insert(launch.projectile);
-    }
+    path.boundary |= boundary_retirement.is_some();
     Ok(())
 }
 
@@ -1135,29 +1130,21 @@ fn ricochet_world(model: &Value, launch: &Launch, owner: &Value) -> Result<[f64;
         .model
         .as_ref()
         .context("missing ricochet model binding")?;
-    requirements!("unproven ricochet model binding" =>
-        model["owner"] == *owner, model["attachment"]["kind"] == "projectile",
-        model["bank"] == binding.bank.as_str(), model["member"] == binding.member,
-        binding.member == u64::from(binding.template.index), binding.template.has_provenance(),
-        (!launch.motion.face_velocity
-            || model["model"]["clip"].is_null() && model["model"]["frame"].is_null())
-    );
+    (model["owner"] == *owner
+        && model["attachment"]["kind"] == "projectile"
+        && model["bank"] == binding.bank.as_str()
+        && model["member"] == binding.member
+        && binding.member == u64::from(binding.template.index)
+        && binding.template.has_provenance()
+        && (!launch.motion.face_velocity
+            || model["model"]["clip"].is_null() && model["model"]["frame"].is_null()))
+    .require("unproven ricochet model binding")?;
     model["model"].read("world")
 }
 
 fn rotate([x, y, z]: [f64; 3], heading: f64) -> [f64; 3] {
     let (sin, cos) = heading.to_radians().sin_cos();
     [cos * x + sin * z, y, cos * z - sin * x]
-}
-
-fn projectile_events<'a>(
-    trace: &'a Trace,
-    projectile: u64,
-    kind: &'static str,
-) -> impl Iterator<Item = &'a Value> {
-    trace
-        .events_of(kind)
-        .filter(move |event| event["projectile"] == projectile)
 }
 
 /// Match components in axis order across all related observations. Preserve
@@ -1182,6 +1169,10 @@ fn model_step_key(frame: &Value, shot: &Value) -> String {
 }
 
 impl Validated {
+    pub fn path(&self, id: &Value) -> Option<&Trajectory> {
+        self.paths.get(&id.as_u64()?)
+    }
+
     fn binding(&self, effect: &Value) -> Result<Option<&FollowModel>> {
         self.follow
             .iter()
@@ -1196,37 +1187,32 @@ impl Validated {
         effect: &Value,
     ) -> Result<Option<[f64; 12]>> {
         let attachment = &effect["attachment"];
-        let Some(id) = attachment["projectile"]
-            .as_u64()
-            .filter(|id| self.ids.contains(id))
-        else {
+        let Some(path) = self.path(&attachment["projectile"]) else {
             return Ok(None);
         };
-        if self.spinning_ricochets.contains(&id) {
+        if path.spin {
             // Every component of this owned model was already checked against its
             // independently validated flight and allowed pitch choices.
             return Ok(Some(row_major(DAffine3::IDENTITY)));
         }
-        requirements!("unproven model attachment" => attachment["kind"] == "projectile");
+        (attachment["kind"] == "projectile").require("unproven model attachment")?;
         let Some(binding) = self.binding(effect)? else {
             return Ok(None);
         };
-        requirements!("unproven authored model follow behavior" =>
-            binding.follow_origin, binding.template.has_provenance()
-        );
-        let shot = frame.shot(id).context("model has no live projectile")?;
+        (binding.follow_origin && binding.template.has_provenance())
+            .require("unproven authored model follow behavior")?;
+        let shot = frame
+            .shot(attachment.uint("projectile")?)
+            .context("model has no live projectile")?;
         let position = shot.vector("position")?;
         let basis = if binding.follow_orientation {
-            let mut velocity = DVec3::from_array(shot.vector("velocity")?);
-            if let Some(acceleration) = self.model_accelerations.get(&id) {
-                velocity -= DVec3::from_array(*acceleration);
-            }
-            if let Some(step) = self.clamped_model_steps.get(&model_step_key(frame, shot)) {
-                velocity = DVec3::from_array(*step);
-            }
+            let velocity = match path.clamped.get(&model_step_key(frame, shot)) {
+                Some(step) => DVec3::from_array(*step),
+                None => DVec3::from_array(shot.vector("velocity")?) - path.acceleration,
+            };
             let horizontal = velocity[0].hypot(velocity[2]);
             let speed = horizontal.hypot(velocity[1]);
-            requirements!("unresolved model follow direction" => horizontal >= 0.1, speed >= 0.1);
+            (horizontal >= 0.1 && speed >= 0.1).require("unresolved model follow direction")?;
             let right = DVec3::new(velocity.z / horizontal, 0., -velocity.x / horizontal);
             let up = -velocity / speed;
             DMat3::from_cols(right, up, right.cross(up)).transpose()
@@ -1236,7 +1222,7 @@ impl Validated {
         let mut local = model_world(effect)?;
         local.matrix3 = basis * local.matrix3;
         local.translation = basis * (local.translation - DVec3::from_array(position));
-        ensure!(local.is_finite(), "invalid model transform");
+        local.is_finite().require("invalid model transform")?;
         Ok(Some(row_major(local)))
     }
 }
@@ -1248,7 +1234,7 @@ fn follower(orientation: bool) -> Validated {
         "template":{"kind":"effects","content":content,"index":0},
         "follow_origin":true,"follow_orientation":orientation}]);
     Validated {
-        ids: BTreeSet::from([1]),
+        paths: BTreeMap::from([(1, Trajectory::default())]),
         follow: serde_json::from_value(binding).unwrap(),
         ..Default::default()
     }
@@ -1281,7 +1267,7 @@ mod response_contract_tests {
     #[test]
     fn non_facing_ricochet_keeps_rotation_scale_offset_and_animation_observations() {
         let mut validated = follower(false);
-        validated.ricochets.insert(1);
+        validated.paths.get_mut(&1).unwrap().ricochet = true;
         let frame = json!({"projectiles":[{"id":1,"position":[5.,6.,7.]}]});
         let effect = json!({"bank":"bank","member":0,"attachment":{"kind":"projectile","projectile":1},
             "model":{"clip":0,"frame":4.,"world":[0.,2.,0.,6., -3.,0.,0.,8., 0.,0.,4.,10.]}});
@@ -1302,7 +1288,7 @@ mod response_contract_tests {
     #[test]
     fn accelerating_model_uses_the_same_pre_acceleration_direction_as_motion() {
         let mut validated = follower(true);
-        validated.model_accelerations.insert(1, [1., 2., 0.]);
+        validated.paths.get_mut(&1).unwrap().acceleration = DVec3::new(1., 2., 0.);
         let frame = json!({"projectiles":[{"id":1,"position":[5.,6.,7.],"velocity":[1.,2.,1.]}]});
         let effect = json!({"bank":"bank","member":0,"attachment":{"kind":"projectile","projectile":1},
             "model":{"world":[1.,0.,0.,5., 0.,0.,1.,6., 0.,-1.,0.,7.]}});
@@ -1320,7 +1306,7 @@ mod response_contract_tests {
     fn clamped_model_faces_observed_movement_and_keeps_its_relative_transform() {
         let frame = json!({"combat_tick":6,"projectiles":[{"id":1,"position":[5.,0.,0.],"velocity":[1.,-2.,0.]}]});
         let mut validated = follower(true);
-        validated.clamped_model_steps.insert(
+        validated.paths.get_mut(&1).unwrap().clamped.insert(
             model_step_key(&frame, &frame["projectiles"][0]),
             [1., 0., 0.],
         );
@@ -1334,7 +1320,7 @@ mod response_contract_tests {
         let mut wrong = effect.clone();
         wrong["model"]["world"][3] = json!(5.1);
         assert_ne!(validated.canonical_world(&frame, &wrong).unwrap(), expected);
-        validated.clamped_model_steps.clear();
+        validated.paths.get_mut(&1).unwrap().clamped.clear();
         assert_ne!(
             validated.canonical_world(&frame, &effect).unwrap(),
             expected
@@ -1343,7 +1329,7 @@ mod response_contract_tests {
 }
 
 fn pinned_effects(template: &Template) -> Result<SourceBank> {
-    requirements!("expected an effects template" => matches!(template.kind, TemplateKind::Effects));
+    matches!(template.kind, TemplateKind::Effects).require("expected an effects template")?;
     template.content.effects()
 }
 
@@ -1368,10 +1354,9 @@ fn validate_static_model_lifetime(
         return Ok(false);
     };
     let bank = pinned_effects(&binding.template)?;
-    requirements!("model lifetime has inconsistent authored bank" =>
-        binding.template.content.source_digest()? == binding.bank,
-        binding.member == u64::from(binding.template.index)
-    );
+    (binding.template.content.source_digest()? == binding.bank
+        && binding.member == u64::from(binding.template.index))
+    .require("model lifetime has inconsistent authored bank")?;
     let Some(Declaration::ModelParticle {
         template,
         binding: mesh,
@@ -1419,7 +1404,8 @@ fn validate_static_model_samples(
     for trace in [source, native] {
         for frame in &trace.frames {
             let shot = select!(frame.rows("projectiles")?, id = projectile).unique()?;
-            let models = super::compare::effect_models(frame)?
+            let models = frame
+                .rows("effect_models")?
                 .iter()
                 .filter(|model| model["attachment"]["projectile"] == projectile);
             let Some(model) = models
@@ -1428,20 +1414,19 @@ fn validate_static_model_samples(
             else {
                 continue;
             };
-            requirements!("owned model identity or animation changed" =>
-                observes!(
-                    model,
-                    owner = shot.unwrap()["owner"],
-                    bank = binding.bank,
-                    member = binding.member
-                ),
-                model["model"]["clip"].is_null(), model["model"]["frame"].is_null()
-            );
+            (observes!(
+                model,
+                owner = shot.unwrap()["owner"],
+                bank = binding.bank,
+                member = binding.member
+            ) && model["model"]["clip"].is_null()
+                && model["model"]["frame"].is_null())
+            .require("owned model identity or animation changed")?;
             let matrix = validated
                 .canonical_world(frame, model)?
                 .context("owned model lacks its relative transform")?;
             let reference = expected.get_or_insert(matrix);
-            compare_axes(&[("owned model relative transform", matrix, *reference)])?;
+            axes(matrix, *reference, "owned model relative transform")?;
         }
     }
     Ok(expected.is_some())
@@ -1482,25 +1467,6 @@ fn launch_definition(launch: &Launch) -> Result<Projectile> {
     .context("missing authored projectile template")
 }
 
-// Emissions share the model identity and both clocks. Unlike programs,
-// repeated declarations at a single time are coalesced by both observers.
-type TrailEvent = (&'static str, u64, String, u64, (u64, u64));
-
-fn trail_event_key(event: &Value) -> Option<TrailEvent> {
-    let (kind, id) = match event["kind"].as_str()? {
-        "program_started" => ("program_started", "program"),
-        "declaration_started" => ("declaration_started", "member"),
-        _ => return None,
-    };
-    Some((
-        kind,
-        event["owner"].as_u64()?,
-        event["bank"].as_str()?.into(),
-        event[id].as_u64()?,
-        event.event_clock().ok()?,
-    ))
-}
-
 fn trail_model_key(frame: &Value, model: &Value) -> Result<(u64, EffectKey)> {
     Ok((frame.uint("combat_tick")?, effect_key(model)?))
 }
@@ -1509,20 +1475,7 @@ impl Validated {
     /// Remove only the exact birth events whose per-run trail schedule and
     /// complete particle lifetime were checked below. Contacts stay untouched.
     pub(super) fn retain_events(&self, side: usize, events: &mut Vec<Value>) -> Result<()> {
-        let mut counts = self.trail_events[side].clone();
-        events.retain(|event| {
-            if let Some(count) = trail_event_key(event).and_then(|key| counts.get_mut(&key))
-                && *count > 0
-            {
-                *count -= 1;
-                return false;
-            }
-            true
-        });
-        requirements!("qualified trail events disappeared before comparison" =>
-            counts.values().all(|count| *count == 0)
-        );
-        Ok(())
+        self.trail_events[side].remove(events)
     }
 
     /// A free trail retains its own recorded birth origin after its projectile
@@ -1543,8 +1496,7 @@ impl Validated {
 }
 
 fn validate_trail(
-    source: &Trace,
-    native: &Trace,
+    flights: &[Flight; 2],
     launch: &Launch,
     trail: &Trail,
     ground: bool,
@@ -1556,16 +1508,13 @@ fn validate_trail(
     } else {
         bindings.trail_effect
     };
-    requirements!("trail schedule differs from authored projectile" =>
-        (ground
-            || trail.interval > 0
-                && bindings.trail_interval.map(u64::from) == Some(trail.interval)),
-        u32::from(effect.member) == trail.template.index
-    );
+    ((ground
+        || trail.interval > 0 && bindings.trail_interval.map(u64::from) == Some(trail.interval))
+        && u32::from(effect.member) == trail.template.index)
+        .require("trail schedule differs from authored projectile")?;
     let bank = pinned_effects(&trail.template)?;
-    requirements!("trail bank differs from its source bytes" =>
-        trail.template.content.source_digest()? == trail.bank
-    );
+    (trail.template.content.source_digest()? == trail.bank)
+        .require("trail bank differs from its source bytes")?;
     let program = bank
         .programs
         .get(trail.template.index as usize)
@@ -1586,35 +1535,30 @@ fn validate_trail(
     if template.follow_origin || template.follow_orientation {
         return Ok(());
     }
-    for (side, trace) in [source, native].into_iter().enumerate() {
+    for (side, flight) in flights.iter().enumerate() {
+        let trace = flight.trace;
         let onset = trace.onset()?;
         let particles = trace.particles(|row| row["id"].is_u64())?;
-        let events = trace.events.iter().filter_map(trail_event_key).fold(
-            BTreeMap::new(),
-            |mut counts, key| {
-                *counts.entry(key).or_insert(0usize) += 1;
-                counts
-            },
-        );
-        let birth = projectile_events(trace, launch.projectile, "projectile_started")
-            .next()
-            .context("missing trail projectile birth")?;
-        let born = birth.uint("clock")?;
+        let birth = flight.birth_event;
+        let emitter = Emitter {
+            owner: birth.uint("owner")?,
+            bank: &trail.bank,
+            program: u64::from(trail.template.index),
+            member,
+        };
         let mut ground_emitted = false;
-        for frame in &trace.frames {
+        for &sample in &flight.samples {
+            let frame = sample.frame;
             let at = frame.frame_clock()?.elapsed(onset)?;
-            let clock = at.combat;
-            let Some(shot) = frame.shot(launch.projectile) else {
-                continue;
-            };
-            let mut origin = shot.vector("position")?;
+            let clock = sample.clock;
+            let mut origin = sample.position;
             if ground {
                 if ground_emitted || origin[1] >= f64::from(0.1_f32) {
                     continue;
                 }
                 ground_emitted = true;
                 origin[1] = 0.;
-            } else if (clock - born) % trail.interval != 0 {
+            } else if (clock - flight.birth) % trail.interval != 0 {
                 continue;
             }
             let id = select!(
@@ -1625,12 +1569,9 @@ fn validate_trail(
                 age = 1
             )
             .filter(|particle| {
-                particle.vector("origin").is_ok_and(|value| {
-                    value
-                        .into_iter()
-                        .zip(origin)
-                        .all(|(a, b)| (a - b).abs() <= 0.01)
-                })
+                particle
+                    .vector("origin")
+                    .is_ok_and(|point| axes(point, origin, "trail origin").is_ok())
             })
             .witness("trail emission lacks its unique source-relative particle")?
             .uint("id")?;
@@ -1642,16 +1583,17 @@ fn validate_trail(
                     .is_some_and(|tick| (clock..clock + lifetime).contains(&tick))
             });
             for sample in samples {
-                requirements!("trail particle lifetime differs from its authored duration" =>
-                    expected.next().is_some_and(|(index,_)| index == sample.index)
-                );
+                expected
+                    .next()
+                    .is_some_and(|(index, _)| index == sample.index)
+                    .require("trail particle lifetime differs from its authored duration")?;
                 let (at, particle, sample) = (sample.clock.0, sample.row, sample.frame);
-                requirements!("trail particle identity or update age changed" =>
-                    observes!(particle, owner = birth["owner"], bank = trail.bank, member),
-                    particle["age"] == at - clock + 1, particle["initialized"] == true
-                );
+                (observes!(particle, owner = birth["owner"], bank = trail.bank, member)
+                    && particle["age"] == at - clock + 1
+                    && particle["initialized"] == true)
+                    .require("trail particle identity or update age changed")?;
                 let observed_origin = particle.vector("origin")?;
-                compare_axes(&[("trail particle retained origin", observed_origin, origin)])?;
+                axes(observed_origin, origin, "trail particle retained origin")?;
                 if matches!(declaration, Declaration::ModelParticle { .. }) {
                     let model = select!(
                         sample.rows("effect_models")?,
@@ -1666,29 +1608,9 @@ fn validate_trail(
                         .insert(trail_model_key(sample, model)?, origin);
                 }
             }
-            requirements!("trail cleanup was not fully observed" =>
-                samples.len() as u64 == lifetime, expected.next().is_none()
-            );
-            for (kind, slot) in [
-                ("program_started", u64::from(trail.template.index)),
-                ("declaration_started", member),
-            ] {
-                let key = (
-                    kind,
-                    birth.uint("owner")?,
-                    trail.bank.clone(),
-                    slot,
-                    (clock, at.presentation),
-                );
-                let observed = events.get(&key).copied().unwrap_or_default();
-                let count = validated.trail_events[side].entry(key).or_default();
-                if kind == "declaration_started" {
-                    *count = 1;
-                } else {
-                    *count += 1;
-                }
-                requirements!("authored trail birth is missing or incorrectly timed" => observed >= *count);
-            }
+            (samples.len() as u64 == lifetime && expected.next().is_none())
+                .require("trail cleanup was not fully observed")?;
+            validated.trail_events[side].expect(emitter, (clock, at.presentation), 1);
         }
     }
     Ok(())
@@ -1749,7 +1671,7 @@ mod lifecycle_contract_tests {
         let mut other = birth.clone();
         other["clock"] = json!(3);
         let mut validated = Validated::default();
-        validated.trail_events[0].insert(trail_event_key(&birth).unwrap(), 1);
+        validated.trail_events[0] = Schedule::from_iter(Emission::read(&birth));
         let mut events = vec![birth.clone(), hit.clone(), other.clone()];
         validated.retain_events(0, &mut events).unwrap();
         assert_eq!(events, vec![hit, other.clone()]);
@@ -1854,11 +1776,14 @@ mod steering_contract_tests {
             frame["projectiles"][0]["position"][0] =
                 json!(frame["projectiles"][0]["position"][0].as_f64().unwrap() + 0.0001);
         }
-        validate_steering_history(&source, &native, &launch).unwrap();
+        let check = |trace: &Trace| {
+            validate_steering_history(&Flight::pair(&source, trace, &launch)?, &launch)
+        };
+        check(&native).unwrap();
         rejects!(
             source,
             wrong,
-            validate_steering_history(&source, &wrong, &launch),
+            check(&wrong),
             wrong.frames[2]["projectiles"][0]["velocity"][2] = json!(0.1),
             wrong.frames[2]["projectiles"][0]["position"][0] = json!(5.),
             wrong.frames[1]["projectiles"][0]["position"][0] = json!(1.),

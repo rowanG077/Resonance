@@ -15,14 +15,14 @@ mod source;
 pub use auxiliary::{decompile_utf8_messages, write_message_parts};
 pub use catalog::Definitions;
 pub(crate) use decode::wrap_calls;
-pub use decode::{Decompilation, IdentityUse, MessageIdentityUse, decompile};
+pub use decode::{Binary, Decompilation, IdentityUse, MessageIdentityUse, decompile};
 pub(crate) use encode::validate_messages;
 pub use encode::{compile, compile_program};
 pub use source::Source;
 
 use crate::compiler::{Diagnostic, Location};
+use crate::scenario::{Analysis, Encoding, Instruction};
 use std::collections::BTreeMap;
-use symphonia_script::scenario::{Analysis, Instruction};
 
 // Shared by the precedence parser and the lossless expression printer.
 const PREFIX_PRECEDENCE: u8 = 13;
@@ -41,16 +41,11 @@ fn straight_line<'a>(
     labels: &'a Labels,
     start: u32,
 ) -> impl Iterator<Item = &'a Instruction> {
-    let mut next = start;
-    analysis
-        .instructions
-        .range(start..)
-        .map(|(_, i)| i)
-        .take_while(move |i| {
-            let contiguous = i.pc == next && (i.pc == start || !labels.contains_key(&i.offset));
-            next = i.end_pc();
-            contiguous
-        })
+    std::iter::successors(analysis.instruction(start), |i| {
+        analysis
+            .instruction(i.end_pc())
+            .filter(|next| !labels.contains_key(&next.offset))
+    })
 }
 
 /// Identity namespaces shared by native script instructions.
@@ -117,14 +112,14 @@ fn error(message: impl Into<String>) -> Diagnostic {
     Location::start("scenario").error(message)
 }
 
-fn literal_width(value: i32) -> &'static str {
+fn literal_encoding(value: i32) -> Encoding {
     if i8::try_from(value).is_ok() {
-        "s8"
+        Encoding::Push8
     } else if i16::try_from(value).is_ok() {
-        "s16"
+        Encoding::Push16
     } else if u16::try_from(value).is_ok() {
-        "u16"
+        Encoding::PushU16
     } else {
-        "s32"
+        Encoding::Push32
     }
 }

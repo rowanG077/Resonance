@@ -7,6 +7,7 @@ use symphonia_script::compiler::{Target, native_reference};
 use {
     anyhow::Context,
     clap::ValueEnum,
+    resonance_game::overworld::scripts::Rules,
     resonance_script::StandardSources,
     symphonia_script::compiler::{ScriptKind, SourceResolver, script_kind},
 };
@@ -114,6 +115,15 @@ fn main() -> anyhow::Result<()> {
                     .unwrap_or(&generated),
             };
             for module in &modules {
+                if module == Rules::MODULE {
+                    anyhow::ensure!(
+                        matches!(host, None | Some(Host::World)),
+                        "{} requires the world host",
+                        Rules::MODULE
+                    );
+                    Rules::prepare(&sources).context("checking world rules")?;
+                    continue;
+                }
                 let source = sources
                     .source(module)
                     .with_context(|| format!("module not found: {module}"))?;
@@ -172,17 +182,7 @@ fn main() -> anyhow::Result<()> {
             modules,
         } => SourceTree::load(root)?.format(modules, messages_root.as_deref(), check)?,
         #[cfg(feature = "hosts")]
-        Command::Api { host: Some(host) } => {
-            let reference = match host {
-                Host::Field => symphonia_script::compiler::native_reference_with_parameters(
-                    resonance_events::authored::native_signatures(),
-                ),
-                Host::Menu => resonance_game::menu::script::native_reference(),
-                Host::Paint => resonance_game::menu::script::paint::native_reference(),
-                _ => native_reference(&host.declarations()),
-            };
-            print!("{reference}");
-        }
+        Command::Api { host: Some(host) } => print!("{}", native_reference(&host.declarations())),
         Command::Api { .. } => print!("{}", native_reference(&[])),
         Command::Scenario(command) => command.run()?,
         #[cfg(feature = "hosts")]

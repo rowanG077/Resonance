@@ -1,32 +1,17 @@
 //! Instance-local script bindings; shared meshes and clips carry no behavior.
 use crate::model_preview::ModelPreview;
-use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, sync::Arc};
+use crate::prelude::*;
 use symphonia_script::Program;
 use symphonia_script::authored::{NativeDeclaration, Type};
 use symphonia_script::compiler::{ScriptKind, SourceResolver};
-use symphonia_script::vm::{AuthoredBindings, Host, Memory, NativeResult, RunEvent, Vm};
-
-#[symphonia_script::asset(strict, PartialEq)]
-pub struct ModelBehaviorBinding {
-    pub module: String,
-    pub function: String,
-}
+use symphonia_script::vm::{
+    AuthoredBindings, Host, Memory, NativeHandler, NativeResult, RunEvent, Vm,
+};
 
 #[symphonia_script::asset(Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Node {
     pub part: u16,
     pub bone: u16,
-}
-
-impl ModelBehaviorBinding {
-    pub fn validate(&self) -> Result<()> {
-        requirements!("invalid model behavior entry" =>
-            self.module.split("::").all(crate::script_identifier),
-            crate::script_identifier(&self.function)
-        );
-        Ok(())
-    }
 }
 
 const NODE: Type = Type::Handle("model::Node");
@@ -55,9 +40,10 @@ fn vector(arguments: &[i32]) -> [f32; 3] {
 macro_rules! model_api {
     ($($name:literal($($ty:expr),*) -> $result:expr => |$host:ident, $args:ident| $body:expr;)+) => {
         AuthoredBindings::<Self>::new()
-            $(.function($name, &[$($ty),*], $result, false, |$host, $args, _| {
-                Ok(NativeResult::Continue($body))
-            }))+
+            $(.function($name, None, &[$($ty),*], $result, false, NativeHandler::Scalar(|$host, $args, _| {
+                let value: Option<i32> = $body;
+                Ok(NativeResult::Continue(value.map(Into::into)))
+            })))+
     };
 }
 
@@ -133,38 +119,43 @@ pub struct PreparedBehavior {
     elevation: f32,
 }
 impl PreparedBehavior {
-    /// Resolve interned node names once; native calls then use indexed handles.
+    /// Bind the host contract independently of model geometry. Both installation
+    /// checks and live previews use the same public entry and authored program.
+    fn compile(sources: &impl SourceResolver, binding: &str) -> Result<(Program, u32)> {
+        let (module, function) = crate::script_function(binding)?;
+        let (program, entry) = symphonia_script::compiler::compile_functions(
+            module,
+            sources,
+            &native_declarations(),
+            ScriptKind::Model,
+            |exports| exports.entry(function, [], []),
+        )?;
+        program
+            .assets()
+            .is_empty()
+            .require("model behavior has unsupported assets")?;
+        program
+            .authored()
+            .context("expected an authored model behavior")?
+            .texts
+            .is_empty()
+            .require("model behavior cannot display messages")?;
+        Ok((program, entry))
+    }
+
+    pub fn check(sources: &impl SourceResolver, binding: &str) -> Result<()> {
+        Self::compile(sources, binding).map(drop)
+    }
+
+    /// Resolve interned node names once. Native calls then use indexed handles.
     pub fn prepare(
         sources: &impl SourceResolver,
-        binding: &ModelBehaviorBinding,
+        name: &str,
         preview: &ModelPreview,
     ) -> Result<Self> {
-        binding.validate()?;
         preview.validate()?;
-        let module =
-            symphonia_script::compiler::compile(&binding.module, sources, &native_declarations())?;
-        requirements! {
-            "model behavior requires `script model;`" => module.kind == ScriptKind::Model;
-            "model behavior has unsupported assets" => module.program.assets().is_empty();
-        }
-        let authored = module
-            .program
-            .authored()
-            .context("expected an authored model behavior")?;
-        ensure!(
-            authored.texts.is_empty(),
-            "model behavior cannot display messages"
-        );
-        let name = format!("{}::{}", binding.module, binding.function);
-        let function = authored
-            .functions
-            .iter()
-            .find(|f| f.name == name)
-            .with_context(|| format!("missing model behavior function {name}"))?;
-        ensure!(
-            !function.is_task && function.results == 0 && function.parameters == 0,
-            "model behavior must be a parameterless synchronous function without a result"
-        );
+        let (program, entry) = Self::compile(sources, name)?;
+        let authored = program.authored().unwrap();
         let primary = &preview.parts[0].scene.bone_names;
         let names = node_names(primary);
         let keys: BTreeMap<_, _> = occurrences(primary).zip(&names).collect();
@@ -187,9 +178,8 @@ impl PreparedBehavior {
             .iter()
             .map(|name| named.remove(name).unwrap_or_default())
             .collect();
-        let entry = function.entry;
         Ok(Self {
-            program: Arc::new(module.program),
+            program: Arc::new(program),
             entry,
             nodes,
             elevation: preview.elevation,
@@ -214,9 +204,8 @@ impl PreparedBehavior {
             .map_err(|error| {
                 let location = self.program.authored().and_then(|m| {
                     m.locations
-                        .range(..=error.pc)
-                        .next_back()
-                        .map(|(_, location)| location)
+                        .get(error.pc as usize)
+                        .or_else(|| m.locations.last())
                 });
                 match location {
                     Some(location) => anyhow::anyhow!(
@@ -228,9 +217,8 @@ impl PreparedBehavior {
                     None => anyhow::anyhow!(error),
                 }
             })?;
-        requirements!("model behavior unexpectedly suspended" =>
-            matches!(outcome.event, RunEvent::Halted)
-        );
+        matches!(outcome.event, RunEvent::Halted)
+            .require("model behavior unexpectedly suspended")?;
         Ok(host.pose)
     }
 }

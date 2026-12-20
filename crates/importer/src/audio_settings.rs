@@ -38,7 +38,7 @@ fn stream_mix(image: &PeImage) -> Result<Mix> {
     let music = constant(0x570910, [0xdc, 0x0d])?;
     let battle = -constant(0x428ae2, [0xdc, 0x0d])?;
     // Both actor-bank and BTLSTR speech use the battle conversion.
-    requirements!("battle voice scales differ" => battle == -constant(0x428bac, [0xdc, 0x0d])?);
+    (battle == -constant(0x428bac, [0xdc, 0x0d])?).require("battle voice scales differ")?;
     let voices = map_rows(0..128, |level| {
         (((f64::from(level) * dialogue - full).trunc() + full) / full) as f32
     });

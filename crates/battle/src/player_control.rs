@@ -1,13 +1,12 @@
 //! Apply commands after target selection. Guard and jump share ground
 //! action admission, but keep their own motion and input deadlines.
+use crate::prelude::*;
 use crate::{
-    Activity, ActorId, Battle, Control, ControlInput, Cue,
+    ControlInput,
     action_selection::{ActionCandidate, GroundMotion, InputIntent},
     control::{Locomotion, MOVEMENT_STICK_THRESHOLD, Turn},
     mobility::Mobility,
-    state::ActorTask,
 };
-use anyhow::Result;
 
 impl Battle {
     pub(crate) fn leave_locomotion(&mut self, i: ActorId) {
@@ -22,31 +21,25 @@ impl Battle {
         actor: ActorId,
         candidate: ActionCandidate,
         guarding: bool,
-        cues: &mut Vec<Cue>,
     ) -> Result<bool> {
         if self.prepared.special_guard(actor) == Some(candidate.action) {
-            self.start_special_guard(actor, candidate.action, cues)?;
+            self.start_special_guard(actor, candidate.action)?;
             return Ok(true);
         }
         if guarding {
-            self.activate_counter(actor, cues);
+            self.activate_counter(actor);
         }
         let command = crate::approach::ApproachCommand::Ground(candidate);
-        self.begin_approach(actor, self.runtime[actor].target, command)?;
+        self.begin_approach(actor, self.actors[actor].opponent(), command)?;
         Ok(false)
     }
 
-    pub(crate) fn player_control(
-        &mut self,
-        input: ControlInput,
-        cues: &mut Vec<Cue>,
-    ) -> Result<()> {
+    pub(crate) fn player_control(&mut self, input: ControlInput) -> Result<()> {
         let actor = input.actor;
-        let i = actor.index();
         let owner = &self.actors[actor];
         if self.runtime[actor].task().mobility().is_some() {
             if self.activity(actor) == Activity::Jumping {
-                let guard = owner.equipment.control_ex.aerial_guard && input.guard.held;
+                let guard = owner.has_ex(Ex::AerialGuard) && input.guard.held;
                 let motion = if guard {
                     GroundMotion::Guard
                 } else {
@@ -56,7 +49,7 @@ impl Battle {
                     motion,
                     ..Default::default()
                 };
-                self.actors[actor].input.action = self.player_action_candidate(input, true, cues);
+                self.actors[actor].input.action = self.player_action_candidate(input, true);
             }
             return Ok(());
         }
@@ -75,7 +68,7 @@ impl Battle {
             && let Some(guard) = self.learned_guard(actor)
         {
             let request = actor.request(guard.action, actor);
-            if self.action_rejection(request)?.is_none() {
+            if self.admit_command(request, None, false).is_ok() {
                 self.runtime[actor].special_guard_pending = Some(guard.catalogue);
                 let owner = &mut self.actors[actor];
                 owner.guard.active = false;
@@ -85,16 +78,19 @@ impl Battle {
             return Ok(());
         }
         let normal = self.runtime[actor].combo.history.is_empty();
-        if commands && let Some(candidate) = self.player_action_candidate(input, normal, cues) {
-            self.start_player_action(actor, candidate, true, cues)?;
-        } else if commands && !owner.heavy() && (jump || self.backstep_requested(input)) {
+        if commands && let Some(candidate) = self.player_action_candidate(input, normal) {
+            self.start_player_action(actor, candidate, true)?;
+        } else if commands
+            && !self.actors[actor].heavy()
+            && (jump || self.backstep_requested(input))
+        {
             let motion = if jump {
                 Mobility::LaunchJump
             } else {
                 Mobility::LaunchBackstep
             };
-            self.set_task(i, ActorTask::Mobility(motion));
-        } else if owner.guard.recovery == 0
+            self.set_task(actor, ActorTask::Mobility(motion));
+        } else if self.actors[actor].guard.recovery == 0
             && (!commands
                 || !input.guard.held
                     && (guard_hold == 0
@@ -108,15 +104,10 @@ impl Battle {
         Ok(())
     }
 
-    pub(crate) fn execute_ground_command(
-        &mut self,
-        actor: ActorId,
-        cues: &mut Vec<Cue>,
-    ) -> Result<()> {
-        let i = actor.index();
+    pub(crate) fn execute_ground_command(&mut self, actor: ActorId) -> Result<()> {
         let mut intent = self.actors[actor].input;
         if !self.actors[actor].needs_landing() {
-            self.advance_attack_charge(actor, cues);
+            self.advance_attack_charge(actor);
             if intent.action.is_none() {
                 if let Some(locomotion) = intent.motion.locomotion() {
                     if locomotion == Locomotion::Stop {
@@ -127,28 +118,28 @@ impl Battle {
                     self.apply_locomotion(actor, locomotion);
                 }
                 if intent.face_target {
-                    self.refresh_selector_facing(actor, self.runtime[actor].target);
+                    self.refresh_selector_facing(actor, self.actors[actor].opponent());
                 }
             }
         }
         if let Some(candidate) = intent.action {
             if self.actors[actor].movement.hover_ready()
-                && self.start_player_action(actor, candidate, false, cues)?
+                && self.start_player_action(actor, candidate, false)?
             {
                 return Ok(());
             }
         } else if intent.motion == GroundMotion::Guard && !intent.jump {
-            self.enter_player_guard(i);
+            self.enter_player_guard(actor);
             self.runtime[actor].control.as_mut().unwrap().guard_hold =
                 crate::guard::BLOCK_RECOVERY_TICKS;
             // The pose starts at selection; blocking starts on the next visit.
             self.actors[actor].guard.active = false;
-            self.set_task(i, ActorTask::EnteringGuard);
+            self.set_task(actor, ActorTask::EnteringGuard);
             self.actors[actor].input = InputIntent::default();
             self.leave_locomotion(actor);
         }
         if matches!(intent.motion, GroundMotion::Idle | GroundMotion::Walk) {
-            self.remember_idle_home(i);
+            self.remember_idle_home(actor);
         }
         if intent.jump
             && (matches!(self.activity(actor), Activity::Idle | Activity::Guarding)
@@ -156,10 +147,10 @@ impl Battle {
                     && self.runtime[actor].task().approach().is_some())
             && !self.actors[actor].heavy()
         {
-            self.set_task(i, ActorTask::Mobility(Mobility::LaunchJump));
+            self.set_task(actor, ActorTask::Mobility(Mobility::LaunchJump));
             self.leave_locomotion(actor);
         } else if intent.motion == GroundMotion::Taunt {
-            self.begin_taunt(actor, cues);
+            self.begin_taunt(actor);
         } else {
             self.face_ground_command(actor, intent);
         }
@@ -167,11 +158,11 @@ impl Battle {
     }
 
     fn face_ground_command(&mut self, actor: ActorId, intent: InputIntent) {
-        let i = actor.index();
-        let normal = intent
-            .action
-            .is_some_and(|candidate| self.prepared.actions[candidate.action].normal.is_some())
-            && self.player_ground_approach(i);
+        let normal = intent.action.is_some_and(|candidate| {
+            self.prepared.actions[candidate.action]
+                .normal_attack()
+                .is_some()
+        }) && self.player_ground_approach(actor);
         let idle = intent.motion == GroundMotion::Idle && intent.action.is_none();
         let settling = idle && self.actors[actor].movement.ground_turn_origin.is_some();
         let controller = self.runtime[actor].control.as_mut().unwrap();
@@ -183,7 +174,7 @@ impl Battle {
         } else if normal {
             self.actors[actor].control == Control::Manual
         } else {
-            !self.approach_within_range(i)
+            !self.approach_within_range(actor)
         };
         if !turns {
             return;

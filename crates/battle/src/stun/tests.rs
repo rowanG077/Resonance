@@ -1,18 +1,15 @@
 use super::*;
 use crate::conditions::{
     Condition::{PhysicalBarrier, ShortStun, Sleep, Stun as Stunned},
-    ConditionSet, Conditions, Layers,
+    Layers,
 };
 use crate::damage::{certain_condition, damage_result};
-use crate::tests::scenario::Step::{Tick, Wait};
-use crate::tests::{self, count_cues, prepare_actors, prepared};
+use crate::tests::prelude::*;
+use crate::tests::{self, prepared};
 use crate::{
-    ActionId, Activity, Affinity, BattleInput, GuardResult, HitRule, Power,
-    Side::{self, Enemy, Party},
+    Affinity, BattleInput, GuardResult, HitRule,
+    Side::{Enemy, Party},
 };
-use anyhow::Result;
-use resonance_content::{observe, scenarios};
-use std::sync::Arc;
 
 const VICTIM: ActorId = ActorId(1);
 
@@ -30,10 +27,9 @@ fn battle() -> Battle {
 fn melee() -> HitRule {
     HitRule {
         overlimit_pause: true,
-        power: Power::Fixed(8),
         stun_chance: 100,
         hitstun: 20,
-        ..tests::hit()
+        ..crate::tests::fixed_hit(8)
     }
 }
 
@@ -60,13 +56,13 @@ scenarios! {
             let cues = contact(b, sleep_hit())?;
         } => [
             cues.contains(&Cue::Interrupted { action }), b.activity(VICTIM) => Activity::Sleeping,
-            b.action_rejection(request)? => Some(crate::Rejection::Busy),
+            b.admit_command(request, None, false).err() => Some(crate::Rejection::Busy),
             b.actors[VICTIM].conditions.remaining(Sleep) => Some(90),
-            b.frame(vec![], None).actors[VICTIM].stun_remaining => 0,
+            b.snapshot().actors[VICTIM].stun_remaining => 0,
         ];
         {
             if cure {
-                b.apply_cure(VICTIM, crate::conditions::Cure::Physical, &mut vec![]);
+                b.apply_cure(VICTIM, crate::conditions::Cure::Physical);
             } else {
                 b.play(Wait(90))?;
                 assert_eq!(b.activity(VICTIM), Activity::Sleeping);
@@ -79,7 +75,7 @@ scenarios! {
         {
             let mut shot = tests::contact_projectile(false, true);
             shot.lifetime = Some(32);
-            let rule = shot.contact.as_mut().unwrap();
+            let rule = shot.volume();
             rule.hit = HitRule { cooldown: 10, ..sleep_hit() };
             rule.repeat_limit = 3;
             tests::fire(b, shot, 1, 0, [0.; 3])?;
@@ -135,7 +131,7 @@ fn stun_chance_respects_immunity_resistance_bonuses_and_guarding() -> Result<()>
     }
     target.conditions = Default::default();
     target.reaction.stun.resistance = 255;
-    owner.equipment.stun_ex_bonus = true;
+    owner.equip_ex([Ex::StunBonus]);
     assert_eq!(chance_percent(&owner, &target, 0), 5);
     owner.reaction.stun.chance_bonus = 100;
     target.reaction.stun.resistance = 0;
@@ -170,7 +166,7 @@ fn stun_chance_respects_immunity_resistance_bonuses_and_guarding() -> Result<()>
     check_draw(&owner, &target, 100, broken, (true, true))?;
     assert!(roll(&owner, &target, 10, hit, |_| anyhow::bail!("missing draw")).is_err());
     owner.reaction.stun.chance_bonus = 0;
-    owner.equipment.stun_ex_bonus = false;
+    owner.equipment.ex.set(Ex::StunBonus, false);
     for (value, expected) in [(3403, true), (30906, true), (47559, false)] {
         assert_eq!(
             roll(&owner, &target, 10, hit, sample(10, value))?,
@@ -204,12 +200,12 @@ scenarios! {
                 clock: 2, owner: ActorId(0), target: VICTIM, action: 1, contact: Contact::Projectile(1),
             };
             let distribution = ProjectileScatter {
-                position_range: 4, position_step: 35., lateral_range: 40, lateral_step: 0.1,
+                position_range: 4.try_into()?, position_step: 35., lateral_range: 40.try_into()?, lateral_step: 0.1,
             };
             let scatter = Scatter { key, values: [55693, 23658, 13173], distribution };
             let ring = HammerRing {
                 count: 10, angle_step: 0.6, speed: 4., speed_jitter: 0.05,
-                lift: 7., lift_jitter: 0.1, jitter_range: 50,
+                lift: 7., lift_jitter: 0.1, jitter_range: 50.try_into()?,
             };
             let condition = HitCondition {
                 condition: crate::conditions::Condition::Curse, chance: 50, value: 0,
@@ -255,7 +251,7 @@ scenarios! {
         ];
         {
             once(3403, || inputs.stun(actual, 10))?;
-            let wrong_range = ProjectileScatter { position_range: 5, ..distribution };
+            let wrong_range = ProjectileScatter { position_range: 5.try_into()?, ..distribution };
         } => [inputs.scatter(actual, wrong_range).is_err()];
         {
             once(scatter.values, || inputs.scatter(actual, distribution))?;
@@ -313,7 +309,7 @@ fn presentation(b: &mut Battle) -> Result<crate::Effects> {
     model.reactions.hurt = [Some(1); 2];
     model.reactions.stunned = Some(2);
     model.idle_motions[0] = Some(0);
-    b.set_models(tests::models(b.actors(), [None, Some(Arc::new(model))])?);
+    b.show_models([(VICTIM, model)])?;
     let birds = (
         crate::ResourceId(77),
         Arc::new(tests::particle_definition(19)),
@@ -404,9 +400,7 @@ fn stun_interrupts_work_and_recovers_without_resuming_it() -> Result<()> {
 #[test]
 fn stun_recovery_and_chirps_follow_the_active_countdown() {
     fn recovery(control: Control, short: bool, struggle: bool) -> (u32, Vec<u32>) {
-        let mut target = actor(Party);
-        target.control = control;
-        target.position = [24., 0., -10.];
+        let mut target = actor(Party).controlled(control).at([24., 0., -10.]);
         if short {
             target.conditions = Conditions::immune_to(ShortStun);
         }
@@ -421,8 +415,9 @@ fn stun_recovery_and_chirps_follow_the_active_countdown() {
             motions: None,
         }));
         let sound = crate::Sound::Cue(321);
-        let mut battle = prepared.with_stun_sound(Some(sound)).finish().unwrap();
-        battle.enter_stun(ActorId(0), &mut vec![]);
+        prepared.settings.stun_sound = Some(sound);
+        let mut battle = prepared.finish().unwrap();
+        battle.enter_stun(ActorId(0));
         let input = |paused, struggle| BattleInput {
             paused,
             controllers: vec![crate::ControlInput {

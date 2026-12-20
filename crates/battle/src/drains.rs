@@ -1,4 +1,4 @@
-use crate::{ActorId, Battle, Cue, RecoveryKind, conditions::ConditionLabel};
+use crate::{ActorId, Battle, Ex, RecoveryKind, conditions::ConditionLabel};
 use anyhow::Result;
 
 impl Battle {
@@ -9,21 +9,22 @@ impl Battle {
         kind: RecoveryKind,
         percent: u8,
         ex_bonus: u16,
-        cues: &mut Vec<Cue>,
     ) -> Result<()> {
         if damage <= 0 || self.actor(owner)?.hp <= 0 {
             return Ok(());
         }
         let actor = &mut self.actors[owner];
         let boosted = match kind {
-            RecoveryKind::Hp => actor.equipment.recovery.life_drain,
-            RecoveryKind::Tp => actor.equipment.recovery.spirit_drain,
+            RecoveryKind::Hp => actor.has_ex(Ex::LifeDrain),
+            RecoveryKind::Tp => actor.has_ex(Ex::SpiritDrain),
         };
         let bonus = if boosted { i64::from(ex_bonus) } else { 0 };
         let nominal = (i64::from(damage) * i64::from(percent) / 100 + bonus)
             .clamp(1, i64::from(i32::MAX)) as i32;
-        cues.push(actor.recover_flat(owner, kind, nominal, true));
-        cues.push(actor.condition_label(owner, ConditionLabel::Drain(kind)));
+        self.cues
+            .push(actor.recover_flat(owner, kind, nominal, true));
+        self.cues
+            .push(actor.condition_label(owner, ConditionLabel::Drain(kind)));
         Ok(())
     }
 }
@@ -31,10 +32,7 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Side,
-        tests::{actor, prepare_actors},
-    };
+    use crate::tests::prelude::*;
 
     #[test]
     fn seal_bonuses_are_flat_match_the_drained_vital_and_require_a_hit() -> Result<()> {
@@ -50,14 +48,13 @@ mod tests {
             owner.set_test_vitals((1, 100), (0, 100));
             owner.position = [20., 0., 30.];
             owner.body.center_offset = [0., 15., 0.];
-            owner.equipment.recovery.life_drain = hp_bonus;
-            owner.equipment.recovery.spirit_drain = tp_bonus;
+            owner.equipment.ex.set(Ex::LifeDrain, hp_bonus);
+            owner.equipment.ex.set(Ex::SpiritDrain, tp_bonus);
             let mut battle = prepare_actors([owner], 1).finish()?;
-            let mut cues = vec![];
             let bonus = if kind == RecoveryKind::Hp { 50 } else { 5 };
-            battle.drain_contact(ActorId(0), 0, kind, percent, bonus, &mut cues)?;
-            assert!(cues.is_empty());
-            battle.drain_contact(ActorId(0), 100, kind, percent, bonus, &mut cues)?;
+            battle.drain_contact(ActorId(0), 0, kind, percent, bonus)?;
+            assert!(battle.cues.is_empty());
+            battle.drain_contact(ActorId(0), 100, kind, percent, bonus)?;
             let recovered = match kind {
                 RecoveryKind::Hp => battle.actors[0].hp - 1,
                 RecoveryKind::Tp => i32::from(battle.actors[0].tp),
@@ -65,7 +62,7 @@ mod tests {
             assert_eq!(recovered, expected);
             let owner = ActorId(0);
             assert_eq!(
-                cues,
+                battle.cues,
                 [
                     Cue::recovered(owner, kind, (expected, expected), true),
                     Cue::ConditionLabel {

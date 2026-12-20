@@ -1,6 +1,5 @@
 //! Actor contact geometry.
-use anyhow::{Result, ensure};
-use resonance_content::requirements;
+use crate::prelude::*;
 
 pub use resonance_content::battle_projectile::HitShape;
 
@@ -60,12 +59,11 @@ state_record! {
 
 impl Body {
     pub(crate) fn validate(&self) -> Result<()> {
-        requirements!("invalid battle body" =>
-            self.scale.is_finite(), self.scale > 0.,
-            self.center_offset.iter().all(|v| v.is_finite()),
-            self.collider.is_none_or(|c| c.validate(self.scale))
-        );
-        Ok(())
+        (self.scale.is_finite()
+            && self.scale > 0.
+            && self.center_offset.iter().all(|v| v.is_finite())
+            && self.collider.is_none_or(|c| c.validate(self.scale)))
+        .require("invalid battle body")
     }
     pub(crate) fn center(&self, mut root: [f32; 3]) -> [f32; 3] {
         root[1] += self.collider.map_or(0., |c| c.center_height * self.scale);
@@ -83,11 +81,10 @@ impl crate::Battle {
         let actor = &self.actors[id];
         // A held target follows its attachment after ordinary model placement.
         let placement = placement.filter(|_| !self.is_captured(id));
-        let prepared = actor.body.collider.and_then(|_| {
-            self.models
-                .as_ref()
-                .and_then(|models| models.reception_points(id, actor, placement))
-        });
+        let prepared = actor
+            .body
+            .collider
+            .and_then(|_| self.models.reception_points(id, actor, placement));
         let fallback = prepared
             .is_none()
             .then(|| actor.hurt_point(height))
@@ -171,7 +168,7 @@ pub(crate) fn impact_point(
     let hurt_radius = point.radius * target_scale;
     let horizontal = radius.mul_add(attack_scale, hurt_radius);
     let vertical = height.mul_add(attack_scale, hurt_radius);
-    requirements!("actor contact bounds overflow" => horizontal.is_finite(), vertical.is_finite());
+    (horizontal.is_finite() && vertical.is_finite()).require("actor contact bounds overflow")?;
     let delta: [f32; 3] = std::array::from_fn(|i| point.center[i] - center[i]);
     let overlaps = match shape {
         HitShape::Box => {
@@ -187,7 +184,7 @@ pub(crate) fn impact_point(
             }
             let distance = planar(delta);
             let end = radius + width;
-            ensure!(end.is_finite(), "actor ring bounds overflow");
+            end.is_finite().require("actor ring bounds overflow")?;
             distance >= radius.min(end) - hurt_radius && distance <= radius.max(end) + hurt_radius
         }
         HitShape::Sphere => crate::distance::length(delta) <= horizontal,

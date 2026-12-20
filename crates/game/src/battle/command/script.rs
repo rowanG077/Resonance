@@ -1,15 +1,41 @@
 //! Both simulation and prediction use the same command screen and editor stack.
 //! The owner holds preferences between visits. During a visit only the screen
 //! owns the live values.
-use super::{Input, MenuOrder, Owner};
-use crate::menu::script::{Catalog, External, Frame};
-use anyhow::Result;
-use std::sync::Arc;
+use super::{Input, MenuOrder, Owner, View};
+use crate::menu::{
+    Menu,
+    script::{Catalog, Frame},
+};
+use crate::prelude::*;
+
+/// Borrow the same window contents for live drawing and interpolation.
+#[derive(Clone, Copy)]
+pub struct Page<'a> {
+    pub frame: &'a super::Frame,
+    pub candidate: &'a super::Candidate,
+    pub script: &'a Frame,
+}
+
+impl<'a> Page<'a> {
+    pub fn themed_editor(self) -> bool {
+        self.frame.shared() && self.script.themed()
+    }
+
+    /// A running strip can paint over an editor. An awaiting strip,
+    /// inventory or a direct link hands the whole window to its child.
+    pub fn layers(self) -> (Option<&'a Frame>, Option<&'a Frame>) {
+        if matches!(self.frame.visible(), View::Editor(_)) && !self.candidate.awaiting_editor() {
+            (Some(self.script), self.candidate.editor_frame())
+        } else {
+            (None, Some(self.script))
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 pub(in crate::battle) struct Script {
     pub(in crate::battle) catalog: Option<Arc<Catalog>>,
-    pub(in crate::battle) screen: Option<External>,
+    pub(in crate::battle) screen: Option<Box<Menu>>,
     pub(in crate::battle) equipment_pending: bool,
     pub(in crate::battle) strategy_pending: bool,
     pub(in crate::battle) closing: bool,
@@ -24,19 +50,19 @@ impl Script {
         if self.closing {
             return None;
         }
-        self.screen.as_ref()?.0.battle_root_frame()
+        self.screen.as_ref()?.battle_root_frame()
     }
 
     pub(in crate::battle) fn replaces_page(&self) -> bool {
         self.closing
-            || self.screen.as_ref().is_some_and(External::closed)
+            || self.screen.as_ref().is_some_and(|s| s.closed)
             || self.frame().is_some_and(|frame| !frame.themed())
     }
 
-    pub(super) fn active(&mut self) -> Option<&mut External> {
+    pub(super) fn active(&mut self) -> Option<&mut Menu> {
         self.screen
-            .as_mut()
-            .filter(|screen| !self.closing && !screen.closed())
+            .as_deref_mut()
+            .filter(|screen| !self.closing && !screen.closed)
     }
 }
 
@@ -51,10 +77,10 @@ impl Owner {
         &mut self,
         script: &mut Script,
         frame: &super::Frame,
-        resources: Option<Arc<crate::menu::Resources>>,
+        resources: Option<crate::menu::Resources>,
     ) {
         match script.catalog().and_then(|catalog| {
-            External::open_battle_with_resources(catalog, frame, self.ui.clone(), resources)
+            Menu::open_battle_with_resources(catalog, frame, self.ui.clone(), resources)
         }) {
             Ok(screen) => {
                 self.ui = Default::default();
@@ -67,7 +93,7 @@ impl Owner {
     pub(super) fn close_script(&mut self, script: &mut Script) {
         script.closing = false;
         if let Some(screen) = script.screen.take() {
-            self.ui = screen.ui().retained_for_battle();
+            self.ui = screen.ui.retained_for_battle();
         }
     }
 
@@ -82,19 +108,14 @@ impl Owner {
         let (Some(session), Some(screen)) = (&self.session, script.active()) else {
             return Ok(());
         };
-        if screen.0.battle_child_active() || screen.frame().is_some() {
+        if screen.battle_child_active() || screen.script_frame().is_some() {
             return Ok(());
         }
-        screen.set_battle_command(&self.snapshot(session));
-        screen.set_battle_targets(session.view.targets(battle)?);
-        let started = screen.0.prime().and_then(|_| {
+        screen.set_battle_command(session, session.view.targets(battle)?);
+        let started = screen.prime().and_then(|_| {
             // Reopening a child here would bypass editor admission and can
             // repeatedly launch the same failing screen.
-            anyhow::ensure!(
-                !screen.0.battle_child_active(),
-                "battle strip reopened a child during recovery"
-            );
-            Ok(())
+            (!screen.battle_child_active()).require("battle strip reopened a child during recovery")
         });
         if let Err(error) = started {
             self.script_failed(script, error);
@@ -143,7 +164,7 @@ mod tests {
         let mut owner = Owner::default();
         let mut script = Script::default();
         owner.open_script(&mut script, &frame(View::Strip), None);
-        let ui = script.screen.as_mut().unwrap().ui_mut();
+        let ui = &mut script.screen.as_mut().unwrap().ui;
         ui.set("temporary", 1);
         ui.set_encounter("battle", 2);
         ui.retain("preference", 3);
@@ -151,7 +172,7 @@ mod tests {
         assert_eq!(owner.memory().snapshot().len(), 1);
         assert_eq!(owner.memory().value("preference"), Some(3));
         owner.open_script(&mut script, &frame(View::Strip), None);
-        let ui = script.screen.as_ref().unwrap().ui();
+        let ui = &script.screen.as_ref().unwrap().ui;
         assert_eq!(ui.value("temporary"), None);
         assert_eq!(ui.value("battle"), Some(2));
         assert_eq!(ui.value("preference"), Some(3));
@@ -213,9 +234,10 @@ mod tests {
                     await ui::next_tick();
                 }}"#
             ))?;
-            owner.open_script(&mut script, &frame(view), None);
+            let frame = frame(view);
+            owner.open_script(&mut script, &frame, None);
             let screen = script.screen.as_mut().unwrap();
-            screen.set_battle_targets(vec![first, ActorId::from_index(3)?]);
+            screen.set_battle_command(&frame, vec![first, ActorId::from_index(3)?]);
             let (order, _) = owner.advance_script(&mut script, Input::confirm());
             assert_eq!(order, MenuOrder::Close);
             assert!(owner.take_failure().is_some());
@@ -256,7 +278,11 @@ mod tests {
         assert!(has_text(&branch, "Equipment") && has_text(&branch, "Unavailable"));
         assert!(has_text(&script, "Strategy"));
         command.view = View::Editor(Page::Strategy);
-        script.screen.as_mut().unwrap().set_battle_command(&command);
+        script
+            .screen
+            .as_mut()
+            .unwrap()
+            .set_battle_command(&command, vec![]);
         assert_eq!(
             owner.advance_script(&mut script, Input::shared(Down)).0,
             MenuOrder::Submenu { action: Some(Down) }

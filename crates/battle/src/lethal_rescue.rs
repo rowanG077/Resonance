@@ -1,17 +1,7 @@
 //! Lethal-contact rescue preserves Hurt, Down, or Stun without entering death or ordinary
 //! resurrection.
 use crate::conditions::{Condition, ConditionLabel, ConditionSet};
-use crate::{ActorId, Battle, Cue, Side};
-use anyhow::Result;
-
-ex_traits! {
-    pub struct LethalRescueTraits {
-        pub resurrect: bool = RESURRECT,
-        pub angel_tear: bool = ANGEL_TEAR,
-        /// Prepared capabilities in consumption priority order.
-        pub equipment: [Option<RescueEquipment>; 3],
-    }
-}
+use crate::prelude::*;
 
 /// Slots are opaque to battle simulation; the host resolves consumed slots to its equipment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,9 +36,7 @@ impl RescueKind {
 fn select(
     armed: bool,
     entry_conditions: ConditionSet,
-    side: Side,
-    traits: LethalRescueTraits,
-    luck: u16,
+    actor: &Actor,
     roll: impl FnOnce() -> u16,
 ) -> Option<RescueKind> {
     if armed {
@@ -57,11 +45,16 @@ fn select(
     if entry_conditions.contains(Condition::Revive) {
         return Some(RescueKind::Revive);
     }
-    let party = side == Side::Party;
-    let ring = party && traits.equipment.contains(&Some(RescueEquipment::Chance));
-    if (ring || traits.resurrect) && roll() < (luck >> 4) + 2 {
+    let party = actor.side == Side::Party;
+    let resurrect = actor.has_ex(Ex::Resurrect);
+    let ring = party
+        && actor
+            .equipment
+            .rescue
+            .contains(&Some(RescueEquipment::Chance));
+    if (ring || resurrect) && roll() < (actor.equipment.luck >> 4) + 2 {
         // The skill reward takes precedence even when equipment admitted the roll.
-        return Some(if traits.resurrect {
+        return Some(if resurrect {
             RescueKind::Resurrect
         } else {
             RescueKind::Ring
@@ -70,8 +63,9 @@ fn select(
     if !party {
         return None;
     }
-    traits
+    actor
         .equipment
+        .rescue
         .iter()
         .position(|item| matches!(item, Some(RescueEquipment::Consumable(_))))
         .map(RescueKind::Doll)
@@ -87,33 +81,27 @@ impl Battle {
         &mut self,
         id: ActorId,
         entry_conditions: ConditionSet,
-        cues: &mut Vec<Cue>,
     ) -> Result<bool> {
-        let actor = self.actor(id)?;
-        let traits = actor.equipment.recovery.lethal;
-        let side = actor.side;
-        let luck = actor.equipment.luck;
+        self.actor(id)?;
         let Some(kind) = select(
             self.runtime[id].angel_tear_armed,
             entry_conditions,
-            side,
-            traits,
-            luck,
+            &self.actors[id],
             || self.random.next_u16() % 100,
         ) else {
             return Ok(false);
         };
         self.request_timed_hold(45, Some(id));
-        cues.push(Cue::Rescued { actor: id, kind });
+        self.cues.push(Cue::Rescued { actor: id, kind });
         self.actors[id].reaction.protection.protect_transition(90);
         let (percent, label) = kind.recovery();
-        self.recover_vitals(id, percent, false, false, cues)?;
-        cues.push(self.actors[id].condition_label(id, label));
+        self.recover_vitals(id, percent, false, false)?;
+        self.cues.push(self.actors[id].condition_label(id, label));
         match kind {
             RescueKind::AngelTear => self.runtime[id].angel_tear_armed = false,
             RescueKind::Revive => self.actors[id].conditions.consume_revive(),
             RescueKind::Doll(index) => {
-                let capability = &mut self.actors[id].equipment.recovery.lethal.equipment[index];
+                let capability = &mut self.actors[id].equipment.rescue[index];
                 let Some(RescueEquipment::Consumable(slot)) = *capability else {
                     unreachable!()
                 };

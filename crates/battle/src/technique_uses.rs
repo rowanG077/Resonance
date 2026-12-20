@@ -1,13 +1,9 @@
+use crate::prelude::*;
 use crate::{
-    ActionExecution::Attack,
-    ActionKey, ActorId,
-    AttackEvent::Steal,
-    Battle, Cue, TechniqueId,
+    TechniqueId,
     TitleMilestone::Theft,
     learning::{LearningAttempt, LearningMode},
 };
-use anyhow::{Context, Result, ensure};
-use std::collections::BTreeMap;
 
 impl Battle {
     pub(crate) fn technique_catalogue_for_action(
@@ -19,7 +15,7 @@ impl Battle {
     }
 
     pub fn technique_counts(&self, actor: ActorId) -> Option<&BTreeMap<TechniqueId, u16>> {
-        Some(self.learning_member(actor)?.counts())
+        Some(self.training(actor)?.counts())
     }
 
     pub fn technique_uses(&self, actor: ActorId, catalogue: TechniqueId) -> Option<u16> {
@@ -36,20 +32,10 @@ impl Battle {
         if self.prepared.casting(action).is_some() != casting {
             return None;
         }
-        self.learning_member_mut(actor)?.record_use(catalogue)?;
+        let training = self.runtime[actor].repertoire.training.as_mut()?;
+        training.record_use(catalogue)?;
         self.ledger.achievements[actor].used_arte = true;
-        let theft = |key: ActionKey| {
-            matches!(&self.prepared.actions[key].execution, Attack(attack)
-                if attack.events.iter().any(|(_, event)| matches!(event, Steal(_))))
-        };
-        if theft(action) {
-            let counts = self.technique_counts(actor)?;
-            let uses = self.prepared.actor_setup[actor]
-                .techniques
-                .iter()
-                .filter(|row| theft(row.action))
-                .filter_map(|row| counts.get(&row.catalogue).copied())
-                .fold(0u16, u16::saturating_add);
+        if let Some(uses) = training.theft_uses(catalogue) {
             self.ledger.achievements[actor].qualify(Theft(uses), self.actors[actor].control);
         }
         Some(catalogue)
@@ -65,11 +51,9 @@ impl Battle {
             self.ledger.achievements[actor].admit_technique(id, self.actors[actor].control);
         }
         let casting = self.prepared.casting(action).is_some();
-        ensure!(
-            self.record_technique_use(actor, action, casting).is_some(),
-            "Unison arte has no learning member"
-        );
-        Ok(())
+        self.record_technique_use(actor, action, casting)
+            .is_some()
+            .require("Unison arte has no learning member")
     }
 
     pub(crate) fn record_immediate_spell_use(
@@ -89,12 +73,11 @@ impl Battle {
         actor: ActorId,
         current_catalogue: Option<TechniqueId>,
         mode: LearningMode,
-        cues: &mut Vec<Cue>,
     ) -> Result<Option<ActionKey>> {
         if self.phase() != crate::BattlePhase::Combat {
             return Ok(None);
         }
-        let Some(row) = self.learning_members.iter().find(|row| row.actor == actor) else {
+        let Some(row) = self.runtime[actor].repertoire.training() else {
             return Ok(None);
         };
         let owner = &self.actors[actor];
@@ -122,7 +105,7 @@ impl Battle {
         let Some(id) = selected else {
             return Ok(None);
         };
-        self.with_command_cues(cues, |b| b.record_technique_acquisition(actor, id))
+        self.with_command_cues(|b| b.record_technique_acquisition(actor, id))
             .map(Some)
     }
 
@@ -131,17 +114,15 @@ impl Battle {
         &mut self,
         actor: ActorId,
         action: ActionKey,
-        cues: &mut Vec<Cue>,
     ) -> Result<Option<ActionKey>> {
         let current = self.record_technique_use(actor, action, false);
-        self.learn_after_use(actor, current, LearningMode::Martial, cues)
+        self.learn_after_use(actor, current, LearningMode::Martial)
     }
 
     /// Return only the acquisition selected by this completed chant.
     pub(crate) fn commit_cast_use(
         &mut self,
         sequence: &crate::action::Sequence,
-        cues: &mut Vec<Cue>,
     ) -> Result<Option<ActionKey>> {
         let actor = sequence.actor;
         // Both uses commit together. Only the spell actually cast gets a learning roll.
@@ -150,7 +131,7 @@ impl Battle {
             self.snapshot_technique_proficiency(actor, sequence.action);
         }
         let current = self.record_technique_use(actor, sequence.action, true);
-        self.learn_after_use(actor, current, LearningMode::Casting, cues)
+        self.learn_after_use(actor, current, LearningMode::Casting)
     }
 
     pub(crate) fn snapshot_technique_proficiency(&mut self, actor: ActorId, action: ActionKey) {

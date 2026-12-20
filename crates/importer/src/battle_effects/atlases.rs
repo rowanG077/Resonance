@@ -1,6 +1,7 @@
 //! Resolve each bank's native slot bindings before publishing its sprite sheets.
 use super::*;
 use crate::{effect_atlas::frames, package::scene_reference};
+use resonance_content::Required;
 use resonance_content::battle_effect::EffectTexture;
 
 #[derive(Clone, Copy)]
@@ -13,20 +14,17 @@ pub(crate) enum AtlasBank<'a> {
 }
 
 pub(crate) struct Atlases<'a> {
-    source: &'a Source,
-    library: &'a Path,
-    directory: effect_atlas::Directory,
+    pub job: Import<'a>,
+    directory: &'a effect_atlas::Directory,
     residents: BTreeMap<u8, String>,
 }
 
 impl<'a> Atlases<'a> {
-    pub(crate) fn read(source: &'a Source, library: &'a Path) -> Result<Self> {
-        let image = &source.executable;
+    pub(crate) fn read(job: Import<'a>) -> Result<Self> {
         Ok(Self {
-            source,
-            library,
-            directory: effect_atlas::Directory::read(image)?,
-            residents: effect_atlas::residents(source, image)?,
+            job,
+            directory: job.source.atlas()?,
+            residents: effect_atlas::residents(job.source)?,
         })
     }
 
@@ -72,20 +70,17 @@ impl<'a> Atlases<'a> {
             let mut portrait = None;
             match (kind, slot) {
                 (AtlasBank::Arena(_), 9) if name.to_ascii_lowercase().ends_with(".pac") => {
-                    package = self.source.package(name)?;
-                    requirements!("paired arena atlas must have color and opacity images" =>
-                        package.len() == 2
-                    );
+                    package = self.job.source.package(name)?;
+                    (package.len() == 2)
+                        .require("paired arena atlas must have color and opacity images")?;
                     name = package.name(0, "missing arena color atlas")?;
                     opacity = Some(package.name(1, "missing arena opacity atlas")?);
                 }
                 (AtlasBank::Enemy(_), 14) => {
                     let path = format!("{owner}/textures/portrait.ktx2");
-                    let icon =
-                        crate::ui_images::cook(self.source, self.library, name, &path, false)?;
-                    requirements!("invalid enemy HUD portrait: {name}" =>
-                        [icon.width, icon.height] == [32, 32]
-                    );
+                    let icon = crate::ui_images::cook(self.job, name, &path, false)?;
+                    ([icon.width, icon.height] == [32, 32])
+                        .require_with(|| format!("invalid enemy HUD portrait: {name}"))?;
                     portrait = Some(icon);
                 }
                 _ => {}
@@ -97,10 +92,10 @@ impl<'a> Atlases<'a> {
                 .chain(opacity.map(|name| (name, "-alpha", None)))
             {
                 layers.push(effect_atlas::cook(
-                    self.source,
+                    self.job.source,
                     &mut sheets,
                     bank,
-                    &self.directory,
+                    self.directory,
                     slot,
                     &plans,
                     layer,
@@ -119,8 +114,7 @@ impl<'a> Atlases<'a> {
             }
             if matches!((kind, slot), (AtlasBank::Common, 0)) {
                 super::fixed_atlas::append(
-                    self.source,
-                    self.library,
+                    self.job,
                     name,
                     self.directory.get(name),
                     owner,
@@ -129,7 +123,7 @@ impl<'a> Atlases<'a> {
             }
             textures.insert(slot, layers);
         }
-        sheets.write(self.library)?;
+        sheets.write(self.job.output)?;
         Ok(textures)
     }
 }

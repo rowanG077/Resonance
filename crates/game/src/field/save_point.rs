@@ -1,8 +1,8 @@
 //! Memory-circle targeting and continuous visuals; dialogue is an authored task.
-use anyhow::{Context, Result};
+use crate::prelude::*;
 use resonance_content::field_audio::ServiceCue;
 use resonance_events::{
-    AudioCommand, EventRuntime, GameWorld,
+    AudioCommand,
     effect::{BillboardEffect, NEUTRAL_PALETTE, RefractionPulse},
 };
 
@@ -19,7 +19,6 @@ const SPARK_PERIOD: u32 = 4;
 /// Only memory-circle tasks suspend the circle's continuous visual effects.
 #[derive(Default, Clone)]
 pub(super) struct FieldObjects {
-    services: Option<std::sync::Arc<crate::authored::FieldServices>>,
     active: Option<i32>,
 }
 
@@ -32,21 +31,8 @@ impl FieldObjects {
         !super::scene_active(world) || super::fading(world)
     }
 
-    pub fn new(services: Option<std::sync::Arc<crate::authored::FieldServices>>) -> Self {
-        Self {
-            services,
-            active: None,
-        }
-    }
-
     fn busy(&self, events: &EventRuntime) -> bool {
         self.active.is_some_and(|handle| events.is_active(handle))
-    }
-
-    fn services(&self) -> Result<&crate::authored::FieldServices> {
-        self.services
-            .as_deref()
-            .context("memory-circle scripts were not prepared")
     }
 
     pub fn sealed_target(world: &GameWorld) -> Option<usize> {
@@ -62,21 +48,21 @@ impl FieldObjects {
             && !Self::suspended(&events.world)
             && let Some(point) = Self::sealed_target(&events.world)
         {
-            let service = &self.services()?.memory_unlock;
-            self.active =
-                Some(service.start_with_arguments(events, &[i32::try_from(point)?.into()])?);
+            self.active = Some(
+                events
+                    .field_scripts()?
+                    .memory_unlock
+                    .start(events, &[i32::try_from(point)?.into()])?,
+            );
         }
         // Starting the unlock task can take control before chest interaction.
         if events.player_has_control()
             && let Some(index) = super::treasure::target(&events.world)
         {
-            let scripts = self
-                .services
-                .as_ref()
-                .context("treasure script was not prepared")?;
-            scripts
+            events
+                .field_scripts()?
                 .treasure
-                .start_with_arguments(events, &[i32::try_from(index)?.into()])?;
+                .start(events, &[i32::try_from(index)?.into()])?;
         }
         Ok(())
     }
@@ -98,8 +84,7 @@ impl FieldObjects {
             .iter()
             .any(|p| p.is_open(&world.event_flags) && within_reach(player.position, p.position))
         {
-            let service = &self.services()?.memory_tutorial;
-            self.active = Some(service.start(events)?);
+            self.active = Some(events.field_scripts()?.memory_tutorial.start(events, &[])?);
         }
         Ok(())
     }
@@ -131,8 +116,8 @@ impl FieldObjects {
             let world = &mut events.world;
             let point = &mut world.save_points[index];
             let unlock = point.unlock_flag.take().is_some();
-            let active =
-                world.event_flags.contains(&TUTORIAL_SEEN) && within_reach(player, point.position);
+            let active = world.story.event_flags.contains(&TUTORIAL_SEEN)
+                && within_reach(player, point.position);
             let entered = active && !point.active;
             point.active = active;
             point.glow_scale = match active {
@@ -280,8 +265,8 @@ mod tests {
     #[test]
     fn sealed_circle_needs_its_unlock_flag_before_tutorial_and_recovery() {
         let world = circle(79., i32::MIN, Some(851));
-        let (services, mut events) = service_runtime(world);
-        let mut points = FieldObjects::new(Some(services));
+        let mut events = service_runtime(world);
+        let mut points = FieldObjects::default();
         step(&mut points, &mut events, true, 0).unwrap();
         assert!(events.world.dialogue.is_empty());
         assert!(!events.world.save_points[0].active);

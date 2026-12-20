@@ -13,23 +13,8 @@ use resonance_content::{
 
 type Color = [u8; 4];
 
-/// Each 32-bit HUD entry holds an RGBA color or a packed (x, y) pair.
-/// The renderer expects unscaled color channels.
 fn stack<const N: usize>(image: &Image, mut address: u32) -> Result<[[u8; 4]; N]> {
-    let mut words = [[0; 4]; N];
-    for word in &mut words {
-        let instruction = image.slice(address, 11)?;
-        let offset = match instruction[..3] {
-            [0xc7, 0x45, _] => 3,
-            [0xc7, 0x85, _] => 6,
-            [0xc7, 0x44, 0x24] => 4,
-            [0xc7, 0x84, 0x24] => 7,
-            _ => bail!("unexpected HUD initializer at {address:#x}"),
-        };
-        word.copy_from_slice(&instruction[offset..offset + 4]);
-        address += offset as u32 + 4;
-    }
-    Ok(words)
+    image.stack_words(&mut address, true)
 }
 
 fn pair([a, b, c, d]: [u8; 4]) -> [u16; 2] {
@@ -41,9 +26,8 @@ fn trail(image: &Image) -> Result<Color> {
     let [[_, _, _, red]] = stack(image, 0x449d9a)?;
     let gb = image.slice(0x449da1, 6)?;
     let alpha = image.slice(0x449da7, 4)?;
-    requirements!("unexpected HUD meter trail initializer" =>
-        gb.starts_with(&[0x66, 0xc7, 0x45]), alpha.starts_with(&[0xc6, 0x45])
-    );
+    (gb.starts_with(&[0x66, 0xc7, 0x45]) && alpha.starts_with(&[0xc6, 0x45]))
+        .require("unexpected HUD meter trail initializer")?;
     Ok([red, gb[4], gb[5], alpha[3]])
 }
 
@@ -57,10 +41,10 @@ fn unison_text(image: &Image) -> Result<[Color; 2]> {
     };
     let [r, g] = rg(0x449649)?;
     let [r2, g2] = rg(0x449659)?;
-    requirements!("unexpected Unison blue channel" =>
-        image.matches(0x449652, &[0xc6, 0x85])?, image.byte(0x4495b2)? == 0xbb,
-        image.matches(0x449662, &[0x88, 0x9d])?
-    );
+    (image.matches(0x449652, &[0xc6, 0x85])?
+        && image.byte(0x4495b2)? == 0xbb
+        && image.matches(0x449662, &[0x88, 0x9d])?)
+    .require("unexpected Unison blue channel")?;
     Ok([
         [r, g, image.byte(0x449658)?, 176],
         [r2, g2, image.byte(0x4495b3)?, 176],

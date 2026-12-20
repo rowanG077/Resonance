@@ -3,8 +3,8 @@ mod names;
 use crate::prelude::*;
 use crate::{animation::Animation, model::Rig};
 use names::chain_name;
+use resonance_content::secondary_motion::Definition;
 use resonance_content::secondary_motion::{Chain, Joint};
-use resonance_content::{animation::Skeleton, secondary_motion::Definition};
 use serde_json::Value;
 
 // Steam uppercases labels and escapes signs in embedded decimal parameters.
@@ -25,14 +25,12 @@ fn source_name(name: &str) -> String {
         .replace("_pow", "_Pow")
 }
 
-pub(super) fn bind_actor(rig: &Rig, skeleton: &Skeleton, glb: &[u8]) -> Result<Definition> {
+pub(super) fn bind_actor(rig: &Rig, nodes: &[Value], friendly: &[String]) -> Result<Definition> {
     if !rig.nodes.iter().any(|n| n.name.starts_with("AB_ROOT")) {
         return Ok(Definition::default());
     }
     let names = map_rows(&rig.nodes, |node| source_name(&node.name));
-    let json = resonance_formats::gltf::glb_json(glb)?;
-    let friendly = map_rows(&skeleton.bones, |bone| bone.name.clone());
-    bind(&json, &names, &friendly)
+    bind(nodes, &names, friendly)
 }
 
 pub(super) fn pose_chains(animation: &Animation, rig: &Rig, dynamics: &Definition) -> Vec<String> {
@@ -69,7 +67,9 @@ fn tag_value(name: &str, tag: &str) -> Result<Option<f32>> {
         .map(|c| if c == 'e' { '.' } else { c })
         .collect();
     let value: f32 = value.parse().context("invalid embedded chain parameter")?;
-    ensure!(value.is_finite(), "nonfinite embedded chain parameter");
+    value
+        .is_finite()
+        .require("nonfinite embedded chain parameter")?;
     Ok(Some(value))
 }
 
@@ -89,9 +89,8 @@ fn read_chain<'a>(
     let mut attraction = 0.;
     let mut follows_pose = false;
     loop {
-        requirements!("cyclic or oversized bone chain" =>
-            chain.joints.len() < 128, !chain.joints.iter().any(|j| usize::from(j.node) == node)
-        );
+        (chain.joints.len() < 128 && !chain.joints.iter().any(|j| usize::from(j.node) == node))
+            .require("cyclic or oversized bone chain")?;
         let (name, child) = joint(node)?;
         chain.joints.push(Joint {
             node: node.try_into()?,
@@ -108,10 +107,9 @@ fn read_chain<'a>(
     Ok(chain)
 }
 
-pub fn bind(gltf: &Value, names: &[String], friendly: &[String]) -> Result<Definition> {
-    requirements!("native and cooked skeletons differ" => names.len() == friendly.len());
-    let nodes = gltf["nodes"].as_array().context("chain skeleton")?;
-    ensure!(nodes.len() >= names.len(), "incomplete chain skeleton");
+pub fn bind(nodes: &[Value], names: &[String], friendly: &[String]) -> Result<Definition> {
+    (names.len() == friendly.len()).require("native and cooked skeletons differ")?;
+    (nodes.len() >= names.len()).require("incomplete chain skeleton")?;
     let mut used = BTreeSet::new();
     let chains = read_rows(
         names

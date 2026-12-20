@@ -5,17 +5,16 @@ use resonance_game::game_over::{Assets as Prepared, Screen};
 #[derive(Clone)]
 pub(crate) struct Artwork {
     pub(super) data: Prepared,
-    images: [Handle<Image>; 3],
-    surfaces: [Handle<Surface>; 3],
-    pub(super) layers: Vec<Layer>,
+    pub(super) surfaces: [Surface; 3],
+    canvas: Option<DrawList>,
 }
 impl Artwork {
     pub(super) fn background_image(&self) -> &Handle<Image> {
-        &self.images[0]
+        &self.surfaces[0].source
     }
 
     pub(super) fn font_image(&self) -> &Handle<Image> {
-        &self.images[1]
+        &self.surfaces[1].source
     }
 
     fn black() -> Image {
@@ -52,7 +51,6 @@ impl Artwork {
 
     pub fn load(
         data: &Prepared,
-        materials: &mut Assets<Surface>,
         image_assets: &mut Assets<Image>,
         formats: CompressedImageFormats,
     ) -> Result<Self> {
@@ -61,23 +59,17 @@ impl Artwork {
         // Always give the fade layer its own image.
         let black = image_assets.add(Self::black());
         let background = image_assets.add(Self::background(data, formats)?);
-        let images = [background, font, black];
-        let surfaces = images
-            .each_ref()
-            .map(|image| materials.add(Surface::plain(image.clone())));
         Ok(Self {
             data: data.clone(),
-            images,
-            surfaces,
-            layers: Vec::new(),
+            surfaces: [
+                Surface::plain(background),
+                Surface::new(font, [data.font.width, data.font.height]),
+                Surface::plain(black),
+            ],
+            canvas: None,
         })
     }
-    pub fn load_menu(
-        &self,
-        server: &AssetServer,
-        materials: &mut Assets<Surface>,
-        resident: &Resident,
-    ) -> Result<MenuOverlay> {
+    pub fn load_menu(&self, server: &AssetServer, resident: &Resident) -> Result<MenuOverlay> {
         MenuOverlay::load_with(
             |path| Ok(self.data.files.read(path)?.to_vec()),
             self.data
@@ -85,27 +77,23 @@ impl Artwork {
                 .library()
                 .context("game-over menu needs a captured library")?,
             server,
-            materials,
             self.data.files.diagnostics(),
             resident,
         )
     }
     pub fn prepare(&mut self, commands: &mut Commands) {
-        if self.layers.is_empty() {
-            let depth = super::battle_ui::game_over_depth();
-            let [background, text, fade] = self.surfaces.clone();
-            self.layers.extend([
-                Layer::with_batch(background, depth, Batch::screen(1.), [1; 2], commands),
-                Layer::new(text, depth + 1., commands),
-                Layer::new(fade, depth + 2., commands),
-            ]);
-        }
+        self.canvas
+            .get_or_insert_with(|| DrawList::new(commands, default()));
     }
     pub fn entities(&self) -> impl Iterator<Item = Entity> + '_ {
-        self.layers.iter().map(|l| l.entity)
+        self.canvas.iter().map(|pass| pass.entity)
     }
     pub fn ready(&self, images: &Assets<Image>) -> bool {
-        self.layers.len() == 3 && self.images.iter().all(|i| images.contains(i))
+        self.canvas.is_some()
+            && self
+                .surfaces
+                .iter()
+                .all(|surface| surface.images_ready(images))
     }
     pub fn render(
         &mut self,
@@ -113,7 +101,10 @@ impl Artwork {
         fraction: f32,
         commands: &mut Commands,
     ) -> Result<()> {
-        anyhow::ensure!(self.layers.len() == 3, "game-over artwork was not prepared");
+        let canvas = self
+            .canvas
+            .as_ref()
+            .context("game-over artwork was not prepared")?;
         let font = &self.data.font;
         let mut text = Batch::default();
         centered(&mut text, font, &self.data.art.caption, 13., 416., 255)?;
@@ -127,19 +118,27 @@ impl Artwork {
                 if screen.selected == i { 255 } else { 64 },
             )?;
         }
-        self.layers[1].write(&text, [font.width, font.height]);
-        self.layers[2].write(&Batch::screen(screen.fade_alpha(fraction) / 255.), [1, 1]);
-        for layer in &mut self.layers {
-            layer.show(true, commands);
-        }
+        let [background, letters, fade] = &self.surfaces;
+        let depth = super::battle_ui::game_over_depth();
+        canvas.paint(commands, |draw| {
+            draw(depth, background, &Batch::screen(1.));
+            draw(depth + 1., letters, &text);
+            draw(
+                depth + 2.,
+                fade,
+                &Batch::screen(screen.fade_alpha(fraction) / 255.),
+            );
+        });
         Ok(())
     }
     pub fn hide(&mut self, commands: &mut Commands) {
-        Layer::hide(&mut self.layers, commands);
+        if let Some(pass) = &self.canvas {
+            pass.clear(commands);
+        }
     }
     pub fn despawn(self, world: &mut World) {
-        for layer in self.layers {
-            resident::retire(world, layer.entity);
+        for entity in self.entities() {
+            resident::retire(world, entity);
         }
     }
 }

@@ -22,7 +22,7 @@ fn hp(image: &PeImage, at: u32) -> Result<RecoveryBenefit> {
 }
 
 fn cure(image: &PeImage, at: u32, barrier: Option<u32>) -> Result<Vec<RecoveryBenefit>> {
-    requirements!("missing Steam cure application" => call(image, at)? == 0x440110);
+    (call(image, at)? == 0x440110).require("missing Steam cure application")?;
     let scope = image.cure_scope(at)?;
     let mut benefits = vec![scope.into()];
     if let Some(at) = barrier {
@@ -201,9 +201,8 @@ pub(super) fn bind(image: &PeImage, init: u32, rules: &mut Definition) -> Result
         0x417470 => {
             single(&mut pulse);
             pulse.targets = SceneTarget;
-            requirements!("unknown Steam revival callback" =>
-                call(image, init + 0xce)? == 0x432440, image.word(init + 0x11a)? == 1 << 25
-            );
+            (call(image, init + 0xce)? == 0x432440 && image.word(init + 0x11a)? == 1 << 25)
+                .require("unknown Steam revival callback")?;
             let fallen_hp = byte(0xcd)?;
             (
                 vec![RecoveryBenefit::Revive { fallen_hp }],
@@ -216,9 +215,8 @@ pub(super) fn bind(image: &PeImage, init: u32, rules: &mut Definition) -> Result
             pulse.targets = LivingOpponents;
             pulse.startup_member = Some(member(0x7d)?);
             pulse.ticks[0] = at(0xcb)?;
-            requirements!("unknown Steam defense reduction" =>
-                call(image, init + 0x153)? == 0x43d350, image.word(init + 0x14d)? == 1 << 18
-            );
+            (call(image, init + 0x153)? == 0x43d350 && image.word(init + 0x14d)? == 1 << 18)
+                .require("unknown Steam defense reduction")?;
             (
                 vec![RecoveryBenefit::DefenseDown {
                     chance: byte(0x131)?,
@@ -235,15 +233,15 @@ pub(super) fn bind(image: &PeImage, init: u32, rules: &mut Definition) -> Result
         // freezes opponents using the same timer as Hourglass.
         0x417be0 => {
             let descriptor = image.word(0x8e9b08 + 266 * 4)?;
-            requirements!("unknown Steam time stop callback" =>
-                image.word(descriptor + 8)? == 0x417d40, image.word(0x417cc0)? == 0x417ce0,
-                image.byte(0x417d0f)? == 0xba,
-                image.matches(0x417d14, &[0x66, 0x39, 0x56, 0x36, 0x75])?,
-                image.matches(0x417d23, &[0xf6, 0xd1, 0x80, 0xe1, 1])?,
-                call(image, 0x417d2c)? == 0x462610,
-                image.byte(0x462621)? == 0xb8,
-                image.matches(0x462626, &[0x66, 0x89, 0x81, 0xf8, 0x90, 0, 0])?
-            );
+            (image.word(descriptor + 8)? == 0x417d40
+                && image.word(0x417cc0)? == 0x417ce0
+                && image.byte(0x417d0f)? == 0xba
+                && image.matches(0x417d14, &[0x66, 0x39, 0x56, 0x36, 0x75])?
+                && image.matches(0x417d23, &[0xf6, 0xd1, 0x80, 0xe1, 1])?
+                && call(image, 0x417d2c)? == 0x462610
+                && image.byte(0x462621)? == 0xb8
+                && image.matches(0x462626, &[0x66, 0x89, 0x81, 0xf8, 0x90, 0, 0])?)
+            .require("unknown Steam time stop callback")?;
             pulse.targets = LivingOpponents;
             pulse.startup_member = Some(member(0x94)?);
             pulse.ticks[0] = (image.word(0x417d10)? + 1).try_into()?;

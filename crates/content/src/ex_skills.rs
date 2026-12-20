@@ -1,8 +1,7 @@
 //! Named EX skills declare capabilities independently of native numeric selectors.
-use crate::{diagnostics::Diagnostics, menu_data as runtime};
-use anyhow::{Context, Result};
+use crate::menu_data as runtime;
+use crate::prelude::*;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
 
 pub const PATH: &str = "game/ex-skills.jsonc";
 resource_paths!(Skill as Key; "ex-skill", "ex-skills", "skill.jsonc");
@@ -10,10 +9,11 @@ resource_paths!(Skill as Key; "ex-skill", "ex-skills", "skill.jsonc");
 impl crate::characters::CharacterBound for Skill {
     const BINDINGS: &'static str = "bindings/compound-ex-skills.jsonc";
 }
-#[symphonia_script::asset(sparse, strict)]
+#[symphonia_script::asset(sparse, strict, defaults)]
 pub struct Skill {
     #[serde(default)]
-    pub text: Value,
+    #[asset_schema(as = "Value")]
+    pub text: crate::menu::Caption<runtime::ExCaption>,
     pub effects: BTreeSet<runtime::ExEffect>,
     pub stat_bonuses: Vec<runtime::ExStatBonus>,
     pub save_point_tp_cost: Option<u8>,
@@ -54,35 +54,18 @@ pub struct Configuration {
     pub activation_labels: Value,
 }
 
-pub fn prepare(
-    files: &crate::prepared::Files,
-    items: &runtime::MenuItems,
-) -> Result<runtime::ExSkillData> {
-    let configuration = files.document::<Configuration>(PATH)?;
-    let skills = files.catalogue::<Skill>()?;
+pub fn prepare(library: &Library, items: &runtime::MenuItems) -> Result<runtime::ExSkillData> {
+    let configuration = library.document::<Configuration>(PATH)?;
+    let skills = library.catalogue::<Skill>()?;
     let mut data = runtime::ExSkillData {
-        skills: skills
-            .iter()
-            .map(|(key, skill)| {
-                (
-                    key.clone(),
-                    runtime::ExSkill {
-                        effects: skill.effects.clone(),
-                        stat_bonuses: skill.stat_bonuses.clone(),
-                        save_point_tp_cost: skill.save_point_tp_cost,
-                        tendency: skill.tendency,
-                        activation: skill.activation,
-                    },
-                )
-            })
-            .collect(),
+        skills: skills.clone(),
         characters: BTreeMap::new(),
         gem_items: configuration.gem_items.to_vec(),
-        foraging: files
+        foraging: library
             .document::<runtime::FieldForaging>(crate::foraging::PATH)?
             .clone(),
     };
-    for (owner, entry) in files.catalogue::<crate::characters::Entry>()?.iter() {
+    for (owner, entry) in library.catalogue::<crate::characters::Entry>()?.iter() {
         let Some(character) = &entry.ex else {
             continue;
         };
@@ -113,9 +96,8 @@ pub fn prepare(
                 ))
             })
             .collect::<Result<indexmap::IndexMap<_, _>>>()?;
-        requirements!("duplicate compound EX skill for {owner}" =>
-            compounds.len() == character.compounds.len()
-        );
+        (compounds.len() == character.compounds.len())
+            .require_with(|| format!("duplicate compound EX skill for {owner}"))?;
         data.characters.insert(
             owner.clone(),
             runtime::CharacterExSkills { levels, compounds },
@@ -126,21 +108,17 @@ pub fn prepare(
 }
 
 pub fn captions(
-    files: &crate::prepared::Files,
+    library: &Library,
     diagnostics: &Diagnostics,
 ) -> Result<Option<runtime::ExSkillText>> {
-    let configuration = files.document::<Configuration>(PATH)?;
+    let configuration = library.document::<Configuration>(PATH)?;
     diagnostics.attempt(
         "EX skill captions",
         (|| {
+            if let Some((_, raw)) = library.catalogue::<Skill>()?.unavailable().next() {
+                serde_json::from_value::<runtime::ExCaption>(raw.clone())?;
+            }
             Ok(runtime::ExSkillText {
-                skills: files
-                    .catalogue::<Skill>()?
-                    .iter()
-                    .map(|(key, skill)| {
-                        Ok((key.clone(), serde_json::from_value(skill.text.clone())?))
-                    })
-                    .collect::<Result<_>>()?,
                 labels: serde_json::from_value(configuration.labels.clone())?,
                 activation_labels: serde_json::from_value(configuration.activation_labels.clone())?,
             })

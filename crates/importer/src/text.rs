@@ -39,7 +39,7 @@ impl Bank {
         let (span, end) = lookup!(self.strings[index as usize] => "plain text ID exceeds bank")?;
         let text = &self.bytes[span.start..*end];
         let (text, invalid) = encoding.decode_without_bom_handling(text);
-        ensure!(!invalid, "invalid plain text encoding");
+        (!invalid).require("invalid plain text encoding")?;
         Ok(text.into_owned())
     }
     /// Literal field-service text uses dialogue controls rather than menu controls.
@@ -54,7 +54,7 @@ impl Bank {
                 if start < at {
                     let (text, invalid) =
                         encoding_rs::WINDOWS_1252.decode_without_bom_handling(&bytes[start..at]);
-                    ensure!(!invalid, "invalid system text encoding");
+                    (!invalid).require("invalid system text encoding")?;
                     spans.push(TextSpan::Text {
                         text: text.into_owned(),
                         color,
@@ -65,7 +65,7 @@ impl Bank {
                 }
                 let operand = *lookup!(bytes[at + 1] => "truncated system text control")?;
                 match byte {
-                    2 => ensure!(at == 0 && operand == 1, "unknown system window control"),
+                    2 => (at == 0 && operand == 1).require("unknown system window control")?,
                     3 => {
                         color = match operand {
                             8 | 9 | 0x39 => 0,
@@ -75,7 +75,8 @@ impl Bank {
                     }
                     6 => {
                         // In a save-point notice, device button 18 means Confirm.
-                        ensure!(operand == 18, "unbound system button {operand}");
+                        (operand == 18)
+                            .require_with(|| format!("unbound system button {operand}"))?;
                         spans.push(TextSpan::Button { sprite: 6 });
                     }
                     _ => unreachable!(),
@@ -83,9 +84,8 @@ impl Bank {
                 at += 2;
                 start = at;
             } else {
-                requirements!("unsupported system text control" =>
-                    byte >= 32 || matches!(byte, 10 | 12)
-                );
+                (byte >= 32 || matches!(byte, 10 | 12))
+                    .require("unsupported system text control")?;
                 at += 1;
             }
         }
@@ -96,9 +96,8 @@ impl Bank {
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        requirements!("unsupported Steam text bank" =>
-            bytes.get(..4) == Some(b"BRXT"), word(bytes, 4)? == 110
-        );
+        (bytes.get(..4) == Some(b"BRXT") && word(bytes, 4)? == 110)
+            .require("unsupported Steam text bank")?;
         native!(le bytes; base: offset @ 20 => base >= 32, "Steam text section overlaps header");
         native!(section = lookup!(bytes[base..] => "Steam text section exceeds file")? =>
             section.get(..4) == Some(b"NBXT"), "missing Steam text strings");
@@ -163,7 +162,7 @@ impl Bank {
         let mut bytes = self.record(index, "Steam text ID exceeds bank")?;
         let mut paragraphs = Vec::new();
         loop {
-            ensure!(paragraphs.len() < 32, "too many Steam menu paragraphs");
+            (paragraphs.len() < 32).require("too many Steam menu paragraphs")?;
             let (text, consumed) = Self::menu_text(bytes, encoding_rs::WINDOWS_1252, &Ok)?;
             paragraphs.push(text);
             bytes = &bytes[consumed..];
@@ -185,7 +184,7 @@ impl Bank {
         let (mut at, mut part) = (0, 0);
         let mut output = String::new();
         loop {
-            ensure!(at < 65536, "unterminated Steam menu text");
+            (at < 65536).require("unterminated Steam menu text")?;
             let value = *lookup!(bytes[at] => "truncated Steam menu text")?;
             // Western menu captions retain 0x81-prefixed Shift-JIS symbols
             // (notably Colette's matching-costume title). Preserve the native
@@ -194,7 +193,7 @@ impl Bank {
             let symbol = encoding == encoding_rs::WINDOWS_1252 && value == 0x81;
             if matches!(value, 0 | 11 | 12 | 13) || symbol {
                 let (text, invalid) = encoding.decode_without_bom_handling(&bytes[part..at]);
-                ensure!(!invalid, "invalid Steam menu text encoding");
+                (!invalid).require("invalid Steam menu text encoding")?;
                 output.push_str(&text);
                 if value == 0 {
                     return Ok((output, at + 1));
@@ -214,18 +213,17 @@ impl Bank {
                 // Steam maps 0x0d to the current device's glyph.
                 // Shared captions keep the GameCube glyph.
                 if value == 13 {
-                    ensure!(operand < 32, "unsupported Steam device button glyph");
+                    (operand < 32).require("unsupported Steam device button glyph")?;
                     operand = button(operand)?;
-                    ensure!(operand < 32, "invalid normalized button glyph");
+                    (operand < 32).require("invalid normalized button glyph")?;
                 }
                 output.push(char::from(if value == 13 { 11 } else { value }));
                 output.push(char::from(operand));
                 at += 2;
                 part = at;
             } else {
-                requirements!("unsupported Steam menu text control" =>
-                    value >= 32 || matches!(value, 9 | 10)
-                );
+                (value >= 32 || matches!(value, 9 | 10))
+                    .require("unsupported Steam menu text control")?;
                 at += 1;
             }
         }
@@ -233,14 +231,14 @@ impl Bank {
 }
 
 pub(crate) fn string(exe: &[u8], address: u32) -> Result<String> {
-    ensure!(address != 0, "null required menu text");
+    (address != 0).require("null required menu text")?;
     // A native control owns the following byte, including a zero operand.
     let at = |offset| address.checked_add(offset).context("menu address overflow");
     let byte = |offset| -> Result<_> { Ok(dol::slice(exe, at(offset)?, 1)?[0]) };
     let mut source = String::new();
     let (mut offset, mut start) = (0, 0);
     loop {
-        ensure!(offset < 65536, "unterminated menu text");
+        (offset < 65536).require("unterminated menu text")?;
         let value = byte(offset)?;
         if !matches!(value, 0 | 11 | 12) {
             offset += 1;
@@ -249,7 +247,7 @@ pub(crate) fn string(exe: &[u8], address: u32) -> Result<String> {
         if start < offset {
             let bytes = dol::slice(exe, at(start)?, (offset - start) as usize)?;
             let (decoded, _, invalid) = encoding_rs::SHIFT_JIS.decode(bytes);
-            ensure!(!invalid, "invalid menu text encoding");
+            (!invalid).require("invalid menu text encoding")?;
             source.push_str(&decoded);
         }
         if value == 0 {
@@ -425,21 +423,30 @@ impl Menu<'_> {
 /// Names follow the native slot order, with a new start for each gap or alias.
 /// The reader can also decode EX button controls and other nonstandard tables.
 pub(crate) fn named(
-    mut read: impl FnMut(u32) -> Result<String>,
-    groups: &[(u32, &[&str])],
+    mut read: impl FnMut(&str, u32, u32) -> Result<String>,
+    groups: &[(u32, u32, &str, &[&str])],
 ) -> Result<BTreeMap<String, String>> {
     let mut labels = BTreeMap::new();
-    for &(first, keys) in groups {
-        for (index, &key) in (first..).zip(keys) {
-            labels.insert(key.into(), read(index)?);
+    for &(directory, first, prefix, keys) in groups {
+        for (index, key) in (first..).zip(keys) {
+            let key = format!("{prefix}{key}");
+            let value = read(&key, directory, index)?;
+            labels.insert(key, value);
         }
     }
     Ok(labels)
 }
 
 macro_rules! captions {
-    ($read:expr; $($first:literal => [$($name:ident),+ $(,)?]),+ $(,)?) => {
-        $crate::text::named($read, &[$(($first, &[$(stringify!($name)),+])),+])
+    (directories $read:expr; $($dir:literal, $first:literal, $prefix:literal => $keys:tt),+ $(,)?) => {
+        $crate::text::named($read, &[$(
+            ($dir, $first, $prefix, $crate::text::captions!(@keys $keys))
+        ),+])
     };
+    ($read:expr; $($first:literal => $keys:tt),+ $(,)?) => {
+        $crate::text::captions!(directories |_, _, i| ($read)(i); $(0, $first, "" => $keys),+)
+    };
+    (@keys [$($name:ident),+ $(,)?]) => { &[$(stringify!($name)),+] };
+    (@keys $keys:ident) => { &$keys };
 }
 pub(crate) use captions;

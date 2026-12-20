@@ -3,8 +3,7 @@
 mod execution;
 mod host;
 pub use execution::{
-    Callback, Execution, Feedback, Origin, PairVoice, Role, RolePlacement, RoleSource,
-    TemporaryWeapons,
+    Callback, Execution, Feedback, PairVoice, Role, RolePlacement, RoleSource, TemporaryWeapons,
 };
 pub use host::{Host, Prelude};
 

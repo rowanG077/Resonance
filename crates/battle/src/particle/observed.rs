@@ -1,6 +1,6 @@
 //! Advance an independently observed first frame through ordinary particle motion.
 use super::*;
-use resonance_content::requirements;
+use resonance_content::Required;
 
 /// Test support for checking an observed trajectory without replaying its RNG stream.
 /// The caller must validate the observed birth against its authored declaration.
@@ -9,23 +9,26 @@ pub struct FixtureParticle(Particle);
 
 impl FixtureParticle {
     pub fn at_first_frame(
-        template: ParticleTemplate,
+        source: &Arc<SourceBank>,
+        member: u8,
         state: ParticleState,
         origin: [f32; 3],
     ) -> Result<Self> {
-        template.validate()?;
-        requirements!("observed particle requires independent finite motion" =>
-            state.finite(),
-            origin.iter().all(|value| value.is_finite()),
-            template.lifetime.is_some(), !template.follow_origin, !template.follow_orientation,
-            template.owner_bone.is_none(), template.follow_bone.is_none(),
-            template.children().next().is_none()
-        );
-        let definition = Arc::new(ParticleDefinition {
+        let template = source.particle(member.into())?;
+        (state.finite()
+            && origin.iter().all(|value| value.is_finite())
+            && template.lifetime.is_some()
+            && !template.follow_origin
+            && !template.follow_orientation
+            && template.owner_bone.is_none()
+            && template.follow_bone.is_none()
+            && template.children().next().is_none())
+        .require("observed particle requires independent finite motion")?;
+        let definition = ParticleDefinition {
             member: 0,
             model: None,
-            data: template,
-        });
+            ..ParticleDefinition::bind(source, member)
+        };
         let appearance = crate::EffectAppearance {
             resource: crate::ResourceId(0),
             member: 0,
@@ -41,12 +44,14 @@ impl FixtureParticle {
     }
 
     pub fn advance(&mut self) -> Result<()> {
-        requirements! {
-            "observed particle outlived its declaration" =>
-                self.0.lifetime.is_some_and(|life| self.0.age < life);
-            "unexpected particle callback" => self.0.step(None, None)?.is_none();
-        }
-        Ok(())
+        self.0
+            .lifetime
+            .is_some_and(|life| self.0.age < life)
+            .require("observed particle outlived its declaration")?;
+        self.0
+            .step(None, None)?
+            .is_none()
+            .require("unexpected particle callback")
     }
 }
 
@@ -57,7 +62,9 @@ mod tests {
 
     #[test]
     fn observed_motion_preserves_bounce_scale_spin_and_lifetime() -> Result<()> {
-        let mut template = crate::particle::model_follow_tests::declarations()[0].particle()?;
+        let mut source = crate::particle::model_follow_tests::declarations().clone();
+        source.particle(0)?;
+        let template = Arc::make_mut(&mut source).actors[0].template_mut()?;
         template.lifetime = Some(3);
         template.follow_origin = false;
         template.follow_orientation = false;
@@ -72,8 +79,8 @@ mod tests {
             velocity: [-0.02; 3],
             acceleration: [0.; 3],
         };
-        let mut observed =
-            FixtureParticle::at_first_frame(template.clone(), template.state, [0.; 3])?;
+        let state = template.state.clone();
+        let mut observed = FixtureParticle::at_first_frame(&source, 0, state, [0.; 3])?;
         observed.advance()?;
         assert_eq!(observed.state().offset, [3., 0., 3.]);
         assert_eq!(observed.state().velocity, [2., 3.25, 0.]);

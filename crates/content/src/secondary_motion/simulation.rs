@@ -1,6 +1,7 @@
 //! Secondary-chain dynamics shared by battle and field models.
-use super::{Chain, SegmentRotation};
+use super::{Chain, MAX_JOINTS};
 use glam::{Quat, Vec3};
+use smallvec::SmallVec;
 
 // Fixed-tick solver tuning in model units.
 const GRAVITY_PER_TICK: f32 = 0.98;
@@ -36,28 +37,25 @@ pub struct Environment {
 
 impl Environment {
     /// Relax neighboring joints and resolve contact before computing momentum.
-    /// The renderer uses Bevy's vector type. Passing coordinates by value keeps
-    /// both solvers on the same arithmetic without converting entire buffers.
-    pub fn constrain<V>(self, positions: &mut [V], targets: &[V], plane: Option<(V, f32, f32)>)
-    where
-        V: Copy + Into<[f32; 3]> + From<[f32; 3]>,
-    {
-        let vec = |p: V| Vec3::from_array(p.into());
-        let lengths: Vec<_> = targets
-            .windows(2)
-            .map(|p| vec(p[0]).distance(vec(p[1])))
-            .collect();
+    pub fn constrain(
+        self,
+        positions: &mut [Vec3],
+        targets: &[Vec3],
+        plane: Option<(Vec3, f32, f32)>,
+    ) {
+        let lengths: SmallVec<[f32; MAX_JOINTS]> =
+            targets.windows(2).map(|p| p[0].distance(p[1])).collect();
         for _ in 0..CONSTRAINT_PASSES {
             positions[0] = targets[0];
             for (i, length) in lengths.iter().enumerate() {
-                let (a, b) = (vec(positions[i]), vec(positions[i + 1]));
+                let (a, b) = (positions[i], positions[i + 1]);
                 let delta = b - a;
                 let distance = delta.length();
                 if distance > 1e-6 {
                     let correction =
                         delta * (CONSTRAINT_RELAXATION * (length - distance) / distance);
-                    positions[i] = (a - correction).to_array().into();
-                    positions[i + 1] = (b + correction).to_array().into();
+                    positions[i] = a - correction;
+                    positions[i + 1] = b + correction;
                 }
             }
         }
@@ -65,29 +63,26 @@ impl Environment {
             positions[0] = targets[0];
         }
         if let Some((normal, offset, strength)) = plane {
-            let root = vec(positions[0]);
-            let normal = vec(normal);
+            let root = positions[0];
             for point in &mut positions[1..] {
-                let position = vec(*point);
+                let position = *point;
                 let distance = (position - root).dot(normal) - offset;
                 if distance < 0. {
-                    *point = (position - normal * distance * strength).to_array().into();
+                    *point = position - normal * distance * strength;
                 }
             }
         }
         if let Some((axis, floor)) = self.floor {
             for point in &mut positions[1..] {
-                let mut coords = (*point).into();
-                coords[axis.index()] = coords[axis.index()].max(floor);
-                *point = coords.into();
+                point[axis.index()] = point[axis.index()].max(floor);
             }
         }
         // Projection can stretch a rotating chain beyond its authored reach.
         if !self.relaxed_constraints {
             for (i, &length) in lengths.iter().enumerate() {
-                let parent = vec(positions[i]);
-                let delta = vec(positions[i + 1]) - parent;
-                positions[i + 1] = (parent + delta.clamp_length_max(length)).to_array().into();
+                let parent = positions[i];
+                let delta = positions[i + 1] - parent;
+                positions[i + 1] = parent + delta.clamp_length_max(length);
             }
         }
     }
@@ -96,64 +91,47 @@ impl Environment {
 /// Fighters hold acceleration constant. Field models replay each recorded
 /// impulse while transporting segment rotations through the actor's turn.
 #[derive(Clone, Copy)]
-pub enum Forces<'a, V> {
+pub enum Forces<'a> {
     Battle(u32, Environment),
-    Field(&'a [V], [f32; 4]),
+    Field(&'a [Vec3], Quat),
 }
 
-/// Storage uses the caller's vector type, so the renderer and battle model
-/// share the solver without converting their pose or impulse buffers.
 #[derive(Debug, Clone, Default)]
-pub struct Simulation<V = Vec3> {
-    pub positions: Vec<V>,
-    pub rotations: Vec<SegmentRotation>,
-    pub velocity: Vec<V>,
-    pub targets: Vec<V>,
+pub struct Simulation {
+    pub positions: Vec<Vec3>,
+    pub rotations: Vec<Quat>,
+    pub velocity: Vec<Vec3>,
+    pub targets: Vec<Vec3>,
     heading: Option<Quat>,
 }
 
 impl Simulation {
-    /// Joint positions and their last actor-space rotation corrections.
-    pub fn deformation(&mut self) -> (&[Vec3], &mut [SegmentRotation]) {
-        (&self.positions, &mut self.rotations)
-    }
-
-    pub fn positions(&self) -> &[Vec3] {
-        &self.positions
-    }
-    pub fn velocity(&self) -> &[Vec3] {
-        &self.velocity
-    }
-}
-
-impl<V: Copy + Into<[f32; 3]> + From<[f32; 3]>> Simulation<V> {
-    pub fn reset(&mut self, targets: &[V]) {
+    pub fn reset(&mut self, targets: &[Vec3]) {
         self.positions = targets.to_vec();
-        self.rotations = vec![SegmentRotation::default(); targets.len()];
-        self.velocity = vec![[0.; 3].into(); targets.len()];
+        self.rotations = vec![Quat::IDENTITY; targets.len()];
+        self.velocity = vec![Vec3::ZERO; targets.len()];
         self.targets = targets.to_vec();
     }
 
     /// Keep a disabled chain on its animated pose without discarding momentum.
-    pub fn pin(&mut self, targets: Vec<V>, heading: impl Into<[f32; 4]>) {
+    pub fn pin(&mut self, targets: Vec<Vec3>, heading: Quat) {
         if self.positions.len() != targets.len() {
             self.reset(&targets);
         }
         self.positions[1..].copy_from_slice(&targets[1..]);
         self.rotations.fill(Default::default());
         self.targets = targets;
-        self.heading = Some(Quat::from_array(heading.into()));
+        self.heading = Some(heading);
     }
 
     pub fn advance(
         &mut self,
         chain: &Chain,
-        targets: &[V],
-        plane: Option<(V, f32, f32)>,
+        targets: &[Vec3],
+        plane: Option<(Vec3, f32, f32)>,
         attraction: f32,
-        forces: Forces<V>,
+        forces: Forces<'_>,
     ) {
-        let vec = |v: V| Vec3::from_array(v.into());
         let (steps, environment, heading) = match forces {
             Forces::Battle(steps, environment) => (steps as usize, environment, None),
             Forces::Field(impulses, heading) => (
@@ -162,7 +140,7 @@ impl<V: Copy + Into<[f32; 3]> + From<[f32; 3]>> Simulation<V> {
                     relaxed_constraints: true,
                     ..Default::default()
                 },
-                Some(Quat::from_array(heading)),
+                Some(heading),
             ),
         };
         // A held fighter still needs valid placement after teleporting.
@@ -170,61 +148,59 @@ impl<V: Copy + Into<[f32; 3]> + From<[f32; 3]>> Simulation<V> {
             || (heading.is_none()
                 && steps == 0
                 && !targets.is_empty()
-                && vec(self.positions[0]).distance(vec(targets[0])) > RECOVERY_DISTANCE)
+                && self.positions[0].distance(targets[0]) > RECOVERY_DISTANCE)
         {
             self.reset(targets);
         }
-        let mut previous_targets = std::mem::take(&mut self.targets);
-        let mut previous = Vec::new();
-        let mut frame = Vec::new();
+        // Keep catch-up samples and previous positions inline for validated chains.
+        let mut previous = SmallVec::<[Vec3; MAX_JOINTS]>::new();
+        let mut frame = SmallVec::<[Vec3; MAX_JOINTS]>::new();
         for step in 0..steps {
             let force = match forces {
                 Forces::Battle(..) => environment.acceleration,
-                Forces::Field(impulses, _) => vec(impulses[step]),
+                Forces::Field(impulses, _) => impulses[step],
             };
             // Interpolate authored targets for each catch-up tick. An extra
             // render with no simulation ticks leaves the chain at rest.
             let t = (step + 1) as f32 / steps as f32;
             frame.clear();
             frame.extend(
-                previous_targets
+                self.targets
                     .iter()
                     .zip(targets)
-                    .map(|(&a, &b)| V::from(vec(a).lerp(vec(b), t).to_array())),
+                    .map(|(&a, &b)| a.lerp(b, t)),
             );
-            previous.clone_from(&self.positions);
+            previous.clear();
+            previous.extend_from_slice(&self.positions);
             for (index, joint) in chain.joints.iter().enumerate() {
-                let mut position = vec(self.positions[index]);
-                let pull = (vec(frame[index]) - position) * attraction;
+                let position = &mut self.positions[index];
+                let pull = (frame[index] - *position) * attraction;
                 let gravity = GRAVITY_PER_TICK * joint.gravity;
                 // The field combines gravity with attraction before moving.
                 // Battle rounds after each operation in the selected up axis.
                 if heading.is_some() {
-                    position += pull + Vec3::new(0., 0., -gravity);
+                    *position += pull + Vec3::new(0., 0., -gravity);
                 } else {
-                    position += pull;
+                    *position += pull;
                     position[environment.up.index()] -= gravity;
                 }
-                self.positions[index] = position.to_array().into();
             }
             // Attraction can pull a large displacement within recovery range.
-            if vec(self.positions[0]).distance(vec(frame[0])) > RECOVERY_DISTANCE {
-                self.reset(&frame);
-                previous.clone_from(&frame);
+            if self.positions[0].distance(frame[0]) > RECOVERY_DISTANCE {
+                self.positions.copy_from_slice(&frame);
+                self.rotations.fill(Quat::IDENTITY);
+                previous.copy_from_slice(&frame);
             } else {
                 for (p, v) in self.positions.iter_mut().zip(&mut self.velocity) {
-                    let velocity = vec(*v) + force;
-                    *v = velocity.to_array().into();
-                    *p = (vec(*p) + velocity).to_array().into();
+                    *v += force;
+                    *p += *v;
                 }
             }
             environment.constrain(&mut self.positions, &frame, plane);
             // Field pin velocity is measured from the current target.
             previous[0] = frame[0];
             for (i, joint) in chain.joints.iter().enumerate() {
-                self.velocity[i] = ((vec(self.positions[i]) - vec(previous[i])) * joint.damping)
-                    .to_array()
-                    .into();
+                self.velocity[i] = (self.positions[i] - previous[i]) * joint.damping;
             }
             if let Some(heading) = heading {
                 if !chain.preserve_rotation && chain.rotation_locks == [false; 2] {
@@ -235,19 +211,18 @@ impl<V: Copy + Into<[f32; 3]> + From<[f32; 3]>> Simulation<V> {
                         .zip(frame.windows(2))
                         .zip(self.positions.windows(2))
                     {
-                        rotation.update(
-                            chain,
-                            inverse * (vec(rest[1]) - vec(rest[0])),
-                            inverse * (vec(solved[1]) - vec(solved[0])),
+                        *rotation = chain.rotation(
+                            *rotation,
+                            inverse * (rest[1] - rest[0]),
+                            inverse * (solved[1] - solved[0]),
                         );
                     }
                 }
             } else {
-                self.velocity[0] = [0.; 3].into();
+                self.velocity[0] = Vec3::ZERO;
             }
         }
-        previous_targets.copy_from_slice(targets);
-        self.targets = previous_targets;
+        self.targets.copy_from_slice(targets);
         self.heading = heading;
     }
 }
@@ -299,9 +274,9 @@ mod tests {
                 ),
             );
             crate::observe!("finite simulation state";
-                simulation.positions()[0] => targets[0];
-                simulation.positions()[1..].iter().all(|p| p.is_finite() && p[up.index()] >= 25.);
-                simulation.velocity().iter().all(|v| v.is_finite());
+                simulation.positions[0] => targets[0];
+                simulation.positions[1..].iter().all(|p| p.is_finite() && p[up.index()] >= 25.);
+                simulation.velocity.iter().all(|v| v.is_finite());
             );
         }
     }
@@ -321,17 +296,17 @@ mod tests {
         }
         assert!(
             batched
-                .positions()
+                .positions
                 .iter()
-                .zip(individual.positions())
+                .zip(&individual.positions)
                 .all(|(a, b)| a.abs_diff_eq(*b, 0.001))
         );
         let before = batched.clone();
         for _ in 0..20 {
             advance(&mut batched, &chain, &moved, 0);
         }
-        assert_eq!(batched.positions(), before.positions());
-        assert_eq!(batched.velocity(), before.velocity());
+        assert_eq!(batched.positions, before.positions);
+        assert_eq!(batched.velocity, before.velocity);
     }
 
     #[test]
@@ -359,13 +334,13 @@ mod tests {
                     },
                 ),
             );
-            assert_eq!(simulation.positions()[0], root);
-            for (actual, authored) in simulation.positions().windows(2).zip(targets.windows(2)) {
+            assert_eq!(simulation.positions[0], root);
+            for (actual, authored) in simulation.positions.windows(2).zip(targets.windows(2)) {
                 assert!(actual[0].distance(actual[1]) <= authored[0].distance(authored[1]) + 0.001);
             }
             assert!(
                 simulation
-                    .positions()
+                    .positions
                     .iter()
                     .all(|point| point.is_finite() && point.y >= 5.)
             );
@@ -391,17 +366,17 @@ mod tests {
             ),
         );
         crate::observe!("pinned and free simulation points";
-            simulation.positions()[0] => targets[0];
-            simulation.positions().iter().all(|p| p.is_finite() && p.distance(targets[0]) < 32.);
-            simulation.positions()[2].z < targets[2].z;
+            simulation.positions[0] => targets[0];
+            simulation.positions.iter().all(|p| p.is_finite() && p.distance(targets[0]) < 32.);
+            simulation.positions[2].z < targets[2].z;
         );
         let moved = targets.map(|point| point + Vec3::X * 1000.);
         for steps in [0, 1] {
             let mut teleported = simulation.clone();
             advance(&mut teleported, &chain, &moved, steps);
             crate::observe!("motion after teleport";
-                teleported.positions() => moved;
-                teleported.velocity().iter().all(|&velocity| velocity == Vec3::ZERO);
+                teleported.positions => moved;
+                teleported.velocity.iter().all(|&velocity| velocity == Vec3::ZERO);
             );
         }
     }

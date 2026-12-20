@@ -41,7 +41,8 @@ fn repetitions_keep_fresh_and_shared_randomness_and_previous_particle_targets() 
         authored[0]["repeat"] = repetitions.into();
         let events = read(authored.clone())?;
         assert_eq!(events.len(), repetitions as usize * 3);
-        for (iteration, group) in events.as_chunks::<3>().0.iter().enumerate() {
+        let resolved = observed(&events)?;
+        for (iteration, group) in resolved.as_chunks::<3>().0.iter().enumerate() {
             assert_eq!(
                 group.iter().map(|e| e.at).collect::<Vec<_>>(),
                 [2, 4, 5].map(|t| t + iteration as u32 * 5)
@@ -56,12 +57,12 @@ fn repetitions_keep_fresh_and_shared_randomness_and_previous_particle_targets() 
                 first.offset[0].as_ref().unwrap().terms()[0].draw => Some(iteration as i64 * 2 + 1);
                 first.offset[0].as_ref().unwrap().terms()[0].draw => first.size[0].as_ref().unwrap().terms()[0].draw;
                 next.velocity[0].as_ref().unwrap().terms()[0].draw => Some(iteration as i64 * 2);
-                next.model_parent.unwrap().spawn => iteration * 2;
+                next.model_parent.unwrap().previous_spawn => iteration * 2;
             );
-            let EffectOperation::SetMotion { spawn, .. } = group[2].operation else {
+            let EffectOperation::SetMotion { previous_spawn, .. } = group[2].operation else {
                 panic!()
             };
-            assert_eq!(spawn, iteration * 2);
+            assert_eq!(previous_spawn, iteration * 2);
         }
         let compact = write(events.clone())?;
         assert_eq!(compact.as_array().unwrap().len(), 1);

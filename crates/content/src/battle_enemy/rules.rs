@@ -2,12 +2,11 @@
 use super::*;
 #[cfg(test)]
 use crate::observe;
+use crate::prelude::*;
 use crate::{
     battle_action::{self as action, EnemyActions, TargetPolicy},
     battle_profile::Profile,
 };
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
 
 #[symphonia_script::asset(omit_none, strict)]
 pub struct Rules {
@@ -52,16 +51,6 @@ impl Execution {
         match self {
             Self::Spell { spell } => Some(spell),
             Self::Action(_) => None,
-        }
-    }
-
-    pub fn resolve<'a>(
-        &'a self,
-        catalogue: &'a crate::arte::Catalogue,
-    ) -> anyhow::Result<&'a crate::action::Key> {
-        match self {
-            Self::Action(key) => Ok(key),
-            Self::Spell { spell } => Ok(&catalogue.entries().get(spell)?.action),
         }
     }
 }
@@ -162,20 +151,26 @@ pub(crate) mod tests {
         f.enemy("test")?;
         let key = enemy::Key::new("battle/enemies/test")?;
         // Observe every enemy row, even when both point at the same action.
-        fn attacks(enemy: &enemy::Captured) -> impl Iterator<Item = Result<&keyed::Definition>> {
-            enemy.definition.actions.rows.iter().map(|row| {
+        fn attacks<'a>(
+            enemy: &'a enemy::Captured,
+            actions: &'a crate::resources::Catalogue<keyed::Definition>,
+        ) -> impl Iterator<Item = Result<&'a keyed::Definition>> {
+            enemy.definition.actions.rows.iter().map(move |row| {
                 let key = row
                     .execution
                     .as_ref()
                     .and_then(Execution::action)
                     .context("missing action")?;
-                enemy.actions.get(key)
+                actions.get(key)
             })
         }
         let capture = |layers: &[&str]| -> Result<_> {
-            let mut snapshot = f.snapshot(layers)?;
-            let enemy = enemy::capture(&mut snapshot, &key, &Diagnostics::new(true), &|| false)?;
-            Ok((snapshot, enemy))
+            let mut snapshot = f.open(layers)?.prepare(Diagnostics::new(true), &|| false);
+            let enemy = enemy::capture(&mut snapshot, &key, &mut Default::default())?;
+            let actions = snapshot
+                .catalogue::<keyed::Definition>()?
+                .select(enemy.actions.keys().cloned())?;
+            Ok((snapshot, enemy, actions))
         };
         let projectile_key = keyed::ProjectileKey::new("battle/projectiles/seed")?;
         let projectile = projectile()?;
@@ -193,27 +188,25 @@ pub(crate) mod tests {
         for id in [&unused, &action_key] {
             f.publish("base", &id.entry_path(), action(json!(projectile_key)));
         }
-        let (mut previous, _) = capture(&[])?;
+        let (mut previous, _, _) = capture(&[])?;
         let mut edited = projectile.clone();
         edited.velocity[2] = 42.;
         publish("mod", &edited)?;
-        let (mut snapshot, captured) = capture(&["mod"])?;
+        let (mut snapshot, captured, actions) = capture(&["mod"])?;
         let selected = snapshot.library();
         // A selected view has dense local handles and shares the original definition.
         let all = selected.catalogue::<keyed::Definition>()?;
-        let subset = captured
-            .actions
-            .select([action_key.clone(), action_key.clone()])?;
+        let subset = actions.select([action_key.clone(), action_key.clone()])?;
         observe!(
             subset.len() => 1,
             subset.key(0)? => &action_key,
             subset.entry(1).is_err(),
             subset.select([unused]).is_err(),
             std::ptr::eq(subset.get(&action_key)?, all.get(&action_key)?),
-            (captured.actions.len(), selected.catalogue::<keyed::Projectile>()?.len()) => (1, 1),
+            (actions.len(), selected.catalogue::<keyed::Projectile>()?.len()) => (1, 1),
             captured.definition.actions.rows.len() => 2,
         );
-        for action in attacks(&captured) {
+        for action in attacks(&captured, &actions) {
             let action = action?;
             let keyed::Execution::Martial(attack) = &action.execution else {
                 panic!("missing attack")
@@ -250,12 +243,12 @@ pub(crate) mod tests {
             &action_key.entry_path(),
             json!({"execution":{"kind":"enemy","track":track}}),
         );
-        let (mut replaced, captured) = capture(&["override"])?;
-        assert_eq!(captured.actions.len(), 1);
+        let (mut replaced, captured, actions) = capture(&["override"])?;
+        assert_eq!(actions.len(), 1);
         assert!(snapshot.capture_resource(&action_key)?.enemy().is_none());
         let actual = replaced.capture_resource(&action_key)?;
         crate::check::same_value(crate::check::round_trip(&actual)?, &actual)?;
-        for action in attacks(&captured) {
+        for action in attacks(&captured, &actions) {
             let execution = action?.enemy().context("missing enemy track")?;
             let EnemyExecution::Attack(attack) = execution else {
                 panic!("missing enemy attack")
@@ -292,19 +285,25 @@ pub(crate) mod tests {
     #[test]
     fn physical_tracks_own_their_callbacks_and_require_named_artes() -> Result<()> {
         use crate::{battle_voice::Sound, resources::Resource};
-        let mut document = json!({"execution":{"kind":"enemy","track":{"physical":{
-            "callbacks":{"arte":"battle/artes/finisher",
-                "callback_hits":{"1":{"kind":"slash","power":"normal","sound":17}}},
-            "attack":{"duration":20,"recovery_ticks":1,"recovery_pose":{"clip":"idle"},
+        let mut document = json!({"execution":{"kind":"enemy","track":{"attack":{
+            "physical":{"arte":"battle/artes/finisher",
+                "landing":{"pose":{"clip":"idle"},"settle":3,"kind":{"chain":{"effect":16,
+                    "projectile":{"member":1,"hit":{"kind":"slash","power":"normal","sound":17}}}}}},
+            "duration":20,"recovery_ticks":1,"recovery_pose":{"clip":"idle"},
                 "events":[[0,{"sound":8}],[0,{"release_spell":{
-                    "technique":"battle/artes/cure","slot":"primary"}}]]}
+                    "technique":"battle/artes/cure","slot":"primary"}}]]
         }}}});
         let action: keyed::Definition = serde_json::from_slice(&serde_json::to_vec(&document)?)?;
         action.validate()?;
         let track = action.enemy().context("missing physical track")?;
+        let dependencies = track.dependencies()?;
         assert_eq!(
-            track.sounds(),
+            dependencies.sounds,
             BTreeSet::from([Sound::Cue(8), Sound::Cue(17)])
+        );
+        assert_eq!(
+            dependencies.spells.first().unwrap().as_str(),
+            "battle/artes/cure"
         );
         let f = Fixture::new();
         f.publish("base", "battle/artes/test/action.jsonc", document.clone());
@@ -314,7 +313,7 @@ pub(crate) mod tests {
             "{error}"
         );
 
-        document["execution"]["track"]["physical"]["attack"]["events"][0][0] = 3.into();
+        document["execution"]["track"]["attack"]["events"][0][0] = 3.into();
         let unsorted: keyed::Definition = serde_json::from_value(document)?;
         assert!(unsorted.validate().is_err());
         Ok(())
@@ -348,7 +347,7 @@ pub(crate) mod tests {
         let mut snapshot = f.snapshot(&[])?;
         let action = keyed::Key::new("battle/artes/test")?;
         crate::library::tests::expect_failure(
-            keyed::capture(&mut snapshot, &action, &|| false),
+            keyed::capture(&mut snapshot, &action),
             &["cyclic projectile rebound"],
         );
         Ok(())

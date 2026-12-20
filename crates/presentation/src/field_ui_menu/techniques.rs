@@ -27,7 +27,7 @@ mod binding_tests {
         };
         record(&mut menu, &["Escape"])?;
         assert_eq!(menu.ui.get("menu::tech_state::message", 0), 1);
-        let before = menu.party().members[0].arte_bindings.clone();
+        let before = menu.party().members[0].training.arte_bindings.clone();
         for (keys, reason, preview, dismiss) in [
             (
                 &["Space"][..],
@@ -51,7 +51,7 @@ mod binding_tests {
             assert_eq!(menu.ui.get("menu::tech_state::row", -1), row);
             fixture.preview(&menu, preview)?;
             press(&mut menu, dismiss)?;
-            assert_eq!(menu.party().members[0].arte_bindings, before);
+            assert_eq!(menu.party().members[0].training.arte_bindings, before);
         }
         let chord = &["Enter", "KeyW"];
         record(&mut menu, chord)?;

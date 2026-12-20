@@ -16,16 +16,17 @@ fn sprite(image: &PeImage, id: u16) -> Result<SpriteRecipe> {
     decode_sprite(image.slice(0x8e060c, 0x3f8)?, id)
 }
 
-fn atlas(source: &Source, library: &Path, role: &str, name: &str) -> Result<[f32; 2]> {
-    let descriptor = texture::Descriptor::read(&source.require(name)?)?;
-    let mut image = descriptor.decode(&source.require(&descriptor.payload)?)?;
-    for level in &mut image.levels {
+fn atlas(job: Import<'_>, role: &str, name: &str) -> Result<[f32; 2]> {
+    let descriptor = texture::Descriptor::read(&job.source.require(name)?)?;
+    let mut image = descriptor.decode(job.source)?;
+    for level in &mut image {
         for pixel in level.rgba.as_chunks_mut::<4>().0 {
             restore(role, pixel);
         }
     }
-    library.save_bytes(path(role), &image.ktx2()?)?;
-    Ok([descriptor.width as f32, descriptor.height as f32])
+    job.output
+        .save_bytes(path(role), &texture::lossless(&image)?)?;
+    Ok(descriptor.size.map(|x| x as f32))
 }
 
 fn restore(role: &str, pixel: &mut [u8; 4]) {
@@ -83,7 +84,7 @@ fn toon_ramp(library: &Path) -> Result<()> {
 }
 
 fn face_cycle(bytes: &[u8], limit: u8) -> Result<Vec<u8>> {
-    requirements!("invalid face cycle" => bytes.len() >= 8, bytes.len().is_multiple_of(4));
+    (bytes.len() >= 8 && bytes.len().is_multiple_of(4)).require("invalid face cycle")?;
     native!(end = bytes.len() - 4 =>
         bytes[end..] == [0xfd, 0, 1, 0], "invalid face cycle terminator");
     let mut frames = Vec::new();
@@ -94,12 +95,13 @@ fn face_cycle(bytes: &[u8], limit: u8) -> Result<Vec<u8>> {
             row[0],
             (usize::from(duration) / 2 + 1) * 2,
         ));
-        ensure!(frames.len() <= 1024, "face cycle exceeds frame budget");
+        (frames.len() <= 1024).require("face cycle exceeds frame budget")?;
     }
     Ok(frames)
 }
 
-fn save_point(source: &Source, image: &PeImage) -> Result<SavePointText> {
+fn save_point(source: &Source) -> Result<SavePointText> {
+    let image = source.image();
     let bank = source.text()?;
     let slot = source.language.slot();
     let text = |table| -> Result<SystemText> {
@@ -124,37 +126,34 @@ fn save_point(source: &Source, image: &PeImage) -> Result<SavePointText> {
     })
 }
 
-pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result<()> {
+pub(crate) fn localized(job: Import<'_>) -> Result<()> {
     let path = resonance_content::field::settings::PATH;
-    let mut settings: Settings = english.load(path)?;
-    settings.save_point = save_point(source, &source.executable)?;
-    stage.save(path, &settings)
+    let mut settings: Settings = job.inputs().load(path)?;
+    settings.save_point = save_point(job.source)?;
+    job.output.save(path, &settings)
 }
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
-    let image = source.executable.as_ref();
+pub(crate) fn cook(job: Import<'_>) -> Result<()> {
+    let source = job.source;
+    let image = source.image();
     let effect = source.package("EFFECT.PAC")?;
     let mut dimensions = BTreeMap::new();
     for (slot, role) in ATLASES.into_iter().enumerate() {
         let name = effect.name(slot, "missing field atlas")?;
-        dimensions.insert(role, atlas(source, library, role, name)?);
+        dimensions.insert(role, atlas(job, role, name)?);
     }
     let system = source.system()?;
     for (role, name) in [
         ("status", system.name(0, "missing status atlas")?),
         ("dust", "SAND_PIC000.TOTEXB_D"),
     ] {
-        dimensions.insert(role, atlas(source, library, role, name)?);
+        dimensions.insert(role, atlas(job, role, name)?);
     }
-    toon_ramp(library)?;
+    toon_ramp(job.output)?;
     let palette = image
         .rows::<4>(0x8e0438, effect::FIELD_PALETTE_COLORS)?
         .to_vec();
-    let double = |at| -> Result<f32> {
-        let value = image.double_as_float(at)?;
-        ensure!(value.is_finite(), "invalid field effect constant");
-        Ok(value)
-    };
+    let double = |at| image.finite_double(at, "invalid field effect constant");
     // Fit Steam's 9 × 32 white emote ray into the GameCube stroke's
     // 10 × 16 bounds between rows 9 and 25.
     let half_width = 0.5 * (10.0 / 9.0);
@@ -220,13 +219,14 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
         contact_shadow,
         toon_ramp: path("toon-ramp"),
         particles,
-        save_point: save_point(source, image)?,
+        save_point: save_point(source)?,
         environment: crate::field_scene::environment::defaults(image, dimensions["particles"])?,
     };
     for recipe in settings.resolve_particles(None).values() {
         recipe.validate()?;
     }
-    library.save(resonance_content::field::settings::PATH, &settings)
+    job.output
+        .save(resonance_content::field::settings::PATH, &settings)
 }
 
 const IMAGE_ROOT: &str = "effects/field/textures";

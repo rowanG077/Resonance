@@ -1,6 +1,6 @@
 //! Native playback of prepared mono or stereo PCM.
 use super::*;
-use resonance_content::requirements;
+use resonance_content::Required;
 
 const RELEASE_MILLISECONDS: u64 = 5;
 const RELEASE_FRAMES: u64 = RATE as u64 * RELEASE_MILLISECONDS / 1000;
@@ -14,10 +14,11 @@ pub(super) struct Sampler {
 impl Sampler {
     pub(super) fn duration(clip: &Clip) -> Result<u64> {
         let format = clip.page.format;
-        requirements!("invalid battle stream dimensions" =>
-            clip.rate > 0, (1..=2).contains(&format.channels), format.frames > 0,
-            clip.page.pcm.is_empty() || format.samples()? == clip.page.pcm.len()
-        );
+        (clip.rate > 0
+            && (1..=2).contains(&format.channels)
+            && format.frames > 0
+            && (clip.page.pcm.is_empty() || format.samples()? == clip.page.pcm.len()))
+        .require("invalid battle stream dimensions")?;
         Ok(clip.duration_frames())
     }
 

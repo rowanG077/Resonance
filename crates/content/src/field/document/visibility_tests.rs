@@ -15,12 +15,11 @@ fn mesh(names: [&str; 3]) -> Result<Vec<u8>> {
         {"name":names[0],"extras":{"resonance_bone":0},"children":[0,1]}
     ]))
 }
-fn assemble(snapshot: &mut Snapshot) -> Result<Vec<ActorAssets>> {
+fn assemble(snapshot: &mut Snapshot) -> Result<Vec<Arc<ActorAssets>>> {
     let actors: Actors = snapshot.json(ACTORS, 4096)?;
-    let namespace = snapshot.library().clone();
-    Ok(actors.assemble(&namespace, snapshot, None)?.0)
+    Ok(actors.assemble(snapshot, None)?.0)
 }
-fn selections(actors: &[ActorAssets]) -> Vec<Vec<u16>> {
+fn selections(actors: &[Arc<ActorAssets>]) -> Vec<Vec<u16>> {
     actors.iter().map(|a| a.hidden_nodes.clone()).collect()
 }
 
@@ -72,10 +71,10 @@ fn field_visibility_uses_named_defaults_overrides_and_current_glb_joints() -> Re
 fn visibility_rejects_unknown_and_ambiguous_names_without_retaining_numeric_format() -> Result<()> {
     let mut model: Model =
         serde_json::from_value(json!({"parts":[{"mesh":"body.glb"}],"hidden_geometry":["hat"]}))?;
-    model.parts[0].prepare_bones(&mesh(["root", "coat", "hat"])?)?;
+    model.parts[0].prepare_bones(mesh(["root", "coat", "hat"])?.into())?;
     assert_eq!(model.hidden_nodes(&model.hidden_geometry)?, [2]);
     assert!(model.hidden_nodes(&["missing".into()]).is_err());
-    model.parts[0].prepare_bones(&mesh(["root", "hat", "hat"])?)?;
+    model.parts[0].prepare_bones(mesh(["root", "hat", "hat"])?.into())?;
     crate::observe!("hidden joints on an ambiguous skeleton";
         model.hidden_nodes(&model.hidden_geometry).unwrap_err().to_string().contains("ambiguous");
         model.hidden_nodes(&[]).unwrap().is_empty();

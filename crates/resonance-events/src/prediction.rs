@@ -1,8 +1,8 @@
 //! Explicit operation-aware copies for a disposable simulation branch.
 //! World and actor fields declare their copy policy alongside their types.
-use crate::{GameWorld, Operation, OperationFork};
-use std::collections::BTreeMap;
-use std::sync::{Arc, atomic::AtomicBool};
+use crate::prelude::*;
+use crate::{AudioCommand, NamedAudioCommand, OperationFork, VoiceCompletion};
+use std::sync::atomic::AtomicBool;
 
 /// Copy a live scene into a disposable branch with independent operation
 /// tokens. Use one fork for every record that can share an operation.
@@ -90,6 +90,30 @@ impl Fork for crate::VoicePlayback {
     }
 }
 
+impl Fork for VoiceCompletion {
+    fn fork(&self, fork: &mut OperationFork) -> Self {
+        Self {
+            operation: self.operation.fork(fork),
+            signal: self.signal.fork(fork),
+        }
+    }
+}
+
+// A voice can still be queued when its caller is already waiting for the mixer.
+impl Fork for AudioCommand {
+    fn fork(&self, fork: &mut OperationFork) -> Self {
+        let mut command = self.clone();
+        match &mut command {
+            Self::Voice { completion, .. } => *completion = completion.fork(fork),
+            Self::Named(NamedAudioCommand::Voice { completion, .. }) => {
+                *completion = completion.fork(fork);
+            }
+            _ => {}
+        }
+        command
+    }
+}
+
 impl GameWorld {
     /// Nested scenes started by speculation inherit its private ID allocator.
     pub fn inherit_prediction_allocator(&mut self, source: &Self) {
@@ -102,7 +126,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nested_actor_effects_share_only_the_forked_operation() {
+    fn actor_effects_and_resource_replies_share_only_the_forked_operation() {
         let mut world = GameWorld::default();
         let operation = world.operations.begin().unwrap();
         let mut actor = crate::Actor::new(1, [0.; 3]);
@@ -123,18 +147,32 @@ mod tests {
             handle: Some(2),
             operation: operation.clone(),
         });
-        let mut fork = OperationFork::default();
-        let branch = world.fork(&mut fork);
-        let branch_actor = &branch.actors[&1];
+        let mut resources = ResourceLibrary::default();
+        resources.animations.insert(1, Default::default());
+        let program = crate::scene::program(&[0x20ff], &[], None);
+        let mut live =
+            crate::EventRuntime::suspended(program, Arc::new(resources), world, Default::default())
+                .unwrap();
+        let branch = live.fork(&mut OperationFork::default());
+        let foreign = &branch.world.resource_requests[0];
+        assert_eq!(operation.id(), foreign.operation.id());
+        assert!(live.resume_resource(foreign).is_err());
+        assert!(live.world.loaded_resources.is_empty());
+        assert!(foreign.operation.is_pending());
+        let branch_actor = &branch.world.actors[&1];
         branch_actor.chain_impulses[&1]
             .operation
             .complete(None)
             .unwrap();
         assert_eq!(branch_actor.visual_position()[2], 0.);
-        assert_eq!(world.actors[&1].visual_position()[2], 20.);
-        assert!(!branch.resource_requests[0].operation.is_pending());
-        assert!(world.resource_requests[0].operation.is_pending());
+        assert_eq!(live.world.actors[&1].visual_position()[2], 20.);
+        assert!(!foreign.operation.is_pending());
+        let local = live.world.resource_requests[0].clone();
+        assert!(local.operation.is_pending());
         drop(branch);
         assert!(operation.is_pending());
+        assert!(live.resume_resource(&local).unwrap());
+        assert!(!operation.is_pending());
+        assert!(live.world.resource_requests.is_empty());
     }
 }

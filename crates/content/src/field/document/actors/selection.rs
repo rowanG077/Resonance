@@ -61,95 +61,103 @@ impl Actors {
     }
 }
 
+impl ActorAssets {
+    fn animation_banks(&self) -> impl Iterator<Item = u32> + '_ {
+        self.parts
+            .iter()
+            .flat_map(|p| &p.clips)
+            .filter_map(|clip| clip.animation_resource)
+    }
+}
+
 impl FieldAssets {
-    /// Extend a private snapshot in place. The returned actor range is the
-    /// exact set of graphics that must be published before the script resumes.
+    /// Extend a private snapshot. Only the affected models need to be installed
+    /// into the event and rendering worlds before the suspended script resumes.
     pub fn capture_resource(
         &mut self,
-        snapshot: &mut crate::library::Snapshot,
+        snapshot: &mut Snapshot,
         selection: &ResourceSelection,
-        cancelled: &impl Fn() -> bool,
-    ) -> Result<std::ops::Range<usize>> {
-        use crate::media::Reader as _;
+    ) -> Result<Vec<Arc<ActorAssets>>> {
         let namespace = snapshot.library().clone();
-        let mut read = snapshot.reader(cancelled);
-        let mut routes = BTreeMap::new();
-        let (start, animation) = match selection {
+        match selection {
             ResourceSelection::NativeCamera { resource, path } => {
-                ensure!(!cancelled(), "resource preparation cancelled");
-                let camera = crate::camera_motion::CameraMotion::decode(&read.read(path)?)?;
+                let camera =
+                    crate::camera_motion::CameraMotion::decode(&snapshot.read(path, ASSET_LIMIT)?)?;
                 self.camera_tracks.insert(*resource, camera);
-                return Ok(0..0);
+                Ok(Vec::new())
             }
             ResourceSelection::NativeAnimation(id) => {
                 let name = namespace
-                    .optional_document::<AnimationMappings>(ANIMATIONS)?
-                    .context("missing native animation declarations")?
+                    .document::<AnimationMappings>(ANIMATIONS)?
                     .target(*id)?;
                 Actors::bind_animations(
                     &[name.to_owned()].into(),
                     &BTreeMap::new(),
                     &mut self.actors,
-                    &namespace,
-                    &mut read,
+                    snapshot,
                 )?;
-                (0, Some(*id))
+                let mut changed: Vec<_> = self
+                    .actors
+                    .iter_mut()
+                    .filter(|actor| actor.animation_banks().any(|bank| bank == *id))
+                    .collect();
+                super::super::prepare_clips(
+                    changed
+                        .iter_mut()
+                        .flat_map(|actor| &mut Arc::make_mut(actor).parts),
+                    snapshot,
+                    |bank| bank == Some(*id),
+                    None,
+                )?;
+                Ok(changed.into_iter().map(|actor| actor.clone()).collect())
             }
             ResourceSelection::Model { model, binding } => {
                 let resource = u32::try_from(namespace.catalogue::<Model>()?.resolve(model)?)?;
                 if self.actors.iter().any(|a| a.resource == resource) {
-                    return Ok(0..0);
+                    return Ok(Vec::new());
                 }
                 let animations = namespace.optional_document::<AnimationMappings>(ANIMATIONS)?;
-                let animations = self
-                    .actors
-                    .iter()
-                    .flat_map(|actor| &actor.parts)
-                    .flat_map(|part| &part.clips)
-                    .filter_map(|clip| animations?.banks.get(&clip.animation_resource?))
-                    .map(|bank| bank.name.clone())
-                    .collect();
                 let selected = Actors {
                     models: vec![ModelBinding::Shared(model.clone())],
-                    animations,
+                    animations: self
+                        .actors
+                        .iter()
+                        .flat_map(|a| a.animation_banks())
+                        .filter_map(|id| Some(animations?.banks.get(&id)?.name.clone()))
+                        .collect(),
                     ..Default::default()
                 };
-                let (actors, bindings) = selected.assemble(&namespace, &mut read, None)?;
-                routes = bindings;
+                let (mut actors, mut routes) = selected.assemble(snapshot, None)?;
+                let parts = actors
+                    .iter_mut()
+                    .flat_map(|actor| &mut Arc::make_mut(actor).parts);
+                super::super::prepare_clips(parts, snapshot, |_| true, None)?;
+                // Assembly has already captured the meshes and their motion banks.
+                for path in actors
+                    .iter()
+                    .flat_map(|a| &a.parts)
+                    .flat_map(|p| &p.textures)
+                {
+                    snapshot.read(path, ASSET_LIMIT)?;
+                }
                 routes.retain(|id, _| !self.model_bindings.contains_key(id));
                 if let Some(id) = binding {
                     routes.insert(*id, resource);
                 }
-                let first = self.actors.len();
-                self.actors.extend(actors);
-                (first, None)
+                // A script can introduce the first save point after field entry.
+                if routes.contains_key(&SAVE_POINT_RESOURCE)
+                    && !self.model_bindings.contains_key(&SAVE_POINT_RESOURCE)
+                {
+                    let definition = namespace.entry(&self.key)?;
+                    let scene = snapshot.selected_json::<Scene>(&definition.scene, ASSET_LIMIT)?;
+                    let shared = namespace.document::<settings::Settings>(&self.effects)?;
+                    self.save_point =
+                        shared.resolve_save_point(scene.save_point.clone(), &routes)?;
+                }
+                self.model_bindings.extend(routes);
+                self.actors.extend(actors.iter().cloned());
+                Ok(actors)
             }
-        };
-        let actors = &mut self.actors[start..];
-        super::super::prepare_clips(
-            actors.iter_mut().flat_map(|actor| &mut actor.parts),
-            &mut read,
-            |id| animation.is_none() || animation == id,
-            None,
-        )?;
-        for path in actors
-            .iter()
-            .flat_map(|actor| &actor.parts)
-            .flat_map(crate::ScenePart::references)
-        {
-            read.read(path)?;
         }
-        // A script can introduce the first save-point binding after field entry.
-        // Resolve its notices before publishing any of the new bindings.
-        if routes.contains_key(&SAVE_POINT_RESOURCE)
-            && !self.model_bindings.contains_key(&SAVE_POINT_RESOURCE)
-        {
-            let definition = namespace.entry(&self.key)?;
-            let scene = json::<Scene>(&mut read, &definition.scene)?;
-            let shared = namespace.document::<settings::Settings>(&self.effects)?;
-            self.save_point = shared.resolve_save_point(scene.save_point.clone(), &routes)?;
-        }
-        self.model_bindings.extend(routes);
-        Ok(start..self.actors.len())
     }
 }

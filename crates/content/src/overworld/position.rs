@@ -1,5 +1,5 @@
 use super::{TILE_COLUMNS, TILE_ROWS, TILE_SIZE, WORLD_DEPTH, WORLD_WIDTH};
-use anyhow::Result;
+use crate::prelude::*;
 
 pub use symphonia_constants::WorldId as World;
 
@@ -21,7 +21,10 @@ impl From<Position> for [f32; 3] {
 }
 impl Position {
     pub fn from_map(mut point: [f32; 3]) -> Result<Self> {
-        requirements!("nonfinite world position" => point.iter().all(|v| v.is_finite()));
+        point
+            .iter()
+            .all(|v| v.is_finite())
+            .require("nonfinite world position")?;
         point[0] = wrap(point[0], WORLD_WIDTH);
         point[1] = wrap(point[1], WORLD_DEPTH);
         Ok(Self(point))
@@ -107,9 +110,8 @@ pub struct TileCoordinate {
 }
 impl TileCoordinate {
     pub fn new(column: u8, row: u8) -> Result<Self> {
-        requirements!("invalid world tile coordinate" =>
-            usize::from(column) < TILE_COLUMNS, usize::from(row) < TILE_ROWS
-        );
+        (usize::from(column) < TILE_COLUMNS && usize::from(row) < TILE_ROWS)
+            .require("invalid world tile coordinate")?;
         Ok(Self { column, row })
     }
     pub fn column(self) -> u8 {

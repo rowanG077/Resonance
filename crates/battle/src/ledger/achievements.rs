@@ -1,4 +1,4 @@
-//! Per-encounter facts used by title awards. Counts belong to actor slots.
+//! Per-encounter facts for settlement and title awards, ordered by actor slot.
 use crate::{ActorId, Battle, TechniqueId};
 
 /// The only achievements that can compete while combat is still running.
@@ -28,6 +28,17 @@ impl TitleMilestone {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActorAchievements {
+    /// Settlement credits these counts to the character occupying this slot.
+    pub kills: u16,
+    pub deaths: u8,
+    /// Inventory items consumed by this actor. Potions count the recipient separately.
+    pub items: u8,
+    pub(super) reward_excluded: bool,
+    /// New discoveries in this encounter, independent of prior knowledge and AI defaults.
+    pub scanned: bool,
+    pub discovered_location: bool,
+    pub discovered_weakness: bool,
+    pub discovered_resistance: bool,
     /// Element mask of actual spell releases.
     pub released_elements: u8,
     pub nullified_contacts: u8,
@@ -127,17 +138,11 @@ mod tests {
 
     #[test]
     fn orders_credit_the_leader_and_only_presets_credit_a_sole_survivor() {
-        use crate::{ActorAvailability, PreparedBattle, Side};
-        let mut battle = PreparedBattle::new(
-            [Side::Party, Side::Party, Side::Party, Side::Enemy]
-                .map(|side| (crate::tests::actor(side), Default::default()))
-                .into(),
-            Default::default(),
-            1,
-        )
-        .unwrap()
-        .finish()
-        .unwrap();
+        use crate::{ActorAvailability, Side};
+        let mut battle =
+            crate::tests::prepare_actors([Side::Party, Side::Party, Side::Party, Side::Enemy], 1)
+                .finish()
+                .unwrap();
         battle.actors[1].availability = ActorAvailability::Dead;
         battle.record_strategy_order(true);
         assert!(battle.ledger.achievements[0].title_milestones.is_empty());

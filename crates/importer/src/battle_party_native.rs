@@ -8,22 +8,6 @@ use resonance_content::{
     battle_projectile::{DamageKind, HitShape},
 };
 
-/// Project named document fields directly from a native record. Each column
-/// group shares its source, indexing convention and reader. Groups and fields
-/// run in declaration order, so the first invalid reference stays observable.
-macro_rules! columns {
-    ($record:ident { $($kind:ident $source:expr => { $($name:ident : $at:expr),+ $(,)? };)+ }
-        with { $($rest:tt)* }) => {
-        $record { $($( $name: $crate::battle_party_native::columns!(@$kind $source, $at), )+)+
-            $($rest)* }
-    };
-    (@bits $source:expr, $mask:expr) => { $source & $mask != 0 };
-    (@bytes $source:expr, $offset:expr) => { $source[$offset] };
-    (@select $source:expr, $index:expr) => { ($source)($index) };
-    (@read $source:expr, $index:expr) => { ($source)($index)? };
-}
-pub(crate) use columns;
-
 /// Commands consume halfwords except for voice priorities and sound selectors.
 /// Reading a typed operand advances by exactly its stored width.
 pub(crate) struct CommandReader<'a>(pub &'a [u8], pub usize);
@@ -77,7 +61,7 @@ impl CommandReader<'_> {
                     (23, true) => (signed, "invalid enemy secondary wind"),
                     _ => (true, "invalid martial secondary wind mode"),
                 };
-                ensure!(enabled <= 1 && valid, "{error}");
+                (enabled <= 1 && valid).require_with(|| format!("{error}"))?;
                 match opcode {
                     5 => Op::PassThrough {
                         enabled: active,
@@ -93,9 +77,9 @@ impl CommandReader<'_> {
             7 => {
                 let [slot, visible] = self.half()?.to_le_bytes();
                 if enemy {
-                    requirements!("invalid enemy weapon visibility" => slot < 8, visible <= 1);
+                    (slot < 8 && visible <= 1).require("invalid enemy weapon visibility")?;
                 } else {
-                    ensure!(visible <= 1, "invalid weapon visibility");
+                    (visible <= 1).require("invalid weapon visibility")?;
                 }
                 Op::WeaponVisibility(vec![(Some(WeaponSlot(slot)), visible != 0)])
             }
@@ -128,8 +112,10 @@ impl<'a, const W: usize> Timeline<'a, W> {
         let row = le::row::<W>(self.0, self.1);
         let offset = self.1 * W;
         match clock {
-            TrackClock::Combination => ensure!(row.is_some(), "unterminated combination {kind}s"),
-            TrackClock::Normal => ensure!(offset < self.0.len(), "unterminated normal stream"),
+            TrackClock::Combination => row
+                .is_some()
+                .require_with(|| format!("unterminated combination {kind}s"))?,
+            TrackClock::Normal => (offset < self.0.len()).require("unterminated normal stream")?,
             _ => {}
         }
         let at = signed(self.0, offset)?;
@@ -138,7 +124,7 @@ impl<'a, const W: usize> Timeline<'a, W> {
             return Ok(None);
         }
         let row = if clock == TrackClock::Normal {
-            ensure!(at >= 0, "unsupported normal stream loop");
+            (at >= 0).require("unsupported normal stream loop")?;
             row.context("truncated normal stream")?
         } else {
             row.with_context(|| format!("truncated {owner} {kind}"))?
@@ -208,10 +194,8 @@ impl MotionTrack {
         let owner = clock.owner();
         while let Some((at, row)) = rows.next(clock)? {
             if row[2] == 254 {
-                ensure!(
-                    row[3..8] == [0; 5],
-                    "secondary {owner} animation rate is not prepared"
-                );
+                (row[3..8] == [0; 5])
+                    .require_with(|| format!("secondary {owner} animation rate is not prepared"))?;
                 let mut tick = u16::try_from(at)
                     .with_context(|| format!("{owner} animation rate control is not prepared"))?;
                 if combination {
@@ -226,15 +210,13 @@ impl MotionTrack {
             }
 
             let tick = if combination && at != -3 {
-                ensure!(at >= 0, "unsupported combination pose control");
+                (at >= 0).require("unsupported combination pose control")?;
                 pose_tick(at as u16, &track.holds)?
             } else {
                 at as u16
             };
-            ensure!(
-                row[7] == 255 && row[6] & !0x40 == 8,
-                "unsupported {owner} pose binding"
-            );
+            (row[7] == 255 && row[6] & !0x40 == 8)
+                .require_with(|| format!("unsupported {owner} pose binding"))?;
             native!(pose = action_pose(row)? =>
                 !combination || pose.rate.is_finite(), "non-finite combination value");
             let start = || u16::try_from(at).context("martial pose control is not prepared");
@@ -255,10 +237,11 @@ impl MotionTrack {
                     pose,
                 });
             } else if at == -3 {
-                ensure!(
-                    track.finish_pose.replace(pose).is_none(),
-                    "duplicate {owner} finish pose"
-                );
+                track
+                    .finish_pose
+                    .replace(pose)
+                    .is_none()
+                    .require_with(|| format!("duplicate {owner} finish pose"))?;
             } else {
                 track.holds.push((start()?, pose.blend));
                 track.events.push((tick, Event::Pose(pose)));
@@ -293,17 +276,16 @@ impl<'a> Streams<'a> {
         let ordered =
             rules <= contacts && contacts <= poses && poses <= commands && commands <= bytes.len();
         if martial {
-            requirements!("invalid martial variants" =>
-                (16..=bytes.len()).contains(&rules), (rules - 16).is_multiple_of(28)
-            );
-            requirements!("invalid martial sections" => ordered, (contacts - rules).is_multiple_of(28));
+            ((16..=bytes.len()).contains(&rules) && (rules - 16).is_multiple_of(28))
+                .require("invalid martial variants")?;
+            (ordered && (contacts - rules).is_multiple_of(28))
+                .require("invalid martial sections")?;
         } else {
-            requirements!("invalid Steam participant table" => rules == 16 + 4 * 28, ordered);
-            requirements!("misaligned participant sections" =>
-                (contacts - rules).is_multiple_of(28),
-                (poses - contacts).is_multiple_of(32),
-                (commands - poses).is_multiple_of(12)
-            );
+            (rules == 16 + 4 * 28 && ordered).require("invalid Steam participant table")?;
+            ((contacts - rules).is_multiple_of(28)
+                && (poses - contacts).is_multiple_of(32)
+                && (commands - poses).is_multiple_of(12))
+            .require("misaligned participant sections")?;
         }
         Ok(Self {
             variants: bytes[16..rules].as_chunks().0,
@@ -343,10 +325,7 @@ impl<'a> Streams<'a> {
         }
         let pose_count = track.events.len();
         while let Some((at, contact)) = contacts.next(clock)? {
-            ensure!(
-                !combination || at >= 0,
-                "unsupported combination contact control"
-            );
+            (!combination || at >= 0).require("unsupported combination contact control")?;
             let tick = u16::try_from(at).context("martial contact control is not prepared")?;
             track.events.push((tick, emit(contact)?));
         }
@@ -410,31 +389,24 @@ impl<'a> HitRules<'a> {
     ) -> Result<(ActionHit, Option<ProjectileFeedback>)> {
         let row = if enemy {
             let row = self.get(index).context("missing enemy projectile hit")?;
-            requirements!("special enemy hit rule 0: {row:02x?} needs a decoder" =>
-                (row[24] <= 1 || row[24] == 2 && row[22] != 0), row[25..] == [0; 3]
-            );
+            ((row[24] <= 1 || row[24] == 2 && row[22] != 0) && row[25..] == [0; 3])
+                .require_with(|| format!("special enemy hit rule 0: {row:02x?} needs a decoder"))?;
             row
         } else {
             let row = self.get(index).context("missing martial projectile hit")?;
-            requirements!("martial projectile contact effect bank is not prepared" =>
-                (row[22] == 0 || row[24] <= 1), row[25..] == [0; 3]
-            );
+            ((row[22] == 0 || row[24] <= 1) && row[25..] == [0; 3])
+                .require("martial projectile contact effect bank is not prepared")?;
             row
         };
         let mut hit = decode_hit(&row, kind, recoil)?;
-        ensure!(
-            !enemy || !hit.capture,
-            "projectile cannot capture a melee body"
-        );
+        (!enemy || !hit.capture).require("projectile cannot capture a melee body")?;
         let mut feedback = None;
         if !enemy || row[24] == 1 {
             if hit.effect.is_some() {
                 feedback = Some(take_feedback(&mut hit));
             } else {
-                ensure!(
-                    hit.sound.is_none() || !hit.effect_on_guard,
-                    "martial projectile guard sound without an effect is not prepared"
-                );
+                (hit.sound.is_none() || !hit.effect_on_guard)
+                    .require("martial projectile guard sound without an effect is not prepared")?;
                 hit.effect_on_guard = false;
             }
         }
@@ -444,10 +416,9 @@ impl<'a> HitRules<'a> {
     /// The extra Grand Fall scene row is stored in native sound space.
     pub fn record(self, index: u8, kind: DamageKind, recoil: u8) -> Result<ActionHit> {
         let hit = self.get(index).context("missing enemy hit rule")?;
-        ensure!(
-            hit[24..] == [0; 4],
-            "special enemy hit rule {index}: {hit:02x?} needs a decoder"
-        );
+        (hit[24..] == [0; 4]).require_with(|| {
+            format!("special enemy hit rule {index}: {hit:02x?} needs a decoder")
+        })?;
         hit_record(&hit, kind, recoil)
     }
 }
@@ -477,7 +448,7 @@ pub fn decode_hit(hit: &[u8], kind: DamageKind, recoil: u8) -> Result<ActionHit>
 /// The first 24 bytes are common to melee and spell hits. The caller
 /// interprets the remaining effect-bank selector for its own package.
 fn hit_record(hit: &[u8], kind: DamageKind, recoil: u8) -> Result<ActionHit> {
-    ensure!(hit.len() >= 24, "truncated hit rule");
+    (hit.len() >= 24).require("truncated hit rule")?;
     let flags = half(hit, 0)?;
     let element = match hit[2] {
         0 => HitElement::Inherited,
@@ -539,7 +510,7 @@ pub enum ContactKind {
 
 impl HitRules<'_> {
     pub fn hit(self, row: &[u8]) -> Result<ActionHit> {
-        ensure!(row.len() >= 21, "truncated hit selector");
+        (row.len() >= 21).require("truncated hit selector")?;
         self.decode(row[18], damage_kind(row[17])?, row[20])
     }
 
@@ -549,43 +520,37 @@ impl HitRules<'_> {
         let (duration, invalid, prepared) = match kind {
             Action => {
                 let duration = u16::try_from(row[2] as i8).context("negative contact duration")?;
-                requirements!("invalid melee contact" =>
-                    (1..=4).contains(&count), half(row, 22)? == 0, row[19] <= 1
-                );
+                ((1..=4).contains(&count) && half(row, 22)? == 0 && row[19] <= 1)
+                    .require("invalid melee contact")?;
                 (duration, "non-finite contact dimension", None)
             }
             Opener => {
                 let rules = self.rows.first().context("truncated Unison opening hit")?;
-                requirements! {
-                    "unsupported Unison opening contact" =>
-                        (1..=4).contains(&count), row[16] == 0, row[19] <= 1;
-                    "unsupported Unison opening hit" =>
-                        row[18] == 0, row[17] == 0, word(rules, 8)? == 0;
-                    "unsupported Unison opening hit flags" => half(rules, 0)? & !0x83ff == 0;
-                    "unsupported opening power mode {}", rules[13] => rules[13] <= 2;
-                    "unsupported Unison opening element {}", rules[2] => matches!(rules[2], 0 | 10);
-                    "unsupported opening condition/effect" =>
-                        rules[12] == 0, rules[22..28] == [0; 6];
-                }
+                ((1..=4).contains(&count) && row[16] == 0 && row[19] <= 1)
+                    .require("unsupported Unison opening contact")?;
+                (row[18] == 0 && row[17] == 0 && word(rules, 8)? == 0)
+                    .require("unsupported Unison opening hit")?;
+                (half(rules, 0)? & !0x83ff == 0).require("unsupported Unison opening hit flags")?;
+                (rules[13] <= 2)
+                    .require_with(|| format!("unsupported opening power mode {}", rules[13]))?;
+                matches!(rules[2], 0 | 10)
+                    .require_with(|| format!("unsupported Unison opening element {}", rules[2]))?;
+                (rules[12] == 0 && rules[22..28] == [0; 6])
+                    .require("unsupported opening condition/effect")?;
                 (u16::from(row[2]), "non-finite Unison value", None)
             }
             Participant => {
-                ensure!(
-                    row[2] > 0
-                        && (1..=4).contains(&count)
-                        && (row[4] < 254 || count == 1)
-                        && (row[4] >= 254 || row[4 + count..8].iter().all(|&value| value == 0))
-                        && row[16] == 0
-                        && row[17] <= 2
-                        && row[19] <= 1
-                        && half(row, 22)? == 0,
-                    "unsupported combination contact {row:02x?}"
-                );
+                (row[2] > 0
+                    && (1..=4).contains(&count)
+                    && (row[4] < 254 || count == 1)
+                    && (row[4] >= 254 || row[4 + count..8].iter().all(|&value| value == 0))
+                    && row[16] == 0
+                    && row[17] <= 2
+                    && row[19] <= 1
+                    && half(row, 22)? == 0)
+                    .require_with(|| format!("unsupported combination contact {row:02x?}"))?;
                 // Resolve the participant's resident spell damage before the shape.
-                let rule = self
-                    .rows
-                    .get(usize::from(row[18]))
-                    .context("combination contact selects a missing rule")?;
+                let rule = lookup!(self.rows[usize::from(row[18])] => "combination contact selects a missing rule")?;
                 let mut hit = crate::battle_projectiles::scene_hit(rule, row[20], false)?;
                 hit.kind = damage_kind(row[17])?;
                 (u16::from(row[2]), "non-finite combination value", Some(hit))
@@ -593,18 +558,18 @@ impl HitRules<'_> {
         };
         let attachments = match row[4] {
             255 if kind != Opener => {
-                ensure!(count == 1, "invalid center contact");
+                (count == 1).require("invalid center contact")?;
                 ContactAttachments::BodyCenter {}
             }
             254 if kind != Opener => {
-                ensure!(count == 1, "invalid joint contact");
+                (count == 1).require("invalid joint contact")?;
                 ContactAttachments::BodyBone(u16::from(row[5]))
             }
             _ => ContactAttachments::Groups(row[4..4 + count].to_vec()),
         };
         let dimension = |at| -> Result<f32> {
             let value = float(row, at)?;
-            ensure!(value.is_finite(), invalid);
+            value.is_finite().require(invalid)?;
             Ok(value)
         };
         let shape = match row[16] {

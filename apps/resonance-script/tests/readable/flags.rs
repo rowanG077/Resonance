@@ -1,5 +1,7 @@
 use crate::*;
 
+const PROGRAMS: &str = include_str!("flags.tsv");
+
 fn bank_clear_body(base: i32) -> String {
     (0..50)
         .map(|slot| {
@@ -370,29 +372,7 @@ fn bound_before_is_one_constant_push_with_checked_signed_arithmetic() {
 
 #[test]
 fn bound_before_names_only_stage_upper_bounds_and_preserves_snapshot_reads() {
-    let result = render_plain("result = (globals[story::GlobalId::Story] <= s32(12802999));
-        result = (12802999 >= globals[story::GlobalId::Story]);
-        result = (globals[story::GlobalId::Story] < 12802999);
-        result = (globals[story::GlobalId::Story] == 12802999);
-        result = (globals[story::GlobalId::Story] = 12802999);
-        result = (memory::i32[0x0810] = globals[story::GlobalId::Story]);
-        goto check; check:
-        result = (memory::i32[0x0810] <= 12802999);
-        result = (memory::i32[0x0810] <= (12802000 + 999));
-        result = (memory::i32[0x0814] <= 12802999);
-        result = (globals[story::GlobalId::ColetteAngelProgress] <= 12802999);
-        result = (globals[story::GlobalId::ColetteAngelProgress] <= 300);").shows(&[
-            "Story] <= bound_before(story::StoryStage::RaineSearchWithMithosAgreed)",
-            "bound_before(story::StoryStage::RaineSearchWithMithosAgreed) >= globals[story::GlobalId::Story]",
-            "Story] < 12802999",
-            "Story] == 12802999",
-            "Story] = 12802999",
-            "memory::i32[0x0810] <= bound_before(story::StoryStage::RaineSearchWithMithosAgreed)",
-            "encoded(bound_before(story::StoryStage::RaineSearchWithMithosAgreed), 12802000 + 999)",
-            "memory::i32[0x0814] <= 12802999",
-            "ColetteAngelProgress] <= 12802999",
-            "ColetteAngelProgress] <= story::ColetteAngelStage::VoicelessEligibilityLowerBound",
-        ]);
+    let result = projections(PROGRAMS, "stage_bounds", 12).render(Unspecified);
     result.any(|id| id.native == "memory::snapshot32" && id.value == 12802999 && id.symbolic);
 }
 

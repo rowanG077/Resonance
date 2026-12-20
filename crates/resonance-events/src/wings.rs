@@ -1,7 +1,6 @@
 //! Animated angel wings and Colette's automatic flight accessory.
-use crate::ScriptResult;
-use crate::{Actor, Attachment, GameWorld, ResourceLibrary, animation::slot};
-use anyhow::{Context, Result};
+use crate::prelude::*;
+use crate::{Attachment, animation::slot};
 use resonance_content::{
     animation::{Matrix, multiply, transform_point},
     field::COLETTE_WINGS_RESOURCE,
@@ -292,7 +291,7 @@ impl GameWorld {
                 })
                 .collect();
             let mut slots = self.effects.batch(self.tick);
-            let mut random = || crate::world::random(&mut self.random_state);
+            let mut random = || crate::world::random(&mut self.story.random_state);
             for point in points? {
                 let position = point.map(|v| v + (random() & 31) as f32 - 15.);
                 let size = 2. + (random() & 3) as f32;

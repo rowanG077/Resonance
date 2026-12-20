@@ -1,5 +1,5 @@
 //! Location lettering evaluated from the chosen image bank at runtime.
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 
 // Caption banks have three shared layers and up to ten lettering tiles.
 const LETTERING_TILES: usize = 10;
@@ -26,10 +26,9 @@ pub fn frame(
     mut draw: impl FnMut(Sprite),
 ) -> Result<()> {
     let count = textures.len();
-    ensure!(
-        (FIRST_LETTER + 1..=FIRST_LETTER + LETTERING_TILES).contains(&count),
-        "invalid location caption image count"
-    );
+    (FIRST_LETTER + 1..=FIRST_LETTER + LETTERING_TILES)
+        .contains(&count)
+        .require("invalid location caption image count")?;
     let mut widths = [0_u32; FIRST_LETTER + LETTERING_TILES];
     for (width, size) in widths.iter_mut().zip(textures) {
         *width = size[0];

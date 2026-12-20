@@ -5,17 +5,16 @@ use crate::NormalAttack::{Finisher, Neutral, Rising};
 use crate::action_selection::BufferedAction;
 use crate::conditions::{Buff, Cure};
 use crate::control::NormalState::{self, Attack};
+use crate::prelude::*;
 use crate::{
-    ActionKey, ActionRequest, Actor,
+    ActionRequest,
     ActorAvailability::Dead,
-    ActorId,
     Affinity::{Absorb, Immune, Weak},
     NormalAttack, PreparedTechnique, Random, RecoveryBenefit,
     TechniqueTarget::{Ally, Enemy, SelfTarget},
     release::BenefitExt,
 };
 use PositionStrategy::{Frontlines, SkillsAndMagic};
-use anyhow::Result;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum OpeningAction {
@@ -76,7 +75,9 @@ impl<'a> Selection<'a, '_> {
         self.policy.tactics.overlimit_summons_only && self.actor().overlimit.is_active()
     }
 
-    pub(super) fn techniques(&self) -> impl Iterator<Item = (PreparedTechnique, ActionKey)> {
+    pub(super) fn techniques(
+        &self,
+    ) -> impl Iterator<Item = (PreparedTechnique, PreparedTechnique)> {
         let (b, id) = (self.battle, self.owner);
         let guard = b.prepared.special_guard(id);
         let summons = self.summons_only();
@@ -108,11 +109,8 @@ impl<'a> Selection<'a, '_> {
             {
                 return None;
             }
-            if selected != row.action && (opening || replace) {
-                let finisher = *b.prepared.technique(id, selected)?;
-                if replace {
-                    return Some((row, finisher));
-                }
+            if replace && selected.action != row.action {
+                return Some((row, selected));
             }
             Some((row, b.autonomous_technique(id, row)?))
         })
@@ -127,17 +125,15 @@ impl<'a> Selection<'a, '_> {
         if self.policy.position == PositionStrategy::HoldPosition {
             return Ok(decision);
         }
-        let mut roster = self.battle.target_roster();
+        let mut pool = self.battle.target_pool(self.owner)?;
         for (pass, visit) in decision.target_visits.iter_mut().enumerate() {
-            *visit = crate::select_target(&roster, self.owner, self.policy.target, &mut || {
-                self.random.next_u16()
-            })?;
+            *visit = pool.select(self.policy.target, false, &mut || self.random.next_u16());
             let Some(target) = *visit else {
                 decision.action = OpeningAction::None;
                 break;
             };
             // The fallback visit sees the opener's target, even on a failed opener.
-            roster[self.owner.index()].target = *visit;
+            pool.retained = *visit;
             if pass != 0 {
                 if !self.can_wait_at_range(target) {
                     decision.action = Action(self.normal_choice(target));
@@ -176,7 +172,7 @@ impl<'a> Selection<'a, '_> {
     pub(super) fn combo(&mut self, normal: Option<NormalState>) -> Option<BufferedAction> {
         let battle = self.battle;
         let owner = self.owner;
-        let target = battle.runtime[owner].target;
+        let target = battle.actors[owner].opponent();
         let combo = battle.runtime[owner].combo;
         if let Some(action) = self.offensive_combo_choice(target, normal)
             && battle.player_ground_attack(owner, action)
@@ -482,8 +478,8 @@ impl<'a> Selection<'a, '_> {
             .collect();
         let can_change = candidates.iter().any(|row| {
             matches!(
-                &self.battle.prepared.actions[row.action].execution,
-                crate::ActionExecution::Attack(attack) if attack.entry.is_some()
+                &self.battle.prepared.actions[row.action],
+                crate::ActionDefinition::Attack(attack) if attack.entry.is_some()
             )
         });
         let mut choices: Vec<&PreparedTechnique> = Vec::with_capacity(candidates.len());
@@ -552,7 +548,7 @@ fn condition_benefit_needed(
     match benefit {
         Stat { condition, .. } => {
             !crate::conditions::MAGICAL_AILMENTS.contains(condition)
-                && !actor.conditions.rejects(condition)
+                && !actor.conditions.rejects(condition, actor.equipment.ex)
                 && !actor.conditions.effective().contains(condition)
         }
         Revive { .. } => actor.available() && actor.conditions.needs_buff(Buff::Revive),

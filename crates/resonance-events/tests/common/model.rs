@@ -10,9 +10,7 @@ pub fn named_model(names: impl IntoIterator<Item = impl Into<String>>) -> ModelR
     }
 }
 
-pub fn skeleton(
-    nodes: &[(&str, Option<u16>, [f32; 3])],
-) -> Arc<resonance_content::animation::Skeleton> {
+pub fn skeleton(nodes: &[(&str, Option<u16>, [f32; 3])]) -> resonance_content::animation::Skeleton {
     use resonance_content::animation::{Bone, Skeleton, Transform};
     let bones = nodes
         .iter()
@@ -27,7 +25,9 @@ pub fn skeleton(
             },
         })
         .collect();
-    Arc::new(Skeleton { bones })
+    Skeleton {
+        bones: Arc::new(bones),
+    }
 }
 
 pub fn skeletal_model(nodes: &[(&str, Option<u16>, [f32; 3])]) -> ModelResource {
@@ -61,7 +61,7 @@ pub fn service(
         ..Animation::new(bank, slot, duration, 0)
     };
     let actor = resources.models.entry(actor_model).or_default();
-    actor.service_motions.insert(role, motion);
+    Arc::make_mut(actor).service_motions.insert(role, motion);
     resources
         .animations
         .entry(bank)

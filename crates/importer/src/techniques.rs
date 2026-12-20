@@ -1,7 +1,7 @@
 //! Native technique rows and learning lists directly into named rules.
 use crate::prelude::*;
 use crate::{
-    battle_martial, battle_projectiles, battle_scenes, battle_unison,
+    battle_martial, battle_projectiles, battle_unison,
     pe::{Image, half, word},
 };
 use resonance_content::{
@@ -13,6 +13,7 @@ use resonance_content::{
         document::{Entry, Key, Menu as ArteMenu},
     },
     battle_scene::document as scene,
+    menu::Caption,
     menu_data::{Element, NamedText, TechniqueUse},
 };
 use symphonia_constants::{FIRST_SPELL_ACTION, PartyCharacterId, TechniqueId};
@@ -24,17 +25,105 @@ const LEARNING: u32 = 0x8d82c0;
 pub(crate) const MARTIAL_HANDLERS: u32 = 0x8e98d0;
 const SPELL_HANDLERS: u32 = 0x8e9b08;
 
-pub(crate) type Learning = BTreeMap<resonance_content::characters::Key, Vec<Key>>;
+/// Native action selectors, learned techniques and named skill packages
+/// all come from one executable table. Keep the cross-references together
+/// independently of translated captions and resident choreography.
+pub(crate) struct Artes {
+    pub primary: NativeBindings<Entry>,
+    pub members: BTreeMap<u16, u16>,
+    pub first: BTreeMap<u16, u16>,
+    pub spells: BTreeMap<u16, Key>,
+    pub elemental: Vec<elemental::Variant>,
+    pub skills: NativeBindings<scene::Definition>,
+    pub packages: BTreeMap<u16, scene::Key>,
+    casts: BTreeMap<u32, u16>,
+    pub lessons: Lessons,
+    pub keys: NativeBindings<Entry>,
+    angel_requirements: BTreeMap<u16, u32>,
+}
+
+type Lessons = BTreeMap<PartyCharacterId, resonance_content::characters::Learning>;
+
+impl Artes {
+    pub fn read(image: &Image) -> Result<Self> {
+        let keys = native_bindings()?;
+        let mut first = BTreeMap::new();
+        let mut members = BTreeMap::new();
+        let mut spells = BTreeMap::new();
+        let mut casts = BTreeMap::new();
+        let mut packages = BTreeMap::new();
+        let mut skills = NativeBindings::default();
+        for (native, row) in technique_rows(image)? {
+            let id = logical_id(native.into());
+            let key = keys.target(id)?;
+            let member = half(row, 0)?;
+            first.entry(member).or_insert(u16::try_from(id)?);
+            members.insert(u16::try_from(id)?, member);
+            // A prototype can carry the spell flag without a release callback.
+            if member >= FIRST_SPELL_ACTION
+                && word(row, 0x38)? & 0x80 != 0
+                && spell_handler(image, member)? != 0
+            {
+                spells.entry(member).or_insert_with(|| key.clone());
+                casts.insert(id, member);
+            }
+            // Shared physical packages use their first arte's stable scene key.
+            let slot = word(row, 0x58)?;
+            if slot != 0 {
+                let physical = u16::try_from(slot.checked_add(1).context("invalid skill slot")?)?;
+                let (_, name) = key
+                    .as_str()
+                    .rsplit_once('/')
+                    .context("missing skill arte name")?;
+                let owner = packages
+                    .entry(physical)
+                    .or_insert(scene::Key::new(format!("battle/skills/{name}-{id:04}"))?);
+                skills.bind(id, owner.clone())?;
+            }
+        }
+        let primary = NativeBindings::new(read_rows(&first, |(&selector, &id)| {
+            Ok((u32::from(selector), keys.target(id.into())?.clone()))
+        })?)?;
+        let elemental = elemental::read(image, first.keys().copied())?;
+        for variant in &elemental {
+            members.insert(variant.id, members[&variant.base]);
+        }
+        let (lessons, angel_requirements) = progression(
+            image,
+            image.rows::<STRIDE>(TECHNIQUES, NATIVE_COUNT)?,
+            &elemental,
+        )?;
+        Ok(Self {
+            keys,
+            primary,
+            members,
+            first,
+            spells,
+            elemental,
+            lessons,
+            angel_requirements,
+            packages,
+            casts,
+            skills,
+        })
+    }
+
+    /// The character and casting tables can name a shared action instead of
+    /// one of its owners. All original and elemental aliases resolve here.
+    pub fn aliases(&self, action: u16) -> impl Iterator<Item = &Key> {
+        self.members
+            .iter()
+            .filter(move |&(_, &member)| member == action)
+            .filter_map(|(&id, _)| self.keys.find(id.into()))
+    }
+}
 
 pub(crate) mod elemental;
 
 // Keep the common elemental-variant IDs; Steam's extra native rows get ordinary
 // logical IDs after them. All source references are resolved at this boundary.
 pub(crate) fn source_key(native: u32) -> Result<Key> {
-    ensure!(
-        native < NATIVE_COUNT as u32,
-        "unknown Steam technique {native}"
-    );
+    (native < NATIVE_COUNT as u32).require_with(|| format!("unknown Steam technique {native}"))?;
     logical_key(logical_id(native))
 }
 
@@ -101,17 +190,16 @@ fn captions(
             }
             144 => {
                 // Divine Judgment's scene supplies a localized notice title.
-                requirements!("Divine Judgment notice producer changed" =>
-                    menu.slot < 6,
-                    half(row, 0)? == 281,
-                    menu.word(SPELL_HANDLERS + 281 * 4)? == 0x8eb8e8,
-                    menu.word(0x8eb8e8)? == 0x40f7c0
-                );
+                (menu.slot < 6
+                    && half(row, 0)? == 281
+                    && menu.word(SPELL_HANDLERS + 281 * 4)? == 0x8eb8e8
+                    && menu.word(0x8eb8e8)? == 0x40f7c0)
+                    .require("Divine Judgment notice producer changed")?;
                 native!(reader menu; table: directory @ 0x8eb8d0 =>
                     table == 0x86ac0c + menu.slot * 4,
                         "Divine Judgment title language table changed");
                 name = menu.caption(table, 0)?;
-                ensure!(!name.is_empty(), "Divine Judgment source title is empty");
+                (!name.is_empty()).require("Divine Judgment source title is empty")?;
             }
             248 => {
                 // The hidden Indignation Judgment shares the acquired variant's scene.
@@ -121,10 +209,7 @@ fn captions(
                         && menu.word(SPELL_HANDLERS + 297 * 4)? == 0x8eaa48,
                     "Indignation Judgment scene/caption identity changed");
                 name = caption(word(alias, 16)?)?;
-                ensure!(
-                    !name.is_empty(),
-                    "Indignation Judgment source caption is empty"
-                );
+                (!name.is_empty()).require("Indignation Judgment source caption is empty")?;
             }
             _ => {}
         }
@@ -153,69 +238,25 @@ pub(crate) fn learning_lists(
         .into_iter()
         .zip(rows.iter())
         .map(|(owner, row)| {
-            let entries = row
-                .get(1..1 + usize::from(row[0]))
-                .context("technique learning count exceeds source row")?;
+            let entries = lookup!(row[1..1 + usize::from(row[0])] => "technique learning count exceeds source row")?;
             Ok((owner, entries))
         }))
-}
-
-pub(crate) fn primary_actions(image: &Image) -> Result<BTreeMap<u16, u16>> {
-    let mut actions = BTreeMap::new();
-    for (id, row) in technique_rows(image)? {
-        let selector = half(row, 0)?;
-        actions
-            .entry(selector)
-            .or_insert(u16::try_from(logical_id(id.into()))?);
-    }
-    Ok(actions)
-}
-
-/// Enemy callbacks and Unison recipes both select the first arte for each action.
-pub(crate) fn primary_artes(image: &Image) -> Result<NativeBindings<Entry>> {
-    let keys = read_rows(primary_actions(image)?, |(selector, id)| {
-        Ok((u32::from(selector), logical_key(id.into())?))
-    })?;
-    NativeBindings::new(keys)
 }
 
 pub(crate) fn spell_handler(image: &Image, selector: u16) -> Result<u32> {
     image.word(SPELL_HANDLERS + u32::from(selector) * 4)
 }
 
-// A prototype can carry the spell flag without having a release callback.
-fn spell_action(image: &Image, row: &[u8]) -> Result<Option<u16>> {
-    let selector = half(row, 0)?;
-    Ok((selector >= FIRST_SPELL_ACTION
-        && word(row, 0x38)? & 0x80 != 0
-        && spell_handler(image, selector)? != 0)
-        .then_some(selector))
-}
-
-pub(crate) fn spell_actions(image: &Image) -> Result<BTreeMap<u16, Key>> {
-    let mut actions = BTreeMap::new();
-    for (id, row) in technique_rows(image)? {
-        if let Some(selector) = spell_action(image, row)? {
-            actions.entry(selector).or_insert(source_key(id.into())?);
-        }
-    }
-    Ok(actions)
-}
-
 /// A focused resident-effects cook only replaces spells using the resident
 /// bank. A full table cook also links casts to their named stored scenes.
 pub(crate) fn casts(
-    source: &Source,
-    library: &Path,
+    job: Import<'_>,
     scenes: Option<&NativeBindings<scene::Definition>>,
 ) -> Result<BTreeSet<u32>> {
-    let image = source.executable.as_ref();
-    let spells = battle_projectiles::spells(source)?;
+    let artes = job.source.artes()?;
+    let spells = battle_projectiles::spells(job.source)?;
     let mut casts = BTreeSet::new();
-    for (native, row) in technique_rows(image)? {
-        let Some(selector) = spell_action(image, row)? else {
-            continue;
-        };
+    for (&id, &selector) in &artes.casts {
         let release = if let Some(release) = spells.get(&selector) {
             release.clone()
         } else if let Some(scenes) = scenes {
@@ -225,12 +266,11 @@ pub(crate) fn casts(
         } else {
             continue;
         };
-        let id = logical_id(native.into());
-        let key = action::Key::new(logical_key(id)?.as_str())?;
+        let key = action::Key::new(artes.keys.target(id)?.as_str())?;
         let execution = action::Execution::Cast {
             release: Box::new(release),
         };
-        output::action(library, &key, execution)?;
+        job.output.action(&key, execution)?;
         casts.insert(id);
     }
     Ok(casts)
@@ -304,7 +344,7 @@ fn field_use(image: &Image, id: u16) -> Result<Option<TechniqueUse>> {
         4 => image.slice(handler + 0x1e, 2)?,
         _ => bail!("unknown field technique target"),
     };
-    ensure!(push[0] == 0x6a, "missing field healing percentage");
+    (push[0] == 0x6a).require("missing field healing percentage")?;
     let hp = push[1];
     Ok(Some(if target == 4 {
         TechniqueUse::Revive { hp }
@@ -448,9 +488,8 @@ fn rules(
     for at in (0x1e..0x2a).step_by(2) {
         let alternative = half(row, at)?;
         if alternative != 0 {
-            requirements!("inactive forgetting alternatives for technique {id}" =>
-                at == 0x1e || !forget_with.is_empty()
-            );
+            (at == 0x1e || !forget_with.is_empty())
+                .require_with(|| format!("inactive forgetting alternatives for technique {id}"))?;
             forget_with.push(source_key(alternative.into())?);
         }
     }
@@ -468,7 +507,7 @@ fn progression(
     image: &Image,
     rows: &[[u8; STRIDE]],
     variants: &[elemental::Variant],
-) -> Result<(Learning, BTreeMap<u16, u32>)> {
+) -> Result<(Lessons, BTreeMap<u16, u32>)> {
     let mut learning = BTreeMap::new();
     // Angel progress gates Ring Whirlwind and Grand Cross. Colette's
     // T/S successors share Ring Whirlwind's nonzero requirement.
@@ -480,9 +519,8 @@ fn progression(
         let (owner, list) = list?;
         if owner == PartyCharacterId::Colette {
             for &id in list {
-                let row = rows
-                    .get(usize::from(id))
-                    .context("Colette technique outside source table")?;
+                let row =
+                    lookup!(rows[usize::from(id)] => "Colette technique outside source table")?;
                 for at in [0x1a, 0x1c] {
                     let successor = half(row, at)? as i16;
                     if successor > 0 {
@@ -498,56 +536,54 @@ fn progression(
                 ids.push(id);
             }
         }
-        learning.insert(
-            crate::characters::source_key(owner.into())?,
-            read_rows(ids, logical_key)?,
-        );
+        learning.insert(owner, output::ordered(read_rows(ids, logical_key)?)?);
     }
     Ok((learning, angel_requirements))
 }
 
-pub(crate) fn cook(
-    source: &Source,
-    library: &Path,
-    audio: &crate::battle_audio::Audio<'_>,
-) -> Result<(Learning, battle_martial::Catalogue)> {
-    let menu = source.menu()?;
-    let martial = battle_martial::read(source)?;
-    let scenes = battle_unison::scene_mappings(source, &primary_artes(menu.image)?, &[])?;
-    let casts = casts(source, library, Some(&scenes))?;
-    let learning = entries(&menu, library, &martial.elemental, |id, key| {
+pub(crate) fn cook(job: Import<'_>, audio: &crate::battle_audio::Audio<'_>) -> Result<()> {
+    let source = job.source;
+    let artes = source.artes()?;
+    let martial = source.martial()?;
+    let scenes = battle_unison::scene_mappings(source, &artes.primary, &[])?;
+    let casts = casts(job, Some(&scenes))?;
+    entries(&source.menu()?, job.output, artes, |id, key| {
         if !casts.contains(&id) {
-            battle_martial::publish(source, library, key, &martial, id.try_into()?, audio)
+            battle_martial::publish(job, key, martial, id.try_into()?, audio)
                 .with_context(|| format!("technique action {key}"))?;
         }
         Ok(())
-    })?;
-    Ok((learning, martial))
+    })
 }
 
-// The character tables also need the learning lists in each language.
-// Action notices are published alongside the English tracks.
-pub(crate) fn localized(source: &Source, stage: &Path) -> Result<Learning> {
-    let menu = source.menu()?;
-    entries(&menu, stage, &elemental::read(menu.image)?, |_, _| Ok(()))
+pub(crate) fn localized(job: Import<'_>) -> Result<()> {
+    entries(
+        &job.source.menu()?,
+        job.output,
+        job.source.artes()?,
+        |_, _| Ok(()),
+    )
 }
 
 fn entries(
     menu: &Menu<'_>,
     library: &Path,
-    variants: &[elemental::Variant],
+    artes: &Artes,
     mut publish: impl FnMut(u32, &action::Key) -> Result<()>,
-) -> Result<Learning> {
+) -> Result<()> {
     let rows = menu.image.rows::<STRIDE>(TECHNIQUES, NATIVE_COUNT)?;
     let indices = menu
         .image
         .slice(menu.directory(0x8b88b4)?, NATIVE_COUNT * 3 * 4)?;
-    let (learning, angel_requirements) = progression(menu.image, rows, variants)?;
-    let bindings = native_bindings()?;
+    let bindings = &artes.keys;
     let mut techniques = BTreeMap::new();
     for id in 1..NATIVE_COUNT as u16 {
         let key = bindings.target(logical_id(id.into()))?;
-        let minimum_angel_progress = angel_requirements.get(&id).copied().unwrap_or_default();
+        let minimum_angel_progress = artes
+            .angel_requirements
+            .get(&id)
+            .copied()
+            .unwrap_or_default();
         let (rules, options) = rules(menu.image, rows, id, minimum_angel_progress)
             .with_context(|| format!("technique {id}"))?;
         let text = captions(menu, indices, rows, usize::from(id))
@@ -557,11 +593,11 @@ fn entries(
             skill: None,
             rules,
             menu: options,
-            text: serde_json::to_value(text)?,
+            text: Caption::Ready(text),
         };
         declare!(techniques, key.clone() => entry, "duplicate technique key {key}");
     }
-    for variant in variants {
+    for variant in &artes.elemental {
         let base = bindings.target(variant.base.into())?;
         let key = bindings.target(variant.id.into())?;
         let mut entry = lookup!(techniques[base] => "missing elemental base technique")?.clone();
@@ -576,26 +612,23 @@ fn entries(
         entry.action = action::Key::new(key.as_str())?;
         let member = half(&rows[usize::from(variant.base)], 0)?;
         let descriptor = menu.word(MARTIAL_HANDLERS + u32::from(member) * 4)?;
-        entry.text["name"] = menu
-            .handler_caption(descriptor, variant.title.into())?
-            .into();
+        entry
+            .text
+            .as_mut()
+            .context("elemental base lacks a caption")?
+            .name = menu.handler_caption(descriptor, variant.title.into())?;
         declare!(techniques, key.clone() => entry, "duplicate elemental technique key {key}");
     }
-    let skills = battle_scenes::skills(menu.image)?;
     for (id, key) in bindings.iter() {
         let owner = key
             .as_str()
             .strip_prefix("battle/artes/")
             .context("native arte owner")?;
-        ensure!(
-            !owner.contains('/'),
-            "native arte must occupy one owner directory"
-        );
+        (!owner.contains('/')).require("native arte must occupy one owner directory")?;
         let entry = lookup!(mut techniques[key] => "missing native arte {key}")?;
-        entry.skill = skills.by_arte.get(&id).cloned();
+        entry.skill = artes.skills.find(id).cloned();
         library.publish(key, entry)?;
         publish(id, &entry.action)?;
     }
-    library.save(arte::document::BINDINGS, &bindings)?;
-    Ok(learning)
+    library.save(arte::document::BINDINGS, bindings)
 }

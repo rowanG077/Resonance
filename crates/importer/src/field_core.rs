@@ -1,68 +1,113 @@
 //! Native field scripts with localized dialogue and optional collision meshes.
 
-use crate::field_actors;
 use crate::prelude::*;
 use crate::{
-    audio_fields,
     corrections::messages,
-    field_directory,
     script::{self, Script},
 };
 use resonance_content::field::{
     CollisionGroup, collision_mesh,
     document::{Actors, Collision, Definition, Key, ModelBinding},
 };
-use symphonia_constants::FieldId;
+use symphonia_constants::{CasinoCue, FieldId, SessionCommand};
 use symphonia_script::compiler::scenario::Context as ScriptContext;
-use symphonia_script::{NativeCall, scenario};
+use symphonia_script::scenario::calls;
 
 /// A single field owns the metadata written after its visuals and recordings
 /// are resolved. Native files and the script VM are released after each field.
 pub(crate) struct Field {
     pub id: u32,
     pub key: Key,
-    pub declared: BTreeSet<u32>,
     pub definition: Definition,
     pub actors: Actors,
     // These packages use the original disc layout. Assign their names after
     // ordinary Steam packages have claimed their shared selectors.
     pub retained: Vec<(u32, String)>,
-    pub services: Vec<u32>,
-    pub media: audio_fields::Selectors,
+    pub selectors: Selectors,
 }
 
-pub(crate) fn prepare(
-    source: &Source,
-    library: &Path,
-    id: u32,
-    key: &Key,
-    package: &Package<'_>,
-) -> Result<Field> {
-    let (path, script, collision) = scenario(source, library, id, key, package)?;
-    let (program, analysis) = (&script.program, &script.analysis);
-    let call = NativeCall::ResolveScriptResource;
-    let arguments = scenario::calls::analyzed_arguments(program, analysis, call)?;
-    let finite = if arguments.values().any(|args| args[0].is_none()) {
-        scenario::calls::finite_arguments(program, analysis, call)
-    } else {
-        BTreeMap::new()
-    };
-    let mut declared = BTreeSet::new();
-    let mut dynamic = false;
-    // Packed field-local selectors use the signed VM argument's full bit pattern.
-    for (pc, args) in arguments {
-        if let Some(resource) = args[0] {
-            declared.insert(resource as u32);
-        } else if let Some(possible) = finite.get(&pc) {
-            declared.extend(possible.iter().map(|id| *id as u32));
-        } else {
-            dynamic = true;
+/// One walk of the scene script discovers all dependencies. Keep direct movie
+/// requests ahead of session selections and distinguish native voice calls from dialogue.
+#[derive(Default)]
+pub(crate) struct Selectors {
+    pub declared: BTreeSet<u32>,
+    pub services: Vec<u32>,
+    pub audio: script::Media,
+    pub movies: Vec<Option<i32>>,
+    pub dynamic_voice_call: bool,
+    dynamic_resources: bool,
+}
+impl Selectors {
+    fn read(script: &Script) -> Result<Self> {
+        use symphonia_script::NativeCall::*;
+        let mut field = Self::default();
+        let mut indirect = Vec::new();
+        let mut replays = Vec::new();
+        let (mut save, mut chest) = (false, false);
+        calls::visit(&script.analysis, |site| {
+            match site.call {
+                ResolveScriptResource => match site.arguments()?[0] {
+                    // Packed field-local selectors use the full signed VM word.
+                    Some(id) => {
+                        field.declared.insert(id as u32);
+                    }
+                    None => indirect.push(site.pc),
+                },
+                CreateSavePoint | CreateSealedSavePoint => save = true,
+                CreateTreasureChest => chest = true,
+                PlayMovieBlocking => field.movies.push(site.arguments()?[0]),
+                ConfigureSession => {
+                    let args = site.arguments()?;
+                    if args[0].is_none_or(|command| command == SessionCommand::ReplayMovie.raw()) {
+                        replays.push(args[1]);
+                    }
+                    if args[0].is_none_or(|command| command == SessionCommand::Casino.raw()) {
+                        field.audio.effects.extend(
+                            CasinoCue::ALL
+                                .iter()
+                                .filter_map(|cue| u32::try_from(cue.raw()).ok()),
+                        );
+                    }
+                }
+                _ => field.audio.observe(site, false)?,
+            }
+            Ok(())
+        })?;
+        field.movies.extend(replays);
+        if !indirect.is_empty() {
+            let finite = calls::finite_arguments(&script.analysis, ResolveScriptResource);
+            for pc in indirect {
+                if let Some(possible) = finite.get(&pc) {
+                    field.declared.extend(possible.iter().map(|id| *id as u32));
+                } else {
+                    field.dynamic_resources = true;
+                }
+            }
         }
+        let groups = &crate::field_services::RESOURCES;
+        if save {
+            field.services.push(groups[0]);
+        }
+        if chest {
+            field.services.extend_from_slice(&groups[1..]);
+        }
+        // PlayVoice requires an archive in the high word. Dialogue can use a bare ID.
+        field.dynamic_voice_call = field.audio.voices.contains(&None);
+        field
+            .audio
+            .voices
+            .retain(|voice| voice.is_some_and(|id| id >= 1 << 16));
+        field.audio.voices.extend(&script.voices);
+        Ok(field)
     }
+}
+
+pub(crate) fn prepare(job: Import<'_>, id: u32, key: &Key, package: &Package<'_>) -> Result<Field> {
+    let (path, script, collision) = scenario(job, id, key, package)?;
+    let selectors = Selectors::read(&script)?;
     Ok(Field {
         id,
         key: key.clone(),
-        declared,
         definition: Definition {
             script: path,
             scene: format!("{key}/scene.jsonc"),
@@ -81,30 +126,28 @@ pub(crate) fn prepare(
             battle_music: None,
         },
         actors: Actors {
-            dynamic_resources: dynamic,
+            dynamic_resources: selectors.dynamic_resources,
             models: vec![ModelBinding::Group {
                 group: "party".into(),
             }],
             ..Default::default()
         },
         retained: Vec::new(),
-        services: field_actors::service_models(program, analysis),
-        media: audio_fields::Selectors::read(&script)?,
+        selectors,
     })
 }
 
 fn scenario(
-    source: &Source,
-    library: &Path,
+    job: Import<'_>,
     id: u32,
     key: &Key,
     package: &Package<'_>,
 ) -> Result<(String, Script, Option<String>)> {
+    let source = job.source;
     let native = package.name(6, "field has no scenario member")?;
     let mut original_voices = BTreeSet::new();
     let (path, mut scenario) = script::cook(
-        source,
-        library,
+        job,
         key.as_str(),
         ScriptContext::FieldScene(u16::try_from(id)?),
         |source| messages::scenario(source, id, native, &mut original_voices),
@@ -125,20 +168,16 @@ fn scenario(
         ground: member(4)?,
         regions: member(5)?,
     };
-    let collision = write_collision(library, key, &collision)?;
+    let collision = write_collision(job.output, key, &collision)?;
 
     Ok((path, scenario, collision))
 }
 
 /// Refresh only the script and collision. A focused cook retains authored
 /// entry tasks, media and scene overrides from the admitted library.
-pub(crate) fn update(
-    source: &Source,
-    inputs: &Path,
-    library: &Path,
-    selected: Option<u32>,
-) -> Result<Vec<String>> {
-    let fields = field_directory::bindings(inputs)?;
+pub(crate) fn update(job: Import<'_>, selected: Option<u32>) -> Result<Vec<String>> {
+    let fields: NativeBindings<Definition> =
+        job.inputs().load(resonance_content::library::FIELDS)?;
     if let Some(id) = selected {
         fields.target(id)?;
     }
@@ -148,18 +187,50 @@ pub(crate) fn update(
         .filter(|(id, _)| selected.is_none_or(|only| only == *id))
     {
         eprintln!("  Field source: {key} ({id})");
-        let bytes = field_directory::archive(source, id)?;
+        let bytes = job.source.field(id)?;
         let package = Package::parse(bytes.as_ref())?;
-        let (script, _, collision) = scenario(source, library, id, key, &package)?;
-        let mut field: Definition = inputs.entry(key)?;
-        field.script = script;
+        let (script, _, collision) = scenario(job, id, key, &package)?;
         if collision.is_none() {
             retired.push(format!("{key}/collision.glb"));
         }
-        field.collision = collision;
-        library.publish(key, &field)?;
+        refresh_definition(job.inputs(), job.output, key, script, collision)?;
     }
     Ok(retired)
+}
+
+/// A field-script update owns these two properties. The remaining fields
+/// and their translations may have been supplied by a scene author.
+pub(crate) fn refresh_definition(
+    inputs: output::Inputs<'_>,
+    stage: &Path,
+    key: &Key,
+    script: String,
+    collision: Option<String>,
+) -> Result<()> {
+    use serde_json::Value;
+    let bind = |mut field: Definition| {
+        field.script.clone_from(&script);
+        field.collision.clone_from(&collision);
+        field
+    };
+    let field = bind(inputs.entry(key)?);
+    stage.publish(key, &field)?;
+    for language in Language::ALL {
+        let path = resonance_content::localization::path(language, &key.entry_path());
+        let Some(mut edits) = inputs.optional_json::<BTreeMap<String, Value>>(&path)? else {
+            continue;
+        };
+        // A root replacement precedes any more specific JSON pointers.
+        if let Some(full) = edits.get_mut("") {
+            *full = serde_json::to_value(bind(serde_json::from_value(full.take())?))?;
+        }
+        edits.remove("/script");
+        edits.remove("/collision");
+        if !edits.is_empty() {
+            stage.save(path, &edits)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn optional_section(bytes: &[u8], index: usize) -> Result<Option<&[u8]>> {
@@ -199,14 +270,13 @@ pub(crate) fn collision_groups(bytes: &[u8], short_indices: bool) -> Result<Vec<
     } else {
         (8, 20, word(bytes, 4)? as usize)
     };
-    requirements!("truncated field collision groups" =>
-        count <= bytes.len().saturating_sub(header) / stride
-    );
+    (count <= bytes.len().saturating_sub(header) / stride)
+        .require("truncated field collision groups")?;
     let table_end = header + count * stride;
     let geometry = |at: usize, length: usize| {
         let start = word(bytes, at)? as usize;
         let error = "field collision geometry exceeds source";
-        ensure!(start >= table_end, error);
+        (start >= table_end).require(error)?;
         bytes
             .get(start..)
             .and_then(|tail| tail.get(..length))

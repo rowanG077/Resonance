@@ -1,10 +1,9 @@
 //! UI slices must join without holes or neighboring atlas pixels in every AA mode.
-use super::super::{Surface, UiInterpolation};
+use super::super::{DrawList, Surface, UiInterpolation};
 use super::*;
 use crate::anti_aliasing::{AntiAliasingPlugin, AntiAliasingSettings};
-use crate::native::MeshMaterial2d;
-use crate::test_support::TestApp;
 use crate::test_support::gpu;
+use crate::test_support::prelude::*;
 use anyhow::Result;
 use bevy::{
     camera::{ScalingMode, visibility::RenderLayers},
@@ -24,10 +23,9 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
     crate::test_support::finish_app(&mut app)?;
     app.update();
     let modes = gpu::modes(&app);
-    anyhow::ensure!(
-        modes.contains(&AntiAliasing::SmaaUltra),
-        "SMAA must be covered"
-    );
+    modes
+        .contains(&AntiAliasing::SmaaUltra)
+        .require("SMAA must be covered")?;
     let white = gpu::white(&mut app);
     let texels = [255, 0, 0, 255]
         .into_iter()
@@ -72,15 +70,13 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
     let mut slice = |rect, source: &Handle<Image>, size: [u32; 2], coverage, interpolation| {
         let [w, h] = size.map(|n| n as f32);
         let batch = Batch::single(rect, [0., 0., w, h], [1.; 4]);
-        let geometry = batch.geometry(size);
-        let material = app.add_asset(Surface {
-            frame_mask: pattern.clone(),
-            color_mask: white.clone(),
+        let material = Surface {
+            masks: Some([pattern.clone(), white.clone()].into()),
             coverage,
             interpolation,
-            ..Surface::plain(source.clone())
-        });
-        layers.push((batch, geometry, size, material));
+            ..Surface::new(source.clone(), size)
+        };
+        layers.push((batch, material));
     };
     slice([292., 220., 348., 260.], &white, [1; 2], mask, Sample);
     slice(seam, &white, [1; 2], default(), Sample);
@@ -145,7 +141,6 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
             Linear | Clip => ImageSampler::linear(),
         };
         let surface = super::super::battle_ui::test_tiled_surface(tile, coordinates);
-        let material = app.add_asset(surface);
         let mut tiled = Batch::default();
         for (index, edge) in edges.windows(2).enumerate() {
             let [u0, u1] = if replacement && index == 1 {
@@ -162,52 +157,49 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
                 cell.clip_axis::<1>(240. - (top + 1.25), 240. - bottom);
             }
         }
-        let geometry = tiled.geometry(coordinates);
-        layers.push((tiled, geometry, coordinates, material));
+        layers.push((tiled, surface));
     }
     // UI preparation has no Mesh asset. Warm every recipe before any draw
     // entity exists, then verify the pipelines selected by its actual draws.
     let preparation = gpu::requests(&app, |report| {
-        for (_, _, _, material) in &layers {
+        for (_, material) in &layers {
             for mode in &modes {
-                report.ui(app.asset(material), mode.samples());
+                report.ui(material, mode.samples());
             }
         }
     });
     let warmed = gpu::warm(&mut app, &preparation, "UI recipes did not prewarm")?;
-    let entities: Vec<_> = layers
-        .iter()
-        .enumerate()
-        .map(|(index, (_, geometry, _, material))| {
-            app.spawn_node((
-                geometry.clone(),
-                MeshMaterial2d(material.clone()),
-                Transform::from_xyz(0., 0., index as f32),
-            ))
-        })
-        .collect();
+    let canvas = DrawList::new(&mut app.world_mut().commands(), default());
     for size in [UVec2::new(64, 48), UVec2::new(96, 72), UVec2::new(160, 120)] {
         gpu::resize(&mut app, &target, size);
         for opacity in [1.0f32, 0.5] {
-            for (batch, geometry, size, material) in &mut layers {
+            for (batch, material) in &mut layers {
                 for color in batch.iter_mut().flat_map(|q| &mut q.colors) {
                     color[3] = opacity;
                 }
-                geometry.replace(batch.vertices(*size));
-                let coverage = &mut app.edit_asset(material).coverage;
+                let coverage = &mut material.coverage;
                 for quad in &mut Arc::make_mut(&mut coverage.quads)[..coverage.count] {
                     quad.properties[1] = opacity;
                 }
             }
+            canvas.paint(&mut app.world_mut().commands(), |draw| {
+                for (i, (batch, material)) in layers.iter().enumerate() {
+                    draw(i as f32, material, batch);
+                }
+            });
             let mut baseline = None;
             for &mode in &modes {
                 app.edit_resource::<AntiAliasingSettings>().0 = mode;
-                gpu::wait_for_draws(&mut app, &entities, Some(&warmed), &format!("{mode:?} UI"))?;
+                gpu::wait_for_draws(
+                    &mut app,
+                    &[canvas.entity],
+                    Some(&warmed),
+                    &format!("{mode:?} UI"),
+                )?;
                 for camera in [scene, ui] {
-                    anyhow::ensure!(
-                        app.component::<Msaa>(camera).samples() == mode.samples(),
-                        "{mode:?}: camera did not use the requested sample count"
-                    );
+                    (app.component::<Msaa>(camera).samples() == mode.samples()).require_with(
+                        || format!("{mode:?}: camera did not use the requested sample count"),
+                    )?;
                 }
                 gpu::wait_for_smaa(&mut app, mode, size)?;
                 let image = gpu::capture(&mut app, &target)?;
@@ -216,13 +208,14 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
                         app.update();
                         crate::playthrough::check_exit(&app)?;
                         let geometry = &gpu::drawn(&app).geometry;
-                        anyhow::ensure!(geometry.ui_vertices > 0, "no UI geometry was rendered");
-                        anyhow::ensure!(
-                            geometry.ui_copied_vertices == 0 && geometry.ui_upload_bytes == 0,
-                            "unchanged UI copied {} vertices and uploaded {} bytes",
-                            geometry.ui_copied_vertices,
-                            geometry.ui_upload_bytes
-                        );
+                        (geometry.ui_vertices > 0).require("no UI geometry was rendered")?;
+                        (geometry.ui_copied_vertices == 0 && geometry.ui_upload_bytes == 0)
+                            .require_with(|| {
+                                format!(
+                                    "unchanged UI copied {} vertices and uploaded {} bytes",
+                                    geometry.ui_copied_vertices, geometry.ui_upload_bytes
+                                )
+                            })?;
                     }
                 }
                 if let Some(directory) = std::env::var_os("RESONANCE_AA_CAPTURE_DIR") {
@@ -241,22 +234,15 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
                     let y = (42.25 * scale - 0.5).ceil() as u32;
                     let reference = image.get_pixel(scale as u32, y).0;
                     let clipped = image.get_pixel((3. * scale) as u32, y).0;
-                    anyhow::ensure!(
-                        clipped
+                    clipped
                             .iter()
                             .zip(reference)
-                            .all(|(actual, expected)| actual.abs_diff(expected) <= 1),
-                        "{mode:?}, {size:?}, opacity={opacity}: clipping changed atlas sampling at row {y}: {clipped:?}, reference {reference:?}"
-                    );
+                            .all(|(actual, expected)| actual.abs_diff(expected) <= 1).require_with(|| format!("{mode:?}, {size:?}, opacity={opacity}: clipping changed atlas sampling at row {y}: {clipped:?}, reference {reference:?}"))?;
                 }
                 let px = |x: f32| (x * scale) as u32;
                 let check = |x, y, level: u8, case: &str| -> Result<()> {
                     let pixel = image.get_pixel(x, y).0;
-                    anyhow::ensure!(
-                        pixel[..3].iter().all(|v| v.abs_diff(level) <= 1),
-                        "{mode:?}, {size:?}, opacity={opacity}: {case} at {x},{y}: {pixel:?}, expected {level}"
-                    );
-                    Ok(())
+                    pixel[..3].iter().all(|v| v.abs_diff(level) <= 1).require_with(|| format!("{mode:?}, {size:?}, opacity={opacity}: {case} at {x},{y}: {pixel:?}, expected {level}"))
                 };
                 for (case, rows, end) in [
                     ("dialogue slice seam", px(6.)..px(38.), px(58.)),
@@ -292,10 +278,13 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
                     let reference = baseline.as_ref().unwrap();
                     for y in px(44.) + 1..size.y - 1 {
                         for x in px(6.)..px(58.) {
-                            anyhow::ensure!(
-                                image.get_pixel(x, y) == reference.get_pixel(x, y),
-                                "{mode:?}: AA changed pixel-center text sampling at {x},{y}"
-                            );
+                            (image.get_pixel(x, y) == reference.get_pixel(x, y)).require_with(
+                                || {
+                                    format!(
+                                        "{mode:?}: AA changed pixel-center text sampling at {x},{y}"
+                                    )
+                                },
+                            )?;
                         }
                     }
                 }

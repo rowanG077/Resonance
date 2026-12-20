@@ -6,7 +6,6 @@ use crate::{
     new_game::{FieldPackage, Session},
 };
 use anyhow::{Context, Result};
-use resonance_content::session::SessionData;
 use resonance_content::{
     diagnostics::Diagnostics,
     field::document,
@@ -40,7 +39,11 @@ impl Install {
 
     pub fn layered(root: PathBuf, layers: &[PathBuf]) -> Result<Self> {
         Ok(Self {
-            base: Library::open_paths(&root, layers)?,
+            base: if layers.is_empty() && root == super::asset_root() {
+                super::installed_library()?
+            } else {
+                Library::open_paths(&root, layers)?
+            },
             root,
             work: std::sync::LazyLock::new(|| {
                 tempfile::tempdir().expect("create isolated mod workspace")
@@ -49,9 +52,9 @@ impl Install {
     }
 
     pub fn prepare_ui(&self) -> Result<Files> {
-        let (files, _) = capture(&self.base, |snapshot, diagnostics| {
-            preparation::ui(snapshot, diagnostics, &|| false)?;
-            preparation::gameplay(snapshot, diagnostics, &|| false)
+        let (files, _) = capture(&self.base, |snapshot| {
+            preparation::ui(snapshot)?;
+            preparation::gameplay(snapshot)
         })?;
         Ok(files)
     }
@@ -97,8 +100,7 @@ impl Install {
         let key = self.base.native_key::<document::Definition>(map)?;
         let mut definition = self.base.catalogue()?.get(&key)?.clone();
         definition.entry = Some(document::EntryTask {
-            module: "entry".into(),
-            task: "run".into(),
+            task: "entry::run".into(),
             arguments: Vec::new(),
             on,
         });
@@ -115,9 +117,7 @@ impl Install {
 pub(crate) fn seeded(library: &Library) -> Result<Resident> {
     let resident = Resident::default();
     resident.files.install(Arc::new(Files::from_snapshot(
-        library.snapshot(),
-        || false,
-        resident.diagnostics.clone(),
+        library.prepare(resident.diagnostics.clone(), &|| false),
     )?));
     Ok(resident)
 }
@@ -154,12 +154,8 @@ pub(crate) fn capture_world(library: &Library) -> Result<crate::overworld::Packa
 }
 
 pub(crate) fn load_save(root: &Path, resident: &Resident, bytes: &[u8]) -> Result<Session> {
-    await_preparation(&Pending::start(
-        root.to_owned(),
-        Some(bytes.to_vec()),
-        None,
-        resident,
-    )?)
+    let bytes = bytes.to_vec();
+    await_preparation(&Pending::restore(root, resident, None, move || Ok(bytes))?)
 }
 
 /// Own the temporary files as long as a fixture may lazily read a page.
@@ -222,21 +218,16 @@ impl Overlay {
 
 pub(crate) fn capture<T>(
     library: &Library,
-    read: impl FnOnce(&mut resonance_content::library::Snapshot, &Diagnostics) -> Result<T>,
+    read: impl FnOnce(&mut resonance_content::library::Snapshot) -> Result<T>,
 ) -> Result<(Files, T)> {
-    let diagnostics = Diagnostics::new(true);
-    let mut snapshot = library.snapshot();
-    let loaded = read(&mut snapshot, &diagnostics)?;
-    Ok((
-        Files::from_snapshot(snapshot, || false, diagnostics)?,
-        loaded,
-    ))
+    let mut snapshot = library.prepare(Diagnostics::new(true), &|| false);
+    let loaded = read(&mut snapshot)?;
+    Ok((Files::from_snapshot(snapshot)?, loaded))
 }
 
-pub(crate) fn gameplay(library: &Library) -> Result<(Files, SessionData)> {
-    let (files, _) = capture(library, |s, d| preparation::gameplay(s, d, &|| false))?;
-    let data = SessionData::load(&files)?;
-    Ok((files, data))
+pub(crate) fn gameplay(library: &Library) -> Result<resonance_game::menu::Resources> {
+    let (files, _) = capture(library, preparation::gameplay)?;
+    resonance_game::menu::Resources::load(files)
 }
 
 pub(crate) fn iselia(
@@ -250,13 +241,17 @@ pub(crate) fn iselia(
         || false,
         diagnostics,
     )?;
-    let checkpoint = field_checkpoint(&field.menu.files)?;
+    let checkpoint = field_checkpoint(&field.menu().session)?;
     Ok((field, checkpoint))
 }
 
 impl Session {
+    pub(crate) fn installed() -> Result<Self> {
+        Self::start(&super::installed_library()?, None)
+    }
+
     pub(crate) fn iselia(library: &Library, paranoid: bool) -> Result<Self> {
         let (package, checkpoint) = iselia(library, Diagnostics::new(paranoid))?;
-        Self::load_prepared(Arc::new(package), Some(&checkpoint), None)
+        Arc::new(package).resume(&checkpoint)
     }
 }

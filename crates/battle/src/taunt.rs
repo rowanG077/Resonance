@@ -1,12 +1,5 @@
-use crate::state::ActorTask;
-use crate::{
-    ActorId, Battle,
-    Control::{Manual, SemiAuto},
-    ControlInput, Cue,
-    Locomotion::Action,
-    PreparedBattle,
-};
-use anyhow::{Result, ensure};
+use crate::prelude::*;
+use crate::{ControlInput, Locomotion::Action, PreparedBattle};
 
 pub const MAX_UNISON_GAUGE: i16 = 3200;
 const SAVED_GAUGE_SCALE: i16 = 16;
@@ -20,11 +13,9 @@ impl PreparedBattle {
         unlocked: bool,
         initial_full: bool,
     ) -> Result<Self> {
-        ensure!(
-            i16::from(saved) <= MAX_UNISON_GAUGE / SAVED_GAUGE_SCALE,
-            "invalid saved U.Attack gauge"
-        );
-        self.resources.unison_gauge = if initial_full {
+        (i16::from(saved) <= MAX_UNISON_GAUGE / SAVED_GAUGE_SCALE)
+            .require("invalid saved U.Attack gauge")?;
+        self.unison_gauge = if initial_full {
             MAX_UNISON_GAUGE
         } else {
             i16::from(saved) * SAVED_GAUGE_SCALE
@@ -43,22 +34,22 @@ impl Battle {
     }
 
     fn taunt_ticks(&mut self, actor: ActorId, remaining: u32) {
-        self.set_task(actor.index(), ActorTask::Taunt { remaining });
+        self.set_task(actor, ActorTask::Taunt { remaining });
     }
-    pub(crate) fn begin_taunt(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
+    pub(crate) fn begin_taunt(&mut self, actor: ActorId) {
         self.taunt_ticks(actor, TAUNT_DURATION_TICKS);
         if let Some(control) = self.controller_mut(actor) {
             control.run_ticks = 0;
         }
         let owner = &mut self.actors[actor];
         owner.guard.active = false;
-        if owner.equipment.taunt_guard {
+        if owner.has_ex(Ex::TauntGuard) {
             owner.reaction.protection.armor(TAUNT_DURATION_TICKS);
         }
         owner.movement.locomotion = Action;
         owner.movement.restore_gravity();
         self.request_common(actor, crate::CommonPose::Taunt);
-        cues.push(Cue::Taunted { actor });
+        self.cues.push(Cue::Taunted { actor });
     }
 
     pub(crate) fn advance_taunt(
@@ -66,22 +57,18 @@ impl Battle {
         actor: ActorId,
         remaining: u32,
         input: ControlInput,
-        cues: &mut Vec<Cue>,
     ) -> bool {
-        let i = actor.index();
         let owner = &self.actors[actor];
-        let cancel = matches!(owner.control, Manual | SemiAuto)
-            && owner.equipment.taunt_cancel
-            && input.guard.held;
+        let cancel = owner.control.player() && owner.has_ex(Ex::TauntCancel) && input.guard.held;
         if cancel {
-            self.enter_player_guard(i);
-            self.set_task(i, ActorTask::None);
+            self.enter_player_guard(actor);
+            self.set_task(actor, ActorTask::None);
             self.leave_locomotion(actor);
         } else if remaining <= 1 {
             if owner.side == crate::Side::Party {
-                self.add_unison_gauge(TAUNT_GAUGE_GAIN, cues);
+                self.add_unison_gauge(TAUNT_GAUGE_GAIN);
             }
-            self.complete_taunt_recovery(actor, cues);
+            self.complete_taunt_recovery(actor);
             self.actors[actor].movement.direction = self.actors[actor].facing_direction;
             self.enter_idle(actor);
             return true;
@@ -98,12 +85,12 @@ impl Battle {
             .brake(owner.position[1], crate::Activity::Taunting);
         crate::movement::floor(owner);
         if !cancel {
-            self.advance_hover(i, true);
+            self.advance_hover(actor, true);
         }
         true
     }
 
-    pub(crate) fn add_unison_gauge(&mut self, amount: i16, cues: &mut Vec<Cue>) {
+    pub(crate) fn add_unison_gauge(&mut self, amount: i16) {
         if !self.prepared.unison_available {
             return;
         }
@@ -111,7 +98,7 @@ impl Battle {
             .clamp(0, i32::from(MAX_UNISON_GAUGE)) as i16;
         let crossed = self.unison_gauge < MAX_UNISON_GAUGE && next == MAX_UNISON_GAUGE;
         if crossed {
-            cues.push(Cue::UnisonReady);
+            self.cues.push(Cue::UnisonReady);
         }
         self.unison_gauge = next;
     }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::DamageTraits;
+use crate::{DamageTraits, Ex};
 
 #[test]
 fn temporary_protection_ignores_contacts_until_expiry() -> Result<()> {
@@ -33,7 +33,7 @@ fn martial_magic_ignores_cast_history_while_spell_projectiles_use_live_power() -
         ..crate::tests::hit()
     };
     let mut shot = contact_projectile(false, false);
-    shot.contact.as_mut().unwrap().hit = HitRule {
+    shot.volume().hit = HitRule {
         cooldown: 120,
         ..hit
     };
@@ -41,17 +41,15 @@ fn martial_magic_ignores_cast_history_while_spell_projectiles_use_live_power() -
     let martial = tests::fire(&mut battle, shot.clone(), 10, 0, [0.; 3])?;
     let mut spell = crate::PreparedSpell::new(crate::SpellOrigin::Caster, 1);
     spell.projectiles.push(crate::SpellProjectile::new(0, shot));
-    let mut cues = vec![];
     battle.release_volley(
         Arc::new(spell),
         OWNER,
         TARGET,
         crate::SpellSlot::Primary,
         None,
-        &mut cues,
     )?;
     for _ in 0..2 {
-        battle.advance_volleys(&mut cues, crate::state::VolleyPass::All)?;
+        battle.advance_volleys(crate::state::VolleyPass::All)?;
     }
     assert!(battle.volleys.is_empty());
     let released = *battle.projectiles.keys().next_back().unwrap();
@@ -77,7 +75,12 @@ fn martial_magic_ignores_cast_history_while_spell_projectiles_use_live_power() -
     Ok(())
 }
 
-fn contact(kind: DamageKind, attacking: DamageTraits, defending: DamageTraits) -> i32 {
+fn contact(
+    kind: DamageKind,
+    attacking: DamageTraits,
+    defending: DamageTraits,
+    reduction: bool,
+) -> i32 {
     let mut owner = actor(Side::Party);
     owner.casting_state.power_percent = 100;
     owner.equipment.stats.slash = 400;
@@ -85,6 +88,7 @@ fn contact(kind: DamageKind, attacking: DamageTraits, defending: DamageTraits) -
     owner.equipment.damage = attacking;
     let mut target = contact_target(Side::Enemy, 1000, 1.);
     target.equipment.damage = defending;
+    target.equipment.ex.set(Ex::DamageReduction, reduction);
     let mut battle = prepare_actors([owner, target], 1).finish().unwrap();
     let mut rule = crate::tests::hit();
     rule.kind = kind;
@@ -104,13 +108,11 @@ fn contact_applies_attacker_and_recipient_equipment_modifiers() {
     magic_boost.magic_damage_boost = true;
     let mut physical_guard = ordinary;
     physical_guard.physical_damage_reduction = true;
-    let mut guard = ordinary;
-    guard.damage_reduction = true;
-    let physical = contact(Slash, ordinary, ordinary);
-    let magic = contact(Magic, ordinary, ordinary);
-    assert!(contact(Slash, physical_boost, ordinary) > physical);
-    assert!(contact(Slash, ordinary, physical_guard) < physical);
-    assert!(contact(Magic, magic_boost, ordinary) > magic);
-    assert!(contact(Magic, ordinary, guard) < magic);
-    assert!(contact(Slash, ordinary, guard) < physical);
+    let physical = contact(Slash, ordinary, ordinary, false);
+    let magic = contact(Magic, ordinary, ordinary, false);
+    assert!(contact(Slash, physical_boost, ordinary, false) > physical);
+    assert!(contact(Slash, ordinary, physical_guard, false) < physical);
+    assert!(contact(Magic, magic_boost, ordinary, false) > magic);
+    assert!(contact(Magic, ordinary, ordinary, true) < magic);
+    assert!(contact(Slash, ordinary, ordinary, true) < physical);
 }

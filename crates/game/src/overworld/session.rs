@@ -4,13 +4,12 @@ use super::{
     landmarks::{Contact, Locations, Progress, center},
     travel::{self, Cue, Mount, State, Travel, is_airborne},
 };
+use crate::prelude::*;
 use crate::{
     clock::PlayTime,
     field::{FieldEntry, menu_sound, play_sound, service, stick_axis},
     menu::Menu,
 };
-use anyhow::{Context, Result, ensure};
-use resonance_content::requirements;
 use resonance_content::{
     field_audio::ServiceCue,
     items,
@@ -20,32 +19,14 @@ use resonance_content::{
     },
 };
 use resonance_events::{
-    AudioCommand, EventRuntime, GameWorld, MusicMode, NamedAudioCommand, PersistentState,
-    SavedProgress, WorldTarget, battle, party::Party, script_global,
+    AudioCommand, MusicMode, NamedAudioCommand, PersistentState, SavedProgress, WorldTarget,
+    battle, script_global,
 };
-use std::sync::Arc;
 use symphonia_constants::{GlobalId, MusicBankId};
 use symphonia_script::Width;
 use symphonia_script::scenario::known_global_address;
 
-/// Prepared immutable dependencies. Construction performs no runtime file reads.
-#[derive(Clone)]
-pub struct Assets {
-    pub prepared: super::Prepared,
-    pub world: World,
-    pub terrain: Arc<collision::Terrain>,
-}
-
-// A terrain selection specializes its prepared package. Keep the existing
-// read-only source access without introducing a second copy of the bindings.
-impl std::ops::Deref for Assets {
-    type Target = super::Prepared;
-    fn deref(&self) -> &Self::Target {
-        &self.prepared
-    }
-}
-
-impl Assets {
+impl super::Prepared {
     pub(crate) fn travel_audio(&self, events: &mut EventRuntime, mount: Mount) -> Result<()> {
         let bank = script_global(events.memory(), GlobalId::WorldMusicBank.into())?;
         let music = self.story_rules.music(mount, bank, &self.resources)?;
@@ -71,8 +52,8 @@ impl Assets {
         Ok(())
     }
 
-    fn ground(&self, position: Position) -> Result<collision::Query<'_>> {
-        self.terrain.query(position, self.movement.collision.radius)
+    fn progress<'a>(&'a self, events: &'a EventRuntime) -> Result<Progress<'a>> {
+        Progress::new(events.memory(), &events.world, self.namespace())
     }
 
     fn travel_context<'a>(&self, world: &'a GameWorld) -> Option<travel::Context<'a>> {
@@ -122,10 +103,10 @@ pub enum Prompt {
 }
 resonance_events::scene_state! {
 struct PendingBattle {
-    request: battle::Request = request => fork,
+    operation: resonance_events::Operation = operation => fork,
     reward: Option<LocationBattle> = reward => clone,
 }
-fn new(request: battle::Request, reward: Option<LocationBattle>) -> Self;
+fn new(operation: resonance_events::Operation, reward: Option<LocationBattle>) -> Self;
 }
 
 resonance_events::scene_state! {
@@ -159,19 +140,18 @@ impl Checkpoint {
     }
 
     pub fn restore(self, package: &super::Prepared) -> Result<Session> {
-        self.restore_with(package, |world, progress| package.assets(world, progress))
+        self.restore_at(package, None)
     }
 
-    fn restore_with(
+    pub fn restore_at(
         self,
         package: &super::Prepared,
-        prepare: impl FnOnce(World, &PersistentState) -> Result<Arc<Assets>>,
+        calendar_time: Option<i64>,
     ) -> Result<Session> {
         let state = self.state()?.clone();
-        let persistent = self.progress.into_state(&package.menu.session)?;
-        let assets = prepare(state.world, &persistent)?;
-        Session::construct(
-            assets,
+        let mut persistent = self.progress.into_state(&package.menu.session)?;
+        persistent.calendar_time = calendar_time;
+        package.arrive(
             state,
             persistent,
             PlayTime::resume(self.played_ticks),
@@ -182,7 +162,8 @@ impl Checkpoint {
 
 pub(super) enum Arrival {
     Enter,
-    Return(Locations),
+    Portal,
+    Return,
     Restore,
     Cinematic,
 }
@@ -193,8 +174,10 @@ pub struct Session {
     pub travel: Travel = travel => clone,
     pub camera: super::camera::Camera => clone,
     pub enemies: super::enemies::Symbols => clone,
-    pub locations: Locations = locations => clone,
-    pub(super) assets: Arc<Assets> = assets => clone,
+    pub locations: Locations = map.locations => clone,
+    terrain: Arc<collision::Terrain> = map.terrain => clone,
+    alternates: Arc<std::collections::BTreeSet<super::TileCoordinate>> = map.alternates => clone,
+    pub(super) assets: super::Prepared = assets.clone() => clone,
     pub cinematic: Option<super::cinematic::Playback> => clone,
     prompt: Option<Prompt> => clone,
     discovery: Option<(LandmarkKey, u32)> => clone,
@@ -207,9 +190,9 @@ pub struct Session {
 fn from_events(
     events: EventRuntime,
     travel: Travel,
-    locations: Locations,
+    map: super::Map,
     play_time: PlayTime,
-    assets: Arc<Assets>,
+    assets: &super::Prepared,
 ) -> Self;
 }
 
@@ -232,68 +215,76 @@ impl Prompt {
 impl Session {
     pub fn change_language(&mut self, prepared: &super::Prepared) -> Result<()> {
         self.require_main_menu()?;
+        // A replacement may reorder landmarks. Rebind the index and its
+        // appearances together before committing any change to the live VM.
+        let locations = Locations::new(
+            prepared.landmarks.clone(),
+            prepared.story_rules.clone(),
+            Some(&prepared.progress(&self.events)?),
+        )?;
         self.switch_language(
             prepared.program.clone(),
             prepared.resources.clone(),
             prepared.menu.clone(),
         )?;
-        let assets = Arc::make_mut(&mut self.assets);
-        assets.prepared = prepared.clone();
-        self.locations.definitions = prepared.definition.landmarks.clone();
-        self.locations.story_rules = assets.story_rules.clone();
+        self.assets = prepared.clone();
+        self.locations = locations;
         Ok(())
     }
 
-    /// Retire the previous capture after selected artwork changes in this live world.
-    pub fn install_prepared_sources(&mut self, prepared: &super::Prepared) -> Result<()> {
-        let current = self.assets.namespace()?;
-        let next = prepared.namespace()?;
-        ensure!(
-            current.same_namespace(next),
-            "world sources changed namespace"
-        );
-        let source = &mut Arc::make_mut(&mut self.assets).prepared;
-        source.menu = prepared.menu.clone();
-        source.resources = prepared.resources.clone();
+    /// Only a model extension shares this entry's program. Re-entry and
+    /// language changes bind a new program even within the same namespace.
+    pub fn install_models(&mut self, prepared: &super::Prepared) -> Result<()> {
+        Arc::ptr_eq(&self.assets.program, &prepared.program)
+            .require("world artwork belongs to a different program")?;
+        self.assets = prepared.clone();
         Ok(())
     }
 
-    pub fn enter(
-        assets: Arc<Assets>,
-        state: State,
-        persistent: PersistentState,
-        play_time: PlayTime,
-    ) -> Result<Self> {
-        Self::construct(assets, state, persistent, play_time, Arrival::Enter)
-    }
     pub(super) fn construct(
-        assets: Arc<Assets>,
-        state: State,
+        assets: &super::Prepared,
+        map: super::Map,
+        mut state: State,
         mut persistent: PersistentState,
         play_time: PlayTime,
         arrival: Arrival,
     ) -> Result<Self> {
         let cinematic = matches!(arrival, Arrival::Cinematic);
-        let resolve_floor = matches!(arrival, Arrival::Enter | Arrival::Return(_));
-        if resolve_floor {
-            let library = assets.namespace()?;
+        let portal = matches!(arrival, Arrival::Portal);
+        let entering = !matches!(arrival, Arrival::Restore | Arrival::Cinematic);
+        (state.world == map.world).require("wrong prepared world terrain")?;
+        if portal {
+            let ground = map
+                .terrain
+                .query(state.position, assets.movement.collision.radius)?
+                .flight_floor();
+            state.position = state.position.translated([0., 0., ground])?;
+            state.altitude = ground + assets.movement.flight_clearance;
+            party_mut(&mut persistent.party)?.travel.overworld = Some(state.clone());
+        }
+        // Returning from a field preserves the late Tethe'alla bank. A portal
+        // selects the new world's base bank before its entry hook runs.
+        if portal || matches!(arrival, Arrival::Return) {
+            let bank = GlobalId::WorldMusicBank;
+            if portal
+                || state.world == World::Sylvarant
+                || script_global(&persistent.memory, bank.into())?
+                    != i32::from(MusicBankId::TetheAllaLate)
+            {
+                persistent.memory.write(
+                    known_global_address(bank),
+                    Width::S32,
+                    state.world.into(),
+                )?;
+            }
+        }
+        if entering {
             assets
                 .story_rules
-                .on_enter(state.world, &mut persistent, library)?;
+                .on_enter(state.world, &mut persistent, assets.namespace())?;
         }
-        ensure!(state.world == assets.world, "wrong prepared world terrain");
-        persistent
-            .party
-            .as_ref()
-            .context("world party is missing")?
-            .validate(&assets.menu.session)?;
-        let travel = Self::prepare_travel(&assets, state, resolve_floor)?;
-        // Returning from a field already resolved the landmark and its clearance.
-        // Refresh reads the new story state if the entry hook changed it.
-        let locations = match arrival {
-            Arrival::Return(locations) => locations,
-            _ => assets.locations()?,
-        };
+        party_mut(&mut persistent.party)?.validate(&assets.menu.session)?;
+        let travel = Self::prepare_travel(assets, &map, state, entering)?;
         let (mut world, memory) = persistent.into_world();
         world.played_ticks = play_time.total();
         world.current_field = None;
@@ -312,8 +303,12 @@ impl Session {
             world,
             memory,
         )?;
-        let mut session = Self::from_events(events, travel, locations, play_time, assets);
+        let mut session = Self::from_events(events, travel, map, play_time, assets);
         session.refresh_locations()?;
+        if portal {
+            session.portal_contact = true;
+            session.portal = Some(Portal::Arrival { ticks: 0 });
+        }
         if !cinematic {
             session.clear_flight_obstacles()?;
             session
@@ -323,20 +318,19 @@ impl Session {
         Ok(session)
     }
     pub(super) fn prepare_travel(
-        assets: &Assets,
+        assets: &super::Prepared,
+        map: &super::Map,
         mut state: State,
         resolve_floor: bool,
     ) -> Result<Travel> {
-        ensure!(state.world == assets.world, "wrong prepared world terrain");
         // Field exits specify a horizontal landmark position. Resolve its floor
         // before exposing the first frame or allowing a contact prompt to pause
         // movement; otherwise the player can remain buried at the supplied 0.
         if resolve_floor {
-            let floor = assets.ground(state.position)?.motion(
-                0.,
-                state.heading,
-                travel::ground_mode(state.mount),
-            )?;
+            let floor = map
+                .terrain
+                .query(state.position, assets.movement.collision.radius)?
+                .motion(0., state.heading, travel::ground_mode(state.mount))?;
             state.position = state.position.translated([0., 0., floor.delta[2]])?;
             if !is_airborne(state.mount) {
                 state.altitude = state.position.map()[2];
@@ -349,6 +343,7 @@ impl Session {
     pub fn recover_field(
         field: crate::field::FieldCheckpoint,
         prepared: &super::Prepared,
+        calendar_time: Option<i64>,
     ) -> Result<Self> {
         let target = if field.progress.party.travel.overworld.is_some() {
             WorldTarget::Resume
@@ -356,68 +351,15 @@ impl Session {
             // The positive map-Z side of Iselia.
             let village = symphonia_constants::WorldLocationId::Iselia;
             let key = prepared
-                .resource_library()?
+                .namespace()
                 .native_key::<Landmark>(village.into())?;
             WorldTarget::Landmark { key, direction: 2 }
         };
-        let progress = field.progress.into_state(&prepared.menu.session)?;
+        let mut progress = field.progress.into_state(&prepared.menu.session)?;
+        progress.calendar_time = calendar_time;
         prepared.enter(&target, progress, PlayTime::resume(field.played_ticks))
     }
 
-    pub(super) fn return_to_target(
-        assets: Arc<Assets>,
-        target: &WorldTarget,
-        mut persistent: PersistentState,
-        play_time: PlayTime,
-    ) -> Result<Self> {
-        let mut locations = assets.locations()?;
-        let party = persistent
-            .party
-            .as_ref()
-            .context("world return party is missing")?;
-        let library = assets.resource_library()?;
-        locations.refresh(&Progress::saved(&persistent, party, library))?;
-        let saved = &party.travel.overworld;
-        let mut state = match target {
-            WorldTarget::Resume => saved
-                .clone()
-                .context("world resume has no saved location")?,
-            WorldTarget::Landmark { key, direction } => super::entry::resolve(
-                &locations,
-                &assets.movement,
-                saved.as_ref(),
-                key,
-                *direction,
-            )?,
-            WorldTarget::Cinematic { .. } => {
-                anyhow::bail!("cinematic requires selected preparation")
-            }
-        };
-        state.position = locations.push_out(state.world, state.position, state.mount)?;
-        // Script global 4 selects the base world/music bank. Preserve the late
-        // Tethe'alla bank when returning from a field.
-        let bank = if state.world == World::Sylvarant {
-            MusicBankId::Sylvarant
-        } else if script_global(&persistent.memory, GlobalId::WorldMusicBank.into())?
-            == i32::from(MusicBankId::TetheAllaLate)
-        {
-            MusicBankId::TetheAllaLate
-        } else {
-            MusicBankId::TetheAlla
-        };
-        persistent.memory.write(
-            known_global_address(GlobalId::WorldMusicBank),
-            Width::S32,
-            bank.into(),
-        )?;
-        Self::construct(
-            assets,
-            state,
-            persistent,
-            play_time,
-            Arrival::Return(locations),
-        )
-    }
     pub fn prompt(&self) -> Option<&Prompt> {
         self.prompt.as_ref()
     }
@@ -431,22 +373,19 @@ impl Session {
         let bound = self
             .locations
             .camera_angle_bound(state.world, state.position, state.mount);
-        self.camera.step(&self.travel, &self.assets.terrain, bound)
-    }
-    pub fn battle_request(&self) -> Option<&battle::Request> {
-        self.battle.as_ref().map(|battle| &battle.request)
+        self.camera.step(&self.travel, &self.terrain, bound)
     }
     /// Ground placement for cosmetic travel effects.
     pub fn ground_surface(&self, position: Position) -> Result<Option<collision::Surface>> {
         Ok(self
-            .assets
-            .ground(position)?
+            .terrain
+            .query(position, self.assets.movement.collision.radius)?
             .surface(collision::Mode::Ground))
     }
     /// The contacting symbol selects the region/formation variant while the
     /// player's floor selects terrain. Flying and sailing suppress encounters.
     pub fn encounter_symbol(&mut self, position: Position, variant: u8) -> Result<bool> {
-        ensure!(variant < 2, "invalid world enemy variant");
+        (variant < 2).require("invalid world enemy variant")?;
         if !self.player_has_control()
             || !matches!(self.travel.state().mount, Mount::Foot | Mount::Noishe)
         {
@@ -471,7 +410,7 @@ impl Session {
         if party.settings.preferences.combined_battles {
             for (p, v) in self.enemies.neighbors(state.position, position, variant) {
                 if let Some(neighbor) = lookup(p, v) {
-                    additional.push(battle::Encounter::Pool(neighbor.group));
+                    additional.push(neighbor.group);
                 }
             }
         }
@@ -479,10 +418,8 @@ impl Session {
             battle::Encounter::Pool(encounter.group),
             encounter.arena,
             None,
-        )?;
-        let request = &mut self.battle.as_mut().unwrap().request;
-        request.additional_encounters = additional;
-        self.live.events.world.battle_request = Some(request.clone());
+        )?
+        .additional_pools = additional;
         Ok(true)
     }
     fn begin_battle(
@@ -490,8 +427,8 @@ impl Session {
         encounter: battle::Encounter,
         arena: resonance_content::battle_stage::document::Key,
         reward: Option<LocationBattle>,
-    ) -> Result<()> {
-        ensure!(self.battle.is_none(), "nested world encounter");
+    ) -> Result<&mut battle::Request> {
+        self.battle.is_none().require("nested world encounter")?;
         let state = self.travel.checkpoint()?;
         let world = &mut self.live.events.world;
         let setup = battle::Setup {
@@ -501,14 +438,22 @@ impl Session {
             music: None,
             route: [0; 5],
         };
-        let request = world.request_battle(setup).map_err(anyhow::Error::msg)?;
+        let operation = world
+            .request_battle(setup)
+            .map_err(anyhow::Error::msg)?
+            .operation
+            .clone();
         world.party.as_mut().unwrap().travel.overworld = Some(state);
-        self.battle = Some(PendingBattle::new(request, reward));
-        Ok(())
+        self.battle = Some(PendingBattle::new(operation, reward));
+        Ok(world.battle_request.as_mut().unwrap())
     }
     fn poll_battle(&mut self) -> Result<()> {
         let battle = self.battle.as_ref().context("missing world encounter")?;
-        let Some(outcome) = battle.request.result().map_err(anyhow::Error::msg)? else {
+        let Some(outcome) = battle
+            .operation
+            .battle_outcome()
+            .map_err(anyhow::Error::msg)?
+        else {
             return Ok(());
         };
         let world = &mut self.live.events.world;
@@ -523,7 +468,7 @@ impl Session {
         }
         world
             .battle_request
-            .take_if(|r| r.id() == battle.request.id());
+            .take_if(|r| r.operation.same_token(&battle.operation));
         self.battle = None;
         self.enemies = Default::default();
         self.refresh_locations()?;
@@ -536,37 +481,24 @@ impl Session {
     pub fn portal(&self) -> Option<&Portal> {
         self.portal.as_ref()
     }
-    /// Prepare a portal arrival without consuming the current scene. The owner
-    /// retires it only after the destination's terrain and presentation succeed.
-    pub fn change_world(&self, assets: Arc<Assets>) -> Result<Self> {
-        let destination = self
+    /// The worker needs only the new pose, without the source VM or its operation.
+    pub(super) fn portal_arrival(&self) -> Result<State> {
+        let world = self
             .world_destination()
             .context("no world portal request")?;
-        requirements!("wrong portal destination terrain" => assets.world == destination);
         let portal = self
             .locations
-            .portal(destination)
+            .portal(world)
             .context("missing destination world portal")?;
-        let mut state = self.travel.checkpoint()?;
-        state.world = destination;
-        state.position = center(portal, 0.)?;
-        state.heading = std::f32::consts::PI;
-        state.camera_yaw = 0.;
-        let ground = assets.ground(state.position)?.flight_floor();
-        state.position = center(portal, ground)?;
-        state.altitude = ground + assets.movement.flight_clearance;
-        let mut persistent = self.live.events.persistent_state()?;
-        persistent.memory.write(
-            known_global_address(GlobalId::WorldMusicBank),
-            Width::S32,
-            i32::from(destination),
-        )?;
-        party_mut(&mut persistent.party)?.travel.overworld = Some(state.clone());
-        let mut session = Self::enter(assets, state, persistent, self.live.play_time)?;
-        session.portal_contact = true;
-        session.portal = Some(Portal::Arrival { ticks: 0 });
-        Ok(session)
+        Ok(State {
+            world,
+            position: center(portal, 0.)?,
+            heading: std::f32::consts::PI,
+            camera_yaw: 0.,
+            ..self.travel.checkpoint()?
+        })
     }
+
     pub fn field_departure_fade(&self) -> Option<u8> {
         self.field_departure
             .as_ref()
@@ -594,10 +526,8 @@ impl Session {
     }
 
     pub fn checkpoint(&self) -> Result<Checkpoint> {
-        ensure!(
-            self.player_has_control(),
-            "cannot save while a world service owns control"
-        );
+        self.player_has_control()
+            .require("cannot save while a world service owns control")?;
         self.menu_checkpoint()
     }
 
@@ -628,11 +558,9 @@ impl Session {
 
     fn event_menu(&self, target: &resonance_events::menu::Target) -> Result<Menu> {
         use resonance_events::menu::Target;
-        requirements! {
-            "nested world menu" => self.live.menu.is_none();
-            "menu service {target:?} is unavailable on the world map" =>
-                matches!(target, Target::Script { .. } | Target::Main)
-        }
+        self.live.menu.is_none().require("nested world menu")?;
+        matches!(target, Target::Script { .. } | Target::Main)
+            .require_with(|| format!("menu service {target:?} is unavailable on the world map"))?;
         let mut menu = self.new_menu(self.menu_checkpoint()?, false);
         menu.prepare_event(target)?;
         Ok(menu)
@@ -659,7 +587,6 @@ impl Session {
             }
             party_mut(&mut entry.persistent.party)?.travel.overworld = Some(return_state);
         }
-        entry.available_fields = self.assets.resources.fields.clone();
         Ok(entry)
     }
     pub fn step(&mut self, input: Input) -> Result<Vec<Cue>> {
@@ -811,7 +738,7 @@ impl Session {
             if self.live.events.world.field_transition.is_some()
                 && self.travel.dismount_at_field(
                     self.landing_requested,
-                    &self.assets.terrain,
+                    &self.terrain,
                     &mut cues,
                 )?
             {
@@ -925,12 +852,8 @@ impl Session {
             .assets
             .travel_context(&self.live.events.world)
             .context("world party is missing")?;
-        self.travel.step(
-            input,
-            &context,
-            &self.assets.terrain,
-            &self.assets.encounters,
-        )
+        self.travel
+            .step(input, &context, &self.terrain, &self.assets.encounters)
     }
     fn step_enemies(&mut self) -> Result<()> {
         let state = self.travel.state();
@@ -941,7 +864,7 @@ impl Session {
         if !self.player_has_control() {
             return Ok(());
         }
-        let party = self.live.events.world.party.as_mut().unwrap();
+        let party = self.live.events.world.story.party.as_mut().unwrap();
         let rate = party.encounter_modifier.as_ref().map_or(0, |m| m.rate);
         self.enemies.step(
             super::enemies::Context {
@@ -950,11 +873,11 @@ impl Session {
                 mount: state.mount,
                 speed: self.travel.speed(),
                 modifier: rate,
-                terrain: &self.assets.terrain,
+                terrain: &self.terrain,
                 locations: &self.locations,
                 parameters: &self.assets.movement,
             },
-            &mut self.live.events.world.random_state,
+            &mut self.live.events.world.story.random_state,
         )?;
         if self.travel.speed() != 0. {
             party.step_encounter_modifier(self.live.events.world.tick);
@@ -1009,15 +932,30 @@ impl Session {
         Ok(())
     }
     fn refresh_locations(&mut self) -> Result<()> {
-        let world = &self.live.events.world;
-        let party = world.party.as_ref().context("world party is missing")?;
-        self.locations.refresh(&Progress::new(
-            self.live.events.memory(),
-            party,
-            &world.event_flags,
-            &world.script_state,
-            self.assets.resource_library()?,
-        ))
+        self.locations
+            .refresh(&self.assets.progress(&self.live.events)?)
+    }
+
+    /// The entry hook can change which tiles are visible. Reuse the collision
+    /// mesh unless the post-entry rules actually select different variants.
+    pub fn presentation_terrain(
+        &self,
+    ) -> Result<(
+        Arc<collision::Terrain>,
+        std::collections::BTreeSet<super::TileCoordinate>,
+    )> {
+        let world = self.travel.state().world;
+        let progress = self.assets.progress(&self.events)?;
+        let tiles = self
+            .assets
+            .story_rules
+            .terrain_variants(&self.locations, &progress, world)?;
+        let terrain = if tiles == *self.alternates {
+            self.terrain.clone()
+        } else {
+            Arc::new(self.assets.terrain(world, &tiles)?)
+        };
+        Ok((terrain, tiles))
     }
     fn contact(&mut self, contact: Contact, airborne: bool) -> Result<()> {
         self.travel.stop();
@@ -1073,14 +1011,14 @@ impl Session {
     }
 
     fn start_event(&mut self, Contact { key, direction, .. }: Contact) -> Result<()> {
-        ensure!(
-            self.live.events.enter_landmark(&key, direction)?,
-            "world landmark event is unavailable"
-        );
+        self.live
+            .events
+            .enter_landmark(&key, direction)?
+            .require("world landmark event is unavailable")?;
         if self
             .assets
             .story_rules
-            .records_visit(&key, self.assets.resource_library()?)?
+            .records_visit(&key, self.assets.namespace())?
         {
             self.record_visit(key)?;
         }

@@ -1,28 +1,20 @@
 use super::*;
+use crate::tests::prelude::*;
+use crate::tests::scenario::commands;
 use crate::{
-    ActionKey, Locomotion, ResourceId,
+    Locomotion, ResourceId,
     tests::{
         action_request,
-        scenario::{
-            Step::{Tick, Wait},
-            approach, formation,
-        },
+        scenario::{approach, formation},
     },
 };
-use crate::{Activity, Control, Side};
-use crate::{
-    tests::scenario::commands,
-    tests::{assert_cue, count_cues},
-};
-use resonance_content::{observe, scenarios};
 use std::iter::repeat_n;
 
 const OWNER: ActorId = ActorId(0);
 const OPPONENT: ActorId = ActorId(1);
 
 fn path(b: &Battle) -> Approach {
-    b.approach_for(OWNER.index())
-        .expect("expected an active approach")
+    b.approach_for(OWNER).expect("expected an active approach")
 }
 
 fn starts(frame: &crate::BattleFrame) -> usize {
@@ -49,7 +41,7 @@ fn auto_normal_keeps_a_usable_range_after_reselection_and_weapon_swaps() -> Resu
     }
     control.normals[crate::NormalAttack::Rising as usize].minimum_reach = 50.;
     let mut battle = prepared.finish()?;
-    battle.advance_companion_ai(owner, &mut vec![])?;
+    battle.advance_companion_ai(owner)?;
     let target = battle.target(owner).unwrap();
     for (dagger, height, expected) in [
         (true, 0., [0., 30.]),
@@ -74,13 +66,13 @@ scenarios! {
             p.resources.companion_mut(2).positioning.approach_timeout_ticks = u16::MAX;
             let mut b = p.finish()?;
             let owner = ActorId(2);
-            b.advance_companion_ai(owner, &mut Vec::new())?;
-            let mut approach = b.approach_for(owner.index()).unwrap();
+            b.advance_companion_ai(owner)?;
+            let mut approach = b.approach_for(owner).unwrap();
             approach.elapsed = u16::MAX - 1;
-            b.set_task(2, ActorTask::Approach(approach));
+            b.set_task(crate::ActorId(2), ActorTask::Approach(approach));
         } => [
-            b.update_approach(owner, &mut Vec::new())?, !b.update_approach(owner, &mut Vec::new())?,
-            b.approach_for(owner.index()).is_none(),
+            b.update_approach(owner)?, !b.update_approach(owner)?,
+            b.approach_for(owner).is_none(),
         ];
     }
 }
@@ -142,7 +134,7 @@ scenarios! {
                 observe!(format_args!("{mode:?} arrival");
                     first.started_actions(OWNER).count() => 1;
                     b.actors[OWNER].position[0] > 200.;
-                    b.approach_for(0).is_none();
+                    b.approach_for(crate::ActorId(0)).is_none();
                 );
                 let cues = b.record([Wait(100)])?;
                 assert_cue!(not cues, Cue::Started { .. });
@@ -201,9 +193,8 @@ scenarios! {
                     owner.body_spheres = vec![crate::BodySphere { bone: 0, radius: 10. }];
                     let target = owner.clone();
                     // The marker moves toward the target when the actor turns.
-                    owner.skeleton.bones[0].bind.translation = [0., -10., 0.];
-                    let pair = [owner, target].map(|model| Some(model.into()));
-                    b.set_models(crate::tests::models(&b.actors, pair)?);
+                    owner.skeleton.bones_mut()[0].bind.translation = [0., -10., 0.];
+                    b.show_models([(OWNER, owner), (OPPONENT, target)])?;
                 }
                 let tp = b.actors[OWNER].tp;
                 let mut started = false;
@@ -238,7 +229,7 @@ scenarios! {
                     if enemy { coasted && a.movement.forward == 0. } else {
                         (b.body_gap(OWNER, OPPONENT) < minimum) == turning_body
                     };
-                    a.tp => tp - 7; b.approach_for(0).is_none();
+                    a.tp => tp - 7; b.approach_for(crate::ActorId(0)).is_none();
                 );
             }
             let mut parameters = path(party).parameters;
@@ -313,23 +304,60 @@ commands! {
         { b.actors[OPPONENT].position[2] = 150.; } Wait(2) [a] => [a.movement.direction[2] > 0.];
         {} => [arrival(b)?.started_actions(OWNER).next().is_some()];
     }
-    cancellation_releases_the_operation_without_starting_or_spending_tp(
-        b[OWNER] = fixture(400., 0., 100.)
-    ) {
-        {
-            let tp = b.actors[OWNER].tp;
-            b.actors[OWNER].input.motion = GroundMotion::Stop;
-        } Tick [a] -> f => [
-            starts(&f) => 0, b.approach_for(0).is_none(), b.activity(OWNER) => Activity::Idle, a.tp => tp,
-        ];
-    }
     interruption_drops_approach_without_moving_twice(b[OWNER] = fixture(400., 0., 100.)) {
         {
-            b.begin_hurt(OWNER, 10, &mut vec![]);
+            b.begin_hurt(OWNER, 10);
             let before = b.actors[OWNER].position;
         } => [
-            !b.update_approach(OWNER, &mut vec![])?, b.approach_for(0).is_none(),
+            !b.update_approach(OWNER)?, b.approach_for(crate::ActorId(0)).is_none(),
             b.actors[OWNER].position => before,
         ];
     }
+}
+
+#[test]
+fn only_a_live_affordable_arrival_commits_the_request() -> Result<()> {
+    let count = |b: &Battle| b.technique_uses(OWNER, crate::TechniqueId(1));
+    let mut walking = fixture(400., 0., 120.);
+    let mut stopped = walking.clone();
+    stopped.actors[OWNER].input.motion = GroundMotion::Stop;
+    assert_eq!(walking.idle()?.started_actions(OWNER).count(), 0);
+    let mut cancelled = walking.clone();
+    cancelled.cancel_approach(OWNER);
+    walking.actors[OPPONENT].position[0] = 100.;
+
+    let mut turning = fixture(100., 0., 120.);
+    turning.actors[OWNER].heading = -90.;
+    let mut defeated = turning.clone();
+    defeated.actors[OWNER].mark_dead();
+    turning.actors[OWNER].tp = 0;
+
+    for (change, mut b, visits, starts, tp, uses) in [
+        ("closed gap", walking, 16, 1, 33, 50),
+        ("cancelled", cancelled, 16, 0, 40, 49),
+        ("stop input", stopped, 1, 0, 40, 49),
+        ("defeated", defeated, 1, 0, 40, 49),
+        ("drained", turning, 16, 0, 0, 49),
+    ] {
+        assert_eq!(count(&b), Some(49));
+        let started = b.starts_during(OWNER, [Wait(visits)])?;
+        observe!(change;
+            started.len() => starts;
+            b.sequences().count() => starts;
+            count(&b) => Some(uses);
+            b.actors[OWNER].tp => tp;
+        );
+        if b.actors[OWNER].available() {
+            assert!(b.approach_for(OWNER).is_none());
+            assert_eq!(
+                b.activity(OWNER),
+                if starts == 0 {
+                    Activity::Idle
+                } else {
+                    Activity::Action
+                }
+            );
+        }
+    }
+    Ok(())
 }

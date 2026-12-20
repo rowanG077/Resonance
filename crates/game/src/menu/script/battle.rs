@@ -100,7 +100,7 @@ impl paint::query::BattleCommands {
         pending: bool,
         fraction: f32,
     ) -> Reply<Self> {
-        let page = frame.map_or(Ok(Active::Closed), |f| f.view.page())?;
+        let page = frame.map_or(Ok(Active::Closed), |f| f.visible().page())?;
         Ok(Self {
             page: page as i32,
             enabled: frame.map_or(0, |f| f.enabled.into()),
@@ -115,26 +115,25 @@ impl paint::query::BattleCommands {
     }
 }
 
-impl From<&command::Frame> for State {
-    fn from(frame: &command::Frame) -> Self {
-        Self {
-            view: frame.view.clone(),
+impl Menu {
+    /// A target is valid only for the command sample that admitted it.
+    pub fn set_battle_command(&mut self, frame: &command::Frame, targets: Vec<ActorId>) {
+        self.scripts.battle = Some(State {
+            view: frame.visible().clone(),
             enabled: frame.enabled,
-            targets: Vec::new(),
+            targets,
             input: None,
-        }
+        });
     }
-}
 
-impl External {
     pub(crate) fn open_battle_with_resources(
         catalog: Arc<Catalog>,
         command: &command::Frame,
         ui: UiState,
-        resources: Option<Arc<crate::menu::Resources>>,
-    ) -> anyhow::Result<Self> {
+        resources: Option<crate::menu::Resources>,
+    ) -> anyhow::Result<Box<Self>> {
         Self::prepare(catalog, "menus/battle", ui, Tick::default(), |menu| {
-            menu.scripts.battle = Some(command.into());
+            menu.set_battle_command(command, Vec::new());
             menu.resources = resources;
         })
     }
@@ -142,10 +141,10 @@ impl External {
     /// A link from the strip suspends its caller. The child reads the same
     /// admitted sample directly while the candidate lends it the party.
     pub(crate) fn battle_child_input(&mut self, input: command::Input) -> MenuOrder {
-        if self.0.escape(input.raw_menu) {
+        if self.escape(input.raw_menu) {
             return MenuOrder::Close;
         }
-        if let Some(state) = self.0.scripts.battle.as_mut() {
+        if let Some(state) = self.scripts.battle.as_mut() {
             state.input = Some(input);
         }
         MenuOrder::Submenu {
@@ -154,15 +153,8 @@ impl External {
     }
 
     pub(crate) fn restrict_unison(&mut self) {
-        if let Some(state) = self.0.scripts.battle.as_mut() {
+        if let Some(state) = self.scripts.battle.as_mut() {
             state.enabled &= !Command::Unison.mask();
-        }
-    }
-
-    /// Only the current input sample can be used to select an enemy.
-    pub fn set_battle_targets(&mut self, targets: Vec<ActorId>) {
-        if let Some(state) = self.0.scripts.battle.as_mut() {
-            state.targets = targets;
         }
     }
 
@@ -170,7 +162,7 @@ impl External {
     /// simultaneous presses that cannot be represented by one ui::Action.
     /// Only publish a decision after a complete, successful VM yield.
     pub fn advance_battle(&mut self, input: command::Input) -> anyhow::Result<Visit> {
-        let menu = &mut self.0;
+        let menu = self;
         menu.scripts
             .battle
             .as_mut()

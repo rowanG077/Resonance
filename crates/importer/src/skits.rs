@@ -23,9 +23,9 @@ fn title(menu: &Menu<'_>, row: &[u8]) -> Result<String> {
 }
 
 /// Preserve the final portrait and sound selections when translating titles.
-pub(crate) fn titles(source: &Source, library: &Path, stage: &Path) -> Result<()> {
-    let menu = source.menu()?;
-    let bindings: NativeBindings<document::Definition> = library.load(document::BINDINGS)?;
+pub(crate) fn titles(job: Import<'_>) -> Result<()> {
+    let menu = job.source.menu()?;
+    let bindings: NativeBindings<document::Definition> = job.inputs().load(document::BINDINGS)?;
     for (id, key) in bindings.iter() {
         let &(first, rows, _, _, _) = TABLES
             .iter()
@@ -34,14 +34,15 @@ pub(crate) fn titles(source: &Source, library: &Path, stage: &Path) -> Result<()
             })
             .context("skit outside declaration tables")?;
         let row = menu.image.slice(rows + (id - u32::from(first)) * 24, 24)?;
-        let mut definition: document::Definition = library.entry(key)?;
+        let mut definition: document::Definition = job.inputs().entry(key)?;
         definition.title = title(&menu, row)?;
-        stage.publish(key, &definition)?;
+        job.output.publish(key, &definition)?;
     }
     Ok(())
 }
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
+pub(crate) fn cook(job: Import<'_>, banks: &mut AudioBindings) -> Result<()> {
+    let source = job.source;
     let menu = source.menu()?;
     let image = menu.image;
     let preview_order = preview_order(image)?;
@@ -55,19 +56,19 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                     "invalid skit declaration {id}");
             let range = [word(row, 4)? as i32, word(row, 8)? as i32];
             let enabled = range != [-1; 2];
-            requirements!("invalid skit selector {id}" =>
-                half(row, 12)? & !0x3fe == 0, matches!(row[16], 0 | 255)
-            );
+            (half(row, 12)? & !0x3fe == 0 && matches!(row[16], 0 | 255))
+                .require_with(|| format!("invalid skit selector {id}"))?;
             let required = enabled || preview_order.contains(&id);
             if index >= slots {
-                ensure!(!required, "required skit {id} has no filename");
+                (!required).require_with(|| format!("required skit {id} has no filename"))?;
                 continue;
             }
             native!(pe image; filename: pointer @ filenames + index as u32 * 4 =>
                 extension(filename, "skp"),
                     "invalid skit filename {filename}");
             if !source.contains(filename)? {
-                ensure!(!required, "required skit {id} is missing: {filename}");
+                (!required)
+                    .require_with(|| format!("required skit {id} is missing: {filename}"))?;
                 continue;
             }
             let trigger = match first {
@@ -82,7 +83,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     // Viewed predicates can refer to later conversations, so bind every playable
     // package before resolving notification selectors.
     let bindings = skit_assets::bindings(packages.keys().copied())?;
-    let notifications = conditions::Notifications::read(library, bindings.clone())?;
+    let notifications = conditions::Notifications::read(job.output, bindings.clone())?;
     let mut effects = BTreeSet::new();
     for (id, (filename, row, range, trigger)) in packages {
         let key = bindings.target(u32::from(id))?;
@@ -110,15 +111,14 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             None
         };
         let (path, script) = script::cook(
-            source,
-            library,
+            job,
             key.as_str(),
             symphonia_script::compiler::scenario::Context::Skit,
             |source| read(source, filename, id),
         )
         .with_context(|| format!("skit {id}: {filename}"))?;
         effects.extend(script.skit_effects(id)?);
-        library.publish(
+        job.output.publish(
             key,
             &document::Definition {
                 title,
@@ -135,8 +135,8 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
         )?;
     }
     // Skits play effects on demand, but out-of-bank selectors still need named bindings.
-    crate::audio_effects::bind_unused(source, library, effects)?;
-    library.save(document::BINDINGS, &bindings)
+    crate::audio_effects::bind_unused(job, &mut banks.sounds, &effects)?;
+    job.output.save(document::BINDINGS, &bindings)
 }
 
 fn read(source: &Source, filename: &str, id: u16) -> Result<(Vec<u8>, script::TextEncoding)> {
@@ -162,9 +162,8 @@ fn read(source: &Source, filename: &str, id: u16) -> Result<(Vec<u8>, script::Te
 }
 
 fn member(bytes: &[u8]) -> Result<&[u8]> {
-    requirements!("unsupported skit package directory" =>
-        word(bytes, 0)? == 2, word(bytes, 4)? == 64
-    );
+    (word(bytes, 0)? == 2 && word(bytes, 4)? == 64)
+        .require("unsupported skit package directory")?;
     native!(le bytes; end: offset @ 8 =>
         end >= 64 && end.is_multiple_of(64), "invalid skit member boundary");
     native!(tail = lookup!(bytes[end..] => "skit member exceeds package")? =>
@@ -182,7 +181,8 @@ fn preview_order(image: &PeImage) -> Result<Vec<u16>> {
         if id == u16::MAX {
             return Ok(order);
         }
-        requirements!("invalid skit replay ID {id}" => (1..=860).contains(&id), seen.insert(id));
+        ((1..=860).contains(&id) && seen.insert(id))
+            .require_with(|| format!("invalid skit replay ID {id}"))?;
         order.push(id);
     }
     bail!("unterminated skit preview order")
@@ -191,13 +191,13 @@ fn preview_order(image: &PeImage) -> Result<Vec<u16>> {
 fn skip_disabled(image: &PeImage) -> Result<BTreeSet<u16>> {
     let bytes = image.slice(0x55a02b, 84)?;
     read_table((0..72).step_by(8), |at| {
-        requirements!("changed skit skip comparison" => bytes[at..at + 2] == [0x81, 0xff]);
+        (bytes[at..at + 2] == [0x81, 0xff]).require("changed skit skip comparison")?;
         let branch = if at == 64 {
             [0x75, 4]
         } else {
             [0x74, (64 - at) as u8]
         };
-        ensure!(bytes[at + 6..at + 8] == branch, "changed skit skip branch");
+        (bytes[at + 6..at + 8] == branch).require("changed skit skip branch")?;
         Ok(u16::try_from(word(bytes, at + 2)?)?)
     })
 }

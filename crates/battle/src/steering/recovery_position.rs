@@ -103,8 +103,7 @@ mod tests {
     use crate::{ActorAvailability, Side, tests::actor};
 
     fn body(side: Side, position: [f32; 3], radius: f32) -> Actor {
-        let mut actor = actor(side);
-        actor.position = position;
+        let mut actor = actor(side).at(position);
         actor.body.collider = Some(crate::Collider::sphere(radius));
         actor
     }

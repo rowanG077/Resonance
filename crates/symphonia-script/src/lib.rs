@@ -15,7 +15,7 @@ pub mod scenario;
 mod scenarios;
 pub mod semantics;
 pub mod stdlib;
-pub use program::{Op, Place, Program, ProgramError, Width};
+pub use program::{NativeSite, Op, Place, Program, ProgramError, Width};
 
 pub const GQSEAF_VM_CONSTANTS: &str = include_str!("../data/GQSEAF/vm_constants.json");
 

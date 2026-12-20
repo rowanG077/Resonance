@@ -1,12 +1,12 @@
 //! Choice input owns confirm/cancel edges and repeats on gameplay updates.
+use crate::prelude::*;
 use crate::{
     dialogue::Players,
     field::{FieldInput, play_sound, stick_axis},
 };
-use anyhow::{Context, Result, ensure};
 use resonance_content::field_audio::ServiceCue;
 use resonance_events::{
-    AudioCommand, GameWorld,
+    AudioCommand,
     dialogue::{Choice, ChoiceConfirmation, ChoiceExit, Selection},
     input::Button,
 };
@@ -81,17 +81,14 @@ impl ChoicePlayer {
             match &choice.selection {
                 Selection::Lines(lines) => {
                     let breaks = page.glyphs.iter().filter(|g| g.character == '\n').count();
-                    ensure!(
-                        usize::from(lines.last_line) <= breaks,
-                        "choice extends beyond dialogue lines"
-                    );
+                    (usize::from(lines.last_line) <= breaks)
+                        .require("choice extends beyond dialogue lines")?;
                 }
-                Selection::Number(number) => ensure!(
-                    page.number
-                        .as_ref()
-                        .is_some_and(|range| range.len() == usize::from(number.digits)),
-                    "number input is missing from the final dialogue page"
-                ),
+                Selection::Number(number) => page
+                    .number
+                    .as_ref()
+                    .is_some_and(|range| range.len() == usize::from(number.digits))
+                    .require("number input is missing from the final dialogue page")?,
             }
         }
         let ready = (!field || final_page) && player.accepts_input() && player.fully_revealed();

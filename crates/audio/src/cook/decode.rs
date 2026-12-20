@@ -4,8 +4,8 @@ use crate::cook::{
     parameters, read,
 };
 use crate::data::{
-    self, Arithmetic, Command, Comparison, ControlTarget, Controller, Envelope, Interpolation, Op,
-    Operand, Variable, VolumeCurve,
+    self, Arithmetic, Command, Comparison, ControlTarget, Controller, Envelope, Interpolation,
+    Operand, Variable, VolumeCurve, op,
 };
 pub use crate::data::{PanAxis as Axis, Resources};
 use anyhow::{Context, Result, bail, ensure};
@@ -37,6 +37,17 @@ pub fn programs(
     roots: impl IntoIterator<Item = u16>,
     sustains: &parameters::Sustains,
 ) -> Result<Resources> {
+    let resources = read_programs(bank, roots, sustains)?;
+    resources.validate()?;
+    Ok(resources)
+}
+
+/// The music loader validates these together with the score and device tables.
+pub(super) fn read_programs(
+    bank: &Bank<'_>,
+    roots: impl IntoIterator<Item = u16>,
+    sustains: &parameters::Sustains,
+) -> Result<Resources> {
     let mut pending: Vec<_> = roots.into_iter().collect();
     let mut resources = Resources {
         programs: BTreeMap::new(),
@@ -49,7 +60,7 @@ pub fn programs(
         let mut program = Vec::new();
         for instruction in instructions(bank, id, sustains)? {
             let command = instruction?;
-            if let Some((target, _, link)) = command.operation().program_target()
+            if let Some((target, _, link)) = command.program_target()
                 && (matches!(link, data::Link::Jump)
                     || bank.object(ObjectKind::Macro, target).is_ok())
             {
@@ -64,7 +75,6 @@ pub fn programs(
         }
         resources.programs.insert(id, program);
     }
-    resources.validate()?;
     Ok(resources)
 }
 
@@ -106,7 +116,7 @@ pub(crate) fn command(
     let random = p2 & 1 != 0;
     let sample_end = p3 & 1 != 0;
     Ok(match opcode {
-        0 => Op::End,
+        0 => Command::End,
         0x04 | 0x07 => {
             let time = (duration != u16::MAX).then_some(duration);
             let milliseconds = opcode == 7 || milliseconds;
@@ -115,24 +125,24 @@ pub(crate) fn command(
                     milliseconds && !from_start,
                     "random waits require relative milliseconds"
                 );
-                Op::RandomWait(duration, key_off, sample_end)
+                op::RandomWait(duration, key_off, sample_end)
             } else if milliseconds {
-                Op::Wait(time, from_start, key_off, sample_end)
+                op::Wait(time, from_start, key_off, sample_end)
             } else {
                 ensure!(
                     !from_start,
                     "absolute beat waits require the global synthesizer clock"
                 );
-                Op::BeatWait(time, key_off, sample_end)
+                op::BeatWait(time, key_off, sample_end)
             }
         }
-        0x05 if random => Op::RandomLoop(instruction, duration, key_off, sample_end),
-        0x05 => Op::Loop(instruction, duration, key_off, sample_end),
-        0x06 => Op::Jump(program, instruction),
-        0x08 => Op::SpawnMacro(program, b as u16, p1 as i8, p6, p7),
+        0x05 if random => op::RandomLoop(instruction, duration, key_off, sample_end),
+        0x05 => op::Loop(instruction, duration, key_off, sample_end),
+        0x06 => op::Jump(program, instruction),
+        0x08 => op::SpawnMacro(program, b as u16, p1 as i8, p6, p7),
         0x0c => {
             let bytes = bank.object(ObjectKind::Table, object)?;
-            Op::Envelope(if p3 == 0 {
+            op::Envelope(if p3 == 0 {
                 Envelope::Ordinary(parameters::ordinary(bytes)?)
             } else {
                 Envelope::Dls(parameters::dls(bytes, sustains)?)
@@ -144,33 +154,33 @@ pub(crate) fn command(
                 None
             } else {
                 match bank.volume_curve(curve_id) {
-                    Ok(values) => Some(VolumeCurve(values.try_into()?)),
+                    Ok(values) => Some(Box::new(VolumeCurve(values.try_into()?))),
                     Err(error) if error.downcast_ref::<MissingObject>().is_some() => None,
                     Err(error) => return Err(error),
                 }
             };
             if opcode == 0x0d {
-                Op::SetVolume(p1, p2, curve, p5 != 0)
+                op::SetVolume(p1, p2, curve, p5 != 0)
             } else {
                 ensure!(milliseconds, "beat-based volume fades are not implemented");
-                Op::FadeVolume(p1, p2, curve, duration, opcode == 0x14)
+                op::FadeVolume(p1, p2, curve, duration, opcode == 0x14)
             }
         }
-        0x0e => Op::PanRamp(Axis::Pan, p1, p4 as i8, program),
-        0x15 => Op::PanRamp(Axis::Surround, p1, p4 as i8, program),
+        0x0e => op::PanRamp(Axis::Pan, p1, p4 as i8, program),
+        0x15 => op::PanRamp(Axis::Surround, p1, p4 as i8, program),
         // An invalid sample handle leaves the existing voice unchanged.
-        0x10 if object == u16::MAX => Op::Noop,
+        0x10 if object == u16::MAX => Command::Noop,
         0x10 => {
             let format = bank.sample_format(object)?;
             ensure!(format == 0, "unsupported instrument sample format {format}");
             // ADPCM decoding begins at its first predictor block; byte offsets
             // in this operation do not select a different playback position.
-            Op::StartSample(object)
+            op::StartSample(object)
         }
-        0x11 => Op::StopSample,
-        0x12 => Op::Release,
-        0x13 => Op::RandomBranch(p1, program, instruction),
-        0x17 => Op::RandomNote(p1, p3, p2 as i8, p4 != 0, p5 != 0),
+        0x11 => Command::StopSample,
+        0x12 => Command::Release,
+        0x13 => op::RandomBranch(p1, program, instruction),
+        0x17 => op::RandomNote(p1, p3, p2 as i8, p4 != 0, p5 != 0),
         0x18 | 0x19 => {
             let offset = opcode == 0x18;
             let name = if offset { "pitch-offset" } else { "SetNote" };
@@ -179,9 +189,9 @@ pub(crate) fn command(
                 "beat-based {name} waits are not implemented"
             );
             if offset {
-                Op::PitchOffset(p3 != 0, p1 as i8, p2 as i8, duration, from_start)
+                op::PitchOffset(p3 != 0, p1 as i8, p2 as i8, duration, from_start)
             } else {
-                Op::SetNote(p1 & 127, p2 as i8, duration, from_start)
+                op::SetNote(p1 & 127, p2 as i8, duration, from_start)
             }
         }
         0x1c => {
@@ -189,7 +199,7 @@ pub(crate) fn command(
             let cents = p2 as i8;
             let scaled = p3 & 3 != 0;
             if duration == 0 {
-                Op::Vibrato(0, 0, false, scaled)
+                op::Vibrato(0, 0, false, scaled)
             } else {
                 ensure!(milliseconds, "beat-based vibrato is not implemented");
                 let reverse = (semitones, cents) < (0, 0);
@@ -197,31 +207,31 @@ pub(crate) fn command(
                 // for negative cents cancels exactly in the 8.8 conversion.
                 let whole = u16::from(semitones.unsigned_abs());
                 let part = u16::from(cents.unsigned_abs());
-                Op::Vibrato(duration, whole * 256 + part * 256 / 100, reverse, scaled)
+                op::Vibrato(duration, whole * 256 + part * 256 / 100, reverse, scaled)
             }
         }
         0x1d | 0x1e => {
             ensure!(p5 == 1 && p4 == 0, "unsupported pitch-sweep wait");
             use data::SweepSlot::*;
             let slot = if opcode == 0x1d { First } else { Second };
-            Op::PitchSweep(slot, program as i16, p1, duration)
+            op::PitchSweep(slot, program as i16, p1, duration)
         }
         0x20 => {
             let bytes = bank.pitch_envelope(object)?;
-            Op::PitchEnvelope(
+            op::PitchEnvelope(
                 parameters::timing(bytes)?,
                 parameters::pitch_sustain(bytes, sustains)?,
                 data::pitch_depth(p4 as i8, p5 as i8),
             )
         }
-        0x21 => Op::ScaleVolume(p3 != 0, object),
-        0x22 => Op::ModulationDepth(p1 as i8, p2 as i8),
-        0x23 => Op::Tremolo(object, b as u16),
+        0x21 => op::ScaleVolume(p3 != 0, object),
+        0x22 => op::ModulationDepth(p1 as i8, p2 as i8),
+        0x23 => op::Tremolo(object, b as u16),
         0x28 | 0x29 => match (opcode, p1) {
-            (0x28, 0) => Op::KeyOffTrap(program, instruction),
-            (0x28, 2) => Op::MessageTrap(program, instruction),
-            (0x29, 0) => Op::ClearKeyOffTrap,
-            (0x29, 2) => Op::ClearMessageTrap,
+            (0x28, 0) => op::KeyOffTrap(program, instruction),
+            (0x28, 2) => op::MessageTrap(program, instruction),
+            (0x29, 0) => Command::ClearKeyOffTrap,
+            (0x29, 2) => Command::ClearMessageTrap,
             _ => bail!("unsupported instrument trap slot {p1}"),
         },
         0x2a => {
@@ -234,14 +244,14 @@ pub(crate) fn command(
                 );
                 data::MessageTarget::Macro(program)
             };
-            Op::SendMessage(target, register(p5))
+            op::SendMessage(target, register(p5))
         }
-        0x2b => Op::ReceiveMessage(register(p1)),
-        0x2c => Op::VoiceHandle(register(p1), p2 != 0),
-        0x30 => Op::AddAge(program as i16),
-        0x31 => Op::SetAge(program),
-        0x36 => Op::Priority(p1),
-        0x38 => Op::AgePeriod(b),
+        0x2b => op::ReceiveMessage(register(p1)),
+        0x2c => op::VoiceHandle(register(p1), p2 != 0),
+        0x30 => op::AddAge(program as i16),
+        0x31 => op::SetAge(program),
+        0x36 => op::Priority(p1),
+        0x38 => op::AgePeriod(b),
         0x40..=0x4c => {
             let scale = data::signed_fraction(
                 i32::from(program as i16) * 65536 / 100,
@@ -264,14 +274,14 @@ pub(crate) fn command(
                 } else {
                     Operand::Variable(register(p1))
                 };
-                Op::SelectControl(target, source, scale)
+                op::SelectControl(target, source, scale)
             } else {
                 let input = match (opcode, p1, scale) {
                     (0x49, _, 0) => data::TremoloInput::Zero,
                     (0x49, 130, 65536) => data::TremoloInput::Lfo,
                     _ => bail!("unsupported controller selector"),
                 };
-                Op::TremoloInput(input)
+                op::TremoloInput(input)
             }
         }
         0x50 => {
@@ -279,10 +289,10 @@ pub(crate) fn command(
                 p1 == 0 && b == 0,
                 "only LFO 0 with default phase is implemented"
             );
-            Op::Lfo(program)
+            op::Lfo(program)
         }
-        0x58 => Op::VolumeCurve(p1 != 0, p2 != 0),
-        0x59 => Op::ExclusiveGroup(p1, p2 != 0),
+        0x58 => op::VolumeCurve(p1 != 0, p2 != 0),
+        0x59 => op::ExclusiveGroup(p1, p2 != 0),
         0x5a => {
             let mode = match p1 {
                 0 => Interpolation::Polyphase,
@@ -291,7 +301,7 @@ pub(crate) fn command(
                 _ => bail!("unsupported interpolation mode"),
             };
             ensure!(p2 < 4, "invalid interpolation coefficients");
-            Op::Interpolation(mode, p2)
+            op::Interpolation(mode, p2)
         }
         0x60..=0x64 => {
             use Arithmetic::*;
@@ -303,19 +313,18 @@ pub(crate) fn command(
             } else {
                 Operand::Variable(variable(p5, p6)?)
             };
-            Op::Calculate(dest, arithmetic, left, right)
+            op::Calculate(dest, arithmetic, left, right)
         }
-        0x65 => Op::SetVariable(variable(p1, p2)?, b as i16),
+        0x65 => op::SetVariable(variable(p1, p2)?, b as i16),
         0x70 | 0x71 => {
             use Comparison::*;
             let test = if opcode == 0x70 { Equal } else { Less };
             let left = variable(p1, p2)?;
             let right = variable(p3, p4)?;
-            Op::Branch(test, left, right, p5 != 0, usize::from(duration))
+            op::Branch(test, left, right, p5 != 0, usize::from(duration))
         }
         opcode => bail!("unsupported instrument opcode {opcode:#04x}"),
-    }
-    .build())
+    })
 }
 
 #[cfg(test)]
@@ -392,7 +401,7 @@ mod tests {
         ] {
             let a = 2 << 24 | u32::from(cents as u8) << 16 | u32::from(semitones as u8) << 8 | 0x1c;
             let b = 200 << 16 | 1 << 8;
-            let expected = Step::Vibrato(200, expected_depth, expected_reverse, true).build();
+            let expected = Step::Vibrato(200, expected_depth, expected_reverse, true);
             assert_eq!(decode(a, b)?, expected, "{semitones}, {cents}");
         }
         for (word, expected) in [
@@ -400,11 +409,7 @@ mod tests {
             (0x0000_ff49, data::TremoloInput::Zero),
             (0x0064_8249, data::TremoloInput::Lfo),
         ] {
-            assert_eq!(
-                decode(word, 0)?,
-                Step::TremoloInput(expected).build(),
-                "{word:#x}"
-            );
+            assert_eq!(decode(word, 0)?, Step::TremoloInput(expected), "{word:#x}");
         }
         assert!(decode(0x0064_3249, 0).is_err());
         assert!(decode(0x0000_3249, 1).is_err());
@@ -418,9 +423,9 @@ mod tests {
         pool.extend_from_slice(&levels);
         pool.extend_from_slice(&u32::MAX.to_be_bytes());
         let bank = test_bank(&pool, &[])?;
-        let curve = Some(VolumeCurve(levels));
-        let set = Step::SetVolume(50, 3, curve, true).build();
-        let fade = |silent| Step::FadeVolume(50, 3, curve, 10000, silent).build();
+        let curve = || Some(Box::new(VolumeCurve(levels)));
+        let set = Step::SetVolume(50, 3, curve(), true);
+        let fade = |silent| Step::FadeVolume(50, 3, curve(), 10000, silent);
         for (opcode, expected) in [(0x0d, set), (0x0f, fade(false)), (0x14, fade(true))] {
             let a = 88 << 24 | 3 << 16 | 50 << 8 | opcode;
             let b = 10000 << 16 | 1 << 8;
@@ -448,7 +453,7 @@ mod tests {
     #[test]
     fn pan_ramps_decode_signed_deltas_and_both_axes() -> Result<()> {
         for (code, axis) in [(0x0e, Axis::Pan), (0x15, Axis::Surround)] {
-            let expected = Step::PanRamp(axis, 98, -68, 15000).build();
+            let expected = Step::PanRamp(axis, 98, -68, 15000);
             assert_eq!(decode(15000 << 16 | 98 << 8 | code, 0xbc)?, expected);
         }
         Ok(())
@@ -548,7 +553,10 @@ mod tests {
             (0x63, "divide"),
         ] {
             let command = decode(2 << 16 | opcode, 0x11 << 16 | 1)?;
-            let Op::Calculate(_, actual, ..) = command.operation() else {
+            let Command::Calculate {
+                operation: actual, ..
+            } = command
+            else {
                 panic!("expected calculation")
             };
             assert_eq!(serde_json::to_value(actual)?, operation);
@@ -663,17 +671,19 @@ mod tests {
             (280, 849, 4, 7),
         ] {
             let commands = sound_commands(&bank, sound, program)?;
-            let loop_command = commands[loop_at].operation();
-            assert!(matches!(loop_command,Op::Loop(pc,count,..) if pc<=selection && count>0));
+            assert!(
+                matches!(commands[loop_at], Command::Loop {instruction, count,..} if instruction<=selection && count>0)
+            );
             let mode = crate::data::Interpolation::Polyphase;
-            assert_eq!(commands[selection], Step::Interpolation(mode, 2).build());
-            let retained = || {
-                commands[selection + 1..loop_at]
+            assert_eq!(commands[selection], Step::Interpolation(mode, 2));
+            let retained = &commands[selection + 1..loop_at];
+            use Command::{Interpolation, StartSample, StopSample};
+            assert!(retained.iter().any(|op| matches!(op, StartSample { .. })));
+            assert!(
+                !retained
                     .iter()
-                    .map(Command::operation)
-            };
-            assert!(retained().any(|op| matches!(op, Op::StartSample(_))));
-            assert!(!retained().any(|op| matches!(op, Op::StopSample | Op::Interpolation(..))));
+                    .any(|op| matches!(op, StopSample | Interpolation { .. }))
+            );
         }
         Ok(())
     }
@@ -689,7 +699,7 @@ mod tests {
             let bytes = std::fs::read(root.join(file))?;
             let bank = Bank::parse(&bytes)?;
             let commands = sound_commands(&bank, sound, program)?;
-            let expected = Step::Vibrato(period, depth, reverse, scaled).build();
+            let expected = Step::Vibrato(period, depth, reverse, scaled);
             assert_eq!(commands[5], expected, "sound {sound}, program {program}");
         }
         Ok(())
@@ -704,15 +714,27 @@ mod tests {
             assert_eq!(bank.sound(id)?.object, 840);
         }
         let commands = instructions(&bank, 840, &sustains())?.collect::<Result<Vec<_>>>()?;
-        let Op::FadeVolume(50, _, Some(curve), 10000, _) = commands[12].operation() else {
-            panic!("missing authored custom fade");
+        use Command::{FadeVolume, KeyOffTrap, Wait};
+        let [
+            KeyOffTrap {
+                instruction: 22, ..
+            },
+            Wait {
+                milliseconds: None,
+                key_off: true,
+                ..
+            },
+            FadeVolume {
+                factor: 50,
+                curve: Some(curve),
+                milliseconds: 10000,
+                ..
+            },
+        ] = &commands[10..=12]
+        else {
+            panic!("missing trap, interrupted wait or custom fade");
         };
         assert_eq!(&curve.0[..8], &[184, 11, 136, 19, 153, 9, 244, 1]);
-        assert!(matches!(commands[10].operation(), Op::KeyOffTrap(_, 22)));
-        assert!(matches!(
-            commands[11].operation(),
-            Op::Wait(None, _, true, _)
-        ));
         Ok(())
     }
 

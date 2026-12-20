@@ -17,12 +17,7 @@ impl Battle {
         self.is_captured(actor) || self.runtime[actor].body_bypass
     }
 
-    pub(crate) fn push_bodies(
-        &mut self,
-        previous_positions: &[[f32; 3]],
-        steps: &[f32],
-        placements: &[Option<resonance_content::animation::Matrix>],
-    ) {
+    pub(crate) fn push_bodies(&mut self) {
         let mut bodies: Vec<_> = self
             .actor_ids()
             .filter_map(|id| {
@@ -35,18 +30,18 @@ impl Battle {
                     return None;
                 }
                 let entry = self.unison.entry_body(id);
-                let prepared = self.models.as_ref().and_then(|models| {
-                    let placement = match entry {
-                        Some(body) => crate::model::world_at(actor, body.position),
-                        None => (*placements.get(i)?)?,
-                    };
-                    models.body_collision_points(id, placement)
-                });
+                let geometry = &self.runtime[id].geometry;
+                let placement = match entry {
+                    Some(body) => Some(crate::model::world_at(actor, body.position)),
+                    None => geometry.placement,
+                };
+                let prepared =
+                    placement.and_then(|world| self.models.body_collision_points(id, world));
                 let (points, half_height) = match prepared {
                     Some(points) => (points, 0.),
                     None => {
                         let collider = actor.body.collider?;
-                        let root = entry.map_or(previous_positions[i], |body| body.position);
+                        let root = entry.map_or(geometry.position, |body| body.position);
                         let point = (actor.body.center(root), actor.body_radius());
                         (vec![point], collider.half_height * actor.body.scale)
                     }
@@ -55,25 +50,19 @@ impl Battle {
                     actor: id,
                     points,
                     half_height,
-                    center: entry.map_or(self.actor_start_centers[i], |body| body.previous_center),
-                    step: steps[i],
+                    center: entry.map_or(geometry.center, |body| body.previous_center),
+                    step: geometry.step,
                 })
             })
             .collect();
         // Each body marker resolves against the first opposing marker it touches.
         // Corrections affect the remaining marker visits in this same update.
         for moving in 0..bodies.len() {
-            self.push_body(moving, true, &mut bodies, previous_positions);
+            self.push_body(moving, true, &mut bodies);
         }
     }
 
-    fn push_body(
-        &mut self,
-        moving: usize,
-        retry: bool,
-        bodies: &mut [CollisionBody],
-        previous: &[[f32; 3]],
-    ) {
+    fn push_body(&mut self, moving: usize, retry: bool, bodies: &mut [CollisionBody]) {
         let id = bodies[moving].actor;
         let step = bodies[moving].step;
         if step.abs() <= f32::EPSILON {
@@ -104,7 +93,7 @@ impl Battle {
             } else {
                 (moving, other)
             };
-            let i = bodies[recipient].actor.index();
+            let i = bodies[recipient].actor;
             if self.actors[i].movement.steering.push_immovable {
                 continue;
             }
@@ -134,12 +123,12 @@ impl Battle {
                 for (point, _) in &mut bodies[recipient].points {
                     translate(point);
                 }
-                self.constrain_actor(i, Some(previous[i]));
+                self.constrain_actor(i, Some(self.runtime[i].geometry.position));
                 if retry
                     && self.actors[i].movement.steering.arena_contact() != crate::ArenaContact::None
                 {
                     // Give the other body one chance to resolve a blocked separation.
-                    self.push_body(opposite, false, bodies, previous);
+                    self.push_body(opposite, false, bodies);
                 }
             }
         }
@@ -172,19 +161,15 @@ fn planar_direction(a: [f32; 3], b: [f32; 3]) -> [f32; 2] {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::tests::prelude::*;
     use crate::tests::scenario::commands;
     use crate::{
         Activity::{Idle, Recovering},
-        Actor, ActorAvailability, Body,
-        Side::{self, Enemy, Party},
+        Body,
+        Side::{Enemy, Party},
         model::tests::{linear_track, secondary_chain},
-        tests::{
-            model_definition, models, prepare_actors, prepared,
-            scenario::Step::{Pause, Start, Tick, Wait},
-        },
+        tests::prepared,
     };
-    use resonance_content::scenarios;
 
     fn body_actor(side: Side, position: [f32; 3]) -> Actor {
         let mut a = crate::tests::actor(side).at(position);
@@ -203,10 +188,9 @@ mod tests {
     }
 
     fn arena<const N: usize>(actors: [Actor; N]) -> Battle {
-        prepare_actors(actors, 1)
-            .with_arena_boundary()
-            .finish()
-            .unwrap()
+        let mut setup = prepare_actors(actors, 1);
+        setup.settings.arena_boundary = true;
+        setup.finish().unwrap()
     }
 
     fn markers(other: [f32; 3], mut moving: crate::ModelDefinition, radii: &[f32]) -> Battle {
@@ -217,8 +201,9 @@ mod tests {
             .body_spheres
             .extend(radii.iter().copied().map(sphere));
         fixed.body_spheres.push(sphere(70.));
-        let defs = [moving, fixed].map(|m| Some(m.into()));
-        battle.set_models(models(battle.actors(), defs).unwrap());
+        battle
+            .show_models([(OWNER, moving), (OTHER, fixed)])
+            .unwrap();
         battle
     }
 
@@ -235,7 +220,11 @@ mod tests {
         speeds: [f32; N],
     ) -> [[f32; 3]; N] {
         assert_eq!(b.actors.len(), N);
-        b.push_bodies(&from, &speeds, &[]);
+        for (g, (position, step)) in b.runtime.iter_mut().zip(from.into_iter().zip(speeds)) {
+            g.geometry.position = position;
+            g.geometry.step = step;
+        }
+        b.push_bodies();
         std::array::from_fn(|i| b.actors[i].position)
     }
 
@@ -255,13 +244,15 @@ mod tests {
         ] {
             let other = [250. + marker_gap, 0., 0.];
             let mut moving = model_definition(1, [(0, 10.)]);
-            moving.skeleton.bones[0].bind.translation = [250., marker_lateral, 90.];
+            moving.skeleton.bones_mut()[0].bind.translation = [250., marker_lateral, 90.];
             let mut battle = markers(other, moving, &[60., 50.]);
-            let placements = battle.models.as_ref().unwrap().body_placements();
+            for (r, placement) in battle.runtime.iter_mut().zip(battle.models.placements()) {
+                r.geometry.placement = placement;
+            }
             let root_x = -(step * step - root_lateral * root_lateral).sqrt();
             battle.actors[0].position = [root_x, 0., root_lateral];
             battle.actors[0].movement.forward = step;
-            battle.push_bodies(&[[0.; 3], other], &[step, 0.], &placements);
+            push(&mut battle, [[0.; 3], other], [step, 0.]);
             resonance_content::observe!(
                 battle.actors[0].position => [root_x - correction, 0., root_lateral],
                 battle.actors[1].position => other,
@@ -343,7 +334,7 @@ mod tests {
                         actor.control = crate::Control::Auto;
                     }
                     b.actors[player].control = crate::Control::Manual;
-                    b.runtime[player].target = ActorId(selected);
+                    b.actors[player].target = Some(ActorId(selected));
                     b.actors[1].movement.forward = 5.;
                     b.actors[displaced].movement.steering.push_immovable = immovable;
                     let mut expected = positions;
@@ -375,7 +366,7 @@ mod tests {
         }
         moving_overlap_correction_respects_arena_boundary(b = arena(pair(840., 880.))) {
             {
-                b.runtime[OWNER].target = OTHER;
+                b.actors[OWNER].target = Some(OTHER);
                 let [left, right] = push(b, [[845., 0., 0.], [875., 0., 0.]], [5.; 2]);
             } => [
                 left[0] < 840., right => [875., 0., 0.],
@@ -386,7 +377,7 @@ mod tests {
                 // A deep blocked overlap gives the other body one follow-up visit.
                 let blocked = |x| {
                     let mut b = arena(pair(-860., x));
-                    b.runtime[OWNER].target = OTHER;
+                    b.actors[OWNER].target = Some(OTHER);
                     b.actors[OWNER].movement.forward = 8.;
                     b.actors[OTHER].movement.forward = 4.;
                     push(&mut b, [[-860., 0., 0.], [x, 0., 0.]], [8., 4.])
@@ -421,7 +412,7 @@ mod tests {
                     }
                 }
                 if interrupt || duration == 0 {
-                    b.interrupt_actor(OWNER, &mut Vec::new());
+                    b.interrupt_actor(OWNER);
                 }
             } => [!b.bypasses_body_collision(OWNER)];
             {
@@ -447,7 +438,7 @@ mod tests {
                 })?;
             } => [b.phase() => Combat, b.clock => crate::BattleClock::Running];
             {
-                b.begin_hurt(OWNER, 100, &mut Vec::new());
+                b.begin_hurt(OWNER, 100);
                 b.actors[OWNER].reaction.direction = [-1., 0., 0.];
                 b.actors[OWNER].movement.forward = 2.;
             } Tick [owner] => [gap(b) => 60., owner.movement.forward_step => 2.];

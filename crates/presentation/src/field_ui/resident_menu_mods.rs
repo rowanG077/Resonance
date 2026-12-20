@@ -1,19 +1,12 @@
 //! Exercise the real mod folders through the offscreen field renderer. A
 //! changing clock or cursor alone must not count as a moving character.
 use super::scenario::Scenario;
-use crate::test_support::observe;
-use anyhow::{Context, Result, ensure};
+use crate::test_support::prelude::*;
+use anyhow::{Context, Result};
 use bevy::prelude::Image;
 use resonance_events::input::Button;
 use resonance_game::menu::Menu;
-use std::{
-    collections::VecDeque,
-    fs::File,
-    io::Write,
-    ops::Range,
-    path::{Path, PathBuf},
-    sync::mpsc::Receiver,
-};
+use std::{collections::VecDeque, fs::File, io::Write, ops::Range, sync::mpsc::Receiver};
 
 impl Scenario {
     fn menu(&self) -> &Menu {
@@ -76,7 +69,7 @@ impl Scenario {
             .context("missing player menu")?;
         assert_eq!(menu.script_key().unwrap().as_str(), "menus/main");
         // Populate this visit's checkpoint without touching any save or import.
-        let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
+        let party = &mut *menu.checkpoint.as_mut().unwrap().progress_mut().party;
         party.formation = party
             .members
             .iter()
@@ -140,7 +133,7 @@ fn stock_tech_shortcuts_and_auto_grid_render_in_the_field() -> Result<()> {
     {
         let menu = scene.session_mut().menu_mut().unwrap();
         let data = &menu.resources.as_ref().unwrap().session;
-        let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
+        let party = &mut *menu.checkpoint.as_mut().unwrap().progress_mut().party;
         party.settings.battle_controls[..2].copy_from_slice(&[1, 2]);
         for (i, key) in party.formation.iter().take(2).enumerate() {
             let member = party
@@ -149,7 +142,10 @@ fn stock_tech_shortcuts_and_auto_grid_render_in_the_field() -> Result<()> {
                 .find(|m| &m.character == key)
                 .unwrap();
             let artes = &data.characters[key].allowed_techniques;
-            member.techniques.extend(artes.iter().take(14).cloned());
+            member
+                .training
+                .techniques
+                .extend(artes.iter().take(14).cloned());
             if i == 0 {
                 member.set_active_shortcuts(std::array::from_fn(|i| artes.iter().nth(i).cloned()));
             }
@@ -193,10 +189,8 @@ fn animated_party_and_event_journal_share_a_live_field_menu() -> Result<()> {
         let start = 160 + actor * 320 + 45;
         let end = 160 + (actor + 1) * 320 - 45;
         let changed = changed_pixels(&first, &second, start..end, 225..428);
-        ensure!(
-            changed > 20,
-            "actor {actor} rendered no idle motion ({changed} pixels)"
-        );
+        (changed > 20)
+            .require_with(|| format!("actor {actor} rendered no idle motion ({changed} pixels)"))?;
     }
     use Button::{Accept, Cancel, Down, Right, Start};
     // Both destinations share Synopsis's original command in the first row.
@@ -259,8 +253,7 @@ fn character_manager_renders_selected_member_from_main() -> Result<()> {
 
     // Sample the painted face above the name, away from the counter and cursor.
     let changed = changed_pixels(&first, &next, 120..380, 110..230);
-    ensure!(changed > 1000, "portrait did not change ({changed} pixels)");
-    Ok(())
+    (changed > 1000).require_with(|| format!("portrait did not change ({changed} pixels)"))
 }
 
 fn demo_input(frame: usize) -> Option<Button> {
@@ -308,7 +301,8 @@ fn animated_party_1080p60() -> Result<()> {
             scenario.lineup(range)?;
             if let Some(dir) = &previews {
                 let path = dir.join(format!("{page}.png"));
-                ensure!(!path.exists(), "capture already exists: {}", path.display());
+                (!path.exists())
+                    .require_with(|| format!("capture already exists: {}", path.display()))?;
                 scenario.capture_menu(&format!("{page}.png"))?;
             }
         }

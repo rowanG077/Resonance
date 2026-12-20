@@ -45,15 +45,15 @@ crate::scenarios! {
             library.reference_properties(&key.entry_path(), &owner, "$").len() => 2;
         );
         let mut snapshot = library.snapshot();
-        let captured = action::capture(&mut snapshot, &key, &|| false)?;
+        let captured = action::capture(&mut snapshot, &key)?;
         assert_eq!(captured.effects.len(), 1);
         let source = &captured.effects[&owner];
         assert_eq!(source.actors.len(), 1);
         assert_eq!(source.programs[usize::from(member)][0].at, 4);
-        let reused = action::capture_additional(&mut snapshot, &key, &|| false, |owner| {
-            captured.effects.contains_key(owner)
-        })?;
-        assert!(reused.effects.is_empty());
+        let mut reused = action::Captured::default();
+        reused.add(&mut snapshot, &key, |owner| captured.effects.get(owner).cloned())?;
+        reused.add(&mut snapshot, &key, |_| panic!("duplicate bank request"))?;
+        assert!(std::sync::Arc::ptr_eq(&reused.effects[&owner], source));
         let mut broken = action;
         broken["execution"]["events"][1][1]["effect"] = "battle/effects/flare#missing".into();
         f.publish("mod", &key.entry_path(), broken);
@@ -75,7 +75,7 @@ crate::scenarios! {
         let library = f.open(&["fix"])?;
         let bank = library.entry(&owner)?;
         let stored = serde_json::to_value(bank)?;
-        let prepared = Effect::capture(&mut library.snapshot(), &owner, &|| false)?;
+        let prepared = Effect::capture(&mut library.snapshot(), &owner)?;
         let child = prepared.actors[0].template()?.periodic_effect.unwrap();
         crate::observe!("linked particle program";
             stored["templates"]["flash"]["template"]["periodic_effect"]["member"] => "trail";

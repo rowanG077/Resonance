@@ -1,6 +1,7 @@
 use super::*;
 use crate::observe;
 use crate::{
+    Required,
     battle_scene::document as scenes,
     diagnostics::Diagnostics,
     library::{
@@ -8,7 +9,7 @@ use crate::{
         tests::{Fixture, installed_root},
     },
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use serde_json::json;
 
 #[test]
@@ -54,11 +55,12 @@ fn visual_authoring_named_blends_atlases_and_image_mods_preserve_prepared_choice
         }
     }
     let diagnostics = Diagnostics::new(true);
-    let capture =
-        |snapshot: &mut _| document::capture(snapshot, bank_path, &diagnostics, &|| false);
-    let mut retained = files.snapshot(&[])?;
+    let capture = |snapshot: &mut _| document::capture(snapshot, bank_path);
+    let mut retained = files.open(&[])?.prepare(diagnostics.clone(), &|| false);
     let before = capture(&mut retained)?;
-    let mut snapshot = files.snapshot(&["atlas resize"])?;
+    let mut snapshot = files
+        .open(&["atlas resize"])?
+        .prepare(diagnostics.clone(), &|| false);
     let after = capture(&mut snapshot)?;
     let texture = |bank: &SourceBank| bank.art.as_ref().unwrap().textures[&6][0].clone();
     let a = texture(&before);
@@ -71,8 +73,7 @@ fn visual_authoring_named_blends_atlases_and_image_mods_preserve_prepared_choice
     assert_eq!(a.images[0].path, b.images[0].path);
     assert_ne!(b.images[0].source, b.images[1].source);
     observe!(a.images[1] => b.images[1], b.images[1].region => Some([2, 0, 2, 1]));
-    let files = crate::prepared::Files::from_snapshot(snapshot, || false, diagnostics.clone())?
-        .without_library();
+    let files = crate::prepared::Files::from_snapshot(snapshot)?.without_library();
     observe!(
         resonance_formats::texture::dimensions(&files.read(&b.images[0].path)?)? => [4, 2],
         b.palette_image(0, 1).is_err(),
@@ -107,18 +108,17 @@ fn installed_banks_and_scenes_roundtrip_current_metadata() -> Result<()> {
             .iter()
             .any(|bank| path.starts_with(&format!("{}/", bank.trim_end_matches(".jsonc"))))
     };
-    let mut paths = snapshot
+    let mut paths = library
         .files_under("battle")?
-        .iter()
         .filter(|path| path.ends_with("/scene.jsonc") && !owned(path))
-        .cloned()
+        .map(str::to_owned)
         .collect::<Vec<_>>();
     paths.extend(banks);
     for required in [document::COMMON, document::TECHNIQUES] {
-        ensure!(
-            paths.iter().any(|path| path == required),
-            "missing bank {required}"
-        );
+        paths
+            .iter()
+            .any(|path| path == required)
+            .require_with(|| format!("missing bank {required}"))?;
     }
     let mut banks = 0;
     let mut scenes = 0;
@@ -130,19 +130,17 @@ fn installed_banks_and_scenes_roundtrip_current_metadata() -> Result<()> {
                 snapshot.json(&path, crate::preparation::JSON_LIMIT)?;
             let stored = crate::check::wire(&definition)?;
             let roundtrip: document::Definition = serde_json::from_value(stored.clone())?;
-            requirements!("bank roundtrip changed: {path}" =>
-                definition.programs == roundtrip.programs, definition.actors == roundtrip.actors
-            );
+            (definition.programs == roundtrip.programs && definition.actors == roundtrip.actors)
+                .require_with(|| format!("bank roundtrip changed: {path}"))?;
             let republished = crate::check::wire(&roundtrip)?;
-            ensure!(stored == republished, "bank republication changed: {path}");
+            (stored == republished)
+                .require_with(|| format!("bank republication changed: {path}"))?;
             if path == document::COMMON {
-                ensure!(
-                    definition
-                        .template_names
-                        .iter()
-                        .any(|name| name == document::STUN_BIRD),
-                    "direct stun bird missing"
-                );
+                definition
+                    .template_names
+                    .iter()
+                    .any(|name| name == document::STUN_BIRD)
+                    .require("direct stun bird missing")?;
             }
             banks += 1;
             templates += definition.actors.len();
@@ -151,14 +149,12 @@ fn installed_banks_and_scenes_roundtrip_current_metadata() -> Result<()> {
             let scene: scenes::Definition = snapshot.json(&path, crate::preparation::JSON_LIMIT)?;
             let roundtrip: scenes::Definition =
                 serde_json::from_value(serde_json::to_value(&scene)?)?;
-            ensure!(
-                serde_json::to_value(scene)? == serde_json::to_value(roundtrip)?,
-                "scene roundtrip changed: {path}"
-            );
+            (serde_json::to_value(scene)? == serde_json::to_value(roundtrip)?)
+                .require_with(|| format!("scene roundtrip changed: {path}"))?;
             scenes += 1;
         }
     }
-    ensure!(scenes > 0, "library has no stored scenes");
+    (scenes > 0).require("library has no stored scenes")?;
     eprintln!(
         "{banks} banks, {templates} templates, {events} expanded events and {scenes} scenes roundtrip current metadata"
     );

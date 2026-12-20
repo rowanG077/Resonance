@@ -1,7 +1,6 @@
 //! Camera-facing sprite content.
+use crate::prelude::*;
 pub const FIELD_PALETTE_COLORS: usize = 110;
-use anyhow::{Result, ensure};
-use std::collections::BTreeMap;
 
 mod frame_cycle;
 /// Shared field artwork, addressed by scenario sprite IDs.
@@ -16,11 +15,10 @@ pub struct BlinkCycle {
 }
 impl BlinkCycle {
     pub fn validate(&self) -> Result<()> {
-        requirements!("invalid eye blink animation" =>
-            !self.frames.is_empty(), self.frames.len() <= 1024,
-            self.frames.iter().all(|frame| *frame < 16)
-        );
-        Ok(())
+        (!self.frames.is_empty()
+            && self.frames.len() <= 1024
+            && self.frames.iter().all(|frame| *frame < 16))
+        .require("invalid eye blink animation")
     }
 }
 
@@ -43,18 +41,19 @@ pub struct FlutterRecipe<Image = String> {
 impl<Image: AsRef<str>> FlutterRecipe<Image> {
     pub fn validate(&self) -> Result<()> {
         crate::validate_asset_path(self.texture.as_ref())?;
-        requirements!("invalid fluttering particle recipe" =>
-            self.uv
+        (self
+            .uv
+            .iter()
+            .all(|v| v.is_finite() && (0. ..=1.).contains(v))
+            && self.uv[0] < self.uv[2]
+            && self.uv[1] < self.uv[3]
+            && self.aspect_ratio.is_finite()
+            && self.aspect_ratio > 0.
+            && (1..=256).contains(&self.palette.len())
+            && [self.fall_speed, self.fall_variation, self.spin]
                 .iter()
-                .all(|v| v.is_finite() && (0. ..=1.).contains(v)),
-            self.uv[0] < self.uv[2], self.uv[1] < self.uv[3], self.aspect_ratio.is_finite(),
-            self.aspect_ratio > 0.,
-            (1..=256).contains(&self.palette.len()),
-            [self.fall_speed, self.fall_variation, self.spin]
-                .iter()
-                .all(|v| v.is_finite())
-        );
-        Ok(())
+                .all(|v| v.is_finite()))
+        .require("invalid fluttering particle recipe")
     }
 }
 #[symphonia_script::asset]
@@ -113,12 +112,10 @@ impl crate::resources::Resource for Particle {
 
     fn validate(&self) -> Result<()> {
         self.sprite.validate()?;
-        requirements!("invalid particle motion" =>
-            [self.gravity, self.spin, self.growth]
-                .into_iter()
-                .all(f32::is_finite)
-        );
-        Ok(())
+        [self.gravity, self.spin, self.growth]
+            .into_iter()
+            .all(f32::is_finite)
+            .require("invalid particle motion")
     }
 }
 impl Particle {
@@ -137,10 +134,10 @@ impl FieldEffects {
             if files.contains_key(&key.entry_path()) {
                 files.read(&recipe.sprite.texture)?;
                 let handle = Particle::handle(index)?;
-                ensure!(
-                    self.sprites.insert(handle, recipe.sprite.clone()).is_none(),
-                    "duplicate particle draw handle for {key}"
-                );
+                self.sprites
+                    .insert(handle, recipe.sprite.clone())
+                    .is_none()
+                    .require_with(|| format!("duplicate particle draw handle for {key}"))?;
             }
         }
         Ok(())
@@ -184,25 +181,24 @@ impl<Image: AsRef<str>> SpriteRecipe<Image> {
 
     pub fn validate(&self) -> Result<()> {
         crate::validate_asset_path(self.texture.as_ref())?;
-        requirements! {
-            "invalid sprite animation" =>
-                self.frames.len() <= 126,
-                self.frames.iter().all(|frame| {
-                    frame.ticks > 0
-                        && frame.uv[0] < frame.uv[2]
-                        && frame.uv[1] < frame.uv[3]
-                        && frame
-                            .uv
-                            .iter()
-                            .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
-                });
-            "invalid effect UVs" =>
-                self.uv
-                    .iter()
-                    .all(|v| v.is_finite() && (0. ..=1.).contains(v)),
-                self.uv[0] < self.uv[2], self.uv[1] < self.uv[3];
-        }
-        Ok(())
+        (self.frames.len() <= 126
+            && self.frames.iter().all(|frame| {
+                frame.ticks > 0
+                    && frame.uv[0] < frame.uv[2]
+                    && frame.uv[1] < frame.uv[3]
+                    && frame
+                        .uv
+                        .iter()
+                        .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            }))
+        .require("invalid sprite animation")?;
+        (self
+            .uv
+            .iter()
+            .all(|v| v.is_finite() && (0. ..=1.).contains(v))
+            && self.uv[0] < self.uv[2]
+            && self.uv[1] < self.uv[3])
+            .require("invalid effect UVs")
     }
 }
 #[symphonia_script::asset]
@@ -251,21 +247,23 @@ impl<Image: AsRef<str>> FieldEffects<Image> {
     }
 
     pub fn validate(&self) -> Result<()> {
-        requirements! {
-            "invalid field effects" =>
-                self.sprites.len() <= 256,
-                sprite::all().all(|id| self.sprites.contains_key(&id)),
-                self.palette.len() == FIELD_PALETTE_COLORS;
-            "invalid light destination" =>
-                self.rising_light_destination.iter().all(|v| v.is_finite());
-        }
+        (self.sprites.len() <= 256
+            && sprite::all().all(|id| self.sprites.contains_key(&id))
+            && self.palette.len() == FIELD_PALETTE_COLORS)
+            .require("invalid field effects")?;
+        self.rising_light_destination
+            .iter()
+            .all(|v| v.is_finite())
+            .require("invalid light destination")?;
         crate::validate_asset_path(self.emote_texture.as_ref())?;
         for frame in &self.emote_placements {
-            requirements!("invalid emote atlas placement" =>
-                frame.uv.iter().all(|v| (0.0..=1.0).contains(v)), frame.uv[0] < frame.uv[2],
-                frame.uv[1] < frame.uv[3], frame.rect.iter().all(|v| v.is_finite()),
-                frame.rect[0] < frame.rect[2], frame.rect[1] < frame.rect[3]
-            );
+            (frame.uv.iter().all(|v| (0.0..=1.0).contains(v))
+                && frame.uv[0] < frame.uv[2]
+                && frame.uv[1] < frame.uv[3]
+                && frame.rect.iter().all(|v| v.is_finite())
+                && frame.rect[0] < frame.rect[2]
+                && frame.rect[1] < frame.rect[3])
+                .require("invalid emote atlas placement")?;
         }
         crate::validate_asset_path(self.status_texture.as_ref())?;
         crate::validate_asset_path(self.flashback_mask.as_ref())?;
@@ -276,16 +274,14 @@ impl<Image: AsRef<str>> FieldEffects<Image> {
         {
             sprite.validate()?;
         }
-        requirements! {
-            "invalid refraction displacement" =>
-                self.refraction
-                    .displacement
-                    .iter()
-                    .all(|v| v.is_finite() && v.abs() <= 256.);
-            "invalid mouth animation" =>
-                !self.mouth_cycle.is_empty(), self.mouth_cycle.len() <= 1024,
-                self.mouth_cycle.iter().all(|f| *f < 8);
-        }
-        Ok(())
+        self.refraction
+            .displacement
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= 256.)
+            .require("invalid refraction displacement")?;
+        (!self.mouth_cycle.is_empty()
+            && self.mouth_cycle.len() <= 1024
+            && self.mouth_cycle.iter().all(|f| *f < 8))
+        .require("invalid mouth animation")
     }
 }

@@ -31,9 +31,8 @@ pub(super) fn bind(
     // Both prayers push the Holy Song status mask. A zero timer lets the
     // condition setter supply the duration before the duration extension.
     let song = |at| -> Result<_> {
-        requirements!("unknown angel support status" =>
-            call(image, at)? == 0x43d350, image.byte(at - 5)? == 8
-        );
+        (call(image, at)? == 0x43d350 && image.byte(at - 5)? == 8)
+            .require("unknown angel support status")?;
         let duration = match image.byte(at - 9)? {
             0 => image.word(0x43dc54)?.try_into()?,
             ticks => u16::from(ticks),
@@ -67,15 +66,13 @@ pub(super) fn bind(
         0x418700 => {
             // FLD1 starts the rise. The fall loads its negative from the constant table.
             let rise_speed = -image.load_float(0x418bdc)?;
-            requirements!("unknown Sacrifice lift" =>
-                image.matches(0x418a8c, &[0xd9, 0xe8])?, rise_speed == 1.
-            );
+            (image.matches(0x418a8c, &[0xd9, 0xe8])? && rise_speed == 1.)
+                .require("unknown Sacrifice lift")?;
             // Steam selects projectile and hit rows by byte displacement.
             let contact = |timer, row, hit: u8| -> Result<_> {
                 let offset = image.word(row)?;
-                requirements!("misaligned Sacrifice contact" =>
-                    offset.is_multiple_of(400), hit.is_multiple_of(28)
-                );
+                (offset.is_multiple_of(400) && hit.is_multiple_of(28))
+                    .require("misaligned Sacrifice contact")?;
                 Ok(PatternContact::new(
                     image.narrow(timer)?,
                     (offset / 400).try_into()?,
@@ -153,7 +150,7 @@ pub(super) fn bind(
 fn sacrifice_imports_lift_and_contact_rows() -> Result<()> {
     let source = crate::tests::english_source()?;
     let mut scene: Definition = serde_json::from_value(serde_json::json!({"duration": 0}))?;
-    super::spell_style(&source.executable, 270, &mut scene)?;
+    super::spell_style(source.image(), 270, &mut scene)?;
     let Some(SpellRecipe::FixedPattern(attack)) = scene.spell_recipe else {
         anyhow::bail!("missing Sacrifice recipe")
     };
@@ -165,18 +162,11 @@ fn sacrifice_imports_lift_and_contact_rows() -> Result<()> {
     else {
         anyhow::bail!("missing Sacrifice lift")
     };
-    assert_eq!(lift.lift_height(tick), 120.);
-    let ticks: Vec<_> = attack.effects.iter().map(|event| event.tick).collect();
-    assert_eq!(
-        ticks,
-        [None, None, Some(lift.rise_until), Some(lift.rise_until)]
-    );
-    assert_eq!(
-        attack.contacts,
-        [
-            PatternContact::new(152, 1, Some(0)),
-            PatternContact::new(198, 2, Some(1))
-        ]
+    let apex = Some(lift.rise_until);
+    observe!("Sacrifice";
+        lift.lift_height(tick) => 120.;
+        map_rows(&attack.effects, |event| event.tick) => [None, None, apex, apex];
+        attack.contacts => [PatternContact::new(152, 1, Some(0)), PatternContact::new(198, 2, Some(1))];
     );
     Ok(())
 }

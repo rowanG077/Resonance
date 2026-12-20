@@ -1,16 +1,6 @@
 use super::*;
 use resonance_battle::{Battle, Cue};
 
-fn encounter(
-    character: u8,
-    learned: &[u16],
-    overlimit: bool,
-) -> Result<(Battle, resonance_battle::ActorId, Files)> {
-    let fixture = ColdEncounter::load()?;
-    let (battle, owner) = prepare_martial(&fixture, character, learned, overlimit)?;
-    Ok((battle, owner, fixture.files))
-}
-
 fn prepare_martial(
     fixture: &ColdEncounter,
     character: u8,
@@ -21,15 +11,15 @@ fn prepare_martial(
     party.settings.battle_controls = [0; 4];
     party.settings.preferences.battle_rank = 2;
     for member in &mut party.members {
-        member.techniques.clear();
-        member.technique_uses.clear();
+        member.training.techniques.clear();
+        member.training.technique_uses.clear();
         member.disabled_techniques.clear();
-        member.arte_bindings.clear();
+        member.training.arte_bindings.clear();
     }
     let index = formation_index(&party, 0)?;
     let member = &mut party.members[index];
     let learned = native_artes(&fixture.files, learned)?;
-    member.techniques.extend(learned.iter().cloned());
+    member.training.techniques.extend(learned.iter().cloned());
     member.base_stats[0] = 4096;
     member.hp = 4096;
     member.overlimit = if overlimit { 100 } else { 0 };
@@ -66,8 +56,9 @@ fn play(
 ) -> Result<Outcome> {
     use resonance_battle::{Activity, ControlInput};
     let known = (!matches!(opening, Opening::Acquire)).then_some(catalogue);
-    let (mut battle, owner, files) = encounter(character, known.as_slice(), false)?;
-    let id = technique_id(&files, catalogue)?;
+    let fixture = ColdEncounter::load()?;
+    let (mut battle, owner) = prepare_martial(&fixture, character, known.as_slice(), false)?;
+    let id = technique_id(&fixture.files, catalogue)?;
     if matches!(opening, Opening::Jump) {
         let mut input = ControlInput::neutral(owner);
         input.stick = [0, 127];
@@ -144,20 +135,16 @@ resonance_content::scenarios! {
 #[test]
 #[ignore = "requires current native source-cooked Raine/resident effect owners"]
 fn inspect_magic_225_prepares_as_an_enemy_targeted_scan() -> Result<()> {
-    let (battle, owner, files) = encounter(4, &[225], false)?;
+    let fixture = ColdEncounter::load()?;
+    let (battle, owner) = prepare_martial(&fixture, 4, &[225], false)?;
     let technique = battle
-        .prepared_technique(owner, technique_id(&files, 225)?)
+        .prepared_technique(owner, technique_id(&fixture.files, 225)?)
         .context("Inspect Magic has no prepared casting action")?;
     let enemy = battle
-        .actors()
-        .iter()
-        .position(|actor| actor.side == resonance_battle::Side::Enemy)
+        .actor_ids()
+        .find(|id| battle.actors()[id].side == Side::Enemy)
         .context("missing scan target")?;
-    assert!(battle.technique_target_eligible(
-        owner,
-        technique.action,
-        resonance_battle::ActorId::from_index(enemy)?
-    ));
+    assert!(battle.technique_target_eligible(owner, technique.action, enemy));
     assert!(!battle.technique_target_eligible(owner, technique.action, owner));
     Ok(())
 }

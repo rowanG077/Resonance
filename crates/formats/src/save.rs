@@ -2,12 +2,12 @@
 mod slots;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-pub use slots::{SlotId, Store, WriteTask, default_directory, read_bounded};
+pub use slots::{SlotId, Store, WriteTask, default_directory, read_bounded, replace_file};
 
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 
 /// Version of the serialized save state, independent of asset contents.
-pub const VERSION: u32 = 32;
+pub const VERSION: u32 = 33;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -1,10 +1,9 @@
 //! Field scenes with production event and audio stepping, without devices.
 use crate::new_game;
+use crate::test_support::prelude::*;
 use anyhow::{Context as ContextExt, Result};
-use resonance_content::library::Library;
 use resonance_events::input::{Button, Buttons};
 use resonance_game::field::{FieldEntry, FieldInput, FieldSession};
-use std::sync::Arc;
 
 /// Bind the same installed scenery and GLB as the field renderer, without
 /// constructing a script session or preparing unrelated party resources.
@@ -18,8 +17,7 @@ pub(crate) fn scenery(
     let installed = crate::test_support::Install::new()?;
     let key = installed.base.native_key(map)?;
     let mut snapshot = installed.base.snapshot();
-    let (_, field) =
-        resonance_content::field::document::capture_scene(&mut snapshot, &key, || false)?;
+    let (_, field) = resonance_content::field::document::capture_scene(&mut snapshot, &key)?;
     let part = field
         .parts
         .into_iter()
@@ -34,28 +32,26 @@ pub(crate) fn scenery(
 
 pub(crate) fn model_entry(package: &new_game::FieldPackage) -> Result<FieldEntry> {
     Ok(FieldEntry {
-        persistent: new_game::initial_progress(&package.menu.session, None)?,
+        persistent: new_game::initial_progress(&package.menu().session, None)?,
         ..Default::default()
     })
 }
 
-pub(crate) fn model_content(
-    package: &new_game::FieldPackage,
-) -> Arc<resonance_game::menu::Resources> {
-    let menu = &package.menu;
-    resonance_game::menu::Resources::prepared(menu.files.clone(), menu.session.clone(), None)
+pub(crate) fn model_content(package: &new_game::FieldPackage) -> resonance_game::menu::Resources {
+    let menu = package.menu();
+    resonance_game::menu::Resources::probe(menu.files.clone(), menu.session.clone()).unwrap()
 }
 
 pub(crate) fn unscripted(
     package: &new_game::FieldPackage,
     entry: FieldEntry,
 ) -> Result<FieldSession> {
-    FieldSession::enter(
-        crate::test_support::EMPTY_SCRIPT,
-        &package.assets,
+    resonance_game::field::Prepared::new(
+        package.assets.clone(),
         model_content(package),
-        entry,
-    )
+        resonance_game::field::PreparedProgram::decode(crate::test_support::EMPTY_SCRIPT)?,
+    )?
+    .enter(entry)
 }
 
 /// Assemble the production pose systems' resident data without a renderer.
@@ -66,17 +62,15 @@ pub(crate) fn pose_app(
     use crate::{materials::TitleSurface, test_support::TestApp};
     use bevy::prelude::*;
     let mut app = crate::test_support::image_app(root);
-    let mut meshes = Assets::<Mesh>::default();
+    let meshes = Assets::<Mesh>::default();
     let mut surfaces = Assets::<TitleSurface>::default();
     let effects = crate::field_effects::Artwork::load(
         package,
-        app.read_resource::<AssetServer>(),
-        &mut meshes,
+        &crate::model_asset::Loader::new(app.read_resource::<AssetServer>(), Default::default()),
         &mut surfaces,
         None,
     )?;
-    app.init_resource::<crate::sparse_animation::affine::Locals>()
-        .init_resource::<crate::field_audit::Applied>()
+    app.init_resource::<crate::field_audit::Applied>()
         .insert_resource(effects)
         .insert_resource(meshes)
         .insert_resource(surfaces);
@@ -116,10 +110,10 @@ impl new_game::FieldPackage {
         story: i32,
         configure: impl FnOnce(&mut FieldEntry, &Library) -> Result<()>,
     ) -> Result<Scene> {
-        let data = &self.menu.session;
+        let data = &self.menu().session;
         let mut entry = FieldEntry {
             persistent: new_game::story_progress(data, story)?,
-            available_fields: self.menu.files.catalogue()?.clone(),
+            available_fields: self.menu().files.catalogue()?.clone(),
             ..Default::default()
         };
         configure(&mut entry, &data.namespace)?;
@@ -169,7 +163,7 @@ impl Scene {
         if let Some(request) = self.field.pending_skit() {
             let selected = new_game::PreparedSkit::capture(
                 self.files.clone(),
-                self.field.events.resources().clone(),
+                self.field.events.resources(),
                 request.key.clone(),
                 self.audio.assets(),
                 self.field.events.skit_assets()?,
@@ -256,11 +250,11 @@ impl Scene {
     }
     pub(crate) fn replay_to_control(&mut self) -> Result<usize> {
         self.replay(|scene| {
-            anyhow::ensure!(
-                scene.events.exploration_error.is_none(),
-                "{:?}",
-                scene.events.exploration_error
-            );
+            scene
+                .events
+                .exploration_error
+                .is_none()
+                .require_with(|| format!("{:?}", scene.events.exploration_error))?;
             if scene.events.world.field_transition.is_some() {
                 scene.follow_transition()?;
                 return Ok(false);
@@ -269,20 +263,10 @@ impl Scene {
         })
     }
     pub(crate) fn follow_transition(&mut self) -> Result<()> {
-        let request = self
-            .events
-            .world
-            .field_transition
-            .as_ref()
-            .context("field transition")?;
-        let package = crate::test_support::capture_field(
-            self.namespace()?,
-            &request.map,
-            &mut Default::default(),
-        )?;
-        let mut field = package.transition(&self.field)?;
+        let (package, mut field) =
+            new_game::FieldArrival::follow(&self.field, &mut Default::default())?;
         self.audio.enter(package.audio.clone(), &mut field)?;
-        self.files = package.menu.files.clone();
+        self.files = package.menu().files.clone();
         self.field.events.cancel();
         self.field = field;
         Ok(())
@@ -295,15 +279,13 @@ impl Scene {
         Ok(done)
     }
     pub(crate) fn enter(package: &new_game::FieldPackage, entry: FieldEntry) -> Result<Self> {
-        let kind = entry.kind;
-        let mut field = package.enter(entry)?;
-        package.queue_entry(&mut field, kind);
+        let mut field = package.visit(entry)?;
         let audio =
             crate::field_audio::validation::Playback::new(package.audio.clone(), &mut field);
         Ok(Self {
             field,
             audio,
-            files: package.menu.files.clone(),
+            files: package.menu().files.clone(),
         })
     }
 }

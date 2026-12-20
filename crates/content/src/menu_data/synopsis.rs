@@ -1,5 +1,5 @@
 use super::*;
-use crate::{library::Mappings, overworld::World};
+use crate::{Required, library::Mappings, overworld::World};
 
 pub const SYNOPSIS_COUNT: usize = 200;
 pub const SYNOPSIS_LIST_ROWS: usize = 12;
@@ -52,11 +52,9 @@ impl TryFrom<MenuText> for SynopsisLine {
         let [line] = text.lines.as_slice() else {
             anyhow::bail!("a synopsis line cannot contain a line break");
         };
-        anyhow::ensure!(
-            line.iter()
-                .all(|span| matches!(span, MenuSpan::Text { .. })),
-            "synopsis lines do not display button glyphs"
-        );
+        line.iter()
+            .all(|span| matches!(span, MenuSpan::Text { .. }))
+            .require("synopsis lines do not display button glyphs")?;
         Ok(Self(text))
     }
 }
@@ -75,26 +73,25 @@ impl SynopsisData {
     }
 
     pub fn validate(&self) -> Result<()> {
-        requirements!("synopsis needs all 200 saved event IDs" =>
-            self.mappings.iter().count() == SYNOPSIS_COUNT
-        );
+        (self.mappings.iter().count() == SYNOPSIS_COUNT)
+            .require("synopsis needs all 200 saved event IDs")?;
         for id in 0..SYNOPSIS_COUNT {
             self.record(id as u8)?;
         }
-        requirements!("synopsis needs exactly the twelve calendar months" =>
-            self.months.len() == SYNOPSIS_MONTHS.len(),
-            SYNOPSIS_MONTHS
+        (self.months.len() == SYNOPSIS_MONTHS.len()
+            && SYNOPSIS_MONTHS
                 .iter()
-                .all(|&month| self.months.contains_key(month))
-        );
+                .all(|&month| self.months.contains_key(month)))
+        .require("synopsis needs exactly the twelve calendar months")?;
         for entry in self.entries.values() {
-            requirements!("invalid synopsis entry" =>
-                entry.updates.keys().all(|state| (2..=3).contains(state)),
-                std::iter::once(&entry.text)
+            (entry.updates.keys().all(|state| (2..=3).contains(state))
+                && std::iter::once(&entry.text)
                     .chain(entry.updates.values())
-                    .all(|lines| lines.len() <= 512
-                        && lines.iter().all(|line| line.text().validate().is_ok()))
-            );
+                    .all(|lines| {
+                        lines.len() <= 512
+                            && lines.iter().all(|line| line.text().validate().is_ok())
+                    }))
+            .require("invalid synopsis entry")?;
         }
         Ok(())
     }

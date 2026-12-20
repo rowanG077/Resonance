@@ -3,17 +3,13 @@ use super::weapon::Tracks;
 use super::{
     DefeatAppearance, Model, ModelDefinition, MotionBinding, WeaponDefinition, weapon::Weapon,
 };
-use crate::{Activity, Actor, ActorAvailability, ActorId, BattleFrame};
+use crate::prelude::*;
+use crate::{ActorAvailability, BattleFrame};
 use crate::{BattleClock, UnisonPhase, WeaponSlot};
-use resonance_content::requirements;
+use resonance_content::items::Key as ItemKey;
 
-use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec3};
 use resonance_content::diagnostics::Diagnostics;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
 
 const DEFEAT_INITIAL_ALPHA: u8 = 248;
 const DEFEAT_ALPHA_STEP: u8 = 12;
@@ -68,7 +64,7 @@ pub enum CommonPose {
 // together so adding a command cannot omit either dispatch rule.
 macro_rules! model_requests {
     (
-        apply($model:ident, $owner:ident, $outgoing:ident, $equipment:ident);
+        apply($model:ident, $owner:ident, $outgoing:ident);
         $(
             $(#[doc = $doc:literal])* $(#[cfg($cfg:meta)])?
             $phase:ident $variant:ident { $($field:ident: $ty:ty),* $(,)? } => $apply:expr,
@@ -92,7 +88,6 @@ macro_rules! model_requests {
                 $model: &mut Model,
                 $owner: &Actor,
                 $outgoing: &mut bool,
-                $equipment: &Equipment,
             ) -> Result<()> {
                 match self {
                     $($(#[cfg($cfg)])? Self::$variant { $($field,)* .. } => $apply,)*
@@ -106,7 +101,7 @@ macro_rules! model_requests {
 }
 
 model_requests! {
-    apply(model, owner, outgoing, equipment);
+    apply(model, owner, outgoing);
 
     pose Play { motion: MotionBinding, pose: Pose } =>
         model.start_pose(motion, pose, false, Some(outgoing))?,
@@ -154,8 +149,7 @@ model_requests! {
             weapon.visible = visible;
         }
     },
-    draw Equip { items: [Option<u16>; 2] } =>
-        model.equip(&equipped(equipment, model.shown.actor, items))?,
+    draw Equip { items: [Option<ItemKey>; 2] } => model.equip(items)?,
 }
 
 /// Geometry samples once before separation; presentation finishes at final placement.
@@ -164,11 +158,14 @@ pub(crate) enum UpdatePhase {
     Complete(Option<ActorId>),
     PoseOnly,
     FinishPose,
-    ActionPose,
-    ActionFinish,
 }
 
 impl crate::Battle {
+    pub(crate) fn request_common(&mut self, actor: ActorId, pose: CommonPose) {
+        self.model_requests
+            .push(ModelRequest::Common { actor, pose });
+    }
+
     pub(crate) fn request_pose(
         &mut self,
         actor: ActorId,
@@ -185,35 +182,15 @@ impl crate::Battle {
     }
 }
 
-type Equipment = BTreeMap<(ActorId, u16), Vec<Arc<WeaponDefinition>>>;
-
-fn equipped(
-    equipment: &Equipment,
-    actor: ActorId,
-    items: [Option<u16>; 2],
-) -> Vec<Arc<WeaponDefinition>> {
-    items
-        .into_iter()
-        .flatten()
-        .filter_map(|item| equipment.get(&(actor, item)))
-        .flatten()
-        .cloned()
-        .collect()
-}
-
 state_record! {
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     pub struct Models {
         pub fn new(
             actors: &[Actor],
             definitions: Vec<Option<Arc<ModelDefinition>>>,
-            equipment: Equipment,
             diagnostics: Diagnostics,
         ) -> Result<Self> {
-            ensure!(
-                actors.len() == definitions.len(),
-                "battle model/actor count differs"
-            );
+            (actors.len() == definitions.len()).require("battle model/actor count differs")?;
             let mut models = Vec::with_capacity(actors.len());
             for (index, definition) in definitions.into_iter().enumerate() {
                 let model = if let Some(data) = definition {
@@ -227,7 +204,6 @@ state_record! {
         }
 
         pub(super) models: Vec<Option<Model>> = models,
-        equipment: Equipment = equipment,
         diagnostics: Diagnostics = diagnostics,
         advanced_update: Option<u64>,
         pub(super) draw_update: Option<u64>,
@@ -235,11 +211,23 @@ state_record! {
     }
 }
 
+/// A scene retains its original equipment across several ingredient actions.
+/// An ordinary attack gives up its override as soon as it enters recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WeaponOwner {
+    Action(crate::ActionId),
+    Unison,
+    UnisonAction(crate::ActionId),
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct SavedWeapons {
-    action: Option<crate::ActionId>,
+    owner: WeaponOwner,
     ordinary: Vec<Weapon>,
-    overridden: BTreeSet<Option<WeaponSlot>>,
+    /// Temporary geometry keeps its live pose. A visibility command alone
+    /// follows the slot even when the ordinary equipment changes.
+    temporary: BTreeSet<Option<WeaponSlot>>,
+    visibility: BTreeMap<Option<WeaponSlot>, bool>,
 }
 
 impl Models {
@@ -298,10 +286,30 @@ impl Models {
     pub(crate) fn begin_unison_weapons(&mut self) {
         for model in self.models.iter_mut().flatten() {
             // A companion's previous action may still have a temporary weapon equipped.
-            if model.save_weapons(None).action.take().is_some() {
+            let saved = model.save_weapons(WeaponOwner::Unison);
+            if matches!(saved.owner, WeaponOwner::Action(_)) {
                 model.restore_saved_weapons(true);
             }
         }
+    }
+
+    /// Apply changes in the same order as rig replacements and restores. Enqueuing
+    /// a draw here could hide the successor's weapon after an interruption.
+    pub(crate) fn set_weapon_visibility(
+        &mut self,
+        actor: ActorId,
+        slot: Option<WeaponSlot>,
+        visible: bool,
+    ) -> Result<()> {
+        if let Some(model) = self.get_mut(actor) {
+            model.weapon_visible(slot, visible)?;
+            if let Some(saved) = &mut model.saved_weapons
+                && saved.owner != WeaponOwner::Unison
+            {
+                saved.visibility.insert(slot, visible);
+            }
+        }
+        Ok(())
     }
 
     /// A temporary scene weapon is restored when its owning action stops attacking.
@@ -314,23 +322,30 @@ impl Models {
         let model = self
             .get_mut(actor)
             .context("temporary weapon owner has no model")?;
-        requirements!("temporary weapon already has another owner" =>
-            model
-                .save_weapons(Some(action))
-                .action
-                .is_none_or(|owner| owner == action)
-        );
-        self.override_weapons(actor, definitions)
+        let saved = model.save_weapons(WeaponOwner::Action(action));
+        match saved.owner {
+            WeaponOwner::Unison => saved.owner = WeaponOwner::UnisonAction(action),
+            WeaponOwner::Action(id) | WeaponOwner::UnisonAction(id) => {
+                (id == action).require("temporary weapon already has another owner")?;
+            }
+        }
+        if !definitions.is_empty() {
+            model.replace_weapons(definitions, false)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn restore_action_weapons(&mut self, actor: ActorId, action: crate::ActionId) {
         let Some(model) = self.get_mut(actor) else {
             return;
         };
-        match model.saved_weapons.as_ref().map(|saved| saved.action) {
-            // The scene owns this snapshot across ingredients and combined roles.
-            Some(None) => model.restore_saved_weapons(true),
-            Some(Some(owner)) if action == owner => model.restore_saved_weapons(false),
+        match model.saved_weapons.as_ref().map(|saved| saved.owner) {
+            Some(WeaponOwner::UnisonAction(owner)) if action == owner => {
+                model.restore_saved_weapons(true)
+            }
+            Some(WeaponOwner::Action(owner)) if action == owner => {
+                model.restore_saved_weapons(false)
+            }
             _ => {}
         }
     }
@@ -345,25 +360,12 @@ impl Models {
             .replace_weapons(definitions, true)
     }
 
-    pub(crate) fn override_weapons(
-        &mut self,
-        actor: ActorId,
-        definitions: &[Arc<WeaponDefinition>],
-    ) -> Result<()> {
-        if definitions.is_empty() {
-            return Ok(());
-        }
-        self.get_mut(actor)
-            .context("temporary weapon owner has no model")?
-            .replace_weapons(definitions, false)
-    }
-
     pub(crate) fn end_unison_weapons(&mut self) {
         for model in self.models.iter_mut().flatten() {
             if model
                 .saved_weapons
                 .as_ref()
-                .is_some_and(|saved| saved.action.is_none())
+                .is_some_and(|saved| !matches!(saved.owner, WeaponOwner::Action(_)))
             {
                 model.restore_saved_weapons(false);
             }
@@ -391,6 +393,9 @@ impl Models {
         hosted: &[crate::HostedParticipant],
         live: Option<(&[Actor], &[crate::ActorRuntime])>,
     ) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
         // Contact visits read the simulation directly. Drawing may replay an
         // earlier publication, so it always uses the supplied observations.
         let participant = |index: usize| {
@@ -405,9 +410,15 @@ impl Models {
             }
         };
         use UpdatePhase::*;
-        let pose_only = matches!(phase, PoseOnly | ActionPose);
-        let action_phase = matches!(phase, ActionPose | ActionFinish);
-        let finish_pose = matches!(phase, FinishPose | ActionFinish);
+        let pose_only = phase == PoseOnly;
+        let publishing = matches!(phase, Complete(_));
+        let fresh = self.advanced_update != Some(frame.update);
+        // Haste runs additional contact passes after this update's first
+        // placement. They move eligible poses without ticking effects again.
+        let extra = !fresh && !publishing;
+        if !pose_only {
+            self.advanced_update = Some(frame.update);
+        }
         let unison = frame.unison.as_ref();
         let summon = frame.summon.as_ref().and_then(|scene| scene.owner);
         let cinematic = summon.is_some();
@@ -422,26 +433,6 @@ impl Models {
         let held_target = unison
             .filter(|scene| !scene.selected_actions.is_empty())
             .and_then(|scene| scene.target);
-        if !pose_only {
-            for model in self.models.iter_mut().flatten() {
-                let Some(action) = model.saved_weapons.as_ref().and_then(|saved| saved.action)
-                else {
-                    continue;
-                };
-                let actor = model.shown.actor;
-                let active = actions
-                    .iter()
-                    .any(|&(id, owner, _)| id == action && owner == actor)
-                    && matches!(participant(actor.index()), Some((_, Activity::Action)));
-                if !active {
-                    model.restore_saved_weapons(false);
-                }
-            }
-        }
-        let fresh = self.advanced_update != Some(frame.update);
-        if matches!(phase, Complete(_) | FinishPose) {
-            self.advanced_update = Some(frame.update);
-        }
         let mut requests = std::mem::take(&mut frame.model_requests);
         frame.models.clear();
         frame.weapons.clear();
@@ -461,9 +452,8 @@ impl Models {
                 let host = self
                     .get(child.host)
                     .context("hosted participant is missing its host model")?;
-                requirements!("hosted participant has another host body" =>
-                    host.definition.resource == child.anchor.resource
-                );
+                (host.definition.resource == child.anchor.resource)
+                    .require("hosted participant has another host body")?;
                 let bone = host
                     .shown
                     .bones
@@ -486,7 +476,6 @@ impl Models {
                 continue;
             };
             let ticking = fresh
-                && !action_phase
                 && (clock == BattleClock::Running
                     || clock == BattleClock::SummonTransition
                     || clock == BattleClock::Rescue(id)
@@ -498,22 +487,21 @@ impl Models {
             if ticking && !pose_only {
                 model.hit_stopped = !cinematic && paused && actor.time_stop == 0;
             }
-            let advance = (ticking || action_phase)
-                && (!action_phase || model.pose_eligible)
+            let advance = (ticking || extra && model.pose_eligible)
                 && (cinematic || !paused && !resuming)
                 && actor.availability != ActorAvailability::Petrified;
-            if phase == PoseOnly {
+            if fresh && pose_only {
                 model.pose_eligible = advance;
             }
-            let advance_pose = advance && !finish_pose;
+            let advance_pose = advance && phase != FinishPose;
             let mut advance_outgoing = advance_pose;
-            if fresh && !action_phase && !finish_pose {
+            if fresh && phase != FinishPose {
                 model.shown.particle_world = model.shown.world;
                 model.outgoing_pose_finished = false;
             }
             model.world_override = world;
             for request in actor_requests {
-                let result = request.apply(model, actor, &mut advance_outgoing, &self.equipment);
+                let result = request.apply(model, actor, &mut advance_outgoing);
                 self.diagnostics.attempt("battle model request", result)?;
             }
             #[cfg(feature = "test-support")]
@@ -592,7 +580,7 @@ impl Models {
                 }
                 // The caster's pose moves during the spell transition. Its hair
                 // and cloth must follow it while other actors remain frozen.
-                let effects = advance && !action_phase;
+                let effects = advance && fresh;
                 let clocks = super::DrawClocks {
                     pose: advance_pose,
                     effects,
@@ -613,7 +601,7 @@ impl Models {
                 continue;
             }
             // Contact passes consume the model's sampled geometry directly.
-            if !matches!(phase, Complete(_)) {
+            if !publishing {
                 continue;
             }
             let visible = actor.availability != ActorAvailability::Absent
@@ -654,14 +642,6 @@ impl Models {
         }
         frame.model_requests = requests;
         Ok(())
-    }
-
-    pub fn equipment_for_items(
-        &self,
-        actor: ActorId,
-        items: [Option<u16>; 2],
-    ) -> Vec<Arc<WeaponDefinition>> {
-        equipped(&self.equipment, actor, items)
     }
 }
 
@@ -739,9 +719,8 @@ impl Model {
         secondary: Option<(u16, Pose)>,
         defeated_hidden: bool,
     ) -> Result<()> {
-        requirements!("hidden defeated fixture requires a dead actor" =>
-            !defeated_hidden || (owner.availability == ActorAvailability::Dead && owner.hp == 0)
-        );
+        (!defeated_hidden || (owner.availability == ActorAvailability::Dead && owner.hp == 0))
+            .require("hidden defeated fixture requires a dead actor")?;
         self.fixture_defeated_hidden = defeated_hidden;
         self.shown.visible = !defeated_hidden;
         self.set_loop_start(loop_start)?;
@@ -768,7 +747,12 @@ impl Model {
         Ok(())
     }
 
-    fn equip(&mut self, definitions: &[Arc<WeaponDefinition>]) -> Result<()> {
+    fn equip(&mut self, items: [Option<ItemKey>; 2]) -> Result<()> {
+        let definitions = items
+            .iter()
+            .flatten()
+            .filter_map(|key| self.definition.equipment.get(key))
+            .flatten();
         let previous = self
             .saved_weapons
             .as_ref()
@@ -781,8 +765,14 @@ impl Model {
         };
         if let Some(saved) = &mut self.saved_weapons {
             saved.ordinary = weapons.clone();
-            let temporary = |weapon: &Weapon| saved.overridden.contains(&weapon.slot());
+            let temporary = |weapon: &Weapon| saved.temporary.contains(&weapon.slot());
             weapons.retain(|weapon| !temporary(weapon));
+            for weapon in &mut weapons {
+                if let Some(&visible) = saved.visibility.get(&weapon.slot()) {
+                    weapon.visible = visible;
+                    weapon.publish_visibility(self.shown.visible && visible && weapon.enabled);
+                }
+            }
             weapons.extend(
                 self.weapons
                     .iter()
@@ -795,11 +785,12 @@ impl Model {
         result
     }
 
-    fn save_weapons(&mut self, action: Option<crate::ActionId>) -> &mut SavedWeapons {
+    fn save_weapons(&mut self, owner: WeaponOwner) -> &mut SavedWeapons {
         self.saved_weapons.get_or_insert_with(|| SavedWeapons {
-            action,
+            owner,
             ordinary: self.weapons.clone(),
-            overridden: BTreeSet::new(),
+            temporary: BTreeSet::new(),
+            visibility: BTreeMap::new(),
         })
     }
 
@@ -809,7 +800,9 @@ impl Model {
         };
         let ordinary = if keep_snapshot {
             let weapons = saved.ordinary.clone();
-            saved.overridden.clear();
+            saved.owner = WeaponOwner::Unison;
+            saved.temporary.clear();
+            saved.visibility.clear();
             self.saved_weapons = Some(saved);
             weapons
         } else {
@@ -823,9 +816,8 @@ impl Model {
         definitions: &[Arc<WeaponDefinition>],
         primary: bool,
     ) -> Result<()> {
-        requirements!("temporary weapons have not been saved" =>
-            primary || self.saved_weapons.is_some()
-        );
+        (primary || self.saved_weapons.is_some())
+            .require("temporary weapons have not been saved")?;
         let mut replacements = self.prepare_weapons(definitions)?;
         if primary {
             self.update_primary_weapons(|weapon| weapon.enabled = false);
@@ -845,7 +837,7 @@ impl Model {
             self.saved_weapons
                 .as_mut()
                 .unwrap()
-                .overridden
+                .temporary
                 .extend(definitions.iter().map(|weapon| weapon.slot));
         }
         Ok(())
@@ -895,7 +887,7 @@ impl Model {
         }
         let mut settings = Pose::new(0., rate, repeat, blend);
         if pose == Chant {
-            requirements!("invalid battle animation loop start" => m.chant_loop_start >= 0.);
+            (m.chant_loop_start >= 0.).require("invalid battle animation loop start")?;
             settings.loop_start = m.chant_loop_start;
         }
         self.start_pose(

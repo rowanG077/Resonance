@@ -1,15 +1,15 @@
 //! Particle motion and lifetime.
 #[cfg(feature = "test-support")]
 pub mod observed;
+use crate::prelude::*;
 use crate::{
-    ActorId, BattleFrame, EffectFollow, EffectModelParent, EffectRequest, Effects, geometry::rotate,
+    BattleFrame, EffectFollow, EffectModelParent, EffectRequest, Effects, geometry::rotate,
 };
 use ParticleGeometry::*;
-use anyhow::{Context, Result, ensure};
 use resonance_content::animation::Matrix;
-use resonance_content::battle_effect::{UvAnimation, UvChange};
-use resonance_content::requirements;
-use std::sync::Arc;
+use resonance_content::battle_effect::{
+    SourceBank, UvAnimation, UvChange, declaration::Declaration,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ParticleId(pub(crate) i32);
@@ -29,29 +29,65 @@ impl ParticleOriginAttachment {
     }
 }
 
+/// Keep the exact admitted template alive when a particle outlasts its emitter.
 #[derive(Debug, Clone)]
 pub struct ParticleDefinition {
     pub member: u16,
     pub model: Option<resonance_content::battle_effect::ModelBinding>,
-    pub data: ParticleTemplate,
+    source: Arc<SourceBank>,
+    slot: u8,
 }
+
 impl ParticleDefinition {
+    pub fn template(&self) -> &ParticleTemplate {
+        self.source.actors[usize::from(self.slot)]
+            .template()
+            .expect("admitted particle")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn template_mut(&mut self) -> &mut ParticleTemplate {
+        Arc::make_mut(&mut self.source).actors[usize::from(self.slot)]
+            .template_mut()
+            .unwrap()
+    }
+
+    pub(crate) fn bind(source: &Arc<SourceBank>, slot: u8) -> Self {
+        let model = match source.actors[usize::from(slot)] {
+            Declaration::ModelParticle { binding, .. } => Some(binding),
+            _ => None,
+        };
+        Self {
+            member: slot.into(),
+            model,
+            source: source.clone(),
+            slot,
+        }
+    }
+
+    pub fn named_sprite(source: &Arc<SourceBank>, name: &str) -> Result<Self> {
+        let (slot, _) = source.named_particle(name)?;
+        Ok(Self {
+            model: None,
+            ..Self::bind(source, slot)
+        })
+    }
+
     pub(crate) fn integrates_jerk(&self) -> bool {
-        !self.data.origin_motion && !matches!(self.data.state.geometry, BillboardTrail { .. })
+        let data = self.template();
+        !data.origin_motion && !matches!(data.state.geometry, BillboardTrail { .. })
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
-        self.data.validate()?;
-        requirements! {
-            "periodic effect requires a model particle" =>
-                self.data.periodic_effect.is_none() || self.model.is_some();
-            "particle model placement requires a model binding" =>
-                (self.model.is_some() || self.data.model_elevation.is_none()),
-                (!self.data.follow_orientation
-                    || self.model.is_some()
-                    || matches!(self.data.state.geometry, Quad { .. }));
-        }
-        Ok(())
+        let data = self.template();
+        data.validate()?;
+        (data.periodic_effect.is_none() || self.model.is_some())
+            .require("periodic effect requires a model particle")?;
+        ((self.model.is_some() || data.model_elevation.is_none())
+            && (!data.follow_orientation
+                || self.model.is_some()
+                || matches!(data.state.geometry, Quad { .. })))
+        .require("particle model placement requires a model binding")
     }
 }
 
@@ -112,12 +148,12 @@ state_record! {
     pub(crate) struct Particle {
         fn new(
             id: ParticleId,
-            definition: Arc<ParticleDefinition>,
+            definition: ParticleDefinition,
             request: &EffectRequest,
             state: ParticleState,
             model: Option<crate::PreparedEffectModel>,
         ) -> Self {
-            let data = &definition.data;
+            let data = definition.template();
         }
 
         pub frame: ParticleFrame = ParticleFrame {
@@ -154,7 +190,7 @@ state_record! {
         uv_frame: usize,
         uv_elapsed: u32,
         floor_effect_emitted: bool,
-        pub definition: Arc<ParticleDefinition> = definition,
+        pub definition: ParticleDefinition = definition,
     }
 }
 
@@ -182,17 +218,16 @@ impl Particle {
         parent: ParticleId,
         joint: u8,
     ) -> Result<()> {
-        ensure!(
-            parent < self.frame.id,
-            "model attachment requires an earlier birth"
-        );
+        (parent < self.frame.id).require("model attachment requires an earlier birth")?;
         effects
             .particles
             .get(&parent)
             .and_then(|particle| particle.model.as_ref())
             .context("model attachment parent is unavailable")?
             .attachment_bone(joint)?;
-        ensure!(self.model.is_some(), "model attachment requires a model");
+        self.model
+            .is_some()
+            .require("model attachment requires a model")?;
         self.model_parent = Some((parent, joint));
         Ok(())
     }
@@ -205,7 +240,7 @@ impl Particle {
         let fresh = self.age == 0;
         if fresh {
             let state = &mut self.frame.state;
-            if self.definition.data.owner_bone.is_none() {
+            if self.definition.template().owner_bone.is_none() {
                 for vector in [
                     &mut state.offset,
                     &mut state.velocity,
@@ -220,12 +255,12 @@ impl Particle {
                 // Include the final birth offset before the first velocity step.
                 add(launch, state.offset);
             }
-            if !self.definition.data.gradient {
+            if !self.definition.template().gradient {
                 state.colors[1] = state.colors[0];
             }
         }
         self.advance_uv(fresh)?;
-        let data = &self.definition.data;
+        let data = self.definition.template();
         let state = &mut self.frame.state;
         let position = if data.origin_motion {
             &mut self.frame.origin
@@ -358,9 +393,8 @@ impl Particle {
             }
         }
         self.age = self.age.saturating_add(1);
-        requirements!("particle motion overflow" =>
-            state.finite(), crate::action::finite(self.frame.origin)
-        );
+        (state.finite() && crate::action::finite(self.frame.origin))
+            .require("particle motion overflow")?;
         if let Some(model) = &mut self.model {
             let binding = self.definition.model;
             let detached_animation = !data.follow_origin
@@ -394,8 +428,8 @@ impl Particle {
             self.frame.model = Some(model.sample(
                 &self.frame,
                 &mut self.model_secondary,
-                self.definition.data.model_elevation,
-                self.definition.data.model_ground_relative,
+                self.definition.template().model_elevation,
+                self.definition.template().model_ground_relative,
                 parent,
                 advance,
             )?);
@@ -406,7 +440,7 @@ impl Particle {
 
 impl Particle {
     fn advance_uv(&mut self, fresh: bool) -> Result<()> {
-        let Some(animation) = &self.definition.data.uv_animation else {
+        let Some(animation) = &self.definition.template().uv_animation else {
             return Ok(());
         };
         let state = &mut self.frame.state;
@@ -450,7 +484,7 @@ impl Particle {
                         continue;
                     }
                     let extent = i64::from(state.uv[axis + 2]);
-                    ensure!(extent > 0, "nonpositive particle UV scroll extent");
+                    (extent > 0).require("nonpositive particle UV scroll extent")?;
                     state.uv[axis] = (i64::from(origin[axis])
                         + scroll.travel[axis].rem_euclid(extent))
                     .try_into()
@@ -527,8 +561,7 @@ pub(crate) fn apply_scale(state: &mut ParticleState, scale: f32) -> Result<()> {
             multiply(&mut state.orbit);
         }
     }
-    ensure!(state.finite(), "particle scale overflow");
-    Ok(())
+    state.finite().require("particle scale overflow")
 }
 
 impl Effects {
@@ -536,7 +569,7 @@ impl Effects {
     /// but a model selection still requires the source animation binding.
     pub(crate) fn prepare_particle(
         &mut self,
-        definition: Arc<ParticleDefinition>,
+        definition: ParticleDefinition,
         request: &EffectRequest,
         require_model: bool,
     ) -> Result<Option<Particle>> {
@@ -554,7 +587,7 @@ impl Effects {
             .next_particle
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("battle particle handle exhausted"))?;
-        let data = &definition.data;
+        let data = definition.template();
         let mut state = data.state.clone();
         if let MotionTrail { points, .. } = &mut state.geometry {
             // The first follow sample can already be a step past the launch point.
@@ -582,10 +615,10 @@ impl Effects {
             .owner_bone
             .filter(|_| particle.model.is_some())
         {
-            ensure!(
-                particle.model_parent.is_none(),
-                "model has two attachment parents"
-            );
+            particle
+                .model_parent
+                .is_none()
+                .require("model has two attachment parents")?;
             let actor = particle.frame.owner;
             let model = frame
                 .models
@@ -631,7 +664,7 @@ impl Effects {
     }
 
     #[cfg(test)]
-    pub(crate) fn advance_particles(&mut self, frame: &BattleFrame) -> Result<Vec<crate::Cue>> {
+    pub(crate) fn advance_particles(&mut self, frame: &BattleFrame) -> Result<()> {
         self.advance_particles_filtered(frame, false)
     }
 
@@ -639,15 +672,14 @@ impl Effects {
         &mut self,
         frame: &BattleFrame,
         only_pause_effects: bool,
-    ) -> Result<Vec<crate::Cue>> {
-        let mut cues = Vec::new();
+    ) -> Result<()> {
         // IDs increase with every birth. Resuming just past this ID visits new
         // children after all existing siblings and ignores failed births.
         use std::ops::Bound::{Excluded, Unbounded};
         let mut next = Unbounded;
         while let Some((&id, particle)) = self.particles.range((next, Unbounded)).next() {
             next = Excluded(id);
-            let data = &particle.definition.data;
+            let data = particle.definition.template();
             let frozen = only_pause_effects && !data.during_pause;
             if frozen && particle.age == 0 {
                 continue;
@@ -678,8 +710,7 @@ impl Effects {
                 });
             match result {
                 Ok(Some(request)) => {
-                    let result =
-                        self.emit_now(&request, frame, &mut cues, crate::effect::Emission::Normal);
+                    let result = self.emit_now(&request, frame, crate::effect::Emission::Normal);
                     self.diagnostics.attempt("battle child effect", result)?;
                 }
                 Ok(None) => {}
@@ -689,7 +720,7 @@ impl Effects {
                 }
             }
         }
-        Ok(cues)
+        Ok(())
     }
 
     /// Publish owned particle snapshots while retaining the caller's allocation.

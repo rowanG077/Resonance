@@ -1,5 +1,6 @@
 use super::*;
 use crate::library::tests::Fixture;
+use crate::menu::Captioned;
 use serde_json::json;
 
 fn key(name: &str) -> Key {
@@ -27,8 +28,8 @@ fn document() -> Fixture {
     }
     f
 }
-fn prepared(f: &Fixture) -> Result<Prepared> {
-    load(&f.files(Diagnostics::new(false))?)
+fn prepared(f: &Fixture) -> Result<menu_data::MenuItems> {
+    Ok(f.open(&[])?.catalogue::<Entry>()?.clone())
 }
 crate::scenarios! {
     named_items_bind_independent_rules_and_shared_captions(f = document()) {
@@ -38,25 +39,25 @@ crate::scenarios! {
             let sword = key("blade");
             let strict = Diagnostics::new(true);
             let stock = prepared(f)?;
-            let weapon = &stock.menu[&sword];
+            let weapon = &stock[&sword];
             let lloyd = crate::characters::Key::new("characters/lloyd")?;
             let kratos = crate::characters::Key::new("characters/kratos")?;
-            let captions = stock.entries.captions(&strict)?;
+            stock.validate_captions(&strict)?;
         } => [
-            stock.menu[&gel].stack_limit() => 20,
-            stock.menu[&item].stack_limit() => 1,
+            stock[&gel].stack_limit() => 20,
+            stock[&item].stack_limit() => 1,
             weapon.equipment_kind() => Some(symphonia_constants::EquipmentClass::Weapon),
             weapon.characters.contains(&lloyd),
             weapon.characters.contains(&kratos),
-            matches!(stock.menu[&item].characters, Characters::Group(CharacterGroup::All)),
-            stock.menu[&sword].equipment_stats => [12, 0, 0, 0, -3, 0, 0],
-            stock.menu[&gel].field_usable,
-            !stock.menu[&gel].battle_usable,
-            stock.menu[&item].battle_usable,
-            !stock.menu[&item].field_usable,
-            stock.menu[&gel].transforms_to.as_ref() => Some(&item),
-            stock.entries.names(&strict)?[&gel] => "Apple Gel",
-            captions[&gel].as_ref().unwrap().description => menu_data::MenuText::default()
+            matches!(stock[&item].characters, Characters::Group(CharacterGroup::All)),
+            stock[&sword].equipment_stats => [12, 0, 0, 0, -3, 0, 0],
+            stock[&gel].field_usable,
+            !stock[&gel].battle_usable,
+            stock[&item].battle_usable,
+            !stock[&item].field_usable,
+            stock[&gel].transforms_to.as_ref() => Some(&item),
+            stock.get(&gel)?.display_name() => Some("Apple Gel"),
+            stock[&gel].text.as_ref().unwrap().description => menu_data::MenuText::default()
         ];
         {
             let mut blade = f.row(&sword)?;
@@ -67,9 +68,9 @@ crate::scenarios! {
             apple.field_usable = false;
             f.replace(&gel, &apple);
             let modified = prepared(f)?;
-            let weapon = &modified.menu[&sword];
+            let weapon = &modified[&sword];
         } => [
-            modified.menu[&gel].field_use.is_none(),
+            modified[&gel].field_action().is_none(),
             weapon.equipment_kind() => None,
             weapon.characters.contains(&lloyd),
             weapon.stack_limit() => 7
@@ -123,15 +124,17 @@ crate::scenarios! {
 
     invalid_item_rules_fail_without_discarding_other_optional_captions {
         let mut apple = f.row(&key("apple-gel"))?;
-        apple.text["description"] = false.into();
+        apple.text = serde_json::from_value(json!({"name":"Apple Gel","description":false}))?;
         f.replace(&key("apple-gel"), &apple);
         let prepared = prepared(&f)?;
-        assert!(prepared.entries.captions(&Diagnostics::new(true)).is_err());
+        assert!(prepared.validate_captions(&Diagnostics::new(true)).is_err());
         let diagnostics = Diagnostics::new(false);
+        prepared.validate_captions(&diagnostics)?;
         crate::observe!("apple gel menu entry";
-            prepared.entries.captions(&diagnostics)?[&key("apple-gel")].is_none();
-            prepared.entries.names(&diagnostics)?[&key("apple-gel")] => "Apple Gel";
-            prepared.menu[&key("apple-gel")].field_usable;
+            diagnostics.has_errors();
+            prepared[&key("apple-gel")].text.as_ref().is_none();
+            prepared.get(&key("apple-gel"))?.display_name() => Some("Apple Gel");
+            prepared[&key("apple-gel")].field_usable;
         );
         apple.transforms_to = Some(key("missing"));
         f.replace(&key("apple-gel"), &apple);
@@ -159,18 +162,23 @@ crate::scenarios! {
         let mut blade = f.row(&key("blade"))?;
         blade.properties.descriptions = vec![large.clone()];
         f.replace(&key("blade"), &blade);
-        let prepared = prepared(&f)?;
-        prepared.status.validate(&prepared.menu)?;
+        let load = || -> Result<_> {
+            let library = f.open(&[])?;
+            let status = library.catalogue::<Description>()?;
+            status.validate(library.catalogue()?)?;
+            Ok(status.clone())
+        };
+        let prepared = load()?;
+        prepared.validate_descriptions(&Diagnostics::new(true))?;
         crate::observe!("equipment metadata and descriptions";
-            prepared.status.equipment_effects[&large].suppresses => [small.clone()];
-            prepared.description_text(&Diagnostics::new(true))?[&small] => "Small recovery";
+            prepared[&large].suppresses() => [small.clone()];
+            prepared[&small].text() => "Small recovery";
         );
         label(json!(false));
-        let prepared = self::prepared(&f)?;
-        prepared.status.validate(&prepared.menu)?;
-        let labels = prepared.description_text(&Diagnostics::new(false))?;
-        assert!(labels.contains_key(&small) && !labels.contains_key(&large));
-        assert!(prepared.description_text(&Diagnostics::new(true)).is_err());
+        let prepared = load()?;
+        prepared.validate_descriptions(&Diagnostics::new(false))?;
+        assert!(prepared[&small].text().is_string() && !prepared[&large].text().is_string());
+        assert!(prepared.validate_descriptions(&Diagnostics::new(true)).is_err());
         blade.properties.descriptions.push(description("missing"));
         f.replace(&key("blade"), &blade);
         assert!(f.open(&[]).is_err());

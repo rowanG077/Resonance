@@ -19,7 +19,7 @@ pub(super) fn bind(
     audio: &dyn Fn(Sound) -> Result<Key>,
 ) -> Result<()> {
     use SummonBlessing::*;
-    let image = source.executable.as_ref();
+    let image = source.image();
     let cue = |at| {
         audio(Sound::Cue(crate::audio_effects::id(
             crate::audio_effects::selector(image, at)?,

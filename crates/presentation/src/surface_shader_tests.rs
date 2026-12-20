@@ -1,118 +1,18 @@
-//! Compose the native frame's shaders and their Bevy imports without a render device.
-use crate::test_support::validate_shader;
-use bevy::{
-    prelude::*,
-    shader::{ShaderCache, ShaderCacheError, ShaderDefVal},
-};
-use std::{fs, path::Path, process::Command};
+//! Validate the renderer's actual shader graph without a device.
+use bevy::shader::{ShaderCacheError, ShaderDefVal};
 
 #[test]
 fn native_frame_shaders_validate() -> anyhow::Result<()> {
-    // Resolve the locked dependency versions, including patched/local Bevy
-    // checkouts, instead of copying shader declarations into this test.
-    // CI runs `cargo fetch --locked` first: metadata can need manifests beyond
-    // the packages/features compiled by these tests. Filter the resolved graph
-    // to the native platform while keeping shader validation itself offline.
-    let platform = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-        .args(["--print", "host-tuple"])
-        .output()?;
-    anyhow::ensure!(
-        platform.status.success(),
-        "rustc --print host-tuple failed: {}",
-        String::from_utf8_lossy(&platform.stderr)
-    );
-    let platform = String::from_utf8(platform.stdout)?;
-    let metadata = Command::new(env!("CARGO"))
-        .args([
-            "metadata",
-            "--offline",
-            "--locked",
-            "--format-version",
-            "1",
-            "--filter-platform",
-            platform.trim(),
-        ])
-        .output()?;
-    anyhow::ensure!(
-        metadata.status.success(),
-        "cargo metadata failed: {}",
-        String::from_utf8_lossy(&metadata.stderr)
-    );
-    let metadata: serde_json::Value = serde_json::from_slice(&metadata.stdout)?;
-    let mut sources = Vec::new();
-    fn collect(root: &Path, module: &str, sources: &mut Vec<Shader>) -> anyhow::Result<()> {
-        for entry in fs::read_dir(root)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                collect(
-                    &path,
-                    &format!("{module}/{}", path.file_name().unwrap().to_str().unwrap()),
-                    sources,
-                )?;
-            } else if path.extension().is_some_and(|ext| ext == "wesl") {
-                sources.push(Shader::from_wesl(
-                    fs::read_to_string(&path)?,
-                    format!("{module}/{}", path.file_name().unwrap().to_str().unwrap()),
-                ));
-            }
-        }
-        Ok(())
-    }
-    for package in metadata["packages"].as_array().unwrap() {
-        if package["name"].as_str().unwrap().starts_with("bevy_") {
-            let manifest = Path::new(package["manifest_path"].as_str().unwrap());
-            collect(
-                &manifest.parent().unwrap().join("src"),
-                &format!("embedded://{}", package["name"].as_str().unwrap()),
-                &mut sources,
-            )?;
-        }
-    }
-    sources.push(Shader::from_wesl(
-        include_str!("surface_bindings.wesl"),
-        "embedded://resonance_presentation/surface_bindings.wesl",
-    ));
-    sources.push(Shader::from_wesl(
-        include_str!("surface_vertex.wesl"),
-        "embedded://resonance_presentation/surface_vertex.wesl",
-    ));
-    sources.push(Shader::from_wesl(
-        include_str!("effect_color.wesl"),
-        "embedded://resonance_presentation/effect_color.wesl",
-    ));
-    sources.push(Shader::from_wesl(
-        include_str!("effect_depth.wesl"),
-        "embedded://resonance_presentation/effect_depth.wesl",
-    ));
-    let mut assets = Assets::<Shader>::default();
-    let mut cache = ShaderCache::new((), validate_shader);
-    for shader in sources {
-        let handle = assets.add(shader.clone());
-        cache.set_shader(handle.id(), shader);
-    }
-    let mut add = |path: &str, source: &'static str| {
-        let shader = Shader::from_wesl(source, format!("embedded://resonance_presentation/{path}"));
-        let handle = assets.add(shader.clone());
-        cache.set_shader(handle.id(), shader);
-        handle
-    };
-    add("native_frame.wesl", include_str!("native_frame.wesl"));
-    let ui = add("field_ui.wesl", include_str!("field_ui.wesl"));
-    let vertex = add(
-        "native_surface_vertex.wesl",
-        include_str!("native_surface_vertex.wesl"),
-    );
-    let fragment = add("title_surface.wesl", include_str!("title_surface.wesl"));
-    let flat = add("native_flat.wesl", include_str!("native_flat.wesl"));
+    let (shaders, mut cache) = crate::FrameShaders::validation();
     let effects = [
-        ("field_dissolve", include_str!("field_dissolve.wesl")),
-        ("field_refraction", include_str!("field_refraction.wesl")),
-        (
-            "native_scene_sample",
-            include_str!("native_scene_sample.wesl"),
-        ),
-    ]
-    .map(|(name, source)| (name, add(&format!("{name}.wesl"), source)));
+        ("field_dissolve", &shaders.dissolve),
+        ("field_flashback", &shaders.flashback),
+        ("field_refraction", &shaders.refraction),
+        ("native_scene_sample", &shaders.scene_sample),
+    ];
+    cache
+        .get(0, shaders.fullscreen.id(), &[])
+        .map_err(|error| anyhow::anyhow!("fullscreen vertex: {error:?}"))?;
     // Every pipeline of the native frame adds this, as `native::render::defs`.
     let native = |names: &[&'static str]| {
         let mut defs: Vec<ShaderDefVal> = names.iter().copied().map(ShaderDefVal::from).collect();
@@ -134,7 +34,7 @@ fn native_frame_shaders_validate() -> anyhow::Result<()> {
         ] {
             let mut defs = native(interpolation);
             defs.extend(effect.map(ShaderDefVal::from));
-            cache.get(0, ui.id(), &defs).map_err(|error| {
+            cache.get(0, shaders.ui.id(), &defs).map_err(|error| {
                 anyhow::anyhow!("UI interpolation={interpolation:?}, effect={effect:?}: {error:?}")
             })?;
         }
@@ -172,7 +72,10 @@ fn native_frame_shaders_validate() -> anyhow::Result<()> {
                         defs.push(name.into());
                     }
                 }
-                for (stage, handle) in [("vertex", &vertex), ("fragment", &fragment)] {
+                for (stage, handle) in [
+                    ("vertex", &shaders.surface_vertex),
+                    ("fragment", &shaders.surface_fragment),
+                ] {
                     cache.get(0, handle.id(), &defs).map_err(|error| {
                         anyhow::anyhow!(
                             "surface {stage}: immediate={immediate}, world={world}, fog={fog}, \
@@ -187,7 +90,7 @@ fn native_frame_shaders_validate() -> anyhow::Result<()> {
     // glow, water and blits, with and without vertex colors.
     for colors in [&[][..], &["VERTEX_COLORS"][..]] {
         cache
-            .get(0, flat.id(), &native(colors))
+            .get(0, shaders.flat.id(), &native(colors))
             .map_err(|error| anyhow::anyhow!("flat quads {colors:?}: {error:?}"))?;
     }
     // Scene effects, single- and multisampled.

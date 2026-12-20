@@ -8,7 +8,7 @@ pub(super) fn read(
     id: TechniqueId,
     member: u16,
     variant: usize,
-    read_projectile: impl FnOnce(u8, u32) -> Result<u16>,
+    read_projectile: impl FnOnce(u8, u32) -> Result<CallbackProjectile>,
 ) -> Result<Option<Landing>> {
     use TechniqueId::*;
     let (clip_operand, kind) = match id {
@@ -27,11 +27,7 @@ pub(super) fn read(
         EagleDive | EagleRage | EagleFall => {
             // Only Eagle Fall emits the ring, using the second hit rule.
             let projectile = if member == image.small(0x40c0f4)? {
-                let hit = 1;
-                Some(CallbackProjectile {
-                    member: read_projectile(hit, 0x40c142)?,
-                    hit,
-                })
+                Some(read_projectile(1, 0x40c142)?)
             } else {
                 None
             };

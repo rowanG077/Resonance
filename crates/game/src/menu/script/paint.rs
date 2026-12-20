@@ -2,10 +2,7 @@
 //! read-only gameplay queries and the drawing primitives below.
 use super::QueryCache;
 use super::{Assets, Draw, Reply, ScriptResult, painting, painting::Surface};
-use anyhow::{Context, Result};
-use resonance_content::library::Library;
-use resonance_content::requirements;
-use std::{collections::BTreeMap, fmt::Write, sync::Arc};
+use crate::prelude::*;
 use symphonia_script::vm::{
     AuthoredBindings as NativeBindings, Host as VmHost, Memory, NativeResult, RunEvent, Vm,
 };
@@ -24,7 +21,6 @@ pub use scene::{BattlePage, MenuScene};
 pub mod art;
 pub mod query;
 
-const INSTRUCTION_LIMIT: u32 = 100_000;
 pub(super) const CAPTION: Type = variants!(
     "game::paint::Caption",
     Key(Type::String) = 0,
@@ -146,7 +142,7 @@ impl Painter<'_> {
             .canvas
             .call(op)
             .map_err(|error| format!("{name}: {error:#}"))?;
-        Ok(NativeResult::Continue(returns_value.then_some(result)))
+        Ok(NativeResult::Continue(returns_value.then(|| result.into())))
     }
 }
 
@@ -237,20 +233,8 @@ pub(super) fn run_with_ui(
         glyphs: 0,
         cache: Default::default(),
     };
-    let outcome = vm
-        .run(&mut painter, &mut Memory::default(), INSTRUCTION_LIMIT)
-        .map_err(|error| {
-            let mut message = format!("menu paint: {error}");
-            for frame in vm.source_trace(error.pc) {
-                write!(message, "\n  in {}", frame.function).unwrap();
-                if let Some(at) = frame.location {
-                    write!(message, " ({}:{}:{})", at.file, at.line, at.column).unwrap();
-                }
-            }
-            anyhow::Error::msg(message)
-        })?;
-    requirements!("menu paint cannot suspend" => outcome.event == RunEvent::Halted);
-    Ok(())
+    let event = super::run_vm(&mut vm, &mut painter, &mut Memory::default(), "menu paint")?;
+    (event == RunEvent::Halted).require("menu paint cannot suspend")
 }
 
 #[cfg(test)]

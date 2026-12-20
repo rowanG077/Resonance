@@ -1,13 +1,8 @@
 //! Queued item use and the Magic Lens panel.
 //! The caller lends inventory and knowledge for one synchronous release.
-use crate::state::ActorTask;
-use crate::{ActorId, Battle, Cue, PreparedBattle, Side};
-use anyhow::{Context, Result, ensure};
-use resonance_content::requirements;
-use std::{
-    collections::{BTreeMap, btree_map::OccupiedEntry},
-    sync::Arc,
-};
+use crate::PreparedBattle;
+use crate::prelude::*;
+use std::collections::btree_map::OccupiedEntry;
 
 /// Shared delay between successful item releases, in simulation ticks.
 pub const ITEM_COOLDOWN_TICKS: u16 = 120;
@@ -130,11 +125,13 @@ pub(crate) struct State {
 
 impl PreparedBattle {
     pub fn with_items(mut self, policies: Policies) -> Result<Self> {
-        ensure!(self.resources.items.is_none(), "duplicate item preparation");
+        self.resources
+            .items
+            .is_none()
+            .require("duplicate item preparation")?;
         for (actor, setup) in self.actors.iter().zip(&self.resources.actor_setup) {
-            requirements!("enemy cannot use the party item inventory" =>
-                setup.item_user.is_none() || actor.side == Side::Party
-            );
+            (setup.item_user.is_none() || actor.side == Side::Party)
+                .require("enemy cannot use the party item inventory")?;
         }
         self.resources.items = Some(policies);
         Ok(self)
@@ -142,13 +139,14 @@ impl PreparedBattle {
 }
 
 impl Battle {
-    /// Reveal enemy information for both lens items and scanning spells.
-    pub(crate) fn reveal_enemy(&mut self, target: ActorId, cues: &mut Vec<Cue>) {
+    /// A spell can reveal the location here. Raine's lens records it through the item loan.
+    pub(crate) fn reveal_enemy(&mut self, target: ActorId, location: bool) {
         self.actors[target].weakness_known = true;
         self.actors[target].resistance_known = true;
-        self.ledger.discovered_scans.insert(target);
-        self.ledger.enemy_was_scanned = true;
-        cues.push(Cue::EnemyScanned { actor: target });
+        let facts = &mut self.ledger.achievements[target];
+        facts.scanned = true;
+        facts.discovered_location |= location;
+        self.cues.push(Cue::EnemyScanned { actor: target });
     }
     pub fn item_policy(&self, item: u16) -> Option<&Policy> {
         self.prepared.items.as_ref()?.get(&item)
@@ -174,8 +172,8 @@ impl Battle {
             .unwrap_or(0)
     }
     pub fn enemy_scanned(&self, actor: ActorId) -> Result<bool> {
-        requirements!("scan reveal needs an enemy" => self.actor(actor)?.side == Side::Enemy);
-        Ok(self.ledger.discovered_scans.contains(actor))
+        (self.actor(actor)?.side == Side::Enemy).require("scan reveal needs an enemy")?;
+        Ok(self.ledger.achievements[actor].scanned)
     }
     pub fn can_queue_item(&self, user: ActorId) -> Result<bool> {
         let actor = self.actor(user)?;
@@ -199,7 +197,7 @@ impl Battle {
             Effect::Scan => {
                 let flags = &self.prepared.actor_setup[target];
                 actor.side == Side::Enemy
-                    && !flags.item_target_excluded
+                    && !self.runtime[target].item_target_excluded
                     && (actor.available() || flags.inactive_item_target)
             }
             _ if actor.side != Side::Party => false,
@@ -216,11 +214,10 @@ impl Battle {
     }
 
     pub fn queue_item(&mut self, request: Release) -> Result<()> {
-        requirements! {
-            "battle item user or reservation is unavailable" => self.can_queue_item(request.user)?;
-            "battle item target is ineligible" =>
-                self.item_target_eligible(request.item, request.target)?;
-        }
+        self.can_queue_item(request.user)?
+            .require("battle item user or reservation is unavailable")?;
+        self.item_target_eligible(request.item, request.target)?
+            .require("battle item target is ineligible")?;
         self.items.pending = Some(request);
         Ok(())
     }
@@ -231,10 +228,8 @@ impl Battle {
         current: ActorId,
         step: i8,
     ) -> Result<Option<ActorId>> {
-        requirements! {
-            "item target step must be -1 or 1" => matches!(step, -1 | 1);
-            "item selector needs a party user" => self.actor(user)?.side == Side::Party;
-        }
+        matches!(step, -1 | 1).require("item target step must be -1 or 1")?;
+        (self.actor(user)?.side == Side::Party).require("item selector needs a party user")?;
         self.actor(current)?;
         for offset in 1..=self.actors.len() {
             let index = (current.index() as isize + offset as isize * isize::from(step))
@@ -256,7 +251,7 @@ impl Battle {
             self.items.pending = None;
         }
     }
-    pub(crate) fn start_pending_item(&mut self, actor: ActorId, cues: &mut Vec<Cue>) -> Result<()> {
+    pub(crate) fn start_pending_item(&mut self, actor: ActorId) -> Result<()> {
         if !self.has_pending_item(actor)
             || self.action_scene_blocks(actor)
             || self.phase() != crate::BattlePhase::Combat
@@ -270,7 +265,7 @@ impl Battle {
             .item_user
             .context("missing item user binding")?;
         let action = self.allocate_action_id()?;
-        self.interrupt_actor(actor, cues);
+        self.interrupt_actor(actor);
         let owner = &mut self.actors[actor];
         owner.reaction.protection.item();
         owner.movement.gravity = -f32::from(u8::from(!owner.movement.flying));
@@ -281,14 +276,14 @@ impl Battle {
             USE_TICKS
         };
         self.set_task(
-            actor.index(),
+            actor,
             ActorTask::Item(Use {
                 action,
                 elapsed: 0,
                 duration,
             }),
         );
-        cues.push(Cue::Started {
+        self.cues.push(Cue::Started {
             action,
             actor,
             definition: None,
@@ -302,18 +297,17 @@ impl Battle {
         actor: ActorId,
         mut item: Use,
         provider: &mut dyn Provider,
-        cues: &mut Vec<Cue>,
     ) -> Result<()> {
         if !self.actors[actor].available() {
-            self.interrupt_actor(actor, cues);
+            self.interrupt_actor(actor);
             return Ok(());
         }
         item.elapsed += 1;
-        self.set_task(actor.index(), ActorTask::Item(item));
+        self.set_task(actor, ActorTask::Item(item));
         if item.elapsed == RELEASE_TICKS
-            && let Err(error) = self.release_item(actor, provider, cues)
+            && let Err(error) = self.release_item(actor, provider)
         {
-            self.interrupt_actor(actor, cues);
+            self.interrupt_actor(actor);
             self.enter_idle(actor);
             self.diagnostic = true;
             self.diagnostics.report("battle item", error)?;
@@ -321,7 +315,7 @@ impl Battle {
         }
         if item.elapsed >= item.duration {
             self.enter_idle(actor);
-            cues.push(Cue::Completed {
+            self.cues.push(Cue::Completed {
                 action: item.action,
             });
         }

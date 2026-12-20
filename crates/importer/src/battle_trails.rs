@@ -33,7 +33,7 @@ impl Palette {
         Ok(Self(materials))
     }
 
-    pub fn read(library: &Path) -> Result<Self> {
+    pub fn read(library: &(impl ReadAssets + ?Sized)) -> Result<Self> {
         Ok(Self(library.load(MATERIALS)?))
     }
 

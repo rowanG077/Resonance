@@ -4,7 +4,7 @@ use resonance_battle::{MAX_ESCAPE_GAUGE, MAX_UNISON_GAUGE, item::ITEM_COOLDOWN_T
 
 pub(super) const COUNT: usize = 7;
 
-pub(super) fn draw(input: HudInput, art: &Art, batches: &mut [Batch]) -> Result<()> {
+pub(super) fn draw(input: HudInput, art: &Art, batches: &mut [HudLayer]) -> Result<()> {
     let HudInput { frame, time, .. } = input;
     if frame.recognized_result.is_some() {
         return Ok(());

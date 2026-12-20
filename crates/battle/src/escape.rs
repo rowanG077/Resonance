@@ -1,8 +1,7 @@
 //! Escape requests, success checks, and gauge updates.
 //! Ordinary escape lets current party actions finish before departure.
-use crate::{ActorId, Battle, BattlePhase, BattleResult, PreparedBattle, Side, Sound};
-use anyhow::{Context, Result, ensure};
-use resonance_content::requirements;
+use crate::prelude::*;
+use crate::{BattlePhase, BattleResult, PreparedBattle};
 
 pub const MAX_ESCAPE_GAUGE: i16 = 1024;
 
@@ -63,27 +62,28 @@ impl PreparedBattle {
         let Some(definition) = &self.resources.escape else {
             return Ok(());
         };
-        requirements!("invalid escape level difference" =>
-            (-8..=8).contains(&definition.level_difference)
-        );
+        (-8..=8)
+            .contains(&definition.level_difference)
+            .require("invalid escape level difference")?;
         let mut seen = std::collections::BTreeSet::new();
         for row in &definition.actors {
             let id = row.actor;
-            let i = id.index();
-            ensure!(seen.insert(id), "duplicate escape actor");
-            let actor = self.actors.get(i).context("unknown escape actor")?;
-            requirements! {
-                "escape actor must be a party member" => actor.side == Side::Party;
-                "escape requires prepared movement control" =>
-                    self.resources.actor_setup[i].control.is_some();
-            }
+            seen.insert(id).require("duplicate escape actor")?;
+            let actor = self
+                .actors
+                .get(id.index())
+                .context("unknown escape actor")?;
+            (actor.side == Side::Party).require("escape actor must be a party member")?;
+            self.resources.actor_setup[id]
+                .control
+                .is_some()
+                .require("escape requires prepared movement control")?;
             // Voice table/duration diagnostics belong to game preparation.
             // A tolerant missing duration remains zero; playback completion is
             // audio-owned, and this controller consumes only Sound.
         }
         let party = self.actors.iter().filter(|a| a.side == Side::Party).count();
-        requirements!("escape definitions must cover every party member" => seen.len() == party);
-        Ok(())
+        (seen.len() == party).require("escape definitions must cover every party member")
     }
 }
 
@@ -110,9 +110,11 @@ impl Battle {
     }
 
     fn escape_command(&self, actor: ActorId) -> Result<EscapeActorDefinition> {
-        requirements!("escape request outside combat" => self.phase() == BattlePhase::Combat);
+        (self.phase() == BattlePhase::Combat).require("escape request outside combat")?;
         let settings = self.prepared.escape.as_ref().context("unprepared escape")?;
-        ensure!(settings.allowed, "escape is restricted for this encounter");
+        settings
+            .allowed
+            .require("escape is restricted for this encounter")?;
         self.escape_actor_definition(actor)
             .copied()
             .context("unknown escape command owner")
@@ -176,7 +178,7 @@ impl Battle {
         }
         if definition.allowed {
             let skill = self.actors.iter().any(|actor| {
-                actor.side == Side::Party && actor.available() && actor.equipment.quick_escape
+                actor.side == Side::Party && actor.available() && actor.has_ex(Ex::QuickEscape)
             });
             let bonus = i16::from(self.escape.magic_mist) * 4 + i16::from(skill) * 4;
             let rate = (i16::from(definition.level_difference) + 7 + bonus).clamp(3, 24);

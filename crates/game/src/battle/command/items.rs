@@ -1,10 +1,10 @@
 #[cfg(test)]
 use super::Input;
-use super::{Event, MenuOrder, Request, Step, Transition, View};
+use super::{Event, MenuOrder, Owner, Request, Transition, View};
+use crate::prelude::*;
 use crate::{battle::items::Inventory, menu::items::ItemNeeds};
 
 use Transition::{Close, Open, Stay};
-use anyhow::{Context, Result, ensure};
 use resonance_battle::{
     Actor, ActorId, Battle,
     item::{Effect, Release},
@@ -43,10 +43,9 @@ impl View {
         inventory: &Inventory<'_>,
         battle: &Battle,
     ) -> Result<Transition> {
-        ensure!(
-            (1..=resonance_battle::PARTY_CAPACITY).contains(&inventory.roster.len()),
-            "invalid item picker roster"
-        );
+        (1..=resonance_battle::PARTY_CAPACITY)
+            .contains(&inventory.roster.len())
+            .require("invalid item picker roster")?;
         Self::choose(request, None, None, inventory, battle)
     }
 
@@ -70,7 +69,7 @@ impl View {
         owner: ActorId,
         inventory: &Inventory<'_>,
         battle: &mut Battle,
-        step: &mut Step,
+        step: &mut Owner,
     ) -> Result<Transition> {
         let MenuOrder::Items { request, selection } = order else {
             return Ok(Stay);
@@ -89,7 +88,7 @@ impl View {
         let choose = |request, user, item| Self::choose(request, user, item, inventory, battle);
         let inventory_open = matches!(self, Self::Inventory(..));
         // Inventory has already played its cue at the start of the closing slide.
-        let accept = |step: &mut Step, next| {
+        let accept = |step: &mut Owner, next| {
             if !inventory_open {
                 step.cue(if selection == Back { Cancel } else { Confirm });
             }
@@ -229,10 +228,10 @@ fn inventory_rows(inventory: &Inventory<'_>, battle: &Battle) -> Result<std::syn
         .collect::<Result<Vec<_>>>()?;
     let mut rows = vec![];
     for (key, &count) in &inventory.party.items {
-        let (index, _, definition) = inventory
+        let (index, definition) = inventory
             .menus
             .items
-            .get_full(key)
+            .lookup(key)
             .context("inventory item definition is absent")?;
         if count == 0
             || !definition.battle_usable
@@ -243,7 +242,7 @@ fn inventory_rows(inventory: &Inventory<'_>, battle: &Battle) -> Result<std::syn
         }
         let id = resonance_content::menu_data::ui_handle(index)?;
         rows.push((
-            (definition.category, definition.sort_priority()),
+            (definition.category, inventory.menus.item_priority(key)),
             ItemRow::inventory(
                 inventory.party,
                 key,
@@ -275,10 +274,7 @@ pub(super) mod tests {
     use super::super::{Owner, test_frame as frame, tests::battle};
     use super::*;
     use crate::battle::fixtures::{self, native_item, native_key, native_session};
-    use crate::menu::{
-        MenuAction::*,
-        script::{External, UiState},
-    };
+    use crate::menu::{Menu, MenuAction::*, script::UiState};
     use resonance_content::characters::Entry;
 
     pub(in crate::battle::command) fn list(count: u16) -> Vec<ItemRow> {
@@ -293,19 +289,19 @@ pub(super) mod tests {
             .collect()
     }
 
-    fn open(view: View, ui: UiState) -> External {
+    fn open(view: View, ui: UiState) -> Box<Menu> {
         let catalog = crate::menu::script::Catalog::stock().unwrap();
-        External::open_battle(catalog, &frame(view), ui).unwrap()
+        Menu::open_battle(catalog, &frame(view), ui).unwrap()
     }
 
-    fn advance(task: &mut External, action: crate::menu::Input) -> (MenuOrder, Option<ServiceCue>) {
+    fn advance(task: &mut Menu, action: crate::menu::Input) -> (MenuOrder, Option<ServiceCue>) {
         let input = action.map(Input::shared).unwrap_or_default();
         let step = task.advance_battle(input).unwrap();
         assert!(!step.closed);
         (step.battle.unwrap_or(MenuOrder::Idle), step.cue)
     }
 
-    fn ready(list: Vec<ItemRow>, row: i32, first: i32) -> External {
+    fn ready(list: Vec<ItemRow>, row: i32, first: i32) -> Box<Menu> {
         let mut ui = UiState::default();
         ui.retain("menu::items_state::battle_row", row);
         ui.retain("menu::items_state::battle_first", first);
@@ -316,8 +312,8 @@ pub(super) mod tests {
         task
     }
 
-    fn cursor(task: &External) -> (i32, i32, i32) {
-        let ui = task.ui();
+    fn cursor(task: &Menu) -> (i32, i32, i32) {
+        let ui = &task.ui;
         (
             ui.get("menu::items_state::battle_row", 0),
             ui.get("menu::items_state::battle_first", 0),
@@ -349,8 +345,7 @@ pub(super) mod tests {
             (lens(gone), by_id, -1, false, right),
         ] {
             let lens = matches!(view, View::Enemy { .. });
-            task.set_battle_command(&frame(view));
-            task.set_battle_targets(targets.to_vec());
+            task.set_battle_command(&frame(view), targets.to_vec());
             let mut input = Input::step(step);
             input.confirm_a.pressed = confirm;
             let order = task.advance_battle(input)?.battle;
@@ -379,17 +374,17 @@ pub(super) mod tests {
     fn reentering_items_cannot_finish_an_interrupted_transaction() -> Result<()> {
         let mut task = ready(list(1), 0, 0);
         advance(&mut task, Some(Confirm));
-        assert_eq!(task.ui().value("menu::battle_state::pending"), Some(1));
+        assert_eq!(task.ui.value("menu::battle_state::pending"), Some(1));
 
         // A failed draw takes the player back to the strip mid-slide.
-        task.set_battle_command(&frame(View::Strip));
+        task.set_battle_command(&frame(View::Strip), vec![]);
         let actor = ActorId::from_index(0)?;
         let user = ItemActor {
             actor,
             name: "Player".into(),
             eligible: true,
         };
-        task.set_battle_command(&frame(View::User([user].into(), None)));
+        task.set_battle_command(&frame(View::User([user].into(), None)), vec![]);
         for (cancel, request, selection) in [
             (true, Request::Strip, ItemSelection::Back),
             (false, Request::Inventory, ItemSelection::User(actor)),
@@ -399,7 +394,7 @@ pub(super) mod tests {
             let order = task.advance_battle(input)?.battle;
             assert_eq!(order, Some(MenuOrder::Items { request, selection }));
         }
-        task.set_battle_command(&frame(View::Inventory(list(1).into(), None)));
+        task.set_battle_command(&frame(View::Inventory(list(1).into(), None)), vec![]);
         for _ in 0..24 {
             assert_eq!(advance(&mut task, None), (MenuOrder::Idle, None));
         }
@@ -441,7 +436,7 @@ pub(super) mod tests {
         ] {
             assert_eq!(advance(&mut task, Some(action)), (MenuOrder::Idle, cue));
             assert_eq!(cursor(&task), expected);
-            let ui = task.ui();
+            let ui = &task.ui;
             observe!(format_args!("{action:?} inventory scroll");
                 ui.get("menu::items_state::description_previous", -1) => 18;
                 ui.get("menu::items_state::description_opacity", 0) => 255 - blend;
@@ -472,7 +467,7 @@ pub(super) mod tests {
         ] {
             observe!(format_args!("{action:?} on unsupported item");
                 advance(&mut task, Some(action)) => (MenuOrder::Idle, Some(cue));
-                task.ui().get("menu::battle_state::pending", 0) => -2;
+                task.ui.get("menu::battle_state::pending", 0) => -2;
                 cursor(&task) => (21, 4, 0);
             );
         }
@@ -483,14 +478,14 @@ pub(super) mod tests {
         let mut task = ready(list(0), 0, 0);
         run_steps!(|action| advance(&mut task, Some(action));
             [Confirm => (MenuOrder::Idle, None)]
-            task.ui().get("menu::items_state::description_opacity", 0) => 15;
+            task.ui.get("menu::items_state::description_opacity", 0) => 15;
             [Cancel => (MenuOrder::Idle, Some(ServiceCue::Cancel))]
-            task.ui().get("menu::battle_state::pending", 0) => -1;
+            task.ui.get("menu::battle_state::pending", 0) => -1;
         );
     }
 
     fn cancel_inventory(
-        task: &mut External,
+        task: &mut Menu,
         mut picker: View,
         inventory: &Inventory<'_>,
         battle: &mut Battle,
@@ -498,7 +493,7 @@ pub(super) mod tests {
         let actor = inventory.roster[0].0;
         for _ in 0..32 {
             let (order, _) = advance(task, Some(Cancel));
-            let next = picker.item_order(order, actor, inventory, battle, &mut Step::default())?;
+            let next = picker.item_order(order, actor, inventory, battle, &mut Owner::default())?;
             if matches!(next, Transition::Open(View::Strip)) {
                 return Ok(());
             }
@@ -516,8 +511,9 @@ pub(super) mod tests {
             .map(|id| native_item(session, id).unwrap())
             .chain([added.clone()])
             .collect::<std::collections::BTreeSet<_>>();
-        menus.items.retain(|key, _| keys.contains(key));
-        for item in menus.items.values_mut() {
+        menus.items = menus.items.select(keys.iter().cloned())?;
+        for key in &keys {
+            let item = menus.items.get_mut(key)?;
             item.category = symphonia_constants::ItemCategory::Gel;
             item.battle_usable = true;
         }
@@ -539,7 +535,7 @@ pub(super) mod tests {
         let picker = View::Inventory(list(32).into(), Some(id));
         cancel_inventory(&mut task, picker, &inventory, &mut battle)?;
         let first_owner = Owner {
-            ui: task.ui().clone(),
+            ui: task.ui.clone(),
             ..Default::default()
         };
         let mut next_owner = Owner::default();
@@ -561,7 +557,7 @@ pub(super) mod tests {
             ..inventory
         };
         let reopened = inventory_rows(&inventory, &battle)?;
-        task.set_battle_command(&frame(View::Inventory(reopened.clone(), None)));
+        task.set_battle_command(&frame(View::Inventory(reopened.clone(), None)), vec![]);
         advance(&mut task, None);
         assert_eq!(cursor(&task), (0, 0, 0));
         let mut task = open(View::Inventory(reopened, None), next_owner.memory());
@@ -575,7 +571,7 @@ pub(super) mod tests {
     fn lens_picker_returns_to_inventory_when_its_last_target_becomes_ineligible() -> Result<()> {
         let mut f = fixtures::Scenario::active(&[4], 2)?;
         let (_, lens) = f.item(37)?;
-        let inventory = f.candidate.items();
+        let inventory = f.lifecycle.candidate().unwrap().items();
         let battle = &mut f.battle;
         let stock = inventory.party.items.clone();
         let user = inventory.roster[0].0;
@@ -597,7 +593,7 @@ pub(super) mod tests {
         battle.retire_combat()?;
         battle.hide_result_enemies()?;
         assert!(owner.targets(battle)?.is_empty());
-        let mut step = Step::default();
+        let mut step = Owner::default();
         let Transition::Open(owner @ View::Inventory(..)) = owner.item_order(
             MenuOrder::Items {
                 request: Request::Commit,
@@ -617,7 +613,7 @@ pub(super) mod tests {
         cancel_inventory(&mut task, owner, &inventory, battle)?;
         assert!(battle.pending_item().is_none());
         f.step()?;
-        assert_eq!(f.candidate.items().party.items, stock);
+        assert_eq!(f.live().items().party.items, stock);
         assert!(f.battle.pending_item().is_none());
         assert!(!f.battle.enemy_scanned(target)?);
         Ok(())

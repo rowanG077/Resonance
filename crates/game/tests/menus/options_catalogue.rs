@@ -50,9 +50,7 @@ fn named_option_defaults_and_confirmations_reach_the_menu() -> Result<()> {
             => "Nearby enemies join.";
         [Cancel] menu.ui.get("menu::customize_state::panel", 0) => -1;
         [] menu.ui.get("menu::customize_state::yes", 1) => 0;
-    );
-    let key = menu.customize.forget_confirmation_key().unwrap();
-    run_steps!(|key| press(&mut menu, key);
+        let key = menu.customize.forget_confirmation_key().unwrap();
         [] menu.customize_data()?.document.confirmation(key)? => "Forget both kinds?";
         [Cancel] menu.customize.draft.learn_elemental_artes && menu.customize.draft.learn_both_arte_paths;
     );

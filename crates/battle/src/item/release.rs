@@ -1,7 +1,7 @@
 use super::*;
-use crate::{ActorAvailability, conditions::Condition};
+use crate::{ActorAvailability, Ex, conditions::Condition};
 use Effect::*;
-use resonance_content::requirements;
+use resonance_content::Required;
 
 pub(super) fn percentage(mut percent: i16, compound: bool, sealed: bool) -> i16 {
     if compound {
@@ -18,7 +18,6 @@ impl Battle {
         &mut self,
         user: ActorId,
         provider: &mut dyn Provider,
-        cues: &mut Vec<Cue>,
     ) -> Result<()> {
         // Consume the reservation before preflight so failed releases cannot retry.
         let request = self
@@ -27,7 +26,7 @@ impl Battle {
             .take_if(|request| request.user == user)
             .context("item release has no pending reservation")?;
         let actor = self.actor(user)?;
-        requirements!("item user is unavailable" => actor.side == Side::Party, actor.available());
+        (actor.side == Side::Party && actor.available()).require("item user is unavailable")?;
         let Some(policy) = self.item_for_target(request.item, request.target)? else {
             return Ok(());
         };
@@ -35,7 +34,7 @@ impl Battle {
         // All fallible validation precedes acquisition. From here through
         // consumption there is one synchronous, infallible gameplay write.
         let loan = provider.acquire_item(request, policy.effect == Scan)?;
-        self.commit_item_effect(request, policy, Some(loan), cues);
+        self.commit_item_effect(request, policy, Some(loan));
         Ok(())
     }
 
@@ -44,9 +43,8 @@ impl Battle {
         user: ActorId,
         target: ActorId,
         item: u16,
-        cues: &mut Vec<Cue>,
     ) -> Result<()> {
-        requirements!("enemy item has a party user" => self.actor(user)?.side == Side::Enemy);
+        (self.actor(user)?.side == Side::Enemy).require("enemy item has a party user")?;
         if !self.actors[user].available() {
             return Ok(());
         }
@@ -61,7 +59,7 @@ impl Battle {
         if !eligible || (policy.effect != Hourglass && recipient.side != Side::Enemy) {
             return Ok(());
         }
-        self.commit_item_effect(Release { user, target, item }, policy, None, cues);
+        self.commit_item_effect(Release { user, target, item }, policy, None);
         Ok(())
     }
 
@@ -72,12 +70,11 @@ impl Battle {
         Release { user, target, item }: Release,
         policy: Policy,
         loan: Option<ItemLoan<'_>>,
-        cues: &mut Vec<Cue>,
     ) {
         let effect = policy.effect;
         let record_potion = loan.is_some() && policy.records_potion_use;
         if effect == Revive {
-            self.enter_revival(target, cues);
+            self.enter_revival(target);
         }
         let ids = self.actor_ids();
         let mut credit = |id: ActorId| {
@@ -96,7 +93,7 @@ impl Battle {
                 let group = matches!(effect, Recover { party: true, .. });
                 let source = if group { user } else { target };
                 let conditions = &self.actors[source].conditions;
-                let compound = conditions.traits().extended_duration;
+                let compound = self.actors[source].has_ex(Ex::ExtendedConditions);
                 let sealed = conditions.effective().contains(Condition::ReduceItemEffect);
                 let amounts = match effect {
                     Recover { hp, tp, .. } => [hp, tp],
@@ -112,17 +109,17 @@ impl Battle {
                     for (id, actor) in ids.zip(&mut self.actors) {
                         if actor.side == Side::Party && actor.available() {
                             credit(id);
-                            actor.recover_percentages(id, amounts, true, cues);
+                            actor.recover_percentages(id, amounts, true, &mut self.cues);
                             if id != user {
-                                cues.push(Cue::AidReceived { actor: id });
+                                self.cues.push(Cue::AidReceived { actor: id });
                             }
                         }
                     }
                 } else {
-                    self.actors[target].recover_percentages(target, amounts, true, cues);
+                    self.actors[target].recover_percentages(target, amounts, true, &mut self.cues);
                 }
             }
-            Scan => self.reveal_enemy(target, cues),
+            Scan => self.reveal_enemy(target, false),
             AllDivide => self.items.damage.divide = true,
             AllMultiply => self.items.damage.multiply = true,
             Haste { percent, duration } => {
@@ -133,7 +130,7 @@ impl Battle {
                     self.unison_gauge = crate::MAX_UNISON_GAUGE
                 }
             }
-            OverLimit => self.grant_overlimit(target, cues),
+            OverLimit => self.grant_overlimit(target),
             Hourglass => {
                 let side = self.actors[user].side;
                 for actor in &mut self.actors {
@@ -142,15 +139,16 @@ impl Battle {
                     }
                 }
             }
-            Cure { scope } => self.apply_cure(target, scope, cues),
-            Grant { buff } => cues.extend(self.actors[target].buff_cue(target, buff, false)),
+            Cure { scope } => self.apply_cure(target, scope),
+            Grant { buff } => self
+                .cues
+                .extend(self.actors[target].buff_cue(target, buff, false)),
         }
         let discovered = if let Some(loan) = loan {
             let learned = loan.consume(policy.records_gel_use);
             self.ledger.item_consumed(user);
-            self.ledger.item_effect();
             self.items.cooldown = ITEM_COOLDOWN_TICKS;
-            cues.push(Cue::ItemNotice {
+            self.cues.push(Cue::ItemNotice {
                 actor: user,
                 item,
                 duration: 90,
@@ -159,7 +157,7 @@ impl Battle {
         } else {
             false
         };
-        cues.push(Cue::ItemReleased {
+        self.cues.push(Cue::ItemReleased {
             user,
             target,
             effect,

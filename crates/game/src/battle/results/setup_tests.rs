@@ -1,4 +1,5 @@
 use super::{test_support::*, *};
+use resonance_content::menu_data::ExEffect as Ex;
 use resonance_events::party::StatBuff;
 
 #[test]
@@ -20,22 +21,22 @@ fn startup_normalizes_formation_identities_and_preserves_reserve_and_absent_memb
         .find(|key| {
             menus.ex_skills.skills[*key]
                 .effects
-                .contains(&ex::ADDITIONAL_COMBO)
+                .contains(&Ex::AdditionalCombo)
         })
         .context("Genis level3 additional-combo skill is missing")?;
-    genis.ex_skills[0] = Some(skill.clone());
-    genis.ex_gems[0] = 3;
-    genis.technique_balance = -99;
+    genis.training.ex_skills[0] = Some(skill.clone());
+    genis.training.ex_gems[0] = 3;
+    genis.training.technique_balance = -99;
     let fixture = installed.start()?;
-    assert!(fixture.candidate.party.battles.lloyd_non_wooden_blade_used);
+    assert!(fixture.live().party.battles.lloyd_non_wooden_blade_used);
     assert!(!fixture.field.battles.lloyd_non_wooden_blade_used);
-    let genis = fixture.candidate.actor_for(3)?;
+    let genis = fixture.live().actor_for(3)?;
     observe!("pre-battle balances";
-        fixture.field.members[2].technique_balance => -99;
-        fixture.candidate.party.members[2].technique_balance => -100;
-        fixture.actor(genis).equipment.contact.technique_balance => -100;
+        fixture.field.members[2].training.technique_balance => -99;
+        fixture.live().party.members[2].training.technique_balance => -100;
+        fixture.actor(genis).equipment.technique_balance => -100;
     );
-    for (index, member) in fixture.candidate.party.members.iter().enumerate() {
+    for (index, member) in fixture.live().party.members.iter().enumerate() {
         assert_eq!(
             member.queued_buffs,
             if [0, 1, 2, 8].contains(&index) {
@@ -68,7 +69,7 @@ fn declared_unsupported_victory_poses_keep_postures_but_missing_selected_media_i
     };
     for paranoid in [false, true] {
         let healthy = load(paranoid)?.prepare()?;
-        assert!(!healthy.candidate.setup.performances.is_empty());
+        assert!(!healthy.live().setup.performances.is_empty());
         let mut fixture = load(paranoid)?;
         let owner = native_key::<CharacterEntry>(&fixture.source.session, 1)?;
         for row in &mut fixture.inputs.victory.ordinary {
@@ -88,12 +89,13 @@ fn declared_unsupported_victory_poses_keep_postures_but_missing_selected_media_i
             assert!(fixture.battle.diagnostics().entries().iter().any(|entry| {
                 entry.scope == "native victory capability" && entry.message.contains(UNSUPPORTED)
             }));
-            assert!(fixture.candidate.setup.performances.is_empty());
-            assert_eq!(fixture.candidate.setup.postures.len(), 1);
+            assert!(fixture.live().setup.performances.is_empty());
+            assert_eq!(fixture.live().setup.postures.len(), 1);
             fixture
-                .candidate
+                .lifecycle
+                .live_mut()
                 .select_victory(&fixture.battle, victory_selection::Selection::Solo(0))?;
-            assert_eq!(fixture.candidate.selection().unwrap().pose, None);
+            assert_eq!(fixture.live().selection().unwrap().pose, None);
         }
         let mut fixture = load(paranoid)?;
         let missing: Vec<_> = fixture
@@ -138,28 +140,30 @@ fn victory_commits_item_rewards_and_learned_techniques_once() -> Result<()> {
         .map_err(anyhow::Error::msg)?;
     let member = &mut party.members[REGAL];
     let arte = native_key::<ArteEntry>(session, 176)?;
-    member.techniques = [arte.clone()].into();
+    member.training.techniques = [arte.clone()].into();
     member.set_active_shortcuts([Some(arte), None, None, None]);
     member.experience = session.experience[39] - 1;
     member.hp /= 2;
     party.settings.battle_controls = [0; 4];
     let mut fixture = installed.start()?;
-    let session = &fixture.candidate.session;
+    let session = &fixture.live().session;
     let healer = native_key::<ArteEntry>(session, HEALER)?;
     let healer_id = technique(session, HEALER)?;
     let (item, item_id) = native_item_with_id(session, 1)?;
-    let actor = fixture.candidate.setup.actors[0].0;
+    let actor = fixture.live().setup.actors[0].0;
     assert_eq!(
         fixture.battle.technique_is_current(actor, healer_id),
         Some(false)
     );
-    let before_items = fixture.candidate.party.items[&item];
+    let before_items = fixture.live().party.items[&item];
     let before_battles = fixture.field.battles.total;
     let mut item_started = false;
     let mut item_used = false;
     let mut result_updates = 0;
     let mut awards = None;
     let mut outcome = None;
+    let mut accepted = false;
+    let session = session.clone();
     for _ in 0..4000 {
         if !item_started && fixture.battle.phase() != BattlePhase::Entry {
             fixture.battle.queue_item(use_on_self(actor, item_id))?;
@@ -169,9 +173,9 @@ fn victory_commits_item_rewards_and_learned_techniques_once() -> Result<()> {
             crate::battle::lifecycle::Input::with_confirm(result_updates >= 30),
             &mut super::test_support::Display,
         )?;
-        if !item_used && fixture.battle.ledger().items[actor.index()] == 1 {
+        if !item_used && fixture.battle.ledger().achievements[actor].items == 1 {
             item_used = true;
-            assert_eq!(fixture.candidate.party.items[&item], before_items - 1);
+            assert_eq!(fixture.live().party.items[&item], before_items - 1);
             fixture.battle.set_control_mode(actor, Control::Auto)?;
             for (index, enemy) in fixture.battle.actors().to_vec().iter().enumerate() {
                 if enemy.side == Side::Enemy {
@@ -185,15 +189,16 @@ fn victory_commits_item_rewards_and_learned_techniques_once() -> Result<()> {
                 }
             }
         }
-        if let Some(pending) = fixture.candidate.pending_results() {
+        if let Some(pending) = fixture.lifecycle.pending_results() {
             result_updates += 1;
+            accepted = pending.accepted;
             let regal = &pending.party.members[REGAL];
             let current = (pending.party.gald, regal.experience);
             observe!("fixed advancement";
                 *awards.get_or_insert(current) => current;
                 pending.party.battles.total => before_battles + 1;
                 regal.level => 39;
-                regal.techniques.contains(&healer);
+                regal.training.techniques.contains(&healer);
                 regal.active_shortcuts().contains(&Some(healer.clone()));
                 fixture.battle.technique_is_current(actor, healer_id) => Some(false);
             );
@@ -206,31 +211,31 @@ fn victory_commits_item_rewards_and_learned_techniques_once() -> Result<()> {
     let outcome = outcome.context("victory did not finish")?;
     assert!(item_used && result_updates >= 30);
     assert_eq!(fixture.battle.phase(), BattlePhase::Finished);
-    assert!(fixture.candidate.pending_results().unwrap().accepted);
-    let session = fixture.candidate.session.clone();
-    let completed = fixture.candidate.finish(&fixture.battle, &outcome)?;
+    assert!(accepted);
+    let completed = fixture.lifecycle.take_completed().unwrap();
+    assert_eq!(completed.result, outcome.result);
     observe!("completed rewards";
         completed.result => BattleResult::Victory;
         (completed.party.gald, completed.party.members[REGAL].experience) => awards.unwrap();
         completed.party.battles.total => before_battles + 1;
         completed.party.items[&item] => before_items - 1;
     );
-    let techniques = completed.party.members[REGAL].techniques.clone();
+    let techniques = completed.party.members[REGAL].training.techniques.clone();
     let shortcuts = completed.party.members[REGAL].active_shortcuts();
     let saved = super::test_support::commit_once(fixture.field, &session, completed)?;
     assert_eq!(saved.items[&item], before_items - 1);
-    assert_eq!(saved.members[REGAL].techniques, techniques);
+    assert_eq!(saved.members[REGAL].training.techniques, techniques);
     assert_eq!(saved.members[REGAL].active_shortcuts(), shortcuts);
     let next = Scenario::reload(&[8], 2, saved)?;
-    let actor = next.candidate.setup.actors[0].0;
-    let id = |key| next.candidate.technique_handle(key);
+    let actor = next.live().setup.actors[0].0;
+    let id = |key| next.live().technique_handle(key);
     let expected = techniques
         .iter()
         .map(id)
         .collect::<Result<std::collections::BTreeSet<_>>>()?;
     observe!("reloaded techniques";
         next.battle.current_techniques(actor) => Some(&expected);
-        next.candidate.party.members[REGAL].active_shortcuts() => shortcuts;
+        next.live().party.members[REGAL].active_shortcuts() => shortcuts;
     );
     for key in shortcuts.iter().flatten() {
         assert_eq!(
@@ -287,7 +292,7 @@ fn scripted_reserve_battle_restores_field_settings_and_resumes_with_the_outcome(
     world.input_enabled = true;
     world.party = Some(initial.clone());
     let resources = ResourceLibrary {
-        library: Some(test_support::native_library().clone()),
+        content: test_support::native_library().clone().into(),
         ..Default::default()
     };
     let mut runtime = EventRuntime::with_state(

@@ -1,7 +1,6 @@
 //! Companion policy using prepared character defaults and skill limits.
-use crate::{ActorId, Battle, Control::Auto, Cue, Side};
-use anyhow::{Context, Result};
-use resonance_content::requirements;
+use crate::Control::Auto;
+use crate::prelude::*;
 
 mod selection;
 use selection::{OpeningAction, Selection};
@@ -49,9 +48,10 @@ impl CompanionDefinition {
         self.positioning.validate()?;
         self.normal_selection.validate()?;
         self.tactics.validate()?;
-        requirements!("companion strategy needs living-opponent target handlers" =>
-            self.target_strategies.iter().all(|target| crate::TargetPolicy::PARTY.contains(target))
-        );
+        self.target_strategies
+            .iter()
+            .all(|target| crate::TargetPolicy::PARTY.contains(target))
+            .require("companion strategy needs living-opponent target handlers")?;
         for limits in self.limits {
             limits.validate()?;
         }
@@ -112,18 +112,19 @@ impl Battle {
     }
 
     pub fn refresh_strategy(&mut self, rows: &[StrategyRefresh]) -> Result<()> {
-        requirements!("strategy refresh requires battle entry or combat" =>
-            matches!(self.phase(), crate::BattlePhase::Entry | crate::BattlePhase::Combat)
-        );
+        matches!(
+            self.phase(),
+            crate::BattlePhase::Entry | crate::BattlePhase::Combat
+        )
+        .require("strategy refresh requires battle entry or combat")?;
         let party_count = self.actors.iter().filter(|a| a.side == Side::Party).count();
-        requirements!("strategy refresh needs every party actor" => rows.len() == party_count);
+        (rows.len() == party_count).require("strategy refresh needs every party actor")?;
         // Validate the full party before replacing any live policies.
         let mut policies = vec![None; self.actors.len()];
         for &StrategyRefresh { actor, choices } in rows {
             let i = actor.index();
-            requirements!("strategy refresh needs unique party actors" =>
-                self.actor(actor)?.side == Side::Party, policies[i].is_none()
-            );
+            (self.actor(actor)?.side == Side::Party && policies[i].is_none())
+                .require("strategy refresh needs unique party actors")?;
             let def = self.prepared.actor_setup[actor]
                 .companion
                 .as_ref()
@@ -159,16 +160,12 @@ impl Battle {
         })
     }
 
-    pub(crate) fn advance_companion_ai(
-        &mut self,
-        owner: ActorId,
-        cues: &mut Vec<Cue>,
-    ) -> Result<()> {
+    pub(crate) fn advance_companion_ai(&mut self, owner: ActorId) -> Result<()> {
         if self.actors[owner].control != Auto || !self.decision_ready(owner) {
             return Ok(());
         }
         if self.pending_technique(owner).is_some() {
-            self.request_queued_technique(owner, cues)?;
+            self.request_queued_technique(owner)?;
             return Ok(());
         }
         let decision = self.select_companion(owner, |selector| selector.opening())?;
@@ -180,7 +177,7 @@ impl Battle {
             OpeningAction::Formation => return self.maintain_companion_formation(owner),
             OpeningAction::Action(command) => command,
         };
-        let opponent = self.runtime[owner].target;
+        let opponent = self.actors[owner].opponent();
         // An offensive opening can become an ally-targeted finisher.
         let allied = self.actors[request.target].side == self.actors[owner].side;
         self.runtime[owner].support_target = if allied { request.target } else { owner };
@@ -246,7 +243,7 @@ impl Battle {
         owner: ActorId,
         previous: crate::NormalAttack,
     ) -> Result<Option<crate::NormalAttack>> {
-        let target = self.runtime[owner].target;
+        let target = self.actors[owner].opponent();
         self.select_companion(owner, |s| {
             let actors = &s.battle.actors;
             Ok(selection::approach(

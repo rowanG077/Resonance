@@ -2,13 +2,9 @@
 //! The renderer sees the last completed display list, never a live VM.
 use super::{Input, Menu, MenuAction, Mode, Page, ServiceCue};
 use crate::field::FieldInput;
-use anyhow::{Context, ensure};
-use resonance_content::{
-    library::Library,
-    menu_screen::{Access as Service, Key},
-};
+use crate::prelude::*;
+use resonance_content::menu_screen::{Access as Service, Key};
 use resonance_events::ScriptResult;
-use std::sync::Arc;
 use symphonia_script::vm::{
     AuthoredBindings as NativeBindings, Host as VmHost, Memory, NativeResult, NativeValue,
     RunEvent, Vm,
@@ -53,7 +49,7 @@ macro_rules! menu_api {
 // The VM validates each argument against its declared type. Bind it here in
 // declaration order, so handlers never count preceding fields or enum padding.
 // An optional host binding such as |menu = page(Page::Items)| runs the named
-// admission method first. A chained projection (service_view().shop()) checks
+// admission method first. A chained projection (vendor().shop()) checks
 // each boundary in order. Only the final borrow is visible to the handler.
 // usize denotes a script i32 used for indexing (negative indices miss). Brackets
 // borrow all the slots of one compound operand, including any resource keys.
@@ -62,9 +58,8 @@ macro_rules! menu_calls {
     (@suspends suspends) => { true };
     (@result) => { None };
     (@result $ty:expr) => { Some($ty) };
-    (@add $api:ident [] $($args:expr),*) => { $api.named_function($($args),*) };
-    (@add $api:ident [values] $($args:expr),*) => { $api.named_function_values($($args),*) };
-    (@add $api:ident [packed] $($args:expr),*) => { $api.named_function($($args),*) };
+    (@handler [values] $body:expr) => { symphonia_script::vm::NativeHandler::Values($body) };
+    (@handler $kind:tt $body:expr) => { symphonia_script::vm::NativeHandler::Scalar($body) };
     (@type usize) => { I32 };
     (@type Bits) => { Type::F32 };
     (@type ($ty:expr)) => { $ty };
@@ -130,16 +125,16 @@ macro_rules! menu_calls {
           $(-> $reply:ident $fields:tt)?;)*
     ) => {{
         $(
-            let $api = menu_calls!(@add $api [$($values)?]
+            let $api = $api.function(
                 concat!("game::", stringify!($module), "::", stringify!($name)),
-                &[$(stringify!($param)),*],
+                Some(&[$(stringify!($param)),*]),
                 &[$(menu_calls!(@type $($ty $(::$part)?)?)),*],
                 menu_calls!(@result $($result)? $(menu_record!(@type $module::$reply $fields))?),
                 menu_calls!(@suspends $($suspends)?),
-                |reader, args, _| menu_calls!(@invoke [$($values)?] $mode reader args
+                menu_calls!(@handler [$($values)?] |reader, args, _| menu_calls!(@invoke [$($values)?] $mode reader args
                     |$host $(= $($query $params).+)? $(, $texts)?| $body
                     $(-> $module::$reply $fields)?;
-                    $($param $(: $ty $(::$part)?)?),*)
+                    $($param $(: $ty $(::$part)?)?),*))
             );
         )*
         $api
@@ -160,10 +155,10 @@ macro_rules! menu_reads {
 trait WriteSlots: Sized {
     const WIDTH: usize = 1;
 
-    fn write(self, dest: &mut &mut [i32]);
+    fn write(self, dest: &mut &mut [impl From<i32>]);
 
     fn result(self) -> NativeResult {
-        let mut words = vec![0; Self::WIDTH];
+        let mut words = vec![0.into(); Self::WIDTH];
         self.write(&mut words.as_mut_slice());
         NativeResult::Values(words)
     }
@@ -173,10 +168,10 @@ trait WriteSlots: Sized {
 macro_rules! scalar_slots {
     ($($ty:ty => $encode:expr),+ $(,)?) => {
         $(impl WriteSlots for $ty {
-            fn write(self, dest: &mut &mut [i32]) {
-                *dest.split_off_first_mut().unwrap() = ($encode)(self);
+            fn write(self, dest: &mut &mut [impl From<i32>]) {
+                *dest.split_off_first_mut().unwrap() = ($encode)(self).into();
             }
-            fn result(self) -> NativeResult { NativeResult::Continue(Some(($encode)(self))) }
+            fn result(self) -> NativeResult { NativeResult::value(($encode)(self)) }
         })+
     };
 }
@@ -188,14 +183,14 @@ scalar_slots! {
 
 impl<T: WriteSlots, const N: usize> WriteSlots for [T; N] {
     const WIDTH: usize = T::WIDTH * N;
-    fn write(self, dest: &mut &mut [i32]) {
+    fn write(self, dest: &mut &mut [impl From<i32>]) {
         for element in self {
             element.write(dest);
         }
     }
 }
 
-fn write_field<const N: usize, T: WriteSlots>(value: T, dest: &mut &mut [i32]) {
+fn write_field<const N: usize, T: WriteSlots>(value: T, dest: &mut &mut [impl From<i32>]) {
     const { assert!(N == T::WIDTH, "wrong menu result field width") }
     value.write(dest);
 }
@@ -221,9 +216,9 @@ macro_rules! menu_record {
         );)+
     }};
     (@write $name:ident $fields:tt) => {{
-        let mut words = vec![0; <$name as $crate::menu::script::WriteSlots>::WIDTH];
+        let mut words = vec![0.into(); <$name as $crate::menu::script::WriteSlots>::WIDTH];
         menu_record!(@fill words $fields);
-        $crate::menu::script::values(words)
+        Ok($crate::menu::script::NativeResult::Values(words))
     }};
     ($vis:vis $kind:ident = $module:ident::$name:ident;
         fn $function:ident($($args:tt)*) { $($setup:tt)* } -> $fields:tt
@@ -276,8 +271,8 @@ fn indexed<const N: usize, T: Copy + Default>(
     map_array(std::array::from_fn(|i| i), f)
 }
 
-fn values(words: impl Into<Vec<i32>>) -> Reply {
-    Ok(NativeResult::Values(words.into()))
+fn values(words: impl IntoIterator<Item = i32>) -> Reply {
+    Ok(NativeResult::words(words))
 }
 
 const fn array(element: &'static Type, len: usize) -> Type {
@@ -358,7 +353,7 @@ impl<T: WriteSlots> IntoReply for T {
 }
 
 fn scalar(value: impl Into<i32>) -> Reply {
-    Ok(NativeResult::Continue(Some(value.into())))
+    Ok(NativeResult::value(NativeValue::Scalar(value.into())))
 }
 
 // Both embedded VMs use the same library resolution and expose their
@@ -369,10 +364,6 @@ macro_rules! menu_vm {
         pub fn native_declarations() -> Vec<NativeDeclaration> {
             $host::AUTHORED_NATIVES.declarations().collect()
         }
-        pub fn native_reference() -> String {
-            symphonia_script::compiler::native_reference_with_parameters($host::AUTHORED_NATIVES.signatures())
-        }
-
         impl VmHost for $host<'_> {
             fn text_store(&mut self) -> Option<&mut symphonia_script::stdlib::TextStore> {
                 let $h = self;
@@ -486,14 +477,13 @@ mod stack_tests;
 mod title;
 #[cfg(test)]
 pub(crate) use catalog::tests::controller as test_controller;
-pub use catalog::{Catalog, InstalledScreen, check};
+pub use catalog::{Catalog, InstalledScreen};
 pub use draw::*;
-pub use external::External;
 use gameplay::game_key;
 pub(super) use runtime::Runtime;
 use runtime::Tick;
 pub use runtime::Visit;
-pub use service::ServiceView;
+use service::Vendor;
 pub use ui::UiState;
 
 #[cfg(test)]
@@ -572,30 +562,8 @@ enum Pass {
     Layout,
 }
 
-#[derive(Clone)]
-struct PartySnapshot {
-    party: resonance_events::party::Party,
-    random: Option<resonance_events::GameplayRandom>,
-    changed: bool,
-}
-
-impl PartySnapshot {
-    fn restore(self, menu: &mut Menu) {
-        *menu.party_mut() = self.party;
-        if let Some(random) = self.random {
-            menu.checkpoint
-                .as_mut()
-                .unwrap()
-                .progress_mut()
-                .gameplay_random = random;
-        }
-        menu.party_changed = self.changed;
-    }
-}
-
 struct Host<'a> {
     effects: &'a mut Visit,
-    before: &'a mut Option<Box<PartySnapshot>>,
     access: Option<Page>,
     cache: QueryCache,
     pass: Pass,
@@ -603,7 +571,7 @@ struct Host<'a> {
     entering: bool,
     combat: Option<super::techniques::Combat<'a>>,
     slot_confirmation: Option<usize>,
-    service: Option<ServiceView<'a>>,
+    service: Option<Vendor<'a>>,
     screen: &'a InstalledScreen,
     menu: &'a mut Menu,
     catalog: &'a Catalog,
@@ -650,6 +618,29 @@ impl Assets<'_> {
             .validate_asset_type(kind, reference)
             .script()
     }
+}
+
+/// Both controller and paint tasks run with the same instruction budget
+/// and report the authored call chain through any imported libraries.
+fn run_vm(
+    vm: &mut Vm,
+    host: &mut impl VmHost,
+    memory: &mut Memory,
+    context: impl std::fmt::Display,
+) -> anyhow::Result<RunEvent> {
+    use std::fmt::Write;
+    vm.run(host, memory, 100_000)
+        .map(|result| result.event)
+        .map_err(|error| {
+            let mut message = format!("{context}: {error}");
+            for frame in vm.source_trace(error.pc) {
+                write!(message, "\n  in {}", frame.function).unwrap();
+                if let Some(at) = frame.location {
+                    write!(message, " ({}:{}:{})", at.file, at.line, at.column).unwrap();
+                }
+            }
+            anyhow::Error::msg(message)
+        })
 }
 
 fn literal(program: &Program, index: i32) -> Reply<&str> {
@@ -749,13 +740,6 @@ impl<'a> Host<'a> {
         self.writable()?;
         self.cache = Default::default();
         reject!(!self.menu.has_party(), "no menu party");
-        self.before.get_or_insert_with(|| {
-            Box::new(PartySnapshot {
-                party: self.menu.party().clone(),
-                random: self.menu.progress().map(|p| p.gameplay_random),
-                changed: self.menu.party_changed,
-            })
-        });
         Ok(self.menu)
     }
 }

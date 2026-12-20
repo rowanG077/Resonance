@@ -20,7 +20,8 @@ pub(crate) struct Target(Handle<Image>);
 pub(crate) struct Panel {
     pub(super) font: Arc<BitmapFont>,
     pub(super) input_atlas: Arc<Atlas>,
-    layers: [Layer; 3],
+    pub(super) surfaces: [Surface; 3],
+    canvas: DrawList,
 }
 
 pub(crate) fn setup(
@@ -54,30 +55,16 @@ pub(crate) fn setup(
 
 /// Borrow the font and materials already admitted by shared UI preparation.
 pub(crate) fn prepare(world: &mut World, field: &super::Artwork) {
-    let resident = world.resource::<Resident>().clone();
-    let white = resident.images(&mut world.resource_mut::<Assets<Image>>())[0].clone();
-    let background = world
-        .resource_mut::<Assets<Surface>>()
-        .add(Surface::plain(white));
-    let mut index = 0;
-    let layers = [
-        background,
-        field.menu.input_material(),
-        field.dialogue.font.clone(),
-    ]
-    .map(|material| {
-        let layer = Layer::new(material, index as f32, &mut world.commands());
-        index += 1;
-        world
-            .commands()
-            .entity(layer.entity)
-            .insert(RenderLayers::layer(LAYER));
-        layer
-    });
+    let canvas = DrawList::new(&mut world.commands(), RenderLayers::layer(LAYER));
     world.insert_resource(Panel {
         font: field.font().clone(),
         input_atlas: field.menu.skin().inputs.atlas.clone(),
-        layers,
+        surfaces: [
+            field.fade_surface.clone(),
+            field.menu.input_material().clone(),
+            field.dialogue.font().clone(),
+        ],
+        canvas,
     });
 }
 
@@ -89,7 +76,7 @@ pub(crate) fn update(
     preferences: Option<Res<crate::config::Preferences>>,
     resident: Res<crate::loading::Resident>,
     device: Res<input_icons::DeviceTracker>,
-    mut panel: Option<ResMut<Panel>>,
+    panel: Option<Res<Panel>>,
     mut camera: Single<&mut Camera, With<PauseCamera>>,
     mut commands: Commands,
     mut elapsed: Local<f32>,
@@ -99,29 +86,24 @@ pub(crate) fn update(
         *elapsed = 0.;
         return;
     }
-    let Some(panel) = panel.as_deref_mut() else {
+    let Some(panel) = panel.as_deref() else {
         return;
     };
     *elapsed += time.delta_secs();
-    let settings = crate::input::settings(session.as_deref(), preferences.as_deref());
+    let map = crate::input::game_keymap(session.as_deref(), preferences.as_deref());
     match draw(
         &panel.font,
         &panel.input_atlas,
         resident.menu_labels(),
-        &settings.keymap,
+        &map,
         device.device(),
         *elapsed,
     ) {
-        Ok(batches) => {
-            let sizes = [
-                [1, 1],
-                panel.input_atlas.size,
-                [panel.font.width, panel.font.height],
-            ];
-            for ((layer, batch), size) in panel.layers.iter_mut().zip(batches).zip(sizes) {
-                layer.publish_ref(&batch, size, &mut commands);
+        Ok(batches) => panel.canvas.paint(&mut commands, |draw| {
+            for (i, batch) in batches.iter().enumerate() {
+                draw(i as f32, &panel.surfaces[i], batch);
             }
-        }
+        }),
         Err(error) => error!("Pause overlay: {error:#}"),
     }
 }

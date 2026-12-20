@@ -10,10 +10,10 @@ use resonance_content::{
     arte::elemental,
     battle_action::HitElement,
     battle_martial::{
-        Attack, BurstProjectile, ChainDelay, ContactBurst, Hammer, HammerPattern, HammerShot,
-        Launch, LuckyAlternate, ProjectileCondition, ProjectileFeedback, ProjectileVariant,
-        Shockwave, ShotBurst, Shots, Steal, StealBonus, StealBonusOdds, elapse_events,
-        gameplay_tick,
+        Attack, BurstProjectile, CallbackProjectile, ChainDelay, ContactBurst, Fire, Hammer,
+        HammerPattern, HammerShot, Launch, LuckyAlternate, ProjectileCondition, ProjectileFeedback,
+        ProjectileVariant, Salvo, Shockwave, ShotBurst, Steal, StealBonus, StealBonusOdds,
+        elapse_events, gameplay_tick,
     },
     battle_normal::{Event, ProjectileRef},
     battle_projectile::{DamageKind, Effect, ProjectileOrigin},
@@ -50,8 +50,10 @@ impl Recipes<'_> {
     // The projectile selector is a byte offset into btlusual's array
     // of 400-byte projectile records.
     fn projectile_member(&self, operand: u32) -> Result<u16> {
-        let offset = self.source.executable.word(operand)?;
-        ensure!(offset.is_multiple_of(400), "misaligned martial projectile");
+        let offset = self.source.image().word(operand)?;
+        offset
+            .is_multiple_of(400)
+            .require("misaligned martial projectile")?;
         Ok((offset / 400).try_into()?)
     }
 
@@ -64,7 +66,9 @@ impl Recipes<'_> {
 }
 
 fn hit_index(offset: u8) -> Result<u8> {
-    ensure!(offset.is_multiple_of(28), "misaligned martial hit");
+    offset
+        .is_multiple_of(28)
+        .require("misaligned martial hit")?;
     Ok(offset / 28)
 }
 
@@ -92,7 +96,7 @@ impl Tracks<'_> {
             return Ok(());
         }
 
-        let image = self.recipes.source.executable.as_ref();
+        let image = self.recipes.source.image();
         let callback = image.martial_callback(self.member, false)?.2;
         let code = image.slice(callback, 0xe5)?;
         let at = releases(code).next().context("missing elemental release")?;
@@ -188,7 +192,7 @@ impl Tracks<'_> {
         Ok((attack, alternate))
     }
     fn track(&self, variant: usize, steal_success: bool) -> Result<(Attack, Vec<(u16, u8)>)> {
-        let image = self.recipes.source.executable.as_ref();
+        let image = self.recipes.source.image();
         let id = self.technique;
         let rules = self.streams.rules;
         let row = lookup!(self.streams.variants[variant] => "missing martial variant")?;
@@ -201,9 +205,8 @@ impl Tracks<'_> {
             _ => TrackClock::Martial,
         };
         let model_timing = clock != TrackClock::Martial;
-        requirements!("unexpected alternate steal track" =>
-            !steal_success || matches!(id, Some(ItemThief | ItemRover))
-        );
+        (!steal_success || matches!(id, Some(ItemThief | ItemRover)))
+            .require("unexpected alternate steal track")?;
         let commands = (!steal_success).then_some(super::CommandSet::Martial(id));
         let MotionTrack {
             mut events,
@@ -212,14 +215,13 @@ impl Tracks<'_> {
             pose_sequence,
         } = self.streams.track(row, clock, commands, |contact| {
             if contact[2] as i8 != -2 {
-                ensure!(contact[2] != 0, "invalid party contact");
+                (contact[2] != 0).require("invalid party contact")?;
                 return Ok(Event::Contact(
                     rules.contact(contact, native::ContactKind::Action)?,
                 ));
             }
-            requirements!("martial projectile count or modifier is not prepared" =>
-                contact[3] == 1, half(contact, 22)? == 0
-            );
+            (contact[3] == 1 && half(contact, 22)? == 0)
+                .require("martial projectile count or modifier is not prepared")?;
             let recoil = if steal_success {
                 contact[20]
             } else {
@@ -307,12 +309,12 @@ impl Tracks<'_> {
             rearm_on_blend: true,
             presentation: None,
             events,
-            shots: None,
+            shots: Vec::new(),
+            hammer: None,
             blend_timing: model_timing,
             pose_sequence,
             finish_pose,
             lucky_alternate: None,
-            hammer: None,
             steal: None,
         };
         Ok((attack, holds))
@@ -326,7 +328,7 @@ impl Tracks<'_> {
         variant: usize,
         holds: &[(u16, u8)],
     ) -> Result<Attack> {
-        let image = self.recipes.source.executable.as_ref();
+        let image = self.recipes.source.image();
         let mut earth = base.clone();
         let id = if variant == 0 {
             elemental::GRAVE_BLADE
@@ -398,8 +400,8 @@ impl Tracks<'_> {
         holds: &[(u16, u8)],
     ) -> Result<()> {
         let rules = self.streams.rules;
-        let image = self.recipes.source.executable.as_ref();
-        let mut projectile = |index, operand| -> Result<u16> {
+        let image = self.recipes.source.image();
+        let projectile = |index, operand| -> Result<CallbackProjectile> {
             let member = self.recipes.projectile_member(operand)?;
             let row = self.recipes.projectile(member)?;
             // Some handlers override the projectile's damage kind or recoil
@@ -411,38 +413,32 @@ impl Tracks<'_> {
                 _ => (row[0x11], row[0x13]),
             };
             let hit = rules.decode(index, native::damage_kind(kind)?, recoil)?;
-            action.callbacks.callback_hits.insert(index, hit);
-            Ok(member)
+            Ok(CallbackProjectile { member, hit })
         };
-        // A volley always uses hit zero. Its optional second shot uses hit one
-        // and installs the effect selected by the native rebound callback.
-        let mut volley = |operand, burst: Option<(u32, u32, bool)>| -> Result<()> {
-            let member = projectile(0, operand)?;
-            let burst = match burst {
-                None => None,
-                Some((at, effect, rebound)) => Some(ShotBurst {
-                    member: projectile(1, at)?,
-                    effect: image.byte(effect)?,
-                    rebound,
-                }),
-            };
-            action.shots = Some(Shots::Volley { member, burst });
-            Ok(())
-        };
-        let mut add = |raw, offset, heading, secondary| -> Result<()> {
-            action.callbacks.launches.push(Launch {
-                at: gameplay_tick(u16::from(raw), 0, holds)?,
+        let elapsed = |raw: u8| gameplay_tick(u16::from(raw), 0, holds);
+        let mut launches = Vec::new();
+        let launch = |raw, offset, heading| -> Result<_> {
+            Ok(Launch {
+                at: elapsed(raw)?,
+                origin: Default::default(),
                 offset,
                 heading,
-                secondary,
-            });
-            Ok(())
+            })
+        };
+        let straight = |age| launch(age, [0.; 3], 0.);
+        let mut fire = |projectile, fire, launches| {
+            action.shots.push(Salvo {
+                projectile,
+                fire,
+                launches,
+            })
         };
         match id {
             HurricaneThrustLloyd => {
-                add(image.byte(0x40765a)?, [0.; 3], 0., false)?;
+                let at = elapsed(image.byte(0x40765a)?)?;
                 let hit = hit_index(image.byte(0x4076e0)?)?;
                 action.callbacks.contact_burst = Some(ContactBurst {
+                    at,
                     hit: rules.decode(hit, DamageKind::Slash, image.byte(0x40769c)?)?,
                     projectile: BurstProjectile::Cylinder {
                         lifetime: image.byte(0x4076ca)?.into(),
@@ -464,18 +460,26 @@ impl Tracks<'_> {
                     spread: double @ angle;
                 }
                 for (i, at) in (start..end).step_by(step).enumerate() {
-                    add(at, [0.; 3], (i as f32 - 1.) * spread, false)?;
+                    launches.push(launch(at, [0.; 3], (i as f32 - 1.) * spread)?);
                 }
-                volley(shot, None)?;
+                fire(projectile(0, shot)?, Fire::Volley, launches);
             }
             GrandChariot => {
                 let offset = [0., 0., image.float(0x8830a0)?];
                 let angle = image.double_as_float(0x883008)?;
                 let at = image.byte(0x409021)?;
-                add(at, offset, angle, false)?;
-                add(at, offset, -angle, false)?;
-                add(image.byte(0x40919b)?, offset, 0., true)?;
-                volley(0x409103, Some((0x40925a, 0x409289, false)))?;
+                fire(
+                    projectile(0, 0x409103)?,
+                    Fire::Volley,
+                    vec![launch(at, offset, angle)?, launch(at, offset, -angle)?],
+                );
+                fire(
+                    projectile(1, 0x40925a)?,
+                    Fire::Burst {
+                        effect: image.byte(0x409289)?,
+                    },
+                    vec![launch(image.byte(0x40919b)?, offset, 0.)?],
+                );
             }
             ParaBall | TorrentialParaBall => {
                 let (first, count, shot) = if id == ParaBall {
@@ -486,50 +490,52 @@ impl Tracks<'_> {
                 for i in 0..count {
                     let age = image.byte(first + 6 * i)?;
                     let side = image.float(0x883080 + 4 * (i % 2))?;
-                    add(
+                    launches.push(launch(
                         age,
                         [side, image.float(0x883088)?, image.float(0x882c90)?],
                         0.,
-                        false,
-                    )?;
+                    )?);
                 }
-                volley(shot, Some((0x40c517, 0x40c53c, true)))?;
+                let rebound = ShotBurst {
+                    projectile: projectile(1, 0x40c517)?,
+                    effect: image.byte(0x40c53c)?,
+                };
+                fire(projectile(0, shot)?, Fire::Rebound(rebound), launches);
             }
-            PowHammer => add(image.byte(0x40851f)?, [0.; 3], 0., false)?,
-            PowPowHammer => {
-                let step = usize::from(image.pulse(0x40862a)?);
-                for age in (image.byte(0x408614)?..image.byte(0x40861e)?).step_by(step) {
-                    add(age, [0.; 3], 0., false)?;
+            PowHammer | PowPowHammer | HammerRain => {
+                if id == PowHammer || variant == 0 {
+                    self.hammer(action, id, variant.try_into()?, elapsed)?;
                 }
-            }
-            HammerRain => {
-                add(image.byte(0x4087d9)?, [0.; 3], 0., false)?;
-                add(image.byte(0x40885b)?, [0.; 3], 0., false)?;
             }
             StardustCross => {
-                add(image.byte(0x4093cf)?, [0.; 3], 0., false)?;
                 let offset = [0., image.float(0x88308c)?, image.float(0x883090)?];
                 let step = usize::from(image.pulse(0x409464)?);
                 for age in (image.byte(0x40944e)?..image.byte(0x409458)?).step_by(step) {
-                    add(age, offset, 0., true)?;
-                    add(age, offset, 0., true)?;
+                    launches.extend([launch(age, offset, 0.)?; 2]);
                 }
                 let opening = projectile(0, 0x409417)?;
-                let lifetime = signed(self.recipes.projectile(opening)?, 0xc)?;
+                let lifetime = signed(self.recipes.projectile(opening.member)?, 0xc)?;
                 let adjustment = image.byte(0x409443)? as i8;
-                action.shots = Some(Shots::Rain {
+                let lifetime = u32::try_from(i32::from(lifetime) + i32::from(adjustment))?;
+                fire(
                     opening,
-                    opening_lifetime: u32::try_from(i32::from(lifetime) + i32::from(adjustment))?,
-                    member: projectile(1, 0x409535)?,
-                    position_range: image.small(0x4094ab)? + 1,
-                    position_step: image.double_as_float(0x883098)?,
-                });
+                    Fire::Opening { lifetime },
+                    vec![straight(image.byte(0x4093cf)?)?],
+                );
+                fire(
+                    projectile(1, 0x409535)?,
+                    Fire::Scatter {
+                        position_range: (image.small(0x4094ab)? + 1).try_into()?,
+                        position_step: image.double_as_float(0x883098)?,
+                    },
+                    launches,
+                );
             }
             LightningBlade | SLightningBlade => {
                 let mut ages =
                     releases(image.slice(image.martial_callback(self.member, false)?.2, 0x140)?);
                 let age = ages.next().context("missing attack release")?;
-                add(age, [0.; 3], 0., false)?;
+                let at = elapsed(age)?;
                 // Both blades overwrite the projectile's birth and damage kind.
                 let alternate = id == SLightningBlade;
                 let [operand, birth, kind] = if alternate {
@@ -544,6 +550,7 @@ impl Tracks<'_> {
                     self.recipes.projectile(member)?[0x13]
                 };
                 action.callbacks.contact_burst = Some(ContactBurst {
+                    at,
                     hit: rules.decode(1, native::damage_kind(image.byte(kind)?)?, recoil)?,
                     projectile: BurstProjectile::Resident {
                         member,
@@ -605,23 +612,29 @@ impl Tracks<'_> {
                     let start = image.byte(displacement)?.wrapping_neg();
                     let step = usize::from(image.pulse(mask)?);
                     for age in (0..=image.byte(bound)?).step_by(step) {
-                        add(start + age, [0.; 3], 0., false)?;
+                        launches.push(straight(start + age)?);
                     }
                 }
-                action.shots = Some(Shots::Sweep {
-                    member: projectile(0, operand)?,
-                    forward: image.double_as_float(0x882dd0)?,
-                    ground: id == InfiniteDestruction,
-                });
+                fire(
+                    projectile(0, operand)?,
+                    Fire::Sweep {
+                        forward: image.double_as_float(0x882dd0)?,
+                        ground: id == InfiniteDestruction,
+                    },
+                    launches,
+                );
             }
-        }
-        if id == PowHammer || (variant == 0 && matches!(id, PowPowHammer | HammerRain)) {
-            self.hammer(action, id, variant.try_into()?)?;
         }
         Ok(())
     }
 
-    fn hammer(&self, action: &mut Attack, id: TechniqueId, variant: u8) -> Result<()> {
+    fn hammer(
+        &self,
+        action: &mut Attack,
+        id: TechniqueId,
+        variant: u8,
+        elapsed: impl Fn(u8) -> Result<u16>,
+    ) -> Result<()> {
         let all_rules = self.streams.rules;
         let rules = if id == HammerRain {
             HitRules {
@@ -649,8 +662,8 @@ impl Tracks<'_> {
         };
         let member = self.recipes.projectile_member(projectile)?;
         let projectile = self.recipes.projectile(member)?;
-        let birth = self.recipes.source.executable.byte(birth)?;
-        ensure!(rules.rows.len() == 3, "invalid hammer hit count");
+        let birth = self.recipes.source.image().byte(birth)?;
+        (rules.rows.len() == 3).require("invalid hammer hit count")?;
         let impact = crate::audio_effects::projectile_feedback(ProjectileFeedback {
             effect: u16::from(rules.rows[0][22]),
             sound: half(&rules.rows[0], 16)?,
@@ -658,10 +671,8 @@ impl Tracks<'_> {
         })?;
         let shot = |index| -> Result<_> {
             let mut hit = rules.decode(index, DamageKind::Slash, projectile[0x13])?;
-            ensure!(
-                native::take_feedback(&mut hit) == impact,
-                "hammer contact feedback differs between variants"
-            );
+            (native::take_feedback(&mut hit) == impact)
+                .require("hammer contact feedback differs between variants")?;
             Ok(HammerShot {
                 birth_effect: birth.wrapping_add(index),
                 hit,
@@ -669,7 +680,7 @@ impl Tracks<'_> {
         };
         // A right shift converts luck into a percentage. Repeated launches also
         // test the held element and a random bit mask before choosing Ice Hammer.
-        let image = self.recipes.source.executable.as_ref();
+        let image = self.recipes.source.image();
         let divisor = |at| {
             1u16.checked_shl(image.byte(at)?.into())
                 .and_then(std::num::NonZeroU16::new)
@@ -697,13 +708,8 @@ impl Tracks<'_> {
                 crate::battle_projectiles::scene_record(projectile, self.recipes.reset_scale)?;
             let shot = shot(index)?;
             definition.bindings.birth_effect.member = shot.birth_effect;
-            let launch = action
-                .callbacks
-                .launches
-                .pop()
-                .context("missing Pow Hammer launch")?;
             action.events.push((
-                launch.at,
+                elapsed(image.byte(0x40851f)?)?,
                 Event::EmitProjectile {
                     definition: Box::new(definition),
                     hit: shot.hit,
@@ -713,7 +719,13 @@ impl Tracks<'_> {
             action.events.sort_by_key(|(at, _)| *at);
             return Ok(());
         };
+        let times;
         let pattern = if id == PowPowHammer {
+            let step = usize::from(image.pulse(0x40862a)?);
+            times = (image.byte(0x408614)?..image.byte(0x40861e)?)
+                .step_by(step)
+                .map(elapsed)
+                .collect::<Result<_>>()?;
             HammerPattern::Volley {
                 offset: [0., image.float(0x72f8cc)?, image.float(0x882e10)?],
                 forward: image.float(0x882bd0)?,
@@ -721,29 +733,29 @@ impl Tracks<'_> {
             }
         } else {
             let opening_member = self.recipes.projectile_member(0x408829)?;
-            HammerPattern::Ring {
-                count: image.byte(0x408ac5)?,
-                jitter_range: image.half(0x408a13)?,
-                offset: [0., image.float(0x88308c)?, image.float(0x8830b0)?],
-                radians: image.double_as_float(0x882fe8)?,
-                step: image.double_as_float(0x8830a8)?,
-                speed: image.double_as_float(0x882e18)?,
-                speed_jitter: image.double_as_float(0x882d18)?,
-                lift: image.double_as_float(0x8829c8)?,
-                lift_jitter: image.double_as_float(0x882b50)?,
-                opening_member,
+            native! { pe image; count: u8 @ 0x408ac5; jitter_range: u16 @ 0x408a13; }
+            let offset = [0., image.float(0x88308c)?, image.float(0x8830b0)?];
+            times = vec![
+                elapsed(image.byte(0x4087d9)?)?,
+                elapsed(image.byte(0x40885b)?)?,
+            ];
+            columns! { HammerPattern::Ring from pe image {
+                radians: double @ 0x882fe8, step: double @ 0x8830a8,
+                speed: double @ 0x882e18, speed_jitter: double @ 0x882d18,
+                lift: double @ 0x8829c8, lift_jitter: double @ 0x882b50,
+            } with {
+                count, jitter_range: jitter_range.try_into()?, offset, opening_member,
                 opening_hit: all_rules.decode(
-                    0,
-                    DamageKind::Slash,
-                    self.recipes.projectile(opening_member)?[0x13],
+                    0, DamageKind::Slash, self.recipes.projectile(opening_member)?[0x13],
                 )?,
-            }
+            } }
         };
         let minimum_uses = image.half(minimum)?;
         let element = *resonance_content::menu_data::Element::ALL
             .get(usize::from(image.byte(element)?.wrapping_sub(1)))
             .context("invalid hammer element")?;
         action.hammer = Some(Hammer {
+            times,
             pattern,
             member,
             fallback: shot(0)?,
@@ -778,12 +790,12 @@ impl Tracks<'_> {
             .next()
             .context("missing Item Thief opening pose")?;
         let rules = self.streams.rules;
-        ensure!(rules.rows.len() == 3, "invalid Item Thief hit count");
+        (rules.rows.len() == 3).require("invalid Item Thief hit count")?;
         let bonus_member = self.recipes.projectile_member(0x408c74)?;
         let projectile = self.recipes.projectile(bonus_member)?;
-        let image = self.recipes.source.executable.as_ref();
+        let image = self.recipes.source.image();
         let jitter = image.float(0x72f418)?;
-        ensure!(jitter >= 0., "invalid Item Thief bonus motion");
+        (jitter >= 0.).require("invalid Item Thief bonus motion")?;
         let attempt_at = image.small(0x408cf0)? + opening_blend;
         let armor = image.half(0x408dbe)?;
         success.events.insert(

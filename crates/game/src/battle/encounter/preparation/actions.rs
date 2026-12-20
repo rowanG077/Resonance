@@ -1,4 +1,5 @@
 use super::*;
+use resonance_content::Required;
 
 impl Fighter<'_> {
     /// Bind controls and spell, guard, and finisher choices to executable
@@ -8,29 +9,16 @@ impl Fighter<'_> {
         resources: &mut Resources<'_>,
         options: &PrepareOptions,
         source: &model::ModelSource,
-        model: Option<&ModelDefinition>,
         setup: &mut resonance_battle::ActorSetup,
     ) -> Result<()> {
-        use resonance_content::action::Execution;
+        let model = setup.model.as_deref();
         let input = self.input;
         let actor = self.member;
-        let null_motions = &input.source.null_motions;
+        let null_motions = &input.body.source.null_motions;
         let character = &input.character;
-        let member = self.settings;
+        let member = self.rig.member;
         setup.control = Some(battle::control::party(member, model, |normal, role| {
-            let selected = resources
-                .actions
-                .get(&normal.action)
-                .context("uncaptured normal action")?;
-            let attack = match &selected.execution {
-                Execution::Normal { track } => {
-                    resources.prepare_normal(source, track, model, null_motions)?
-                }
-                Execution::Martial(track) => {
-                    resources.local_attack(source, &normal.action, track, model)?
-                }
-                _ => anyhow::bail!("directional normal requires a martial action"),
-            };
+            let attack = resources.normal(source, &normal.action, model, null_motions)?;
             let action = battle::ActionDefinition::normal(attack, role, normal);
             Ok(resources.definitions.insert(action))
         })?);
@@ -38,58 +26,49 @@ impl Fighter<'_> {
             source,
             profile: &input.action_profile,
             guard: member.special_guard.as_ref(),
-            form: actor.battle_form().map(|form| (input.member, form)),
+            form: input.form().map(|form| (input.member, form.rules.as_ref())),
             costume: &actor.costume,
             null_motions,
             skills: &self.skills,
         };
-        let catalogue = &resources.rules.techniques;
-        let techniques = &mut self.techniques;
-        for key in catalogue.learned_by(character)? {
-            let arte = crate::battle::encounter::resources::Arte::resolve(catalogue, key)?;
-            if let Some(action) = resources.prepare_technique(performer, model, arte)? {
-                techniques.insert(arte.id, action);
+        let guard = actor.special_guard();
+        let training = setup
+            .repertoire
+            .training()
+            .context("missing fighter training")?;
+        let mut disabled = Vec::new();
+        let mut has_spell = false;
+        setup.techniques = battle::control::techniques(training, guard, |arte| {
+            let current = training.current().contains(&TechniqueId(arte.id));
+            let Some(action) = resources.prepare_technique(performer, model, arte)? else {
+                if current {
+                    resources.files.diagnostics().report("battle technique preparation",
+                        anyhow::anyhow!("learned technique {} for character {character:?} has no executable action", arte.key))?;
+                }
+                return Ok(None);
+            };
+            if guard == Some(arte.key) {
+                setup.special_guard = Some(action);
             }
-        }
-        let links = self.form_links(&resources.definitions)?;
-        let techniques = &self.techniques;
-        for technique in &actor.techniques {
-            if resources
-                .arte_handle(technique)
-                .is_ok_and(|id| !techniques.contains_key(&id))
-            {
-                resources.files.diagnostics().report("battle technique preparation",
-                    anyhow::anyhow!("learned technique {technique} for character {character:?} has no executable action"))?;
+            if current && actor.disabled_techniques.contains(arte.key) {
+                disabled.push(action);
             }
+            has_spell |= matches!(
+                resources.definitions[action],
+                battle::ActionDefinition::Casting(_)
+            );
+            Ok(Some(action))
+        })?;
+        for action in disabled {
+            setup.repertoire.set_enabled(action, false);
         }
-        let casts = |&key| {
-            matches!(
-                resources.definitions[key].execution,
-                battle::ActionExecution::Casting(_)
-            )
-        };
-        if !techniques.values().any(casts) {
+        if !has_spell {
             setup.spell_charge = None;
         }
         self.prepare_finishers(options, setup)?;
-        setup.martial_finishers.extend(links);
-        let guard = actor.special_guard();
-        setup.techniques =
-            battle::control::techniques(&resources.rules.techniques, character, guard, techniques)?;
-        let action =
-            |key| -> Result<_> { Ok(techniques.get(&resources.arte_handle(key)?).copied()) };
-        setup.disabled_techniques = actor
-            .disabled_techniques
-            .iter()
-            .filter_map(|key| action(key).transpose())
-            .collect::<Result<_>>()?;
+        self.form_links(&resources.definitions, setup)?;
         setup.companion = Some(battle::companion::prepare(&self.assets.rules.party, actor)?);
-        setup.special_guard = guard.map(action).transpose()?.flatten();
-        anyhow::ensure!(
-            actor.battle_form().is_none() || setup.special_guard.is_some(),
-            "missing form guard"
-        );
-        Ok(())
+        (input.form().is_none() || setup.special_guard.is_some()).require("missing form guard")
     }
 
     /// Both profile commands and form links resolve through the actor's bound
@@ -99,7 +78,7 @@ impl Fighter<'_> {
         trigger: &resonance_content::battle_rules::MartialTrigger,
     ) -> Result<MartialTrigger> {
         trigger.clone().try_map(
-            |key| self.assets.arte_handle(&key).map(TechniqueId),
+            |key| self.assets.rules.techniques.technique_id(&key),
             |blocked| {
                 let Some((actor, item)) = blocked else {
                     return Ok(None);
@@ -116,22 +95,26 @@ impl Fighter<'_> {
     }
 
     /// Check every authored link, including the ones locked behind a higher level.
-    fn form_links(&self, definitions: &battle::ActionDefinitions) -> Result<Vec<MartialFinisher>> {
-        use battle::ActionExecution::Attack;
-        let mut links = Vec::new();
-        let Some(form) = self.member.battle_form() else {
-            return Ok(links);
+    fn form_links(
+        &self,
+        definitions: &battle::ActionDefinitions,
+        setup: &mut resonance_battle::ActorSetup,
+    ) -> Result<()> {
+        use battle::ActionDefinition::Attack;
+        let Some(form) = self.input.form().map(|form| &form.rules) else {
+            return Ok(());
         };
-        let attack = |id: u16| {
-            let key = *self.techniques.get(&id)?;
-            let Attack(attack) = &definitions[key].execution else {
+        let attack = |setup: &resonance_battle::ActorSetup, id: TechniqueId| {
+            let key = setup.technique_by_id(id)?.action;
+            let Attack(attack) = &definitions[key] else {
                 return None;
             };
             Some((key, attack))
         };
         for link in &form.overlimit_links {
             let finisher = &link.finisher;
-            let (output, _) = attack(self.assets.arte_handle(finisher)?).with_context(|| {
+            let (output, _) = attack(setup, self.assets.rules.techniques.technique_id(finisher)?)
+                .with_context(|| {
                 format!("battle form finisher {finisher} must be a martial action")
             })?;
             let trigger = self.trigger(&link.trigger)?;
@@ -142,24 +125,19 @@ impl Fighter<'_> {
                         .rules
                         .techniques
                         .entries()
-                        .entry(usize::from(id.0))?
-                        .0
-                        .as_str();
-                    anyhow::ensure!(
-                        attack(id.0).is_some_and(|(_, source)| source.chain_at.is_some()),
-                        "battle form follow-up source {key} must be a martial action with chain_at"
-                    );
+                        .key(usize::from(id.0))?;
+                    attack(setup, *id).is_some_and(|(_, source)| source.chain_at.is_some()).require_with(|| format!("battle form follow-up source {key} must be a martial action with chain_at"))?;
                 }
             }
             if self.member.level >= link.minimum_level {
-                links.push(MartialFinisher {
+                setup.martial_finishers.push(MartialFinisher {
                     trigger,
                     output,
                     learn_on_victory: None,
                 });
             }
         }
-        Ok(links)
+        Ok(())
     }
 
     fn prepare_finishers(
@@ -170,16 +148,23 @@ impl Fighter<'_> {
         use resonance_content::battle_rules::FinisherTrigger;
         let owner = &self.input.character;
         let binding = |key| -> Result<_> {
-            let id = self.assets.arte_handle(key)?;
-            let action = self.techniques.get(&id).with_context(|| {
-                format!("finisher for {owner} requires an executable action for {key}")
-            })?;
-            Ok((TechniqueId(id), *action))
+            let id = self.assets.rules.techniques.technique_id(key)?;
+            let technique = setup
+                .techniques
+                .iter()
+                .find(|row| row.catalogue == id)
+                .with_context(|| {
+                    format!("finisher for {owner} requires an executable action for {key}")
+                })?;
+            Ok((technique.catalogue, technique.action))
         };
-        for rule in &self.settings.finishers {
-            if rule
-                .event_flag
-                .is_some_and(|flag| !options.event_flags.contains(&flag))
+        let form = self.input.form().map(|form| &form.rules);
+        for rule in &self.rig.member.finishers {
+            // A doll can borrow a profile without taking all of its hidden commands.
+            if form.is_some_and(|form| !form.hidden.contains(&rule.output))
+                || rule
+                    .event_flag
+                    .is_some_and(|flag| !options.event_flags.contains(&flag))
                 || rule
                     .minimum_story
                     .is_some_and(|stage| options.story < stage)
@@ -208,7 +193,7 @@ impl Fighter<'_> {
                             required_uses: required_uses
                                 .iter()
                                 .map(|(key, uses)| {
-                                    Ok((TechniqueId(self.assets.arte_handle(key)?), *uses))
+                                    Ok((self.assets.rules.techniques.technique_id(key)?, *uses))
                                 })
                                 .collect::<Result<_>>()?,
                             trigger: *payment,
@@ -246,54 +231,23 @@ impl Assets {
         options: &PrepareOptions,
         difficulty: Difficulty,
     ) -> Result<()> {
-        // Every model must have its action-local clips before moves can
-        // reference another actor, including Unison and combined spells.
-        for row in &mut *rows {
-            if let Some(model) = &mut row.model {
-                Arc::make_mut(model).tint[..3].copy_from_slice(&self.stage.actor_color[..3]);
-            }
-            let (keys, null_motions, profile) = match &row.owner {
+        for row in rows {
+            let model = row.setup.model.as_mut().map(|model| {
+                let body = Arc::make_mut(model);
+                body.tint[..3].copy_from_slice(&self.stage.actor_color[..3]);
+                body
+            });
+            match &mut row.owner {
                 Owner::Party(fighter) => {
                     let input = fighter.input;
-                    (
-                        &input.actions,
-                        &input.source.null_motions,
-                        Some(&input.action_profile),
-                    )
-                }
-                Owner::Enemy { input, .. } => {
-                    (&input.actions, &input.definition.null_motions, None)
-                }
-            };
-            for key in keys {
-                let selected = self
-                    .actions
-                    .get(key)
-                    .context("selected action was not captured")?;
-                match &mut row.model {
-                    Some(model) => resources.authored_motions.bind(
-                        &self.files,
-                        key,
-                        selected,
-                        profile,
-                        null_motions,
+                    resources.install_motions(
                         model,
-                    )?,
-                    None => ensure!(selected.motions.is_empty(), "action {key} requires a model"),
+                        &input.actions,
+                        Some(&input.local_slots),
+                        &input.body.source.null_motions,
+                    )?;
+                    fighter.bind(resources, options, &sources[row.id.index()], &mut row.setup)?;
                 }
-            }
-        }
-        resources.prepare()?;
-        for row in rows {
-            let model = row.model.as_deref();
-            match &mut row.owner {
-                Owner::Party(fighter) => fighter.bind(
-                    resources,
-                    options,
-                    &sources[row.id.index()],
-                    model,
-                    &mut row.setup,
-                )?,
                 Owner::Enemy {
                     input,
                     weapon_groups,
@@ -302,52 +256,29 @@ impl Assets {
                     let enemy = input.slot;
                     let variant = *variant;
                     let source = &input.definition;
-                    let weapon_groups = std::mem::take(weapon_groups);
-                    let actions = resources.enemy(enemy, model, source, &weapon_groups)?;
-                    let key = &input.resource.key;
-                    let mut decision = battle::ai::definition(
-                        key,
-                        source,
-                        &actions,
-                        difficulty,
+                    use resonance_content::battle_enemy::document::ActionUse;
+                    let clips = input
+                        .actions
+                        .iter()
+                        .filter_map(|(key, usage)| (*usage == ActionUse::Performed).then_some(key));
+                    resources.install_motions(model, clips, None, &source.null_motions)?;
+                    let model = row.setup.model.as_deref();
+                    let mut decision = resources.enemy_decision(
+                        input,
                         model,
-                        &self.files,
-                        |set| {
-                            let model = model.context("missing enemy weapon model")?;
-                            let art = input
-                                .model
-                                .as_ref()
-                                .context("missing enemy weapon artwork")?;
-                            let slots = &art.body.attachments;
-                            let anchor = |slot| -> Result<_> {
-                                Ok(resonance_battle::MeleeAnchor {
-                                    group: None,
-                                    resource: model.resource,
-                                    bone: *slots
-                                        .get(&slot)
-                                        .context("missing enemy weapon effect attachment")?,
-                                })
-                            };
-                            Ok(resonance_battle::EnemyWeapons {
-                                groups: weapon_groups,
-                                actions: set.actions,
-                                idle_group: set.idle_group,
-                                effect: EffectAppearance {
-                                    resource: resources.enemy_effects[usize::from(enemy)].resource,
-                                    member: set.effect,
-                                },
-                                anchors: set
-                                    .anchors
-                                    .into_iter()
-                                    .map(anchor)
-                                    .collect::<Result<_>>()?,
-                                drop_on_hurt: set
-                                    .drop_on_hurt
-                                    .map(|drop| anchor(drop.slot.0).map(|bone| (drop, bone)))
-                                    .transpose()?,
-                            })
-                        },
+                        std::mem::take(weapon_groups),
+                        difficulty,
+                        &options.event_flags,
                     )?;
+                    // Validate only after the loadout, action tracks and AI have
+                    // all registered their effects against the actor's rig.
+                    let bank = resources.enemy_effects[usize::from(enemy)];
+                    battle::effect_program::validate_owner(
+                        bank,
+                        &resources.prepared.0[&bank],
+                        model,
+                    )
+                    .with_context(|| format!("enemy {enemy} effect origins"))?;
                     battle::enemy_stage::apply(source, variant, model, &mut decision)?;
                     if let Some(spell) = &source.periodic_spell
                         && variant >= usize::from(spell.from_variant)
@@ -361,12 +292,6 @@ impl Assets {
                                 .collect::<Result<_>>()?,
                         });
                     }
-                    decision
-                        .disabled_choices
-                        .extend(battle::ai::disabled_by_flags(
-                            &source.actions.rows,
-                            &options.event_flags,
-                        ));
                     row.setup.enemy_decision = Some(decision);
                 }
             }
@@ -388,20 +313,20 @@ impl Assets {
                 anyhow::bail!("missing Unison party owner")
             };
             let input = fighter.input;
-            let Some(model) = row.model.as_deref() else {
+            let Some(model) = row.setup.model.as_deref() else {
                 continue;
             };
             unison_members.insert(
                 slot,
                 battle::unison::HostMember {
-                    form: input.form_unison.as_ref(),
+                    form: input.form().map(|form| &form.unison),
                     selected: fighter.member.active_unison_arte(),
                     actor: row.id,
                     source: &sources[row.id.index()],
                     character: &input.character,
                     model,
-                    null_motions: &input.source.null_motions,
-                    techniques: &fighter.techniques,
+                    null_motions: &input.body.source.null_motions,
+                    setup: &row.setup,
                     temporary_weapons: &fighter.temporary,
                     short_weapon: row.actor.equipment.dagger_reach,
                 },
@@ -423,7 +348,7 @@ impl Assets {
             &self.unison_plan,
             &unison_members,
             immune_targets,
-            ex_sources,
+            ex_sources.active,
             resources,
         )
         .map(Some)
@@ -445,7 +370,7 @@ impl Assets {
             let (_, entry) = entries.entry(usize::from(variant.0))?;
             if let Some(base) = &entry.menu.elemental_base {
                 elemental_variants.push((
-                    TechniqueId(self.arte_handle(base)?),
+                    entries.technique_id(base)?,
                     entry
                         .rules
                         .element
@@ -492,6 +417,7 @@ impl Assets {
                 &self.rules.defense,
                 &defense_members,
                 rows[core.index()]
+                    .setup
                     .model
                     .as_deref()
                     .context("Defense System core model is absent")?,
@@ -508,6 +434,7 @@ impl Assets {
                     continue;
                 };
                 let model = host
+                    .setup
                     .model
                     .as_deref()
                     .context("participant host body is not prepared")?;
@@ -518,7 +445,7 @@ impl Assets {
                     .iter()
                     .position(|bone| bone.name.to_ascii_lowercase().starts_with(&marker))
                     .with_context(|| format!("participant host is missing {marker} attachment"))?;
-                let body = row.model.as_deref();
+                let body = row.setup.model.as_deref();
                 let hurt = model::common_motion(body, MotionRole::Hurt);
                 hosted_participants.push(resonance_battle::HostedParticipant {
                     actor: row.id,

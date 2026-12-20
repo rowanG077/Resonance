@@ -4,7 +4,7 @@ use crate::prelude::*;
 use resonance_audio::effect::{Alternative, Loop, Wave};
 use resonance_content::{
     battle_martial::ProjectileFeedback,
-    field_audio::{FOOTSTEP_EFFECTS, ServiceCue, document::EFFECTS},
+    field_audio::{FOOTSTEP_EFFECTS, ServiceCue},
     sound,
 };
 use sha2::{Digest, Sha256};
@@ -42,7 +42,7 @@ impl Effects {
         index: u16,
         bytes: &[u8],
     ) -> Result<()> {
-        ensure!(index < 256, "stream effect ID exceeds selector");
+        (index < 256).require("stream effect ID exceeds selector")?;
         let key = sound::Key::new(format!(
             "audio/sounds/effects/streams/{owner}/stream-{index:04}"
         ))?;
@@ -198,26 +198,22 @@ fn restored_cue(native: u32) -> Option<&'static str> {
 /// Retain a separate name for each rejected selector so a mod can replace
 /// one cue without changing the others.
 pub(crate) fn bind_unused(
-    source: &Source,
-    library: &Path,
-    requested: impl IntoIterator<Item = u32>,
-) -> Result<NativeBindings<sound::Definition>> {
-    let entries: NativeBindings<sound::Definition> = library.load(EFFECTS)?;
-    let missing: BTreeSet<_> = requested
-        .into_iter()
+    job: Import<'_>,
+    entries: &mut NativeBindings<sound::Definition>,
+    requested: &BTreeSet<u32>,
+) -> Result<()> {
+    let missing: Vec<_> = requested
+        .iter()
+        .copied()
         .filter(|&id| entries.find(id).is_none())
         .collect();
     if missing.is_empty() {
-        return Ok(entries);
+        return Ok(());
     }
-    native!(image = source.executable.as_ref() =>
+    native!(image = job.source.image() =>
         image.matches(0x580943, &[0x66, 0x39, 0x78, 8, 0x0f, 0x82, 0x98, 0, 0, 0])?,
         "changed effect bank range guard");
-    let package = source.sound()?;
-    let mut mappings = entries
-        .iter()
-        .map(|(id, key)| (id, key.clone()))
-        .collect::<Vec<_>>();
+    let package = job.source.sound()?;
     let mut silent = 0;
     for mapped in missing {
         let native = mapped
@@ -228,14 +224,14 @@ pub(crate) fn bind_unused(
         if bank < package.len() {
             let header = package.data(bank, "missing effect bank header")?;
             // The native test is strictly greater than the bank's declared count.
-            ensure!(
-                (native & 255) > u32::from(half(header, 8)?),
-                "mapped effect {mapped} is missing a valid native recording"
-            );
+            ((native & 255) > u32::from(half(header, 8)?)).require_with(|| {
+                format!("mapped effect {mapped} is missing a valid native recording")
+            })?;
         }
         let key = sound::Key::new(format!("audio/sounds/effects/unbound-{native:04}"))?;
         let sound = if let Some(recording) = restored_cue(native) {
-            library.load(&format!("audio/sounds/effects/{recording}/sound.jsonc"))?
+            job.output
+                .load(&format!("audio/sounds/effects/{recording}/sound.jsonc"))?
         } else {
             silent += 1;
             sound::Definition::Silence(resonance_audio::effect::Silence {
@@ -243,25 +239,27 @@ pub(crate) fn bind_unused(
                 sample_rate: 48_000,
             })
         };
-        library.publish(&key, &sound)?;
-        mappings.push((mapped, key));
+        job.output.publish(&key, &sound)?;
+        entries.bind(mapped, key)?;
     }
     eprintln!(
         "  Preserved {silent} out-of-bank sound selectors as silent Steam effects (audio/sounds/effects/unbound-*)."
     );
-    let mappings = NativeBindings::new(mappings)?;
-    library.save(EFFECTS, &mappings)?;
-    Ok(mappings)
+    Ok(())
 }
 
-pub(crate) fn cook(source: &Source, library: &Path, mut effects: Effects) -> Result<()> {
-    let image = source.executable.as_ref();
-    let package = source.sound()?;
+pub(crate) fn cook(
+    job: Import<'_>,
+    mut effects: Effects,
+) -> Result<NativeBindings<sound::Definition>> {
+    let library = job.output;
+    let image = job.source.image();
+    let package = job.source.sound()?;
     let mut services = services(image)?;
     // The player normalizes both the caller's volume and the bank's
     // secondary volume (row byte 4).
     let full_volume = image.double_as_float(0x8829c0)?;
-    ensure!(package.len() == 67, "unexpected effect bank count");
+    (package.len() == 67).require("unexpected effect bank count")?;
     for bank in 0..package.len() {
         let name = image.pointer(0x8ad5a0 + bank as u32 * 4)?;
         crate::source::validate_name(name)?;
@@ -270,7 +268,7 @@ pub(crate) fn cook(source: &Source, library: &Path, mut effects: Effects) -> Res
             .context("effect bank is not PBD")?
             .to_ascii_lowercase()
             .replace('_', "-");
-        let bytes = source.require(name)?;
+        let bytes = job.source.require(name)?;
         native!(header = package.data(bank, "missing effect header")? =>
             header.get(..4) == Some(b"PHDp") && half(header, 6)? == bank as u16,
             "invalid effect bank header");
@@ -281,7 +279,7 @@ pub(crate) fn cook(source: &Source, library: &Path, mut effects: Effects) -> Res
         eprintln!("  Effect bank: {name} ({count} recordings)");
         let mut recordings = Vec::with_capacity(count);
         for (index, row) in rows.iter().enumerate() {
-            ensure!(half(row, 0)? == index as u16, "unordered effect rows");
+            (half(row, 0)? == index as u16).require("unordered effect rows")?;
             let start = word(row, 60)? as usize;
             let end = start
                 .checked_add(word(row, 56)? as usize)
@@ -333,16 +331,15 @@ pub(crate) fn cook(source: &Source, library: &Path, mut effects: Effects) -> Res
     }
     effects.media.write(library)?;
     let mut mappings = effects.mappings;
-    requirements!("unbound field service cue" =>
-        services.is_empty(),
-        ServiceCue::ALL
+    (services.is_empty()
+        && ServiceCue::ALL
             .iter()
-            .all(|cue| mappings.contains_key(&(*cue as u32)))
-    );
+            .all(|cue| mappings.contains_key(&(*cue as u32))))
+    .require("unbound field service cue")?;
     crate::battle_audio::bind_cues(image, &mut mappings)?;
     let bindings = NativeBindings::new(mappings)?;
     crate::audio_settings::menu(library, &bindings)?;
-    library.save(EFFECTS, &bindings)
+    Ok(bindings)
 }
 
 #[cfg(test)]

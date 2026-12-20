@@ -1,9 +1,9 @@
 //! Prepared battle geometry drawn from gameplay poses and scene-owned particles.
 //! Model matrices already map cooked Z-up bones into battle Y-up coordinates.
-use crate::native::MeshMaterial3d;
-use resonance_content::requirements;
+use crate::model_asset::{Batch, Data, Slot};
+use crate::prelude::*;
 use resonance_events::effect::Blend;
-use resonance_game::battle::encounter::{RenderEffect, RenderInstances, RenderModel, RenderTrail};
+use resonance_game::battle::encounter::{RenderInstances, RenderModel, RenderTrail};
 mod effects;
 #[cfg(test)]
 pub(crate) mod fixtures;
@@ -21,17 +21,15 @@ mod trails;
 use crate::{
     draw_order::{ActorLayer, DrawOrder, Layer},
     gpu_prepare as gpu,
-    materials::TitleSurface,
+    materials::{SurfaceKey, TitleSurface},
 };
-use anyhow::{Context as ContextExt, Result, ensure};
+use anyhow::{Context as ContextExt, Result};
 use bevy::{
     camera::{
         RenderTarget,
-        visibility::{NoCpuCulling, NoFrustumCulling, RenderLayers},
+        visibility::{NoFrustumCulling, RenderLayers},
     },
     ecs::system::SystemParam,
-    gltf::Gltf,
-    mesh::skinning::SkinnedMesh,
     prelude::*,
     render::render_resource::{TextureFormat, TextureUsages},
 };
@@ -41,19 +39,18 @@ pub(crate) use resident_models::ResidentModels;
 use effects::ModelStyle;
 use resonance_battle::{ActorId, BattleFrame, ModelMaterial, ParticleId, ResourceId};
 use resonance_content::{
-    animation::{Matrix, Skeleton},
+    animation::{Matrix, Skeleton, pose::Palette},
     battle_profile::WeaponStyle,
     battle_stage::{self, Stage},
-    diagnostics::Diagnostics,
     model_preview::PreviewPart,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, atomic::Ordering},
+    collections::VecDeque,
+    sync::{Mutex, atomic::Ordering},
 };
 
 pub(super) const LAYER: usize = 26;
-// Scene cloning runs after these commands, so budget queued roots rather than enqueue time.
+// Bound the number of deferred batch spawns per update.
 const PREPARATION_ROOTS_PER_UPDATE: usize = 64;
 
 fn model_uv(rectangle: [i16; 4], offset: [f32; 2]) -> [f32; 2] {
@@ -226,31 +223,12 @@ pub(super) fn install(app: &mut App) {
 
 // Admission follows the real initial frame, including visible model effects,
 // dialogue and HUD. Hidden variants still join the report's pipeline/upload gate.
-fn capture_frame(
-    shared: Res<Warmup>,
-    compiled: Res<crate::native::Compiled>,
-    cameras: Query<(Entity, &RenderLayers), With<Camera>>,
-    layers: Query<&RenderLayers>,
-) {
+fn capture_frame(shared: Res<Warmup>, compiled: Res<crate::native::Compiled>) {
     let mut report = shared.0.lock().unwrap();
     if report.frame_ready && !report.draws.submitted {
-        let layer = RenderLayers::layer(LAYER);
-        // Wait until a battle camera has been compiled. Its visibility list
-        // includes draws that are still waiting for their material records.
-        if !cameras.iter().any(|(entity, layers)| {
-            layers.intersects(&layer) && compiled.views.contains_key(&entity)
-        }) {
-            return;
-        }
-        report.draws.expected = compiled
-            .views
-            .values()
-            .flatten()
-            .filter(|entity| layers.get(**entity).is_ok_and(|l| l.intersects(&layer)))
-            .map(|entity| (*entity).into())
-            .collect();
-        // A later clearing camera can still cover the whole battle during entry.
-        report.draws.armed = !report.draws.expected.is_empty();
+        report
+            .draws
+            .capture_scene(&compiled, gpu::Admission::Live(RenderLayers::layer(LAYER)));
     }
 }
 
@@ -264,7 +242,7 @@ pub(crate) fn check_entry_frame(world: &mut World) -> Result<()> {
         .resource::<crate::native::Compiled>()
         .views
         .values()
-        .flatten()
+        .flat_map(|view| &view.scene)
         .filter(|entity| {
             world
                 .get::<RenderLayers>(**entity)
@@ -273,29 +251,29 @@ pub(crate) fn check_entry_frame(world: &mut World) -> Result<()> {
         .map(|entity| (*entity).into())
         .collect();
     let report = world.resource::<Warmup>().0.lock().unwrap();
-    requirements! {
-        "battle admitted before GPU completion" =>
-            report.draws.completed.load(Ordering::Acquire), report.draws.submitted;
-        "battle admitted with unfinished pipelines or draws" =>
-            report.draws.requests.is_empty(), report.draws.pending.is_empty();
-    }
-    ensure!(
-        expected == report.draws.expected,
-        "entry fence omitted visible draws: current={}, captured={}",
-        expected.len(),
-        report.draws.expected.len(),
-    );
-    requirements! {
-        "entry check missed playable models" =>
-            expected
-                .iter()
-                .any(|e| world.get::<SkinnedMesh>(e.id()).is_some());
-        "entry check missed the HUD" =>
-            expected
-                .iter()
-                .any(|e| world.get::<crate::field_ui::UiGeometry>(e.id()).is_some());
-    }
-    Ok(())
+    (report.draws.completed.load(Ordering::Acquire) && report.draws.submitted)
+        .require("battle admitted before GPU completion")?;
+    (report.draws.requests.is_empty() && report.draws.pending.is_empty())
+        .require("battle admitted with unfinished pipelines or draws")?;
+    (expected == report.draws.expected).require_with(|| {
+        format!(
+            "entry fence omitted visible draws: current={}, captured={}",
+            expected.len(),
+            report.draws.expected.len()
+        )
+    })?;
+    expected
+        .iter()
+        .any(|e| {
+            world
+                .get::<Batch>(e.id())
+                .is_some_and(|batch| batch.draws().any(|(draw, _)| draw.skin.is_some()))
+        })
+        .require("entry check missed playable models")?;
+    expected
+        .iter()
+        .any(|e| world.get::<crate::field_ui::UiCanvas>(e.id()).is_some())
+        .require("entry check missed the HUD")
 }
 
 fn rendered(report: &mut Report, observer: &gpu::Observer) {
@@ -337,90 +315,78 @@ pub(super) struct AssetsForView<'w> {
     pub images: ResMut<'w, Assets<Image>>,
     pub surfaces: ResMut<'w, Assets<TitleSurface>>,
     pub meshes: ResMut<'w, Assets<Mesh>>,
-    pub gltfs: Res<'w, Assets<Gltf>>,
-    pub scenes: Res<'w, Assets<WorldAsset>>,
-    pub inverse_bindposes: Res<'w, Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>,
+    pub models: Res<'w, Assets<crate::model_asset::Model>>,
     model_bindings: Option<Res<'w, ResidentModels>>,
     effect_bindings: Option<Res<'w, ResidentBindings>>,
-    geometry_mesh: Res<'w, crate::materials::GeometryMesh>,
 }
 
-/// A static suffix after the nearest sampled bone. Applying global matrices
-/// directly also preserves singular (hidden) bones and affine/sheared keys.
-#[derive(Clone, Copy, Default)]
-struct Joint {
-    bone: Option<usize>,
-    suffix: Mat4,
-}
-
-impl Joint {
-    fn animated(node: &crate::model_asset::Node, offset: usize) -> Self {
-        Self {
-            bone: node.bone.map(|index| index + offset),
-            suffix: node.suffix,
+impl Batch {
+    /// Pose the draw and palette nodes directly, retaining shear and singular bones.
+    /// Static scenery uses the glTF bind pose even if the asset declares bones.
+    fn sample_battle(
+        &mut self,
+        world: Mat4,
+        bones: &[Matrix],
+        offset: Option<usize>,
+    ) -> Result<()> {
+        world
+            .is_finite()
+            .require("invalid battle draw world matrix")?;
+        let matrices = &mut self.transforms;
+        for &index in &self.data.render {
+            let node = &self.data.nodes[index];
+            let matrix = match (offset, node.bone) {
+                (None, _) => world * node.global,
+                (Some(_), None) => world * node.suffix,
+                (Some(offset), Some(bone)) => {
+                    let bone = bones
+                        .get(bone + offset)
+                        .map(Mat4::from_cols_array_2d)
+                        .context("battle draw bone outside sampled pose")?;
+                    bone.is_finite()
+                        .require("invalid battle draw bone matrix")?;
+                    world * bone * node.suffix
+                }
+            };
+            matrix
+                .is_finite()
+                .require("invalid battle model transform")?;
+            matrices[index] = GlobalTransform::from(bevy::math::Affine3A::from_mat4(matrix));
         }
-    }
-
-    fn sample(self, world: Mat4, bones: &[Matrix]) -> Result<GlobalTransform> {
-        let bone = self.bone.map_or(Ok(Mat4::IDENTITY), |index| {
-            bones
-                .get(index)
-                .map(Mat4::from_cols_array_2d)
-                .context("battle draw bone outside sampled pose")
-        })?;
-        ensure!(bone.is_finite(), "invalid battle draw bone matrix");
-        let matrix = world * bone * self.suffix;
-        ensure!(matrix.is_finite(), "invalid battle model transform");
-        Ok(GlobalTransform::from(bevy::math::Affine3A::from_mat4(
-            matrix,
-        )))
+        Ok(())
     }
 }
 
 /// Both fixed instances and particle templates load the same source assets.
-#[derive(Clone)]
-struct PartSource {
-    spec: Arc<PreviewPart>,
-    files: crate::model_asset::Source,
+type PartSource = crate::model_asset::Part<PreviewPart>;
+
+/// A file is resolved once, regardless of how many actors share this model.
+/// Only fully bound geometry crosses into the draw list.
+#[derive(Default)]
+struct Models {
+    fixed: BTreeMap<ResourceId, Model>,
+    scenery: BTreeMap<u8, Scenery>,
+    pending: VecDeque<(Owner, PartSource)>,
+}
+
+enum Owner {
+    Scenery(u8),
+    Model(ResourceId),
+}
+
+struct Scenery {
+    animation: resonance_game::battle::stage::Model,
+    part: Option<Part>,
 }
 
 struct Part {
-    source: PartSource,
-    root: Option<Entity>,
-    nodes: Vec<(Entity, Joint)>,
-    /// Each draw has its own nearest bone even when it shares a material slot.
-    draws: Vec<MeshDraw>,
-    materials: Vec<Handle<TitleSurface>>,
+    spec: Arc<PreviewPart>,
+    root: Entity,
     resident_materials: Vec<resident_models::Lease>,
-    faded: Vec<Handle<TitleSurface>>,
-    disabled: bool,
+    // Fades have their own UV history. Both passes share the same GPU row.
+    body: Vec<[(SurfaceKey, Vec4); 2]>,
 }
-struct MeshDraw {
-    entity: Entity,
-    slot: usize,
-    bone: Option<u16>,
-    suppressed: bool,
-}
-impl MeshDraw {
-    fn bind(
-        mut draw: bevy::ecs::system::EntityCommands,
-        slot: usize,
-        bone: Option<u16>,
-        suppressed: bool,
-    ) -> Self {
-        // This is a fixed mesh mask, independent of animated visibility. Suppress
-        // only its own layer, preserving child anchors and skinning transforms.
-        if suppressed {
-            draw.insert(RenderLayers::none());
-        }
-        Self {
-            entity: draw.id(),
-            slot,
-            bone,
-            suppressed,
-        }
-    }
-}
+#[derive(Default)]
 struct Instance {
     key: Option<Key>,
     parts: Vec<Part>,
@@ -611,23 +577,89 @@ impl TextureFrame<'_> {
 }
 
 #[derive(Clone)]
-struct SceneryClock {
-    pose: u64,
-    uv: u64,
-    tint: stage_color::State,
+struct LayerPose {
+    bones: Arc<Palette>,
+    alpha: u8,
 }
 
-impl SceneryClock {
-    fn advance(&mut self, frame: &BattleFrame) {
-        self.tint.advance(frame.clock, &frame.cues);
-        self.tint.advance_unison(frame.clock, frame.unison.as_ref());
-        if !frame.clock.paused() {
-            self.pose += 1;
-            // Hourglass stops arena texture motion independently of clips and fades.
-            if frame.hourglass_remaining == 0 {
-                self.uv += 1;
+#[derive(Clone)]
+struct SceneryFrame {
+    tick: u64,
+    uv: u64,
+    tint: stage_color::State,
+    layers: BTreeMap<u8, LayerPose>,
+}
+
+impl SceneryFrame {
+    fn opening(stage: &Stage, models: &Models) -> Result<Self> {
+        let mut layers = BTreeMap::new();
+        for (&slot, row) in &models.scenery {
+            layers.insert(
+                slot,
+                LayerPose {
+                    bones: Arc::new(row.animation.pose(0)?),
+                    alpha: u8::MAX,
+                },
+            );
+        }
+        Ok(Self {
+            tick: 0,
+            uv: 0,
+            tint: stage_color::State::new(stage.color),
+            layers,
+        })
+    }
+
+    /// The camera and attachment come from the same visit as the animated root.
+    fn near(&self, stage: &Stage, frame: &BattleFrame, slot: u8) -> Result<bool> {
+        let camera = frame.camera.context("battle scenery has no camera")?;
+        let layer = &stage.layers[usize::from(slot)];
+        let world = layer_world(stage_world(stage, frame), layer, |bone| {
+            self.layers[&0].bones[bone]
+        });
+        let root = self.layers[&slot]
+            .bones
+            .first()
+            .map_or(Vec3::ZERO, |matrix| Vec3::from_slice(&matrix[3]));
+        let point = world.transform_point3(root);
+        Ok(scenery_in_foreground(
+            Vec2::new(camera.eye[0], camera.eye[2]),
+            Vec2::new(camera.focus[0], camera.focus[2]),
+            Vec2::new(point.x, point.z),
+        ))
+    }
+
+    /// A committed visit and a forecast evaluate exactly one camera crossing.
+    fn next(&self, stage: &Stage, models: &Models, frame: &BattleFrame) -> Result<Self> {
+        let mut next = self.clone();
+        next.tint.advance(frame.clock, &frame.cues);
+        next.tint.advance_unison(frame.clock, frame.unison.as_ref());
+        if frame.clock.paused() {
+            return Ok(next);
+        }
+        next.tick += 1;
+        // Hourglass stops arena texture motion independently of clips and fades.
+        if frame.hourglass_remaining == 0 {
+            next.uv += 1;
+        }
+        // Slot zero supplies attachments and must be sampled first.
+        for (&slot, row) in &models.scenery {
+            let layer = &stage.layers[usize::from(slot)];
+            if layer.model.animation.is_some() {
+                next.layers.get_mut(&slot).unwrap().bones =
+                    Arc::new(row.animation.pose(next.tick)?);
+            }
+            if let Some(minimum) = layer.minimum_alpha {
+                let near = next.near(stage, frame, slot)?;
+                let alpha = &mut next.layers.get_mut(&slot).unwrap().alpha;
+                *alpha = if near {
+                    alpha.saturating_sub(stage.fade_step).max(minimum)
+                } else {
+                    alpha.saturating_add(stage.fade_step)
+                };
             }
         }
+        Ok(next)
     }
 }
 
@@ -635,21 +667,14 @@ pub(super) struct View {
     diagnostics: Diagnostics,
     stage: Stage,
     activation_feedback: crate::field_dissolve::ActivationFeedback,
-    scenery: Vec<(u8, Part)>,
-    scenery_models: BTreeMap<u8, resonance_game::battle::stage::Model>,
-    scenery_clock: SceneryClock,
-    scenery_alpha: BTreeMap<u8, u8>,
-    models: BTreeMap<ResourceId, Model>,
+    scenery: SceneryFrame,
+    models: Models,
     accessories: Vec<accessories::State>,
     effects: effects::Effects,
     trails: trails::Trails,
     toon: Handle<Image>,
     sampled: crate::scene::SampledImages,
-    camera: Option<Entity>,
     warmup: Option<Warmup>,
-    prepared: bool,
-    active: bool,
-    held_pose: Vec<(Entity, GlobalTransform)>,
     sampling: interpolation::Cache,
 }
 
@@ -673,13 +698,53 @@ fn shadow_bounds<'a>(
     Ok(instance
         .parts
         .iter()
-        .any(|part| !part.disabled && part.source.spec.scene.outline_color.is_none())
+        .any(|part| part.spec.scene.outline_color.is_none())
         .then_some(&body.shadow_bounds))
+}
+
+/// Every asynchronous request keeps this admission's files alive, including
+/// when defeat, cancellation or a menu change retires the view before decoding.
+struct Loader<'a> {
+    models: crate::model_asset::Loader<'a>,
+    common: Option<Arc<resonance_game::battle::encounter::Common>>,
+}
+
+impl<'a> Loader<'a> {
+    fn new(
+        resident: &crate::loading::Resident,
+        server: &'a AssetServer,
+        files: Arc<resonance_content::prepared::Files>,
+    ) -> Self {
+        Self {
+            models: crate::model_asset::Loader::new(server, resident.scope(files)),
+            common: resident
+                .common
+                .get()
+                .and_then(|assets| assets.battle.clone()),
+        }
+    }
+
+    fn toon(&self) -> Handle<Image> {
+        self.models
+            .linear(resonance_content::model_preview::document::TOON_RAMP)
+    }
+
+    fn part(&self, part: PreviewPart) -> PartSource {
+        self.models.read(part, true)
+    }
+
+    fn sprite(&self, page: &resonance_content::battle_effect::EffectImage) -> Handle<Image> {
+        let path = self
+            .common
+            .as_ref()
+            .map_or(page.path.as_str(), |battle| battle.sprite_path(page));
+        self.models.linear(path)
+    }
 }
 
 impl View {
     pub(crate) fn stage_color(&self) -> [u8; 4] {
-        self.scenery_clock.tint.color()
+        self.scenery.tint.color()
     }
 
     pub fn target_anchor(&self, frame: &BattleFrame, actor: ActorId) -> Option<[f32; 3]> {
@@ -687,7 +752,7 @@ impl View {
             .models
             .iter()
             .find(|model| model.actor == actor && model.visible && actor_visible(frame, actor))?;
-        let anchor = self.models.get(&model.resource)?.target_anchor?;
+        let anchor = self.models.fixed.get(&model.resource)?.target_anchor?;
         let actor = frame.actors.get(actor.index())?;
         let Some(bone) = anchor.bone else {
             return Some(std::array::from_fn(|axis| {
@@ -707,119 +772,106 @@ impl View {
             .models
             .iter()
             .find(|model| model.actor == actor && model.visible && actor_visible(frame, actor))?;
-        shadow_bounds(&self.models, model)
+        shadow_bounds(&self.models.fixed, model)
             .ok()??
             .center(Mat4::from_cols_array_2d(&model.world), &model.bones)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn load_with_diagnostics(
-        stage: Stage,
-        scenery_models: BTreeMap<u8, resonance_game::battle::stage::Model>,
-        models: Vec<RenderModel>,
-        accessories: Vec<resonance_game::battle::encounter::ModelAccessory>,
-        toon: Handle<Image>,
-        effect_banks: Vec<RenderEffect>,
-        trail_assets: Vec<RenderTrail>,
-        files: &resonance_content::prepared::Files,
+    pub fn load(
+        graphics: resonance_game::battle::Graphics,
         server: &AssetServer,
-        common: Option<&resonance_game::battle::encounter::Common>,
+        resident: &crate::loading::Resident,
         diagnostics: Diagnostics,
         sampled: crate::scene::SampledImages,
     ) -> Result<Self> {
+        let resonance_game::battle::Graphics {
+            files,
+            stage,
+            scenery_models,
+            models,
+            accessories,
+            effects,
+            trails,
+        } = graphics;
+        let loader = Loader::new(resident, server, files.clone());
+        let toon = loader.toon();
         let stage_valid = diagnostics
             .attempt("battle stage", stage.validate())?
             .is_some();
-        let scenery = stage
-            .layers
-            .iter()
-            .enumerate()
-            .filter(|_| stage_valid)
-            .map(|(slot, layer)| {
-                Ok((
-                    u8::try_from(slot)?,
-                    PartSource::load(layer.model.clone(), server, None).instance(),
-                ))
-            })
-            .collect::<Result<_>>()?;
-        let (prepared, particles) = Model::load(models, server, &diagnostics, None)?;
+        let (mut prepared, particles) = Models::load(models, &loader, &diagnostics)?;
+        if stage_valid {
+            for (slot, animation) in scenery_models.into_iter().rev() {
+                let spec = &stage.layers[usize::from(slot)].model;
+                prepared
+                    .pending
+                    .push_front((Owner::Scenery(slot), loader.part(spec.clone())));
+                prepared.scenery.insert(
+                    slot,
+                    Scenery {
+                        animation,
+                        part: None,
+                    },
+                );
+            }
+        }
         let mut effects = effects::Effects::load(
-            effect_banks,
+            effects,
             accessories
                 .iter()
                 .find(|wing| wing.sparkle_texture().is_some()),
-            server,
-            common,
+            &loader,
             diagnostics.clone(),
         )?;
         effects.models = particles;
         Ok(Self {
-            scenery_clock: SceneryClock {
-                pose: 0,
-                uv: 0,
-                tint: stage_color::State::new(stage.color),
-            },
+            scenery: SceneryFrame::opening(&stage, &prepared)?,
             activation_feedback: Default::default(),
             stage,
-            scenery,
-            scenery_models,
-            scenery_alpha: BTreeMap::new(),
             models: prepared,
             accessories: accessories
                 .into_iter()
                 .map(accessories::State::new)
                 .collect(),
             effects,
-            trails: trails::Trails::load(trail_assets, files, server, common, diagnostics.clone())?,
+            trails: trails::Trails::load(trails, &files, &loader, diagnostics.clone())?,
             diagnostics,
             toon,
             sampled,
-            camera: None,
             warmup: None,
-            prepared: false,
-            active: false,
-            held_pose: Vec::new(),
             sampling: Default::default(),
         })
     }
 }
 
-impl Model {
+impl Models {
     /// Playable actors use the same material, skeleton and instance checks in
     /// menu portraits as they do in a live encounter.
     fn load(
         models: Vec<RenderModel>,
-        server: &AssetServer,
+        loader: &Loader,
         diagnostics: &Diagnostics,
-        loads: Option<&crate::loading::LoadTasks>,
-    ) -> Result<(BTreeMap<ResourceId, Self>, model_particles::Pool)> {
-        let mut prepared = BTreeMap::new();
+    ) -> Result<(Self, model_particles::Pool)> {
+        let mut prepared = Self::default();
         let mut particles = model_particles::Pool::default();
         for model in models {
             let resource = model.resource;
             let result = (|| -> Result<()> {
                 model.skeleton.validate()?;
-                requirements!("invalid battle texture channels" =>
-                    model.texture_channels.len() <= 4,
-                    model.texture_channels.iter().all(|c| c.frames > 0)
-                );
-                ensure!(
-                    !matches!(model.instances, RenderInstances::Fixed(0))
-                        && !model.parts.is_empty(),
-                    "empty battle model {}",
-                    model.resource
-                );
+                (model.texture_channels.len() <= 4
+                    && model.texture_channels.iter().all(|c| c.frames > 0))
+                .require("invalid battle texture channels")?;
+                (!matches!(model.instances, RenderInstances::Fixed(0)) && !model.parts.is_empty())
+                    .require_with(|| format!("empty battle model {}", model.resource))?;
                 let bones = model.skeleton.bones.len();
-                requirements!("duplicate battle render resource {resource}" =>
-                    !prepared.contains_key(&resource), !particles.contains(resource)
-                );
+                (!prepared.fixed.contains_key(&resource) && !particles.contains(resource))
+                    .require_with(|| format!("duplicate battle render resource {resource}"))?;
                 let fixed = matches!(model.instances, RenderInstances::Fixed(_));
                 let load = |part: PreviewPart| -> Result<Option<PartSource>> {
                     let valid = PartSource::validate(&part, fixed.then_some(bones));
                     let name = format!("battle model part {}", part.scene.mesh);
                     Ok(diagnostics
                         .attempt(&name, valid)?
-                        .map(|_| PartSource::load(part, server, loads)))
+                        .map(|_| loader.part(part)))
                 };
                 // Templates are not fixed actors. They never need shadow bounds,
                 // target anchors, effect groups or fixed instance slots.
@@ -831,13 +883,11 @@ impl Model {
                     .into_iter()
                     .filter_map(|part| load(part).transpose())
                     .collect::<Result<Vec<_>>>()?;
-                let instances = (0..count)
-                    .map(|_| Instance {
-                        key: None,
-                        parts: parts.iter().cloned().map(PartSource::instance).collect(),
-                    })
-                    .collect();
-                prepared.insert(
+                prepared
+                    .pending
+                    .extend(parts.into_iter().map(|p| (Owner::Model(resource), p)));
+                let instances = (0..count).map(|_| Instance::default()).collect();
+                prepared.fixed.insert(
                     model.resource,
                     Model {
                         bone_count: bones,
@@ -861,29 +911,36 @@ impl Model {
     }
 }
 
-impl View {
+impl Models {
     fn parts(&self) -> impl Iterator<Item = &Part> {
-        let models = self
-            .models
+        let actors = self
+            .fixed
             .values()
             .flat_map(|m| &m.instances)
             .flat_map(|i| &i.parts);
-        self.scenery.iter().map(|(_, part)| part).chain(models)
+        self.scenery
+            .values()
+            .filter_map(|s| s.part.as_ref())
+            .chain(actors)
     }
+    fn release(&self, commands: &mut Commands, surfaces: &mut Assets<TitleSurface>) {
+        for part in self.parts() {
+            for lease in &part.resident_materials {
+                lease.reset(surfaces);
+            }
+            commands.entity(part.root).try_despawn();
+        }
+    }
+}
 
+impl View {
     fn images_mut(&mut self) -> impl Iterator<Item = &mut Handle<Image>> {
         std::iter::once(&mut self.toon)
             .chain(
-                self.scenery
-                    .iter_mut()
-                    .flat_map(|(_, p)| p.source.files.textures.iter_mut().flatten()),
-            )
-            .chain(
                 self.models
-                    .values_mut()
-                    .flat_map(|m| &mut m.instances)
-                    .flat_map(|i| &mut i.parts)
-                    .flat_map(|p| p.source.files.textures.iter_mut().flatten()),
+                    .pending
+                    .iter_mut()
+                    .flat_map(|(_, source)| source.textures.iter_mut().flatten()),
             )
             .chain(self.effects.images_mut())
             .chain(self.trails.images_mut())
@@ -896,35 +953,14 @@ impl View {
         server: &AssetServer,
         assets: &mut AssetsForView,
         warmup: &Warmup,
-        target: &RenderTarget,
     ) -> Result<bool> {
         profile_span!("battle view preparation");
-        if self.prepared {
-            return Ok(true);
-        }
-        if self.camera.is_none() {
+        if self.warmup.is_none() {
             *warmup.0.lock().unwrap() = Report {
                 diagnostics: Some(self.diagnostics.clone()),
                 ..default()
             };
             self.warmup = Some(warmup.clone());
-            self.camera = Some(
-                commands
-                    .spawn((
-                        scene_camera(),
-                        Msaa::Off,
-                        Camera {
-                            order: -4,
-                            is_active: false,
-                            ..default()
-                        },
-                        target.clone(),
-                        RenderLayers::layer(LAYER),
-                        battle_projection(),
-                        Transform::from_xyz(0., 300., 2000.).looking_at(Vec3::ZERO, Vec3::Y),
-                    ))
-                    .id(),
-            );
         }
         let diagnostics = self.diagnostics.clone();
         let ready = recover_images(
@@ -948,15 +984,10 @@ impl View {
             layer: LAYER,
             battle: Some((&self.diagnostics, warmup)),
         }
-        .prepare(
-            self.scenery
-                .iter_mut()
-                .map(|(slot, part)| (part, self.scenery_models[slot].skeleton.bones.len())),
-            &mut self.models,
-        )?;
-        let Some(ready) = ready else {
+        .prepare(&mut self.models)?;
+        if !ready {
             return Ok(false);
-        };
+        }
         profile_span!(end model_profile);
         profile_span!("battle effect preparation");
         if !self.effects.prepare(
@@ -974,25 +1005,9 @@ impl View {
             &mut warmup.0.lock().unwrap().draws,
         )?;
 
-        self.prepared = ready;
-        Ok(ready)
-    }
-
-    /// Retained field camera/roots are hidden by the caller in this same handoff.
-    pub fn activate(&mut self, commands: &mut Commands, target: RenderTarget) -> Result<()> {
-        requirements!("battle view is not ready to activate" => self.prepared, !self.active);
-        self.active = true;
-        activate_camera(
-            commands,
-            self.camera.context("missing prepared battle camera")?,
-            target,
-            battle_projection(),
-            -4,
-        );
-        // Keep every hidden variant's requests and uploads. The initial live
-        // pose supplies expected draws before the single completion fence arms.
-        self.report()?.draws.armed = false;
-        Ok(())
+        // Only arm once the first live frame supplies the visible batches.
+        warmup.0.lock().unwrap().draws.armed = false;
+        Ok(true)
     }
 
     fn report(&self) -> Result<std::sync::MutexGuard<'_, Report>> {
@@ -1013,7 +1028,7 @@ impl View {
 
     /// Finish the actual target's draws before simulation and audio start.
     pub fn finish_activation(&self) -> Result<bool> {
-        Ok(self.active && self.report()?.draws.completed.load(Ordering::Acquire))
+        Ok(self.report()?.draws.completed.load(Ordering::Acquire))
     }
 
     /// Also polled before host writeback, so render failures cannot commit a result.
@@ -1027,31 +1042,35 @@ impl View {
     /// Advance scene-owned feedback once per published battle update.
     pub fn advance_feedback(&mut self, frame: &BattleFrame, paused: bool) -> Result<()> {
         self.activation_feedback.advance(frame);
-        self.scenery_clock.advance(frame);
+        if let Some(next) = self.diagnostics.attempt(
+            "battle rendering",
+            self.scenery.next(&self.stage, &self.models, frame),
+        )? {
+            self.scenery = next;
+        }
+        for state in &mut self.accessories {
+            self.diagnostics
+                .attempt("battle rendering", state.advance(frame))?;
+        }
         self.trails.advance(frame, paused)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The scene borrows independently owned ECS transforms, projections, and materials."
-    )]
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &mut self,
-        (frame, particles): (&BattleFrame, &[resonance_battle::ParticleFrame]),
+        camera_entity: Entity,
+        frame: &BattleFrame,
         sampling_input: interpolation::Input<'_>,
         commands: &mut Commands,
-        globals: &mut Query<&mut GlobalTransform>,
-        camera_transforms: &mut Query<&mut Transform>,
-        projections: &mut Query<&mut Projection>,
+        batches: &mut Query<&mut Batch>,
+        camera_poses: &mut Query<(&mut Transform, &mut GlobalTransform, &mut Projection)>,
         surfaces: &mut Assets<TitleSurface>,
     ) -> Result<()> {
-        ensure!(self.active, "battle view is not active");
         self.check()?;
         let camera = frame
             .camera
             .context("battle frame has no prepared camera")?;
         let camera_pose = crate::battle::camera_transform(camera);
-        let camera_entity = self.camera.context("missing battle camera")?;
         crate::field_dissolve::battle(
             commands,
             camera_entity,
@@ -1060,11 +1079,11 @@ impl View {
             sampling_input.alpha,
             &self.activation_feedback,
         );
-        *camera_transforms.get_mut(camera_entity)? = camera_pose;
-        *globals.get_mut(camera_entity)? = camera_pose.into();
+        let (mut local, mut global, mut projection) = camera_poses.get_mut(camera_entity)?;
+        *local = camera_pose;
+        *global = camera_pose.into();
         let lens = frame.vertical_fov_degrees();
-        requirements!("invalid battle lens" => lens.is_finite(), lens > 0., lens < 180.);
-        let mut projection = projections.get_mut(camera_entity)?;
+        (lens.is_finite() && lens > 0. && lens < 180.).require("invalid battle lens")?;
         let Projection::Custom(custom) = &mut *projection else {
             anyhow::bail!("battle camera projection is not prepared");
         };
@@ -1087,10 +1106,9 @@ impl View {
         } else {
             ModelMaterial::Normal
         };
-        self.held_pose.clear();
-        self.held_pose.push((camera_entity, camera_pose.into()));
-        let mut target = DrawTarget::Scene(&mut self.held_pose);
-        for (slot, part) in &self.scenery {
+        let mut target = DrawTarget::Scene;
+        for (slot, row) in &mut self.models.scenery {
+            let Some(part) = &mut row.part else { continue };
             let result = (|| -> Result<()> {
                 let layer = &self.stage.layers[usize::from(*slot)];
                 let scenery = &sampling.scenery[slot];
@@ -1098,7 +1116,7 @@ impl View {
                 let color = scenery.color(sampling_input.alpha);
                 let texture = TextureFrame::Scenery {
                     animations: &layer.texture_animations,
-                    tick: self.scenery_clock.uv,
+                    tick: self.scenery.uv,
                     next: (sampling.next_uv_tick, sampling_input.alpha),
                     fog: self.stage.fog.as_ref(),
                     distance: fog_distance,
@@ -1116,20 +1134,20 @@ impl View {
                     |_| false,
                     &mut target,
                     commands,
-                    globals,
+                    batches,
                     surfaces,
                 )
             })();
             if let Err(error) = result {
                 self.diagnostics.report(
-                    &format!("battle scenery draw {}", part.source.spec.scene.mesh),
+                    &format!("battle scenery draw {}", part.spec.scene.mesh),
                     error,
                 )?;
                 part.visible(commands, false);
             }
         }
         let mut draw = ModelDraw {
-            models: &mut self.models,
+            models: &mut self.models.fixed,
             diagnostics: &self.diagnostics,
             light: self.stage.light_position,
             order,
@@ -1144,38 +1162,26 @@ impl View {
             sampling_input.next.map(|next| (next, sampling_input.alpha)),
             |actor| actor_visible(frame, actor),
             commands,
-            globals,
+            batches,
             surfaces,
         )?;
         self.effects.apply(
-            effects::View::Battle(frame, Mat3::from_quat(camera_pose.rotation)),
-            &self.models,
-            particles,
+            effects::View::Battle(
+                frame,
+                Mat3::from_quat(camera_pose.rotation),
+                Some((&self.trails, &sampling_input)),
+            ),
+            &self.models.fixed,
+            &frame.particles,
             sampling.sparkles(),
             self.stage.light_position,
             order,
             commands,
+            batches,
             surfaces,
         )?;
-        let result = self.trails.apply(
-            frame,
-            &sampling_input,
-            &mut self.effects.stream,
-            commands,
-            order,
-            &self.models,
-        );
-        if let Err(error) = result {
-            self.diagnostics.report("battle trails", error)?;
-        }
         self.sampling = sampling;
         Ok(())
-    }
-
-    /// Keep sampled affine poses after ordinary propagation between simulation updates.
-    pub fn restore_pose(&self, globals: &mut Query<&mut GlobalTransform>) -> Result<()> {
-        restore_pose(self.effects.models.held_pose(), globals)?;
-        restore_pose(&self.held_pose, globals)
     }
 }
 
@@ -1190,7 +1196,7 @@ struct ModelDraw<'a> {
 }
 
 enum DrawTarget<'a> {
-    Scene(&'a mut Vec<(Entity, GlobalTransform)>),
+    Scene,
     Portrait(Mat4, &'a mut Vec<Entity>),
 }
 
@@ -1208,11 +1214,11 @@ impl ModelDraw<'_> {
         prediction: Option<(&BattleFrame, f32)>,
         visible: impl Fn(ActorId) -> bool,
         commands: &mut Commands,
-        globals: &mut Query<&mut GlobalTransform>,
+        batches: &mut Query<&mut Batch>,
         surfaces: &mut Assets<TitleSurface>,
     ) -> Result<()> {
         let placement = match &self.target {
-            DrawTarget::Scene(_) => None,
+            DrawTarget::Scene => None,
             DrawTarget::Portrait(root, _) => Some(*root),
         };
         if retire {
@@ -1241,7 +1247,7 @@ impl ModelDraw<'_> {
             let alpha = m.tint[3];
             let outline = if let Some(frame) = frame {
                 let active = placement.is_some() || frame.recognized_result.is_none();
-                crate::battle::appearance::outline(
+                resonance_game::battle::appearance::outline(
                     &frame.actors[m.actor.index()],
                     active && !frame.clock.paused(),
                     frame.update,
@@ -1311,9 +1317,8 @@ impl ModelDraw<'_> {
                     .models
                     .get_mut(&resource)
                     .with_context(|| format!("unprepared battle render model {resource}"))?;
-                requirements!("battle draw pose differs from prepared skeleton" =>
-                    bones.len() == model.bone_count
-                );
+                (bones.len() == model.bone_count)
+                    .require("battle draw pose differs from prepared skeleton")?;
                 let index = model
                     .instances
                     .iter()
@@ -1341,7 +1346,7 @@ impl ModelDraw<'_> {
                     Key::Accessory(_, pass, _) => usize::from(pass),
                     _ => 0,
                 };
-                for part in &instance.parts {
+                for part in &mut instance.parts {
                     let result = part.draw(
                         world,
                         bones,
@@ -1349,15 +1354,18 @@ impl ModelDraw<'_> {
                         appearance,
                         &model.texture_channels,
                         (order, pass),
-                        |bone| bones.is_hidden(bone),
+                        |bone| {
+                            model.suppressed_nodes.contains(&usize::from(bone))
+                                || bones.is_hidden(bone)
+                        },
                         &mut self.target,
                         commands,
-                        globals,
+                        batches,
                         surfaces,
                     );
                     if let Err(error) = result {
                         diagnostics.report(
-                            &format!("battle model part draw {}", part.source.spec.scene.mesh),
+                            &format!("battle model part draw {}", part.spec.scene.mesh),
                             error,
                         )?;
                         part.visible(commands, false);
@@ -1383,25 +1391,12 @@ impl View {
         self.effects.models.stats()
     }
 
-    pub fn reset_model_bindings(&mut self, surfaces: &mut Assets<TitleSurface>) {
-        for part in self.parts() {
-            for lease in &part.resident_materials {
-                lease.reset(surfaces);
-            }
-        }
-    }
-
-    pub fn despawn(self, commands: &mut Commands) {
+    pub fn despawn(self, commands: &mut Commands, surfaces: &mut Assets<TitleSurface>) {
         // The retained field/title may specialize again as soon as it is restored.
         if let Some(warmup) = &self.warmup {
             warmup.0.lock().unwrap().disarm();
         }
-        if let Some(camera) = self.camera {
-            commands.entity(camera).despawn();
-        }
-        for root in self.parts().filter_map(|part| part.root) {
-            commands.entity(root).despawn();
-        }
+        self.models.release(commands, surfaces);
         self.effects.despawn(commands);
     }
 }
@@ -1435,85 +1430,38 @@ fn model_surface(
     surface
 }
 
-/// Startup and live models prepare the same optional faded appearance.
-fn model_surface_variants(
-    normal: TitleSurface,
-    body: bool,
-) -> (TitleSurface, Option<TitleSurface>) {
-    let faded = body.then(|| TitleSurface {
-        blend: normal.blend.or(Some(Blend::Alpha)),
-        depth_write: false,
-        depth_equal: true,
-        ..normal.clone()
-    });
-    (normal, faded)
-}
-
 impl PartSource {
     fn validate(part: &PreviewPart, bones: Option<usize>) -> Result<()> {
-        requirements! {
-            "battle model attachments require a prepared sampled resource" =>
-                part.attached_to.is_none();
-            "battle model skeleton differs from geometry" =>
-                bones.is_none_or(|count| part.scene.bone_names.len() == count);
-        }
+        part.attached_to
+            .is_none()
+            .require("battle model attachments require a prepared sampled resource")?;
+        bones
+            .is_none_or(|count| part.scene.bone_names.len() == count)
+            .require("battle model skeleton differs from geometry")?;
         part.scene
             .texture_animations
             .iter()
             .try_for_each(|animation| animation.validate())
     }
 
-    fn load(
-        spec: PreviewPart,
-        server: &AssetServer,
-        loads: Option<&crate::loading::LoadTasks>,
-    ) -> Self {
-        let files = crate::model_asset::Source::load(
-            &spec.scene,
-            server,
-            loads,
-            crate::texture::model_path,
-            true,
-        );
-        Self {
-            spec: spec.into(),
-            files,
-        }
-    }
-
-    fn loaded(&self, server: &AssetServer) -> Result<bool> {
-        check_load(server, self.files.gltf.id().untyped())?;
-        Ok(server.is_loaded_with_dependencies(self.files.gltf.id()))
-    }
-
     /// Compile the cooked draw list before binding either fixed or pooled entities.
     /// Fixed parts can wait for asynchronous scene publication. A particle
     /// template compiles only after all its source assets have completed.
-    fn resolve(
+    fn compile(
         &self,
         assets: &mut AssetsForView,
         sampled: &mut crate::scene::SampledImages,
         toon: Option<&Handle<Image>>,
         weapon_style: Option<WeaponStyle>,
         fixed_bones: Option<usize>,
-    ) -> Result<Option<(Arc<crate::model_asset::Data>, Vec<TitleSurface>)>> {
-        let Some(gltf) = assets.gltfs.get(&self.files.gltf) else {
-            ensure!(fixed_bones.is_some(), "missing loaded particle model");
-            return Ok(None);
-        };
+    ) -> Result<Option<(Arc<Data>, Vec<TitleSurface>)>> {
         let spec = &self.spec.scene;
-        requirements!("battle material count differs from cooked geometry" =>
-            gltf.meshes.len() == spec.materials.len()
-        );
-        let handle = gltf.scenes.first().context("battle model has no scene")?;
-        let Some(scene) = assets.scenes.get(handle) else {
-            ensure!(fixed_bones.is_some(), "missing loaded particle scene");
+        let Some(plan) = self.bind(&assets.models, &mut assets.images, sampled)? else {
+            fixed_bones
+                .is_some()
+                .require("missing loaded particle model or scene")?;
             return Ok(None);
         };
-        let plan = self
-            .files
-            .bind(spec, handle, scene, &mut assets.images, sampled)
-            .context("binding battle material textures and layout")?;
         let surfaces: Vec<_> = plan
             .surfaces(spec)
             .map(|(index, material, base)| {
@@ -1532,12 +1480,10 @@ impl PartSource {
         if let Some(bones) = fixed_bones {
             layout.check_bones(bones)?;
         } else {
-            requirements! {
-                "particle skeleton differs from declared bones" =>
-                    layout.bones.len() == spec.bone_names.len();
-                "particle scene has no declared mesh draws" =>
-                    !layout.draws.is_empty() || gltf.meshes.is_empty();
-            }
+            (layout.bones.len() == spec.bone_names.len())
+                .require("particle skeleton differs from declared bones")?;
+            (!layout.draws.is_empty() || spec.materials.is_empty())
+                .require("particle scene has no declared mesh draws")?;
         }
         for draw in &layout.draws {
             let index = draw.slot.index(surfaces.len())?;
@@ -1549,17 +1495,15 @@ impl PartSource {
         }
         Ok(Some((layout, surfaces)))
     }
+}
 
-    fn instance(self) -> Part {
-        Part {
-            source: self,
-            root: None,
-            nodes: Vec::new(),
-            draws: Vec::new(),
-            materials: Vec::new(),
+impl Part {
+    fn new(spec: Arc<PreviewPart>, root: Entity) -> Self {
+        Self {
+            spec,
+            root,
             resident_materials: Vec::new(),
-            faded: Vec::new(),
-            disabled: false,
+            body: Vec::new(),
         }
     }
 }
@@ -1577,180 +1521,116 @@ struct Preparation<'a, 'w, 's, 'r> {
 }
 
 impl Preparation<'_, '_, '_, '_> {
-    /// None means the per-update spawn budget was used, even if it ended
-    /// exactly at the last part. Defer effect work to the following update.
-    fn prepare<'a>(
-        mut self,
-        scenery: impl Iterator<Item = (&'a mut Part, usize)>,
-        models: &'a mut BTreeMap<ResourceId, Model>,
-    ) -> Result<Option<bool>> {
+    fn prepare(mut self, models: &mut Models) -> Result<bool> {
         let mut queued = 0;
-        let mut ready = true;
-        let scenery = scenery.map(|(part, bones)| (part, bones, None, true));
-        let actors = models.values_mut().flat_map(|m| {
-            let style = (&m.suppressed_nodes, m.lit, m.weapon_style);
-            let count = m.bone_count;
-            m.instances
-                .iter_mut()
-                .enumerate()
-                .flat_map(move |(i, instance)| {
-                    instance
-                        .parts
-                        .iter_mut()
-                        .map(move |part| (part, count, Some(style), i == 0))
-                })
-        });
-        for (part, bones, style, warm) in scenery.chain(actors) {
-            if part.disabled || part.root.is_some() {
-                continue;
-            }
-            if let Err(error) = self.bind(part, bones, style, warm) {
-                let Some((diagnostics, _)) = self.battle else {
-                    return Err(error);
-                };
-                let kind = if style.is_some() {
-                    "model part"
-                } else {
-                    "scenery"
-                };
-                diagnostics.report(
-                    &format!("battle {kind} {}", part.source.spec.scene.mesh),
-                    error,
-                )?;
-                part.disable(self.commands);
-            }
-            ready &= part.disabled || part.root.is_some();
-            if self.battle.is_some() && part.root.is_some() {
-                queued += 1;
-                if queued >= PREPARATION_ROOTS_PER_UPDATE {
+        while let Some((owner, source)) = models.pending.front() {
+            let (bones, style) = match *owner {
+                Owner::Scenery(slot) => {
+                    (models.scenery[&slot].animation.skeleton.bones.len(), None)
+                }
+                Owner::Model(id) => {
+                    let model = &models.fixed[&id];
+                    (model.bone_count, Some((model.lit, model.weapon_style)))
+                }
+            };
+            let toon = style.filter(|(lit, _)| *lit).map(|_| self.toon);
+            let weapon = style.and_then(|(_, weapon)| weapon);
+            let result = source.loaded(self.server).and_then(|loaded| {
+                if !loaded {
                     return Ok(None);
                 }
+                source.compile(self.assets, self.sampled, toon, weapon, Some(bones))
+            });
+            match result {
+                Ok(None) => return Ok(false),
+                Err(error) => {
+                    let Some((diagnostics, _)) = self.battle else {
+                        return Err(error);
+                    };
+                    let kind = if style.is_some() {
+                        "model part"
+                    } else {
+                        "scenery"
+                    };
+                    diagnostics
+                        .report(&format!("battle {kind} {}", source.spec.scene.mesh), error)?;
+                }
+                Ok(Some((template, recipes))) => {
+                    let body = style.is_some() && weapon.is_none();
+                    if let Some((_, warmup)) = self.battle {
+                        let mut report = warmup.0.lock().unwrap();
+                        for draw in &template.draws {
+                            let slot = draw.slot.index(recipes.len())?;
+                            let base = &recipes[slot];
+                            report.draws.battle_model(draw, base);
+                            if body {
+                                report
+                                    .draws
+                                    .battle_model(draw, SurfaceKey::from(base).faded());
+                            }
+                        }
+                    }
+                    let mut spawn = || {
+                        queued += 1;
+                        self.bind(&source.spec, &template, &recipes, body)
+                    };
+                    match *owner {
+                        Owner::Scenery(slot) => {
+                            models.scenery.get_mut(&slot).unwrap().part = Some(spawn())
+                        }
+                        Owner::Model(id) => {
+                            let model = models.fixed.get_mut(&id).unwrap();
+                            for instance in &mut model.instances {
+                                instance.parts.push(spawn());
+                            }
+                        }
+                    }
+                }
+            }
+            models.pending.pop_front();
+            if self.battle.is_some() && queued >= PREPARATION_ROOTS_PER_UPDATE {
+                return Ok(false);
             }
         }
-        Ok(Some(ready))
+        Ok(true)
     }
+
     fn bind(
         &mut self,
-        part: &mut Part,
-        bone_count: usize,
-        style: Option<(&BTreeSet<usize>, bool, Option<WeaponStyle>)>,
-        warm: bool,
-    ) -> Result<()> {
-        if !part.source.loaded(self.server)? {
-            return Ok(());
-        }
-        let assets = &mut *self.assets;
-        let toon = style.filter(|(_, lit, _)| *lit).map(|_| self.toon);
-        let weapon = style.and_then(|(_, _, weapon)| weapon);
-        let Some((template, recipes)) =
-            part.source
-                .resolve(assets, self.sampled, toon, weapon, Some(bone_count))?
-        else {
-            return Ok(());
-        };
-        part.prepare_materials(
-            recipes,
-            style.is_some() && weapon.is_none(),
-            &mut assets.surfaces,
-            assets.model_bindings.as_deref(),
-        );
+        spec: &Arc<PreviewPart>,
+        template: &Arc<Data>,
+        recipes: &[TitleSurface],
+        body: bool,
+    ) -> Part {
         profile_span!("battle model instantiation");
-        let layer = RenderLayers::layer(self.layer);
         let root = self
             .commands
-            .spawn((Transform::default(), Visibility::Hidden, layer.clone()))
+            .spawn((
+                Transform::default(),
+                Visibility::Hidden,
+                RenderLayers::layer(self.layer),
+                NoFrustumCulling,
+            ))
             .id();
-        part.root = Some(root);
-        let mut nodes = vec![Entity::PLACEHOLDER; template.nodes.len()];
-        for &index in &template.render {
-            let node = &template.nodes[index];
-            let entity = self
-                .commands
-                .spawn((
-                    Transform::default(),
-                    Visibility::Inherited,
-                    ChildOf(root),
-                    layer.clone(),
-                    NoFrustumCulling,
-                ))
-                .id();
-            nodes[index] = entity;
-            let joint = if bone_count == 0 {
-                Joint {
-                    bone: None,
-                    suffix: node.global,
-                }
-            } else {
-                Joint::animated(node, 0)
-            };
-            part.nodes.push((entity, joint));
-        }
-        let mut warm = self
-            .battle
-            .filter(|_| warm)
-            .map(|(_, warmup)| warmup.0.lock().unwrap());
-        for draw in &template.draws {
-            let entity = nodes[draw.node];
-            let bone = template.nodes[draw.node].bone.filter(|_| bone_count != 0);
-            let index = draw.slot.index(part.materials.len())?;
-            let material = &part.materials[index];
-            let order = part.source.spec.scene.materials[index].draw_order;
-            let mut draw_entity = self.commands.entity(entity);
-            draw_entity.insert((
-                Mesh3d(draw.mesh.clone()),
-                draw.slot,
-                MeshMaterial3d(material.clone()),
-                DrawOrder(Layer::Scene(order), 0, 0),
-            ));
-            if let Some(skin) = &draw.skin {
-                draw_entity.insert(skin.bind(&nodes));
-            }
-            let suppressed = bone
-                .zip(style)
-                .is_some_and(|(bone, (mask, _, _))| mask.contains(&bone));
-            part.draws.push(MeshDraw::bind(
-                draw_entity,
-                index,
-                bone.map(u16::try_from).transpose()?,
-                suppressed,
-            ));
-            for handle in std::iter::once(material).chain(part.faded.get(index)) {
-                let surface = assets
-                    .surfaces
-                    .get(handle)
-                    .context("missing battle material data")?;
-                if let Some(report) = &mut warm {
-                    report.draws.battle(draw.mesh.id(), surface, false);
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-impl crate::model_asset::Skin {
-    fn bind(&self, nodes: &[Entity]) -> SkinnedMesh {
-        SkinnedMesh {
-            inverse_bindposes: self.inverse_bindposes.clone(),
-            joints: self.joints.iter().map(|&index| nodes[index]).collect(),
-        }
+        let mut part = Part::new(spec.clone(), root);
+        let slots = part.prepare_materials(
+            recipes,
+            body,
+            &mut self.assets.surfaces,
+            self.assets.model_bindings.as_deref(),
+        );
+        self.commands
+            .entity(root)
+            .insert(Batch::sampled(template.clone(), slots));
+        part
     }
 }
 
 impl Part {
-    fn disable(&mut self, commands: &mut Commands) {
-        if let Some(root) = self.root.take() {
-            commands.entity(root).despawn();
-        }
-        self.nodes.clear();
-        self.draws.clear();
-        self.disabled = true;
-    }
-
     /// All fixed geometry shares the same pose, visibility, material and ordering pass.
     #[allow(clippy::too_many_arguments)]
     fn draw(
-        &self,
+        &mut self,
         world: Mat4,
         bones: &[Matrix],
         visible: bool,
@@ -1760,72 +1640,51 @@ impl Part {
         hidden: impl Fn(u16) -> bool,
         target: &mut DrawTarget,
         commands: &mut Commands,
-        globals: &mut Query<&mut GlobalTransform>,
+        batches: &mut Query<&mut Batch>,
         surfaces: &mut Assets<TitleSurface>,
     ) -> Result<()> {
-        if self.disabled {
-            return Ok(());
-        }
         self.visible(commands, visible);
-        apply_nodes(
-            self.root.context("unprepared battle root")?,
-            &self.nodes,
-            world,
-            bones,
-            target,
-            globals,
-        )?;
-        let materials = self.paint(appearance, channels, surfaces)?;
-        for draw in &self.draws {
-            let hidden = draw.bone.is_some_and(&hidden);
-            if visible
-                && !hidden
-                && let DrawTarget::Portrait(_, draws) = target
-                && !draw.suppressed
-            {
-                draws.push(draw.entity);
-            }
-            commands
-                .entity(draw.entity)
-                .insert_if_neq(if hidden {
-                    Visibility::Hidden
-                } else {
-                    Visibility::Inherited
-                })
-                .insert_if_neq(MeshMaterial3d(materials[draw.slot].clone()))
-                .insert_if_neq(DrawOrder(
-                    layer,
-                    pass,
-                    self.source.spec.scene.materials[draw.slot].draw_order,
-                ));
+        let mut batch = batches.get_mut(self.root)?;
+        let animated = !bones.is_empty();
+        batch.sample_battle(world, bones, animated.then_some(0))?;
+        self.paint(&batch.slots, appearance, channels, surfaces)?;
+        for (slot, material) in batch.slots.iter_mut().zip(&self.spec.scene.materials) {
+            slot.order = DrawOrder(layer, pass, material.draw_order);
+        }
+        batch.set_visibility(|data, draw| {
+            !animated
+                || !data.nodes[draw.node]
+                    .bone
+                    .is_some_and(|bone| hidden(bone as u16))
+        });
+        if visible
+            && let DrawTarget::Portrait(_, roots) = target
+            && batch.visible.contains(&true)
+        {
+            roots.push(self.root);
         }
         Ok(())
     }
 
     /// Write changed uniforms once, including texture animation and stage fog.
     fn paint(
-        &self,
+        &mut self,
+        slots: &[Slot],
         appearance: Appearance,
         channels: &[resonance_content::AtlasChannel],
         surfaces: &mut Assets<TitleSurface>,
-    ) -> Result<&[Handle<TitleSurface>]> {
-        let materials = if appearance.depth_write {
-            &self.materials
-        } else {
-            &self.faded
-        };
-        requirements!("battle material variant was not prepared" =>
-            materials.len() == self.materials.len()
-        );
+    ) -> Result<()> {
+        (appearance.depth_write || self.body.len() == slots.len())
+            .require("battle material variant was not prepared")?;
         let fog = appearance.fog();
         let red = appearance.material == ModelMaterial::RedChannel
-            && self.source.spec.scene.outline_color.is_none();
-        for (index, handle) in materials.iter().enumerate() {
+            && self.spec.scene.outline_color.is_none();
+        for (index, slot) in slots.iter().enumerate() {
             let mut surface = surfaces
-                .get_mut(handle)
+                .get_mut(&slot.material)
                 .context("prepared battle material is missing")?;
             let base = if surface.constant_color {
-                outline(&self.source.spec)
+                outline(&self.spec)
             } else {
                 Vec4::ONE
             };
@@ -1846,27 +1705,35 @@ impl Part {
                     appearance.light.filter(|_| surface.toon_ramp.is_some()),
                 )
             };
-            let uv =
-                appearance
-                    .texture
-                    .offsets(&self.source.spec, index, channels, surface.uv_offsets);
+            let pass = self
+                .body
+                .get_mut(index)
+                .map(|p| &mut p[usize::from(appearance.depth_write)]);
+            let previous = pass.as_deref().map_or(surface.uv_offsets, |(_, uv)| *uv);
+            let uv = appearance
+                .texture
+                .offsets(&self.spec, index, channels, previous);
             let (fog_range, fog_color) = fog.unwrap_or((surface.fog_range, surface.fog_color));
             crate::materials::update_surface!(
                 surface,
                 red_channel:red, ambient_scale:ambient, tint:tint, field_light:field_light,
                 uv_offsets:uv, fog_range:fog_range, fog_color:fog_color,
             );
+            if let Some((key, previous)) = pass {
+                *previous = uv;
+                key.apply(surface);
+            }
         }
-        Ok(materials)
+        Ok(())
     }
 
     fn prepare_materials(
         &mut self,
-        recipes: Vec<TitleSurface>,
+        recipes: &[TitleSurface],
         body: bool,
         surfaces: &mut Assets<TitleSurface>,
         resident: Option<&ResidentModels>,
-    ) {
+    ) -> Vec<Slot> {
         let mut add = |surface| {
             if let Some((handle, lease)) =
                 resident.and_then(|pool| pool.acquire(&surface, surfaces))
@@ -1878,85 +1745,43 @@ impl Part {
                 surfaces.add(surface)
             }
         };
-        for surface in recipes {
-            let (surface, faded) = model_surface_variants(surface, body);
-            if let Some(faded) = faded {
-                self.faded.push(add(faded));
-            }
-            self.materials.push(add(surface));
-        }
+        recipes
+            .iter()
+            .map(|surface| {
+                if body {
+                    let key = SurfaceKey::from(surface);
+                    self.body
+                        .push([key.faded(), key].map(|key| (key, surface.uv_offsets)));
+                }
+                Slot::new(add(surface.clone()))
+            })
+            .collect()
     }
 
     fn visible(&self, commands: &mut Commands, visible: bool) {
-        if let Some(root) = self.root {
-            commands.entity(root).insert_if_neq(if visible {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            });
-        }
+        commands.entity(self.root).insert_if_neq(if visible {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        });
     }
 }
 
 /// Reject malformed mesh bindings before they reach pipeline creation, where no
 /// pipeline ID would exist for the submitted-draw fence.
 fn validate_draw_mesh(mesh: &Mesh, surface: &TitleSurface, skinned: bool) -> Result<()> {
-    requirements!("battle mesh has no vertex positions" =>
-        mesh.contains_attribute(Mesh::ATTRIBUTE_POSITION), mesh.count_vertices() > 0
-    );
+    (mesh.contains_attribute(Mesh::ATTRIBUTE_POSITION) && mesh.count_vertices() > 0)
+        .require("battle mesh has no vertex positions")?;
     if surface.color.is_some() && !surface.constant_color {
-        ensure!(
-            crate::materials::has_uv(mesh, 0),
-            "textured battle mesh has no primary UVs"
-        );
+        crate::materials::has_uv(mesh, 0).require("textured battle mesh has no primary UVs")?;
     }
     if surface.multiply.is_some() && !surface.constant_color {
-        ensure!(
-            crate::materials::has_uv(mesh, 1),
-            "battle mesh has no secondary UVs"
-        );
+        crate::materials::has_uv(mesh, 1).require("battle mesh has no secondary UVs")?;
     }
     if skinned {
-        requirements!("battle mesh has no skin binding" =>
-            mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_INDEX),
-            mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT)
-        );
-    }
-    Ok(())
-}
-
-fn apply_nodes(
-    root: Entity,
-    nodes: &[(Entity, Joint)],
-    world: Mat4,
-    bones: &[Matrix],
-    target: &mut DrawTarget,
-    globals: &mut Query<&mut GlobalTransform>,
-) -> Result<()> {
-    ensure!(world.is_finite(), "invalid battle draw world matrix");
-    let mut place = |entity, pose| -> Result<()> {
-        *globals.get_mut(entity)? = pose;
-        if let DrawTarget::Scene(poses) = target {
-            poses.push((entity, pose));
-        }
-        Ok(())
-    };
-    place(
-        root,
-        GlobalTransform::from(bevy::math::Affine3A::from_mat4(world)),
-    )?;
-    for &(entity, joint) in nodes {
-        place(entity, joint.sample(world, bones)?)?;
-    }
-    Ok(())
-}
-
-fn restore_pose(
-    poses: &[(Entity, GlobalTransform)],
-    globals: &mut Query<&mut GlobalTransform>,
-) -> Result<()> {
-    for &(entity, pose) in poses {
-        globals.get_mut(entity)?.set_if_neq(pose);
+        (mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_INDEX)
+            && mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT))
+        .require("battle mesh has no skin binding")?;
     }
     Ok(())
 }
@@ -2071,8 +1896,7 @@ fn scenery_in_foreground(camera: Vec2, focus: Vec2, scenery: Vec2) -> bool {
 }
 
 fn scene_camera() -> Camera3d {
-    // Scene-sampling particles read depth in their fragment shader. This camera
-    // is retained when its warmup target is replaced by the live battle target.
+    // Scene-sampling particles read depth in their fragment shader.
     Camera3d {
         depth_texture_usages: (TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING)
             .into(),
@@ -2093,29 +1917,27 @@ pub(super) fn battle_projection() -> Projection {
     )
 }
 
-pub(super) fn activate_camera(
-    commands: &mut Commands,
-    camera: Entity,
-    target: RenderTarget,
-    projection: Projection,
-    order: isize,
-) {
-    // Refresh the current display projection when enabling the prepared view.
+pub(super) fn spawn_camera(commands: &mut Commands, target: RenderTarget) -> Entity {
     commands
-        .entity(camera)
-        .insert((target, RenderLayers::layer(LAYER), projection))
-        .entry::<Camera>()
-        .and_modify(move |mut camera| {
-            camera.order = order;
-            camera.is_active = true;
-        });
+        .spawn((
+            scene_camera(),
+            Msaa::Off,
+            Camera {
+                order: -4,
+                ..default()
+            },
+            target,
+            RenderLayers::layer(LAYER),
+            battle_projection(),
+            Transform::from_xyz(0., 300., 2000.).looking_at(Vec3::ZERO, Vec3::Y),
+        ))
+        .id()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{self, TestApp};
-    use bevy::ecs::system::RunSystemOnce;
     use resonance_content::CullFace::{Front, None as NoCull};
     use resonance_content::observe;
 
@@ -2220,71 +2042,7 @@ mod tests {
             additive: false,
             uv_offsets: vec![],
         };
-        Ok(PartSource {
-            spec: spec.into(),
-            files: default(),
-        }
-        .instance())
-    }
-
-    #[test]
-    fn attachment_suppression_keeps_skeletal_children_visible() {
-        use bevy::camera::{primitives::Frustum, visibility::VisibilityPlugin};
-        let mut app = App::new();
-        app.add_plugins((MinimalPlugins, AssetPlugin::default(), VisibilityPlugin))
-            .init_asset::<Mesh>()
-            .init_asset::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>();
-        let world = app.world_mut();
-        world.spawn((
-            Camera::default(),
-            Frustum::default(),
-            RenderLayers::layer(LAYER),
-        ));
-        let root = world.spawn_node((
-            Visibility::Inherited,
-            GlobalTransform::default(),
-            RenderLayers::layer(LAYER),
-        ));
-        let mut spawn = |parent| {
-            world.spawn_node((
-                Mesh3d::default(),
-                NoFrustumCulling,
-                RenderLayers::layer(LAYER),
-                GlobalTransform::default(),
-                ChildOf(parent),
-            ))
-        };
-        let object = spawn(root);
-        let child = spawn(object);
-        let part = Part {
-            root: Some(root),
-            nodes: vec![(object, Joint::default()), (child, Joint::default())],
-            draws: [object, child]
-                .into_iter()
-                .enumerate()
-                .map(|(index, entity)| {
-                    MeshDraw::bind(world.commands().entity(entity), index, None, index == 0)
-                })
-                .collect(),
-            ..test_part(serde_json::json!([])).unwrap()
-        };
-        for visible in [true, false, true] {
-            part.visible(&mut app.world_mut().commands(), visible);
-            app.world_mut().flush();
-            app.update();
-            let world = app.world();
-            observe!(
-                world.component::<RenderLayers>(object) => &RenderLayers::none(),
-                world.component::<RenderLayers>(child) => &RenderLayers::layer(LAYER),
-                world.component::<InheritedVisibility>(child).get() => visible,
-                world.component::<Visibility>(object) => &Visibility::Inherited,
-            );
-            let draws = part
-                .draws
-                .iter()
-                .map(|draw| (draw.entity, draw.slot, draw.bone));
-            assert!(draws.eq([(object, 0, None), (child, 1, None)]));
-        }
+        Ok(Part::new(spec.into(), Entity::PLACEHOLDER))
     }
 
     #[test]
@@ -2297,18 +2055,18 @@ mod tests {
         });
         let textured = surfaces.add(TitleSurface::default());
         let mut part = test_part(serde_json::json!([]))?;
-        Arc::make_mut(&mut part.source.spec).scene.outline_color = Some([0, 0, 0, 127]);
-        part.materials = vec![handle.clone(), textured.clone()];
+        Arc::make_mut(&mut part.spec).scene.outline_color = Some([0, 0, 0, 127]);
+        let slots = [Slot::new(handle.clone()), Slot::new(textured.clone())];
         let body = [192, 64, 64, 173];
         let color = [128, 0, 0, 86];
-        let paint = |part: &Part, surfaces: &mut Assets<_>, outline, light| {
+        let paint = |part: &mut Part, surfaces: &mut Assets<_>, outline, light| {
             let mut appearance = Appearance::new(body, ModelMaterial::Normal);
             appearance.outline = Some(outline);
             appearance.light = light;
-            part.paint(appearance, &[], surfaces).map(|_| ())
+            part.paint(&slots, appearance, &[], surfaces)
         };
         let light = Some([123., 456., 789.]);
-        paint(&part, &mut surfaces, color, light)?;
+        paint(&mut part, &mut surfaces, color, light)?;
         let surface = surfaces.get(&handle).unwrap();
         observe!(
             surface.tint => Vec4::from_array(color.map(|v| f32::from(v) / 255.)),
@@ -2324,7 +2082,7 @@ mod tests {
         // sentinel by an integer shift, not a baked127/255 multiplication.
         let weapon_color = default_outline(body[3]);
         assert_eq!(weapon_color, [0, 0, 0, 86]);
-        paint(&part, &mut surfaces, weapon_color, light)?;
+        paint(&mut part, &mut surfaces, weapon_color, light)?;
         assert_eq!(
             surfaces.get(&handle).unwrap().tint,
             Vec4::new(0., 0., 0., 86. / 255.)
@@ -2342,11 +2100,82 @@ mod tests {
         }
         // Primary geometry does not become constant red just because the body
         // also supplied a second-pass color.
-        Arc::make_mut(&mut part.source.spec).scene.outline_color = None;
+        Arc::make_mut(&mut part.spec).scene.outline_color = None;
         surfaces.get_mut(&handle).unwrap().constant_color = false;
-        paint(&part, &mut surfaces, color, None)?;
+        paint(&mut part, &mut surfaces, color, None)?;
         assert_eq!(surfaces.get(&handle).unwrap().tint, primary);
         Ok(())
+    }
+
+    #[test]
+    fn battle_and_hud_project_the_recorded_actor_centers() {
+        // Raw GameCube camera rows and centers from the pinned duration traces.
+        // The reference never reconstructs a lens or orientation from the pose.
+        #[derive(serde::Deserialize)]
+        struct Shot {
+            trace: String,
+            eye: [f32; 3],
+            target: [f32; 3],
+            view: [[f32; 4]; 3],
+            centers: Vec<[f32; 3]>,
+        }
+        let (projection, shots): ([f32; 16], Vec<Shot>) =
+            serde_json::from_str(include_str!("battle_view/fixtures/recorded-views.json")).unwrap();
+        let reference = Mat4::from_cols_array(&projection).transpose();
+        let mut lens = battle_projection();
+        lens.update(640., 448.);
+        let mut counts = [0; 2];
+        for shot in shots {
+            let pose = resonance_battle::CameraPose {
+                eye: shot.eye,
+                focus: shot.target,
+                pitch: 0.,
+                yaw: 0.,
+                radius: 0.,
+            };
+            let frame = BattleFrame {
+                camera: Some(pose),
+                ..default()
+            };
+            let hud = crate::battle::ScreenProjection::new(&frame).unwrap();
+            let view = crate::battle::camera_transform(pose).to_matrix().inverse();
+            for center in shot.centers {
+                let world = Vec3::from_array(center).extend(1.);
+                let eye = shot.view.map(|row| Vec4::from_array(row).dot(world));
+                let recorded = reference * Vec3::from_array(eye).extend(1.);
+                let actual = lens.get_clip_from_view() * (view * world);
+                let point = hud.point(center);
+                // GX has negative depth. Keep off-screen anchors for positional audio.
+                let visible = (0. ..=recorded.w).contains(&-recorded.z);
+                counts[visible as usize] += 1;
+                let trace = &shot.trace;
+                assert_eq!(
+                    (0. ..=actual.w).contains(&actual.z),
+                    visible,
+                    "{trace} {center:?}"
+                );
+                assert_eq!(point.is_some(), visible, "{trace} {center:?}");
+                if let Some([x, y]) = point {
+                    let pixels =
+                        |p: Vec4| Vec2::new(320. * (1. + p.x / p.w), 224. * (1. - p.y / p.w));
+                    let expected = pixels(recorded);
+                    // The renderer aligns to the GX sample point. The HUD uses 480 display rows.
+                    let raster = pixels(actual) + Vec2::splat(1. / 12.);
+                    let overlay = Vec2::new(x, y * 448. / 480.);
+                    assert!(
+                        (actual.z / actual.w + recorded.z / recorded.w).abs() < 1e-6,
+                        "{trace} depth"
+                    );
+                    for got in [raster, overlay] {
+                        assert!(
+                            got.abs_diff_eq(expected, 0.003),
+                            "{trace} {center:?} {got} vs {expected}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(counts, [11, 131]);
     }
 
     #[test]
@@ -2382,64 +2211,35 @@ mod tests {
                 camera_system.in_set(bevy::camera::CameraUpdateSystems),
             );
         crate::battle::configure_publication(&mut app);
-        let [warm, target] = [[64, 64], [640, 448]].map(|[width, height]| {
-            app.add_asset(Image::new_target_texture(
-                width,
-                height,
-                TextureFormat::Bgra8Unorm,
-                None,
-            ))
-        });
-        let specifications = [
-            (battle_projection as fn() -> Projection, -15, -4),
-            (|| crate::Resolution::default().ui_projection(), -14, -3),
-        ];
-        let cameras = specifications.map(|(projection, warm_order, _)| {
-            app.spawn_node((
-                Camera {
-                    order: warm_order,
-                    clear_color: ClearColorConfig::None,
-                    ..default()
-                },
-                RenderTarget::Image(warm.clone().into()),
-                RenderLayers::layer(LAYER + 1),
-                projection(),
-            ))
-        });
+        let target = app.add_asset(Image::new_target_texture(
+            640,
+            448,
+            TextureFormat::Bgra8Unorm,
+            None,
+        ));
+        // The display texture predates both battle cameras.
         app.update();
-        let check_warm = |app: &App| {
-            for entity in cameras {
-                let camera = app.component::<Camera>(entity);
-                assert_eq!(
-                    camera.physical_target_size(),
-                    Some(UVec2::splat(64)),
-                    "handoff must preserve computed camera state until Bevy updates it"
-                );
-            }
-        };
-        check_warm(&app);
-        // Both image assets predate this handoff, so there is no image-change
-        // event to accidentally repair a missing projection refresh.
-        for (camera, (projection, _, order)) in cameras.into_iter().zip(specifications) {
-            activate_camera(
-                &mut app.world_mut().commands(),
-                camera,
-                RenderTarget::Image(target.clone().into()),
-                projection(),
-                order,
-            );
-        }
-        app.world_mut().flush();
-        check_warm(&app);
+        let image = RenderTarget::Image(target.clone().into());
+        let scene = spawn_camera(&mut app.world_mut().commands(), image.clone());
+        let hud = app.spawn_node((
+            crate::display::layer_camera(image, LAYER, -3, true, ClearColorConfig::None),
+            crate::Resolution::default().ui_projection(),
+            crate::camera::overlay_alignment(),
+        ));
         app.update();
-        for (entity, (projection, _, order)) in cameras.into_iter().zip(specifications) {
+        for (entity, mut expected, order) in [
+            (scene, battle_projection(), -4),
+            (hud, crate::Resolution::default().ui_projection(), -3),
+        ] {
             let camera = app.component::<Camera>(entity);
             assert!(camera.is_active);
             assert_eq!(camera.order, order);
-            assert!(matches!(camera.clear_color, ClearColorConfig::None));
+            assert_eq!(
+                matches!(camera.clear_color, ClearColorConfig::None),
+                entity == hud
+            );
             assert_eq!(camera.physical_target_size(), Some(UVec2::new(640, 448)));
             assert_eq!(camera.physical_viewport_size(), Some(UVec2::new(640, 448)));
-            let mut expected = projection();
             expected.update(640., 448.);
             assert_eq!(camera.clip_from_view(), expected.get_clip_from_view());
             let RenderTarget::Image(actual) = app.component::<RenderTarget>(entity) else {
@@ -2453,7 +2253,6 @@ mod tests {
 
         // An attack changes the lens during publication. The rendered matrix
         // must agree with the HUD on this very draw, even with no resize.
-        let scene = cameras[0];
         let zoom = move |mut projections: Query<&mut Projection>| {
             let mut projection = projections.get_mut(scene).unwrap();
             let Projection::Custom(custom) = &mut *projection else {
@@ -2523,10 +2322,6 @@ mod tests {
 
     #[test]
     fn sampled_globals_preserve_singular_bones_and_geometry_suffixes() {
-        let mut world = World::new();
-        let root = world.spawn_node(GlobalTransform::IDENTITY);
-        let hidden = world.spawn_node(GlobalTransform::IDENTITY);
-        let mesh = world.spawn_node(GlobalTransform::IDENTITY);
         // An authored zero scale cannot be inverted to reconstruct local TRS.
         // The sibling affine pose also contains shear, which must reach skinning.
         let bones = [
@@ -2540,82 +2335,68 @@ mod tests {
             .to_cols_array_2d(),
         ];
         let placement = Mat4::from_translation(Vec3::new(10., 20., 30.));
-        let joint = |bone, suffix| Joint {
-            bone: Some(bone),
-            suffix,
-        };
-        let nodes = [
-            (hidden, joint(0, Mat4::IDENTITY)),
-            (mesh, joint(1, Mat4::from_translation(Vec3::Y))),
-        ];
-        let held = world
-            .run_system_once(move |mut globals: Query<&mut GlobalTransform>| {
-                let mut held = Vec::new();
-                let mut target = DrawTarget::Scene(&mut held);
-                apply_nodes(root, &nodes, placement, &bones, &mut target, &mut globals).unwrap();
-                held
-            })
-            .unwrap();
-        assert_eq!(
-            world.global_pose(hidden).translation(),
-            Vec3::new(10., 20., 30.)
-        );
-        let drawn = world.global_pose(mesh).to_matrix();
+        let mut data = Data::fixture([0, 0]);
+        data.nodes[0].bone = Some(0);
+        data.nodes[1].bone = Some(1);
+        data.nodes[1].suffix = Mat4::from_translation(Vec3::Y);
+        let mut batch = Batch::fixture(Arc::new(data), &[Handle::<TitleSurface>::default()]);
+        batch.sample_battle(placement, &bones, Some(0)).unwrap();
+        let drawn = batch.transforms[1].to_matrix();
         observe!(
+            batch.transforms[0].translation() => Vec3::new(10.,20.,30.),
             drawn.transform_point3(Vec3::ZERO) => Vec3::new(13.5, 25., 35.),
             drawn.transform_vector3(Vec3::Y) => Vec3::new(0.5, 1., 0.),
         );
-        // Ordinary propagation can replace globals even when the battle clock is held.
-        for entity in [root, hidden, mesh] {
-            *world.edit_component::<GlobalTransform>(entity) = GlobalTransform::IDENTITY;
-        }
-        world
-            .run_system_once(move |mut globals: Query<&mut GlobalTransform>| {
-                restore_pose(&held, &mut globals).unwrap();
-            })
-            .unwrap();
+        // Ordinary propagation cannot overwrite the sampled skin matrices.
+        let mut app = App::new();
+        app.add_plugins(TransformPlugin);
+        let root = app.spawn_node((Transform::default(), batch));
+        app.update();
+        let pose = &app.component::<Batch>(root).transforms;
         observe!(
-            world.global_pose(mesh).to_matrix() => drawn,
-            world.global_pose(hidden).translation() => Vec3::new(10., 20., 30.),
+            pose[1].to_matrix() => drawn,
+            pose[0].translation() => Vec3::new(10.,20.,30.),
         );
     }
+
     #[test]
     fn fading_and_petrification_preserve_body_textures_and_weapon_blending() -> Result<()> {
         let mut surfaces = Assets::<TitleSurface>::default();
-        let part = |surfaces: &mut Assets<_>, outline: bool, weapon: bool| -> Result<Part> {
-            let binding = |texture| serde_json::json!({"texture":texture});
-            let mut part = test_part(serde_json::json!([{
-                "draw_order":0, "blend":true,"vertex_color":!outline,
-                "color": (!outline).then(|| binding(0)),
-                "multiply": (!outline).then(|| binding(1)),
-                "cull": if outline {"front"}else{"back"}
-            }]))?;
-            let spec = Arc::make_mut(&mut part.source.spec);
-            spec.scene.textures = vec!["color.ktx2".into(), "multiply.ktx2".into()];
-            spec.scene.outline_color = outline.then_some([0, 0, 0, 127]);
-            spec.uv_offsets = vec![[0.125, 0.25, 0.375, 0.5]];
-            let scene = &spec.scene;
-            let material = &scene.materials[0];
-            let stage = (!outline).then(Handle::default);
-            let base = TitleSurface::model(scene, material, [stage.clone(), stage]);
-            let weapon_style = weapon.then_some(WeaponStyle {
-                additive: true,
-                ..default()
-            });
-            let surface = model_surface(
-                scene,
-                material,
-                base,
-                Some(&default()),
-                weapon_style,
-                false,
-                spec.uv_offsets[0],
-            );
-            part.prepare_materials(vec![surface], !weapon, surfaces, None);
-            Ok(part)
-        };
-        let mut body = part(&mut surfaces, false, false)?;
-        let outline = part(&mut surfaces, true, false)?;
+        let part =
+            |surfaces: &mut Assets<_>, outline: bool, weapon: bool| -> Result<(Part, Vec<Slot>)> {
+                let binding = |texture| serde_json::json!({"texture":texture});
+                let mut part = test_part(serde_json::json!([{
+                    "draw_order":0, "blend":true,"vertex_color":!outline,
+                    "color": (!outline).then(|| binding(0)),
+                    "multiply": (!outline).then(|| binding(1)),
+                    "cull": if outline {"front"}else{"back"}
+                }]))?;
+                let spec = Arc::make_mut(&mut part.spec);
+                spec.scene.textures = vec!["color.ktx2".into(), "multiply.ktx2".into()];
+                spec.scene.outline_color = outline.then_some([0, 0, 0, 127]);
+                spec.uv_offsets = vec![[0.125, 0.25, 0.375, 0.5]];
+                let scene = &spec.scene;
+                let material = &scene.materials[0];
+                let stage = (!outline).then(Handle::default);
+                let base = TitleSurface::model(scene, material, [stage.clone(), stage]);
+                let weapon_style = weapon.then_some(WeaponStyle {
+                    additive: true,
+                    ..default()
+                });
+                let surface = model_surface(
+                    scene,
+                    material,
+                    base,
+                    Some(&default()),
+                    weapon_style,
+                    false,
+                    spec.uv_offsets[0],
+                );
+                let slots = part.prepare_materials(&[surface], !weapon, surfaces, None);
+                Ok((part, slots))
+            };
+        let (mut body, body_slots) = part(&mut surfaces, false, false)?;
+        let (mut outline, outline_slots) = part(&mut surfaces, true, false)?;
         let channels = [(0, 4), (1, 8)]
             .map(|(texture, frames)| resonance_content::AtlasChannel { texture, frames });
         let expression = |tick| TextureFrame::Body {
@@ -2638,11 +2419,12 @@ mod tests {
                 texture: expression(0),
                 ..Appearance::new(tint, material)
             };
-            let painted = body.paint(appearance, &channels, &mut surfaces)?;
-            let surface = surfaces.get(&painted[0]).unwrap();
+            body.paint(&body_slots, appearance, &channels, &mut surfaces)?;
+            let surface = surfaces.get(&body_slots[0].material).unwrap();
             let case = format!("material {material:?} alpha={alpha} depth={depth}");
             observe!(case;
                 surface.depth_write => depth;
+                surface.depth_equal => !depth;
                 surface.red_channel => material==ModelMaterial::RedChannel;
                 surface.ambient_scale => Vec3::new(3.,2.,2.);
                 surface.tint => Vec4::new(1.,1.,1.,f32::from(alpha)/255.);
@@ -2650,7 +2432,8 @@ mod tests {
                 surface.uv_offsets => Vec4::new(0.125,0.75,0.375,0.875);
                 surface.blend => Some(Blend::Alpha);
             );
-            let painted = outline.paint(
+            outline.paint(
+                &outline_slots,
                 Appearance {
                     outline: Some([0, 0, 0, 38]),
                     texture: TextureFrame::Offset(None),
@@ -2659,7 +2442,7 @@ mod tests {
                 &[],
                 &mut surfaces,
             )?;
-            let surface = surfaces.get(&painted[0]).unwrap();
+            let surface = surfaces.get(&outline_slots[0].material).unwrap();
             observe!(case;
                 !surface.red_channel;
                 surface.depth_write => depth;
@@ -2671,50 +2454,55 @@ mod tests {
         }
         assert_eq!(
             surfaces.len(),
-            4,
-            "petrification uses a uniform, not another GPU binding"
+            2,
+            "fading and petrification retain one material per part"
         );
         // Wing scrolling changes only the selected texture stage.
-        let mut offsets = |part: &Part, texture, channels: &[_]| -> Result<Vec4> {
+        let mut offsets = |part: &mut Part, depth_write, texture, channels: &[_]| -> Result<Vec4> {
             let appearance = Appearance {
                 light,
-                depth_write: false,
+                depth_write,
                 texture,
                 ..Appearance::new([192, 128, 128, 248], ModelMaterial::Normal)
             };
-            part.paint(appearance, channels, &mut surfaces)?;
-            Ok(surfaces.get(&part.faded[0]).unwrap().uv_offsets)
+            part.paint(&body_slots, appearance, channels, &mut surfaces)?;
+            Ok(surfaces.get(&body_slots[0].material).unwrap().uv_offsets)
         };
         let wing = TextureFrame::Offset(Some((0, [0.5, 0.])));
         assert_eq!(
-            offsets(&body, wing, &[])?,
+            offsets(&mut body, false, wing, &[])?,
             Vec4::new(0.625, 0.25, 0.375, 0.5)
         );
-        // Texture animation composes with expression layers and base offsets.
-        Arc::make_mut(&mut body.source.spec)
-            .scene
-            .texture_animations = [(0, [0.125, 0.25]), (1, [0.25, 0.5])]
-            .map(|(texture, offset)| resonance_content::TextureAnimation {
-                interpolation: resonance_content::TextureInterpolation::Step,
-                texture,
-                delay_ticks: 0,
-                loop_start: 0,
-                sequence: resonance_content::TextureSequence::sampled(vec![[0.; 2], offset])
-                    .unwrap(),
-            })
-            .into();
+        // A missing wing update retains the offsets of the selected pass.
         assert_eq!(
-            offsets(&body, expression(1), &channels)?,
+            offsets(&mut body, true, TextureFrame::Offset(None), &[])?,
+            Vec4::new(0.125, 0.75, 0.375, 0.875)
+        );
+        // Texture animation composes with expression layers and base offsets.
+        Arc::make_mut(&mut body.spec).scene.texture_animations =
+            [(0, [0.125, 0.25]), (1, [0.25, 0.5])]
+                .map(|(texture, offset)| resonance_content::TextureAnimation {
+                    interpolation: resonance_content::TextureInterpolation::Step,
+                    texture,
+                    delay_ticks: 0,
+                    loop_start: 0,
+                    sequence: resonance_content::TextureSequence::sampled(vec![[0.; 2], offset])
+                        .unwrap(),
+                })
+                .into();
+        assert_eq!(
+            offsets(&mut body, false, expression(1), &channels)?,
             Vec4::new(0.25, 1., 0.625, 1.375)
         );
 
-        let weapon = part(&mut surfaces, false, true)?;
-        let painted = weapon.paint(
+        let (mut weapon, weapon_slots) = part(&mut surfaces, false, true)?;
+        weapon.paint(
+            &weapon_slots,
             Appearance::new([64, 64, 64, 101], ModelMaterial::RedChannel),
             &[],
             &mut surfaces,
         )?;
-        let surface = surfaces.get(&painted[0]).unwrap();
+        let surface = surfaces.get(&weapon_slots[0].material).unwrap();
         observe!("additive weapon";
             surface.red_channel && surface.depth_equal;
             !surface.depth_write;

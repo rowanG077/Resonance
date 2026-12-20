@@ -6,24 +6,18 @@ use crate::{
 };
 use resonance_content::effect::VerticalAnchor;
 
-parameters! {
-    Burst {
-        3 => radius: f32,
-        4 => spread: u32 => POSITIVE,
-        5 => tilt: f32,
-        [7, 8, 9] => target: [f32; 3],
-    }
-}
-impl Burst {
-    pub fn emit(&self, visit: super::Visit<'_, '_>, phase: &mut u8) {
+impl super::Emitter {
+    pub(super) fn burst(&mut self, visit: super::Visit<'_, '_>) {
+        let tilt = self.args[5] as f32;
+        let target: [f32; 3] = self.vector(7);
         let super::Visit { src, rng, out } = visit;
         const RAYS: usize = 500;
         const INWARD_ORBS: usize = 100;
         const OUTWARD_ORBS: usize = 250;
         const INWARD_SPEED: f32 = 15.;
-        match *phase {
+        match self.phase {
             0 => {
-                let axis = normalized(std::array::from_fn(|i| self.target[i] - src.center[i]));
+                let axis = normalized(std::array::from_fn(|i| target[i] - src.center[i]));
                 for index in 0..RAYS + INWARD_ORBS {
                     let ray = index < RAYS;
                     let mut p = src.particle((61 + random(rng) % 2) as u16, 1);
@@ -38,33 +32,29 @@ impl Burst {
                         p.size = [25. + rng.sample(50); 2];
                     }
                     let angle = rng.sample(360);
-                    let distance = self.radius + rng.spread(self.spread) as f32;
+                    let distance = self.vary(3, rng);
                     let offset = rotated([distance, 0., 0.], axis, angle);
                     p.position = std::array::from_fn(|i| src.center[i] + offset[i]);
                     p.velocity = normalized(offset).map(|v| -v * INWARD_SPEED);
                     p.lifetime = (distance.abs() / INWARD_SPEED + 10.) as u32 + 1;
                     p.fade = crate::effect::Fade::Linear(0.);
                     if ray {
-                        p.rotation = [90., -angle, self.tilt];
+                        p.rotation = [90., -angle, tilt];
                     }
                     out.push(p);
                 }
-                *phase = 1;
+                self.phase = 1;
             }
             2 => {
-                let mut ring = src.particle(33, 301);
+                let mut ring = src.glow(33, 301, 0., 100, 0.);
                 ring.recipe = RING_SPRITE;
                 ring.orientation = SpriteOrientation::World;
-                ring.size = [0.; 2];
                 ring.size_delta = 50.;
-                ring.rgba[3] = 100;
-                ring.fade = crate::effect::Fade::Linear(0.);
                 out.push(ring);
                 for _ in 0..OUTWARD_ORBS {
-                    let mut p = src.particle((61 + random(rng) % 4) as u16, 301);
-                    p.rgba[3] = (100 + random(rng) % 50) as u8;
-                    p.fade = crate::effect::Fade::Linear(0.);
-                    p.size = [15. + rng.sample(50); 2];
+                    let color = (61 + random(rng) % 4) as u16;
+                    let alpha = (100 + random(rng) % 50) as u8;
+                    let mut p = src.glow(color, 301, 15. + rng.sample(50), alpha, 0.);
                     let speed = 10. + rng.sample(10);
                     let yaw = rng.sample(360);
                     let tilt = 35. - rng.sample(70);
@@ -75,7 +65,7 @@ impl Burst {
                     );
                     out.push(p);
                 }
-                *phase = 3;
+                self.phase = 3;
             }
             _ => {}
         }

@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     BLOCK_FRAMES, CONTROL_FRAMES, RELEASE_FRAMES,
     data::{
-        Arithmetic,
+        Arithmetic, Command,
         Command::*,
         ControlTarget, Controller, Event, EventKind, Interpolation as Mode, Note, Operand,
         ScoreOrigin,
@@ -228,11 +228,11 @@ fn package_boundary_rejects_every_unsupported_controller_destination() {
     for command in [
         set(destination, 0),
         copy_register(destination, Local(0)),
-        Step::VoiceHandle(destination, false).build(),
+        Step::VoiceHandle(destination, false),
         receive(destination),
     ] {
         let error = bank
-            .command(command)
+            .command(command.clone())
             .err()
             .expect("invalid destination accepted");
         observe!(format_args!("{command:?}: {error}"); format!("{error:#}").contains("RPN data-entry"););
@@ -250,18 +250,18 @@ fn pitch_envelope_has_one_validated_sustain() {
         decay_key_scale: i32::MIN,
     };
     for sustain in [0, 193, 194] {
-        let result = bank.command(Step::PitchEnvelope(envelope, sustain, 256).build());
+        let result = bank.command(Step::PitchEnvelope(envelope, sustain, 256));
         assert_eq!(result.is_ok(), sustain <= 193, "sustain {sustain}");
     }
 }
 
 #[test]
 fn spatial_instruments_require_their_tables_during_preparation() {
-    let spatial = Step::VolumeCurve(true, true).build();
+    let spatial = Step::VolumeCurve(true, true);
     expect_error(Bank::new().command(spatial), "spatial audio tables");
 }
 
-const LINEAR: Command = Step::Interpolation(Mode::Linear, 0).build();
+const LINEAR: Command = Step::Interpolation(Mode::Linear, 0);
 
 impl Scenario {
     fn voice(&mut self, note: Note, program: impl Into<Vec<Command>>) -> Voice<'_> {
@@ -326,8 +326,8 @@ fn noops_preserve_playing_sample_phase_envelope_and_waits() {
         let mut case = Scenario::default();
         let commands: Vec<_> = program
             .iter()
-            .copied()
             .filter(|cmd| keep_noops || !matches!(cmd, Noop))
+            .cloned()
             .collect();
         let mut voice = case.voice(FULL_VELOCITY, commands);
         let mut pcm = Vec::new();
@@ -346,12 +346,12 @@ fn noops_preserve_playing_sample_phase_envelope_and_waits() {
 #[test]
 fn timed_pitch_steps_loop_and_key_off_without_losing_the_wait() {
     let mut case = Scenario::default();
-    let step = authored(
+    let step = &authored(
         json!([{"operation":"pitch_offset","from_original":true,"semitones":0,"wait_ms":10}]),
     )[0];
-    let repeat = |count, key_off| Step::Loop(0, count, key_off, false).build();
+    let repeat = |count, key_off| Step::Loop(0, count, key_off, false);
     for (count, release, steps) in [(2, None, 3), (u16::MAX, Some(480), 2)] {
-        let pcm = case.pcm_at([step, repeat(count, true)], &[], release);
+        let pcm = case.pcm_at([step.clone(), repeat(count, true)], &[], release);
         assert_eq!(
             pcm.len(),
             steps * control_deadline(10),
@@ -404,7 +404,7 @@ fn interpolation_case(finished: bool) -> Scenario {
 }
 
 fn tuned(key: u8, cents: i8) -> Command {
-    Step::SetNote(key, cents, 0, false).build()
+    Step::SetNote(key, cents, 0, false)
 }
 
 #[test]
@@ -413,21 +413,21 @@ fn identical_interpolation_preserves_pcm_for_live_and_finished_sources() {
         let mut case = interpolation_case(finished);
         case.coefficients(2, 128);
         for mode in [Mode::Polyphase, Mode::Linear, Mode::Direct] {
-            let select = interpolation(mode, 2);
-            let mut render = |repeat| {
+            let select = || interpolation(mode, 2);
+            let mut render = |repeat: Command| {
                 case.pcm([
-                    select,
+                    select(),
                     tuned(60, 50),
                     START_SAMPLE,
                     wait_ms(7),
-                    repeat,
+                    repeat.clone(),
                     wait_ms(6),
                     repeat,
                     wait_ms(7),
                 ])
             };
             let reference = render(Noop);
-            let repeated = render(select);
+            let repeated = render(select());
             assert!(audible(&reference));
             assert_eq!(repeated, reference, "{mode:?}, finished={finished}");
             if finished {
@@ -439,10 +439,10 @@ fn identical_interpolation_preserves_pcm_for_live_and_finished_sources() {
 
 #[test]
 fn interpolation_changes_only_require_an_inactive_source() {
-    let initial = interpolation(Mode::Polyphase, 2);
     for finished in [false, true] {
         let mut case = interpolation_case(finished);
         for (mode, coefficients) in [(Mode::Linear, 2), (Mode::Polyphase, 1)] {
+            let initial = interpolation(Mode::Polyphase, 2);
             let next = Interpolation { mode, coefficients };
             let mut voice = case.voice(NOTE, [initial, START_SAMPLE, wait_ms(7), next, End]);
             for _ in 0..control_deadline(7) {
@@ -470,7 +470,7 @@ fn custom_volume_curves_and_overlapping_fades_reach_their_targets() {
     curve.0[64] = 40;
     curve.0[100] = 180;
     let curved =
-        |factor, from_velocity| Step::SetVolume(factor, 0, Some(curve), from_velocity).build();
+        |factor, from_velocity| Step::SetVolume(factor, 0, Some(Box::new(curve)), from_velocity);
     let control = |value| VolumeControl { value };
     let mut compare = |actual: &[Command], expected: &[Command]| {
         let mut render = |commands: &[Command]| {
@@ -490,7 +490,7 @@ fn custom_volume_curves_and_overlapping_fades_reach_their_targets() {
     let fade = |milliseconds, from_silence, level: Option<u8>| FadeVolume {
         factor: if level.is_some() { 0 } else { 64 },
         offset: level.unwrap_or(0),
-        curve: level.is_none().then_some(curve),
+        curve: level.is_none().then(|| Box::new(curve)),
         milliseconds,
         from_silence,
     };
@@ -500,9 +500,9 @@ fn custom_volume_curves_and_overlapping_fades_reach_their_targets() {
         }
     }
     // A replacement fade starts from the intervening setter's volume.
-    let first = fade(20, false, None);
-    let overlap = |last| [first, wait_ms(5), level(110), last];
-    compare(&overlap(first), &overlap(fade(20, false, Some(0))));
+    let first = || fade(20, false, None);
+    let overlap = |last| [first(), wait_ms(5), level(110), last];
+    compare(&overlap(first()), &overlap(fade(20, false, Some(0))));
 }
 
 #[test]
@@ -538,7 +538,7 @@ fn pan_ramp_moves_continuously_and_surround_is_inert_in_stereo() {
 #[test]
 fn beat_waits_use_source_frames_sample_tempo_and_allow_key_off() {
     let mut case = Scenario::default();
-    let beats = |ticks, key_off| Step::BeatWait(ticks, key_off, false).build();
+    let beats = |ticks, key_off| Step::BeatWait(ticks, key_off, false);
     let mut render = |commands: &[Command], tempos: &[_], key_off| {
         case.pcm_at(
             [&[DIRECT, START_SAMPLE], commands].concat(),
@@ -549,14 +549,18 @@ fn beat_waits_use_source_frames_sample_tempo_and_allow_key_off() {
     let bpm = 120 * 1024 + 1023;
     let tick_frames =
         (60_u64 * 1024 * u64::from(crate::SOURCE_RATE)).div_ceil(u64::from(bpm) * 384);
-    let repeat = Step::Loop(2, 3, false, false).build();
+    let repeat = Step::Loop(2, 3, false, false);
     let looped = render(&[beats(Some(1), false), repeat], &[(0, bpm)], None);
     assert_eq!(
         looped.len(),
         (4 * tick_frames as usize).next_multiple_of(CONTROL_FRAMES)
     );
     assert!(audible(&looped));
-    let changed = render(&[beats(Some(384), false); 2], &[(3200, 60 * 1024)], None);
+    let changed = render(
+        &[beats(Some(384), false), beats(Some(384), false)],
+        &[(3200, 60 * 1024)],
+        None,
+    );
     assert_eq!(changed.len(), frames(1500).next_multiple_of(CONTROL_FRAMES));
     assert!(audible(&changed));
     let interrupted = render(&[beats(None, true)], &[], Some(64));
@@ -568,24 +572,24 @@ fn beat_waits_use_source_frames_sample_tempo_and_allow_key_off() {
 fn pitch_sweeps_combine_independently_and_respect_the_playback_limit() {
     use crate::data::SweepSlot::*;
     let mut case = Scenario::default();
-    let sweep = |slot, step_hz, period| Step::PitchSweep(slot, step_hz, period, 0).build();
-    let up = sweep(First, 1000, 8);
+    let sweep = |slot, step_hz, period| Step::PitchSweep(slot, step_hz, period, 0);
+    let up = || sweep(First, 1000, 8);
     let mut render = |commands: &[Command]| case.modulation(commands);
     let plain = render(&[]);
-    let first = render(&[up]);
+    let first = render(&[up()]);
     assert_ne!(first, plain, "sweep must change rendered PCM");
     assert_eq!(first, render(&[sweep(Second, 1000, 8)]));
-    assert_eq!(plain, render(&[up, sweep(Second, -1000, 8)]));
-    let high = tuned(85, 0);
+    assert_eq!(plain, render(&[up(), sweep(Second, -1000, 8)]));
+
     assert_eq!(
-        render(&[high]),
-        render(&[high, up]),
+        render(&[tuned(85, 0)]),
+        render(&[tuned(85, 0), up()]),
         "sweep above playback limit"
     );
-    let retained = case.linear_pcm(&[up, wait_ms(20), wait_ms(80)]);
+    let retained = case.linear_pcm(&[up(), wait_ms(20), wait_ms(80)]);
     assert_eq!(
         retained,
-        case.linear_pcm(&[up, wait_ms(20), sweep(Second, 0, 0), wait_ms(80)])
+        case.linear_pcm(&[up(), wait_ms(20), sweep(Second, 0, 0), wait_ms(80)])
     );
 }
 
@@ -595,13 +599,13 @@ fn modulators_preserve_vibrato_and_tremolo_input_endpoints() {
     let mut case = Scenario::default();
     case.linear_gain(127.);
     case.tables.modulation.sine = std::array::from_fn(|i| i as i16 * 4);
-    let vibrato = |period_ms| Step::Vibrato(period_ms, 256, false, false).build();
+    let vibrato = |period_ms| Step::Vibrato(period_ms, 256, false, false);
     let plain = case.modulation(&[]);
     assert!(audible(&plain));
     assert_ne!(plain, case.modulation(&[vibrato(100)]));
     assert_eq!(plain, case.modulation(&[vibrato(100), vibrato(0)]));
     case.tables.modulation.tremolo = [1. / 8192., 1. / 4096., 1., 1. / 16384., 1.];
-    let mut commands = vec![Lfo { period_ms: 20 }, Step::Tremolo(2048, 4096).build()];
+    let mut commands = vec![Lfo { period_ms: 20 }, Step::Tremolo(2048, 4096)];
     let midpoint = case.modulation(&commands);
     assert_ne!(plain, midpoint);
     commands.push(TremoloInput { input: Input::Lfo });
@@ -621,7 +625,7 @@ fn sound_cue() -> Scenario {
 }
 
 fn random_wait(upper_ms: u16) -> Command {
-    Step::RandomWait(upper_ms, false, false).build()
+    Step::RandomWait(upper_ms, false, false)
 }
 
 fn random_cue(before_ms: u16, wait: Command) -> Scenario {
@@ -641,7 +645,7 @@ fn random_cue(before_ms: u16, wait: Command) -> Scenario {
     case
 }
 
-/// Observe each stream before reading the synthesizer's remaining release tails.
+/// Observe each channel and the complete dry/auxiliary bus sum.
 /// A stopped stream and an active silent stream have distinct liveness values.
 struct Mix<'a, const N: usize> {
     synth: &'a Synthesizer,
@@ -659,12 +663,10 @@ impl Synthesizer {
 impl<const N: usize> Mix<'_, N> {
     fn next(&self) -> ([bool; N], BusFrame) {
         self.synth.advance().unwrap();
-        let frames = self.streams.each_ref().map(Stream::shared_frame);
-        let mut mixed = self.synth.unread_frame();
-        for frame in frames.into_iter().flatten() {
-            sequence::add_frame(&mut mixed, frame);
-        }
-        (frames.map(|frame| frame.is_some()), mixed)
+        (
+            self.streams.each_ref().map(Stream::playing),
+            self.synth.mixed_frame(),
+        )
     }
 
     #[track_caller]
@@ -755,9 +757,9 @@ mod shared_scheduler {
     #[test]
     fn sample_end_wakes_random_waits_before_their_deadline() {
         for active in [false, true] {
-            let wait = Step::RandomWait(60_000, false, true).build();
+            let wait = Step::RandomWait(60_000, false, true);
             let start = active.then_some(StartSample { sample: 3 });
-            let mut case = cue(tone(start.into_iter().chain([wait; 2])));
+            let mut case = cue(tone(start.into_iter().chain([wait.clone(), wait])));
             let mut short = case.sample().clone();
             short.loop_length = 0;
             short.loop_pcm.clear();
@@ -794,17 +796,14 @@ mod shared_scheduler {
             for _ in 0..cycle * 3 {
                 synth.advance().unwrap();
                 output.push(song.shared_frame().unwrap_or(SILENCE));
-                let _ = effect.shared_frame();
-                let _ = synth.unread_frame();
             }
             assert!(output.chunks(cycle).all(audible));
             assert_eq!(effect.shared_frame(), None);
             drop(song);
             for _ in 0..2 * 160 {
                 synth.advance().unwrap();
-                let _ = synth.unread_frame();
             }
-            assert_eq!(synth.unread_frame(), SILENCE);
+            assert_eq!(synth.mixed_frame(), SILENCE);
             output
         };
         assert_eq!(render(), render());
@@ -815,7 +814,7 @@ mod shared_scheduler {
         for kill in [false, true] {
             for clear in [false, true] {
                 let group = ExclusiveGroup { group: 5, kill };
-                let mut target = vec![group];
+                let mut target = vec![group.clone()];
                 if clear {
                     target.push(ExclusiveGroup { group: 0, kill });
                 }
@@ -876,11 +875,7 @@ mod shared_scheduler {
     #[test]
     fn child_handle_messages_cross_cues_and_wake_after_parent_end() {
         for target in [MessageTarget::Handle(Global(0)), MessageTarget::Macro(2)] {
-            let mut producer = cue([
-                spawn(2, 9, 255),
-                Step::VoiceHandle(Global(0), true).build(),
-                End,
-            ]);
+            let mut producer = cue([spawn(2, 9, 255), Step::VoiceHandle(Global(0), true), End]);
             producer.program(2, [DIRECT, message_trap(3), START_SAMPLE, WAIT_FOREVER]);
             producer.program(
                 3,
@@ -896,7 +891,7 @@ mod shared_scheduler {
             let controller = cue([
                 wait_ms(3),
                 set(Local(0), 42),
-                Step::SendMessage(target, Local(0)).build(),
+                Step::SendMessage(target, Local(0)),
                 End,
             ]);
             let delivery = control_deadline(3);
@@ -921,8 +916,7 @@ mod shared_scheduler {
                     Arithmetic::Multiply,
                     Global(0),
                     Operand::Constant(-2),
-                )
-                .build(),
+                ),
                 End,
             ],
         );
@@ -952,7 +946,7 @@ mod shared_scheduler {
 
     #[test]
     fn child_macros_inherit_gain_and_pan_and_outlive_the_parent() {
-        let envelope = authored(json!([{"operation":"envelope","envelope":{
+        let envelope = &authored(json!([{"operation":"envelope","envelope":{
             "kind":"dls","parameters":{
                 "attack_timecents":i32::MIN,"decay_timecents":i32::MIN,"release_ms":0,
                 "attack_velocity_scale":0,"decay_key_scale":0,"sustain":193
@@ -964,7 +958,7 @@ mod shared_scheduler {
                 {"operation":"pan_ramp","axis":"pan","initial":initial,"delta":delta,"milliseconds":0},
                 spawn(2,9,255), End
             ])));
-            case.program(2, tone([DIRECT, envelope]));
+            case.program(2, tone([DIRECT, envelope.clone()]));
             case.fill(32000);
             case.linear_gain(128.);
             case.tables.mix.volume_16_scale = 1. / (255 << 16) as f32;
@@ -1029,11 +1023,11 @@ fn finite_score_keeps_pending_notes_and_ends_when_the_last_macro_finishes() {
 
 #[test]
 fn shared_random_cue_admission_release_and_isolated_rendering_are_explicit() {
-    let random = Step::RandomWait(65535, true, false).build();
+    let random = Step::RandomWait(65535, true, false);
     let synth = Synthesizer::default();
     // Admission in the middle of a prepared block cannot claim an early start.
     synth.advance_by(33);
-    let player = synth.play(random_cue(10, random));
+    let player = synth.play(random_cue(10, random.clone()));
     for _ in 33..160 {
         synth.advance().unwrap();
         assert!(!player.started());
@@ -1215,7 +1209,7 @@ fn mono_centers_live_voices_and_preserves_pan_changes_for_stereo() -> Result<()>
 fn exclusive_group_ends_the_previous_voice_and_cue_release_finishes() -> Result<()> {
     let score = |ticks: Vec<u32>| {
         let mut case = sustained(HELD_NOTE, 90, ticks);
-        let exclusive = Step::ExclusiveGroup(5, true).build();
+        let exclusive = Step::ExclusiveGroup(5, true);
         let held = [exclusive, START_SAMPLE, WAIT_KEY_OFF, StopSample];
         case.program(1, timeline(0, &[(0, &held)]));
         case.load()
@@ -1244,7 +1238,7 @@ fn spatial_voices_drain_the_last_sample_and_envelope_release_in_both_channels() 
                 pan_scale: 1.,
                 left_delay: [left_delay; 128],
             });
-            let spatial = Step::VolumeCurve(false, true).build();
+            let spatial = Step::VolumeCurve(false, true);
             let start = [spatial, envelope(0, 32767, 1), START_SAMPLE];
             let last_input = if envelope_end {
                 case.program(1, timeline(2, &[(0, &start), (2, &[Release])]));

@@ -15,13 +15,13 @@ fn automatic_combo_previews_luck_after_sampling_and_spell_retries() -> Result<()
     setup.techniques[0].capabilities.family = Some(Advanced);
     let base = setup.techniques[0];
     let actions = &mut prepared.resources.actions;
-    crate::tests::attack_mut(Arc::make_mut(&mut actions.entries[base.action.0])).entry =
+    crate::tests::attack_mut(&mut actions.entries[base.action.0]).entry =
         Some(crate::AttackEntry {
             condition: crate::EntryCondition::Lucky {
                 minimum_uses: 1,
                 luck_divisor: 8u16.try_into()?,
             },
-            alternate: Arc::new(crate::tests::action(3)),
+            alternate: crate::tests::attack(3).into(),
         });
     let mut variant = base;
     variant.catalogue = TechniqueId(11);
@@ -98,8 +98,7 @@ scenarios! {
     ) {
         {
             p.actors[AI].equipment.stats.level = level;
-            p.actors[AI].equipment.max_tp = 100;
-            p.actors[AI].tp = tp;
+            p.actors[AI].set_test_tp(tp, 100);
             let definition = p.resources.companion_mut(2);
             definition.tactics.throws = throwing.then(crate::tests::companion_throws);
             definition.limits[5].tp_reserve_percent = 30;

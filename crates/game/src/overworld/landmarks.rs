@@ -1,18 +1,13 @@
 //! World contact and scripted story visibility, evaluated from persistent progress.
 use super::travel::is_airborne;
 use super::{Position, World, travel::Mount};
-use anyhow::Result;
-use resonance_content::library::Library;
+use crate::prelude::*;
 use resonance_content::overworld::{
     FlightZone, Guidepost, Interaction, Landmarks, Marker,
     landmarks::{AirborneContact, Key, Located},
 };
-use resonance_events::{PersistentState, party::Party};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    f32::consts::TAU,
-    sync::Arc,
-};
+use resonance_events::Story;
+use std::f32::consts::TAU;
 use symphonia_script::{authored::ScriptState, vm::Memory};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +59,12 @@ macro_rules! progress_inputs {
                     $($field: p.$field.to_owned(),)*
                     library: p.library.clone(),
                 };
-                self.appearances = self.story_rules.refresh(self, p)?;
+                // Give scripts a private appearance table. A read in the same
+                // refresh sees earlier writes, and failed scripts publish nothing.
+                let mut next = self.clone();
+                next.reset(Some(p));
+                self.story_rules.refresh(&mut next, p)?;
+                self.appearances = next.appearances;
                 self.last_refresh = Some(Arc::new(inputs));
                 Ok(())
             }
@@ -87,36 +87,20 @@ impl<'a> Progress<'a> {
             .is_none_or(|character| self.formation.contains(character))
     }
 
-    pub(super) fn saved(
-        state: &'a PersistentState,
-        party: &'a Party,
-        library: &'a Library,
-    ) -> Self {
-        Self::new(
-            &state.memory,
-            party,
-            &state.event_flags,
-            &state.script_state,
-            library,
-        )
-    }
-
-    pub(super) fn new(
-        memory: &'a Memory,
-        party: &'a Party,
-        event_flags: &'a BTreeSet<u16>,
-        script_state: &'a ScriptState,
-        library: &'a Library,
-    ) -> Self {
-        Self {
+    pub(super) fn new(memory: &'a Memory, story: &'a Story, library: &'a Library) -> Result<Self> {
+        let party = story
+            .party
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("world party is missing"))?;
+        Ok(Self {
             memory,
             library,
             items: &party.items,
-            script_state,
+            script_state: &story.script_state,
             visited: &party.travel.visited_locations,
-            event_flags,
+            event_flags: &story.event_flags,
             formation: &party.formation,
-        }
+        })
     }
 }
 
@@ -136,15 +120,18 @@ pub struct Contact {
 pub struct Locations {
     last_refresh: Option<Arc<RefreshInputs>>,
     pub(super) definitions: Arc<Landmarks>,
-    pub(super) guideposts: Vec<Key>,
+    pub(super) guideposts: Arc<[Key]>,
     indices: Arc<BTreeMap<Key, (usize, usize)>>,
-    pub(super) appearances: BTreeMap<Key, Appearance>,
+    // Runtime contact scans follow content order without a key lookup per location.
+    // Predictions share the immutable table until a rule input changes.
+    appearances: Arc<[Vec<Appearance>; 2]>,
     pub(super) story_rules: Arc<super::scripts::Rules>,
 }
 impl Locations {
-    pub fn new(
+    pub(super) fn new(
         definitions: Arc<Landmarks>,
         story_rules: Arc<super::scripts::Rules>,
+        progress: Option<&Progress<'_>>,
     ) -> Result<Self> {
         definitions.validate()?;
         let mut indices = BTreeMap::new();
@@ -157,45 +144,49 @@ impl Locations {
                 }
             }
         }
-        let appearances = Self::default_appearances(&definitions, None);
-        Ok(Self {
+        let mut map = Self {
             last_refresh: None,
             definitions,
-            guideposts,
+            guideposts: guideposts.into(),
             indices: Arc::new(indices),
-            appearances,
+            appearances: Default::default(),
             story_rules,
-        })
-    }
-    pub(super) fn default_appearances(
-        definitions: &Landmarks,
-        progress: Option<&Progress<'_>>,
-    ) -> BTreeMap<Key, Appearance> {
-        let mut appearances = BTreeMap::new();
-        for l in definitions.worlds.iter().flatten() {
-            // Keyed pickups share discovery defaults. The world script may override them.
-            let unavailable = l.reward_item.is_some()
-                && progress.is_some_and(|p| p.visited.contains(&l.key) || !p.party_available(l));
-            let interaction = if unavailable {
-                Interaction::Disabled
-            } else {
-                l.interaction
-            };
-            let marker = l.marker.clone();
-            appearances.insert(
-                l.key.clone(),
-                Appearance {
-                    interaction,
-                    marker,
-                },
-            );
+        };
+        match progress {
+            Some(progress) => map.refresh(progress)?,
+            None => map.reset(None),
         }
-        appearances
+        Ok(map)
+    }
+    fn reset(&mut self, progress: Option<&Progress<'_>>) {
+        self.appearances = Arc::new(self.definitions.worlds.each_ref().map(|world| {
+            world
+                .iter()
+                .map(|l| {
+                    // A keyed pickup starts disabled once visited or unavailable.
+                    let unavailable = l.reward_item.is_some()
+                        && progress
+                            .is_some_and(|p| p.visited.contains(&l.key) || !p.party_available(l));
+                    Appearance {
+                        interaction: if unavailable {
+                            Interaction::Disabled
+                        } else {
+                            l.interaction
+                        },
+                        marker: l.marker.clone(),
+                    }
+                })
+                .collect()
+        }));
     }
     fn entries(&self, world: World) -> impl Iterator<Item = (&Located, &Appearance)> {
         self.definitions.worlds[world.index()]
             .iter()
-            .map(|l| (l, &self.appearances[&l.key]))
+            .zip(&self.appearances[world.index()])
+    }
+    pub(super) fn edit(&mut self, key: &Key) -> Option<&mut Appearance> {
+        let &(world, index) = self.indices.get(key)?;
+        Arc::make_mut(&mut self.appearances)[world].get_mut(index)
     }
     pub(super) fn portal(&self, world: World) -> Option<&Located> {
         self.definitions.worlds[world.index()]
@@ -219,7 +210,8 @@ impl Locations {
         self.definitions.worlds.get(world)?.get(index)
     }
     pub fn appearance(&self, key: &Key) -> Option<Appearance> {
-        self.appearances.get(key).cloned()
+        let &(world, index) = self.indices.get(key)?;
+        self.appearances[world].get(index).cloned()
     }
     pub fn visible(&self, world: World) -> impl Iterator<Item = (&Located, Appearance)> {
         self.entries(world).filter_map(|(l, a)| {

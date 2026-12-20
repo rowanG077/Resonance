@@ -1,11 +1,11 @@
 //! Timed character confirmations execute the independent Unison loadout.
 use super::*;
+use crate::prelude::*;
 use resonance_battle::{
     ActionKey, ActorAvailability, ActorId, UnisonFrame, UnisonPhase, UnisonRecipeId,
 };
 use resonance_content::battle_unison::Catalogue;
 use resonance_game::battle::feedback::Feedback;
-use std::sync::Arc;
 
 const BUTTONS: [[f32; 2]; 4] = [[528., 320.], [488., 340.], [568., 312.], [512., 288.]];
 const FACE_OFFSETS: [[f32; 2]; 4] = [[16., 16.], [-16., 16.], [16., -16.], [-16., -16.]];
@@ -57,7 +57,7 @@ pub(super) fn layers(palette: &mut Palette, notices: &[HudLayer]) -> Vec<HudLaye
     definitions.extend(
         notice::face_layers(notices)
             .iter()
-            .map(|layer| layer.at(Depth::Unison, 3.)),
+            .map(|layer| layer.material.at(Depth::Unison, 3.)),
     );
     definitions
 }
@@ -137,13 +137,11 @@ impl Artwork {
                     .as_ref()
                     .map(|row| RowKey::Combined(row.id, row.actors)),
             );
-        ensure!(
-            self.unison
-                .rows
-                .iter()
-                .all(|row| expected.next() == Some(row.key)),
-            "Unison changed an accepted selection"
-        );
+        self.unison
+            .rows
+            .iter()
+            .all(|row| expected.next() == Some(row.key))
+            .require("Unison changed an accepted selection")?;
         for row in &mut self.unison.rows {
             row.age = row.age.saturating_add(u16::from(!paused));
         }
@@ -160,19 +158,17 @@ impl Artwork {
         Ok(())
     }
 
-    pub(super) fn render_unison_attack(
-        &mut self,
-        input: HudInput,
-        commands: &mut Commands,
-    ) -> Result<()> {
+    pub(super) fn render_unison_attack(&mut self, input: HudInput) -> Result<()> {
         let HudInput {
             frame,
             time,
             characters,
             ..
         } = input;
-        let mut batches = layers::begin(&mut self.ui.unison);
-        if let Some(unison) = frame.unison.as_ref().filter(|frame| rows_visible(frame)) {
+        layers::paint(&mut self.ui.unison, |batches| {
+            let Some(unison) = frame.unison.as_ref().filter(|frame| rows_visible(frame)) else {
+                return Ok(());
+            };
             if unison.phase == UnisonPhase::Selecting {
                 batches[0].quad(
                     self.resolution.ui_rect(),
@@ -192,7 +188,12 @@ impl Artwork {
                     let blocked = unison.blocked_slots & (1 << slot) != 0;
                     let intensity = if blocked { 48. } else { shade } / 128.;
                     let tint = [intensity, intensity, intensity, 1.];
-                    let uv = self.prompt(StandardAction::BATTLE[slot], (tick >> 4) & 1 == 0);
+                    let uv = prompt(
+                        &self.windows,
+                        &self.settings.keymap,
+                        StandardAction::BATTLE[slot],
+                        (tick >> 4) & 1 == 0,
+                    );
                     batches[BUTTON_ART + slot / 2].quad([x, y, x + 32., y + 32.], uv, tint);
                     if let Some((actor, character)) = frame
                         .actors
@@ -202,8 +203,8 @@ impl Artwork {
                         .find(|(actor, _)| actor.control_slot.index() == slot)
                     {
                         let [dx, dy] = FACE_OFFSETS[slot];
-                        if let Some(role) = self.character_role(character)? {
-                            face(&mut batches, role, [x + dx, y + dy], tint);
+                        if let Some(role) = character_role(&self.session, character)? {
+                            face(batches, role, [x + dx, y + dy], tint);
                         } else if actor.availability != ActorAvailability::Absent {
                             party::formation_number(
                                 &mut batches[TEXT],
@@ -243,10 +244,11 @@ impl Artwork {
                     RowKey::Combined(_, actors) => actors,
                 };
                 let left = row_faces(
-                    &mut batches,
+                    batches,
                     actors,
                     |index| {
-                        self.character_role(
+                        character_role(
+                            &self.session,
                             characters
                                 .get(index)
                                 .context("Unison row actor is outside party")?,
@@ -272,13 +274,13 @@ impl Artwork {
                     4.,
                 );
             }
-        }
-        layers::upload(&mut self.ui.unison, batches, commands)
+            Ok(())
+        })
     }
 }
 
 fn row_faces(
-    batches: &mut [Batch],
+    batches: &mut [HudLayer],
     actors: &[ActorId],
     character: impl Fn(usize) -> Result<Option<Character>>,
     number: impl Fn(&mut Batch, ActorId, [f32; 2]) -> Result<()>,
@@ -303,7 +305,7 @@ fn row_faces(
     Ok(left)
 }
 
-fn face(batches: &mut [Batch], character: Character, [x, y]: [f32; 2], tint: [f32; 4]) {
+fn face(batches: &mut [HudLayer], character: Character, [x, y]: [f32; 2], tint: [f32; 4]) {
     let (width, uv) = notice::face_art(character);
     batches[FACES + character.index()].quad([x, y, x + width, y + 32.], uv, tint);
 }
@@ -353,7 +355,7 @@ mod tests {
             ],
         ] {
             let party = [pair[1].0, pair[0].0];
-            let mut batches = vec![Batch::default(); FACES + Character::ALL.len()];
+            let mut batches = vec![HudLayer::default(); FACES + Character::ALL.len()];
             let left = row_faces(
                 &mut batches,
                 &actors,

@@ -7,59 +7,43 @@ const WAITING: u8 = 1;
 const RELEASE: u8 = 2;
 pub(super) const DONE: u8 = 3;
 
-parameters! {
-    Contract {
-        0 => palette: u16 => PALETTE_INDEX,
-        1 => radius: f32,
-        2 => lifetime: u32 => NONNEGATIVE,
-        3 => interval: u32 => POSITIVE,
-        4 => angular_step: f32,
-        [5, 6] => size: [f32; 2],
-        7 => alpha: i32,
-        8 => fade: f32 => SIGNED_SHORT,
-        9 => growth: f32,
-    }
-    state {
-        angle: f32,
-        batches: u32,
-    }
-}
-
-impl Contract {
-    pub fn emit(&mut self, visit: super::Visit<'_, '_>, actor: &mut Actor, phase: &mut u8) {
+impl super::Emitter {
+    pub(super) fn contract(&mut self, visit: super::Visit<'_, '_>, actor: &mut Actor) {
+        let [palette, _, lifetime, interval, _, _, _, alpha, fade, ..] = self.args;
+        let [_, radius, _, _, step, x, y, _, _, growth] = self.floats();
         let super::Visit { src, rng: _, out } = visit;
-        match *phase {
-            CONTRACTING if src.clock.is_multiple_of(self.interval) => {
+        match self.phase {
+            CONTRACTING if src.clock.is_multiple_of(interval as u32) => {
                 const CONTRACTION_PER_BATCH: f32 = 4.;
                 const COLORS: [[u8; 3]; 4] =
                     [[64, 64, 64], [255, 64, 64], [64, 64, 255], [64, 255, 255]];
-                let radius = (self.radius - self.batches as f32 * CONTRACTION_PER_BATCH).max(0.);
+                let radius = (radius - self.emitted as f32 * CONTRACTION_PER_BATCH).max(0.);
                 for (arm, rgb) in COLORS.into_iter().enumerate() {
-                    self.angle += self.angular_step;
+                    self.angle += step;
                     let angle = (self.angle + arm as f32 * 90.).to_radians();
-                    let mut p = particle(actor.position, 0, self.lifetime + 1);
+                    let mut p = particle(actor.position, 0, lifetime as u32 + 1);
                     p.palette = None;
                     p.position[0] += angle.cos() * radius;
                     p.position[1] += angle.sin() * radius;
-                    p.size = self.size;
-                    p.rgba = [rgb[0], rgb[1], rgb[2], self.alpha as u8];
-                    p.fade = Fade::Linear(self.fade);
+                    p.size = [x, y];
+                    p.rgba = [rgb[0], rgb[1], rgb[2], alpha as u8];
+                    p.fade = Fade::Linear(fade as f32);
                     out.push(p);
-                    actor.position[2] += actor.movement_speed();
+                    actor.position[2] += src.speed;
                 }
-                self.batches += 1;
+                self.emitted += 1;
                 if radius == 0. {
-                    *phase = WAITING;
+                    self.phase = WAITING;
                 }
             }
             RELEASE => {
-                let mut sphere = src.particle(self.palette, self.lifetime + 1);
+                let mut sphere = src.particle(palette as u16, lifetime as u32 + 1);
                 sphere.recipe = crate::effect::STATION_GLOW_SPRITE;
-                sphere.size_delta = self.growth;
+                sphere.size_delta = growth;
                 sphere.fade = Fade::Linear(-10.);
                 out.push(sphere.clone());
                 out.push(sphere);
-                *phase = DONE;
+                self.phase = DONE;
             }
             _ => {}
         }

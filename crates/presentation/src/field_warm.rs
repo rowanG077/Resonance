@@ -1,12 +1,10 @@
 //! Prepare the renderer's own pipelines before a field is visible.
 use super::{field_view::Art, gpu_prepare as gpu, loading::Resident, materials::TitleSurface};
-use crate::native::{MeshMaterial2d, MeshMaterial3d};
+#[cfg(test)]
+use crate::native::MeshMaterial3d;
+use crate::prelude::*;
 use bevy::{ecs::system::SystemParam, prelude::*};
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, atomic::Ordering},
-    time::Instant,
-};
+use std::sync::{Mutex, atomic::Ordering};
 
 /// Submission identity belongs to the main world. Only the draw report crosses
 /// the render boundary, so a change of map or model revision can retire it in place.
@@ -76,14 +74,14 @@ pub(super) fn install(app: &mut App) {
                 .after(super::field_view::FieldPreparation)
                 // A saved world owns the readiness flag while the previous
                 // field is still installed. That field must not reactivate it.
-                .run_if(not(resource_exists::<crate::overworld::warm::Candidate>))
+                .run_if(not(crate::new_game::Request::warming))
                 .run_if(super::battle::field_running),
         )
         .add_systems(
             Last,
             capture_frame
                 .after(crate::native::Compile)
-                .run_if(not(resource_exists::<crate::overworld::warm::Candidate>))
+                .run_if(not(crate::new_game::Request::warming))
                 .run_if(super::battle::field_running),
         );
     app.sub_app_mut(bevy::render::RenderApp)
@@ -142,20 +140,23 @@ fn prepare_capture(
 
 fn retire(
     session: Option<Res<super::new_game::Session>>,
-    pending: Option<Res<super::loading::Pending>>,
+    pending: Option<Res<super::new_game::Request>>,
     resident: Res<Resident>,
     mut shared: ResMut<Shared>,
-    field: Option<Res<super::loading::FieldPending>>,
     art: Option<Res<Art>>,
 ) {
     let stale = match (&shared.stage, &shared.map) {
         (Some(p), _) if p.revision.is_some() => art.is_none_or(|a| !shared.matches(&a)),
         // The source may be an overworld scene while the destination field warms.
-        (Some(_), Some(map)) if field.is_some_and(|f| f.map == *map) => return,
+        (Some(_), Some(map)) if pending.as_ref().is_some_and(|p| p.warms_field(map)) => {
+            return;
+        }
         (Some(_), map) => session.as_ref().and_then(|s| s.field_key()) != map.as_ref(),
         _ => false,
     };
-    if !stale && (session.as_ref().is_some_and(|s| s.is_field()) || pending.is_some()) {
+    if !stale
+        && (session.as_ref().is_some_and(|s| s.is_field()) || pending.is_some_and(|p| p.starting()))
+    {
         return;
     }
     if session.is_none() {
@@ -177,27 +178,14 @@ impl Shared {
     ) {
         profile_span!("field pipeline requests");
         let samples = self.stage.as_ref().unwrap().samples;
-        let mut groups = HashMap::new();
         for part in models {
             report.images.extend(part.sampled_images());
             for draw in &part.resolved().layout.draws {
-                let spec = &part.spec.materials[draw.slot.0];
-                if spec.image == resonance_content::SceneImage::Capture {
-                    report.capture_mesh(draw.mesh.id());
-                }
-                let constant = part.spec.outline_color_for(spec).is_some();
-                let blended = crate::materials::scene_blend(spec, false).is_some();
-                let variants = groups
-                    .entry((constant, spec.cull, blended))
-                    .or_insert_with(|| {
-                        crate::materials::SurfaceKey::field_variants(constant, spec.cull, blended)
-                    });
-                for &variant in variants.iter() {
-                    report.field(
-                        draw.mesh.id(),
-                        crate::native::Prepare::Surface(variant),
-                        samples,
-                    );
+                let slot = &part.spec.materials[draw.slot.0];
+                let base = TitleSurface::model(&part.spec, slot, [None, None]);
+                report.field_model(draw, (&base).into(), samples);
+                if let Some(sample) = crate::native::SceneSample::model(slot) {
+                    report.capture_mesh(draw.mesh.id(), &sample);
                 }
             }
         }
@@ -218,7 +206,7 @@ fn active(session: Option<&super::new_game::Session>, art: &Art) -> bool {
 
 fn prefetch(
     graphics: Option<ResMut<super::loading::FieldPrefetch>>,
-    pending: Option<Res<super::loading::FieldPending>>,
+    pending: Option<Res<super::new_game::Request>>,
     session: Option<Res<super::new_game::Session>>,
     art: Option<Res<Art>>,
     mut assets: super::model_asset::ModelAssets,
@@ -229,7 +217,7 @@ fn prefetch(
     let graphics = graphics.into_inner();
     let map = &graphics.map;
     if graphics.disabled
-        || !(pending.is_some_and(|p| p.map == *map)
+        || !(pending.as_ref().is_some_and(|p| p.warms_field(map))
             || session.as_ref().and_then(|s| s.field_key()) == Some(map))
     {
         return;
@@ -275,7 +263,6 @@ fn begin(
     mut shared: ResMut<Shared>,
     gpu: Gpu,
     ui: Option<Res<super::field_ui::Artwork>>,
-    ui_materials: Res<Assets<super::field_ui::Surface>>,
     server: Res<AssetServer>,
     mut failures: super::field_view::Failures,
     session: Option<Res<super::new_game::Session>>,
@@ -321,23 +308,14 @@ fn begin(
         draws.field(draw.mesh.id(), material, samples);
         draws.images.insert(panorama.image.id());
     }
-    for (material, essential) in ui.prepared_layers() {
-        // Optional pages may still be loading, or may never be selected. Their
-        // missing textures must not enter the mandatory submission fence.
-        let surface = ui_materials.get(material);
-        if essential || surface.is_some_and(|s| s.images_ready(&gpu.images)) {
-            let surface = surface.expect("prepared field UI material");
+    // Optional pages may still be loading, or may never be selected.
+    for (surface, essential) in ui.prepared_layers() {
+        if essential || surface.images_ready(&gpu.images) {
             draws.ui(surface, samples);
         }
     }
     // Immutable effects prepared by the loader share the models/UI fence.
-    for (mesh, material) in effects.prepared_bindings().chain(art.shadow_binding()) {
-        let surface = gpu
-            .surfaces
-            .get(&material)
-            .expect("prepared field effect material");
-        draws.field(mesh.id(), surface, samples);
-    }
+    effects.warm(&mut draws, &gpu.surfaces, art.shadow_binding(), samples);
     if art.gpu != Some(samples) {
         let models = art
             .models
@@ -365,66 +343,14 @@ fn capture_frame(world: &mut World) {
     }
 }
 
-/// An entry script can hide the captured opening pose until the field is
-/// admitted, and admission waits on this preparation: a captured draw that is
-/// hidden or gone is not waited on. The requested pipelines still are.
-fn forget_hidden_draws(world: &World, report: &mut gpu::Report) {
-    if report.completed.load(Ordering::Acquire) {
-        return;
-    }
-    report.expected.retain(|entity| {
-        world
-            .get::<InheritedVisibility>(entity.id())
-            .is_some_and(|visibility| visibility.get())
-    });
-}
-
-/// Admit only the opening pose. Native compilation has already removed inactive
-/// cameras and those covered by a later clear. Keep waiting until at least one
-/// 3D view exists, including its material handles that are not resolved yet.
 fn capture_draws(world: &World, report: &mut gpu::Report) {
-    use bevy::camera::visibility::RenderLayers;
     if !report.armed {
-        let layers = RenderLayers::from_layers(&[0, 3]);
-        let views = world
-            .resource::<crate::native::Compiled>()
-            .views
-            .iter()
-            .filter_map(|(&camera, draws)| {
-                let camera = world.get_entity(camera).ok()?;
-                let model = camera.contains::<Camera3d>();
-                (camera.contains::<Camera>()
-                    && (model || camera.contains::<Camera2d>())
-                    && camera
-                        .get::<RenderLayers>()
-                        .is_none_or(|l| l.intersects(&layers)))
-                .then_some((model, draws))
-            });
-        if !views.clone().any(|(model, _)| model) {
-            return;
-        }
-        for (model, entities) in views {
-            for &entity in entities {
-                if model {
-                    let Some(mesh) = world.get::<Mesh3d>(entity) else {
-                        continue;
-                    };
-                    if world.get::<MeshMaterial3d<TitleSurface>>(entity).is_none() {
-                        continue;
-                    }
-                    report.meshes.insert(mesh.0.id());
-                } else if world
-                    .get::<MeshMaterial2d<super::field_ui::Surface>>(entity)
-                    .is_none()
-                {
-                    continue;
-                }
-                report.expected.insert(entity.into());
-            }
-        }
-        report.armed = true;
+        report.capture_scene(
+            world.resource(),
+            gpu::Admission::Opening(bevy::camera::visibility::RenderLayers::from_layers(&[0, 3])),
+        );
     }
-    forget_hidden_draws(world, report);
+    report.retain_visible(world);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -584,9 +510,7 @@ mod tests {
         let mut surfaces = app.edit_resource::<Assets<TitleSurface>>();
         let ready = surfaces.add(solid(Vec4::new(0., 0., 1., 1.)));
         let missing = surfaces.reserve_handle();
-        let missing_ui = app
-            .read_resource::<Assets<crate::field_ui::Surface>>()
-            .reserve_handle();
+        let missing_ui = app.read_resource::<Assets<Image>>().reserve_handle();
         let mut draw = |material, x| {
             app.spawn_node((
                 Mesh3d(mesh.clone()),
@@ -602,8 +526,7 @@ mod tests {
             .entity_mut(other_layer)
             .insert(RenderLayers::layer(9));
         let quad = app.spawn_node((
-            crate::field_ui::UiGeometry::default(),
-            MeshMaterial2d(missing_ui),
+            crate::field_ui::UiCanvas::screen(missing_ui),
             NoFrustumCulling,
         ));
         app.world_mut()
@@ -653,13 +576,13 @@ mod tests {
             expected: [shown.into(), hidden.into(), removed.into()].into(),
             ..Default::default()
         };
-        forget_hidden_draws(&world, &mut report);
+        report.retain_visible(&world);
         assert_eq!(report.expected, [shown.into()].into());
 
         // A completed report keeps what it waited on.
         report.expected.insert(hidden.into());
         report.completed.store(true, Ordering::Release);
-        forget_hidden_draws(&world, &mut report);
+        report.retain_visible(&world);
         assert_eq!(report.expected.len(), 2);
     }
 
@@ -715,11 +638,9 @@ mod tests {
         complete_test_startup(world);
         world.resource_mut::<Art>().begin_model_load(&resident);
         check_hold(world, true, false);
-        world.insert_resource(crate::loading::Pending::spawn("transition cover", |_| {
-            anyhow::bail!("unused transition result")
-        })?);
+        world.insert_resource(crate::new_game::Request::Start(None));
         check_hold(world, false, true);
-        world.remove_resource::<crate::loading::Pending>();
+        world.remove_resource::<crate::new_game::Request>();
         let obsolete = submit(world);
         world.resource_mut::<Art>().begin_model_load(&resident);
         world.run_once(retire);

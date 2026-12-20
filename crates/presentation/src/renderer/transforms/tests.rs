@@ -118,70 +118,67 @@ fn animated_leaf_leaves_unchanged_branches_clean() {
 
 #[test]
 fn startup_and_affine_animation_keep_their_propagation_order() {
-    use crate::sparse_animation::affine::{self, Locals, Pose};
+    use crate::sparse_animation::affine::{self, Locals, Pose, PoseFixture};
     use bevy::math::{Affine3A, Mat3};
 
     let (mut app, [root, _, branch, leaf, _, _]) = app();
+    let a = *app.component::<Transform>(branch);
+    let b = *app.component::<Transform>(leaf);
+    let [_, joint] = app.hierarchy(root, [a, b]);
     app.add_systems(
         PostStartup,
-        (move |world: &mut World| assert_pose(world, leaf)).after(TransformSystems::Propagate),
+        (move |world: &mut World| {
+            assert_pose(world, leaf);
+            assert_eq!(world.published(joint), world.global_pose(leaf));
+        })
+        .after(TransformSystems::Propagate),
     );
     affine::install(&mut app);
     let matrix = Affine3A::from_mat3_translation(
         Mat3::from_cols(Vec3::X * 2., Vec3::new(0.5, 3., 0.), Vec3::Z),
         Vec3::new(7., 8., 9.),
     );
-    app.add_systems(
-        Update,
-        move |mut locals: ResMut<Locals>, mut transforms: Query<&mut Transform>| {
-            locals.set(
-                root,
-                &mut transforms.get_mut(root).unwrap(),
-                Pose::Affine(matrix),
-            );
-        },
-    );
+    app.add_systems(Update, move |mut locals: Query<&mut Locals>| {
+        locals.get_mut(root).unwrap().root = Some(Pose::Affine(matrix));
+    });
     for _ in 0..2 {
         app.update();
-        let world = app.world();
-        let expected = GlobalTransform::from(matrix)
-            * GlobalTransform::from(*world.get::<Transform>(branch).unwrap())
-            * GlobalTransform::from(*world.get::<Transform>(leaf).unwrap());
-        let actual = world.get::<GlobalTransform>(leaf).unwrap().affine();
-        assert!(actual.abs_diff_eq(expected.affine(), 0.0001));
+        app.expect_global(joint, matrix * a.compute_affine() * b.compute_affine());
     }
 }
 
 #[test]
 fn integrated_affine_walk_matches_attachment_queries_and_releases_overrides() {
-    use crate::sparse_animation::affine::{self, Helper, Locals, Pose};
+    use crate::sparse_animation::affine::{self, Pose, PoseFixture};
     use bevy::math::Affine3A;
-
-    #[derive(Resource)]
-    struct Frame(Option<u8>);
 
     for optimizations in [
         StaticTransformOptimizations::Enabled,
         StaticTransformOptimizations::Disabled,
     ] {
-        let (mut app, entities @ [root, _, branch, leaf, _, standalone]) = app();
+        let (mut app, [owner, other, branch, leaf, _, _]) = app();
         affine::install(&mut app);
-        app.insert_resource(optimizations)
-            .insert_resource(Frame(None));
+        app.insert_resource(optimizations);
+        *app.edit_component::<Transform>(owner) = Transform::IDENTITY;
+        let locals = [
+            Transform::IDENTITY,
+            *app.component::<Transform>(branch),
+            *app.component::<Transform>(leaf),
+        ];
+        let [root, branch, leaf] = app.hierarchy(owner, locals);
+        let [standalone] = app.hierarchy(other, [Transform::IDENTITY]);
         // A child's translation boundary can reveal a base movement that its
-        // parent's own offset cancels. The parent's GlobalTransform stays equal.
-        *app.edit_component::<Transform>(root) = Transform::IDENTITY;
-        app.add_systems(
-            Update,
-            move |frame: Res<Frame>,
-                  mut locals: ResMut<Locals>,
-                  mut nodes: Query<&mut Transform>| {
-                let Some(frame) = frame.0 else { return };
+        // parent's own offset cancels. The parent's world pose stays equal.
+        for frame in [None, Some(0u8), Some(1), Some(2), None] {
+            app.world_mut().run_schedule(PreUpdate);
+            if let Some(frame) = frame {
+                let mut rig = app.edit_component::<affine::Locals>(owner);
                 if frame < 2 {
                     let x = 10. * (f32::from(frame) + 1.);
-                    locals.set_world(root, GlobalTransform::from_translation(Vec3::X * x));
-                    locals.translate(root, -Vec3::X * x);
-                    locals.translation_boundary(branch);
+                    rig.cell(root)
+                        .set_world(GlobalTransform::from_translation(Vec3::X * x));
+                    rig.cell(root).offset = Some(-Vec3::X * x);
+                    rig.cell(branch).offset = Some(Vec3::ZERO);
                 } else {
                     let matrix = Affine3A::from_cols(
                         Vec3::ZERO.into(),
@@ -189,41 +186,27 @@ fn integrated_affine_walk_matches_attachment_queries_and_releases_overrides() {
                         (-Vec3::Z).into(),
                         Vec3::new(3., 4., 5.).into(),
                     );
-                    locals.set(
-                        root,
-                        &mut nodes.get_mut(root).unwrap(),
-                        Pose::Affine(matrix),
-                    );
-                    locals.set_world(leaf, GlobalTransform::from_translation(Vec3::Y * 90.));
-                    locals.translate(leaf, Vec3::Z * 7.);
-                    locals.set(
-                        standalone,
-                        &mut nodes.get_mut(standalone).unwrap(),
-                        Pose::Affine(matrix),
-                    );
+                    rig.cell(root).pose = Pose::Affine(matrix);
+                    rig.cell(leaf)
+                        .set_world(GlobalTransform::from_translation(Vec3::Y * 90.));
+                    rig.cell(leaf).offset = Some(Vec3::Z * 7.);
+                    app.set_local_matrix(standalone, matrix);
                 }
-            },
-        );
-        for frame in [None, Some(0), Some(1), Some(2), None] {
-            app.edit_resource::<Frame>().0 = frame;
-            app.update();
-            app.run_once(move |helper: Helper, globals: Query<&GlobalTransform>| {
-                let expected = helper.compute_global_transforms(entities).unwrap();
-                for (entity, expected) in entities.into_iter().zip(expected) {
-                    assert!(
-                        globals
-                            .get(entity)
-                            .unwrap()
-                            .affine()
-                            .abs_diff_eq(expected.affine(), 0.0001),
-                        "incorrect integrated pose for {entity:?}, frame {frame:?}"
-                    );
-                }
-            });
+            }
+            app.world_mut().run_schedule(PostUpdate);
+            let joints = [root, branch, leaf, standalone];
+            for (joint, expected) in joints.into_iter().zip(app.sampled_globals(joints)) {
+                app.expect_global(joint, expected.affine());
+            }
             if frame.is_none() {
-                for entity in entities {
-                    assert_pose(app.world(), entity);
-                }
+                app.expect_global(
+                    leaf,
+                    locals[1].compute_affine() * locals[2].compute_affine(),
+                );
+                app.expect_global(
+                    standalone,
+                    app.component::<Transform>(other).compute_affine(),
+                );
             }
         }
     }

@@ -1,5 +1,8 @@
 use super::*;
-use resonance_battle::{ArteFamily, Element, TechniqueId};
+use resonance_battle::{
+    ArteFamily, Element, TechniqueId,
+    learning::{LearningEntry, Training},
+};
 use resonance_content::arte;
 use std::collections::BTreeMap;
 
@@ -24,15 +27,35 @@ fn technique_metadata_shares_identity_and_validates_player_and_ai_ranges() -> Re
     let catalogue = |entries: &BTreeMap<_, _>| -> Result<arte::Catalogue> {
         arte::Catalogue::new(
             resonance_content::resources::Catalogue::new(entries.clone())?,
-            [(character.clone(), allowed.clone())].into(),
+            [(character.clone(), allowed.clone().into())].into(),
         )
     };
     let ids = catalogue(&entries)?;
     let id = TechniqueId(u16::try_from(ids.entries().resolve(&technique)?)?);
     let guard_id = u16::try_from(ids.entries().resolve(&guard_key)?)?;
     let actions = BTreeMap::from([(id.0, ActionKey(0))]);
+    let training = |catalogue: arte::Catalogue, owner: &resonance_content::characters::Key| {
+        let catalogue = std::sync::Arc::new(catalogue);
+        Training::new(
+            &catalogue,
+            catalogue.learned_by(owner)?,
+            LearningEntry {
+                level: 1,
+                balance: 0,
+                angel_progress: 0,
+                learn_elemental_artes: false,
+                learn_both_arte_paths: false,
+                current: Default::default(),
+                counts: Default::default(),
+            },
+        )
+    };
     let prepare = |entries: &BTreeMap<_, _>, actions: &BTreeMap<u16, ActionKey>| {
-        battle::control::techniques(&catalogue(entries)?, &character, Some(&guard_key), actions)
+        battle::control::techniques(
+            &training(catalogue(entries)?, &character)?,
+            Some(&guard_key),
+            |arte| Ok(actions.get(&arte.id).copied()),
+        )
     };
     for (uses_weapon_reach, maximum, ai_minimum) in
         [(true, 50., 0.), (false, 800., 700.), (false, 8000., 500.)]
@@ -74,8 +97,9 @@ fn technique_metadata_shares_identity_and_validates_player_and_ai_ranges() -> Re
     );
     assert!(prepare(&entries, &BTreeMap::new())?.is_empty());
     let other = menu_fixture::character(2);
-    assert!(battle::control::techniques(&catalogue(&entries)?, &other, None, &actions).is_err());
-    assert!(prepare(&entries, &[(99, ActionKey(0))].into()).is_err());
+    assert!(training(ids.clone(), &other).is_err());
+    // Unknown keys fail before the action binder can receive a handle.
+    assert!(battle::control::Arte::resolve(&ids, &menu_fixture::arte(99)).is_err());
     for maximum in [-1., 0., f32::NAN, f32::INFINITY] {
         entries.get_mut(&technique).unwrap().rules.action_range = maximum;
         assert!(prepare(&entries, &actions).is_err());

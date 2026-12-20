@@ -1,11 +1,7 @@
-//! Steam's wider effect records stop at the shared effect compiler boundary.
-use crate::battle_effect_media::intern;
-use crate::{
-    audio_effects,
-    battle_effect_recipes::{Command, NativeBank, Pools, Row, modifier_layout},
-    effect_atlas, model, monsters,
-    prelude::*,
-};
+//! Bind effect declarations from both native sources to authored models and artwork.
+mod native;
+use crate::{effect_atlas, model, monsters, prelude::*};
+pub(crate) use native::{DiscAtlas, NativeBank};
 use resonance_content::{
     battle_effect::{
         EffectOperation,
@@ -30,168 +26,25 @@ pub(crate) use model_color::normalize as normalize_model_color;
 pub(crate) use opacity::bind as bind_scene_opacity;
 pub(crate) use resident::cook as cook_resident;
 
-/// Modifier targets address the unexpanded declaration. Floating point operands
-/// use whole words; the remaining operands are independent halfwords.
-fn modifier(bytes: &[u8], mut at: usize, result: &mut Vec<u8>) -> Result<u32> {
-    let mut render_flags = 0;
-    loop {
-        let opcode = half(bytes, at)?;
-        if opcode == 0xffff {
-            result.extend(opcode.to_be_bytes());
-            return Ok(render_flags);
-        }
-        let (size, wide) = modifier_layout(opcode)?;
-        let row = lookup!(bytes[at..at + size] => "truncated Steam halfword")?;
-        let target = match (opcode, half(row, 2)?) {
-            (21, _) => 0x14,
-            (22, _) => 0x5c,
-            (26 | 27, _) => 0x40,
-            (_, target @ (0..=0x13 | 0x7ff8..=0x7fff)) => target,
-            (_, target @ 0x20..=0x167) => target - 8,
-            (_, target) => bail!("Steam particle destination {target:#x} is not converted"),
-        };
-        result.extend(opcode.to_be_bytes());
-        result.extend(target.to_be_bytes());
-        let (words, halves) = row[4..].split_at(wide * 4);
-        for bytes in words.as_chunks::<4>().0 {
-            let mut value = u32::from_le_bytes(*bytes);
-            if opcode == 21 {
-                // These constructor ORs select an already supported static visual
-                // and actor ordering. Intern a declaration variant at the call
-                // site rather than adding mutable pipeline state to the runtime.
-                const STATIC_RENDER_FLAGS: u32 = 0x80000 | 0x2000;
-                render_flags |= value & STATIC_RENDER_FLAGS;
-                value &= !STATIC_RENDER_FLAGS;
-            }
-            result.extend(value.to_be_bytes());
-        }
-        for &[lo, hi] in halves.as_chunks::<2>().0 {
-            result.extend([hi, lo]);
-        }
-        at += size;
-    }
-}
-
-fn pools(bytes: &[u8]) -> Result<Pools<'_>> {
-    requirements!("invalid Steam effect bank" => bytes.len() >= 40, bytes.starts_with(b"ef1\0"));
-    let offsets: &[[u8; 4]; 6] = bytes[8..32].as_chunks::<4>().0.try_into()?;
-    let pools = Pools::split(
-        bytes,
-        offsets.map(|raw| u32::from_le_bytes(raw) as usize),
-        40,
-    )
-    .context("effect section outside bank")?;
-    ensure!(
-        pools.actors.len().is_multiple_of(360),
-        "misaligned Steam effect actor pool"
-    );
-    Ok(pools)
-}
-
-fn canonical(bytes: &[u8]) -> Result<NativeBank<'_>> {
-    let pools = pools(bytes)?;
-    let mut actors = read_rows(pools.actors.as_chunks::<360>().0, |bytes| {
-        requirements!("expanded particle flags are not converted" => word(bytes, 28)? == 0);
-        Ok(Row::Actor(bytes, word(bytes, 24)?))
-    })?;
-    let (rows, tail) = pools.commands.as_chunks::<8>();
-    ensure!(tail.is_empty(), "misaligned Steam effect commands");
-    let (tracks, tail) = pools.uv.as_chunks::<12>();
-    ensure!(tail.is_empty(), "misaligned Steam effect UV pool");
-
-    // Zero denotes no edits. Keep the original modifier base for diagnostics
-    // that report a program's failing offset.
-    let mut modifiers = vec![0; 20];
-    let mut edits = BTreeMap::new();
-    let mut variants = BTreeMap::new();
-    let commands = read_rows(rows, |row| {
-        let mut opcode = row[2];
-        let value = word(row, 4)?;
-        let operand = match opcode {
-            252 => audio_effects::id(value as u16)?,
-            253 | 0..=251 if value != 0 => {
-                let &(offset, flags) = intern(&mut edits, value as usize, |pointer| {
-                    let start = pointer
-                        .checked_sub(pools.modifier_offset)
-                        .filter(|&at| at < pools.modifiers.len())
-                        .context("effect modifier outside pool")?;
-                    let offset = u16::try_from(modifiers.len())
-                        .context("effect bank exceeds canonical offset range")?;
-                    Ok((offset, modifier(pools.modifiers, start, &mut modifiers)?))
-                })?;
-                if flags != 0 {
-                    ensure!(
-                        opcode < 252,
-                        "static render flags cannot change a retained particle"
-                    );
-                    opcode = *intern(&mut variants, (opcode, flags), |&(id, flags)| {
-                        ensure!(actors.len() < 252, "too many effect declaration variants");
-                        let slot = usize::from(id);
-                        let actor = lookup!(actors[slot] => "modifier actor exceeds pool")?;
-                        let Row::Actor(bytes, original) = *actor else {
-                            unreachable!()
-                        };
-                        let variant = actors.len() as u8;
-                        actors.push(Row::Actor(bytes, original | flags));
-                        Ok(variant)
-                    })?;
-                }
-                offset
-            }
-            _ if (value as i32) < 0 => {
-                i16::try_from(value as i32).context("expanded negative effect operand")? as u16
-            }
-            _ => u16::try_from(value).context("expanded effect command operand")?,
-        };
-        Ok(Command {
-            age: signed(row, 0)?,
-            opcode,
-            argument: row[3],
-            operand,
-        })
-    })?;
-    let uv = map_rows(tracks, Row::Uv);
-    let roots = read_rows(0..usize::from(bytes[4]), |index| {
-        let root = half(pools.roots, index * 2)? as i16;
-        let root = usize::try_from(root).context("negative effect program root")?;
-        requirements!("effect root outside commands" =>
-            root.is_multiple_of(8), root < pools.commands.len()
-        );
-        Ok(root / 8)
-    })?;
-    for index in 0..usize::from(bytes[5]) {
-        native!(root = usize::from(half(pools.uv_roots, index * 2)?) =>
-            root.is_multiple_of(12) && root < pools.uv.len(), "effect UV root outside pool");
-    }
-    Ok(NativeBank {
-        actors,
-        modifiers: modifiers.into(),
-        uv,
-        commands,
-        roots,
-    })
-}
-
 pub(crate) fn decode(bytes: &[u8], bones: &[String], include: &[u8]) -> Result<Definition> {
-    canonical(bytes)?.decode(bones, include)
+    NativeBank::steam(bytes)?.decode(bones, include)
 }
 
 fn models(
-    source: &Source,
-    library: &Path,
-    package: &[u8],
+    job: Import<'_>,
+    enemy: &monsters::Enemy<'_>,
     owner: &str,
 ) -> Result<BTreeMap<u8, Model>> {
-    let metadata = monsters::metadata(package)?;
+    let package = enemy.bytes;
+    let metadata = enemy.metadata;
     let count = usize::from(metadata[0x1f4]);
-    ensure!(count <= 6, "enemy effect model count exceeds directory");
+    (count <= 6).require("enemy effect model count exceeds directory")?;
     let mut attached = BTreeMap::<u8, Vec<u16>>::new();
     let mut wings = BTreeSet::new();
-    for row in monsters::attachments(package, metadata)? {
+    for row in enemy.attachments()? {
         if row[3] & 0x40 != 0 {
-            requirements!("layered wing attachment source recipe changed" =>
-                usize::from(row[0]) < count, row[3] == 0x70
-            );
+            (usize::from(row[0]) < count && row[3] == 0x70)
+                .require("layered wing attachment source recipe changed")?;
             wings.insert(row[0]);
         }
         if row[1] != 0 {
@@ -210,7 +63,7 @@ fn models(
         }
         if let Some(slots) = attached.get(&(slot as u8)) {
             for &motion in slots {
-                ensure!(motion < 80, "attached effect motion exceeds directory");
+                (motion < 80).require("attached effect motion exceeds directory")?;
                 if let Some(name) = monsters::reference(package, 0x20 + usize::from(motion) * 4)? {
                     if !motions.iter().any(|(slot, _)| *slot == motion) {
                         motions.push((motion, name));
@@ -220,39 +73,35 @@ fn models(
         }
         let model_owner = format!("{owner}/models/model-{slot}");
         let layered_wing = wings.contains(&(slot as u8));
-        let writer = source.model(library, &model_owner);
+        let writer = job.model(&model_owner);
         let (mut layers, mut native) = if layered_wing {
             // These source-declared additive wing layers have no outline or
             // character depth pass. Other effect models retain their existing
             // source-shell classification and rendering recipe.
-            requirements!("layered wing source body or outline changed" =>
-                outline.is_empty(),
-                matches!(
+            (outline.is_empty()
+                && matches!(
                     body.to_ascii_lowercase().as_str(),
                     "bh00_obj003.tomdlb_d" | "bh22_obj004.tomdlb_d" | "ba03_obj001.tomdlb_d"
-                )
-            );
+                ))
+            .require("layered wing source body or outline changed")?;
             let (scene, native, _) = writer.part(body, "body", &motions)?;
             (vec![crate::battle_effect_media::layer(scene)], native)
         } else {
             let (preview, native) =
                 writer.preview_with_outline([body, outline], &motions, |model, scene| {
                     Ok(!embedded_outline::present_with_clips(
-                        model, library, scene,
+                        model, job.output, scene,
                     )?)
                 })?;
             (preview.parts, native)
         };
-        normalize_model_color(library, &layers[0].scene, &mut native)?;
+        normalize_model_color(job.output, &layers[0].scene, &mut native)?;
         if layered_wing {
-            ensure!(
-                outline.is_empty()
+            (outline.is_empty()
                     && native.materials.textures.len() == 1
                     && native.materials.records.iter().all(|material| {
                         matches!(material.textures.as_slice(), [slot] if slot.kind == 0 && slot.texture == 0)
-                    }),
-                "layered wing source no longer has one body color atlas"
-            );
+                    })).require("layered wing source no longer has one body color atlas")?;
             model_artwork::wing_color_slot(&mut layers[0].scene)?;
         }
         for part in &mut layers {
@@ -266,33 +115,30 @@ fn models(
 
 /// A program can reuse a notice actor or leave it unused. Match the native
 /// slots first, then replace only notices reached by the cooked programs.
-pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result<()> {
-    use crate::authoring;
+fn localize(
+    job: Import<'_>,
+    enemy: &monsters::Enemy<'_>,
+    path: &str,
+    definition: &Definition,
+) -> Result<()> {
+    let library = job.output;
     use std::ffi::CStr;
-
-    let image = source.executable.as_ref();
-    let base = source.localized(Language::English);
-    for id in 0..u16::try_from(monsters::count(image)?)? {
-        let package = monsters::package(image, id)?;
-        let path = format!(
-            "battle/enemies/{}/effects/effects.jsonc",
-            monsters::symbol(id)
-        );
-        if !source.has_localized(package) {
+    let package = monsters::package(job.source.image(), enemy.id)?;
+    let base = std::sync::OnceLock::new();
+    for language in Language::ALL.into_iter().skip(1) {
+        let translated = job.source.localized(language);
+        if !translated.has_localized(package) {
             continue;
         }
-        let Some(document) = authoring::optional_document(english, &path)? else {
-            continue;
-        };
-        let bytes = source.enemy(id)?;
+        let bytes = translated.require(package)?;
         let Some(bank) = monsters::member(&bytes, 0x1cc)? else {
             continue;
         };
-        let original = base.enemy(id)?;
-        let native = monsters::member(&original, 0x1cc)?.context("missing base effect bank")?;
-        let before = pools(native)?.actors;
-        let after = pools(bank)?.actors;
-        requirements!("changed effect actor count in {package}" => before.len() == after.len());
+        let native = monsters::member(enemy.bytes, 0x1cc)?.context("missing base effect bank")?;
+        let before = native::steam_pools(native)?[0];
+        let after = native::steam_pools(bank)?[0];
+        (before.len() == after.len())
+            .require_with(|| format!("changed effect actor count in {package}"))?;
         let mut labels = BTreeMap::new();
         for (old, new) in before.chunks_exact(360).zip(after.chunks_exact(360)) {
             if old[0] != 25 || new[0] != 25 {
@@ -310,20 +156,17 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
             let new = encoding_rs::WINDOWS_1252
                 .decode_without_bom_handling_and_without_replacement(new)
                 .context("invalid localized effect notice")?;
-            requirements! {
-                "invalid notice in {package}" =>
-                    !new.is_empty(), !new.chars().any(char::is_control);
-                "ambiguous effect notice in {package}" =>
-                    labels
-                        .insert(old, new.clone())
-                        .is_none_or(|prior| prior == new);
-            }
+            (!new.is_empty() && !new.chars().any(char::is_control))
+                .require_with(|| format!("invalid notice in {package}"))?;
+            labels
+                .insert(old, new.clone())
+                .is_none_or(|prior| prior == new)
+                .require_with(|| format!("ambiguous effect notice in {package}"))?;
         }
         if labels.is_empty() {
             continue;
         }
-        let mut effects: Definition = resonance_content::library::decode(&document)
-            .with_context(|| format!("decode cooked {path}"))?;
+        let mut effects = definition.clone();
         for event in effects.programs.iter_mut().flatten() {
             if let EffectOperation::Notice { text } = &mut event.operation
                 && let Some(label) = labels.get(text.as_str())
@@ -331,7 +174,14 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
                 label.as_ref().clone_into(text);
             }
         }
-        stage.save(path, &effects)?;
+        let english = crate::source::cached(&base, || Ok(serde_json::to_value(definition)?))?;
+        crate::translations::publish_json(
+            language,
+            library,
+            path,
+            english,
+            &serde_json::to_value(&effects)?,
+        )?;
     }
     Ok(())
 }
@@ -349,73 +199,64 @@ fn restore_boost(effects: &mut Definition) -> Result<()> {
 }
 
 /// Programs, sprite atlases and models use the ordinary enemy-local effect document.
-pub(crate) fn cook_enemies(
-    source: &Source,
-    inputs: &Path,
-    library: &Path,
-    selected: Option<&[u16]>,
-) -> Result<()> {
-    let atlases = Atlases::read(source, library)?;
-    let selection =
-        monsters::Selection::new(source, selected, "enemy effect selection exceeds catalogue")?;
-    let mut prepared = 0;
-    let mut model_count = 0;
-    let mut image_count = 0;
-    let failures = selection.visit("effects", |id, bytes| {
-        let mut definition = if let Some(bank) = monsters::member(bytes, 0x1cc)? {
-            let body = source.require(
-                monsters::reference(bytes, 0x18)?.context("missing enemy effect owner body")?,
-            )?;
-            let bones = model::Rig::read(&body)?.joint_names();
-            decode(bank, &bones, &[])?
+/// A focused effect refresh reads source rigs without needing a model cook.
+pub(crate) fn cook_enemies(job: Import<'_>, selected: Option<&[u16]>) -> Result<()> {
+    let atlases = Atlases::read(job)?;
+    monsters::visit(job.source, selected, "effects", |enemy| {
+        atlases.enemy(enemy, None).map(drop)
+    })
+}
+
+impl Atlases<'_> {
+    pub(crate) fn enemy(
+        &self,
+        enemy: &monsters::Enemy<'_>,
+        prepared: Option<(
+            &[String],
+            &resonance_content::battle_model::document::enemy::Definition,
+        )>,
+    ) -> Result<Definition> {
+        let source = self.job.source;
+        let library = self.job.output;
+        let mut definition = if let Some(bank) = monsters::member(enemy.bytes, 0x1cc)? {
+            let from_source;
+            let bones = if let Some((nodes, _)) = prepared {
+                nodes
+            } else {
+                from_source = model::Rig::read(&source.require(enemy.body()?)?)?.joint_names();
+                &from_source
+            };
+            decode(bank, bones, &[])?
         } else {
-            Definition {
-                programs: Vec::new(),
-                template_names: Vec::new(),
-                document: None,
-                actors: Vec::new(),
-                art: None,
-            }
+            Definition::default()
         };
-        let name = monsters::symbol(id);
-        let owner = format!("battle/enemies/{name}/effects");
-        let textures = atlases.textures(&owner, &mut definition, AtlasBank::Enemy(bytes))?;
-        let images: usize = textures
-            .values()
-            .flatten()
-            .map(|texture| texture.images.len())
-            .sum();
-        let models = models(source, library, bytes, &owner)?;
-        let count = models.len();
+        let owner = format!("battle/enemies/{}/effects", enemy.name);
+        let textures = self.textures(&owner, &mut definition, AtlasBank::Enemy(enemy.bytes))?;
+        let models = models(self.job, enemy, &owner)?;
         definition.art = Some(Artwork { textures, models });
         crate::battle_enemies::bind_carried_effects(
-            source,
-            library,
-            bytes,
-            &name,
+            self.job,
+            enemy,
+            prepared.map(|(_, art)| art),
             &mut definition,
         )?;
         bind_scene_opacity(&mut definition)?;
-        if let Some(enemy) = monsters::known(id) {
+        if let Some(enemy) = monsters::known(enemy.id) {
             match enemy {
                 MonsterId::LivingArmor => restore_boost(&mut definition)?,
-                _ => crate::corrections::wings::enemy(inputs, library, enemy, &mut definition)?,
+                _ => crate::corrections::wings::enemy(
+                    self.job.inputs(),
+                    library,
+                    enemy,
+                    &mut definition,
+                )?,
             }
         }
-        library.save(Path::new(&owner).join("effects.jsonc"), &definition)?;
-        prepared += 1;
-        model_count += count;
-        image_count += images;
-        Ok(())
-    });
-    eprintln!(
-        "  Enemy effects: {prepared} program banks, {model_count} model slots and {image_count} sprite images"
-    );
-    ensure!(
-        failures.is_empty(),
-        "enemy effect banks remain unconverted: {failures:?}"
-    );
-    Ok(())
+        let path = format!("{owner}/effects.jsonc");
+        library.save(&path, &definition)?;
+        localize(self.job, enemy, &path, &definition)?;
+        Ok(definition)
+    }
 }
 
 #[cfg(test)]
@@ -511,37 +352,31 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn retained_angle_addition_updates_later_birth_scratch_without_a_runtime_register() -> Result<()>
-    {
-        let mut edits = scalar_edits(&[(8, 0x68, -30., 0), (8, 0x7ffb, -30., 0)]);
-        let copy = 400 + edits.len() as u32;
-        edits.extend(scalar_edits(&[(7, 0x68, 0., 0x7ffb)]));
-        let commands = [
-            (0, 0, 0, 0),
-            (2, 253, 0, 400),
-            (3, 0, 0, copy),
-            (4, 254, 0, 0),
-        ];
-        let bank = compile(&particle(14, 0x40000), &edits, &commands)?;
-        observe!(
+    scenarios! {
+        setup {
+            let actor = particle(14, 0x40000);
+            // Retain the first birth and apply the edit stream to it at tick two.
+            let mut commands = vec![(0, 0, 0, 0), (2, 253, 0, 400)];
+        }
+        retained_angle_addition_updates_later_birth_scratch_without_a_runtime_register {
+            let mut edits = scalar_edits(&[(8, 0x68, -30., 0), (8, 0x7ffb, -30., 0)]);
+            let copy = 400 + edits.len() as u32;
+            edits.extend(scalar_edits(&[(7, 0x68, 0., 0x7ffb)]));
+            commands.extend([(3, 0, 0, copy), (4, 254, 0, 0)]);
+            let bank = compile(&actor, &edits, &commands)?;
+        } => [
             delayed(&bank).angles_add => Some([0., 0., -30.]),
             spawn(&bank, 2).1.angles[2] => Some(ValueRange::fixed(-30.)),
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn retained_angular_velocity_addition_keeps_its_axis_and_prior_assignment() -> Result<()> {
-        let edits = scalar_edits(&[(7, 0x70, 2.5, 0), (8, 0x70, -2.5, 0)]);
-        let commands = [(0, 0, 0, 0), (2, 253, 0, 400), (3, 254, 0, 0)];
-        let bank = compile(&particle(14, 0x40000), &edits, &commands)?;
-        let motion = delayed(&bank);
-        observe!(
+        ];
+        retained_angular_velocity_addition_keeps_its_axis_and_prior_assignment {
+            let edits = scalar_edits(&[(7, 0x70, 2.5, 0), (8, 0x70, -2.5, 0)]);
+            commands.push((3, 254, 0, 0));
+            let bank = compile(&actor, &edits, &commands)?;
+            let motion = delayed(&bank);
+        } => [
             motion.angular_velocity => [None, Some(2.5), None],
             motion.angular_velocity_add => Some([0., -2.5, 0.]),
-        );
-        Ok(())
+        ];
     }
 
     #[test]
@@ -553,7 +388,7 @@ mod tests {
         let changed = (0, 0, 0, 400);
         let commands = [(0, 0, 0, 0), changed, changed, (1, 254, 0, 0)];
         let bank = fixture(&particle(5, 0), &edits, &commands);
-        assert_eq!(canonical(&bank)?.actor_count(), 2);
+        assert_eq!(NativeBank::steam(&bank)?.actor_count(), 2);
         let definition = decode(&bank, &[], &[])?;
         let [base, variant, repeat] = [0, 1, 2].map(|i| spawn(&definition, i).0);
         assert_ne!(base, variant);
@@ -613,7 +448,7 @@ mod tests {
         ) {
             {
                 let bytes = fixture(actors, &[], &[(0, 199, 0, 0), (1, 254, 0, 0)]);
-            } => [canonical(&bytes)?.actor_count() * 360 > usize::from(u16::MAX)];
+            } => [NativeBank::steam(&bytes)?.actor_count() * 360 > usize::from(u16::MAX)];
             {
                 let bank = decode(&bytes, &[], &[])?;
             } => [bank.programs[0][0].operation => Shake { duration: 8, amplitude: 0x1234 }];
@@ -641,7 +476,7 @@ mod tests {
         );
         let edits = scalar_edits(&[(7, 0x3c, 2., 0)]);
         let bank = fixture(&actor, &edits, &[(0, 0, 250, 400), (1, 254, 0, 0)]);
-        let native = canonical(&bank)?;
+        let native = NativeBank::steam(&bank)?;
         assert_eq!(native.actor(0)?[6], 16);
         let definition = native.decode(&["root".into(), "EF00_ARM".into()], &[])?;
         let Declaration::ModelParticle { binding, .. } = &definition.actors[0] else {

@@ -6,7 +6,7 @@ mod map;
 
 pub(crate) struct Artwork {
     pub(crate) common: super::Artwork,
-    graphics: Graphics,
+    graphics: DrawList,
     camera_mode: Option<bool>,
     camera_notice: Option<u32>,
 }
@@ -18,19 +18,16 @@ impl Artwork {
         files: &resonance_content::prepared::Files,
         server: &AssetServer,
         commands: &mut Commands,
-        materials: &mut Assets<Surface>,
         images: &mut Assets<Image>,
         resident: &Resident,
     ) -> Result<Self> {
-        let mut common = super::Artwork::load_shared(files, server, materials, images, resident)?;
-        common.prepare(commands, materials);
-        common
-            .dialogue
-            .images
-            .extend(common.menu.prepare_world_maps()?);
+        let mut common = super::Artwork::load_shared(files, server, images, resident)?;
+        // Validate before allocating canvases. A language switch may replace these images later.
+        let _ = common.menu.world_images()?;
+        common.prepare(commands);
         let graphics = match resident.0.lock().unwrap().world.clone() {
             Some(graphics) => graphics,
-            None => Graphics::prepare(&common.menu, &common.dialogue.font, commands)?,
+            None => DrawList::new(commands, default()),
         };
         Ok(Self {
             common,
@@ -40,11 +37,14 @@ impl Artwork {
         })
     }
     pub fn ready(&self, images: &Assets<Image>, server: &AssetServer) -> Result<bool> {
-        Ok(self.common.essential_ready(images, server)? && self.common.ready(images))
+        let mut ready = self.common.essential_ready(images, server)?;
+        for image in self.common.menu.world_images()? {
+            ready &= crate::field_view::image_ready(server, images, image)?;
+        }
+        Ok(ready && self.common.ready(images))
     }
     pub fn despawn(mut self, world: &mut World) {
-        self.graphics.map.despawn(world);
-        resident::retire(world, self.graphics.layer.entity);
+        resident::retire(world, self.graphics.entity);
         self.common.despawn(world);
     }
     #[allow(clippy::too_many_arguments)] // Shared UI artwork and Bevy asset stores.
@@ -53,11 +53,9 @@ impl Artwork {
         session: &Session,
         viewer: Option<&crate::menu_scene::Viewer>,
         mut prediction: Option<&mut crate::field_view::Prediction>,
-        text: &resonance_content::session::GameText,
         resolution: crate::Resolution,
         commands: &mut Commands,
         images: &mut Assets<Image>,
-        materials: &mut Assets<Surface>,
         server: &AssetServer,
     ) -> Result<()> {
         let mut batch = Batch::default();
@@ -94,9 +92,9 @@ impl Artwork {
         let future = prediction
             .as_ref()
             .and_then(|p| Some((&p.world()?.session, p.alpha)));
-        self.graphics
-            .map
-            .render(menu, session, future, &mut batch, commands)?;
+        let map = menu.world_map_art(session.travel.state().world.index())?;
+        let (atlas, sprites) = menu.world_hud_art()?;
+        let (background, compass) = map::draw(session, future, &mut batch, map.size, sprites);
         if let Some((line, alpha)) = session.cinematic.as_ref().and_then(|c| c.dialogue()) {
             let alpha = future
                 .and_then(|(session, t)| {
@@ -113,9 +111,11 @@ impl Artwork {
                 .and_then(|party| party.member(&line.speaker))
                 .and_then(|member| member.saved_name(font))
                 .or_else(|| {
-                    text.characters
-                        .get(&line.speaker)
-                        .map(|name| name.as_str().into())
+                    session
+                        .events
+                        .resources()
+                        .character_name(&line.speaker)
+                        .map(Into::into)
                 });
             let spec = &menu.skin().dialogue;
             let wide = spec.layout.widescreen.then_some(&spec.glyph_widths);
@@ -129,17 +129,19 @@ impl Artwork {
                 alpha,
             )?;
         }
-        let prompt = menu.world_prompt(session, text)?;
+        let prompt = menu.world_prompt(session)?;
         let source = Source::World(session, prompt.as_deref());
-        self.graphics
-            .layer
-            .publish_ref(&batch, [font.width, font.height], commands);
+        self.graphics.paint(commands, |draw| {
+            draw(2., map, &background);
+            draw(3., self.common.dialogue.font(), &batch);
+            draw(3.1, atlas, &compass);
+        });
         let art = &mut self.common;
         art.resolution = resolution;
         art.render_prompt(source, prediction.as_deref_mut(), commands)?;
         let next = prediction.as_deref();
-        if art.render_skit(source, next, commands, images, materials, server)? {
-            art.render_dialogue(source, next, &BTreeMap::new(), commands, materials)?;
+        if art.render_skit(source, next, commands, images, server)? {
+            art.render_dialogue(source, next, &BTreeMap::new(), commands)?;
             let tick = source.menu().map_or(tick, |m| m.tick);
             art.menu
                 .render_scene(source, tick, resolution, viewer, prediction, commands)?;
@@ -197,24 +199,4 @@ fn subtitle(
         printer.draw(batch, name, at, name_size, alpha)?;
     }
     Ok(())
-}
-
-#[derive(Clone)]
-pub(super) struct Graphics {
-    layer: Layer,
-    map: map::Artwork,
-}
-impl Graphics {
-    pub(super) fn prepare(
-        menu: &menu::MenuArtwork,
-        font: &Handle<Surface>,
-        commands: &mut Commands,
-    ) -> Result<Self> {
-        let map = map::Artwork::prepare(menu, commands)?;
-        let layer = Layer::new(font.clone(), 3., commands);
-        Ok(Self { layer, map })
-    }
-    pub(super) fn layers(&self) -> impl Iterator<Item = &Layer> {
-        std::iter::once(&self.layer).chain(self.map.layers())
-    }
 }

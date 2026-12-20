@@ -1,4 +1,4 @@
-use super::*;
+use crate::prelude::*;
 
 pub const FLEXIBLE_BATTLE_PARTY_OPTION: usize = 19;
 pub const COMBINED_BATTLES_OPTION: usize = 20;
@@ -169,26 +169,31 @@ indexed_settings! {
     }, "output"
 }
 
-// These preferences have the same names, types and order in authored
-// defaults and saved settings. Also generate both conversion directions,
-// leaving only the indexed choices and controller assignments to translate.
+// The script receives switches in row order. Saved preferences and authored
+// defaults group gameplay and graphics separately. Describe each switch once.
 macro_rules! shared_settings {
     ($declare:ident) => {
+        $crate::menu_data::shared_settings! {
+            $declare
+            original [battle_voiceover, event_voiceover, skit_notifications,
+                      movie_subtitles, battle_auto_zoom, rumble]
+            display [vsync, experimental_high_fps]
+            battle [flexible_battle_party, combined_battles, learn_elemental_artes, learn_both_arte_paths]
+        }
+    };
+    ($declare:ident original [$($original:ident),+] display [$($video:ident),+] battle [$($battle:ident),+]) => {
         $declare! {
-            battle_voiceover: bool = true;
-            event_voiceover: bool = true;
-            skit_notifications: bool = true;
-            movie_subtitles: bool = true;
-            battle_auto_zoom: bool = true;
-            rumble: bool = true;
-            flexible_battle_party: bool = false;
-            combined_battles: bool = false;
-            learn_elemental_artes: bool = false;
-            learn_both_arte_paths: bool = false;
+            rows [
+                "message_speed", "difficulty", "window", "background", "colors", "volume", "controls",
+                $(stringify!($original),)+ "display_mode", "resolution", "anti_aliasing", "graphics_backend",
+                $(stringify!($video),)+ $(stringify!($battle),)+
+            ]
+            switches [$($original,)+ $($video,)+ $($battle),+]
+            $($original: bool = true;)+
+            $($battle: bool = false;)+
             graphics_backend: GraphicsBackend = Default::default();
             anti_aliasing: AntiAliasing = Default::default();
-            vsync: bool = false;
-            experimental_high_fps: bool = false;
+            $($video: bool = false;)+
             display_mode: DisplayMode = Default::default();
             resolution: [u32; 2] = default_display_resolution();
         }
@@ -197,7 +202,22 @@ macro_rules! shared_settings {
 pub(crate) use shared_settings;
 
 macro_rules! runtime_settings {
-    ($($field:ident: $ty:ty = $default:expr;)+) => {
+    (rows $rows:tt switches [$($name:ident),+] $($field:ident: $ty:ty = $default:expr;)+) => {
+        pub const OPTION_NAMES: [&str; CUSTOMIZE_OPTIONS] = $rows;
+        impl CustomizeSettings {
+            pub const SWITCHES: &'static [symphonia_script::authored::NativeField] = &[
+                $(symphonia_script::authored::NativeField {
+                    name: stringify!($name), ty: symphonia_script::authored::Type::Bool
+                },)+
+            ];
+            pub fn switches(&self) -> [bool; Self::SWITCHES.len()] {
+                [$(self.$name),+]
+            }
+            pub fn set_switches(&mut self, [$($name),+]: [bool; Self::SWITCHES.len()]) {
+                $(self.$name = $name;)+
+            }
+        }
+
         #[symphonia_script::asset(strict, PartialEq, Eq)]
         pub struct CustomizeSettings {
             #[serde(
@@ -245,24 +265,16 @@ shared_settings!(runtime_settings);
 impl CustomizeSettings {
     pub fn validate(&self) -> Result<()> {
         self.keymap.validate()?;
-        ensure!(
-            crate::localization::valid_id(&self.text_language),
-            "invalid text language ID {:?}",
-            self.text_language
-        );
-        ensure!(
-            crate::localization::valid_id(&self.audio_language),
-            "invalid audio language ID {:?}",
-            self.audio_language
-        );
-        requirements!("invalid customization settings" =>
-            self.message_speed <= 9,
-            usize::from(self.battle_rank) < crate::options::DIFFICULTIES.len(),
-            usize::from(self.window) < crate::options::WINDOWS.len(),
-            usize::from(self.background) < crate::options::BACKGROUNDS.len(),
-            self.volumes.channels().iter().all(|&v| v <= MAX_VOLUME),
-            self.resolution.iter().all(|v| (1..=8192).contains(v))
-        );
-        Ok(())
+        crate::localization::valid_id(&self.text_language)
+            .require_with(|| format!("invalid text language ID {:?}", self.text_language))?;
+        crate::localization::valid_id(&self.audio_language)
+            .require_with(|| format!("invalid audio language ID {:?}", self.audio_language))?;
+        (self.message_speed <= 9
+            && usize::from(self.battle_rank) < crate::options::DIFFICULTIES.len()
+            && usize::from(self.window) < crate::options::WINDOWS.len()
+            && usize::from(self.background) < crate::options::BACKGROUNDS.len()
+            && self.volumes.channels().iter().all(|&v| v <= MAX_VOLUME)
+            && self.resolution.iter().all(|v| (1..=8192).contains(v)))
+        .require("invalid customization settings")
     }
 }

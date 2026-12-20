@@ -9,12 +9,13 @@ use crate::{
 };
 use resonance_content::{
     action,
+    battle_action::AttackOrigin as Origin,
     battle_normal::Event,
     battle_rules::{Unison, UnisonMember, unison},
     battle_scene::document as scene,
     battle_unison::{
-        Callback, Execution, Feedback, Host, Opener, Origin, PairVoice, Prelude, Role,
-        RolePlacement, RoleSource,
+        Callback, Execution, Feedback, Host, Opener, PairVoice, Prelude, Role, RolePlacement,
+        RoleSource,
     },
     battle_voice::Sound,
 };
@@ -23,31 +24,28 @@ mod added;
 mod innocent;
 mod stock;
 
-pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result<()> {
+pub(crate) fn localized(job: Import<'_>) -> Result<()> {
     use resonance_content::battle_unison::{Catalogue, PATH};
-    let mut catalogue: Catalogue = english.load(PATH)?;
-    let scenes: NativeBindings<scene::Definition> = english.load(scene::TECHNIQUES)?;
-    let translated = combinations(&source.menu()?)?;
-    requirements!("Unison recipe count changed" =>
-        catalogue.combinations.len() == translated.len()
-    );
+    let mut catalogue: Catalogue = job.inputs().load(PATH)?;
+    let scenes: NativeBindings<scene::Definition> = job.inputs().load(scene::TECHNIQUES)?;
+    let translated = combinations(&job.source.menu()?)?;
+    (catalogue.combinations.len() == translated.len()).require("Unison recipe count changed")?;
     for (row, native) in catalogue.combinations.iter_mut().zip(translated) {
-        ensure!(
-            scenes.target(native.native_id.into())? == &row.scene,
-            "Unison recipe order changed"
-        );
+        (scenes.target(native.native_id.into())? == &row.scene)
+            .require("Unison recipe order changed")?;
         row.name = native.name;
     }
     catalogue.validate()?;
-    stage.save(PATH, &catalogue)
+    job.output.save(PATH, &catalogue)
 }
 
-pub(crate) fn cook(source: &Source, library: &Path, audio: &Audio<'_>) -> Result<()> {
-    let menu = source.menu()?;
+pub(crate) fn cook(job: Import<'_>, audio: &Audio<'_>) -> Result<()> {
+    let library = job.output;
+    let menu = job.source.menu()?;
     let image = menu.image;
     let rows = combinations(&menu)?;
-    let matching = techniques::primary_artes(image)?;
-    let scenes = scene_mappings(source, &matching, &rows)?;
+    let matching = &job.source.artes()?.primary;
+    let scenes = scene_mappings(job.source, matching, &rows)?;
     let mut placements = BTreeMap::new();
     for (native, row) in techniques::technique_rows(image)? {
         let key = techniques::source_key(native.into())?;
@@ -95,7 +93,7 @@ pub(crate) fn cook(source: &Source, library: &Path, audio: &Audio<'_>) -> Result
         combinations,
     };
     document.validate()?;
-    library.save(unison::MATCHING, &matching)?;
+    library.save(unison::MATCHING, matching)?;
     library.save(resonance_content::battle_unison::PATH, &document)?;
     library.save(scene::TECHNIQUES, &scenes)
 }
@@ -116,7 +114,7 @@ pub(crate) fn scene_mappings(
     primary: &unison::NativeMatching,
     combinations: &[NativeCombination],
 ) -> Result<NativeBindings<scene::Definition>> {
-    let image = &source.executable;
+    let image = source.image();
     let mut names = Vec::new();
     // Publish physical package identities separately from their later artwork owner.
     let sequences = (201..=298u16)
@@ -128,10 +126,9 @@ pub(crate) fn scene_mappings(
             continue;
         }
         let filename = image.text(pointer)?;
-        ensure!(
-            source.contains(filename)?,
-            "missing scene package {filename}"
-        );
+        source
+            .contains(filename)?
+            .require_with(|| format!("missing scene package {filename}"))?;
         let name = if let Some(name) = BattleSequenceId::try_from(id)
             .ok()
             .and_then(BattleSequenceId::resource_name)
@@ -181,8 +178,7 @@ fn openers(
             "battle/artes/unison-openers/{}",
             original.resource_name().context("unnamed native opener")?
         ))?;
-        output::action(
-            library,
+        library.action(
             &opener,
             action::Execution::Opener {
                 track: Box::new(track),
@@ -343,7 +339,7 @@ pub struct NativeCombination {
 
 fn float(bytes: &[u8], at: usize) -> Result<f32> {
     let value = f32::from_bits(word(bytes, at)?);
-    ensure!(value.is_finite(), "non-finite Unison value");
+    value.is_finite().require("non-finite Unison value")?;
     Ok(value)
 }
 
@@ -354,11 +350,10 @@ fn decode_openers(image: &PeImage) -> Result<[Opener; 9]> {
     let pose = image.bytes::<24>(0x8e3ee8)?;
     let contacts = [image.bytes::<64>(0x8e3f00)?, image.bytes::<64>(0x8e3f40)?];
     let commands = image.bytes::<24>(0x8e3f80)?;
-    requirements!("unsupported Unison opening pose" =>
-        half(pose, 0)? == 0, pose[6] == 8, pose[7] == 255
-    );
+    (half(pose, 0)? == 0 && pose[6] == 8 && pose[7] == 255)
+        .require("unsupported Unison opening pose")?;
     let pose = action_pose(pose)?;
-    ensure!(pose.rate.is_finite(), "non-finite Unison value");
+    pose.rate.is_finite().require("non-finite Unison value")?;
     let elapsed = |tick: u16| -> Result<u16> {
         tick.checked_add(if tick == 0 {
             0
@@ -377,9 +372,8 @@ fn decode_openers(image: &PeImage) -> Result<[Opener; 9]> {
         let (contact, tail) = row
             .split_first_chunk::<32>()
             .context("truncated Unison opening contact")?;
-        requirements!("unsupported Unison opening contact list" =>
-            half(tail, 0)? == u16::MAX, half(contact, 22)? == 0
-        );
+        (half(tail, 0)? == u16::MAX && half(contact, 22)? == 0)
+            .require("unsupported Unison opening contact list")?;
         result.push((
             tick,
             Event::Contact(rules.contact(contact, ContactKind::Opener)?),
@@ -402,26 +396,25 @@ pub fn decode_combinations(
     table: &[u8],
     mut caption: impl FnMut(u32) -> Result<String>,
 ) -> Result<Vec<NativeCombination>> {
-    requirements!("invalid Unison combination table length" =>
-        !table.is_empty(), table.len().is_multiple_of(64), table.len() / 64 <= u8::MAX as usize
-    );
+    (!table.is_empty() && table.len().is_multiple_of(64) && table.len() / 64 <= u8::MAX as usize)
+        .require("invalid Unison combination table length")?;
     read_table(
         table.as_chunks::<64>().0.iter().enumerate(),
         |(index, row)| {
             let native_id = half(row, 4)?;
-            requirements!("invalid Unison combination row" =>
-                native_id != 0, half(row, 6)? == 2, row[0x3a..0x3c] == [0; 2]
-            );
+            (native_id != 0 && half(row, 6)? == 2 && row[0x3a..0x3c] == [0; 2])
+                .require("invalid Unison combination row")?;
             let mut recipes = Vec::new();
             for source in row[8..56].as_chunks::<8>().0 {
                 if source.iter().all(|&byte| byte == 0) {
                     continue;
                 }
-                requirements!("Unison recipe exceeds participant count" =>
-                    source[4..].iter().all(|&byte| byte == 0)
-                );
+                source[4..]
+                    .iter()
+                    .all(|&byte| byte == 0)
+                    .require("Unison recipe exceeds participant count")?;
                 let pair = [half(source, 0)?, half(source, 2)?];
-                ensure!(!pair.contains(&0), "invalid Unison ingredient");
+                (!pair.contains(&0)).require("invalid Unison ingredient")?;
                 recipes.push(pair);
             }
             Ok(NativeCombination {

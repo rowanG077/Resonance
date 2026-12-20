@@ -1,4 +1,5 @@
 use super::*;
+use resonance_content::Required;
 use resonance_content::animation::Transform;
 
 #[derive(Debug, PartialEq)]
@@ -59,7 +60,7 @@ pub(super) fn read(
     for at in source.table(section + 88, 4)? {
         if source.half(at)? == 0x13 {
             let node = usize::from(source.half(at + 2)?);
-            ensure!(node < count, "camera-facing node exceeds skeleton");
+            (node < count).require("camera-facing node exceeds skeleton")?;
             camera_facing.insert(node);
         }
     }
@@ -67,9 +68,8 @@ pub(super) fn read(
     // Check that its channel maps to the correct scalar slot.
     let visibility_start =
         source.word(section + 4)? as usize + usize::from(source.half(section + 12)?);
-    requirements!("inconsistent Steam skeleton tables" =>
-        count < u16::MAX as usize, count == pose.rest.len(), count == pose.visible.len()
-    );
+    (count < u16::MAX as usize && count == pose.rest.len() && count == pose.visible.len())
+        .require("inconsistent Steam skeleton tables")?;
     let mut seen = BTreeSet::new();
     let nodes = read_rows(rows.enumerate(), |(i, columns)| {
         let [
@@ -82,40 +82,31 @@ pub(super) fn read(
             visibility_parent,
         ] = columns;
         let binding = source.word(id)?;
-        let &(offset, visible) = pose
-            .visible
-            .get(&binding)
-            .context("missing model rest visibility")?;
-        requirements! {
-            "Steam visibility channel differs from its skeleton pose slot" =>
-                offset == visibility_start + i;
-            "duplicate Steam node binding {binding}" => seen.insert(binding);
-            "unsupported Steam skeleton pose remapping" =>
-                source.half(row)? & 0x100 != 0, source.half(row + 2)? as usize == i,
-                source.half(row + 6)? as usize == i;
-        }
+        let &(offset, visible) =
+            crate::prelude::lookup!(pose.visible[&binding] => "missing model rest visibility")?;
+        (offset == visibility_start + i)
+            .require("Steam visibility channel differs from its skeleton pose slot")?;
+        seen.insert(binding)
+            .require_with(|| format!("duplicate Steam node binding {binding}"))?;
+        (source.half(row)? & 0x100 != 0
+            && source.half(row + 2)? as usize == i
+            && source.half(row + 6)? as usize == i)
+            .require("unsupported Steam skeleton pose remapping")?;
         let parent = source.signed(row + 4)?;
         // Visibility can have its own parent. Here it follows the transform
         // hierarchy, which glTF can preserve directly.
-        ensure!(
-            source.signed(visibility_parent)? == parent,
-            "Steam visibility hierarchy differs from transform hierarchy"
-        );
-        ensure!(
-            parent == -1 || (parent >= 0 && (parent as usize) < count && parent as usize != i),
-            "invalid Steam node parent"
-        );
+        (source.signed(visibility_parent)? == parent)
+            .require("Steam visibility hierarchy differs from transform hierarchy")?;
+        (parent == -1 || (parent >= 0 && (parent as usize) < count && parent as usize != i))
+            .require("invalid Steam node parent")?;
         let parent = (parent >= 0).then_some(parent as u16);
-        let rest = *pose
-            .rest
-            .get(&binding)
-            .context("model transform channels differ from skeleton")?;
+        let rest = *crate::prelude::lookup!(pose.rest[&binding] =>
+            "model transform channels differ from skeleton")?;
         let global = source.floats::<16>(global)?;
         let inverse_bind = source.floats::<16>(inverse)?;
         for values in [&global, &inverse_bind] {
-            requirements!("non-affine Steam bind matrix" =>
-                [3, 7, 11].iter().all(|&j| values[j].abs() < 1e-6), (values[15] - 1.).abs() < 1e-6
-            );
+            ([3, 7, 11].iter().all(|&j| values[j].abs() < 1e-6) && (values[15] - 1.).abs() < 1e-6)
+                .require("non-affine Steam bind matrix")?;
         }
         Ok(Node {
             binding,
@@ -133,7 +124,7 @@ pub(super) fn read(
         let mut parent = nodes[i].parent;
         let mut depth = 0;
         while let Some(index) = parent {
-            requirements!("cyclic Steam skeleton" => usize::from(index) != i, depth < nodes.len());
+            (usize::from(index) != i && depth < nodes.len()).require("cyclic Steam skeleton")?;
             parent = nodes[usize::from(index)].parent;
             depth += 1;
         }

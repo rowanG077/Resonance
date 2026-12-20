@@ -1,5 +1,5 @@
 //! Named actor speech and explicit audio references.
-use serde::Deserialize;
+use crate::prelude::*;
 
 #[symphonia_script::asset(snake_case, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Sound {
@@ -31,8 +31,7 @@ pub struct Choice<A = Sound> {
 
 impl<A> Choice<A> {
     pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.first_chance <= 100, "voice probability exceeds 100");
-        Ok(())
+        (self.first_chance <= 100).require("voice probability exceeds 100")
     }
 
     /// `roll` is in 0..100.
@@ -51,7 +50,7 @@ pub struct TimedVoice<A = Sound> {
     pub ticks: u16,
 }
 
-#[symphonia_script::asset]
+#[symphonia_script::asset(defaults)]
 #[serde(deny_unknown_fields, bound(deserialize = "A: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct Voices<A = Sound> {
@@ -117,82 +116,6 @@ pub struct Voices<A = Sound> {
     pub contact_recovery: Option<A>,
 }
 
-// Keep the declaration order used by assets separate from playback's traversal
-// order. The exhaustive default initializer makes missing slots a compile error
-// without requiring the audio reference type itself to implement Default.
-macro_rules! voice_slots {
-    ($($single:ident),+ $(,)?) => {
-        impl<A> Default for Voices<A> {
-            fn default() -> Self {
-                Self {
-                    $($single: None,)+
-                    hurt: [None, None],
-                    ally_defeated: [None, None],
-                    entry: [None, None, None],
-                    alternate_enemy_defeated: None,
-                    victory: Vec::new(),
-                }
-            }
-        }
-
-        impl<A> Voices<A> {
-            /// All declared choices, before an encounter selects speakers or variations.
-            pub fn iter(&self) -> impl Iterator<Item = &A> + '_ {
-                [$(&self.$single),+].into_iter().flatten()
-                    .chain(self.hurt.iter().chain(&self.ally_defeated).chain(&self.entry).flatten())
-                    .chain(self.alternate_enemy_defeated.iter().flatten())
-                    .chain(self.victory.iter().flatten())
-            }
-        }
-    };
-}
-
-voice_slots! {
-    defeat,
-    alternate_defeat,
-    enemy_victory,
-    critical,
-    guard,
-    arte_guard_break,
-    fifth_hit,
-    half_hp,
-    attack_nullified,
-    weakness_exploited,
-    unison_start,
-    technique_command,
-    item_use,
-    item_for_ally,
-    aid_received,
-    healing_target_lost,
-    acquisition,
-    charge,
-    charge_failed,
-    stunned,
-    item_discovery,
-    major_enemy,
-    outnumbered,
-    weaker_enemies,
-    stronger_enemies,
-    repeated_encounter,
-    interrupted_cast,
-    alternate_interrupted_cast,
-    enemy_defeated,
-    escape_request,
-    escape_success,
-    escape_cancel,
-    taunt,
-    contact_recovery,
-}
-
-impl<A> Voices<A> {
-    pub fn sounds(&self) -> impl Iterator<Item = A> + '_
-    where
-        A: Copy,
-    {
-        self.iter().copied()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,7 +134,13 @@ mod tests {
             victory: vec![[Sound::Cue(5), Sound::Stream(6)]],
             ..Default::default()
         };
-        let sounds: std::collections::BTreeSet<_> = voices.sounds().collect();
+        let mut sounds = std::collections::BTreeSet::new();
+        voices
+            .try_map(|sound| {
+                sounds.insert(sound);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .unwrap();
         let cues = [1, 2, 4, 5, 7, 9].map(Sound::Cue);
         let streams = [1, 3, 6, 8, 10, 11, 12].map(Sound::Stream);
         assert_eq!(sounds, cues.into_iter().chain(streams).collect());

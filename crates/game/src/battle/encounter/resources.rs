@@ -1,53 +1,25 @@
 //! Resolve action resources for this encounter.
-use crate::battle::{self, ActionResources, EffectResource, model::ModelSource};
-use anyhow::{Context, Result};
+use crate::battle::{self, EffectBanks, model::ModelSource};
+use crate::prelude::*;
+use resonance_battle::ResourceId;
 use resonance_battle::{
     ArteScene, CastReleasePose, CastingDefinition, ModelDefinition, PreparedSpell, Sound,
     SpellCutin,
 };
 use resonance_content::{
     action::{self, Release},
-    arte::{
-        AdmissionFlash, Catalogue,
-        document::{Entry, Key as ArteKey},
-    },
+    arte::AdmissionFlash,
     battle_effect,
     battle_scene::SpellRecipe,
-    prepared::Files,
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
 };
 use symphonia_constants::{BattleCue, CommonEffect};
 
 pub(in crate::battle) type SelectedActions =
     resonance_content::resources::Catalogue<action::Definition>;
 
-/// A named arte, its catalogue handle and rules are resolved together.
-/// Actor binding, spell caches and feedback all consume this same selection.
-#[derive(Clone, Copy)]
-pub(in crate::battle) struct Arte<'a> {
-    pub id: u16,
-    pub key: &'a ArteKey,
-    pub entry: &'a Entry,
-}
+pub(in crate::battle) use crate::battle::control::Arte;
 
-impl<'a> Arte<'a> {
-    pub fn resolve(catalogue: &'a Catalogue, key: &'a ArteKey) -> Result<Self> {
-        let (id, entry) = catalogue.entries().lookup(key)?;
-        Ok(Self {
-            id: id.try_into()?,
-            key,
-            entry,
-        })
-    }
-}
-
-/// Multiple named actions and scenes may reference the same physical
-/// bank. Keep the model bindings shared until a member is requested.
-pub(in crate::battle) type SharedBank = Arc<EffectResource>;
-type ArteScenes = BTreeMap<ArteScene, super::EncounterScene<Option<SharedBank>>>;
+type ArteScenes = BTreeMap<ArteScene, super::EncounterScene<Option<ResourceId>>>;
 
 fn spell_recipe(scenes: &ArteScenes, id: u16) -> Option<&SpellRecipe> {
     scenes
@@ -59,13 +31,13 @@ fn spell_recipe(scenes: &ArteScenes, id: u16) -> Option<&SpellRecipe> {
 
 /// A thrown weapon belongs to its local skill bank when one was selected.
 /// Otherwise the actor uses the resident techniques bank.
-pub(super) fn weapon_bank<'a>(
-    scenes: &'a ArteScenes,
-    techniques: &'a EffectResource,
+pub(super) fn weapon_bank(
+    scenes: &ArteScenes,
+    techniques: ResourceId,
     skill: Option<u16>,
-) -> Option<&'a EffectResource> {
+) -> Option<ResourceId> {
     match skill {
-        Some(id) => scenes.get(&ArteScene::Skill(id))?.bank.as_deref(),
+        Some(id) => scenes.get(&ArteScene::Skill(id))?.bank,
         None => Some(techniques),
     }
 }
@@ -76,20 +48,35 @@ pub(crate) struct Resources<'a> {
     pub rules: &'a resonance_content::battle_rules::Captured,
     pub item_policies: resonance_battle::item::Policies,
     pub voices: &'a battle::voice::Resolver<'a>,
-    pub common: EffectResource,
-    pub techniques: SharedBank,
-    pub(in crate::battle) scenes: super::assets::SceneBanks<SharedBank>,
+    pub common: ResourceId,
+    pub techniques: ResourceId,
+    pub(in crate::battle) scenes: super::assets::SceneBanks<ResourceId>,
     pub(in crate::battle) actions: &'a SelectedActions,
-    pub authored_motions: battle::authored::MotionBindings,
-    pub enemy_effects: Vec<EffectResource>,
+    pub(in crate::battle) authored_motions: battle::authored::MotionBindings,
+    pub enemy_effects: Vec<ResourceId>,
     pub definitions: battle::ActionDefinitions,
-    pub prepared: ActionResources,
+    pub prepared: EffectBanks,
     pub feedback: battle::feedback::Feedback,
     pub spells: BTreeMap<u16, Arc<PreparedSpell>>,
     pub sound: &'a mut dyn FnMut(Sound) -> Result<Option<Sound>>,
 }
 
 impl Resources<'_> {
+    pub(super) fn publish_effects(
+        &mut self,
+        cache: &resonance_battle::EffectLibrary,
+    ) -> Result<(Vec<resonance_battle::EffectBank>, Vec<super::RenderEffect>)> {
+        std::mem::take(&mut self.prepared).prepare_effects(
+            cache,
+            &mut |id| (self.sound)(Sound::Cue(id)),
+            self.files.diagnostics(),
+            self.feedback
+                .tints
+                .as_deref()
+                .map(|tints| ([self.common, self.techniques], tints)),
+        )
+    }
+
     pub(in crate::battle) fn voice(
         &mut self,
         actor: &ModelSource,
@@ -98,21 +85,6 @@ impl Resources<'_> {
         self.voices.absolute_keyed(actor, key, &mut self.sound)
     }
 
-    pub(super) fn prepare(&mut self) -> Result<()> {
-        self.prepared.effect(self.common.clone())?;
-        for bank in std::iter::once(self.techniques.as_ref()).chain(&self.enemy_effects) {
-            if !bank.members.is_empty() {
-                self.prepared.effect(bank.clone())?;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn arte_handle(&self, key: &ArteKey) -> Result<u16> {
-        Ok(u16::try_from(
-            self.rules.techniques.entries().resolve(key)?,
-        )?)
-    }
     /// Both detached previews and live rosters bind one resolved arte at a time.
     pub(super) fn prepare_technique(
         &mut self,
@@ -135,14 +107,12 @@ impl Resources<'_> {
             .with_context(|| format!("uncaptured arte action {}", entry.action))?;
         let cost = u16::from(entry.rules.tp_cost);
         let special_guard = guard == Some(key);
-        anyhow::ensure!(
-            !special_guard
-                || matches!(
-                    selected.execution,
-                    Execution::Martial(_) | Execution::Technique { .. }
-                ),
-            "special guard {key} must be a martial action"
-        );
+        (!special_guard
+            || matches!(
+                selected.execution,
+                Execution::Martial(_) | Execution::Technique { .. }
+            ))
+        .require_with(|| format!("special guard {key} must be a martial action"))?;
         let cutin = if let Some((owner, form)) = form
             && let Some(cutin) = form.cutins.get(key)
         {
@@ -159,10 +129,8 @@ impl Resources<'_> {
         let action = if let Execution::Cast { release } = &selected.execution {
             let mut cast = self.casting(source, arte, release, model, performer.null_motions)?;
             if let Some((scene, cutin)) = cutin {
-                anyhow::ensure!(
-                    cutin.duration > 0 && cutin.at < cast.release.duration,
-                    "invalid spell cut-in timing for {key}"
-                );
+                (cutin.duration > 0 && cutin.at < cast.release.duration)
+                    .require_with(|| format!("invalid spell cut-in timing for {key}"))?;
                 Arc::make_mut(&mut cast.release).cutin = Some(SpellCutin {
                     scene,
                     at: cutin.at,
@@ -178,11 +146,16 @@ impl Resources<'_> {
             let mut attack = match &selected.execution {
                 Execution::Unavailable => return Ok(None),
                 Execution::Technique { .. } => {
-                    let (track, alternate) = selected
+                    let resonance_content::action::Technique { track, alternate } = selected
                         .technique_tracks(Some(performer.profile))
                         .context("missing party technique")?;
                     let model = model.context("missing martial action model")?;
-                    let motions = self.authored_motions.overrides(model, &entry.action)?;
+                    let motions = self
+                        .authored_motions
+                        .get(&model.resource)
+                        .and_then(|bank| bank.overrides.get(&entry.action))
+                        .cloned()
+                        .unwrap_or_default();
                     let technique = battle::martial::Technique {
                         performer,
                         model,
@@ -222,7 +195,7 @@ impl Resources<'_> {
             _ => None,
         };
         let ring = ring
-            .filter(|_| self.common.bank.is_some())
+            .filter(|_| self.prepared.0[&self.common].source.is_some())
             .map(|member| self.common_effect(member))
             .transpose()?;
         let flash = admission.filter(|_| !special_guard).and_then(|kind| {
@@ -250,8 +223,8 @@ impl Resources<'_> {
         let mut bindings = battle::stored_spells::SpellResources {
             files: self.files,
             recoil: &self.rules.recoil,
-            common: &self.common,
-            techniques: &self.techniques,
+            common: self.common,
+            techniques: self.techniques,
             effects: &mut self.prepared,
             sound: self.sound,
         };
@@ -320,11 +293,9 @@ impl Resources<'_> {
             cast.threat = battle::enemy::projectile_threat(cast.aim, &cast.release);
             None
         };
-        let key = self.definitions.insert(battle::ActionDefinition {
-            normal: None,
-            tp_cost,
-            execution: battle::ActionExecution::Casting(Arc::new(cast)),
-        });
+        let key = self
+            .definitions
+            .insert(battle::ActionDefinition::casting(cast, tp_cost));
         if let Some((id, feedback)) = feedback {
             self.feedback.register(key, id).cast = Some(Box::new(feedback));
         }
@@ -557,7 +528,7 @@ impl Resources<'_> {
         &mut self,
         member: CommonEffect,
     ) -> Result<resonance_battle::EffectAppearance> {
-        self.prepared.effect_member(&self.common, member.raw())
+        self.prepared.effect_member(self.common, member.raw())
     }
 }
 
@@ -573,10 +544,8 @@ fn anticipated_cast_pose(
     {
         const RELEASE_START_UPDATES: f32 = 4.;
         let pose = poses.release;
-        anyhow::ensure!(
-            pose.rate.is_finite() && pose.rate > 0.,
-            "casting release rate must be positive"
-        );
+        (pose.rate.is_finite() && pose.rate > 0.)
+            .require("casting release rate must be positive")?;
         let mut release = model
             .action_pose(pose)
             .context("casting release pose is not prepared")?;
@@ -613,11 +582,8 @@ fn stored_cast_pose(
         .transpose()?;
     let release = bind(poses.release)?;
     let duration = model.motions[&release.clip.clip].duration_frames;
-    anyhow::ensure!(
-        poses.release_loop_start.is_finite()
-            && (0.0..=duration).contains(&poses.release_loop_start),
-        "invalid stored spell release loop"
-    );
+    (poses.release_loop_start.is_finite() && (0.0..=duration).contains(&poses.release_loop_start))
+        .require("invalid stored spell release loop")?;
     let release_ticks = (duration / release.rate) as u16 + u16::from(release.blend);
     Ok(CastReleasePose::Scene {
         opening: opening.map(|pose| CastReleasePose::gesture(pose, 0.)),

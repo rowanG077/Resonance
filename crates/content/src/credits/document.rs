@@ -1,9 +1,8 @@
 //! Credits text, pictures and an ordinary recording. Runtime timing is derived
 //! from the captured FLAC, preserving an explicit playback-rate override only.
 use super::{Manifest, Scroll, Style};
-use crate::{field_audio::Voice, font::UiTexture, library::Snapshot, preparation};
-use anyhow::{Context, Result, ensure};
-use std::sync::Arc;
+use crate::prelude::*;
+use crate::{field_audio::Voice, font::UiTexture, preparation};
 
 pub const PATH: &str = "ui/credits/credits.jsonc";
 
@@ -91,15 +90,16 @@ impl Definition {
                     size,
                     offset_x,
                 } => {
-                    ensure!(offset_x.is_finite(), "invalid credits image offset");
+                    offset_x
+                        .is_finite()
+                        .require("invalid credits image offset")?;
                     crate::library::validate_path(image)?;
                     if manifest.picture(image, *size).is_none() {
                         let bytes = read(image).with_context(|| format!("{PATH} image {image}"))?;
                         resonance_formats::texture::dimensions(&bytes)
                             .with_context(|| format!("{PATH} image {image}"))?;
-                        requirements!("too many credits images" =>
-                            manifest.pictures.len() <= u8::MAX as usize
-                        );
+                        (manifest.pictures.len() <= u8::MAX as usize)
+                            .require("too many credits images")?;
                         let [width, height] = *size;
                         manifest.pictures.push(UiTexture {
                             path: image.clone(),
@@ -113,25 +113,23 @@ impl Definition {
                     line_spacing,
                     ..
                 } => {
-                    requirements! {
-                        "empty credits text block" => !lines.is_empty();
-                        "invalid credits line spacing" =>
-                            line_spacing.unwrap_or(roll.style.line_height) > 0;
-                        "credits lines must be separate array entries" =>
-                            lines.iter().all(|s| !s.contains(['\r', '\n']));
-                    }
+                    (!lines.is_empty()).require("empty credits text block")?;
+                    (line_spacing.unwrap_or(roll.style.line_height) > 0)
+                        .require("invalid credits line spacing")?;
+                    lines
+                        .iter()
+                        .all(|s| !s.contains(['\r', '\n']))
+                        .require("credits lines must be separate array entries")?;
                 }
             }
         }
         let style = &roll.style;
         let scroll = &roll.scroll;
-        requirements! {
-            "{PATH}: invalid credits text size" =>
-                !style.glyph_size.contains(&0), style.line_height > 0;
-            "{PATH}: invalid credits scroll" =>
-                scroll.height_pixels >= i32::from(scroll.stop_margin_pixels),
-                scroll.speed_divisor_ticks > 0;
-        }
+        (!style.glyph_size.contains(&0) && style.line_height > 0)
+            .require_with(|| format!("{PATH}: invalid credits text size"))?;
+        (scroll.height_pixels >= i32::from(scroll.stop_margin_pixels)
+            && scroll.speed_divisor_ticks > 0)
+            .require_with(|| format!("{PATH}: invalid credits scroll"))?;
         manifest.music.validate().context(PATH)?;
         for picture in &manifest.pictures {
             picture.validate().context(PATH)?;
@@ -140,13 +138,9 @@ impl Definition {
     }
 }
 
-pub fn capture(snapshot: &mut Snapshot, cancelled: &impl Fn() -> bool) -> Result<()> {
-    ensure!(!cancelled(), "credits preparation cancelled");
+pub fn capture(snapshot: &mut Snapshot) -> Result<()> {
     let definition = snapshot.document_arc::<Definition>(PATH)?;
-    let manifest = definition.prepare(|path| {
-        ensure!(!cancelled(), "credits preparation cancelled");
-        snapshot.read(path, preparation::ASSET_LIMIT)
-    })?;
+    let manifest = definition.prepare(|path| snapshot.read(path, preparation::ASSET_LIMIT))?;
     if let Some(path) = &manifest.roll.background {
         snapshot
             .pin_stream(path)
@@ -161,12 +155,12 @@ pub fn capture(snapshot: &mut Snapshot, cancelled: &impl Fn() -> bool) -> Result
         .flat_map(str::chars)
         .filter(|&c| c != '\t')
     {
-        ensure!(
-            font.glyphs.contains_key(&c),
-            "credits text needs missing glyph {c:?} in {}",
-            dialogue.font
-        );
+        font.glyphs.contains_key(&c).require_with(|| {
+            format!(
+                "credits text needs missing glyph {c:?} in {}",
+                dialogue.font
+            )
+        })?;
     }
-    ensure!(!cancelled(), "credits preparation cancelled");
-    Ok(())
+    snapshot.check()
 }

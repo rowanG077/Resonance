@@ -39,13 +39,7 @@ impl TechnicalSmash {
 
 impl Battle {
     /// Call before retiring the victim's combo and action, only for confirmed defeats.
-    pub(crate) fn record_technical_smash(
-        &mut self,
-        target: ActorId,
-        skill: bool,
-        summon: bool,
-        cues: &mut Vec<Cue>,
-    ) {
+    pub(crate) fn record_technical_smash(&mut self, target: ActorId, skill: bool, summon: bool) {
         let actor = &self.actors[target];
         if actor.side != Side::Enemy || self.phase() != BattlePhase::Combat {
             return;
@@ -68,7 +62,7 @@ impl Battle {
         if percent != 0 {
             self.ledger.technical_smash_bonus =
                 (u16::from(self.ledger.technical_smash_bonus) + percent).min(100) as u8;
-            cues.push(Cue::TechnicalSmash {
+            self.cues.push(Cue::TechnicalSmash {
                 bonuses,
                 total_percent: self.ledger.technical_smash_bonus,
             });
@@ -95,15 +89,15 @@ mod tests {
             battle.ledger.party_was_hit = true;
             battle.actors[0].reaction.combo_hits = hits;
             battle.actors[0].position[1] = height;
-            battle.record_technical_smash(ActorId(0), false, false, &mut vec![]);
+            battle.record_technical_smash(ActorId(0), false, false);
             assert_eq!(battle.ledger.technical_smash_bonus, expected);
             // A fresh defeat immediately afterwards stacks Continue, Skill, and Summon.
             battle.update = 181;
             battle.actors[0].reaction.combo_hits = 0;
-            battle.record_technical_smash(ActorId(0), true, true, &mut vec![]);
+            battle.record_technical_smash(ActorId(0), true, true);
             assert_eq!(battle.ledger.technical_smash_bonus, expected + 11);
             battle.ledger.technical_smash_bonus = 99;
-            battle.record_technical_smash(ActorId(0), true, true, &mut vec![]);
+            battle.record_technical_smash(ActorId(0), true, true);
             assert_eq!(battle.ledger.technical_smash_bonus, 100);
         }
         Ok(())

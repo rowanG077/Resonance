@@ -1,6 +1,8 @@
 //! Action definitions used during battle preparation.
-use crate::menu_data::Element;
-use serde::Deserialize;
+use crate::prelude::*;
+use crate::{
+    arte::document::Key as ArteKey, battle_enemy::Physical, battle_voice::Sound, menu_data::Element,
+};
 
 mod command;
 pub use command::{Command, WeaponTrailDuration, finite, nonnegative, positive};
@@ -8,6 +10,55 @@ pub use command::{Command, WeaponTrailDuration, finite, nonnegative, positive};
 /// Zero holds a pose. These limits let the playback clock advance in either direction.
 pub fn valid_animation_rate(rate: f32) -> bool {
     rate == 0. || (0.005..=4.).contains(&rate.abs())
+}
+
+/// Anchor for action effects and projectiles, sampled when the event fires.
+#[symphonia_script::asset(snake_case, strict, Copy, Default, PartialEq, symphonia_script::TryMap)]
+pub enum AttackOrigin<B = ()> {
+    World([f32; 3]),
+    #[default]
+    ActorRoot,
+    ActorAim,
+    TargetRoot,
+    TargetAim,
+    TargetAimHeight {
+        minimum_height: f32,
+    },
+    TargetRootOffset {
+        offset: [f32; 3],
+        rotated: bool,
+    },
+    TargetAimOffset {
+        offset: [f32; 3],
+        rotated: bool,
+    },
+    WorldOffset {
+        offset: [f32; 3],
+        rotated: bool,
+    },
+    /// A bound joint lives on the prepared actor, never in authored scene coordinates.
+    #[serde(skip)]
+    Bone(B),
+}
+
+impl AttackOrigin {
+    pub fn bind<B>(self, follow: bool) -> Result<AttackOrigin<B>> {
+        let origin = self.try_map(|()| Err(anyhow::anyhow!("unbound action joint")))?;
+        match origin {
+            AttackOrigin::World(offset)
+            | AttackOrigin::TargetRootOffset { offset, .. }
+            | AttackOrigin::TargetAimOffset { offset, .. }
+            | AttackOrigin::WorldOffset { offset, .. } => {
+                finite(offset).require("invalid action offset")?
+            }
+            AttackOrigin::TargetAimHeight { minimum_height } => minimum_height
+                .is_finite()
+                .require("invalid action height clamp")?,
+            _ => return Ok(origin),
+        }
+        (!follow).require("action offset effects cannot follow an unshifted anchor")?;
+        Ok(origin)
+    }
 }
 
 /// A carried weapon binding within one actor's model.
@@ -46,21 +97,12 @@ pub struct Engagement {
 }
 
 /// Enemy choices and their resolved contact resources.
-#[symphonia_script::asset(sparse)]
+#[symphonia_script::asset(sparse, defaults)]
 #[serde(bound(deserialize = "E: Deserialize<'de>, A: Deserialize<'de>, I: Deserialize<'de>"))]
 pub struct EnemyActions<E = EnemyExecution, A = crate::battle_voice::Sound, I = u16> {
     pub rows: Vec<EnemyAction<E, A, I>>,
     #[serde(default, skip_serializing_if = "EnemyPolicy::is_empty")]
     pub policy: EnemyPolicy,
-}
-
-impl<E, A, I> Default for EnemyActions<E, A, I> {
-    fn default() -> Self {
-        Self {
-            rows: Vec::new(),
-            policy: EnemyPolicy::default(),
-        }
-    }
 }
 
 #[symphonia_script::asset(sparse, Default)]
@@ -262,11 +304,12 @@ pub struct EnemyBackRow {
     pub weight: u8,
 }
 
-#[symphonia_script::asset(sparse, PartialEq, Eq)]
+#[symphonia_script::asset(sparse, PartialEq, Eq, defaults)]
 #[serde(bound(deserialize = "I: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct EnemyRequirements<I = u16> {
     #[required]
+    #[initial(0..=2)]
     pub difficulty: std::ops::RangeInclusive<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hp_percent: Option<u8>,
@@ -303,22 +346,6 @@ pub enum EnemyPredicate<I = u16> {
     TargetAttacking,
 }
 
-impl<I> Default for EnemyRequirements<I> {
-    fn default() -> Self {
-        Self {
-            difficulty: 0..=2,
-            hp_percent: None,
-            max_enemies: None,
-            priority: false,
-            once_per_battle: false,
-            overlimit_finisher: false,
-            target_guarding: false,
-            followup_only: false,
-            followup_requires_hit: false,
-            predicates: Vec::new(),
-        }
-    }
-}
 asset_choices! {
     /// Native IDs are one-based in declaration order. The first eight policies
     /// are also available as party strategy choices.
@@ -358,13 +385,8 @@ impl TryFrom<u8> for TargetPolicy {
 
 /// Decoded action data, independent of an enemy's catalogue identity.
 #[symphonia_script::asset(snake_case, strict)]
-pub enum EnemyExecution<A = EnemyAttack> {
-    Attack(A),
-    Physical {
-        attack: A,
-        #[serde(rename = "callbacks")]
-        physical: Box<crate::battle_enemy::Physical>,
-    },
+pub enum EnemyExecution {
+    Attack(EnemyAttack),
     LeaveArena,
 }
 
@@ -374,9 +396,10 @@ pub enum SpellSlot {
     Secondary,
 }
 
-#[symphonia_script::asset(sparse(chain_at, armor, vulnerable, events), omit_none, PartialEq)]
-#[serde(bound(deserialize = "E: Deserialize<'de>"), deny_unknown_fields)]
-pub struct EnemyAttack<E = EnemyEvent> {
+#[symphonia_script::asset(sparse(chain_at, armor, vulnerable, events), omit_none, strict)]
+pub struct EnemyAttack {
+    /// A physical arte adds release callbacks to this same gameplay clock.
+    pub physical: Option<Box<Physical>>,
     /// Elapsed gameplay ticks, including animation blend holds.
     pub duration: u16,
     /// One follow-up attempt on the same elapsed clock as the attack events.
@@ -387,7 +410,7 @@ pub struct EnemyAttack<E = EnemyEvent> {
     pub vulnerable: [u16; 2],
     pub contact_recovery: Option<EnemyContactRecovery>,
     /// Event times use the same elapsed clock as duration.
-    pub events: Vec<(u16, E)>,
+    pub events: Vec<(u16, EnemyEvent)>,
 }
 
 /// The retreat selected after this enemy's attack makes contact.
@@ -451,16 +474,19 @@ pub struct MeleeContact<H = ActionHit, A = ContactAttachments> {
 
 #[symphonia_script::asset(sparse(skill, feedback), snake_case, PartialEq)]
 pub enum EnemyEvent {
-    /// A callback command uses the ordinary authored action contract.
-    AuthoredCallback {
-        /// Override the physical arte's artwork for this projectile only.
-        skill: Option<crate::arte::document::Key>,
-        event: Box<crate::battle_normal::Event>,
+    /// A callback launch uses the owning arte's banks unless explicitly overridden.
+    SkillProjectile {
+        skill: Option<ArteKey>,
+        definition: Box<crate::battle_projectile::Projectile>,
+        hit: ActionHit,
+        feedback: Option<crate::battle_martial::ProjectileFeedback>,
     },
+    /// Unlike a direct enemy line, this requires a voice profile.
+    SkillVoice(Option<Sound>),
     /// A stored skill presentation command on this enemy's own action clock.
     SkillPresentation {
         /// Override the physical arte's artwork for this command only.
-        skill: Option<crate::arte::document::Key>,
+        skill: Option<ArteKey>,
         event: crate::battle_martial::Presentation,
     },
     Effect(u16),
@@ -505,7 +531,7 @@ pub enum EnemyEvent {
     },
     /// Release a prepared spell from the attack timeline without chanting.
     ReleaseSpell {
-        technique: crate::arte::document::Key,
+        technique: ArteKey,
         slot: SpellSlot,
     },
     UseItem {
@@ -521,136 +547,134 @@ pub enum EnemyEvent {
     Command(Command),
 }
 
+/// A spell uses a complete action. Skills only lend the selected artwork.
+#[derive(Default)]
+pub(crate) struct EnemyDependencies<'a> {
+    pub sounds: BTreeSet<Sound>,
+    pub skills: BTreeSet<&'a ArteKey>,
+    pub spells: BTreeSet<&'a ArteKey>,
+}
+
 impl EnemyExecution {
-    /// The attack's own opening and melee artwork is independent of its event list.
-    pub fn effect_skill(&self) -> Option<&crate::arte::document::Key> {
+    pub fn attack(&self) -> Option<&EnemyAttack> {
         match self {
-            Self::Physical { physical, .. } if physical.callbacks.skill_effects => {
-                Some(&physical.arte)
-            }
-            _ => None,
+            Self::Attack(attack) => Some(attack),
+            Self::LeaveArena => None,
         }
+    }
+
+    pub fn physical(&self) -> Option<&Physical> {
+        self.attack()?.physical.as_deref()
+    }
+
+    pub fn events(&self) -> &[(u16, EnemyEvent)] {
+        self.attack().map_or(&[], |attack| &attack.events)
+    }
+
+    /// The attack's own opening and melee artwork is independent of its event list.
+    pub fn effect_skill(&self) -> Option<&ArteKey> {
+        self.physical()
+            .filter(|row| row.callbacks.skill_effects)
+            .map(|row| &row.arte)
     }
 
     /// Resolve artwork only for a portrait, a skill effect or an active
     /// projectile effect from the skill bank.
-    pub fn event_skill<'a>(
-        &'a self,
-        event: &'a EnemyEvent,
-    ) -> anyhow::Result<Option<&'a crate::arte::document::Key>> {
+    pub fn event_skill<'a>(&'a self, event: &'a EnemyEvent) -> anyhow::Result<Option<&'a ArteKey>> {
         use crate::battle_martial::Presentation;
         let skill = match event {
-            EnemyEvent::AuthoredCallback { skill, event }
-                if event.uses_skill_projectile_effect() =>
-            {
-                skill
-            }
+            EnemyEvent::SkillProjectile {
+                skill, definition, ..
+            } if definition.uses_skill_effect() => skill,
             EnemyEvent::SkillPresentation {
                 skill,
                 event: Presentation::SkillEffect { .. } | Presentation::Cutin { .. },
             } => skill,
             _ => return Ok(None),
         };
-        match (skill, self) {
-            (Some(skill), _) => Ok(Some(skill)),
-            (None, Self::Physical { physical, .. }) => Ok(Some(&physical.arte)),
-            _ => anyhow::bail!("enemy event requires an explicit skill outside a physical arte"),
-        }
+        skill
+            .as_ref()
+            .or_else(|| self.physical().map(|p| &p.arte))
+            .map(Some)
+            .ok_or_else(|| {
+                anyhow::anyhow!("enemy event requires an explicit skill outside a physical arte")
+            })
     }
 
     pub(crate) fn validated_attack(&self) -> anyhow::Result<Option<&EnemyAttack>> {
-        use anyhow::ensure;
-        let attack = match self {
-            Self::LeaveArena => return Ok(None),
-            Self::Attack(attack) => attack,
-            Self::Physical { attack, physical } => {
-                requirements!("enemy landing must open a chain window" =>
-                    physical.callbacks.landing.is_none_or(|landing| matches!(
+        let Some(attack) = self.attack() else {
+            return Ok(None);
+        };
+        if let Some(physical) = &attack.physical {
+            let callbacks = &physical.callbacks;
+            callbacks
+                .landing
+                .is_none_or(|landing| {
+                    matches!(
                         landing.kind,
                         crate::battle_martial::LandingKind::Chain { .. }
-                    ))
-                );
-                physical
-                    .callbacks
-                    .validate("execution.track.physical.callbacks", None, None)?;
-                for tick in physical
-                    .callbacks
-                    .launches
-                    .iter()
-                    .map(|launch| launch.at)
-                    .chain(physical.callbacks.shockwaves.iter().map(|wave| wave.at))
-                {
-                    ensure!(
-                        tick <= attack.duration,
-                        "enemy release at tick {tick} exceeds final tick {}",
-                        attack.duration
-                    );
-                }
-                attack
-            }
-        };
-        if let Some((tick, _)) = attack.events.last() {
-            ensure!(
-                *tick <= attack.duration,
-                "enemy event at tick {tick} exceeds final tick {}",
-                attack.duration
-            );
+                    )
+                })
+                .require("enemy landing must open a chain window")?;
+            callbacks.validate("execution.track.attack.physical")?;
+            callbacks.validate_duration(attack.duration)?;
         }
-        requirements!("invalid enemy attack timeline" =>
-            attack.duration > 0, attack.chain_at.is_none_or(|at| at <= attack.duration),
-            attack.events.windows(2).all(|p| p[0].0 <= p[1].0)
-        );
+        if let Some((tick, _)) = attack.events.last() {
+            (*tick <= attack.duration).require_with(|| {
+                format!(
+                    "enemy event at tick {tick} exceeds final tick {}",
+                    attack.duration
+                )
+            })?;
+        }
+        (attack.duration > 0
+            && attack.chain_at.is_none_or(|at| at <= attack.duration)
+            && attack.events.windows(2).all(|p| p[0].0 <= p[1].0))
+        .require("invalid enemy attack timeline")?;
         Ok(Some(attack))
     }
 
-    pub fn events(&self) -> &[(u16, EnemyEvent)] {
-        match self {
-            Self::Attack(attack) | Self::Physical { attack, .. } => &attack.events,
-            Self::LeaveArena => &[],
-        }
-    }
-    /// Native dependencies remain explicit until the selected audio catalogue binds them.
-    pub fn sounds(&self) -> std::collections::BTreeSet<crate::battle_voice::Sound> {
-        use crate::battle_voice::Sound;
-        let mut sounds = std::collections::BTreeSet::new();
-        if let Self::Physical { physical, .. } = self {
+    /// Discover launches, artwork and native audio on one walk of the track.
+    pub(crate) fn dependencies(&self) -> anyhow::Result<EnemyDependencies<'_>> {
+        let mut deps = EnemyDependencies::default();
+        let Some(attack) = self.attack() else {
+            return Ok(deps);
+        };
+        deps.skills.extend(self.effect_skill());
+        let sounds = &mut deps.sounds;
+        if let Some(physical) = &attack.physical {
             sounds.extend(physical.callbacks.sounds());
         }
-        if let Self::Attack(attack) | Self::Physical { attack, .. } = self {
-            sounds.extend(
-                attack
-                    .contact_recovery
-                    .as_ref()
-                    .and_then(|recovery| recovery.voice),
-            );
-        }
-        for (_, event) in self.events() {
-            let hit = match event {
-                EnemyEvent::Contact(contact) | EnemyEvent::ContinueContact(contact) => {
-                    Some(&contact.hit)
+        sounds.extend(attack.contact_recovery.as_ref().and_then(|row| row.voice));
+        use EnemyEvent::*;
+        for (_, event) in &attack.events {
+            deps.skills.extend(self.event_skill(event)?);
+            let sound = match event {
+                ReleaseSpell { technique, .. } => {
+                    deps.spells.insert(technique);
+                    None
                 }
-                EnemyEvent::Projectile { hit, .. } | EnemyEvent::GroundProjectiles { hit, .. } => {
-                    Some(hit)
+                Contact(contact) | ContinueContact(contact) => contact.hit.sound,
+                Projectile { hit, feedback, .. } | SkillProjectile { hit, feedback, .. } => {
+                    sounds.extend(
+                        feedback
+                            .as_ref()
+                            .filter(|f| f.sound != 0)
+                            .map(|f| crate::battle_voice::Sound::Cue(f.sound)),
+                    );
+                    hit.sound
+                }
+                GroundProjectiles { hit, .. } => hit.sound,
+                Sound(id) => Some(*id),
+                Voice { sound, .. } | SkillVoice(sound) => {
+                    sounds.extend(sound);
+                    None
                 }
                 _ => None,
             };
-            sounds.extend(hit.and_then(|hit| hit.sound).map(Sound::Cue));
-            match event {
-                EnemyEvent::AuthoredCallback { event, .. } => sounds.extend(event.sounds()),
-                EnemyEvent::Sound(id) => {
-                    sounds.insert(Sound::Cue(*id));
-                }
-                EnemyEvent::Voice { sound, .. } => sounds.extend(sound),
-                EnemyEvent::Projectile {
-                    feedback: Some(feedback),
-                    ..
-                } if feedback.sound != 0 => {
-                    sounds.insert(Sound::Cue(feedback.sound));
-                }
-                _ => {}
-            }
+            sounds.extend(sound.map(crate::battle_voice::Sound::Cue));
         }
-        sounds
+        Ok(deps)
     }
 }
 
@@ -781,20 +805,12 @@ pub struct EnemyAction<E = EnemyExecution, A = crate::battle_voice::Sound, I = u
     pub unsupported_reason: Option<String>,
 }
 
-#[symphonia_script::asset(Copy, PartialEq, Eq, symphonia_script::TryMap)]
+#[symphonia_script::asset(Copy, PartialEq, Eq, symphonia_script::TryMap, defaults)]
 pub struct EnemyActionVoices<A = crate::battle_voice::Sound> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub begin: Option<A>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release: Option<A>,
-}
-impl<A> Default for EnemyActionVoices<A> {
-    fn default() -> Self {
-        Self {
-            begin: None,
-            release: None,
-        }
-    }
 }
 impl<A> EnemyActionVoices<A> {
     pub fn is_empty(&self) -> bool {

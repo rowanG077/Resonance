@@ -26,7 +26,7 @@ pub(super) fn describe(
             let map = &data.rules.world_map;
             map.field_locations
                 .get(&field.field)
-                .and_then(|id| map.locations.get(id))
+                .and_then(|id| map.locations.get(id).ok())
                 .and_then(|location| caption(&location.name))
                 .map(str::to_owned)
                 .unwrap_or_else(|| field_label(field.field.as_str()))
@@ -103,13 +103,12 @@ fn field_label(key: &str) -> String {
 mod tests {
     use super::*;
     use crate::menu_fixture::{files, library_with, write};
+    use crate::test_support::prelude::*;
     use resonance_content::{
         menu_data::{SYNOPSIS_COUNT, SYNOPSIS_MONTHS, WORLD_MAP_PATH},
         overworld::{Position, TravelState, World},
     };
     use resonance_events::{EventRecord, SavedProgress, party::Party};
-    use serde_json::json;
-    use std::collections::BTreeMap;
 
     #[test]
     fn previews_use_the_active_map_and_latest_unlocked_journal_title() -> Result<()> {

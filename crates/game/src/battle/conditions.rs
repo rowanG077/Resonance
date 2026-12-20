@@ -1,24 +1,23 @@
 //! Bind native persistent ailments and queued buffs to live battle condition layers.
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 use resonance_battle::conditions::{
     Condition::*, ConditionSet, Conditions, GearRegeneration, Layers,
 };
+use resonance_battle::{Ex, ExSet};
 use resonance_content::battle_conditions::MAGIC_ATTACK_UP_PERCENT;
 use resonance_content::battle_profile::ProfileBody;
-use resonance_content::menu_data::{EquipmentProperties, MenuData, TpDiscount};
-use resonance_events::party::{Ailments, Member, Poison, StatBuff};
-use std::collections::BTreeSet;
+use resonance_content::menu_data::{EquipmentProperties, TpDiscount};
+use resonance_events::party::{Ailments, Poison, StatBuff};
 
 /// One catalogue projection, shared by combat conditions, movement, damage and rewards.
 #[derive(Default)]
 pub(super) struct GearEffects {
     layers: Layers,
     regeneration: GearRegeneration,
-    unsupported_modifier: bool,
     pub movement_bonus: i32,
-    pub physical_damage_boost: bool,
-    pub physical_damage_reduction: bool,
-    pub magic_damage_boost: bool,
+    pub free_arte_chance: u8,
+    pub combo_damage: Vec<resonance_content::menu_data::ComboDamage>,
+    pub damage: resonance_battle::DamageTraits,
     pub experience_percent: u8,
     pub gald_one_and_a_half: bool,
     pub gald_double: bool,
@@ -32,12 +31,18 @@ impl GearEffects {
         gear
     }
 
-    pub fn equipped(menus: &MenuData, member: &Member) -> Self {
+    pub fn equipped(menus: &MenuData, member: &Member) -> Result<Self> {
         let mut gear = Self::default();
-        for item in member.equipment.iter().flatten() {
-            gear.contribute(&menus.items[item].properties);
+        for key in member.equipment.iter().flatten() {
+            let item = menus
+                .items
+                .get(key)
+                .with_context(|| format!("missing equipped item {key}"))?;
+            (!item.properties.unsupported_modifier)
+                .require_with(|| format!("equipment item {key} has unavailable modifier"))?;
+            gear.contribute(&item.properties);
         }
-        gear
+        Ok(gear)
     }
 
     fn contribute(&mut self, properties: &EquipmentProperties) {
@@ -61,27 +66,30 @@ impl GearEffects {
         regen.hp_percent = regen.hp_percent.saturating_add(properties.hp_regeneration);
         regen.tp_percent = regen.tp_percent.saturating_add(properties.tp_regeneration);
         self.movement_bonus += i32::from(properties.movement_bonus);
+        self.free_arte_chance = self.free_arte_chance.max(properties.free_arte_chance);
+        if properties.combo_damage.limit > 0 {
+            self.combo_damage.push(properties.combo_damage);
+        }
         self.experience_percent = self.experience_percent.max(properties.experience_percent);
-        self.physical_damage_boost |= properties.physical_damage_boost;
-        self.physical_damage_reduction |= properties.physical_damage_reduction;
-        self.magic_damage_boost |= properties.magic_damage_boost;
+        // Duplicate damage-boosting rings do not stack.
+        self.damage.physical_damage_boost |= properties.physical_damage_boost;
+        self.damage.physical_damage_reduction |= properties.physical_damage_reduction;
+        self.damage.magic_damage_boost |= properties.magic_damage_boost;
         self.gald_one_and_a_half |= properties.gald_one_and_a_half;
         self.gald_double |= properties.gald_double;
-        self.unsupported_modifier |= properties.unsupported_modifier;
     }
 
-    pub fn refresh(&self, mut conditions: Conditions) -> Result<Conditions> {
-        ensure!(
-            !self.unsupported_modifier,
-            "battle equipment modifier is not prepared"
-        );
+    pub fn refresh(&self, mut conditions: Conditions) -> Conditions {
         conditions.reload_gear_regeneration(self.regeneration);
-        conditions.reload_layers(Layers {
-            base: conditions.base(),
-            equipment_overlay: self.layers.equipment_overlay.without(self.layers.immunity),
-            ..self.layers
-        });
-        Ok(conditions)
+        conditions.reload_layers(
+            Layers {
+                base: conditions.base(),
+                equipment_overlay: self.layers.equipment_overlay.without(self.layers.immunity),
+                ..self.layers
+            },
+            ExSet::default(),
+        );
+        conditions
     }
 }
 
@@ -91,8 +99,8 @@ pub(super) fn prepare_reload(
     ailments: Ailments,
     buffs: &BTreeSet<StatBuff>,
     gear: &GearEffects,
-    strength_boost: bool,
-) -> Result<Conditions> {
+    ex: ExSet,
+) -> Conditions {
     const BUFF_STRENGTH: i16 = 10;
     const BUFF_TICKS: u32 = 900;
     let base = [
@@ -105,11 +113,14 @@ pub(super) fn prepare_reload(
     .into_iter()
     .filter_map(|(enabled, condition)| enabled.then_some(condition))
     .collect();
-    conditions.reload_layers(Layers {
-        base,
-        immunity: ConditionSet::EMPTY,
-        ..conditions.layers()
-    });
+    conditions.reload_layers(
+        Layers {
+            base,
+            immunity: ConditionSet::EMPTY,
+            ..conditions.layers()
+        },
+        ex,
+    );
     for buff in buffs {
         let condition = match buff {
             StatBuff::AttackUp => AttackUp,
@@ -126,26 +137,28 @@ pub(super) fn prepare_reload(
         let (strength, boost) = if condition == MagicAttackUp {
             (i16::from(MAGIC_ATTACK_UP_PERCENT), false)
         } else {
-            (BUFF_STRENGTH, strength_boost)
+            (BUFF_STRENGTH, ex.has(Ex::Boost))
         };
-        conditions.apply_stat_condition(condition, strength, BUFF_TICKS, boost);
+        conditions.apply_stat_condition(condition, strength, BUFF_TICKS, boost, ex);
     }
     gear.refresh(conditions)
 }
 
-pub(super) fn apply_profile(profile: &ProfileBody, conditions: &mut Conditions) -> Result<()> {
+pub(super) fn apply_profile(
+    profile: &ProfileBody,
+    actor: &mut resonance_battle::Actor,
+) -> Result<()> {
     // Petrification is an actor ailment, not a static profile trait.
-    ensure!(
-        !profile
-            .initial_conditions
-            .union(profile.intrinsic_conditions)
-            .contains(Petrified),
-        "battle profile petrification is not prepared"
-    );
-    conditions.initialize_profile(
+    (!profile
+        .initial_conditions
+        .union(profile.intrinsic_conditions)
+        .contains(Petrified))
+    .require("battle profile petrification is not prepared")?;
+    actor.conditions.initialize_profile(
         profile.initial_conditions,
         profile.intrinsic_conditions,
         profile.immunities,
+        actor.equipment.ex,
     );
     Ok(())
 }
@@ -167,7 +180,7 @@ pub(super) fn export_ailments(base: ConditionSet) -> Ailments {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_battle::conditions::{PHYSICAL_AILMENTS, POISON, Traits};
+    use resonance_battle::conditions::{PHYSICAL_AILMENTS, POISON};
 
     fn persisted(poison: Poison) -> Ailments {
         Ailments {
@@ -178,19 +191,18 @@ mod tests {
         }
     }
 
-    fn reload(ailments: Ailments, properties: EquipmentProperties) -> Result<Conditions> {
+    fn reload(ailments: Ailments, properties: EquipmentProperties) -> Conditions {
         prepare_reload(
             Conditions::default(),
             ailments,
             &BTreeSet::new(),
             &GearEffects::from_properties(&properties),
-            false,
+            ExSet::default(),
         )
     }
 
     #[test]
-    fn queued_buffs_apply_named_signed_effects_without_becoming_persistent_ailments() -> Result<()>
-    {
+    fn queued_buffs_apply_named_signed_effects_without_becoming_persistent_ailments() {
         let requests = [
             (StatBuff::AttackUp, AttackUp, 10),
             (StatBuff::DefenseUp, DefenseUp, 10),
@@ -207,12 +219,12 @@ mod tests {
                 Ailments::default(),
                 queued,
                 &GearEffects::default(),
-                false,
+                ExSet::default(),
             )
         };
         for (request, condition, magnitude) in requests {
             let queued = [request].into();
-            let live = apply(&queued)?;
+            let live = apply(&queued);
             observe!(format_args!("{request:?}");
                 live.base() => condition.into(); live.remaining(condition) => Some(900);
                 live.magnitude(condition) => magnitude; queued => [request].into();
@@ -224,13 +236,12 @@ mod tests {
             .map(|(request, _, _)| request)
             .chain([StatBuff::MagicDefenseUp])
             .collect();
-        let live = apply(&queued)?;
+        let live = apply(&queued);
         assert_eq!(
             live.base(),
             ConditionSet::of(&[MagicAttackUp, MagicAttackDown, AccuracyUp, AccuracyDown])
         );
         assert!(queued.contains(&StatBuff::MagicDefenseUp));
-        Ok(())
     }
 
     resonance_content::scenarios! {
@@ -243,7 +254,7 @@ mod tests {
             {
                 let live = reload(ailments, EquipmentProperties {
                     ailments: Heavy.into(), tp_discount: TpDiscount::Half, ..Default::default()
-                })?;
+                });
                 let ticking = live.periodic_effects().iter().map(|e| e.condition);
                 let transient = ConditionSet::of(&[Weak, AttackUp, RegenerateHp, TpHalf]);
             } => [
@@ -254,7 +265,7 @@ mod tests {
             ];
         }
         recipient_traits_apply_to_entry_buffs_and_ailments_without_gear_curing_them(
-            @owned traits = Traits { magical_ailment_guard: true, extended_duration: true, ..Default::default() }
+            @owned ex = ExSet::from([Ex::MagicalAilmentGuard, Ex::ExtendedConditions, Ex::Boost])
         ) {
             {
                 let ailments = Ailments { paralysis: true, ..Default::default() };
@@ -262,16 +273,15 @@ mod tests {
                 let gear = GearEffects::from_properties(&EquipmentProperties {
                     immunities: Paralysis.into(), ..Default::default()
                 });
-                let current = Conditions::default().with_traits(traits);
-                let live = prepare_reload(current, ailments, &buffs, &gear, true)?;
+                let mut live = prepare_reload(Conditions::default(), ailments, &buffs, &gear, ex);
             } => [
                 live.base() => ConditionSet::of(&[Paralysis, AttackUp]), live.immunity() => Paralysis.into(),
                 live.remaining(Paralysis) => Some(750), live.remaining(AttackUp) => Some(1125),
-                live.magnitude(AttackUp) => 12, live.traits() => traits,
+                live.magnitude(AttackUp) => 12, !live.apply_stat_condition(DefenseDown, 10, 1, false, ex),
             ];
             {
                 let existing = live.active_effects().to_vec();
-                let refreshed = GearEffects::default().refresh(live.with_traits(Default::default()))?;
+                let refreshed = GearEffects::default().refresh(live);
             } => [refreshed.active_effects() => existing];
         }
         equipment_immunity_preserves_persistent_ailments_and_masks_only_forced_effects(
@@ -282,7 +292,7 @@ mod tests {
                     POISON, Stun.into(), Paralysis.into(), Weak.into(),
                     Petrified.into(), Curse.into(), Heavy.into(), PHYSICAL_AILMENTS,
                 ] {
-                    let live = reload(ailments, EquipmentProperties { immunities, ..Default::default() })?;
+                    let live = reload(ailments, EquipmentProperties { immunities, ..Default::default() });
                     assert_eq!(export_ailments(live.base()), ailments);
                     assert_eq!(live.immunity(), immunities);
                 }
@@ -293,13 +303,13 @@ mod tests {
                     intrinsic: ConditionSet::of(&[AilmentResistance, CastingSpeed]),
                     tp_discount: TpDiscount::Half,
                     ..Default::default()
-                })?;
+                });
             } => [
                 live.layers().equipment_overlay => ConditionSet::of(&[DefenseHalved, Heavy]),
                 live.layers().intrinsic => ConditionSet::of(&[AilmentResistance, CastingSpeed, TpHalf]),
                 live.immunity() => PHYSICAL_AILMENTS.union(ShortStun.into()),
             ];
-            { let removed = GearEffects::default().refresh(live.clone())?; } => [
+            { let removed = GearEffects::default().refresh(live.clone()); } => [
                 removed.layers() => Layers { base: live.base(), ..Default::default() },
                 removed.active_effects() => live.active_effects(),
                 removed.periodic_effects() => live.periodic_effects(),
@@ -309,13 +319,13 @@ mod tests {
             current = Conditions::default()
         ) {
             {
-                current.initialize_profile(ConditionSet::EMPTY, CastingSpeed.into(), Paralysis.into());
-                assert!(current.apply_stat_condition(DefenseDown, 10, 17, false));
+                current.initialize_profile(ConditionSet::EMPTY, CastingSpeed.into(), Paralysis.into(), ExSet::default());
+                assert!(current.apply_stat_condition(DefenseDown, 10, 17, false, ExSet::default()));
                 let forced = ConditionSet::of(&[Curse, PhysicalAffliction, DefenseHalved]);
                 let gear = GearEffects::from_properties(&EquipmentProperties {
                     ailments: POISON.union(forced), ..Default::default()
                 });
-                let warm = gear.refresh(current.clone())?;
+                let warm = gear.refresh(current.clone());
                 let expected = [DefenseHalved, Curse, PoisonMild, PoisonSevere, PhysicalAffliction];
             } => [
                 warm.base() => DefenseDown.into(), warm.active_effects() => current.active_effects(),
@@ -324,7 +334,7 @@ mod tests {
             ];
             {
                 let buffs = [StatBuff::MagicAttackUp].into();
-                let cold = prepare_reload(warm, Ailments::default(), &buffs, &GearEffects::default(), true)?;
+                let cold = prepare_reload(warm, Ailments::default(), &buffs, &GearEffects::default(), [Ex::Boost].into());
             } => [
                 cold.base() => MagicAttackUp.into(), cold.magnitude(DefenseDown) => 0,
                 cold.magnitude(MagicAttackUp) => 20, cold.effective().contains(CastingSpeed),
@@ -341,21 +351,21 @@ mod tests {
                     hp_regeneration: 3, tp_regeneration: 3, ..Default::default()
                 });
                 let ailments = Ailments { paralysis: true, ..Default::default() };
-                let current = reload(ailments, EquipmentProperties::default())?;
-                let live = gear.refresh(current.clone())?;
+                let current = reload(ailments, EquipmentProperties::default());
+                let live = gear.refresh(current.clone());
                 let expected = [RegenerateHp, RegenerateTp, KillHpRecovery, KillTpRecovery];
             } => [
                 live.gear_regeneration() => GearRegeneration { hp_percent: 5, tp_percent: 4 },
                 live.layers().intrinsic => ConditionSet::of(&expected),
                 live.active_effects() => current.active_effects(), live.periodic_effects().len() => 2,
                 live.periodic_effects().iter().all(|e| e.period > 0 && e.remaining == e.period),
-                gear.refresh(live.clone())? => live,
+                gear.refresh(live.clone()) => live,
             ];
             {
                 let remaining = GearEffects::from_properties(&EquipmentProperties {
                     intrinsic: KillTpRecovery.into(), ..Default::default()
                 });
-                let removed = remaining.refresh(live.clone())?;
+                let removed = remaining.refresh(live.clone());
             } => [
                 removed.gear_regeneration() => GearRegeneration::default(),
                 removed.layers().intrinsic => KillTpRecovery.into(),

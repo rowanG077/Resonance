@@ -44,8 +44,8 @@ impl AttackShot {
         let offset = std::array::from_fn(|i| lerp(a.focus_offset[i], b.focus_offset[i]));
         let actor = &battle.actors[action.actor];
         let draw_offset = battle
-            .models()
-            .and_then(|models| models.draw_root_offset(action.actor, actor.position))
+            .models
+            .draw_root_offset(action.actor, actor.position)
             .unwrap_or_default();
         let turn = self.side * lerp(a.yaw, b.yaw);
         let yaw = if let Some([min, max]) = camera.definition.yaw_limits {
@@ -82,26 +82,33 @@ impl Battle {
         {
             return None;
         }
-        self.sequences().find_map(|(id, action)| {
+        let scene_active = self.martial_scene_owners().next().is_some();
+        self.sequences().find_map(|action| {
             let shot = action.camera_shot.as_ref()?;
             // Bounds reserve the view immediately, and through their final displayed tick.
             if action.unison
                 || !action.running()
-                || !camera.scene_framing().allows(*id)
-                || !camera.displayed_scene.allows(*id)
+                || !camera.scene_framing().allows(action.id)
+                || !camera.displayed_scene.allows(action.id)
             {
                 return None;
             }
-            let owns_view = if self.action_scenes.is_empty() {
-                camera.displayed_distance.is_none_or(|owner| owner == *id)
+            let owns_view = if scene_active {
+                self.runtime[action.actor].martial_scene == Some(action.id)
             } else {
-                self.action_scenes.iter().any(|scene| scene.action == *id)
+                camera
+                    .displayed_distance
+                    .is_none_or(|owner| owner == action.id)
             };
             if !owns_view {
                 return None;
             }
             let pose = shot.sample(self, action, camera)?;
-            Some((pose, shot.track.vertical_fov_degrees, (*id, shot.start)))
+            Some((
+                pose,
+                shot.track.vertical_fov_degrees,
+                (action.id, shot.start),
+            ))
         })
     }
 }

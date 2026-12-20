@@ -1,5 +1,5 @@
 use super::*;
-use resonance_content::{field_audio::document, observe, scenarios};
+use resonance_content::{Required, field_audio::document, observe, scenarios};
 use serde_json::json;
 
 scenarios! {
@@ -12,7 +12,7 @@ scenarios! {
             };
             root.set_choices(&choices)?;
             let library = root.library()?;
-            let mut pinned = library.snapshot();
+            let mut pinned = library.prepare(Diagnostics::new(true), &|| false);
             let mut cache = Cache::default();
             let before = cache.capture_fixture(&mut pinned)?;
         } => [before.counts() => (0, 0, 2), before.voice_rates()? => takes];
@@ -46,10 +46,8 @@ scenarios! {
             }))?;
             fs::remove_file(root.path().join(FIRST_LINE))?;
             let diagnostics = Diagnostics::default();
-            let capture = |mut snapshot| Cache::default().capture_test_field(
-                &mut snapshot, diagnostics.clone(), || false,
-            );
-            let base = capture(root.library()?.snapshot())?;
+            let capture = |mut snapshot| Cache::default().capture_fixture(&mut snapshot);
+            let base = capture(root.library()?.prepare(diagnostics.clone(), &|| false))?;
             let pause = base.native_voice(65543)?;
         } => [
             pause.bytes.is_empty(), (pause.sample_count(), pause.rate) => (64000, 32028),
@@ -60,27 +58,22 @@ scenarios! {
         {
             let dub = Overlay::empty()?;
             dub.mono(&format!("media/{FIRST_LINE}"), &[12000; 8], 32000)?;
-            let assets = capture(root.modded("dub", &dub)?.snapshot())?;
+            let assets = capture(root.modded("dub", &dub)?.prepare(diagnostics.clone(), &|| false))?;
             assets.assert_voice(65543, 32028, &[12000; 8]);
             assets.assert_voice(131079, RATE, &[6000]);
         } => [diagnostics.entries().is_empty()];
     }
 
-    missing_selected_media_is_fatal_and_capture_cancellation_is_not_swallowed(
-        root = fixture()?;
-        cancel in [false, true]
-    ) {
+    missing_selected_media_is_fatal_and_capture_cancellation_is_not_swallowed(root = fixture()?) {
         {
             let library = root.library()?;
             fs::remove_file(root.path().join(FIRST_LINE))?;
             let diagnostics = Diagnostics::default();
-            let checks = std::cell::Cell::new(0);
-            let result = Cache::default().capture_test_field(&mut library.snapshot(), diagnostics.clone(), || {
-                checks.set(checks.get() + 1);
-                cancel && checks.get() >= 3
+            let result = crate::test_support::check_cancellation(|stop| {
+                Cache::default().capture_fixture(&mut library.prepare(diagnostics.clone(), stop))
             });
-            rejected(result, if cancel { "cancelled" } else { "archive-a/line.flac" });
-        } => [!cancel || diagnostics.entries().is_empty()];
+            rejected(result, "archive-a/line.flac");
+        } => [diagnostics.entries().is_empty()];
     }
 }
 
@@ -114,15 +107,15 @@ fn named_skit_audio_joins_the_field_bank_and_uses_current_pcm() -> Result<()> {
     let media = library.catalogue::<skits::Definition>()?.get(&skit_key)?;
     let mut cache = Cache::default();
     let mut check = |samples: &[i16], rate, expected_rate| -> Result<Arc<Assets>> {
-        let mut snapshot = library.snapshot();
+        let mut snapshot = library.prepare(Diagnostics::new(true), &|| false);
         let mut assets = cache.capture_fixture(&mut snapshot)?;
-        let (skits, program) = skits::capture_scenario(&mut snapshot, &skit_key, &|| false)?;
-        cache.capture_skits(&mut assets, &skits, vec![], &mut snapshot, &|| false)?;
+        let (skits, program) = skits::capture_scenario(&mut snapshot, &skit_key)?;
+        cache.capture_skits(&mut assets, &skits, vec![], &mut snapshot)?;
         assets.assert_voice(42, rate, samples);
         observe!(media.playback_rate(assets.native_voice(42)?.rate)? => expected_rate);
 
         let resources = Arc::new(resonance_events::ResourceLibrary {
-            library: Some(library.clone()),
+            content: library.clone().into(),
             skits: Some(Arc::new(skits)),
             ..Default::default()
         });
@@ -149,7 +142,7 @@ fn named_skit_audio_joins_the_field_bank_and_uses_current_pcm() -> Result<()> {
                 control.send(command)?;
             }
             events.step()?;
-            ensure!(tick < 31, "skit did not emit its selected recorded voice");
+            (tick < 31).require("skit did not emit its selected recorded voice")?;
         }
         assert!(
             frames.voice.is_none(),
@@ -191,12 +184,13 @@ fn named_skit_audio_joins_the_field_bank_and_uses_current_pcm() -> Result<()> {
         edited.native_voice(65543)?.bytes
     );
     let diagnostics = Diagnostics::default();
-    let mut snapshot = library.snapshot();
-    let (skits, _) = skits::capture_scenario(&mut snapshot, &skit_key, &|| false)?;
+    let mut snapshot = library.prepare(Diagnostics::new(true), &|| false);
+    let (skits, _) = skits::capture_scenario(&mut snapshot, &skit_key)?;
+    let mut snapshot = snapshot.scoped(diagnostics.clone(), &|| true)?;
     let mut assets = Arc::new(Assets::silent(diagnostics.clone()));
     assert!(
         cache
-            .capture_skits(&mut assets, &skits, Vec::new(), &mut snapshot, &|| true)
+            .capture_skits(&mut assets, &skits, Vec::new(), &mut snapshot)
             .is_err()
     );
     assert!(diagnostics.entries().is_empty());
@@ -208,14 +202,14 @@ fn named_audio_edits_rates_lengths_and_scoped_mapping_mods_reach_playback() -> R
     let root = fixture()?;
     let library = root.library()?;
     let mut cache = Cache::default();
-    let before = cache.capture_fixture(&mut library.snapshot())?;
-    let same = cache.capture_fixture(&mut library.snapshot())?;
+    let before = cache.capture_fixture(&mut library.prepare(Diagnostics::new(true), &|| false))?;
+    let same = cache.capture_fixture(&mut library.prepare(Diagnostics::new(true), &|| false))?;
     assert_eq!(before.instrument()?.pcm, same.instrument()?.pcm);
     before.assert_voice(65543, 32028, &[12000]);
     before.assert_voice(131079, RATE, &[6000]);
     root.mono(INSTRUMENT, &[8192, 4096], 22050)?;
     root.mono(FIRST_LINE, &[5000, 4000, 3000], 22050)?;
-    let edited = cache.capture_fixture(&mut library.snapshot())?;
+    let edited = cache.capture_fixture(&mut library.prepare(Diagnostics::new(true), &|| false))?;
     edited.assert_voice(65543, 32028, &[5000, 4000, 3000]);
     observe!("replaced instrument and speech";
         edited.instrument()?.pcm => [8192,4096];
@@ -232,16 +226,17 @@ fn named_audio_edits_rates_lengths_and_scoped_mapping_mods_reach_playback() -> R
     )?;
     overlay.mono("audio/music/replacement.flac", &[4000; 64], 48000)?;
     let modded = root.modded("remix", &overlay)?;
-    let mut snapshot = modded.snapshot();
+    let mut snapshot = modded.prepare(Diagnostics::new(true), &|| false);
     let changed = cache.capture_fixture(&mut snapshot)?;
     let first = |assets: &Assets| assets.song().start()?.next_frame();
     let centered = |sample| Some([sample * std::f32::consts::FRAC_1_SQRT_2; 2]);
-    let original = cache.capture_fixture(&mut library.snapshot())?;
+    let original =
+        cache.capture_fixture(&mut library.prepare(Diagnostics::new(true), &|| false))?;
     observe!("song override";
         first(&changed)? => centered(4000.);
         snapshot.overrides().iter().any(|entry| entry.path==song("test-song").entry_path());
         first(&original)? => centered(16384.);
-        cache.capture_test_field(&mut library.snapshot(), Diagnostics::default(), || true).is_err();
+        cache.capture_fixture(&mut library.prepare(Diagnostics::default(), &|| true)).is_err();
     );
 
     // Exercise the public recorder's named field lookup and the actual mixer.
@@ -262,7 +257,10 @@ fn named_audio_edits_rates_lengths_and_scoped_mapping_mods_reach_playback() -> R
             .any(|value| value.is_ok_and(|value| value != 0))
     );
     fs::remove_file(root.path().join(INSTRUMENT))?;
-    rejected(cache.capture_fixture(&mut library.snapshot()), INSTRUMENT);
+    rejected(
+        cache.capture_fixture(&mut library.prepare(Diagnostics::new(true), &|| false)),
+        INSTRUMENT,
+    );
     Ok(())
 }
 
@@ -277,7 +275,7 @@ fn ordinary_flac_effect_mods_reach_field_cues_and_keep_prepared_snapshots() -> R
     overlay.mono("audio/effects/door-close.flac", &[10000; 64], RATE)?;
     let library = root.modded("door-recording", &overlay)?;
     let mut cache = Cache::default();
-    let mut snapshot = library.snapshot();
+    let mut snapshot = library.prepare(Diagnostics::new(true), &|| false);
     let before = cache.capture_fixture(&mut snapshot)?;
     assert!(before.native_sound(3)?.program().is_none());
     let render = |assets: &Arc<Assets>| -> Result<[f32; 2]> {
@@ -289,7 +287,7 @@ fn ordinary_flac_effect_mods_reach_field_cues_and_keep_prepared_snapshots() -> R
     overlay.mono("audio/effects/door-close.flac", &[-8000; 96], 48000)?;
     let pinned = cache.capture_fixture(&mut snapshot)?;
     assert_eq!(render(&before)?, render(&pinned)?);
-    let edited = cache.capture_fixture(&mut library.snapshot())?;
+    let edited = cache.capture_fixture(&mut library.prepare(Diagnostics::new(true), &|| false))?;
     observe!("FLAC effect replacement";
         !Arc::ptr_eq(before.native_sound(3)?, edited.native_sound(3)?);
         render(&edited)?[0] < 0.;
@@ -297,6 +295,9 @@ fn ordinary_flac_effect_mods_reach_field_cues_and_keep_prepared_snapshots() -> R
     );
     let path = "audio/effects/door-close.flac";
     fs::remove_file(overlay.path().join(path))?;
-    rejected(cache.capture_fixture(&mut library.snapshot()), path);
+    rejected(
+        cache.capture_fixture(&mut library.prepare(Diagnostics::new(true), &|| false)),
+        path,
+    );
     Ok(())
 }

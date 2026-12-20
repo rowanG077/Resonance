@@ -7,8 +7,7 @@ use resonance_content::{
 };
 
 pub(crate) fn apply(
-    source: &Source,
-    library: &Path,
+    job: Import<'_>,
     id: u32,
     package: &Package<'_>,
     scene: &mut Scene,
@@ -19,7 +18,8 @@ pub(crate) fn apply(
         scene.texture_animations[5].texture = RenderValue::Fixed(0);
     }
     if (519..=521).contains(&id) {
-        let model = |slot| model::Model::read(source, package.name(slot, "missing Ymir scenery")?);
+        let model =
+            |slot| model::Model::read(job.source, package.name(slot, "missing Ymir scenery")?);
         let (main, layers) = scene
             .parts
             .split_first_mut()
@@ -45,7 +45,8 @@ pub(crate) fn apply(
         };
         ymir_reflection(id, water.height, main, model(0)?, layer, &mut reflection)?;
         resonance_content::library::validate_path(&layer.mesh)?;
-        library.save_bytes(&layer.mesh, &reflection.glb(&reflection.materials.tints())?)?;
+        job.output
+            .save_bytes(&layer.mesh, &reflection.glb(&reflection.materials.tints())?)?;
         scene.water = Some(water);
     }
     super::filters::scene(id, scene);

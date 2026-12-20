@@ -157,8 +157,10 @@ clip. Changing the editing rig's rest pose alone leaves the model unchanged.
   The game controls playback speed, pauses, loops and events.
 - Importers sample curved motion into linear and stepped keys. Check
   custom cubic curves after reimporting because Blender can replace
-  tangents with automatic handles. If editing a GLB directly, check for
-  shared samplers and output accessors before changing a single joint.
+  tangents with automatic handles. Joints in a clip can share a sampler,
+  and clips in a file can share time and value accessors. Export a single
+  clip to edit it in isolation. When editing a GLB directly, check which
+  joints use an array before changing it.
 - Some transforms use two helper nodes whose combined motion preserves
   shear, reflections or zero scales. Keep both. Their transforms use
   [standard glTF animation](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#animations).

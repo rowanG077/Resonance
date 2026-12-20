@@ -1,6 +1,6 @@
 //! Wrap a typed checkpoint in the current save format; never opens a device.
-use anyhow::{Context as ContextExt, Result, bail, ensure};
-use resonance_content::{library::Library, session::SessionData};
+use anyhow::{Context as ContextExt, Result, bail};
+use resonance_content::{Required, library::Library, session::SessionData};
 use resonance_game::field::FieldCheckpoint;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -41,21 +41,19 @@ fn register_party_stats(
         members: Vec<ObservedStats>,
     }
     let observed: Observation = serde_json::from_slice(&fs::read(observation)?)?;
-    ensure!(
-        observed.state_sha256
-            == Sha256::digest(fs::read(source_state)?)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>(),
-        "party observations belong to a different source state"
-    );
+    (observed.state_sha256
+        == Sha256::digest(fs::read(source_state)?)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>())
+    .require("party observations belong to a different source state")?;
     let library = Library::open(root, &[])?;
-    let mut snapshot = library.snapshot();
     let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
-    resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
-    let files = resonance_content::prepared::Files::from_snapshot(snapshot, || false, diagnostics)?;
+    let mut snapshot = library.prepare(diagnostics, &|| false);
+    resonance_content::preparation::gameplay(&mut snapshot)?;
+    let files = resonance_content::prepared::Files::from_snapshot(snapshot)?;
     let data = SessionData::load(&files)?;
-    let text = data.game_text(files.diagnostics())?;
+    library.validate_message_names(files.diagnostics())?;
     let observed_formation = observed
         .party_menu
         .formation
@@ -63,12 +61,10 @@ fn register_party_stats(
         .map(|id| library.native_key::<resonance_content::characters::Entry>(u32::from(*id)))
         .collect::<Result<Vec<_>>>()?;
     let party = &mut checkpoint.progress.party;
-    ensure!(
-        observed_formation == party.formation
-            && observed.party_menu.members.len() == data.characters.len()
-            && party.members.len() == data.characters.len(),
-        "source party identity differs"
-    );
+    (observed_formation == party.formation
+        && observed.party_menu.members.len() == data.characters.len()
+        && party.members.len() == data.characters.len())
+    .require("source party identity differs")?;
     for (index, observed) in observed.party_menu.members.into_iter().enumerate() {
         let owner = library
             .native_key::<resonance_content::characters::Entry>(u32::try_from(observed.id)?)?;
@@ -94,20 +90,21 @@ fn register_party_stats(
             .bindings::<resonance_content::titles::Entry>(&library)?
             .context("missing observed title bindings")?
             .target(u32::from(observed.title))?;
-        ensure!(
-            observed.id == index + 1
-                && Some(&observed.name)
-                    == member.name.as_ref().or_else(|| text.characters.get(&owner))
-                && observed.level == member.level
-                && observed.experience == member.experience
-                && equipment.as_slice() == member.equipment.as_slice()
-                && title == &member.title
-                && observed.title == 1
-                && observed.ex_skills == [0; 4]
-                && member.ex_skills.iter().all(Option::is_none),
-            "source member {} identity, level or loadout differs",
-            observed.id
-        );
+        (observed.id == index + 1
+            && Some(&observed.name) == member.name.as_ref().or(Some(&library.entry(&owner)?.name))
+            && observed.level == member.level
+            && observed.experience == member.experience
+            && equipment.as_slice() == member.equipment.as_slice()
+            && title == &member.title
+            && observed.title == 1
+            && observed.ex_skills == [0; 4]
+            && member.training.ex_skills.iter().all(Option::is_none))
+        .require_with(|| {
+            format!(
+                "source member {} identity, level or loadout differs",
+                observed.id
+            )
+        })?;
         let levels = u32::from(
             observed
                 .level
@@ -122,21 +119,25 @@ fn register_party_stats(
             let minimum = u32::from(definition.base_stats[stat])
                 + levels * (u32::from(growth.base) + u32::from(growth.title_bonus));
             let maximum = minimum + levels * u32::from(growth.random);
-            ensure!(
-                (minimum.min(cap)..=maximum.min(cap))
-                    .contains(&u32::from(observed.base_stats[stat])),
-                "source member {} stat {stat} is outside initial-title growth bounds",
-                observed.id
-            );
+            (minimum.min(cap)..=maximum.min(cap))
+                .contains(&u32::from(observed.base_stats[stat]))
+                .require_with(|| {
+                    format!(
+                        "source member {} stat {stat} is outside initial-title growth bounds",
+                        observed.id
+                    )
+                })?;
         }
-        ensure!(
-            [observed.max_hp, observed.max_tp] == observed.base_stats[..2]
-                && observed.hp <= observed.max_hp
-                && observed.tp <= observed.max_tp
-                && observed.luck < 100,
-            "source member {} has invalid unmodified vitals or luck",
-            observed.id
-        );
+        ([observed.max_hp, observed.max_tp] == observed.base_stats[..2]
+            && observed.hp <= observed.max_hp
+            && observed.tp <= observed.max_tp
+            && observed.luck < 100)
+            .require_with(|| {
+                format!(
+                    "source member {} has invalid unmodified vitals or luck",
+                    observed.id
+                )
+            })?;
         member.base_stats = observed.base_stats;
         member.hp = observed.hp;
         member.tp = observed.tp;

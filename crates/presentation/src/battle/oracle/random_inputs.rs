@@ -1,4 +1,5 @@
-use super::{Observation, Trace, Witness};
+use super::Event;
+use super::{Observation, Witness};
 use anyhow::{Context as ContextExt, Result, ensure};
 use resonance_battle::{
     ActorId, HammerRing, ProjectileScatter,
@@ -7,7 +8,7 @@ use resonance_battle::{
         RecordedInputs, Scatter, Seal, Stun, TargetChoice, Velocity,
     },
 };
-use resonance_content::requirements;
+use resonance_content::Required;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -60,7 +61,7 @@ pub(super) fn verified_state(mut state: u32, draws: &[u16]) -> Option<u32> {
     Some(state)
 }
 
-impl Trace {
+impl super::Trace {
     pub(super) fn draw_interval(
         &self,
         clock: u32,
@@ -74,12 +75,10 @@ impl Trace {
         let index = self.presentation_frame(clock)?;
         ensure!(index > 0, "RNG interval lacks a preceding frame");
         let (start, end) = (&self.frames[index - 1], &self.frames[index]);
-        requirements! {
-            "RNG endpoints not witnessed at clock {clock}" =>
-                start["source_random_state"] == before, end["source_random_state"] == after;
-            "incomplete RNG interval at clock {clock}" =>
-                verified_state(before, values) == Some(after);
-        }
+        (start["source_random_state"] == before && end["source_random_state"] == after)
+            .require_with(|| format!("RNG endpoints not witnessed at clock {clock}"))?;
+        (verified_state(before, values) == Some(after))
+            .require_with(|| format!("incomplete RNG interval at clock {clock}"))?;
         Ok((start, end))
     }
 }
@@ -88,27 +87,17 @@ fn hammer_ring(row: &Value) -> Result<(HammerRing, u8)> {
     let distribution: HammerRing = row.read("distribution")?;
     let index: u8 = row.read("ring_index")?;
     ensure!(index < distribution.count);
-    ensure!(distribution.jitter_range > 0);
     Ok((distribution, index))
 }
 
-fn signed_draws(row: &Value, ranges: [u16; 3]) -> Result<[u16; 3]> {
+fn signed_draws(row: &Value, ranges: [std::num::NonZeroU16; 3]) -> Result<[u16; 3]> {
     let values: [u16; 3] = row.read("values")?;
-    let remainders =
-        std::array::from_fn::<_, 3, _>(|i| i32::from(values[i] as i16) % i32::from(ranges[i]));
-    requirements!("launch signed remainders differ" =>
-        serde_json::to_value(remainders)? == row["signed_remainders"]
-    );
+    let remainders = std::array::from_fn::<_, 3, _>(|i| {
+        i32::from(values[i] as i16) % i32::from(ranges[i].get())
+    });
+    (serde_json::to_value(remainders)? == row["signed_remainders"])
+        .require("launch signed remainders differ")?;
     Ok(values)
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "ProjectileScatter", deny_unknown_fields)]
-struct Distribution {
-    position_range: u16,
-    position_step: f32,
-    lateral_range: u16,
-    lateral_step: f32,
 }
 
 fn input_key(row: &Value) -> Result<Key> {
@@ -130,7 +119,7 @@ fn input_key(row: &Value) -> Result<Key> {
 
 pub(super) type Inputs = RecordedInputs;
 
-pub(super) fn admit(source: &Trace) -> Result<Option<Inputs>> {
+pub(super) fn admit(source: &super::Trace) -> Result<Option<Inputs>> {
     let Some(fixture) = source.setup.get("random_inputs") else {
         return Ok(None);
     };
@@ -147,11 +136,10 @@ pub(super) fn admit(source: &Trace) -> Result<Option<Inputs>> {
     qualify(source, &proof).map(Some)
 }
 
-pub(super) fn qualify(source: &Trace, proof: &Value) -> Result<Inputs> {
+pub(super) fn qualify(source: &super::Trace, proof: &Value) -> Result<Inputs> {
     let types = &proof["input_types"];
-    requirements!("random input return type is not witnessed" =>
-        types["stun_return"] == "unsigned_u16_modulo_100"
-    );
+    (types["stun_return"] == "unsigned_u16_modulo_100")
+        .require("random input return type is not witnessed")?;
     // An absent role means there was no recorded stream. An empty recorded
     // stream still needs the return type used by the source routine.
     macro_rules! stream {
@@ -159,7 +147,8 @@ pub(super) fn qualify(source: &Trace, proof: &Value) -> Result<Inputs> {
             if proof.get($name).is_none() {
                 None
             } else {
-                $(requirements!("unwitnessed random input distribution {}", $role => types[$role] == $expected);)+
+                $((types[$role] == $expected)
+                    .require(concat!("unwitnessed random input distribution ", $role))?;)+
                 Some(proof.rows($name)?)
             }
         }};
@@ -180,8 +169,8 @@ pub(super) fn qualify(source: &Trace, proof: &Value) -> Result<Inputs> {
         ensure!(witnessed(row, kind, clock), "no unique source {label}");
         input_key(row)
     };
-    let launch = |row| key(row, "projectile_started", "clock", "projectile launch");
-    let hit = |row| key(row, "hit", "clock", "contact");
+    let launch = |row| key(row, Event::ProjectileStarted, "clock", "projectile launch");
+    let hit = |row| key(row, Event::Hit, "clock", "contact");
     let mut inputs = Inputs::default();
     if let Some(rows) = stream!("target_choices", "target_return" => "unsigned_u16_modulo_roster") {
         let choices = inputs.targets.insert(Vec::new());
@@ -209,19 +198,20 @@ pub(super) fn qualify(source: &Trace, proof: &Value) -> Result<Inputs> {
                 previous_release = Some(release);
             }
             let values: Vec<u16> = row.read("values")?;
-            requirements!("target choice roster or draw sequence differs" =>
-                !roster.is_empty(),
-                row.read::<Vec<usize>>("roster")? == roster,
-                row.read::<Vec<usize>>("candidates")? == remaining,
-                !values.is_empty()
-            );
+            (!roster.is_empty()
+                && row.read::<Vec<usize>>("roster")? == roster
+                && row.read::<Vec<usize>>("candidates")? == remaining
+                && !values.is_empty())
+            .require("target choice roster or draw sequence differs")?;
             let (&last, rejected) = values.split_last().unwrap();
             let pick = |value: u16| roster[usize::from(value) % roster.len()];
             let winner = remaining.iter().position(|&id| id == key.target.index());
-            requirements!("target choice accepted or rejected draw differs" =>
-                rejected.iter().all(|&value|!remaining.contains(&pick(value))),
-                pick(last) == key.target.index(), winner.is_some()
-            );
+            (rejected
+                .iter()
+                .all(|&value| !remaining.contains(&pick(value)))
+                && pick(last) == key.target.index()
+                && winner.is_some())
+            .require("target choice accepted or rejected draw differs")?;
             choices.push(TargetChoice {
                 key,
                 candidates: remaining
@@ -249,17 +239,14 @@ pub(super) fn qualify(source: &Trace, proof: &Value) -> Result<Inputs> {
             let action: u64 = row.read("action")?;
             let interval: Interval = row.read("source_interval")?;
             let (before, after) = source.draw_interval(clock, &interval)?;
-            requirements!("positioning input lacks an observed recovery interval" =>
-                row["strategy"] == 1,
-                source.events.iter().any(|event| observes!(
-                        event,
-                        kind = "recovery_started",
-                        owner,
-                        action
-                    ) && event["presentation_clock"]
-                        .as_u64()
-                        .is_some_and(|at| at < u64::from(clock)))
-            );
+            (row["strategy"] == 1
+                && source.events.iter().any(|event| {
+                    observes!(event, kind = Event::RecoveryStarted, owner, action)
+                        && event["presentation_clock"]
+                            .as_u64()
+                            .is_some_and(|at| at < u64::from(clock))
+                }))
+            .require("positioning input lacks an observed recovery interval")?;
             let pose = |frame: &Value| {
                 frame["models"]
                     .as_array()
@@ -267,17 +254,16 @@ pub(super) fn qualify(source: &Trace, proof: &Value) -> Result<Inputs> {
             };
             let previous = pose(before).context("missing prior return pose")?;
             let current = pose(after).context("missing return pose")?;
-            requirements!("positioning input lacks an observed return pose entry" =>
-                previous["clip"] != current["clip"],
-                observes!(current, clip = row["motion"], frame = 0.)
-            );
+            (previous["clip"] != current["clip"]
+                && observes!(current, clip = row["motion"], frame = 0.))
+            .require("positioning input lacks an observed return pose entry")?;
             let count: usize = row.read("draw_count")?;
             let values: Vec<u16> = row.read("values")?;
-            requirements!("positioning inputs differ from their attributed source prefix" =>
-                count > 0, count.is_multiple_of(2),
-                values.len() == count,
-                interval.values.get(..count) == Some(values.as_slice())
-            );
+            (count > 0
+                && count.is_multiple_of(2)
+                && values.len() == count
+                && interval.values.get(..count) == Some(values.as_slice()))
+            .require("positioning inputs differ from their attributed source prefix")?;
             recorded.push(Positioning {
                 clock,
                 owner: ActorId::from_index(owner)?,
@@ -288,20 +274,17 @@ pub(super) fn qualify(source: &Trace, proof: &Value) -> Result<Inputs> {
         }
     }
     for row in launches {
-        let distribution = Distribution::deserialize(types.required("scatter")?)?;
-        requirements! {
-            "invalid random input distribution" =>
-                distribution.position_range != 0, distribution.lateral_range != 0,
-                distribution.position_step.is_finite(), distribution.lateral_step.is_finite(),
-                types["scatter_return"] == "signed_i16_remainder";
-            "ambiguous scatter triple" => row["matching_source_triples"] == 1;
-        }
+        let distribution: ProjectileScatter = types.read("scatter")?;
+        (distribution.position_step.is_finite()
+            && distribution.lateral_step.is_finite()
+            && types["scatter_return"] == "signed_i16_remainder")
+            .require("invalid random input distribution")?;
+        (row["matching_source_triples"] == 1).require("ambiguous scatter triple")?;
         let p = distribution.position_range;
         let values = signed_draws(row, [p, p, distribution.lateral_range])?;
         let key = launch(row)?;
-        requirements!("scatter input is not a projectile" =>
-            matches!(key.contact, Contact::Projectile(_))
-        );
+        matches!(key.contact, Contact::Projectile(_))
+            .require("scatter input is not a projectile")?;
         inputs.scatter.push(Scatter {
             key,
             values,
@@ -309,10 +292,9 @@ pub(super) fn qualify(source: &Trace, proof: &Value) -> Result<Inputs> {
         });
     }
     for row in proof.optional_rows("hammer_ring_launches")? {
-        requirements!("hammer ring input has no unique source launch" =>
-            types["hammer_ring_return"] == "signed_i16_remainder",
-            row["matching_source_triples"] == 1
-        );
+        (types["hammer_ring_return"] == "signed_i16_remainder"
+            && row["matching_source_triples"] == 1)
+            .require("hammer ring input has no unique source launch")?;
         let (distribution, index) = hammer_ring(row).context("invalid hammer ring distribution")?;
         let values = signed_draws(row, [distribution.jitter_range; 3])?;
         inputs.hammer_ring.push(HammerRingLaunch {
@@ -323,24 +305,22 @@ pub(super) fn qualify(source: &Trace, proof: &Value) -> Result<Inputs> {
         });
     }
     for row in proof.optional_rows("velocity_launches")? {
-        requirements!("velocity jitter input has no unique source launch" =>
-            types["velocity_jitter_return"] == "signed_i16_remainder",
-            row["matching_source_values"] == 1
-        );
+        (types["velocity_jitter_return"] == "signed_i16_remainder"
+            && row["matching_source_values"] == 1)
+            .require("velocity jitter input has no unique source launch")?;
         let key = launch(row)?;
         let axis: usize = row.read("axis")?;
         let amplitude: f32 = row.read("amplitude")?;
         let value: u16 = row.read("value")?;
-        requirements!("invalid velocity jitter distribution" =>
-            matches!(key.contact, Contact::Projectile(_)),
-            axis < 3,
-            amplitude.is_finite(), amplitude.abs() >= 1.
-        );
+        (matches!(key.contact, Contact::Projectile(_))
+            && axis < 3
+            && amplitude.is_finite()
+            && amplitude.abs() >= 1.)
+            .require("invalid velocity jitter distribution")?;
         let steps = (amplitude * 10.) as i32;
-        requirements!("velocity jitter input signed range differs" =>
-            observes!(row, steps, scale = 0.1),
-            row["signed_remainder"] == i32::from(value as i16) % steps
-        );
+        (observes!(row, steps, scale = 0.1)
+            && row["signed_remainder"] == i32::from(value as i16) % steps)
+            .require("velocity jitter input signed range differs")?;
         inputs.velocity.push(Velocity {
             key,
             axis,
@@ -351,9 +331,8 @@ pub(super) fn qualify(source: &Trace, proof: &Value) -> Result<Inputs> {
     for row in contacts {
         let value: u16 = row.read("stun_value")?;
         let chance_percent: u16 = row.read("effective_chance")?;
-        requirements!("stun input range differs" =>
-            u64::from(value % 100) == row.uint("stun_remainder")?
-        );
+        (u64::from(value % 100) == row.uint("stun_remainder")?)
+            .require("stun input range differs")?;
         inputs.stun.push(Stun {
             key: hit(row)?,
             value,
@@ -382,7 +361,7 @@ pub(super) fn qualify(source: &Trace, proof: &Value) -> Result<Inputs> {
         let ailments = inputs.ailments.insert(Vec::new());
         for row in rows {
             let value: u16 = row.read("value")?;
-            requirements!("ailment input range differs" => row["remainder"] == value % 100);
+            (row["remainder"] == value % 100).require("ailment input range differs")?;
             ailments.push(Ailment {
                 key: hit(row)?,
                 condition: row.read("condition")?,
@@ -394,18 +373,16 @@ pub(super) fn qualify(source: &Trace, proof: &Value) -> Result<Inputs> {
     if let Some(rows) = stream!("seal_draws","seal_return" => "unsigned_u16_reverse_percentile") {
         let seals = inputs.seals.insert(Vec::new());
         for row in rows {
-            let key = key(row, "hit", "contact_clock", "seal contact")?;
+            let key = key(row, Event::Hit, "contact_clock", "seal contact")?;
             let contact_clock: u32 = row.read("contact_clock")?;
-            requirements!("seal input does not follow its contact" =>
-                contact_clock < key.clock,
-                (!matches!(key.contact, Contact::Projectile(_))
-                    || key.clock - contact_clock == 1)
-            );
+            (contact_clock < key.clock
+                && (!matches!(key.contact, Contact::Projectile(_))
+                    || key.clock - contact_clock == 1))
+                .require("seal input does not follow its contact")?;
             let value: u16 = row.read("value")?;
             let percentile = 99 - value % 100;
-            requirements!("seal input percentile differs" =>
-                row["remainder"] == value % 100, row["percentile"] == percentile
-            );
+            (row["remainder"] == value % 100 && row["percentile"] == percentile)
+                .require("seal input percentile differs")?;
             seals.push(Seal {
                 key,
                 condition: row.read("condition")?,
@@ -417,17 +394,21 @@ pub(super) fn qualify(source: &Trace, proof: &Value) -> Result<Inputs> {
     let outcomes = source.setup.rows("contact_stun")?;
     let protected = proof.optional_rows("protected_contacts")?;
     for row in protected {
-        requirements!("protected contact lacks its observed unstunned outcome" =>
-            witnessed(row, "hit", "clock"),
-            select!(outcomes, clock=row["clock"], target=row["target"], stunned=false).next().is_some()
-        );
+        (witnessed(row, Event::Hit, "clock")
+            && select!(
+                outcomes,
+                clock = row["clock"],
+                target = row["target"],
+                stunned = false
+            )
+            .next()
+            .is_some())
+        .require("protected contact lacks its observed unstunned outcome")?;
     }
-    requirements!("random input fixture omits an observed stun attempt" =>
-        outcomes.len() == inputs.stun.len() + protected.len()
-    );
+    (outcomes.len() == inputs.stun.len() + protected.len())
+        .require("random input fixture omits an observed stun attempt")?;
     // Keep the source observations intact; inputs never supply expected outcomes.
-    requirements!("random input proof contacts differ from observations" =>
-        proof["contact_stun"] == source.setup["contact_stun"]
-    );
+    (proof["contact_stun"] == source.setup["contact_stun"])
+        .require("random input proof contacts differ from observations")?;
     Ok(inputs)
 }

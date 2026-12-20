@@ -1,6 +1,7 @@
 //! Independent GPU timestamps around the render graph, without waiting for it.
 //! Includes all views/passes in the graph; excludes CPU preparation, queued
 //! buffer writes before the graph, readbacks after it, and surface presentation.
+use crate::prelude::*;
 use bevy::{
     prelude::*,
     render::{
@@ -8,12 +9,9 @@ use bevy::{
         renderer::{RenderContext, RenderDevice, RenderGraph, RenderGraphSystems, RenderQueue},
     },
 };
-use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Instant,
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
 };
 
 // At high throughput, mapping callbacks can arrive in bursts several frames

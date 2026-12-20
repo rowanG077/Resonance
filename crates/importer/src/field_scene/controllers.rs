@@ -55,13 +55,13 @@ impl Callback<'_> {
     // Slot zero usually has a separate, shorter encoding.
     pub fn literal(&self, at: u32) -> Result<RenderValue> {
         let row = self.image.slice(self.address + at, 5)?;
-        ensure!(matches!(row[0], 0xb8..=0xbf), "missing field literal");
+        matches!(row[0], 0xb8..=0xbf).require("missing field literal")?;
         Ok(Fixed(word(row, 1)? as i32))
     }
 
     fn helper(&self, at: u32) -> Result<Self> {
         let row = self.image.slice(self.address + at, 5)?;
-        ensure!(matches!(row[0], 0xe8 | 0xe9), "missing UV routine");
+        matches!(row[0], 0xe8 | 0xe9).require("missing UV routine")?;
         Ok(Self {
             image: self.image,
             address: (self.address + at + 5).wrapping_add(word(row, 1)?),
@@ -107,7 +107,9 @@ fn scroll(u: f32, v: f32) -> Result<TextureMotion> {
         value += step;
         value > 1.
     });
-    ensure!(ticks.is_some(), "field texture scroll never wraps");
+    ticks
+        .is_some()
+        .require("field texture scroll never wraps")?;
     Ok(linear([u, v], ticks))
 }
 

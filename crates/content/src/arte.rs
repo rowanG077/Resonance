@@ -1,7 +1,5 @@
 //! Battle technique and learning rules.
-use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::prelude::*;
 use symphonia_constants::CommonEffect;
 
 pub mod document;
@@ -28,7 +26,7 @@ pub struct Definition {
 
 /// Requirements evaluated when a technique is used. Every prerequisite group must
 /// contain a currently learned technique with the requested usage count.
-#[symphonia_script::asset(sparse, PartialEq, Eq)]
+#[symphonia_script::asset(sparse, PartialEq, Eq, defaults)]
 #[derive(symphonia_script::TryMap)]
 #[serde(
     default,
@@ -52,6 +50,17 @@ pub enum LearningRoute {
     Strike,
 }
 
+impl LearningRoute {
+    /// A neutral T/S balance favors the technical path.
+    pub fn from_balance(balance: i8) -> Self {
+        if balance > 0 {
+            Self::Strike
+        } else {
+            Self::Technical
+        }
+    }
+}
+
 #[symphonia_script::asset(strict, PartialEq, Eq)]
 #[derive(symphonia_script::TryMap)]
 pub struct LearningPrerequisite<I = u16> {
@@ -59,45 +68,12 @@ pub struct LearningPrerequisite<I = u16> {
     pub minimum_uses: u16,
 }
 
-impl<I> Default for LearningRules<I> {
-    fn default() -> Self {
-        Self {
-            route: None,
-            parent: None,
-            technical_successor: None,
-            strike_successor: None,
-            parent_uses: 0,
-            prerequisites: vec![],
-            excludes: vec![],
-            minimum_angel_progress: 0,
-        }
-    }
-}
 impl Definition {
     /// The original menu sprites and effect palettes reserve index zero for no element.
     pub fn element_index(&self) -> u8 {
         self.element.map_or(0, |element| element as u8 + 1)
     }
 }
-impl LearningRules<document::Key> {
-    fn validate(&self, entries: &crate::resources::Catalogue<document::Entry>) -> Result<()> {
-        let known = |key: &document::Key| entries.resolve(key).is_ok();
-        requirements!("invalid technique learning rule" =>
-            self.parent
-                .iter()
-                .chain(&self.technical_successor)
-                .chain(&self.strike_successor)
-                .chain(&self.excludes)
-                .all(known),
-            self
-                .prerequisites
-                .iter()
-                .all(|group| !group.any_of.is_empty() && group.any_of.iter().all(known))
-        );
-        Ok(())
-    }
-}
-
 #[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum ArteFamily {
     Basic,
@@ -175,18 +151,19 @@ impl TechniqueCapabilities {
     /// Keep the command's target and posture compatible with its replacement.
     /// The variant can change combo family, effect area and AI target scope.
     pub fn validate_elemental_variant(self, base: Self) -> Result<()> {
-        requirements! {
-            "elemental substitution requires two martial artes or two spells without summons" =>
-                self.spell == base.spell, !self.summon, !base.summon;
-            "elemental substitution cannot require Over Limit or low HP" =>
-                !self.has_activation_gate(), !base.has_activation_gate();
-            "elemental substitution requires matching targets, revival and offensive flags" =>
-                self.target == base.target, self.revives == base.revives,
-                self.offensive == base.offensive;
-            "elemental substitution requires matching Regal and aerial availability" =>
-                self.regal_family == base.regal_family, self.aerial == base.aerial;
-        }
-        Ok(())
+        (self.spell == base.spell && !self.summon && !base.summon).require(
+            "elemental substitution requires two martial artes or two spells without summons",
+        )?;
+        (!self.has_activation_gate() && !base.has_activation_gate())
+            .require("elemental substitution cannot require Over Limit or low HP")?;
+        (self.target == base.target
+            && self.revives == base.revives
+            && self.offensive == base.offensive)
+            .require(
+                "elemental substitution requires matching targets, revival and offensive flags",
+            )?;
+        (self.regal_family == base.regal_family && self.aerial == base.aerial)
+            .require("elemental substitution requires matching Regal and aerial availability")
     }
 }
 
@@ -236,20 +213,34 @@ impl CastingEffects {
     }
 }
 
+/// Identity in the shared technique catalogue, distinct from an action handle or use count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TechniqueId(pub u16);
+
+impl TechniqueId {
+    pub fn index(self) -> usize {
+        usize::from(self.0)
+    }
+}
+
+impl std::fmt::Display for TechniqueId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+pub type LearningSheets = BTreeMap<crate::characters::Key, std::sync::Arc<Vec<document::Key>>>;
+
+/// Learning links share the stable handle order of the admitted entries.
+/// Every battle in this namespace can use the same resolved prerequisites.
 #[derive(Debug, Clone)]
 pub struct Catalogue {
+    links: Vec<LearningRules<TechniqueId>>,
     pub(crate) entries: crate::resources::Catalogue<document::Entry>,
-    pub(crate) learning: BTreeMap<crate::characters::Key, Vec<document::Key>>,
+    learning: LearningSheets,
     native_priority: BTreeMap<document::Key, u32>,
 }
 impl Catalogue {
-    pub fn load(files: &crate::prepared::Files) -> Result<Self> {
-        Self::from_library(
-            files
-                .library()
-                .context("arte metadata namespace is unavailable")?,
-        )
-    }
     pub fn definition(&self, key: &document::Key) -> Result<&Definition> {
         Ok(&self
             .entries
@@ -257,58 +248,43 @@ impl Catalogue {
             .with_context(|| format!("missing arte {key}"))?
             .rules)
     }
-    /// Override a single combatant's repertoire in an encounter-local catalogue.
-    pub fn set_repertoire(
-        &mut self,
-        owner: crate::characters::Key,
-        keys: &[document::Key],
-    ) -> Result<()> {
-        requirements!("invalid battle form repertoire for {owner}" =>
-            keys.iter().collect::<BTreeSet<_>>().len() == keys.len(),
-            keys.iter().all(|key| self.entries.resolve(key).is_ok())
-        );
-        self.learning.insert(owner, keys.to_vec());
-        Ok(())
+    pub fn technique_id(&self, key: &document::Key) -> Result<TechniqueId> {
+        self.entries.technique_id(key)
+    }
+    pub fn links(&self) -> &[LearningRules<TechniqueId>] {
+        &self.links
     }
 
     pub fn learned_by(&self, owner: &crate::characters::Key) -> Result<&[document::Key]> {
         self.learning
             .get(owner)
-            .map(Vec::as_slice)
+            .map(|sheet| sheet.as_slice())
             .with_context(|| format!("missing learning list for {owner}"))
     }
-    /// AI selections scan by original arte number.
-    /// Additional artes follow in the order declared on the character's sheet.
-    pub fn battle_candidates(&self, owner: &crate::characters::Key) -> Result<Vec<&document::Key>> {
-        let mut keys: Vec<_> = self.learned_by(owner)?.iter().collect();
-        keys.sort_by_key(|key| {
-            self.native_priority
-                .get(key)
-                .map_or(u64::MAX, |&id| u64::from(id))
-        });
-        Ok(keys)
+    /// AI scans the original arte numbers first. Stable sorting keeps
+    /// additional artes in the order declared on the character sheet.
+    pub fn battle_priority(&self, id: u16) -> u64 {
+        self.entries
+            .key(usize::from(id))
+            .ok()
+            .and_then(|key| self.native_priority.get(key))
+            .map_or(u64::MAX, |&id| u64::from(id))
     }
     pub fn new(
         entries: crate::resources::Catalogue<document::Entry>,
-        learning: BTreeMap<crate::characters::Key, Vec<document::Key>>,
+        learning: LearningSheets,
     ) -> Result<Self> {
-        for (key, entry) in entries.iter() {
-            requirements!("invalid arte menu {key}" =>
-                entry.menu.rank <= 2,
-                (!entry.menu.event_only || entry.rules.learning.route.is_none())
-            );
-            entry.rules.learning.validate(&entries)?;
-        }
+        let links = entries.learning_links()?;
         for (owner, list) in &learning {
-            requirements!("invalid technique learning list for {owner}" =>
-                list.iter().collect::<BTreeSet<_>>().len() == list.len(),
-                list.iter().all(|key| entries.resolve(key).is_ok())
-            );
+            (list.iter().collect::<BTreeSet<_>>().len() == list.len()
+                && list.iter().all(|key| entries.resolve(key).is_ok()))
+            .require_with(|| format!("invalid technique learning list for {owner}"))?;
         }
         Ok(Self {
             entries,
             learning,
             native_priority: BTreeMap::new(),
+            links,
         })
     }
 
@@ -316,7 +292,40 @@ impl Catalogue {
         &self.entries
     }
 
-    pub fn learning(&self) -> &BTreeMap<crate::characters::Key, Vec<document::Key>> {
+    pub fn learning(&self) -> &LearningSheets {
         &self.learning
+    }
+}
+
+impl crate::resources::Catalogue<document::Entry> {
+    pub fn technique_id(&self, key: &document::Key) -> Result<TechniqueId> {
+        Ok(TechniqueId(u16::try_from(
+            self.resolve(key)
+                .with_context(|| format!("unknown learning arte {key}"))?,
+        )?))
+    }
+
+    pub(crate) fn learning_links(&self) -> Result<Vec<LearningRules<TechniqueId>>> {
+        (self.len() <= usize::from(u16::MAX) + 1).require("too many techniques")?;
+        self.iter()
+            .map(|(key, entry)| {
+                (entry.menu.rank <= 2
+                    && (!entry.menu.event_only || entry.rules.learning.route.is_none())
+                    && entry
+                        .menu
+                        .forget_with
+                        .iter()
+                        .all(|key| self.contains_key(key)))
+                .require_with(|| format!("invalid arte menu {key}"))?;
+                let rule = &entry.rules.learning;
+                rule.prerequisites
+                    .iter()
+                    .all(|group| !group.any_of.is_empty())
+                    .require("invalid technique learning rule")?;
+                rule.clone()
+                    .try_map(|key| self.technique_id(&key))
+                    .context("invalid technique learning rule")
+            })
+            .collect()
     }
 }

@@ -22,7 +22,7 @@ impl Battle {
         let id = sequence.actor;
         let (Some(controls), Some(attack)) = (
             &self.prepared.actor_setup[id].control,
-            sequence.definition.normal,
+            sequence.definition.normal_attack(),
         ) else {
             return;
         };
@@ -32,7 +32,7 @@ impl Battle {
         let direction = actor.movement.target_direction;
         if !actor.movement.turning_disabled
             && !actor.airborne()
-            && state.target == control.attack_target
+            && actor.opponent() == control.attack_target
             && (actor.control != Manual || distance::dot(actor.facing_direction, direction) >= 0.)
         {
             actor.move_and_face(direction);
@@ -48,11 +48,10 @@ impl Battle {
         &mut self,
         actor: ActorId,
         selection: NormalAttack,
-        cues: &mut Vec<Cue>,
     ) -> Result<bool> {
         let action = self.controls_for(actor).normals[selection as usize].action;
-        let target = self.runtime[actor].target;
-        self.start_actor_command(actor.request(action, target), cues)
+        let target = self.actors[actor].opponent();
+        self.start_actor_command(actor.request(action, target))
     }
 
     /// Check the common slot and posture rules before selecting the next
@@ -63,20 +62,20 @@ impl Battle {
         normal: NormalState,
     ) -> Option<NormalContinuation> {
         let equipment = &self.actors[actor].equipment;
-        let traits = equipment.combo_traits;
+        let ex = equipment.ex;
         let links = self.runtime[actor].combo.normal_links;
         if links >= equipment.normal_combo_limit.saturating_sub(1)
-            || normal.airborne() && !traits.sky_combo
+            || normal.airborne() && !ex.has(Ex::SkyCombo)
         {
             return None;
         }
-        Some(normal.continuations(self.controls_for(actor), traits.jump_combo))
+        Some(normal.continuations(self.controls_for(actor), ex.has(Ex::JumpCombo)))
     }
 
     pub(crate) fn sample_action_combo(&mut self, s: &Sequence) {
         let id = s.actor;
         let actor = &self.actors[id];
-        if !matches!(actor.control, Manual | SemiAuto) || !s.accepts_combo_input() {
+        if !actor.control.player() || !s.accepts_combo_input() {
             return;
         }
         let Some(control) = self.controller(id) else {
@@ -119,7 +118,7 @@ impl Battle {
         if self.escape_ending_phase()
             || actor.control == Enemy
             || s.at_admission(self.update)
-            || actor.control_ex_state.counter_active && !actor.equipment.combo_traits.counter_combo
+            || actor.control_ex_state.counter_active && !actor.has_ex(Ex::CounterCombo)
         {
             return None;
         }
@@ -212,13 +211,7 @@ impl Battle {
         self.advance_ai_combo(id, s.normal)
     }
 
-    pub(crate) fn chain_normal(
-        &mut self,
-        id: ActionId,
-        s: &Sequence,
-        height: f32,
-        cues: &mut Vec<Cue>,
-    ) -> Result<bool> {
+    pub(crate) fn chain_normal(&mut self, s: &Sequence, height: f32) -> Result<bool> {
         let Some(window) = self.ready_combo_window(s) else {
             return Ok(false);
         };
@@ -239,12 +232,12 @@ impl Battle {
                 if !self.runtime[actor].combo.history.is_empty() {
                     return Ok(false);
                 }
-                if !self.start_control_normal(actor, next, cues)? {
+                if !self.start_control_normal(actor, next)? {
                     return Ok(false);
                 }
                 let owner = &mut self.actors[actor];
                 owner.reduce_chain_power();
-                if owner.equipment.combo_traits.combo_force {
+                if owner.has_ex(Ex::ComboForce) {
                     owner.attack_power = owner.attack_power.saturating_add(5);
                 }
                 // Only aerial-to-aerial transitions supply another lift.
@@ -263,19 +256,19 @@ impl Battle {
                 if self.can_use_aerial_spell(actor, action, height)
                     && !(chain && selection.is_some_and(|a| a != action))
                 {
-                    self.try_aerial_spell_selection(actor, action, height, Some(id), cues)?;
+                    self.try_aerial_spell_selection(actor, action, height, Some(s.id))?;
                     return Ok(false);
                 }
-                if !chain || !self.link_technique(actor, action, selection, cues)? {
+                if !chain || !self.link_technique(actor, action, selection)? {
                     return Ok(false);
                 }
             }
         }
         let owner = &mut self.actors[actor];
-        if owner.equipment.combo_traits.flash {
+        if owner.has_ex(Ex::Flash) {
             owner.reaction.protection.armor(10);
         }
-        cues.push(Cue::Completed { action: id });
+        self.cues.push(Cue::Completed { action: s.id });
         Ok(true)
     }
 
@@ -284,7 +277,6 @@ impl Battle {
         actor: ActorId,
         action: ActionKey,
         selection: Option<ActionKey>,
-        cues: &mut Vec<Cue>,
     ) -> Result<bool> {
         let target = self
             .queued_technique(actor)
@@ -296,9 +288,9 @@ impl Battle {
         }
         // Starting the successor clears the outgoing contact flag.
         let connected = self.runtime[actor].combo.confirmed_contact;
-        let target = target.unwrap_or(self.runtime[actor].target);
+        let target = target.unwrap_or(self.actors[actor].opponent());
         let request = actor.request(action, target);
-        if !self.start_actor_command_with_selection(request, selection, cues)? {
+        if !self.start_actor_command_with_selection(request, selection)? {
             return Ok(false);
         }
         // A hidden finisher has its own admission flash and ring.
@@ -307,7 +299,7 @@ impl Battle {
             self.used_finishers.contains(&(actor, key)) || self.is_form_finisher(actor, key)
         };
         let action = combo.last.filter(finisher).unwrap_or(action);
-        cues.push(Cue::TechniqueLinked { actor, action });
+        self.cues.push(Cue::TechniqueLinked { actor, action });
         // Connected chains skip Finisher and count both aerials as one kind.
         let ground = combo.normal_kinds & ((1 << NormalAttack::Finisher as u8) - 1);
         let aerial = combo.normal_kinds >> NormalAttack::AerialSlash as u8 != 0;
@@ -337,10 +329,10 @@ impl Battle {
         actor: ActorId,
         action: ActionKey,
     ) -> Result<bool> {
-        ensure!(
-            self.prepared.actor_setup[actor].companion.is_some(),
-            "chain needs a companion policy"
-        );
+        self.prepared.actor_setup[actor]
+            .companion
+            .is_some()
+            .require("chain needs a companion policy")?;
         // Prepared Tech commands are disjoint from normal bindings. A live
         // order bypasses the policy toggle, never the family's link rules.
         if self.pending_technique(actor) != Some(action) && !self.technique_enabled(actor, action)
@@ -353,12 +345,13 @@ impl Battle {
         Ok(true)
     }
 
-    pub(crate) fn brake_control(&mut self, index: usize) -> Option<(ActionId, u32)> {
-        let (&id, sequence) = self.runtime[index].action_mut()?;
+    pub(crate) fn brake_control(&mut self, owner: crate::ActorId) -> Option<(ActionId, u32)> {
+        let sequence = self.runtime[owner].action_mut()?;
+        let id = sequence.id;
         let NormalState::Attack(normal) = sequence.normal? else {
             return None;
         };
-        let actor = &mut self.actors[index];
+        let actor = &mut self.actors[owner];
         if actor.airborne() {
             actor.movement.airborne_action |= actor.movement.vertical > 0.;
             return None;
@@ -371,12 +364,11 @@ impl Battle {
         if sequence.running() {
             sequence.cancel_attack_events();
         }
-        let crate::ActionExecution::Attack(attack) = &sequence.definition.execution else {
+        let crate::ActionDefinition::Attack(attack) = &sequence.definition else {
             unreachable!("normal attacks use an attack execution")
         };
         // The landing clock includes its final chain visit, then authored recovery.
         let remaining = NORMAL_LANDING_TICKS + 1 + u32::from(attack.recovery);
-        let owner = ActorId(index as u8);
         if let Some(motions) = self.controls_for(owner).motions {
             let pose = crate::Pose {
                 rate: 0.4,
@@ -390,24 +382,17 @@ impl Battle {
     }
 
     /// Returns true if the outgoing attack started its successor on the landing update.
-    pub(crate) fn land_normal(
-        &mut self,
-        id: ActionId,
-        sequence: &mut Sequence,
-        height: f32,
-        cues: &mut Vec<Cue>,
-    ) -> Result<bool> {
-        let index = sequence.actor.index();
-        if matches!(self.actors[index].control, Manual | SemiAuto) {
-            let buffered = self.runtime[index].combo.buffered;
+    pub(crate) fn land_normal(&mut self, sequence: &mut Sequence, height: f32) -> Result<bool> {
+        if self.actors[sequence.actor].control.player() {
+            let buffered = self.runtime[sequence.actor].combo.buffered;
             match buffered {
                 // Landing interrupts the swing after it consumes a combo slot.
                 Some(Normal(_)) if self.ready_combo_window(sequence).is_some() => {
-                    self.runtime[index].combo.normal_links += 1;
+                    self.runtime[sequence.actor].combo.normal_links += 1;
                 }
                 // Visit the technique at its airborne height. If its chain has
                 // yet to open, the buffer carries into the landing window.
-                Some(Technique(_)) if self.chain_normal(id, sequence, height, cues)? => {
+                Some(Technique(_)) if self.chain_normal(sequence, height)? => {
                     return Ok(true);
                 }
                 _ => {}
@@ -422,7 +407,7 @@ impl Battle {
             // Landing plays the final part of the move after the floor pose blends.
             closed_input_ticks: sequence.combo.map_or(0, |window| window.closed_input_ticks),
         });
-        let combo = &mut self.runtime[index].combo;
+        let combo = &mut self.runtime[sequence.actor].combo;
         if matches!(combo.buffered, Some(Normal(_))) {
             combo.buffered = None;
         }

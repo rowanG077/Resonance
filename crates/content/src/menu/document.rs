@@ -1,6 +1,5 @@
 //! Drawing roles and direct images; numbered GPU bindings are prepared in memory.
 use super::*;
-use crate::diagnostics::Diagnostics;
 
 #[cfg(test)]
 mod tests;
@@ -288,7 +287,7 @@ impl MenuArt {
         for texture in self.textures.values_mut() {
             let result = (|| {
                 crate::validate_asset_path(&texture.path)?;
-                anyhow::ensure!(!texture.size.contains(&0), "empty menu image coordinates");
+                (!texture.size.contains(&0)).require("empty menu image coordinates")?;
                 resonance_formats::texture::dimensions(read(&texture.path)?.as_ref())
             })();
             // Selection validates the image. An unused broken portrait must not
@@ -396,7 +395,9 @@ impl MenuArt {
                 }
                 if selected.is_none() {
                     let region = self.texture(slot).and_then(|texture| {
-                        ensure!(texture.contains(rect), "invalid portrait region: {path}");
+                        texture
+                            .contains(rect)
+                            .require_with(|| format!("invalid portrait region: {path}"))?;
                         Ok((rect, slot))
                     });
                     selected = diagnostics.attempt(&scope, region)?;
@@ -421,21 +422,20 @@ impl MenuArt {
 }
 
 pub fn validate_labels(labels: &BTreeMap<String, String>) -> Result<()> {
-    requirements!("invalid menu artwork label" =>
-        labels.values().all(|text| !text.is_empty()
-            && text.len() <= 4096
-            && text.chars().all(|c| !c.is_control() || c == '\n'))
-    );
-    Ok(())
+    labels
+        .values()
+        .all(|text| {
+            !text.is_empty()
+                && text.len() <= 4096
+                && text.chars().all(|c| !c.is_control() || c == '\n')
+        })
+        .require("invalid menu artwork label")
 }
 
 fn check_pattern_count(count: usize, diagnostics: &Diagnostics) -> Result<()> {
     diagnostics.attempt(
         "menu background patterns",
-        (|| {
-            ensure!(count == 5, "expected five menu background choices");
-            Ok(())
-        })(),
+        (|| (count == 5).require("expected five menu background choices"))(),
     )?;
     Ok(())
 }

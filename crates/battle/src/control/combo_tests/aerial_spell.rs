@@ -22,11 +22,13 @@ fn prepared_fixture(mode: Control, enabled: bool) -> PreparedBattle {
         .trained(PLAYER, &[1, 213, 34, 4], &[(1, 49), (213, 49), (34, 49)])
         .unwrap();
     let cast = prepared.action_mut(8);
-    cast.tp_cost = 7;
-    cast.execution = crate::ActionExecution::Casting(Arc::new(crate::CastingDefinition {
-        release_voice: Some(crate::Sound::Cue(0)),
-        ..crate::CastingDefinition::new(Enemy, Arc::new(crate::tests::volley()))
-    }));
+    *cast = crate::ActionDefinition::casting(
+        crate::CastingDefinition {
+            release_voice: Some(crate::Sound::Cue(0)),
+            ..crate::CastingDefinition::new(Enemy, Arc::new(crate::tests::volley()))
+        },
+        7,
+    );
     prepared.resources.actor_setup[0].spell_charge = None;
     prepared.resources.actor_setup[0].aerial_spells = enabled;
     prepared.resources.actor_setup[0].arte_chain_limit = Some(3);
@@ -38,8 +40,7 @@ fn fixture(mode: Control, enabled: bool) -> Battle {
 }
 
 fn aerial_normal(battle: &mut Battle) -> Result<ActionId> {
-    battle.actors[0].position[1] = 200.;
-    battle.actors[0].movement.vertical = 0.;
+    battle.actors[0].set_vertical_motion(200., 0.);
     battle.actors[0].movement.gravity = 0.;
     battle.martial(ActionKey(5))
 }
@@ -49,8 +50,7 @@ fn spell_input(pressed: bool) -> BattleInput {
 }
 
 fn touchdown(b: &mut Battle) {
-    b.actors[0].position[1] = 1.;
-    b.actors[0].movement.vertical = -2.;
+    b.actors[0].set_vertical_motion(1., -2.);
 }
 
 fn at_link(mut battle: Battle, buffered: bool) -> Result<(Battle, ActionId)> {
@@ -64,7 +64,7 @@ fn at_link(mut battle: Battle, buffered: bool) -> Result<(Battle, ActionId)> {
 
 fn gated_link() -> Result<Battle> {
     let mut battle = fixture(Manual, true);
-    let spell = battle.prepared.technique_mut(0, ActionKey(8));
+    let spell = battle.rules_mut().technique_mut(0, ActionKey(8));
     spell.capabilities.requires_overlimit = true;
     spell.capabilities.hp_below_percent = Some(50);
     Ok(at_link(battle, true)?.0)
@@ -144,7 +144,7 @@ scenarios! {
     ) {
         {
             let volley = Arc::new(crate::tests::volley());
-            b.release_volley(volley, PLAYER, FIRST, slot, Some(*parent), &mut vec![])?;
+            b.release_volley(volley, PLAYER, FIRST, slot, Some(*parent))?;
             let tp = b.actors[0].tp;
             let frame = b.idle()?;
             let secondary = |c: &Cue| matches!(c, Cue::Released { slot: Secondary, .. });
@@ -197,16 +197,15 @@ fn preparation_and_secondary_release_require_eligible_spells_and_casters() -> Re
         (Manual, 200., false),
     ] {
         let mut battle = fixture(mode, true);
-        let command = battle.prepared.technique_mut(0, ActionKey(8));
+        let command = battle.rules_mut().technique_mut(0, ActionKey(8));
         command.capabilities.offensive = offensive;
         battle.actors[0].casting_state.power_percent = 150;
         let tp = battle.actors[0].tp;
-        let mut cues = vec![];
-        battle.try_aerial_spell_selection(PLAYER, ActionKey(8), height, None, &mut cues)?;
+        battle.try_aerial_spell_selection(PLAYER, ActionKey(8), height, None)?;
         assert_eq!(battle.actors[0].tp, tp);
         assert_eq!(battle.actors[0].casting_state.power_percent, 150);
         assert_eq!(battle.technique_uses(PLAYER, SPELL), Some(49));
-        assert!(cues.is_empty());
+        assert!(battle.cues.is_empty());
     }
     Ok(())
 }
@@ -238,10 +237,7 @@ fn landing_opens_its_own_spell_window_after_the_pose_blend() -> Result<()> {
         let mut battle = prepared.finish()?;
         let mut model = crate::tests::model_definition(7, [(0, 60.), (99, 8.)]);
         model.idle_motions = [Some(0), None];
-        battle.set_models(crate::tests::models(
-            &battle.actors,
-            vec![Some(Arc::new(model)), None, None],
-        )?);
+        battle.show_owner(model)?;
         let parent = aerial_normal(&mut battle)?;
         battle.step(spell_input(input_at == -1))?;
         assert_eq!(
@@ -249,14 +245,12 @@ fn landing_opens_its_own_spell_window_after_the_pose_blend() -> Result<()> {
             finishes_airborne
         );
         touchdown(&mut battle);
-        let mut frame = battle.step(spell_input(input_at == 0))?;
-        battle.advance_models(&mut frame, crate::BattleClock::Running, false)?;
+        let frame = battle.model_step(spell_input(input_at == 0), false)?;
         assert_eq!(frame.actors[0].activity, Activity::Recovering);
         assert_eq!(battle.action_definition(parent), Some(ActionKey(5)));
         let mut started = None;
         for update in 1..=34 {
-            let mut frame = battle.step(spell_input(update == input_at))?;
-            battle.advance_models(&mut frame, crate::BattleClock::Running, false)?;
+            let frame = battle.model_step(spell_input(update == input_at), false)?;
             if frame.started_actions(PLAYER).next().is_some() {
                 started = Some(update);
                 break;
@@ -279,7 +273,7 @@ fn auto_companion_gets_one_landing_combo_checkpoint() -> Result<()> {
     for contact_visit in [1, 2] {
         let mut battle = fixture(Auto, false);
         let owner = PLAYER;
-        battle.actors[0].equipment.combo_traits.jump_combo = true;
+        battle.actors[0].equip_ex([Ex::JumpCombo]);
         let parent = aerial_normal(&mut battle)?;
         touchdown(&mut battle);
         let target = FIRST;

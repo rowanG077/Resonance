@@ -64,9 +64,11 @@ fn scheduled_sources_pause_resume_and_complete_on_consumed_frames() {
     fast.set_transport(false, Speed::Normal);
     output.expect_samples([5., 6.]);
     fast.set_transport(false, Speed::Double);
-    output.expect_samples([8., 9., 11., 12., 0., 0.]);
+    // The final double-speed output consumes just one remaining source frame.
+    output.expect_samples([8., 9., 11., 12.]);
     assert_eq!(fast.audible_frames(), 6);
     assert!(fast.empty());
+    output.expect_samples([0., 0.]);
 }
 
 struct Identity;
@@ -300,14 +302,17 @@ fn decoded_pcm_is_bounded_contiguous_and_reports_missing_content() {
 
 #[test]
 fn replacing_output_replays_unheard_pcm_without_restarting_the_source() {
-    let (ring, control, mixer) = Output::pair();
+    // Three 8192-frame periods already exceed half a second at native rate.
+    let clock = Arc::new(Clock::new(SOURCE_RATE));
+    let (control, mixer) = Mixer::new(clock.clone());
+    let ring = Output::new(clock, 8192);
     let handle = control.samples((0..2000).map(|i| [i as f32 / 4000.; 2]));
     let started = Instant::now();
     let worker = ring.start_identity(mixer);
     // The device has heard 100 frames; synthesis has already rendered ahead.
     ring.clock.manual(NativeFrame(100));
-    let rendered = handle.rendered_frames();
-    assert!(rendered > 100);
+    assert!(control.rendered().0 > u64::from(SOURCE_RATE) / 2);
+    assert_eq!(handle.state(), State::Draining);
     ring.device_error(false, true);
     assert!(ring.check().is_err());
     let suspended = worker.suspend().unwrap();

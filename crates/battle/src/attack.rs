@@ -1,26 +1,24 @@
 //! Prepared attacks run resolved events on the actor's gameplay clock.
-use crate::action::{ActionStep, ActionTick, Execution, Sequence, nonnegative, positive};
+use crate::action::{ActionStep, Execution, Sequence, Step, nonnegative, positive};
+use crate::prelude::*;
 use crate::{
-    ActionExecution, ActionId, Battle, Cue, MeleeDefinition, MotionBinding, Sound, VoicePriority,
-    WeaponFlightDefinition,
+    ActionDefinition, MeleeDefinition, MotionBinding, VoicePriority, WeaponFlightDefinition,
 };
 use crate::{
-    Actor, ContactSource, EffectAppearance, NormalAttack, ProjectileDefinition, action::finite,
+    ContactSource, EffectAppearance, NormalAttack, ProjectileDefinition, action::finite,
     control::NormalState,
 };
-use crate::{ActorId, EffectFollow, EffectRequest, ModelRequest, WeaponSlot};
+use crate::{EffectFollow, EffectRequest, ModelRequest, WeaponSlot};
 #[cfg(test)]
 use crate::{ResourceId, TechniqueId};
-use anyhow::{Context, Result, ensure};
 use resonance_content::battle_action::Command as Op;
 use resonance_content::battle_martial::StealBonusOdds;
-use resonance_content::requirements;
-use std::{num::NonZeroU16, sync::Arc};
+use std::num::NonZeroU16;
 
 mod hammer;
 mod shot;
 pub use hammer::{HammerProjectile, HammerRing};
-pub use shot::{ProjectileScatter, ProjectileShot};
+pub use shot::{ProjectileScatter, ProjectileShot, ShotHeading};
 
 const ATTACK_BRAKING: f32 = 0.4125;
 
@@ -77,10 +75,6 @@ macro_rules! attack_events {
     };
 }
 
-fn finite_pair(a: Option<f32>, b: Option<f32>) -> bool {
-    a.is_none_or(f32::is_finite) && b.is_none_or(f32::is_finite)
-}
-
 attack_events! {
     timeline_events {
         Steal(Arc<StealDefinition>),
@@ -101,19 +95,17 @@ attack_events! {
     launch_events {
         Throw(Arc<WeaponFlightDefinition>)
             check (definition) => definition.validate()?,
-        Projectile(Arc<ProjectileDefinition>)
-            check (shot) => shot.validate_independent_launch()?,
         GroundProjectiles { definitions: [Arc<ProjectileDefinition>; 2], retreat: f32 }
             check { definitions, retreat } => {
-                ensure!(nonnegative(*retreat), "invalid ground projectile retreat");
+                nonnegative(*retreat).require("invalid ground projectile retreat")?;
                 for shot in definitions {
                     shot.validate_independent_launch()?;
                 }
             },
         HammerProjectile(Arc<HammerProjectile>)
             check (definition) => definition.validate()?,
-        ProjectileShot(Arc<ProjectileShot>)
-            check (definition) => definition.validate()?,
+        Projectile { definition: Arc<ProjectileDefinition>, shot: ProjectileShot }
+            check {definition, shot} => shot.validate(definition)?,
         /// Release independently of this attack; an occupied slot consumes the event silently.
         ReleaseSpell {
             definition: Arc<crate::PreparedSpell>,
@@ -123,20 +115,11 @@ attack_events! {
             tint: crate::effect::EffectTint,
             sound: Option<Sound>,
         } check { definition, .. } => definition.validate()?,
-        ProjectileAt {
-            definition: Arc<ProjectileDefinition>,
-            origin: AttackOrigin,
-            heading: Option<f32>,
-            height: Option<f32>,
-        } check { definition, heading, height, .. } => {
-            definition.validate_independent_launch()?;
-            ensure!(finite_pair(*heading, *height), "invalid targeted projectile transform");
-        },
         /// Fire inward from a randomly selected point on a ring around the live target.
         ProjectileRing { definition: Arc<ProjectileDefinition>, radius: f32, directions: u16 }
             check { definition, radius, directions } => {
                 definition.validate_independent_launch()?;
-                ensure!(positive(*radius) && *directions > 0, "invalid projectile ring");
+                (positive(*radius) && *directions > 0).require("invalid projectile ring")?;
             },
         /// Choose one appearance and release on a world-space grid around the actor.
         ScatteredProjectile {
@@ -145,10 +128,7 @@ attack_events! {
             step: [f32; 3],
             range: u16,
         } check { choices, offset, step, range } => {
-            ensure!(
-                !choices.is_empty() && *range > 0 && finite(*offset) && finite(*step),
-                "invalid projectile scatter"
-            );
+            (!choices.is_empty() && *range > 0 && finite(*offset) && finite(*step)).require("invalid projectile scatter")?;
             for shot in choices.iter() {
                 shot.validate_independent_launch()?;
             }
@@ -160,7 +140,7 @@ attack_events! {
         } check { definition, .. } => definition.validate()?,
         StealBonus { odds: StealBonusOdds, projectile: Arc<ProjectileDefinition> }
             check { odds, projectile } => {
-                ensure!(odds.base_percent <= 100, "invalid steal bonus chance");
+                (odds.base_percent <= 100).require("invalid steal bonus chance")?;
                 projectile.validate_independent_launch()?;
             },
         MarkCycloneTarget(EffectAppearance),
@@ -193,14 +173,11 @@ attack_events! {
         },
         Drain { kind: crate::RecoveryKind, percent: u8, ex_bonus: u16 }
             check { percent, .. } =>
-                ensure!((1..=100).contains(percent), "invalid contact drain percentage"),
+                (1..=100).contains(percent).require("invalid contact drain percentage")?,
         SpecialGuard,
         Armor(u8),
         CarriedPose { slot: WeaponSlot, clip: u16, rate: f32, repeat: bool }
-            check { rate, .. } => ensure!(
-                rate.is_finite() && (0.01..=4.).contains(rate),
-                "invalid carried animation rate"
-            ),
+            check { rate, .. } => (rate.is_finite() && (0.01..=4.).contains(rate)).require("invalid carried animation rate")?,
     }
     feedback_events {
         /// Emission has its own clock, but interruption cancels its pending births.
@@ -209,7 +186,7 @@ attack_events! {
         InitializedActionEffect { appearance: EffectAppearance, origin: AttackOrigin },
         /// Hold ordinary scene effects while the action schedule continues.
         HoldEffects(u16)
-            check (duration) => ensure!(*duration != 0, "empty effect hold"),
+            check (duration) => (*duration != 0).require("empty effect hold")?,
         /// Initialize at creation before the ordinary effect update.
         InitializedEffect { appearance: EffectAppearance, origin: AttackOrigin },
         UnisonFeedback { duration: u16, limit: u8 },
@@ -220,10 +197,7 @@ attack_events! {
             /// None adopts the actor's effect scale.
             scale: Option<f32>,
             follow: bool,
-        } check { heading, scale, .. } => ensure!(
-            heading.is_none_or(f32::is_finite) && scale.is_none_or(positive),
-            "invalid targeted effect transform"
-        ),
+        } check { heading, scale, .. } => (heading.is_none_or(f32::is_finite) && scale.is_none_or(positive)).require("invalid targeted effect transform")?,
         Notice { duration: u16 },
         EffectNotice { text: String, duration: u16 },
         Voice { sound: Sound, priority: VoicePriority },
@@ -235,7 +209,7 @@ attack_events! {
             options: Arc<[Sound]>,
             elemental_change: Option<bool>,
             short_if_delayed: Option<Sound>,
-        } check { options, .. } => ensure!(!options.is_empty(), "attack voice has no options"),
+        } check { options, .. } => (!options.is_empty()).require("attack voice has no options")?,
         Sound { sound: Option<Sound>, priority: u8 },
         PrimaryWeapons(bool),
         Pose(AttackPose),
@@ -269,7 +243,10 @@ impl AttackEvent {
                 appearance: None,
             }
         } else {
-            Self::Projectile(definition)
+            Self::Projectile {
+                definition,
+                shot: Default::default(),
+            }
         }
     }
 
@@ -277,10 +254,7 @@ impl AttackEvent {
         match self {
             // ContinueContact shares the active window's struck list.
             Self::Contact(_) | Self::Throw(_) => true,
-            Self::Projectile(definition) | Self::ProjectileAt { definition, .. } => {
-                definition.contact.is_some()
-            }
-            Self::ProjectileShot(shot) => shot.definition.contact.is_some(),
+            Self::Projectile { definition, .. } => definition.contact.is_some(),
             Self::ContactBurst { definition, .. } => {
                 sequence.contact_target == Some(sequence.target) && definition.contact.is_some()
             }
@@ -335,7 +309,7 @@ impl AttackEvent {
 }
 
 /// Resolve the live participant or target transform at the event's gameplay age.
-pub type AttackOrigin = resonance_content::battle_unison::Origin<crate::MeleeAnchor>;
+pub type AttackOrigin = resonance_content::battle_action::AttackOrigin<crate::MeleeAnchor>;
 
 fn effect_cue(origin: AttackOrigin, request: EffectRequest, initialized: bool) -> Cue {
     match origin {
@@ -396,8 +370,7 @@ fn resolve_origin(
         AttackOrigin::Bone(anchor) => (
             battle
                 .models
-                .as_ref()
-                .context("action effect has no model")?
+                .require("action effect has no model")?
                 .anchor(actor, anchor)?,
             None,
         ),
@@ -408,7 +381,7 @@ fn resolve_origin(
 pub struct StealDefinition {
     pub gald: bool,
     pub luck_divisor: NonZeroU16,
-    pub success: Arc<crate::ActionDefinition>,
+    pub success: Arc<PreparedAttack>,
     pub success_voice: Option<Sound>,
     pub failure_voice: Option<Sound>,
 }
@@ -426,7 +399,7 @@ pub enum EntryCondition {
 #[derive(Debug, Clone)]
 pub struct AttackEntry {
     pub condition: EntryCondition,
-    pub alternate: Arc<crate::ActionDefinition>,
+    pub alternate: Arc<PreparedAttack>,
 }
 
 impl AttackEntry {
@@ -443,6 +416,8 @@ state_record! {
         /// An attack with no events or recovery delay; callers supply its gameplay duration.
         pub fn new(end_at: u16) -> Self {}
 
+        pub tp_cost: u16,
+        pub normal: Option<NormalAttack>,
         /// Resolve once before the first combo input.
         pub entry: Option<AttackEntry>,
         /// Completing a pose blend lets an active contact hit the same target again.
@@ -466,6 +441,11 @@ state_record! {
 }
 
 impl PreparedAttack {
+    pub fn priced(mut self, tp_cost: u16) -> Arc<Self> {
+        self.tp_cost = tp_cost;
+        Arc::new(self)
+    }
+
     // Admission precedes payment and the entry roll. Both variants must reserve
     // the same scene, so looking at the first track consumes no random draws.
     pub(crate) fn scene_protection(&self) -> Option<u16> {
@@ -477,29 +457,27 @@ impl PreparedAttack {
 
     pub(crate) fn validate(&self) -> Result<()> {
         if let Some(entry) = &self.entry {
-            let ActionExecution::Attack(alternate) = &entry.alternate.execution else {
-                anyhow::bail!("attack choice requires attacks");
-            };
-            ensure!(alternate.entry.is_none(), "nested attack choice");
+            let alternate = &entry.alternate;
+            alternate.entry.is_none().require("nested attack choice")?;
             alternate.validate()?;
-            requirements!("attack choices must agree on scene protection" =>
-                self.scene_protection() == alternate.scene_protection()
-            );
+            (self.scene_protection() == alternate.scene_protection())
+                .require("attack choices must agree on scene protection")?;
         }
         if let Some(recovery) = self.contact_recovery {
             recovery.validate()?;
         }
-        requirements! {
-            "unordered attack events" => self.events.is_sorted_by_key(|event| event.0);
-            "attack chain opens after recovery" => self.chain_at.is_none_or(|at| at <= self.end_at);
-            "attack combo retry is outside its chaining timeline" =>
-                self.chain_retry_at.is_none_or(
-                    |retry| self.chain_at.is_some_and(|at| retry >= at) && retry <= self.end_at
-                );
-            "attack combo input deadline is outside its chaining timeline" =>
-                self.combo_input_until
-                    .is_none_or(|until| self.chain_at.is_some() && until <= self.end_at);
-        }
+        self.events
+            .is_sorted_by_key(|event| event.0)
+            .require("unordered attack events")?;
+        self.chain_at
+            .is_none_or(|at| at <= self.end_at)
+            .require("attack chain opens after recovery")?;
+        self.chain_retry_at
+            .is_none_or(|retry| self.chain_at.is_some_and(|at| retry >= at) && retry <= self.end_at)
+            .require("attack combo retry is outside its chaining timeline")?;
+        self.combo_input_until
+            .is_none_or(|until| self.chain_at.is_some() && until <= self.end_at)
+            .require("attack combo input deadline is outside its chaining timeline")?;
         use AttackEvent::*;
         let scene_count = self
             .events
@@ -512,46 +490,40 @@ impl PreparedAttack {
             match event {
                 Contact(definition) | ContinueContact(definition) => {
                     crate::melee::validate(definition)?;
-                    ensure!(definition.duration > 0, "empty melee window");
+                    (definition.duration > 0).require("empty melee window")?;
                     let active = u32::from(*at) < contact_end;
                     if matches!(event, ContinueContact(_)) {
-                        ensure!(active, "contact continuation has no active window");
+                        active.require("contact continuation has no active window")?;
                     } else {
-                        ensure!(!active, "overlapping attack contacts");
+                        (!active).require("overlapping attack contacts")?;
                     }
                     contact_end = u32::from(*at) + u32::from(definition.duration);
                 }
                 WaitForHit { deadline, .. } | Command(Op::WaitForEffectiveHit { deadline }) => {
-                    ensure!(
-                        *at <= *deadline && *deadline <= self.end_at,
-                        "contact wait deadline outside attack"
-                    )
+                    (*at <= *deadline && *deadline <= self.end_at)
+                        .require("contact wait deadline outside attack")?
                 }
                 Land {
                     settle: Some(_), ..
                 } => {
-                    ensure!(
-                        self.events[index + 1..]
+                    self.events[index + 1..]
                             .iter()
-                            .all(|(_, event)| event.runs_during_landing()),
-                        "settling landing only permits sounds, cut-ins, camera shots, collision and armor cleanup afterward"
-                    );
+                            .all(|(_, event)| event.runs_during_landing()).require("settling landing only permits sounds, cut-ins, camera shots, collision and armor cleanup afterward")?;
                 }
                 Steal(recipe) => {
-                    let ActionExecution::Attack(success) = &recipe.success.execution else {
-                        anyhow::bail!("steal success requires an attack");
-                    };
-                    requirements!("invalid steal success continuation" =>
-                        success.entry.is_none(),
-                        success.events.iter().all(|(age, event)| *age >= *at
-                            && !matches!(event, Steal(_) | Command(Op::ActionScene { .. })))
-                    );
+                    let success = &recipe.success;
+                    (success.entry.is_none()
+                        && success.events.iter().all(|(age, event)| {
+                            *age >= *at
+                                && !matches!(event, Steal(_) | Command(Op::ActionScene { .. }))
+                        }))
+                    .require("invalid steal success continuation")?;
                     success.validate()?;
                 }
-                Command(Op::ActionScene { party_protection }) => ensure!(
-                    *at == 0 && *party_protection > 0 && scene_count == 1,
-                    "invalid action scene entry"
-                ),
+                Command(Op::ActionScene { party_protection }) => {
+                    (*at == 0 && *party_protection > 0 && scene_count == 1)
+                        .require("invalid action scene entry")?
+                }
                 Command(Op::CameraShot(shot)) => {
                     shot.validate_end(*at, self.end_at)?;
                 }
@@ -591,21 +563,6 @@ fn roll_lucky_alternate(
     uses >= minimum_uses && random.next_u16() % 100 < luck / divisor
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AttackRun {
-    Starting,
-    /// Hit-stop or learning delayed playback after the entry choice.
-    WaitingToStart,
-    Active {
-        next_event: usize,
-        delay: u32,
-    },
-    Settling {
-        terminal: usize,
-        recover_at: u32,
-    },
-}
-
 impl Battle {
     fn action_uses(&self, sequence: &Sequence) -> u16 {
         self.technique_catalogue_for_action(sequence.actor, sequence.action)
@@ -615,40 +572,33 @@ impl Battle {
 
     /// Keep a combo through gaps between authored hits, never through the outro.
     /// A final swing may already be submitted when the victim takes its turn.
-    pub(crate) fn pending_mystic_combo(
-        &self,
-        victim: ActorId,
-        contacts: &crate::contact::Contacts,
-    ) -> Option<ActionId> {
+    pub(crate) fn pending_mystic_combo(&self, victim: ActorId) -> Option<ActionId> {
         let reaction = &self.actors[victim].reaction;
         if reaction.combo_hits == 0 {
             return None;
         }
-        self.sequences().find_map(|(&id, sequence)| {
+        self.sequences().find_map(|sequence| {
+            let id = sequence.id;
             if sequence.target != victim || sequence.unison {
                 return None;
             }
-            let ActionExecution::Attack(attack) = &sequence.definition.execution else {
+            let ActionDefinition::Attack(attack) = &sequence.definition else {
                 return None;
             };
-            if !self
-                .action_scenes
-                .iter()
-                .any(|scene| scene.action == id && scene.hit_target)
-            {
+            if !sequence.hit_target || self.runtime[sequence.actor].martial_scene != Some(id) {
                 // A party finisher can carry its owner's combo through startup,
                 // even before its first scene hit or without a reservation.
                 let row = self.prepared.technique(sequence.actor, sequence.action)?;
                 if !row.capabilities.requires_overlimit
                     || !row.is_martial_finisher()
-                    || reaction.contributor_hits[sequence.actor.index()] == 0
+                    || self.contributor_hits(victim)[sequence.actor.index()] == 0
                 {
                     return None;
                 }
             }
             let next = match sequence.execution {
-                Execution::Attack(AttackRun::Starting | AttackRun::WaitingToStart) => 0,
-                Execution::Attack(AttackRun::Active { next_event, delay }) => {
+                Execution::Attack(AttackPhase::Opening { .. }) => 0,
+                Execution::Attack(AttackPhase::Active { next_event, delay }) => {
                     if attack.rearm_on_blend
                         && let Some(window) = &sequence.melee
                         && let Some(blend) = &sequence.pose_blend
@@ -660,7 +610,7 @@ impl Battle {
                     next_event
                 }
                 // A final-tick launch can still hit while the actor recovers.
-                Execution::Attack(AttackRun::Settling { .. }) | Execution::Recovering { .. } => {
+                Execution::Attack(AttackPhase::Settling { .. }) | Execution::Recovering { .. } => {
                     attack.events.len()
                 }
                 _ => return None,
@@ -672,7 +622,7 @@ impl Battle {
                     .melee
                     .as_ref()
                     .is_some_and(|window| !window.struck.contains(victim))
-                || contacts.pending_melee(id, victim)
+                || self.action_pass.pending_melee(id, victim)
                 || self
                     .projectiles
                     .values()
@@ -686,23 +636,23 @@ impl Battle {
     }
 }
 
-impl ActionTick<'_> {
+impl Sequence {
     /// Scatter and hammer trajectories draw three values in order. A replay
     /// provides the entire triplet for this release or leaves the gameplay RNG in charge.
     fn projectile_samples(
         &mut self,
+        battle: &mut Battle,
         #[cfg(any(test, feature = "test-support"))] recorded: impl FnOnce(
             &mut crate::random_inputs::Inputs,
             crate::random_inputs::Key,
         ) -> Result<[u16; 3]>,
     ) -> Result<[u16; 3]> {
-        let battle = &mut self.battle;
         #[cfg(any(test, feature = "test-support"))]
         if let Some(inputs) = &mut battle.random_inputs {
             let key = crate::random_inputs::Key {
                 clock: battle.ledger.elapsed_ticks,
-                owner: self.sequence.actor,
-                target: self.sequence.target,
+                owner: self.actor,
+                target: self.target,
                 action: self.id.0,
                 contact: crate::random_inputs::Contact::Projectile(battle.next_projectile),
             };
@@ -713,35 +663,32 @@ impl ActionTick<'_> {
 
     fn emit(
         &mut self,
+        battle: &mut Battle,
         projectile: Arc<ProjectileDefinition>,
         position: [f32; 3],
         launch: crate::projectile::Launch,
     ) -> Result<()> {
-        self.battle.emit_at(
+        battle.emit_at(
             projectile,
             self.id,
-            self.sequence.actor,
-            self.sequence.target,
+            self.actor,
+            self.target,
             position,
             launch,
         )?;
         Ok(())
     }
 
-    fn advance_contact(
-        &mut self,
-        contacts: &mut crate::contact::Contacts,
-        waiting: bool,
-    ) -> Result<()> {
-        let (_, id, sequence, cues) = self.parts();
-        let Some(window) = &mut sequence.melee else {
+    fn advance_contact(&mut self, battle: &mut Battle, waiting: bool) -> Result<()> {
+        let id = self.id;
+        let Some(window) = &mut self.melee else {
             return Ok(());
         };
-        let actor = sequence.actor;
+        let actor = self.actor;
         if let Some(slot) = window.definition.trail {
             // The countdown consumes one tick before this contact's draw visit.
             let duration = crate::WeaponTrailDuration::AtLeast(2);
-            cues.push(Cue::WeaponTrail {
+            battle.cues.push(Cue::WeaponTrail {
                 actor,
                 slot,
                 duration,
@@ -754,9 +701,11 @@ impl ActionTick<'_> {
             window.origins.clear();
             None
         };
-        contacts.melee_at(actor, id, &window.definition, window.struck, frozen)?;
-        if sequence.age + 1 >= window.end_at {
-            sequence.melee = None;
+        battle
+            .action_pass
+            .submit_melee(actor, id, &window.definition, window.struck, frozen)?;
+        if self.age + 1 >= window.end_at {
+            self.melee = None;
         }
         Ok(())
     }
@@ -794,15 +743,32 @@ impl Traversal {
 }
 
 impl Battle {
-    /// Resolve the entry once before sampling the first combo input.
-    pub(crate) fn choose_attack_entry(&mut self, id: ActionId, sequence: &mut Sequence) {
-        let ActionExecution::Attack(attack) = &sequence.definition.execution else {
+    /// Hit stop delays payment and playback. The selected track already owns input.
+    pub(crate) fn prepare_attack_entry(&mut self, sequence: &mut Sequence, waiting: bool) {
+        let Execution::Attack(AttackPhase::Opening { selected }) = &mut sequence.execution else {
+            return;
+        };
+        let ActionDefinition::Attack(attack) = &sequence.definition else {
             unreachable!("attack entry needs a prepared attack")
         };
+        let actor = sequence.actor;
+        if !waiting && !sequence.learning && !sequence.unison {
+            let cost = self.action_quote(actor, sequence.tp_action);
+            let owner = &mut self.actors[actor];
+            let paid = cost.min(u32::from(owner.tp));
+            owner.tp -= paid as u16;
+            if attack.normal.is_none() {
+                self.settle_arte_payment(actor, paid);
+            }
+        }
+        if *selected {
+            return;
+        }
+        *selected = true;
         let Some(entry) = &attack.entry else {
             return;
         };
-        let owner = &self.actors[sequence.actor];
+        let owner = &self.actors[actor];
         let alternate = match entry.condition {
             EntryCondition::Airborne => owner.airborne(),
             EntryCondition::Lucky { .. } => entry.roll_lucky(
@@ -813,22 +779,37 @@ impl Battle {
         };
         if alternate {
             if sequence.unison && matches!(entry.condition, EntryCondition::Lucky { .. }) {
-                self.unison.track_lucky_entry(sequence.actor, id);
+                self.unison.track_lucky_entry(sequence.actor, sequence.id);
             }
             sequence.select_attack_track(Arc::clone(&entry.alternate));
         }
     }
 }
 
+/// The attack track owns its cursor and its landing deadline.
+#[derive(Clone, Copy)]
+pub(crate) enum AttackPhase {
+    /// Learning or hit stop can hold an already selected entry.
+    Opening {
+        selected: bool,
+    },
+    Active {
+        next_event: usize,
+        delay: u32,
+    },
+    Settling {
+        terminal: usize,
+        recover_at: u32,
+    },
+}
+
 pub(crate) fn step(
-    mut tick: ActionTick<'_>,
-    run: AttackRun,
-    contacts: &mut crate::contact::Contacts,
+    battle: &mut Battle,
+    sequence: &mut Sequence,
+    run: AttackPhase,
     items: &mut dyn crate::item::Provider,
 ) -> ActionStep {
-    let (battle, _, sequence, _) = tick.parts();
-    let definition = Arc::clone(&sequence.definition);
-    let ActionExecution::Attack(attack) = &definition.execution else {
+    let ActionDefinition::Attack(attack) = sequence.definition.clone() else {
         unreachable!("attack lifecycle needs a prepared attack")
     };
     let actor = sequence.actor;
@@ -852,7 +833,11 @@ pub(crate) fn step(
     // landing use the original action age, even on an early touchdown.
     let age = sequence.age;
     use AttackEvent::*;
-    let tail = |tick: &mut ActionTick<'_>, terminal: usize, recovering: bool| -> Result<()> {
+    let tail = |battle: &mut Battle,
+                sequence: &mut Sequence,
+                terminal: usize,
+                recovering: bool|
+     -> Result<()> {
         for (at, event) in &attack.events[terminal + 1..] {
             let at = u32::from(*at);
             // Recovery discards the remaining timeline. Remove pending armor
@@ -863,28 +848,28 @@ pub(crate) fn step(
                 _ => age == at,
             };
             if due && event.runs_during_landing() {
-                event.perform(tick)?;
+                event.perform(battle, sequence)?;
             }
         }
         Ok(())
     };
-    let settle = |mut tick: ActionTick<'_>,
-                  contacts: &mut crate::contact::Contacts,
+    let settle = |battle: &mut Battle,
+                  sequence: &mut Sequence,
                   terminal: usize,
                   recover_at: u32,
                   entering: bool|
      -> ActionStep {
         let complete = age >= recover_at;
-        tick.sequence.execution = Execution::Attack(AttackRun::Settling {
+        sequence.execution = Execution::Attack(AttackPhase::Settling {
             terminal,
             recover_at,
         });
-        tail(&mut tick, terminal, complete)?;
+        tail(battle, sequence, terminal, complete)?;
         // Landing changes the pose, not the lifetime of an active strike.
         if entering || !complete {
-            tick.advance_contact(contacts, false)?;
+            sequence.advance_contact(battle, false)?;
         }
-        let battle = tick.battle;
+
         let runtime = &mut battle.runtime[actor];
         if entering && runtime.body_bypass_ticks == 0 {
             runtime.body_bypass &= attack.events[terminal + 1..].iter().any(|(at, event)| {
@@ -900,10 +885,14 @@ pub(crate) fn step(
         {
             pose.play(battle, actor);
         }
-        Ok(complete.then_some(recovery))
+        Ok(Some(if complete {
+            Step::Recover(recovery)
+        } else {
+            Step::Advance
+        }))
     };
     let (mut next_event, mut delay) = match run {
-        AttackRun::Starting | AttackRun::WaitingToStart => {
+        AttackPhase::Opening { .. } => {
             let movement = &mut battle.actors[actor].movement;
             movement.braking = ATTACK_BRAKING;
             movement.restore_gravity();
@@ -913,11 +902,11 @@ pub(crate) fn step(
             }
             (0, 0)
         }
-        AttackRun::Active { next_event, delay } => (next_event, delay),
-        AttackRun::Settling {
+        AttackPhase::Active { next_event, delay } => (next_event, delay),
+        AttackPhase::Settling {
             terminal,
             recover_at,
-        } => return settle(tick, contacts, terminal, recover_at, false),
+        } => return settle(battle, sequence, terminal, recover_at, false),
     };
     if sequence
         .pose_blend
@@ -948,13 +937,12 @@ pub(crate) fn step(
             pose.play(battle, actor);
         }
         sequence.melee = None;
-        return Ok(Some(recovery));
+        return Ok(Some(Step::Recover(recovery)));
     }
     let event_age = age - delay;
     let initial_delay = delay;
     let mut defeat = None;
     while let Some((at, event)) = attack.events.get(next_event) {
-        let (battle, _, sequence, cues) = tick.parts();
         if u32::from(*at) > event_age || defeat.is_some_and(|(end, _)| *at > end) {
             break;
         }
@@ -970,7 +958,7 @@ pub(crate) fn step(
                             pose.play(battle, actor);
                         }
                         sequence.melee = None;
-                        return Ok(Some(recovery));
+                        return Ok(Some(Step::Recover(recovery)));
                     }
                     delay += 1;
                     break;
@@ -982,7 +970,7 @@ pub(crate) fn step(
                     Some(target) => items.steal(crate::item::StealRequest {
                         user: actor,
                         target,
-                        guaranteed: equipment.guaranteed_steal,
+                        guaranteed: equipment.ex.has(Ex::StealSuccess),
                         gald: recipe.gald,
                         adjusted_roll: steal_roll(
                             equipment.luck,
@@ -994,34 +982,33 @@ pub(crate) fn step(
                 };
                 if let Some(stolen) = item {
                     if let Some(voice) = recipe.success_voice {
-                        cues.push(battle.voice_cue(actor, voice, VoicePriority::Action, None));
+                        battle.play_voice(actor, voice, VoicePriority::Action, None, None);
                     }
-                    cues.push(Cue::Stole {
+                    battle.cues.push(Cue::Stole {
                         actor,
                         loot: stolen,
                     });
-                    sequence.definition = Arc::clone(&recipe.success);
+                    sequence.definition = ActionDefinition::Attack(recipe.success.clone());
                     sequence.combo = None;
                     sequence.melee = None;
-                    let continuation = AttackRun::Active {
+                    let continuation = AttackPhase::Active {
                         next_event: 0,
                         delay: 0,
                     };
-                    return step(tick, continuation, contacts, items);
+                    return step(battle, sequence, continuation, items);
                 }
                 if battle.random.next_u16() & 1 != 0
                     && let Some(voice) = recipe.failure_voice
                 {
-                    cues.push(battle.voice_cue(actor, voice, VoicePriority::Action, None));
+                    battle.play_voice(actor, voice, VoicePriority::Action, None, None);
                 }
             }
             Command(Op::Defeat { rewards }) => {
                 defeat = Some((*at, *rewards));
             }
             Command(Op::Stun) => {
-                battle.enter_action_stun(actor, cues);
+                battle.enter_action_stun(actor);
                 sequence.melee = None;
-                sequence.execution = Execution::Finished;
                 return Ok(None);
             }
             WaitForLandingChain { .. } | Land { .. } => {
@@ -1049,7 +1036,7 @@ pub(crate) fn step(
                             }
                         )
                     }) {
-                        tail(&mut tick, terminal, false)?;
+                        tail(battle, sequence, terminal, false)?;
                     }
                     break;
                 }
@@ -1068,56 +1055,56 @@ pub(crate) fn step(
                         let mut request =
                             appearance.at(actor, actor, owner.position, owner.heading);
                         request.scale = owner.effect_scale;
-                        cues.push(Cue::InitializedEffect(request));
+                        battle.cues.push(Cue::InitializedEffect(request));
                     }
                     if let Some(ticks) = duration {
-                        return settle(tick, contacts, next_event, age + u32::from(*ticks), true);
+                        return settle(battle, sequence, next_event, age + u32::from(*ticks), true);
                     }
                 }
             }
-            _ => event.perform(&mut tick)?,
+            _ => event.perform(battle, sequence)?,
         }
         next_event += 1;
     }
-    let (battle, id, sequence, cues) = tick.parts();
+    let id = sequence.id;
     if let Some((_, rewards)) = defeat {
         if !rewards {
             battle.ledger.exclude_reward(actor);
         }
-        battle.defeat_actor(actor, cues);
+        battle.defeat_actor(actor);
         battle.retarget_after_defeat(actor)?;
         return Ok(None);
     }
-    sequence.execution = Execution::Attack(AttackRun::Active { next_event, delay });
+    sequence.execution = Execution::Attack(AttackPhase::Active { next_event, delay });
     if let Some(traversal) = &sequence.traversal {
         traversal.advance(age, &mut battle.actors[actor]);
     }
     let waiting = delay != initial_delay;
     if waiting {
-        cues.push(Cue::PauseActionEffects(id));
+        battle.cues.push(Cue::PauseActionEffects(id));
     }
-    tick.advance_contact(contacts, waiting)?;
+    sequence.advance_contact(battle, waiting)?;
     // Feedback and redundant cleanup cannot extend gameplay; contacts and landing can.
     if age >= u32::from(attack.end_at)
-        && tick.sequence.melee.is_none()
+        && sequence.melee.is_none()
         && attack.events[next_event..]
             .iter()
             .all(|(_, event)| event.discardable())
     {
-        return Ok(Some(recovery));
+        return Ok(Some(Step::Recover(recovery)));
     }
-    Ok(None)
+    Ok(Some(Step::Advance))
 }
 
-impl ActionTick<'_> {
+impl Sequence {
     /// Play instructions that need no resource lookup. Waits and termination
     /// are resolved by the track before this point.
-    fn issue(&mut self, op: &Op) -> Result<()> {
+    fn issue(&mut self, battle: &mut Battle, op: &Op) -> Result<()> {
         use NormalAttack::{Low, Neutral, Thrust};
         use Op::*;
-        let (battle, id, sequence, cues) = self.parts();
-        let actor = sequence.actor;
-        let target = battle.actors[sequence.target].position;
+        let id = self.id;
+        let actor = self.actor;
+        let target = battle.actors[self.target].position;
         let owner = &mut battle.actors[actor];
         let movement = &mut owner.movement;
         let models = &mut battle.model_requests;
@@ -1126,7 +1113,7 @@ impl ActionTick<'_> {
                 let minimum_forward = owner.side == crate::Side::Party
                     && battle.runtime[actor].combo.normal_links == 0
                     && matches!(
-                        sequence.normal,
+                        self.normal,
                         Some(NormalState::Attack(Neutral | Thrust | Low))
                     );
                 if let Some(forward) = forward {
@@ -1173,8 +1160,8 @@ impl ActionTick<'_> {
                 // turn a short lunge into an arena-wide relocation.
                 let distance = ((target[0] - start[0]).hypot(target[2] - start[2]) + clearance)
                     .min(max_distance);
-                sequence.traversal = Some(Traversal {
-                    started_at: sequence.age,
+                self.traversal = Some(Traversal {
+                    started_at: self.age,
                     duration,
                     start,
                     end: [
@@ -1218,7 +1205,7 @@ impl ActionTick<'_> {
                     camera.request_distance(distance, duration, action, focus);
                 }
             }
-            CameraShot(ref shot) => sequence.start_camera_shot(battle, shot),
+            CameraShot(ref shot) => self.start_camera_shot(battle, shot),
             PassThrough { enabled, duration } => {
                 let runtime = &mut battle.runtime[actor];
                 runtime.body_bypass = enabled;
@@ -1235,25 +1222,20 @@ impl ActionTick<'_> {
             WeaponVisibility(ref slots) | ActionWeaponVisibility(ref slots) => {
                 // Unison can miss before the scene takes its weapon snapshot.
                 // Scope even an opener's initial show to the action.
-                if sequence.unison || matches!(op, ActionWeaponVisibility(_)) {
+                if self.unison || matches!(op, ActionWeaponVisibility(_)) {
                     battle
                         .models
-                        .as_mut()
-                        .context("action weapon visibility has no model")?
+                        .require_mut("action weapon visibility has no model")?
                         .override_action_weapons(actor, id, &[])?;
                 }
                 for &(slot, visible) in slots {
                     let hidden = &mut battle.actors[actor].hidden_normal_weapons;
-                    if sequence.definition.normal.is_some() && !visible {
+                    if self.definition.normal_attack().is_some() && !visible {
                         hidden.insert(slot);
                         continue;
                     }
                     hidden.remove(&slot);
-                    models.push(ModelRequest::Weapon {
-                        actor,
-                        slot,
-                        visible,
-                    });
+                    battle.models.set_weapon_visibility(actor, slot, visible)?;
                 }
             }
             SecondaryWind { enabled, duration } => {
@@ -1282,7 +1264,7 @@ impl ActionTick<'_> {
                             .push(ModelRequest::Tint { actor: id, color });
                     }
                     if ally.hp > 0 && ally.available() {
-                        battle.recover_vitals(id, i16::from(percent), false, true, cues)?;
+                        battle.recover_vitals(id, i16::from(percent), false, true)?;
                     }
                 }
             }
@@ -1290,7 +1272,12 @@ impl ActionTick<'_> {
                 let owner = &mut battle.actors[actor];
                 if owner.hp > 0 {
                     let amount = i32::from(percent);
-                    cues.push(owner.recover_percent(actor, crate::RecoveryKind::Hp, amount, true));
+                    battle.cues.push(owner.recover_percent(
+                        actor,
+                        crate::RecoveryKind::Hp,
+                        amount,
+                        true,
+                    ));
                 }
             }
             ReactionArmor(duration) => battle.actors[actor]
@@ -1304,11 +1291,11 @@ impl ActionTick<'_> {
             ActionScene { .. } => {}
             StatUp { condition, amount } => {
                 let owner = &mut battle.actors[actor];
-                owner
-                    .conditions
-                    .apply_stat_condition(condition, amount, 0, false);
-                cues.push(owner.condition_label(actor, crate::conditions::ConditionLabel::Applied));
-                cues.push(Cue::DeferredFlash {
+                owner.apply_script_stat(condition, amount, 0);
+                battle
+                    .cues
+                    .push(owner.condition_label(actor, crate::conditions::ConditionLabel::Applied));
+                battle.cues.push(Cue::DeferredFlash {
                     actor,
                     color: [112, 40, 40],
                     fade_first: true,
@@ -1327,7 +1314,7 @@ impl ActionTick<'_> {
                         continue;
                     }
                     if dispel {
-                        battle.apply_cure(target, Cure::AntiMagic, cues);
+                        battle.apply_cure(target, Cure::AntiMagic);
                     }
                     let mut label = None;
                     for group in groups {
@@ -1342,11 +1329,13 @@ impl ActionTick<'_> {
                         .or(label);
                     }
                     if let Some(kind) = label {
-                        cues.push(battle.actors[target].condition_label(target, kind));
+                        battle
+                            .cues
+                            .push(battle.actors[target].condition_label(target, kind));
                     }
                 }
             }
-            Trail { slot, duration } => cues.push(Cue::WeaponTrail {
+            Trail { slot, duration } => battle.cues.push(Cue::WeaponTrail {
                 actor,
                 slot,
                 duration,
@@ -1361,8 +1350,8 @@ impl ActionTick<'_> {
 
 impl AttackEvent {
     /// Commands that cannot suspend or replace the running attack.
-    fn launch(&self, tick: &mut ActionTick<'_>) -> Result<()> {
-        let (battle, id, sequence, cues) = tick.parts();
+    fn launch(&self, battle: &mut Battle, sequence: &mut Sequence) -> Result<()> {
+        let id = sequence.id;
         use AttackEvent::*;
         let (actor, target) = (sequence.actor, sequence.target);
         let heading = battle.actors[actor].heading;
@@ -1375,16 +1364,14 @@ impl AttackEvent {
             battle.emit_at(definition.clone(), id, actor, target, position, heading)
         };
         match self {
-            Projectile(projectile) | StealBonus { projectile, .. } => {
-                let count = match self {
-                    StealBonus { odds, .. } => steal_bonus_count(
-                        *odds,
-                        battle.action_uses(sequence),
-                        battle.actors[actor].equipment.luck,
-                        &mut battle.random,
-                    ),
-                    _ => 1,
-                };
+            Projectile { definition, shot } => shot.emit(battle, sequence, definition)?,
+            StealBonus { odds, projectile } => {
+                let count = steal_bonus_count(
+                    *odds,
+                    battle.action_uses(sequence),
+                    battle.actors[actor].equipment.luck,
+                    &mut battle.random,
+                );
                 for _ in 0..count {
                     battle.emit(projectile.clone(), id, actor, target, origin)?;
                 }
@@ -1392,7 +1379,7 @@ impl AttackEvent {
             MarkCycloneTarget(appearance) => {
                 let origin = battle.actors[target].audio_position();
                 sequence.cyclone_target = Some((target, origin));
-                cues.push(Cue::InitializedEffect(
+                battle.cues.push(Cue::InitializedEffect(
                     appearance.at(actor, target, origin, 0.),
                 ));
             }
@@ -1412,9 +1399,9 @@ impl AttackEvent {
                     }) {
                         sequence.cyclone_target = None;
                     } else {
-                        let origin = battle.actor_emission_centers[target.index()];
+                        let origin = battle.runtime[target].geometry.emission;
                         launch(battle, definition, target, origin, heading)?;
-                        cues.push(Cue::InitializedEffect(EffectRequest {
+                        battle.cues.push(Cue::InitializedEffect(EffectRequest {
                             follow: Some(EffectFollow::Center(target)),
                             ..appearance.at(actor, target, origin, 0.)
                         }));
@@ -1422,7 +1409,7 @@ impl AttackEvent {
                 }
             }
             Throw(flight) => battle.throw_weapon(actor, id, Arc::clone(flight)),
-            HammerProjectile(definition) => definition.emit(tick)?,
+            HammerProjectile(definition) => definition.emit(battle, sequence)?,
             GroundProjectiles {
                 definitions,
                 retreat,
@@ -1464,7 +1451,6 @@ impl AttackEvent {
                     launch(battle, definition, target, origin, heading)?;
                 }
             }
-            ProjectileShot(definition) => definition.emit(tick)?,
             ReleaseSpell {
                 definition,
                 aim,
@@ -1474,14 +1460,9 @@ impl AttackEvent {
                 sound,
             } => {
                 let target = battle.aimed_target(actor, *aim, target);
-                if let Some(resident) = battle.release_volley(
-                    Arc::clone(definition),
-                    actor,
-                    target,
-                    *slot,
-                    Some(id),
-                    cues,
-                )? {
+                if let Some(resident) =
+                    battle.release_volley(Arc::clone(definition), actor, target, *slot, Some(id))?
+                {
                     battle.actors[actor].casting_state.power_percent = 100;
                     battle.volleys.get_mut(&resident).unwrap().cast_pose =
                         Some((id, sequence.action));
@@ -1492,29 +1473,18 @@ impl AttackEvent {
                             tint: *tint,
                             ..appearance.centered(actor, owner)
                         };
-                        cues.push(if definition.transition_ticks > 0 {
+                        battle.cues.push(if definition.transition_ticks > 0 {
                             Cue::InitializedEffect(request)
                         } else {
                             Cue::Effect(request)
                         });
                     }
                     if let Some(sound) = sound {
-                        cues.push(Cue::sound(actor, *sound, owner.position, 1));
+                        battle
+                            .cues
+                            .push(Cue::sound(actor, *sound, owner.position, 1));
                     }
                 }
-            }
-            ProjectileAt {
-                definition,
-                origin,
-                heading,
-                height,
-            } => {
-                let (mut position, _) = resolve_origin(*origin, battle, actor, target)?;
-                if let Some(height) = height {
-                    position[1] = *height;
-                }
-                let heading = heading.unwrap_or(battle.actors[actor].heading);
-                launch(battle, definition, target, position, heading)?;
             }
             ProjectileRing {
                 definition,
@@ -1549,7 +1519,7 @@ impl AttackEvent {
                     let origin = battle.actor(victim)?.audio_position();
                     launch(battle, definition, target, origin, heading)?;
                     if let Some(appearance) = appearance {
-                        cues.push(Cue::InitializedEffect(
+                        battle.cues.push(Cue::InitializedEffect(
                             appearance.at(actor, victim, origin, heading),
                         ));
                     }
@@ -1560,16 +1530,16 @@ impl AttackEvent {
         Ok(())
     }
 
-    fn perform(&self, tick: &mut ActionTick<'_>) -> Result<()> {
-        let (battle, id, sequence, cues) = tick.parts();
+    fn perform(&self, battle: &mut Battle, sequence: &mut Sequence) -> Result<()> {
+        let id = sequence.id;
         use AttackEvent::*;
         let (actor, target) = (sequence.actor, sequence.target);
         let models = &mut battle.model_requests;
-        let voice = |battle: &mut Battle, sound, priority| {
+        let voice = |battle: &mut Battle, sound, priority, short| {
             let action = (priority == VoicePriority::Action
-                && sequence.definition.normal.is_none())
+                && sequence.definition.normal_attack().is_none())
             .then_some(id);
-            battle.voice_cue(actor, sound, priority, action)
+            battle.play_voice(actor, sound, priority, action, short)
         };
         match *self {
             DelayChainBelowProficiency { minimum, ticks } => {
@@ -1580,7 +1550,7 @@ impl AttackEvent {
                 }
             }
             UseItem(item) => {
-                battle.release_enemy_item(actor, target, item, cues)?;
+                battle.release_enemy_item(actor, target, item)?;
             }
             ActionEffect { appearance, origin }
             | InitializedActionEffect { appearance, origin }
@@ -1592,7 +1562,7 @@ impl AttackEvent {
                 let owner = &battle.actors[actor];
                 let mut request = appearance.at(actor, target, point, owner.heading);
                 request.follow = follow;
-                cues.push(match *self {
+                battle.cues.push(match *self {
                     EffectAt {
                         heading,
                         scale,
@@ -1617,9 +1587,9 @@ impl AttackEvent {
                     },
                 });
             }
-            HoldEffects(duration) => cues.push(Cue::HoldEffects(duration)),
+            HoldEffects(duration) => battle.cues.push(Cue::HoldEffects(duration)),
             UnisonFeedback { duration, limit } => battle.unison_feedback(duration, limit),
-            StageTint(tint) => cues.push(Cue::StageTint(tint)),
+            StageTint(tint) => battle.cues.push(Cue::StageTint(tint)),
             SceneCamera(request) => {
                 if let Some(camera) = &mut battle.camera {
                     camera.request_scene_from(Some(id), request);
@@ -1628,7 +1598,9 @@ impl AttackEvent {
             Sound { sound, priority } => {
                 let position = battle.actors[actor].position;
                 if let Some(sound) = sound {
-                    cues.push(Cue::sound(actor, sound, position, priority));
+                    battle
+                        .cues
+                        .push(Cue::sound(actor, sound, position, priority));
                 }
             }
             Cutin {
@@ -1637,34 +1609,33 @@ impl AttackEvent {
                 duration,
                 hold_ticks,
             } => {
-                cues.push(battle.cutin(id, scene, image, duration, hold_ticks));
+                battle.cutin(id, scene, image, duration, hold_ticks);
             }
             TemporaryWeapons(_) | RestoreWeapons => {
                 let models = battle
                     .models
-                    .as_mut()
-                    .context("temporary weapon action has no models")?;
+                    .require_mut("temporary weapon action has no models")?;
                 if let TemporaryWeapons(definitions) = self {
                     models.override_action_weapons(actor, id, definitions)?;
                 } else {
                     models.restore_action_weapons(actor, id);
                 }
             }
-            Notice { duration } => cues.push(Cue::Notice {
+            Notice { duration } => battle.cues.push(Cue::Notice {
                 actor,
                 action: sequence.action,
                 duration,
             }),
             EffectNotice { ref text, duration } => {
-                cues.push(Cue::effect_notice(actor, text, duration))
+                battle.cues.push(Cue::effect_notice(actor, text, duration))
             }
             WeightedVoice { choice, priority } => {
                 let roll = (battle.voice_random.next_u16() % 100) as u8;
                 if let Some(sound) = choice.select(roll) {
-                    cues.push(voice(battle, sound, priority));
+                    voice(battle, sound, priority, None);
                 }
             }
-            Voice { sound, priority } => cues.push(voice(battle, sound, priority)),
+            Voice { sound, priority } => voice(battle, sound, priority, None),
             VoiceChoice {
                 ref options,
                 elemental_change,
@@ -1676,13 +1647,12 @@ impl AttackEvent {
                     } else {
                         battle.voice_random.next_u32() as usize % options.len()
                     };
-                    let mut cue = voice(battle, options[choice], VoicePriority::Action);
-                    if let Some(short) = short_if_delayed
-                        && let Cue::Voice { timing, .. } = &mut cue
-                    {
-                        *timing = crate::VoiceTiming::ShortIfDelayed(short);
-                    }
-                    cues.push(cue);
+                    voice(
+                        battle,
+                        options[choice],
+                        VoicePriority::Action,
+                        short_if_delayed,
+                    );
                 }
             }
             PrimaryWeapons(visible) => models.push(ModelRequest::PrimaryWeapons { actor, visible }),
@@ -1731,7 +1701,7 @@ impl AttackEvent {
                     AttackOrigin::ActorRoot
                 };
                 let (point, follow) = resolve_origin(anchor, battle, actor, actor)?;
-                cues.push(Cue::Effect(EffectRequest {
+                battle.cues.push(Cue::Effect(EffectRequest {
                     follow,
                     tint: tints[element],
                     ..appearance.at(actor, actor, point, owner.heading)
@@ -1758,7 +1728,7 @@ impl AttackEvent {
             }
             Seal(definition) => {
                 let source = ContactSource::Melee { actor, action: id };
-                battle.attempt_seal(actor, sequence.struck_target(), definition, source, cues)?;
+                battle.attempt_seal(actor, sequence.struck_target(), definition, source)?;
             }
             Drain {
                 kind,
@@ -1766,10 +1736,10 @@ impl AttackEvent {
                 ex_bonus,
             } => {
                 let damage = sequence.struck.map_or(0, |(_, damage)| damage);
-                battle.drain_contact(actor, damage, kind, percent, ex_bonus, cues)?;
+                battle.drain_contact(actor, damage, kind, percent, ex_bonus)?;
             }
             RecoveryDown { color, duration } => {
-                battle.apply_recovery_down(actor, target, color, duration, cues)?;
+                battle.apply_recovery_down(actor, target, color, duration)?;
             }
             SpecialGuard => {
                 battle.begin_special_guard(actor, sequence.action)?;
@@ -1779,8 +1749,8 @@ impl AttackEvent {
                 armor.threshold = threshold;
                 armor.received = 0;
             }
-            Command(ref op) => tick.issue(op)?,
-            launch_events!() => self.launch(tick)?,
+            Command(ref op) => sequence.issue(battle, op)?,
+            launch_events!() => self.launch(battle, sequence)?,
             timeline_events!() => unreachable!("timeline commands are handled by step"),
         }
         Ok(())

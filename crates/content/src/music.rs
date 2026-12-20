@@ -1,9 +1,6 @@
 //! Recorded music owns its optional room preset, independently of native aliases.
-use crate::{
-    field_audio::reverb,
-    resources::{Key as ResourceKey, Resource},
-};
-use anyhow::{Context, Result};
+use crate::prelude::*;
+use crate::{field_audio::reverb, resources::Key as ResourceKey};
 
 pub type Key = ResourceKey<Definition>;
 
@@ -30,17 +27,13 @@ impl Resource for Definition {
 pub fn capture(
     snapshot: &mut crate::library::Snapshot,
     path: &str,
-    cancelled: &impl Fn() -> bool,
 ) -> Result<crate::library::StreamReader> {
-    anyhow::ensure!(!cancelled(), "music preparation cancelled");
     let binding = snapshot.resolve(path)?;
-    anyhow::ensure!(
-        binding.extension() == "flac" && binding.silence().is_none(),
-        "music must reference a FLAC recording: {path}"
-    );
+    (binding.extension() == "flac" && binding.silence().is_none())
+        .require_with(|| format!("music must reference a FLAC recording: {path}"))?;
     let file = snapshot
         .open_stream(path)
         .with_context(|| format!("open music recording {path}"))?;
-    anyhow::ensure!(!cancelled(), "music preparation cancelled");
+    snapshot.check()?;
     Ok(file)
 }

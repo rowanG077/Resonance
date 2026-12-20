@@ -221,7 +221,7 @@ pub(crate) mod tests {
 
     pub(super) fn install(events: &mut EventRuntime, catalog: SkitCatalog) {
         let resources = ResourceLibrary {
-            library: Some(ROSTER.1.clone()),
+            content: ROSTER.1.clone().into(),
             skits: Some(Arc::new(catalog)),
             ..Default::default()
         };

@@ -1,8 +1,9 @@
 //! Silent visual-request inventory using ordinary dialogue reveal/advance.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
+use resonance_content::Required;
 use resonance_events::input::{Button, Buttons};
 use resonance_game::field::replay::InputReplay;
-use resonance_game::field::{FieldCheckpoint, FieldEntry, FieldInput, FieldSession};
+use resonance_game::field::{FieldCheckpoint, FieldEntry, FieldInput, Prepared};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -75,10 +76,10 @@ fn main() -> Result<()> {
     for tick in 0..30000 {
         if trigger.is_some() && session.checkpoint().is_ok() {
             let key = trigger.take().unwrap();
-            ensure!(
-                session.events.trigger(key, confirmed)?,
-                "field trigger {key} is unavailable"
-            );
+            session
+                .events
+                .trigger(key, confirmed)?
+                .require_with(|| format!("field trigger {key} is unavailable"))?;
         }
         if let Some(movie) = &session.events.world.movie
             && movie.operation.is_pending()
@@ -209,28 +210,20 @@ fn main() -> Result<()> {
         }
         if let Some(transition) = w.field_transition.clone() {
             println!("tick {tick}: field transition {transition:?}");
-            ensure!(
-                follow,
-                "transition requested; use --follow to enter the next field"
-            );
-            let (_, assets) = resonance_content::field::document::capture_scene(
-                &mut snapshot,
-                &transition.map,
-                || false,
-            )?;
+            follow.require("transition requested; use --follow to enter the next field")?;
+            let (_, assets) =
+                resonance_content::field::document::capture_scene(&mut snapshot, &transition.map)?;
             let next_files = Arc::new(resonance_content::prepared::Files::capture_snapshot(
                 &snapshot,
-                || false,
-                probe.files.diagnostics().clone(),
             )?);
-            let next = FieldSession::enter_captured(
-                &assets,
-                resonance_game::menu::Resources::prepared(next_files, data.clone(), None),
-                FieldEntry {
-                    available_fields: probe.fields.clone(),
-                    ..FieldEntry::from_transition(&session, &transition)?
-                },
-            )?;
+            let next = Prepared::captured(
+                assets,
+                resonance_game::menu::Resources::probe(next_files, data.clone())?,
+            )?
+            .enter(FieldEntry {
+                available_fields: probe.fields.clone(),
+                ..FieldEntry::from_transition(&session, &transition)?
+            })?;
             session.events.cancel();
             session = next;
             continue;

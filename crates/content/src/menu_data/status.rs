@@ -1,4 +1,5 @@
 use super::*;
+use crate::Required;
 
 asset_choices! {
     #[derive(PartialOrd, Ord)]
@@ -115,62 +116,58 @@ impl BattleForm {
 
     pub(super) fn prepare(
         &mut self,
-        artes: &crate::arte::document::Prepared,
+        entries: &crate::resources::Catalogue<crate::arte::document::Entry>,
+        unison_artes: &UnisonArtes,
         profile: &crate::battle_rules::Character,
     ) -> Result<()> {
-        requirements! {
-            "empty normal combo" => self.normal_combo_limit > 0;
-            "invalid initial EX skills" =>
-                !self.ex_skills.name.is_empty(),
-                self
-                    .ex_skills
-                    .initial
-                    .iter()
-                    .zip(&self.ex_skills.board.levels)
-                    .all(|(skill, level)| level.contains(skill));
-        }
+        (self.normal_combo_limit > 0).require("empty normal combo")?;
+        (!self.ex_skills.name.is_empty()
+            && self
+                .ex_skills
+                .initial
+                .iter()
+                .zip(&self.ex_skills.board.levels)
+                .all(|(skill, level)| level.contains(skill)))
+        .require("invalid initial EX skills")?;
         let known = self.artes.iter().collect::<BTreeSet<_>>();
-        ensure!(known.len() == self.artes.len(), "duplicate form arte");
+        (known.len() == self.artes.len()).require("duplicate form arte")?;
         self.hidden.clear();
         self.learnable.clear();
         for rule in &profile.finishers {
             if known.contains(&rule.output) {
                 for key in rule.required_artes() {
-                    ensure!(
-                        known.contains(key),
-                        "finisher {} requires {key} in form artes",
-                        rule.output
-                    );
+                    known.contains(key).require_with(|| {
+                        format!("finisher {} requires {key} in form artes", rule.output)
+                    })?;
                 }
                 self.hidden.insert(rule.output.clone());
                 self.learnable.extend(rule.learn_on_victory.clone());
             }
         }
         for link in &self.overlimit_links {
-            ensure!(
-                !self.hidden.contains(&link.finisher),
-                "Over Limit link duplicates profile finisher {}",
-                link.finisher
-            );
+            (!self.hidden.contains(&link.finisher)).require_with(|| {
+                format!(
+                    "Over Limit link duplicates profile finisher {}",
+                    link.finisher
+                )
+            })?;
         }
         self.hidden.extend(
             self.overlimit_links
                 .iter()
                 .map(|link| link.finisher.clone()),
         );
-        ensure!(
-            self.hidden.is_disjoint(&self.learnable),
-            "a hidden finisher cannot be a victory reward"
-        );
-        let entries = artes.catalogue.entries();
+        self.hidden
+            .is_disjoint(&self.learnable)
+            .require("a hidden finisher cannot be a victory reward")?;
         for id in &self.artes {
             if let Some(base) = &entries.get(id)?.menu.elemental_base {
-                requirements! {
-                    "hidden finisher {base} cannot trigger an elemental substitution" =>
-                        !self.hidden.contains(base);
-                    "elemental arte {id} cannot be a finisher or victory reward" =>
-                        !self.hidden.contains(id), self.learnable.insert(id.clone());
-                }
+                (!self.hidden.contains(base)).require_with(|| {
+                    format!("hidden finisher {base} cannot trigger an elemental substitution")
+                })?;
+                (!self.hidden.contains(id) && self.learnable.insert(id.clone())).require_with(
+                    || format!("elemental arte {id} cannot be a finisher or victory reward"),
+                )?;
             }
         }
         // A reassigned guard is self-targeted, even if its shared arte has a placement.
@@ -179,12 +176,12 @@ impl BattleForm {
             .chain(self.shortcuts.iter().flatten())
             .chain(self.unison_artes.first())
         {
-            ensure!(self.starts_with(id), "invalid starting arte {id}");
+            self.starts_with(id)
+                .require_with(|| format!("invalid starting arte {id}"))?;
         }
         for id in &self.unison_artes {
-            requirements!("invalid Unison arte {id}" =>
-                known.contains(id), !self.hidden.contains(id), artes.menu[id].unison_usable
-            );
+            (known.contains(id) && !self.hidden.contains(id) && unison_artes.contains_key(id))
+                .require_with(|| format!("invalid Unison arte {id}"))?;
         }
         for link in &self.overlimit_links {
             use crate::battle_rules::MartialTrigger;
@@ -194,30 +191,24 @@ impl BattleForm {
                 _ => anyhow::bail!("invalid Over Limit link to {}", link.finisher),
             };
             let output = &entries.get(&link.finisher)?.rules.capabilities;
-            ensure!(
-                known.contains(&link.finisher)
-                    && output.requires_overlimit
-                    && output.offensive
-                    && output.target == crate::arte::TechniqueTarget::Enemy
-                    && !output.spell
-                    && output.family == Some(crate::arte::ArteFamily::Finisher)
-                    && !inputs.is_empty()
-                    && inputs
-                        .iter()
-                        .all(|id| known.contains(id) && !self.hidden.contains(id)),
-                "invalid Over Limit link to {}",
-                link.finisher
-            );
+            (known.contains(&link.finisher)
+                && output.requires_overlimit
+                && output.offensive
+                && output.target == crate::arte::TechniqueTarget::Enemy
+                && !output.spell
+                && output.family == Some(crate::arte::ArteFamily::Finisher)
+                && !inputs.is_empty()
+                && inputs
+                    .iter()
+                    .all(|id| known.contains(id) && !self.hidden.contains(id)))
+            .require_with(|| format!("invalid Over Limit link to {}", link.finisher))?;
             // A replacement inherits the selected command's recipient.
             if !replace {
                 continue;
             }
             for id in inputs {
-                ensure!(
-                    id != &self.guard
-                        && entries.get(id)?.rules.capabilities.target == output.target,
-                    "Over Limit replacement needs an enemy-targeted command other than guard: {id}"
-                );
+                (id != &self.guard
+                        && entries.get(id)?.rules.capabilities.target == output.target).require_with(|| format!("Over Limit replacement needs an enemy-targeted command other than guard: {id}"))?;
             }
         }
         Ok(())
@@ -233,11 +224,11 @@ pub struct FormCutin {
 
 pub type FormEvent =
     crate::battle_normal::Event<crate::battle_action::ActionHit, u16, u16, crate::sound::Key>;
-#[symphonia_script::asset(strict, PartialEq)]
-pub struct FormTrack {
+#[symphonia_script::asset(strict, PartialEq, symphonia_script::TryMap)]
+pub struct FormTrack<E = FormEvent> {
     pub role: u8,
     pub phase: u8,
-    pub events: Vec<(u16, FormEvent)>,
+    pub events: Vec<(u16, E)>,
     #[serde(default)]
     pub release_bone: Option<String>,
 }
@@ -253,7 +244,7 @@ pub struct OverlimitLink {
 #[symphonia_script::asset(sparse, Default, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct EquipmentProperties {
-    pub battle_form: Option<BattleForm>,
+    pub battle_form: Option<std::sync::Arc<BattleForm>>,
     pub combo_damage: ComboDamage,
     pub free_arte_chance: u8,
     pub attack_element: Option<Element>,
@@ -299,30 +290,18 @@ impl ComboDamage {
             .min(u32::from(self.limit) * 100)
     }
 }
-#[symphonia_script::asset]
-pub struct EquipmentEffect {
-    pub suppresses: Vec<crate::items::DescriptionKey>,
-}
-#[symphonia_script::asset(Default)]
-pub struct StatusData {
-    pub equipment_effects: BTreeMap<crate::items::DescriptionKey, EquipmentEffect>,
-}
+pub type StatusData = crate::resources::Catalogue<crate::items::Description>;
 impl StatusData {
     pub fn validate(&self, items: &super::MenuItems) -> Result<()> {
-        requirements!("invalid equipment effects" =>
-            self.equipment_effects
-                .iter()
-                .all(|(id, e)| !e.suppresses.contains(id)
-                    && e.suppresses
-                        .iter()
-                        .all(|i| self.equipment_effects.contains_key(i))),
-            items.values().all(|i| i
-                .properties
+        (self.iter().all(|(id, e)| {
+            !e.suppresses().contains(id) && e.suppresses().iter().all(|i| self.contains_key(i))
+        }) && items.values().all(|i| {
+            i.properties
                 .descriptions
                 .iter()
-                .all(|id| self.equipment_effects.contains_key(id)))
-        );
-        Ok(())
+                .all(|id| self.contains_key(id))
+        }))
+        .require("invalid equipment effects")
     }
 }
 impl FormCutin {

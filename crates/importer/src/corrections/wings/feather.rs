@@ -4,11 +4,12 @@ use resonance_content::field::{LOCAL_MODEL_RESOURCES, document};
 use resonance_formats::ktx2;
 use symphonia_constants::{FieldId, FieldModelId};
 
-pub(super) fn cook(source: &Source, output: &Path, models: &document::ModelMappings) -> Result<()> {
-    let mask = sparkle_mask(source)?;
+pub(super) fn cook(job: Import<'_>, models: &document::ModelMappings) -> Result<()> {
+    let output = job.output;
+    let mask = sparkle_mask(job.source)?;
     // Great Seed uses the shared model. The Tower has its own copy and clips.
     let tower = FieldId::TowerOfSalvation0152.resource_name().unwrap();
-    let actors: document::Actors = read_json(output, &format!("fields/{tower}/actors.jsonc"))?;
+    let actors: document::Actors = output.load(&format!("fields/{tower}/actors.jsonc"))?;
     for (key, descriptor) in [
         (
             models.target(FieldModelId::BlueFeather.raw())?,
@@ -19,16 +20,15 @@ pub(super) fn cook(source: &Source, output: &Path, models: &document::ModelMappi
             "ela_d05_b000_OBJ000.TOMDLB_D",
         ),
     ] {
-        let mut model: document::Model = read_json(output, &key.entry_path())?;
+        let mut model: document::Model = output.entry(key)?;
         let [part] = model.parts.as_mut_slice() else {
             bail!("unexpected feather parts in {key}");
         };
         let [material] = part.materials.as_mut_slice() else {
             bail!("unexpected feather materials in {key}");
         };
-        requirements!("unexpected feather stages in {key}" =>
-            part.textures.len() == 1, material.multiply.is_none()
-        );
+        (part.textures.len() == 1 && material.multiply.is_none())
+            .require_with(|| format!("unexpected feather stages in {key}"))?;
         // The feather controller scrolls texture 1 on all three passes.
         let mut binding = material.color.clone().context("missing feather sampler")?;
         binding.texture = 1;
@@ -37,8 +37,8 @@ pub(super) fn cook(source: &Source, output: &Path, models: &document::ModelMappi
         let path = format!("{key}/textures/body-texture-1.ktx2");
         output.save_bytes(&path, &mask)?;
         part.textures.push(path);
-        output.save_bytes(&part.mesh, &feather_mesh(source, descriptor)?)?;
-        output::resource(output, key, &model)?;
+        output.save_bytes(&part.mesh, &feather_mesh(job.source, descriptor)?)?;
+        output.publish(key, &model)?;
     }
     Ok(())
 }
@@ -47,7 +47,7 @@ fn sparkle_mask(source: &Source) -> Result<Vec<u8>> {
     // Blue Sparkle Wings repeats the motif in red. Map its 24–255 range
     // to the original mask's 126–255 opacity, leaving feather RGB untouched.
     let mut image = ui_images::read(source, "NPC_ALL_B357_PIC000_PIC000.totexb_d")?;
-    requirements!("unexpected wing sparkle sheet" => image.dimensions() == (64, 64));
+    (image.dimensions() == (64, 64)).require("unexpected wing sparkle sheet")?;
     for pixel in image.pixels_mut() {
         let intensity = f32::from(pixel[0].saturating_sub(24)) / 231.;
         *pixel = image::Rgba([255, 255, 255, 126 + (intensity * 129.).round() as u8]);

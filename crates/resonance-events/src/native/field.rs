@@ -1,9 +1,9 @@
 //! Field service bindings. Scene setup supplies all asset and event mappings.
 use super::{DONE, NativeHost, NativeResult, Reply, Wait, answer, exchange, require, xyz};
-use crate::ScriptResult;
 use crate::field_exit::Transfer;
+use crate::prelude::*;
 use crate::{
-    Actor, Animation, ResourceKind,
+    Animation, ResourceKind,
     animation::slot,
     camera::{CameraRig, FieldCamera},
     world::{
@@ -11,7 +11,7 @@ use crate::{
         Face, Trigger, TriggerKind,
     },
 };
-use crate::{ResourceLibrary, SceneDestination, WorldTarget};
+use crate::{SceneDestination, WorldTarget};
 use resonance_content::{
     figurine::Figurine,
     monster::Monster,
@@ -23,8 +23,7 @@ use symphonia_constants::{
     FieldSystemCommand, GeometryQuery, HeadingOperation, ParticleRecipe, SceneryAnimationChannel,
     SceneryLayer, VoiceBankSlot, WorldTransferId,
 };
-use symphonia_script::NativeCall;
-use symphonia_script::vm::{NativeValue, NativeValue::Scalar};
+use symphonia_script::vm::NativeValue::Scalar;
 
 impl ResourceLibrary {
     fn catalogue<T: Resource>(&self) -> Result<&Catalogue<T>, String> {
@@ -185,8 +184,8 @@ impl NativeHost<'_> {
                 .world
                 .current_field
                 .as_ref()
-                .map_or(world, ResourceLibrary::asset);
-            Ok(NativeResult::Resource(field))
+                .map_or(world, |key|key.script_value());
+            Ok(NativeResult::value(field))
         };
         PreloadField(h, a) {
             h.world.preload_field = if a[0] == Scalar(-1) || world_map(&a[0]) {
@@ -202,7 +201,7 @@ impl NativeHost<'_> {
                 .actors
                 .get(&id)
                 .and_then(|actor| actor.character.as_ref())
-                .map_or(Scalar(id), ResourceLibrary::asset);
+                .map_or(Scalar(id), |key|key.script_value());
             match a[0] {
                 Scalar(-1) => {}
                 Scalar(crate::CONTROLLED_ACTOR) => {
@@ -222,7 +221,7 @@ impl NativeHost<'_> {
                         .script()?;
                 }
             }
-            Ok(NativeResult::Resource(previous))
+            Ok(NativeResult::value(previous))
         };
         FieldSystem(h, a) => h.field_system(a[0].as_scalar()?, &a[1]);
         PlayWorldCinematic(h, a) => {
@@ -677,7 +676,7 @@ impl NativeHost<'_> {
                 actor.character = Some(owner);
                 actor.party_member = true;
             } else if let Some(owner) = &actor.character
-                && self.resources.library.is_some()
+                && self.resources.namespace().is_ok()
                 && self.resources.entry(owner)?.native_actor_slot == Some(id)
                 && self.world.party_actor(owner)?.is_none()
             {
@@ -1093,7 +1092,7 @@ impl NativeHost<'_> {
             if op == NativeCall::GetSynopsisStatus {
                 return answer(previous.map_or(0, |e| e.value));
             }
-            let original_leader = if h.resources.library.is_some() {
+            let original_leader = if h.resources.namespace().is_ok() {
                 h.resources.key_if_bound::<resonance_content::characters::Entry>(&Scalar(1))?
             } else {
                 None
@@ -1779,7 +1778,7 @@ impl NativeHost<'_> {
             actor.visible = false;
             actor.contact = crate::ActorContact::None;
             actor.visual_only();
-            actor.emitter = Some(emitter);
+            actor.emitter = Some(Box::new(emitter));
             actor.set_movement_speed(a[7] as f32);
             h.world.insert_actor(a[0], actor);
         }

@@ -1,6 +1,9 @@
 //! Field scene instances: shared cooked assets, independent actor state.
-use crate::{model_asset::asset_ready, native::DistanceFog};
-use resonance_content::requirements;
+use crate::prelude::*;
+use crate::{
+    model_asset::{Batch, Loader, asset_ready},
+    native::DistanceFog,
+};
 #[path = "field_backdrop.rs"]
 mod backdrop;
 #[cfg(test)]
@@ -23,7 +26,7 @@ use super::{
     materials::{TitleOutput, TitleSurface},
     new_game::{FieldPackage, Session},
 };
-use anyhow::{Context as ContextExt, Result, ensure};
+use anyhow::{Context as ContextExt, Result};
 use bevy::{
     camera::{RenderTarget, visibility::RenderLayers},
     render::{
@@ -41,7 +44,6 @@ use resonance_content::field::{
     DrawStage, FieldAssets, MODEL_DRAW_SPAN, SCENERY_RESOURCE_BASE,
     document::{Model, ModelKey},
 };
-use resonance_content::library::Library;
 use resonance_content::menu_data::CustomizeSettings;
 use resonance_events::effect::Blend;
 use resonance_events::input::{Button, Buttons};
@@ -49,11 +51,8 @@ use resonance_events::{Face, effect::LightPosition};
 use resonance_game::field::{FieldEntry, FieldInput, FieldSession};
 pub use sequence::{CaptureMoment, FieldControls, FieldScene, FieldSequence};
 use std::{
-    collections::{BTreeMap, BTreeSet},
     fs,
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
-    time::Instant,
+    sync::{Mutex, Weak},
 };
 #[cfg(test)]
 mod retirement_tests;
@@ -136,9 +135,7 @@ pub(super) struct FieldPreparation;
 impl Plugin for FieldPlugin {
     fn build(&self, app: &mut App) {
         prediction::install(app);
-        schedule_controls(app, gather_controls);
         app.add_plugins(FieldRendering)
-            .init_resource::<Controls>()
             .add_systems(
                 Update,
                 field_ui::subtitles
@@ -150,13 +147,9 @@ impl Plugin for FieldPlugin {
                 FixedUpdate,
                 (advance_live, recover)
                     .chain()
-                    .before(super::new_game::advance)
+                    .in_set(super::timing::Tick::Field)
                     .run_if(not(resource_exists::<super::language::Pending>))
                     .run_if(super::battle::field_running),
-            )
-            .add_systems(
-                Update,
-                super::field_rumble::update.after(super::new_game::transition),
             )
             .add_systems(
                 Update,
@@ -219,7 +212,7 @@ impl Plugin for FieldRendering {
                         animation::prepare_prediction,
                         weapons::render,
                         weapons::physics_endpoints(),
-                        animation::present::<false>,
+                        animation::present,
                         model::attachments,
                         weapons::present(),
                         weapons::strings,
@@ -284,35 +277,7 @@ fn scene_systems() -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::Sc
         .chain()
 }
 
-#[derive(Resource, Default)]
-pub(super) struct Controls {
-    input: FieldInput,
-}
-impl Controls {
-    pub(super) fn current(&self) -> FieldInput {
-        self.input
-    }
-
-    pub(super) fn clear_actions(&mut self) {
-        self.input.pressed_buttons = Buttons::default();
-        self.input.scroll_pressed = [false; 2];
-        self.input.position_pressed = [false; 2];
-    }
-
-    /// Keep a tap while the renderer catches up with a selection change
-    /// (e.g. loading a preview), but never queue it through a busy operation.
-    pub(super) fn wait_for_menu(&mut self, menu: Option<&resonance_game::menu::Menu>) {
-        if menu.is_none_or(|menu| !menu.settled()) {
-            self.clear_actions();
-        }
-    }
-
-    pub(super) fn consume(&mut self) -> FieldInput {
-        let input = self.input;
-        self.clear_actions();
-        input
-    }
-}
+use crate::input::Controls;
 type Graphics = (Art, field_effects::Artwork);
 /// A live field package keeps its GPU resources while another scene is shown.
 /// Art points back weakly; retiring either side cannot form an ownership cycle.
@@ -329,7 +294,7 @@ pub(super) struct Art {
     pub(super) gpu: Option<u32>,
     pub(super) model_revision: Arc<()>,
     pub(super) retaining_output: bool,
-    pub(super) loads: super::loading::LoadTasks,
+    pub(super) loads: super::loading::LoadProgress,
     pub(super) loading_since: Instant,
     shadows: shadows::Artwork,
     pub(super) toon_ramp: Handle<Image>,
@@ -366,64 +331,27 @@ pub(super) use super::model_asset::Part;
 #[derive(Component, Clone, Copy)]
 pub(super) struct ActorGeometry(pub i32);
 
-/// Static draw metadata is resolved once per bound mesh. Actor bodies and
-/// weapon replacements publish the same ordering without revisiting materials.
-pub(super) struct ModelDraw {
-    pub(super) entity: Entity,
-    pub(super) slot: usize,
-    node: usize,
-    phase: ActorPhase,
-    order: u32,
-}
-
-impl ModelDraw {
-    pub(super) fn bind(
-        commands: &mut Commands,
-        actor: i32,
-        part: &Part,
-        model: &crate::model_asset::Instance,
-        surfaces: &[Handle<TitleSurface>],
-    ) -> Vec<Self> {
-        let mut draws = Vec::new();
-        model.bind_materials(commands, surfaces, |mut draw, node, slot| {
-            draw.insert((ActorGeometry(actor), DrawOrder(Layer::Scene(0), 0, 0)));
-            draws.push(Self {
-                entity: draw.id(),
-                node,
-                slot,
-                phase: ActorPhase::for_material(&part.spec, slot),
-                order: part.spec.materials[slot].draw_order,
-            });
-        });
-        draws
-    }
-
-    pub(super) fn order(
-        &self,
-        orders: &mut Query<&mut DrawOrder>,
+impl Batch {
+    /// Scripts can move a whole actor between passes. Geometry and skin
+    /// ownership are unaffected when a costume or weapon changes the order.
+    pub(super) fn field_order(
+        &mut self,
+        model: &Part,
         actor: usize,
         layer: i8,
         stage: Option<Layer>,
         pass: u32,
     ) {
-        if let Ok(mut order) = orders.get_mut(self.entity) {
-            let layer = stage.unwrap_or_else(|| Layer::field_actor(layer, self.phase));
-            order.set_if_neq(DrawOrder::field_model(
+        for draw in &self.data.draws {
+            let slot = draw.slot.0;
+            let layer = stage.unwrap_or_else(|| {
+                Layer::field_actor(layer, ActorPhase::for_material(&model.spec, slot))
+            });
+            self.slots[slot].order = DrawOrder::field_model(
                 layer,
                 actor,
-                self.order + pass * MODEL_DRAW_SPAN,
-            ));
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn body(entity: Entity) -> Self {
-        Self {
-            entity,
-            node: 0,
-            slot: 0,
-            phase: ActorPhase::Body,
-            order: 0,
+                model.spec.materials[slot].draw_order + pass * MODEL_DRAW_SPAN,
+            );
         }
     }
 }
@@ -435,22 +363,14 @@ pub(super) struct ActorPart {
     pub(super) resource: u32,
     pub(super) part: usize,
     pub(super) pass: u8,
-    pub(super) materials: Vec<Handle<TitleSurface>>,
     pub(super) winding: super::field_pose::Winding,
     pub(super) prepared: bool,
     pub(super) disabled: bool,
-    pub(super) geometry: Vec<ModelDraw>,
     pub(super) active_clip: Option<usize>,
-    shadow_anchor: Option<Entity>,
+    shadow_anchor: Option<crate::sparse_animation::affine::Joint>,
 }
 impl ActorPart {
-    pub(super) fn new(
-        actor: i32,
-        source: &resonance_events::Actor,
-        part: usize,
-        pass: u8,
-        materials: Vec<Handle<TitleSurface>>,
-    ) -> Self {
+    pub(super) fn new(actor: i32, source: &resonance_events::Actor, part: usize, pass: u8) -> Self {
         Self {
             actor,
             instance: source.instance,
@@ -459,11 +379,9 @@ impl ActorPart {
                 .expect("actor part has a selected model"),
             part,
             pass,
-            materials,
             winding: Default::default(),
             prepared: false,
             disabled: false,
-            geometry: Vec::new(),
             active_clip: None,
             shadow_anchor: None,
         }
@@ -478,6 +396,7 @@ impl ActorPart {
         world: &resonance_events::GameWorld,
         actor: &resonance_events::Actor,
         art: &'a Art,
+        batch: &Batch,
         surfaces: &Assets<TitleSurface>,
     ) -> Result<(usize, &'a Part)> {
         let order = world
@@ -491,15 +410,12 @@ impl ActorPart {
             .and_then(|parts| parts.get(self.part))
             .filter(|_| Some(self.resource) == actor.model_resource())
             .with_context(|| format!("actor {} has an unavailable model binding", self.actor))?;
-        ensure!(
-            self.materials.len() == part.spec.materials.len()
-                && self
-                    .materials
-                    .iter()
-                    .all(|material| surfaces.contains(material)),
-            "actor {} has an unavailable material",
-            self.actor
-        );
+        (batch.slots.len() == part.spec.materials.len()
+            && batch
+                .slots
+                .iter()
+                .all(|slot| surfaces.contains(&slot.material)))
+        .require_with(|| format!("actor {} has an unavailable material", self.actor))?;
         Ok((order, part))
     }
 
@@ -614,7 +530,11 @@ pub(super) fn save_point_drawn(world: &World, actor: i32) -> bool {
             !parts.is_empty()
                 && parts.iter().all(|&entity| {
                     world.get::<ActorPart>(entity).is_some_and(|part| {
-                        part.prepared && !part.disabled && !part.geometry.is_empty()
+                        part.prepared
+                            && !part.disabled
+                            && world
+                                .get::<Batch>(entity)
+                                .is_some_and(|b| !b.data.draws.is_empty())
                     }) && world
                         .get::<Visibility>(entity)
                         .is_some_and(|visibility| *visibility != Visibility::Hidden)
@@ -631,11 +551,12 @@ pub(super) fn save_point_diagnostic(world: &World) -> serde_json::Value {
     serde_json::json!(session.events.world.save_points.iter().map(|point| {
         let passes: Vec<_> = art.and_then(|art| art.instances.get(&point.actor)).into_iter().flatten().filter_map(|&entity| {
             let part = world.get::<ActorPart>(entity)?;
+            let batch=world.get::<Batch>(entity)?;
             Some(serde_json::json!({
                 "pass":part.pass, "clip":part.active_clip,
-                "meshes":part.geometry.iter().filter_map(|draw| world.get::<GlobalTransform>(draw.entity))
+                "meshes":batch.data.draws.iter().filter_map(|draw| batch.transforms.get(draw.node))
                     .map(|transform| transform.to_matrix().to_cols_array()).collect::<Vec<_>>(),
-                "materials":part.materials.iter().filter_map(|handle| surfaces.and_then(|surfaces| surfaces.get(handle)))
+                "materials":batch.slots.iter().filter_map(|slot| surfaces.and_then(|surfaces| surfaces.get(&slot.material)))
                     .map(|material| serde_json::json!({"uv_offsets":material.uv_offsets.to_array(),
                         "uv_scales":material.uv_scales.to_array(),"tint":material.tint.to_array()})).collect::<Vec<_>>()
             }))
@@ -669,7 +590,7 @@ pub(super) fn reset_live(world: &mut World) {
         }
     }
     if let Some(mut controls) = world.get_resource_mut::<Controls>() {
-        controls.input = Default::default();
+        controls.field = Default::default();
     }
 }
 
@@ -772,11 +693,10 @@ fn load_scene(
     server: Res<AssetServer>,
     formats: Option<Res<CompressedImageFormatSupport>>,
     ui_resident: Res<field_ui::Resident>,
+    resident: Res<super::loading::Resident>,
     shared_effects: Option<Res<field_effects::Shared>>,
     shared_shadows: Option<Res<SharedShadows>>,
-    mut materials: ResMut<Assets<field_ui::Surface>>,
     mut images: ResMut<Assets<Image>>,
-    mut meshes: ResMut<Assets<Mesh>>,
     mut surfaces: ResMut<Assets<TitleSurface>>,
     mut controls: Option<ResMut<Controls>>,
     mut failures: Failures,
@@ -790,21 +710,14 @@ fn load_scene(
     };
     let package = session.field_package();
     let assets = &package.assets;
-    let files = &package.menu.files;
+    let files = &package.menu().files;
     let formats = formats.map_or(CompressedImageFormats::NONE, |f| f.0);
-    let ui = field_ui::Artwork::load_with(
-        assets,
-        &server,
-        &mut materials,
-        &mut images,
-        formats,
-        files,
-        &ui_resident,
-    );
+    let ui =
+        field_ui::Artwork::load_with(assets, &server, &mut images, formats, files, &ui_resident);
     let Some(mut ui) = failures.require("field artwork preparation", ui) else {
         return;
     };
-    ui.prepare(&mut commands, &mut materials);
+    ui.prepare(&mut commands);
     let cache = &package.graphics;
     if capture.is_none()
         && let Some((art, effects)) = cache.lock().unwrap().take()
@@ -813,16 +726,12 @@ fn load_scene(
         commands.insert_resource(ui);
         commands.insert_resource(effects);
         commands.remove_resource::<super::loading::FieldPrefetch>();
-        controls.as_mut().unwrap().input = default();
+        controls.as_mut().unwrap().field = default();
         return;
     }
-    let effects = field_effects::Artwork::load(
-        package,
-        &server,
-        &mut meshes,
-        &mut surfaces,
-        shared_effects.as_deref(),
-    );
+    let loader = Loader::new(&server, resident.scope(files.clone()));
+    let effects =
+        field_effects::Artwork::load(package, &loader, &mut surfaces, shared_effects.as_deref());
     let Some(effects) = failures.require("field effect preparation", effects) else {
         return;
     };
@@ -833,12 +742,12 @@ fn load_scene(
         let Some(costumes) = failures.require("field costume selection", selection) else {
             return;
         };
-        let mut art = load_art(assets, &server, costumes.parts(assets));
+        let mut art = load_art(assets, loader, costumes.parts(assets));
         art.cache = Arc::downgrade(cache);
         controls.as_mut().unwrap().clear_actions();
         art
     } else {
-        load_art(assets, &server, Costumes::default().parts(assets))
+        load_art(assets, loader, Costumes::default().parts(assets))
     };
     if let Some(shared) = shared_shadows.as_deref() {
         art.shadows.reuse(shared);
@@ -846,56 +755,17 @@ fn load_scene(
     commands.insert_resource(art);
 }
 
-pub(super) fn schedule_controls<M>(
-    app: &mut App,
-    system: impl IntoScheduleConfigs<bevy::ecs::system::ScheduleSystem, M> + Copy,
-) {
-    let replay = resource_exists::<super::saves::ScenarioInput>;
-    app.add_systems(
-        PreUpdate,
-        system.after(bevy::input::InputSystems).run_if(not(replay)),
-    )
-    .add_systems(
-        FixedPreUpdate,
-        system.after(bevy::input::InputSystems).run_if(replay),
-    );
-}
-
-#[derive(SystemParam)]
-pub(super) struct Devices<'w, 's> {
-    keys: Res<'w, ButtonInput<KeyCode>>,
-    pub pads: Query<'w, 's, &'static Gamepad>,
-    previous: Local<'s, BTreeSet<resonance_content::input::PhysicalInput>>,
-}
-impl Devices<'_, '_> {
-    pub fn read(&mut self) -> crate::input::PhysicalState {
-        let mut physical = crate::input::PhysicalState::devices(&self.keys, &self.pads);
-        physical.track_edges(&mut self.previous);
-        physical
-    }
-}
-impl crate::input::PhysicalState {
-    pub(super) fn orders(&self, map: &resonance_content::input::Keymap) -> Vec2 {
-        use resonance_content::input::StandardAction::*;
-        let down = |action| f32::from(self.down(map, action));
-        Vec2::new(
-            down(OrderRight) - down(OrderLeft),
-            down(OrderUp) - down(OrderCancel),
-        )
-    }
-}
 pub(super) fn gather_controls(
-    mut devices: Devices,
-    mut controls: ResMut<Controls>,
+    physical: &crate::input::PhysicalState,
+    controls: &mut Controls,
     testing: Option<Res<super::testing::Controls>>,
     mut session: Option<ResMut<Session>>,
     mut title: Option<ResMut<super::saves::title::TitleMenu>>,
     preferences: Option<Res<super::config::Preferences>>,
 ) {
     use resonance_content::input::StandardAction as A;
-    let physical = devices.read();
     if testing.is_some_and(|c| c.paused || c.skipping) {
-        *controls = Controls::default();
+        controls.field = default();
         return;
     }
     let capture = crate::input::active_menu(
@@ -929,7 +799,7 @@ pub(super) fn gather_controls(
         )
         && menu.capture_physical(&inputs)
     {
-        *controls = Controls::default();
+        controls.field = default();
         return;
     }
     let menu = crate::input::active_menu(
@@ -942,18 +812,18 @@ pub(super) fn gather_controls(
         .and_then(|session| session.events.world.party.as_ref());
     let map = crate::input::active_keymap(menu, party, preferences.as_deref());
     let preview = physical.camera(map);
-    let previous_scroll = controls.input.scroll_direction;
-    controls.input.scroll_direction = i8::from(preview.y > 0.5) - i8::from(preview.y < -0.5);
+    let previous_scroll = controls.field.scroll_direction;
+    controls.field.scroll_direction = i8::from(preview.y > 0.5) - i8::from(preview.y < -0.5);
     for (index, sign) in [1, -1].into_iter().enumerate() {
-        controls.input.scroll_pressed[index] |=
-            controls.input.scroll_direction == sign && previous_scroll != sign;
+        controls.field.scroll_pressed[index] |=
+            controls.field.scroll_direction == sign && previous_scroll != sign;
     }
-    let previous_x = controls.input.preview_direction[0];
-    controls.input.position_pressed[0] |= preview.x < -0.5 && previous_x >= -0.5;
-    controls.input.position_pressed[1] |= preview.x > 0.5 && previous_x <= 0.5;
-    controls.input.preview_direction = preview.to_array();
-    let previous_direction = controls.input.direction;
-    controls.input.direction = (physical.movement(map) + physical.orders(map))
+    let previous_x = controls.field.preview_direction[0];
+    controls.field.position_pressed[0] |= preview.x < -0.5 && previous_x >= -0.5;
+    controls.field.position_pressed[1] |= preview.x > 0.5 && previous_x <= 0.5;
+    controls.field.preview_direction = preview.to_array();
+    let previous_direction = controls.field.direction;
+    controls.field.direction = (physical.movement(map) + physical.orders(map))
         .clamp_length_max(1.)
         .to_array();
     let mut held = Buttons::default();
@@ -971,7 +841,7 @@ pub(super) fn gather_controls(
         };
         let pressed = if let Some((axis, sign)) = direction {
             actions.iter().any(|&a| physical.digital_edge(map, a))
-                || controls.input.direction[axis] * sign > 0.5
+                || controls.field.direction[axis] * sign > 0.5
                     && previous_direction[axis] * sign <= 0.5
         } else {
             actions.iter().any(|&a| physical.edge(map, a))
@@ -979,9 +849,9 @@ pub(super) fn gather_controls(
         tapped = tapped.with(button, pressed);
     }
     // Retain taps until the simulation consumes them, even across a press and release.
-    controls.input.pressed_buttons = controls.input.pressed_buttons.union(tapped);
-    controls.input.held_buttons = held;
-    controls.input.run = !physical.down(map, A::Walk);
+    controls.field.pressed_buttons = controls.field.pressed_buttons.union(tapped);
+    controls.field.held_buttons = held;
+    controls.field.run = !physical.down(map, A::Walk);
 }
 
 #[allow(clippy::too_many_arguments)] // The fixed update waits for CPU and GPU preparation.
@@ -998,7 +868,6 @@ pub(super) fn advance_live(
     mut menu_memory: Option<ResMut<super::battle::MenuMemory>>,
     mut failures: Failures,
     resident: Res<super::loading::Resident>,
-    scenario: Option<ResMut<super::saves::ScenarioInput>>,
     audio: Option<Res<super::field_audio::Control>>,
     testing: Option<Res<super::testing::Controls>>,
     title: Option<Res<super::saves::title::TitleMenu>>,
@@ -1070,9 +939,7 @@ pub(super) fn advance_live(
     if let Some(camera) = &mut session.field_mut().events.world.field_camera {
         camera.view_aspect_ratio = display.0.aspect();
     }
-    if let Some(mut scenario) = scenario {
-        scenario.acknowledge_input();
-    }
+    controls.accept();
     if let Some(memory) = &menu_memory
         && &memory.ui != session.menu_memory()
     {
@@ -1181,10 +1048,7 @@ fn ui(
         Option<ResMut<super::credits::Playback>>,
     ),
     mut images: ResMut<Assets<Image>>,
-    mut materials: ResMut<Assets<field_ui::Surface>>,
     roots: Query<(Entity, &ActorPart, &super::field_animation::Rig)>,
-    children: Query<&Children>,
-    names: Query<&Name>,
     transforms: super::sparse_animation::affine::Helper,
     mut failures: Failures,
     mut applied: ResMut<Applied>,
@@ -1238,21 +1102,15 @@ fn ui(
         if world
             .field_model_actor(id)
             .is_some_and(|a| a.attachment.is_some())
-            && let Some(at) = position(root)
+            && let Some(at) = position(root.into())
         {
             art.attached_positions.insert(id, at);
         }
         // A streamed actor's bind pose is not the dialogue attachment pose.
         // Sample this tick's animation before retaining the attachment height.
-        let is_head = |&entity: &Entity| {
-            names
-                .get(entity)
-                .is_ok_and(|n| n.as_str().starts_with("head"))
-        };
         if rig.sampled
-            && let Some(at) = children
-                .iter_descendants(root)
-                .find(is_head)
+            && let Some(at) = transforms
+                .socket(root, |name| name.starts_with("head"))
                 .and_then(position)
         {
             heads.insert(id, at);
@@ -1294,7 +1152,6 @@ fn ui(
         prediction.as_deref(),
         &mut commands,
         &mut images,
-        &mut materials,
         &server,
     );
     let Some(ready) = failures.require("field skit rendering", skit) else {
@@ -1309,7 +1166,6 @@ fn ui(
         prediction.as_deref_mut(),
         &heads,
         &mut commands,
-        &mut materials,
     ) {
         failures.skip("field dialogue rendering", error);
         return;
@@ -1405,16 +1261,9 @@ impl Costumes {
         field: &'a FieldAssets,
     ) -> impl Iterator<Item = (u32, &'a [resonance_content::ScenePart])> {
         field
-            .actors
-            .iter()
-            .filter(move |actor| self.0.get(&actor.resource) != Some(&false))
-            .map(|actor| (actor.resource, actor.parts.as_slice()))
-            .chain(field.parts.iter().map(|part| {
-                (
-                    SCENERY_RESOURCE_BASE + u32::from(part.resource),
-                    std::slice::from_ref(part),
-                )
-            }))
+            .models()
+            .map(|model| model.parts())
+            .filter(|(id, _)| self.0.get(id) != Some(&false))
     }
 }
 pub(super) fn party_costume_keys(
@@ -1453,29 +1302,37 @@ fn load_costumes(
             && !art.models.contains_key(&actor.resource)
             && !art.failed_models.contains(&actor.resource)
         {
-            let parts = Part::group(&actor.parts, &server, &art.loads);
+            let parts = art
+                .loader(&server, &resident, files.clone())
+                .parts(&actor.parts);
             art.models.insert(actor.resource, parts);
             art.begin_model_load(&resident);
         }
     }
 }
 
-pub(super) fn load_toon_ramp(
-    field: &FieldAssets,
-    server: &AssetServer,
-    loads: &super::loading::LoadTasks,
-) -> Handle<Image> {
-    crate::model_asset::linear_image(server, field.toon_ramp.clone(), Some(loads))
+impl Art {
+    /// A script or costume can add a different capture while the original
+    /// scene is still loading. Count both batches toward the same barrier.
+    pub(super) fn loader<'a>(
+        &self,
+        server: &'a AssetServer,
+        resident: &super::loading::Resident,
+        files: Arc<resonance_content::prepared::Files>,
+    ) -> Loader<'a> {
+        let mut tasks = resident.scope(files);
+        tasks.progress = self.loads.clone();
+        Loader::new(server, tasks)
+    }
 }
 
 fn load_art<'a>(
     manifest: &FieldAssets,
-    server: &AssetServer,
+    loader: Loader,
     parts: impl Iterator<Item = (u32, &'a [resonance_content::ScenePart])>,
 ) -> Art {
-    let loads = super::loading::LoadTasks::default();
     let models = parts
-        .map(|(resource, parts)| (resource, Part::group(parts, server, &loads)))
+        .map(|(resource, parts)| (resource, loader.parts(parts)))
         .collect();
     Art {
         cache: Weak::new(),
@@ -1494,11 +1351,11 @@ fn load_art<'a>(
         panorama: manifest
             .panorama
             .as_ref()
-            .map(|path| panorama::Artwork::load(path, server, &loads)),
+            .map(|path| panorama::Artwork::load(path, &loader)),
         water: manifest.water.clone().map(water::Artwork::new),
-        shadows: shadows::Artwork::load(&manifest.contact_shadow, server),
-        toon_ramp: load_toon_ramp(manifest, server, &loads),
-        loads,
+        shadows: shadows::Artwork::load(&manifest.contact_shadow, &loader),
+        toon_ramp: loader.linear(&manifest.toon_ramp),
+        loads: loader.tasks.progress,
     }
 }
 
@@ -1511,7 +1368,7 @@ pub(super) fn prepared_live_test_art(session: &Session, server: &AssetServer) ->
 
 #[cfg(test)]
 pub(super) fn prepared_test_art(manifest: &FieldAssets, server: &AssetServer) -> Art {
-    let mut art = load_art(manifest, server, std::iter::empty());
+    let mut art = load_art(manifest, Loader::new(server, default()), std::iter::empty());
     art.ready = true;
     art
 }
@@ -1559,11 +1416,14 @@ fn prepare(
                 .with_context(|| format!("model {resource}, {}", part.spec.mesh))?;
             if !resolved
                 && let Some(plan) = &part.plan
-                && *resource == SCENERY_RESOURCE_BASE + u32::from(part.spec.resource)
+                && *resource == resonance_content::field::scenery_handle(part.spec.resource)
                 && DrawStage::scenery(part.spec.resource) == Some(DrawStage::Foreground)
             {
-                for (primitives, material) in
-                    plan.layout.meshes.iter().zip(&mut part.spec.materials)
+                for (primitives, material) in plan
+                    .layout
+                    .meshes
+                    .iter()
+                    .zip(&mut Arc::make_mut(&mut part.spec).materials)
                 {
                     // Translucent light panels must not occlude later scenery.
                     // Solid meshes keep depth between faces even if vertex opacity
@@ -1583,9 +1443,8 @@ fn prepare(
                     }
                 }
             }
-            requirements!("model {resource} did not load within 30 seconds" =>
-                loaded || !timed_out
-            );
+            (loaded || !timed_out)
+                .require_with(|| format!("model {resource} did not load within 30 seconds"))?;
             Ok::<_, anyhow::Error>(ready && loaded)
         });
         match result {
@@ -1618,7 +1477,8 @@ fn prepare(
     let mut check = |image: &Handle<Image>, description: &str| -> Result<()> {
         let loaded =
             asset_ready(&assets.server, image.id().untyped())? && assets.images.contains(image);
-        requirements!("{description} did not load within 30 seconds" => loaded || !timed_out);
+        (loaded || !timed_out)
+            .require_with(|| format!("{description} did not load within 30 seconds"))?;
         ready &= loaded;
         Ok(())
     };
@@ -1693,7 +1553,7 @@ fn instances(
             .enumerate()
             .flat_map(|(index, part)| (0..passes).map(move |pass| (index, part, pass)))
             .map(|(index, part, pass)| {
-                let materials = part.field_materials(&mut surfaces, |surface, spec| {
+                let slots = part.field_materials(&mut surfaces, |surface, spec| {
                     // Field lighting and tint are applied by the pose system.
                     surface.additive_light = false;
                     surface.tint = Vec4::ONE;
@@ -1706,8 +1566,11 @@ fn instances(
                         surface.cull = resonance_content::CullFace::None;
                     }
                 });
-                let mut actor_part = ActorPart::new(id, actor, index, pass, materials);
-                let (root, model) = part.spawn(&mut commands, Transform::default());
+                let mut actor_part = ActorPart::new(id, actor, index, pass);
+                let root = commands
+                    .spawn((ActorGeometry(id), Transform::default()))
+                    .id();
+                let model = part.instantiate(&mut commands, root, false);
                 if index == 0 {
                     // Single-node props use their root as the shadow anchor.
                     let names = &part.spec.bone_names;
@@ -1716,10 +1579,10 @@ fn instances(
                         .or_else(|| names.first());
                     actor_part.shadow_anchor = anchor.and_then(|name| model.named_entity(name));
                 }
-                actor_part.geometry =
-                    ModelDraw::bind(&mut commands, id, part, &model, &actor_part.materials);
-                super::field_animation::bind(&mut commands, world, root, &actor_part, part, &model);
-                commands.entity(root).insert(actor_part);
+                super::field_animation::bind(&mut commands, world, &actor_part, part, &model);
+                commands
+                    .entity(root)
+                    .insert((model.batch(slots), actor_part));
                 root
             })
             .collect();
@@ -1781,11 +1644,15 @@ fn pose(
     prediction: Option<Res<Prediction>>,
     session: State,
     art: Res<Art>,
-    mut roots: Query<(Entity, &mut ActorPart, &mut Transform, &mut Visibility)>,
+    mut roots: Query<(
+        Entity,
+        &mut ActorPart,
+        &mut Transform,
+        &mut Visibility,
+        &mut Batch,
+    )>,
     mut animation: super::field_animation::Sampling,
     mut surfaces: ResMut<Assets<TitleSurface>>,
-    mut node_visibility: Query<&mut Visibility, Without<ActorPart>>,
-    mut draw_orders: Query<&mut DrawOrder>,
     effects: Res<field_effects::Artwork>,
     mut failures: Failures,
     mut tracks: Local<crate::scene::TextureTracks>,
@@ -1799,7 +1666,7 @@ fn pose(
         .field_camera
         .as_ref()
         .map(|camera| camera_transform(camera).rotation);
-    for (root, mut instance, mut transform, mut visibility) in &mut roots {
+    for (root, mut instance, mut transform, mut visibility, mut batch) in &mut roots {
         if instance.disabled {
             *visibility = Visibility::Hidden;
             continue;
@@ -1807,7 +1674,7 @@ fn pose(
         let Some(actor) = world.field_model_actor(instance.actor) else {
             continue;
         };
-        let (actor_order, part) = match instance.binding(world, actor, &art, &surfaces) {
+        let (actor_order, part) = match instance.binding(world, actor, &art, &batch, &surfaces) {
             Ok(binding) => binding,
             Err(error) => {
                 failures.skip("field actor rendering", error);
@@ -1938,7 +1805,7 @@ fn pose(
             world,
             future.map(|(session, _, alpha)| (&session.events.world, alpha)),
         );
-        for (index, material) in part.spec.materials.iter().enumerate() {
+        for (slot, material) in batch.slots.iter().zip(&part.spec.materials) {
             let tint = tint * part.outline_tint(material);
             let mut offsets = Vec4::ZERO;
             let mut uv_scales = Vec4::ONE;
@@ -2003,7 +1870,7 @@ fn pose(
                     crate::materials::scene_blend(material, tint.w < 1.)
                 }
             });
-            if let Some(mut surface) = surfaces.get_mut(&instance.materials[index]) {
+            if let Some(mut surface) = surfaces.get_mut(&slot.material) {
                 crate::materials::update_surface!(
                     surface,
                     uv_offsets: offsets,
@@ -2011,15 +1878,14 @@ fn pose(
                     tint: tint,
                     ambient_color: ambient_color,
                     ambient_modulation: ambient_modulation,
-                    depth_write: depth_write,
-                    blend: blend,
                     field_light: light_position,
                     shade_colors: shades,
                     scenery_lighting: scenery_lighting,
                     toon_ramp: toon_ramp,
-                    vertex_alpha: actor.ring_station,
-                    clamp_color: actor.ring_station,
                 );
+                crate::materials::SurfaceKey::from(&*surface)
+                    .field(blend, depth_write, actor.ring_station)
+                    .apply(surface);
             }
         }
         // Fades can stop at one byte of opacity; omit the whole model so it
@@ -2041,30 +1907,24 @@ fn pose(
         } else {
             None
         };
-        let model = &part.resolved().layout;
-        instance.prepared |= !model.nodes.is_empty();
+        instance.prepared |= !batch.data.nodes.is_empty();
         let animated_hidden =
             animation.commit((root, &instance), part, actor, world, wing_echo, camera);
         let hidden_nodes = &actor.appearance.hidden_nodes;
-        for draw in &instance.geometry {
-            draw.order(
-                &mut draw_orders,
-                actor_order,
-                pose.draw_layer,
-                fixed_stage,
-                u32::from(instance.pass),
-            );
-            let node = &model.nodes[draw.node];
-            // Check every ancestor because a script can hide a group
-            // whose meshes all belong to child joints.
-            let hidden = (!hidden_nodes.is_empty() || !animated_hidden.is_empty())
-                && model.bone_chain(node).any(|joint| {
+        batch.field_order(
+            part,
+            actor_order,
+            pose.draw_layer,
+            fixed_stage,
+            u32::from(instance.pass),
+        );
+        // Scripts can hide a group whose meshes belong to child joints.
+        batch.set_visibility(|data, draw| {
+            (hidden_nodes.is_empty() && animated_hidden.is_empty())
+                || !data.bone_chain(&data.nodes[draw.node]).any(|joint| {
                     hidden_nodes.contains(&(joint as u16)) || animated_hidden.contains(&joint)
-                });
-            if let Ok(mut current) = node_visibility.get_mut(draw.entity) {
-                current.set_if_neq(self::visibility(!hidden));
-            }
-        }
+                })
+        });
         instance.active_clip = instance.primary_clip(actor, part);
         if instance.prepared {
             animation
@@ -2191,9 +2051,8 @@ impl FieldSequenceRenderer {
                 prefix,
                 hold_updates,
             } => {
-                requirements!("invalid dialogue checkpoint" =>
-                    !prefix.is_empty(), *hold_updates <= 3600
-                );
+                (!prefix.is_empty() && *hold_updates <= 3600)
+                    .require("invalid dialogue checkpoint")?;
                 (Some(prefix.as_str()), *hold_updates)
             }
             _ => (None, 0),
@@ -2232,16 +2091,14 @@ impl FieldSequenceRenderer {
             if let Some(script) = script {
                 Arc::make_mut(&mut package).program = script;
             }
-            let available_fields = package.menu.files.catalogue()?.clone();
-            let data = &package.menu.session;
+            let available_fields = package.menu().files.catalogue()?.clone();
+            let data = &package.menu().session;
             let entry = match scene {
                 FieldScene::Arrival { checkpoint, .. } => {
                     checkpoint.clone().arrival(data, available_fields)?
                 }
                 FieldScene::Restore { checkpoint } => {
-                    checkpoint
-                        .clone()
-                        .entry(&package.assets, data, available_fields)?
+                    checkpoint.clone().entry(&package, available_fields)?
                 }
                 _ => {
                     let mut entry = FieldEntry {
@@ -2255,11 +2112,7 @@ impl FieldSequenceRenderer {
             };
             let mut session = package.enter(entry)?;
             if let FieldScene::Restore { checkpoint } = scene {
-                super::new_game::initialize_checkpoint(
-                    &mut session,
-                    checkpoint,
-                    &package.menu.session,
-                )?;
+                checkpoint.settle(&mut session)?;
             }
             (package, session)
         };
@@ -2312,7 +2165,7 @@ impl FieldSequenceRenderer {
                 ..Default::default()
             })?;
         }
-        ensure!(reached(&session), "classroom checkpoint was not reached");
+        reached(&session).require("classroom checkpoint was not reached")?;
         for _ in 0..dialogue_hold_ticks {
             session.step(FieldInput::default())?;
             session.events.world.audio_commands.clear();
@@ -2323,7 +2176,7 @@ impl FieldSequenceRenderer {
         let preferences = preferences.or_else(|| probe.and_then(|p| p.preferences.as_ref()));
         if let Some(preferences) = preferences {
             preferences.validate()?;
-            let data = &package.menu.session;
+            let data = &package.menu().session;
             let party =
                 session
                     .events
@@ -2344,7 +2197,7 @@ impl FieldSequenceRenderer {
         super::scene::capture_app(
             &mut app,
             &self.root,
-            &package.menu.files,
+            &package.menu().files,
             resolution,
             // Capture readiness must observe the completed preceding render.
             super::renderer::default_plugins()
@@ -2372,7 +2225,6 @@ impl FieldSequenceRenderer {
                 Update,
                 (
                     scene_systems().in_set(FieldPreparation),
-                    super::skin_bounds,
                     capture.run_if(not(resource_exists::<sequence::Recording>)),
                 )
                     .chain(),

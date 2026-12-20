@@ -1,8 +1,7 @@
 //! Formation participants carried by another actor's animated body.
-use crate::{ActorId, Battle, Cue, MeleeAnchor, MotionBinding, PreparedBattle};
-use anyhow::{Context, Result};
+use crate::prelude::*;
+use crate::{MeleeAnchor, MotionBinding, PreparedBattle};
 use resonance_content::battle_profile::HostedBody;
-use resonance_content::requirements;
 
 const RELEASE_FORWARD_SPEED: f32 = 12.;
 const RELEASE_UPWARD_SPEED: f32 = 10.;
@@ -23,43 +22,36 @@ impl PreparedBattle {
     ) -> Result<Self> {
         let mut children = crate::ActorSet::default();
         for child in &participants {
-            requirements!("invalid hosted participant" =>
-                child.host.index() < child.actor.index(), child.actor.index() < self.actors.len(),
-                self.actors[child.host].side == self.actors[child.actor].side,
-                !children.contains(child.actor)
-            );
+            (child.host.index() < child.actor.index()
+                && child.actor.index() < self.actors.len()
+                && self.actors[child.host].side == self.actors[child.actor].side
+                && !children.contains(child.actor))
+            .require("invalid hosted participant")?;
             children.insert(child.actor);
-            self.resources.actor_setup[child.actor].target_excluded = true;
+            self.actors[child.actor].target_excluded = true;
         }
-        self.resources.hosted_participants = participants;
+        self.hosted_participants = participants;
         Ok(self)
     }
 }
 
 impl Battle {
     pub(crate) fn is_hosted(&self, actor: ActorId) -> bool {
-        self.prepared
-            .hosted_participants
+        self.hosted_participants
             .iter()
             .any(|child| child.actor == actor)
     }
 
-    pub(crate) fn hosted_positions(
-        &self,
-        placements: &[Option<resonance_content::animation::Matrix>],
-    ) -> Result<Vec<(ActorId, [f32; 3])>> {
-        self.prepared
-            .hosted_participants
+    pub(crate) fn hosted_positions(&self) -> Result<Vec<(ActorId, [f32; 3])>> {
+        self.hosted_participants
             .iter()
             .map(|child| {
                 let models = self
                     .models
-                    .as_ref()
-                    .context("hosted participant has no model playback")?;
-                let placement = placements
-                    .get(child.host.index())
-                    .copied()
-                    .flatten()
+                    .require("hosted participant has no model playback")?;
+                let placement = self.runtime[child.host]
+                    .geometry
+                    .placement
                     .context("hosted participant has no host placement")?;
                 Ok((
                     child.actor,
@@ -75,9 +67,8 @@ impl Battle {
         }
     }
 
-    pub(crate) fn release_hosted_participants(&mut self, cues: &mut Vec<Cue>) -> Result<()> {
+    pub(crate) fn release_hosted_participants(&mut self) -> Result<()> {
         let released: Vec<_> = self
-            .prepared
             .hosted_participants
             .iter()
             .copied()
@@ -101,13 +92,11 @@ impl Battle {
         for child in released {
             let position = self
                 .models
-                .as_ref()
-                .context("hosted participant has no model playback")?
+                .require("hosted participant has no model playback")?
                 .anchor(child.host, child.anchor)?;
-            self.prepared
-                .hosted_participants
+            self.hosted_participants
                 .retain(|link| link.actor != child.actor);
-            self.detach_hosted(child, Some(cues))?;
+            self.detach_hosted(child, true)?;
             let host_position = self.actors[child.host].position;
             let actor = &mut self.actors[child.actor];
             actor.position = position;
@@ -123,7 +112,7 @@ impl Battle {
                 actor.movement.forward = RELEASE_FORWARD_SPEED;
                 actor.movement.vertical = RELEASE_UPWARD_SPEED;
             }
-            self.set_task(child.actor.index(), crate::state::ActorTask::Released);
+            self.set_task(child.actor, crate::state::ActorTask::Released);
             self.request_pose(child.actor, child.released_hurt[0], crate::Pose::default());
         }
         Ok(())
@@ -131,23 +120,16 @@ impl Battle {
 
     /// The host link, model and targeting restrictions are released together.
     /// Only a live release interrupts the child's current work.
-    fn detach_hosted(
-        &mut self,
-        child: HostedParticipant,
-        cues: Option<&mut Vec<Cue>>,
-    ) -> Result<()> {
+    fn detach_hosted(&mut self, child: HostedParticipant, interrupt: bool) -> Result<()> {
         let id = child.actor;
-        self.prepared.actor_setup[id].target_excluded = false;
-        self.models
-            .as_mut()
-            .expect("checked host model playback")
-            .release_hosted_body(id, child.released_hurt)?;
-        if let Some(cues) = cues {
-            self.interrupt_actor(id, cues);
+        self.actors[id].target_excluded = false;
+        self.models.release_hosted_body(id, child.released_hurt)?;
+        if interrupt {
+            self.interrupt_actor(id);
             self.clear_technique_command(id);
             self.enter_idle(id);
         }
-        self.prepared.actor_setup[id].item_target_excluded = false;
+        self.runtime[id].item_target_excluded = false;
         let steering = &mut self.actors[id].movement.steering;
         steering.passable_for_allies = false;
         steering.push_obstacle_disabled = false;
@@ -160,28 +142,23 @@ impl Battle {
     /// Restore a host whose entire group was released and defeated before the fixture.
     pub fn restore_fixture_released_hosted(&mut self, host: ActorId) -> Result<()> {
         let children: Vec<_> = self
-            .prepared
             .hosted_participants
             .iter()
             .copied()
             .filter(|child| child.host == host)
             .collect();
-        requirements! {
-            "released fixture must precede updates and contain only defeated children" =>
-                self.update == 0,
-                !children.is_empty(),
-                children.iter().all(|child| {
-                    let actor = &self.actors[child.actor];
-                    actor.hp == 0 && actor.availability == crate::ActorAvailability::Dead
-                });
-            "released fixture has no model playback" => self.models.is_some();
-        }
+        (self.update == 0
+            && !children.is_empty()
+            && children.iter().all(|child| {
+                let actor = &self.actors[child.actor];
+                actor.hp == 0 && actor.availability == crate::ActorAvailability::Dead
+            }))
+        .require("released fixture must precede updates and contain only defeated children")?;
+        (!self.models.is_empty()).require("released fixture has no model playback")?;
         for child in children {
-            self.detach_hosted(child, None)?;
+            self.detach_hosted(child, false)?;
         }
-        self.prepared
-            .hosted_participants
-            .retain(|child| child.host != host);
+        self.hosted_participants.retain(|child| child.host != host);
         Ok(())
     }
 }

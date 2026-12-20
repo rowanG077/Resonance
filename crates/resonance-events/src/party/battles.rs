@@ -1,15 +1,12 @@
 //! Persistent battle records. Transient actors and result tasks never enter saves.
-use super::{CharacterKey, Party, party_record, recovery};
-use crate::ScriptResult;
+use super::{CharacterKey, PartyData, party_record, recovery};
 use crate::battle::HuntingSymbol;
-use anyhow::{Context, Result, ensure};
-use resonance_content::requirements;
+use crate::prelude::*;
 use resonance_content::{
     battle_profile::Species,
     library::Library,
     menu_data::{ExTendency, MenuData},
 };
-use std::collections::BTreeMap;
 use symphonia_constants::EquipmentSlot;
 
 // Shared by runtime counters, save recovery and strict validation.
@@ -33,7 +30,7 @@ fn technique_drift(member: &super::Member, data: &MenuData) -> Result<i32> {
                 .technique_drift,
         );
     }
-    for id in member.active_skills().iter().flatten() {
+    for id in member.active_training().ex_skills.iter().flatten() {
         drift += match data
             .ex_skills
             .skills
@@ -154,10 +151,8 @@ impl BattleStatistics {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        requirements!("invalid saved battle statistics" =>
-            self.amounts_valid(), self.hunting_streak <= self.hunting_limit()
-        );
-        Ok(())
+        (self.amounts_valid() && self.hunting_streak <= self.hunting_limit())
+            .require("invalid saved battle statistics")
     }
 
     /// Record an ordinary escape once, before updating the aggregate total.
@@ -212,20 +207,16 @@ impl BattleStatistics {
 impl super::Member {
     /// Eternal Apprentice tracks Lloyd's weapon whenever he enters battle or changes it.
     pub fn lloyd_uses_non_wooden_blade(&self, library: &Library) -> Result<bool> {
-        let role = library
-            .catalogue::<resonance_content::characters::Entry>()?
-            .get(&self.character)?
-            .native_role;
+        let role = library.entry(&self.character)?.native_role;
         if role != Some(symphonia_constants::PartyCharacterId::Lloyd) {
             return Ok(false);
         }
-        let wooden = library
-            .native_asset_if_bound("item", symphonia_constants::ItemId::WoodenBlade as u32)?;
+        let Some(weapon) = &self.equipment[EquipmentSlot::Weapon.index()] else {
+            return Ok(true);
+        };
         Ok(
-            match (&self.equipment[EquipmentSlot::Weapon.index()], wooden) {
-                (Some(weapon), Some(wooden)) => weapon.as_str() != wooden.key,
-                _ => true,
-            },
+            library.native_binding("item", symphonia_constants::ItemId::WoodenBlade as u32)?
+                != Some(weapon),
         )
     }
 
@@ -239,22 +230,20 @@ impl super::Member {
     }
 }
 
-impl Party {
+impl PartyData {
     /// Activate after the entire encounter is prepared.
     /// Keep mutations in the candidate party until the encounter is committed.
     pub fn begin_battle(&mut self, active: &[(CharacterKey, i8)], library: &Library) -> Result<()> {
-        ensure!(
-            (1..=4).contains(&active.len()),
-            "invalid active battle formation"
-        );
+        (1..=4)
+            .contains(&active.len())
+            .require("invalid active battle formation")?;
         let mut participants = Vec::with_capacity(active.len());
         let mut non_wooden_blade = false;
         for (key, balance) in active {
             let index = self.member_index(key).runtime()?;
-            requirements!("invalid active battle formation" =>
-                (-100..=100).contains(balance),
-                !participants.iter().any(|(other, _)| *other == index)
-            );
+            ((-100..=100).contains(balance)
+                && !participants.iter().any(|(other, _)| *other == index))
+            .require("invalid active battle formation")?;
             non_wooden_blade |= self.members[index].lloyd_uses_non_wooden_blade(library)?;
             participants.push((index, *balance));
         }
@@ -268,7 +257,7 @@ impl Party {
                 .entry(member.character.clone())
                 .or_default();
             *count = count.saturating_add(1).min(MAX_BATTLES);
-            *member.active_balance_mut() = balance;
+            member.active_training_mut().technique_balance = balance;
         }
         self.cooking.full = false;
         Ok(())
@@ -278,6 +267,7 @@ impl Party {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::party::Party;
 
     #[test]
     fn battle_history_roundtrips_and_requires_current_fields() -> Result<()> {

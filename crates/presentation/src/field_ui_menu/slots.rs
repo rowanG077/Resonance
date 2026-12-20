@@ -2,6 +2,7 @@
 #[cfg(test)]
 use super::test_support::Fixture;
 use super::*;
+use resonance_content::Required;
 use resonance_game::menu::{MAX_SLOT_PAGE, Slot};
 #[cfg(test)]
 use resonance_game::menu::{Mode, SlotDirectory};
@@ -25,10 +26,8 @@ pub(super) fn screenshot_rows(batches: &DrawBatches) -> Result<BTreeSet<usize>> 
             && !batch.is_empty()
         {
             rows.insert(row);
-            anyhow::ensure!(
-                rows.len() <= MAX_SLOT_PAGE,
-                "menu exceeds {MAX_SLOT_PAGE} distinct save previews"
-            );
+            (rows.len() <= MAX_SLOT_PAGE)
+                .require_with(|| format!("menu exceeds {MAX_SLOT_PAGE} distinct save previews"))?;
         }
     }
     Ok(rows)
@@ -148,7 +147,7 @@ fn title_load_repaints_restored_directory_and_saved_vitals_without_a_live_party(
         };
         if damaged {
             let first = party.member_index(&party.formation[0]).unwrap();
-            Arc::make_mut(party).members[first].hp ^= 1;
+            party.members[first].hp ^= 1;
         }
         *screenshot = image.then(|| Arc::from([1]));
         Arc::make_mut(menu.slots.as_mut().unwrap()).insert(index, saved);
@@ -172,7 +171,7 @@ fn title_load_repaints_restored_directory_and_saved_vitals_without_a_live_party(
     assert!(!has_screenshot(&paint(&menu)?));
 
     let before = paint(&menu)?;
-    menu.customize.draft.keymap.bindings.swap(0, 1); // Confirm and Cancel
+    menu.customize.draft.keymap.bindings_mut().swap(0, 1); // Confirm and Cancel
     assert!(
         before != paint(&menu)?,
         "title prompts must follow remapping"

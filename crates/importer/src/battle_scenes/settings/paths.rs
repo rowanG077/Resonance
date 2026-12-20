@@ -1,5 +1,6 @@
 //! Sample native emitter anchors into the common scene coordinate system.
 use super::*;
+use resonance_content::Required;
 use resonance_content::battle_scene::EffectPath;
 
 pub(super) fn read(image: &PeImage, id: u16, duration: u16) -> Result<Vec<EffectPath>> {
@@ -18,7 +19,9 @@ pub(super) fn read(image: &PeImage, id: u16, duration: u16) -> Result<Vec<Effect
     )?;
     let scalar = |address| -> Result<f64> {
         let value = f64::from_le_bytes(*image.bytes::<8>(address)?);
-        ensure!(value.is_finite(), "non-finite scene anchor scalar");
+        value
+            .is_finite()
+            .require("non-finite scene anchor scalar")?;
         Ok(value)
     };
     let spacing = scalar(0x882e90)?;

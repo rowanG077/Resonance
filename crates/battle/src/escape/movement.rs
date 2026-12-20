@@ -1,14 +1,12 @@
 //! Party escape and enemy departure share a stride and its animation.
+use crate::prelude::*;
 use crate::{
-    Actor, ActorId, Battle, BattlePhase, BattleResult, Cue,
+    BattlePhase, BattleResult,
     Locomotion::Run,
-    Side,
     control::{RUN_BLEND_TICKS, face},
     distance::{normalize, planar_delta},
     mobility::Mobility::{Breakfall, Jump},
-    state::ActorTask,
 };
-use anyhow::{Context, Result};
 
 /// Living enemy departures finish outside the ordinary arena constraint.
 const ENEMY_DEPARTURE_RADIUS: f32 = 900.;
@@ -44,8 +42,7 @@ impl Battle {
 
     /// Ordinary escape keeps active work, including jumps with pending
     /// commands. Forced escape interrupts it immediately.
-    pub(crate) fn advance_escape_actor(&mut self, actor: ActorId, cues: &mut Vec<Cue>) -> bool {
-        let i = actor.index();
+    pub(crate) fn advance_escape_actor(&mut self, actor: ActorId) -> bool {
         let owner = &self.actors[actor];
         if !self.escape_ending_phase() || owner.side != Side::Party || !owner.available() {
             return false;
@@ -60,7 +57,7 @@ impl Battle {
                 | ActorTask::Escaping
         );
         if self.departure_reason() == Some(crate::DepartureReason::Escape)
-            && (!free || self.jump_approach(i))
+            && (!free || self.jump_approach(actor))
         {
             return false;
         }
@@ -77,9 +74,9 @@ impl Battle {
             let direction = away_from(owner, target);
             self.cancel_pending_item(actor);
             self.clear_technique_command(actor);
-            self.interrupt_actor(actor, cues);
+            self.interrupt_actor(actor);
             self.enter_idle(actor);
-            self.set_task(i, ActorTask::Escaping);
+            self.set_task(actor, ActorTask::Escaping);
             let m = &mut self.actors[actor].movement;
             m.locomotion = Run;
             m.direction = direction;
@@ -89,15 +86,11 @@ impl Battle {
     }
 
     /// The selected row owns this actor's movement, independently of party escape.
-    pub(crate) fn advance_enemy_departure(
-        &mut self,
-        actor: ActorId,
-        cues: &mut Vec<Cue>,
-    ) -> Result<bool> {
-        let i = actor.index();
-        let Some((&id, s)) = self.runtime[actor].task().action() else {
+    pub(crate) fn advance_enemy_departure(&mut self, actor: ActorId) -> Result<bool> {
+        let Some(s) = self.runtime[actor].task().action() else {
             return Ok(false);
         };
+        let id = s.id;
         if !matches!(s.execution, crate::action::Execution::LeavingArena) {
             return Ok(false);
         }
@@ -131,15 +124,15 @@ impl Battle {
             return Ok(true);
         }
         self.departure_stride(actor, definition.walk_speed, step, motion);
-        if let Some((_, s)) = self.runtime[actor].action_mut() {
+        if let Some(s) = self.runtime[actor].action_mut() {
             s.age += 1;
         }
         let [x, _, z] = self.actors[actor].position;
         if x.hypot(z) >= ENEMY_DEPARTURE_RADIUS {
             self.actors[actor].availability = crate::ActorAvailability::Absent;
             self.ledger.exclude_reward(actor);
-            self.set_task(i, ActorTask::None);
-            cues.push(Cue::Completed { action: id });
+            self.set_task(actor, ActorTask::None);
+            self.cues.push(Cue::Completed { action: id });
         }
         Ok(true)
     }
@@ -151,12 +144,11 @@ impl Battle {
         step: f32,
         motion: Option<crate::MotionBinding>,
     ) {
-        let i = actor.index();
         let owner = &mut self.actors[actor];
         face(owner, owner.movement.direction, step);
         owner.accelerate(speed);
         owner.movement.integrate(&mut owner.position);
-        self.advance_hover(i, true);
+        self.advance_hover(actor, true);
         self.movement_pose(actor, motion, 0.5, 0, false);
     }
 }

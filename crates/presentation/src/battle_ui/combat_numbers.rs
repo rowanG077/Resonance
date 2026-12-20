@@ -273,52 +273,48 @@ fn recovery(
 }
 
 impl super::Artwork {
-    pub(super) fn render_numbers(
-        &mut self,
-        input: super::HudInput,
-        commands: &mut super::Commands,
-    ) -> Result<()> {
-        let mut batches = self.ui.numbers.each_mut().map(super::HudLayer::begin);
-        let [floating, recovered] = &mut batches;
-        let super::HudInput {
-            projection,
-            frame,
-            time,
-            ..
-        } = input;
-        for (actor, numbers) in frame.actors.iter().zip(&self.numbers.actors) {
-            for hit in &numbers.floating {
-                let camera = projection
-                    .as_ref()
-                    .context("floating number requires battle camera")?;
-                let Some(projected) = camera.point(hit.origin) else {
-                    continue;
-                };
-                draw_floating(
-                    floating,
-                    &self.art,
-                    hit,
-                    actor.side,
-                    projected,
-                    time.hit_feedback(),
-                )?;
-            }
-            if actor.side == Side::Party {
-                for (row, number) in numbers.recovery.iter().enumerate() {
-                    if let Some(number) = number {
-                        recovery(
-                            recovered,
-                            &self.art,
-                            number,
-                            actor.control_slot.index(),
-                            row,
-                            time.feedback,
-                        )?;
+    pub(super) fn render_numbers(&mut self, input: super::HudInput) -> Result<()> {
+        super::layers::paint(&mut self.ui.numbers, |[floating, recovered]| {
+            let super::HudInput {
+                projection,
+                frame,
+                time,
+                ..
+            } = input;
+            for (actor, numbers) in frame.actors.iter().zip(&self.numbers.actors) {
+                for hit in &numbers.floating {
+                    let camera = projection
+                        .as_ref()
+                        .context("floating number requires battle camera")?;
+                    let Some(projected) = camera.point(hit.origin) else {
+                        continue;
+                    };
+                    draw_floating(
+                        floating,
+                        &self.art,
+                        hit,
+                        actor.side,
+                        projected,
+                        time.hit_feedback(),
+                    )?;
+                }
+                if actor.side == Side::Party {
+                    for (row, number) in numbers.recovery.iter().enumerate() {
+                        if let Some(number) = number {
+                            recovery(
+                                recovered,
+                                &self.art,
+                                number,
+                                actor.control_slot.index(),
+                                row,
+                                time.feedback,
+                            )?;
+                        }
                     }
                 }
             }
-        }
-        super::layers::upload(&mut self.ui.numbers, batches, commands)
+            Ok(())
+        })
     }
 }
 

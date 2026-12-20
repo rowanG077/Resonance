@@ -1,20 +1,19 @@
 //! Lift one executable per owner. Alternate archives supply only message tables.
 use super::{NativeMessages, Script, TextEncoding, control, definitions, message_voices};
-use crate::corrections::{messages as dialogue, scenarios};
+use crate::corrections::messages as dialogue;
 use crate::prelude::*;
 use resonance_content::localization::{self, Language};
 use std::{borrow::Cow, fmt::Write};
 use symphonia_constants::MessageControl;
-use symphonia_script::compiler::scenario::Context as ScriptContext;
-use symphonia_script::{message, scenario};
+use symphonia_script::compiler::scenario::{self, Context as ScriptContext};
+use symphonia_script::message;
 
 /// The shared field service supplies the tasks and typed declarations. Steam
 /// stores their four format strings beside the memory-circle text in the TXB.
-pub(crate) fn treasure(source: &Source, library: &Path) -> Result<()> {
-    let path = library.join("scripts/field/treasure.sym");
-    let module = String::from_utf8(output::read(&path)?)?;
-    let image = source.executable.as_ref();
-    let bank = source.text()?;
+pub(crate) fn treasure(job: Import<'_>) -> Result<()> {
+    let module = definitions()?.treasure_module()?;
+    let image = job.source.image();
+    let bank = job.source.text()?;
     let mut shared = String::new();
     let mut tables = Language::ALL.map(|language| (language, String::new()));
     for line in module.lines() {
@@ -40,39 +39,38 @@ pub(crate) fn treasure(source: &Source, library: &Path) -> Result<()> {
             writeln!(table, "message {signature} = {template};")?;
         }
     }
-    shared.push_str(localization::MESSAGE_MARKER);
-    output::write(&path, shared.as_bytes())?;
+    // Only the full script installation owns the tasks. A table refresh
+    // supplies their localized notices without overwriting installed code.
+    if job.previous().is_none() {
+        shared.push_str(localization::MESSAGE_MARKER);
+        job.output
+            .save_bytes("scripts/field/treasure.sym", shared.as_bytes())?;
+    }
     for (language, table) in tables {
         let path = localization::path(language, "scripts/field/treasure.messages");
-        library.save_bytes(path, table.as_bytes())?;
+        job.output.save_bytes(path, table.as_bytes())?;
     }
     Ok(())
 }
 
 pub(crate) fn cook(
-    source: &Source,
-    library: &Path,
+    job: Import<'_>,
     owner: &str,
     context: ScriptContext,
     mut read: impl FnMut(&Source) -> Result<(Vec<u8>, TextEncoding)>,
 ) -> Result<(String, Script)> {
-    let (native, encoding) = read(&source.localized(Language::English))?;
-    let mut analyzed = super::decode(&native, encoding)?;
-    let recorder = if context == ScriptContext::Battle {
-        Default::default()
+    let (native, encoding) = read(&job.source.localized(Language::English))?;
+    let (binary, recorder) = Script::prepare(&super::normalize(&native, encoding)?, context)?;
+    let scripts = definitions()?;
+    let (path, mut script) = scripts.scenario_file_utf8(owner, &binary, context)?;
+    let english_lines = binary.program().messages();
+    let mut voices: BTreeSet<_> = message_voices(english_lines).collect();
+    let analysis = binary.analysis();
+    let english = if analysis.header.auxiliary_words == 0 {
+        &[][..]
     } else {
-        super::input::normalize(context, &mut analyzed)?
+        &analysis.data[analysis.header.auxiliary_offset()..]
     };
-    if !recorder.is_empty() {
-        let start = analyzed.analysis.header.auxiliary_offset();
-        let mut bytes = analyzed.analysis.data.to_vec();
-        recorder.localize(&mut bytes, start, Language::English)?;
-        analyzed = Script::read(&bytes)?;
-    }
-    let bytes = &analyzed.analysis.data;
-    let (path, script) = definitions()?.scenario_file_utf8(owner, bytes, context)?;
-    let mut script = String::from_utf8(script)?;
-    let english = auxiliary(bytes)?;
     if let Some(table) = message::offset_table(english)? {
         let at = script
             .find("\nmessages32 {")
@@ -85,20 +83,20 @@ pub(crate) fn cook(
         let mut tables = Language::ALL.map(|_| Cow::Borrowed(messages.as_str()));
         for language in Language::ALL.into_iter().skip(1) {
             let destination = localization::path(language, &logical);
-            let (other, encoding) = read(&source.localized(language))?;
+            let (other, encoding) = read(&job.source.localized(language))?;
             if other == native && recorder.is_empty() {
                 continue;
             }
-            let other = quantity_inputs(analyzed.program.messages(), other)?;
-            let mut translated = translation(context, &native, &other, encoding, english)
+            let other = quantity_inputs(english_lines, other)?;
+            let mut translated = translation(context, &native, other, encoding, english)
                 .with_context(|| format!("align {destination}"))?;
             recorder.localize(&mut translated, 0, language)?;
             native!(lines = message::parse_with_encoding(&translated, TextEncoding::Utf8)? =>
                 lines.len() == table.offsets.len(), "message count changed in {destination}");
-            analyzed.voices.extend(message_voices(&lines));
-            let (text, imports) = definitions()?
-                .messages_utf8(&translated, context)
-                .with_context(|| format!("decompile {destination}"))?;
+            voices.extend(message_voices(&lines));
+            let (text, imports) =
+                scenario::decompile_utf8_messages(&translated, &scripts.definitions, context)
+                    .with_context(|| format!("decompile {destination}"))?;
             // Localized controls may need constants unused by the English table.
             for import in imports {
                 let statement = format!("use std::{import};\n");
@@ -116,14 +114,17 @@ pub(crate) fn cook(
                 _ => Cow::Borrowed(text.as_ref()),
             };
             let destination = localization::path(language, &logical);
-            library.save_bytes(destination, corrected.as_bytes())?;
+            job.output.save_bytes(destination, corrected.as_bytes())?;
         }
     }
-    if let ScriptContext::FieldScene(id) = context {
-        scenarios::correct(id, &mut script)?;
-    }
-    library.save_bytes(&path, script.as_bytes())?;
-    Ok((path, analyzed))
+    job.output.save_bytes(&path, script.as_bytes())?;
+    Ok((
+        path,
+        Script {
+            analysis: binary.into_analysis(),
+            voices,
+        },
+    ))
 }
 
 /// A localized quantity prompt may encode its final digit field as "(n)".
@@ -155,14 +156,6 @@ fn quantity_inputs(english: &[message::Message], other: Vec<u8>) -> Result<Vec<u
     })
 }
 
-fn auxiliary(bytes: &[u8]) -> Result<&[u8]> {
-    let start = scenario::parse_header(bytes)?.auxiliary_offset();
-    if start == 0 {
-        return Ok(&[]);
-    }
-    lookup!(bytes[start..] => "invalid auxiliary offset")
-}
-
 fn native_code(bytes: &[u8]) -> Result<&[u8]> {
     let start = usize::from(half(bytes, 4)?) * 2;
     lookup!(bytes[..start] => "invalid Steam auxiliary offset")
@@ -171,17 +164,23 @@ fn native_code(bytes: &[u8]) -> Result<&[u8]> {
 fn translation(
     context: ScriptContext,
     native: &[u8],
-    other: &[u8],
+    other: Vec<u8>,
     encoding: TextEncoding,
     english: &[u8],
 ) -> Result<Vec<u8>> {
     let base = native_code(native)?;
-    let code = native_code(other)?;
-    let bytes = super::normalize(other, encoding)?;
-    let region = auxiliary(&bytes)?;
+    let code = native_code(&other)?;
     if base == code {
-        return Ok(region.to_vec());
+        // This header and code have already passed the English region checks.
+        let start = code.len();
+        (other.len() <= symphonia_script::scenario::BINARY_LIMIT)
+            .require("invalid Steam scenario length")?;
+        let mut bytes = super::text::normalize(other, start, encoding)?;
+        bytes.drain(..start);
+        return Ok(bytes);
     }
+    let bytes = super::normalize(&other, encoding)?;
+    let region = &bytes[code.len()..];
     // The four translated archives share two distinct field revisions. Limit
     // these exceptions to the known executable bytes, excluding all dialogue.
     let known = match context {
@@ -195,9 +194,8 @@ fn translation(
         ),
         _ => bail!("localized scenario has different executable code"),
     };
-    requirements!("unknown localized field revision" =>
-        super::code_digest(base) == known.0, super::code_digest(code) == known.1
-    );
+    (super::code_digest(base) == known.0 && super::code_digest(code) == known.1)
+        .require("unknown localized field revision")?;
     if context == ScriptContext::FieldScene(380) {
         // Meltokio adds camera setup in English without moving message IDs.
         return Ok(region.to_vec());

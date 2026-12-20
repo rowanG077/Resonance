@@ -1,6 +1,4 @@
 use super::*;
-use anyhow::Context;
-use resonance_content::requirements;
 use resonance_events::SavedProgress;
 
 /// A normal field restart at the player's saved location, shared by player saves
@@ -22,17 +20,17 @@ pub struct FieldCheckpoint {
 impl FieldSession {
     pub(super) fn endgame_checkpoint(&self) -> Result<FieldCheckpoint> {
         let mut progress = self.live.events.save_progress()?;
-        ensure!(
-            progress.party.new_game_plus.cleared,
-            "endgame menu requires clear data"
-        );
+        progress
+            .party
+            .new_game_plus
+            .cleared
+            .require("endgame menu requires clear data")?;
         // The setup script selects its New Game Plus branch with story counter 1.
         let data = self
             .live
             .events
             .resources()
-            .session_data
-            .as_ref()
+            .session()
             .context("New Game Plus requires session definitions")?;
         progress.write_global(data, 0x10, 1)?;
         Ok(FieldCheckpoint {
@@ -53,7 +51,7 @@ impl FieldSession {
         // Evaluate in priority order, reporting the first service that owns control.
         macro_rules! blocked {
             ($($condition:expr => $reason:literal;)+) => {
-                $(ensure!(!($condition), concat!("checkpoint unavailable ", $reason));)+
+                $(anyhow::ensure!(!($condition), concat!("checkpoint unavailable ", $reason));)+
             }
         }
         blocked! {
@@ -79,9 +77,10 @@ impl FieldSession {
     pub(super) fn menu_checkpoint(&self) -> Result<FieldCheckpoint> {
         let world = &self.live.events.world;
         let actor = player(world).context("controlled actor is missing")?;
-        requirements!("controlled actor has no valid field position" =>
-            actor.visible, actor.position.iter().all(|v| v.is_finite()), actor.heading.is_finite()
-        );
+        (actor.visible
+            && actor.position.iter().all(|v| v.is_finite())
+            && actor.heading.is_finite())
+        .require("controlled actor has no valid field position")?;
         Ok(FieldCheckpoint {
             allow_incomplete_scripts: self.allow_incomplete_scripts,
             field: self.field.clone(),
@@ -126,41 +125,90 @@ impl FieldCheckpoint {
     }
 
     pub(crate) fn validate_location(&self) -> Result<()> {
-        requirements!("invalid saved field location" =>
-            !self.new_game_plus || self.progress.party.new_game_plus.cleared,
-            self.valid_pose()
-        );
+        ((!self.new_game_plus || self.progress.party.new_game_plus.cleared) && self.valid_pose())
+            .require("invalid saved field location")?;
         if let Some(camera) = &self.camera {
             camera.validate().map_err(anyhow::Error::msg)?;
         }
         Ok(())
     }
-    /// Check the saved pose after setup restores platforms and placed blocks.
-    pub fn validate_ground(&self, field: &FieldSession) -> Result<()> {
+    /// Wait for a complete normal tick between two valid checkpoints. A pose
+    /// update can queue another touch event even after control first returns.
+    pub fn settle(&self, field: &mut FieldSession) -> Result<()> {
+        let mut controlled = field.checkpoint().is_ok();
+        for tick in 1..=120 {
+            let world = &field.events.world;
+            (!world.blocked_by_movie()
+                && world.dialogue.values().all(|d| !d.operation.is_pending())
+                && world.choices.values().all(|c| !c.operation.is_pending())
+                && world.field_transition.is_none())
+            .require("saved progression restarts a foreground event")?;
+            field.step(FieldInput::default())?;
+            let next = field.checkpoint();
+            if controlled && next.is_ok() {
+                break;
+            }
+            if tick == 120 {
+                next.context("saved field did not return player control")?;
+                anyhow::bail!("saved field did not keep control through a complete update");
+            }
+            controlled = next.is_ok();
+        }
+        // Unplaced blocks and platforms can change the walkable area during setup.
         if !self.starts_new_game_plus() {
             let ground = field.walkmesh.with_world_actors(&field.events.world);
-            ensure!(
-                ground.resolve_motion(self.position).is_some(),
-                "saved player position is outside the field ground"
-            );
+            ground
+                .resolve_motion(self.position)
+                .is_some()
+                .require("saved player position is outside the field ground")?;
         }
+        // Setup builds transient actors and services against a private copy of the
+        // saved progress. Its writes and random draws are construction-only. Keep
+        // the event clock advancing so waits and effect timestamps stay coherent,
+        // then publish the captured progress before ordinary gameplay resumes.
+        let data = field
+            .events
+            .resources()
+            .session()
+            .cloned()
+            .context("missing saved field session")?;
+        field.events.restore_progress(&self.progress, &data)?;
+        let world = &mut field.events.world;
+        let player = world
+            .actors
+            .get_mut(&world.controlled_actor)
+            .context("saved field has no controlled actor")?;
+        // Setup advances ground correction. A save made while walking on a slope
+        // must resume at its captured pose, before the next ordinary physics step.
+        player.position = self.position;
+        player.face(self.heading);
+        player.motion = None;
+        if let Some(animation) = &mut player.animation {
+            animation.blend_ticks = 0;
+        }
+        world
+            .field_camera
+            .as_mut()
+            .context("saved field has no camera")?
+            .snap_follow_view(&world.actors);
+        // restore_progress also reinstates the saved party's travel clocks.
+        field.play_time = crate::clock::PlayTime::resume(self.played_ticks);
         Ok(())
     }
 
     pub fn entry(
         self,
-        assets: &FieldAssets,
-        data: &resonance_content::session::SessionData,
+        field: &Prepared,
         available_fields: resonance_content::field::document::Catalogue,
     ) -> Result<FieldEntry> {
         self.validate_location()?;
-        requirements!("saved field differs from prepared field" => self.field == assets.key);
+        (self.field == field.assets.key).require("saved field differs from prepared field")?;
         let kind = if self.starts_new_game_plus() {
             EntryKind::Arrival
         } else {
             EntryKind::Restore
         };
-        self.instantiate(data, available_fields, kind)
+        self.instantiate(&field.menu.session, available_fields, kind)
     }
 
     /// Scripted arrivals can start above the floor, without save-only
@@ -170,7 +218,7 @@ impl FieldCheckpoint {
         data: &resonance_content::session::SessionData,
         available_fields: resonance_content::field::document::Catalogue,
     ) -> Result<FieldEntry> {
-        ensure!(self.valid_pose(), "invalid scene entry location");
+        self.valid_pose().require("invalid scene entry location")?;
         self.instantiate(data, available_fields, EntryKind::Arrival)
     }
 

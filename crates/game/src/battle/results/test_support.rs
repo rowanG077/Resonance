@@ -6,11 +6,10 @@ pub(super) use crate::battle::{
     command::{self, Command, Event, Input, InputKind, View},
     lifecycle,
 };
-use crate::menu::script::External;
+use crate::menu::Menu;
 pub(super) use crate::menu::{MenuAction, Page, script::UiState};
 pub(super) use resonance_battle::{BattleFrame, BattleInput, ControllerPort, item::Release};
 use resonance_content::library::Library;
-pub(super) use resonance_content::{diagnostics::Diagnostics, menu_data::MenuData};
 
 mod commands;
 pub(super) use commands::*;
@@ -85,7 +84,7 @@ pub(super) fn field_call(
     EventRuntime::with_state(
         crate::common::decode_program(words)?,
         Arc::new(ResourceLibrary {
-            library: Some(library),
+            content: library.into(),
             ..Default::default()
         }),
         world,
@@ -94,16 +93,6 @@ pub(super) fn field_call(
 }
 
 impl Candidate {
-    /// Commit through the same candidate boundary as a normal escape, then reload
-    /// the serialized party. The suspended field remains available for comparison.
-    pub(super) fn escape_save(mut self, battle: &mut Battle) -> Result<Party> {
-        let outcome = self.finish_as_escaped(battle)?;
-        let completed = self.finish(battle, &outcome)?;
-        Ok(serde_json::from_slice(&serde_json::to_vec(
-            &completed.party,
-        )?)?)
-    }
-
     pub(super) fn select_leader(&mut self, pose: Option<u8>) {
         let (actor, character) = self.setup.actors[0].clone();
         self.selection = Some(Selection {
@@ -118,7 +107,7 @@ impl Candidate {
     pub(super) fn begin_editor(&mut self, page: Page, battle: &Battle, ui: UiState) -> Result<()> {
         let mut frame = command::test_frame(View::Strip);
         frame.actor = self.setup.actors[0].0;
-        self.script.screen = Some(External::open_battle_with_resources(
+        self.script.screen = Some(Menu::open_battle_with_resources(
             self.script.catalog()?,
             &frame,
             ui,
@@ -155,6 +144,17 @@ impl Candidate {
         self.tech_actor(&native_key::<CharacterEntry>(&self.session, character)?)
     }
 
+    /// Stage the same change as a successful Equip operation without navigating its list.
+    pub(super) fn stage_weapon(&mut self, member: usize, weapon: &ItemKey) -> Result<()> {
+        self.menu_party
+            .as_mut()
+            .unwrap()
+            .equip_slot(&self.session, member, 0, Some(weapon))?
+            .require("weapon edit did not change inventory")?;
+        self.script.equipment_pending = true;
+        Ok(())
+    }
+
     pub(super) fn capture_keys(&mut self, keys: &[&str]) {
         use resonance_content::input::PhysicalInput;
         let inputs = keys
@@ -167,7 +167,7 @@ impl Candidate {
     }
 }
 
-pub(super) fn close_equipment(candidate: &mut Candidate, battle: &mut Battle) -> Result<()> {
+pub(super) fn cancel_editor(candidate: &mut Candidate, battle: &mut Battle) -> Result<()> {
     for _ in 0..12 {
         candidate.update_editor(battle, Default::default())?;
     }
@@ -179,44 +179,51 @@ pub(super) fn close_equipment(candidate: &mut Candidate, battle: &mut Battle) ->
             return Ok(());
         }
     }
-    anyhow::bail!("equipment page did not close")
+    anyhow::bail!("battle editor did not close")
 }
 
 pub(super) fn refresh_equipment(candidate: &mut Candidate, battle: &mut Battle) -> Result<()> {
     candidate.open_editor(battle, crate::menu::Page::Equip, 0)?;
-    close_equipment(candidate, battle)
+    candidate.finish_equipment(battle)
 }
 
-pub(crate) struct Display;
-impl Presentation for Display {
-    fn request(&mut self, _: Request, _: Option<&Results>, _: &Battle) -> Result<()> {
-        Ok(())
-    }
-}
+pub(crate) use crate::battle::Headless as Display;
 
 impl Scenario {
+    pub(in crate::battle) fn settle_escape(&mut self) -> Result<Completed> {
+        self.lifecycle.settle_escape(&mut self.battle, &mut Display)
+    }
+
+    pub(super) fn escape_save(&mut self) -> Result<Party> {
+        Ok(serde_json::from_slice(&serde_json::to_vec(
+            &self.settle_escape()?.party,
+        )?)?)
+    }
+
     pub(super) fn member_index(&self, id: u32) -> Result<usize> {
-        native_member(&self.candidate.party, &self.candidate.session, id)
+        native_member(&self.live().party, &self.live().session, id)
     }
 
     pub(in crate::battle) fn item(&self, id: u16) -> Result<(ItemKey, u16)> {
-        native_item_with_id(&self.candidate.session, id)
+        native_item_with_id(&self.live().session, id)
     }
 
     pub(super) fn arte(&self, id: u32) -> Result<(ArteKey, TechniqueId, u16)> {
-        let key = native_key(&self.candidate.session, id)?;
-        let core = self.candidate.technique_handle(&key)?;
-        let ui = self.candidate.session.rules.arte_ui_handle(&key)?;
+        let key = native_key(&self.live().session, id)?;
+        let core = self.live().technique_handle(&key)?;
+        let ui = self.live().session.rules.arte_ui_handle(&key)?;
         Ok((key, core, ui))
     }
 
     pub(super) fn award(&mut self) -> Result<()> {
-        self.candidate.select_leader(Some(0));
-        self.candidate.construct_rewards(&mut self.battle)
+        self.lifecycle.live_mut().select_leader(Some(0));
+        self.lifecycle
+            .live_mut()
+            .construct_rewards(&mut self.battle)
     }
 
     pub(super) fn actor_id(&self, slot: usize) -> ActorId {
-        self.candidate.setup.actors[slot].0
+        self.live().setup.actors[slot].0
     }
 
     pub(super) fn leader(&self) -> ActorId {
@@ -226,26 +233,28 @@ impl Scenario {
     /// The field, the persistent candidate, and the menu preview are distinct
     /// observations even while an editor is paused in the same encounter.
     pub(super) fn party(&self) -> &Party {
-        self.candidate.persistent_party()
+        self.live().persistent_party()
     }
 
     pub(super) fn draft(&self) -> &Party {
-        self.candidate.menu_party()
+        self.live().menu_party()
     }
 
     pub(super) fn roster<'a>(
         &'a self,
         connected: &'a [bool; 4],
     ) -> Result<crate::menu::Roster<'a>> {
-        self.candidate.editor_roster(connected, &self.battle)
+        self.live().editor_roster(connected, &self.battle)
     }
 
     pub(super) fn snapshot(&self) -> Result<Party> {
-        self.candidate.snapshot_party(&self.battle)
+        self.live().snapshot_party(&self.battle)
     }
 
     pub(super) fn open(&mut self, page: Page, character: i32) -> Result<()> {
-        self.candidate.open_editor(&self.battle, page, character)
+        self.lifecycle
+            .live_mut()
+            .open_editor(&self.battle, page, character)
     }
 
     pub(super) fn press_all(&mut self, actions: &[MenuAction]) -> Result<()> {
@@ -307,7 +316,8 @@ impl Scenario {
             .commands()
             .frame()
             .expect("command menu closed")
-            .view
+            .visible()
+            .clone()
     }
 
     pub(super) fn open_command(&mut self, command: Command) -> Result<Vec<Event>> {
@@ -330,7 +340,9 @@ impl Scenario {
     }
 
     pub(super) fn edit(&mut self, action: MenuAction) -> Result<Visit> {
-        self.candidate.update_editor(&mut self.battle, Some(action))
+        self.lifecycle
+            .live_mut()
+            .update_editor(&mut self.battle, Some(action))
     }
 }
 
@@ -358,12 +370,12 @@ impl Scenario {
         self.lifecycle
             .commands()
             .frame()
+            .cloned()
             .context("missing command frame")
     }
 
     pub(super) fn recover_page(&mut self) -> Result<()> {
-        self.lifecycle
-            .recover_command_page(&mut self.battle, &mut self.candidate)
+        self.lifecycle.recover_command_page(&mut self.battle)
     }
 
     pub(super) fn party_value(&self) -> Result<serde_json::Value> {
@@ -371,31 +383,10 @@ impl Scenario {
     }
 
     pub(super) fn ui(&self) -> &UiState {
-        &self.candidate.editor().expect("missing battle editor").ui
+        &self.live().editor().expect("missing battle editor").ui
     }
 
     pub(super) fn ui_value(&self, key: &str) -> i32 {
         self.ui().get(key, -1)
-    }
-}
-
-impl Candidate {
-    pub(in crate::battle) fn finish_as_escaped(
-        &mut self,
-        battle: &mut Battle,
-    ) -> Result<BattleOutcome> {
-        // Isolate the persistent finish boundary from the authored escape timeline.
-        // Actual event/once-only commit is covered by the existing Completed tests.
-        battle.recognize_escape(true)?;
-        ensure!(
-            battle.recognize_result() == Some(BattleResult::Escaped),
-            "escape not recognized"
-        );
-        self.recorded_escape = true;
-        self.party.battles.record_escape();
-        battle
-            .finish_result()?
-            .outcome
-            .context("missing escape outcome")
     }
 }

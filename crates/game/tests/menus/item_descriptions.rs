@@ -4,8 +4,8 @@ use resonance_content::items::{Description, DescriptionKey, Entry, Key};
 #[test]
 #[ignore = "requires current item library; metadata-only mod preparation"]
 fn named_status_description_edits_share_text_without_changing_gameplay() -> Result<()> {
-    let retained = gameplay(&common::library(), true)?;
-    let original = MenuData::load(&retained)?;
+    let retained = common::library();
+    let original = common::rules(&retained)?.rules;
     let half = Key::new("items/faerie-ring")?;
     let third = Key::new("items/emerald-ring")?;
     let custom = DescriptionKey::new("equipment-descriptions/custom-discount")?;
@@ -27,9 +27,8 @@ fn named_status_description_edits_share_text_without_changing_gameplay() -> Resu
         &emerald,
         &Description::new("Edited discount".into(), vec![]),
     )?;
-    let files = gameplay(&library, true)?;
-    let menus = MenuData::load(&files)?;
-    let data = SessionData::load(&files)?;
+    let data = common::rules(&library)?;
+    let menus = &data.rules;
     let mut member = Party::new(&data, Default::default())?.members[0].clone();
     member.equipment = [
         None,
@@ -40,9 +39,9 @@ fn named_status_description_edits_share_text_without_changing_gameplay() -> Resu
         None,
     ];
     resonance_content::observe!("discount caption override";
-        member.equipment_captions(&menus)? => [&third_caption, &custom];
-        member.tp_discount(&menus) => member.tp_discount(&original);
-        menus.status_text()?.equipment_effects[&custom] => "Edited discount";
+        member.equipment_captions(menus)? => [&third_caption, &custom];
+        member.tp_discount(menus) => member.tp_discount(&original);
+        menus.effect_text(&custom)? => "Edited discount";
     );
     emerald.properties.descriptions.push(custom.clone());
     let library = save(
@@ -50,21 +49,21 @@ fn named_status_description_edits_share_text_without_changing_gameplay() -> Resu
         &emerald,
         &Description::new("Shared discount".into(), vec![third_caption]),
     )?;
-    let menus = MenuData::load(&gameplay(&library, true)?)?;
+    let menus = &common::rules(&library)?.rules;
     resonance_content::observe!("shared discount";
-        member.equipment_captions(&menus)? => [&custom, &custom];
-        menus.status_text()?.equipment_effects[&custom] => "Shared discount";
+        member.equipment_captions(menus)? => [&custom, &custom];
+        menus.effect_text(&custom)? => "Shared discount";
     );
     assert_eq!(
-        MenuData::load(&retained)?.status_text()?.equipment_effects[&half_caption],
-        original.status_text()?.equipment_effects[&half_caption]
+        common::rules(&retained)?.rules.effect_text(&half_caption)?,
+        original.effect_text(&half_caption)?
     );
     let library = save(&faerie, &emerald, &Description::Text(false.into()))?;
-    let tolerant = gameplay(&library, false)?;
+    let tolerant = Default::default();
     resonance_content::observe!("invalid description";
-        SessionData::load(&tolerant).is_ok();
-        !MenuData::load(&tolerant)?.status_text()?.equipment_effects.contains_key(&custom);
-        MenuData::load(&gameplay(&library, true)?).is_err();
+        SessionData::prepare(&library, &tolerant).is_ok();
+        MenuData::prepare(&library, &tolerant)?.effect_text(&custom).is_err();
+        MenuData::prepare(&library, &resonance_content::diagnostics::Diagnostics::new(true)).is_err();
     );
     Ok(())
 }

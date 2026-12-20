@@ -1,5 +1,5 @@
 use super::*;
-use crate::{diagnostics::Diagnostics, ui_art};
+use crate::{Required, diagnostics::Diagnostics, ui_art};
 use serde_json::Value;
 #[cfg(test)]
 mod tests;
@@ -64,13 +64,13 @@ impl Sprite {
     }
 
     pub fn check_cells(self, cells: &[[u32; 4]]) -> Result<()> {
-        ensure!(
-            cells.len() == self.cell_count(),
-            "sprite group {self:?} needs {} cells, got {}",
-            self.cell_count(),
-            cells.len()
-        );
-        Ok(())
+        (cells.len() == self.cell_count()).require_with(|| {
+            format!(
+                "sprite group {self:?} needs {} cells, got {}",
+                self.cell_count(),
+                cells.len()
+            )
+        })
     }
 }
 
@@ -135,9 +135,9 @@ impl SpriteDocument {
     ) -> Result<MenuSprites> {
         let mut result = MenuSprites::default();
         if let Some(size) = self.item_category_size {
-            requirements!("invalid item category icon size" =>
-                size.iter().all(|n| (1..=4096).contains(n))
-            );
+            size.iter()
+                .all(|n| (1..=4096).contains(n))
+                .require("invalid item category icon size")?;
             result.item_category_size = Some(size);
         }
         for (group, cells) in self.rects {
@@ -169,12 +169,11 @@ impl SpriteDocument {
                 .unwrap_or_default();
         }
         result.name_overrides = self.names;
-        requirements!("unknown menu character name" =>
-            result
-                .name_overrides
-                .keys()
-                .all(|name| crate::characters::Key::new(name).is_ok())
-        );
+        result
+            .name_overrides
+            .keys()
+            .all(|name| crate::characters::Key::new(name).is_ok())
+            .require("unknown menu character name")?;
         Ok(result)
     }
 }

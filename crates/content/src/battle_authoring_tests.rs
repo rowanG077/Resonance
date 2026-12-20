@@ -66,7 +66,7 @@ fn battle_authoring_shadow_properties_survive_joint_renames_and_mod_snapshots() 
     let flags = |snapshot: &mut Snapshot| -> Result<Vec<_>> {
         Ok(Skeleton::from_glb(&snapshot.read("body.glb", 65536)?)?
             .bones
-            .into_iter()
+            .iter()
             .map(|b| b.shadow_bounds)
             .collect())
     };

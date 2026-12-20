@@ -30,16 +30,13 @@ fn current_stats_stay_live_after_a_kill_and_preview_matches_equipment_commit() -
         .get_mut(&guilt)
         .unwrap()
         .effects
-        .insert(resonance_content::menu_data::ex_effect::GUILT);
+        .insert(resonance_content::menu_data::ExEffect::Guilt);
     let member = &mut native.party.members[8];
-    member.ex_gems = [5; 4];
-    member.ex_skills = [Some(guilt), None, None, None];
+    member.training.ex_gems = [5; 4];
+    member.training.ex_skills = [Some(guilt), None, None, None];
     member.equipment[0] = Some(item(1));
-    native
-        .party
-        .battles
-        .kills
-        .insert(member.character.clone(), 100);
+    let character = member.character.clone();
+    native.party.battles.kills.insert(character, 100);
     let hit = HitRule {
         kind: DamageKind::Magic,
         arte: true,
@@ -82,27 +79,29 @@ fn current_stats_stay_live_after_a_kill_and_preview_matches_equipment_commit() -
     f.enter()?;
     let actor = f.leader();
     let before = f.actor(actor).equipment.stats;
-    let target = f.candidate.setup.enemies[0].actor;
+    let target = f.live().setup.enemies[0].actor;
     f.battle
         .step(crate::common::battle::request(actor, ActionKey(0), target))?;
     for _ in 1..30 {
-        if f.battle.ledger().kills[actor.index()] != 0 {
+        if f.battle.ledger().achievements[actor].kills != 0 {
             break;
         }
         f.battle.step(BattleInput::default())?;
     }
-    observe!(f.battle.ledger().kills[actor.index()] => 1, f.actor(actor).equipment.stats => before);
-    f.candidate.begin_menu(&f.battle, Page::Strategy)?;
+    observe!(f.battle.ledger().achievements[actor].kills => 1, f.actor(actor).equipment.stats => before);
+    f.lifecycle
+        .live_mut()
+        .begin_menu(&f.battle, Page::Strategy)?;
     assert_eq!(
         f.draft().formation,
-        super::test_support::formation_keys(&f.candidate.session, &[9, 1])?
+        super::test_support::formation_keys(&f.live().session, &[9, 1])?
     );
     // Guilt must still count Presea in the saved formation, despite her absence.
     let saved = f.party_value()?;
     f.open(Page::Tech, 0)?;
     let page = current_page(&f);
     let current = page.current_stats()?;
-    let weapon = f.candidate.session.rules.item_ui_handle(&item(1))?;
+    let weapon = f.live().session.rules.item_ui_handle(&item(1))?;
     let preview = page.preview_stats(0, weapon)?;
     assert_eq!(i32::from(current.slash), before.slash);
     assert_eq!(i32::from(current.thrust), before.thrust);
@@ -112,7 +111,9 @@ fn current_stats_stay_live_after_a_kill_and_preview_matches_equipment_commit() -
     let target = f.roster(&connected)?.target_stats(0)?;
     observe!(target => current, f.party_value()? => saved);
     let next = f.party().clone();
-    f.candidate.commit_equipment(&mut f.battle, next)?;
+    f.lifecycle
+        .live_mut()
+        .commit_equipment(&mut f.battle, next)?;
     let page = current_page(&f);
     assert_eq!(page.current_stats()?, preview);
     // A committed refresh must not add the pending kill twice in a later preview.
@@ -129,7 +130,7 @@ resonance_content::scenarios! {
         native.menus.items[&item(1)].equipment_stats[0] = 10;
         native.menus.items[&item(2)].equipment_stats[0] = 20;
         let mut f = native.start()?;
-        let menus = Arc::make_mut(&mut Arc::make_mut(&mut f.candidate.session).rules);
+        let menus = Arc::make_mut(&mut Arc::make_mut(&mut f.lifecycle.live_mut().session).rules);
         for id in [1, 2] {
             menus.items[&item(id)].category = DualBlades;
         }
@@ -139,8 +140,8 @@ resonance_content::scenarios! {
 
         let mut ui = crate::menu::script::UiState::default();
         ui.retain("menu::item_state::statistics", 1);
-        f.candidate.begin_editor(Page::Equip, &f.battle, ui)?;
-        let frame = f.candidate.editor().unwrap().script_frame().unwrap();
+        f.lifecycle.live_mut().begin_editor(Page::Equip, &f.battle, ui)?;
+        let frame = f.live().editor().unwrap().script_frame().unwrap();
         assert!(frame.themed());
         assert_eq!(f.ui_value("menu::equip_state::focus"), 1);
         // The full stack prevents the first wearer returning their weapon. The
@@ -165,7 +166,7 @@ resonance_content::scenarios! {
             },
         )?;
         observe!("equipment editor reentry";
-            f.candidate.editor_character() => Some(1);
+            f.live().editor_character() => Some(1);
             f.ui_value("menu::equip_state::focus") => 1;
             f.ui_value("menu::equip_state::slot") => 5;
             f.draft().members[0].equipment[0] => Some(item(2));
@@ -178,11 +179,8 @@ resonance_content::scenarios! {
 
         let member = &mut native.party.members[8];
         member.equipment[0] = Some(item(1));
-        native
-            .party
-            .battles
-            .kills
-            .insert(member.character.clone(), 123);
+        let character = member.character.clone();
+        native.party.battles.kills.insert(character, 123);
         native.party.items = [(item(2), 1), (item(3), 1)].into();
         native.menus.items[&item(1)].equipment_stats = [10, 20, 0, 0, 0, 0, 0];
         native.menus.items[&item(2)].equipment_stats[6] = 30;
@@ -200,16 +198,16 @@ resonance_content::scenarios! {
         native.menus.items[&item(3)].equipment_stats[6] = -5;
         let mut f = native.stage(|_, setup| setup.devils_arms_unlocked = true)?;
         // Give the in-memory items the same slot rules as a weapon and an accessory.
-        let items = &mut Arc::make_mut(&mut Arc::make_mut(&mut f.candidate.session).rules).items;
+        let items = &mut Arc::make_mut(&mut Arc::make_mut(&mut f.lifecycle.live_mut().session).rules).items;
         items[&item(1)].category = DualBlades;
         items[&item(2)].category = Ring;
         items[&item(2)].stack_limit = Some(1);
         items[&item(3)].category = DualBlades;
-        f.candidate.party.members[0].equipment[3] = Some(item(2));
+        f.lifecycle.live_mut().party.members[0].equipment[3] = Some(item(2));
 
         f.open(Page::Equip, 0)?;
         for _ in 0..12 {
-            f.candidate.update_editor(&mut f.battle, None)?;
+            f.lifecycle.live_mut().update_editor(&mut f.battle, None)?;
         }
         let committed = f.party_value()?;
         let baseline = current_page(&f).current_stats()?;
@@ -239,7 +237,7 @@ resonance_content::scenarios! {
         f.edit_all(&[Up, Up, Up, Up, Confirm])?;
         assert_eq!(f.ui_value("menu::equip_state::focus"), 2);
         let page = current_page(&f);
-        let weapon = f.candidate.session.rules.item_ui_handle(&item(3))?;
+        let weapon = f.live().session.rules.item_ui_handle(&item(3))?;
         assert_eq!(page.items(0, false)?, [weapon]);
         let planned = page.preview_stats(0, weapon)?;
         assert_eq!(planned.luck, 35);
@@ -259,7 +257,7 @@ resonance_content::scenarios! {
         assert_eq!(f.party_value()?, committed);
         assert_eq!(f.battle.actors()[0].equipment, live);
 
-        super::test_support::close_equipment(&mut f.candidate, &mut f.battle)?;
+        super::test_support::cancel_editor(f.lifecycle.live_mut(), &mut f.battle)?;
         let page = current_page(&f);
     } => [
         page.current_member()?.equipment[0] => Some(item(3)),
@@ -273,25 +271,22 @@ resonance_content::scenarios! {
         for (slot, kills) in [(0, 100), (8, 4999)] {
             let member = &mut native.party.members[slot];
             member.equipment[0] = Some(item(1));
-            native
-                .party
-                .battles
-                .kills
-                .insert(member.character.clone(), kills);
+            let character = member.character.clone();
+            native.party.battles.kills.insert(character, kills);
         }
         let mut f = native.stage(|_, setup| setup.devils_arms_unlocked = true)?;
         let saved = f.party_value()?;
         // The ledger is indexed by actor, while saved totals are indexed by character.
         let mut ledger = f.battle.ledger().clone();
-        ledger.kills[0] = 20;
-        ledger.kills[1] = 7;
+        ledger.achievements[0].kills = 20;
+        ledger.achievements[1].kills = 7;
         for unlocked in [false, true] {
-            Arc::make_mut(&mut f.candidate.setup).devils_arms_unlocked = unlocked;
-            let stats = f.candidate.setup.menu_stats(&f.candidate.party, &ledger);
+            Arc::make_mut(&mut f.lifecycle.live_mut().setup).devils_arms_unlocked = unlocked;
+            let stats = f.live().setup.menu_stats(&f.live().party, &ledger);
             for (character, total) in [(0, 107), (8, 5000)] {
-                let member = &f.candidate.party.members[character];
-                let base = member.stats(&f.candidate.session.rules);
-                let display = stats.member(&f.candidate.session.rules, member);
+                let member = &f.live().party.members[character];
+                let base = member.stats(&f.live().session.rules);
+                let display = stats.member(&f.live().session.rules, member);
                 assert_eq!(display.slash, base.slash + if unlocked { total } else { 0 });
             }
         }
@@ -306,20 +301,20 @@ fn command_reentry_keeps_the_wearer_but_returns_only_retained_values_to_the_fiel
     let mut f = Native::new(&[1, 2])?.start()?;
     f.enable_commands(Command::Equipment.mask());
     f.open_command(Command::Equipment)?;
-    observe!(f.view() => View::Editor(Page::Equip), f.candidate.editor_character() => Some(0));
+    observe!(f.view() => View::Editor(Page::Equip), f.live().editor_character() => Some(0));
     f.press_all(&[NextTab, Menu])?;
     f.idle(11)?;
     f.press(Details)?;
-    assert_eq!(f.candidate.editor_character(), Some(1));
+    assert_eq!(f.live().editor_character(), Some(1));
     assert_eq!(f.ui_value("menu::equip_state::parameter"), 1);
     assert_eq!(f.ui_value("menu::item_state::statistics"), 1);
 
     // A failed draw discards the draft and keeps the editor's session values.
     f.recover_page()?;
     assert_eq!(f.view(), View::Strip);
-    assert!(f.candidate.editor_frame().is_none() && f.candidate.menu_party.is_none());
+    assert!(f.live().editor_frame().is_none() && f.live().menu_party.is_none());
     f.command(Input::confirm())?;
-    assert_eq!(f.candidate.editor_character(), Some(1));
+    assert_eq!(f.live().editor_character(), Some(1));
     assert_eq!(f.ui_value("menu::equip_state::parameter"), 0);
     for _ in 0..20 {
         f.press(Cancel)?;
@@ -328,7 +323,7 @@ fn command_reentry_keeps_the_wearer_but_returns_only_retained_values_to_the_fiel
         }
     }
     assert_eq!(f.view(), View::Strip);
-    let saved = f.lifecycle.take_menu_memory(Some(&mut f.candidate));
+    let saved = f.lifecycle.take_menu_memory();
     assert_eq!(saved.get("menu::item_state::statistics", 0), 1);
     let retained = saved.snapshot();
     assert!(!retained.contains_key("menu::equip_state::battle_character"));

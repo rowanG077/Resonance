@@ -1,10 +1,9 @@
-use resonance_content::requirements;
+use crate::prelude::*;
 mod attack;
 mod result;
 mod spell;
 use crate::action::finite;
-use crate::{ActionId, Actor, ActorId, Control, SpellCamera, distance};
-use anyhow::Result;
+use crate::{SpellCamera, distance};
 pub(crate) use attack::AttackShot;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -145,10 +144,10 @@ impl crate::Battle {
             if release_shot {
                 camera.distance_override = None;
             }
-            let leader = &self.runtime[camera.definition.leader];
+            let leader = &self.actors[camera.definition.leader];
             camera.step(
                 &self.actors,
-                leader.target,
+                leader.opponent(),
                 leader.target_settle_remaining != 0,
                 update,
             )?;
@@ -166,30 +165,30 @@ impl crate::Battle {
         pending_radius: f32,
         target_settle_remaining: u16,
     ) -> Result<CameraPose> {
-        requirements! {
-            "fixture camera requires a combat input boundary" =>
-                self.phase() == crate::BattlePhase::Combat;
-            "invalid recorded camera" =>
-                pose.eye
-                    .into_iter()
-                    .chain(pose.focus)
-                    .chain([pose.pitch, pose.yaw, pose.radius, pending_radius])
-                    .all(f32::is_finite),
-                pose.radius > 0.,
-                pending_radius > 0.;
-        }
+        (self.phase() == crate::BattlePhase::Combat)
+            .require("fixture camera requires a combat input boundary")?;
+        (pose
+            .eye
+            .into_iter()
+            .chain(pose.focus)
+            .chain([pose.pitch, pose.yaw, pose.radius, pending_radius])
+            .all(f32::is_finite)
+            && pose.radius > 0.
+            && pending_radius > 0.)
+            .require("invalid recorded camera")?;
         let camera = self
             .camera
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("fixture has no ordinary camera"))?;
-        requirements! {
-            "fixture camera overlaps an active shot" =>
-                camera.spell.is_none(), camera.scene.is_none(), camera.distance_override.is_none(),
-                camera.summon_focus.is_none(), camera.result.is_none();
-            "invalid recorded target settling interval" =>
-                target_settle_remaining <= crate::state::TARGET_SETTLE_UPDATES;
-        }
-        self.runtime[camera.definition.leader].target_settle_remaining = target_settle_remaining;
+        (camera.spell.is_none()
+            && camera.scene.is_none()
+            && camera.distance_override.is_none()
+            && camera.summon_focus.is_none()
+            && camera.result.is_none())
+        .require("fixture camera overlaps an active shot")?;
+        (target_settle_remaining <= crate::state::TARGET_SETTLE_UPDATES)
+            .require("invalid recorded target settling interval")?;
+        self.actors[camera.definition.leader].target_settle_remaining = target_settle_remaining;
         camera.pose = pose;
         camera.pending_radius = pending_radius;
         Ok(camera.frame())
@@ -300,20 +299,23 @@ impl Camera {
     }
 
     pub fn new(definition: CameraDefinition, actors: &[Actor], target: ActorId) -> Result<Self> {
-        requirements! {
-            "invalid prepared camera actor" =>
-                definition.leader.index() < actors.len(), target.index() < actors.len();
-            "battle camera requires a party leader" =>
-                actors[definition.leader].side == crate::Side::Party;
-            "invalid battle camera pitch" => definition.stage_pitch.is_finite();
-            "invalid battle camera yaw limits" =>
-                definition.yaw_limits.is_none_or(|[minimum, maximum]| {
-                    minimum.is_finite()
-                        && maximum.is_finite()
-                        && minimum <= maximum
-                        && maximum - minimum < 360.
-                });
-        }
+        (definition.leader.index() < actors.len() && target.index() < actors.len())
+            .require("invalid prepared camera actor")?;
+        (actors[definition.leader].side == crate::Side::Party)
+            .require("battle camera requires a party leader")?;
+        definition
+            .stage_pitch
+            .is_finite()
+            .require("invalid battle camera pitch")?;
+        definition
+            .yaw_limits
+            .is_none_or(|[minimum, maximum]| {
+                minimum.is_finite()
+                    && maximum.is_finite()
+                    && minimum <= maximum
+                    && maximum - minimum < 360.
+            })
+            .require("invalid battle camera yaw limits")?;
         let leader = &actors[definition.leader];
         let target = &actors[target];
         let direction = sub(target.position, leader.position);
@@ -609,10 +611,8 @@ impl Camera {
 
     fn validate_frame(&self) -> Result<()> {
         let frame = self.frame();
-        requirements!("battle camera overflow" =>
-            finite(frame.eye), finite(frame.focus), frame.radius.is_finite()
-        );
-        Ok(())
+        (finite(frame.eye) && finite(frame.focus) && frame.radius.is_finite())
+            .require("battle camera overflow")
     }
 
     fn fitted_radius(&self, subjects: &[Bounds], focus: [f32; 3]) -> f32 {

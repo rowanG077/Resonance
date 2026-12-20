@@ -21,7 +21,7 @@ impl Guard {
             Event::InitializedEffect {
                 appearance: resources
                     .prepared
-                    .effect_member(&resources.techniques, guard.effect)?,
+                    .effect_member(resources.techniques, guard.effect)?,
                 origin: AttackOrigin::ActorAim,
             },
             Event::sound((resources.sound)(sound)?),

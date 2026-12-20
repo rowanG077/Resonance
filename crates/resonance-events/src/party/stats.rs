@@ -82,7 +82,8 @@ impl Member {
         }
     }
 
-    pub(crate) fn clamp_vitals(&mut self) {
+    /// Keep current HP and TP within the limits of the member's new loadout.
+    pub fn clamp_vitals(&mut self) {
         let [hp, tp] = self.maximum_vitals();
         self.hp = self.hp.min(hp);
         self.tp = self.tp.min(tp);
@@ -127,10 +128,9 @@ impl Member {
         for caption in &captions {
             let rule = data
                 .status
-                .equipment_effects
                 .get(*caption)
                 .context("missing selected equipment caption rules")?;
-            suppressed.extend(&rule.suppresses);
+            suppressed.extend(rule.suppresses());
         }
         Ok(captions
             .into_iter()
@@ -173,7 +173,7 @@ impl Member {
         let mut stats = Stats::base(self);
         let Some(data) = data else {
             assert!(
-                self.ex_skills.iter().all(Option::is_none),
+                self.training.ex_skills.iter().all(Option::is_none),
                 "EX skill rules were not prepared"
             );
             return stats;

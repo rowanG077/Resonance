@@ -169,7 +169,7 @@ impl Locations {
     }
 
     pub(in crate::overworld) fn from_test_data(data: Landmarks) -> Result<Self> {
-        Self::new(Arc::new(data), crate::overworld::scripts::fixture())
+        Self::new(Arc::new(data), crate::overworld::scripts::fixture(), None)
     }
 
     pub(in crate::overworld) fn appearance_at(&self, id: u16) -> Appearance {
@@ -177,7 +177,7 @@ impl Locations {
     }
 
     pub(in crate::overworld) fn appearance_mut(&mut self, id: u16) -> &mut Appearance {
-        self.appearances.get_mut(&location(id)).unwrap()
+        self.edit(&location(id)).unwrap()
     }
 
     fn foot_contact(&self, position: Position) -> Option<Key> {
@@ -491,7 +491,7 @@ resonance_content::scenarios! {
             changed.reward(&location(2)) => Some(&item(42));
             changed.reward(&location(1)) => None;
             changed.foot_contact(point) => Some(location(2));
-            changed.guideposts => [location(2), location(1)];
+            *changed.guideposts => [location(2), location(1)];
             changed.guidepost(&location(1)).unwrap().discovery_flag.get() => 901;
         );
         let mut progress = progress();

@@ -1,4 +1,5 @@
 use super::*;
+use crate::Required;
 
 #[symphonia_script::asset(checked, strict)]
 pub struct RenameData {
@@ -13,14 +14,14 @@ pub struct RenameData {
 
 impl RenameData {
     pub fn validate(&self) -> Result<()> {
-        requirements! {
-            "invalid name keyboard" => self.keyboard.chars().count() == 13 * 8;
-            "invalid name editor text" =>
-                self.texts()
-                    .all(|s| !s.is_empty() && s.chars().all(|c| !c.is_control()));
-            "invalid character name" => self.defaults.values().all(|n| n.chars().count() <= 12);
-        }
-        Ok(())
+        (self.keyboard.chars().count() == 13 * 8).require("invalid name keyboard")?;
+        self.texts()
+            .all(|s| !s.is_empty() && s.chars().all(|c| !c.is_control()))
+            .require("invalid name editor text")?;
+        self.defaults
+            .values()
+            .all(|n| n.chars().count() <= 12)
+            .require("invalid character name")
     }
     pub fn texts(&self) -> impl Iterator<Item = &str> {
         self.defaults

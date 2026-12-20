@@ -2,35 +2,52 @@ use super::*;
 use crate::library::tests::Fixture;
 use serde_json::{from_value, json};
 
+pub(crate) fn recipe(ingredient: Value, icon: Value) -> Value {
+    json!({
+        "order":0, "required":[ingredient], "effects":[], "icon":icon,
+        "cooks":{"characters/00-lloyd":{"stars":1,"grades":vec![json!({"recovery":8});3]}}
+    })
+}
+
 #[test]
 fn ingredients_resolve_names_and_admit_only_whole_mastery_grades() -> Result<()> {
     let beef = crate::items::Key::new("items/beef")?;
     let greens = GroupKey::new("cooking/groups/greens")?;
-    let selection: Ingredient =
-        from_value(json!({"any":greens,"from_mastery":3,"through_mastery":5}))?;
-    crate::observe!("ingredient group and item selectors";
-        selection.prepare()? => (runtime::Ingredient::Any(greens.clone()), 3, 5);
-        Ingredient::Item(beef.clone()).prepare()? => (runtime::Ingredient::Item(beef), 0, 8);
+    let selections: Vec<Ingredient> = from_value(json!([{"any":greens},{"item":beef}]))?;
+    assert_eq!(
+        selections,
+        [Ingredient::Any(greens.clone()), Ingredient::Item(beef)]
     );
-    for value in [
+    for invalid in [
         json!({"any":greens,"item":"items/beef"}),
         json!({"any":greens,"from_mastery":1}),
-        json!({"any":greens,"through_mastery":3}),
-        json!({"any":greens,"from_mastery":6,"through_mastery":5}),
         json!({}),
     ] {
-        assert!(from_value::<Ingredient>(value)?.prepare().is_err());
+        assert!(from_value::<Ingredient>(invalid).is_err());
     }
-    // Missing ingredient owners now fail in the shared typed metadata admission.
-    let recipe = "cooking/recipes/test/recipe.jsonc";
-    let missing = |required: serde_json::Value| {
-        let row = json!({"order":0,"effects":[],"required":[required],"cooks":{}});
-        Fixture::new().admit("base", recipe, row)
-    };
-    crate::check::cases! { missing;
-        json!({"any":"cooking/groups/missing"}) => [];
-        json!({"item":"items/missing"}) => [];
+    let grade = json!({"recovery":8});
+    for count in [0, 1, 2, 4] {
+        crate::check::unreadable::<Cook>(&json!({"stars":1,"grades":vec![&grade; count]}));
     }
+    let f = Fixture::new();
+    crate::check::install! { f, "base";
+        "characters/00-lloyd/character.jsonc" => json {"name":"Lloyd"};
+        "items/beef/item.jsonc" => json {"category":"meat"};
+    }
+    let path = "cooking/recipes/test/recipe.jsonc";
+    crate::check::cases! { |ingredient| f.admit("base", path, recipe(ingredient, Value::Null));
+        json!({"any":"cooking/groups/missing"}) => ["cooking/groups/missing"];
+        json!({"item":"items/missing"}) => ["items/missing"];
+        json!({"item":"items/beef"}) => ok;
+    }
+    let patch = "cooking/recipes/test/recipe.patch.sym";
+    f.change(
+        "empty",
+        patch,
+        "Recipe",
+        "value.required = std::list::remove(value.required, 0);",
+    );
+    f.rejects(&["empty"], &[patch, "required ingredients"]);
     crate::check::unreadable::<Ingredient>(&json!({"any":greens,"from_mastry":3}));
     Ok(())
 }

@@ -1,13 +1,12 @@
 //! Character-owned profiles and genuinely shared battle policies.
 use crate::arte::document::Key as Arte;
+use crate::prelude::*;
 use crate::{
     battle_action::{ActionPose, TargetPolicy},
     battle_profile as profile,
-    resources::{Key, Resource},
+    resources::Key,
     sound,
 };
-use anyhow::{Result, ensure};
-use std::collections::BTreeMap;
 
 pub type ProfileKey = Key<Character>;
 #[symphonia_script::asset(sparse(weapon_contact_sounds), omit_none, strict)]
@@ -159,31 +158,30 @@ pub struct Normal {
     pub chain_retry_at: Option<u16>,
 }
 impl Resource for Character {
-    const FAMILY: &'static str = "battle-profile";
-    const ROOT: &'static str = "battle/profiles";
-    const ENTRY: &'static str = "profile.jsonc";
+    resource_paths!("battle-profile", "battle/profiles", "profile.jsonc");
     fn validate(&self) -> Result<()> {
         self.combat.validate()?;
         self.body_collider.validate()?;
         self.companion_tactics.validate()?;
-        requirements! {
-            "battle profile requires every directional normal role" =>
-                crate::battle_normal::document::Role::ALL
-                    .iter()
-                    .all(|role| self.normal_attacks.contains_key(role));
-            "invalid item-use offset" => self.item_use_offset.iter().all(|v| v.is_finite());
-        }
-        Ok(())
+        crate::battle_normal::document::Role::ALL
+            .iter()
+            .all(|role| self.normal_attacks.contains_key(role))
+            .require("battle profile requires every directional normal role")?;
+        self.item_use_offset
+            .iter()
+            .all(|v| v.is_finite())
+            .require("invalid item-use offset")
     }
     fn validate_links(&self, owner: &ProfileKey, library: &crate::library::Library) -> Result<()> {
         for (role, normal) in &self.normal_attacks {
             let action = library.entry(&normal.action)?;
-            requirements!("profile {owner} normal {role:?} requires a normal or martial action" =>
-                matches!(
-                    action.execution,
-                    crate::action::Execution::Martial(_) | crate::action::Execution::Normal { .. }
-                )
-            );
+            matches!(
+                action.execution,
+                crate::action::Execution::Martial(_) | crate::action::Execution::Normal { .. }
+            )
+            .require_with(|| {
+                format!("profile {owner} normal {role:?} requires a normal or martial action")
+            })?;
         }
         use crate::action::Execution;
         let artes = library.catalogue::<crate::arte::document::Entry>()?;
@@ -192,32 +190,24 @@ impl Resource for Character {
         for (index, rule) in self.finishers.iter().enumerate() {
             for key in rule.required_artes() {
                 let arte = artes.get(key)?;
-                ensure!(
-                    !matches!(actions.get(&arte.action)?.execution, Execution::Unavailable),
-                    "profile {owner} finishers[{index}] requires {key}, but {} is unavailable",
-                    arte.action
-                );
+                (!matches!(actions.get(&arte.action)?.execution, Execution::Unavailable)).require_with(|| format!("profile {owner} finishers[{index}] requires {key}, but {} is unavailable", arte.action))?;
             }
             let output = artes.get(&rule.output)?;
             if let Some((previous, reward)) =
                 rewards.insert(&rule.output, (index, &rule.learn_on_victory))
             {
-                ensure!(
-                    reward == &rule.learn_on_victory,
-                    "profile {owner} finishers[{previous}] and finishers[{index}] disagree on learn_on_victory for {}",
-                    rule.output
-                );
+                (reward == &rule.learn_on_victory).require_with(|| format!("profile {owner} finishers[{previous}] and finishers[{index}] disagree on learn_on_victory for {}", rule.output))?;
             }
             use FinisherTrigger::{Cast, Martial};
             use MartialTrigger::{Buttons, Overlimit};
             let spell = output.rules.capabilities.spell;
-            requirements! {
-                "profile {owner} has incompatible finisher {}" , rule.output =>
-                    output.rules.capabilities.family == Some(crate::arte::ArteFamily::Finisher),
-                    spell == matches!(rule.trigger, Cast { .. });
-                "only martial finishers grant an arte on victory" =>
-                    rule.learn_on_victory.is_none() || !spell;
-            }
+            (output.rules.capabilities.family == Some(crate::arte::ArteFamily::Finisher)
+                && spell == matches!(rule.trigger, Cast { .. }))
+            .require_with(|| {
+                format!("profile {owner} has incompatible finisher {}", rule.output)
+            })?;
+            (rule.learn_on_victory.is_none() || !spell)
+                .require("only martial finishers grant an arte on victory")?;
             match &rule.trigger {
                 Cast {
                     input,
@@ -230,38 +220,31 @@ impl Resource for Character {
                             required_uses.len() == 1 && required_uses.contains_key(input)
                         }
                     };
-                    requirements!("profile {owner} finishers[{index}] has invalid cast replacement for {}", rule.output =>
-                        valid, !required_uses.is_empty(),
-                        required_uses.values().all(|uses| (1..=crate::arte::MAX_USES).contains(uses)),
-                        input != &rule.output, artes.get(input)?.rules.capabilities.spell
-                    );
+                    (valid && !required_uses.is_empty() && required_uses.values().all(|uses| (1..=crate::arte::MAX_USES).contains(uses)) && input != &rule.output && artes.get(input)?.rules.capabilities.spell).require_with(|| format!("profile {owner} finishers[{index}] has invalid cast replacement for {}", rule.output))?;
                 }
                 Martial(Overlimit {
                     input,
                     uses,
                     condition,
                 }) => {
-                    requirements!("invalid finisher prerequisite for {}", rule.output =>
-                        (1..=crate::arte::MAX_USES).contains(uses),
-                        input != &rule.output, !artes.get(input)?.rules.capabilities.spell
-                    );
+                    ((1..=crate::arte::MAX_USES).contains(uses)
+                        && input != &rule.output
+                        && !artes.get(input)?.rules.capabilities.spell)
+                        .require_with(|| {
+                            format!("invalid finisher prerequisite for {}", rule.output)
+                        })?;
                     if let FinisherCondition::LastSurvivorStrongCharge { maximum_hp_percent }
                     | FinisherCondition::LowHp { maximum_hp_percent } = condition
                     {
-                        ensure!(
-                            (1..=100).contains(maximum_hp_percent),
-                            "profile {owner} finishers[{index}] for {} requires maximum_hp_percent in 1..=100",
-                            rule.output
-                        );
+                        (1..=100).contains(maximum_hp_percent).require_with(|| format!("profile {owner} finishers[{index}] for {} requires maximum_hp_percent in 1..=100", rule.output))?;
                     }
                 }
                 Martial(Buttons {
                     hp_below_percent, ..
                 }) => {
-                    ensure!(
-                        (1..=100).contains(hp_below_percent),
-                        "invalid finisher HP threshold"
-                    );
+                    (1..=100)
+                        .contains(hp_below_percent)
+                        .require("invalid finisher HP threshold")?;
                 }
                 Martial(_) => {
                     anyhow::bail!("profile {owner} finishers[{index}] requires a profile trigger")
@@ -282,10 +265,9 @@ pub struct Strategy {
 
 impl Strategy {
     pub fn from_ids([target, techniques, position]: [u8; 3]) -> Result<Self> {
-        ensure!(
-            (1..=8).contains(&target),
-            "invalid party targeting strategy"
-        );
+        (1..=8)
+            .contains(&target)
+            .require("invalid party targeting strategy")?;
         Ok(Self {
             target: target.try_into()?,
             techniques: techniques.try_into()?,
@@ -337,21 +319,21 @@ impl Party {
     pub fn validate(&self) -> Result<()> {
         self.companion_positioning.validate()?;
         self.companion_normal_selection.validate()?;
-        requirements!("party strategies require every technique policy" =>
-            TechniqueStrategy::ALL
-                .iter()
-                .all(|key| self.technique_strategies.contains_key(key))
-        );
+        TechniqueStrategy::ALL
+            .iter()
+            .all(|key| self.technique_strategies.contains_key(key))
+            .require("party strategies require every technique policy")?;
         for value in self.technique_strategies.values() {
             value.validate()?;
         }
-        requirements!("party strategies require all living-opponent handlers" =>
-            TargetPolicy::PARTY.iter().all(|key| self
-                .target_strategies
-                .get(key)
-                .is_some_and(|v| TargetPolicy::PARTY.contains(v)))
-        );
-        Ok(())
+        TargetPolicy::PARTY
+            .iter()
+            .all(|key| {
+                self.target_strategies
+                    .get(key)
+                    .is_some_and(|v| TargetPolicy::PARTY.contains(v))
+            })
+            .require("party strategies require all living-opponent handlers")
     }
     pub(crate) fn validate_links(
         &self,
@@ -360,21 +342,20 @@ impl Party {
     ) -> Result<()> {
         for weapon in self.weapon_contact_sounds.keys() {
             let item = library.entry(weapon)?;
-            requirements!("contact sound requires a weapon, found {weapon}" =>
-                item.category.equipment_kind() == Some(symphonia_constants::EquipmentClass::Weapon)
-            );
+            (item.category.equipment_kind() == Some(symphonia_constants::EquipmentClass::Weapon))
+                .require_with(|| format!("contact sound requires a weapon, found {weapon}"))?;
         }
         if let Some(policy) = &self.affinity_voice {
-            ensure!(
-                !policy.among.contains(&policy.center)
-                    && policy
-                        .among
-                        .iter()
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .len()
-                        == policy.among.len(),
-                "affinity voice cohort must contain distinct characters apart from its center"
-            );
+            (!policy.among.contains(&policy.center)
+                && policy
+                    .among
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == policy.among.len())
+            .require(
+                "affinity voice cohort must contain distinct characters apart from its center",
+            )?;
         }
         Ok(())
     }

@@ -1,9 +1,6 @@
 //! An action selects one named schedule in a shared effect bank.
 use super::*;
-use crate::{
-    action::EffectKey,
-    resources::{Catalogue, Resource},
-};
+use crate::action::EffectKey;
 
 /// Keep child references editable as ordinary strings in typed patches.
 /// The link index qualifies each one with the name of its enclosing bank.
@@ -13,7 +10,7 @@ pub struct ChildProgram(String);
 impl symphonia_script::schema::AssetSchema for ChildProgram {
     fn register(graph: &mut symphonia_script::schema::Graph) -> symphonia_script::schema::TypeId {
         graph.declare::<Self>(|graph| symphonia_script::schema::Shape::StringReference {
-            family: Effect::FAMILY.into(),
+            family: Effect::FAMILY,
             string: graph.register::<String>(),
         })
     }
@@ -28,10 +25,9 @@ pub struct Effect(pub Definition<ChildProgram>, Vec<String>);
 impl TryFrom<Named> for Effect {
     type Error = anyhow::Error;
     fn try_from(bank: Named) -> Result<Self> {
-        ensure!(
-            (1..=65_536).contains(&bank.programs.len()),
-            "expected 1 to 65536 effect programs"
-        );
+        (1..=65_536)
+            .contains(&bank.programs.len())
+            .require("expected 1 to 65536 effect programs")?;
         for name in bank.programs.keys() {
             validate_name(name)?;
         }
@@ -62,11 +58,7 @@ impl Effect {
         &self.1
     }
 
-    pub fn capture(
-        snapshot: &mut Snapshot,
-        key: &EffectKey,
-        cancelled: &impl Fn() -> bool,
-    ) -> Result<SourceBank> {
+    pub fn capture(snapshot: &mut Snapshot, key: &EffectKey) -> Result<SourceBank> {
         let bank = snapshot.resource(key)?;
         let definition = bank
             .0
@@ -77,11 +69,10 @@ impl Effect {
             snapshot,
             &key.entry_path(),
             &Diagnostics::new(true),
-            cancelled,
         )
     }
 
-    fn member(&self, key: &EffectKey, name: &str) -> Result<u16> {
+    pub(crate) fn member(&self, key: &EffectKey, name: &str) -> Result<u16> {
         self.1
             .binary_search_by(|n| n.as_str().cmp(name))
             .map(|index| index as u16)
@@ -90,19 +81,13 @@ impl Effect {
 }
 
 impl Resource for Effect {
-    const FAMILY: &'static str = "battle_effect";
-    const ROOT: &'static str = "battle/effects";
-    const ENTRY: &'static str = "effect.jsonc";
+    resource_paths!("battle_effect", "battle/effects", "effect.jsonc");
     fn validate(&self) -> Result<()> {
-        ensure!(
-            self.0.programs.iter().flatten().all(|event| !matches!(
+        self.0.programs.iter().flatten().all(|event| !matches!(
                 event.operation,
                 crate::battle_effect::EffectOperation::Sound { .. }
                     | crate::battle_effect::EffectOperation::Unsupported { .. }
-            )),
-            "named effects use action Sound events; native sound selectors and unsupported operations are not authored effects"
-        );
-        Ok(())
+            )).require("named effects use action Sound events; native sound selectors and unsupported operations are not authored effects")
     }
 
     fn validate_links(&self, bank: &EffectKey, library: &crate::library::Library) -> Result<()> {
@@ -122,13 +107,11 @@ impl Resource for Effect {
 }
 
 fn validate_name(name: &str) -> Result<()> {
-    requirements!("invalid effect program name {name:?}" =>
-        (1..=128).contains(&name.len()),
-        name
+    ((1..=128).contains(&name.len())
+        && (name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    );
-    Ok(())
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))))
+    .require_with(|| format!("invalid effect program name {name:?}"))
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, symphonia_script::AssetSchema)]

@@ -2,8 +2,7 @@
 //! Binding a track only resolves commands that refer to model, hit or scene resources.
 use super::{Condition, WeaponSlot};
 use crate::battle_normal::CameraShot;
-use anyhow::{Result, ensure};
-use std::sync::Arc;
+use crate::prelude::*;
 
 /// Contacts can extend a ribbon. Explicit commands and flying weapons set its timer.
 #[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
@@ -175,58 +174,48 @@ impl Command {
         use Command::*;
         match *self {
             CameraShot(ref shot) => shot.validate()?,
-            Move { forward, vertical } => ensure!(
-                forward.is_none_or(f32::is_finite) && vertical.is_none_or(f32::is_finite),
-                "invalid attack movement"
-            ),
+            Move { forward, vertical } => (forward.is_none_or(f32::is_finite)
+                && vertical.is_none_or(f32::is_finite))
+            .require("invalid attack movement")?,
             Acceleration(v) | Gravity(v) | Turn(v) | TurnMotion(v) | CapturedForward(v)
-            | CapturedVertical(v) => ensure!(v.is_finite(), "invalid attack acceleration"),
-            Braking(v) => ensure!(nonnegative(v), "invalid attack braking"),
+            | CapturedVertical(v) => v.is_finite().require("invalid attack acceleration")?,
+            Braking(v) => nonnegative(v).require("invalid attack braking")?,
             TraverseTarget {
                 duration,
                 clearance,
                 max_distance,
-            } => ensure!(
-                duration > 0 && positive(clearance) && positive(max_distance),
-                "invalid target traversal"
-            ),
+            } => (duration > 0 && positive(clearance) && positive(max_distance))
+                .require("invalid target traversal")?,
             PositionFromTarget { height, retreat } => {
-                ensure!(finite([height, retreat]), "invalid action position offset")
+                finite([height, retreat]).require("invalid action position offset")?
             }
             CameraDistance {
                 distance,
                 duration,
                 focus_offset,
-            } => ensure!(
-                positive(distance) && duration != 0 && focus_offset.is_none_or(finite),
-                "invalid attack camera shot"
-            ),
+            } => (positive(distance) && duration != 0 && focus_offset.is_none_or(finite))
+                .require("invalid attack camera shot")?,
             HealOtherAllies {
                 radius, percent, ..
-            } => ensure!(
-                positive(radius) && (1..=100).contains(&percent),
-                "invalid nearby ally recovery"
-            ),
-            HealSelf(percent) => ensure!(
-                (1..=100).contains(&percent),
-                "invalid self healing percentage"
-            ),
-            TransitionProtection(duration) => ensure!(duration > 0, "empty transition protection"),
+            } => (positive(radius) && (1..=100).contains(&percent))
+                .require("invalid nearby ally recovery")?,
+            HealSelf(percent) => (1..=100)
+                .contains(&percent)
+                .require("invalid self healing percentage")?,
+            TransitionProtection(duration) => {
+                (duration > 0).require("empty transition protection")?
+            }
             StatUp { condition, amount } => {
                 use super::Condition::{AttackUp, DefenseUp};
-                requirements!("unsupported action stat increase" =>
-                    amount >= 0, matches!(condition, AttackUp | DefenseUp)
-                );
+                (amount >= 0 && matches!(condition, AttackUp | DefenseUp))
+                    .require("unsupported action stat increase")?;
             }
-            AfflictOpponents { ref groups, .. } => ensure!(
-                !groups.is_empty() && groups.iter().all(|group| !group.is_empty()),
-                "empty opponent affliction choices"
-            ),
-            BattlePause(duration) => ensure!(duration != 0, "empty battle pause"),
-            AnimationRate(rate) => ensure!(
-                super::valid_animation_rate(rate),
-                "invalid animation_rate {rate}"
-            ),
+            AfflictOpponents { ref groups, .. } => (!groups.is_empty()
+                && groups.iter().all(|group| !group.is_empty()))
+            .require("empty opponent affliction choices")?,
+            BattlePause(duration) => (duration != 0).require("empty battle pause")?,
+            AnimationRate(rate) => super::valid_animation_rate(rate)
+                .require_with(|| format!("invalid animation_rate {rate}"))?,
             _ => {}
         }
         Ok(())

@@ -52,17 +52,12 @@ fn texture_animations(
     Ok(animations)
 }
 
-fn effects(
-    source: &Source,
-    library: &Path,
-    package: &Package<'_>,
-    atlases: &Atlases<'_>,
-    owner: &str,
-) -> Result<Option<String>> {
+fn effects(package: &Package<'_>, atlases: &Atlases<'_>, owner: &str) -> Result<Option<String>> {
+    let job = atlases.job;
     let Some(resource) = package.reference(9)? else {
         return Ok(None);
     };
-    let bytes = source.require(resource)?;
+    let bytes = job.source.require(resource)?;
     let mut bank = battle_effects::decode(&bytes, &[], &[])?;
     let textures = atlases.textures(
         &format!("{owner}/effects"),
@@ -75,7 +70,7 @@ fn effects(
     });
     battle_effects::bind_scene_opacity(&mut bank)?;
     let path = format!("{owner}/effects.jsonc");
-    library.save(&path, &bank)?;
+    job.output.save(&path, &bank)?;
     Ok(Some(path))
 }
 
@@ -99,9 +94,10 @@ fn scenery_materials(
     Ok(())
 }
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
-    let image = source.executable.as_ref();
-    let atlases = Atlases::read(source, library)?;
+pub(crate) fn cook(job: Import<'_>) -> Result<()> {
+    let source = job.source;
+    let image = source.image();
+    let atlases = Atlases::read(job)?;
     let directory = image.slice(0x8e6ee8, 97 * 4)?;
     let mut mappings = BTreeMap::new();
     let mut absent = Vec::new();
@@ -110,30 +106,26 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let mut cooked_count = 0;
     for (id, pointer) in directory.chunks_exact(4).enumerate() {
         let resource = image.text(word(pointer, 0)?)?;
-        ensure!(
-            resource == format!("BG_{id:03}.PAC"),
-            "Steam arena directory changed"
-        );
+        (resource == format!("BG_{id:03}.PAC")).require("Steam arena directory changed")?;
         if !source.contains(resource)? {
             absent.push(id);
             continue;
         }
         let result = (|| -> Result<()> {
             let package = source.package(resource)?;
-            ensure!(package.len() >= 11, "truncated arena member table");
+            (package.len() >= 11).require("truncated arena member table")?;
             let data = source.require(package.name(0, "missing arena metadata")?)?;
-            ensure!(data.len() >= 0x318, "truncated arena metadata");
+            (data.len() >= 0x318).require("truncated arena metadata")?;
             let animation_start = usize::from(data[0x304]);
             let scenery_end = if animation_start == 0 {
                 package.len()
             } else {
                 animation_start
             };
-            requirements!("invalid arena scenery directory" =>
-                (11..=package.len()).contains(&scenery_end),
-                scenery_end - 11 <= 32,
-                (animation_start == 0 || scenery_end - 11 <= 15)
-            );
+            ((11..=package.len()).contains(&scenery_end)
+                && scenery_end - 11 <= 32
+                && (animation_start == 0 || scenery_end - 11 <= 15))
+                .require("invalid arena scenery directory")?;
             let owner = document::Key::new(format!("battle/arenas/{}", name(id as u16)))?;
             let mut layers = Vec::new();
             let mut primary_joints = Vec::<String>::new();
@@ -159,8 +151,8 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                 } else {
                     None
                 };
-                let (mut scene, model, skeleton) = source
-                    .model(library, owner.as_str())
+                let (mut scene, model, skeleton) = job
+                    .model(owner.as_str())
                     .cook(resource, &label)
                     .with_context(|| format!("arena {id} layer {label}"))?;
                 scenery_materials(&mut scene, &model)?;
@@ -183,7 +175,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                         .bind_from(rig, &model.rig, &skeleton)
                         .with_context(|| format!("arena {id} layer {label} motion {name}"))?;
                     let path = format!("{owner}/animations/{label}-0.glb");
-                    library.save_bytes(&path, &clip.encode(&skeleton)?)?;
+                    job.output.save_bytes(&path, &clip.encode(&skeleton)?)?;
                     scene.clips.push(output::clip(path, 0, None));
                 }
                 if slot == 0 {
@@ -205,7 +197,8 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                 } else {
                     (0, Vec::new())
                 };
-                ensure!(flags & !3 == 0, "unsupported arena layer flags {flags:#x}");
+                (flags & !3 == 0)
+                    .require_with(|| format!("unsupported arena layer flags {flags:#x}"))?;
                 let joint = if section >= 11 {
                     let expected = format!("kk{:02x}", section - 11);
                     Some(
@@ -238,21 +231,17 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                     texture_animations,
                 });
             }
-            ensure!(
-                layers
-                    .first()
-                    .is_some_and(|layer| layer.name == "background"),
-                "arena has no background"
-            );
+            layers
+                .first()
+                .is_some_and(|layer| layer.name == "background")
+                .require("arena has no background")?;
             let number = |at| -> Result<f32> { Ok(f32::from_bits(word(&data, at)?)) };
             let vector =
                 |at| -> Result<[f32; 3]> { Ok([number(at)?, number(at + 4)?, number(at + 8)?]) };
             let color = |at| -> Result<[u8; 4]> { Ok(data[at..at + 4].try_into()?) };
             let recurring = half(&data, 0x2d4)?;
-            let effects = effects(source, library, &package, &atlases, owner.as_str())?;
-            requirements!("recurring arena has no effect bank" =>
-                recurring == 0 || effects.is_some()
-            );
+            let effects = effects(&package, &atlases, owner.as_str())?;
+            (recurring == 0 || effects.is_some()).require("recurring arena has no effect bank")?;
             let fog_end = half(&data, 0x302)?;
             let fog = if fog_end == 0 {
                 None
@@ -280,7 +269,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                 recurring_interval: (recurring != 0).then_some(recurring),
             };
             layers_count += definition.layers.len();
-            library.publish(&owner, &definition)?;
+            job.output.publish(&owner, &definition)?;
             mappings.insert(id as u32, owner);
             cooked_count += 1;
             Ok(())
@@ -290,15 +279,14 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             failures.push(id);
         }
     }
-    library.save(document::MAPPINGS, &NativeBindings::new(mappings)?)?;
+    job.output
+        .save(document::MAPPINGS, &NativeBindings::new(mappings)?)?;
     eprintln!(
         "  Battle arenas: {cooked_count} owners, {layers_count} layers; absent source packages: {absent:?}",
     );
-    ensure!(
-        failures.is_empty(),
-        "arenas remain unconverted: {failures:?}"
-    );
-    Ok(())
+    failures
+        .is_empty()
+        .require_with(|| format!("arenas remain unconverted: {failures:?}"))
 }
 
 #[cfg(test)]

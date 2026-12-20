@@ -28,9 +28,9 @@ fn named_menu_sprites_follow_shared_catalogue_edits_and_palette_defaults() -> Re
     crate::check::install! { f, "base";
         "items/00-wooden-sword/item.jsonc" => value(item([1,2,32,32]));
         "items/01-apple-gel/item.jsonc" => value(item([3,4,32,32]));
-        "cooking/recipes/sandwich/recipe.jsonc" => json {
-            "order":0,"required":[],"effects":[],"cooks":{},"icon":icon("recipes",[5,6,32,32])
-        };
+        "cooking/recipes/sandwich/recipe.jsonc" => value(crate::cooking::tests::recipe(
+            json!({"item":"items/01-apple-gel"}), icon("recipes",[5,6,32,32])
+        ));
         "characters/00-lloyd/character.jsonc" => json {"name":"lloyd"};
         "characters/01-colette/character.jsonc" => json {"name":"colette"};
     }

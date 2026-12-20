@@ -7,16 +7,13 @@ use resonance_content::skit::{
 };
 use symphonia_constants::PortraitId;
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
+pub(crate) fn cook(job: Import<'_>, resources: &Resources) -> Result<()> {
     let mut owners = BTreeMap::new();
-    for (id, filename) in Resources::read(source)?.entries {
+    for (&id, filename) in resources.entries.range(13 << 16..14 << 16) {
         let Some(filename) = filename else { continue };
-        if id >> 16 != 13 {
-            continue;
-        }
         let key: Key = authoring::source_key(PortraitId::try_from(id)?)?;
         declare!(owners, key.clone() => id, "duplicate portrait owner {key}");
-        let package = source.package(&filename)?;
+        let package = job.source.package(filename)?;
         let images = read_rows(0..package.len(), |index| {
             let reference = package.name(index, "missing portrait image")?;
             let name = if index == 0 {
@@ -25,14 +22,14 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                 format!("cutout-{index:04}")
             };
             let path = format!("{key}/{name}.ktx2");
-            let texture = ui_images::cook(source, library, reference, &path, true)?;
+            let texture = ui_images::cook(job, reference, &path, true)?;
             Ok(Cutout {
                 name,
                 image: texture.path,
                 size: [texture.width, texture.height],
             })
         })?;
-        library.publish(
+        job.output.publish(
             &key,
             &Document {
                 images,
@@ -41,10 +38,10 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
         )?;
     }
     let bindings = NativeBindings::new(owners.into_iter().map(|(key, id)| (id, key)))?;
-    library.save(portraits::PATH, &bindings)?;
+    job.output.save(portraits::PATH, &bindings)?;
     let recipes: BTreeMap<_, _> =
-        read_table(0..230u16, |id| Ok((id, recipe(&source.executable, id)?)))?;
-    library.save(portraits::TRACKS, &recipes)
+        read_table(0..230u16, |id| Ok((id, recipe(job.source.image(), id)?)))?;
+    job.output.save(portraits::TRACKS, &recipes)
 }
 
 fn recipe(image: &PeImage, id: u16) -> Result<PortraitRecipe> {
@@ -67,7 +64,7 @@ fn recipe(image: &PeImage, id: u16) -> Result<PortraitRecipe> {
             0x7006 => 2,
             tag => bail!("unknown portrait channel {tag:#x}"),
         };
-        ensure!(!seen[channel], "duplicate portrait track");
+        (!seen[channel]).require("duplicate portrait track")?;
         seen[channel] = true;
         loop {
             let row = image.slice(at, 8)?;

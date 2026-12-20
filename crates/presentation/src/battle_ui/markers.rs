@@ -1,5 +1,5 @@
 //! Target ornaments anchored to the presented actors.
-use super::{Batch, CONTROLLER_COLORS, HudInput, hud_color};
+use super::{CONTROLLER_COLORS, HudInput, HudLayer, hud_color};
 use crate::battle::ScreenProjection;
 use anyhow::{Context as ContextExt, Result};
 use bevy::prelude::Vec3;
@@ -98,7 +98,7 @@ impl Markers {
         selection: Option<(resonance_battle::ActorId, resonance_battle::ActorId)>,
         elapsed: u32,
         fraction: f32,
-        batches: &mut [Batch],
+        batches: &mut [HudLayer],
     ) -> Result<()> {
         debug_assert_eq!(batches.len(), COUNT);
         let frame = input.frame;
@@ -120,7 +120,7 @@ impl Markers {
                 let target = selection
                     .filter(|(owner, _)| owner.index() == index)
                     .map(|(_, target)| target)
-                    .or_else(|| frame.targets.get(index).copied().flatten());
+                    .or_else(|| frame.actors.get(index).and_then(|a| a.target));
                 (slot, actor, target)
             });
         let controllers = owners
@@ -222,7 +222,7 @@ impl Markers {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{ActorMarkers, BattleFrame};
+    use super::super::{ActorMarkers, Batch, BattleFrame};
     use super::*;
     use crate::battle::fixtures::actor_id;
     use crate::field_ui::battle_ui::fixtures;
@@ -238,13 +238,13 @@ mod tests {
             elapsed: u32,
             fraction: f32,
         ) -> Result<[Batch; COUNT]> {
-            let mut batches = std::array::from_fn(|_| Batch::default());
+            let mut batches: [HudLayer; COUNT] = Default::default();
             let input = HudInput {
                 markers: anchors,
                 ..HudInput::new(frame)
             };
             self.draw_into(input, selection, elapsed, fraction, &mut batches)?;
-            Ok(batches)
+            Ok(batches.map(|layer| layer.batch))
         }
     }
 
@@ -283,7 +283,9 @@ mod tests {
             actor.position = [index as f32 * 40. - 100., 0., 0.];
             actor.activity = Activity::Stunned;
         }
-        frame.targets[..4].fill(Some(actor_id(4)));
+        for actor in &mut frame.actors[..4] {
+            actor.target = Some(actor_id(4));
+        }
         let anchors: Vec<_> = frame
             .actors
             .iter()
@@ -320,12 +322,12 @@ mod tests {
             draw(&frame, None, &anchors)? == all,
             "KO owners retain their target"
         );
-        frame.targets[0] = Some(actor_id(5));
+        frame.actors[0].target = Some(actor_id(5));
         let switched = draw(&frame, None, &anchors)?;
         assert!(switched[1] != all[1]);
         let mut moving = Markers::default();
         let mut earlier = frame.clone();
-        earlier.targets[0] = Some(actor_id(4));
+        earlier.actors[0].target = Some(actor_id(4));
         let mut separated = anchors.clone();
         separated[5].target.as_mut().unwrap()[0] += 600.;
         moving.draw(&earlier, None, &separated, 0, 0.)?;
@@ -373,7 +375,9 @@ mod tests {
         );
         frame.actors[5].hp = 0;
         assert!(draw(&frame, None, &anchors)?[1].is_empty());
-        frame.targets.fill(None);
+        for actor in &mut frame.actors {
+            actor.target = None;
+        }
         frame.target_selector = None;
         assert!(
             fixtures::blank(&draw(&frame, None, &anchors)?),

@@ -1,10 +1,6 @@
 use super::*;
-use crate::{
-    field_view::ActorGeometry,
-    new_game::Session,
-    test_support::{Install, TestApp, write_layer},
-};
-use resonance_content::{diagnostics::Diagnostics, library::Library};
+use crate::test_support::prelude::*;
+use crate::{field_view::ActorGeometry, new_game::Session, test_support::write_layer};
 use resonance_events::{Actor, Attachment, FieldWeapon, GameWorld, party::Party};
 use symphonia_constants::FieldEquipmentModelId;
 
@@ -96,8 +92,9 @@ fn field_weapon_system_queries_are_compatible() {
     IntoSystem::into_system(prepare).initialize(&mut world);
     IntoSystem::into_system(instances).initialize(&mut world);
     IntoSystem::into_system(render).initialize(&mut world);
-    IntoSystem::into_system(choreograph::<DRAW>).initialize(&mut world);
-    IntoSystem::into_system(dynamics::<DRAW>).initialize(&mut world);
+    IntoSystem::into_system(evaluate::<COMMITTED>).initialize(&mut world);
+    IntoSystem::into_system(evaluate::<FUTURE>).initialize(&mut world);
+    IntoSystem::into_system(evaluate::<DRAW>).initialize(&mut world);
     IntoSystem::into_system(strings).initialize(&mut world);
     IntoSystem::into_system(publish).initialize(&mut world);
 }
@@ -203,8 +200,8 @@ resonance_content::scenarios! { "requires RESONANCE_TEST_ASSETS; CPU only";
 
     readiness_uses_current_equipment_after_a_swap {
         let library = Install::new()?.base;
-        let (_, data) = crate::test_support::gameplay(&library)?;
-        let mut party = Party::new(&data, Default::default())?;
+        let game = crate::test_support::gameplay(&library)?;
+        let mut party = Party::new(&game.session, Default::default())?;
         let first = library.native_key(135)?;
         let next = library.native_key(145)?;
         let character = party.members[0].character.clone();
@@ -251,7 +248,7 @@ fn retiring_a_field_removes_weapon_scenes_and_strings() {
     assert!(world.get_entity(owner).is_ok());
 }
 
-fn fixture(map: u32, id: i32) -> Result<(App, Entity, Entity, Entity, Library)> {
+fn fixture(map: u32, id: i32) -> Result<(App, Entity, Entity, Library)> {
     let install = Install::new()?;
     let package = install.field(map)?;
     let manifest = &package.assets;
@@ -263,29 +260,33 @@ fn fixture(map: u32, id: i32) -> Result<(App, Entity, Entity, Entity, Library)> 
     field.events.world.actors.clear();
     field.events.world.insert_actor(id, actor);
     let mut app = crate::test_support::image_app(&install.root);
-    app.init_asset::<bevy::gltf::Gltf>()
+    crate::model_asset::install(&mut app);
+    app.add_plugins(bevy::mesh::MeshPlugin)
         .init_resource::<Assets<TitleSurface>>()
         .init_resource::<crate::scene::SampledImages>()
         .init_resource::<EquipmentCache>();
     let art = crate::field_view::prepared_test_art(manifest, app.read_resource::<AssetServer>());
     app.insert_resource(art);
-    let [generic, replacement] =
-        std::array::from_fn(|_| app.spawn_node((Visibility::Inherited, ActorGeometry(id))));
-    let mut part = ActorPart::new(id, &field.events.world.actors[&id], 0, 0, vec![]);
+    let replacement = app.spawn_node((Visibility::Inherited, ActorGeometry(id)));
+    let mut part = ActorPart::new(id, &field.events.world.actors[&id], 0, 0);
     part.prepared = true;
-    part.geometry = vec![ModelDraw::body(generic)];
-    let owner = app.spawn_node((part, Visibility::Inherited));
+    let model = Batch::<TitleSurface>::fixture(
+        std::sync::Arc::new(crate::model_asset::Data::fixture([0])),
+        &[Handle::default()],
+    );
+    let owner = app.spawn_node((part, Visibility::Inherited, ActorGeometry(id), model));
     app.insert_resource(Session::from_field(field, package.into()));
-    Ok((app, owner, generic, replacement, library))
+    Ok((app, owner, replacement, library))
 }
 
 fn published(owner: Entity, item: ItemKey, layer: usize, active: bool) -> (Instance, Visibility) {
+    let live = crate::model_asset::Instance::fixture(owner, []);
     (
         Instance {
             prepared: true,
             sampled: true,
             active,
-            ..Instance::new((owner, item, 0, layer), 120, 0, vec![])
+            ..Instance::new((owner, item, 0, layer), 120, 0, &live)
         },
         Visibility::Inherited,
     )
@@ -294,7 +295,7 @@ fn published(owner: Entity, item: ItemKey, layer: usize, active: bool) -> (Insta
 #[test]
 #[ignore = "requires RESONANCE_TEST_ASSETS; CPU only"]
 fn scripted_prop_geometry_stays_visible_without_equipment_replacements() -> Result<()> {
-    let (mut app, owner, generic, _, library) = fixture(340, 120)?;
+    let (mut app, owner, _, library) = fixture(340, 120)?;
     let world = app.world_mut();
     for &resource in SCRIPTED_PROP_RESOURCES {
         let mut session = world.resource_mut::<Session>();
@@ -305,10 +306,7 @@ fn scripted_prop_geometry_stays_visible_without_equipment_replacements() -> Resu
         world.run_once(publish);
         assert!(world.get_entity(stale_weapon).is_err());
         assert_eq!(world.query::<&Instance>().iter(world).count(), 0);
-        assert_eq!(
-            world.get::<Visibility>(generic),
-            Some(&Visibility::Inherited)
-        );
+        assert!(world.component::<Batch>(owner).visible[0]);
     }
     Ok(())
 }
@@ -316,21 +314,21 @@ fn scripted_prop_geometry_stays_visible_without_equipment_replacements() -> Resu
 #[test]
 #[ignore = "requires RESONANCE_TEST_ASSETS; CPU only"]
 fn cold_swap_keeps_old_model_until_all_new_layers_are_ready() -> Result<()> {
-    let (mut app, owner, generic, _, library) = fixture(7, 120)?;
+    let (mut app, owner, _, library) = fixture(7, 120)?;
     let world = app.world_mut();
     let old = world.spawn_node(published(owner, library.native_key(145)?, 0, true));
     world.run_once(instances);
     world.run_once(publish);
     assert!(world.component::<Instance>(old).active);
-    assert_eq!(world.get::<Visibility>(generic), Some(&Visibility::Hidden));
+    assert!(!world.component::<Batch>(owner).visible[0]);
 
     let current = library.native_key(155)?;
     let captured = capture(&library, &current, &Diagnostics::new(true), &|| false)?;
-    let server = world.resource::<AssetServer>();
+    let loader = crate::model_asset::Loader::new(world.resource(), default());
     let layers = captured
         .layers
         .into_iter()
-        .map(|layer| layer.load(server, &Default::default()))
+        .map(|layer| layer.load(&loader))
         .collect();
     world
         .resource_mut::<EquipmentCache>()
@@ -341,7 +339,7 @@ fn cold_swap_keeps_old_model_until_all_new_layers_are_ready() -> Result<()> {
     let mut replacements = Vec::new();
     for layer in 0..2 {
         replacements.push(world.spawn_node(published(owner, current.clone(), layer, false)));
-        *world.edit_component::<Visibility>(generic) = Visibility::Inherited;
+        world.edit_component::<Batch>(owner).visible[0] = true;
         world.run_once(publish);
         let ready = layer == 1;
         assert_eq!(world.component::<Instance>(old).active, !ready);
@@ -358,9 +356,10 @@ fn cold_swap_keeps_old_model_until_all_new_layers_are_ready() -> Result<()> {
 #[ignore = "requires RESONANCE_TEST_ASSETS; CPU only"]
 fn reflection_only_policy_routes_replacements_without_unhiding_generic_meshes() -> Result<()> {
     use bevy::camera::visibility::RenderLayers;
-    let (mut app, _, generic, replacement, _) = fixture(520, 999980)?;
+    let (mut app, generic, replacement, _) = fixture(520, 999980)?;
     let world = app.world_mut();
     let string = world.spawn_node((Visibility::Inherited, ActorGeometry(999980)));
+    world.edit_component::<Batch>(generic).visible[0] = false;
     *world.edit_component::<Visibility>(generic) = Visibility::Hidden;
     world.run_once(crate::field_view::actor_layers);
     let layers = world.component::<RenderLayers>(generic);
@@ -369,5 +368,6 @@ fn reflection_only_policy_routes_replacements_without_unhiding_generic_meshes() 
         assert_eq!(world.get::<RenderLayers>(entity), Some(layers));
     }
     assert_eq!(world.get::<Visibility>(generic), Some(&Visibility::Hidden));
+    assert!(!world.component::<Batch>(generic).visible[0]);
     Ok(())
 }

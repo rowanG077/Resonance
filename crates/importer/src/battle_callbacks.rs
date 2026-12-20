@@ -40,7 +40,7 @@ impl Instructions<'_> {
 
 /// Steam takes the upper 32 bits of the product before the final right shift.
 pub(crate) fn luck_divisor(multiplier: u32, shift: u8) -> Result<u16> {
-    ensure!(multiplier > 0 && shift < 32, "invalid luck division");
+    (multiplier > 0 && shift < 32).require("invalid luck division")?;
     Ok((1u64 << (32 + shift))
         .div_ceil(u64::from(multiplier))
         .try_into()?)
@@ -54,12 +54,12 @@ pub(crate) fn toss_hammer(menu: &crate::text::Menu<'_>) -> Result<String> {
 /// Publish the already timed track once. Translating just its notice slots
 /// keeps enemy blend holds, filtered callbacks and alternate tracks intact.
 pub(crate) fn publish_action(
-    source: &Source,
-    library: &Path,
+    job: Import<'_>,
     key: &resonance_content::action::Key,
     member: u16,
     execution: resonance_content::action::Execution,
 ) -> Result<()> {
+    let library = job.output;
     use resonance_content::{
         action::{Definition, Execution},
         battle_action::{EnemyEvent, EnemyExecution},
@@ -78,7 +78,7 @@ pub(crate) fn publish_action(
                 })
                 .collect(),
             Execution::Enemy { track } => {
-                let EnemyExecution::Physical { attack, .. } = track.as_mut() else {
+                let EnemyExecution::Attack(attack) = track.as_mut() else {
                     return Vec::new();
                 };
                 attack
@@ -114,7 +114,7 @@ pub(crate) fn publish_action(
     {
         titles.push(None);
     } else {
-        let callback = Callback::read(&source.executable, member)?;
+        let callback = Callback::read(job.source.image(), member)?;
         let enemy = matches!(action.execution, Execution::Enemy { .. });
         for (index, notice) in callback.notices()?.iter().enumerate() {
             if !enemy || !notice.party_only {
@@ -122,10 +122,10 @@ pub(crate) fn publish_action(
             }
         }
     }
-    ensure!(titles.len() == count, "unexpected notice count for {key}");
+    (titles.len() == count).require_with(|| format!("unexpected notice count for {key}"))?;
     let base = serde_json::to_value(&action)?;
     for language in crate::Language::ALL.into_iter().skip(1) {
-        let translated = source.localized(language);
+        let translated = job.source.localized(language);
         let menu = translated.menu()?;
         for (text, title) in notices(&mut action.execution).into_iter().zip(&titles) {
             *text = match *title {
@@ -152,34 +152,44 @@ pub(crate) fn enemy_finisher(
     member: u16,
     enemy: u16,
 ) -> Result<Vec<(u16, resonance_content::battle_action::EnemyEvent)>> {
-    use crate::battle_martial::Binding;
     use resonance_content::battle_action::EnemyEvent;
     if !matches!(member, 140 | 148 | 151 | 152) {
         return Ok(Vec::new());
     }
     let script = Callback::read(image, member)?;
     let (portrait, image, line) = script.portrait(Some(enemy))?;
-    let attack = catalogue.variant(Binding::enemy(member))?;
+    let (attack, _, _) = catalogue.enemy(member)?;
     let mut events = Vec::new();
     let mut ages = script.launches()?.into_iter();
-    let callback = |event| EnemyEvent::AuthoredCallback {
-        skill: None,
-        event: Box::new(event),
-    };
     for (_, event) in &attack.events {
-        let at = match event {
-            Event::EmitProjectile { .. } => ages.next().context("extra finisher projectile")?.age,
-            Event::Command(Op::TransitionProtection(_))
-            | Event::Command(Op::ActionScene { .. }) => 0,
+        let next = match event {
+            Event::EmitProjectile {
+                definition,
+                hit,
+                feedback,
+            } => (
+                ages.next().context("extra finisher projectile")?.age,
+                EnemyEvent::SkillProjectile {
+                    skill: None,
+                    definition: definition.clone(),
+                    hit: hit.clone(),
+                    feedback: feedback.clone(),
+                },
+            ),
+            Event::Command(command @ (Op::TransitionProtection(_) | Op::ActionScene { .. })) => {
+                (0, EnemyEvent::Command(command.clone()))
+            }
             _ => continue,
         };
-        events.push((at, callback(event.clone())));
+        events.push(next);
     }
-    ensure!(ages.next().is_none(), "missing finisher projectile");
+    ages.next()
+        .is_none()
+        .require("missing finisher projectile")?;
     if let Some(line) = line {
         events.push((
             portrait,
-            callback(Event::Voice(crate::battle_voices::sound(line)?)),
+            EnemyEvent::SkillVoice(crate::battle_voices::sound(line)?),
         ));
     }
     let mut notices = script.notices()?.into_iter();
@@ -230,7 +240,7 @@ pub(crate) fn attach(
     // A callback addresses the stored hit table directly, without the
     // variant stream's alias for martial effects.
     rules.martial = false;
-    let script = || Callback::read(&source.executable, member);
+    let script = || Callback::read(source.image(), member);
     let first_event = attack.events.len();
     match member {
         51 => grand_fall(source, &script()?, rules, attack)?,
@@ -245,12 +255,10 @@ pub(crate) fn attach(
     if !attack.blend_timing {
         let events = attack.events[first_event..].iter_mut().map(|(age, _)| age);
         let presentation = attack.presentation.iter_mut().flatten().map(|(age, _)| age);
-        let launches = attack
-            .callbacks
-            .launches
-            .iter_mut()
-            .map(|launch| &mut launch.at);
-        for age in events.chain(presentation).chain(launches) {
+        for age in events
+            .chain(presentation)
+            .chain(attack.callbacks.releases_mut())
+        {
             if *age > 0 {
                 *age = gameplay_tick(*age, 0, holds)?;
             }
@@ -269,7 +277,8 @@ fn positional_sound(args: &[u8]) -> Result<Event> {
     })
 }
 
-fn skill_package(source: &Source, image: &PeImage, member: u16) -> Result<Vec<u8>> {
+fn skill_package(source: &Source, member: u16) -> Result<Vec<u8>> {
+    let image = source.image();
     let (_, row) = crate::techniques::technique_rows(image)?
         .find(|(_, row)| row.starts_with(&member.to_le_bytes()))
         .context("missing stored skill")?;
@@ -312,8 +321,7 @@ pub(crate) fn stationary_pulse(lifetime: u32, radius: f32, height: f32, y: f32) 
 }
 
 fn projectile(image: &PeImage, row: &crate::battle_projectiles::Template) -> Result<Projectile> {
-    let reset_scale = image.double_as_float(0x882b38)?;
-    ensure!(reset_scale.is_finite(), "invalid projectile reset scale");
+    let reset_scale = image.finite_double(0x882b38, "invalid projectile reset scale")?;
     let mut definition = crate::battle_projectiles::scene_record(row, reset_scale)?;
     if let Some(reason) = &definition.bindings.unsupported_reason {
         bail!("unsupported callback projectile: {reason}");
@@ -353,7 +361,7 @@ fn grand_fall(
         .windows(6)
         .find(|w| w[..2] == [0xd9, 0x05])
         .context("missing Grand Fall height")?;
-    let package = skill_package(source, image, 51)?;
+    let package = skill_package(source, 51)?;
     let projectiles = scene_member(&package, 0x18c)?.context("missing Grand Fall projectiles")?;
     let row =
         crate::le::chunk::<400>(projectiles, offset).context("missing Grand Fall projectile")?;

@@ -1,10 +1,8 @@
 use super::super::saves::assert_checkpoint;
 use super::*;
-use crate::test_support::TestApp;
+use crate::test_support::prelude::*;
 use crate::{loading::Cache, overworld::Package as WorldPackage};
 use resonance_content::{
-    diagnostics::Diagnostics,
-    library::Library,
     overworld::{Mount, Position, TravelState, World as MapWorld},
     session::SessionData,
 };
@@ -12,20 +10,17 @@ use resonance_events::input::{Button, Buttons};
 use resonance_events::{PersistentState, party::Party};
 use resonance_game::field::{FieldInput, tap as press};
 use resonance_game::overworld::travel::is_airborne;
-use std::collections::BTreeMap;
 
 use crate::saves::title::selector_tests;
-use crate::test_support::{asset_root, encode_field_save, field_checkpoint, installed_assets};
+use crate::test_support::{asset_root, encode_field_save, field_checkpoint};
 
-use crate::test_support::{
-    Install, Overlay, capture_field, capture_world, load_save, observe, scenarios, seeded,
-};
+use crate::test_support::{Overlay, capture_field, capture_world, load_save, seeded};
 mod diagnostics;
 mod iselia;
 mod replay_preferences;
 mod world;
 
-use crate::loading::{Pending, Resident};
+use crate::loading::Resident;
 
 use resonance_content::field::document::{self, Key as FieldKey};
 use std::fs;
@@ -93,10 +88,7 @@ fn advance_story(tick: u32) -> FieldInput {
 fn exploration_progress(data: &SessionData) -> Result<PersistentState> {
     let mut progress = story_progress(data, 14_000_000)?;
     let party = progress.party.as_mut().unwrap();
-    let library = &data.namespace;
-    party.formation = (1..=4)
-        .map(|id| library.native_key(id))
-        .collect::<Result<_>>()?;
+    party.formation = crate::test_support::formation(&data.namespace, 1..=4)?;
     party.travel.saved_formation = party.formation.clone();
     Ok(progress)
 }
@@ -123,7 +115,7 @@ fn prepared_world(
     assert!(
         package
             .world
-            .menu
+            .menu()
             .files
             .keys()
             .all(|p| !p.starts_with("assets/") && !p.ends_with(".preload.json"))
@@ -134,7 +126,7 @@ fn prepared_world(
 
 impl Session {
     pub(crate) fn reload(&mut self, checkpoint: FieldCheckpoint) -> Result<()> {
-        let candidate = Self::load_prepared(self.field_package().clone(), Some(&checkpoint), None)?;
+        let candidate = self.field_package().clone().resume(&checkpoint)?;
         self.replace_loaded(candidate);
         Ok(())
     }
@@ -143,8 +135,8 @@ impl Session {
 fn assert_shared_definitions(session: &Session) {
     let resources = session.field().events.resources();
     assert!(Arc::ptr_eq(
-        &session.field_package().menu.session,
-        resources.session_data.as_ref().unwrap()
+        &session.field_package().menu().session,
+        resources.session().unwrap()
     ));
     assert!(Arc::ptr_eq(
         &session.data().rules,
@@ -169,8 +161,7 @@ scenarios! {
         {
             let source = "script field; use game::story; use game::field; pub task run() { await field::wait_ticks(ticks(2)); story::set_flag(2000, true); }";
             let script = i.entry(332, i.work.path(), document::EntryWhen::Entry, source)?;
-            let files = i.field(332)?.menu.files.clone();
-            let mut saved = field_checkpoint(&files)?;
+            let mut saved = field_checkpoint(&i.field(332)?.menu().session)?;
             saved.progress.event_flags.remove(&2000);
             saved.progress.event_flags.remove(&2001);
             let bytes = encode_field_save("Authored entry fixture", "Iselia", saved)?;
@@ -206,17 +197,12 @@ fn failed_entry_leaves_title_usable_in_diagnostic_mode_and_exits_in_paranoid_mod
         let mut app = App::new();
         app.add_message::<AppExit>();
         app.insert_resource(resident);
-        app.insert_resource(Request(None));
+        app.insert_resource(Request::Start(None));
         app.insert_resource(super::super::Menu(Default::default()));
         app.insert_resource(selector_tests::revealed(1));
-        entry_failed(
-            app.world_mut(),
-            "test field entry",
-            anyhow::anyhow!("missing mandatory script"),
-        );
+        entry_failed(app.world_mut(), anyhow::anyhow!("missing mandatory script"));
         observe!(paranoid;
             !app.world().contains_resource::<Request>();
-            !app.world().contains_resource::<Pending>();
             selector_tests::sample(app.world(), "selected") => 1;
             app.read_resource::<Messages<AppExit>>().len() => usize::from(paranoid);
             diagnostics.entries().len() => 1;
@@ -228,15 +214,10 @@ fn failed_entry_leaves_title_usable_in_diagnostic_mode_and_exits_in_paranoid_mod
 #[ignore = "requires cooked setup script and menus; no window or audio device"]
 fn clear_save_runs_grade_shop_and_starts_a_fresh_story() -> Result<()> {
     use resonance_content::grade::Benefit;
-    let library = Library::open(&asset_root(), &[])?;
+    let library = crate::test_support::installed_library()?;
     let setup = Session::start(&library, None)?;
-    let first = Arc::new(FieldPackage::capture(
-        &library,
-        &library.native_key(340)?,
-        &mut Default::default(),
-        || false,
-        Default::default(),
-    )?);
+    let mut cache = Cache::default();
+    let classroom = library.native_key(340)?;
     let mut progress = setup.field().events.save_progress()?;
     progress.script_globals[0x40 / 4] = 1;
     progress.party.new_game_plus.cleared = true;
@@ -257,12 +238,11 @@ fn clear_save_runs_grade_shop_and_starts_a_fresh_story() -> Result<()> {
     };
     let directory = tempfile::tempdir()?;
     for benefit in [Benefit::PlayTime, Benefit::Gald] {
-        let session =
-            Session::load_prepared(setup.field_package().clone(), Some(&checkpoint), None)?;
+        let session = setup.field_package().clone().resume(&checkpoint)?;
         let mut title = World::new();
         title.init_resource::<crate::loading::Resident>();
         title.init_resource::<audio::MenuSounds>();
-        title.init_resource::<PendingInput>();
+        title.init_resource::<crate::input::Controls>();
         title.insert_resource(PendingAudio(None));
         title.insert_resource(crate::config::Preferences::load(
             directory.path().join("config.toml"),
@@ -283,7 +263,8 @@ fn clear_save_runs_grade_shop_and_starts_a_fresh_story() -> Result<()> {
             session.field().story_progress()? => 0,
             ticks >= checkpoint.played_ticks => benefit == Benefit::PlayTime,
         );
-        session.change_field(first.clone())?;
+        session.change_field(&mut cache)?;
+        assert_eq!(session.field_key(), Some(&classroom));
         observe!(session.play_time.total() => ticks, session.events.world.played_ticks => ticks);
     }
     Ok(())
@@ -339,10 +320,9 @@ fn field_movies_play_after_startup_and_can_be_requested_again() -> Result<()> {
     use resonance_content::{movie as movies, resources::NativeBindings};
     use std::time::{Duration, Instant};
     let mut app = tests::fixture();
-    let root = app.read_resource::<RunOptions>().assets.clone();
     app.edit_resource::<Playback>().active = false;
-    let session = Session::load(&root)?;
-    let library = Library::open(&root, &[])?;
+    let session = Session::installed()?;
+    let library = session.data().namespace.clone();
     let package = capture_field(&library, &library.native_key(80)?, &mut Cache::default())?;
     app.insert_resource(session);
     let bindings = library.document::<NativeBindings<movies::Definition>>(movies::BINDINGS)?;
@@ -361,7 +341,7 @@ fn field_movies_play_after_startup_and_can_be_requested_again() -> Result<()> {
                 persistent: story_progress(session.data(), 20_308_000)?,
                 ..default()
             };
-            session.activate(package.enter(entry)?, package.clone(), false);
+            session.replace_loaded(Session::from_field(package.enter(entry)?, package.clone()));
             let field = session.field_mut();
             updates(120, || {
                 field.step(default())?;
@@ -409,10 +389,7 @@ fn field_movies_play_after_startup_and_can_be_requested_again() -> Result<()> {
             if playback >= 2 && movie.presented_frame.is_some() {
                 break;
             }
-            ensure!(
-                start.elapsed() < Duration::from_secs(60),
-                "field movie playback stalled"
-            );
+            (start.elapsed() < Duration::from_secs(60)).require("field movie playback stalled")?;
             std::thread::sleep(Duration::from_millis(1));
         }
         tests::verify_surface(&mut app);

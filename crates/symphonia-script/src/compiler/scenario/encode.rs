@@ -1,21 +1,30 @@
 use super::{
-    Definitions, POSTFIX_PRECEDENCE, PREFIX_PRECEDENCE, Source, catalog::number, literal_width,
+    Definitions, Encoding, POSTFIX_PRECEDENCE, PREFIX_PRECEDENCE, Source, literal_encoding,
 };
 use crate::compiler::{
     Checked, Location,
-    syntax::{Cursor, Kind, Token},
+    syntax::{Cursor, Kind, Token, parse_integer},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-const WIDTHS: &[&str] = &["s8", "s16", "s32", "u16"];
-const ENCODINGS: &[&str] = &["flags", "bound_before", "voice_archive", "flag_slot"];
-use symphonia_script::{
+use crate::{
     Program,
     authored::AssetDeclaration,
     message::TextEncoding,
     scenario,
     semantics::{self, NativeProcedure},
 };
+
+const ENCODINGS: &[&str] = &["flags", "bound_before", "voice_archive", "flag_slot"];
+fn explicit_width(width: &str) -> Option<Encoding> {
+    match width {
+        "s8" => Some(Encoding::Push8),
+        "s16" => Some(Encoding::Push16),
+        "s32" => Some(Encoding::Push32),
+        "u16" => Some(Encoding::PushU16),
+        _ => None,
+    }
+}
 
 /// Compile readable original-VM source into a self-contained scenario resource.
 /// Labels relocate branches, event PCs and auxiliary offsets after source edits.
@@ -160,6 +169,25 @@ fn is_message_table(input: &Cursor<'_>) -> bool {
     (input.token().is("messages16") || input.token().is("messages32")) && input.ahead_is(1, "{")
 }
 
+impl Definitions {
+    /// Assemble a fragment of a task with the same literal widths and native
+    /// signatures as a complete scenario. Patches use qualified constants
+    /// from this catalogue and cannot refer to labels or assets in another file.
+    pub fn assemble_fragment(&self, file: &str, body: &str) -> Checked<Vec<u8>> {
+        let tokens = crate::compiler::syntax::lex(file, body)?;
+        let mut parser = Parser::new(Cursor::new(&tokens), self, false)?;
+        parser.imports = None;
+        while !parser.input.done() {
+            parser.statement()?;
+        }
+        parser.at().require(
+            parser.fixups.is_empty() && parser.offsets.is_empty(),
+            "a scenario fragment cannot require relocation",
+        )?;
+        Ok(parser.bytes)
+    }
+}
+
 /// A translation supplies one table and optional alignment. The complete
 /// scenario resolves its constants against the shared imports during linking.
 pub(crate) fn validate_messages(input: Cursor<'_>) -> Checked {
@@ -242,7 +270,7 @@ impl<'a> Parser<'a> {
                         "native",
                     ];
                     if keywords.contains(&name)
-                        || WIDTHS.contains(&name)
+                        || explicit_width(name).is_some()
                         || ENCODINGS.contains(&name)
                     {
                         return at.reject(format!("reserved message name '{name}'"));
@@ -325,7 +353,9 @@ impl<'a> Parser<'a> {
             }
         } else if let Kind::Number(n) = &self.input.token().kind {
             self.input.advance();
-            number(n).ok_or_else(|| at.error("expected integer"))?
+            parse_integer(&n.replace('_', ""))
+                .and_then(|value| i64::try_from(value).ok())
+                .ok_or_else(|| at.error("expected integer"))?
         } else if let Kind::Word(name) = &self.input.token().kind
             && let Some(&index) = self.message_indices.get(name.as_str())
             && !self.input.ahead_is(1, "::")
@@ -362,8 +392,7 @@ impl<'a> Parser<'a> {
             Ok(value)
         }
     }
-    fn emit(&mut self, mnemonic: &str, operand: impl Into<i64>) -> Checked {
-        let encoding = scenario::Encoding::named(mnemonic).expect("canonical emitted instruction");
+    fn emit(&mut self, encoding: Encoding, operand: impl Into<i64>) -> Checked {
         encoding
             .write(operand.into(), self.at().line as usize, &mut self.bytes)
             .map_err(|error| {
@@ -384,15 +413,15 @@ impl<'a> Parser<'a> {
         self.bytes.resize(pos + kind.width(), 0);
         self.fixups.push((pos, Label::Name(label), kind, at));
     }
-    fn branch(&mut self, mnemonic: &str, label: Label<'a>) -> Checked {
-        self.emit(mnemonic, 0)?;
+    fn branch(&mut self, encoding: Encoding, label: Label<'a>) -> Checked {
+        self.emit(encoding, 0)?;
         self.fixups
             .push((self.bytes.len() - 2, label, Fixup::Pc16, self.at()));
         Ok(())
     }
-    fn forward(&mut self, mnemonic: &str) -> Checked<Label<'a>> {
+    fn forward(&mut self, encoding: Encoding) -> Checked<Label<'a>> {
         let target = self.temporary();
-        self.branch(mnemonic, target)?;
+        self.branch(encoding, target)?;
         Ok(target)
     }
     fn temporary(&mut self) -> Label<'a> {
@@ -476,11 +505,11 @@ impl<'a> Parser<'a> {
 
     fn emit_asset(&mut self, index: u32) -> Checked {
         self.offsets.push(self.bytes.len());
-        self.emit("push.u16", index)
+        self.emit(Encoding::PushU16, index)
     }
 
     fn argument(&mut self, native: &semantics::NativeProcedure, i: usize) -> Checked {
-        let kinds = native.asset_families.get(i).copied().unwrap_or_default();
+        let kinds = native.arguments.get(i).map_or(&[][..], |arg| arg.families);
         let index = match &self.input.token().kind {
             Kind::Text(path) => {
                 let roots = &self.definitions.asset_roots;
@@ -520,7 +549,7 @@ impl<'a> Parser<'a> {
             _ => return self.evaluate(),
         };
         self.emit_asset(index)?;
-        self.emit("calc", 0)
+        self.emit(Encoding::Calc, 0)
     }
 
     fn module(mut self) -> Checked<Self> {
@@ -542,7 +571,8 @@ impl<'a> Parser<'a> {
                 self.input.expect(":")?;
                 let ty = self.input.identifier()?;
                 let kind = NativeProcedure::iter()
-                    .flat_map(|proc| proc.asset_families.iter().copied().flatten())
+                    .flat_map(|proc| proc.arguments)
+                    .flat_map(|arg| arg.families)
                     .find(|kind| {
                         **kind == ty || kind.replace(['_', '-'], "").eq_ignore_ascii_case(ty)
                     })
@@ -650,11 +680,10 @@ impl<'a> Parser<'a> {
                 }
             }
             for &(start, end) in &self.message_expressions {
-                symphonia_script::message::Expression::from_native(&self.bytes[start..end])
-                    .map_err(|e| {
-                        self.at()
-                            .error(format!("invalid message control expression: {e}"))
-                    })?;
+                crate::message::Expression::from_native(&self.bytes[start..end]).map_err(|e| {
+                    self.at()
+                        .error(format!("invalid message control expression: {e}"))
+                })?;
             }
         }
         Ok(())
@@ -721,8 +750,8 @@ impl<'a> Parser<'a> {
             self.offsets.len() == assets,
             "message controls cannot reference named assets",
         )?;
-        self.emit("calc", 0)?;
-        self.emit("end", 0)?;
+        self.emit(Encoding::Calc, 0)?;
+        self.emit(Encoding::End, 0)?;
         self.message_expressions.push((start, self.bytes.len()));
         self.input.expect(")")
     }
@@ -762,7 +791,12 @@ impl<'a> Parser<'a> {
                 }
                 "word" | "byte" => {
                     let n = self.integer()?;
-                    self.emit(if kind == "word" { ".word" } else { ".byte" }, n)?;
+                    let directive = if kind == "word" {
+                        Encoding::Word
+                    } else {
+                        Encoding::Byte
+                    };
+                    self.emit(directive, n)?;
                 }
                 "zeros" => {
                     let size = usize::try_from(self.integer()?)
@@ -819,7 +853,7 @@ impl<'a> Parser<'a> {
         // directly. There is no instruction to push it as part of an expression.
         if !self.input.take("result") {
             self.expression(0)?;
-            self.emit("calc", 0)?;
+            self.emit(Encoding::Calc, 0)?;
         }
         Ok(())
     }
@@ -831,7 +865,7 @@ impl<'a> Parser<'a> {
             let next = self.temporary();
             loop {
                 self.condition()?;
-                self.branch("branch_false", next)?;
+                self.branch(Encoding::Branch, next)?;
                 if !self.input.take("when") {
                     break;
                 }
@@ -846,7 +880,7 @@ impl<'a> Parser<'a> {
                 self.label(next)?;
                 break;
             }
-            fallthrough = Some(self.forward("jump")?);
+            fallthrough = Some(self.forward(Encoding::Jump)?);
             self.label(next)?;
         }
         if self.input.take("default") {
@@ -870,34 +904,34 @@ impl<'a> Parser<'a> {
         if kind == "while" || (kind == "loop" && self.input.take("while")) {
             self.condition()?;
         } else if kind == "loop" {
-            self.emit("push.s8", 1)?;
-            self.emit("calc", 0)?;
+            self.emit(Encoding::Push8, 1)?;
+            self.emit(Encoding::Calc, 0)?;
         }
         let (exit, end) = if kind == "while" {
             let end = self.temporary();
             (end, end)
         } else {
             // Native loops and dispatch blocks jump over their shared exit.
-            let body = self.forward("jump")?;
+            let body = self.forward(Encoding::Jump)?;
             let exit = self.here()?;
-            let end = self.forward("jump")?;
+            let end = self.forward(Encoding::Jump)?;
             self.label(body)?;
             (exit, end)
         };
         let repeat = match kind {
             "while" | "loop" => {
-                self.branch("branch_false", exit)?;
+                self.branch(Encoding::Branch, exit)?;
                 Some(start)
             }
             "for" => {
                 self.evaluate()?;
                 self.input.expect(";")?;
-                self.branch("branch_false", exit)?;
-                let statements = self.forward("jump")?;
+                self.branch(Encoding::Branch, exit)?;
+                let statements = self.forward(Encoding::Jump)?;
                 let step = self.here()?;
                 self.evaluate()?;
                 self.input.expect(")")?;
-                self.branch("jump", start)?;
+                self.branch(Encoding::Jump, start)?;
                 self.label(statements)?;
                 Some(step)
             }
@@ -911,7 +945,7 @@ impl<'a> Parser<'a> {
         }
         self.exits.pop();
         if let Some(repeat) = repeat {
-            self.branch("jump", repeat)?;
+            self.branch(Encoding::Jump, repeat)?;
         }
         self.label(end)
     }
@@ -924,10 +958,10 @@ impl<'a> Parser<'a> {
         }
         if self.input.take("if") {
             self.condition()?;
-            let otherwise = self.forward("branch_false")?;
+            let otherwise = self.forward(Encoding::Branch)?;
             self.block()?;
             if self.input.take("else") {
-                let end = self.forward("jump")?;
+                let end = self.forward(Encoding::Jump)?;
                 self.label(otherwise)?;
                 self.block()?;
                 self.label(end)?;
@@ -935,7 +969,7 @@ impl<'a> Parser<'a> {
                 // A terminating semicolon preserves the original compiler's
                 // jump over an empty else arm. Both paths meet at otherwise.
                 if self.input.take(";") {
-                    self.branch("jump", otherwise)?;
+                    self.branch(Encoding::Jump, otherwise)?;
                 }
                 self.label(otherwise)?;
             }
@@ -954,31 +988,38 @@ impl<'a> Parser<'a> {
                     self.at()
                         .error("break must name an enclosing loop or block")
                 })?;
-            self.branch("jump", *exit)?;
+            self.branch(Encoding::Jump, *exit)?;
         } else if let Some(kind) = self
             .input
             .one_of(&["block", "loop", "switch", "for", "while"])
         {
             return self.breakable(kind);
         } else if let Some(keyword) = self.input.one_of(&["goto", "call", "if_false"]) {
-            let mnemonic = match keyword {
+            let encoding = match keyword {
                 "if_false" => {
                     self.condition()?;
                     self.input.expect("goto")?;
-                    "branch_false"
+                    Encoding::Branch
                 }
-                "goto" => "jump",
-                _ => "call",
+                "goto" => Encoding::Jump,
+                _ => Encoding::Call,
             };
             let label = self.input.identifier()?;
-            self.branch(mnemonic, Label::Name(label))?;
+            self.branch(encoding, Label::Name(label))?;
         } else if let Some(keyword) = self.input.one_of(&["return", "end"]) {
-            self.emit(if keyword == "return" { "ret" } else { "end" }, 0)?;
+            self.emit(
+                if keyword == "return" {
+                    Encoding::Return
+                } else {
+                    Encoding::End
+                },
+                0,
+            )?;
         } else if self.input.take("push") {
             self.expression(0)?;
         } else if self.input.take("argument") {
             self.evaluate()?;
-            self.emit("arg", 0)?;
+            self.emit(Encoding::Argument, 0)?;
         } else if self.input.take("result") {
             self.input.expect("=")?;
             self.evaluate()?;
@@ -987,22 +1028,22 @@ impl<'a> Parser<'a> {
             let op = self.input.identifier()?;
             self.input.expect("(")?;
             let (instruction, operand) = match (op, &self.input.token().kind) {
-                ("argument", _) => ("arg", 0),
+                ("argument", _) => (Encoding::Argument, 0),
                 ("calculate", Kind::Word(_)) => {
                     let name = self.input.identifier()?;
                     let Some(calc) = semantics::calculator_by_name(name) else {
                         return self.at().reject("unknown calculator operation");
                     };
-                    ("calc", i64::from(calc.opcode))
+                    (Encoding::Calc, i64::from(calc.opcode))
                 }
-                ("calculate", _) => ("calc", self.integer()?),
-                ("native", Kind::Number(_)) => ("proc", self.integer()?),
+                ("calculate", _) => (Encoding::Calc, self.integer()?),
+                ("native", Kind::Number(_)) => (Encoding::Native, self.integer()?),
                 ("native", _) => {
                     let name = self.input.identifier()?;
                     let Some(native) = NativeProcedure::get_by_name(name) else {
                         return self.at().reject("unknown native");
                     };
-                    ("proc", i64::from(native.opcode))
+                    (Encoding::Native, i64::from(native.opcode))
                 }
                 _ => return self.at().reject("unknown VM intrinsic"),
             };
@@ -1014,7 +1055,7 @@ impl<'a> Parser<'a> {
             let native = self.input.token().is("native");
             self.parse_expression(0, true)?;
             if !native {
-                self.emit("calc", 0)?;
+                self.emit(Encoding::Calc, 0)?;
             }
         }
         self.input.expect(";")
@@ -1025,7 +1066,7 @@ impl<'a> Parser<'a> {
         } else {
             self.literal::<i32>("literal exceeds i32")?
         };
-        self.emit(&format!("push.{}", literal_width(n)), n)?;
+        self.emit(literal_encoding(n), n)?;
         Ok(Some(n))
     }
     fn expression(&mut self, minimum: u8) -> Checked<Option<i32>> {
@@ -1042,7 +1083,7 @@ impl<'a> Parser<'a> {
             self.push_literal()?
         } else if let Some(op) = self.input.unary(false) {
             let inner = self.expression(PREFIX_PRECEDENCE)?;
-            self.emit("calc", op.opcode)?;
+            self.emit(Encoding::Calc, op.opcode)?;
             op.fold(inner, None)
         } else if self.input.take("stack_depth") {
             // Omit the push so the next expression reads the stack depth.
@@ -1072,16 +1113,16 @@ impl<'a> Parser<'a> {
             self.emit_asset(index)?;
             None
         } else if let Some(space) = self.input.one_of(&["globals", "memory"]) {
-            let width = if space == "memory" {
+            let encoding = if space == "memory" {
                 self.input.expect("::")?;
-                let width = self.input.identifier()?;
-                self.at().require(
-                    matches!(width, "i8" | "i16" | "i32"),
-                    "memory width must be i8, i16 or i32",
-                )?;
-                width
+                match self.input.identifier()? {
+                    "i8" => Encoding::Load8,
+                    "i16" => Encoding::Load16,
+                    "i32" => Encoding::Load32,
+                    _ => return self.at().reject("memory width must be i8, i16 or i32"),
+                }
             } else {
-                "i32"
+                Encoding::Load32
             };
             self.input.expect("[")?;
             let mut address = self.integer()?;
@@ -1094,7 +1135,7 @@ impl<'a> Parser<'a> {
                 })?;
                 address = i64::from(offset);
             }
-            self.emit(&format!("load.s{}", &width[1..]), address)?;
+            self.emit(encoding, address)?;
             None
         } else if self.input.take("native") {
             self.input.expect("::")?;
@@ -1113,14 +1154,14 @@ impl<'a> Parser<'a> {
                     if self.input.ahead_is(1, ":") {
                         let parameter = self.input.identifier()?;
                         self.input.expect(":")?;
-                        if native.arguments.get(count).copied() != Some(parameter) {
+                        if native.arguments.get(count).map(|arg| arg.name) != Some(parameter) {
                             return self
                                 .at()
                                 .reject(format!("unexpected parameter '{parameter}' in '{name}'"));
                         }
                     }
                     self.argument(native, count)?;
-                    self.emit("arg", 0)?;
+                    self.emit(Encoding::Argument, 0)?;
                     count += 1;
                     if self.input.take(")") {
                         break;
@@ -1137,13 +1178,16 @@ impl<'a> Parser<'a> {
             if native.returns_value == Some(false) && !(statement && self.input.token().is(";")) {
                 return at.reject(format!("native::{name} does not return a value"));
             }
-            self.emit("proc", native.opcode)?;
+            self.emit(Encoding::Native, native.opcode)?;
             None
-        } else if let Some(width) = self.input.one_of(WIDTHS) {
+        } else if let Kind::Word(name) = &self.input.token().kind
+            && let Some(encoding) = explicit_width(name)
+        {
+            self.input.advance();
             self.input.expect("(")?;
             let n = self.integer()?;
             self.input.expect(")")?;
-            self.emit(&format!("push.{width}"), n)?;
+            self.emit(encoding, n)?;
             i32::try_from(n).ok()
         } else {
             self.push_literal()?
@@ -1152,14 +1196,14 @@ impl<'a> Parser<'a> {
             if minimum <= POSTFIX_PRECEDENCE && self.input.take("[") {
                 self.expression(0)?;
                 self.input.expect("]")?;
-                self.emit("calc", 0x0f)?;
+                self.emit(Encoding::Calc, 0x0f)?;
                 value = None;
                 continue;
             }
             if minimum <= POSTFIX_PRECEDENCE
                 && let Some(op) = self.input.unary(true)
             {
-                self.emit("calc", op.opcode)?;
+                self.emit(Encoding::Calc, op.opcode)?;
                 value = None;
                 continue;
             }
@@ -1167,7 +1211,7 @@ impl<'a> Parser<'a> {
                 break;
             };
             let right = self.expression(right)?;
-            self.emit("calc", op.opcode)?;
+            self.emit(Encoding::Calc, op.opcode)?;
             value = op.fold(value, right);
         }
         Ok(value)

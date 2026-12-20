@@ -12,7 +12,7 @@ fn arena<const N: usize>(slots: [(Side, f32, f32); N]) -> Battle {
     let mut actors = slots.map(|(side, x, z)| actor_with_collider(side, 25.).at([x, 0., z]));
     actors[0].control = Control::Auto;
     let mut prepared = prepared(actors, 1);
-    prepared.resources.arena_boundary = true;
+    prepared.settings.arena_boundary = true;
     prepared.finish().unwrap()
 }
 
@@ -108,13 +108,13 @@ fn arena_boundary_rejects_or_slides_steps_and_preserves_vertical_motion() {
         for height in [0., 0.1, 50.] {
             let mut battle = arena([(Party, 0., 0.), (side, 900., 0.), (Enemy, 100., 0.)]);
             battle.actors[0].control = Control::Manual;
-            battle.runtime[0].target = ActorId(2);
+            battle.actors[0].target = Some(ActorId(2));
             battle.actors[1].movement.vertical = 7.;
             let boundary = if side == Party { 850. } else { 885. };
             let before = [800., 12., 0.];
             for forced in [false, true] {
                 battle.actors[1].position = [900., height, 0.];
-                battle.constrain_actor(1, (!forced).then_some(before));
+                battle.constrain_actor(crate::ActorId(1), (!forced).then_some(before));
                 let actor = &battle.actors[1];
                 let blocked = height == 50. && !forced;
                 let expected = if blocked { Blocked } else { Slid };
@@ -129,9 +129,9 @@ fn arena_boundary_rejects_or_slides_steps_and_preserves_vertical_motion() {
                 assert_eq!(actor.movement.vertical, 7.);
             }
             // The selected opponent keeps its position even on the ground.
-            battle.runtime[0].target = ActorId(1);
+            battle.actors[0].target = Some(ActorId(1));
             battle.actors[1].position = [900., height, 0.];
-            battle.constrain_actor(1, Some(before));
+            battle.constrain_actor(crate::ActorId(1), Some(before));
             assert_eq!(battle.actors[1].position, [before[0], height, before[2]]);
             assert_eq!(battle.actors[1].movement.steering.arena_contact(), Blocked);
         }
@@ -139,10 +139,10 @@ fn arena_boundary_rejects_or_slides_steps_and_preserves_vertical_motion() {
     // A central target line blocks the leader; an outer line permits sliding.
     for line_z in [0., 552.5, 600.] {
         let mut battle = arena([(Party, 700., line_z), (Enemy, -100., line_z)]);
-        battle.runtime[0].target = ActorId(1);
+        battle.actors[0].target = Some(ActorId(1));
         let before = [500., 0., line_z];
         battle.actors[0].position[0] = 900.;
-        battle.constrain_actor(0, Some(before));
+        battle.constrain_actor(crate::ActorId(0), Some(before));
         if line_z == 0. {
             assert_eq!(battle.actors[0].position, before);
             assert_eq!(battle.actors[0].movement.steering.arena_contact(), Blocked);
@@ -158,13 +158,13 @@ fn escape_and_explicit_exemptions_skip_arena_clamping_but_keep_floor() {
     let mut battle = arena([(Party, 900., 0.), (Enemy, 900., 0.)]);
     battle.actors[0].movement.steering.unrestricted_arena = true;
     battle.actors[0].position[1] = -1.;
-    battle.constrain_actor(0, Some([800., 0., 0.]));
+    battle.constrain_actor(crate::ActorId(0), Some([800., 0., 0.]));
     assert_eq!(battle.actors[0].position, [900., 0., 0.]);
     battle.actors[1].movement.steering.leaving_arena = true;
-    battle.constrain_actor(1, Some([800., 0., 0.]));
+    battle.constrain_actor(crate::ActorId(1), Some([800., 0., 0.]));
     assert_eq!(battle.actors[1].position[0], 900.);
     battle.actors[1].movement.steering.leaving_arena = false;
     battle.terminal.result = Some(BattleResult::Escaped);
-    battle.constrain_actor(1, Some([800., 0., 0.]));
+    battle.constrain_actor(crate::ActorId(1), Some([800., 0., 0.]));
     assert_eq!(battle.actors[1].position[0], 900.);
 }

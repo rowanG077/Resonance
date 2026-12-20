@@ -1,12 +1,7 @@
 //! Materialize one editable file from the selected library. The game itself
 //! reads the original bank and never needs these standalone copies.
-use crate::{
-    animation::Bank,
-    library::{Library, StreamReader},
-    localization,
-    preparation::{ASSET_LIMIT, JSON_LIMIT},
-};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::{animation::Bank, library::StreamReader, localization};
 use resonance_formats::{flac, texture};
 use std::io::Cursor;
 
@@ -17,19 +12,18 @@ pub(crate) use glb::clip;
 pub fn index_glb(bank: &str, path: &str) -> Result<Vec<u8>> {
     let source = super::Binding::file(path);
     source.validate()?;
-    ensure!(source.extension() == "glb", "expected a GLB in _packed/");
+    (source.extension() == "glb").require("expected a GLB in _packed/")?;
     let root = crate::library::Source::directory(std::path::Path::new("."))?;
-    let clips = Bank::parse(&root.read_media(path)?)?;
+    let clips = Bank::parse(root.read_media(path)?)?;
     let mut members = std::collections::BTreeMap::new();
     let mut spellings = std::collections::HashSet::new();
     for clip in clips.clip_names() {
         let name = format!("{bank}#{clip}");
         super::validate_name(&name)
             .with_context(|| format!("invalid bank or clip name {name:?}"))?;
-        ensure!(
-            spellings.insert(clip.to_ascii_lowercase()),
-            "case-conflicting clip {clip}"
-        );
+        spellings
+            .insert(clip.to_ascii_lowercase())
+            .require_with(|| format!("case-conflicting clip {clip}"))?;
         members.insert(
             name,
             super::Binding {
@@ -38,10 +32,7 @@ pub fn index_glb(bank: &str, path: &str) -> Result<Vec<u8>> {
             },
         );
     }
-    ensure!(
-        !members.is_empty(),
-        "name the animation before indexing {path}"
-    );
+    (!members.is_empty()).require_with(|| format!("name the animation before indexing {path}"))?;
     Ok(resonance_formats::json::encode(&members)?)
 }
 

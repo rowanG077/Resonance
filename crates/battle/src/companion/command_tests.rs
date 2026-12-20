@@ -15,14 +15,13 @@ pub(super) fn assist_input(
 }
 
 fn disable(battle: &mut Battle, action: ActionKey) {
-    let controller = battle.controller_mut(AI).unwrap();
-    controller.disabled_techniques.insert(action);
+    battle.runtime[AI].repertoire.set_enabled(action, false);
 }
 
 fn terminal_checkpoint(retry: bool, recovery: u16) -> Result<(Battle, ActionId, ActionKey)> {
     let mut prepared = prepared_combo_arte(true)?;
     let attack = prepared.attack_mut(0);
-    *attack = crate::PreparedAttack::new(2);
+    attack.replace_track(crate::PreparedAttack::new(2));
     attack.chain_at = Some(if retry { 1 } else { 2 });
     attack.chain_retry_at = retry.then_some(2);
     attack.combo_input_until = Some(0);
@@ -36,7 +35,7 @@ fn terminal_checkpoint(retry: bool, recovery: u16) -> Result<(Battle, ActionId, 
     prepared.actors[2].control = Control::Auto;
     let mut battle = prepared.finish()?;
     let id = battle.start_companion_normal()?;
-    assert_eq!(battle.sequences().next().unwrap().0, &id);
+    assert_eq!(battle.sequences().next().unwrap().id, id);
     battle.runtime[2].combo.normal_links = 0;
     battle.confirm_actor_contact(AI);
     let action = battle.prepared.actor_setup[AI].techniques[0].action;
@@ -58,7 +57,7 @@ scenarios! {
                 assert_eq!(b.action_age(id), Some(1));
             }
             b.idle()?;
-        } => [b.actor_sequence(AI).unwrap().1.action => action];
+        } => [b.actor_sequence(AI).unwrap().action => action];
     }
 
     autonomous_end_checkpoints_remain_eligible_before_recovery(
@@ -157,18 +156,17 @@ fn expect_chain(probe: ChainProbe, expected: CommandResult) -> Result<()> {
             battle.actors[2].conditions.apply_hit(curse);
         }
         LostTarget => {
-            battle.actors[3].hp = 0;
-            battle.actors[3].availability = ActorAvailability::Dead;
+            battle.actors[3].mark_dead();
         }
         ChainLimit => {
-            battle.prepared.actor_setup[2].arte_chain_limit = Some(1);
+            battle.rules_mut().actor_setup[2].arte_chain_limit = Some(1);
             battle.runtime[2].combo.normal_links = 1;
         }
     }
     let tp = battle.actors[2].tp;
     let random = battle.random.state();
-    let mut cues = Vec::new();
-    let linked = battle.chain_normal(id, &sequence, 0., &mut cues)?;
+    battle.cues.clear();
+    let linked = battle.chain_normal(&sequence, 0.)?;
     observe!(format_args!("{probe:?}");
         linked => expected == CommandResult::Started;
         battle.actors[AI].tp => tp, "immediate payment";
@@ -176,12 +174,12 @@ fn expect_chain(probe: ChainProbe, expected: CommandResult) -> Result<()> {
         battle.pending_technique(AI) => (expected == CommandResult::Queued).then_some(action);
     );
     if linked {
-        crate::tests::assert_cue!(cues, Cue::Started { actor: AI, action: next, .. }
+        crate::tests::assert_cue!(battle.cues, Cue::Started { actor: AI, action: next, .. }
             if battle.sequence(next).is_some_and(|s| s.action == action));
         battle.idle()?;
         assert_eq!(battle.actors[2].tp, tp - 5, "{probe:?}");
     } else {
-        assert!(cues.is_empty(), "unexpected cues in {probe:?}");
+        assert!(battle.cues.is_empty(), "unexpected cues in {probe:?}");
     }
     Ok(())
 }
@@ -230,7 +228,7 @@ scenarios! {
             b.actors[AI].hp = hp;
             b.actors[AI].overlimit = crate::OverLimit::active(remaining)?;
         } => [
-            b.request_queued_technique(AI, &mut Vec::new())? => eligible,
+            b.request_queued_technique(AI)? => eligible,
             b.pending_technique(AI) => eligible.then_some(action),
         ];
     }
@@ -239,12 +237,12 @@ scenarios! {
         @owned mut prepared = prepared_enemy_spell()?
     ) {
         {
-            prepared.action_mut(SPELL.0).tp_cost = 20;
+            prepared.action_mut(SPELL.0).set_cost(20);
             let mut b = prepared.finish()?;
         } => [b.queue_technique(AI, SPELL)?];
         {
             b.actors[AI].tp = 0;
-            b.advance_ai(AI, &mut Vec::new())?;
+            b.advance_ai(AI)?;
         } => [
             b.pending_technique(AI) => Some(SPELL), b.activity(AI) => Activity::Idle,
             b.runtime[AI].task().approach().is_none(),
@@ -257,7 +255,7 @@ scenarios! {
             b.actors[4].position = [-200., 0., 0.];
             b.actors[AI].movement.target_direction = [1., 0., 0.];
         } => [
-            b.request_queued_technique(AI, &mut Vec::new())?,
+            b.request_queued_technique(AI)?,
             b.runtime[AI].task().approach().is_some(),
         ];
         {
@@ -355,7 +353,7 @@ scenarios! {
                 // Face the surviving enemy and keep healing the chosen ally.
                 let opponent = b.target(AI).unwrap();
                 b.actors[opponent].hp = 0;
-                b.enter_death(opponent, &mut Vec::new());
+                b.enter_death(opponent);
             }
             b.idle_until(60, |b, _| {
                 let moving = b.activity(AI) == Activity::Approaching;
@@ -364,7 +362,7 @@ scenarios! {
             })?;
             let facing = crate::control::direction_from_heading(b.actors[AI].heading);
         } => [
-            b.actor_sequence(AI).map(|(_, s)| (s.action, s.target)) => Some((SPELL, ALLY)),
+            b.actor_sequence(AI).map(|s| (s.action, s.target)) => Some((SPELL, ALLY)),
             !approaching || facing[0] > 0.,
         ];
     }
@@ -372,7 +370,7 @@ scenarios! {
         @owned mut p = revival(10, true, Target)?; activity in [Activity::Idle, Activity::Approaching]
     ) {
         {
-            p.fallen(ALLY);
+            p.actors[ALLY].mark_dead();
             let mut b = p.finish()?;
             if activity == Activity::Idle {
                 b.runtime[AI].idle_timer = 2;
@@ -383,8 +381,8 @@ scenarios! {
             b.step(assist_input(&b, AI, SPELL)?.into())?;
         } => [b.pending_technique(AI) => Some(SPELL), b.activity(AI) => activity];
         {
-            crate::tests::revive(&mut b, ALLY, 30, &mut Vec::new())?;
-            b.idle_until(120, |b, _| b.actor_sequence(AI).is_some_and(|(_, s)| s.normal.is_some()))?;
+            crate::tests::revive(&mut b, ALLY, 30)?;
+            b.idle_until(120, |b, _| b.actor_sequence(AI).is_some_and(|s| s.normal.is_some()))?;
         } => [b.pending_technique(AI) => None, b.actors[AI].tp => tp];
     }
     queued_enemy_command_uses_the_edited_target_handler(

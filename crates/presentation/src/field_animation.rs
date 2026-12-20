@@ -5,11 +5,12 @@ mod camera_tests;
 mod continuity_tests;
 mod frame;
 mod prediction;
-use super::sparse_animation::affine::{Locals, Pose};
+use super::sparse_animation::affine::{Cell, Helper, Joint, Locals, Pose};
 use super::{
     field_audit::{Applied, Request},
     field_view::{ActorPart, Part, State},
 };
+use crate::model_asset::Instance;
 use bevy::prelude::*;
 use frame::Frame;
 pub(super) use prediction::{prepare as prepare_prediction, present};
@@ -22,8 +23,7 @@ type ClipKey = (resonance_events::animation::AnimationSource, u32, u16, u32);
 pub(super) struct Rig {
     /// At least one animated pose has been evaluated.
     pub(super) sampled: bool,
-    bones: Vec<(Entity, Transform)>,
-    camera_facing: Vec<Entity>,
+    model: Instance,
     secondary_bones: BTreeSet<usize>,
     from: Vec<Frame>,
     presented: Vec<Frame>,
@@ -33,14 +33,13 @@ pub(super) struct Rig {
 pub(super) fn bind(
     commands: &mut Commands,
     world: &resonance_events::GameWorld,
-    root: Entity,
     part: &ActorPart,
     artwork: &Part,
-    model: &crate::model_asset::Instance,
+    model: &Instance,
 ) {
+    let root = model.root;
     let spec = &artwork.spec;
-    let mut rig = Rig::from_scene(model, spec.bone_names.len())
-        .expect("prepared animation skeleton must contain every bone");
+    let mut rig = Rig::new(model.clone());
     let chains = spec
         .secondary_motion
         .prepare(&spec.bone_names)
@@ -148,7 +147,7 @@ impl<'a> ActorSample<'a> {
         }
         Some(SampledClip {
             animation,
-            motion: &model.motions[index],
+            motion: model.motion(index),
             time: if echo_weight.is_some() {
                 0.
             } else {
@@ -169,12 +168,9 @@ pub(super) struct Sample {
 /// geometry of this pass. Scratch buffers are shared across the actor traversal.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct Sampling<'w, 's> {
-    rigs: Query<'w, 's, &'static mut Rig>,
-    nodes: Query<'w, 's, &'static mut Transform, Without<ActorPart>>,
-    affine: ResMut<'w, Locals>,
+    rigs: Query<'w, 's, (&'static mut Rig, &'static mut Locals)>,
     output: Local<'s, Sample>,
     hidden: Local<'s, Vec<usize>>,
-    names: Query<'w, 's, &'static Name>,
     pub(super) applied: ResMut<'w, Applied>,
 }
 impl Sampling<'_, '_> {
@@ -187,11 +183,11 @@ impl Sampling<'_, '_> {
         echo: Option<&resonance_events::WingEcho>,
         camera: Option<Quat>,
     ) -> &[usize] {
-        let Ok(mut rig) = self.rigs.get_mut(root) else {
+        let Ok((mut rig, mut locals)) = self.rigs.get_mut(root) else {
             return &[];
         };
         self.hidden.clear();
-        let key = rig.sample_pose(part, model, actor, world, echo, &mut self.output, |clip| {
+        let visible = |clip: &SampledClip| {
             // Visibility is discrete even while transforms blend between poses.
             for track in &clip.motion.tracks {
                 let index = usize::from(track.bone);
@@ -210,7 +206,8 @@ impl Sampling<'_, '_> {
                 resource: clip.animation.resource,
                 slot: clip.animation.slot,
             });
-        });
+        };
+        let key = rig.sample_pose(part, model, (actor, world), echo, &mut self.output, visible);
         if key != rig.clip {
             rig.start_blend();
             rig.clip = key;
@@ -221,99 +218,112 @@ impl Sampling<'_, '_> {
             rig.from.clone_from(&self.output.poses);
         }
         rig.sampled |= self.output.animated;
-        // Apply the camera orientation before authored corrections. Camera-facing
-        // nodes can exist even on models without a bound animation skeleton.
-        rig.write_pose(&self.output, camera, &mut self.nodes, &mut self.affine);
-        if part.prepared && super::field_pose::has_relative_translation(actor) {
-            for &(entity, _) in &rig.bones {
-                self.affine.translation_boundary(entity);
+        let request = |slot| Request::Bone(part.actor, part.part, slot);
+        if !part.prepared {
+            for &slot in actor.appearance.bone_adjustments.keys() {
+                self.applied.loading(request(slot));
             }
         }
-        for (&slot, adjustment) in &actor.appearance.bone_adjustments {
-            let request = Request::Bone(part.actor, part.part, slot);
-            if !part.prepared {
-                self.applied.loading(request);
-                continue;
-            }
-            let bone = match &adjustment.bone {
-                resonance_events::BoneTarget::Index(index) => rig.bone_at(*index),
-                resonance_events::BoneTarget::Name(name) => {
-                    rig.bone(name, &self.names).ok().flatten()
-                }
-            };
-            if let Some(bone) = bone
-                && let Ok(mut transform) = self.nodes.get_mut(bone)
-            {
-                let scale = rig.bind_scale(bone).expect("resolved rig bone");
-                super::field_pose::adjust_bone(
-                    bone,
-                    &mut transform,
-                    &mut self.affine,
-                    adjustment,
-                    scale,
-                    world.tick,
-                );
-                self.applied.ack(request);
+        let locals = &mut *locals;
+        rig.write_pose(
+            &self.output,
+            camera,
+            part.prepared
+                .then_some((BoneNames::Scene(&locals.data), actor, world.tick)),
+            |slot| {
+                self.applied.ack(request(slot));
+            },
+            |joint, row| locals.rows[joint.slot()] = row,
+        );
+        if rig.model.count == 0
+            && let Some(rotation) = camera
+        {
+            // Unanimated models can still have billboards.
+            for joint in rig.model.facing() {
+                let rest = locals.data.nodes[joint.slot()].transform;
+                let row = locals.cell(joint);
+                *row = Cell::new(rest);
+                row.face_camera(rotation);
             }
         }
         &self.hidden
     }
 }
 
+/// Live script setters address the first matching scene node. Prediction
+/// samples each matching authored channel, including repeated names.
+#[derive(Clone, Copy)]
+enum BoneNames<'a> {
+    Scene(&'a crate::model_asset::Data),
+    Channels(&'a [String]),
+}
+
+impl BoneNames<'_> {
+    fn matches(self, i: usize, name: &str) -> bool {
+        match self {
+            Self::Channels(names) => names.get(i).is_some_and(|s| s == name),
+            Self::Scene(data) => {
+                let at = |j: usize| data.nodes[data.bones[j]].name.as_ref().map(Name::as_str);
+                at(i) == Some(name) && (0..i).all(|j| at(j).is_some_and(|s| s != name))
+            }
+        }
+    }
+}
+
 impl Rig {
+    /// Apply camera orientation and scripted edits in the same order for the
+    /// committed frame and its prediction. Each joint starts from this sample.
     fn write_pose(
         &self,
         sample: &Sample,
         camera: Option<Quat>,
-        nodes: &mut Query<&mut Transform, Without<ActorPart>>,
-        affine: &mut Locals,
+        edits: Option<(BoneNames<'_>, &resonance_events::Actor, u32)>,
+        mut applied: impl FnMut(u8),
+        mut write: impl FnMut(Joint, Cell),
     ) {
-        for (&(entity, rest), pose) in self.bones.iter().zip(&sample.poses) {
-            if let Ok(mut transform) = nodes.get_mut(entity) {
-                // Absolute script setters require the authored TRS fallback,
-                // independent of the previous rendered pose.
-                let mut local = rest;
-                affine.set(entity, &mut local, pose.pose);
-                transform.set_if_neq(local);
+        let translated =
+            edits.is_some_and(|(_, actor, _)| super::field_pose::has_relative_translation(actor));
+        for (i, (entity, rest)) in self.model.bones().enumerate() {
+            let mut row = Cell::new(sample.poses[i].pose);
+            if let Some(rotation) = camera
+                && self.model.data.nodes[entity.slot()].camera_facing
+            {
+                row.face_camera(rotation);
             }
-        }
-        if let Some(rotation) = camera {
-            for &entity in &self.camera_facing {
-                if let Ok(mut transform) = nodes.get_mut(entity) {
-                    affine.face_camera(entity, &mut transform, rotation);
+            if translated {
+                row.offset = Some(Vec3::ZERO);
+            }
+            if let Some((names, actor, tick)) = edits {
+                for (&slot, adjustment) in &actor.appearance.bone_adjustments {
+                    let matches = match &adjustment.bone {
+                        resonance_events::BoneTarget::Index(index) => usize::from(*index) == i,
+                        resonance_events::BoneTarget::Name(name) => names.matches(i, name),
+                    };
+                    if matches {
+                        super::field_pose::adjust_bone(&mut row, adjustment, rest, tick);
+                        applied(slot);
+                    }
                 }
             }
+            write(entity, row);
         }
     }
 
-    fn from_scene(model: &crate::model_asset::Instance, count: usize) -> anyhow::Result<Self> {
-        let mut rig = Self::new(model.binding(count)?.0);
-        rig.camera_facing = model.facing();
-        Ok(rig)
-    }
-
-    pub(super) fn bind_scale(&self, entity: Entity) -> Option<Vec3> {
-        self.bones
-            .iter()
-            .find(|(id, _)| *id == entity)
-            .map(|(_, t)| t.scale)
-    }
-
-    pub(super) fn bone_at(&self, index: u16) -> Option<Entity> {
-        self.bones
+    pub(super) fn bone_at(&self, index: u16) -> Option<Joint> {
+        self.model
+            .channels()
             .get(usize::from(index))
-            .map(|&(entity, _)| entity)
+            .map(|&i| self.model.node(i))
     }
 
-    pub(super) fn new(bones: Vec<(Entity, Transform)>) -> Self {
-        let rest: Vec<_> = bones
-            .iter()
-            .map(|&(_, transform)| Frame::sample(transform.into(), 0))
+    pub(super) fn new(model: Instance) -> Self {
+        let rest: Vec<_> = model
+            .bones()
+            .map(|(_, rest)| Frame::sample(rest.into(), 0))
             .collect();
         Self {
             sampled: false,
-            bones,
-            camera_facing: Vec::new(),
+            model,
             secondary_bones: BTreeSet::new(),
             from: rest.clone(),
             presented: rest,
@@ -321,29 +331,18 @@ impl Rig {
         }
     }
 
-    /// Search the authored node order, excluding geometry copies of bone names.
-    pub(super) fn bone(
-        &self,
-        name: &str,
-        names: &Query<&Name>,
-    ) -> Result<Option<Entity>, bevy::ecs::query::QueryEntityError> {
-        for &(entity, _) in &self.bones {
-            if names.get(entity)?.as_str() == name {
-                return Ok(Some(entity));
-            }
-        }
-        Ok(None)
+    /// Authored channels exclude geometry copies of bone names.
+    pub(super) fn joints(&self) -> impl Iterator<Item = Joint> + '_ {
+        self.model.channels().iter().map(|&i| self.model.node(i))
     }
 
     /// Committed and speculative poses share clip selection, omitted-channel
     /// behavior and blend sources. Sampling never changes the source rig.
-    #[allow(clippy::too_many_arguments)]
     fn sample_pose(
         &self,
         part: &ActorPart,
         model: &Part,
-        actor: &resonance_events::Actor,
-        world: &resonance_events::GameWorld,
+        (actor, world): (&resonance_events::Actor, &resonance_events::GameWorld),
         echo: Option<&resonance_events::WingEcho>,
         output: &mut Sample,
         sampled: impl FnMut(&SampledClip),
@@ -384,15 +383,15 @@ impl Rig {
     ) {
         output.poses.clear();
         output.poses.extend(
-            self.bones
-                .iter()
-                .map(|(_, rest)| Frame::sample((*rest).into(), 0)),
+            self.model
+                .bones()
+                .map(|(_, rest)| Frame::sample(rest.into(), 0)),
         );
         output.animated = false;
         for clip in clips {
             for track in &clip.motion.tracks {
                 let i = usize::from(track.bone);
-                let rest = self.bones[i].1;
+                let rest = self.model.rest(i);
                 // A reset happens once per pose. Unkeyed components come from
                 // the preceding controller, even on a partially keyed joint.
                 let bind = match output.poses[i].pose {
@@ -440,7 +439,7 @@ impl Rig {
         if !animated && !self.secondary_bones.contains(&index) {
             self.presented[index]
         } else if weight < 1. {
-            source.mix(pose, self.bones[index].1, weight)
+            source.mix(pose, self.model.rest(index), weight)
         } else {
             pose
         }
@@ -451,9 +450,35 @@ impl Rig {
 mod tests {
     use super::*;
     #[test]
+    fn indexed_binding_keeps_distinct_bones_with_repeated_names() {
+        let instance = crate::model_asset::Instance::skeleton(serde_json::json!([
+            {"children":[1,2]},
+            {"name":"repeated","translation":[1,0,0],"extras":{"resonance_bone":1}},
+            {"name":"repeated","extras":{"resonance_bone":0}}
+        ]))
+        .unwrap();
+        let mut bones = instance.bones();
+        assert_ne!(bones.next().unwrap().0, bones.next().unwrap().0);
+        assert!(
+            instance
+                .bones()
+                .map(|(_, rest)| rest.translation)
+                .eq([Vec3::ZERO, Vec3::X])
+        );
+        let names = ["repeated".to_owned(), "repeated".to_owned()];
+        for i in [0, 1] {
+            assert_eq!(
+                BoneNames::Scene(&instance.data).matches(i, "repeated"),
+                i == 0
+            );
+            assert!(BoneNames::Channels(&names).matches(i, "repeated"));
+        }
+    }
+
+    #[test]
     fn secondary_bones_return_to_rest_when_the_next_clip_omits_them() {
         let rest = Transform::from_xyz(0., 10., 0.);
-        let mut rig = Rig::new(vec![(Entity::PLACEHOLDER, rest); 2]);
+        let mut rig = Rig::new(Instance::fixture(Entity::PLACEHOLDER, [rest; 2]));
         rig.secondary_bones.insert(0);
         let folded = rest.with_rotation(Quat::from_rotation_x(1.));
         rig.presented.fill(Frame::from(folded));
@@ -474,12 +499,15 @@ mod tests {
 
     #[test]
     fn first_animation_has_no_unseen_bind_pose_to_blend_from() {
-        let mut rig = Rig::new(vec![(Entity::PLACEHOLDER, Transform::IDENTITY)]);
+        let mut rig = Rig::new(Instance::fixture(
+            Entity::PLACEHOLDER,
+            [Transform::IDENTITY],
+        ));
         let mut actor = resonance_events::Actor::new(1, [0.; 3]);
         let mut animation = resonance_events::Animation::new(1, 0, 60, 10);
         animation.blend_ticks = 9;
         actor.animation = Some(animation);
-        let part = ActorPart::new(0, &actor, 0, 0, vec![]);
+        let part = ActorPart::new(0, &actor, 0, 0);
         let sample = ActorSample {
             part: &part,
             wings: None,
@@ -499,7 +527,10 @@ mod tests {
 
     #[test]
     fn interrupted_blends_start_from_the_visible_pose_and_omitted_bones_stay_put() {
-        let mut rig = Rig::new(vec![(Entity::PLACEHOLDER, Transform::IDENTITY)]);
+        let mut rig = Rig::new(Instance::fixture(
+            Entity::PLACEHOLDER,
+            [Transform::IDENTITY],
+        ));
         let target = Frame::from(Transform::from_xyz(10., 0., 0.));
         let mut pose = rig.blended_bone(0, target, rig.from[0], 0.5, true);
         rig.presented[0] = pose;

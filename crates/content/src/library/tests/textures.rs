@@ -81,7 +81,7 @@ crate::scenarios! {
             }
             let files = prepare(capture.finish()?, true)?;
             assert_eq!(files.bindings().count(), members.len());
-            let mut scene = library.snapshot_with(&files)?;
+            let mut scene = library.snapshot().with_common(&files)?;
             let detached = files.without_library();
             assert_ne!(
                 detached.resolve("sparks#red")?.source,

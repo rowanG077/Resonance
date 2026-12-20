@@ -30,7 +30,7 @@ use resonance_game::battle::encounter::{
 };
 use resonance_game::menu::Resources;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, path::Path, sync::Arc};
+use std::{collections::BTreeSet, path::Path};
 
 const LLOYD: &str = "battle/profiles/lloyd/profile.jsonc";
 const COLETTE: &str = "battle/profiles/colette/profile.jsonc";
@@ -121,9 +121,9 @@ fn copy_arte(
     Ok([source, copy])
 }
 
-fn party(library: &Library, formation: Vec<characters::Key>) -> Result<(Arc<Resources>, Party)> {
+fn party(library: &Library, formation: Vec<characters::Key>) -> Result<(Resources, Party)> {
     let files = common::captured(library, &[])?;
-    let resources = common::menu_resources(files)?;
+    let resources = Resources::prepare(files)?;
     let mut party = Party::new(&resources.session, Default::default())?;
     for member in &formation {
         party
@@ -142,30 +142,30 @@ fn encounter(library: &Library, formation: Vec<characters::Key>) -> Result<Prepa
 
 fn prepare(library: &Library, resources: &Resources, party: &Party) -> Result<(Assets, Prepared)> {
     let assets = Assets::capture(
-        &mut library.snapshot_with(&resources.files)?,
+        &mut library
+            .prepare(resources.files.diagnostics().clone(), &|| false)
+            .with_common(&resources.files)?,
         &resources.session,
-        party,
+        party.clone(),
         native_formation(library, 266, 13, DefeatPolicy::ResumeEvent)?,
-        resources.files.diagnostics().clone(),
-        &|| false,
     )?;
     let mut prepared = assets.prepare(PrepareOptions::default(), |sound| Ok(Some(sound)))?;
     let battle = &mut prepared.core;
     battle.suppress_automatic_decisions();
-    for _ in 0..600 {
-        let frame = battle.step(Default::default())?;
-        if frame.combat_active
-            && !frame.clock.paused()
-            && !battle.is_paused()
-            && battle
-                .actors()
-                .iter()
-                .all(|actor| actor.movement.hover_ready())
-        {
-            return Ok((assets, prepared));
-        }
-    }
-    bail!("battle did not reach unpaused combat with all actors ready")
+    common::battle::await_combat(
+        battle,
+        600,
+        |battle| battle.step(Default::default()),
+        |battle, frame| {
+            frame.combat_active
+                && !battle.is_paused()
+                && battle
+                    .actors()
+                    .iter()
+                    .all(|actor| actor.movement.hover_ready())
+        },
+    )?;
+    Ok((assets, prepared))
 }
 
 // Run each edited command and its original from the same battle state.
@@ -310,27 +310,16 @@ resonance_content::scenarios! {
 
         let first_volley = |actor, key: &arte::Key| -> Result<usize> {
             let (mut battle, handle, _) = start(&prepared, &library, actor, key)?;
-            let mut release = None;
-            for _ in 0..600 {
+            let mut volley = super::fire_ball::Volley::tracking(handle);
+            for tick in 0..600 {
                 let frame = battle.step(Default::default())?;
-                let mut shots = 0;
-                for cue in frame.cues {
-                    match cue {
-                        Cue::Released {
-                            parent: Some(parent),
-                            action,
-                            ..
-                        } if parent == handle => release = Some(action),
-                        Cue::ProjectileStarted { action, .. } if Some(action) == release => shots += 1,
-                        _ => {}
-                    }
-                }
-                if shots > 0 {
-                    return Ok(shots);
+                volley.record(&frame, actor, tick, true, None);
+                if !volley.shots.is_empty() {
+                    return Ok(volley.shots.len());
                 }
             }
             bail!(
-                "{actor:?} never launched a projectile for {key} (release {release:?}, remaining {:?}, phase {:?})",
+                "{actor:?} never launched a projectile for {key} (volley {volley:?}, remaining {:?}, phase {:?})",
                 battle.casting_remaining(actor),
                 battle.phase()
             )
@@ -558,7 +547,7 @@ fn assigning_pow_hammer_as_a_guard_keeps_the_throw() -> Result<()> {
         vec![colette.clone(), original::<characters::Entry>(1)],
     )?;
     let mut member = party.member(&colette).unwrap().clone();
-    member.techniques.insert(hammer.clone());
+    member.training.techniques.insert(hammer.clone());
     member.base_stats[1] = 999;
     let field_cost = member.technique_cost(&resources.session.rules, &hammer, false);
     assert_eq!(field_cost, 99);
@@ -666,6 +655,14 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
             "duration":60, "recipes":[[dive,attack]], "execution":{"roles":[role,role]}
         }));
     })?;
+    // Lloyd's saved outfit is not a dependency of the doll's celebration.
+    edit(
+        layer.path(),
+        "battle/party/lloyd/nobleman/party.jsonc",
+        |row| {
+            row["victory"]["costume"] = json!("missing");
+        },
+    )?;
     let library = mod_library("duelists", layer.path())?;
     // Put the wearers in a different order from their persistent roster slots.
     let (resources, mut party) = party(
@@ -694,6 +691,16 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
             assert!(!member.active_arte(hidden), "doll {i} exposed {hidden}");
         }
     }
+    use resonance_game::battle::encounter::PartyAsset;
+    let owner = original::<characters::Entry>(1);
+    let slot = party.member_index(&owner).map_err(anyhow::Error::msg)?;
+    let native = costumes::Key::new("costumes/lloyd/nobleman")?;
+    party.members[slot].costume = native.clone();
+    party.validate(session)?;
+    let required = PartyAsset::for_battle(session, &party, &party.formation)?;
+    assert!(!required.contains(&PartyAsset::Model(
+        native.battle_model(&library, &owner)?.clone()
+    )));
     let (assets, prepared) = prepare(&library, &resources, &party)?;
     assert!(!assets.files.contains_key(&action_path));
     assert_eq!(assets.authored_cutins.len(), 8);

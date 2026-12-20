@@ -20,54 +20,52 @@ pub struct NativeSignature {
 }
 #[derive(Debug, Clone)]
 pub enum NativeResult {
-    Continue(Option<i32>),
-    Resource(NativeValue),
+    Continue(Option<NativeValue>),
     /// An original native branch returns without pushing its declared value.
     NoStackValue,
     /// Immediate fixed-layout authored result, flattened in declaration order.
-    Values(Vec<i32>),
-    TypedValues(Vec<NativeValue>),
+    Values(Vec<NativeValue>),
     Suspend,
 }
-pub type NativeHandler<H> = fn(&mut H, &[i32], &mut Memory) -> Result<NativeResult, String>;
+impl NativeResult {
+    pub fn value(value: impl Into<NativeValue>) -> Self {
+        Self::Continue(Some(value.into()))
+    }
 
-pub type NativeValueHandler<H> =
-    fn(&mut H, &[NativeValue], &mut Memory) -> Result<NativeResult, String>;
-pub(crate) enum Handler<H> {
-    Scalar(NativeHandler<H>),
-    Values(NativeValueHandler<H>),
+    pub fn words(words: impl IntoIterator<Item = i32>) -> Self {
+        Self::Values(words.into_iter().map(Into::into).collect())
+    }
 }
-
-pub struct NativeBinding<H> {
-    pub signature: NativeSignature,
-    pub declaration: Option<NativeDeclaration>,
-    // Authoring metadata stays out of the ABI matched by Vm::validate_bindings.
-    parameter_names: &'static [&'static str],
-    pub(crate) handler: Handler<H>,
+type Callback<H, T> = fn(&mut H, &[T], &mut Memory) -> Result<NativeResult, String>;
+pub enum NativeHandler<H> {
+    Scalar(Callback<H, i32>),
+    Values(Callback<H, NativeValue>),
 }
-/// The scenario ABI has one slot per byte. Authored programs have a separate,
-/// wider namespace. Both tables are built in the host's associated constants.
-pub struct NativeBindings<H, const N: usize = 256> {
-    entries: [Option<NativeBinding<H>>; N],
+pub struct NativeBinding<H, Signature = NativeSignature> {
+    pub signature: Signature,
+    pub(super) handler: NativeHandler<H>,
+}
+/// Each host promotes its tables to constants. Scenario slots carry only
+/// their word counts. Authored slots retain their complete, typed ABI.
+pub struct NativeBindings<H, Signature = NativeSignature, const N: usize = 256> {
+    entries: [Option<NativeBinding<H, Signature>>; N],
     next_free: usize,
 }
-pub type AuthoredBindings<H> = NativeBindings<H, 1024>;
+pub type AuthoredBindings<H> = NativeBindings<H, NativeDeclaration, 1024>;
 
-impl<H, const N: usize> NativeBindings<H, N> {
+impl<H, S: Copy, const N: usize> NativeBindings<H, S, N> {
     pub const fn new() -> Self {
         Self {
             entries: [const { None }; N],
             next_free: 0,
         }
     }
-    const fn register_handler(
+    const fn insert(
         mut self,
         opcode: usize,
         arguments: usize,
-        returns_value: bool,
-        declaration: Option<NativeDeclaration>,
-        parameter_names: &'static [&'static str],
-        handler: Handler<H>,
+        signature: S,
+        handler: NativeHandler<H>,
     ) -> Self {
         assert!(opcode < N, "native binding exceeds table capacity");
         assert!(self.entries[opcode].is_none(), "duplicate native binding");
@@ -75,15 +73,7 @@ impl<H, const N: usize> NativeBindings<H, N> {
             arguments <= ARGUMENT_STACK_LIMIT,
             "native arguments exceed the VM stack"
         );
-        self.entries[opcode] = Some(NativeBinding {
-            signature: NativeSignature {
-                arguments,
-                returns_value,
-            },
-            declaration,
-            parameter_names,
-            handler,
-        });
+        self.entries[opcode] = Some(NativeBinding { signature, handler });
         // Explicit and automatic IDs can be mixed. Visit each occupied slot once.
         while self.next_free < N && self.entries[self.next_free].is_some() {
             self.next_free += 1;
@@ -111,90 +101,43 @@ impl<H> NativeBindings<H> {
                 binding.signature.arguments
             ));
         }
-        binding.invoke(host, arguments, memory)
+        binding.handler.invoke(host, arguments, memory)
+    }
+    pub const fn register(
+        self,
+        opcode: u8,
+        arguments: usize,
+        returns_value: bool,
+        handler: Callback<H, i32>,
+    ) -> Self {
+        self.insert(
+            opcode as usize,
+            arguments,
+            NativeSignature {
+                arguments,
+                returns_value,
+            },
+            NativeHandler::Scalar(handler),
+        )
+    }
+    pub const fn register_values(
+        self,
+        opcode: u8,
+        arguments: usize,
+        returns_value: bool,
+        handler: Callback<H, NativeValue>,
+    ) -> Self {
+        self.insert(
+            opcode as usize,
+            arguments,
+            NativeSignature {
+                arguments,
+                returns_value,
+            },
+            NativeHandler::Values(handler),
+        )
     }
 }
-// Keep the scalar and resource-aware builders identical. The handler type
-// must be concrete so a closure can coerce to a function pointer in a const.
-macro_rules! bindings {
-    ($variant:ident, $handler:ident, $scenario:ident, $typed:ident, $function:ident, $named:ident) => {
-        impl<H> NativeBindings<H> {
-            /// Duplicate IDs are errors, including when evaluated at compile time.
-            pub const fn $scenario(
-                self,
-                opcode: u8,
-                arguments: usize,
-                returns_value: bool,
-                handler: $handler<H>,
-            ) -> Self {
-                self.register_handler(
-                    opcode as usize,
-                    arguments,
-                    returns_value,
-                    None,
-                    &[],
-                    Handler::$variant(handler),
-                )
-            }
-        }
-
-        impl<H> AuthoredBindings<H> {
-            pub const fn $typed(
-                self,
-                declaration: NativeDeclaration,
-                handler: $handler<H>,
-            ) -> Self {
-                self.register_declaration(declaration, &[], Handler::$variant(handler))
-            }
-
-            pub const fn $function(
-                self,
-                name: &'static str,
-                parameters: &'static [Type],
-                result: Option<Type>,
-                suspends: bool,
-                handler: $handler<H>,
-            ) -> Self {
-                let declaration = self.declare(name, parameters, result, suspends);
-                self.$typed(declaration, handler)
-            }
-
-            pub const fn $named(
-                self,
-                name: &'static str,
-                names: &'static [&'static str],
-                parameters: &'static [Type],
-                result: Option<Type>,
-                suspends: bool,
-                handler: $handler<H>,
-            ) -> Self {
-                assert!(
-                    names.len() == parameters.len(),
-                    "expected one name per native parameter"
-                );
-                let declaration = self.declare(name, parameters, result, suspends);
-                self.register_declaration(declaration, names, Handler::$variant(handler))
-            }
-        }
-    };
-}
-
-bindings!(
-    Scalar,
-    NativeHandler,
-    register,
-    register_typed,
-    function,
-    named_function
-);
-bindings!(
-    Values,
-    NativeValueHandler,
-    register_values,
-    register_typed_values,
-    function_values,
-    named_function_values
-);
 
 impl<H> AuthoredBindings<H> {
     /// Borrow the promoted constant even for hosts with non-static lifetimes.
@@ -206,35 +149,57 @@ impl<H> AuthoredBindings<H> {
         &H::AUTHORED_NATIVES
     }
 
-    pub fn get(&self, opcode: u16) -> Option<&NativeBinding<H>> {
+    pub fn get(&self, opcode: u16) -> Option<&NativeBinding<H, NativeDeclaration>> {
         self.entries.get(usize::from(opcode))?.as_ref()
     }
-    /// Explicit opcodes may already occupy slots in the table.
-    const fn declare(
-        &self,
+    pub const fn register_typed(
+        self,
+        declaration: NativeDeclaration,
+        handler: Callback<H, i32>,
+    ) -> Self {
+        self.register_declaration(declaration, NativeHandler::Scalar(handler))
+    }
+    pub const fn register_typed_values(
+        self,
+        declaration: NativeDeclaration,
+        handler: Callback<H, NativeValue>,
+    ) -> Self {
+        self.register_declaration(declaration, NativeHandler::Values(handler))
+    }
+    /// Assign a free opcode while linking the script declaration and its handler.
+    pub const fn function(
+        self,
         name: &'static str,
+        names: Option<&'static [&'static str]>,
         parameters: &'static [Type],
         result: Option<Type>,
         suspends: bool,
-    ) -> NativeDeclaration {
-        assert!(
-            self.next_free < self.entries.len(),
-            "native binding table is full"
-        );
-        let declaration =
-            NativeDeclaration::function(name, self.next_free as u16, parameters, result);
-        if suspends {
-            declaration.suspending()
-        } else {
-            declaration
+        handler: NativeHandler<H>,
+    ) -> Self {
+        if let Some(names) = names {
+            assert!(
+                names.len() == parameters.len(),
+                "expected one name per native parameter"
+            );
         }
+        let declaration = NativeDeclaration {
+            name,
+            opcode: self.next_free as u16,
+            parameters,
+            parameter_names: match names {
+                Some(names) => names,
+                None => &[],
+            },
+            result,
+            suspends,
+        };
+        self.register_declaration(declaration, handler)
     }
 
     const fn register_declaration(
         self,
         declaration: NativeDeclaration,
-        names: &'static [&'static str],
-        handler: Handler<H>,
+        handler: NativeHandler<H>,
     ) -> Self {
         assert!(
             match declaration.result {
@@ -245,38 +210,30 @@ impl<H> AuthoredBindings<H> {
             },
             "native result must have a bounded layout; multi-slot results cannot suspend, and results cannot contain messages"
         );
-        self.register_handler(
+        self.insert(
             declaration.opcode as usize,
             declaration.argument_slots(),
-            declaration.result.is_some(),
-            Some(declaration),
-            names,
+            declaration,
             handler,
         )
     }
     pub fn declarations(&self) -> impl Iterator<Item = NativeDeclaration> + '_ {
-        self.signatures().map(|(declaration, _)| declaration)
-    }
-    /// Parameter names, when present, are in source order before values are flattened.
-    pub fn signatures(
-        &self,
-    ) -> impl Iterator<Item = (NativeDeclaration, &'static [&'static str])> + '_ {
         self.entries
             .iter()
             .flatten()
-            .filter_map(|binding| Some((binding.declaration?, binding.parameter_names)))
+            .map(|binding| binding.signature)
     }
 }
-impl<H> NativeBinding<H> {
+impl<H> NativeHandler<H> {
     pub(crate) fn invoke(
         &self,
         host: &mut H,
         arguments: &[NativeValue],
         memory: &mut Memory,
     ) -> Result<NativeResult, String> {
-        match &self.handler {
-            Handler::Values(handler) => handler(host, arguments, memory),
-            Handler::Scalar(handler) => {
+        match self {
+            NativeHandler::Values(handler) => handler(host, arguments, memory),
+            NativeHandler::Scalar(handler) => {
                 let mut scalar = [0; ARGUMENT_STACK_LIMIT];
                 for (to, from) in scalar.iter_mut().zip(arguments) {
                     *to = from.as_scalar()?;
@@ -286,7 +243,7 @@ impl<H> NativeBinding<H> {
         }
     }
 }
-impl<H, const N: usize> Default for NativeBindings<H, N> {
+impl<H, S: Copy, const N: usize> Default for NativeBindings<H, S, N> {
     fn default() -> Self {
         Self::new()
     }

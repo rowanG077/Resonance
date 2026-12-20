@@ -1,17 +1,15 @@
 //! Stealing keeps authored contacts and exchanges its tail on acquisition.
 use super::{PreparedAttack, Technique, authored::Continuation};
 use crate::battle::encounter::resources::Resources;
-use anyhow::Result;
+use crate::prelude::*;
 use resonance_battle::{AttackEvent, StealDefinition};
 #[cfg(test)]
 use resonance_content::battle_action::Command as Op;
-use resonance_content::requirements;
 use resonance_content::{
     action::{TechniqueEvent, TechniqueTrack as Attack},
     battle_martial::Steal,
     sound,
 };
-use std::sync::Arc;
 
 impl Technique<'_> {
     pub(super) fn prepare_steal(
@@ -29,15 +27,15 @@ impl Technique<'_> {
         tail.events = recipe.success_events;
         let mut success = self.prepare_track(resources, &mut tail, Some(branch))?;
         let end = definition.end_at.min(success.end_at);
-        requirements!("steal attempt starts after the final tick {end}" =>
-            recipe.attempt_at <= end
-        );
+        (recipe.attempt_at <= end)
+            .require_with(|| format!("steal attempt starts after the final tick {end}"))?;
         // A success rate change can move presentation cues relative to the main track.
         self.append_callbacks(resources, &mut timeline, &mut definition.events)?;
         let mut pending = Vec::new();
         self.append_callbacks(resources, &mut tail, &mut pending)?;
         if let Some(bonus) = recipe.bonus {
-            requirements!("steal bonus starts after the final tick {end}" => bonus.at <= end);
+            (bonus.at <= end)
+                .require_with(|| format!("steal bonus starts after the final tick {end}"))?;
             let mut row = resources.rules.projectiles.member(bonus.member)?.clone();
             row.bindings.birth_effect.member = bonus.effect;
             row.bindings.spawn_offset = bonus.offset;
@@ -63,7 +61,7 @@ impl Technique<'_> {
             recipe.attempt_at,
             AttackEvent::Steal(Arc::new(StealDefinition {
                 luck_divisor: recipe.luck_divisor,
-                success: Arc::new(super::ActionDefinition::attack(success, tp_cost)),
+                success: success.priced(tp_cost),
                 success_voice,
                 failure_voice,
                 gald: recipe.gald,
@@ -124,7 +122,7 @@ mod tests {
             [
                 (64, AttackEvent::Command(Op::ReactionArmor(60))),
                 (65, AttackEvent::StealBonus { .. }),
-                (72, AttackEvent::Projectile(_)),
+                (72, AttackEvent::Projectile { .. }),
                 (83, AttackEvent::Command(Op::FaceTarget)),
             ]
         ));

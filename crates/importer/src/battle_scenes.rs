@@ -1,7 +1,7 @@
 //! Stored Steam spell, skill and combination packages into shared scene owners.
 use crate::{
     battle_audio::Audio,
-    battle_effect_media::{effect_model, intern},
+    battle_effect_media::effect_model,
     battle_effects::{self, AtlasBank, Atlases},
     battle_projectiles::{scene_hit, scene_record},
     battle_trails::Palette,
@@ -23,41 +23,32 @@ mod actions;
 mod settings;
 pub(crate) use settings::unison_points;
 
-fn projectiles(
-    source: &Source,
-    bytes: &[u8],
-    image: &PeImage,
-    id: u16,
-) -> Result<Vec<SceneProjectile>> {
+fn projectiles(source: &Source, bytes: &[u8], id: u16) -> Result<Vec<SceneProjectile>> {
+    let image = source.image();
     let Some(rows) = member(bytes, 0x18c)? else {
         return Ok(Vec::new());
     };
     let parameters = member(bytes, 0x190)?.context("scene contacts have no parameters")?;
     let rules = le::section(parameters, 0, "scene contacts exceed parameters")?;
-    ensure!(rules.len().is_multiple_of(28), "misaligned scene contacts");
+    let rules = aligned::<28>(rules, "misaligned scene contacts")?;
     let size = rows.len();
     let (rows, padding) = rows.as_chunks::<400>();
     let length = size - padding.len();
-    requirements!("misaligned scene projectile member" =>
-        !rows.is_empty(), (padding.is_empty() || length.next_multiple_of(32) == size)
-    );
+    (!rows.is_empty() && (padding.is_empty() || length.next_multiple_of(32) == size))
+        .require("misaligned scene projectile member")?;
     let reset = image.double_as_float(0x882b38)?;
     // A hit rule's damage kind and recoil come from each projectile. Decode
     // everything else once, including failures for unselected hit variants.
     let mut hit_errors = BTreeMap::new();
-    let hits = rules
-        .as_chunks::<28>()
-        .0
-        .iter()
-        .enumerate()
-        .map(|(index, rule)| match scene_hit(rule, 0, id < 200) {
+    let hits = map_rows(rules.iter().enumerate(), |(index, rule)| {
+        match scene_hit(rule, 0, id < 200) {
             Ok(hit) => Some(hit),
             Err(error) => {
                 hit_errors.insert(index, format!("{error:#}"));
                 None
             }
-        })
-        .collect::<Vec<_>>();
+        }
+    });
     read_rows(rows.iter().enumerate(), |(index, row)| {
         let mut projectile = scene_record(row, reset)?;
         // Skill-local banks are the same stored-scene scope in the cooked format.
@@ -90,9 +81,7 @@ fn projectiles(
                     .checked_add(1)
                     .context("invalid Grand Fall bank")?
         {
-            requirements!("Grand Fall projectile contacts changed" =>
-                selected == 1, hits.len() == 1
-            );
+            (selected == 1 && hits.len() == 1).require("Grand Fall projectile contacts changed")?;
             let actions = source.battle()?.data(8, "missing martial directory")?;
             let offset = word(actions, 4 + 51 * 4)? as usize;
             let member = actions.get(offset..).context("missing Grand Fall action")?;
@@ -111,20 +100,19 @@ fn crimson_equipped_axe(image: &PeImage, bank: &[u8]) -> Result<()> {
     // Native skill 254 (shared catalogue 261) loads Presea's current primary
     // weapon into common model 14. Encounter preparation supplies that dynamic
     // dependency through the same equipped-weapon binding as Colette's chakram.
-    requirements!("Crimson Devastation current-axe callback changed" =>
-        image.word(0x8d84b0 + 254 * 96 + 0x58)? + 1 == 5, image.matches(0x444786, &[0xb1, 0x07])?,
-        image.matches(0x4447c5, &[0x8d, 0xb2, 0xb0, 0x27, 0x01, 0x00])?,
-        image.matches(0x4447cb, &[0xe8, 0xb0, 0x88, 0x03, 0x00])?,
-        image.matches(0x47d0c9, &[0x80, 0xf9, 0x07])?
-    );
+    (image.word(0x8d84b0 + 254 * 96 + 0x58)? + 1 == 5
+        && image.matches(0x444786, &[0xb1, 0x07])?
+        && image.matches(0x4447c5, &[0x8d, 0xb2, 0xb0, 0x27, 0x01, 0x00])?
+        && image.matches(0x4447cb, &[0xe8, 0xb0, 0x88, 0x03, 0x00])?
+        && image.matches(0x47d0c9, &[0x80, 0xf9, 0x07])?)
+    .require("Crimson Devastation current-axe callback changed")?;
     let actors = word(bank, 8)? as usize;
     for index in [41, 42] {
         let row = bank
             .get(actors + index * 360..actors + (index + 1) * 360)
             .context("missing Crimson Devastation axe particle")?;
-        requirements!("Crimson Devastation current-axe particle changed" =>
-            row[0] == 3, row[2] == 0, row[220] == 14
-        );
+        (row[0] == 3 && row[2] == 0 && row[220] == 14)
+            .require("Crimson Devastation current-axe particle changed")?;
     }
     Ok(())
 }
@@ -139,8 +127,7 @@ struct Portraits(BTreeMap<(u32, u32, [u8; 32]), UiTexture>);
 impl Portraits {
     fn read(
         &mut self,
-        source: &Source,
-        library: &Path,
+        job: Import<'_>,
         bytes: &[u8],
         owner: &str,
     ) -> Result<Option<battle_scene::Texture>> {
@@ -159,7 +146,7 @@ impl Portraits {
                 }
                 continue;
             };
-            let pixels = ui_images::read(source, std::str::from_utf8(name)?)?;
+            let pixels = ui_images::read(job.source, std::str::from_utf8(name)?)?;
             let key = (
                 pixels.width(),
                 pixels.height(),
@@ -168,7 +155,7 @@ impl Portraits {
             let image = intern(&mut self.0, key, |_| {
                 let (_, slug) = owner.rsplit_once('/').context("missing scene name")?;
                 let path = format!("battle/cutins/{slug}-{}.ktx2", images.len());
-                ui_images::write(library, &path, &pixels)
+                ui_images::write(job.output, &path, &pixels)
             })?;
             images.push(image.clone());
         }
@@ -180,14 +167,14 @@ impl Portraits {
 }
 
 fn cook_one(
-    source: &Source,
-    library: &Path,
-    image: &PeImage,
     atlases: &Atlases<'_>,
     portraits: &mut Portraits,
     (id, key, palette): (u16, &Key, &Palette),
     audio: &Audio<'_>,
 ) -> Result<()> {
+    let job = atlases.job;
+    let source = job.source;
+    let image = source.image();
     let owner = key.as_str();
     let pointer = image.word(0x8e98a8 + u32::from(id) * 4)?;
     let bytes = source.require(image.text(pointer)?)?;
@@ -201,9 +188,9 @@ fn cook_one(
         let motions =
             preview_model::motions(4, |motion| reference(&bytes, 0x8c + slot * 16 + motion * 4))?;
         let label = format!("{owner}/models/model-{slot}");
-        let writer = source.model(library, &label);
+        let writer = job.model(&label);
         let (scene, mut native, _) = writer.part(body, "body", &motions)?;
-        battle_effects::normalize_model_color(library, &scene, &mut native)?;
+        battle_effects::normalize_model_color(job.output, &scene, &mut native)?;
         let mut layers = vec![scene];
         if let Some(outline) = reference(&bytes, 0x4c + slot * 4)? {
             let (mut scene, _, _) = writer.part(outline, "outline", &motions)?;
@@ -214,22 +201,19 @@ fn cook_one(
     }
     if id == 5 {
         crimson_equipped_axe(image, bank)?;
-        ensure!(
-            !models.contains_key(&14),
-            "current axe overlaps a local scene model"
-        );
+        (!models.contains_key(&14)).require("current axe overlaps a local scene model")?;
     }
     let textures = atlases.textures(owner, &mut effects, AtlasBank::Scene(&bytes))?;
     effects.art = Some(Artwork { textures, models });
     battle_effects::bind_scene_opacity(&mut effects)?;
     let path = format!("{owner}/effects.jsonc");
-    library.save(&path, &effects)?;
+    job.output.save(&path, &effects)?;
     let parameters = member(&bytes, 0x190)?;
     let mut scene = Definition {
         effects: Some(path),
-        cutin: portraits.read(source, library, &bytes, owner)?,
+        cutin: portraits.read(job, &bytes, owner)?,
         weapon: None,
-        projectiles: projectiles(source, &bytes, image, id)?,
+        projectiles: projectiles(source, &bytes, id)?,
         actions: BTreeMap::new(),
         actions_error: None,
         duration: parameters.map(|p| half(p, 16)).transpose()?.unwrap_or(0),
@@ -272,66 +256,35 @@ fn cook_one(
             external = source.require(name)?;
             &external
         };
-        ensure!(
-            scene.weapon.is_none(),
-            "stored scene has multiple temporary weapons"
-        );
-        let mut weapon =
-            crate::equipment::package(source, library, bytes, &format!("{owner}/weapon"), &[])?;
+        scene
+            .weapon
+            .is_none()
+            .require("stored scene has multiple temporary weapons")?;
+        let mut weapon = crate::equipment::package(job, bytes, &format!("{owner}/weapon"), &[])?;
         palette.assign(weapon.trails.values_mut());
         scene.weapon = Some(weapon);
     }
-    library.publish(key, &scene)
+    job.output.publish(key, &scene)
 }
 
 /// Summon announcements and Holy Judgment reveal localized captions.
-pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result<()> {
-    let scenes: NativeBindings<Definition> = english.load(document::TECHNIQUES)?;
+pub(crate) fn localized(job: Import<'_>) -> Result<()> {
+    let scenes: NativeBindings<Definition> = job.inputs().load(document::TECHNIQUES)?;
     for id in (284..=293u16).chain([296]) {
         let key = scenes.target(id.into())?;
-        let mut scene: Definition = english.entry(&key)?;
-        settings::localize_caption(source, id, &mut scene)?;
-        stage.publish(key, &scene)?;
+        let mut scene: Definition = job.inputs().entry(&key)?;
+        settings::localize_caption(job.source, id, &mut scene)?;
+        job.output.publish(key, &scene)?;
     }
     Ok(())
 }
 
-#[derive(Default)]
-pub(crate) struct Skills {
-    pub(crate) by_arte: BTreeMap<u32, Key>,
-    packages: BTreeMap<u16, Key>,
-}
-
-/// Artes sharing a physical package use its first owner's stable scene key.
-pub(crate) fn skills(image: &PeImage) -> Result<Skills> {
-    let mut skills = Skills::default();
-    for (id, row) in crate::techniques::technique_rows(image)? {
-        let slot = word(row, 0x58)?;
-        if slot == 0 {
-            continue;
-        }
-        let physical = u16::try_from(slot.checked_add(1).context("invalid skill slot")?)?;
-        let logical = crate::techniques::logical_id(id.into());
-        let technique = crate::techniques::logical_key(logical)?;
-        let (_, name) = technique
-            .as_str()
-            .rsplit_once('/')
-            .context("missing skill arte name")?;
-        let owner = skills
-            .packages
-            .entry(physical)
-            .or_insert(Key::new(format!("battle/skills/{name}-{logical:04}"))?);
-        skills.by_arte.insert(logical, owner.clone());
-    }
-    Ok(skills)
-}
-
-pub(crate) fn cook(source: &Source, library: &Path, audio: &Audio<'_>) -> Result<()> {
-    let image = source.executable.as_ref();
-    let atlases = Atlases::read(source, library)?;
-    let scenes: NativeBindings<Definition> = library.load(document::TECHNIQUES)?;
-    let skills = skills(image)?;
-    let mut work = skills.packages;
+pub(crate) fn cook(job: Import<'_>, audio: &Audio<'_>) -> Result<()> {
+    let image = job.source.image();
+    let atlases = Atlases::read(job)?;
+    let scenes: NativeBindings<Definition> = job.output.load(document::TECHNIQUES)?;
+    let artes = job.source.artes()?;
+    let mut work = artes.packages.clone();
     for (id, key) in scenes.iter() {
         declare!(work, id.try_into()? => key.clone(), "skill owner crosses category");
     }
@@ -344,30 +297,20 @@ pub(crate) fn cook(source: &Source, library: &Path, audio: &Audio<'_>) -> Result
             ))?);
         }
     }
-    let palette = Palette::read(library)?;
+    let palette = Palette::read(job.output)?;
     let mut portraits = Portraits::default();
     let mut failures = Vec::new();
     for (id, owner) in work {
-        let result = cook_one(
-            source,
-            library,
-            image,
-            &atlases,
-            &mut portraits,
-            (id, &owner, &palette),
-            audio,
-        );
+        let result = cook_one(&atlases, &mut portraits, (id, &owner, &palette), audio);
         if let Err(error) = result {
             eprintln!("  Stored scene {id} ({owner}): {error:#}");
             failures.push(id);
         }
     }
-    library.save(document::SKILLS, &NativeBindings::new(skills.by_arte)?)?;
-    ensure!(
-        failures.is_empty(),
-        "stored scenes remain unconverted: {failures:?}"
-    );
-    Ok(())
+    job.output.save(document::SKILLS, &artes.skills)?;
+    failures
+        .is_empty()
+        .require_with(|| format!("stored scenes remain unconverted: {failures:?}"))
 }
 
 #[cfg(test)]
@@ -378,8 +321,7 @@ mod tests {
     #[ignore = "requires RESONANCE_TEST_STEAM with the installed martial and scene banks"]
     fn grand_fall_uses_its_martial_contact_for_the_second_projectile() -> Result<()> {
         let source = crate::tests::english_source()?;
-        let image = source.executable.as_ref();
-        let rows = projectiles(source, &source.require("BTLskill_002.pac")?, image, 3)?;
+        let rows = projectiles(source, &source.require("BTLskill_002.pac")?, 3)?;
         let [first, falling] = rows.as_slice() else {
             anyhow::bail!("unexpected Grand Fall projectiles")
         };
@@ -398,23 +340,17 @@ mod tests {
         for id in [201, 213, 251, 301, 321] {
             let key = bindings.target(id)?;
             let (scene, bank) =
-                document::capture(&mut library.snapshot(), key, &diagnostics, &|| false)
+                document::capture(&mut library.prepare(diagnostics.clone(), &|| false), key)
                     .with_context(|| format!("prepare stored scene {key}"))?;
             let bank = bank.with_context(|| format!("missing effects for {key}"))?;
-            ensure!(
-                !bank.programs.is_empty(),
-                "stored scene lost its effect programs"
-            );
+            (!bank.programs.is_empty()).require("stored scene lost its effect programs")?;
             if id == 213 {
-                ensure!(
-                    !scene.projectiles.is_empty(),
-                    "ordinary casting scene lost its contacts"
-                );
+                (!scene.projectiles.is_empty())
+                    .require("ordinary casting scene lost its contacts")?;
             }
             if id == 301 {
-                requirements!("combination scene lost weapon or participant tracks" =>
-                    scene.weapon.is_some(), !scene.actions.is_empty()
-                );
+                (scene.weapon.is_some() && !scene.actions.is_empty())
+                    .require("combination scene lost weapon or participant tracks")?;
             }
         }
         Ok(())

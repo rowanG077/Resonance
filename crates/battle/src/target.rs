@@ -1,72 +1,37 @@
 //! Automatic and player-controlled target selection.
-use crate::{
-    Activity, ActorId,
-    BattlePhase::Combat,
-    ControlInput, Cue,
-    Side::{self, Party},
-    TechniqueId, distance,
-};
-use anyhow::{Result, ensure};
-
-state_record! {
-    #[derive(Debug, Clone, Copy)]
-    pub struct TargetActor {
-        pub(crate) fn new(
-            actor: &crate::Actor,
-            activity: Activity,
-            hidden: bool,
-            has_cast_spell: bool,
-            target: Option<ActorId>,
-        ) -> Self {}
-
-        pub side: Side = actor.side,
-        pub position: [f32; 3] = actor.position,
-        pub hp: i32 = actor.hp,
-        pub hp_percent: i16 = actor.hp_percent(),
-        pub flying: bool = actor.movement.flying,
-        /// Native Block Magic reads the acting character's spell-history latch.
-        pub has_cast_spell: bool = has_cast_spell,
-        pub available: bool = actor.available(),
-        pub hidden: bool = hidden,
-        pub dying: bool = actor.availability == crate::ActorAvailability::Dead,
-        pub knocked_down: bool = activity == Activity::KnockedDown,
-        pub target: Option<ActorId> = target,
-    }
-}
+use crate::prelude::*;
+use crate::{BattlePhase::Combat, Side::Party, TechniqueId, distance};
 
 pub use resonance_content::battle_action::TargetPolicy;
-
-pub fn select_target(
-    actors: &[TargetActor],
-    owner: ActorId,
-    policy: TargetPolicy,
-    random: &mut impl FnMut() -> u16,
-) -> Result<Option<ActorId>> {
-    Ok(TargetPool::new(actors, owner)?.select(policy, false, random))
-}
 
 /// A weighted table probes many rows against the same immutable view.
 /// Validate the roster once, before the first draw.
 #[derive(Clone, Copy)]
 pub(crate) struct TargetPool<'a> {
     pub owner: ActorId,
-    actors: &'a [TargetActor],
+    actors: &'a [Actor],
+    runtime: Option<&'a [crate::state::ActorRuntime]>,
+    pub retained: Option<ActorId>,
 }
 
 impl<'a> TargetPool<'a> {
-    pub fn new(actors: &'a [TargetActor], owner: ActorId) -> Result<Self> {
+    pub fn new(actors: &'a [Actor], owner: ActorId) -> Result<Self> {
         let n = actors.len();
-        ensure!(owner.index() < n, "invalid target owner");
-        ensure!(n <= usize::from(u8::MAX) + 1, "too many target actors");
-        ensure!(
-            actors
-                .iter()
-                .all(|a| a.target.is_none_or(|id| id.index() < n)
-                    && a.position.iter().all(|v| v.is_finite())),
-            "invalid targeting roster"
-        );
+        (owner.index() < n).require("invalid target owner")?;
+        (n <= usize::from(u8::MAX) + 1).require("too many target actors")?;
+        actors
+            .iter()
+            .all(|a| {
+                a.target.is_none_or(|id| id.index() < n) && a.position.iter().all(|v| v.is_finite())
+            })
+            .require("invalid targeting roster")?;
 
-        Ok(Self { owner, actors })
+        Ok(Self {
+            owner,
+            actors,
+            runtime: None,
+            retained: actors[owner].target,
+        })
     }
 
     pub fn select(
@@ -76,12 +41,16 @@ impl<'a> TargetPool<'a> {
         random: &mut impl FnMut() -> u16,
     ) -> Option<ActorId> {
         use TargetPolicy::*;
-        let Self { owner, actors } = self;
+        let Self {
+            owner,
+            actors,
+            runtime,
+            retained,
+        } = self;
         let n = actors.len();
-        let get = |id: ActorId| &actors[id.index()];
+        let get = |id: ActorId| &actors[id];
         let side = get(owner).side;
-        let active = |a: &TargetActor| a.available && !a.dying;
-        let eligible = |a: &TargetActor| active(a) && !a.hidden;
+        let eligible = |a: &Actor| a.available() && !a.target_excluded;
         if policy == SelfTarget {
             return eligible(get(owner)).then_some(owner);
         }
@@ -98,7 +67,7 @@ impl<'a> TargetPool<'a> {
         let candidate = |id| {
             let a = get(id);
             if policy == NearestIncapacitated {
-                a.hp <= 0 && a.dying && !a.hidden
+                a.hp <= 0 && a.availability == crate::ActorAvailability::Dead && !a.target_excluded
             } else {
                 eligible(a)
             }
@@ -108,8 +77,13 @@ impl<'a> TargetPool<'a> {
         // Count active actors even when hidden. If all visible candidates are
         // down keep the first as fallback, after any retries.
         let skip_down = !matches!(policy, Leader | NearestIncapacitated)
-            && pool().filter(|&id| active(get(id))).nth(1).is_some();
-        let allowed = |id| candidate(id) && (!skip_down || !get(id).knocked_down);
+            && pool().filter(|&id| get(id).available()).nth(1).is_some();
+        let allowed = |id| {
+            candidate(id)
+                && (!skip_down
+                    || !runtime
+                        .is_some_and(|r| r[id].task().activity(get(id)) == Activity::KnockedDown))
+        };
         let legal = || pool().filter(|&id| allowed(id));
         let by_distance = |from: ActorId| {
             move |a: &ActorId, b: &ActorId| {
@@ -121,7 +95,7 @@ impl<'a> TargetPool<'a> {
         let mut spread = || {
             // Sixteen rejected draws precede nearest fallback.
             let mut claimed = crate::ActorSet::default();
-            for ally in team().filter(|&id| id != owner && active(get(id))) {
+            for ally in team().filter(|&id| id != owner && get(id).available()) {
                 if let Some(target) = get(ally).target {
                     claimed.insert(target);
                 }
@@ -141,20 +115,26 @@ impl<'a> TargetPool<'a> {
             LowestHp => legal().min_by_key(|&id| get(id).hp),
             Leader => team()
                 .next()
-                .and_then(|id| get(id).target)
+                .and_then(|id| {
+                    if id == owner {
+                        retained
+                    } else {
+                        get(id).target
+                    }
+                })
                 .filter(|&id| (get(id).side == side) == allies && allowed(id))
                 .or_else(nearest),
             // Both ties prefer the last roster entry.
             Protect => team()
                 .rev()
-                .min_by_key(|&id| get(id).hp_percent)
+                .min_by_key(|&id| get(id).hp_percent())
                 .and_then(|ally| legal().rev().min_by(by_distance(ally))),
             Flying => legal()
-                .filter(|&id| get(id).flying)
+                .filter(|&id| get(id).movement.flying)
                 .min_by(by_distance(owner))
                 .or_else(spread),
             // Block Magic uses the acting character's history even with no active chant.
-            Casting if get(owner).has_cast_spell => nearest(),
+            Casting if runtime.is_some_and(|r| r[owner].has_cast_spell) => nearest(),
             Casting | Spread => spread(),
             SelfTarget | Random => unreachable!(),
         };
@@ -164,7 +144,9 @@ impl<'a> TargetPool<'a> {
 
 impl crate::Battle {
     pub fn target(&self, actor: ActorId) -> Option<ActorId> {
-        self.runtime.get(actor.index()).map(|state| state.target)
+        self.actors
+            .get(actor.index())
+            .and_then(|actor| actor.target)
     }
 
     pub(crate) fn target_available(&self, actor: ActorId, target: ActorId) -> bool {
@@ -185,11 +167,9 @@ impl crate::Battle {
         previous: Option<ActorId>,
         step: i8,
     ) -> Result<Option<ActorId>> {
-        ensure!(self.phase() == Combat, "command target requires combat");
-        ensure!(
-            self.actor(issuer)?.side == Party && self.actor(caster)?.side == Party,
-            "command target requires a party member"
-        );
+        (self.phase() == Combat).require("command target requires combat")?;
+        (self.actor(issuer)?.side == Party && self.actor(caster)?.side == Party)
+            .require("command target requires a party member")?;
         let candidates = self.command_targets_in_screen_order(caster, technique);
         let selected = Self::target_step(&candidates, previous, step);
         self.command_target = selected.map(|target| (issuer, target));
@@ -230,39 +210,31 @@ impl crate::Battle {
         actor: ActorId,
         target: ActorId,
         directed: bool,
-    ) -> Option<Cue> {
-        let state = &mut self.runtime[actor];
-        let changed = state.target != target;
+    ) -> bool {
+        let state = &mut self.actors[actor];
+        let changed = state.target != Some(target);
         state.set_target(target);
         if directed {
             state.target_settle_remaining = crate::state::TARGET_SETTLE_UPDATES;
         }
-        (directed && changed).then_some(Cue::TargetChanged { actor, target })
+        if directed && changed {
+            self.cues.push(Cue::TargetChanged { actor, target });
+        }
+        changed
     }
 
-    pub(crate) fn control_target_selector(
-        &mut self,
-        inputs: &[ControlInput],
-    ) -> Result<Option<Cue>> {
-        let actor = self.target_selector.unwrap();
-        let input = ControlInput::for_actor(inputs, actor);
+    pub(crate) fn control_target_selector(&mut self, actor: ActorId) -> Result<()> {
+        let input = self.runtime[actor].sample;
         let Some(target) = self.select_target_step(actor, self.target(actor), input.target_step)
         else {
             self.target_selector = None;
-            return Ok(None);
+            return Ok(());
         };
-        let changed = self.set_player_target(actor, target, input.target_step != 0);
+        self.set_player_target(actor, target, input.target_step != 0);
         self.step_camera(crate::camera::Update::Selecting(target))?;
         if !input.target.held {
             self.target_selector = None;
             self.refresh_selector_facing(actor, target);
-        }
-        Ok(changed)
-    }
-
-    pub(crate) fn render_command_target(&mut self) -> Result<()> {
-        if let Some((_, target)) = self.command_target {
-            self.step_camera(crate::camera::Update::Selecting(target))?;
         }
         Ok(())
     }
@@ -338,28 +310,20 @@ impl crate::Battle {
         }
     }
 
-    pub(crate) fn target_roster(&self) -> Vec<TargetActor> {
-        self.actor_ids()
-            .map(|id| {
-                TargetActor::new(
-                    &self.actors[id],
-                    self.activity(id),
-                    self.target_excluded(id),
-                    self.runtime[id].has_cast_spell,
-                    self.target(id),
-                )
-            })
-            .collect()
+    pub(crate) fn target_pool(&self, owner: ActorId) -> Result<TargetPool<'_>> {
+        let mut pool = TargetPool::new(&self.actors, owner)?;
+        pool.runtime = Some(&self.runtime);
+        Ok(pool)
     }
 
     pub(crate) fn target_excluded(&self, actor: crate::ActorId) -> bool {
-        self.prepared.actor_setup[actor].target_excluded
+        self.actors[actor].target_excluded
     }
 
     // After payment the order is gone and the element can change. Only the
     // admitted spell can decide which unavailable target to keep until release.
     pub(crate) fn recovering_opponent(&self, actor: ActorId, target: ActorId) -> bool {
-        let Some((_, s)) = self.actor_sequence(actor) else {
+        let Some(s) = self.actor_sequence(actor) else {
             return false;
         };
         s.target == target && self.spell_recovers(actor, s.action, target) == Some(true)
@@ -370,15 +334,12 @@ impl crate::Battle {
         if !self.actors.iter().any(|a| a.side == side && a.available()) {
             return Ok(());
         }
-        let actors = self.target_roster();
-        let mut no_draw = || unreachable!("nearest target draws no RNG");
-        for (i, actor) in actors.iter().enumerate() {
-            let owner = ActorId(i as u8);
+        for owner in self.actor_ids() {
+            let actor = &self.actors[owner];
             if actor.side != side
                 && actor.target == Some(victim)
                 && !self.recovering_opponent(owner, victim)
-                && let Some(target) =
-                    select_target(&actors, owner, TargetPolicy::Nearest, &mut no_draw)?
+                && let Some(target) = self.decision_target(owner, TargetPolicy::Nearest)?
             {
                 self.set_decision_target(owner, target)?;
             }
@@ -402,7 +363,7 @@ impl crate::Battle {
             return Ok(());
         };
         // An admitted action retains its target through recovery.
-        if self.actor_sequence(selected).is_some() || self.approach_within_range(selected.index()) {
+        if self.actor_sequence(selected).is_some() || self.approach_within_range(selected) {
             return Ok(());
         }
         let a = self.actors[leader].position;
@@ -417,51 +378,51 @@ impl crate::Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::scenario::Step::Pause;
+    use crate::tests::prelude::*;
     use crate::{
-        ActionKey,
-        ActorAvailability::Dead,
+        ActorAvailability::{Absent, Active, Dead},
         Control::{Auto, Manual, SemiAuto},
         Side::Enemy,
-        tests::{assign_action, prepare_actors},
+        tests::assign_action,
     };
     use TargetPolicy::*;
-    use resonance_content::scenarios;
 
-    fn roster<const N: usize>(slots: [(Side, f32); N]) -> [TargetActor; N] {
+    fn roster<const N: usize>(slots: [(Side, f32); N]) -> [Actor; N] {
         slots.map(|(side, x)| {
             let mut actor = crate::tests::actor(side).at([x, 0., 0.]);
             actor.hp = 100;
-            TargetActor::new(&actor, Activity::Idle, false, false, None)
+            actor
         })
+    }
+
+    fn first(actors: &[Actor]) -> TargetPool<'_> {
+        TargetPool::new(actors, ActorId(0)).unwrap()
     }
 
     /// The script is exact. Unexpected retries and unused draws both fail the case.
     #[track_caller]
     fn sample(
-        actors: &[TargetActor],
-        owner: ActorId,
+        pool: TargetPool<'_>,
         policy: TargetPolicy,
         script: impl IntoIterator<Item = u16>,
         expected: Option<u8>,
     ) {
         let mut draws = script.into_iter();
-        let actual = select_target(actors, owner, policy, &mut || {
+        let actual = pool.select(policy, false, &mut || {
             draws.next().expect("unexpected target draw")
-        })
-        .unwrap();
+        });
         assert_eq!(actual, expected.map(ActorId), "{policy:?}");
         assert_eq!(draws.next(), None, "unused {policy:?} draw");
     }
 
     #[track_caller]
     fn expect(
-        actors: &[TargetActor],
+        actors: &[Actor],
         policies: impl IntoIterator<Item = TargetPolicy>,
         slot: Option<u8>,
     ) {
         for policy in policies {
-            let selected = select_target(actors, ActorId(0), policy, &mut || 0).unwrap();
+            let selected = first(actors).select(policy, false, &mut || 0);
             assert_eq!(selected, slot.map(ActorId), "{policy:?}");
         }
     }
@@ -471,25 +432,22 @@ mod tests {
             a = roster([(Enemy, 0.), (Party, 1.), (Enemy, 20.), (Enemy, 10.)])
         ) {
             {
-                let select = |a: &[TargetActor]| -> Result<_> {
-                    let pool = TargetPool::new(a, ActorId(0))?;
+                let select = |a: &[Actor]| -> Result<_> {
+                    let pool = first(a);
                     let mut draw = || panic!("nearest target needs no random draw");
                     Ok(pool.select(NearestIncapacitated, true, &mut draw).map(ActorId::index))
                 };
             } => [select(a)? => None];
             {
                 for actor in &mut a[1..] {
-                    actor.hp = 0;
-                    actor.available = false;
-                    actor.dying = true;
+                    actor.mark_dead();
                 }
             } => [select(a)? => Some(3)];
             { a[2].position[0] = 10.; } => [select(a)? => Some(2)];
-            { a[2].hidden = true; } => [select(a)? => Some(3)];
+            { a[2].target_excluded = true; } => [select(a)? => Some(3)];
             {
                 a[3].hp = 1;
-                a[3].available = true;
-                a[3].dying = false;
+                a[3].availability = Active;
             } => [select(a)? => None];
         }
     }
@@ -497,17 +455,13 @@ mod tests {
     #[test]
     fn every_opponent_policy_requires_an_eligible_candidate() {
         let mut a = roster([(Party, 0.), (Enemy, 1.)]);
-        for state in [
-            (false, false, false),
-            (true, true, false),
-            (true, false, true),
-        ] {
-            (a[1].available, a[1].hidden, a[1].dying) = state;
+        for state in [(Absent, false), (Active, true), (Dead, false)] {
+            (a[1].availability, a[1].target_excluded) = state;
             expect(&a, TargetPolicy::PARTY, None);
         }
         expect(&a[..1], [Nearest], None);
         expect(&a, [SelfTarget], Some(0));
-        a[0].available = false;
+        a[0].availability = Absent;
         expect(&a, [SelfTarget], None);
     }
 
@@ -521,13 +475,13 @@ mod tests {
             (Party, 40.),
         ]);
         actors[1].hp = 0;
-        actors[1].available = false;
-        actors[3].hidden = true;
-        actors[4].dying = true;
+        actors[1].availability = Absent;
+        actors[3].target_excluded = true;
+        actors[4].availability = Dead;
         for (draw, expected) in [(3, 1), (4, 3), (5, 4)] {
-            sample(&actors, ActorId(0), Random, [draw], Some(expected));
+            sample(first(&actors), Random, [draw], Some(expected));
         }
-        sample(&actors[..1], ActorId(0), Random, [], None);
+        sample(first(&actors[..1]), Random, [], None);
     }
 
     #[test]
@@ -548,12 +502,12 @@ mod tests {
     fn spread_retries_the_roster_then_falls_back_to_nearest() {
         let mut a = roster([(Party, 0.), (Party, 1.), (Enemy, 10.), (Enemy, 20.)]);
         a[1].target = Some(ActorId(2));
-        sample(&a, ActorId(0), Spread, [0, 1], Some(3));
-        sample(&a, ActorId(0), Spread, [0; 16], Some(2));
-        a[1].available = false;
+        sample(first(&a), Spread, [0, 1], Some(3));
+        sample(first(&a), Spread, [0; 16], Some(2));
+        a[1].availability = Absent;
         expect(&a, [Spread], Some(2));
-        a[1].available = true;
-        a[3].hidden = true;
+        a[1].availability = Active;
+        a[3].target_excluded = true;
         expect(&a, [Spread], Some(2));
     }
 
@@ -561,13 +515,13 @@ mod tests {
     fn preferences_consider_live_opponent_and_ally_state() {
         let mut a = roster([(Party, 0.), (Party, 200.), (Enemy, 10.), (Enemy, 220.)]);
         a[0].target = Some(ActorId(3));
-        a[1].hp_percent = 25;
-        a[3].flying = true;
+        a[1].hp = 25;
+        a[3].movement.flying = true;
         expect(&a, [Leader, Flying, Protect], Some(3));
-        a[3].hidden = true;
+        a[3].target_excluded = true;
         expect(&a, [Leader, Flying, Protect], Some(2));
-        a[3].hidden = false;
-        a[1].available = false;
+        a[3].target_excluded = false;
+        a[1].availability = Absent;
         expect(&a, [Protect], Some(3));
     }
 
@@ -584,7 +538,7 @@ mod tests {
                 let mut b = p.finish()?;
                 b.set_decision_target(FIRST, ActorId(3))?;
             } => [b.decision_target(OWNER, Casting)? => Some(ActorId(4))];
-            { b.start(OWNER.request(ActionKey(7), ActorId(3)), &mut Vec::new())?; }
+            { b.start(OWNER.request(ActionKey(7), ActorId(3)))?; }
                 => [!b.runtime[OWNER].has_cast_spell];
             { b.play(Pause)?; } => [!b.runtime[OWNER].has_cast_spell];
             {
@@ -624,13 +578,13 @@ mod tests {
             {
                 b.actors[FIRST].position[0] = 90.;
                 b.actors[3].availability = Dead;
-                b.enter_knockdown(FIRST, &mut Vec::new());
+                b.enter_knockdown(FIRST);
             } => [b.decision_target(OWNER, Nearest)? => Some(SECOND)];
             {
-                sample(&b.target_roster(), OWNER, Spread, [0, 1], Some(1));
-                b.enter_knockdown(SECOND, &mut Vec::new());
+                sample(b.target_pool(OWNER)?, Spread, [0, 1], Some(1));
+                b.enter_knockdown(SECOND);
                 b.actors[FIRST].position[0] = 300.;
-                sample(&b.target_roster(), OWNER, Spread, [1; 16], Some(0));
+                sample(b.target_pool(OWNER)?, Spread, [1; 16], Some(0));
                 b.actors[SECOND].availability = Dead;
             } => [
                 b.decision_target(OWNER, Nearest)? => Some(FIRST),
@@ -642,18 +596,18 @@ mod tests {
                 b.actors[FIRST].control = Manual;
                 b.actors[OWNER].availability = Dead;
                 for foe in [ActorId(3), ActorId(4)] {
-                    b.enter_knockdown(foe, &mut Vec::new());
+                    b.enter_knockdown(foe);
                 }
                 b.actors[4].position[0] = 50.;
                 b.retarget_after_defeat(OWNER)?;
             } => [b.target(FIRST) => Some(ActorId(3)), b.target(SECOND) => Some(ActorId(3))];
-            { b.prepared.actor_setup[3].target_excluded = true; }
+            { b.actors[3].target_excluded = true; }
                 => [b.decision_target(FIRST, Nearest)? => Some(ActorId(4))];
             { b.actors[4].availability = Dead; } => [b.decision_target(FIRST, Nearest)? => None];
         }
         selected_opponent_keeps_committed_actions_and_respects_pause(b = battle(2)) {
             {
-                b.start(OWNER.request(ActionKey(0), SECOND), &mut vec![])?;
+                b.start(OWNER.request(ActionKey(0), SECOND))?;
                 b.retarget_selected_opponent()?;
             } => [b.target(OWNER) => Some(SECOND)];
             { b.play(Pause)?; } => [b.target(OWNER) => Some(SECOND)];

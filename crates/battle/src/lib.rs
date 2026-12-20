@@ -1,3 +1,17 @@
+/// Core types shared by simulation passes. Each pass imports its own rules and events.
+mod prelude {
+    pub(crate) use crate::{
+        ActionId, ActionKey, Activity, Actor, ActorId, Battle, Control, Cue, Ex, Side, Sound,
+        state::ActorTask,
+    };
+    pub(crate) use anyhow::{Context as _, Result};
+    pub(crate) use resonance_content::Required;
+    pub(crate) use std::{
+        collections::{BTreeMap, BTreeSet},
+        sync::Arc,
+    };
+}
+
 /// Maximum active party size.
 pub const PARTY_CAPACITY: usize = 4;
 
@@ -51,24 +65,7 @@ macro_rules! state_record {
     (@return Self $state:ident) => { $state };
 }
 
-// Each trait declares the equipped or compound EX effects that enable it.
-// Equipment-specific values are supplied by the actor's loadout.
-macro_rules! ex_traits {
-    ($(#[$meta:meta])* pub struct $name:ident {
-        $($(#[doc = $note:literal])* pub $field:ident: $ty:ty $(= $first:ident $(| $other:ident)*)?,)*
-    }) => {
-        state_record! {
-            $(#[$meta])*
-            #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-            pub struct $name {
-                pub fn from_skills(has: impl Fn(resonance_content::menu_data::ExEffect) -> bool) -> Self {
-                    use resonance_content::menu_data::ex_effect as ex;
-                }
-                $($(#[doc = $note])* pub $field: $ty $(= has(ex::$first) $(|| has(ex::$other))*)?,)*
-            }
-        }
-    };
-}
+pub use resonance_content::menu_data::{ExEffect as Ex, ExSet};
 
 mod action_scene;
 mod finisher;
@@ -83,7 +80,7 @@ pub use secondary_wind::SecondaryWind;
 mod seals;
 pub use seals::SealDefinition;
 mod common_recovery;
-pub use common_recovery::{CommonRecoveryState, CommonRecoveryTraits};
+pub use common_recovery::CommonRecoveryState;
 mod camera;
 mod capture;
 mod casting;
@@ -95,9 +92,8 @@ mod contact;
 pub mod contact_observation;
 mod contact_recovery;
 pub use contact_recovery::ContactRecovery;
-mod contact_ex;
-pub use contact_ex::ContactEx;
 mod approach;
+mod contact_ex;
 mod control;
 mod ground_control;
 mod mobility;
@@ -109,7 +105,7 @@ mod damage;
 mod death;
 mod drains;
 mod lethal_rescue;
-pub use lethal_rescue::{LethalRescueTraits, RescueEquipment, RescueKind};
+pub use lethal_rescue::{RescueEquipment, RescueKind};
 mod decision;
 mod defense_system;
 mod hosted;
@@ -136,7 +132,7 @@ mod knockdown;
 pub mod learning;
 mod ledger;
 mod technical_smash;
-pub use action_selection::{ComboTraits, InputIntent};
+pub use action_selection::InputIntent;
 pub use technical_smash::TechnicalSmash;
 mod technique_command;
 mod technique_uses;
@@ -150,7 +146,7 @@ mod melee;
 mod model;
 pub use attack::{
     AttackEntry, AttackEvent, AttackOrigin, AttackPose, EntryCondition, HammerProjectile,
-    HammerRing, PreparedAttack, ProjectileScatter, ProjectileShot, StealDefinition,
+    HammerRing, PreparedAttack, ProjectileScatter, ProjectileShot, ShotHeading, StealDefinition,
 };
 mod movement;
 mod outcome;
@@ -174,7 +170,7 @@ pub mod random_inputs;
 mod reaction;
 mod recoil;
 mod state;
-pub use state::ActorSet;
+pub use state::{ActorSet, VoiceActivity};
 mod steering;
 mod stun;
 mod summon_entry;
@@ -195,14 +191,14 @@ pub use unison::{
 mod tp;
 pub use taunt::MAX_UNISON_GAUGE;
 mod control_ex;
-pub use control_ex::{ChargeLevel, ControlExState, ControlExTraits};
+pub use control_ex::{ChargeLevel, ControlExState};
 mod voice;
 mod weapon_flight;
 
 pub use camera::{CameraDefinition, CameraPose, VERTICAL_FOV_DEGREES};
 pub use casting::{
     CastPhase, CastReleasePose, CastReplacement, CastReplacementTrigger, CastingDefinition,
-    CastingState, CastingThreat, CastingTraits,
+    CastingState, CastingThreat,
 };
 use control::project_screen_x;
 pub use control::{
@@ -230,7 +226,7 @@ pub use model::{
     ActorShadowFrame, BodySphere, CommonPose, DefeatAppearance, EffectModelAttachment,
     EffectModelDefinition, EffectModelFrame, EffectModelParent, GroundedHost, ModelDefinition,
     ModelFrame, ModelMaterial, ModelRequest, ModelSample, ModelSampler, Models, MotionBinding,
-    MotionClock, Playback, Pose, PreparedEffectModel, ReactionMotions, ShadowDefinition,
+    MotionClock, Motions, Playback, Pose, PreparedEffectModel, ReactionMotions, ShadowDefinition,
     WeaponAttachment, WeaponDefinition, WeaponFrame, WeaponLayerDefinition, WeaponPlayback,
     WeaponSlot, WeaponTextureAnimation, WeaponTextureFrame,
 };
@@ -243,8 +239,8 @@ pub use particle::{
     ParticleState, ParticleTemplate,
 };
 pub use prepare::{
-    ActionDefinition, ActionDefinitions, ActionExecution, ActionKey, ActorSetup, PeriodicSpell,
-    PreparedBattle, ResourceId, Sound,
+    ActionDefinition, ActionDefinitions, ActionKey, ActorSetup, BattleSettings, ParticipantMut,
+    PeriodicSpell, PreparedBattle, ResourceId, Sound,
 };
 pub use projectile::{
     EffectAppearance, ProjectileBoneDirection, ProjectileContact, ProjectileContactFeedback,
@@ -252,12 +248,12 @@ pub use projectile::{
     ProjectileMotion, ProjectileOrigin, ProjectileResponse, ProjectileShadow,
     ProjectileShadowFrame, ProjectileSteering, ProjectileVelocityReset,
 };
-pub use reaction::{Armor, ContactTraits, Reaction, RecoilDirection};
+pub use reaction::{Armor, Reaction, RecoilDirection};
 pub use recoil::{Recoil, RecoilKind, RecoilProfile, RecoilRule, VerticalRecoil};
 pub use state::*;
 pub use steering::{ArenaContact, RecoveryReturnDefinition, Steering};
 pub use stun::Stun;
-pub use target::{TargetActor, TargetPolicy, select_target};
+pub use target::TargetPolicy;
 pub use voice::{VoicePriority, VoiceTiming};
 pub use weapon_flight::WeaponFlightDefinition;
 

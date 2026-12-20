@@ -77,8 +77,8 @@ fn costume_animation_groups_share_edits_and_keep_independent_parts_explicit() ->
         "base/wings-motion.glb",
         clip(30., []).encode(&Skeleton::single("root"))?,
     );
-    let mut snapshot = f.snapshot(&[])?;
-    let captured = capture_party(&mut snapshot, &party, &Diagnostics::new(true), &|| false)?;
+    let mut snapshot = f.open(&[])?.prepare(Diagnostics::new(true), &|| false);
+    let captured = capture_party(&mut snapshot, &party)?;
     let wing = captured.wings.context("selected wings were not prepared")?;
     assert_eq!(wing.bone_names, ["root"]);
     let slots: Vec<_> = wing
@@ -228,7 +228,7 @@ fn model_edits_supply_combat_rigs_and_named_attachments_without_sidecars() -> Re
     let skeleton = &grouped.rig.skeleton;
     crate::observe!("attachment point at frame 30";
         skeleton.sample_point(&motion, 30., 1, [0.; 3])? => [147., 0., 0.];
-        skeleton.sample(&motion, 30.)?.point(1, [0.; 3])? => [147., 0., 0.];
+        transform_point(crate::animation::pose::Palette::sample(skeleton, &motion, 30.)?[1], [0.; 3]) => [147., 0., 0.];
     );
     for children in [[1, 2], [1, 0]] {
         let mut invalid = geometry.clone();

@@ -11,6 +11,7 @@ mod thread_cpu;
 mod window_probe;
 pub use window_probe::PerformanceProbe;
 
+use crate::prelude::*;
 use anyhow::{Context as ContextExt, Result};
 use bevy::prelude::*;
 use serde::Serialize;
@@ -19,8 +20,7 @@ use stats::{History, Sample};
 use std::{
     fs::{self, File, OpenOptions},
     io::{BufWriter, Write},
-    path::{Path, PathBuf},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Default)]
@@ -185,7 +185,7 @@ fn begin_frame(
     window: Option<Single<&Window, With<bevy::window::PrimaryWindow>>>,
     session: Option<Res<crate::new_game::Session>>,
     battle: Option<Res<crate::battle::Owner>>,
-    pending: Option<Res<crate::loading::Pending>>,
+    pending: Option<Res<crate::new_game::Request>>,
     resident: Option<Res<crate::loading::Resident>>,
     metrics: FrameMetrics,
     field_cameras: Query<(&Camera, &Msaa), ProfileCamera>,
@@ -226,7 +226,7 @@ fn begin_frame(
             .filter(|(camera, _)| camera.is_active)
             .map(|(_, msaa)| msaa.samples())
             .collect();
-        let loading = pending.is_some()
+        let loading = pending.is_some_and(|r| r.starting())
             || session.is_some() && resident.is_some_and(|r| !r.active.load(Acquire));
         let phase = match battle {
             Some(owner) if owner.view_ready() => "battle",

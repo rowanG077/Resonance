@@ -1,15 +1,13 @@
 //! Prepare aerial tracks and their transitions back to the ground.
 use super::{PreparedAttack, Sound, Technique, attack::entry_choice};
 use crate::battle::encounter::resources::Resources;
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_battle::{AttackEvent, AttackPose, EntryCondition, ModelDefinition};
 use resonance_content::battle_action::Command as Op;
 use resonance_content::{
     action::TechniqueTrack as Attack,
-    battle_action::ActionHit,
     battle_martial::{Landing, LandingKind},
 };
-use std::collections::BTreeMap;
 
 /// Only the final recovery pose moves to the settling deadline.
 fn take_recovery_pose(attack: &mut PreparedAttack) -> Result<AttackPose> {
@@ -65,10 +63,9 @@ fn insert_landing(
     events: impl IntoIterator<Item = AttackEvent>,
 ) -> Result<()> {
     for (tick, event) in &attack.events {
-        ensure!(
-            *tick <= at || event.runs_during_landing(),
-            "event at tick {tick} cannot run during the landing starting at tick {at}"
-        );
+        (*tick <= at || event.runs_during_landing()).require_with(|| {
+            format!("event at tick {tick} cannot run during the landing starting at tick {at}")
+        })?;
     }
     attack
         .events
@@ -103,12 +100,7 @@ impl Technique<'_> {
     ) -> Result<PreparedAttack> {
         let LandingKind::Dive { sound, .. } = landing.kind else {
             let mut action = self.prepare_authored_attack(resources, &mut timeline)?;
-            resources.finish_landing(
-                &mut action,
-                Some(self.model),
-                landing,
-                &timeline.callbacks.callback_hits,
-            )?;
+            resources.finish_landing(&mut action, Some(self.model), landing)?;
             return Ok(action);
         };
         // Choose the starting pose from the live airborne state.
@@ -163,7 +155,6 @@ impl Resources<'_> {
         attack: &mut PreparedAttack,
         model: Option<&ModelDefinition>,
         landing: Landing,
-        hits: &BTreeMap<u8, ActionHit>,
     ) -> Result<()> {
         let landing_pose = crate::battle::model::action_pose(model, landing.pose)
             .context("missing martial landing pose")?;
@@ -179,9 +170,9 @@ impl Resources<'_> {
             LandingKind::Dive { .. } => anyhow::bail!("dive requires a starting track"),
         };
         let landing_ring = projectile
-            .map(|shot| self.callback_projectile(shot, hits))
+            .map(|shot| self.callback_projectile(shot))
             .transpose()?;
-        let landing_effect = self.prepared.effect_member(&self.techniques, effect)?;
+        let landing_effect = self.prepared.effect_member(self.techniques, effect)?;
         let landing_at = after_contact(attack, 0)?;
         let mut events = Vec::new();
         if attack.chain_at.is_some() {

@@ -4,9 +4,7 @@ pub(crate) mod environment;
 mod timelines;
 
 use crate::prelude::*;
-use crate::{
-    animation::Animation, field_core::Field, field_directory, field_overlays, model, texture,
-};
+use crate::{animation::Animation, field_core::Field, field_overlays, model, texture};
 use resonance_content::{
     ScenePart,
     field::{DrawStage, LOCAL_MODEL_RESOURCES, UnboundGeometry, document::Scene, settings},
@@ -33,32 +31,25 @@ fn scenery_materials(part: &mut ScenePart, native: &model::Model) -> Result<()> 
 
 /// The two caller-textured models have geometry but no texture slots in Steam.
 /// Retain their native meshes and joint assignments with inherited draw state.
-fn unbound_geometry(
-    source: &Source,
-    library: &Path,
-    package: &Package<'_>,
-    root: &str,
-) -> Result<UnboundGeometry> {
+fn unbound_geometry(job: Import<'_>, package: &Package<'_>, root: &str) -> Result<UnboundGeometry> {
     let member = package.name(16, "missing caller-textured geometry")?;
     let bank;
     let descriptor = if extension(member, "pac") {
-        bank = source.package(member)?;
+        bank = job.source.package(member)?;
         for slot in 1..bank.len() {
-            ensure!(
-                bank.member(slot)?.is_none(),
-                "unexpected data in {member} slot {slot}"
-            );
+            bank.member(slot)?
+                .is_none()
+                .require_with(|| format!("unexpected data in {member} slot {slot}"))?;
         }
         bank.name(0, "missing caller-textured body")?
     } else {
         member
     };
     let owner = format!("{root}/models/caller-textured");
-    let (part, model, _) = source.model(library, &owner).cook(descriptor, "body")?;
-    ensure!(
-        part.textures.is_empty(),
-        "caller-textured model {descriptor} owns textures"
-    );
+    let (part, model, _) = job.model(&owner).cook(descriptor, "body")?;
+    part.textures
+        .is_empty()
+        .require_with(|| format!("caller-textured model {descriptor} owns textures"))?;
     let draws = map_rows(model.draws().enumerate(), |(index, (mesh, _))| Draw {
         mesh: Some(index),
         node: mesh
@@ -72,13 +63,13 @@ fn unbound_geometry(
     });
     let scene = physical_scene::Scene {
         mesh: part.mesh,
-        bone_names: part.bone_names,
+        bone_names: part.geometry.bone_names.clone(),
         textures: TextureSource::Caller,
         draws,
     };
     scene.validate()?;
     let path = format!("{owner}/physical.jsonc");
-    library.save(&path, &scene)?;
+    job.output.save(&path, &scene)?;
     Ok(UnboundGeometry {
         resource: LOCAL_MODEL_RESOURCES.start,
         scenes: vec![path],
@@ -98,10 +89,10 @@ pub(crate) fn cook(
     package: &Package<'_>,
     local: &mut BTreeMap<u32, String>,
 ) -> Result<Scenery> {
-    let (source, library) = (models.source, models.library);
+    let (source, library) = (models.job.source, models.job.output);
     let (id, root) = (field.id, field.key.as_str());
     let mut rigs = BTreeMap::new();
-    let (update, draw) = field_directory::callbacks(&source.executable, id)?;
+    native!(le source.fields()?.row(id)?; u32 { update:16, draw:20 });
     let mut parts = Vec::new();
     for section in LAYERS {
         let Some(descriptor) = package.reference(section)? else {
@@ -112,8 +103,9 @@ pub(crate) fn cook(
             continue;
         }
         let label = format!("part-{}", parts.len());
-        let (mut part, model, skeleton) = source
-            .model(library, root)
+        let (mut part, model, skeleton) = models
+            .job
+            .model(root)
             .cook(descriptor, &label)
             .with_context(|| format!("field {id} scenery section {section} ({descriptor})"))?;
         scenery_materials(&mut part, &model)?;
@@ -152,9 +144,9 @@ pub(crate) fn cook(
         Some(name) => match source.read(name)? {
             Some(bytes) => {
                 let descriptor = texture::Descriptor::read(&bytes)?;
-                let image = descriptor.decode(&source.require(&descriptor.payload)?)?;
+                let image = descriptor.decode(source)?;
                 let path = format!("{root}/textures/panorama.ktx2");
-                library.save_bytes(&path, &image.ktx2()?)?;
+                library.save_bytes(&path, &texture::lossless(&image)?)?;
                 Some(path)
             }
             None => {
@@ -183,7 +175,7 @@ pub(crate) fn cook(
     }
     let mut unbound = Vec::new();
     if matches!(id, 125 | 499) {
-        unbound.push(unbound_geometry(source, library, package, root)?);
+        unbound.push(unbound_geometry(models.job, package, root)?);
     }
     let mut scene = Scene {
         parts,
@@ -191,9 +183,9 @@ pub(crate) fn cook(
         camera_tracks,
         unbound_geometry: unbound,
         effects: settings::PATH.into(),
-        environment: environment::environment(&source.executable, id, update, draw)
+        environment: environment::environment(source.image(), id, update, draw)
             .with_context(|| format!("field {id} atmosphere"))?,
-        texture_animations: controllers::read(&source.executable, id, update)
+        texture_animations: controllers::read(source.image(), id, update)
             .with_context(|| format!("field {id} texture animations"))?,
         overlays: field_overlays::cook(models, field, extras)?,
         water: None,
@@ -203,14 +195,13 @@ pub(crate) fn cook(
         particles: None,
         save_point: None,
     };
-    crate::corrections::scenery::apply(source, library, id, package, &mut scene)?;
+    crate::corrections::scenery::apply(models.job, id, package, &mut scene)?;
     Ok(Scenery { scene, rigs })
 }
 
 pub(crate) fn camera(bytes: &[u8]) -> Result<Vec<u8>> {
-    requirements!("unsupported field camera" =>
-        bytes.starts_with(b"CAMM"), bytes.len().is_multiple_of(4)
-    );
+    (bytes.starts_with(b"CAMM") && bytes.len().is_multiple_of(4))
+        .require("unsupported field camera")?;
     use resonance_content::{CameraKey, camera_motion::CameraMotion};
     // Both scene types use the same pairs of position and target key arrays.
     let scalar = |at| {
@@ -221,10 +212,9 @@ pub(crate) fn camera(bytes: &[u8]) -> Result<Vec<u8>> {
     };
     let count = scalar(8)? as usize;
     let target = scalar(4)? as usize + 12;
-    ensure!(
-        (2..=10_000).contains(&count),
-        "invalid cinematic camera key count"
-    );
+    (2..=10_000)
+        .contains(&count)
+        .require("invalid cinematic camera key count")?;
     let value = |at| scalar(at).map(f32::from_bits);
     let keys = read_rows(0..count, |index| {
         let position = 12 + index * 36;
@@ -270,7 +260,7 @@ pub fn annotate_door(node: &mut Value) -> Result<()> {
             .replace('e', ".")
             .parse::<f32>()
     })?;
-    requirements!("invalid door width" => width.is_finite(), width.abs() <= 2000.);
+    (width.is_finite() && width.abs() <= 2000.).require("invalid door width")?;
     native!(pull = name.contains("_PULL") =>
         pull != name.contains("_PUSH"), "door lacks push/pull direction");
     let distance = if pull && width < 0. {

@@ -13,7 +13,7 @@ fn all_divide_release_reuse_and_fresh_battle_lifetime() {
         for count in 1..=2 {
             let frame = storage.release(&mut battle, request(38, 0));
             assert_eq!(flags(&battle), expected);
-            assert_eq!(battle.ledger.items[0], count);
+            assert_eq!(battle.ledger.achievements[0].items, count);
             assert_eq!(battle.ledger.grade(), -5 * count as i16);
             assert_eq!(storage.inventory.get(&38).copied().unwrap_or(0), 2 - count);
             assert_eq!(battle.item_cooldown(), 120);

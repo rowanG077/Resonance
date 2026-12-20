@@ -33,6 +33,18 @@ runtime_api! {
             self
         }
 
+        fn invoke(&mut self, program: std::sync::Arc<symphonia_script::Program>) -> anyhow::Result<i32> {
+            let handle = self.start_authored(program, "test::main", &[])?;
+            self.step()?;
+            Ok(handle)
+        }
+        fn expect_fault(&mut self, expected: &str) {
+            let error = self.step().unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "expected {expected}: {error:#}");
+        }
+        fn transfer(&self) -> &FieldTransition {
+            self.world.field_transition.as_ref().expect("missing field transfer")
+        }
         fn until(&mut self, limit: u32, ready: impl Fn(&Self) -> bool) {
             for _ in 0..limit {
                 if ready(self.after(1)) {
@@ -46,6 +58,9 @@ runtime_api! {
         }
         fn actor(&self, id: i32) -> &Actor {
             self.world.actors.get(&id).expect("missing scene actor")
+        }
+        fn presented(&self, id: i32) -> &Actor {
+            self.world.field_model_actor(id).expect("missing presented actor")
         }
         fn animation(&self, id: i32) -> &Animation {
             self.actor(id).animation.as_ref().unwrap()
@@ -120,41 +135,21 @@ runtime_api! {
     }
 }
 
-/// Advance a running scene and compare all observations at each boundary, in
-/// order. A bare expression must be true. Times are relative scheduler updates.
-/// `each(n)` samples every update, including the last, instead of skipping ahead.
-/// Use run: to issue input or update a controller between observations.
-macro_rules! checkpoints {
-    ($runtime:ident;) => {};
-    // A standalone command may be followed by a snapshot or another input.
-    ($runtime:ident; $action:ident($($arg:expr),*); $($rows:tt)+) => {{
-        $runtime.$action($($arg),*);
-        checkpoints!($runtime; $($rows)+);
-    }};
-    // Bind observations once, in order, for comparisons across frames.
-    ($runtime:ident; let $pat:pat = $value:expr; $($rows:tt)+) => {{
-        let $pat = $value;
-        checkpoints!($runtime; $($rows)+);
-    }};
-    ($runtime:ident; $phase:ident $(($($arg:expr),*))? :
-        $($actual:expr $(=> $expected:expr)?),+; $($rows:tt)*
-    ) => {{
-        checkpoints!(@row $runtime, $phase $(($($arg),*))?;
-            $($actual $(=> $expected)?),+);
-        checkpoints!($runtime; $($rows)*);
-    }};
-    (@row $runtime:ident, run; $($action:expr),+) => {{ $($action;)+ }};
-    (@row $runtime:ident, each($n:expr); $($checks:tt)+) => {
-        for _ in 0..$n { checkpoints!(@row $runtime, after(1); $($checks)+); }
-    };
-    (@row $runtime:ident, $action:ident($($arg:expr),*); $($checks:tt)+) => {{
-        $runtime.$action($($arg),*);
-        checkpoints!(@row $runtime, now; $($checks)+);
-    }};
-    (@row $runtime:ident, now; $($actual:expr $(=> $expected:expr)?),+) => {{
-        symphonia_script::observe!(format_args!("tick {}", $runtime.tick());
-            $($actual $(=> $expected)?;)+
+/// Sample successive scheduler updates without skipping intermediate frames.
+#[track_caller]
+pub fn trace<T: std::fmt::Debug + PartialEq>(
+    runtime: &mut EventRuntime,
+    expected: impl IntoIterator<Item = T>,
+    mut sample: impl FnMut(&EventRuntime) -> T,
+) {
+    for (frame, value) in expected.into_iter().enumerate() {
+        let actual = sample(runtime.after(1));
+        assert_eq!(
+            actual,
+            value,
+            "update {} at tick {}",
+            frame + 1,
+            runtime.tick()
         );
-    }};
+    }
 }
-pub(crate) use checkpoints;

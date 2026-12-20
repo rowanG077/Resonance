@@ -3,7 +3,7 @@
 use super::*;
 use crate::{display, field_audio::preview as audio, new_game::PreparedSkit};
 use bevy::image::CompressedImageFormats;
-use resonance_content::{input_prompts, library::Library, skit::document::Key};
+use resonance_content::{Required, input_prompts, library::Library, skit::document::Key};
 use resonance_events::EventRuntime;
 use resonance_game::{
     clock::UPDATE_STEP,
@@ -29,13 +29,13 @@ struct Stage {
 }
 
 impl Source {
-    fn load(&self, images: &mut Assets<Image>, materials: &mut Assets<Surface>) -> Result<Stage> {
+    fn load(&self, images: &mut Assets<Image>) -> Result<Stage> {
         let library = Library::open_paths(&self.root, &self.mods)?;
         let (prepared, files) = PreparedSkit::preview(&library, &self.key)?;
         let (parent, playback) = start(&prepared)?;
         let (spec, font) = dialogue_art(&library, &|path| files.read(path))?;
         let formats = CompressedImageFormats::NONE;
-        let dialogue = DialogueOverlay::load(&spec, &font, &files, materials, images, formats)?;
+        let dialogue = DialogueOverlay::load(&spec, &font, &files, images, formats)?;
         let atlas = files.document_arc::<input_prompts::Atlas>(input_prompts::MANIFEST_PATH)?;
         let mut load = |files: &Files, path: &str, size| -> Result<_> {
             Ok(images.add(ui_image(path, size, false, formats, &|path| {
@@ -56,7 +56,7 @@ impl Source {
                 .collect::<Result<Arc<[_]>>>()?;
             portraits.insert(id, sources);
         }
-        let mut art = Artwork::new(materials, &dialogue.font, images);
+        let mut art = Artwork::new(inputs.image.clone());
         art.images = portraits;
         Ok(Stage {
             prepared,
@@ -151,25 +151,21 @@ impl Stage {
         let tick = self.tick();
         let input = self.history.get(&tick).copied().unwrap_or_default();
         self.finished = self.playback.step(&mut self.parent, input)?;
-        ensure!(
-            self.finished || self.tick() > tick,
-            "skit is waiting for a service outside the preview"
-        );
-        Ok(())
+        (self.finished || self.tick() > tick)
+            .require("skit is waiting for a service outside the preview")
     }
 
     fn draw_dialogue(
         &mut self,
         resolution: crate::Resolution,
         commands: &mut Commands,
-        materials: &mut Assets<Surface>,
     ) -> Result<()> {
         let d = &mut self.dialogue;
         if self.playback.dialogue.is_empty() {
             d.hide(commands);
             return Ok(());
         }
-        d.prepare(commands, materials);
+        d.prepare(commands);
         let world = &self.playback.events.world;
         DialogueDraw::new(world, resolution, &self.skin, None).render(
             d,
@@ -180,7 +176,6 @@ impl Stage {
             world.tick,
             &BTreeMap::new(),
             commands,
-            materials,
         )
     }
 
@@ -216,9 +211,7 @@ pub fn preview_skit(root: PathBuf, mods: Vec<PathBuf>, key: String, silent: bool
     let mut app = App::new();
     display::preview_window(&mut app);
     super::install(&mut app);
-    let stage = ui_assets(app.world_mut(), |materials, images| {
-        source.load(images, materials)
-    })?;
+    let stage = source.load(&mut app.world_mut().resource_mut())?;
     audio::install(&mut app, silent)?;
     app.insert_resource(Player {
         source,
@@ -234,8 +227,7 @@ pub fn preview_skit(root: PathBuf, mods: Vec<PathBuf>, key: String, silent: bool
         },
     )
     .add_systems(Update, play);
-    ensure!(app.run() == AppExit::Success, "skit preview stopped");
-    Ok(())
+    (app.run() == AppExit::Success).require("skit preview stopped")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -248,7 +240,6 @@ fn play(
     display: Res<display::Display>,
     server: Res<AssetServer>,
     mut images: ResMut<Assets<Image>>,
-    mut materials: ResMut<Assets<Surface>>,
     mut audio: ResMut<audio::Player>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -299,12 +290,12 @@ fn play(
         }
         if reload {
             player.skip_delta = true;
-            let mut next = player.source.load(&mut images, &mut materials)?;
+            let mut next = player.source.load(&mut images)?;
             if player.paused {
                 next.history = player.stage.history.clone();
                 next.seek(player.stage.tick())?;
             }
-            let portraits = player.stage.art.layers.iter().map(|l| l.entity);
+            let portraits = player.stage.art.canvas.iter().map(|l| l.entity);
             for entity in portraits.chain(player.stage.dialogue.entities()) {
                 commands.entity(entity).despawn();
             }
@@ -350,10 +341,10 @@ fn play(
             display.0,
             &mut commands,
             &mut images,
-            &mut materials,
+            stage.dialogue.font(),
             &server,
         )?;
-        stage.draw_dialogue(display.0, &mut commands, &mut materials)?;
+        stage.draw_dialogue(display.0, &mut commands)?;
         let status = if player.paused { "Paused" } else { "Playing" };
         window.title = format!(
             "{} · {status} · tick {} · Space pause · ←/→ step · R reload · I inspect · Home restart · ↑/↓ select · Enter confirm",

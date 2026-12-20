@@ -1,17 +1,14 @@
 //! One descriptor drives discovery, script types and final typed admission.
 use super::*;
-use crate::library::Library;
+use crate::prelude::*;
 use serde_json::Value;
 use std::any::{Any, TypeId as RustTypeId};
 use symphonia_script::schema::{AssetSchema, Field, Graph, Shape, TypeId};
 
 pub(crate) type Erased = Arc<dyn Any + Send + Sync>;
-pub(crate) type Admitted = Box<dyn Any + Send + Sync>;
-type NativeEntries = fn(&Erased) -> Box<dyn Iterator<Item = (u32, &str)> + '_>;
 
-type Admit = Box<dyn Fn(&Value) -> Result<Admitted> + Send + Sync>;
-type Collect = fn(Vec<(String, Admitted)>) -> Result<Erased>;
-type Lookup = for<'a> fn(&'a Erased, &str) -> Option<&'a dyn Any>;
+type Admit = Box<dyn Fn(&Value) -> Result<Erased> + Send + Sync>;
+type Collect = fn(Vec<(String, Erased)>) -> Result<Erased>;
 type Links = Box<dyn Fn(&Library, &[String]) -> Result<()> + Send + Sync>;
 pub(crate) type Predicate = Box<dyn Fn(&dyn Any) -> Result<()> + Send + Sync>;
 
@@ -22,19 +19,19 @@ pub(crate) enum Selectors<T> {
     Checked(fn(&T) -> Result<()>),
 }
 
-pub(crate) struct NativeAdapter {
+/// Native identities are local to a fully admitted library.
+pub(crate) type NativeIndex = std::collections::BTreeSet<((usize, usize), u32, bool)>;
+pub(crate) struct NativeDomain {
     pub path: String,
-    pub target: fn(&Erased, u32) -> Option<&str>,
-    pub entries: NativeEntries,
-    pub projects_original: bool,
-    pub check: Option<Predicate>,
+    pub family: usize,
+    pub bind: Box<dyn Fn(&Library, &str, &mut NativeIndex) -> Result<()> + Send + Sync>,
 }
 
 pub(crate) enum Pattern {
     Resource {
         family: &'static str,
         collect: Collect,
-        lookup: Lookup,
+        lookup: for<'a> fn(&'a Erased, &str) -> Option<(usize, &'a dyn Any)>,
         root: &'static str,
         entry: &'static str,
     },
@@ -82,7 +79,7 @@ impl Pattern {
             Self::Resource { entry, .. } => format!("{key}/{entry}"),
             _ => key.to_owned(),
         };
-        ensure!(self.key(&path) == Some(key), "invalid metadata owner {key}");
+        (self.key(&path) == Some(key)).require_with(|| format!("invalid metadata owner {key}"))?;
         Ok(path)
     }
 }
@@ -99,7 +96,6 @@ pub(crate) struct Descriptor {
     pub rust_type: RustTypeId,
     pub admit: Admit,
     pub links: Option<Links>,
-    pub native: Vec<NativeAdapter>,
 }
 
 /// Checks are attached to the exact supporting document that supplied their Rust type.
@@ -114,7 +110,7 @@ fn admission<T: de::DeserializeOwned + Send + Sync + 'static>(
     Box::new(move |value| {
         let document = T::deserialize(value)?;
         validate(&document)?;
-        Ok(Box::new(document))
+        Ok(Arc::new(document))
     })
 }
 
@@ -147,8 +143,7 @@ pub struct Registry {
     wildcards: Vec<usize>,
     // Each alias can impose its own semantic check on the canonical family.
     families: BTreeMap<String, (usize, Option<Predicate>)>,
-    // Domain -> (family descriptor, selector within that family).
-    native_domains: BTreeMap<String, (usize, usize)>,
+    pub(crate) native_domains: BTreeMap<String, NativeDomain>,
 }
 
 impl Registry {
@@ -167,10 +162,10 @@ impl Registry {
         let owner = matches
             .next()
             .with_context(|| format!("unregistered metadata entry {path}"))?;
-        ensure!(
-            matches.next().is_none(),
-            "ambiguous metadata ownership {path}"
-        );
+        matches
+            .next()
+            .is_none()
+            .require_with(|| format!("ambiguous metadata ownership {path}"))?;
         Ok(owner)
     }
 
@@ -180,12 +175,6 @@ impl Registry {
 
     pub(crate) fn alias_check(&self, name: &str) -> Option<&Predicate> {
         self.families.get(name)?.1.as_ref()
-    }
-
-    pub(crate) fn native_selector(&self, domain: &str) -> Option<(&Descriptor, &NativeAdapter)> {
-        let &(family, selector) = self.native_domains.get(domain)?;
-        let descriptor = &self.descriptors[family];
-        Some((descriptor, &descriptor.native[selector]))
     }
 
     fn install<T, Collection>(
@@ -203,16 +192,16 @@ impl Registry {
             .export(script_type, schema)
             .map_err(anyhow::Error::msg)?;
         let collection = self.graph.register::<Collection>();
-        requirements! {
-            "invalid Library field {field}" => crate::script_identifier(field);
-            "duplicate metadata family or Library field {field}" =>
-                self.descriptors
-                    .iter()
-                    .all(|previous| previous.field != field),
-                pattern
-                    .family()
-                    .is_none_or(|family| !self.families.contains_key(family));
-        }
+        crate::script_identifier(field)
+            .require_with(|| format!("invalid Library field {field}"))?;
+        (self
+            .descriptors
+            .iter()
+            .all(|previous| previous.field != field)
+            && pattern
+                .family()
+                .is_none_or(|family| !self.families.contains_key(family)))
+        .require_with(|| format!("duplicate metadata family or Library field {field}"))?;
         let id = self.descriptors.len();
         if let Some(family) = pattern.family() {
             self.families.insert(family.into(), (id, None));
@@ -233,7 +222,6 @@ impl Registry {
             rust_type: RustTypeId::of::<T>(),
             admit: admission::<T>(|_| Ok(())),
             links: None,
-            native: Vec::new(),
         });
         Ok(DocumentRegistration {
             descriptor,
@@ -247,13 +235,17 @@ impl Registry {
         script_type: &str,
     ) -> Result<()> {
         crate::library::validate_path(T::ROOT)?;
-        requirements!("invalid resource entry" =>
-            T::ENTRY.ends_with(".jsonc"), !T::ENTRY.contains('/')
-        );
+        (T::ENTRY.ends_with(".jsonc") && !T::ENTRY.contains('/'))
+            .require("invalid resource entry")?;
         let pattern = Pattern::Resource {
             family: T::FAMILY,
             root: T::ROOT,
             entry: T::ENTRY,
+            lookup: |catalogue, name| {
+                let rows = catalogue.downcast_ref::<Catalogue<T>>()?;
+                let index = rows.search(name).ok()?;
+                Some((index, &*rows.entries[index].1))
+            },
             // The VM's collection is a BTreeMap. Keep its key order so
             // runtime handles and script iteration agree without re-sorting.
             collect: |entries| {
@@ -261,17 +253,10 @@ impl Registry {
                     .into_iter()
                     .map(|(key, value)| {
                         let entry = value.downcast::<T>().expect("registered resource type");
-                        Ok((Key::<T>::new(key)?, *entry))
+                        Ok((Key::<T>::new(key)?, entry))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Arc::new(Catalogue::ordered(rows)))
-            },
-            // Link checks and document reads both consult the actual selected
-            // catalogue. Neither needs to construct another key or index.
-            lookup: |catalogue, key| {
-                let rows = catalogue.downcast_ref::<Catalogue<T>>()?;
-                let handle = rows.search(key).ok()?;
-                Some(&rows.entry(handle).ok()?.1)
             },
         };
         let resource = self
@@ -297,10 +282,8 @@ impl Registry {
         authored_type: &str,
         check: Option<Predicate>,
     ) -> Result<()> {
-        ensure!(
-            !self.families.contains_key(authored_type),
-            "duplicate resource alias {authored_type}"
-        );
+        (!self.families.contains_key(authored_type))
+            .require_with(|| format!("duplicate resource alias {authored_type}"))?;
         let &(id, _) = self
             .families
             .get(T::FAMILY)
@@ -335,10 +318,9 @@ impl Registry {
         for root in roots {
             crate::library::validate_path(root)?;
         }
-        requirements!("invalid document pattern" =>
-            !roots.is_empty(),
-            entry.is_none_or(|entry| entry.ends_with(".jsonc") && !entry.contains('/'))
-        );
+        (!roots.is_empty()
+            && entry.is_none_or(|entry| entry.ends_with(".jsonc") && !entry.contains('/')))
+        .require("invalid document pattern")?;
         self.install::<T, BTreeMap<String, T>>(
             field,
             Pattern::Documents {
@@ -359,7 +341,8 @@ impl Registry {
         T: de::DeserializeOwned + AssetSchema + Send + Sync + 'static,
     {
         crate::library::validate_path(path)?;
-        ensure!(path.ends_with(".jsonc"), "metadata entry must use .jsonc");
+        path.ends_with(".jsonc")
+            .require("metadata entry must use .jsonc")?;
         self.install::<T, Option<T>>(field, Pattern::Single(path.into()), script_type)
     }
 
@@ -372,10 +355,8 @@ impl Registry {
         path: &str,
         selectors: Selectors<T>,
     ) -> Result<()> {
-        ensure!(
-            !self.native_domains.contains_key(domain),
-            "duplicate native selector domain {domain}"
-        );
+        (!self.native_domains.contains_key(domain))
+            .require_with(|| format!("duplicate native selector domain {domain}"))?;
         let &(family, _) = self
             .families
             .get(T::FAMILY)
@@ -386,28 +367,31 @@ impl Registry {
             path,
             &format!("assets::{name}Bindings"),
         )?;
-        let adapters = &mut self.descriptors[family].native;
-        self.native_domains
-            .insert(domain.into(), (family, adapters.len()));
-        adapters.push(NativeAdapter {
-            path: path.into(),
-            target: |value, id| {
-                value
-                    .downcast_ref::<NativeBindings<T>>()
-                    .unwrap()
-                    .find(id)
-                    .map(Key::as_str)
+        let bind = move |library: &Library, path: &str, index: &mut NativeIndex| {
+            let Some(table) = library.optional_document::<NativeBindings<T>>(path)? else {
+                return Ok(());
+            };
+            let catalogue = library.catalogue::<T>()?;
+            let original = !matches!(selectors, Selectors::Forward);
+            for (id, key) in table.iter() {
+                let (slot, row) = catalogue.lookup(key)?;
+                if let Selectors::Checked(check) = selectors {
+                    let result = check(row).map_err(|e| library.attribute(&key.entry_path(), e));
+                    property(format!("$[\"{id}\"]"), result)
+                        .map_err(|e| library.attribute(path, e))?;
+                }
+                index.insert(((family, slot), id, original));
+            }
+            Ok(())
+        };
+        self.native_domains.insert(
+            domain.into(),
+            NativeDomain {
+                family,
+                path: path.into(),
+                bind: Box::new(bind),
             },
-            entries: |value| {
-                let bindings = value.downcast_ref::<NativeBindings<T>>().unwrap();
-                Box::new(bindings.iter().map(|(id, key)| (id, key.as_str())))
-            },
-            projects_original: !matches!(selectors, Selectors::Forward),
-            check: match selectors {
-                Selectors::Checked(check) => Some(Self::predicate::<T>(check)),
-                _ => None,
-            },
-        });
+        );
         Ok(())
     }
 
@@ -440,7 +424,7 @@ impl Registry {
             .graph
             .normalize(root, Value::Object(Default::default()))
             .map_err(anyhow::Error::msg)?;
-        ensure!(empty.is_object(), "invalid Library schema");
+        empty.is_object().require("invalid Library schema")?;
         Ok(root)
     }
 }

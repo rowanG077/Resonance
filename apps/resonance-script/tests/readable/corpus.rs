@@ -74,7 +74,7 @@ fn check_message_operands(bytes: &[u8], identities: &[MessageIdentityUse]) {
             let index = native
                 .arguments
                 .iter()
-                .position(|name| name == &id.parameter)
+                .position(|arg| arg.name == id.parameter)
                 .unwrap();
             let values =
                 calls::decoded_arguments(analysis, NativeCall::from_opcode(native.opcode).unwrap())

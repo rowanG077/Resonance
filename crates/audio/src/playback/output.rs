@@ -16,8 +16,16 @@ use std::{
 
 pub const OUTPUT_BLOCK: usize = 256;
 const CAPACITY: usize = 65_536;
+pub(super) const MIN_DEVICE_RATE: u32 = 8_000;
+// At the lowest supported rate, half of this budget covers the largest
+// lookahead. The rest absorbs conversion and backend latency. If the device
+// falls further behind, the producer waits without discarding unheard PCM.
+pub(super) const HISTORY_FRAMES: usize =
+    (CAPACITY * SOURCE_RATE as usize).div_ceil(MIN_DEVICE_RATE as usize);
 fn lookahead(period: usize) -> usize {
-    (period * 3).clamp(OUTPUT_BLOCK * 3, CAPACITY / 2)
+    period
+        .saturating_mul(3)
+        .clamp(OUTPUT_BLOCK * 3, CAPACITY / 2)
 }
 
 const RUNNING: u8 = 0;
@@ -245,6 +253,17 @@ impl Suspended {
         Ok((worker, output))
     }
 
+    fn can_fill(&mut self) -> bool {
+        if self.cursor.0 < self.mixer.frame {
+            return true; // Replaying history needs no new space.
+        }
+        let first = self.mixer.frame - self.history.len() as u64;
+        let audible = self.mixer.transport.clock.audible().0;
+        let expired = audible.clamp(first, self.mixer.frame) - first;
+        self.history.drain(..expired as usize);
+        self.history.len() + SOURCE_BLOCK <= HISTORY_FRAMES
+    }
+
     /// The cursor trails the mixer only after a device switch. Replay directly
     /// from history without advancing sources or duplicating retained PCM.
     fn fill(&mut self, input: &mut [[f32; 2]; SOURCE_BLOCK]) -> Result<usize> {
@@ -260,8 +279,6 @@ impl Suspended {
         }
         self.mixer.render(input)?;
         self.history.extend(input.iter().copied());
-        let expired = self.history.len().saturating_sub(SOURCE_RATE as usize / 2);
-        self.history.drain(..expired);
         self.cursor.0 = self.mixer.frame;
         Ok(SOURCE_BLOCK)
     }
@@ -271,7 +288,7 @@ impl Suspended {
         let mut converted = Vec::with_capacity(2048);
         let mut position = 0u64;
         while output.request.load(Acquire) == RUNNING {
-            if output.ready() {
+            if output.ready() || !self.can_fill() {
                 thread::sleep(Duration::from_micros(500));
                 continue;
             }
@@ -308,7 +325,7 @@ impl Worker {
     pub fn start(mixer: Mixer, converter: Box<dyn Converter>, output: Arc<Output>) -> Result<Self> {
         let state = Suspended {
             cursor: NativeFrame(mixer.frame),
-            history: VecDeque::with_capacity(SOURCE_RATE as usize / 2 + SOURCE_BLOCK),
+            history: VecDeque::with_capacity(HISTORY_FRAMES),
             mixer,
         };
         Self::spawn(state, converter, output)

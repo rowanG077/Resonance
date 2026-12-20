@@ -247,7 +247,7 @@ mod tests {
         let slots = Arc::make_mut(menu.slots.as_mut().unwrap());
         slots.insert(1, Slot::Invalid("Invalid save".into()));
         let saved = |time| Slot::Saved {
-            party: Arc::new(party.clone()),
+            party: party.clone(),
             location: "Test".into(),
             saved_at: Some(time::OffsetDateTime::from_unix_timestamp(time).unwrap()),
             synopsis: "Chapter".into(),

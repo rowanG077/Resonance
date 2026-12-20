@@ -1,13 +1,7 @@
-use super::tests::{bind_models, defense, participants};
+use super::tests::{defense, participants};
 use super::*;
-use crate::{
-    ActorAvailability, RecoveryKind, Sound,
-    conditions::{Condition, Conditions},
-    tests::{
-        assert_cue, cue_values, model_definition, prepare_actors,
-        scenario::Step::{Pause, Tick},
-    },
-};
+use crate::RecoveryKind;
+use crate::tests::prelude::*;
 
 const CORE: ActorId = ActorId(1);
 const REPAIR: ActorId = ActorId(6);
@@ -35,11 +29,7 @@ fn prepared() -> (PreparedBattle, DefenseSystemDefinition) {
 fn battle() -> Result<Battle> {
     let (prepared, definition) = prepared();
     let mut battle = prepared.with_defense_system(definition)?.finish()?;
-    bind_models(
-        &mut battle,
-        model_definition(7, [(0, 30.), (32, 60.)]),
-        None,
-    )?;
+    battle.show_models([(CORE, model_definition(7, [(0, 30.), (32, 60.)]))])?;
     Ok(battle)
 }
 
@@ -53,14 +43,14 @@ impl Battle {
     fn destroy(&mut self, actors: &[ActorId]) {
         for &id in actors {
             self.actors[id].hp = 0;
-            self.enter_death(id, &mut vec![]);
+            self.enter_death(id);
         }
     }
 
     fn repair_visit(&mut self) -> Vec<Cue> {
-        let mut cues = vec![];
-        self.advance_defense_system_on_clock(&mut cues, true);
-        cues
+        self.cues.clear();
+        self.advance_defense_system_on_clock(true);
+        std::mem::take(&mut self.cues)
     }
 
     /// The listed revivals occur on the final visit, with no earlier healing.
@@ -155,7 +145,7 @@ resonance_content::scenarios! {
                 b.repair_visit();
                 assert_eq!(b.actors[CORE].equipment.stats.defense, reduced);
             }
-            b.enter_revival(REPAIR, &mut vec![]);
+            b.enter_revival(REPAIR);
             b.actors[REPAIR].hp = 100;
             b.repair_visit();
         } => [b.actors[CORE].equipment.stats.defense => base];
@@ -164,7 +154,7 @@ resonance_content::scenarios! {
         {
             b.destroy(&[ORBITS[0]]);
             for _ in 0..5 {
-                b.advance_defense_system_on_clock(&mut vec![], false);
+                b.advance_defense_system_on_clock( false);
                 assert!(recovered(&b.play(Pause)?.cues).is_empty());
             }
         } => [b.defense_system.orbit_ages => [0, 0]];
@@ -184,7 +174,7 @@ resonance_content::scenarios! {
             let orbit = ORBITS[0];
             b.destroy(&[orbit]);
             b.repair_visit();
-            b.enter_revival(orbit, &mut vec![]);
+            b.enter_revival(orbit);
             b.actors[orbit].hp = 100;
             for _ in 0..4 {
                 b.repair_visit();
@@ -192,7 +182,7 @@ resonance_content::scenarios! {
         } => [b.defense_system.orbit_ages => [1, 0]];
         {
             b.destroy(&[orbit]);
-            b.actors[orbit].equipment.recovery.boost = true;
+            b.actors[orbit].equip_ex([Ex::Boost]);
             b.actors[orbit].conditions = Conditions::from_intrinsic(Condition::Weak.into());
             b.repair_visit();
             let cues = b.repair_visit();

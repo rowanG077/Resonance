@@ -5,29 +5,29 @@ impl Assets {
         &self,
         art: &mut Artwork<'_>,
         rows: &[ActorRow<'_>],
-        colette_has_wings: bool,
     ) -> Result<Vec<super::super::ModelAccessory>> {
         let mut accessories = Vec::new();
-        let mut wings = colette_has_wings;
+        let mut wings = true;
         for row in rows {
             let input = match &row.owner {
                 Owner::Party(fighter) => {
-                    let input = fighter.input;
-                    if wings && input.role == Some(Character::Colette) {
+                    if wings && fighter.rig.winged() {
                         wings = false;
-                        if row.model.is_some() {
+                        if row.setup.model.is_some() {
                             let bank = self
                                 .common_effects
                                 .as_deref()
                                 .context("wing sparkle effects are missing")?;
-                            accessories.push(art.wings(&input.source, row.id, bank)?);
+                            accessories.push(art.wings(fighter.rig.source, row.id, bank)?);
                         }
                     }
                     continue;
                 }
                 Owner::Enemy { input, .. } => input,
             };
-            let Some(body) = &row.model else { continue };
+            let Some(body) = &row.setup.model else {
+                continue;
+            };
             let enemy = input.slot;
             let Some(source) = &input.model else { continue };
             for binding in &source.attached_models {
@@ -96,8 +96,9 @@ impl Assets {
                     presentation.opening = stage.fallback.clone().map(Opening::Voice);
                 }
             }
-            let speaker_model = speaker.and_then(|id| rows[id.index()].model.as_ref());
+            let speaker_model = speaker.and_then(|id| rows[id.index()].setup.model.as_ref());
             let model = row
+                .setup
                 .model
                 .as_ref()
                 .context("enemy presentation model absent")?;
@@ -128,7 +129,7 @@ impl Assets {
                         .entrances
                         .get(&effect.bank)
                         .context("entrance effect bank was not captured")?;
-                    resources.prepared.effect_member(resource, effect.program)
+                    resources.prepared.effect_member(*resource, effect.program)
                 },
                 |pose| model.action_pose(pose).context("entrance pose is absent"),
                 |pose| {
@@ -191,40 +192,27 @@ impl Assets {
         Ok(())
     }
 
-    pub(super) fn render_effects(
+    pub(super) fn stun_particle(
         &self,
-        action_resources: &battle::ActionResources,
-        common_id: ResourceId,
-        techniques_id: ResourceId,
-        tints: Option<&resonance_content::battle_effect::Tints>,
-    ) -> Result<(
-        Vec<super::super::RenderEffect>,
-        Option<(ResourceId, Arc<resonance_battle::ParticleDefinition>)>,
-    )> {
+        common: ResourceId,
+        effects: &mut [super::super::RenderEffect],
+    ) -> Result<Option<(ResourceId, Arc<resonance_battle::ParticleDefinition>)>> {
         use resonance_content::battle_effect::document::STUN_BIRD;
-        let diagnostics = self.files.diagnostics();
-        let mut stun_particle = None;
-        if let Some(bank) = &self.common_effects
-            && let Some((member, data)) =
-                diagnostics.attempt("stun bird artwork", bank.named_particle(STUN_BIRD))?
-        {
-            let particle = resonance_battle::ParticleDefinition {
-                member: u16::from(member),
-                model: None,
-                data: data.clone(),
-            };
-            stun_particle = Some((common_id, Arc::new(particle)));
+        let Some(bank) = &self.common_effects else {
+            return Ok(None);
+        };
+        let Some(definition) = self.files.diagnostics().attempt(
+            "stun bird artwork",
+            resonance_battle::ParticleDefinition::named_sprite(bank, STUN_BIRD),
+        )?
+        else {
+            return Ok(None);
+        };
+        let member = definition.member;
+        if let Some(render) = effects.iter_mut().find(|r| r.resource == common) {
+            render.members.entry(member).or_default();
         }
-        let mut effects =
-            render::selected_effects(action_resources, tints, diagnostics, |id, _| {
-                id == common_id || id == techniques_id
-            })?;
-        if let Some((_, particle)) = &stun_particle
-            && let Some(render) = effects.iter_mut().find(|r| r.resource == common_id)
-        {
-            render.members.entry(particle.member).or_default();
-        }
-        Ok((effects, stun_particle))
+        Ok(Some((common, Arc::new(definition))))
     }
 
     pub(super) fn head_anchors(
@@ -235,7 +223,7 @@ impl Assets {
         for row in rows {
             let anchor = &row.profile.head_anchor;
             let mut bone = 0;
-            if let Some(model) = &row.model {
+            if let Some(model) = &row.setup.model {
                 let joint = model
                     .skeleton
                     .bone(&anchor.bone)

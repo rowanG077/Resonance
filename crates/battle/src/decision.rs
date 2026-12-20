@@ -1,11 +1,10 @@
 //! Native actor policy and idle scheduling.
+use crate::prelude::*;
 use crate::{
-    Activity, ActorId, Battle, BattlePhase,
+    BattlePhase,
     Control::{Auto, Enemy},
-    Cue, Locomotion, PreparedBattle, Side, TargetActor, TargetPolicy,
+    Locomotion, PreparedBattle, TargetPolicy,
 };
-use anyhow::{Context, Result};
-use resonance_content::requirements;
 
 #[cfg(test)]
 mod entry_target_tests;
@@ -42,48 +41,47 @@ impl PreparedBattle {
         &self.actors
     }
 
-    /// One policy per actor in formation order. Resolve the leader first so
-    /// followers observe its actual target, even when it is not actor zero.
-    pub fn with_entry_choices(mut self, policies: &[TargetPolicy]) -> Result<Self> {
-        requirements! {
-            "entry choice/actor count differs" => policies.len() == self.actors.len();
-            "only enemies can initially target themselves" =>
-                policies.iter().zip(&self.actors).all(|(&strategy, actor)|
-                    strategy != TargetPolicy::SelfTarget || actor.side == Side::Enemy);
-        }
+    /// Resolve the leader first so followers observe its actual target,
+    /// even when the leader is not actor zero.
+    pub fn with_entry_choices(mut self) -> Result<Self> {
+        let setups = &self.resources.actor_setup;
+        setups
+            .iter()
+            .zip(&self.actors)
+            .all(|(setup, actor)| {
+                setup.entry_target != Some(TargetPolicy::SelfTarget) || actor.side == Side::Enemy
+            })
+            .require("only enemies can initially target themselves")?;
         let leader = self
             .actors
             .iter()
             .position(|actor| actor.side == Side::Party)
             .context("entry needs a party leader")?;
-        let mut targets: Vec<_> = self
-            .actors
-            .iter()
-            .zip(&self.resources.actor_setup)
-            .map(|(actor, setup)| {
-                TargetActor::new(actor, Activity::Idle, setup.target_excluded, false, None)
-            })
-            .collect();
+        // Unvisited allies must not claim their provisional opponent during Spread.
+        for actor in &mut self.actors {
+            actor.target = None;
+        }
         let mut random = crate::Random::new(self.random_seed);
-        let others = (0..policies.len()).filter(|&i| i != leader);
+        let others = (0..self.actors.len()).filter(|&i| i != leader);
         for i in std::iter::once(leader).chain(others) {
             let id = ActorId(i as u8);
             let policy = if i == leader {
                 TargetPolicy::Nearest
             } else {
-                policies[i]
+                setups[i].entry_target.unwrap_or(TargetPolicy::Nearest)
             };
-            let target = crate::select_target(&targets, id, policy, &mut || random.next_u16())?
-                .context("entry actor has no eligible target")?;
-            targets[i].target = Some(target);
-            self.targets[i] = target;
+            let pool = crate::target::TargetPool::new(&self.actors, id)?;
+            self.actors[id].target = Some(
+                pool.select(policy, false, &mut || random.next_u16())
+                    .context("entry actor has no eligible target")?,
+            );
         }
         self.random_seed = random.state();
         for index in 0..self.actors.len() {
-            let target = self.actors[self.targets[index]].position;
+            let target = self.actors[self.actors[index].opponent()].position;
             let owner = &mut self.actors[index];
             face_entry_target(owner, target);
-            if let Some(station) = self.resources.actor_setup[index].initial_station() {
+            if let Some(station) = setups[index].initial_station() {
                 owner.heading = station.heading;
             }
         }
@@ -122,10 +120,11 @@ impl Battle {
     /// Give a prepared enemy neutral input while retaining its authored behavior.
     #[cfg(feature = "test-support")]
     pub fn set_fixture_neutral_control(&mut self, actor: ActorId) -> Result<()> {
-        requirements!("neutral fixture control requires a prepared enemy" =>
-            matches!(self.phase(), crate::BattlePhase::Entry | crate::BattlePhase::Combat),
-            self.actor(actor)?.side == crate::Side::Enemy
-        );
+        (matches!(
+            self.phase(),
+            crate::BattlePhase::Entry | crate::BattlePhase::Combat
+        ) && self.actor(actor)?.side == crate::Side::Enemy)
+            .require("neutral fixture control requires a prepared enemy")?;
         self.actors[actor].control = crate::Control::Manual;
         Ok(())
     }
@@ -134,9 +133,9 @@ impl Battle {
         for index in 0..self.actors.len() {
             if self.prepared.actor_setup[index].enemy_decision.is_some() {
                 let id = ActorId(index as u8);
-                let previous = self.runtime[index].target;
+                let previous = self.actors[index].opponent();
                 self.choose_enemy_action(id)?;
-                let target = self.runtime[index].target;
+                let target = self.actors[index].opponent();
                 if self.entry_remaining != 0
                     && target != previous
                     && self.prepared.actor_setup[index].initial_station().is_none()
@@ -162,7 +161,7 @@ impl Battle {
         Ok(())
     }
 
-    pub(crate) fn advance_ai(&mut self, actor: ActorId, cues: &mut Vec<Cue>) -> Result<()> {
+    pub(crate) fn advance_ai(&mut self, actor: ActorId) -> Result<()> {
         let owner = &self.actors[actor];
         if self.phase() != BattlePhase::Combat || owner.hit_stop > 0 {
             return Ok(());
@@ -179,14 +178,14 @@ impl Battle {
         #[cfg(feature = "test-support")]
         if self.automatic_decisions_suppressed {
             if companion && self.pending_technique(actor).is_some() {
-                self.request_queued_technique(actor, cues)?;
+                self.request_queued_technique(actor)?;
             } else {
                 self.maintain_ai_idle(actor);
             }
             return Ok(());
         }
         if companion && !self.actors[actor].needs_landing() {
-            self.advance_attack_charge(actor, cues);
+            self.advance_attack_charge(actor);
         }
         if self.runtime[actor].idle_timer > 0 {
             self.runtime[actor].idle_timer -= 1;
@@ -194,9 +193,9 @@ impl Battle {
             return Ok(());
         }
         if companion {
-            self.advance_companion_ai(actor, cues)
+            self.advance_companion_ai(actor)
         } else {
-            self.advance_enemy_ai(actor, cues)
+            self.advance_enemy_ai(actor)
         }
     }
 
@@ -238,7 +237,7 @@ impl Battle {
         self.actors[actor].movement.direction = self.actors[actor].facing_direction;
         // Finishing recovery leaves one non-ready visit before ordinary input resumes.
         if !self.begin_recovery_return(actor)? {
-            self.defer_idle(actor.index());
+            self.defer_idle(actor);
         }
         Ok(())
     }
@@ -257,14 +256,16 @@ impl Battle {
         policy: TargetPolicy,
         allies: bool,
     ) -> Result<Option<ActorId>> {
-        let actors = self.target_roster();
-        let pool = crate::target::TargetPool::new(&actors, owner)?;
-        Ok(pool.select(policy, allies, &mut || self.random.next_u16()))
+        self.sample_decision(|battle, rng| {
+            Ok(battle
+                .target_pool(owner)?
+                .select(policy, allies, &mut || rng.next_u16()))
+        })
     }
 
     pub(crate) fn set_decision_target(&mut self, owner: ActorId, target: ActorId) -> Result<()> {
-        requirements!("invalid decision target" => target.index() < self.actors.len());
-        self.runtime[owner].set_target(target);
+        (target.index() < self.actors.len()).require("invalid decision target")?;
+        self.actors[owner].set_target(target);
         Ok(())
     }
 }
@@ -278,15 +279,15 @@ mod tests {
         let mut battle = crate::companion::tests::prepared()?.finish().unwrap();
         let owner = ActorId(2);
         battle.runtime[2].idle_timer = 2;
-        battle.advance_ai(owner, &mut Vec::new())?;
+        battle.advance_ai(owner)?;
         assert_eq!(battle.runtime[2].idle_timer, 1);
         assert_eq!(battle.activity(ActorId(2)), crate::Activity::Idle);
         battle.actors[2].hit_stop = 1;
-        battle.advance_ai(owner, &mut Vec::new())?;
+        battle.advance_ai(owner)?;
         assert_eq!(battle.runtime[2].idle_timer, 1);
         battle.actors[2].hit_stop = 0;
         battle.actors[2].control = crate::Control::Manual;
-        battle.advance_ai(owner, &mut Vec::new())?;
+        battle.advance_ai(owner)?;
         assert_eq!(battle.runtime[2].idle_timer, 1);
         Ok(())
     }

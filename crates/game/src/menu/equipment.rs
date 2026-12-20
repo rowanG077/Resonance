@@ -1,11 +1,11 @@
 use super::{Roster, stats::equipped_stats};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_battle::Actor;
 use resonance_content::items::Key as ItemKey;
-use resonance_content::menu_data::{self, MenuData};
-use resonance_content::session::{NARIKIRI_SLOT, SessionData};
+use resonance_content::menu_data;
+use resonance_content::session::NARIKIRI_SLOT;
 use resonance_events::ScriptResult;
-use resonance_events::party::{Member, Party, Stats};
+use resonance_events::party::Stats;
 use symphonia_constants::EquipmentSlot;
 
 pub fn has_battle_forms(session: &SessionData) -> bool {
@@ -39,11 +39,8 @@ pub fn slot_count(session: &SessionData, battle: bool) -> usize {
 
 pub(super) fn check_slot(session: &SessionData, battle: bool, slot: usize) -> Result<()> {
     // Ordinary slots never need to scan the item catalogue for battle forms.
-    ensure!(
-        slot < NARIKIRI_SLOT || slot < slot_count(session, battle),
-        "unavailable equipment slot"
-    );
-    Ok(())
+    (slot < NARIKIRI_SLOT || slot < slot_count(session, battle))
+        .require("unavailable equipment slot")
 }
 
 pub(super) fn selected_member(party: &Party, character: usize) -> Result<usize> {
@@ -150,7 +147,7 @@ pub fn equipment_items_for(
     let candidates = party.items.keys().chain(dolls);
     let mut items: Vec<_> = candidates
         .filter_map(|key| {
-            let rule = data.items.get(key)?;
+            let rule = data.items.get(key).ok()?;
             rule.fits_slot(&wearer.character, slot)
                 .then(|| data.item_ui_handle(key).ok())?
         })

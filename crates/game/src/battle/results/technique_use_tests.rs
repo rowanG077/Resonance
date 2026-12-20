@@ -19,12 +19,12 @@ fn fixture(formation: &[u8], initial: u16, previous: Option<&Party>) -> Result<S
     // Keep durable battle stats while limiting level-based learning.
     party.members[0].level = 1;
     party.members[2].level = 2;
-    party.members[0].techniques = [arte(data, 1)?].into();
-    party.members[2].techniques = [arte(data, 66)?].into();
+    party.members[0].training.techniques = [arte(data, 1)?].into();
+    party.members[2].training.techniques = [arte(data, 66)?].into();
 
     // A subsequent preparation must use the committed totals, including forgotten history.
     for (member, id, total) in [(0, 1, 17), (2, 66, initial), (2, 67, 432)] {
-        let uses = &mut party.members[member].technique_uses;
+        let uses = &mut party.members[member].training.technique_uses;
         let key = arte(data, id)?;
         if previous.is_none() {
             uses.insert(key, total);
@@ -57,18 +57,19 @@ fn selected_tech_target(fixture: &Scenario) -> Option<ActorId> {
 
 fn release_fire_ball(f: &mut Scenario, initial: u16) -> Result<()> {
     f.enter()?;
-    let actor = f.candidate.actor_for(3)?;
-    let session = f.candidate.session.clone();
+    let actor = f.live().actor_for(3)?;
+    let session = f.live().session.clone();
     let fire_ball = technique(&session, 66)?;
     let mut input = f.cast_request(actor, fire_ball)?;
     let expected = (initial + 1).min(999);
     let mut chanted = false;
     for _ in 0..600 {
-        f.candidate
+        f.lifecycle
+            .live_mut()
             .world_update(&mut f.battle, std::mem::take(&mut input))?;
         // Live usage is immediately observable without publishing a Party snapshot.
         let total = f.battle.technique_uses(actor, fire_ball).unwrap();
-        let uses = &f.candidate.party.members[2].technique_uses;
+        let uses = &f.live().party.members[2].training.technique_uses;
         assert_eq!(uses[&arte(&session, 66)?], initial);
         assert!(!uses.contains_key(&arte(&session, 204)?));
         assert_eq!(uses[&arte(&session, 67)?], 432);
@@ -98,7 +99,7 @@ fn open_tech_selector() -> Result<(Scenario, ActorId)> {
         None,
     ]);
     let mut fixture = installed.enter()?;
-    let actor = fixture.candidate.actor_for(1)?;
+    let actor = fixture.live().actor_for(1)?;
     visit(&mut fixture, Input::open())?;
     assert_eq!(fixture.view(), View::Strip);
     select_tech(&mut fixture, actor)?;
@@ -169,7 +170,7 @@ fn tech_command_selector_owns_target_lifetime_and_live_confirmation() -> Result<
     trace! {
         visit(&mut f, Input::step(1)) => |(frame, _)| {
             selected_tech_target(&f) => expected,
-            frame.targets[actor.index()] => expected,
+            frame.actors[actor.index()].target => expected,
             f.battle.target(actor) => Some(ordinary_target),
         }
         visit(&mut f, Input::cancel()) => |(frame, events)| {
@@ -216,7 +217,7 @@ fn tech_command_selector_owns_target_lifetime_and_live_confirmation() -> Result<
         .context("missing queued target")?;
     assert_ne!(queued_target, pre_confirm_target);
     assert_eq!(f.battle.target(actor), Some(ordinary_target));
-    let id = technique(&f.candidate.session, 1)?;
+    let id = technique(&f.live().session, 1)?;
     let action = f.battle.prepared_technique(actor, id).unwrap().action;
     observe!("rejected live queue";
         !f.battle.queue_technique(actor, action)?;
@@ -235,18 +236,19 @@ fn learned_technique_appears_on_menu_entry_and_preserves_later_user_edits() -> R
     let action = f.battle.record_technique_acquisition(actor, learned_core)?;
     f.battle.forget_technique(actor, action)?;
     f.open(Page::Tech, 0)?;
-    let before = &f.candidate.party.members[7];
+    let before = &f.live().party.members[7];
     let empty = [None, None, None, None];
-    observe!(!before.techniques.contains(&learned), before.active_shortcuts() => empty);
+    observe!(!before.training.techniques.contains(&learned), before.active_shortcuts() => empty);
     f.battle.record_technique_acquisition(actor, learned_core)?;
-    f.candidate
+    f.lifecycle
+        .live_mut()
         .world_update(&mut f.battle, BattleInput::default())?;
     assert_eq!(
         f.battle.technique_is_current(actor, learned_core),
         Some(true)
     );
-    let after = &f.candidate.party.members[7];
-    assert!(after.techniques.contains(&learned));
+    let after = &f.live().party.members[7];
+    assert!(after.training.techniques.contains(&learned));
     assert_eq!(after.active_shortcuts()[0], Some(learned.clone()));
 
     f.open(Page::Tech, 0)?;
@@ -262,7 +264,7 @@ fn learned_technique_appears_on_menu_entry_and_preserves_later_user_edits() -> R
         .position(|&id| id == learned_ui)
         .unwrap();
     observe!("newly learned Tech";
-        view.party.members[7].techniques.contains(&learned);
+        view.party.members[7].training.techniques.contains(&learned);
         view.party.members[7].shortcut(0).map(|s| s.technique) => Some(learned.clone());
         view.available(7, learned_ui);
     );
@@ -278,20 +280,20 @@ fn learned_technique_appears_on_menu_entry_and_preserves_later_user_edits() -> R
     }
     f.edit(Menu)?;
     f.open(Page::Tech, 0)?;
-    let edited = &f.candidate.party.members[7];
+    let edited = &f.live().party.members[7];
     observe!(edited.active_shortcuts()[0] => None, edited.disabled_techniques.contains(&learned));
-    let saved = f.candidate.escape_save(&mut f.battle)?;
-    assert!(saved.members[7].techniques.contains(&learned));
+    let saved = f.escape_save()?;
+    assert!(saved.members[7].training.techniques.contains(&learned));
     assert!(saved.members[7].disabled_techniques.contains(&learned));
     assert_eq!(saved.members[7].active_shortcuts()[0], None);
-    assert_eq!(saved.members[7].technique_uses[&learned], 0);
+    assert_eq!(saved.members[7].training.technique_uses[&learned], 0);
     let next = Scenario::reload(&[8, 1], 2, saved)?;
-    let learned_core = technique(&next.candidate.session, 201)?;
-    let actor = next.candidate.setup.actors[0].0;
+    let learned_core = technique(&next.live().session, 201)?;
+    let actor = next.live().setup.actors[0].0;
     let prepared = next.battle.prepared_technique(actor, learned_core).unwrap();
     observe!("reloaded action set";
         next.battle.technique_is_current(actor, learned_core) => Some(true);
-        next.candidate.party.members[7].active_shortcuts() => empty;
+        next.live().party.members[7].active_shortcuts() => empty;
         !next.battle.technique_enabled(actor, prepared.action);
         next.battle.technique_uses(actor, learned_core) => Some(0);
     );
@@ -305,9 +307,9 @@ resonance_content::scenarios! { "requires cooked technique/profile assets; CPU o
         for (battle_index, formation) in [[1, 3], [3, 1]].into_iter().enumerate() {
             let initial = 49 + battle_index as u16;
             let mut f = fixture(&formation, initial, saved.as_ref())?;
-            let session = f.candidate.session.clone();
+            let session = f.live().session.clone();
             let fire_ball = arte(&session, 66)?;
-            let actor = f.candidate.actor_for(3)?;
+            let actor = f.live().actor_for(3)?;
             assert_eq!(actor.index(), 1 - battle_index);
             release_fire_ball(&mut f, initial)?;
             let total = initial + 1;
@@ -315,23 +317,22 @@ resonance_content::scenarios! { "requires cooked technique/profile assets; CPU o
             for _ in 0..3 {
                 f.open(Page::Strategy, 0)?;
                 assert_eq!(
-                    f.candidate.party.members[2].technique_uses[&fire_ball],
+                    f.live().party.members[2].training.technique_uses[&fire_ball],
                     total
                 );
             }
             assert_eq!(f.battle.ledger(), &ledger);
-            assert_eq!(f.field.members[2].technique_uses[&fire_ball], initial);
-            let forgotten = arte(&f.candidate.session, 67)?;
-            let outcome = f.candidate.finish_as_escaped(&mut f.battle)?;
-            let completed = f.candidate.finish(&f.battle, &outcome)?;
-            assert_eq!(completed.party.members[2].technique_uses[&fire_ball], total);
-            assert_eq!(completed.party.members[2].technique_uses[&forgotten], 432);
+            assert_eq!(f.field.members[2].training.technique_uses[&fire_ball], initial);
+            let forgotten = arte(&f.live().session, 67)?;
+            let completed = f.settle_escape()?;
+            assert_eq!(completed.party.members[2].training.technique_uses[&fire_ball], total);
+            assert_eq!(completed.party.members[2].training.technique_uses[&forgotten], 432);
             let party = if battle_index == 0 {
                 super::test_support::commit_once(f.field, &session, completed)?
             } else {
                 completed.party
             };
-            assert_eq!(party.members[2].technique_uses[&fire_ball], total);
+            assert_eq!(party.members[2].training.technique_uses[&fire_ball], total);
             saved = Some(party);
         }
     }
@@ -340,17 +341,15 @@ resonance_content::scenarios! { "requires cooked technique/profile assets; CPU o
         let mut f = fixture(&[3, 1], 49, None)?;
         // Deliberately stale projection rows expose accidental partial writes; no
         // source event is fabricated and the immutable core totals remain 49/17.
-        f.candidate.party.members[2]
-            .technique_uses
-            .insert(arte(&f.candidate.session, 66)?, 1);
-        f.candidate.party.members[0]
-            .technique_uses
-            .insert(arte(&f.candidate.session, 1)?, 2);
+        let candidate = f.lifecycle.live_mut();
+        for (index, id, uses) in [(2,66,1), (0,1,2)] {
+            candidate.party.members[index].training.technique_uses.insert(arte(&candidate.session,id)?, uses);
+        }
         let late_id = f.actor_id(1);
         let late = f.actor(late_id).clone();
         f.battle
             .set_actor_vitals(late_id, 65_536, 65_536, late.tp, late.equipment.max_tp)?;
-        assert!(preserves!(f.candidate.sync_party(&f.battle); f.party_value()?).is_err());
+        assert!(preserves!(f.lifecycle.live_mut().sync_party(&f.battle); f.party_value()?).is_err());
         f.battle.set_actor_vitals(
             late_id,
             late.hp,
@@ -358,11 +357,11 @@ resonance_content::scenarios! { "requires cooked technique/profile assets; CPU o
             late.tp,
             late.equipment.max_tp,
         )?;
-        f.candidate.sync_party(&f.battle)?;
+        f.lifecycle.live_mut().sync_party(&f.battle)?;
         for (member, id, total) in [(2, 66, 49), (0, 1, 17), (2, 67, 432)] {
-            let key = arte(&f.candidate.session, id)?;
+            let key = arte(&f.live().session, id)?;
             assert_eq!(
-                f.candidate.party.members[member].technique_uses[&key],
+                f.live().party.members[member].training.technique_uses[&key],
                 total
             );
         }

@@ -1,8 +1,6 @@
 use super::*;
-use crate::{
-    ActorAvailability, Battle, DamageKind, Power,
-    tests::{actor, actor_with_collider, prepared},
-};
+use crate::tests::prelude::*;
+use crate::{DamageKind, Power, tests::prepared};
 use DamageKind::{Magic, Slash, Thrust};
 use Power::{Fixed, Normal};
 
@@ -11,14 +9,12 @@ fn battle() -> Battle {
     owner.equipment.stats.slash = 353;
     owner.equipment.stats.thrust = 353;
     owner.equipment.stats.accuracy = 32;
-    owner.equipment.damage.alone = true;
+    owner.equip_ex([Ex::Alone]);
     let mut target = actor_with_collider(Side::Enemy, 1.);
     target.equipment.stats.defense = 23;
     target.equipment.stats.evasion = 11;
-    target.hp = 20_000;
-    target.equipment.max_hp = 20_000;
-    let mut ally = actor(Side::Party);
-    ally.position = [10_000.; 3];
+    target.set_test_hp(20_000, 20_000);
+    let ally = actor(Side::Party).at([10_000.; 3]);
     prepared([owner, target, ally], 1).finish().unwrap()
 }
 
@@ -53,7 +49,7 @@ resonance_content::scenarios! {
 
     defender_alone_reduces_ordinary_physical_damage_but_fixed_power_bypasses_it {
         let baseline = damage(&mut battle, Slash, Normal);
-        battle.actors[1].equipment.damage.alone = true;
+        battle.actors[1].equip_ex([Ex::Alone]);
         let defended = damage(&mut battle, Slash, Normal);
         assert!(defended < baseline);
         battle.actors[2].availability = ActorAvailability::Dead;
@@ -65,7 +61,7 @@ resonance_content::scenarios! {
         battle.actors[0].equipment.stats.intelligence = 200;
         let baseline = damage(&mut battle, Magic, Normal);
         battle.actors[2].availability = ActorAvailability::Dead;
-        battle.actors[1].equipment.damage.alone = true;
+        battle.actors[1].equip_ex([Ex::Alone]);
         assert_eq!(damage(&mut battle, Magic, Normal), baseline);
     }
 }

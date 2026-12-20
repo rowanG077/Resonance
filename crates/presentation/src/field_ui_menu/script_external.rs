@@ -4,18 +4,12 @@ use super::*;
 use resonance_events::menu::Target;
 use resonance_game::{
     field::FieldEntry,
-    menu::script::{Catalog, Draw, External, Frame},
+    menu::script::{Draw, Frame},
 };
-use std::sync::Arc;
 
-fn scripts(field: &mut FieldSession) -> &mut Option<External> {
-    field
-        .service
-        .as_mut()
-        .expect("missing service")
-        .scripts_mut()
+fn scripts(field: &mut FieldSession) -> &mut Box<Menu> {
+    &mut field.service.as_mut().expect("missing service").scripts
 }
-
 pub(super) fn service(fixture: &Fixture, target: Target) -> Result<FieldSession> {
     service_with_scripts(fixture, target, fixture.resources.clone())
 }
@@ -23,21 +17,22 @@ pub(super) fn service(fixture: &Fixture, target: Target) -> Result<FieldSession>
 fn service_with_scripts(
     fixture: &Fixture,
     target: Target,
-    resources: Arc<resonance_game::menu::Resources>,
+    resources: resonance_game::menu::Resources,
 ) -> Result<FieldSession> {
-    let library = fixture.library();
-    let (_, manifest) = resonance_content::field::document::capture_scene(
-        &mut library.snapshot(),
-        &library.native_key(330)?,
-        || false,
-    )?;
+    // The event needs its field's models as well as the menu's resident inputs.
+    let mut snapshot = fixture
+        .library()
+        .prepare(resources.files.diagnostics().clone(), &|| false)
+        .with_common(&resources.files)?;
+    let (_, manifest) =
+        resonance_content::field::document::capture_scene(&mut snapshot, &fixture.field)?;
+    resonance_content::preparation::scripts(&mut snapshot)?;
+    let resources =
+        resources.recapture(resonance_content::prepared::Files::from_snapshot(snapshot)?.into())?;
     // Obtain a real pending menu operation from a merchant event. Substitute
     // just the requested target so all three services use the same scene.
     let event = fixture::call(symphonia_script::NativeCall::OpenMenu, &[1]);
-    let mut persistent = resonance_events::PersistentState {
-        party: Some(fixture.party.clone()),
-        ..Default::default()
-    };
+    let mut persistent = resonance_events::PersistentState::new(fixture.party.clone());
     persistent.memory.write(
         symphonia_script::scenario::known_global_address(
             symphonia_constants::GlobalId::CasinoMachine,
@@ -45,15 +40,15 @@ fn service_with_scripts(
         symphonia_script::Width::S32,
         1,
     )?;
-    let mut field = FieldSession::enter(
-        &event,
-        &manifest,
+    let scene = resonance_game::field::Prepared::new(
+        manifest,
         resources,
-        FieldEntry {
-            persistent,
-            ..Default::default()
-        },
+        resonance_game::field::PreparedProgram::decode(&event)?,
     )?;
+    let mut field = scene.enter(FieldEntry {
+        persistent,
+        ..Default::default()
+    })?;
     field
         .events
         .world
@@ -96,10 +91,10 @@ fn stock_services_keep_their_draws_and_can_be_overlaid_or_replaced() -> Result<(
         }"#,
     )?;
     let fixture = layer.fixture()?;
-    let mut overlay = External::open(fixture.scripts(), "menus/title")?;
-    assert!(overlay.frame().unwrap().themed());
+    let mut overlay = Menu::open(fixture.scripts(), "menus/title")?;
+    assert!(overlay.script_frame().unwrap().themed());
     let mut stage = fixture.stage()?;
-    for (frame, expected) in [(overlay.frame(), 1), (None, 0)] {
+    for (frame, expected) in [(overlay.script_frame(), 1), (None, 0)] {
         stage
             .art
             .render_script(frame, 20, Default::default(), &mut stage.world.commands())?;
@@ -107,11 +102,10 @@ fn stock_services_keep_their_draws_and_can_be_overlaid_or_replaced() -> Result<(
         assert_eq!(stage.visible().count(), expected);
     }
     overlay.advance(Default::default())?;
-    assert!(!overlay.frame().unwrap().themed());
+    assert!(!overlay.script_frame().unwrap().themed());
     let library = fixture.library();
     let draw = |field: &FieldSession| stage.art.field_draw(field, 20);
-    let mut stock = fixture.resources.clone();
-    Arc::make_mut(&mut stock).scripts = Some(Catalog::stock()?);
+    let stock = fixture.resources.clone().with_stock_scripts()?;
     for target in [
         Target::Shop(library.native_key(1)?),
         Target::Crafting(library.native_key(5)?),
@@ -120,11 +114,11 @@ fn stock_services_keep_their_draws_and_can_be_overlaid_or_replaced() -> Result<(
     ] {
         let mut field = service(&fixture, target.clone())?;
         let mut combined = draw(&field)?;
-        let frame = scripts(&mut field).as_ref().unwrap().frame().unwrap();
+        let frame = scripts(&mut field).script_frame().unwrap();
         assert!(frame.themed());
         let stock = draw(&service_with_scripts(&fixture, target, stock.clone())?)?;
         assert!(!stock.is_empty());
-        *scripts(&mut field) = Some(overlay.clone());
+        *scripts(&mut field) = overlay.clone();
         let replacement = draw(&field)?;
         assert_eq!(replacement.len(), 1);
         let (key, batch) = replacement.first_key_value().unwrap();
@@ -143,15 +137,12 @@ fn battle_page_overlay_preserves_every_painted_layer_and_replacement_hides_them(
     let menu = fixture.menu(Page::Strategy);
     let mut render = |command: Option<&Frame>, editor: Option<&Frame>| -> Result<DrawBatches> {
         stage.battle(battle_editor(&menu), 10, (command, editor), None)?;
-        Ok(stage
-            .visible()
-            .map(|(key, batch)| (key, batch.clone()))
-            .collect())
+        Ok(stage.visible().collect())
     };
     let strategy_frame = fixture.editor_frame(Page::Strategy, &[])?;
     let stock = render(None, Some(&strategy_frame))?;
-    let command = External::open(fixture.scripts(), "menus/battle")?;
-    let mut frame = command.frame().unwrap().clone();
+    let command = Menu::open(fixture.scripts(), "menus/battle")?;
+    let mut frame = command.script_frame().unwrap().clone();
     assert!(frame.themed());
     assert!(!stock.is_empty() && render(Some(&frame), Some(&strategy_frame))? == stock);
     let panel = |color| Draw::Quad {
@@ -224,9 +215,8 @@ fn battle_editors_interpolate_current_and_predicted_paint_programs() -> Result<(
                 10,
                 Some((&predicted, alpha)),
             )?;
-            let heading = &stage.art.layers[&(1, DrawRole::Text, FONT)];
-            assert!(heading.visible);
-            Ok(heading.batch()[0].positions[0][0])
+            let heading = stage.art.layer((1, DrawRole::Text, FONT)).unwrap();
+            Ok(heading[0].positions[0][0])
         };
         assert_eq!(heading_x(0.5)? - heading_x(0.)?, 40.);
     }

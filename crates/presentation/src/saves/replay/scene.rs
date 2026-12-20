@@ -1,7 +1,8 @@
 //! Observe real application owners after a fatal field has been retired.
 use super::*;
 use crate::saves::{menu, title};
-use resonance_content::requirements;
+use resonance_content::Required;
+use resonance_events::session_screen::Target;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,39 +26,31 @@ struct Owners {
     load: bool,
     starting: bool,
     field_loading: bool,
-    title: bool,
+    screen: Option<Phase>,
 }
 
 impl Owners {
     fn phase(self) -> Result<Phase> {
-        requirements!("recording lost a retained field session" =>
-            self.session.is_some()
-                || !self.battle && !self.field_loading && self.game_over_loading != Some(false)
-        );
+        (self.session.is_some()
+            || !self.battle && !self.field_loading && self.game_over_loading != Some(false))
+        .require("recording lost a retained field session")?;
         if self.starting || self.field_loading {
             return Ok(Phase::Loading);
         }
         if self.load {
             return Ok(Phase::Load);
         }
-        requirements!("Game Over load lost its destination owner" =>
-            self.game_over_loading != Some(true)
-        );
+        (self.game_over_loading != Some(true))
+            .require("Game Over load lost its destination owner")?;
         if self.game_over_loading.is_some() {
             return Ok(Phase::GameOver);
         }
         if self.battle {
             return Ok(Phase::Battle);
         }
-        if let Some(active) = self.session {
-            return Ok(active);
-        }
-        // The title UI owns this phase even when its optional scene script failed.
-        ensure!(
-            self.title,
-            "recording has neither a field session nor a live scene owner"
-        );
-        Ok(Phase::Title)
+        self.session
+            .or(self.screen)
+            .context("recording has neither a field session nor a live scene owner")
     }
 }
 
@@ -74,6 +67,7 @@ pub(super) fn phase(world: &World) -> Result<Phase> {
     {
         return Ok(Phase::Movie);
     }
+    let request = world.get_resource::<new_game::Request>();
     Owners {
         session: world.get_resource::<new_game::Session>().map(|s| {
             if s.is_field() {
@@ -87,34 +81,37 @@ pub(super) fn phase(world: &World) -> Result<Phase> {
             .get_resource::<crate::game_over::Active>()
             .map(|active| active.loading()),
         load: world.contains_resource::<title::TitleMenu>(),
-        starting: world.contains_resource::<loading::Pending>()
-            || world.contains_resource::<crate::language::Pending>()
-            || world.contains_resource::<new_game::Request>()
+        starting: world.contains_resource::<crate::language::Pending>()
             || world.contains_resource::<crate::game_over::Returning>()
-            || menu::loading(world),
-        field_loading: world.contains_resource::<loading::FieldPending>()
-            || world.contains_resource::<loading::WorldPending>()
-                && !new_game::scene_fade::outgoing(world),
-        title: world.contains_resource::<crate::TitleActive>(),
+            || request.is_some_and(|r| r.starting() || r.restoring()),
+        field_loading: request.is_some_and(|r| match r.source() {
+            new_game::Source::Field(_) => true,
+            new_game::Source::World(_) => !new_game::scene_fade::outgoing(world),
+            _ => false,
+        }),
+        screen: if world.contains_resource::<crate::session_screen::GameOver>() {
+            Some(Phase::GameOver)
+        } else {
+            world
+                .contains_resource::<crate::TitleActive>()
+                .then_some(Phase::Title)
+        },
     }
     .phase()
 }
 
 /// These workers need no ECS updates until their result can be installed.
 pub(super) fn preparing(world: &World) -> bool {
-    macro_rules! running {
-        ($($worker:ty),+) => {
-            $(world.get_resource::<$worker>().is_some_and(|worker| worker.is_running()) )||+
-        };
-    }
-    use loading::{BattlePending, FieldPending, Pending, WorldPending};
-    running!(
-        Pending,
-        crate::language::Pending,
-        FieldPending,
-        WorldPending,
-        BattlePending
-    ) || menu::preparing(world)
+    world
+        .get_resource::<new_game::Request>()
+        .is_some_and(new_game::Request::is_running)
+        || world
+            .get_resource::<crate::language::Pending>()
+            .is_some_and(|pending| pending.is_running())
+        || world
+            .get_resource::<crate::battle::Owner>()
+            .is_some_and(crate::battle::Owner::preparing)
+        || menu::preparing(world)
 }
 
 pub(super) fn shattering(world: &World, phase: Phase) -> bool {
@@ -124,11 +121,23 @@ pub(super) fn shattering(world: &World, phase: Phase) -> bool {
             .is_some_and(|shatter| shatter.advancing_to_reveal())
 }
 
+/// The movie worker is polled after the field in FixedUpdate. Offline
+/// preparation only pumps zero-time Updates, so it must admit this visit
+/// while the cursor holds its next sample for the movie.
+pub(super) fn polling_movie(world: &World, phase: Phase) -> bool {
+    phase == Phase::Field
+        && world
+            .resource::<new_game::Session>()
+            .requested_movie()
+            .is_some()
+}
+
 pub(super) fn ready(world: &mut World, phase: Phase) -> bool {
     match phase {
         Phase::Loading => false,
         Phase::Boot | Phase::Title => world.resource::<crate::timing::Ready>().0,
-        Phase::Movie => world.resource::<crate::movie::Playback>().is_presenting(),
+        Phase::Movie => world.resource::<crate::movie::Playback>().ready_for_input(),
+        Phase::Field if polling_movie(world, phase) => true,
         Phase::Load => {
             world
                 .get_resource::<crate::field_ui::MenuOverlay>()
@@ -137,6 +146,8 @@ pub(super) fn ready(world: &mut World, phase: Phase) -> bool {
                     .get_resource::<title::TitleMenu>()
                     .is_some_and(|menu| !menu.0.busy && !menu.0.visible_slots_pending())
         }
+        // The script's static choices replace the field. Fatal defeat retains its caller.
+        Phase::GameOver if world.contains_resource::<crate::session_screen::GameOver>() => true,
         Phase::Field | Phase::World | Phase::Battle | Phase::GameOver => {
             new_game::scene_ready(world)
                 && world.get_resource::<crate::battle::Owner>().map_or_else(
@@ -149,9 +160,12 @@ pub(super) fn ready(world: &mut World, phase: Phase) -> bool {
                     |battle| battle.view_ready(),
                 )
                 && world.get_resource::<new_game::Session>().is_some_and(|s| {
+                    // Catch-up ticks must leave the next press for the requested screen.
+                    let screen = s.events.world.screen_request.as_ref();
                     (!s.is_field() || s.ready_for_field)
                         && s.audio.is_none()
                         && s.events.world.field_transition.is_none()
+                        && screen.is_none_or(|request| request.target == Target::Credits)
                         && s.menu()
                             .is_none_or(|m| !m.busy && !m.visible_slots_pending())
                 })
@@ -186,7 +200,8 @@ pub(crate) fn diagnostic(world: &World) -> Result<serde_json::Value> {
             .map(|movie| serde_json::json!({"key":movie.key.as_ref().map(|key|key.as_str()),"original":movie.resource,"frame":movie.presented_frame})),
         "battle_entry":world.get_resource::<crate::battle::Owner>()
             .and_then(|battle| battle.entry_diagnostic(world)),
-        "game_over":world.get_resource::<crate::game_over::Active>().map(|active|active.diagnostic()),
+        "game_over":world.get_resource::<crate::game_over::Active>().map(|active| active.diagnostic())
+            .or_else(|| world.get_resource::<crate::session_screen::GameOver>().map(|screen| screen.diagnostic())),
         "load":world.get_resource::<title::TitleMenu>().map(|load| {
             let mut menu = super::observation::menu_metadata(&load.0);
             menu["activating"] = serde_json::json!(menu::loading(world));
@@ -232,7 +247,8 @@ mod tests {
             Owners { session: Some(Phase::World), ..empty }.phase()? => Phase::World,
             Owners { load: true, ..loading }.phase()? => Phase::Load,
             Owners { starting: true, ..empty }.phase()? => Phase::Loading,
-            Owners { title: true, ..empty }.phase()? => Phase::Title,
+            Owners { screen: Some(Phase::Title), ..empty }.phase()? => Phase::Title,
+            Owners { screen: Some(Phase::GameOver), ..empty }.phase()? => Phase::GameOver,
             Owners { session: field.session, ..game_over }.phase()? => Phase::GameOver,
             empty.phase().is_err(), loading.phase().is_err(), game_over.phase().is_err(),
             Owners { battle: true, ..empty }.phase().is_err(),
@@ -244,7 +260,7 @@ mod tests {
     scenarios! {
         a_stale_title_menu_does_not_authorize_a_missing_field(world = World::new()) {
             { world.insert_resource(crate::Menu(Default::default())); } => [phase(world).is_err()];
-            { world.insert_resource(new_game::Request(None)); } => [phase(world)? => Phase::Loading];
+            { world.insert_resource(new_game::Request::Start(None)); } => [phase(world)? => Phase::Loading];
             {
                 world.remove_resource::<new_game::Request>();
                 let mut load = title::TitleMenu::load(&Default::default());

@@ -1,31 +1,30 @@
 //! Native scenarios: wait for a game event, hold input, and capture.
 mod events;
+mod frame;
+pub(crate) use frame::screenshot_held;
 mod input;
 mod observation;
 mod scene;
 use super::*;
+use crate::prelude::*;
 use crate::screenshot::{Delivery, Writes};
 use crate::{Clock, diagnostics::policy};
 use bevy::time::TimeUpdateStrategy;
 pub(crate) use events::Event;
 use events::{dialogue_ready, menu_state};
 pub use input::Key;
+pub(super) use input::send_input;
 pub(crate) use input::{ScenarioInput, install_benchmark_replay, scenario_consumed};
 use input::{install_cursor, settle_cursor};
 use observation::observe;
-use resonance_content::diagnostics::Diagnostics;
-use resonance_content::requirements;
 use resonance_game::menu::Page as MenuPage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
     fs,
-    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     thread,
 };
-use std::{sync::Arc, time::Duration};
 
 pub(crate) use scene::diagnostic as recording_scene;
 
@@ -33,7 +32,7 @@ pub(crate) use scene::diagnostic as recording_scene;
 #[serde(deny_unknown_fields)]
 pub struct CheckpointReplay {
     pub version: u32,
-    steps: Vec<Step>,
+    steps: Arc<Vec<Step>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,14 +74,46 @@ impl Step {
         }
     }
 
-    fn input(&self, world: &World, elapsed: u32) -> Result<Option<&[Key]>> {
+    /// None advances immediately. Some(&[]) holds the boundary without a
+    /// press, e.g. while waiting for an earlier travel request or a capture.
+    fn input(&self, world: &mut World, elapsed: u32) -> Result<Option<&[Key]>> {
         let (until, limit) = match self {
             Self::Hold { updates, .. } => return Ok((elapsed < *updates).then(|| self.keys())),
             Self::Wait {
                 until, max_updates, ..
             }
             | Self::AdvanceDialogue { until, max_updates } => (until, *max_updates),
-            Self::Capture { .. } | Self::Travel { .. } => return Ok(None),
+            Self::Capture { .. } => return Ok(Some(&[])),
+            Self::Travel { map } => {
+                if world.contains_resource::<new_game::Request>() {
+                    return Ok(Some(&[]));
+                }
+                let mut session = world
+                    .get_resource_mut::<new_game::Session>()
+                    .context("scenario travel requires a session")?;
+                // A second travel step cannot replace a destination before
+                // the transition schedule has had a chance to accept it.
+                if session.events.world.field_transition.is_some()
+                    || session.events.world.world_transition.is_some()
+                {
+                    return Ok(Some(&[]));
+                }
+                let field = session.data().namespace.native_key(*map)?;
+                let events = &mut session.events;
+                let resources = events.resources().clone();
+                events
+                    .world
+                    .request_destination(
+                        resonance_events::SceneDestination::Field {
+                            field,
+                            position: [-100., -100., 0.],
+                            heading: 0.,
+                        },
+                        &resources,
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                return Ok(None);
+            }
         };
         // The event can become true on the last permitted update.
         if until.matches(world)? {
@@ -146,7 +177,10 @@ impl Step {
 
 impl CheckpointReplay {
     pub(crate) fn new(steps: Vec<Step>) -> Self {
-        Self { version: 2, steps }
+        Self {
+            version: 2,
+            steps: Arc::new(steps),
+        }
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -156,20 +190,18 @@ impl CheckpointReplay {
     /// Validate the scenario once and retain the expected number of captures
     /// for the final write check.
     pub(crate) fn prepare(&self, gamepad: bool) -> Result<Recording<'_>> {
-        requirements!("invalid native replay version or empty scenario" =>
-            self.version == 2, !self.steps.is_empty()
-        );
+        (self.version == 2 && !self.steps.is_empty())
+            .require("invalid native replay version or empty scenario")?;
         let mut budget = 0u32;
         let mut names = BTreeSet::new();
-        for step in &self.steps {
+        for step in self.steps.iter() {
             let updates = match step {
                 Step::Capture { name } => {
                     let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
-                    requirements!("invalid or duplicate capture name" =>
-                        (1..=64).contains(&name.len()),
-                        name.bytes().all(allowed),
-                        names.insert(name)
-                    );
+                    ((1..=64).contains(&name.len())
+                        && name.bytes().all(allowed)
+                        && names.insert(name))
+                    .require("invalid or duplicate capture name")?;
                     continue;
                 }
                 Step::Travel { .. } => continue,
@@ -183,32 +215,33 @@ impl CheckpointReplay {
                         ..
                     } = step
                     {
-                        ensure!(
-                            (2..=*max_updates).contains(period),
-                            "invalid replay key repeat interval"
-                        );
+                        (2..=*max_updates)
+                            .contains(period)
+                            .require("invalid replay key repeat interval")?;
                     }
                     if let Event::Dialogue { contains } = until {
-                        ensure!(!contains.is_empty(), "dialogue condition needs text");
+                        (!contains.is_empty()).require("dialogue condition needs text")?;
                     }
                     *max_updates
                 }
             };
             let keys = step.keys();
-            requirements!("invalid replay duration or duplicate keys" =>
-                (1..=36_000).contains(&updates),
-                keys.len() <= 10, keys.iter().enumerate().all(|(i, k)| !keys[..i].contains(k))
-            );
+            ((1..=36_000).contains(&updates)
+                && keys.len() <= 10
+                && keys.iter().enumerate().all(|(i, k)| !keys[..i].contains(k)))
+            .require("invalid replay duration or duplicate keys")?;
+            (!gamepad || keys.iter().all(|key| key.button().is_some()))
+                .require("scenario uses a key without a controller binding")?;
             budget = budget
                 .checked_add(updates)
                 .context("replay duration overflow")?;
         }
-        ensure!(
+        (
             // Voiced story sequences can span several battles without a
             // saveable field checkpoint. Keep each wait bounded separately.
-            budget <= 180_000 && (1..=512).contains(&names.len()),
-            "replay exceeds recording limits"
-        );
+            budget <= 180_000 && (1..=512).contains(&names.len())
+        )
+        .require("replay exceeds recording limits")?;
         Ok(Recording {
             spec: self,
             capture_count: names.len(),
@@ -237,7 +270,7 @@ pub struct CheckpointRecordingOptions {
 impl CheckpointRecordingOptions {
     fn app(&self) -> Result<App> {
         let output = &self.output;
-        ensure!(!output.exists(), "probe output must be a fresh directory");
+        (!output.exists()).require("probe output must be a fresh directory")?;
         fs::create_dir_all(output)?;
         let mut saves = self.saves.clone();
         saves.directory.get_or_insert_with(|| output.join("slots"));
@@ -260,20 +293,10 @@ impl CheckpointRecordingOptions {
     pub fn record(self, spec: &CheckpointReplay) -> Result<()> {
         let recording = spec.prepare(self.gamepad)?;
         if self.window {
-            requirements! {
-                "window replay currently uses keyboard input" => !self.gamepad;
-                "window replay needs a checkpoint" =>
-                    self.encounter.is_none(), self.saves.load.is_some();
-            }
+            (!self.gamepad).require("window replay currently uses keyboard input")?;
+            (self.encounter.is_none() && self.saves.load.is_some())
+                .require("window replay needs a checkpoint")?;
             return record_window(self.app()?, self.output, spec);
-        }
-        if self.gamepad && self.encounter.is_none() {
-            requirements!("scenario uses a key without a controller binding" =>
-                spec.steps
-                    .iter()
-                    .flat_map(Step::keys)
-                    .all(|key| key.button().is_some())
-            );
         }
         let mut app = self.app()?;
         if let Some(setup) = self.encounter {
@@ -376,9 +399,8 @@ fn finish_live(
         output.join("recording.json"),
         serde_json::to_vec_pretty(&report)?,
     )?;
-    requirements!("benchmark replay reported diagnostics or unprepared reads" =>
-        requested.is_some() || valid
-    );
+    (requested.is_some() || valid)
+        .require("benchmark replay reported diagnostics or unprepared reads")?;
     completed.store(true, Ordering::Release);
     world.write_message(AppExit::Success);
     Ok(())
@@ -396,8 +418,8 @@ fn record_window(mut app: App, output: PathBuf, spec: &CheckpointReplay) -> Resu
     app.add_systems(
         Last,
         input::observe_live("Window", move |world, cursor| {
-            ensure!(started.elapsed().as_secs() < 180, "window replay timed out");
-            ensure!(!cursor.failed, "window replay input failed");
+            (started.elapsed().as_secs() < 180).require("window replay timed out")?;
+            (!cursor.failed).require("window replay input failed")?;
             if let Some(name) = cursor.capture() {
                 fs::write(
                     output.join(format!("{name}.json")),
@@ -415,10 +437,8 @@ fn record_window(mut app: App, output: PathBuf, spec: &CheckpointReplay) -> Resu
             Ok(())
         }),
     );
-    requirements!("window replay did not complete" =>
-        app.run() == AppExit::Success, finished.load(Ordering::Acquire)
-    );
-    Ok(())
+    (app.run() == AppExit::Success && finished.load(Ordering::Acquire))
+        .require("window replay did not complete")
 }
 
 pub(crate) struct Recording<'a> {
@@ -447,52 +467,49 @@ impl Recording<'_> {
             gamepad,
         } = self;
         if let Destination::Image(_) = output {
-            requirements!("single-image scenario requires one capture" => capture_count == 1);
+            (capture_count == 1).require("single-image scenario requires one capture")?;
         }
         let app = &mut app;
         let pad = gamepad.then(|| app.world_mut().spawn(Gamepad::default()).id());
         install_cursor(app, spec.steps.clone(), pad)?;
-        crate::finish_plugins(app, 60, "scenario renderer setup timed out", |_| {})?;
-        // Startup creates the live scene owners. This is the only unconditional
-        // zero-time update; preparation waits pump only while genuinely unready.
-        tick_app(app, Duration::ZERO)?;
-        let (mixer, mut audio) = resonance_audio::playback::Offline::new();
         match output {
             Destination::Recording(directory) => {
                 let replay = directory.join("replay.json");
-                ensure!(!replay.exists(), "replay output already exists");
+                (!replay.exists()).require("replay output already exists")?;
                 fs::create_dir_all(directory)?;
                 fs::write(replay, serde_json::to_vec_pretty(spec)?)?;
             }
             Destination::Image(path) => {
-                requirements!("capture output already exists" =>
-                    !path.exists(), !path.with_extension("json").exists()
-                );
+                (!path.exists() && !path.with_extension("json").exists())
+                    .require("capture output already exists")?;
                 if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                     fs::create_dir_all(parent)?;
                 }
             }
         }
-        // Loading gets real preparation, never simulated disc time.
-
+        let mut offline = Offline::start(app)?;
         let diagnostics = policy(app.world());
-        crate::audio::validate_startup(app, true, true)?;
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .reset_all();
-        app.init_resource::<crate::field_audio::Trace>();
-        let mut timed_out = false;
-        wait_ready(app, &mut timed_out)?;
         // This snapshot was taken at load publication, before the Restore entry
         // was queued. Save eligibility is gameplay state, not a loading fence.
-        let initial = app
-            .world()
-            .get_resource::<new_game::Session>()
-            .and_then(|session| session.restored_checkpoint.clone());
-        diagnostics.attempt(
-            "checkpoint audio attachment",
-            crate::audio_output::attach_players(app.world_mut(), &mixer),
-        )?;
+        let session = app.world().get_resource::<new_game::Session>();
+        let initial = session.and_then(|session| session.restored_checkpoint.clone());
+        // Record the namespace admitted at the start. Travel or a return to
+        // the title during the replay can replace or retire this session.
+        let identity = session
+            .map(|session| &session.data().namespace)
+            .or_else(|| {
+                app.world()
+                    .get_resource::<crate::loading::Resident>()?
+                    .library
+                    .as_ref()
+            })
+            .map(|library| {
+                json!({
+                    "descriptor": library.descriptor(),
+                    "text": library.language(), "audio": library.audio_language(),
+                    "mods": library.manifests().collect::<Vec<_>>(),
+                })
+            });
         let mut wave = match output {
             Destination::Recording(directory) => Some(hound::WavWriter::create(
                 directory.join("audio.partial.wav"),
@@ -501,7 +518,6 @@ impl Recording<'_> {
             Destination::Image(_) => None,
         };
         let writes = Arc::new(Writes::default());
-        let mut frames = 0u64;
         let mut captures = Vec::new();
         let began = Instant::now();
         loop {
@@ -511,24 +527,25 @@ impl Recording<'_> {
                 break;
             }
             if let Some(name) = cursor.capture().map(str::to_owned) {
-                wait_ready(app, &mut timed_out)?;
-                let result = crate::new_game_capture::screenshot_held(
+                wait_ready(app, &mut offline.timed_out)?;
+                let result = screenshot_held(
                     app,
                     match output {
                         Destination::Recording(directory) => directory.join(format!("{name}.png")),
                         Destination::Image(path) => path.to_owned(),
                     },
                     &writes,
+                    None,
                 );
                 if writes.failed.load(Ordering::Acquire) {
                     result?;
                     anyhow::bail!("checkpoint capture write failed");
                 }
-                diagnostics.attempt("checkpoint capture", result)?;
+                let sample = diagnostics.attempt("checkpoint capture", result)?;
                 let updates = app.world().resource::<ScenarioInput>().updates;
                 if let Some(capture) = diagnostics.attempt(
                     "checkpoint observation",
-                    observe(app.world_mut(), &name, updates, frames),
+                    observe(app.world_mut(), &name, updates, offline.frames, sample),
                 )? {
                     captures.push(capture);
                 }
@@ -542,21 +559,12 @@ impl Recording<'_> {
                 diagnostics.report("checkpoint replay", anyhow::anyhow!("scenario timed out"))?;
                 break;
             }
-            tick_app(app, resonance_game::clock::UPDATE_STEP)?;
-            wait_ready(app, &mut timed_out)?;
-            diagnostics.attempt(
-                "checkpoint audio attachment",
-                crate::audio_output::attach_players(app.world_mut(), &mixer),
-            )?;
-            frames = record_audio(app.world(), &diagnostics, frames, &mut audio, wave.as_mut())?;
+            offline.advance(app, wave.as_mut())?;
         }
         let cursor = app.world().resource::<ScenarioInput>();
         let updates = cursor.updates;
         let completed_steps = cursor.index;
-        ensure!(
-            !writes.failed.load(Ordering::Acquire),
-            "checkpoint capture write failed"
-        );
+        (!writes.failed.load(Ordering::Acquire)).require("checkpoint capture write failed")?;
         if writes.written.load(Ordering::Acquire) as usize != capture_count {
             diagnostics.report(
                 "checkpoint captures",
@@ -575,10 +583,10 @@ impl Recording<'_> {
                 unprepared,
                 json!({
                     "complete":completed_steps == spec.steps.len(), "completed_steps":completed_steps,
-                    "updates":updates, "audio_frames":frames, "audio_device":false, "keyboard_input":!gamepad, "gamepad_input":gamepad,
+                    "updates":updates, "audio_frames":offline.frames, "audio_device":false, "keyboard_input":!gamepad, "gamepad_input":gamepad,
                     "width":resolution.width, "height":resolution.height, "unprepared_reads":unprepared,
                     "output_stage":app.world().resource::<crate::display::OutputStage>(),
-                    "initial":initial, "captures":captures, "final_scene":final_scene,
+                    "identity":identity, "initial":initial, "captures":captures, "final_scene":final_scene,
                     "save_version":resonance_formats::save::VERSION,
                     "audio_commands":app.world().resource::<crate::field_audio::Trace>().0,
                 }),
@@ -599,46 +607,96 @@ impl Recording<'_> {
     }
 }
 
-/// Render up to the exact fixed-update boundary, including silent image captures.
-fn record_audio<W: std::io::Write + std::io::Seek>(
-    world: &World,
-    diagnostics: &Diagnostics,
+/// Run silent probes and recordings on a common native clock. The offline
+/// mixer still consumes each audible frame when no waveform is requested.
+pub(super) struct Offline {
+    mixer: resonance_audio::playback::Control,
+    audio: resonance_audio::playback::Offline,
+    timed_out: bool,
+    updates: u32,
     frames: u64,
-    audio: &mut impl Iterator<Item = f32>,
-    mut wave: Option<&mut hound::WavWriter<W>>,
-) -> Result<u64> {
-    let updates = world.resource::<ScenarioInput>().updates;
-    let end = u64::from(updates)
-        * u64::from(crate::field_audio::PCM_SPEC.sample_rate)
-        * resonance_game::clock::UPDATE_RATE_DENOMINATOR
-        / resonance_game::clock::UPDATE_RATE_NUMERATOR;
-    diagnostics.attempt(
-        "replay movie audio",
-        world
-            .resource::<crate::movie::Playback>()
-            .wait_for_audio(end - frames),
-    )?;
-    for _ in frames..end {
-        for _ in 0..2 {
-            let sample = audio
-                .next()
-                .context("checkpoint audio stopped")
-                .and_then(|sample| {
-                    ensure!(sample.is_finite(), "nonfinite checkpoint audio");
-                    Ok(sample)
-                });
-            let sample = diagnostics
-                .attempt("checkpoint audio", sample)?
-                .unwrap_or(0.);
-            if let Some(wave) = wave.as_mut() {
-                wave.write_sample((sample * 32768.).round().clamp(-32768., 32767.) as i16)?;
+}
+
+impl Offline {
+    pub(super) fn start(app: &mut App) -> Result<Self> {
+        crate::finish_plugins(app, 60, "scenario renderer setup timed out", |_| {})?;
+        // Startup creates the live scene owners. This is the only unconditional
+        // zero-time update; preparation waits pump only while genuinely unready.
+        tick_app(app, Duration::ZERO)?;
+        let (mixer, audio) = resonance_audio::playback::Offline::new();
+        let diagnostics = policy(app.world());
+        crate::audio::validate_startup(app, true, true)?;
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+        app.init_resource::<crate::field_audio::Trace>();
+        let mut timed_out = false;
+        wait_ready(app, &mut timed_out)?;
+        diagnostics.attempt(
+            "checkpoint audio attachment",
+            crate::audio_output::attach_players(app.world_mut(), &mixer),
+        )?;
+        Ok(Self {
+            mixer,
+            audio,
+            timed_out,
+            updates: 0,
+            frames: 0,
+        })
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        app: &mut App,
+        mut wave: Option<&mut hound::WavWriter<std::io::BufWriter<fs::File>>>,
+    ) -> Result<()> {
+        let before = app.world().resource::<Clock>().0.tick();
+        tick_app(app, resonance_game::clock::UPDATE_STEP)?;
+        wait_ready(app, &mut self.timed_out)?;
+        let diagnostics = policy(app.world());
+        diagnostics.attempt(
+            "checkpoint audio attachment",
+            crate::audio_output::attach_players(app.world_mut(), &self.mixer),
+        )?;
+        let world = app.world();
+        self.updates = match world.get_resource::<ScenarioInput>() {
+            Some(input) => input.updates,
+            None => self.updates + u32::from(before != world.resource::<Clock>().0.tick()),
+        };
+        let end = u64::from(self.updates)
+            * u64::from(crate::field_audio::PCM_SPEC.sample_rate)
+            * resonance_game::clock::UPDATE_RATE_DENOMINATOR
+            / resonance_game::clock::UPDATE_RATE_NUMERATOR;
+        diagnostics.attempt(
+            "replay movie audio",
+            world
+                .resource::<crate::movie::Playback>()
+                .wait_for_audio(end - self.frames),
+        )?;
+        for _ in self.frames..end {
+            for _ in 0..2 {
+                let sample = self
+                    .audio
+                    .next()
+                    .context("checkpoint audio stopped")
+                    .and_then(|sample| {
+                        sample.is_finite().require("nonfinite checkpoint audio")?;
+                        Ok(sample)
+                    });
+                let sample = diagnostics
+                    .attempt("checkpoint audio", sample)?
+                    .unwrap_or(0.);
+                if let Some(wave) = wave.as_mut() {
+                    wave.write_sample((sample * 32768.).round().clamp(-32768., 32767.) as i16)?;
+                }
             }
         }
+        if let Some(control) = world.get_resource::<crate::field_audio::Control>() {
+            diagnostics.attempt("checkpoint audio", control.check())?;
+        }
+        self.frames = end;
+        Ok(())
     }
-    if let Some(control) = world.get_resource::<crate::field_audio::Control>() {
-        diagnostics.attempt("checkpoint audio", control.check())?;
-    }
-    Ok(end)
 }
 
 fn report_unprepared(diagnostics: &Diagnostics, unprepared_reads: u64) -> Result<()> {
@@ -675,29 +733,26 @@ fn publish_metadata(path: &Path, diagnostics: &Diagnostics, mut metadata: Value)
     metadata["valid"] = json!(valid);
     metadata["diagnostics"] = serde_json::to_value(diagnostics.entries())?;
     fs::write(path, serde_json::to_vec_pretty(&metadata)?)?;
-    ensure!(
-        valid,
-        "scenario validation failed; diagnostics: {}",
-        path.display()
-    );
-    Ok(())
+    valid.require_with(|| {
+        format!(
+            "scenario validation failed; diagnostics: {}",
+            path.display()
+        )
+    })
 }
 
 pub(crate) fn assert_checkpoint(
     actual: &FieldCheckpoint,
     expected: &FieldCheckpoint,
 ) -> Result<()> {
-    requirements!("save/load moved the event clock backwards" =>
-        actual.progress.tick >= expected.progress.tick
-    );
+    (actual.progress.tick >= expected.progress.tick)
+        .require("save/load moved the event clock backwards")?;
     // Compare the published load before ordinary gameplay. Field construction
     // advances the event clock; every other saved value must survive exactly.
     let mut actual = actual.clone();
     actual.progress.tick = expected.progress.tick;
-    requirements!("save/load changed checkpoint state" =>
-        serde_json::to_value(actual)? == serde_json::to_value(expected)?
-    );
-    Ok(())
+    (serde_json::to_value(actual)? == serde_json::to_value(expected)?)
+        .require("save/load changed checkpoint state")
 }
 
 pub(super) fn wait_ready(app: &mut App, timed_out: &mut bool) -> Result<()> {

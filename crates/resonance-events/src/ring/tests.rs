@@ -9,53 +9,29 @@ use crate::{
     model_fixture::{model, service},
 };
 use resonance_content::field::{RING_BEAM_RESOURCE, RING_BOMB_RESOURCE, ServiceMotion};
-use resonance_content::observe;
 use resonance_content::test_support::solid_box;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-fn data() -> Arc<resonance_content::session::SessionData> {
-    use resonance_content::session::SessionData;
-    static SOURCE: std::sync::OnceLock<Arc<SessionData>> = std::sync::OnceLock::new();
-    SOURCE
-        .get_or_init(|| {
-            let ring = resonance_content::items::Key::new("items/sorcerers-ring").unwrap();
-            let mut bindings = source::bindings(1..=7, source::item);
-            bindings.insert(ITEM.to_string(), ring.clone());
-            let (_, library) = fixture::package(serde_json::json!({
-                "models/field/bomb/model.jsonc": {"parts":[]},
-                "models/field/leader/model.jsonc": {
-                    "character":source::character(1),
-                    "parts":[{"mesh":"models/field/leader/model.glb"}]
-                },
-                "costumes/test-1/costume.jsonc": {
-                    "character":source::character(1), "field":"models/field/leader"
-                },
-                (ring.entry_path()): {"category":"key_item"},
-                "bindings/items.jsonc": bindings
-            }))
-            .unwrap();
-            Arc::new(fixture::session(&library).unwrap())
-        })
-        .clone()
-}
-
-// Keep each callback beside the power and event slot that schedules it.
-macro_rules! field {
-    ($ability:expr $(; ($kind:expr, $key:expr): $($op:ident $args:tt),+)* $(;)?) => {
-        field_registry($ability, &[$(($kind, $key, &commands![$($op $args),+])),*])
-    };
-}
-
-fn field_registry(ability: Ability, registry: &[(u16, u32, &[u16])]) -> EventRuntime {
-    let data = data();
-    let namespace = data.namespace.clone();
-    let owner = namespace
-        .native_key::<resonance_content::characters::Entry>(1)
-        .unwrap();
-    let ring = namespace
-        .native_key::<resonance_content::items::Entry>(u32::from(ITEM))
-        .unwrap();
-    let mut resources = fixture::resources(data);
+// All abilities share the same prepared scene. Each cast gets fresh party,
+// script and controller state, including the ring's inventory and timer.
+static FIELD: LazyLock<Arc<crate::ResourceLibrary>> = LazyLock::new(|| {
+    let ring = resonance_content::items::Key::new("items/sorcerers-ring").unwrap();
+    let mut bindings = source::bindings(1..=7, source::item);
+    bindings.insert(ITEM.to_string(), ring.clone());
+    let (_, library) = fixture::package(serde_json::json!({
+        "models/field/bomb/model.jsonc": {"parts":[]},
+        "models/field/leader/model.jsonc": {
+            "character":source::character(1),
+            "parts":[{"mesh":"models/field/leader/model.glb"}]
+        },
+        "costumes/test-1/costume.jsonc": {
+            "character":source::character(1), "field":"models/field/leader"
+        },
+        (ring.entry_path()): {"category":"key_item"},
+        "bindings/items.jsonc": bindings
+    }))
+    .unwrap();
+    let mut resources = fixture::resources(fixture::session(&library).unwrap());
     use resonance_content::field::document::{Model, ModelKey};
     let models = resources.namespace().unwrap().catalogue::<Model>().unwrap();
     let handle = |key| u32::try_from(models.resolve(key).unwrap()).unwrap();
@@ -67,18 +43,30 @@ fn field_registry(ability: Ability, registry: &[(u16, u32, &[u16])]) -> EventRun
         leader,
         ModelResource {
             key: Some(leader_key),
-            character: Some(owner.clone()),
+            character: Some(library.native_key(1).unwrap()),
             ..model([slot::IDLE, slot::WALK, slot::STAGGER], 30)
-        },
+        }
+        .into(),
     );
     service(&mut resources, leader, ServiceMotion::CastRing, 77, 9, 30);
-    resources.models.insert(bomb, ModelResource::default());
+    resources.models.insert(bomb, Default::default());
     for (resource, handle) in [(RING_BOMB_RESOURCE, bomb), (RING_BEAM_RESOURCE, leader)] {
         resources
             .bindings
             .insert(resource as i32, (crate::ResourceKind::Model, handle));
     }
-    let mut events = scene! { using resources; registry: registry; };
+    Arc::new(resources)
+});
+
+// Keep each callback beside the power and event slot that schedules it.
+macro_rules! field {
+    ($ability:expr $(; ($kind:expr, $key:expr): $($op:ident $args:tt),+)* $(;)?) => {
+        field_registry($ability, &[$(($kind, $key, &commands![$($op $args),+])),*])
+    };
+}
+
+fn field_registry(ability: Ability, registry: &[(u16, u32, &[u16])]) -> EventRuntime {
+    let mut events = scene! { using FIELD.clone(); registry: registry; };
     events.world.ring_scenery = if ability == Bomb {
         resonance_content::field::RingScenery::Bomb
     } else {
@@ -86,12 +74,17 @@ fn field_registry(ability: Ability, registry: &[(u16, u32, &[u16])]) -> EventRun
     };
     events.world.controlled_actor = 1;
     events.world.input_enabled = true;
-    let mut actor = Actor::new(1, [0.; 3]);
-    actor.character = Some(owner);
+    let mut actor = events.resources().actor(1, [0.; 3], None).unwrap();
     actor.party_member = true;
     actor.animation = Some(Animation::new(1, slot::IDLE, 30, 0));
     events.world.insert_actor(1, actor);
     let mut party = fixture::party(events.resources());
+    let ring = events
+        .resources()
+        .namespace()
+        .unwrap()
+        .native_key(u32::from(ITEM))
+        .unwrap();
     party.items.insert(ring, 1);
     party.members[0].tp = 100;
     party.travel.sorcerers_ring = ability;
@@ -361,7 +354,7 @@ scenes! {
 
     bubble_callback_can_keep_the_player_floating_before_release(e) {
         start field! { Bubble(BubblePhase::Release); (0, CALLBACK): ConfigureSorcerersRing(19, 1); };
-        now: e.resources.session_data.is_some();
+        now: e.resources.session().is_some();
         run: e.activate_ring(true).unwrap();
         after(200): !e.world.effects.model_particles.is_empty();
         let height = e.actor(1).visual_lift.as_ref().unwrap().height;
@@ -419,117 +412,74 @@ fn delayed_casts_keep_the_shared_particle_pulse_phase() {
     for delay in 1..4 {
         let later = births(delay);
         let start = *later.first().expect("cast should emit particles");
-        assert_eq!(
-            first
-                .iter()
-                .copied()
-                .filter(|tick| *tick >= start)
-                .collect::<Vec<_>>(),
-            later
-        );
+        let expected = first.iter().copied().filter(|tick| *tick >= start);
+        assert_eq!(expected.collect::<Vec<_>>(), later, "delay {delay}");
     }
 }
 
-#[test]
-fn foreground_interactions_end_radar_from_its_current_strength_without_deferred_callbacks() {
-    for interrupted_at in [25, 80, 595, 618] {
-        let mut events = field! { Radar;
+scenes! {
+    foreground_interactions_end_radar_from_its_current_strength_without_deferred_callbacks(e;
+        interrupted_at in [25, 80, 595, 618]) {
+        start field! { Radar;
             (0, 42): DisableMappedInput(), YieldCommand(0, 90), EnableMappedInput();
             (0, SECONDARY_CALLBACK): SetEventBit(42);
         };
-        events.world.insert_actor(42, Actor::new(1, [0.; 3]));
-        events.activate_ring(true).unwrap();
-        events.after(interrupted_at);
-        assert!(events.interact(42).unwrap());
-        events.after(1);
-        assert!(events.world.mapped_input_disabled);
-        let before = events.world.fog().cloned().unwrap();
-        let callback_ran = events.flag(42);
+        run: e.world.insert_actor(42, Actor::new(1, [0.; 3])), e.activate_ring(true)?;
+        after(interrupted_at): e.interact(42)?;
+        after(1): e.world.mapped_input_disabled;
+        let start = e.world.fog().unwrap().start;
+        let callback_ran = e.flag(42);
         let remaining = 15.min(620 - interrupted_at - 1);
-        for elapsed in 1..=remaining {
-            events.after(1);
-            if elapsed < remaining {
-                let fog = events.world.fog().unwrap();
-                let expected = before.start + 326.66667 * elapsed as f32;
-                observe!((fog.start - expected).abs() < 0.01, fog.end => 10000.);
-                // The ramp interruption reverses the fog range for eight updates.
-                assert_eq!(fog.start > fog.end, interrupted_at == 25 && elapsed >= 7);
-            } else {
-                assert!(events.world.fog().is_none());
+        run: for elapsed in 1..remaining {
+            e.after(1);
+            let fog = e.world.fog().unwrap();
+            let expected = start + 326.66667 * elapsed as f32;
+            // Interrupting the ramp reverses the fog range for eight updates.
+            checkpoints! { e;
+                now: (fog.start - expected).abs() < 0.01, fog.end => 10000.,
+                    fog.start > fog.end => interrupted_at == 25 && elapsed >= 7;
             }
-        }
-        assert_eq!(events.world.actors.len(), 2); // Player and conversation target.
-        assert!(!events.player_has_control());
-        events.after(100);
-        observe!(events.player_has_control(), events.flag(42) => callback_ran);
+        };
+        // Only the player and conversation target remain.
+        after(1): e.world.fog().is_none(), e.world.actors.len() => 2, !e.player_has_control();
+        after(100): e.player_has_control(), e.flag(42) => callback_ran;
     }
-}
 
-#[test]
-fn radar_expiry_waits_for_a_pending_field_control_handoff() {
-    for (fading, background_pause) in [(false, false), (true, false), (true, true)] {
-        let mut events = field! { Radar;
+    radar_expiry_waits_for_a_pending_field_control_handoff(e;
+        (fading, background_pause) in [(false, false), (true, false), (true, true)]) {
+        start field! { Radar;
             (0, 42): SpawnEvent(77), when(background_pause; SpawnEvent(78));
             (2, 77): ReturnFieldControl(0);
             (2, 78): DisableMappedInput();
             (0, SECONDARY_CALLBACK): SetEventBit(42);
         };
-        events.world.insert_actor(42, Actor::new(1, [0.; 3]));
-        events.activate_ring(true).unwrap();
-        events.after(600);
-        if fading {
-            assert!(events.interact(42).unwrap());
-        }
-        events.after(5);
-        assert!(!events.flag(42));
-        events.after(1);
-        if fading {
-            for _ in 606..611 {
-                assert!(!events.player_has_control());
-                assert!(!events.flag(42));
-                events.after(1);
-            }
-            events.after(1);
-        }
-        observe!(events.flag(42), events.player_has_control() => !background_pause);
+        run: e.world.insert_actor(42, Actor::new(1, [0.; 3])), e.activate_ring(true)?;
+        after(600): !fading || e.interact(42)?;
+        after(5): !e.flag(42);
+        run: if fading {
+            checkpoints! { e; each(5): !e.player_has_control(), !e.flag(42); }
+        };
+        after(if fading { 2 } else { 1 }): e.flag(42), e.player_has_control() => !background_pause;
     }
-}
 
-#[test]
-fn area_and_transformation_powers_finish_without_leaving_control_or_visuals() {
-    for ability in [
-        Shrink,
-        Radar,
-        Bomb,
-        Earthquake,
-        Sound,
-        AnimalCall(CallColor::Pink),
-        Bubble(BubblePhase::Release),
-    ] {
-        let mut events = cast(ability);
+    area_and_transformation_powers_finish_without_leaving_control_or_visuals(e; ability in [
+        Shrink, Radar, Bomb, Earthquake, Sound, AnimalCall(CallColor::Pink), Bubble(BubblePhase::Release),
+    ]) {
+        start cast(ability);
         let mut visible = false;
         let mut regained_control = false;
-        for _ in 0..900 {
-            events.after(1);
+        run: for _ in 0..900 {
+            e.after(1);
             if matches!(ability, Bubble(_)) {
-                let control = events.player_has_control();
-                assert!(
-                    !regained_control || control,
-                    "landing took control away again"
-                );
+                let control = e.player_has_control();
+                assert!(!regained_control || control, "landing took control away again");
                 regained_control |= control;
             }
-            visible |= events.has_particles()
-                || !events.world.effects.model_particles.is_empty()
-                || events.world.fog().is_some()
-                || events.world.player_size == crate::PlayerSize::Small;
-        }
-        assert!(visible, "{ability:?}");
-        assert!(events.player_has_control(), "{ability:?}");
-        checkpoints! { events;
-            now: !events.has_particles(), events.world.effects.model_particles.is_empty(),
-                events.world.fog().is_none(), !events.world.menu_blocked(),
-                events.world.actors.len() => 1, !events.actor(1).scripted_animation;
-        }
+            visible |= e.has_particles() || !e.world.effects.model_particles.is_empty()
+                || e.world.fog().is_some() || e.world.player_size == crate::PlayerSize::Small;
+        };
+        now: visible, e.player_has_control(), !e.has_particles(),
+            e.world.effects.model_particles.is_empty(), e.world.fog().is_none(),
+            !e.world.menu_blocked(), e.world.actors.len() => 1, !e.actor(1).scripted_animation;
     }
 }

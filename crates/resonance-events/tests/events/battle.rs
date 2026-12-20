@@ -20,11 +20,10 @@ fn resources() -> Arc<ResourceLibrary> {
 }
 
 fn world() -> GameWorld {
-    let mut world = GameWorld::default();
     // The bridge retains this admitted party; combat preparation owns activation.
     let mut party = fixture::party(&resources());
     party.gald = 500;
-    world.party = Some(party);
+    let mut world = GameWorld::with_party(party);
     world.input_enabled = true;
     world.tick = 12;
     let mut actor = Actor::new(1, [0.; 3]);
@@ -73,7 +72,7 @@ scenes! {
         let first = e.world.battle_request.take().unwrap();
         let library = resources();
         let expected = formation::native_formation(
-            library.library.as_ref().unwrap(), 1, 13, battle::DefeatPolicy::GameOver,
+            library.namespace().unwrap(), 1, 13, battle::DefeatPolicy::GameOver,
         ).unwrap();
         now: first.setup => expected;
         run: for _ in 0..30 {

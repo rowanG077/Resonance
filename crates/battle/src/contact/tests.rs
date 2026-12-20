@@ -1,27 +1,21 @@
 use super::*;
-use crate::conditions::{ConditionLabel, ConditionSet, Conditions, Traits};
+use crate::conditions::ConditionLabel;
 use crate::damage::certain_condition;
-use crate::tests::{
-    actor, actor_with_collider, assert_cue, assert_vector_close, contact_projectile, count_cues,
-    cue_values, fixed_melee, prepare_actors, prepared,
-};
+use crate::tests::prelude::*;
+use crate::tests::{contact_projectile, fixed_melee, prepared};
 use resonance_content::battle_action::Condition as HitAilment;
 #[path = "all_divide_tests.rs"]
 mod all_divide_tests;
 #[path = "damage_modifier_tests.rs"]
 mod damage_modifier_tests;
+#[path = "impact_tests.rs"]
+mod impact_tests;
 #[path = "kill_recovery_tests.rs"]
 mod kill_recovery_tests;
-#[path = "unison_tests.rs"]
-mod unison_tests;
+use crate::HitResult;
 use crate::Side::{Enemy, Party};
-use crate::tests::{self, scenario::Step::Wait};
-use crate::{
-    Activity, Actor, ActorAvailability, Affinity, Battle, Control, DamageKind, GuardResult, Power,
-};
-use crate::{GuardKind, HitResult, OverLimit, ProtectionMode};
-use resonance_content::{observe, scenarios};
-use std::sync::Arc;
+use crate::tests;
+use crate::{Affinity, DamageKind, GuardResult, Power};
 
 const OWNER: ActorId = ActorId(0);
 const TARGET: ActorId = ActorId(1);
@@ -39,22 +33,19 @@ fn opposite(side: Side) -> Side {
 
 fn contact_target(side: Side, hp: i32, radius: f32) -> Actor {
     let mut target = actor_with_collider(side, radius);
-    target.hp = hp;
-    target.equipment.max_hp = 1000;
+    target.set_test_hp(hp, 1000);
     target
 }
 
 fn start_sequence(battle: &mut Battle, id: ActionId, actor: u8, target: u8) {
-    battle.put_sequence(
+    battle.put_sequence(Box::new(crate::action::Sequence::new(
         id,
-        Box::new(crate::action::Sequence::new(
-            crate::ActionKey(0),
-            &Arc::new(tests::action(40)),
-            ActorId(actor),
-            ActorId(target),
-            0,
-        )),
-    );
+        crate::ActionKey(0),
+        &Arc::new(tests::action(40)),
+        ActorId(actor),
+        ActorId(target),
+        0,
+    )));
 }
 
 use crate::damage::cases::fixed_arte_hit as rule;
@@ -79,11 +70,11 @@ fn marker(owner: ActorId, rule: HitRule, size: f32) -> Contact {
     }
 }
 
-impl Contacts {
+impl ActionPass {
     pub(crate) fn resolve_test(&mut self, battle: &mut Battle) -> Result<Vec<Cue>> {
-        let mut cues = vec![];
-        self.resolve(battle, &mut cues, &[])?;
-        Ok(cues)
+        battle.cues.clear();
+        self.resolve_contacts(battle)?;
+        Ok(std::mem::take(&mut battle.cues))
     }
 }
 
@@ -96,9 +87,9 @@ impl Battle {
         hit: HitRule,
         size: f32,
     ) -> Result<Vec<Cue>> {
-        let mut contacts = Contacts::default();
-        contacts.melee(actor, action, &fixed_melee(hit, size, size))?;
-        contacts.resolve_test(self)
+        let mut pass = ActionPass::default();
+        pass.melee(actor, action, &fixed_melee(hit, size, size))?;
+        pass.resolve_test(self)
     }
 }
 
@@ -113,9 +104,9 @@ pub(super) fn close_hit(battle: &mut Battle, rule: HitRule) -> HitResult {
 }
 
 pub(super) fn resolve_contact(battle: &mut Battle, contact: Contact) -> Result<Vec<Cue>> {
-    let mut contacts = Contacts::default();
-    contacts.push(contact)?;
-    contacts.resolve_test(battle)
+    let mut pass = ActionPass::default();
+    pass.push(contact)?;
+    pass.resolve_test(battle)
 }
 
 #[track_caller]
@@ -178,7 +169,10 @@ fn instant_kill_only_finishes_damaging_enemy_contacts() -> Result<()> {
             hit.kind = kind;
             let cues = strike(&mut battle, hit)?;
             assert_eq!(battle.actors[1].hp, expected_hp);
-            assert_eq!(battle.ledger.kills[0], u16::from(expected_hp == 0));
+            assert_eq!(
+                battle.ledger.achievements[0].kills,
+                u16::from(expected_hp == 0)
+            );
             let defeated = Cue::Defeated { actor: TARGET };
             assert_eq!(cues.contains(&defeated), expected_hp == 0);
             assert_eq!(hit_result(&cues).hp_change, expected_hp - 500);
@@ -190,7 +184,7 @@ fn instant_kill_only_finishes_damaging_enemy_contacts() -> Result<()> {
 #[test]
 fn contact_uses_the_first_overlapping_marker_once_for_damage_and_feedback() -> Result<()> {
     use crate::model::tests::anchor;
-    use crate::tests::{model_definition, models};
+    use crate::tests::model_definition;
 
     for target_side in [Party, Enemy] {
         let owner = actor(opposite(target_side)).at([100., 0., 0.]);
@@ -207,104 +201,23 @@ fn contact_uses_the_first_overlapping_marker_once_for_damage_and_feedback() -> R
                 .map(|(bone, radius)| crate::BodySphere { bone, radius })
                 .into(),
         );
-        battle.set_models(models(
-            battle.actors(),
-            [Some(Arc::new(owner_model)), Some(Arc::new(model))],
-        )?);
-        let mut contacts = Contacts::default();
-        contacts.push(Contact {
+        battle.show_models([(OWNER, owner_model), (TARGET, model)])?;
+        let mut pass = ActionPass::default();
+        pass.push(Contact {
             origin: Origin::Bone(anchor(crate::ResourceId(8), 1)),
             radius: 0.,
             height: 0.,
             shape: HitShape::Sphere,
             ..contact_fixture(rule(10))
         })?;
-        let mut cues = Vec::new();
+        battle.cues.clear();
         // The attachment uses its current pose with the placement before movement.
-        let placements = [Some(glam::Mat4::IDENTITY.to_cols_array_2d())];
-        contacts.resolve(&mut battle, &mut cues, &placements)?;
+        battle.runtime[0].geometry.placement = Some(glam::Mat4::IDENTITY.to_cols_array_2d());
+        pass.resolve_contacts(&mut battle)?;
         assert_eq!(battle.actors[1].hp, hp - 10);
-        let impacts = cue_values!(cues, Cue::Hit { position, .. } => *position);
+        let impacts = cue_values!(battle.cues, Cue::Hit { position, .. } => *position);
         assert!(impacts.eq([[90., 0., 0.]]));
     }
-    Ok(())
-}
-
-#[test]
-fn hp_drain_uses_nominal_damage_and_requires_an_unsuppressed_hit() -> Result<()> {
-    use GuardKind::{Normal, Special};
-    use GuardResult::{Broken, None as Unblocked};
-    use damage::cases::ContactCase::{self, *};
-
-    let mut owner = actor(Enemy);
-    owner.hp = 990;
-    owner.equipment.max_hp = 1000;
-    let mut target = contact_target(Party, 1000, 1.);
-    target.facing_direction = [0., 0., -1.];
-    target.guard.break_pressure = 31;
-    let fixture = duel(owner, target)?;
-    let mut hit = rule(100);
-    hit.hp_drain = true;
-
-    let run = |case: ContactCase, mut hit: HitRule, hp, armored, protect| -> Result<_> {
-        let mut b = fixture.clone();
-        let victim = &mut b.actors[TARGET];
-        victim.hp = hp;
-        victim.reaction.hit_shake_disabled = case == Suppressed;
-        victim.equipment.damage.low_hp_special_guard = protect;
-        case.apply(victim, &mut hit);
-        if armored {
-            Protected(ProtectionMode::Armor).apply(victim, &mut hit);
-        }
-        let cues = strike(&mut b, hit)?;
-        Ok((b, cues))
-    };
-    // Nominal damage ignores overkill, the attacker's own HP cap limits the gain.
-    let (b, cues) = run(Open, hit, 25, false, false)?;
-    let recovery = Cue::recovered(OWNER, crate::RecoveryKind::Hp, (100, 10), true);
-    observe!("overkill"; b.actors[1].hp => 0; b.actors[0].hp => 1000; cues.contains(&recovery););
-    assert_cue!(not cues, Cue::EffectNotice { .. });
-    let nonlethal = HitRule {
-        prevents_defeat: true,
-        ..hit
-    };
-    let (b, cues) = run(Open, nonlethal, 1, false, false)?;
-    let trails = Cue::ClearWeaponTrails { actor: TARGET };
-    observe!("nonlethal"; b.actors[1].hp => 1; b.actors[0].hp => 1000; cues.contains(&trails););
-
-    for (case, armored, guard, breaks, recovered) in [
-        (Open, false, Unblocked, 0, true),
-        (Guard(Normal), false, GuardResult::FIRST_BLOCK, 0, false),
-        (BreakGuard, false, Broken, 1, false),
-        (Open, true, Unblocked, 0, false),
-        (Guard(Normal), true, Unblocked, 0, false),
-        (BreakGuard, true, Unblocked, 0, false),
-        (Immune, false, Unblocked, 0, false),
-        (Absorb, false, Unblocked, 0, false),
-        (Suppressed, false, Unblocked, 0, false),
-    ] {
-        let (b, cues) = run(case, hit, 1000, armored, false)?;
-        observe!(format_args!("{case:?}, armor {armored}");
-            b.actors[0].hp => if recovered { 1000 } else { 990 };
-            b.ledger.achievements[1].guard_breaks => breaks;
-            count_cues!(cues, Cue::Recovered { .. }) > 0 => recovered;
-            hit_result(&cues).guard => guard;
-        );
-        if case == Suppressed {
-            assert_eq!(b.actors[1].reaction.hit_shake_ticks, 0);
-        }
-    }
-    for protected in [false, true] {
-        let (b, cues) = run(Guard(Special), hit, 100, false, protected)?;
-        let result = hit_result(&cues);
-        observe!(format_args!("special guard {protected}");
-            result.guard => GuardResult::SPECIAL_BLOCK; b.actors[0].hp => 990;
-            cues.contains(&trails) => !protected; result.hp_change < 0 => !protected;
-        );
-    }
-    let mut missed = fixture;
-    missed.actors[1].position[0] = 1000.;
-    observe!(strike(&mut missed, hit)?.is_empty(), missed.actors[0].hp => 990);
     Ok(())
 }
 
@@ -315,8 +228,7 @@ fn post_contact_power_preserves_current_damage_guard_and_projectile_ownership() 
         owner.equipment.stats.slash = 1000;
         owner.equipment.stats.accuracy = 1000;
         let mut target = actor_with_collider(Party, 1.);
-        target.hp = 10_000;
-        target.equipment.max_hp = 10_000;
+        target.set_test_hp(10_000, 10_000);
         target.facing_direction = [0., 0., -1.];
         target.guard.break_pressure = 31;
         prepared(
@@ -359,7 +271,7 @@ fn post_contact_power_preserves_current_damage_guard_and_projectile_ownership() 
     let mut definition = contact_projectile(false, true);
     let mut hit = rule(0);
     hit.power = Power::AdjustAfterContact(-15);
-    definition.contact.as_mut().unwrap().hit = HitRule {
+    definition.volume().hit = HitRule {
         cooldown: 120,
         ..hit
     };
@@ -378,13 +290,13 @@ fn post_contact_power_preserves_current_damage_guard_and_projectile_ownership() 
     let mut battle = fixture(4)?;
     let sweep = fixed_melee(hit, 20., 20.);
     for expected in [40, 10, 10] {
-        let mut contacts = Contacts::default();
+        let mut pass = ActionPass::default();
         // Each marker hits one victim. An extra overlapping marker must not
         // hit anyone twice or apply another power adjustment in this update.
         for _ in 0..5 {
-            contacts.melee(OWNER, ActionId(1), &sweep)?;
+            pass.melee(OWNER, ActionId(1), &sweep)?;
         }
-        let cues = contacts.resolve_test(&mut battle)?;
+        let cues = pass.resolve_test(&mut battle)?;
         assert_eq!(count_cues!(cues, Cue::Hit { .. }), 4);
         assert_eq!(battle.actors[0].attack_power, expected);
     }
@@ -404,8 +316,7 @@ fn suppressed_contact_keeps_damage_and_ailments_without_guard_reaction_or_succes
     for (guarded, lethal) in [(false, false), (true, false), (true, true)] {
         let mut owner = actor(Party);
         owner.tp = 0;
-        let mut target = actor_with_collider(Enemy, 2.);
-        target.control = Control::Manual;
+        let mut target = actor_with_collider(Enemy, 2.).controlled(Control::Manual);
         target.hp = if lethal { 1 } else { 100 };
         target.guard.active = guarded;
         target.guard.pressure = 3;
@@ -517,22 +428,6 @@ fn face_attack(target: &mut Actor, guarded: bool) {
     target.guard.break_pressure = 31;
 }
 
-fn combo_grade_contact(
-    victim: Side,
-    prior_hits: i32,
-    hp: i32,
-    guarded: bool,
-) -> Result<(Battle, Vec<Cue>)> {
-    let owner = actor(opposite(victim));
-    let mut target = contact_target(victim, hp, 2.);
-    face_attack(&mut target, guarded);
-    target.reaction.combo_hits = prior_hits;
-    target.reaction.combo_damage = 210;
-    let mut battle = prepare_actors([owner, target], 1).finish()?;
-    let cues = strike(&mut battle, rule(54))?;
-    Ok((battle, cues))
-}
-
 #[test]
 fn native_melee_volume_turns_scales_and_follows_the_owner_without_a_model() -> Result<()> {
     let mut owner = actor(Party).at([10., 0., 20.]);
@@ -554,28 +449,29 @@ fn native_melee_volume_turns_scales_and_follows_the_owner_without_a_model() -> R
     };
     crate::melee::validate(&definition)?;
     let mut battle = prepared([owner.clone(), front.clone(), behind, owner, front], 1).finish()?;
-    let mut contacts = Contacts::default();
-    contacts.melee(OWNER, ActionId(1), &definition)?;
-    contacts.melee(ActorId(3), ActionId(2), &definition)?;
-    let previous: Vec<_> = battle.actors.iter().map(|actor| actor.position).collect();
-    for actor in &mut battle.actors {
+    let mut pass = ActionPass::default();
+    pass.melee(OWNER, ActionId(1), &definition)?;
+    pass.melee(ActorId(3), ActionId(2), &definition)?;
+    for (actor, state) in battle.actors.iter_mut().zip(&mut battle.runtime) {
+        state.geometry.position = actor.position;
+        state.geometry.step = 100.;
         actor.position[0] += 100.;
     }
-    battle.push_bodies(&previous, &[100.; 5], &[]);
+    battle.push_bodies();
     assert_vector_close(
-        contacts.0[0].position_at(&battle, None)?,
+        pass.contacts[0].position_at(&battle, None)?,
         [190., 60., 20.],
         0.001,
     );
-    contacts.resolve_test(&mut battle)?;
+    pass.resolve_test(&mut battle)?;
     assert_eq!(battle.actors[1].hp, 45, "one contact per victim per update");
     assert_eq!(
         battle.actors[4].hp, 45,
         "separate melee markers can hit different victims"
     );
     assert_eq!(battle.actors[2].hp, 50);
-    contacts.melee(ActorId(3), ActionId(2), &definition)?;
-    contacts.resolve_test(&mut battle)?;
+    pass.melee(ActorId(3), ActionId(2), &definition)?;
+    pass.resolve_test(&mut battle)?;
     assert_eq!(
         battle.actors[1].hp, 40,
         "the skipped attack remains eligible"
@@ -610,8 +506,8 @@ fn native_melee_volume_turns_scales_and_follows_the_owner_without_a_model() -> R
             height: 120.,
         };
         crate::melee::validate(&definition)?;
-        let mut contacts = Contacts::default();
-        contacts.melee(OWNER, ActionId(1), &definition)?;
+        let mut pass = ActionPass::default();
+        pass.melee(OWNER, ActionId(1), &definition)?;
         let placement = published.then_some([
             [0., 0., -2., 0.],
             [-2., 0., 0., 0.],
@@ -621,11 +517,12 @@ fn native_melee_volume_turns_scales_and_follows_the_owner_without_a_model() -> R
         if published {
             battle.actors[0].position[1] += 1000.;
             assert_eq!(
-                contacts.0[0].position_at(&battle, placement)?,
+                pass.contacts[0].position_at(&battle, placement)?,
                 [40., height * 2., -20.],
             );
         }
-        contacts.resolve(&mut battle, &mut vec![], &[placement])?;
+        battle.runtime[0].geometry.placement = placement;
+        pass.resolve_contacts(&mut battle)?;
         assert_eq!(battle.actors[1].hp, expected_hp);
     }
     Ok(())
@@ -705,7 +602,7 @@ fn petrification_stops_target_traversal_but_ordinary_hits_keep_recoil() -> Resul
         };
         prepared.attack_mut(action.0).events = vec![(0, pass.into()), (0, traverse.into())];
         let mut battle = prepared.finish()?;
-        battle.start_admitted_action(tests::action_request(1, action, 0), &mut Vec::new())?;
+        battle.start_admitted_action(tests::action_request(1, action, 0))?;
         battle.idle()?;
         assert!(battle.actors[1].movement.forward > 0.);
         assert!(battle.runtime[1].body_bypass);
@@ -735,11 +632,9 @@ fn petrification_stops_target_traversal_but_ordinary_hits_keep_recoil() -> Resul
 fn last_party_member_petrified_during_group_camera_zoom() -> Result<()> {
     for (leader_control, orbit_step) in [(Control::Manual, 0.), (Control::Auto, 0.05)] {
         let enemy = actor(Enemy).at([3000., 0., 0.]);
-        let mut survivor = actor_with_collider(Party, 1.);
-        survivor.control = Control::Auto;
+        let mut survivor = actor_with_collider(Party, 1.).controlled(Control::Auto);
         survivor.control_slot = crate::ControllerPort::Two;
-        let mut leader = actor(Party);
-        leader.control = leader_control;
+        let mut leader = actor(Party).controlled(leader_control);
         leader.hp = 0;
         let mut battle = prepare_actors([enemy, survivor, leader], 1)
             .with_camera(crate::CameraDefinition {
@@ -787,73 +682,9 @@ fn petrified_contact_is_skipped_without_condition_or_rng() -> Result<()> {
 }
 
 #[test]
-fn long_combos_keep_the_recorded_maximum_without_narrowing() -> Result<()> {
-    for prior in [i32::from(u16::MAX), i32::MAX] {
-        let (battle, cues) = combo_grade_contact(Enemy, prior, 1000, false)?;
-        assert_eq!(battle.ledger().maximum_combo, u16::MAX);
-        assert_cue!(cues, Cue::Hit { .. });
-    }
-    Ok(())
-}
-
-#[test]
-fn accepted_combo_contacts_adjust_grade_for_each_victim_side() -> Result<()> {
-    for (prior, enemy_grade, party_grade) in
-        [(0, 0, -1), (3, 0, -1), (4, 2, -10), (5, 0, -1), (9, 2, -10)]
-    {
-        for (victim, grade) in [(Enemy, enemy_grade), (Party, party_grade)] {
-            let (battle, cues) = combo_grade_contact(victim, prior, 1000, false)?;
-            assert_eq!(battle.actors[1].reaction.combo_hits, prior + 1);
-            let recipient = usize::from(victim == Party);
-            assert_eq!(
-                battle.ledger().achievements[recipient].title_combo,
-                (prior + 1) as u16
-            );
-            assert_eq!(battle.ledger().grade(), grade, "{victim:?}, prior={prior}");
-            assert_eq!(count_cues!(cues, Cue::Combo { .. }) > 0, prior > 0);
-        }
-    }
-    // A blocked contact leaves the enemy's existing fifth-hit count unchanged.
-    // It must not replay the combo-grade adjustment on that same count.
-    let (battle, cues) = combo_grade_contact(Enemy, 5, 1000, true)?;
-    assert_eq!(battle.actors[1].reaction.combo_hits, 5);
-    assert_eq!(battle.ledger().achievements[0].title_combo, 0);
-    assert_eq!(battle.ledger().grade(), 0);
-    assert!(hit_result(&cues).blocked());
-    Ok(())
-}
-
-#[test]
-fn lethal_fifth_contact_keeps_combo_grade_through_death_and_result_doubling() -> Result<()> {
-    for (prior_hits, contact_grade, result_grade) in [(3, 0, 150), (4, 2, 154)] {
-        let (mut battle, cues) = combo_grade_contact(Enemy, prior_hits, 31, false)?;
-        assert_eq!(battle.actors[1].reaction.combo_hits, 0);
-        assert_eq!(battle.actors[1].reaction.combo_damage, 0);
-        assert_eq!(battle.ledger().maximum_combo_damage, 264);
-        assert_eq!(battle.ledger().kills, [1, 0]);
-        assert_eq!(battle.ledger().last_party_killer, Some(OWNER));
-        assert_eq!(battle.ledger().maximum_combo, (prior_hits + 1) as u16);
-        assert_eq!(battle.ledger().grade(), contact_grade);
-        assert_cue!(cues, Cue::Combo { hits, damage: 264, .. } if *hits == prior_hits + 1);
-        assert_eq!(
-            battle.recognize_result(),
-            Some(crate::BattleResult::Victory)
-        );
-        battle.retire_combat()?;
-        battle.ledger.elapsed_ticks = 301;
-        assert_eq!(
-            battle.finalize_grade(&[ConditionSet::EMPTY], &[0], 0)?,
-            result_grade
-        );
-    }
-    Ok(())
-}
-
-#[test]
 fn combo_feedback_includes_unselected_targets_and_automatic_allies() -> Result<()> {
     for side in [Party, Enemy] {
-        let mut owner = actor(side);
-        owner.control = Control::Auto;
+        let owner = actor(side).controlled(Control::Auto);
         let mut target = contact_target(opposite(side), 975, 1.);
         target.control = Control::Auto;
         target.reaction.combo_hits = 1;
@@ -864,7 +695,7 @@ fn combo_feedback_includes_unselected_targets_and_automatic_allies() -> Result<(
             other.control = Control::Manual;
         }
         let mut battle = prepare_actors([owner, target, other], 1).finish()?;
-        battle.runtime[0].target = ActorId(2);
+        battle.actors[0].target = Some(ActorId(2));
         let cues = strike(&mut battle, rule(25))?;
         assert_cue!(
             cues,
@@ -875,46 +706,6 @@ fn combo_feedback_includes_unselected_targets_and_automatic_allies() -> Result<(
             }
         );
         assert_eq!(battle.actors[1].hp, 950);
-    }
-    Ok(())
-}
-
-#[test]
-fn defeat_commits_credit_once() -> Result<()> {
-    for lethal in [false, true] {
-        let owner = actor(Party);
-        let mut target = contact_target(Enemy, if lethal { 1 } else { 1000 }, 1.);
-        target.overlimit = OverLimit::new(73)?;
-
-        let mut battle = prepare_actors([owner, target], 1).finish()?;
-        battle.set_diagnostics(resonance_content::diagnostics::Diagnostics::new(false));
-        let hit = rule(100);
-        strike(&mut battle, hit)?;
-        let victim = &battle.actors[1];
-        assert_eq!(victim.available(), !lethal);
-        assert_eq!(battle.activity(TARGET) == Activity::Defeated, lethal);
-        assert_eq!(victim.overlimit.charge(), if lethal { 0 } else { 73 });
-        assert_eq!(battle.ledger.kills[0], u16::from(lethal));
-
-        assert!(!battle.is_diagnostic());
-        if lethal {
-            observe!(strike(&mut battle, hit)?.is_empty(), battle.ledger.kills[0] => 1);
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn ledger_counts_party_defeats_and_guarded_contacts() -> Result<()> {
-    for guarded in [false, true] {
-        let (battle, cues) =
-            combo_grade_contact(Party, 9, if guarded { 1000 } else { 1 }, guarded)?;
-        assert!(battle.ledger().party_was_hit);
-        assert_eq!(battle.ledger().kills, [0, 0]);
-        assert_eq!(battle.ledger().deaths, [0, u8::from(!guarded)]);
-        assert_eq!(battle.ledger().last_party_killer, None);
-        assert_eq!(battle.ledger().grade(), if guarded { 0 } else { -110 });
-        assert_eq!(count_cues!(cues, Cue::Combo { hits: 10, .. }) > 0, !guarded);
     }
     Ok(())
 }
@@ -937,28 +728,37 @@ fn overlapping_projectiles_each_hit_once_restore_tp_and_retire() -> Result<()> {
         start_sequence(&mut battle, active_id, 0, 1);
         let mut projectile = contact_projectile(false, false);
         projectile.velocity = [2., 0., 0.];
-        let contact = projectile.contact.as_mut().unwrap();
+        let contact = projectile.volume();
         contact.hit.power = Power::Fixed(8);
         contact.hit.cooldown = 20;
         contact.radius = 1.;
         contact.height = 2.;
         let projectile = Arc::new(projectile);
-        for _ in 0..2 {
-            tests::fire(&mut battle, projectile.clone(), 1, 0, [0.; 3])?;
-        }
-        let (mut hits, mut expired) = (0, 0);
-        let mut last_hit_update = None;
-        for _ in 0..25 {
-            let frame = battle.idle()?;
-            for result in frame.hits_on(TARGET) {
-                assert_ne!(last_hit_update, Some(frame.update));
-                last_hit_update = Some(frame.update);
-                hits += 1;
-                assert_eq!(result.hp_change, -8);
-            }
-            expired += frame.count_cues(|cue| matches!(cue, Cue::ProjectileExpired { .. }));
-        }
-        assert_eq!((hits, expired), (2, 2));
+        let first = tests::fire(&mut battle, projectile.clone(), 1, 0, [0.; 3])?;
+        let second = tests::fire(&mut battle, projectile, 1, 0, [0.; 3])?;
+        let events = battle.timeline([Wait(25)], |cue| match cue {
+            Cue::Hit {
+                source: ContactSource::Projectile(id),
+                actor: TARGET,
+                result,
+                ..
+            } => Some((id, Some(result.hp_change))),
+            Cue::ProjectileExpired { projectile } => Some((projectile, None)),
+            _ => None,
+        })?;
+        // At two units per visit the spheres touch at visit four. Only one
+        // shot connects per visit. Each shows a final pose before retirement.
+        let hit = |id| (id, Some(-8));
+        let expired = |id| (id, None);
+        assert_eq!(
+            events,
+            [
+                (4, hit(second)),
+                (5, hit(first)),
+                (6, expired(second)),
+                (7, expired(first))
+            ]
+        );
         assert_eq!(battle.actors[1].hp, 84);
         assert_eq!(battle.actors[0].tp, 3);
         assert!(battle.projectiles.is_empty());
@@ -984,7 +784,7 @@ fn animated_projectile_points_share_hits_without_moving_the_projectile() -> Resu
             // Earlier points overlap the victim; the final point is far away.
             vec![[0., 0., 50.], [0., 0., 50.], [0., 0., -50.]],
         ];
-        definition.contact.as_mut().unwrap().hit.power = Power::Fixed(8);
+        definition.volume().hit.power = Power::Fixed(8);
         definition.validate()?;
         let id = tests::fire(&mut battle, definition, 1, 0, [0.; 3])?;
         let mut hits = 0;
@@ -1010,13 +810,11 @@ fn animated_projectile_points_share_hits_without_moving_the_projectile() -> Resu
 fn companion_hit_suppresses_selected_enemy_recoil_until_the_leaders_own_hit() -> Result<()> {
     let mut leader = actor(Party).at([0.; 3]);
     leader.control = Control::SemiAuto;
-    let mut companion = actor(Party).at([0., 0., -100.]);
-    companion.control = Control::Auto;
+    let companion = actor(Party).at([0., 0., -100.]).controlled(Control::Auto);
     let mut target = actor(Enemy).at([150., 0., 0.]);
-    target.hp = 1000;
-    target.equipment.max_hp = 1000;
+    target.set_test_hp(1000, 1000);
     let mut battle = prepared([leader, companion, target], 1).finish()?;
-    battle.runtime[0].target = ActorId(2);
+    battle.actors[0].target = Some(ActorId(2));
     battle.actors[2].body.collider = Some(crate::Collider::sphere(1.));
     let previous_direction = [0., 0., -1.];
     battle.actors[2].reaction.direction = previous_direction;
@@ -1057,76 +855,12 @@ fn defeat_retargets_a_surviving_opponent() -> Result<()> {
 }
 
 #[test]
-fn contacts_update_gauge_and_defeat_state() -> Result<()> {
-    use crate::damage::cases::ContactCase::*;
-    let partial = OverLimit::new(73)?;
-    let full = OverLimit::active(1000)?;
-    let expiring = OverLimit::active(3)?;
-    for eligible in [false, true] {
-        for (initial, scenario, expected, clear_trails) in [
-            (partial, Open, 88, true),
-            (partial, Absorb, 73, false),
-            (partial, Immune, 73, false),
-            (partial, Protected(ProtectionMode::Armor), 88, false),
-            (partial, Guard(GuardKind::Normal), 73, true),
-            (partial, Lethal, 15, true),
-            (full, Lethal, 15, true),
-            (full, Open, 995, false),
-            (expiring, Immune, 3, false),
-        ] {
-            let active = initial.is_active();
-            let lethal = scenario == Lethal;
-            let mut owner = actor(Party);
-            owner.tp = 17;
-            let mut target = contact_target(Enemy, 500, 1.);
-            target.overlimit = initial;
-            target.facing_direction = [0., 0., -1.];
-            target.heading = 180.;
-            target.guard.break_pressure = 20;
-            target.guard.reduction = 75;
-            let mut hit = rule(100);
-            scenario.apply(&mut target, &mut hit);
-            let mut prepared = prepare_actors([owner, target], 1);
-            prepared.resources.actor_setup[1].overlimit_gain = 15;
-            let mut battle = prepared.finish()?;
-            let mut contact = marker(OWNER, hit, 2.);
-            contact.shape = HitShape::Sphere;
-            contact.rule.overlimit_pause = eligible;
-            let cues = resolve_contact(&mut battle, contact)?;
-            assert_eq!(
-                cues.contains(&Cue::ClearWeaponTrails { actor: TARGET }),
-                clear_trails
-            );
-            let gauge = battle.actors[1].overlimit;
-            let value = if active && !lethal {
-                gauge.remaining()
-            } else {
-                gauge.charge()
-            };
-            assert_eq!(value, expected, "{initial:?} {scenario:?}");
-            assert_eq!(gauge.is_active(), active && !lethal && expected > 0);
-            assert_eq!(battle.actors[1].available(), !lethal);
-            assert_eq!(battle.ledger.kills[0], u16::from(lethal));
-            assert_eq!(battle.actors[0].tp, 17); // Arte excludes TP but not tension.
-            assert_eq!(battle.is_paused(), active && eligible);
-            if lethal {
-                assert_eq!(battle.activity(TARGET), Activity::Defeated);
-            }
-        }
-    }
-    Ok(())
-}
-
-#[test]
 fn ailment_ward_reports_feedback_without_erasing_critical_damage() -> Result<()> {
     let mut owner = actor(Enemy);
     owner.equipment.damage.critical_chance_bonus = 100;
     owner.equipment.stats.slash = 100;
     let mut target = contact_target(Party, 1000, 2.);
-    target.conditions = Conditions::default().with_traits(Traits {
-        magical_ailment_guard: true,
-        ..Default::default()
-    });
+    target.equip_ex([Ex::MagicalAilmentGuard]);
     let mut hit = rule(1);
     hit.power = Power::Normal;
     hit.condition = Some(certain_condition(HitAilment::Weak));

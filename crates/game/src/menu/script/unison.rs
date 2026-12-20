@@ -29,8 +29,14 @@ fn assign(h: &mut Host<'_>, slot: usize, arte: i32) -> Reply<bool> {
         }
         Some(row.key.clone())
     };
-    let edit = Edit::Unison { member, technique };
-    Ok(tech::stage_edit(h, edit)?.is_some())
+    let effect = Edit::Unison {
+        member,
+        technique: technique.clone(),
+    };
+    Ok(tech::stage_edit(h, effect, |party, data| {
+        party.assign_unison_arte(data, member, technique)
+    })?
+    .is_some())
 }
 
 menu_reads! {

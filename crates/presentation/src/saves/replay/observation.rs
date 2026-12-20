@@ -2,14 +2,17 @@
 use super::{events::menu_settled, *};
 
 fn shop_observation(
-    shop: &resonance_game::field::shop::Shop,
+    service: &resonance_game::field::Service,
     party: Option<&resonance_events::party::Party>,
 ) -> Result<serde_json::Value> {
+    let Some(shop) = service.activity.shop() else {
+        return Ok(serde_json::Value::Null);
+    };
     let party = party.context("observed shop has no party")?;
     Ok(serde_json::json!({
-        "id":shop.id, "rows":shop.rows, "closed":shop.closed,
-        "ui":shop.scripts.as_ref().and_then(|scripts| scripts.frame()).map(|frame| frame.snapshot()),
-        "total":shop.total(party),
+        "id":shop.id, "rows":shop.rows, "closed":service.closed,
+        "ui":service.scripts.script_frame().map(|frame| frame.snapshot()),
+        "total":shop.total(&service.activity.resources, party),
         "gald":party.gald,"spent_gald":party.spent_gald,"visited":party.travel.visited_shops,
         "items":party.items
     }))
@@ -78,17 +81,20 @@ pub(super) fn menu_observation(
     let mut flags = BTreeMap::new();
     for (index, member) in party.members.iter().enumerate() {
         names.insert(&member.character, menu.character_name(index));
-        let enabled = member.techniques.difference(&member.disabled_techniques);
+        let enabled = member
+            .training
+            .techniques
+            .difference(&member.disabled_techniques);
         flags.insert(
             &member.character,
-            (&member.techniques, enabled.collect::<Vec<_>>()),
+            (&member.training.techniques, enabled.collect::<Vec<_>>()),
         );
     }
     result["names"] = to_value(names)?;
     result["tech_flags"] = to_value(flags)?;
     let rename_gems = party.items.iter().filter_map(|(key, count)| {
         use resonance_content::menu_data::ItemView;
-        (data.items.get(key)?.view == Some(ItemView::NameEditor)).then_some(u64::from(*count))
+        (data.items.get(key).ok()?.view == Some(ItemView::NameEditor)).then_some(u64::from(*count))
     });
     result["rename_gems"] = json!(rename_gems.sum::<u64>());
     // Record the gameplay choices by slot. Which slot is highlighted belongs to
@@ -139,18 +145,50 @@ pub(super) fn menu_observation(
     Ok(result)
 }
 
+pub(super) fn sample(world: &World) -> Result<Value> {
+    let mut capture = json!({
+        "scene":recording_scene(world)?, "presentation_counter":world.resource::<Clock>().0.tick(),
+        "battle":world.get_resource::<crate::battle::Owner>().and_then(|owner|owner.diagnostic())
+    });
+    if let Some(session) = world
+        .get_resource::<new_game::Session>()
+        .filter(|s| s.is_field())
+    {
+        let field = session.field();
+        let scene = &field.events.world;
+        capture["tick"] = json!(field.events.tick());
+        capture["drawn_effects"] = world
+            .get_resource::<crate::field_effects::Artwork>()
+            .map_or(serde_json::Value::Null, |art| art.diagnostic(scene));
+        capture["save_points"] = crate::field_view::save_point_diagnostic(world);
+        capture["checkpoint"] = serde_json::to_value(field.checkpoint().ok())?;
+        capture["restored_checkpoint"] = serde_json::to_value(&session.restored_checkpoint)?;
+    }
+    Ok(capture)
+}
+
 pub(super) fn observe(
     world: &mut World,
     name: &str,
     update: u32,
     audio_frame: u64,
-) -> Result<serde_json::Value> {
-    let checkpoint_available = checkpoint(world).is_ok();
-    let mut capture = serde_json::json!({"name":name, "update":update, "audio_frame":audio_frame,
-        "checkpoint_available":checkpoint_available,
-        "asset_reads":world.resource::<loading::Resident>().memory_reads.load(Ordering::Acquire),
-        "scene":recording_scene(world)?, "presentation_counter":world.resource::<Clock>().0.tick(),
-        "battle":world.get_resource::<crate::battle::Owner>().and_then(|owner|owner.diagnostic())});
+    submission: Option<Value>,
+) -> Result<Value> {
+    // Degraded captures may have failed before submission. Still publish a
+    // diagnostic observation when the owning scene can be inspected.
+    let mut capture = match submission {
+        Some(sample) => sample,
+        None => sample(world)?,
+    };
+    capture["name"] = name.into();
+    capture["update"] = update.into();
+    capture["audio_frame"] = audio_frame.into();
+    capture["checkpoint_available"] = checkpoint(world).is_ok().into();
+    capture["asset_reads"] = world
+        .resource::<loading::Resident>()
+        .memory_reads
+        .load(Ordering::Acquire)
+        .into();
     capture["model_preview"] = serde_json::to_value(crate::model_preview::diagnostic(world))?;
     if let Some(control) = world.get_resource::<crate::field_audio::Control>()
         && let Some(settings) = control.consumed_settings()?
@@ -171,15 +209,8 @@ pub(super) fn observe(
             serde_json::json!(scene.save_points.iter().any(|point| point.active));
         capture["field"] = serde_json::json!(field.field);
         capture["story"] = serde_json::json!(field.story_progress()?);
-        capture["tick"] = serde_json::json!(field.events.tick());
         capture["position"] = serde_json::json!(actor.map(|actor| actor.position));
         capture["heading"] = serde_json::json!(actor.map(|actor| actor.heading));
-        capture["drawn_effects"] = world
-            .get_resource::<crate::field_effects::Artwork>()
-            .map_or(serde_json::Value::Null, |art| art.diagnostic(scene));
-        capture["save_points"] = crate::field_view::save_point_diagnostic(world);
-        capture["checkpoint"] = serde_json::to_value(field.checkpoint().ok())?;
-        capture["restored_checkpoint"] = serde_json::to_value(&session.restored_checkpoint)?;
         capture["persistent_party"] = serde_json::to_value(&scene.party)?;
         capture["skit"] = serde_json::to_value(field.active_skit.as_ref().map(|skit| {
             serde_json::json!({"id":skit.key,"title":skit.title,
@@ -201,8 +232,9 @@ pub(super) fn observe(
             .map(|prompt|serde_json::json!({"opacity":prompt.opacity,"text_opacity":prompt.text_opacity})))?;
         capture["skit_prompt"] = serde_json::to_value(field.skit_prompt())?;
         capture["shop"] = field
-            .shop()
-            .map(|shop| shop_observation(shop, scene.party.as_ref()))
+            .service
+            .as_ref()
+            .map(|service| shop_observation(service, scene.party.as_ref()))
             .transpose()?
             .unwrap_or(serde_json::Value::Null);
         capture["party"] = serde_json::to_value(scene.party.as_ref().map(|party|serde_json::json!({

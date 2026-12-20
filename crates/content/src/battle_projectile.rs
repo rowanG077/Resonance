@@ -1,5 +1,5 @@
 //! Projectile motion and contact settings. Encounters supply actor and resource bindings.
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 
 pub const PATH: &str = "battle/projectiles.jsonc";
 
@@ -38,46 +38,35 @@ pub struct ResidentSpell {
 
 impl ResidentSpell {
     pub fn validate(&self) -> Result<()> {
-        requirements!("resident spell launch sound must be an effect cue" =>
-            matches!(self.sound, None | Some(crate::battle_voice::Sound::Cue(_)))
-        );
-        let delayed_origin = self.origin.waits_for_scene() || self.origin.waits_for_target();
-        let ready = |tick| tick <= self.duration && (tick > 0 || !delayed_origin);
-        requirements!("invalid resident spell timeline" =>
-            self.duration > 0,
-            (!self.contacts.is_empty()
-                || self.startup.is_some()
-                || !self.effects.is_empty()),
-            self.startup.is_none_or(|event| ready(event.tick)),
-            self
+        matches!(self.sound, None | Some(crate::battle_voice::Sound::Cue(_)))
+            .require("resident spell launch sound must be an effect cue")?;
+        let first = self.origin.first_tick(0);
+        let ready = |tick| tick <= self.duration && u32::from(tick) >= first;
+        (self.duration > 0
+            && (!self.contacts.is_empty() || self.startup.is_some() || !self.effects.is_empty())
+            && self.startup.is_none_or(|event| ready(event.tick))
+            && self
                 .effects
                 .iter()
-                .all(|effect| effect.tick.is_some_and(ready)),
-            self
+                .all(|effect| effect.tick.is_some_and(ready))
+            && self
                 .contacts
                 .windows(2)
-                .all(|pair| pair[0].tick <= pair[1].tick)
-        );
+                .all(|pair| pair[0].tick <= pair[1].tick))
+        .require("invalid resident spell timeline")?;
         for contact in &self.contacts {
             contact.validate_aim()?;
             // Contact artwork plays at the callback, then the projectile visits one tick later.
-            ensure!(
-                contact.tick < self.duration
-                    && (contact.effect_members.is_empty() || ready(contact.tick)),
-                "invalid resident spell contact tick {}",
-                contact.tick
-            );
+            (contact.tick < self.duration
+                && (contact.effect_members.is_empty() || ready(contact.tick)))
+            .require_with(|| format!("invalid resident spell contact tick {}", contact.tick))?;
             let hit = contact.hit_variant.unwrap_or(0);
-            ensure!(
-                usize::from(hit) < self.hits.len(),
-                "missing resident spell hit {hit}"
-            );
+            (usize::from(hit) < self.hits.len())
+                .require_with(|| format!("missing resident spell hit {hit}"))?;
         }
-        ensure!(
-            self.turn.is_none_or(|turn| turn.ticks > 0),
-            "invalid resident spell turn"
-        );
-        Ok(())
+        self.turn
+            .is_none_or(|turn| turn.ticks > 0)
+            .require("invalid resident spell turn")
     }
 }
 
@@ -261,12 +250,10 @@ pub struct ProjectileMotion {
 
 impl ProjectileMotion {
     pub fn validate_velocity_jitter(&self) -> Result<()> {
-        requirements!("invalid projectile velocity jitter" =>
-            self.velocity_jitter
-                .iter()
-                .all(|amplitude| amplitude.is_finite())
-        );
-        Ok(())
+        self.velocity_jitter
+            .iter()
+            .all(|amplitude| amplitude.is_finite())
+            .require("invalid projectile velocity jitter")
     }
 }
 
@@ -331,4 +318,13 @@ pub struct NativeBindings {
     /// Unsupported templates stay available for diagnostics without blocking import.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsupported_reason: Option<String>,
+}
+
+impl Projectile {
+    pub(crate) fn uses_skill_effect(&self) -> bool {
+        let row = &self.bindings;
+        [row.birth_effect, row.trail_effect, row.ground_effect]
+            .iter()
+            .any(|effect| effect.bank == 2 && effect.member != 0)
+    }
 }

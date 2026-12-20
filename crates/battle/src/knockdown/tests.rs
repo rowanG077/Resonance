@@ -1,20 +1,15 @@
 use super::*;
+use crate::tests::prelude::*;
 use crate::{
-    ActionId, Affinity, Control, Cue, GuardResult, HitRule, Power, RecoilKind, Rejection,
+    Affinity, GuardResult, HitRule, Power, RecoilKind, Rejection,
     damage::cases::Combat,
-    tests::scenario::Step::{Interrupt, Pause, Tick, Wait},
-    tests::{
-        action, action_request, actor, actor_with_collider, assert_cue, count_cues, cue_values,
-        model_definition, prepare_actors,
-    },
+    tests::{action, action_request},
 };
-use resonance_content::observe;
 
 const VICTIM: ActorId = ActorId(1);
 
 fn hit() -> HitRule {
-    let mut rule = crate::tests::hit();
-    rule.power = Power::Fixed(32);
+    let mut rule = crate::tests::fixed_hit(32);
     rule.stagger = 5;
     rule.hitstun = 20;
     rule
@@ -35,25 +30,9 @@ fn contact(battle: &mut Battle, rule: HitRule) -> Vec<Cue> {
     cues
 }
 
-fn set_target_model(battle: &mut Battle, model: crate::ModelDefinition) {
-    battle.set_models(
-        crate::Models::new(
-            battle.actors(),
-            vec![None, Some(std::sync::Arc::new(model))],
-            Default::default(),
-            Default::default(),
-        )
-        .unwrap(),
-    );
-}
-
 fn assert_paused(battle: &mut Battle, id: ActorId) {
     let before = battle.actors[id].clone();
-    let motion = |state: &Battle| {
-        state
-            .models()
-            .and_then(|models| models.main_motion_observation(id))
-    };
+    let motion = |state: &Battle| state.models.main_motion_observation(id);
     let pose = motion(battle);
     battle.play(Pause).unwrap();
     observe!(battle.actors[id] => before, motion(battle) => pose);
@@ -179,7 +158,7 @@ fn knockdown_without_models_recovers_and_preserves_pause() -> Result<()> {
     let mut target = actor(Side::Enemy);
     target.reaction.stagger.duration = 2;
     let mut battle = prepare_actors([target], 1).finish()?;
-    battle.enter_knockdown(ActorId(0), &mut vec![]);
+    battle.enter_knockdown(ActorId(0));
     battle.set_diagnostics(resonance_content::diagnostics::Diagnostics::default());
     assert_paused(&mut battle, ActorId(0));
     battle.trace_actor(
@@ -216,7 +195,7 @@ fn reaching_threshold_precedes_stun_even_for_knockdown_immune_profiles() -> Resu
         model.reactions.down = Some(8);
         model.reactions.get_up = Some(10);
         model.idle_motions[0] = Some(0);
-        set_target_model(&mut battle, model);
+        battle.show_models_with([(VICTIM, model)], Default::default())?;
         let mut rule = hit();
         rule.stun_chance = 100;
         let cues = contact(&mut battle, rule);
@@ -264,7 +243,6 @@ fn stagger_interrupts_actor_tasks_but_preserves_released_work() -> Result<()> {
             ActorId(1),
             crate::SpellSlot::Primary,
             None,
-            &mut vec![],
         )?
         .unwrap();
     let request = action_request(1, key, 1);
@@ -293,10 +271,10 @@ fn stagger_interrupts_actor_tasks_but_preserves_released_work() -> Result<()> {
 }
 
 fn contact_battle(mut target: Actor) -> Battle {
-    let mut owner = actor(Side::Party).at(target.position);
-    owner.control = Control::Manual;
-    target.hp = 500;
-    target.equipment.max_hp = 500;
+    let owner = actor(Side::Party)
+        .at(target.position)
+        .controlled(Control::Manual);
+    target.set_test_hp(500, 500);
     target.control = Control::Enemy;
     target.heading = 180.;
     target.facing_direction = [0., 0., -1.];
@@ -344,8 +322,8 @@ crate::tests::scenario::commands! {
             model.idle_motions = [Some(0), None];
             model.reactions.down = Some(8);
             model.reactions.get_up = Some(10);
-            set_target_model(b, model);
-            b.set_task(VICTIM.index(), ActorTask::Knockdown(Recovery::Down { remaining: 3 }));
+            b.show_models_with([(VICTIM, model)], Default::default())?;
+            b.set_task(VICTIM, ActorTask::Knockdown(Recovery::Down { remaining: 3 }));
             let pose = |b: &Battle| {
                 let motion = b.motion(VICTIM);
                 (motion.clip, motion.frame, motion.finished)
@@ -443,10 +421,9 @@ fn pratfall_counts_ground_impacts_once_and_not_airborne_knockdowns() {
     let target = actor(Side::Party).at([0., 10., 0.]);
     let mut battle = contact_battle(target);
     battle.actors[1].reaction.recoil.kind = RecoilKind::Launched;
-    let mut cues = Vec::new();
     for (height, count) in [(10., 0), (0., 1), (0., 1)] {
         battle.actors[1].position[1] = height;
-        battle.apply_knockdown_impact(VICTIM, &mut cues);
+        battle.apply_knockdown_impact(VICTIM);
         assert_eq!(battle.ledger.achievements[1].knockdowns, count);
     }
 }

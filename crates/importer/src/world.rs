@@ -12,18 +12,17 @@ mod visuals;
 pub(crate) use cinematics::localized;
 pub(crate) use visuals::marker_key;
 
-pub(crate) fn cook(
-    source: &Source,
-    library: &Path,
-    models: &crate::field_models::Models,
-) -> Result<()> {
-    let image = source.executable.as_ref();
-    library.save("world/movement.jsonc", &movement::read(image)?)?;
-    library.save("world/encounters.jsonc", &encounters::read(image)?)?;
+pub(crate) fn cook(models: &crate::field_models::Models, banks: &mut AudioBindings) -> Result<()> {
+    let job = models.job;
+    let source = job.source;
+    let image = source.image();
+    job.output
+        .save("world/movement.jsonc", &movement::read(image)?)?;
+    job.output
+        .save("world/encounters.jsonc", &encounters::read(image)?)?;
     let native = image.text(0x870980)?;
     let (_, script) = crate::script::cook(
-        source,
-        library,
+        job,
         "world",
         symphonia_script::compiler::scenario::Context::World,
         |source| {
@@ -32,10 +31,62 @@ pub(crate) fn cook(
                 .context("missing world scenario")
         },
     )?;
-    terrain::cook(source, library, image)?;
+    terrain::cook(job)?;
     actors::cook(models)?;
-    visuals::cook(source, library, image)?;
-    assemble(source, library, &script)
+    visuals::cook(job)?;
+
+    use crate::audio_fields::services;
+    use symphonia_constants::MusicId;
+    let mut media = script.media()?;
+    let scenes = cinematics::rules(source.image(), &mut media.effects)?;
+    // Travel and battle entry use cues absent from the scenario.
+    media.effects.extend([24, 25, 26]);
+    media.effects.extend(services());
+    media.music.extend(
+        [
+            MusicId::TheLandOfSylvarant,
+            MusicId::WalkingOnTetheAlla,
+            MusicId::TripOnTheShip,
+            MusicId::AviatorsRheaBird,
+        ]
+        .map(|id| Some(i32::from(id.raw()))),
+    );
+    media
+        .voices
+        .retain(|voice| voice.is_none_or(|id| id >= 1 << 16));
+    media.voices.extend(&script.voices);
+    let mut selected = crate::audio_fields::scripted(job, banks, media)?;
+    cinematics::cook(job, scenes, banks, &mut selected)?;
+    let sky_fog_colors = [
+        fog_color(image, 0x4b739b, 0x4b73a1)?,
+        fog_color(image, 0x4b757d, 0x4b757f)?,
+    ];
+    let definition = document::Definition {
+        script: "world/scenario.sym".into(),
+        audio: selected,
+        rheairds_item: Some(crate::items::source_key(58)?),
+        movement: "world/movement.jsonc".into(),
+        encounters: "world/encounters.jsonc".into(),
+        continents: [
+            (
+                resonance_content::overworld::World::Sylvarant,
+                "world/sylvarant/continent.jsonc".into(),
+            ),
+            (
+                resonance_content::overworld::World::TetheAlla,
+                "world/tethe-alla/continent.jsonc".into(),
+            ),
+        ]
+        .into(),
+        dust: std::array::from_fn(|index| format!("world/effects/dust-{index}.ktx2")),
+        skies: [
+            document::ModelKey::new("world/models/skies/normal")?,
+            document::ModelKey::new("world/models/skies/late")?,
+        ],
+        sky_fog_colors,
+    };
+    definition.validate()?;
+    job.output.save(document::PATH, &definition)
 }
 
 pub(crate) fn float(image: &PeImage, address: u32) -> Result<f32> {
@@ -43,8 +94,7 @@ pub(crate) fn float(image: &PeImage, address: u32) -> Result<f32> {
     Ok(value)
 }
 pub(crate) fn double(image: &PeImage, address: u32) -> Result<f32> {
-    native!(pe image; value: double @ address => value.is_finite(), "nonfinite world parameter");
-    Ok(value)
+    image.finite_double(address, "nonfinite world parameter")
 }
 /// Travelling party models are driven by player motion. Scenery and
 /// independent actors play their first clip automatically.
@@ -107,91 +157,22 @@ fn fog_color(image: &PeImage, red: u32, green_blue: u32) -> Result<[u8; 3]> {
 fn stack_array(image: &PeImage, origin: i32, runs: &[(u32, usize, usize)]) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     for &(start, count, stride) in runs {
-        ensure!(matches!(stride, 7 | 10), "invalid world stack-array stride");
+        matches!(stride, 7 | 10).require("invalid world stack-array stride")?;
         for index in 0..count {
             let instruction = image.slice(start + (index * stride) as u32, stride)?;
             let displacement = if stride == 10 {
-                ensure!(instruction[..2] == [0xc7, 0x85], "expected EBP disp32 MOV");
+                (instruction[..2] == [0xc7, 0x85]).require("expected EBP disp32 MOV")?;
                 word(instruction, 2)? as i32
             } else {
-                ensure!(instruction[..2] == [0xc7, 0x45], "expected EBP disp8 MOV");
+                (instruction[..2] == [0xc7, 0x45]).require("expected EBP disp8 MOV")?;
                 i32::from(instruction[2] as i8)
             };
-            requirements!("unordered world stack array" =>
-                displacement == origin + bytes.len() as i32
-            );
+            (displacement == origin + bytes.len() as i32).require("unordered world stack array")?;
             bytes.extend_from_slice(&instruction[stride - 4..]);
         }
     }
     Ok(bytes)
 }
-/// Publish the world entry point only after all referenced owners exist.
-fn assemble(source: &Source, library: &Path, script: &crate::script::Script) -> Result<()> {
-    use crate::audio_fields::{Recordings, services};
-    use symphonia_constants::MusicId;
-    let mut media = script.media()?;
-    let scenes = cinematics::rules(&source.executable, &mut media.effects)?;
-    let banks = Recordings::read(source, library, media.effects.iter().copied())?;
-    media
-        .voices
-        .retain(|voice| voice.is_none_or(|id| id >= 1 << 16));
-    media.voices.extend(&script.voices);
-    let mut selected = banks.scene(media, None)?;
-    // Travel services emit fixed aliases for Rheairds, ship and portal departure.
-    for id in [24, 25, 26] {
-        let key = banks
-            .effects
-            .find(id)
-            .with_context(|| format!("unmapped media ID {id}"))?;
-        selected.effects.insert(key.clone());
-    }
-    for id in services() {
-        selected.effects.insert(banks.effects.target(id)?.clone());
-    }
-    for id in [
-        MusicId::TheLandOfSylvarant,
-        MusicId::WalkingOnTetheAlla,
-        MusicId::TripOnTheShip,
-        MusicId::AviatorsRheaBird,
-    ] {
-        selected
-            .music
-            .insert(banks.music.target(u32::from(id.raw()))?.clone());
-    }
-    cinematics::cook(source, library, scenes, &banks, &mut selected)?;
-    let image = source.executable.as_ref();
-    let sky_fog_colors = [
-        fog_color(image, 0x4b739b, 0x4b73a1)?,
-        fog_color(image, 0x4b757d, 0x4b757f)?,
-    ];
-    let definition = document::Definition {
-        script: "world/scenario.sym".into(),
-        audio: selected,
-        rheairds_item: Some(crate::items::source_key(58)?),
-        movement: "world/movement.jsonc".into(),
-        encounters: "world/encounters.jsonc".into(),
-        continents: [
-            (
-                resonance_content::overworld::World::Sylvarant,
-                "world/sylvarant/continent.jsonc".into(),
-            ),
-            (
-                resonance_content::overworld::World::TetheAlla,
-                "world/tethe-alla/continent.jsonc".into(),
-            ),
-        ]
-        .into(),
-        dust: std::array::from_fn(|index| format!("world/effects/dust-{index}.ktx2")),
-        skies: [
-            document::ModelKey::new("world/models/skies/normal")?,
-            document::ModelKey::new("world/models/skies/late")?,
-        ],
-        sky_fog_colors,
-    };
-    definition.validate()?;
-    library.save(document::PATH, &definition)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,7 +182,7 @@ mod tests {
     fn cooked_world_owners_prepare_through_shared_reader() -> Result<()> {
         let library = crate::tests::cooked_library()?;
         let mut snapshot = library.snapshot();
-        let (definition, world) = document::capture(&mut snapshot, &|| false)?;
+        let (definition, world) = document::capture(&mut snapshot)?;
         world.validate_content(|_| true)?;
         observe!(
             world.worlds.iter().map(Vec::len).collect::<Vec<_>>() => [108, 108],
@@ -214,7 +195,7 @@ mod tests {
             .document::<NativeBindings<document::Presentation>>(document::cinematics::BINDINGS)?;
         assert_eq!(cinematics.iter().count(), 14);
         for (id, key) in cinematics.iter() {
-            let scenes = document::cinematics::capture(&mut snapshot, key, &|| false)?;
+            let scenes = document::cinematics::capture(&mut snapshot, key)?;
             observe!(scenes[key].presentation.fog_color => (id == 521).then_some([156, 166, 176]));
         }
         definition.audio.resolve(&mut snapshot)?;

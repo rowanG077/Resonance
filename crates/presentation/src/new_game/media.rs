@@ -1,40 +1,26 @@
 //! Selected media extends the current scene's bank while its simulation is paused.
 use super::*;
+use resonance_content::Required;
 
-pub(super) struct WorldEntry {
-    pub(super) session: resonance_game::overworld::Session,
-    pub(super) package: overworld::Package,
-    pub(super) source: Option<resonance_events::Operation>,
-}
-impl WorldEntry {
-    /// Rules run once on this private candidate; its actual choices select media.
-    pub(super) fn capture(
-        mut self,
+impl Session {
+    /// Entry rules run once on this private candidate. Its actual choices
+    /// select media before any session reaches the renderer or mixer.
+    pub(super) fn world_session(
+        mut session: resonance_game::overworld::Session,
+        mut package: overworld::Package,
         cache: &mut Cache,
-        cancelled: impl Fn() -> bool,
+        cancelled: impl Fn() -> bool + Sync,
     ) -> Result<Self> {
-        let world = &self.package.world;
-        if let Some(selection) = overworld::Selection::entry(world, &self.session)? {
-            self.package = selection.capture(
-                world.namespace()?,
-                cache,
-                &cancelled,
-                world.menu.files.diagnostics().clone(),
-            )?;
-            self.session.install_prepared_sources(&self.package.world)?;
+        if let Some(selection) = overworld::Selection::entry(&package.world, &session)? {
+            package = selection.extend(package, cache, &cancelled)?;
+            session.install_models(&package.world)?;
         }
-        ensure!(
-            !cancelled()
-                && self
-                    .source
-                    .as_ref()
-                    .is_none_or(|operation| operation.is_pending()),
-            "world entry preparation cancelled"
-        );
-        self.package
+        (!cancelled()).require("world entry preparation cancelled")?;
+        package
             .audio
-            .install_voice_clocks(&mut self.session.events.world);
-        Ok(self)
+            .install_voice_clocks(&mut session.events.world);
+        let scene = overworld::Scene::new(session, package.world)?;
+        Ok(Self::new(Scene::World(Box::new(scene), package.audio)))
     }
 }
 
@@ -59,9 +45,9 @@ impl PreparedSkit {
             diagnostics::Diagnostics, field_audio::document, font::DialogueArt, input_prompts,
             preparation, session,
         };
-        let mut snapshot = library.snapshot();
-        let diagnostics = Diagnostics::new(true);
-        preparation::records(&mut snapshot, &|| false)?;
+        let mut snapshot = library.prepare(Diagnostics::new(true), &|| false);
+        snapshot.check()?;
+        library.check_menu()?;
         let spec = snapshot.document_arc::<DialogueArt>(DialogueArt::PATH)?;
         preparation::font(&mut snapshot, &spec.font)?;
         spec.prepare_images(|path| snapshot.read(path, preparation::ASSET_LIMIT))?;
@@ -75,20 +61,17 @@ impl PreparedSkit {
             &environment,
             audio_inputs,
             &mut snapshot,
-            diagnostics.clone(),
-            &|| false,
         )?;
-        let files = Arc::new(Files::from_snapshot(snapshot, || false, diagnostics)?);
+        let files = Arc::new(Files::from_snapshot(snapshot)?);
         let data = Arc::new(session::SessionData::load(&files)?);
+        library.validate_message_names(files.diagnostics())?;
         let resources = resonance_events::ResourceLibrary {
-            library: Some(library.clone()),
-            text: Arc::new(data.game_text(files.diagnostics())?),
-            session_data: Some(data),
+            content: data.into(),
             ..Default::default()
         };
         let skit = Self::capture(
             files.clone(),
-            resources,
+            &resources,
             key.clone(),
             audio,
             Vec::new(),
@@ -100,11 +83,11 @@ impl PreparedSkit {
     /// The live worker and device-free tools use the same selected scene boundary.
     pub(crate) fn capture(
         files: Arc<Files>,
-        parent: resonance_events::ResourceLibrary,
+        parent: &resonance_events::ResourceLibrary,
         key: resonance_content::skit::document::Key,
         mut audio: Arc<Bank>,
         mut references: Vec<symphonia_script::authored::AssetReference>,
-        cancelled: impl Fn() -> bool,
+        cancelled: impl Fn() -> bool + Sync,
     ) -> Result<Self> {
         let library = files
             .library()
@@ -112,7 +95,7 @@ impl PreparedSkit {
             .clone();
         let diagnostics = files.diagnostics().clone();
         use resonance_content::{preparation, skit::document};
-        let mut snapshot = library.snapshot();
+        let mut snapshot = library.prepare(diagnostics, &cancelled);
         snapshot.reuse(files)?;
         let definition: document::Definition = snapshot.capture_resource(&key)?;
         let source = snapshot.read(&definition.script, preparation::JSON_LIMIT)?;
@@ -121,10 +104,10 @@ impl PreparedSkit {
             if resonance_game::authored::script_kind(&definition.script, source)?
                 == resonance_game::authored::ScriptKind::Scenario
             {
-                document::capture_scenario(&mut snapshot, &key, &cancelled)?
+                document::capture_scenario(&mut snapshot, &key)?
             } else {
-                let sources = preparation::scripts(&mut snapshot, &cancelled)?;
-                let mut resources = ScriptResources::new(&library, Some(&parent.text), |path| {
+                let sources = preparation::scripts(&mut snapshot)?;
+                let mut resources = ScriptResources::new(&library, |path| {
                     snapshot.read(path, preparation::ASSET_LIMIT)
                 });
                 let program = resonance_game::authored::prepare_skit(
@@ -134,24 +117,20 @@ impl PreparedSkit {
                     &mut resources,
                 )?;
                 references.extend(resources.assets);
-                (
-                    document::capture_selected(&mut snapshot, &key, &cancelled)?,
-                    program,
-                )
+                (document::capture_selected(&mut snapshot, &key)?, program)
             };
-        document::capture_assets(&mut snapshot, &mut catalog, references.iter(), &cancelled)?;
+        document::capture_assets(&mut snapshot, &mut catalog, references.iter())?;
         crate::field_audio::Cache::default().capture_skits(
             &mut audio,
             &catalog,
             references,
             &mut snapshot,
-            &cancelled,
         )?;
-        let files = Arc::new(Files::from_snapshot(snapshot, &cancelled, diagnostics)?);
+        let files = Arc::new(Files::from_snapshot(snapshot)?);
         let prepared = resonance_game::skit::Prepared::load_one(
             Arc::new(catalog),
             &files,
-            &parent,
+            parent,
             &key,
             program,
         )?;
@@ -175,10 +154,7 @@ impl Session {
     }
     /// Prepared audio may await the mixer without blocking its ready graphics.
     pub(crate) fn media_capturing(&self) -> bool {
-        self.pending_audio.is_some()
-            || self.pending_skit.is_some()
-            || self.pending_models.is_some()
-            || self.pending_world.is_some()
+        self.pending_audio.is_some() || self.pending_skit.is_some() || self.pending_models.is_some()
     }
 
     /// World model selection runs on simulation steps. Between steps only
@@ -225,7 +201,7 @@ impl Session {
             return Ok(false);
         }
         if let Some(pending) = &self.pending_audio {
-            let Some(result) = pending.poll()? else {
+            let Some(result) = pending.result() else {
                 return Ok(false);
             };
             self.pending_audio = None;
@@ -244,16 +220,15 @@ impl Session {
             "selected audio",
             self.files(),
             "selected audio requires a content namespace",
-            move |snapshot, cancelled| {
-                crate::field_audio::Cache::default()
-                    .augment(&mut bank, missing, snapshot, &cancelled)?;
+            move |snapshot| {
+                crate::field_audio::Cache::default().augment(&mut bank, missing, snapshot)?;
                 Ok(bank)
             },
         )?);
         Ok(false)
     }
     fn prepare_world_models(&mut self, resident: &Resident) -> Result<bool> {
-        let Scene::World(scene, audio) = &mut self.scene else {
+        let Some(scene) = self.overworld() else {
             self.pending_models = None;
             return Ok(true);
         };
@@ -261,27 +236,37 @@ impl Session {
             || scene.session.events.world.field_transition.is_some()
             || scene.session.events.world.world_transition.is_some()
         {
-            return Ok(true);
-        }
-        if let Some(task) = &self.pending_models {
-            let Some(result) = task.poll()? else {
-                return Ok(false);
-            };
             self.pending_models = None;
-            let next = result?;
-            scene.install_prepared(next.world)?;
-            resident.files.install(scene.package.menu.files.clone());
-            *audio = next.audio;
             return Ok(true);
         }
-        let files = &scene.package.menu.files;
-        let library = files.library().context("world model namespace missing")?;
-        let selection = overworld::Selection::active(scene, [])?;
+        let selection = overworld::Selection::active(scene, Default::default())?;
         if selection.ready(&scene.package) {
+            self.pending_models = None;
             return Ok(true);
         }
-        self.pending_models = Some(selection.pending(library, resident)?);
-        Ok(false)
+        let request = selection.request(scene);
+        let Some(next) = self.select(
+            |s| &mut s.pending_models,
+            request,
+            |s| {
+                let package = s.world_package().context("missing world for artwork")?;
+                crate::loading::WorldPending::cached(
+                    "world artwork",
+                    resident,
+                    move |cache, _, stop| selection.extend(package, cache, stop),
+                )
+            },
+        )?
+        else {
+            return Ok(false);
+        };
+        let Scene::World(scene, audio) = &mut self.scene else {
+            unreachable!()
+        };
+        scene.install_prepared(next.world)?;
+        resident.files.install(scene.package.menu().files.clone());
+        *audio = next.audio;
+        Ok(true)
     }
 
     fn prepare_skit(&mut self, resident: &Resident) -> Result<bool> {
@@ -300,7 +285,7 @@ impl Session {
                 let references = s.events.skit_assets()?;
                 let audio = s.audio_bank.clone();
                 Task::spawn(format!("skit {key}"), move |stop| {
-                    PreparedSkit::capture(files, parent, key, audio, references, stop)
+                    PreparedSkit::capture(files, &parent, key, audio, references, stop)
                 })
             },
         )?;

@@ -1,5 +1,5 @@
 //! Atomic inventory exchanges, independent of menu selection and focus.
-use super::{Party, SessionData};
+use super::{PartyData, SessionData};
 use resonance_content::menu_data::crafting::Recipe;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8,7 +8,7 @@ pub enum CraftError {
     InventoryFull,
 }
 
-impl Party {
+impl PartyData {
     pub fn check_recipe(&self, data: &SessionData, recipe: &Recipe) -> Result<(), CraftError> {
         let required = &recipe.ingredients;
         if required

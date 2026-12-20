@@ -1,16 +1,15 @@
 //! Replay the ready boundary, noncombat entry and recorded controller changes.
 use super::{Binding, Case, Observation, Trace, Witness, random_inputs::Pin, secondary_body};
-use anyhow::{Context as ContextExt, Result, ensure};
+use crate::battle::prelude::*;
+use anyhow::{Context as ContextExt, Result};
 use resonance_battle::{
     ActorId, AmbientEffect, Battle, BattleClock, BattleFrame, BattleInput, ButtonInput, CameraPose,
     Control, ControlInput, ControllerPort, Effects, FixtureMotion, ModelRequest, MotionBinding,
     Pose, WeaponSlot,
 };
 use resonance_content::battle_profile::RecurringEffect;
-use resonance_content::requirements;
 use serde::Deserialize;
-use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use serde_json::Value;
 
 /// Reconstruct the camera and body poses at the idle boundary. The first
 /// sampled body frame may already include one presentation update while
@@ -52,28 +51,27 @@ impl<'a> Entry<'a> {
         let presentation = setup["initial_battle"].read("presentation_tick")?;
         let combat: u32 = source.frames[0].read("combat_tick")?;
         let onset: u32 = source.frames[0].read("presentation_tick")?;
-        requirements!("source admission delay disagrees with its observed clocks" =>
-            combat.checked_sub(ready) == Some(request)
-        );
+        (combat.checked_sub(ready) == Some(request))
+            .require("source admission delay disagrees with its observed clocks")?;
         let updates = onset
             .checked_sub(presentation)
             .and_then(|n| n.checked_sub(request))
             .and_then(|n| n.checked_sub(frozen))
             .context("source presentation clock precedes its qualified combat/menu clocks")?;
-        requirements!("source non-combat prelude is not an observed entry interval" =>
-            updates <= max_updates, (updates == 0 || ready == 0)
-        );
+        (updates <= max_updates && (updates == 0 || ready == 0))
+            .require("source non-combat prelude is not an observed entry interval")?;
         let ambient: Option<AmbientClock> = setup.optional("ready_ambient_effect")?;
         if let Some(clock) = &ambient {
             let at = u32::from(clock.elapsed_updates);
-            requirements!("source ambient phase differs from the observed ready clock" =>
-                clock.interval > 0, clock.counter < clock.interval,
-                clock.elapsed_updates % clock.interval == clock.counter,
-                at <= presentation, (ready != 0 || presentation == at)
-            );
+            (clock.interval > 0
+                && clock.counter < clock.interval
+                && clock.elapsed_updates % clock.interval == clock.counter
+                && at <= presentation
+                && (ready != 0 || presentation == at))
+                .require("source ambient phase differs from the observed ready clock")?;
         }
         let deployed: Option<bool> = setup.optional("defense_deployed")?;
-        requirements!("fixture deployment must begin from its initial phase" => deployed != Some(true));
+        (deployed != Some(true)).require("fixture deployment must begin from its initial phase")?;
         Ok(Self {
             setup,
             initial,
@@ -104,10 +102,8 @@ impl<'a> Entry<'a> {
         let setup = self.setup;
         let mut sampled = Vec::new();
         if let Some(camera) = setup.get("ready_camera") {
-            requirements!("recorded camera lens differs from the prepared battle" =>
-                camera.read::<f32>("fov_degrees")?
-                    == resonance_battle::VERTICAL_FOV_DEGREES
-            );
+            (camera.read::<f32>("fov_degrees")? == resonance_battle::VERTICAL_FOV_DEGREES)
+                .require("recorded camera lens differs from the prepared battle")?;
             frame.camera = Some(core.restore_fixture_camera(
                 CameraPose {
                     eye: camera.read("eye")?,
@@ -123,24 +119,17 @@ impl<'a> Entry<'a> {
         let replay = self.replay();
         let initial_actors = setup["initial_battle"].rows("actors")?;
         let poses = setup.rows("ready_models")?;
-        requirements!("source ready pose count differs" =>
-            poses.len() == frame.actors.len()
-        );
+        (poses.len() == frame.actors.len()).require("source ready pose count differs")?;
         for (index, pose) in poses.iter().enumerate() {
-            requirements!("source ready pose order differs" =>
-                pose.read::<usize>("actor")? == index
-            );
+            (pose.read::<usize>("actor")? == index).require("source ready pose order differs")?;
             // A saved model can already have sampled part of its first
             // observed visit. Keep that phase separate from scene time.
             let elapsed: u32 = pose.optional("entry_updates")?.unwrap_or(self.updates);
             let secondary = secondary_body::ready(secondary, index);
-            requirements!("source ready model phase exceeds the observed entry visits" =>
-                elapsed <= self.updates,
-                (elapsed == self.updates
-                    || secondary.is_none()
-                        && (!replay
-                            || self.updates - elapsed == 1))
-            );
+            (elapsed <= self.updates
+                && (elapsed == self.updates
+                    || secondary.is_none() && (!replay || self.updates - elapsed == 1)))
+                .require("source ready model phase exceeds the observed entry visits")?;
             let actor = ActorId::from_index(index)?;
             if recipient.is_some_and(|input| input.actor == index && input.mode.directed()) {
                 let source_slot: u64 = setup["source_actor_map"][index].read("source_slot")?;
@@ -196,9 +185,8 @@ impl<'a> Entry<'a> {
         effects: &mut Effects,
         completed: bool,
     ) -> Result<()> {
-        requirements!("completed ready condition visit overlaps an entry replay" =>
-            self.conditions.is_empty() || (!self.replay() && !self.initial && self.updates == 0)
-        );
+        (self.conditions.is_empty() || (!self.replay() && !self.initial && self.updates == 0))
+            .require("completed ready condition visit overlaps an entry replay")?;
         for visit in &self.conditions {
             let actor = ActorId::from_index(visit.actor)?;
             let observed = self.setup["actors"]
@@ -206,14 +194,15 @@ impl<'a> Entry<'a> {
                 .context("completed ready condition actor is absent")?;
             let tick: u16 = observed.read("effect_clock")?;
             let position = if completed {
-                requirements!("completed ready condition visit did not advance its saved clock" =>
-                    effects.actor_effect_ticks()[visit.actor] == tick
-                );
+                (effects.actor_effect_ticks()[visit.actor] == tick)
+                    .require("completed ready condition visit did not advance its saved clock")?;
                 observed.read("position")?
             } else {
-                requirements!("invalid ready placement" =>
-                    visit.position.iter().all(|v| v.is_finite())
-                );
+                visit
+                    .position
+                    .iter()
+                    .all(|v| v.is_finite())
+                    .require("invalid ready placement")?;
                 core.restore_fixture_overlimit(actor, observed.read("overlimit_remaining")?)?;
                 effects.restore_fixture_actor_clock(
                     actor,
@@ -297,9 +286,8 @@ pub(super) fn schedule(setup: &Value, ready: u32, updates: u32) -> Result<BTreeM
         for row in setup.optional_rows(stream)? {
             let at: u32 = row.read("after_updates")?;
             let actor: usize = row.read("actor")?;
-            requirements!("{stream} outside the noncombat prelude or unordered" =>
-                (1..=updates).contains(&at), previous.is_none_or(|key| key < (at, actor))
-            );
+            ((1..=updates).contains(&at) && previous.is_none_or(|key| key < (at, actor)))
+                .require_with(|| format!("{stream} outside the noncombat prelude or unordered"))?;
             previous = Some((at, actor));
             let visit = schedule.entry(at).or_default();
             if stream == "entry_placements" {
@@ -308,17 +296,18 @@ pub(super) fn schedule(setup: &Value, ready: u32, updates: u32) -> Result<BTreeM
                 if let Some(heading) = heading {
                     let samples = setup.rows("entry_placement_observations")?;
                     let samples = select!(samples, presentation_tick = ready + at, actor);
-                    requirements!("source entry heading differs from its observed boundary" =>
-                        heading.is_finite(),
-                        samples
-                            .filter(|sample| observes!(
-                                sample,
-                                position = json!(position),
-                                heading = json!(heading)
-                            ))
+                    (heading.is_finite()
+                        && samples
+                            .filter(|sample| {
+                                observes!(
+                                    sample,
+                                    position = json!(position),
+                                    heading = json!(heading)
+                                )
+                            })
                             .only()
-                            .is_some()
-                    );
+                            .is_some())
+                    .require("source entry heading differs from its observed boundary")?;
                 }
                 visit.placements.push((actor, position, heading));
             } else {
@@ -393,27 +382,25 @@ fn initial_effect_entry(setup: &Value) -> Result<bool> {
     };
     let battle = &setup["initial_battle"];
     let completed: u16 = battle.read("presentation_tick")?;
-    requirements!("effect entry must be an initial visit" =>
-        completed <= 1, battle.read::<u32>("combat_tick")? == 0
-    );
+    (completed <= 1 && battle.read::<u32>("combat_tick")? == 0)
+        .require("effect entry must be an initial visit")?;
     let births = if completed == 1 {
         let births = births
             .and_then(Value::as_array)
             .context("first effect visit lacks observed births")?;
-        requirements!("first effect visit is not a complete body-emitter observation" =>
-            births.iter().all(|birth| birth["age"] == 1),
-            setup.get("ready_ambient_effect").is_none(),
-            ["ready_attachment_effects", "ready_idle_effects"]
+        (births.iter().all(|birth| birth["age"] == 1)
+            && setup.get("ready_ambient_effect").is_none()
+            && ["ready_attachment_effects", "ready_idle_effects"]
                 .iter()
-                .all(|key| { setup[*key].as_array().is_some_and(Vec::is_empty) })
-        );
+                .all(|key| setup[*key].as_array().is_some_and(Vec::is_empty)))
+        .require("first effect visit is not a complete body-emitter observation")?;
         births.as_slice()
     } else {
         &[]
     };
     let pool: u32 = battle.read("pool")?;
     let lists = lists.as_array().context("invalid ready effect lists")?;
-    ensure!(lists.len() == 4, "pristine effect lists are incomplete");
+    (lists.len() == 4).require("pristine effect lists are incomplete")?;
     for (list, (kind, offset)) in lists.iter().zip([
         ("projectile", 0x75c40),
         ("program", 0x75ec8),
@@ -426,9 +413,10 @@ fn initial_effect_entry(setup: &Value) -> Result<bool> {
         let (first, last) = match (kind, births.first(), births.last()) {
             ("program", Some(birth), _) => {
                 let parent: u32 = birth.read("parent")?;
-                requirements!("first effect visit has multiple programs" =>
-                    births.iter().all(|birth| birth["parent"] == parent)
-                );
+                births
+                    .iter()
+                    .all(|birth| birth["parent"] == parent)
+                    .require("first effect visit has multiple programs")?;
                 let program = parent.checked_sub(0x28).context("invalid effect parent")?;
                 (program, program)
             }
@@ -437,28 +425,28 @@ fn initial_effect_entry(setup: &Value) -> Result<bool> {
             }
             _ => (sentinel, sentinel),
         };
-        requirements!("initial source effect list differs from its observed births" =>
-            [sentinel, first, last]
-                .iter()
-                .all(|address| (0x80000000..0x81800000).contains(address)),
-            list["kind"] == kind, list.read::<u32>("sentinel")? == sentinel,
-            list.read::<u32>("next")? == first, list.read::<u32>("previous")? == last
-        );
+        ([sentinel, first, last]
+            .iter()
+            .all(|address| (0x80000000..0x81800000).contains(address))
+            && list["kind"] == kind
+            && list.read::<u32>("sentinel")? == sentinel
+            && list.read::<u32>("next")? == first
+            && list.read::<u32>("previous")? == last)
+            .require("initial source effect list differs from its observed births")?;
     }
     let actors = setup.rows("source_actor_map")?;
     let poses = setup.rows("ready_models")?;
     let models = setup.rows("ready_model_observations")?;
-    requirements!("pristine model observations are incomplete" =>
-        models.len() == actors.len(), poses.len() == actors.len()
-    );
+    (models.len() == actors.len() && poses.len() == actors.len())
+        .require("pristine model observations are incomplete")?;
     for (index, model) in models.iter().enumerate() {
-        requirements!("pristine source model is not bound at its observed frame" =>
-            model.read::<usize>("actor")? == index,
-            model["source_slot"] == actors[index]["source_slot"], model.read::<u32>("child")? == 0,
-            (0x80000000..0x81800000).contains(&model.read::<u32>("controller")?),
-            (0x80000000..0x81800000).contains(&model.read::<u32>("resource")?),
-            model["frame"] == poses[index]["frame"]
-        );
+        (model.read::<usize>("actor")? == index
+            && model["source_slot"] == actors[index]["source_slot"]
+            && model.read::<u32>("child")? == 0
+            && (0x80000000..0x81800000).contains(&model.read::<u32>("controller")?)
+            && (0x80000000..0x81800000).contains(&model.read::<u32>("resource")?)
+            && model["frame"] == poses[index]["frame"])
+            .require("pristine source model is not bound at its observed frame")?;
     }
     Ok(true)
 }
@@ -488,9 +476,9 @@ impl Emitter {
             };
             for row in rows {
                 let counter = row.read("counter")?;
-                requirements!("effect entry clock has advanced beyond its observed visits" =>
-                    completed.is_none_or(|tick| tick == u32::from(counter))
-                );
+                completed
+                    .is_none_or(|tick| tick == u32::from(counter))
+                    .require("effect entry clock has advanced beyond its observed visits")?;
                 let slot = (field == "ready_attachment_effects")
                     .then(|| row.read("slot").map(WeaponSlot))
                     .transpose()?;
@@ -555,10 +543,11 @@ impl Window {
         let polls: u32 = input.read(column)?;
         let held = polls / 2;
         let request: u32 = input.read("request_after_updates")?;
-        requirements!("source {column} input is outside its admission interval" =>
-            polls > 0, polls.is_multiple_of(2), request <= delay,
-            request > if lead { held } else { 0 }
-        );
+        (polls > 0
+            && polls.is_multiple_of(2)
+            && request <= delay
+            && request > if lead { held } else { 0 })
+        .require_with(|| format!("source {column} input is outside its admission interval"))?;
         let start = if lead { request - held } else { request };
         let end = start.checked_add(held).context("input interval overflow")?;
         Ok(Self { start, end })
@@ -567,9 +556,8 @@ impl Window {
     pub fn jump(input: &Value, delay: u32) -> Result<Self> {
         let lead = Self::admit(input, delay, "aerial_lead_polls", true)?;
         let up: u32 = input.read("aerial_up_polls")?;
-        requirements!("source jump lead is not a complete input interval" =>
-            up > 0, up.is_multiple_of(2), up / 2 < lead.end - lead.start
-        );
+        (up > 0 && up.is_multiple_of(2) && up / 2 < lead.end - lead.start)
+            .require("source jump lead is not a complete input interval")?;
         Ok(Self {
             start: lead.start,
             end: lead.start + up / 2,
@@ -674,12 +662,15 @@ impl RecipientInput {
         };
         let release = input.release_after_updates;
         let mode = input.mode;
-        requirements!("invalid bounded recipient input" =>
-            matches!(case.binding, Binding::Enemy { .. }),
-            setup["target"] == 0, input.port == 0, release > 0,
-            setup["recipient_input"]["mode"].is_string(),
-            setup["recipient_input"].get("controller").is_none_or(|v| v.is_null() || v.is_string()),
-            if input.controller == Some(Controller::Owner) {
+        (matches!(case.binding, Binding::Enemy { .. })
+            && setup["target"] == 0
+            && input.port == 0
+            && release > 0
+            && setup["recipient_input"]["mode"].is_string()
+            && (setup["recipient_input"]
+                .get("controller")
+                .is_none_or(|v| v.is_null() || v.is_string()))
+            && (if input.controller == Some(Controller::Owner) {
                 input.actor == setup.read::<usize>("owner")?
                     && matches!(input.stick, Some([127, 0] | [-127, 0]))
                     && input.stick_intervals.is_empty()
@@ -687,23 +678,32 @@ impl RecipientInput {
                         == setup["source_actor_map"][input.actor]["source_slot"]
             } else {
                 input.actor == 0
-            },
-            mode.directed() == input.press_after_updates.is_some(),
-            input.press_after_updates.is_none_or(|press| (1..release).contains(&press)),
-            (mode == Mode::Stick) == input.stick.is_some(),
-            input.stick.is_none_or(|stick| matches!(stick,
-                [127, 0] | [-127, 0] | [0, 127] | [127, 127] | [-127, 127])),
-            (mode == Mode::Special) == input.down_after_updates.is_some(),
-            input.down_after_updates.is_none_or(|down| down > 4 && down.saturating_add(2) < release),
-            input.repeat_every_updates.is_none_or(|period| mode == Mode::Attack && period >= 2)
-        );
+            })
+            && mode.directed() == input.press_after_updates.is_some()
+            && input
+                .press_after_updates
+                .is_none_or(|press| (1..release).contains(&press))
+            && (mode == Mode::Stick) == input.stick.is_some()
+            && input.stick.is_none_or(|stick| {
+                matches!(
+                    stick,
+                    [127, 0] | [-127, 0] | [0, 127] | [127, 127] | [-127, 127]
+                )
+            })
+            && (mode == Mode::Special) == input.down_after_updates.is_some()
+            && input
+                .down_after_updates
+                .is_none_or(|down| down > 4 && down.saturating_add(2) < release)
+            && input
+                .repeat_every_updates
+                .is_none_or(|period| mode == Mode::Attack && period >= 2))
+        .require("invalid bounded recipient input")?;
         let mut previous_release = release;
         for interval in &input.stick_intervals {
-            requirements!("invalid bounded recipient movement interval" =>
-                interval.press_after_updates >= previous_release,
-                interval.press_after_updates < interval.release_after_updates,
-                matches!(interval.stick, [127, 0] | [-127, 0])
-            );
+            (interval.press_after_updates >= previous_release
+                && interval.press_after_updates < interval.release_after_updates
+                && matches!(interval.stick, [127, 0] | [-127, 0]))
+            .require("invalid bounded recipient movement interval")?;
             previous_release = interval.release_after_updates;
         }
         Ok(Some(input))
@@ -785,18 +785,19 @@ impl MenuPrelude {
     ) -> Result<Option<Self>> {
         let menu_prelude: Option<MenuPrelude> = setup.optional("menu_prelude")?;
         if let Some(menu) = &menu_prelude {
-            requirements!("source menu input is outside its observed prelude" =>
-                matches!(case.binding, Binding::Party { .. }),
-                setup["input"]["button"] == "tech_menu",
-                menu.frozen_updates > 0, menu.frozen_updates <= max_updates,
-                menu.command_after_updates > 0, menu.command_after_updates <= request_delay,
-                menu.control_changes.iter().all(|change| {
+            (matches!(case.binding, Binding::Party { .. })
+                && setup["input"]["button"] == "tech_menu"
+                && menu.frozen_updates > 0
+                && menu.frozen_updates <= max_updates
+                && menu.command_after_updates > 0
+                && menu.command_after_updates <= request_delay
+                && menu.control_changes.iter().all(|change| {
                     change.actor == setup["owner"].as_u64().unwrap_or(u64::MAX) as usize
                         && change.after_updates < menu.command_after_updates
                         && change.previous <= 2
                         && change.mode <= 2
-                })
-            );
+                }))
+            .require("source menu input is outside its observed prelude")?;
         }
 
         Ok(menu_prelude)
@@ -820,9 +821,8 @@ impl MenuPrelude {
             .filter(|change| change.after_updates == elapsed)
         {
             let actor = ActorId::from_index(change.actor)?;
-            requirements!("source menu control change has a different initial mode" =>
-                core.actors()[change.actor].control == control_mode(change.previous)
-            );
+            (core.actors()[change.actor].control == control_mode(change.previous))
+                .require("source menu control change has a different initial mode")?;
             core.set_control_mode(actor, control_mode(change.mode))?;
         }
         Ok(elapsed == self.command_after_updates)
@@ -851,27 +851,26 @@ fn validate_boundary(source: &Trace, boundary: &Value) -> Result<()> {
         .context("missing source owner")?;
     let address: u64 = actor.read("address")?;
     let first = source.frames.first().context("missing admitted frame")?;
-    requirements!("neutral controller change is not at the enemy admission boundary" =>
-        source.setup["actors"][owner]["side"] == 1,
-        observes!(
+    (source.setup["actors"][owner]["side"] == 1
+        && observes!(
             boundary,
             source_owner = slot,
             presentation_tick = first["presentation_tick"],
             combat_tick = first["combat_tick"]
-        )
-    );
+        ))
+    .require("neutral controller change is not at the enemy admission boundary")?;
     let changes = boundary.rows("changes")?;
-    requirements!("unexpected single-action fixture changes" => changes.len() == 2);
+    (changes.len() == 2).require("unexpected single-action fixture changes")?;
     for (change, (offset, clear, set)) in changes
         .iter()
         .zip([(0x107c, 0x38_u8, 0_u8), (0x107d, 0xc0_u8, 0xc0_u8)])
     {
         let before: u8 = serde_json::from_value(change[2].clone())?;
-        requirements!("single-action fixture changed more than neutral controller input" =>
-            change.as_array().is_some_and(|values| values.len() == 4),
-            change[0] == format!("{:#x}", address + offset), change[1] == "B",
-            change[3] == ((before & !clear) | set)
-        );
+        (change.as_array().is_some_and(|values| values.len() == 4)
+            && change[0] == format!("{:#x}", address + offset)
+            && change[1] == "B"
+            && change[3] == ((before & !clear) | set))
+            .require("single-action fixture changed more than neutral controller input")?;
     }
     Ok(())
 }

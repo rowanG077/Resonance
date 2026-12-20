@@ -1,17 +1,8 @@
 //! Context-dependent native identities. Unconditional domains live with the
 //! recovered native ABI metadata, rather than a second list of signatures.
 use super::{Context, Definitions};
-use symphonia_constants::{
-    ActorProperty, ActorSelector, AmbientSoundControl, AnimationControl, AnimationSource,
-    BattleMusicSelection, BuiltinFieldModelId, CameraPathCommand as PathCommand,
-    CameraTrackCommand, CharacterId, DialogueAnchor, ExGemUpdate, FIRST_SHARED_FIELD_RESOURCE,
-    FieldOverlayId, FieldSystemCommand, FormationSlotSelector, MenuCommand, OverlayActorId,
-    PartyCharacterId, PartySelection, RenderingCommand, SceneryLayer, SessionCommand,
-    SorcerersRingMode, SoundBinding, SoundControl, SoundSlotOperation, SoundVolume,
-    SpatialSoundVolume, TitleLookup, TitleSelection, TreasureRewardEncoding, WaitCondition,
-    WorldTransferId,
-};
-use symphonia_script::{NativeCall, semantics::NativeProcedure};
+use crate::{NativeCall, semantics::NativeProcedure};
+use symphonia_constants::{CameraPathCommand as PathCommand, *};
 
 fn known<T: TryFrom<i32>>(value: Option<i32>) -> Option<T> {
     T::try_from(value?).ok()
@@ -57,11 +48,8 @@ pub(super) fn argument<'a>(
     let field = context.is_field();
     let battle = context == Context::Battle;
     let controlled = Some(ActorSelector::Controlled.raw());
-    let declared = native
-        .argument_types
-        .get(index)
-        .copied()
-        .filter(|t| t.contains("::"));
+    let operand = native.arguments.get(index)?;
+    let declared = operand.ty.filter(|ty| ty.contains("::"));
     let actor = || actor_domain(value, context);
     let attachment = |bone| {
         // A missing bone skips the entire operation, including the actor lookup.
@@ -76,7 +64,7 @@ pub(super) fn argument<'a>(
         }
         // Attachment lookups recognize all field actor selectors, including scenery.
         if field && known::<ActorSelector>(first).is_some() {
-            return Some("scenario::ActorSelector");
+            return Some(ActorSelector::SCRIPT_DOMAIN);
         }
         actor()
     };
@@ -106,7 +94,7 @@ pub(super) fn argument<'a>(
         }
         (MoveActorRelative, 0 | 4) if battle => None,
         (ConfigureBattleCamera, _) => {
-            (index == 0 && battle).then_some("battle::BattleCameraCommand")
+            (index == 0 && battle).then_some(BattleCameraCommand::SCRIPT_DOMAIN)
         }
         // Scene constructors assign a key. SpawnActor also accepts an
         // existing actor and uses negative keys for emotes.
@@ -114,7 +102,7 @@ pub(super) fn argument<'a>(
         (SpawnActor, 0) => actor(),
         (SpawnActor, _) if battle || context == Context::Unspecified => None,
         (SpawnActor, _) if matches!(first, Some(-299..=-100)) => match index {
-            4 => Some("scenario::EmoteId"),
+            4 => Some(EmoteId::SCRIPT_DOMAIN),
             5 => actor(),
             _ => None,
         },
@@ -129,22 +117,22 @@ pub(super) fn argument<'a>(
             _,
         ) => match index {
             5 if field => model_domain(value?, context, definitions),
-            6 if call != CreateRingStation => Some("scenario::ActorBehavior"),
+            6 if call != CreateRingStation => Some(ActorBehavior::SCRIPT_DOMAIN),
             _ => None,
         },
         // The fourth dialogue operand is either an actor, a grid cell or screen Y.
         (ConfigureDialogue, 2) if value.is_some_and(|v| v >= 0) => None,
         (ConfigureDialogue, 3) => match known(at(2)) {
             Some(DialogueAnchor::Actor) => actor(),
-            Some(DialogueAnchor::ScreenGrid) => Some("scenario::DialogueGrid"),
+            Some(DialogueAnchor::ScreenGrid) => Some(DialogueGrid::SCRIPT_DOMAIN),
             _ => None,
         },
         (CreateOverlay, 0) if field && known(first) == Some(OverlayActorId::LocationCaption) => {
-            let domain = "scenario::OverlayActorId";
+            let domain = OverlayActorId::SCRIPT_DOMAIN;
             definitions.name(domain, value?).map(|_| domain)
         }
         (FindPartyMember, 0) if first.is_some_and(|v| v & !0xffff != 0) => {
-            formation_slot(first?).then_some("scenario::FormationSlotSelector")
+            formation_slot(first?).then_some(FormationSlotSelector::SCRIPT_DOMAIN)
         }
         // Only the equipped-title query takes a character. Ownership tests
         // use the character packed into the title itself.
@@ -158,25 +146,25 @@ pub(super) fn argument<'a>(
         }
         // RestoreFieldLeader shares the Controlled actor sentinel.
         (SelectPartyMember, 0) if known::<PartySelection>(value).is_some() => {
-            Some("scenario::PartySelection")
+            Some(PartySelection::SCRIPT_DOMAIN)
         }
-        _ if native.actors.contains(&index) => actor(),
+        _ if operand.actor => actor(),
         // Enemy sources add a leading actor. Use the ABI's resource slots
         // instead of maintaining separate offsets for both signatures.
-        (SpawnEnemyActor | CreateEnemySource, _) => match *native.asset_families.get(index)? {
-            ["arena"] => Some("battle::ArenaId"),
+        (SpawnEnemyActor | CreateEnemySource, _) => match operand.families {
+            ["arena"] => Some(ArenaId::SCRIPT_DOMAIN),
             ["field_model"] if field => model_domain(value?, context, definitions),
             _ => None,
         },
-        _ if declared == Some("story::StoryFlag") => value
-            .and_then(|id| definitions.scoped_flag_domain(context, id))
+        _ if declared == Some(StoryFlag::SCRIPT_DOMAIN) => value
+            .and_then(|id| definitions.scoped(StoryFlag::SCRIPT_DOMAIN, context, id))
             .or(declared),
         // These three handlers access character records without resolving actors.
-        _ if declared == Some("characters::CharacterId")
+        _ if declared == Some(CharacterId::SCRIPT_DOMAIN)
             && value == controlled
             && !matches!(call, GetTitle | ConfigureExGem | SetEquippedTitle) =>
         {
-            Some("scenario::ActorSelector")
+            Some(ActorSelector::SCRIPT_DOMAIN)
         }
         _ => encoded_domain(call, index, values, context, definitions).or(declared),
     }
@@ -198,48 +186,48 @@ fn encoded_domain(
     let named = |domain: &'static str| definitions.name(domain, value?).map(|_| domain);
     match (call, index) {
         (MoveActorRelative, 4) if field || context == Context::Skit => {
-            Some("scenario::MovementFacing")
+            Some(MovementFacing::SCRIPT_DOMAIN)
         }
         (SetActorProperty, 2) if known(second) == Some(ActorProperty::Behavior) => {
-            Some("scenario::ActorBehavior")
+            Some(ActorBehavior::SCRIPT_DOMAIN)
         }
         (GetTitle, 1) if known(second) == Some(TitleLookup::Equipped) => {
-            Some("scenario::TitleLookup")
+            Some(TitleLookup::SCRIPT_DOMAIN)
         }
         (SetEquippedTitle, 1) if known(value) == Some(TitleSelection::Query) => {
-            Some("scenario::TitleSelection")
+            Some(TitleSelection::SCRIPT_DOMAIN)
         }
         (ConfigureExGem, 2) if known::<ExGemUpdate>(value).is_some() => {
-            Some("scenario::ExGemUpdate")
+            Some(ExGemUpdate::SCRIPT_DOMAIN)
         }
         (ConfigureSceneryAnimation, 2) if field && value.is_some_and(shared_resource) => {
-            Some("resources::FieldAnimationId")
+            Some(FieldAnimationId::SCRIPT_DOMAIN)
         }
         // World-service transfers reinterpret field X as a landmark. Ordinary
         // field coordinates and unknown dynamic destinations remain scalars.
         (ChangeField, 0) | (PlayWorldCinematic, 1) if value.is_some_and(world_transfer) => {
-            Some("scenario::WorldTransferId")
+            Some(WorldTransferId::SCRIPT_DOMAIN)
         }
         (ChangeField, 1) | (PlayWorldCinematic, 2) if at(index - 1).is_some_and(world_transfer) => {
-            Some("locations::WorldLocationId")
+            Some(WorldLocationId::SCRIPT_DOMAIN)
         }
         (ResolveScriptResource, 0)
             if field
                 && (known::<u32>(value).is_some_and(|id| FieldOverlayId::try_from(id).is_ok())
-                    || named("resources::FieldOverlayId").is_some()) =>
+                    || named(FieldOverlayId::SCRIPT_DOMAIN).is_some()) =>
         {
-            Some("resources::FieldOverlayId")
+            Some(FieldOverlayId::SCRIPT_DOMAIN)
         }
         (ResolveScriptResource, 0) | (ConfigureActorAnimation, 1)
             if field && value.is_some_and(shared_resource) =>
         {
-            named("resources::FieldAnimationId").or(Some("resources::FieldModelId"))
+            named(FieldAnimationId::SCRIPT_DOMAIN).or(Some(FieldModelId::SCRIPT_DOMAIN))
         }
-        (OpenMenu, 0) if known::<MenuCommand>(value).is_some() => named("scenario::MenuCommand"),
+        (OpenMenu, 0) if known::<MenuCommand>(value).is_some() => named(MenuCommand::SCRIPT_DOMAIN),
         (ConfigureActorAnimation, 1) => match (known(second)?, context) {
             (AnimationSource::Automatic, Context::Battle | Context::Unspecified) => None,
             (AnimationSource::Automatic | AnimationSource::CurrentModel, _) => {
-                Some("scenario::AnimationSource")
+                Some(AnimationSource::SCRIPT_DOMAIN)
             }
         },
         // Only -1 indexes the actor's model table. Other resources resolve
@@ -247,31 +235,31 @@ fn encoded_domain(
         (ConfigureActorAnimation, 2)
             if field && known(second) == Some(AnimationSource::CurrentModel) =>
         {
-            Some("scenario::AnimationSlot")
+            Some(AnimationSlot::SCRIPT_DOMAIN)
         }
         (SetActorAnimationFlags, 1) if known(value) == Some(AnimationControl::Resume) => {
-            Some("scenario::AnimationControl")
+            Some(AnimationControl::SCRIPT_DOMAIN)
         }
         (CreateTreasureChest, 1) => {
             let reward = u16::try_from(value?).ok()?;
             if reward < TreasureRewardEncoding::GaldBase.raw() {
-                Some("items::ItemId")
+                Some(ItemId::SCRIPT_DOMAIN)
             } else {
-                Some("treasure::TreasureRewardEncoding")
+                Some(TreasureRewardEncoding::SCRIPT_DOMAIN)
             }
         }
-        (AudioCommand, 0) if first.is_some_and(|v| v < 0) => Some("scenario::MusicControl"),
+        (AudioCommand, 0) if first.is_some_and(|v| v < 0) => Some(MusicControl::SCRIPT_DOMAIN),
         (StartBattle, 3) if known::<BattleMusicSelection>(value).is_some() => {
-            Some("battle::BattleMusicSelection")
+            Some(BattleMusicSelection::SCRIPT_DOMAIN)
         }
         (StartBattle, 3) if value.is_some_and(|v| (1..=i32::from(i16::MAX)).contains(&v)) => {
-            Some("music::MusicId")
+            Some(MusicId::SCRIPT_DOMAIN)
         }
         (PlaySound, 0)
             if known(first) == Some(SoundControl::StopSlot)
                 && at(3).is_some_and(|slot| slot != i32::from(SoundBinding::Unbound)) =>
         {
-            Some("scenario::SoundControl")
+            Some(SoundControl::SCRIPT_DOMAIN)
         }
         // A bound stop request ignores volume. Require a known playing cue
         // or an unbound slot before interpreting a volume argument.
@@ -283,23 +271,23 @@ fn encoded_domain(
                 known(second) == Some(SoundSlotOperation::Volume)
             };
             if consumes_volume {
-                named("scenario::SoundVolume")
+                named(SoundVolume::SCRIPT_DOMAIN)
             } else {
                 None
             }
         }
         (PlaySound, 3) if known(value) == Some(SoundBinding::Unbound) => {
-            named("scenario::SoundBinding")
+            named(SoundBinding::SCRIPT_DOMAIN)
         }
         (SetActorAmbientSound, 1) if known(value) == Some(AmbientSoundControl::Disable) => {
-            Some("scenario::AmbientSoundControl")
+            Some(AmbientSoundControl::SCRIPT_DOMAIN)
         }
         (SetActorAmbientSound | PlayActorSound, 2)
             if known(value) == Some(SpatialSoundVolume::Default)
                 && (call == PlayActorSound
                     || second.is_some_and(|cue| cue != AmbientSoundControl::Disable.raw())) =>
         {
-            Some("scenario::SpatialSoundVolume")
+            Some(SpatialSoundVolume::SCRIPT_DOMAIN)
         }
         (_, 1) => command_value(call, first, value, context),
         _ => None,
@@ -323,10 +311,10 @@ fn command_value(
                 Some(FieldSystemCommand::SetFieldLeader | FieldSystemCommand::BattleCount)
             ) && known::<PartyCharacterId>(value).is_some() =>
         {
-            Some("characters::CharacterId")
+            Some(CharacterId::SCRIPT_DOMAIN)
         }
         ConfigureCameraTrack => match known(command)? {
-            CameraTrackCommand::SetRepeat => Some("scenario::CameraTrackRepeat"),
+            CameraTrackCommand::SetRepeat => Some(CameraTrackRepeat::SCRIPT_DOMAIN),
             CameraTrackCommand::SetTargetActor => actor_domain(value, context),
             _ => None,
         },
@@ -340,31 +328,31 @@ fn command_value(
             actor_domain(value, context)
         }
         ConfigureRendering if known(command) == Some(RenderingCommand::Enabled) => {
-            Some("scenario::RenderingToggle")
+            Some(RenderingToggle::SCRIPT_DOMAIN)
         }
         ConfigureSession => {
             use SessionCommand::*;
             match known(command)? {
                 EventVoiceover | Rumble | SkitNotifications | Stereo | LeaderLocked
-                | MenuDisabled => Some("scenario::SessionToggle"),
+                | MenuDisabled => Some(SessionToggle::SCRIPT_DOMAIN),
                 _ => None,
             }
         }
         YieldCommand => match known(command)? {
             WaitCondition::DialogueClosed | WaitCondition::DialogueReady => {
-                Some("scenario::DialogueSlot")
+                Some(DialogueSlot::SCRIPT_DOMAIN)
             }
             WaitCondition::ActorMotion
             | WaitCondition::ActorExit
             | WaitCondition::ActorAnimation
             | WaitCondition::ActorHeading => actor_domain(value, context),
-            WaitCondition::Resource if context == Context::Skit => Some("skits::PortraitId"),
+            WaitCondition::Resource if context == Context::Skit => Some(PortraitId::SCRIPT_DOMAIN),
             _ => None,
         },
         ConfigureSorcerersRing => match known(command)? {
-            SorcerersRingMode::Lightning => Some("scenario::RingLightningColor"),
-            SorcerersRingMode::AnimalCall => Some("scenario::RingCallColor"),
-            SorcerersRingMode::Bubble => Some("scenario::RingBubblePhase"),
+            SorcerersRingMode::Lightning => Some(RingLightningColor::SCRIPT_DOMAIN),
+            SorcerersRingMode::AnimalCall => Some(RingCallColor::SCRIPT_DOMAIN),
+            SorcerersRingMode::Bubble => Some(RingBubblePhase::SCRIPT_DOMAIN),
             _ => None,
         },
         _ => None,
@@ -376,15 +364,18 @@ pub(super) fn result(native: &NativeProcedure, values: &[Option<i32>]) -> Option
     let call = NativeCall::from_opcode(native.opcode)?;
     let at = |index| values.get(index).copied().flatten();
     match call {
-        FindPartyMember if at(0).is_some_and(formation_slot) => Some("characters::CharacterId"),
-        GetTitle if known(at(1)) == Some(TitleLookup::Equipped) => Some("characters::TitleId"),
+        GetActorProperty if known(at(1)) == Some(ActorProperty::Behavior) => {
+            Some(ActorBehavior::SCRIPT_DOMAIN)
+        }
+        FindPartyMember if at(0).is_some_and(formation_slot) => Some(CharacterId::SCRIPT_DOMAIN),
+        GetTitle if known(at(1)) == Some(TitleLookup::Equipped) => Some(TitleId::SCRIPT_DOMAIN),
         FieldSystem
             if matches!(
                 known(at(0)),
                 Some(FieldSystemCommand::FieldLeader | FieldSystemCommand::SetFieldLeader)
             ) =>
         {
-            Some("characters::CharacterId")
+            Some(CharacterId::SCRIPT_DOMAIN)
         }
         _ => native.result_type.filter(|t| t.contains("::")),
     }
@@ -392,27 +383,27 @@ pub(super) fn result(native: &NativeProcedure, values: &[Option<i32>]) -> Option
 
 fn actor_domain(value: Option<i32>, context: Context) -> Option<&'static str> {
     if value == Some(ActorSelector::Controlled.raw()) {
-        return Some("scenario::ActorSelector");
+        return Some(ActorSelector::SCRIPT_DOMAIN);
     }
     match context {
-        Context::World => Some("world::WorldActorId"),
+        Context::World => Some(WorldActorId::SCRIPT_DOMAIN),
         Context::Unspecified => None,
         Context::Field | Context::FieldScene(_) | Context::Battle | Context::Skit => {
             (known::<CharacterId>(value)? != CharacterId::Reserved0)
-                .then_some("characters::CharacterId")
+                .then_some(CharacterId::SCRIPT_DOMAIN)
         }
     }
 }
 
 fn model_domain(id: i32, context: Context, definitions: &Definitions) -> Option<&str> {
-    if let Some(domain) = definitions.scoped_model_domain(context, id) {
+    if let Some(domain) = definitions.scoped(FieldModelId::SCRIPT_DOMAIN, context, id) {
         return Some(domain);
     }
     // Key 24 selects Sphere01 before field-bank lookup. Other small keys and
     // negative instance handles require an explicit scene binding.
     if id == BuiltinFieldModelId::Sphere.raw() {
-        let domain = "resources::BuiltinFieldModelId";
+        let domain = BuiltinFieldModelId::SCRIPT_DOMAIN;
         return definitions.name(domain, id).map(|_| domain);
     }
-    shared_resource(id).then_some("resources::FieldModelId")
+    shared_resource(id).then_some(FieldModelId::SCRIPT_DOMAIN)
 }

@@ -1,4 +1,5 @@
 use super::*;
+use resonance_content::Required;
 use resonance_content::menu_data::WorldMapData;
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -21,13 +22,13 @@ pub struct Travel {
     /// Formation captured by a script, independent of later party changes.
     pub saved_formation: Vec<resonance_content::characters::Key>,
     pub current_location: Option<resonance_content::overworld::landmarks::Key>,
-    pub visited_locations: BTreeSet<resonance_content::overworld::landmarks::Key>,
-    pub visited_shops: BTreeSet<resonance_content::menu_data::world_map::ShopKey>,
+    pub visited_locations: Shared<BTreeSet<resonance_content::overworld::landmarks::Key>>,
+    pub visited_shops: Shared<BTreeSet<resonance_content::menu_data::world_map::ShopKey>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub opened_treasures: BTreeSet<u16>,
+    pub opened_treasures: Shared<BTreeSet<u16>>,
     /// Scenario flags and named chests share a namespace separate from native slots.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub named_flags: BTreeSet<String>,
+    pub named_flags: Shared<BTreeSet<String>>,
 }
 
 impl Travel {
@@ -59,17 +60,13 @@ impl Travel {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.opened_treasures.iter().all(|id| *id < 1024),
-            "invalid treasure flag"
-        );
+        self.opened_treasures
+            .iter()
+            .all(|id| *id < 1024)
+            .require("invalid treasure flag")?;
         if let Some(state) = &self.overworld {
             state.validate_shape()?;
         }
-        anyhow::ensure!(
-            super::valid_formation(&self.saved_formation),
-            "invalid saved formation"
-        );
-        Ok(())
+        super::valid_formation(&self.saved_formation).require("invalid saved formation")
     }
 }

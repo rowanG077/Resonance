@@ -10,7 +10,6 @@ pub mod dsp;
 pub mod instrument;
 pub mod interpolation;
 pub mod parameters;
-pub mod pool;
 pub mod song;
 
 #[cfg(test)]
@@ -33,27 +32,22 @@ mod read {
         Ok(std::array::from_fn(|i| u32::from_be_bytes(words[i])))
     }
 
-    /// Big-endian records list the source offsets next to their public fields.
-    /// Field order in the editable representation need not match physical order.
+    /// Big-endian integers at their offsets in a checked record.
     macro_rules! records {
         ($(
-            $(#[$meta:meta])* pub struct $name:ident {
-                $($(#[$doc:meta])* $field:ident: $ty:tt = $offset:literal),+ $(,)?
+            $(#[$meta:meta])* $vis:vis struct $name:ident {
+                $($(#[$doc:meta])* $field:ident: $ty:ident = $offset:literal),+ $(,)?
             }
         )*) => {$(
-            $(#[$meta])* pub struct $name {
+            $(#[$meta])* $vis struct $name {
                 $($(#[$doc])* pub $field: $ty),+
             }
             impl $name {
                 fn read(bytes: &[u8]) -> anyhow::Result<Self> {
-                    Ok(Self { $($field: read::records!(@field bytes, $offset, $ty)),+ })
+                    Ok(Self { $($field: $ty::from_be_bytes(read::array(bytes, $offset)?)),+ })
                 }
             }
         )*};
-        (@field $bytes:ident, $at:literal, [u8; $size:literal]) => { read::array($bytes, $at)? };
-        (@field $bytes:ident, $at:literal, $ty:ident) => {
-            $ty::from_be_bytes(read::array($bytes, $at)?)
-        };
     }
     pub(super) use records;
 

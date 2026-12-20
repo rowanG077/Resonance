@@ -11,25 +11,20 @@ use std::{
 /// share the same recordings and play without captions.
 const CAPTIONED: [u32; 2] = [1, 8];
 
-pub(crate) fn localized(
-    source: &Source,
-    english: &Path,
-    stage: &Path,
-    font: &BitmapFont,
-) -> Result<()> {
-    let bindings: NativeBindings<movie::Definition> = english.load(movie::BINDINGS)?;
+pub(crate) fn localized(job: Import<'_>, font: &BitmapFont) -> Result<()> {
+    let bindings: NativeBindings<movie::Definition> = job.inputs().load(movie::BINDINGS)?;
     for id in CAPTIONED {
         let key = bindings.target(id)?;
-        let mut movie = english.entry(key)?;
-        movie.subtitles = Some(dialogue::subtitles(source, font, id)?);
-        stage.publish(key, &movie)?;
+        let mut movie = job.inputs().entry(key)?;
+        movie.subtitles = Some(dialogue::subtitles(job.source, font, id)?);
+        job.output.publish(key, &movie)?;
     }
     Ok(())
 }
 
-pub(crate) fn cook(source: &Source, library: &Path, font: &BitmapFont) -> Result<()> {
-    let image = source.executable.as_ref();
-    let directory = source.root.join(audio_streams::RAW).join("MOVIE");
+pub(crate) fn cook(job: Import<'_>, font: &BitmapFont) -> Result<()> {
+    let image = job.source.image();
+    let directory = job.source.root().join(audio_streams::RAW).join("MOVIE");
     let mut recordings = BTreeSet::new();
     let mut published = BTreeSet::new();
     let mut mappings = BTreeMap::new();
@@ -56,14 +51,14 @@ pub(crate) fn cook(source: &Source, library: &Path, font: &BitmapFont) -> Result
             let audio = format!("movies/{name}/audio.flac");
             if recordings.insert(name) {
                 eprintln!("  Movie: {name} ({filename})");
-                extract(&input, library, &file, &audio)
+                extract(&input, job.output, &file, &audio)
                     .with_context(|| format!("extract {filename}"))?;
             }
             let subtitles = CAPTIONED
                 .contains(&id)
-                .then(|| dialogue::subtitles(source, font, id))
+                .then(|| dialogue::subtitles(job.source, font, id))
                 .transpose()?;
-            library.publish(
+            job.output.publish(
                 &key,
                 &movie::Definition {
                     file,
@@ -74,8 +69,9 @@ pub(crate) fn cook(source: &Source, library: &Path, font: &BitmapFont) -> Result
         }
         mappings.insert(id, key);
     }
-    ensure!(!mappings.is_empty(), "no installed movies found");
-    library.save(movie::BINDINGS, &NativeBindings::new(mappings)?)
+    (!mappings.is_empty()).require("no installed movies found")?;
+    job.output
+        .save(movie::BINDINGS, &NativeBindings::new(mappings)?)
 }
 
 fn name(source: &str) -> Result<&'static str> {
@@ -106,11 +102,9 @@ struct Tracks {
 
 pub(crate) fn extract(input: &Path, library: &Path, video: &str, audio: &str) -> Result<()> {
     let destination = library.join(video);
-    ensure!(
-        fs::symlink_metadata(input)?.is_file(),
-        "expected regular movie file {}",
-        input.display()
-    );
+    fs::symlink_metadata(input)?
+        .is_file()
+        .require_with(|| format!("expected regular movie file {}", input.display()))?;
     fs::create_dir_all(
         destination
             .parent()
@@ -129,10 +123,10 @@ pub(crate) fn extract(input: &Path, library: &Path, video: &str, audio: &str) ->
 /// Each Steam @SFV data packet holds one MPEG-1 picture. Write the packets
 /// unchanged in coding order, retaining only the smaller ADX tracks in memory.
 fn split(mut input: impl BufRead, mut video: impl Write) -> Result<Tracks> {
-    ensure!(
-        input.fill_buf()?.starts_with(b"CRID"),
-        "expected USM directory"
-    );
+    input
+        .fill_buf()?
+        .starts_with(b"CRID")
+        .require("expected USM directory")?;
     let mut tracks = Tracks::default();
     let mut packet = Vec::new();
     let mut video_end = false;
@@ -152,10 +146,9 @@ fn split(mut input: impl BufRead, mut video: impl Write) -> Result<Tracks> {
             (b"@SFV", 0) => {
                 if tracks.pictures == 0 {
                     // MPEG-1 sequence header, 1280×720 at 30000/1001 Hz.
-                    ensure!(
-                        payload.starts_with(&[0, 0, 1, 0xb3, 0x50, 0x02, 0xd0, 0x14]),
-                        "unexpected Steam movie format"
-                    );
+                    payload
+                        .starts_with(&[0, 0, 1, 0xb3, 0x50, 0x02, 0xd0, 0x14])
+                        .require("unexpected Steam movie format")?;
                 }
                 video.write_all(payload)?;
                 tracks.pictures += 1;
@@ -168,17 +161,15 @@ fn split(mut input: impl BufRead, mut video: impl Write) -> Result<Tracks> {
                     1 => &mut tracks.japanese,
                     channel => bail!("unknown USM soundtrack {channel}"),
                 };
-                requirements!("oversized USM soundtrack" =>
-                    track.len() + payload.len() <= 64 * 1024 * 1024
-                );
+                (track.len() + payload.len() <= 64 * 1024 * 1024)
+                    .require("oversized USM soundtrack")?;
                 track.extend_from_slice(payload);
             }
             _ => {}
         }
     }
-    requirements!("incomplete USM movie" =>
-        video_end, tracks.pictures != 0, !tracks.audio.is_empty()
-    );
+    (video_end && tracks.pictures != 0 && !tracks.audio.is_empty())
+        .require("incomplete USM movie")?;
     Ok(tracks)
 }
 

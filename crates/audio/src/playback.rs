@@ -35,7 +35,7 @@ pub fn generated(mut frames: impl Iterator<Item = [f32; 2]> + Send + 'static) ->
 
 pub trait Decodable {
     type Decoder: Source;
-    fn decoder(&self) -> Self::Decoder;
+    fn decoder(self) -> Self::Decoder;
 }
 
 #[cfg(test)]

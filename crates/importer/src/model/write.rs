@@ -3,30 +3,26 @@ use super::*;
 use crate::output::Stage;
 use crate::texture;
 use resonance_content::animation::{Skeleton, Transform};
-use resonance_content::{CullFace, SceneMaterial, ScenePart, TextureBinding};
-use std::path::Path;
+use resonance_content::{CullFace, Required, SceneMaterial, ScenePart, TextureBinding};
 
 /// Every layer of a model publishes its textures, meshes, clips and optional
 /// outline under one owner. Equipment can bind the shell to the primary pose.
 #[derive(Clone, Copy)]
 pub(crate) struct Writer<'a> {
-    pub source: &'a Source,
-    pub library: &'a Path,
+    pub job: crate::source::Import<'a>,
     pub owner: &'a str,
     rig: Option<&'a Skeleton>,
 }
 
-impl Source {
-    pub fn model<'a>(&'a self, library: &'a Path, owner: &'a str) -> Writer<'a> {
+impl<'a> crate::source::Import<'a> {
+    pub fn model(self, owner: &'a str) -> Writer<'a> {
         Writer {
-            source: self,
-            library,
+            job: self,
             owner,
             rig: None,
         }
     }
 }
-
 impl<'a> Writer<'a> {
     pub fn on_rig(self, rig: Option<&'a Skeleton>) -> Self {
         Self { rig, ..self }
@@ -36,7 +32,7 @@ impl<'a> Writer<'a> {
         let owner = self.owner;
         self.with_textures(name, label, |index, bytes| {
             let path = format!("{owner}/textures/{label}-texture-{index}.ktx2");
-            self.library.save_bytes(&path, &bytes)?;
+            self.job.output.save_bytes(&path, &bytes)?;
             Ok(path)
         })
     }
@@ -47,12 +43,8 @@ impl<'a> Writer<'a> {
         label: &str,
         mut write_texture: impl FnMut(usize, Vec<u8>) -> Result<String>,
     ) -> Result<(ScenePart, Model, Skeleton)> {
-        let Writer {
-            source,
-            library,
-            owner,
-            rig,
-        } = self;
+        let Writer { job, owner, rig } = self;
+        let source = job.source;
         let mut model = Model::read(source, name)?;
         // Asgard Ranch's switch was renamed in the port. Its field script still
         // addresses the original label. Its binding ID also drives the motion.
@@ -72,14 +64,14 @@ impl<'a> Writer<'a> {
             switch.name = "switch".into();
         }
         if let Some(rig) = rig {
-            native!(original = Skeleton::from_gltf_nodes(&model.gltf_nodes()?.nodes)? =>
+            native!(original = model.gltf_nodes()?.skeleton()? =>
             original.bones.len() == rig.bones.len(), "outline rig node count differs");
             for ((node, bone), target) in model
                 .rig
                 .nodes
                 .iter_mut()
-                .zip(&original.bones)
-                .zip(&rig.bones)
+                .zip(original.bones.iter())
+                .zip(rig.bones.iter())
             {
                 // Body and outline exporters round rest transforms independently.
                 // Check indexed topology and pose before adopting the body labels.
@@ -88,13 +80,10 @@ impl<'a> Writer<'a> {
                 let close = components(bone.bind)
                     .zip(components(target.bind))
                     .all(|(a, b)| (a - b).abs() <= 0.0001 * a.abs().max(b.abs()).max(1.));
-                ensure!(
-                    bone.parent == target.parent
-                        && bone.parent_transform == target.parent_transform
-                        && close,
-                    "outline rig transform differs at {}",
-                    bone.name
-                );
+                (bone.parent == target.parent
+                    && bone.parent_transform == target.parent_transform
+                    && close)
+                    .require_with(|| format!("outline rig transform differs at {}", bone.name))?;
                 node.name = target.name.clone();
             }
         }
@@ -103,14 +92,14 @@ impl<'a> Writer<'a> {
             let native = &model.materials.textures[index];
             let descriptor =
                 texture::Descriptor::read(&source.require(&format!("{}.totexb_d", native.name))?)?;
-            let mut image = descriptor.decode(&source.require(&descriptor.payload)?)?;
+            let mut image = descriptor.decode(source)?;
             separate_channels(&model.materials, index, &mut image);
             let native = &mut model.materials.textures[index];
-            native.size = [descriptor.width, descriptor.height];
-            for pixel in image.levels[0].rgba.chunks_exact(4) {
+            native.size = descriptor.size;
+            for pixel in image[0].rgba.chunks_exact(4) {
                 native.alpha[usize::from(pixel[3])] = true;
             }
-            textures.push(write_texture(index, image.ktx2()?)?);
+            textures.push(write_texture(index, texture::lossless(&image)?)?);
         }
         let scenery = owner.starts_with("fields/") && label.starts_with("part-");
         texture_stages::combine(&mut model, scenery);
@@ -128,16 +117,10 @@ impl<'a> Writer<'a> {
             let mut partial = native.opacity < 1.;
             let mut bindings = [None, None];
             for (stage, index) in native.draw_textures(mesh).enumerate() {
-                let texture = model
-                    .materials
-                    .textures
-                    .get(index)
-                    .context("missing material image")?;
-                ensure!(
-                    stage < bindings.len() && stage < mesh.texcoords.len(),
-                    "model {} requires unsupported texture stages",
-                    native.name
-                );
+                let texture = crate::prelude::lookup!(model.materials.textures[index] => "missing material image")?;
+                (stage < bindings.len() && stage < mesh.texcoords.len()).require_with(|| {
+                    format!("model {} requires unsupported texture stages", native.name)
+                })?;
                 let translucent = texture.alpha[1..255].contains(&true);
                 blend |= translucent || texture.alpha[0];
                 partial |= translucent;
@@ -172,17 +155,26 @@ impl<'a> Writer<'a> {
             });
         }
         let path = format!("{owner}/meshes/{label}.glb");
-        let bytes = model.glb(&model.materials.tints())?;
-        let skeleton = Skeleton::from_glb(&bytes)?;
+        let geometry = model.gltf_nodes()?;
+        let skeleton = geometry.skeleton()?;
         skeleton.bind_pose()?;
-        library.save_bytes(&path, &bytes)?;
+        let bone_names = skeleton.names().cloned().collect::<Vec<_>>();
+        let secondary_motion =
+            crate::character_dynamics::bind_actor(&model.rig, &geometry.nodes, &bone_names)?;
+        // Steam draws attach directly to at most one indexed node. Keep
+        // material slots in exactly the same nonempty draw order as the GLB.
+        let material_nodes = map_rows(model.draws(), |(mesh, _)| mesh.node.into_iter().collect());
+        let bytes = model.encode_glb(geometry, &model.materials.tints(), None, |_| true)?;
+        job.output.save_bytes(&path, &bytes)?;
         let mut part = ScenePart {
             mesh: path,
             textures,
             materials,
-            secondary_motion: crate::character_dynamics::bind_actor(&model.rig, &skeleton, &bytes)?,
+            secondary_motion,
             ..Default::default()
         };
+        part.bone_names = bone_names;
+        part.material_nodes = material_nodes;
         if model
             .materials
             .records
@@ -191,7 +183,6 @@ impl<'a> Writer<'a> {
         {
             model.order_by_group(&mut part);
         }
-        part.prepare_bones(&bytes)?;
         Ok((part, model, skeleton))
     }
 }
@@ -199,7 +190,7 @@ impl<'a> Writer<'a> {
 /// The shared renderer multiplies both stages. Fill only channels unused
 /// by every binding with the multiplicative identity, preserving UV tracks,
 /// texture indices and images shared with ordinary materials.
-fn separate_channels(materials: &Materials, texture: usize, image: &mut texture::Decoded) {
+fn separate_channels(materials: &Materials, texture: usize, image: &mut [texture::Pixels]) {
     let mut alpha = false;
     let mut rgb = false;
     for material in &materials.records {
@@ -219,7 +210,7 @@ fn separate_channels(materials: &Materials, texture: usize, image: &mut texture:
         (false, true) => 3..4,
         _ => return,
     };
-    for level in &mut image.levels {
+    for level in image {
         for pixel in level.rgba.chunks_exact_mut(4) {
             pixel[unused.clone()].fill(255);
         }
@@ -253,20 +244,18 @@ pub(super) fn bind_parameters(
     native!(input = Reader(&bytes) =>
         input.slice(0, 4)? == b"MXD " && input.word(4)? == 100, "unsupported material parameters");
     let [mut at, count] = input.words(8)?.map(|v| v as usize);
-    requirements!("invalid material chunk directory" =>
-        at >= 16, count <= bytes.len().saturating_sub(at) / 16
-    );
+    (at >= 16 && count <= bytes.len().saturating_sub(at) / 16)
+        .require("invalid material chunk directory")?;
     let mut entries = None;
     for _ in 0..count {
         let length = input.word(at + 4)? as usize;
-        ensure!(length >= 16, "invalid material chunk length");
+        (length >= 16).require("invalid material chunk length")?;
         let chunk = Reader(input.slice(at, length)?);
         if chunk.slice(0, 4)? == b"CTAM" {
-            requirements!("duplicate material chunk" => entries.is_none(), chunk.word(8)? == 100);
+            (entries.is_none() && chunk.word(8)? == 100).require("duplicate material chunk")?;
             let [start, count] = chunk.words(16)?.map(|v| v as usize);
-            requirements!("invalid material directory" =>
-                start >= 32, count <= length.saturating_sub(start) / 16
-            );
+            (start >= 32 && count <= length.saturating_sub(start) / 16)
+                .require("invalid material directory")?;
             chunk.slice(start, count * 16)?;
             let mut values = Vec::new();
             for index in 0..count {
@@ -276,7 +265,7 @@ pub(super) fn bind_parameters(
                     values.push(None);
                     continue;
                 }
-                requirements!("unsupported material entry" => chunk.word(row)? == 3, size == 192);
+                (chunk.word(row)? == 3 && size == 192).require("unsupported material entry")?;
                 native!(reader chunk; offset: offset @ row + 8 =>
                     offset >= start + count * 16, "material data overlaps directory");
                 let data = Reader(chunk.slice(offset, 192)?);
@@ -349,15 +338,13 @@ mod alpha_tests {
         let sky = read_materials(source, "ELA_D02_OBJ000.TOMDLB_D")?;
         let product = read_materials(source, "DEL_D03_00_OBJ000.TOMDLB_D")?;
         let sample = |materials: &Materials, slot| {
-            let mut image = texture::Decoded {
-                levels: vec![resonance_formats::texture::Pixels {
-                    width: 1,
-                    height: 1,
-                    rgba: vec![10, 20, 30, 40],
-                }],
-            };
+            let mut image = vec![texture::Pixels {
+                width: 1,
+                height: 1,
+                rgba: vec![10, 20, 30, 40],
+            }];
             separate_channels(materials, slot, &mut image);
-            image.levels.remove(0).rgba
+            image.remove(0).rgba
         };
         assert_eq!(sample(&sky, 0), [255, 255, 255, 40]);
         assert_eq!(sample(&sky, 1), [10, 20, 30, 255]);

@@ -36,13 +36,12 @@ pub enum CookingError {
 
 fn candidates<'a>(data: &'a MenuData, ingredient: &'a Ingredient) -> &'a [ItemKey] {
     match ingredient {
-        Ingredient::None => &[],
         Ingredient::Item(id) => std::slice::from_ref(id),
         Ingredient::Any(group) => &data.cooking.groups[group].items,
     }
 }
 
-impl Party {
+impl PartyData {
     pub fn ingredient_count(&self, data: &MenuData, ingredient: &Ingredient) -> u16 {
         candidates(data, ingredient)
             .iter()
@@ -75,7 +74,7 @@ impl Party {
         data.cooking
             .recipes
             .get(recipe)
-            .is_some_and(|r| self.can_supply(data, &r.required, &mut Vec::new()))
+            .is_ok_and(|r| self.can_supply(data, &r.required, &mut Vec::new()))
     }
     /// The available chef's member index, shared by meal admission and result prompts.
     pub fn cooking_chef_index(&self, data: &MenuData) -> Result<usize, CookingError> {
@@ -93,7 +92,11 @@ impl Party {
             .as_ref()
             .filter(|id| cook.knows(id))
             .ok_or(UnknownRecipe)?;
-        let definition = data.cooking.recipes.get(recipe).ok_or(UnknownRecipe)?;
+        let definition = data
+            .cooking
+            .recipes
+            .get(recipe)
+            .map_err(|_| UnknownRecipe)?;
         if !definition.cooks.contains_key(&cook.chef) {
             return Err(UnavailableCook);
         }
@@ -129,16 +132,17 @@ impl Party {
             - recipe.required.len() as i32
             - available_extras as i32;
         let amount = |effect| {
-            if effect <= MealEffect::AttackBoost {
-                u16::from(extra.recovery)
-            } else {
-                0
+            use MealEffect::*;
+            match effect {
+                HpRecovery | TpRecovery | CurePoison | CureParalysis | CurePetrify | CureCurse
+                | Revive | AttackBoost => u16::from(extra.recovery),
+                DefenseBoost | AccuracyBoost | MagicAttackBoost | MagicDefenseBoost => 0,
             }
         };
         let mut meal = Meal {
             success: (random() % 100) as i32 <= chance,
             ingredients: Vec::new(),
-            effects: extra
+            effects: recipe
                 .effects
                 .iter()
                 .map(|&effect| (effect, amount(effect)))
@@ -146,7 +150,6 @@ impl Party {
         };
         for (slot, ingredient) in recipe.required.iter().chain(&extra.extras).enumerate() {
             let id = match ingredient {
-                Ingredient::None => continue,
                 Ingredient::Item(id) => id,
                 Ingredient::Any(group) => {
                     let remaining = recipe.required.get(slot + 1..).unwrap_or_default();
@@ -226,11 +229,12 @@ impl Party {
             let [hp, tp] = member.maximum_vitals();
             for (&effect, &amount) in &meal.effects {
                 use MealEffect::*;
+                let dead = member.hp == 0;
                 let mut queue = |buff| {
                     member.queued_buffs.insert(buff);
                 };
                 match effect {
-                    HpRecovery | TpRecovery if member.hp == 0 => continue,
+                    HpRecovery | TpRecovery if dead => continue,
                     HpRecovery => {
                         recover(&mut member.hp, hp, amount);
                     }

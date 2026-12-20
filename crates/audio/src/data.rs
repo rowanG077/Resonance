@@ -96,185 +96,7 @@ impl VolumeCurve {
     }
 }
 
-// One definition drives import, serialization, validation and playback. Cooked
-// commands keep public named fields and their serialized order. A field marked
-// `= default` is omitted at its default value. Import owns the operands.
-// Playback borrows large curves from the score.
-macro_rules! commands {
-    (borrow $curve:ident; $(
-        $(#[$meta:meta])* $variant:ident $({
-            $($(#[$attr:meta])* $field:ident: $ty:ty $(as $mode:ident)? $(= $default:ident)?),+ $(,)?
-        })?,
-    )*) => {
-        #[cfg_attr(test, derive(PartialEq))]
-        #[asset(Copy, omit_none)]
-        #[serde(tag = "operation", rename_all = "snake_case")]
-        pub enum Command {
-            $($(#[$meta])* $variant $({
-                $($(#[$attr])* $(#[serde($default, skip_serializing_if = "is_default")])?
-                    $field: $ty),+
-            })?),*
-        }
-
-        #[derive(Clone, Copy)]
-        pub(crate) enum Op<$curve> {
-            $($variant $(($($ty),+))?),*
-        }
-
-        impl Command {
-            pub(crate) fn operation(&self) -> Op<&$curve> {
-                match self {
-                    $(Self::$variant $({ $($field),+ })? =>
-                        Op::$variant $(($(commands!(@get $field $($mode)?)),+))?),*
-                }
-            }
-        }
-
-        #[cfg(any(test, feature = "cook", feature = "test-support"))]
-        impl Op<$curve> {
-            pub(crate) const fn build(self) -> Command {
-                match self {
-                    $(Op::$variant $(($($field),+))? => Command::$variant $({ $($field),+ })?),*
-                }
-            }
-        }
-    };
-    (@get $field:ident borrowed) => { $field.as_ref() };
-    (@get $field:ident) => { *$field };
-}
-
-commands! {
-    borrow VolumeCurve;
-    VoiceHandle { destination: Variable, child: bool = default },
-    SendMessage { target: MessageTarget, value: Variable },
-    ReceiveMessage { destination: Variable },
-    MessageTrap { program: u16, instruction: usize },
-    ClearMessageTrap,
-    Noop,
-    End,
-    SetVariable { destination: Variable, value: i16 },
-    Calculate {
-        destination: Variable,
-        #[serde(rename = "arithmetic")]
-        operation: Arithmetic,
-        left: Variable,
-        right: Operand,
-    },
-    Branch {
-        comparison: Comparison,
-        left: Variable,
-        right: Variable,
-        invert: bool = default,
-        instruction: usize,
-    },
-    Jump { program: u16, instruction: usize },
-    SpawnMacro {
-        program: u16,
-        instruction: u16,
-        key_offset: i8 = default,
-        priority: u8,
-        max_voices: u8,
-    },
-    RandomBranch { minimum: u8, program: u16, instruction: usize },
-    Loop {
-        instruction: usize,
-        count: u16,
-        key_off: bool = default,
-        sample_end: bool = default,
-    },
-    RandomLoop {
-        instruction: usize,
-        /// Exclusive upper bound, sampled only when entering the loop.
-        count: u16,
-        key_off: bool = default,
-        sample_end: bool = default,
-    },
-    Envelope { envelope: Envelope },
-    PitchEnvelope { envelope: dls::Timing, sustain: u16, depth_8: i16 },
-    StartSample { sample: u16 },
-    StopSample,
-    Release,
-    PitchOffset {
-        from_original: bool = default,
-        semitones: i8,
-        cents: i8 = default,
-        wait_ms: u16 = default,
-        from_start: bool = default,
-    },
-    SetNote {
-        key: u8,
-        cents: i8 = default,
-        wait_ms: u16 = default,
-        from_start: bool = default,
-    },
-    RandomNote {
-        low: u8,
-        high: u8,
-        cents: i8 = default,
-        random_cents: bool = default,
-        relative: bool = default,
-    },
-    PanRamp { axis: PanAxis, initial: u8, delta: i8, milliseconds: u16 },
-    ScaleVolume { from_velocity: bool = default, factor: u16 },
-    SetVolume {
-        factor: u8,
-        offset: u8 = default,
-        curve: Option<VolumeCurve> as borrowed,
-        from_velocity: bool = default,
-    },
-    FadeVolume {
-        factor: u8,
-        offset: u8 = default,
-        curve: Option<VolumeCurve> as borrowed,
-        milliseconds: u16,
-        from_silence: bool = default,
-    },
-    Auxiliary { bus: u8, value: u8 },
-    VolumeControl { value: u16 },
-    /// Replace a controller route with a scaled signed variable or constant.
-    SelectControl { target: ControlTarget, source: Operand, scale: i32 },
-    SetAge { value: u16 },
-    AddAge { value: i16 },
-    AgePeriod { milliseconds: u32 },
-    PitchSweep {
-        slot: SweepSlot = default,
-        step_hz: i16,
-        period: u8,
-        wait_ms: u16,
-    },
-    KeyOffTrap { program: u16, instruction: usize },
-    ClearKeyOffTrap,
-    Wait {
-        milliseconds: Option<u16>,
-        from_start: bool = default,
-        key_off: bool = default,
-        sample_end: bool = default,
-    },
-    BeatWait {
-        ticks: Option<u16>,
-        key_off: bool = default,
-        sample_end: bool = default,
-    },
-    /// Uniform duration below the authored bound, drawn from the shared synthesizer.
-    RandomWait { upper_ms: u16, key_off: bool = default, sample_end: bool = default },
-    Priority { value: u8 },
-    /// Starting this group ends or releases older voices in the same group.
-    ExclusiveGroup { group: u8, kill: bool = default },
-    VolumeCurve { alternate: bool = default, interaural_delay: bool = default },
-    Interpolation { mode: Interpolation, coefficients: u8 },
-    ModulationDepth { semitones: i8, cents: i8 = default },
-    Vibrato {
-        period_ms: u16,
-        /// Unsigned 8.8 semitones after authored sign normalization.
-        depth_8: u16,
-        /// Start half a cycle ahead.
-        reverse: bool = default,
-        scale_by_modulation: bool = default,
-    },
-    Lfo { period_ms: u16 },
-    TremoloInput { input: TremoloInput },
-    Tremolo { scale: u16, modulation_scale: u16 },
-}
+crate::music_voice::execute::command_schema!();
 
 pub struct Resources {
     pub programs: BTreeMap<u16, Vec<Command>>,
@@ -311,96 +133,36 @@ pub(crate) enum Link {
     Child,
 }
 
-impl Op<&VolumeCurve> {
-    pub(crate) fn program_target(self) -> Option<(u16, usize, Link)> {
-        match self {
-            Op::Jump(id, pc) | Op::KeyOffTrap(id, pc) => Some((id, pc, Link::Jump)),
-            Op::RandomBranch(_, id, pc) | Op::MessageTrap(id, pc) => {
-                Some((id, pc, Link::Conditional))
-            }
-            Op::SpawnMacro(id, pc, ..) => Some((id, usize::from(pc), Link::Child)),
-            _ => None,
-        }
-    }
-
-    fn validate(self, resources: &Resources, program_length: usize) -> Result<()> {
-        if let Some((id, pc, link)) = self.program_target() {
-            return match resources.programs.get(&id) {
-                Some(program) if pc < program.len() => Ok(()),
-                Some(_) => bail!(match link {
-                    Link::Jump => "instrument jump target is out of bounds",
-                    Link::Conditional => "instrument conditional target is out of bounds",
-                    Link::Child => "child macro entry is out of bounds",
-                }),
-                None if matches!(link, Link::Jump) => bail!("missing instrument program"),
-                None => Ok(()),
-            };
-        }
-        match self {
-            Op::SetVariable(destination, _)
-            | Op::VoiceHandle(destination, _)
-            | Op::ReceiveMessage(destination) => destination.validate_write()?,
-            Op::SendMessage(target, value) => {
-                value.validate()?;
-                match target {
-                    MessageTarget::Handle(variable) => variable.validate()?,
-                    MessageTarget::Macro(id) => {
-                        ensure!(id != u16::MAX, "host message callbacks are not implemented")
-                    }
-                }
-            }
-            Op::Calculate(destination, _, left, right) => {
-                destination.validate_write()?;
-                left.validate()?;
-                if let Operand::Variable(variable) = right {
-                    variable.validate()?;
-                }
-            }
-            Op::SelectControl(_, Operand::Variable(variable), _) => variable.validate()?,
-            Op::StartSample(sample) => {
-                resources.sample(sample)?;
-            }
-            op @ (Op::Loop(instruction, ..)
-            | Op::RandomLoop(instruction, ..)
-            | Op::Branch(_, _, _, _, instruction)) => {
-                if let Op::Branch(_, left, right, ..) = op {
-                    left.validate()?;
-                    right.validate()?;
-                }
-                ensure!(
-                    instruction < program_length,
-                    "instrument loop target is out of bounds"
-                );
-                ensure!(
-                    !matches!(op, Op::RandomLoop(_, 0, ..)),
-                    "random loop requires a nonzero bound"
-                );
-            }
-            Op::Interpolation(_, 4..) => bail!("invalid interpolation coefficients"),
-            Op::PitchEnvelope(envelope, sustain, _) => {
-                ensure!(sustain <= 193, "invalid pitch envelope sustain");
-                envelope.validate()?;
-            }
-            Op::SetNote(128.., ..) => bail!("invalid instrument key"),
-            Op::Auxiliary(2.., _) | Op::Auxiliary(_, 128..) => {
-                bail!("invalid instrument auxiliary control")
-            }
-            Op::VolumeControl(16384..) => bail!("invalid volume selector"),
-            Op::Envelope(Envelope::Ordinary(p)) if p.sustain > 32767 => {
-                bail!("invalid ordinary sustain")
-            }
-            Op::Envelope(Envelope::Dls(p)) => {
-                ensure!(p.sustain <= 193, "invalid DLS logarithmic sustain");
-                p.timing.validate()?;
-            }
-            _ => {}
+impl Operand {
+    fn validate(self) -> Result<()> {
+        if let Self::Variable(v) = self {
+            v.validate()?;
         }
         Ok(())
     }
 }
 
 impl Resources {
+    fn check_target(&self, id: u16, pc: usize, link: Link) -> Result<()> {
+        match self.programs.get(&id) {
+            Some(program) if pc < program.len() => Ok(()),
+            Some(_) => bail!(match link {
+                Link::Jump => "instrument jump target is out of bounds",
+                Link::Conditional => "instrument conditional target is out of bounds",
+                Link::Child => "child macro entry is out of bounds",
+            }),
+            None if matches!(link, Link::Jump) => bail!("missing instrument program"),
+            None => Ok(()),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
+        self.check_programs().map(drop)
+    }
+
+    /// Check every instruction once, retaining the score's spatial-table requirement.
+    pub(crate) fn check_programs(&self) -> Result<bool> {
+        let mut spatial = false;
         ensure!(
             (1..=65536).contains(&self.programs.len()) && self.samples.len() <= 65536,
             "invalid music resource count"
@@ -415,10 +177,11 @@ impl Resources {
                 "invalid instrument program length"
             );
             for (instruction, command) in program.iter().enumerate() {
-                let op = command.operation();
-                op.validate(self, program.len()).with_context(|| {
-                    format!("instrument {program_id} instruction {instruction}")
-                })?;
+                command
+                    .validate(self, program.len(), &mut spatial)
+                    .with_context(|| {
+                        format!("instrument {program_id} instruction {instruction}")
+                    })?;
             }
         }
         let mut total = 0usize;
@@ -434,7 +197,7 @@ impl Resources {
             ensure!(total <= 32_000_000, "instrument sample budget exceeded");
             crate::resample::SampleCursor::new(sample)?;
         }
-        Ok(())
+        Ok(spatial)
     }
     pub fn program(&self, id: u16) -> Result<&[Command]> {
         self.programs
@@ -476,8 +239,8 @@ mod envelope_validation_tests {
                 sustain: 96,
             };
             for command in [
-                Op::Envelope(Envelope::Dls(definition)).build(),
-                Op::PitchEnvelope(timing, 96, 16).build(),
+                op::Envelope(Envelope::Dls(definition)),
+                op::PitchEnvelope(timing, 96, 16),
             ] {
                 let resources = Resources {
                     programs: BTreeMap::from([(7, vec![command])]),

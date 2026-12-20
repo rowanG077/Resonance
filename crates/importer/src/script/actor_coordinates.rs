@@ -1,126 +1,106 @@
 //! Normalize the coordinate systems used by actor and particle scripts.
 //! Geometry and animation already reflect Steam's model Z axis. Ordinary
 //! actor tilts use that model basis too. World position and heading do not.
-use super::Script;
+use super::patch::{Edits, RESULT, expression_end};
 use crate::prelude::*;
-use symphonia_script::{NativeCall, Op};
+use symphonia_script::{NativeCall, Op, scenario::calls::Call};
 
-const RESULT: u16 = 0x20;
+pub(super) const NATIVE: [NativeCall; 3] = [
+    NativeCall::GetActorProperty,
+    NativeCall::SetActorProperty,
+    NativeCall::SetEffectProperty,
+];
 
-pub(super) fn normalize(script: &mut Script) -> Result<()> {
-    let program = &script.program;
-    let natives = [
-        NativeCall::GetActorProperty,
-        NativeCall::SetActorProperty,
-        NativeCall::SetEffectProperty,
-    ];
-    let mut replacements = BTreeMap::new();
-    for call in script.resolved(&natives, None)? {
-        let arguments = call
-            .arguments
-            .context("actor property arguments cross a branch")?;
-        let pc = call.pc;
-        let property = arguments[1].value;
-        if call.native == NativeCall::SetEffectProperty {
-            // Swap Y and Z for world quads before applying rotations.
-            // Keep camera sprites in their local basis.
-            if property == Some(symphonia_constants::EffectProperty::Orientation.into())
-                && arguments[2].value == Some(0)
-            {
-                let end = arguments[2]
-                    .end
-                    .context("missing sprite orientation expression")?;
-                requirements!("expected a literal world orientation at {pc:#x}" =>
-                    program.instruction(end - 1) == Some((Op::Push(0), end))
-                );
-                replacements.insert(end - 1, vec![2]);
-            }
-            continue;
+pub(super) fn patch(call: &Call, replacements: &mut Edits) -> Result<()> {
+    let program = replacements.script.program();
+    let arguments = call
+        .arguments
+        .as_deref()
+        .context("actor property arguments cross a branch")?;
+    let pc = call.pc;
+    let property = arguments[1].value;
+    if call.native == NativeCall::SetEffectProperty {
+        // Swap Y and Z for world quads before applying rotations.
+        // Keep camera sprites in their local basis.
+        if property == Some(symphonia_constants::EffectProperty::Orientation.into())
+            && arguments[2].value == Some(0)
+        {
+            let end = arguments[2]
+                .end
+                .context("missing sprite orientation expression")?;
+            (program.instruction(end - 1) == Some((Op::Push(0), end)))
+                .require_with(|| format!("expected a literal world orientation at {pc:#x}"))?;
+            replacements.insert(end - 1, (&[2][..]).into())?;
         }
-        // The wing controllers use the same local spine attachment angles
-        // as GameCube and automatic flight (-180, -90). Reflecting the
-        // scripted tilt a second time turns the feather fan upside down.
-        if matches!(arguments[0].value, Some(90021..=90026 | 90030)) {
-            continue;
-        }
-        let setter = call.native == NativeCall::SetActorProperty;
-        if !matches!(property, None | Some(35 | 36)) {
-            continue;
-        }
-        let argument = arguments[1].pc;
-        let origin = &arguments[1].expression;
-        let factor = if property.is_some() {
-            vec![0x00ff]
-        } else {
-            let source = origin
-                .as_ref()
-                .with_context(|| format!("actor property at PC {pc:#x} is not a pure expression"))?
-                .clone();
-            // 1 - 2 * (property == 35 || property == 36).
-            let mut code = vec![1];
-            code.extend_from_slice(&source);
-            code.extend([35, 0x3020]);
-            code.extend(source);
-            code.extend([36, 0x3020, 0x3027, 2, 0x3033, 0x3032]);
-            code
-        };
-        // Keep a return-cell reference and the sampled reflection
-        // factor below subsequent source expressions. No source
-        // memory or expression register is used as scratch.
-        let mut code = vec![0x4000, 0, 0x1200, RESULT];
-        code.extend_from_slice(&factor);
-        if setter {
-            code.extend_from_slice(&factor);
-        }
-        declare!(replacements, argument => code, "actor property argument has conflicting owners");
-        if setter {
-            let value_arg = arguments[2].pc;
-            let value_origin = &arguments[2].expression;
-            let end = arguments[2].end;
-            // A following expression-end immediately replaces
-            // the argument expression with the native return.
-            // In that case even an impure source value needs no
-            // replay: reflect its existing scalar exactly once.
-            let next = program.instruction(pc).unwrap().1;
-            let expression_discarded =
-                matches!(program.instruction(next), Some((Op::Calculate(0), _)));
-            let original = value_origin.as_ref();
-            ensure!(
-                original.is_some() || expression_discarded,
-                "actor tilt value at PC {pc:#x} is not a pure expression and its expression remains live"
-            );
-            native!(end = end.context("actor tilt value has no expression end")? =>
-                program.instruction(end) == Some((Op::Calculate(0), value_arg)),
-                "actor tilt value is not adjacent to its argument");
-            declare!(replacements, end => vec![0x3033, 0x3000],
-                "actor tilt expression has conflicting owners");
-            let mut code = vec![0x4000];
-            if let Some(original) = original {
-                code.extend_from_slice(original);
-                code.push(0x3000);
-            }
-            declare!(replacements, value_arg => code, "actor tilt argument has conflicting owners");
-        }
-        // Return the source-basis previous value both on the
-        // value stack and in the VM's implicit return cell.
-        replacements.insert(
-            pc,
-            vec![0x2000 | call.native as u16, 0x3033, 0x3010, 0x3031],
-        );
+        return Ok(());
     }
-    script.apply(replacements)
+    // The wing controllers use the same local spine attachment angles
+    // as GameCube and automatic flight (-180, -90). Reflecting the
+    // scripted tilt a second time turns the feather fan upside down.
+    if matches!(arguments[0].value, Some(90021..=90026 | 90030)) {
+        return Ok(());
+    }
+    let setter = call.native == NativeCall::SetActorProperty;
+    if !matches!(property, None | Some(35 | 36)) {
+        return Ok(());
+    }
+    let argument = arguments[1].pc;
+    let origin = &arguments[1].expression;
+    let factor = if property.is_some() {
+        vec![0x00ff]
+    } else {
+        let source = origin
+            .as_ref()
+            .with_context(|| format!("actor property at PC {pc:#x} is not a pure expression"))?;
+        // 1 - 2 * (property == 35 || property == 36).
+        let mut code = vec![1];
+        code.extend_from_slice(source);
+        code.extend([35, 0x3020]);
+        code.extend_from_slice(source);
+        code.extend([36, 0x3020, 0x3027, 2, 0x3033, 0x3032]);
+        code
+    };
+    // Keep a return-cell reference and the sampled reflection
+    // factor below subsequent source expressions. No source
+    // memory or expression register is used as scratch.
+    let mut code = vec![0x4000, 0, 0x1200, RESULT];
+    code.extend_from_slice(&factor);
+    if setter {
+        code.extend_from_slice(&factor);
+    }
+    replacements.insert(argument, code.into())?;
+    if setter {
+        let value_arg = arguments[2].pc;
+        let value_origin = &arguments[2].expression;
+        // A following expression-end immediately replaces
+        // the argument expression with the native return.
+        // In that case even an impure source value needs no
+        // replay: reflect its existing scalar exactly once.
+        let next = program.instruction(pc).unwrap().1;
+        let expression_discarded = matches!(program.instruction(next), Some((Op::Calculate(0), _)));
+        let original = value_origin.as_ref();
+        (original.is_some() || expression_discarded).require_with(|| format!("actor tilt value at PC {pc:#x} is not a pure expression and its expression remains live"))?;
+        let end = expression_end(program, &arguments[2], "actor tilt value")?;
+        replacements.insert(end, (&[0x3033, 0x3000][..]).into())?;
+        let mut code = vec![0x4000];
+        if let Some(original) = original {
+            code.extend_from_slice(original);
+            code.push(0x3000);
+        }
+        replacements.insert(value_arg, code.into())?;
+    }
+    // Return the source-basis previous value both on the
+    // value stack and in the VM's implicit return cell.
+    replacements.insert(
+        pc,
+        vec![0x2000 | call.native as u16, 0x3033, 0x3010, 0x3031].into(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::script::trial::*;
-
-    fn normalize(bytes: &[u8]) -> Result<Vec<u8>> {
-        let mut script = Script::read(bytes)?;
-        super::normalize(&mut script)?;
-        Ok(script.analysis.data.to_vec())
-    }
 
     fn run(
         code: Vec<u16>,

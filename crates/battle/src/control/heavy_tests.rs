@@ -1,64 +1,49 @@
 //! Heavy uses effective layers; Guard and normal buffering have different gates.
 use super::*;
-use crate::conditions::{Condition, ConditionSet};
-use crate::conditions::{Conditions, Layers};
-use resonance_content::observe;
+use crate::conditions::{Condition, ConditionSet, Conditions, Layers};
 
-fn equip_heavy(battle: &mut Battle, enabled: bool) -> Result<()> {
-    let mut replacement = battle.actors[0].clone();
+/// Equip the heavy overlay through the same transaction as a live gear switch.
+fn guarded(mut battle: Battle, heavy: bool) -> Result<Battle> {
+    let mut replacement = battle.actors[PLAYER].clone();
     replacement.conditions = Conditions::new(Layers {
-        equipment_overlay: if enabled {
-            ConditionSet::of(&[Condition::Heavy])
+        equipment_overlay: if heavy {
+            Condition::Heavy.into()
         } else {
             ConditionSet::EMPTY
         },
         ..replacement.conditions.layers()
     });
-    crate::tests::equip(battle, PLAYER, replacement)
-}
-
-#[test]
-fn heavy_blocks_rising_attack_from_guard_without_committing_selection() -> Result<()> {
-    for mode in [Manual, SemiAuto] {
-        for heavy in [false, true] {
-            let mut battle = battle(mode);
-            equip_heavy(&mut battle, heavy)?;
-            battle.step(guard_input())?;
-
-            let frame = battle.step(player_buttons(true, false, true, [0, 80]))?;
-            if heavy {
-                observe!(frame.actors[0].activity => Activity::Guarding, frame.actions.is_empty());
-            } else {
-                assert_eq!(frame.actors[0].activity, Activity::Approaching);
-                assert!(frame.actions.is_empty());
-                let frame = battle.idle()?;
-                assert!(matches!(frame.actors[0].activity, Activity::Action));
-                let id = frame.actions[0].0;
-                assert_eq!(battle.action_definition(id), Some(ActionKey(1)));
-            }
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn heavy_leaves_other_normals_and_techniques_available() -> Result<()> {
-    for (stick, normal) in [([0, 0], 0), ([0, -80], 2), ([80, 0], 3)] {
-        let mut battle = battle(Manual);
-        equip_heavy(&mut battle, true)?;
-        battle.step(guard_input())?;
-        battle.step(player_buttons(true, false, true, stick))?;
-        let frame = battle.idle()?;
-        assert_eq!(
-            battle.action_definition(frame.actions[0].0),
-            Some(ActionKey(normal))
-        );
-    }
-    let mut battle = shortcuts_battle(Manual);
-    equip_heavy(&mut battle, true)?;
+    crate::tests::equip(&mut battle, PLAYER, replacement)?;
     battle.step(guard_input())?;
-    battle.step(player_buttons(false, true, true, [0; 2]))?;
-    battle.idle()?;
-    observe!(battle.has_sequence(ActionKey(7)), battle.actors[0].tp => 36);
-    Ok(())
+    Ok(battle)
+}
+
+commands! {
+    heavy_blocks_rising_attack_from_guard_without_committing_selection(
+        b[PLAYER] = guarded(battle(mode), heavy)?;
+        (mode, heavy) in [(Manual, true), (SemiAuto, true), (Manual, false), (SemiAuto, false)]
+    ) {
+        player_buttons(true, false, true, [0, 80]) -> first[actor] => [
+            actor.activity => if heavy { Activity::Guarding } else { Activity::Approaching },
+            first.actions.is_empty(),
+        ];
+        { if heavy { continue; } } Tick -> attack[actor] => [
+            actor.activity => Activity::Action, b.action_definition(attack.actions[0].0) => Some(ActionKey(1)),
+        ];
+    }
+
+    heavy_leaves_other_normals_and_techniques_available(
+        b[PLAYER] = guarded(shortcuts_battle(Manual), true)?
+    ) {
+        {
+            for (stick, expected) in [([0, 0], 0), ([0, -80], 2), ([80, 0], 3)] {
+                let mut normal = guarded(battle(Manual), true)?;
+                normal.step(player_buttons(true, false, true, stick))?;
+                let id = normal.idle()?.actions[0].0;
+                assert_eq!(normal.action_definition(id), Some(ActionKey(expected)), "stick {stick:?}");
+            }
+        } player_buttons(false, true, true, [0; 2]), Tick [actor] => [
+            b.has_sequence(ARTE), actor.tp => 36,
+        ];
+    }
 }

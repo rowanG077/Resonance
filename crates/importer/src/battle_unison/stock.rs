@@ -1,9 +1,7 @@
 //! Measured participant tracks and shared callbacks for the original Unison scenes.
-use super::{both_orders, directed, effect, feedback, pair_voice, projectile, role};
+use super::{Origin, both_orders, directed, effect, feedback, pair_voice, projectile, role};
 use crate::prelude::*;
-use resonance_content::battle_unison::{
-    Callback, Execution, Feedback, Origin, Role, TemporaryWeapons,
-};
+use resonance_content::battle_unison::{Callback, Execution, Feedback, Role, TemporaryWeapons};
 use symphonia_constants::{BattleCue, BattleSequenceId, BattleStream, UnisonRecipeId};
 
 const ANGLED: [f32; 3] = [0.9063078, 0., 0.42261818];

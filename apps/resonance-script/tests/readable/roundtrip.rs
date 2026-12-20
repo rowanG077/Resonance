@@ -97,7 +97,7 @@ fn nested_scenario_parts_keep_their_files_and_link_as_one_program()
     );
     fs::write(&switch, "task press() {\n call missing;\n return;\n}")?;
     let error = compile().unwrap_err();
-    assert_eq!(error.location.file, "puzzles/switch.sym");
+    assert_eq!(error.location.file.as_ref(), "puzzles/switch.sym");
     assert_eq!(error.location.line, 2);
     fs::write(&switch, r#"include "gate.sym";"#)?;
     assert!(compile().unwrap_err().message.contains("already includes"));

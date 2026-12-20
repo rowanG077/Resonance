@@ -3,7 +3,7 @@ use super::*;
 use Key::{Cancel, Down, Interact, Left, Menu, Right, Up};
 use base64::prelude::*;
 use replay::{Event, Key, Step, assert_checkpoint};
-use resonance_content::requirements;
+use resonance_content::Required;
 use resonance_game::menu::{
     Mode, Page as MenuPage,
     Page::{Main, System},
@@ -79,12 +79,10 @@ pub fn run_menu_probe(root: &Path, save: &Path, output: &Path) -> Result<()> {
         open(SAVE, "save-after-load"),
     };
     let report = record(app, output, steps)?;
-    requirements! {
-        "menu probe requires an activated memory circle" =>
-            report.capture("baseline")?["active_save_point"] == true;
-        "checkpoint accepted an open menu" =>
-            report.capture("save-empty")?["checkpoint_available"] == false;
-    }
+    (report.capture("baseline")?["active_save_point"] == true)
+        .require("menu probe requires an activated memory circle")?;
+    (report.capture("save-empty")?["checkpoint_available"] == false)
+        .require("checkpoint accepted an open menu")?;
     for name in [
         "save-selected",
         "save-reopened",
@@ -94,9 +92,8 @@ pub fn run_menu_probe(root: &Path, save: &Path, output: &Path) -> Result<()> {
         check_position(&report.capture(name)?["menu"]["ui"], name)?;
     }
     for name in ["save-success", "load-slot"] {
-        requirements!("{name} lost its saved slot" =>
-            report.capture(name)?["menu"]["slots"]["8"] == "saved"
-        );
+        (report.capture(name)?["menu"]["slots"]["8"] == "saved")
+            .require_with(|| format!("{name} lost its saved slot"))?;
     }
     let store = Store::new(output.join("slots"));
     let bytes = store.read(&SlotId::new("009")?)?;
@@ -107,10 +104,9 @@ pub fn run_menu_probe(root: &Path, save: &Path, output: &Path) -> Result<()> {
         .context("save menu did not persist a field screenshot")?;
     thumbnail::decode(&BASE64_STANDARD.decode(screenshot)?)?;
     let persisted = field_save(saved.state)?;
-    requirements!("save menu changed the submitted checkpoint" =>
-        serde_json::to_value(&persisted)?
-            == report.capture("save-submitted")?["menu"]["checkpoint"]["field"]
-    );
+    (serde_json::to_value(&persisted)?
+        == report.capture("save-submitted")?["menu"]["checkpoint"]["field"])
+        .require("save menu changed the submitted checkpoint")?;
     let result = report.restored_field(&persisted)?;
     // The separate title-loading probe opens 001 after starting a fresh process.
     store.write(&SlotId::new("001")?, &bytes)?;
@@ -156,10 +152,8 @@ fn field_save(scene: SceneCheckpoint) -> Result<FieldCheckpoint> {
 }
 
 fn check_position(ui: &Value, name: &str) -> Result<()> {
-    requirements!("{name} lost the shared save/load position: {ui}" =>
-        ui[ROW] == 8, ui[FIRST] == 6
-    );
-    Ok(())
+    (ui[ROW] == 8 && ui[FIRST] == 6)
+        .require_with(|| format!("{name} lost the shared save/load position: {ui}"))
 }
 
 impl Report {
@@ -177,10 +171,10 @@ impl Report {
         assert_checkpoint(&restored, expected)?;
         let continued: FieldCheckpoint =
             serde_json::from_value(self.capture("field-continued")?["checkpoint"].clone())?;
-        requirements!("loaded field did not resume ordinary updates" =>
-            continued.field == restored.field, continued.progress.tick > restored.progress.tick,
-            continued.played_ticks > restored.played_ticks
-        );
+        (continued.field == restored.field
+            && continued.progress.tick > restored.progress.tick
+            && continued.played_ticks > restored.played_ticks)
+            .require("loaded field did not resume ordinary updates")?;
         Ok(json!({
             "saved":expected,"restored":restored,"checkpoint":continued,
             "audio_device":false,"unprepared_reads":self.unprepared_reads
@@ -219,23 +213,19 @@ pub fn run_title_load_probe(root: &Path, directory: &Path, output: &Path) -> Res
     let report = record(app, output, steps)?;
     let list = report.capture("title-load-list")?;
     let held = report.capture("title-load-held")?;
-    requirements! {
-        "title Load allowed a field checkpoint" => list["checkpoint_available"] == false;
-        "title advanced underneath Load" => list["scene"]["title"] == held["scene"]["title"];
-        "cancel did not return to the title" =>
-            report.capture("title-cancelled")?["scene"]["phase"] == "title";
-    }
+    (list["checkpoint_available"] == false).require("title Load allowed a field checkpoint")?;
+    (list["scene"]["title"] == held["scene"]["title"]).require("title advanced underneath Load")?;
+    (report.capture("title-cancelled")?["scene"]["phase"] == "title")
+        .require("cancel did not return to the title")?;
     let ui = &list["scene"]["load"]["ui"];
-    requirements!("a fresh process retained an earlier save/load position" =>
-        ui[ROW] == 0, ui[FIRST] == 0
-    );
+    (ui[ROW] == 0 && ui[FIRST] == 0)
+        .require("a fresh process retained an earlier save/load position")?;
     for name in ["title-load-selected", "title-load-reopened"] {
         check_position(&report.capture(name)?["scene"]["load"]["ui"], name)?;
     }
     let loaded = report.capture("loaded-field")?;
-    requirements!("load menu survived field activation" =>
-        loaded["scene"]["phase"] == "field", loaded["scene"]["load"].is_null()
-    );
+    (loaded["scene"]["phase"] == "field" && loaded["scene"]["load"].is_null())
+        .require("load menu survived field activation")?;
     publish(
         output,
         report.restored_field(&expected)?,

@@ -1,6 +1,7 @@
 //! Ordinary textured quads attached to animated joints and the field floor.
 use super::{ActorPart, Art, State};
 use crate::field_audit::{Applied, Request};
+use crate::model_asset::Loader;
 use crate::native::MeshMaterial3d;
 use crate::sparse_animation::affine::Helper as TransformHelper;
 use crate::{draw_order::DrawOrder, materials::TitleSurface};
@@ -26,7 +27,7 @@ impl Shared {
         meshes: &mut Assets<Mesh>,
         surfaces: &mut Assets<TitleSurface>,
     ) -> Self {
-        let mut art = Artwork::load(spec, server);
+        let mut art = Artwork::load(spec, &Loader::new(server, default()));
         art.prepare(meshes, surfaces);
         Self(art)
     }
@@ -72,10 +73,10 @@ impl Artwork {
     pub(super) fn binding(&self) -> Option<(Handle<Mesh>, Handle<TitleSurface>)> {
         self.binding.clone()
     }
-    pub(super) fn load(spec: &ContactShadow, server: &AssetServer) -> Self {
+    pub(super) fn load(spec: &ContactShadow, loader: &Loader) -> Self {
         Self {
             spec: spec.clone(),
-            texture: crate::model_asset::linear_image(server, spec.texture.clone(), None),
+            texture: loader.linear(&spec.texture),
             binding: None,
             instances: BTreeMap::new(),
         }

@@ -4,6 +4,7 @@ use crate::battle::{
     results::Results,
 };
 use resonance_battle::{BattleOutcome, Side};
+use resonance_content::Required;
 use resonance_events::Fork;
 
 // Prepare terminal combat state; the lifecycle owns recognition and every result transition.
@@ -32,7 +33,6 @@ fn fixture_with_performance(defeated: Option<Side>, perform: bool) -> Result<Sce
 
 #[derive(Default)]
 struct Display {
-    paused: bool,
     requests: Vec<Request>,
     fail_present: bool,
     pages_remaining: u8,
@@ -50,7 +50,9 @@ impl Display {
         check: impl Fn(u16, &Scenario, &Self, &BattleFrame),
     ) -> Result<BattleOutcome> {
         for visit in 0..=last {
-            let frame = f.visit(input(), self)?;
+            let mut input = input();
+            input.more_result_pages = self.pages_remaining > 0;
+            let frame = f.visit(input, self)?;
             assert_eq!(
                 frame.outcome.is_some(),
                 visit == last,
@@ -154,9 +156,9 @@ fn enemy_retreat_returns_after_departure_without_rewards_or_escape_history() -> 
     assert_eq!(fixture.battle.ledger().elapsed_ticks, 66);
     assert_eq!(fixture.battle.ledger().combat_ticks, 0);
     assert!(fixture.battle.ledger().ordinary_escape.is_none());
-    assert!(fixture.candidate.pending_results().is_none());
+    assert!(fixture.lifecycle.pending_results().is_none());
     assert!(display.requests.is_empty());
-    let completed = fixture.candidate.finish(&fixture.battle, &outcome)?;
+    let completed = fixture.lifecycle.take_completed().unwrap();
     observe!("retreat settlement";
         completed.party.battles.escaped => fixture.field.battles.escaped;
         completed.party.battles.ordinary_escape_used => fixture.field.battles.ordinary_escape_used;
@@ -175,15 +177,8 @@ fn enemy_retreat_returns_after_departure_without_rewards_or_escape_history() -> 
 }
 
 impl Presentation for Display {
-    fn present(&mut self, frame: &BattleFrame) -> Result<()> {
-        self.paused = frame.clock.paused();
-        ensure!(!self.fail_present, "injected presentation failure");
-        Ok(())
-    }
-    fn results_on_last_page(&self) -> bool {
-        self.pages_remaining == 0
-    }
-    fn request(&mut self, request: Request, _: Option<&Results>, _: &Battle) -> Result<()> {
+    fn request(&mut self, request: Request, _: Option<&Results>) -> Result<()> {
+        (!self.fail_present).require("injected presentation failure")?;
         if request == Request::NextResultPage {
             self.pages_remaining -= 1;
         }
@@ -194,18 +189,20 @@ impl Presentation for Display {
 
 #[test]
 fn menus_hold_feedback_and_presentation_failure_invalidates_the_encounter() -> Result<()> {
-    let mut fixture = fixture(None)?;
+    // Pause delays the defeat notice. Fail its real delivery on the first live tick.
+    let mut fixture = fixture(Some(Side::Party))?;
     let mut display = Display::default();
     let before = fixture.battle.snapshot();
     let ledger = fixture.battle.ledger().clone();
     let frame = fixture.visit(Input::with_pause(true), &mut display)?;
     assert_eq!(frame.actors, before.actors);
     assert_eq!(fixture.battle.ledger(), &ledger);
-    assert!(display.paused);
+    assert!(frame.clock.paused());
     assert!(display.requests.is_empty());
 
     display.fail_present = true;
-    assert!(fixture.visit(Input::default(), &mut display).is_err());
+    let failure = fixture.visit(Input::default(), &mut display).unwrap_err();
+    assert_eq!(failure.to_string(), "injected presentation failure");
     assert_eq!(fixture.battle.phase(), BattlePhase::Finished);
     assert!(fixture.lifecycle.commands().frame().is_none());
     assert!(fixture.lifecycle.take_command_events().is_empty());
@@ -244,8 +241,8 @@ fn defeat_plays_music_once_and_finishes_without_constructing_rewards() -> Result
             }
         },
     )?;
-    observe!(outcome.result => BattleResult::Defeat, fixture.candidate.pending_results().is_none());
-    let completed = fixture.candidate.finish(&fixture.battle, &outcome)?;
+    observe!(outcome.result => BattleResult::Defeat, fixture.lifecycle.pending_results().is_none());
+    let completed = fixture.lifecycle.take_completed().unwrap();
     observe!(completed.party.gald => 0, completed.party.members[0].hp => 0);
     Ok(())
 }
@@ -267,12 +264,18 @@ fn check_victory(perform: bool) -> Result<()> {
     // Holding confirm must not skip the combat wash or the opening result performance.
     let confirm = || {
         let mut input = Input::with_confirm(true);
-        input.battle.voice_busy = Some(solo_voice);
+        input.battle.voices = Some(resonance_battle::VoiceActivity {
+            announcements: solo_voice,
+            occupied: solo_voice,
+        });
         input
     };
     let outcome =
         display.until_result(&mut fixture, 233, confirm, |visit, fixture, _, frame| {
-            assert_eq!(fixture.candidate.pending_results().is_some(), visit >= 45);
+            assert_eq!(
+                fixture.lifecycle.pending_results().is_some(),
+                (45..233).contains(&visit)
+            );
             assert_eq!(
                 frame.cues.iter().any(|cue| matches!(
                     cue,
@@ -312,14 +315,14 @@ fn check_victory(perform: bool) -> Result<()> {
                 assert!(wipe.offsets.iter().all(|&offset| offset < 640));
                 assert!(wipe.offsets.windows(2).any(|rows| rows[0] != rows[1]));
             }
-            if let Some(pending) = fixture.candidate.pending_results() {
+            if let Some(pending) = fixture.lifecycle.pending_results() {
                 assert_eq!(pending.party.gald, 50);
                 assert_eq!(pending.party.members[0].tp, 19);
                 assert_eq!(fixture.battle.actors()[0].tp, 19);
                 assert!(
                     pending.results.notices.contains(
                         &crate::battle::results::ResultNotice::TpRecovery {
-                            character: fixture.candidate.persistent_party().members[0]
+                            character: fixture.live().persistent_party().members[0]
                                 .character
                                 .clone(),
                             amount: 10
@@ -329,7 +332,8 @@ fn check_victory(perform: bool) -> Result<()> {
                 assert_eq!(pending.accepted, visit >= 167);
             }
         })?;
-    assert!(fixture.candidate.pending_results().unwrap().accepted);
+    assert_eq!(outcome.result, BattleResult::Victory);
+    assert!(fixture.lifecycle.candidate().is_none());
     for (request, count) in [
         (Request::VictoryBanner, 1),
         (Request::SynchronizeResults, 1),
@@ -345,7 +349,7 @@ fn check_victory(perform: bool) -> Result<()> {
         );
     }
     assert!(fixture.visit(Input::default(), &mut display).is_err());
-    let completed = fixture.candidate.finish(&fixture.battle, &outcome)?;
+    let completed = fixture.lifecycle.take_completed().unwrap();
     assert_eq!(completed.result, BattleResult::Victory);
     assert_eq!(completed.party.gald, 50);
     assert_eq!(completed.party.members[0].tp, 19);
@@ -363,7 +367,7 @@ fn escape_notices_and_fades_finish_at_their_own_pace() -> Result<()> {
             finish_visit,
             || Input::with_confirm(true),
             |visit, fixture, _, _| {
-                assert!(fixture.candidate.pending_results().is_none());
+                assert!(fixture.lifecycle.pending_results().is_none());
                 if visit < fade_visit {
                     assert!(fixture.battle.transition().is_none());
                 } else if visit < finish_visit {
@@ -416,7 +420,7 @@ fn battle_events_pause_combat_and_release_the_boss_hold_on_its_own_timer() -> Re
         hp_floor_percent: 60,
         attack_reduction_percent: 25,
     };
-    f.lifecycle = Lifecycle::new(None).with_events(
+    f.lifecycle = f.lifecycle.with_events(
         Plan::vidarr(prepared(20)?, prepared(4)?, rescue_ticks),
         f.field.clone(),
         (boss, hold),
@@ -491,31 +495,25 @@ fn speculative_lifecycle_matches_real_visits_without_publishing_state() -> Resul
                 break;
             }
             let before = live.battle.snapshot();
-            let party = serde_json::to_value(live.candidate.persistent_party())?;
+            let party = serde_json::to_value(live.live().persistent_party())?;
             let random = live.battle.random_state();
             let mut fork = resonance_events::OperationFork::default();
             let mut lifecycle = live.lifecycle.fork(&mut fork);
             let mut battle = live.battle.clone();
-            let mut candidate = live.candidate.clone();
             let input = || Input::with_pause(tick % 7 == 0);
-            let predicted = lifecycle.step(
-                &mut battle,
-                input(),
-                &mut candidate,
-                &mut Display::default(),
-            )?;
+            let predicted = lifecycle.step(&mut battle, input(), &mut Display::default())?;
             observe!("prediction isolation";
                 live.battle.snapshot() => before;
                 live.battle.random_state() => random;
-                serde_json::to_value(live.candidate.persistent_party())? => party;
+                serde_json::to_value(live.live().persistent_party())? => party;
                 fork.sources_unchanged();
             );
             let committed = live.visit(input(), &mut display)?;
             assert_eq!(predicted, committed);
             assert_eq!(battle.ledger(), live.battle.ledger());
             assert_eq!(
-                serde_json::to_value(candidate.persistent_party())?,
-                serde_json::to_value(live.candidate.persistent_party())?
+                serde_json::to_value(lifecycle.candidate().unwrap().persistent_party())?,
+                serde_json::to_value(live.live().persistent_party())?
             );
         }
     }

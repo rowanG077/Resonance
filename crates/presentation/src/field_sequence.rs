@@ -1,17 +1,13 @@
 //! Temporal render diagnostics using real field updates and cooked assets.
 use super::{FieldSession, Session, observer::Frame};
-use anyhow::{Result, ensure};
+use crate::prelude::*;
+use anyhow::Result;
 use bevy::{
     prelude::*,
     render::view::screenshot::{Screenshot, ScreenshotCaptured},
 };
-use resonance_content::requirements;
 use serde::{Deserialize, Serialize};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    time::Instant,
-};
+use std::fs;
 
 /// Five minutes at 60 Hz includes the seal scenes and their post-battle dialogue.
 const MAX_SEQUENCE_UPDATES: u32 = 18_000;
@@ -130,15 +126,13 @@ pub struct FieldControls {
 impl FieldSequence {
     pub(super) fn validate(&self) -> Result<Option<resonance_game::field::PreparedProgram>> {
         if let Some(seed) = &self.random_seed {
-            ensure!(
-                self.scene.script().is_some() && seed.update < self.updates,
-                "effect random seed requires a script and an update inside the sequence"
-            );
+            (self.scene.script().is_some() && seed.update < self.updates).require(
+                "effect random seed requires a script and an update inside the sequence",
+            )?;
         }
         let program = if let Some(script) = self.scene.script() {
-            requirements!("effect script starts at update zero" =>
-                matches!(self.at, CaptureMoment::Tick { update: 0 })
-            );
+            matches!(self.at, CaptureMoment::Tick { update: 0 })
+                .require("effect script starts at update zero")?;
             Some(resonance_game::field::PreparedProgram::decode(
                 &script
                     .iter()
@@ -149,36 +143,35 @@ impl FieldSequence {
             None
         };
         if let Some(isolation) = &self.isolation {
-            ensure!(isolation.backdrop.len() <= 128, "too many backdrop tiles");
+            (isolation.backdrop.len() <= 128).require("too many backdrop tiles")?;
             for tile in &isolation.backdrop {
                 tile.validate()?;
             }
         }
         if let Some(camera) = self.isolation.as_ref().and_then(|i| i.camera.as_ref()) {
-            requirements!("invalid isolation camera" =>
-                camera
-                    .position
-                    .iter()
-                    .chain(&camera.target)
-                    .all(|v| v.is_finite()),
-                camera.position != camera.target
-            );
+            (camera
+                .position
+                .iter()
+                .chain(&camera.target)
+                .all(|v| v.is_finite())
+                && camera.position != camera.target)
+                .require("invalid isolation camera")?;
         }
-        requirements! {
-            "invalid sequence length/cadence" =>
-                (1..=MAX_SEQUENCE_UPDATES).contains(&self.updates),
-                (1..=8).contains(&self.renders_per_update);
-            "invalid capture frames" =>
-                self.capture_frames.windows(2).all(|w| w[0] < w[1]),
-                self
-                    .capture_frames
-                    .iter()
-                    .all(|f| *f < self.updates * self.renders_per_update);
-            "invalid input timeline" =>
-                self.inputs.windows(2).all(|w| w[0].update < w[1].update),
-                self.inputs.iter().all(|m| m.update < self.updates
-                    && m.direction.iter().all(|v| v.is_finite() && v.abs() <= 1.));
-        }
+        ((1..=MAX_SEQUENCE_UPDATES).contains(&self.updates)
+            && (1..=8).contains(&self.renders_per_update))
+        .require("invalid sequence length/cadence")?;
+        (self.capture_frames.windows(2).all(|w| w[0] < w[1])
+            && self
+                .capture_frames
+                .iter()
+                .all(|f| *f < self.updates * self.renders_per_update))
+        .require("invalid capture frames")?;
+        (self.inputs.windows(2).all(|w| w[0].update < w[1].update)
+            && self.inputs.iter().all(|m| {
+                m.update < self.updates
+                    && m.direction.iter().all(|v| v.is_finite() && v.abs() <= 1.)
+            }))
+        .require("invalid input timeline")?;
         Ok(program)
     }
 
@@ -216,7 +209,7 @@ enum Phase {
 }
 
 pub(super) fn install(app: &mut App, output: &Path, spec: &FieldSequence) -> Result<()> {
-    ensure!(!output.exists(), "sequence output already exists");
+    (!output.exists()).require("sequence output already exists")?;
     fs::create_dir_all(output)?;
     fs::write(
         output.join("sequence.json"),
@@ -267,12 +260,13 @@ impl Recording {
         if self.phase == Phase::Finishing && self.captured == wanted {
             return Ok(true);
         }
-        ensure!(
-            self.since.elapsed().as_secs() <= 60 + u64::from(frames) / 20,
-            "field sequence timed out at frame {}, update {}",
-            self.frame,
-            field.events.tick()
-        );
+        (self.since.elapsed().as_secs() <= 60 + u64::from(frames) / 20).require_with(|| {
+            format!(
+                "field sequence timed out at frame {}, update {}",
+                self.frame,
+                field.events.tick()
+            )
+        })?;
         if self.phase == Phase::Advance {
             let rate = self.spec.renders_per_update;
             if self.frame.is_multiple_of(rate) {
@@ -304,20 +298,16 @@ impl Recording {
             })
             .transpose()?;
         if let Some(request) = &events.world.battle_request {
-            ensure!(
-                expected.as_ref() == Some(&request.setup.encounter),
-                "unexpected battle in field capture: {:?}",
-                request.setup
-            );
+            (expected.as_ref() == Some(&request.setup.encounter)).require_with(|| {
+                format!("unexpected battle in field capture: {:?}", request.setup)
+            })?;
             events
                 .skip_battle_as_victory()
                 .map_err(anyhow::Error::msg)?;
             self.battle_victories += 1;
         }
-        requirements!("unused battle victory grants" =>
-            update + 1 != self.spec.updates || self.battle_victories == grants.len()
-        );
-        Ok(())
+        (update + 1 != self.spec.updates || self.battle_victories == grants.len())
+            .require("unused battle victory grants")
     }
 }
 
@@ -411,8 +401,7 @@ fn capture(
     scene: Frame,
     weapons: crate::field_weapons::Readiness,
     applied: Res<crate::field_audit::Applied>,
-    effects: Query<(&Mesh3d, &Visibility), With<crate::field_effects::EffectDraw>>,
-    meshes: Res<Assets<Mesh>>,
+    effects: Query<(&crate::native::Stream, &Visibility), With<crate::field_effects::EffectDraw>>,
     mut clear: ResMut<ClearColor>,
     mut exit: crate::diagnostics::Fatal,
 ) {
@@ -441,10 +430,7 @@ fn capture(
     // Waiting here would hide flicker caused by delayed scene instantiation.
     if let Err(error) = applied
         .model_particles_ready(session.events.tick())
-        .and_then(|ready| {
-            ensure!(ready, "model particle missed its birth update");
-            Ok(())
-        })
+        .and_then(|ready| ready.require("model particle missed its birth update"))
     {
         exit.fail("field capture failed", error);
         return;
@@ -500,7 +486,12 @@ fn capture(
             serde_json::json!({"id":id,"born":p.born,"position":position,"size":size,"alpha":alpha})
         }).collect::<Vec<_>>(),
         "save_points":world.save_points.iter().map(|p|serde_json::json!({"position":p.position,"active":p.active,"glow_scale":p.glow_scale})).collect::<Vec<_>>(),
-        "effects":effects.iter().filter(|(_,v)| **v != Visibility::Hidden).map(|(mesh,visibility)|serde_json::json!({"visibility":format!("{visibility:?}"),"positions":format!("{:?}",meshes.get(mesh).and_then(|m|m.attribute(Mesh::ATTRIBUTE_POSITION)))})).collect::<Vec<_>>(),
+        "effects":effects.iter().filter(|(_,v)| **v != Visibility::Hidden).flat_map(|(stream,visibility)|stream.draws().iter().map(move |draw| {
+            // Trace the four original corners per billboard in authoring order.
+            let positions = draw.vertices.chunks_exact(6).flat_map(|quad| [0,2,1,4].map(|i|Vec3::from_slice(&quad[i].position).to_array())).collect();
+            let positions=Some(bevy::mesh::VertexAttributeValues::Float32x3(positions));
+            serde_json::json!({"visibility":format!("{visibility:?}"),"positions":format!("{positions:?}")})
+        }).collect::<Vec<_>>()).collect::<Vec<_>>(),
         "dialogue_layouts":scene.ui.diagnostic_layouts(session),
     }));
     commands.spawn(Screenshot(scene.target.0.clone())).observe(
@@ -603,11 +594,8 @@ mod tests {
                     g > 30 && g > r && g > b
                 })
                 .count();
-            ensure!(
-                green > 30 * 30 / 2,
-                "window obscured at frame {frame}: {green} green pixels"
-            );
-            Ok(())
+            (green > 30 * 30 / 2)
+                .require_with(|| format!("window obscured at frame {frame}: {green} green pixels"))
         })
     }
 

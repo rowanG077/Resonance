@@ -1,11 +1,11 @@
 use super::*;
-use crate::state::ActorTask;
-use anyhow::Context;
+#[cfg(any(test, feature = "test-support"))]
+use resonance_content::Required;
 
 const RETURN_TIMEOUT_TICKS: u16 = 360;
 use crate::{
     CommonPose::{Idle, Returning, Stopping},
-    Cue, Locomotion,
+    Locomotion,
     control::{RUN_BLEND_TICKS, direction_from_heading, face},
 };
 const RETURN_START_DISTANCE: f32 = 45.;
@@ -29,22 +29,21 @@ pub(crate) enum ReturnState {
 }
 
 impl Battle {
-    pub(crate) fn recovery_return_stopping(&self, i: usize) -> bool {
+    pub(crate) fn recovery_return_stopping(&self, actor: crate::ActorId) -> bool {
         matches!(
-            self.runtime[i].task(),
+            self.runtime[actor].task(),
             ActorTask::Returning(ReturnState::Stopping)
         )
     }
     fn can_return(&self, id: ActorId) -> bool {
-        let i = id.index();
-        matches!(self.actors[i].control, Auto | Enemy)
+        matches!(self.actors[id].control, Auto | Enemy)
             && self
                 .preferred_party_leader()
                 .and_then(|leader| self.target(leader))
                 != Some(id)
             && !self.has_pending_item(id)
             && self.pending_technique(id).is_none()
-            && self.runtime[i].combo.buffered.is_none()
+            && self.runtime[id].combo.buffered.is_none()
     }
 
     fn recovery_home(&mut self, owner: ActorId) -> Result<[f32; 3]> {
@@ -78,22 +77,22 @@ impl Battle {
             Ok(self.random.next_u16())
         })?;
         #[cfg(any(test, feature = "test-support"))]
-        resonance_content::requirements!("unused positioning draws" =>
-            observed.as_ref().is_none_or(|values| values.len() == 0)
-        );
+        observed
+            .as_ref()
+            .is_none_or(|values| values.len() == 0)
+            .require("unused positioning draws")?;
         Ok(home.unwrap_or(actor.movement.steering.home))
     }
 
     pub(crate) fn begin_recovery_return(&mut self, id: ActorId) -> Result<bool> {
-        let i = id.index();
-        let Some(def) = self.prepared.actor_setup[i].recovery_return else {
+        let Some(def) = self.prepared.actor_setup[id].recovery_return else {
             return Ok(false);
         };
         if !self.can_return(id) {
             return Ok(false);
         }
         let home = self.recovery_home(id)?;
-        let state = &self.runtime[i];
+        let state = &self.runtime[id];
         let row = state
             .enemy_choice
             .and_then(|n| self.enemy_choices(id)?.get(n.0));
@@ -101,7 +100,7 @@ impl Battle {
         let returning = row
             .filter(|_| !walking)
             .map(|row| (row.returning, row.return_speed));
-        let close = planar_gap(home, self.actors[i].position) < RETURN_START_DISTANCE;
+        let close = planar_gap(home, self.actors[id].position) < RETURN_START_DISTANCE;
         let staying = close || def.disabled || row.is_some_and(|r| !r.return_to_formation);
         if staying {
             self.finish_recovery_return(id);
@@ -112,7 +111,7 @@ impl Battle {
             } else {
                 self.request_common(id, Returning);
             }
-            let m = &mut self.actors[i].movement;
+            let m = &mut self.actors[id].movement;
             m.locomotion = if walking {
                 Locomotion::Walk
             } else {
@@ -120,7 +119,7 @@ impl Battle {
             };
             m.steering.home = home;
         }
-        let actor = &mut self.actors[i];
+        let actor = &mut self.actors[id];
         actor.movement.steering.side = if planar_length(actor.position) < DETOUR_EDGE_RADIUS {
             DetourSide::Automatic
         } else if approach_side(actor, home) == DetourSide::Left {
@@ -130,7 +129,7 @@ impl Battle {
         };
         // Recovery faces home even when the actor stays in place.
         let facing = self.home_direction(id, home);
-        let actor = &mut self.actors[i];
+        let actor = &mut self.actors[id];
         actor.movement.direction = facing;
         if !actor.movement.turning_disabled && actor.movement.hover_ready() {
             face(actor, facing, 180. / f32::from(def.turn_ticks));
@@ -139,7 +138,7 @@ impl Battle {
         if !staying {
             let speed = returning.and_then(|(_, speed)| speed);
             let state = ReturnState::Moving { elapsed: 0, speed };
-            self.set_task(i, ActorTask::Returning(state));
+            self.set_task(id, ActorTask::Returning(state));
         }
         Ok(true)
     }
@@ -151,22 +150,17 @@ impl Battle {
     }
 
     /// Own movement for exactly one tick, including the tick that finishes the return.
-    pub(crate) fn update_recovery_return(
-        &mut self,
-        id: ActorId,
-        mut state: ReturnState,
-        cues: &mut Vec<Cue>,
-    ) -> bool {
-        let i = id.index();
-        if !self.actors[i].available() {
-            self.set_task(i, ActorTask::None);
+    pub(crate) fn update_recovery_return(&mut self, id: ActorId, mut state: ReturnState) -> bool {
+        if !self.actors[id].available() {
+            self.set_task(id, ActorTask::None);
             return false;
         }
-        let def = self.prepared.actor_setup[i].recovery_return.unwrap();
-        let home = self.actors[i].movement.steering.home;
+        let def = self.prepared.actor_setup[id].recovery_return.unwrap();
+        let home = self.actors[id].movement.steering.home;
         if let ReturnState::Moving { elapsed, speed } = state {
-            let elapsed = elapsed.saturating_add(u16::from(self.motion_ready(id)));
-            self.emit_movement_effect(id, elapsed, cues);
+            let elapsed =
+                elapsed.saturating_add(u16::from(self.models.motion_ready_this_update(id)));
+            self.emit_movement_effect(id, elapsed);
             let near = elapsed > RETURN_TARGET_DELAY
                 && self
                     .target(id)
@@ -174,15 +168,15 @@ impl Battle {
             let interrupt = near || !self.can_return(id) || elapsed > RETURN_TIMEOUT_TICKS;
 
             let direction = self.home_direction(id, home);
-            let actor = &mut self.actors[i];
+            let actor = &mut self.actors[id];
             actor.movement.steer(direction);
             actor.movement.integrate(&mut actor.position);
-            self.advance_hover(i, true);
-            let actor = &mut self.actors[i];
+            self.advance_hover(id, true);
+            let actor = &mut self.actors[id];
             actor.facing_direction = actor.movement.direction;
             let turn = 180. / f32::from(def.turn_ticks);
             face(actor, actor.facing_direction, turn);
-            let limit = self.runtime[i]
+            let limit = self.runtime[id]
                 .enemy_walk_override
                 .or(speed)
                 .unwrap_or(def.speed);
@@ -202,22 +196,26 @@ impl Battle {
                 };
             }
         } else {
-            let actor = &mut self.actors[i];
+            let actor = &mut self.actors[id];
             let m = &mut actor.movement;
             m.integrate(&mut actor.position);
             m.brake(actor.position[1], crate::Activity::Approaching);
             if m.flying || m.fixed_height {
                 m.forward = 0.;
             }
-            self.advance_hover(i, false);
+            self.advance_hover(id, false);
         }
-        let actor = &self.actors[i];
+        let actor = &self.actors[id];
         let m = &actor.movement;
-        let done = m.flying || m.fixed_height || self.stop_finished(id, actor.hit_stop == 0);
+        let done = m.flying
+            || m.fixed_height
+            || self
+                .models
+                .stop_finished_this_update(id, actor.hit_stop == 0);
         if state == ReturnState::Stopping && m.forward == 0. && done {
             self.finish_recovery_return(id);
         } else {
-            self.set_task(i, ActorTask::Returning(state));
+            self.set_task(id, ActorTask::Returning(state));
         }
         true
     }
@@ -225,22 +223,21 @@ impl Battle {
     fn finish_recovery_return(&mut self, id: ActorId) {
         self.enter_idle(id);
         self.request_common(id, Idle);
-        self.defer_idle(id.index());
+        self.defer_idle(id);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Activity;
-    use crate::tests::scenario::Step::{Pause, Tick};
-    use crate::tests::{actor, assert_cue, prepare_actors};
+    use crate::tests::prelude::*;
     const OWNER: ActorId = ActorId(2);
     fn battle() -> Battle {
         let leader = actor(Side::Party).at([-500., 0., -400.]);
         let target = actor(Side::Enemy).at([-300., 0., 400.]);
-        let mut owner = actor(Side::Enemy).at([400., 0., 0.]);
-        owner.control = Control::Enemy;
+        let owner = actor(Side::Enemy)
+            .at([400., 0., 0.])
+            .controlled(Control::Enemy);
         let mut prepared = prepare_actors([leader, target, owner], 1);
         prepared.resources.actor_setup[OWNER].recovery_return = Some(RecoveryReturnDefinition {
             speed: 3.,
@@ -260,7 +257,7 @@ mod tests {
             let owner = OWNER;
         }
         selected_enemy_action_can_stay_in_place_after_recovery {
-            battle.prepared.actor_setup[2].enemy_decision = Some(crate::EnemyDecisionDefinition {
+            battle.rules_mut().actor_setup[2].enemy_decision = Some(crate::EnemyDecisionDefinition {
                 walk_speed: 3.,
                 ..crate::tests::enemy_decision(vec![crate::EnemyChoice {
                     approach_range: 100.,
@@ -283,8 +280,7 @@ mod tests {
             let actor = &mut battle.actors[2];
             actor.movement.flying = true;
             actor.movement.hover_height = 50.;
-            actor.position[1] = 50.;
-            actor.movement.vertical = 1.;
+            actor.set_vertical_motion(50., 1.);
             actor.movement.settle_hover(&mut actor.position[1]);
             actor.heading = -90.;
             let facing = crate::control::direction_from_heading(actor.heading);
@@ -303,7 +299,7 @@ mod tests {
                 resource: crate::ResourceId(1),
                 member: 9,
             };
-            battle.prepared.actor_setup[owner].movement_effect = Some((effect, 3));
+            battle.rules_mut().actor_setup[owner].movement_effect = Some((effect, 3));
             assert!(battle.begin_recovery_return(owner)?);
 
             let start = battle.actors[OWNER].position;
@@ -341,28 +337,22 @@ mod tests {
                 if !has_stop {
                     definition.motions.remove(&18);
                 }
-                stopping.set_models(crate::Models::new(
-                    &stopping.actors,
-                    vec![None, None, Some(std::sync::Arc::new(definition))],
-                    Default::default(),
-                    Default::default(),
-                )?);
-                let pose = |b: &Battle| b.models().unwrap().main_motion_observation(owner);
-                assert_eq!(pose(&stopping).unwrap().frame, 1.5);
-                stopping.set_task(owner.index(), ActorTask::Returning(ReturnState::Stopping));
+                stopping.show_models_with([(owner, definition)], Default::default())?;
+                assert_eq!(stopping.motion(owner).frame, 1.5);
+                stopping.set_task(owner, ActorTask::Returning(ReturnState::Stopping));
 
                 stopping.idle()?;
                 if has_stop && !flying && !fixed_height {
                     assert_eq!(stopping.activity(owner), Activity::Approaching);
-                    let motion = pose(&stopping).unwrap();
+                    let motion = stopping.motion(owner);
                     assert_eq!((motion.clip, motion.frame, motion.repeat), (18, 2., false));
                     stopping.play(Pause)?;
                     assert_eq!(stopping.activity(owner), Activity::Approaching);
-                    assert_eq!(pose(&stopping), Some(motion));
+                    assert_eq!(stopping.motion(owner), motion);
                     stopping.idle()?;
                 }
                 assert_eq!(stopping.activity(owner), Activity::Recovering);
-                let motion = pose(&stopping).unwrap();
+                let motion = stopping.motion(owner);
                 // Without a stopping clip the idle motion is already active. Idle
                 // publication turns on looping without restarting its elapsed frame.
                 assert_eq!(
@@ -376,12 +366,12 @@ mod tests {
         }
 
         selected_enemy_holds_position_and_target_change_interrupts_return {
-            battle.runtime[0].target = OWNER;
+            battle.actors[0].target = Some(OWNER);
             assert!(!battle.begin_recovery_return(OWNER)?);
-            battle.runtime[0].target = ActorId(1);
+            battle.actors[0].target = Some(ActorId(1));
             assert!(battle.begin_recovery_return(OWNER)?);
             battle.idle()?;
-            battle.runtime[0].target = OWNER;
+            battle.actors[0].target = Some(OWNER);
             battle.idle_until(8, |b, _| b.actor_command_ready(owner))?;
             assert_eq!(battle.activity(OWNER), Activity::Idle);
             assert!(battle.actor_command_ready(OWNER));

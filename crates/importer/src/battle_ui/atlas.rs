@@ -1,6 +1,7 @@
 //! Restore the HUD's original palette-role coordinates from packed RGBA art.
 use super::*;
 use crate::effect_atlas::Table;
+use resonance_content::Required;
 use resonance_content::battle_ui::{CommandArt, HudImage};
 use sha2::{Digest, Sha256};
 
@@ -12,9 +13,7 @@ pub(super) struct Atlas<'a> {
 
 impl<'a> Atlas<'a> {
     pub(super) fn new(pixels: RgbaImage, table: Option<&'a Table>) -> Result<Self> {
-        requirements!("unsupported native HUD atlas dimensions" =>
-            pixels.dimensions() == (2048, 1024)
-        );
+        (pixels.dimensions() == (2048, 1024)).require("unsupported native HUD atlas dimensions")?;
         Ok(Self {
             pixels,
             table,
@@ -115,9 +114,8 @@ impl<'a> Atlas<'a> {
         let mut copy = |palette, rect: &mut [u16; 4]| -> Result<()> {
             let source = self.page(palette)?;
             let [u, v, width, height] = rect.map(u32::from);
-            requirements!("invalid command atlas cell" =>
-                u + width <= 512, v + height <= 512, width <= 124, height <= 60
-            );
+            (u + width <= 512 && v + height <= 512 && width <= 124 && height <= 60)
+                .require("invalid command atlas cell")?;
             let x = tile % 4 * 128 + 2;
             let y = tile / 4 * 64 + 2;
             imageops::replace(

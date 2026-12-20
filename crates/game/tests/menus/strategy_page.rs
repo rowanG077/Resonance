@@ -82,8 +82,8 @@ fn borrowed_strategy_page_covers_all_nine_character_masks_and_names() {
     data.validate().unwrap();
     let mut party = Party::new(&session, Default::default()).unwrap();
     for member in 0..9 {
+        party.formation = vec![party.members[member].character.clone()];
         let owner = &party.members[member];
-        party.formation = vec![owner.character.clone()];
         for group in 0..3 {
             let page = Roster::formation(&party, &session, false);
             let expected: Vec<_> = data.strategy.groups[group]

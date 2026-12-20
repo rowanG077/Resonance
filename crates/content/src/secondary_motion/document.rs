@@ -1,7 +1,6 @@
 //! Editable, named dynamics. Joint indices exist only after model preparation.
 use super::Chain;
-use anyhow::{Context, Result, ensure};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::prelude::*;
 
 #[symphonia_script::asset(Default, PartialEq)]
 #[serde(transparent)]
@@ -77,10 +76,10 @@ impl Definition {
         }
         let mut indices = BTreeMap::new();
         for (i, name) in names.into_iter().enumerate() {
-            ensure!(
-                indices.insert(name.as_str(), i).is_none(),
-                "chain model has ambiguous joint names"
-            );
+            indices
+                .insert(name.as_str(), i)
+                .is_none()
+                .require("chain model has ambiguous joint names")?;
         }
         let index = |name: String| -> Result<u16> {
             Ok(u16::try_from(*indices.get(name.as_str()).with_context(
@@ -90,10 +89,8 @@ impl Definition {
         let mut labels = BTreeSet::new();
         self.active()
             .map(|definition| {
-                requirements! {
-                    "empty or duplicate chain name" =>
-                        !definition.name.trim().is_empty(), labels.insert(&definition.name);
-                }
+                (!definition.name.trim().is_empty() && labels.insert(&definition.name))
+                    .require("empty or duplicate chain name")?;
                 let chain = definition.clone().try_map(index)?;
                 chain
                     .validate(indices.len())
@@ -106,9 +103,8 @@ impl Definition {
     pub fn validate_selection(&self, selected: &[String]) -> Result<()> {
         let mut seen = BTreeSet::new();
         for name in selected {
-            requirements!("unknown or duplicate pose chain {name}" =>
-                seen.insert(name), self.chains.iter().any(|chain| &chain.name == name)
-            );
+            (seen.insert(name) && self.chains.iter().any(|chain| &chain.name == name))
+                .require_with(|| format!("unknown or duplicate pose chain {name}"))?;
         }
         Ok(())
     }
@@ -220,7 +216,7 @@ mod tests {
                 part.secondary_motion.prepare(&names)?[0].joints[1].gravity,
                 gravity
             );
-            part.prepare_bones(&snapshot.read(mesh, 4096)?)?;
+            part.prepare_bones(snapshot.read(mesh, 4096)?)?;
             model.validate()?;
         }
         let part = &new.parts[0];
@@ -239,7 +235,7 @@ mod tests {
         let invalid = open(&changed)?;
         let mut invalid = invalid.snapshot();
         let mut model = invalid.capture_resource(&key)?;
-        model.parts[0].prepare_bones(&invalid.read(mesh, 4096)?)?;
+        model.parts[0].prepare_bones(invalid.read(mesh, 4096)?)?;
         assert!(
             model.validate().is_err(),
             "selected GLB must reject absent joints"

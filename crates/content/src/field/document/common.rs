@@ -12,15 +12,11 @@ pub struct Common {
     pub defaults: Option<Arc<settings::Settings>>,
     motions: Motions,
     recent: Mutex<Motions>,
-    geometry: Mutex<BTreeMap<String, Weak<crate::field::attachments::Geometry>>>,
+    geometry: Mutex<BTreeMap<String, Weak<crate::Geometry>>>,
 }
 
 /// Admitted default artwork shared by preparations in the same content namespace.
-fn capture_defaults(
-    snapshot: &mut crate::library::Snapshot,
-    cancelled: &impl Fn() -> bool,
-) -> Result<Arc<settings::Settings>> {
-    ensure!(!cancelled(), "shared field settings cancelled");
+fn capture_defaults(snapshot: &mut Snapshot) -> Result<Arc<settings::Settings>> {
     let settings: Arc<settings::Settings> = snapshot.document_arc(settings::PATH)?;
     snapshot.document::<BTreeMap<String, String>>(JOINT_MAPPINGS)?;
     for path in settings
@@ -37,48 +33,32 @@ fn capture_defaults(
                 .map(|particle| particle.texture.as_str()),
         )
     {
-        ensure!(!cancelled(), "shared field settings cancelled");
-        snapshot.read(path, crate::preparation::ASSET_LIMIT)?;
+        snapshot.read(path, ASSET_LIMIT)?;
     }
-    ensure!(!cancelled(), "shared field settings cancelled");
+    snapshot.check()?;
     Ok(settings)
 }
 
 impl Common {
-    pub fn capture(
-        snapshot: &mut crate::library::Snapshot,
-        diagnostics: &crate::diagnostics::Diagnostics,
-        cancelled: &impl Fn() -> bool,
-    ) -> Result<Self> {
-        ensure!(!cancelled(), "common field preparation cancelled");
-        let defaults = diagnostics.preload("shared field settings", cancelled, || {
-            capture_defaults(snapshot, cancelled)
-        })?;
+    pub fn capture(snapshot: &mut Snapshot) -> Result<Self> {
+        let defaults = snapshot.preload("shared field settings", capture_defaults)?;
         snapshot.document::<AnimationMappings>(actors::ANIMATIONS)?;
         let mappings = snapshot.document_arc::<ModelMappings>(MODELS)?;
-        let namespace = snapshot.library().clone();
-        use crate::media::Reader as _;
-        let mut read = snapshot.reader(cancelled);
         let mut common = Self {
             defaults,
             ..Default::default()
         };
         for id in PartyCharacterId::ALL {
-            let captured = diagnostics.preload(
-                &format!("common field character {id}"),
-                cancelled,
-                || -> Result<_> {
-                    let catalogue = namespace.catalogue::<Model>()?;
+            let captured =
+                snapshot.preload(&format!("common field character {id}"), |snapshot| {
                     let key = mappings.target(id.into())?;
-                    let mut actor =
-                        ActorAssets::prepare(catalogue, key, None, &mut read, Some(&common))?;
-                    prepare_clips(actor.parts.iter_mut(), &mut read, |_| true, Some(&common))?;
+                    let mut actor = ActorAssets::prepare(key, None, snapshot, Some(&common))?;
+                    prepare_clips(actor.parts.iter_mut(), snapshot, |_| true, Some(&common))?;
                     for path in actor.parts.iter().flat_map(|p| &p.textures) {
-                        read.read(path)?;
+                        snapshot.read(path, ASSET_LIMIT)?;
                     }
                     Ok(actor)
-                },
-            )?;
+                })?;
             if let Some(selected) = captured {
                 common.actors.push(selected);
             }
@@ -94,26 +74,25 @@ impl Common {
         part: &mut ScenePart,
         bytes: Arc<[u8]>,
         common: Option<&Self>,
+        scenery: Option<&serde_json::Value>,
     ) -> Result<()> {
-        use crate::field::attachments::Geometry;
-        let geometry = if let Some(common) = common {
-            let mut cache = common.geometry.lock().unwrap();
-            match cache
-                .get(&part.mesh)
-                .and_then(Weak::upgrade)
-                .filter(|geometry| geometry.matches(&bytes))
-            {
-                Some(geometry) => geometry,
-                None => {
-                    let geometry = Arc::new(Geometry::decode(bytes)?);
-                    cache.insert(part.mesh.clone(), Arc::downgrade(&geometry));
-                    geometry
-                }
-            }
-        } else {
-            Arc::new(Geometry::decode(bytes)?)
-        };
-        part.prepare_geometry(geometry);
+        let mut cache = common.map(|c| c.geometry.lock().unwrap());
+        if let Some(geometry) = cache
+            .as_ref()
+            .and_then(|index| index.get(&part.mesh))
+            .and_then(Weak::upgrade)
+            .filter(|geometry| geometry.matches(&bytes))
+        {
+            part.geometry = geometry;
+            return Ok(());
+        }
+        part.geometry = Arc::new(match scenery {
+            Some(json) => crate::Geometry::from_json(bytes, json)?,
+            None => crate::Geometry::decode(bytes)?,
+        });
+        if let Some(index) = &mut cache {
+            index.insert(part.mesh.clone(), Arc::downgrade(&part.geometry));
+        }
         Ok(())
     }
 
@@ -159,7 +138,7 @@ pub(super) fn decoder<'a>(
             Some(bank) => bank,
             slot => slot.insert(crate::animation::Bank::parse(bytes)?),
         };
-        let named = Arc::new(bank.named(reference.clip.as_deref())?);
+        let named = bank.named(reference.clip.as_deref())?;
         let input = Arc::new(MotionInput {
             reference,
             bytes: bytes.clone(),
@@ -193,15 +172,16 @@ mod tests {
         let mut snapshot = library.snapshot();
         // Reuse is defined over admitted inputs, including metadata normalization.
         let bytes = snapshot.read(settings::PATH, crate::preparation::JSON_LIMIT)?;
-        let defaults = capture_defaults(&mut snapshot, &|| false)?;
-        assert!(capture_defaults(&mut library.snapshot(), &|| true).is_err());
+        let defaults = capture_defaults(&mut snapshot)?;
+        let cancelled = library.prepare(Default::default(), &|| true).concurrent();
+        assert!(capture_defaults(&mut cancelled.view()).is_err());
         let settings_arc = snapshot.document_arc::<settings::Settings>(settings::PATH)?;
         let joints_arc = snapshot.document_arc::<BTreeMap<String, String>>(JOINT_MAPPINGS)?;
         crate::observe!("snapshot field defaults";
             Arc::ptr_eq(&settings_arc, &defaults);
             Arc::ptr_eq(&joints_arc, &library.document_arc(JOINT_MAPPINGS)?);
         );
-        let files = crate::prepared::Files::from_snapshot(snapshot, || false, Default::default())?;
+        let files = crate::prepared::Files::from_snapshot(snapshot)?;
         crate::observe!("published field defaults";
             Arc::ptr_eq(&files.document_arc(settings::PATH)?, &defaults);
             Arc::ptr_eq(&files.document_arc(JOINT_MAPPINGS)?, &joints_arc);
@@ -291,8 +271,8 @@ mod tests {
         assert!(common.recent.lock().unwrap().is_empty());
         let mut part: ScenePart = serde_json::from_value(json!({"mesh":"body.glb"}))?;
         let mut prepare = |bytes| -> Result<_> {
-            Common::prepare_geometry(&mut part, bytes, Some(&common))?;
-            Ok(part.prepared_geometry.clone().unwrap())
+            Common::prepare_geometry(&mut part, bytes, Some(&common), None)?;
+            Ok(part.geometry.clone())
         };
         let original = prepare(bytes.clone())?;
         assert!(Arc::ptr_eq(&original, &prepare(bytes)?));
@@ -317,10 +297,10 @@ mod tests {
         use crate::{diagnostics::Diagnostics, library::Library, prepared::Files};
         let root = crate::library::tests::installed_root()?;
         let library = Library::open(&root, &[])?;
-        let mut snapshot = library.snapshot();
-        let common = Common::capture(&mut snapshot, &Diagnostics::new(true), &|| false)?;
+        let mut snapshot = library.prepare(Diagnostics::new(true), &|| false);
+        let common = Common::capture(&mut snapshot)?;
         assert_eq!(common.actors.len(), 9);
-        let files = Files::from_snapshot(snapshot, || false, Diagnostics::new(true))?;
+        let files = Files::from_snapshot(snapshot)?;
         assert!(
             !files
                 .keys()
@@ -330,12 +310,11 @@ mod tests {
         for id in [332, 340, 341] {
             let start = std::time::Instant::now();
             let mut published = false;
-            let mut snapshot = library.snapshot_with(&files)?;
+            let mut snapshot = library.snapshot().with_common(&files)?;
             let key = library.native_key::<Definition>(id)?;
             let shared = Definition::read(&mut snapshot, &key)?.capture_scene(
                 &mut snapshot,
                 &key,
-                || false,
                 Some(&common),
                 &mut |snapshot, field| {
                     assert!(!published);
@@ -344,7 +323,7 @@ mod tests {
                     for part in field.all_parts() {
                         crate::observe!("prepared field part";
                             snapshot.contains_key(&part.mesh);
-                            part.prepared_motions.is_none(), "geometry publication must precede binding";
+                            part.clips.iter().all(|clip| clip.prepared.is_none()), "geometry publication must precede binding";
                         );
                     }
                     Ok(())
@@ -353,7 +332,7 @@ mod tests {
             assert!(published);
             let shared_time = start.elapsed();
             let start = std::time::Instant::now();
-            let (_, fresh) = capture_scene(&mut library.snapshot(), &key, || false)?;
+            let (_, fresh) = capture_scene(&mut library.snapshot(), &key)?;
             eprintln!(
                 "field {id}: shared {:?}, fresh {:?}",
                 shared_time,
@@ -362,7 +341,11 @@ mod tests {
             crate::check::same_value(&shared, &fresh)?;
             let mut reused = 0;
             for part in shared.actors.iter().flat_map(|actor| &actor.parts) {
-                let inputs = || part.retained_clips().map(|clip| &clip.unwrap().0);
+                let inputs = || {
+                    part.clips
+                        .iter()
+                        .map(|clip| clip.prepared.as_ref().unwrap().input.as_ref().unwrap())
+                };
                 assert!(inputs().all(|input| input.source.is_some()));
                 let pointers: BTreeSet<_> = inputs().map(Arc::as_ptr).collect();
                 let references: BTreeSet<_> = inputs().map(|input| &input.reference).collect();
@@ -372,7 +355,11 @@ mod tests {
                     "clip aliases must retain their shared source only once"
                 );
                 for (index, clip) in part.clips.iter().enumerate() {
-                    let (input, _) = part.retained_motion(index).context("missing motion")?;
+                    let input = clip
+                        .prepared
+                        .as_ref()
+                        .and_then(|curve| curve.input.as_ref())
+                        .context("missing motion")?;
                     if let Some(default) =
                         common.motions.get(&input.reference).and_then(Weak::upgrade)
                     {
@@ -380,10 +367,8 @@ mod tests {
                             .source
                             .as_ref()
                             .unwrap()
-                            .bind_shared(&part.bone_names, &clip.joints)?;
-                        let actual = &part
-                            .prepared_motion_snapshot()
-                            .context("missing prepared curves")?[index];
+                            .bind_shared(&part.geometry, &clip.joints)?;
+                        let actual = part.motion(index).context("missing prepared curves")?;
                         assert!(Arc::ptr_eq(&expected, actual));
                         reused += 1;
                     }
@@ -414,12 +399,11 @@ mod tests {
         let handle = u32::try_from(library.catalogue::<Model>()?.resolve(ninth)?)?;
         fixture.write(&format!("overlay/{broken}"), b"invalid unused model");
         let changed = Library::open_paths(&root, &overlay)?;
-        let diagnostics = Diagnostics::default();
-        let warmed = Common::capture(&mut changed.snapshot(), &diagnostics, &|| false)?;
+        let warmed = Common::capture(&mut changed.snapshot())?;
         crate::observe!("partial warmup after a missing costume";
             warmed.actors.len() => 8;
             warmed.actors.iter().all(|actor| actor.resource != handle);
-            Common::capture(&mut changed.snapshot(), &Diagnostics::new(true), &|| false).is_err();
+            Common::capture(&mut changed.prepare(Diagnostics::new(true), &|| false)).is_err();
         );
         Ok(())
     }

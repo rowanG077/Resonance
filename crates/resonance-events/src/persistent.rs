@@ -1,10 +1,7 @@
 //! Data that survives a field change. Actors, waits, and VM instances do not.
-use crate::{GameWorld, party::Party, world::EventRecord};
-use anyhow::{Context, Result, ensure};
-use resonance_content::requirements;
+use crate::prelude::*;
+use crate::{party::Party, world::EventRecord};
 use resonance_content::session::SessionData;
-use std::collections::{BTreeMap, BTreeSet};
-use symphonia_script::vm::{Memory, NativeValue};
 use symphonia_script::{
     Width,
     authored::{AssetReference, ScriptState},
@@ -13,47 +10,30 @@ use symphonia_script::{
 pub(crate) const GLOBAL_BYTES: u16 = symphonia_script::scenario::STORY_GLOBALS.end;
 pub(crate) const STORY_GLOBALS_START: u16 = symphonia_script::scenario::STORY_GLOBALS.start;
 
-/// A resource fills one exact native-width cell; its numeric backing bytes are zero.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SavedAssetCell {
-    pub offset: u16,
-    pub width: u8,
-    pub asset: AssetReference,
-}
-impl SavedAssetCell {
-    fn range(&self) -> Result<std::ops::Range<usize>> {
-        let start = usize::from(self.offset);
-        let end = start + self.native_width()?.bytes();
-        requirements!("script resource cell exceeds persistent memory" =>
-            start >= usize::from(STORY_GLOBALS_START), end <= usize::from(GLOBAL_BYTES)
-        );
-        Ok(start..end)
-    }
+pub use symphonia_script::vm::AssetCell;
 
-    fn native_width(&self) -> Result<Width> {
-        Ok(match self.width {
-            1 => Width::S8,
-            2 => Width::S16,
-            4 => Width::S32,
-            _ => anyhow::bail!("invalid script resource cell width {}", self.width),
-        })
-    }
+fn cell_range(cell: &AssetCell) -> Result<std::ops::Range<usize>> {
+    let range = usize::from(cell.offset)..cell.end();
+    (range.start >= usize::from(STORY_GLOBALS_START) && range.end <= usize::from(GLOBAL_BYTES))
+        .require("script resource cell exceeds persistent memory")?;
+    Ok(range)
+}
+
+pub(crate) fn script_assets<'a>(
+    cells: impl Iterator<Item = &'a AssetCell>,
+    state: &'a ScriptState,
+) -> impl Iterator<Item = &'a AssetReference> {
+    cells
+        .map(|cell| cell.asset.as_ref())
+        .chain(state.values().filter_map(NativeValue::asset_ref))
 }
 
 pub(crate) fn capture_script_memory(
     memory: &Memory,
     party: &mut Party,
-) -> Result<(Vec<i32>, Vec<SavedAssetCell>)> {
+) -> Result<(Vec<i32>, Vec<AssetCell>)> {
     let range = STORY_GLOBALS_START..GLOBAL_BYTES;
-    let assets = memory
-        .asset_cells(range.clone())?
-        .map(|cell| SavedAssetCell {
-            offset: cell.offset,
-            width: cell.width.bytes() as u8,
-            asset: cell.asset.clone(),
-        })
-        .collect();
+    let assets = memory.asset_cells(range.clone())?.cloned().collect();
     let mut words = vec![0; usize::from(GLOBAL_BYTES / 4)];
     for (word, bytes) in words
         .iter_mut()
@@ -63,7 +43,8 @@ pub(crate) fn capture_script_memory(
         *word = i32::from_be_bytes(*bytes);
     }
     if !party.inactive.script_assets.is_empty() {
-        std::sync::Arc::make_mut(&mut party.inactive)
+        party
+            .inactive
             .script_assets
             .retain(|cell| memory.is_deferred(cell.offset));
     }
@@ -77,48 +58,30 @@ pub fn script_global(memory: &Memory, index: i32) -> Result<i32> {
     Ok(memory.read(address, Width::S32)?)
 }
 
-// Only memory and party admission differ between a live field transfer and a
-// save. Project the remaining scene state in both directions from one list.
-// Keep script_state first for the existing serialized field order.
-macro_rules! persistent_fields {
+// A save requires a party and only the story part of the VM bank. Keep the
+// rest of the gameplay state identical across the live and serialized forms.
+macro_rules! story_fields {
     ($($field:ident: $ty:ty),* $(,)?) => {
-        /// Save only the data that already survives ordinary field changes.
+        /// All progress shared by a field and its nested scripts. Each scene
+        /// keeps its own clock and VM. A preview gets a copy it can discard.
+        #[derive(Clone, Default)]
+        pub struct Story {
+            pub party: Option<Party>,
+            pub script_state: ScriptState,
+            $(pub $field: $ty,)*
+        }
+
         #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         pub struct SavedProgress {
             pub script_globals: Vec<i32>,
             /// Resource-valued cells in the scenario VM global memory.
-            pub script_assets: Vec<SavedAssetCell>,
+            pub script_assets: Vec<AssetCell>,
             #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
             pub script_state: ScriptState,
             pub party: Party,
             $(pub $field: $ty,)*
-        }
-
-        #[derive(Default)]
-        pub struct PersistentState {
-            pub memory: Memory,
-            pub script_state: ScriptState,
-            pub party: Option<Party>,
-            $(pub $field: $ty,)*
-        }
-
-        impl GameWorld {
-            pub(crate) fn save_progress(&self, memory: &Memory) -> Result<SavedProgress> {
-                let mut party = self.party.clone().context("party has not been initialized")?;
-                let (script_globals, script_assets) = capture_script_memory(memory, &mut party)?;
-                Ok(SavedProgress {
-                    script_globals, script_assets, script_state: self.script_state.clone(), party,
-                    $($field: self.$field.clone(),)*
-                })
-            }
-
-            pub(crate) fn persistent_state(&self, memory: Memory) -> PersistentState {
-                PersistentState {
-                    memory, script_state: self.script_state.clone(), party: self.party.clone(),
-                    $($field: self.$field.clone(),)*
-                }
-            }
+            pub tick: u32,
         }
 
         impl SavedProgress {
@@ -126,58 +89,111 @@ macro_rules! persistent_fields {
                 Self {
                     script_globals: vec![0; usize::from(GLOBAL_BYTES / 4)],
                     script_assets: Vec::new(), script_state: ScriptState::default(), party,
-                    $($field: Default::default(),)*
+                    $($field: Default::default(),)* tick: 0,
                 }
             }
 
-            pub(crate) fn with_memory(self, memory: Memory) -> PersistentState {
-                PersistentState {
-                    memory, script_state: self.script_state, party: Some(self.party),
+            pub(crate) fn capture(world: &GameWorld, memory: &Memory) -> Result<Self> {
+                let story = &world.story;
+                let mut party = story.party.clone().context("party has not been initialized")?;
+                let (script_globals, script_assets) = capture_script_memory(memory, &mut party)?;
+                Ok(Self {
+                    script_globals, script_assets, script_state: story.script_state.clone(), party,
+                    $($field: story.$field.clone(),)* tick: world.tick,
+                })
+            }
+
+            fn into_story(self) -> Story {
+                Story {
+                    script_state: self.script_state, party: Some(self.party),
                     $($field: self.$field,)*
                 }
-            }
-        }
-
-        impl PersistentState {
-            pub fn into_world(self) -> (GameWorld, Memory) {
-                let world = GameWorld {
-                    party: self.party, script_state: self.script_state,
-                    $($field: self.$field,)*
-                    ..Default::default()
-                };
-                (world, self.memory)
             }
         }
     };
 }
 
-persistent_fields! {
+story_fields! {
     event_flags: BTreeSet<u16>,
     event_records: BTreeMap<u8, EventRecord>,
     random_state: u32,
     gameplay_random: crate::GameplayRandom,
-    tick: u32,
 }
+
+impl Story {
+    pub fn new(party: Party) -> Self {
+        Self {
+            party: Some(party),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct PersistentState {
+    pub memory: Memory,
+    pub story: Story,
+    pub tick: u32,
+    /// Session override inherited by the destination before its first script.
+    /// Saves contain each recorded date. The replay clock itself stays transient.
+    pub calendar_time: Option<i64>,
+}
+
+impl PersistentState {
+    pub fn new(party: Party) -> Self {
+        Self {
+            story: Story::new(party),
+            ..Self::default()
+        }
+    }
+
+    pub fn into_world(self) -> (GameWorld, Memory) {
+        (
+            GameWorld {
+                story: self.story,
+                tick: self.tick,
+                calendar_time: self.calendar_time,
+                ..GameWorld::default()
+            },
+            self.memory,
+        )
+    }
+}
+
+// Both staged and live scenes present the very same story to gameplay.
+macro_rules! story_access {
+    ($scene:ty) => {
+        impl std::ops::Deref for $scene {
+            type Target = Story;
+            fn deref(&self) -> &Story {
+                &self.story
+            }
+        }
+        impl std::ops::DerefMut for $scene {
+            fn deref_mut(&mut self) -> &mut Story {
+                &mut self.story
+            }
+        }
+    };
+}
+story_access!(PersistentState);
+story_access!(GameWorld);
 
 impl SavedProgress {
     fn memory_layout(&self) -> Result<[bool; GLOBAL_BYTES as usize]> {
-        requirements! {
-            "invalid persistent script globals" =>
-                self.script_globals.len() == usize::from(GLOBAL_BYTES / 4);
-            "persistent save contains expression temporaries" =>
-                self.script_globals[..usize::from(STORY_GLOBALS_START / 4)]
-                    .iter()
-                    .all(|word| *word == 0);
-        }
+        (self.script_globals.len() == usize::from(GLOBAL_BYTES / 4))
+            .require("invalid persistent script globals")?;
+        self.script_globals[..usize::from(STORY_GLOBALS_START / 4)]
+            .iter()
+            .all(|word| *word == 0)
+            .require("persistent save contains expression temporaries")?;
         let mut occupied = [false; GLOBAL_BYTES as usize];
         for cell in &self.script_assets {
-            for byte in cell.range()? {
+            for byte in cell_range(cell)? {
                 let used = &mut occupied[byte];
-                requirements! {
-                    "overlapping script resource cells" => !*used;
-                    "resource cell contains numeric identity bytes" =>
-                        self.script_globals[byte / 4].to_be_bytes()[byte % 4] == 0;
-                }
+                (!*used).require("overlapping script resource cells")?;
+                (self.script_globals[byte / 4].to_be_bytes()[byte % 4] == 0)
+                    .require("resource cell contains numeric identity bytes")?;
                 *used = true;
             }
         }
@@ -189,9 +205,9 @@ impl SavedProgress {
     /// Writes by the running scripts take precedence when a resource returns.
     pub fn recover(&mut self, data: &SessionData) -> Result<()> {
         let mut occupied = self.memory_layout()?;
-        let inactive = std::sync::Arc::make_mut(&mut self.party.inactive);
+        let inactive = &mut self.party.inactive;
         for cell in std::mem::take(&mut inactive.script_assets) {
-            let range = cell.range()?;
+            let range = cell_range(&cell)?;
             if range.clone().any(|byte| {
                 occupied[byte] || self.script_globals[byte / 4].to_be_bytes()[byte % 4] != 0
             }) {
@@ -219,11 +235,7 @@ impl SavedProgress {
     /// Visit actual saved resource values only after their exact cell layout is valid.
     pub fn assets(&self) -> Result<impl Iterator<Item = &AssetReference>> {
         self.memory_layout()?;
-        Ok(self.script_assets.iter().map(|cell| &cell.asset).chain(
-            self.script_state
-                .values()
-                .filter_map(NativeValue::asset_ref),
-        ))
+        Ok(script_assets(self.script_assets.iter(), &self.script_state))
     }
     pub fn validate_assets(&self, data: &SessionData) -> Result<()> {
         for asset in self.assets()? {
@@ -247,21 +259,20 @@ impl SavedProgress {
         for cell in &self.script_assets {
             memory.write_value(
                 cell.offset,
-                cell.native_width()?,
+                cell.width,
                 &NativeValue::Asset(cell.asset.clone()),
             )?;
         }
         for cell in &self.party.inactive.script_assets {
-            memory.defer_asset(cell.offset, cell.native_width()?)?;
+            memory.defer_asset(cell.offset, cell.width)?;
         }
         Ok(memory)
     }
 
     pub fn write_global(&mut self, data: &SessionData, index: u16, value: i32) -> Result<()> {
-        ensure!(
-            (STORY_GLOBALS_START / 4..GLOBAL_BYTES / 4).contains(&index),
-            "invalid persistent script variable"
-        );
+        (STORY_GLOBALS_START / 4..GLOBAL_BYTES / 4)
+            .contains(&index)
+            .require("invalid persistent script variable")?;
         let mut memory = self.script_memory(data)?;
         memory.write(index * 4, Width::S32, value)?;
         (self.script_globals, self.script_assets) =
@@ -284,10 +295,15 @@ impl SavedProgress {
         self.recover(data)?;
         let memory = self.script_memory(data)?;
         self.normalize_records(data);
-        Ok(self.with_memory(memory))
+        Ok(PersistentState {
+            memory,
+            tick: self.tick,
+            story: self.into_story(),
+            calendar_time: None,
+        })
     }
 
-    pub(crate) fn normalize_records(&mut self, data: &SessionData) {
+    fn normalize_records(&mut self, data: &SessionData) {
         let levels = 1..=data.max_level();
         self.event_records.retain(|id, record| {
             record.tick = record.tick.min(self.tick);

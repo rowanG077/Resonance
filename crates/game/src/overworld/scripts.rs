@@ -5,22 +5,16 @@ use super::{
     landmarks::{Appearance, Locations, Progress},
     travel::Mount,
 };
-use anyhow::{Context, Result, ensure};
-use resonance_content::requirements;
+use crate::prelude::*;
 use resonance_content::{
-    library::Library,
     overworld::{
         Interaction, Landmark, Marker, document::Model as WorldModel, landmarks::Key as LocationKey,
     },
     resources::{Key, NativeBindings as ResourceBindings, Resource},
 };
-use resonance_events::ScriptResult;
+use resonance_events::{FieldTask, ScriptResult};
 use resonance_events::{PersistentState, ResourceLibrary};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
-use symphonia_script::compiler::SourceResolver;
+use symphonia_script::compiler::{Hook, ScriptKind, SlotType, SourceResolver, compile_functions};
 use symphonia_script::vm::{
     AuthoredBindings, Host, Memory, NativeResult, NativeValue, RunEvent, Vm,
 };
@@ -52,13 +46,7 @@ macro_rules! world_natives {
     )+) => {
         AuthoredBindings::<Self>::new()
         $(.register_typed_values(
-            NativeDeclaration {
-                opcode: $opcode,
-                name: $name,
-                parameters: &[$($kind),*],
-                result: world_natives!(@result $($result)?),
-                suspends: false,
-            },
+            NativeDeclaration::function($name,$opcode,&[$($kind),*],world_natives!(@result $($result)?)),
             |$host, args, _| {
                 let [$($arg),*] = args else {
                     return Err(concat!($name, " argument count mismatch").into());
@@ -74,11 +62,7 @@ macro_rules! world_natives {
 enum RuleHost<'a> {
     Pure(&'a Library),
     Entry(&'a mut PersistentState, &'a Library),
-    Refresh(
-        &'a Progress<'a>,
-        &'a Locations,
-        &'a mut BTreeMap<LocationKey, Appearance>,
-    ),
+    Refresh(&'a Progress<'a>, &'a mut Locations),
     Terrain(
         &'a Progress<'a>,
         &'a Locations,
@@ -87,7 +71,7 @@ enum RuleHost<'a> {
 }
 
 fn value(value: impl Into<i32>) -> Result<NativeResult, String> {
-    Ok(NativeResult::Continue(Some(value.into())))
+    Ok(NativeResult::value(NativeValue::Scalar(value.into())))
 }
 fn id(value: i32) -> Result<u16, String> {
     value
@@ -97,11 +81,9 @@ fn id(value: i32) -> Result<u16, String> {
 impl RuleHost<'_> {
     fn progress(&self) -> Result<Progress<'_>, String> {
         match self {
-            Self::Entry(state, library) => Ok(Progress::saved(
-                state,
-                state.party.as_ref().ok_or("world party is missing")?,
-                library,
-            )),
+            Self::Entry(state, library) => {
+                Progress::new(&state.memory, state, library).map_err(|error| error.to_string())
+            }
             Self::Refresh(p, ..) | Self::Terrain(p, ..) => Ok(**p),
             Self::Pure(_) => Err("world progress unavailable".into()),
         }
@@ -116,26 +98,19 @@ impl RuleHost<'_> {
         let reference = value
             .asset_ref()
             .ok_or("world resource requires a full key")?;
-        if reference.family != T::FAMILY {
-            return Err(format!("expected {}", T::FAMILY));
-        }
-        let key = Key::new(reference.key.clone()).script()?;
-        self.library()
-            .catalogue::<T>()
-            .and_then(|c| c.get(&key))
-            .script()?;
-        Ok(key)
+        self.library().resource_key(reference).cloned().script()
     }
     fn native_asset<T: Resource>(&self, selector: i32) -> Result<NativeResult, String> {
-        let library = self.library();
-        let id = id(selector)?;
-        Ok(NativeResult::Resource(NativeValue::Asset(
-            library.native_asset(T::FAMILY, id.into()).script()?,
-        )))
+        let key = self
+            .library()
+            .native_key::<T>(id(selector)?.into())
+            .script()?;
+        Ok(NativeResult::value(key.script_value()))
     }
     fn locations(&self) -> Result<&Locations, String> {
         match self {
-            Self::Refresh(_, locations, _) | Self::Terrain(_, locations, _) => Ok(locations),
+            Self::Refresh(_, locations) => Ok(locations),
+            Self::Terrain(_, locations, _) => Ok(locations),
             _ => Err("landmarks unavailable".into()),
         }
     }
@@ -144,12 +119,12 @@ impl RuleHost<'_> {
         key: &LocationKey,
         update: impl FnOnce(&mut Appearance),
     ) -> Result<NativeResult, String> {
-        let Self::Refresh(_, _, appearances) = self else {
+        let Self::Refresh(_, locations) = self else {
             return Err("landmark writes require a refresh".into());
         };
         update(
-            appearances
-                .get_mut(key)
+            locations
+                .edit(key)
                 .ok_or("landmark is not in this world catalogue")?,
         );
         Ok(NativeResult::Continue(None))
@@ -200,7 +175,7 @@ impl Host for RuleHost<'_> {
         };
         70 "game::world::guidepost_location"(index: I32) -> LOCATION => |h| {
             let key = h.locations()?.guidepost_key(index)?;
-            Ok(NativeResult::Resource(ResourceLibrary::asset(key)))
+            Ok(NativeResult::value(key.script_value()))
         };
         71 "game::world::guidepost_known"(index: I32) -> Bool => |h| {
             let locations = h.locations()?;
@@ -220,10 +195,7 @@ impl Host for RuleHost<'_> {
         75 "game::world::unmodeled_marker"(location: LOCATION) => |h|
             h.set(&location, |a| a.marker = Marker::Unmodeled);
         76 "game::world::blocked"(location: LOCATION) -> Bool => |h| {
-            let appearance = match h {
-                RuleHost::Refresh(_, _, appearances) => appearances.get(&location).cloned(),
-                _ => h.locations()?.appearance(&location),
-            };
+            let appearance = h.locations()?.appearance(&location);
             value(appearance.is_some_and(|a| a.interaction == Interaction::Blocked))
         };
         77 "game::world::alternate_tile"(column: I32, row: I32) => |h| {
@@ -248,7 +220,7 @@ impl Host for RuleHost<'_> {
                 resonance_content::overworld::document::MARKERS,
             ).and_then(|b| b.target((world * 256 + model) as u32)).script()?;
             library.catalogue::<WorldModel>().and_then(|c| c.get(key)).script()?;
-            Ok(NativeResult::Resource(ResourceLibrary::asset(key)))
+            Ok(NativeResult::value(key.script_value()))
         };
         81 "game::native::world::location_in_range"(location: LOCATION, first: I32, last: I32) -> Bool => |h| {
             let ids = u32::from(id(first)?)..=u32::from(id(last)?);
@@ -271,6 +243,7 @@ pub struct Programs {
     pub(super) scenario: Program,
     pub(super) rules: Arc<Rules>,
     pub(super) landmark_modules: BTreeMap<String, Arc<Program>>,
+    pub(super) landmark_tasks: BTreeMap<String, FieldTask>,
 }
 
 impl Programs {
@@ -281,91 +254,103 @@ impl Programs {
     ) -> Result<Self> {
         use resonance_content::overworld::landmarks::LocationEvent;
         let mut landmark_modules = BTreeMap::new();
-        let mut checked = BTreeSet::new();
+        let mut landmark_tasks = BTreeMap::new();
         for location in landmarks.worlds.iter().flatten() {
             if let Some(LocationEvent::Task { function }) = &location.event
-                && checked.insert(function)
+                && !landmark_tasks.contains_key(function)
             {
-                let program = crate::authored::task_module(
-                    &mut landmark_modules,
-                    function,
-                    "landmark",
-                    |module| crate::authored::compile_field(module, sources),
-                )?;
-                crate::authored::check_landmark_task(program, function)?;
+                let program =
+                    crate::authored::task_module(&mut landmark_modules, function, |name| {
+                        crate::authored::compile_field(name, sources)
+                    })?;
+                landmark_tasks.insert(
+                    function.clone(),
+                    resonance_events::authored::bind_landmark(&program, function)?,
+                );
             }
         }
         Ok(Self {
             scenario,
             rules: Rules::prepare(sources)?,
             landmark_modules,
+            landmark_tasks,
         })
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Program> {
-        [&self.scenario, self.rules.program.as_ref()]
+        [&self.scenario, self.rules.program()]
             .into_iter()
             .chain(self.landmark_modules.values().map(Arc::as_ref))
     }
 }
 
-// The type fixes the hook's input and return arity at validation and at
-// each invocation. Keeping the resolved name beside the PC preserves errors.
-#[derive(Debug, Clone, Copy)]
-struct Rule<const INPUTS: usize, const OUTPUTS: usize>(&'static str, u32);
-
 #[derive(Debug)]
 pub struct Rules {
     program: Arc<Program>,
-    refresh: Rule<0, 0>,
-    on_enter: Rule<1, 0>,
-    records_visit: Rule<1, 1>,
-    music: Rule<2, 1>,
-    terrain_variants: Rule<1, 0>,
+    hooks: Hooks,
+}
+
+#[derive(Debug)]
+struct Hooks {
+    refresh: Hook<0, 0>,
+    on_enter: Hook<1, 0>,
+    records_visit: Hook<1, 1>,
+    music: Hook<2, 1>,
+    terrain_variants: Hook<1, 0>,
 }
 impl Rules {
+    pub const MODULE: &'static str = "world::rules";
+
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+
     pub fn prepare(sources: &impl SourceResolver) -> Result<Arc<Self>> {
-        let module =
-            symphonia_script::compiler::compile("world::rules", sources, &native_declarations())?;
-        let authored = module
-            .program
+        use SlotType::{Scalar, StandardEnum};
+        use symphonia_constants::{MountId, MusicBankId, MusicId, WorldId};
+
+        let world = &[Scalar(I32), StandardEnum(WorldId::SCRIPT_DOMAIN)];
+        let mount = &[Scalar(I32), StandardEnum(MountId::SCRIPT_DOMAIN)];
+        let bank = &[Scalar(I32), StandardEnum(MusicBankId::SCRIPT_DOMAIN)];
+        let song = &[
+            Scalar(I32),
+            StandardEnum(MusicId::SCRIPT_DOMAIN),
+            Scalar(MUSIC),
+        ];
+        let (program, hooks) = compile_functions(
+            Self::MODULE,
+            sources,
+            &native_declarations(),
+            ScriptKind::Field,
+            |exports| {
+                Ok(Hooks {
+                    refresh: exports.function("refresh", [], [])?,
+                    on_enter: exports.function("on_enter", [world], [])?,
+                    records_visit: exports.function(
+                        "records_visit",
+                        [&[Scalar(LOCATION)]],
+                        [&[Scalar(Bool)]],
+                    )?,
+                    music: exports.function("music", [mount, bank], [song])?,
+                    terrain_variants: exports.function("terrain_variants", [world], [])?,
+                })
+            },
+        )?;
+        program
             .authored()
-            .context("world rules are not authored")?;
-        ensure!(
-            authored.texts.is_empty(),
-            "world rules cannot display messages"
-        );
-        Vm::validate_bindings::<RuleHost>(&module.program)?;
-        fn bind<const I: usize, const O: usize>(
-            program: &Program,
-            name: &'static str,
-        ) -> Result<Rule<I, O>> {
-            let function = program
-                .authored()
-                .unwrap()
-                .functions
-                .iter()
-                .find(|f| f.name == name)
-                .with_context(|| format!("missing {name}"))?;
-            requirements!("invalid world rule signature: {name}" =>
-                !function.is_task, usize::from(function.parameters) == I,
-                usize::from(function.results) == O
-            );
-            Ok(Rule(name, function.entry))
-        }
-        let program = Arc::new(module.program);
+            .unwrap()
+            .texts
+            .is_empty()
+            .require("world rules cannot display messages")?;
+        Vm::validate_bindings::<RuleHost>(&program)?;
         Ok(Arc::new(Self {
-            refresh: bind(&program, "world::rules::refresh")?,
-            on_enter: bind(&program, "world::rules::on_enter")?,
-            records_visit: bind(&program, "world::rules::records_visit")?,
-            music: bind(&program, "world::rules::music")?,
-            terrain_variants: bind(&program, "world::rules::terrain_variants")?,
-            program,
+            program: Arc::new(program),
+            hooks,
         }))
     }
     fn run<const I: usize, const N: usize>(
         &self,
-        Rule(name, pc): Rule<I, N>,
+        Hook { name, entry }: Hook<I, N>,
         args: [NativeValue; I],
         mut host: RuleHost<'_>,
     ) -> Result<[NativeValue; N]> {
@@ -374,11 +359,11 @@ impl Rules {
             host.validate_asset(&reference, &declaration.kind)
                 .runtime()?;
         }
-        let mut vm = Vm::with_values(self.program.clone(), pc, &args)?;
+        let mut vm = Vm::with_values(self.program.clone(), entry, &args)?;
         let result = vm
             .run(&mut host, &mut Memory::default(), 32_768)
-            .with_context(|| format!("world rule {name}"))?;
-        requirements!("world rule unexpectedly suspended" => result.event == RunEvent::Halted);
+            .with_context(|| format!("world rule {}::{name}", Self::MODULE))?;
+        (result.event == RunEvent::Halted).require("world rule unexpectedly suspended")?;
         vm.result_values()
             .context("world rule did not return")?
             .try_into()
@@ -390,11 +375,14 @@ impl Rules {
         persistent: &mut PersistentState,
         library: &Library,
     ) -> Result<()> {
-        ensure!(persistent.party.is_some(), "world party is missing");
+        persistent
+            .party
+            .is_some()
+            .require("world party is missing")?;
         // Entry reads and writes script state directly. On failure the entire
         // incoming state is dropped, leaving the departing scene untouched.
         self.run(
-            self.on_enter,
+            self.hooks.on_enter,
             [(world.index() as i32).into()],
             RuleHost::Entry(persistent, library),
         )
@@ -402,8 +390,8 @@ impl Rules {
     }
     pub(super) fn records_visit(&self, location: &LocationKey, library: &Library) -> Result<bool> {
         let [value] = self.run(
-            self.records_visit,
-            [ResourceLibrary::asset(location)],
+            self.hooks.records_visit,
+            [location.script_value()],
             RuleHost::Pure(library),
         )?;
         Ok(value.as_scalar().runtime()? != 0)
@@ -415,22 +403,19 @@ impl Rules {
         resources: &ResourceLibrary,
     ) -> Result<resonance_content::music::Key> {
         let [value] = self.run(
-            self.music,
+            self.hooks.music,
             [(mount as i32).into(), bank.into()],
             RuleHost::Pure(resources.namespace().runtime()?),
         )?;
         resources.key(&value).runtime()
     }
-    pub(super) fn refresh(
-        &self,
-        locations: &Locations,
-        progress: &Progress<'_>,
-    ) -> Result<BTreeMap<LocationKey, Appearance>> {
-        let mut appearances =
-            Locations::default_appearances(&locations.definitions, Some(progress));
-        let host = RuleHost::Refresh(progress, locations, &mut appearances);
-        self.run(self.refresh, [], host)?;
-        Ok(appearances)
+    pub(super) fn refresh(&self, locations: &mut Locations, progress: &Progress<'_>) -> Result<()> {
+        self.run(
+            self.hooks.refresh,
+            [],
+            RuleHost::Refresh(progress, locations),
+        )?;
+        Ok(())
     }
     pub(super) fn terrain_variants(
         &self,
@@ -440,7 +425,11 @@ impl Rules {
     ) -> Result<BTreeSet<TileCoordinate>> {
         let mut alternates = BTreeSet::new();
         let host = RuleHost::Terrain(progress, locations, &mut alternates);
-        self.run(self.terrain_variants, [(world.index() as i32).into()], host)?;
+        self.run(
+            self.hooks.terrain_variants,
+            [(world.index() as i32).into()],
+            host,
+        )?;
         Ok(alternates)
     }
 }

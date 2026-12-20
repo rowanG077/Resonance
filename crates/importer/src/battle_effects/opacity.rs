@@ -22,16 +22,14 @@ pub(crate) fn bind(bank: &mut Definition) -> Result<()> {
             .textures
             .get_mut(slot)
             .context("scene sampler opacity atlas is unbound")?;
-        ensure!(!textures.is_empty(), "scene sampler opacity atlas is empty");
+        (!textures.is_empty()).require("scene sampler opacity atlas is empty")?;
         if textures.len() == 1 {
             // Packed RGBA pages already contain the native coverage in A.
             // The shared scene-sampling pass reads only mask.a, independently
             // of its scene color; sharing these bytes does not apply alpha twice.
             textures.push(textures[0].clone());
         }
-        requirements!("scene sampler needs one color and one opacity binding" =>
-            textures.len() == 2
-        );
+        (textures.len() == 2).require("scene sampler needs one color and one opacity binding")?;
         *dual = true;
     }
     Ok(())

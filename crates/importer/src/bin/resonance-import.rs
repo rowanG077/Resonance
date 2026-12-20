@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use resonance_content::battle_projectile::Projectile;
-use resonance_importer::{augment::Disc, check_separate_directory};
+use resonance_importer::{augment::Disc, check_separate_directory, installation};
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -81,8 +81,9 @@ fn observed_projectiles(rows: &[Projectile]) -> Result<serde_json::Value> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let assets = Path::new("local/steam-assets");
-    let mods = Path::new("local/mods");
+    let local = Path::new("local");
+    let assets = &local.join(installation::ASSETS);
+    let mods = &local.join(installation::MODS);
     if matches!(args.command, Action::Steam { .. } | Action::Augment { .. })
         && let Some(root) = args
             .save_directory
@@ -104,13 +105,14 @@ fn main() -> Result<()> {
         } => {
             use resonance_content::{diagnostics::Diagnostics, library::Library, prepared::Files};
             use sha2::{Digest, Sha256};
-            let mut snapshot = Library::open(&assets, &[])?.snapshot();
+            let mut snapshot =
+                Library::open(&assets, &[])?.prepare(Diagnostics::new(true), &|| false);
             let rows = resonance_importer::inspect_enemy_projectiles(
                 &resonance_importer::output::read(&package)?,
                 original,
                 |path| snapshot.read(path, resonance_content::preparation::ASSET_LIMIT),
             )?;
-            let files = Files::from_snapshot(snapshot, || false, Diagnostics::new(true))?;
+            let files = Files::from_snapshot(snapshot)?;
             let pins = files
                 .iter()
                 .map(|(path, bytes)| {
@@ -132,32 +134,11 @@ fn main() -> Result<()> {
             id,
             gamecube,
         } => {
-            check_separate_directory(mods, &[assets, &directory])?;
             if let Some(category) = category {
+                check_separate_directory(mods, &[assets, &directory])?;
                 resonance_importer::cook_category(&directory, assets, category, &id)?;
             } else {
-                let source = gamecube
-                    .as_deref()
-                    .map(|disc| {
-                        check_separate_directory(assets, &[disc])?;
-                        check_separate_directory(mods, &[disc])?;
-                        Disc::open(disc)
-                    })
-                    .transpose()?;
-                resonance_importer::cook_all(&directory, assets)?;
-                if let Some(source) = source {
-                    source.install(assets, mods)?;
-                }
-                let example = mods.join("000100-ghost-wolf");
-                if resonance_importer::install_ghost_wolf(assets, &example)? {
-                    println!("Installed Ghost Wolf: {}", example.display());
-                } else {
-                    println!(
-                        "Kept existing Ghost Wolf files in {}. To refresh after an upgrade, move this folder outside {} and rerun the full Steam import.",
-                        example.display(),
-                        mods.display()
-                    );
-                }
+                installation::steam(local, &directory, gamecube.as_deref())?;
             }
             println!("Cooked Steam assets: {}", assets.display());
         }

@@ -5,33 +5,30 @@ mod common;
 #[path = "../../../resonance-events/tests/common/formation.rs"]
 pub mod fixtures;
 mod form;
-pub use common::{
-    Body as CommonBody, Common, Equipment as CommonEquipment, ModelKind as CommonModelKind,
-};
-pub(crate) mod event_assets;
 pub(in crate::battle) use assets::PartyInput;
 pub use assets::{Assets, Capture, EncounterScene, EnemyInput};
+pub use common::{Common, ModelKind as CommonModelKind, PartyAsset, PreparedAsset};
+mod outfit;
 mod placement;
 mod preparation;
 pub mod preview;
 mod render;
 pub(crate) mod resources;
-use anyhow::{Context, Result, ensure};
-pub use preparation::{PrepareOptions, PreparedEnemyMember, PreparedPartyMember, preview_effect};
+use crate::prelude::*;
+pub use preparation::{PrepareOptions, preview_effect};
+pub(super) use render::effects as render_effects;
 pub use render::{
     AccessoryStyle, EffectVariants, ModelAccessory, RenderEffect, RenderInstances, RenderModel,
-    RenderTrail, TargetAnchor, effects as render_effects,
+    RenderTrail, TargetAnchor,
 };
 use resonance_content::{
     battle_formation::Settings,
-    battle_rules::{Formation, FormationKey},
-    monster::{Monster, MonsterBook},
-    prepared::Files,
+    battle_rules::FormationKey,
+    monster::{Monster, Records},
 };
-use std::sync::Arc;
 
-/// A complete, inactive candidate. Presentation prepares these descriptors before
-/// constructing the live battle; every ID belongs only to this candidate.
+/// An inactive candidate. Every model and effect ID belongs to this encounter.
+/// Use [`super::Entry`] to bind the matching files and recordings for play.
 pub struct Prepared {
     pub core: resonance_battle::Battle,
     pub lifecycle: super::lifecycle::Lifecycle,
@@ -122,38 +119,26 @@ pub struct Spawn {
     pub unsupported_reason: Option<String>,
 }
 
-/// The catalogue is the session's already loaded Monster Book. Both consumers
-/// use its shared statistics and model publications. This resolves requirements;
-/// it does not certify that models, behavior or battle presentation are ready.
-pub fn enemies(
-    files: &Files,
-    catalogue: &MonsterBook,
-    formations: &[FormationKey],
-) -> Result<Enemies> {
-    ensure!(!formations.is_empty(), "empty encounter");
-    enemies_from_formations(
-        |key| files.resource(key),
-        files.catalogue()?,
-        catalogue,
-        formations,
-    )
+/// Resolve the enemy requirements of a formation in its own admitted namespace.
+/// Models, behavior and presentation are prepared by the encounter loader.
+pub fn enemies(files: &Files, formations: &[FormationKey]) -> Result<Enemies> {
+    let library = files.namespace()?;
+    enemies_from_formations(library, library.catalogue()?, formations)
 }
 
-fn enemies_from_formations<'a>(
-    mut definition: impl FnMut(&FormationKey) -> Result<&'a Formation>,
-    definitions: &resonance_content::resources::Catalogue<
-        resonance_content::battle_enemy::document::Entry,
-    >,
-    catalogue: &MonsterBook,
+fn enemies_from_formations(
+    library: &resonance_content::library::Library,
+    catalogue: &Records,
     formations: &[FormationKey],
 ) -> Result<Enemies> {
-    ensure!(!formations.is_empty(), "empty encounter");
+    (!formations.is_empty()).require("empty encounter")?;
     let mut resources: Vec<EnemyResource> = Vec::new();
     let mut spawns = Vec::new();
     let mut formation_drops = Vec::new();
     let mut settings = None;
     for formation in formations {
-        let row = definition(formation)
+        let row = library
+            .entry(formation)
             .with_context(|| format!("unknown battle formation {formation}"))?;
         if !row.bonus_drops.is_empty() {
             formation_drops.push(row.bonus_drops.clone());
@@ -167,8 +152,8 @@ fn enemies_from_formations<'a>(
             {
                 Ok(index)
             } else {
-                let entry = definitions.get(key)?;
-                let monster = catalogue.records.get(&entry.monster).with_context(|| {
+                let entry = library.entry(key)?;
+                let monster = catalogue.shared(&entry.monster).with_context(|| {
                     format!(
                         "formation {formation} requires missing monster {}",
                         entry.monster
@@ -177,7 +162,7 @@ fn enemies_from_formations<'a>(
                 resources.push(EnemyResource {
                     key: key.clone(),
                     monster_key: entry.monster.clone(),
-                    monster: Arc::new(monster.clone()),
+                    monster,
                     hidden_name,
                 });
                 Ok(resources.len() - 1)
@@ -185,11 +170,12 @@ fn enemies_from_formations<'a>(
         })?;
         for (resource, actor) in actors {
             let variant = usize::from(actor.variant);
-            ensure!(
-                variant < resources[resource].monster.statistics.len(),
-                "formation {formation} requires missing enemy {} variant {variant}",
-                resources[resource].key
-            );
+            (variant < resources[resource].monster.statistics.len()).require_with(|| {
+                format!(
+                    "formation {formation} requires missing enemy {} variant {variant}",
+                    resources[resource].key
+                )
+            })?;
             spawns.push(Spawn {
                 resource,
                 variant,
@@ -217,7 +203,7 @@ mod tests {
     use super::*;
     use crate::menu_fixture as source;
     use resonance_content::{
-        battle_enemy::document as enemy, battle_rules::FormationKey, library::Library,
+        battle_enemy::document as enemy, battle_rules::Formation, library::Library,
         monster::MonsterStats, resources::Key,
     };
     use serde_json::json;
@@ -225,7 +211,6 @@ mod tests {
     struct Inputs {
         root: tempfile::TempDir,
         library: Library,
-        catalogue: MonsterBook,
     }
     fn formation(name: &str) -> FormationKey {
         Key::new(format!("battle/formations/{name}")).unwrap()
@@ -240,7 +225,6 @@ mod tests {
         fn select(&self, names: &[&str]) -> Result<Enemies> {
             enemies(
                 source::files(&self.library)?.as_ref(),
-                &self.catalogue,
                 &names.iter().map(|name| formation(name)).collect::<Vec<_>>(),
             )
         }
@@ -301,20 +285,7 @@ mod tests {
                 "reserves":[{"enemy":enemy("reserve"),"hidden_name":true}]}))?;
             Ok(())
         }).unwrap();
-        let catalogue = MonsterBook {
-            records: library
-                .catalogue::<Monster>()
-                .unwrap()
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect(),
-            labels: Default::default(),
-        };
-        Inputs {
-            root,
-            library,
-            catalogue,
-        }
+        Inputs { root, library }
     }
 
     #[test]
@@ -360,7 +331,7 @@ mod tests {
         use source::item;
 
         let inputs = inputs();
-        let mut original = inputs.catalogue.records[&monster("enemy")].clone();
+        let mut original = inputs.library.entry(&monster("enemy"))?.clone();
         original.drops = [Some(item(1)), Some(item(2))];
         original.drop_chances = [100; 2];
         source::write(
@@ -399,8 +370,7 @@ mod tests {
         }
         let files = source::files(&Library::open_paths(inputs.root.path(), &layers)?)?;
         let session = resonance_content::session::SessionData::load(&files)?;
-        let menus = &session.rules;
-        let selected = enemies(&files, menus.monsters()?, &[formation("encounter")])?;
+        let selected = enemies(&files, &[formation("encounter")])?;
         let roster = selected
             .spawns
             .iter()
@@ -456,7 +426,7 @@ mod tests {
     fn missing_inputs_resources_variants_and_invalid_slots_fail_before_activation() -> Result<()> {
         let inputs = inputs();
         observe!("missing battle resources";
-            enemies(&Files::default(), &inputs.catalogue, &[formation("encounter")]).is_err();
+            enemies(&Files::default(), &[formation("encounter")]).is_err();
             inputs.select(&["missing"]).is_err();
         );
         for change in [
@@ -473,7 +443,7 @@ mod tests {
             );
         }
         assert_eq!(
-            inputs.catalogue.records[&monster("enemy")].statistics[0].hp,
+            inputs.library.entry(&monster("enemy"))?.statistics[0].hp,
             320
         );
         // A drop or steal slot accepts any published item and rejects missing keys.
@@ -486,7 +456,7 @@ mod tests {
             let fixture = self::inputs();
             let key = monster(name);
             let path = key.entry_path();
-            let mut row = fixture.catalogue.records[&key].clone();
+            let mut row = fixture.library.entry(&key)?.clone();
             let item = source::item(7);
             *slot(&mut row) = Some(item.clone());
             source::write(fixture.root.path(), &path, &row)?;

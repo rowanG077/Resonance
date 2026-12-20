@@ -1,25 +1,22 @@
 //! Cinematics are selected resources. Ordinary travel never captures their media.
 use super::{ModelKey, model};
+use crate::prelude::*;
 use crate::{
-    library::{Library, Snapshot},
     overworld::{Cinematic, CinematicDialogue, CinematicPresentation, Mount, World},
-    preparation::ASSET_LIMIT,
-    resources::{Key as ResourceKey, Resource},
+    resources::Key as ResourceKey,
 };
-use anyhow::{Result, ensure};
-use std::collections::{BTreeMap, BTreeSet};
 
 pub type Key = ResourceKey<Presentation>;
 
-#[symphonia_script::asset(sparse(dialogue), omit_none, strict)]
-pub struct Presentation {
+#[symphonia_script::asset(sparse(dialogue), omit_none, strict, symphonia_script::TryMap)]
+pub struct Presentation<C = String, A = ModelKey> {
     pub world: World,
     pub return_state: Option<crate::overworld::TravelState>,
     #[asset_schema(as = "CinematicPresentation<crate::sound::EffectKey>")]
     pub presentation: CinematicPresentation,
     #[asset_schema(as = "crate::media::links::CameraFile")]
-    pub camera: String,
-    pub actors: BTreeMap<u8, ModelKey>,
+    pub camera: C,
+    pub actors: BTreeMap<u8, A>,
     #[asset_schema(as = "Vec<CinematicDialogue<crate::sound::RecordedKey>>")]
     pub dialogue: Vec<CinematicDialogue>,
     #[serde(default = "visible_sky")]
@@ -50,24 +47,22 @@ impl Resource for Presentation {
     fn validate(&self) -> Result<()> {
         if let Some(state) = &self.return_state {
             state.validate_shape()?;
-            requirements!("cinematic return state belongs to another world" =>
-                state.world == self.world
-            );
+            (state.world == self.world)
+                .require("cinematic return state belongs to another world")?;
         }
         crate::library::validate_path(&self.camera)?;
         self.presentation.validate_tracks()?;
-        requirements! {
-            "invalid cinematic actor slots" =>
-                !self.actors.is_empty(), self.actors.keys().all(|id| (1..=9).contains(id));
-            "invalid cinematic shake start" => self.camera_shake.is_none_or(|tick| tick <= 36000);
-        }
+        (!self.actors.is_empty() && self.actors.keys().all(|id| (1..=9).contains(id)))
+            .require("invalid cinematic actor slots")?;
+        self.camera_shake
+            .is_none_or(|tick| tick <= 36000)
+            .require("invalid cinematic shake start")?;
         CinematicDialogue::validate_all(&self.dialogue, 36000.)?;
         for effect in &self.completion.effects {
             if let CompletionEffect::SetGlobal { index, .. } = effect {
-                ensure!(
-                    (16..256).contains(index),
-                    "cinematic global is outside persistent memory"
-                );
+                (16..256)
+                    .contains(index)
+                    .require("cinematic global is outside persistent memory")?;
             }
         }
         Ok(())
@@ -78,46 +73,28 @@ impl Resource for Presentation {
         let mut seen = BTreeSet::new();
         let mut next = self.completion.next.as_ref();
         while let Some(key) = next {
-            ensure!(seen.insert(key), "cyclic cinematic continuation at {key}");
+            seen.insert(key)
+                .require_with(|| format!("cyclic cinematic continuation at {key}"))?;
             next = cinematics.get(key)?.completion.next.as_ref();
         }
         Ok(())
     }
 }
 
-pub fn capture(
-    snapshot: &mut Snapshot,
-    key: &Key,
-    cancelled: &impl Fn() -> bool,
-) -> Result<BTreeMap<Key, Cinematic>> {
+pub fn capture(snapshot: &mut Snapshot, key: &Key) -> Result<BTreeMap<Key, Cinematic>> {
     let mut scenes = BTreeMap::new();
     let mut next = Some(key.clone());
     while let Some(key) = next {
-        requirements! {
-            "cinematic preparation cancelled" => !cancelled();
-            "cyclic cinematic continuation at {key}" => !scenes.contains_key(&key);
-        }
+        snapshot.check()?;
+        // Admission checked the entire chain. Only its actual media and
+        // the resulting bound tracks still need validation here.
         let definition: Presentation = snapshot.capture_resource(&key)?;
-        definition.validate()?;
-        let actors = definition
-            .actors
-            .iter()
-            .map(|(&id, model_key)| Ok((id, model(snapshot, model_key, cancelled)?)))
-            .collect::<Result<_>>()?;
         next = definition.completion.next.clone();
-        let scene = Cinematic {
-            world: definition.world,
-            return_state: definition.return_state,
-            sky: definition.sky,
-            camera_shake: definition.camera_shake,
-            completion: definition.completion,
-            presentation: definition.presentation,
-            actors,
-            camera: crate::camera_motion::CameraMotion::decode(
-                &snapshot.read(&definition.camera, ASSET_LIMIT)?,
-            )?,
-            dialogue: definition.dialogue,
-        };
+        let camera = snapshot.read(&definition.camera, ASSET_LIMIT)?;
+        let scene: Cinematic = definition.try_map(
+            |_| crate::camera_motion::CameraMotion::decode(&camera),
+            |key| model(snapshot, &key),
+        )?;
         scene.validate(|path| snapshot.contains_key(path))?;
         scenes.insert(key, scene);
     }

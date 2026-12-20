@@ -131,10 +131,10 @@ fn macro_arithmetic_saturates_signed_values_and_validates_registers_and_branches
     for command in [
         set(Global(16), 1),
         copy_register(Local(0), Local(16)),
-        Step::Branch(Comparison::Less, Local(0), Local(1), true, 1).build(),
+        Step::Branch(Comparison::Less, Local(0), Local(1), true, 1),
     ] {
         assert!(
-            fixture([command]).resources.validate().is_err(),
+            fixture([command.clone()]).resources.validate().is_err(),
             "{command:?}"
         );
     }
@@ -282,13 +282,12 @@ fn sequence_pause_retires_notes_preserves_cursor_and_resumes_on_the_shared_clock
         .into();
     let loaded = case.load();
     let mut kernel = Kernel::new(&loaded, false, shared::Control::default(), false)?;
-    let mut block = silent_block();
-    let mut advance = |kernel: &mut Kernel<'_>, quanta| -> Result<()> {
+    let advance = |kernel: &mut Kernel<'_>, quanta| -> Result<()> {
         for _ in 0..quanta {
             kernel.prepare_controls(LiveControls::default())?;
             kernel.next_quantum()?;
             if kernel.frame.is_multiple_of(160) {
-                kernel.finish_block(&mut block);
+                kernel.finish_block();
             }
         }
         Ok(())

@@ -1,7 +1,8 @@
 //! Hit counts stay in the corner; completed damage totals travel there from the victim.
 use super::{Art, Batch, BattleFrame, Side, text};
-use anyhow::{Context as ContextExt, Result, ensure};
+use anyhow::{Context as ContextExt, Result};
 use resonance_battle::ActorId;
+use resonance_content::Required;
 
 const TOP: f32 = 48.;
 const DAMAGE_ROW: f32 = 40.;
@@ -60,7 +61,7 @@ impl Combos {
             } = *cue
                 && hits > 1
             {
-                ensure!(damage >= 0, "invalid combo damage");
+                (damage >= 0).require("invalid combo damage")?;
                 let victim = frame
                     .actors
                     .get(actor.index())

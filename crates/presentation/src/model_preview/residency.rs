@@ -1,4 +1,4 @@
-//! A closed catalogue keeps its assets and poses, outside render/skin queries.
+//! A closed catalogue keeps its assets and poses, outside the render query.
 use super::*;
 
 pub(super) type Dormant = crate::scene::residency::Dormant<Surface>;
@@ -14,10 +14,12 @@ pub(super) fn sync(world: &mut World) {
             }
         } else if viewer.dormant.is_none()
             && viewer.status == PreviewStatus::Ready
-            && !viewer.parts.is_empty()
+            && !viewer.parts().is_empty()
         {
-            let roots: Vec<_> = viewer.roots().collect();
-            viewer.dormant = Some(Dormant::suspend(world, roots.into_iter()));
+            viewer.dormant = Some(Dormant::suspend(
+                world,
+                viewer.parts().iter().filter_map(Part::root),
+            ));
         }
     });
 }
@@ -26,38 +28,37 @@ pub(super) fn sync(world: &mut World) {
 mod tests {
     use super::*;
     use crate::test_support::TestApp;
-    use bevy::mesh::skinning::SkinnedMesh;
     #[test]
     fn only_ready_closed_previews_park_and_reopening_restores_before_pose_update() {
         let mut world = super::super::tests::setup_world(None);
         let root = world
             .spawn((
-                Mesh3d::default(),
-                MeshMaterial3d::<Surface>::default(),
+                Batch::<Surface>::fixture(
+                    Arc::new(crate::model_asset::Data::fixture([0])),
+                    &[default()],
+                ),
                 Transform::IDENTITY,
                 Visibility::Inherited,
             ))
             .id();
-        let mut part = Part::new(
-            &serde_json::from_value(serde_json::json!({"mesh":"preview.glb"})).unwrap(),
-            default(),
-            None,
-        );
-        part.root = Some(root);
-        world.resource_mut::<Viewer>().parts.push(part);
+        let spec: PreviewPart =
+            serde_json::from_value(serde_json::json!({"mesh":"preview.glb"})).unwrap();
+        let mut record = super::super::tests::model(vec![spec]);
+        record.parts[0].instance = Some(Instance::fixture(root, [Transform::IDENTITY]));
+        world.resource_mut::<Viewer>().record = Some(record);
         sync(&mut world);
         assert!(
-            world.get::<Mesh3d>(root).is_some(),
+            world.get::<Batch>(root).is_some(),
             "incomplete GPU preparation must retain its live graph"
         );
         world.resource_mut::<Viewer>().status = PreviewStatus::Ready;
         sync(&mut world);
-        assert!(world.get::<Mesh3d>(root).is_none());
+        assert!(world.get::<Batch>(root).is_none());
         let camera = world.resource::<Viewer>().camera;
         world.get_mut::<Camera>(camera).unwrap().is_active = true;
         sync(&mut world);
-        assert!(world.get::<Mesh3d>(root).is_some());
-        assert!(world.get::<MeshMaterial3d<Surface>>(root).is_some());
+        assert!(world.get::<Batch>(root).is_some());
+        assert_eq!(world.component::<Batch>(root).visible.len(), 1);
         assert!(world.resource::<Viewer>().dormant.is_none());
     }
     #[test]
@@ -85,20 +86,17 @@ mod tests {
             tint: Vec4::new(1., 0., 0., 1.),
             ..default()
         });
-        let bindposes = gpu::identity_bindpose(&mut app);
+        let skin = crate::model_asset::identity_skin();
         let root = app.spawn_node((Transform::IDENTITY, Visibility::Inherited));
-        let bone = app.spawn_node((Transform::from_xyz(-0.8, 0., 0.), ChildOf(root)));
-        let draw = app.spawn_node((
-            Mesh3d(mesh.clone()),
-            MeshMaterial3d(material.clone()),
-            Transform::IDENTITY,
-            ChildOf(root),
-            SkinnedMesh {
-                inverse_bindposes: bindposes.clone(),
-                joints: vec![bone],
-            },
-            NoFrustumCulling,
+        app.world_mut().entity_mut(root).insert(Batch::skinned(
+            mesh.clone(),
+            material.clone(),
+            skin.clone(),
         ));
+        let move_bone = |app: &mut App, x| {
+            app.edit_component::<Locals>(root).rows[0].pose = Transform::from_xyz(x, 0., 0.).into();
+        };
+        move_bone(&mut app, -0.8);
         let capture = |app: &mut App| {
             gpu::advance(app, 20, 0)?;
             gpu::capture(app, &target)
@@ -107,8 +105,8 @@ mod tests {
         assert_eq!(first.get_pixel(48, 32).0, [255, 0, 0, 255]);
         assert_eq!(first.get_pixel(80, 32).0, [0, 0, 0, 255]);
         let dormant = Dormant::suspend(app.world_mut(), std::iter::once(root));
-        assert!(app.world().get::<SkinnedMesh>(draw).is_none());
-        app.edit_component::<Transform>(bone).translation.x = 0.8;
+        assert!(app.world().get::<Batch>(root).is_none());
+        move_bone(&mut app, 0.8);
         let parked = capture(&mut app)?;
         assert!(parked.pixels().all(|pixel| pixel.0 == [0, 0, 0, 255]));
         dormant.resume(app.world_mut());
@@ -116,9 +114,9 @@ mod tests {
         resonance_content::observe!(
             resumed.get_pixel(48, 32).0 => [0, 0, 0, 255],
             resumed.get_pixel(80, 32).0 => [255, 0, 0, 255],
-            app.component::<Mesh3d>(draw).0 => mesh,
-            app.world().get::<MeshMaterial3d<Surface>>(draw).unwrap().0 => material,
-            app.component::<SkinnedMesh>(draw).inverse_bindposes => bindposes,
+            app.component::<Batch>(root).data.draws[0].mesh => mesh,
+            app.component::<Batch>(root).slots[0].material => material,
+            std::sync::Arc::ptr_eq(app.component::<Batch>(root).data.draws[0].skin.as_ref().unwrap(), &skin),
         );
         Ok(())
     }

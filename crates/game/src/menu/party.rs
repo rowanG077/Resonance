@@ -1,4 +1,5 @@
 use super::*;
+use resonance_content::session::SessionData;
 use resonance_events::{SavedProgress, party::Party};
 
 impl Menu {
@@ -19,15 +20,45 @@ impl Menu {
     pub fn party(&self) -> &Party {
         self.scripts
             .draft
-            .as_deref()
+            .as_ref()
             .unwrap_or_else(|| &self.progress().unwrap().party)
     }
 
     pub(crate) fn party_mut(&mut self) -> &mut Party {
         self.scripts
             .draft
-            .as_deref_mut()
+            .as_mut()
             .unwrap_or_else(|| &mut self.checkpoint.as_mut().unwrap().progress_mut().party)
+    }
+
+    /// Only accepted edits dirty the draft. The immutable session and the
+    /// active party always belong to the same admitted screen.
+    pub(super) fn edit_party(
+        &mut self,
+        edit: impl FnOnce(&mut Party, &SessionData) -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        let session = self.resources.as_ref().unwrap().session.clone();
+        let changed = edit(self.party_mut(), &session)?;
+        self.party_changed |= changed;
+        Ok(changed)
+    }
+
+    /// Both field casts and inventory actions report a sound on success.
+    /// A rejected choice keeps the menu live, including an optional notice.
+    pub(super) fn field_action(
+        &mut self,
+        action: impl FnOnce(&mut Party, &SessionData) -> Result<Option<ServiceCue>, String>,
+    ) -> i16 {
+        let mut cue = ServiceCue::Error;
+        let result = self.edit_party(|party, session| {
+            let sound = action(party, session)?;
+            cue = sound.unwrap_or(ServiceCue::Error);
+            Ok(sound.is_some())
+        });
+        if let Err(message) = result {
+            self.notice = Some(message);
+        }
+        cue.raw()
     }
 
     pub(crate) fn has_party(&self) -> bool {

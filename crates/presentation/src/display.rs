@@ -1,8 +1,7 @@
 //! Physical render sizes and a centered, authored UI coordinate system.
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use bevy::{
     camera::{RenderTarget, ScalingMode, visibility::RenderLayers},
-    core_pipeline::tonemapping::Tonemapping,
     image::ImageSampler,
     prelude::*,
     render::render_resource::{TextureFormat, TextureUsages},
@@ -18,7 +17,7 @@ use raw_window_handle::RawDisplayHandle;
 use resonance_content::menu_data::DisplayMode;
 #[cfg(test)]
 use resonance_content::menu_data::{AntiAliasing, CustomizeSettings};
-use resonance_content::{HEIGHT, SCENE_HEIGHT, WIDTH};
+use resonance_content::{HEIGHT, Required, SCENE_HEIGHT, WIDTH};
 
 #[cfg(test)]
 #[path = "display_gpu_tests.rs"]
@@ -56,13 +55,13 @@ impl std::str::FromStr for Resolution {
 }
 impl Resolution {
     pub fn validate(self, limit: u32) -> Result<()> {
-        ensure!(
-            self.width > 0 && self.height > 0 && self.width <= limit && self.height <= limit,
-            "resolution {}x{} exceeds GPU target limits (1..={limit})",
-            self.width,
-            self.height
-        );
-        Ok(())
+        (self.width > 0 && self.height > 0 && self.width <= limit && self.height <= limit)
+            .require_with(|| {
+                format!(
+                    "resolution {}x{} exceeds GPU target limits (1..={limit})",
+                    self.width, self.height
+                )
+            })
     }
     fn constraints(self) -> WindowResizeConstraints {
         WindowResizeConstraints {
@@ -575,7 +574,6 @@ impl Targets {
     fn camera(camera: Camera, target: RenderTarget) -> impl Bundle {
         (
             Camera2d,
-            Tonemapping::Linear,
             Msaa::Off,
             camera,
             target,

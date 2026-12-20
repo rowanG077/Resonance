@@ -1,19 +1,14 @@
 //! Prepare combined techniques as ordinary actor actions with recipe-owned placement.
+use crate::battle::ActionDefinition;
 use crate::battle::encounter::resources::Resources;
-use crate::battle::{ActionDefinition, EffectResource};
-use anyhow::{Context, Result};
+use crate::prelude::*;
 use resonance_battle::{
     ActorId, AttackEvent, ModelDefinition, Sound, UnisonCombination, WeaponDefinition,
 };
-use resonance_content::action::{Definition, Key as ActionName};
+use resonance_content::action::Key as ActionName;
 use resonance_content::battle_scene::{Scene, document::Key as SceneKey};
 use resonance_content::battle_unison::{Combination, RoleSource};
 use resonance_content::{arte, battle_unison, characters, sound};
-use resonance_events::party::Member;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
 
 mod action;
 mod authored;
@@ -24,12 +19,7 @@ pub(crate) use host::{HostMember, prepare_host};
 /// performance is supplied by the form because the original rig is absent.
 pub(crate) type FormTracks = BTreeMap<SceneKey, FormTrack>;
 
-pub(crate) struct FormTrack {
-    pub role: u8,
-    pub phase: u8,
-    pub events: Vec<(u16, resonance_content::battle_normal::Event)>,
-    pub release_bone: Option<String>,
-}
+type FormTrack = resonance_content::menu_data::FormTrack<resonance_content::battle_normal::Event>;
 
 type Role = battle_unison::Role<sound::Key>;
 
@@ -39,7 +29,7 @@ type Repertoire = BTreeMap<u16, (arte::document::Key, battle_unison::Placement)>
 #[derive(Default)]
 pub(crate) struct Plan {
     pub(crate) scenes: BTreeSet<SceneKey>,
-    members: BTreeMap<usize, Repertoire>,
+    members: BTreeMap<usize, Participant>,
     combinations: Vec<Vec<Pair>>,
 }
 
@@ -59,31 +49,9 @@ struct Performer {
 
 type Pair = [Performer; 2];
 
-/// Keep the full repertoire for mid-battle learning, subject to form and guard
-/// restrictions on the actual arte, before resolving any ingredient alias.
-fn ingredients(
-    catalogue: &battle_unison::Catalogue,
-    artes: &arte::Catalogue,
-    actions: &resonance_content::resources::Catalogue<Definition>,
-    owner: &Member,
-) -> Result<Repertoire> {
-    let mut keys = BTreeMap::new();
-    let guard = owner.special_guard();
-    let repertoire = match owner.battle_form() {
-        Some(form) => form.unison_artes.as_slice(),
-        None => artes.learned_by(&owner.character)?,
-    };
-    for key in repertoire {
-        let (handle, entry) = artes.entries().lookup(key)?;
-        if guard != Some(key)
-            && let Some((ingredient, placement)) =
-                catalogue.eligible_ingredient(key, entry, &actions.get(&entry.action)?.execution)
-        {
-            let handle = u16::try_from(handle)?;
-            keys.insert(handle, (ingredient.clone(), placement.clone()));
-        }
-    }
-    Ok(keys)
+struct Participant {
+    settings: resonance_content::battle_rules::UnisonMember,
+    repertoire: Repertoire,
 }
 
 fn source(
@@ -147,29 +115,62 @@ fn pairs<'a>(
 
 /// Bind local motions only to actors that could perform the role.
 pub(super) fn select(
-    unison: &battle_unison::Catalogue,
-    artes: &arte::Catalogue,
-    library: &resonance_content::library::Library,
+    rules: &resonance_content::battle_rules::Captured,
+    menus: &resonance_content::menu_data::MenuData,
     members: &[Member],
     owners: &mut [super::encounter::PartyInput],
 ) -> Result<Plan> {
-    let definitions = library.catalogue::<Definition>()?;
+    let unison = &rules.unison;
     let mut plan = Plan::default();
     for (slot, owner) in owners.iter_mut().enumerate() {
         if let Some(settings) = unison.members.get(&owner.character) {
             let member = &members[owner.member];
+            let mut settings = settings.clone();
+            let eligible = if let Some(form) = owner.form() {
+                let profile = rules.party.member(&owner.character)?;
+                settings.opener = profile
+                    .normal_attacks
+                    .get(&resonance_content::battle_normal::document::Role::Neutral)
+                    .context("missing neutral attack")?
+                    .action
+                    .clone();
+                settings.voice = None;
+                form.rules.unison_artes.as_slice()
+            } else {
+                rules.techniques.learned_by(&owner.character)?
+            };
+            // Include unlearned moves. A fighter can acquire one mid-battle.
+            let mut repertoire = Repertoire::new();
+            let guard = member.special_guard();
+            for key in eligible {
+                if guard != Some(key)
+                    && let Some(choice) = menus.unison_artes.get(key)
+                {
+                    repertoire.insert(rules.techniques.technique_id(key)?.0, choice.clone());
+                }
+            }
             owner.actions.insert(settings.opener.clone());
-            let keys = ingredients(unison, artes, definitions, member)?;
-            plan.members.insert(slot, keys);
+            plan.members.insert(
+                slot,
+                Participant {
+                    settings,
+                    repertoire,
+                },
+            );
         }
     }
     for row in &unison.combinations {
         let party = plan.slots().map(|slot| {
             let actor = &owners[slot];
-            (slot, &actor.character, actor.form_unison.as_ref())
+            (
+                slot,
+                &actor.character,
+                actor.form().map(|form| &form.unison),
+            )
         });
         let performers = pairs(row, party, |slot, key| {
             plan.members[&slot]
+                .repertoire
                 .values()
                 .any(|(candidate, _)| candidate == key)
         });

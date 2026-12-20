@@ -1,6 +1,7 @@
 //! A scripted viewport is one transparent 3D pass and a quad at the command's
 //! position in the menu. Actor clocks and material instances belong to this
 //! viewport. Only immutable model data is shared with the battle renderer.
+use crate::prelude::*;
 use crate::{
     battle::Owner,
     battle_audio::Preview,
@@ -33,10 +34,7 @@ use resonance_game::{
     },
     menu::{Menu, script},
 };
-use std::{
-    collections::{BTreeMap, HashSet},
-    sync::{Arc, atomic::Ordering},
-};
+use std::{collections::HashSet, sync::atomic::Ordering};
 
 const LAYER: usize = 34;
 const MAX_LOADS: usize = 2;
@@ -131,7 +129,7 @@ impl Member {
                 *loading += 1;
             }
             State::Loading(task) => {
-                if let Some(result) = task.poll()? {
+                if let Some(result) = task.result() {
                     *loading -= 1;
                     let (prepared, audio) = result?;
                     self.state =

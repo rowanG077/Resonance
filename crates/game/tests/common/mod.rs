@@ -15,30 +15,15 @@ use resonance_content::{
     skit::{SkitCatalog, document as skits},
 };
 use resonance_events::{EventRuntime, GameWorld, ResourceLibrary, party::Party};
-use resonance_game::menu::{Menu, Page, Resources, script::Catalog};
+use resonance_game::menu::{Menu, Page, Resources};
 use serde::de::DeserializeOwned;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use symphonia_script::{NativeCall, Program};
 
-pub fn asset_root() -> PathBuf {
-    std::env::var_os("RESONANCE_TEST_ASSETS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets")
-        })
-}
-
-/// All installed gameplay fixtures share this immutable index. Lazy reads,
-/// diagnostics and layered edits still belong to the individual capture.
-pub fn try_library() -> anyhow::Result<Library> {
-    static LIBRARY: std::sync::OnceLock<anyhow::Result<Library>> = std::sync::OnceLock::new();
-    LIBRARY
-        .get_or_init(|| Library::open(&asset_root(), &[]))
-        .as_ref()
-        .cloned()
-        .map_err(|error| anyhow::anyhow!("{error:#}"))
-}
+pub use resonance_content::test_support::{
+    asset_root, installed_library as try_library, required_root,
+};
 
 pub fn library() -> Library {
     try_library().unwrap()
@@ -80,8 +65,7 @@ pub fn story_memory(story: i32) -> anyhow::Result<symphonia_script::vm::Memory> 
 pub fn progress(party: Party, story: i32) -> anyhow::Result<resonance_events::PersistentState> {
     Ok(resonance_events::PersistentState {
         memory: story_memory(story)?,
-        party: Some(party),
-        ..Default::default()
+        ..resonance_events::PersistentState::new(party)
     })
 }
 
@@ -107,24 +91,16 @@ pub fn cooked<T: DeserializeOwned>(path: impl AsRef<Path>) -> T {
 
 fn read_field(library: &Library, id: u32) -> anyhow::Result<resonance_content::field::FieldAssets> {
     let key = library.native_key::<resonance_content::field::document::Definition>(id)?;
-    Ok(
-        resonance_content::field::document::capture_scene(&mut library.snapshot(), &key, || false)?
-            .1,
-    )
+    Ok(resonance_content::field::document::capture_scene(&mut library.snapshot(), &key)?.1)
 }
 
 pub fn field(id: u32) -> resonance_content::field::FieldAssets {
     read_field(&library(), id).unwrap()
 }
 
-pub fn required_root() -> anyhow::Result<PathBuf> {
-    std::env::var_os("RESONANCE_TEST_ASSETS")
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow::anyhow!("set RESONANCE_TEST_ASSETS"))
-}
-
 pub fn required_field(id: u32) -> anyhow::Result<resonance_content::field::FieldAssets> {
-    read_field(&Library::open(&required_root()?, &[])?, id)
+    required_root()?;
+    read_field(&try_library()?, id)
 }
 
 pub fn captured(
@@ -143,28 +119,26 @@ pub fn scene_files(field: &resonance_content::field::document::Key) -> Arc<Files
 
 pub fn skits() -> resonance_content::skit::SkitCatalog {
     let library = library();
-    resonance_content::skit::document::capture(&mut library.snapshot(), &|| false).unwrap()
+    resonance_content::skit::document::capture(&mut library.snapshot()).unwrap()
 }
 
 pub fn capture_skit(
     key: &skits::Key,
 ) -> anyhow::Result<(Arc<SkitCatalog>, Arc<symphonia_script::Program>, Files)> {
-    let mut snapshot = library().snapshot();
-    let (selected, program) = skits::capture_scenario(&mut snapshot, key, &|| false)?;
-    let files = Files::capture_snapshot(
-        &snapshot,
-        || false,
+    let mut snapshot = library().prepare(
         resonance_content::diagnostics::Diagnostics::new(true),
-    )?;
+        &|| false,
+    );
+    let (selected, program) = skits::capture_scenario(&mut snapshot, key)?;
+    let files = Files::from_snapshot(snapshot)?;
     Ok((Arc::new(selected), program, files))
 }
 
 pub fn gameplay(library: &Library, strict: bool) -> anyhow::Result<Files> {
     use resonance_content::{diagnostics::Diagnostics, preparation};
-    let mut snapshot = library.snapshot();
-    let diagnostics = Diagnostics::new(strict);
-    preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
-    Files::from_snapshot(snapshot, || false, diagnostics)
+    let mut snapshot = library.prepare(Diagnostics::new(strict), &|| false);
+    preparation::gameplay(&mut snapshot)?;
+    Files::from_snapshot(snapshot)
 }
 
 /// A package that goes through the same manifest checks as a player-installed mod.
@@ -190,42 +164,19 @@ pub fn publish_menus(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Use the menu rules prepared by the session from these exact captured files.
-pub fn menu_resources(files: Files) -> anyhow::Result<Arc<Resources>> {
-    let scripts = Arc::new(Catalog::prepare(&files)?);
-    menu_resources_with_catalog(files, scripts)
-}
-
-pub fn menu_resources_with_catalog(
-    files: Files,
-    scripts: Arc<Catalog>,
-) -> anyhow::Result<Arc<Resources>> {
-    Ok(Arc::new(Resources {
-        session: Arc::new(SessionData::load(&files)?),
-        files: Arc::new(files),
-        scripts: Some(scripts),
-    }))
-}
-
 pub fn menu() -> resonance_content::menu_data::MenuData {
-    let files = gameplay(&library(), true).unwrap();
-    resonance_content::menu_data::MenuData::load(&files).unwrap()
+    Arc::unwrap_or_clone(session().rules)
 }
 
-pub fn checkpoint_camera() -> resonance_events::camera::CameraSettings {
-    let mut rig = resonance_events::camera::CameraRig::default();
-    *rig.current_mut() = resonance_events::camera::FieldCamera::following(1);
-    rig.settings(1).unwrap()
-}
-
-pub fn game_text() -> resonance_content::session::GameText {
-    let files = gameplay(&library(), true).unwrap();
-    resonance_content::session::GameText::load(&files).unwrap()
+pub fn rules(library: &Library) -> anyhow::Result<SessionData> {
+    SessionData::prepare(
+        library,
+        &resonance_content::diagnostics::Diagnostics::new(true),
+    )
 }
 
 pub fn session() -> SessionData {
-    let files = gameplay(&library(), true).unwrap();
-    SessionData::load(&files).unwrap()
+    rules(&library()).unwrap()
 }
 
 // All scene fixtures use the event suite’s native ABI and record layout.
@@ -257,7 +208,7 @@ pub fn scripted_request(words: &mut Vec<u16>, command: NativeCall, args: &[i32])
 
 /// Enter the native merchant service and retain its real event continuation.
 pub fn merchant_request(
-    resources: &Arc<Resources>,
+    resources: &Resources,
     selector: u16,
     party: Party,
 ) -> anyhow::Result<resonance_events::EventRuntime> {
@@ -282,8 +233,7 @@ pub fn menu_events(
     EventRuntime::with_state(
         program,
         Arc::new(ResourceLibrary {
-            library: resources.files.library().cloned(),
-            session_data: Some(resources.session.clone()),
+            content: resources.session.clone().into(),
             ..Default::default()
         }),
         world,

@@ -1,7 +1,7 @@
 //! Selected world scenes have their own clock and retire their caller.
 use super::session::Arrival;
 use super::travel::is_airborne;
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::{
     CameraKey,
     overworld::{
@@ -10,9 +10,8 @@ use resonance_content::{
     },
 };
 use resonance_events::{
-    AudioCommand, EventRuntime, NamedAudioCommand, PersistentState, SceneDestination, WorldTarget,
+    AudioCommand, NamedAudioCommand, PersistentState, SceneDestination, WorldTarget,
 };
-use std::sync::Arc;
 
 #[cfg(test)]
 mod tests;
@@ -36,10 +35,8 @@ impl Playback {
     ) -> Result<Self> {
         if let Some(state) = &definition.return_state {
             state.validate_shape()?;
-            ensure!(
-                state.world == definition.world,
-                "cinematic return state belongs to another world"
-            );
+            (state.world == definition.world)
+                .require("cinematic return state belongs to another world")?;
         }
         definition.camera.validate()?;
         let camera = definition.camera.sample(0.)?;
@@ -203,11 +200,8 @@ impl super::Session {
         mut persistent: PersistentState,
         play_time: crate::clock::PlayTime,
     ) -> Result<Self> {
-        let definition = prepared
-            .visuals
-            .cinematics
-            .get(key)
-            .context("world cinematic is not prepared")?;
+        let scenes = &prepared.visuals.cinematics;
+        let definition = scenes.get(key).context("world cinematic is not prepared")?;
         let party = persistent
             .party
             .as_mut()
@@ -218,28 +212,28 @@ impl super::Session {
         // Simulate the finite completion closure against private data before activation.
         // No scene VM or gameplay service runs during this validation.
         let mut staged = PersistentState {
-            party: persistent.party.clone(),
-            event_flags: persistent.event_flags.clone(),
-            script_state: persistent.script_state.clone(),
+            story: persistent.story.clone(),
             ..Default::default()
         };
         staged
             .memory
             .copy_from(&persistent.memory, EventRuntime::PERSISTENT_MEMORY)?;
-        let mut seen = std::collections::BTreeSet::new();
-        let mut next = Some(key.clone());
-        while let Some(key) = next {
-            ensure!(seen.insert(key.clone()), "cyclic cinematic continuation");
-            let source = prepared.menu.files.resource(&key)?;
+        let mut scene = definition;
+        let mut seen = std::collections::BTreeSet::from([key]);
+        loop {
+            let completion = &scene.completion;
             stage_effects(
-                &source.completion.effects,
+                &completion.effects,
                 &mut staged,
                 &prepared.definition.movement,
             )?;
-            next = source.completion.next.clone();
+            let Some(next) = &completion.next else { break };
+            seen.insert(next).require("cyclic cinematic continuation")?;
+            scene = scenes
+                .get(next)
+                .context("cinematic continuation is not prepared")?;
         }
         prepared.validate_destination(following, &staged)?;
-        let assets = prepared.assets(definition.world, &persistent)?;
         let playback = Playback::new(
             key.clone(),
             original,
@@ -248,11 +242,10 @@ impl super::Session {
         )?;
         // This is the native cinematic's physical presentation anchor, never a return destination.
         let state = super::travel::State::standing(
-            assets.world,
+            definition.world,
             super::Position::from_map([38400., 28800., 0.])?,
         );
-        let mut session =
-            Self::construct(assets, state, persistent, play_time, Arrival::Cinematic)?;
+        let mut session = prepared.arrive(state, persistent, play_time, Arrival::Cinematic)?;
         session.events.world.input_enabled = false;
         session.events.world.audio_commands = playback.initial_audio();
         session.cinematic = Some(playback);
@@ -294,14 +287,7 @@ impl super::Session {
                     .expect("validated cinematic global write");
             }
         }
-        self.live
-            .events
-            .world
-            .party
-            .as_mut()
-            .unwrap()
-            .travel
-            .overworld = staged.party.unwrap().travel.overworld;
+        self.live.events.world.party = staged.story.party;
         playback.completed = true;
         Ok(())
     }

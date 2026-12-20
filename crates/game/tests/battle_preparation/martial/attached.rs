@@ -4,6 +4,7 @@ use resonance_battle::{ContactSource, GuardResult, conditions::Condition};
 #[test]
 #[ignore = "requires current martial and encounter publications; CPU only"]
 fn prepared_melee_techniques_make_contact_and_complete() -> Result<()> {
+    let fixture = ColdEncounter::load()?;
     for (name, character, catalogue) in [
         ("Pyre Seal", 5, 125),
         ("Power Seal", 5, 126),
@@ -14,10 +15,10 @@ fn prepared_melee_techniques_make_contact_and_complete() -> Result<()> {
         ("Spin Kick", 8, 177),
     ] {
         // Saved OverLimit lets long windups finish against the live enemy AI.
-        let (mut battle, owner, files) = encounter(character, &[catalogue], true)?;
+        let (mut battle, owner) = prepare_martial(&fixture, character, &[catalogue], true)?;
         assert!(battle.actors()[owner].overlimit.is_active());
         battle.set_control_mode(owner, resonance_battle::Control::SemiAuto)?;
-        let technique = technique_id(&files, catalogue)?;
+        let technique = technique_id(&fixture.files, catalogue)?;
         let action = battle.prepared_technique(owner, technique).unwrap().action;
         let mut contact = false;
         let mut victim = None;

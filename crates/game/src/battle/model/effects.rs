@@ -3,18 +3,19 @@ use super::*;
 use resonance_battle::{PreparedEffectModel, ResourceId};
 #[cfg(test)]
 use resonance_content::animation::fixture::clip as animation;
-use resonance_content::{battle_model::ModelPart, media};
-use sha2::{Digest, Sha256};
+use resonance_content::{battle_model::SharedPart, media};
 
-type Key = ([u8; 32], bool);
+type Key = (usize, bool);
 struct Factory {
+    // Pin the allocation for the lifetime of the pointer key.
+    source: SharedPart,
     model: PreparedEffectModel,
     dependencies: BTreeMap<String, Arc<[u8]>>,
     bindings: BTreeMap<String, media::Binding>,
 }
 
 impl Factory {
-    fn capture(files: &Files, part: &ModelPart, animate: bool) -> Result<Self> {
+    fn capture(files: &Files, part: &SharedPart, animate: bool) -> Result<Self> {
         let mut dependencies = BTreeMap::new();
         let mut bindings = BTreeMap::new();
         let reader = media::reader(
@@ -31,6 +32,7 @@ impl Factory {
         );
         let model = super::effect_from(part, ResourceId(0), animate, reader)?;
         Ok(Self {
+            source: part.clone(),
             model,
             dependencies,
             bindings,
@@ -58,48 +60,11 @@ pub(crate) struct EffectCache {
     hits: std::sync::atomic::AtomicU64,
 }
 
-fn key(part: &ModelPart, animate: bool) -> Result<Key> {
-    // Prepared joint names are omitted by ScenePart's authored serializer.
-    // Include them explicitly, and retain the exact playback slot order instead
-    // of the authored serializer's grouped clip representation. Materials and
-    // texture variants do not change this verified pose factory.
-    let layers: Vec<_> = part
-        .layers
-        .iter()
-        .map(|layer| {
-            (
-                &layer.scene.mesh,
-                &layer.scene.bone_names,
-                &layer.scene.clips,
-                &layer.scene.secondary_motion,
-                layer.scene.resource,
-                layer.animation,
-                &layer.attached_to,
-            )
-        })
-        .collect();
-    let descriptor = (&part.rig, &part.layer_skeletons, layers);
-    Ok((
-        Sha256::digest(serde_json::to_vec(&descriptor)?).into(),
-        animate,
-    ))
-}
-
 impl EffectCache {
-    fn get(&self, key: &Key, files: &Files) -> Option<PreparedEffectModel> {
-        let factory = self.entries.get(key)?;
-        if !factory.matches(files) {
-            return None;
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(factory.model.clone())
-    }
-
     /// Only fixed startup inputs are admitted here. Invalid unused art remains
     /// subject to the encounter's normal diagnostics when it is selected.
-    pub(crate) fn warm(&mut self, files: &Files, part: &ModelPart, animate: bool) {
-        let Ok(key) = key(part, animate) else { return };
+    pub(crate) fn warm(&mut self, files: &Files, part: &SharedPart, animate: bool) {
+        let key = (Arc::as_ptr(part) as usize, animate);
         if self.entries.contains_key(&key) {
             return;
         }
@@ -125,14 +90,18 @@ impl EffectCache {
     pub(crate) fn prepare(
         &self,
         files: &Files,
-        part: &ModelPart,
+        part: &SharedPart,
         resource: ResourceId,
         animate: bool,
     ) -> Result<PreparedEffectModel> {
-        if !self.entries.is_empty()
-            && let Some(model) = self.get(&key(part, animate)?, files)
+        let key = (Arc::as_ptr(part) as usize, animate);
+        if let Some(factory) = self.entries.get(&key)
+            && Arc::ptr_eq(&factory.source, part)
+            && factory.matches(files)
         {
-            return Ok(model.with_resource(resource));
+            #[cfg(any(test, feature = "test-support"))]
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(factory.model.clone().with_resource(resource));
         }
         super::effect_from(part, resource, animate, files)
     }
@@ -148,8 +117,8 @@ pub(in crate::battle) fn root_mesh() -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-pub(in crate::battle) fn fixture(mut files: Files, animated: bool) -> Result<(Files, ModelPart)> {
-    use resonance_content::battle_model::Rig;
+pub(in crate::battle) fn fixture(mut files: Files, animated: bool) -> Result<(Files, SharedPart)> {
+    use resonance_content::battle_model::{ModelPart, Rig};
     use serde_json::json;
     let skeleton = Skeleton::single("root");
 
@@ -169,14 +138,14 @@ pub(in crate::battle) fn fixture(mut files: Files, animated: bool) -> Result<(Fi
     layer.scene.bone_names = vec!["root".into()];
     Ok((
         files,
-        ModelPart {
+        Arc::new(ModelPart {
             rig: Rig {
                 skeleton,
                 attachments: Default::default(),
             },
             layer_skeletons: Default::default(),
             layers: vec![layer],
-        },
+        }),
     ))
 }
 
@@ -192,7 +161,7 @@ mod tests {
 
         let (files, mut part) = fixture(Files::default(), true)?;
         let member = "effects#burst";
-        part.layers[0].scene.clips[0].motion = member.into();
+        Arc::make_mut(&mut part).layers[0].scene.clips[0].motion = member.into();
         let root = tempfile::tempdir()?;
         use crate::menu_fixture::write;
         write(
@@ -210,10 +179,11 @@ mod tests {
                 "effects.collection.jsonc",
                 &json!({(member):{"source":source,"clip":clip}}),
             )?;
-            let mut snapshot = library::Library::open(root.path(), &[])?.snapshot();
+            let mut snapshot = library::Library::open(root.path(), &[])?
+                .prepare(Diagnostics::new(true), &|| false);
             snapshot.read(member, 4096)?;
             snapshot.read("mesh.glb", 4096)?;
-            Ok(Files::from_snapshot(snapshot, || false, Diagnostics::new(true))?.without_library())
+            Ok(Files::from_snapshot(snapshot)?.without_library())
         };
         let original = capture(None)?;
         let factory = Factory::capture(&original, &part, true)?;
@@ -250,7 +220,7 @@ mod tests {
             2,
             "changed curves cannot hit the startup factory"
         );
-        let entry = &common.entries[&key(&part, true)?];
+        let entry = &common.entries[&(Arc::as_ptr(&part) as usize, true)];
         assert!(!entry.matches(&changed));
         assert!(entry.matches(&files));
         for (path, replacement) in [
@@ -271,9 +241,9 @@ mod tests {
                 "unexpectedly accepted {path} with {replacement:?}"
             );
         }
-        let reject = |reason: &str, change: fn(&mut ModelPart)| {
+        let reject = |reason: &str, change: fn(&mut resonance_content::battle_model::ModelPart)| {
             let mut altered = part.clone();
-            change(&mut altered);
+            change(Arc::make_mut(&mut altered));
             assert!(
                 models
                     .prepare(&files, &altered, ResourceId(44), true)
@@ -285,7 +255,7 @@ mod tests {
             part.layers[0].scene.bone_names.clear()
         });
         reject("changed bind pose", |part| {
-            part.rig.skeleton.bones[0].bind.translation[0] = 9.
+            part.rig.skeleton.bones_mut()[0].bind.translation[0] = 9.
         });
         reject("unknown animation", |part| {
             part.layers[0].animation = Some(99)

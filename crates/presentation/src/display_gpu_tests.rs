@@ -1,8 +1,8 @@
 //! Exercise live resizing and recovery through a real field menu and GPU.
 use super::tests::{elapse_confirmation, preview};
 use super::*;
-use crate::test_support::TestApp;
 use crate::test_support::gpu;
+use crate::test_support::prelude::*;
 use crate::{
     anti_aliasing::{AntiAliasingCapabilities, AntiAliasingSettings},
     config::Preferences,
@@ -19,12 +19,9 @@ use resonance_game::{
 #[ignore = "requires cooked assets and native 2x MSAA; checks live resolution preview, popup, Keep and timeout"]
 fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
     let install = crate::test_support::Install::new()?;
-    let (files, _) = crate::test_support::capture(&install.base, |snapshot, diagnostics| {
-        resonance_content::preparation::scripts(snapshot, &|| false)?;
-        resonance_content::preparation::gameplay(snapshot, diagnostics, &|| false)
-    })?;
-    let mut checkpoint = crate::test_support::field_checkpoint(&files)?;
-    let data = resonance_content::options::load(&files)?;
+    let game = crate::test_support::gameplay(&install.base)?;
+    let mut checkpoint = crate::test_support::field_checkpoint(&game.session)?;
+    let data = resonance_content::options::load(&game.files)?;
 
     // Desktop settings are deliberately omitted from game saves. Load a real
     // temporary user configuration so session activation mirrors interactive play.
@@ -54,11 +51,9 @@ fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
     ));
     app.insert_resource(Preferences::load(config.clone())?);
     gpu::warm_field(&mut app, 0)?;
-    anyhow::ensure!(
-        app.read_resource::<AntiAliasingCapabilities>()
-            .supports(AntiAliasing::SmaaS2x),
-        "native S2x is required"
-    );
+    (app.read_resource::<AntiAliasingCapabilities>()
+        .supports(AntiAliasing::SmaaS2x))
+    .require("native S2x is required")?;
     assert_eq!(
         app.read_resource::<AntiAliasingSettings>().0,
         AntiAliasing::SmaaS2x,
@@ -73,7 +68,7 @@ fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
     menu.ui
         .set_instance("menu::customize_state::first", row - 8);
     menu.install_scripts(std::sync::Arc::new(
-        resonance_game::menu::script::Catalog::prepare(&files)?,
+        resonance_game::menu::script::Catalog::prepare(&game.files)?,
     ))?;
     menu.prime_page()?;
     assert_eq!(menu.script_key().unwrap().as_str(), "menus/customize");

@@ -1,13 +1,11 @@
 //! Each thrown weapon travels out, returns to its owner, and hits each target once.
-use crate::{ActionId, ActorId, HitRule};
+use crate::HitRule;
+use crate::prelude::*;
 use crate::{
     WeaponSlot,
     action::{finite, positive},
 };
-use anyhow::{Result, ensure};
 use glam::Vec3;
-use resonance_content::requirements;
-use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct WeaponFlightDefinition {
@@ -26,14 +24,13 @@ pub struct WeaponFlightDefinition {
 impl WeaponFlightDefinition {
     pub(crate) fn validate(&self) -> Result<()> {
         self.hit.recoil.validate()?;
-        requirements!("invalid detached weapon flight" =>
-            self.slot.is_primary(),
-            finite(self.origin),
-            positive(self.speed), positive(self.return_speed),
-            self.direction_y.is_finite(),
-            positive(self.radius)
-        );
-        Ok(())
+        (self.slot.is_primary()
+            && finite(self.origin)
+            && positive(self.speed)
+            && positive(self.return_speed)
+            && self.direction_y.is_finite()
+            && positive(self.radius))
+        .require("invalid detached weapon flight")
     }
 }
 
@@ -66,7 +63,7 @@ state_record! {
 
 impl Flight {
     fn step(&mut self, anchor: [f32; 3]) -> Result<()> {
-        ensure!(finite(anchor), "invalid weapon return point");
+        finite(anchor).require("invalid weapon return point")?;
         // A small horizontal offset keeps the return turn defined even when the
         // hand lies directly behind the outbound flight.
         let mut reachable_hand = Vec3::from_array(anchor);
@@ -120,8 +117,7 @@ impl Flight {
         next.y = next.y.max(5.1);
         self.position = next.to_array();
         self.caught = returning && next.distance(target) <= self.speed;
-        ensure!(finite(self.position), "detached weapon transform overflow");
-        Ok(())
+        finite(self.position).require("detached weapon transform overflow")
     }
 
     // At this scale a curved step can round away on one world axis indefinitely.
@@ -194,8 +190,6 @@ impl crate::Battle {
         &mut self,
         owner: ActorId,
         placement: Option<resonance_content::animation::Matrix>,
-        contacts: &mut crate::contact::Contacts,
-        cues: &mut Vec<crate::Cue>,
     ) -> Result<()> {
         for slot in WeaponSlot::PRIMARY {
             let key = (owner, slot);
@@ -218,17 +212,16 @@ impl crate::Battle {
             }
             let hand = self
                 .models
-                .as_ref()
-                .and_then(|models| models.weapon_hand(owner, slot, placement))
+                .weapon_hand(owner, slot, placement)
                 .unwrap_or(flight.fallback_hand);
             let result = flight.step(hand).and_then(|()| {
                 // Keep sampling through the catch and the following hand motion.
-                cues.push(crate::Cue::WeaponTrail {
+                self.cues.push(crate::Cue::WeaponTrail {
                     actor: owner,
                     slot,
                     duration: crate::WeaponTrailDuration::RefreshAfterCountdown(30),
                 });
-                contacts.weapon(owner, flight)
+                self.action_pass.submit_weapon(owner, flight)
             });
             if let Err(error) = result {
                 self.simulation_fault(

@@ -2,10 +2,26 @@
 //! This resolves resources and initial controls; voice allocation is separate.
 use crate::cook::{
     bank::{Bank, ObjectKind, Page},
-    pool,
+    read,
 };
 pub use crate::data::Note as Voice;
 use anyhow::{Result, bail, ensure};
+
+read::records! {
+    struct Key {
+        object: u16 = 0, transpose: i8 = 2,
+        /// Values 0..127 offset the incoming pan by -64..63; bit 7 selects surround.
+        pan: u8 = 3, priority_delta: i16 = 4,
+    }
+
+    struct LayerEntry {
+        object: u16 = 0, minimum_key: u8 = 2, maximum_key: u8 = 3, transpose: i8 = 4,
+        /// Multiplies incoming velocity and divides by 127.
+        velocity_scale: u8 = 5,
+        /// Accumulates across matching layers, in their authored order.
+        priority_delta: i16 = 6, pan: u8 = 8,
+    }
+}
 
 pub fn resolve(bank: &Bank<'_>, page: Page, key: u8, velocity: u8, pan: u8) -> Result<Vec<Voice>> {
     ensure!(
@@ -70,12 +86,17 @@ fn expand(
             output.push(voice);
         }
         0x4000 => {
-            let k = pool::key(bank.object(ObjectKind::Keymap, id)?, voice.key)?;
+            let bytes = bank.object(ObjectKind::Keymap, id)?;
+            ensure!(bytes.len() == 128 * 8, "invalid keymap length");
+            let k = Key::read(read::slice(bytes, usize::from(voice.key) * 8, 8)?)?;
             descend(k.object, k.transpose, k.pan, k.priority_delta, 127)?;
         }
         0x8000 => {
-            for layer in pool::layer_entries(bank.object(ObjectKind::Layer, id)?)? {
-                let layer = layer?;
+            let bytes = bank.object(ObjectKind::Layer, id)?;
+            let count = usize::from(read::u16(bytes, 2)?);
+            ensure!(bytes.len() == 4 + count * 12, "invalid layer length");
+            for entry in bytes[4..].as_chunks::<12>().0 {
+                let layer = LayerEntry::read(entry)?;
                 if layer.object != u16::MAX
                     && (layer.minimum_key..=layer.maximum_key).contains(&voice.key)
                 {

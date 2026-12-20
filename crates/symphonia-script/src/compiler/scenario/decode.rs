@@ -1,22 +1,22 @@
 use super::provenance::Origin;
 use super::{
     Context, Definitions, Labels, POSTFIX_PRECEDENCE, PREFIX_PRECEDENCE, domains, error,
-    literal_width,
+    literal_encoding,
 };
 use super::{catalog::Spelling, operand_profiles::OperandProfiles};
 use crate::compiler::Checked;
+use crate::message::TextEncoding;
+use crate::{
+    NativeCall, Op, Width,
+    scenario::{self, Encoding, Instruction},
+    semantics::{self, CalculatorSpec, NativeProcedure, OperatorForm},
+};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
 };
-use symphonia_constants::{ActorSelector, TreasureRewardEncoding};
-use symphonia_script::message::TextEncoding;
-use symphonia_script::{
-    NativeCall, Op, Width,
-    scenario::{self, Instruction},
-    semantics::{self, CalculatorSpec, NativeProcedure, OperatorForm},
-};
+use symphonia_constants::*;
 
 pub struct Decompilation {
     pub source: String,
@@ -114,11 +114,11 @@ impl<'a> Rendering<'a> {
     ) -> Self {
         let roles = operand_profiles
             .pcs()
-            .filter_map(|pc| analysis.instructions.get(pc))
+            .filter_map(|pc| analysis.instruction(*pc))
             .filter_map(|i| operand_profiles.global_role(i).map(|domain| (i.pc, domain)))
             .collect();
         let (snapshots, copies) =
-            super::provenance::analyze(analysis, labels, &definitions.global_domains, &roles);
+            super::provenance::analyze(analysis, &definitions.global_domains, &roles);
         let mut rendering = Self {
             analysis,
             labels,
@@ -135,16 +135,13 @@ impl<'a> Rendering<'a> {
             intrinsic: 0,
         };
         // Keep audit order stable: comparison proofs, profile-specific roles, then copies.
-        for load in analysis.instructions.values() {
+        for load in analysis.instructions() {
             if let Some(usage) = rendering.global_constant(load) {
                 rendering.identities.push(usage);
             }
         }
         let profiles = &rendering.operand_profiles;
-        for i in profiles
-            .pcs()
-            .filter_map(|pc| analysis.instructions.get(pc))
-        {
+        for i in profiles.pcs().filter_map(|pc| analysis.instruction(*pc)) {
             if let Some((literal, calculate)) = rendering.following_pair(i)
                 && let Some(domain) =
                     profiles.flag_constant_domain(i, literal, calculate, definitions)
@@ -173,13 +170,9 @@ impl<'a> Rendering<'a> {
         }
         for usage in copies {
             let value = usage.value;
-            let domain = if usage.domain == "story::StoryFlag" {
-                definitions
-                    .scoped_flag_domain(context, value)
-                    .unwrap_or(usage.domain)
-            } else {
-                usage.domain
-            };
+            let domain = definitions
+                .scoped(usage.domain, context, value)
+                .unwrap_or(usage.domain);
             let proof = known(domain, value, definitions.name(domain, value).is_some());
             let pc = usage.constant_pc;
             rendering.constant_domains.insert(pc, (domain, false));
@@ -195,18 +188,18 @@ impl<'a> Rendering<'a> {
     }
 
     fn following_pair(&self, i: &Instruction) -> Option<(&'a Instruction, &'a Instruction)> {
-        let literal = self.analysis.instructions.get(&i.end_pc())?;
-        let calc = self.analysis.instructions.get(&literal.end_pc())?;
+        let literal = self.analysis.instruction(i.end_pc())?;
+        let calc = self.analysis.instruction(literal.end_pc())?;
         (!self.labels.contains_key(&literal.offset) && !self.labels.contains_key(&calc.offset))
             .then_some((literal, calc))
     }
 
     /// Push and load must use the same identity annotations in expressions and
     /// in explicit VM instructions at control-flow boundaries.
-    fn operand(&mut self, i: &Instruction, op: Op) -> Option<Expression> {
-        match op {
+    fn operand(&mut self, i: &Instruction, op: &Op) -> Option<Expression> {
+        match *op {
             Op::Push(n) => {
-                let width = i.encoding.mnemonic.strip_prefix("push.")?;
+                let width = i.encoding;
                 let mut expr = Expression {
                     text: spell_literal(width, n, n.to_string()),
                     literal_width: Some(width),
@@ -234,16 +227,16 @@ impl<'a> Rendering<'a> {
         for identity in &self.identities {
             definitions.require(&identity.domain)?;
         }
-        for i in self.analysis.instructions.values() {
-            if i.encoding.mnemonic == "load.s32" && scenario::global_index(i.operand).is_some() {
-                definitions.require("story::GlobalId")?;
+        for i in self.analysis.instructions() {
+            if i.encoding == Encoding::Load32 && scenario::global_index(i.operand).is_some() {
+                definitions.require(GlobalId::SCRIPT_DOMAIN)?;
                 if !self.roles.contains_key(&i.pc)
                     && let Some(domain) = definitions.global_domains.get(&i.operand)
                 {
                     definitions.require(domain)?;
                 }
             }
-            if i.encoding.mnemonic == "proc"
+            if i.encoding == Encoding::Native
                 && matches!(
                     u8::try_from(i.operand)
                         .ok()
@@ -252,11 +245,40 @@ impl<'a> Rendering<'a> {
                 )
                 && self.context.is_field()
             {
-                definitions.require("resources::FieldAnimationId")?;
-                definitions.require("resources::FieldModelId")?;
+                definitions.require(FieldAnimationId::SCRIPT_DOMAIN)?;
+                definitions.require(FieldModelId::SCRIPT_DOMAIN)?;
             }
         }
         Ok(())
+    }
+}
+
+/// A validated, unchanged scenario and its runtime view. Lifting works on a
+/// private copy so recovered instructions cannot become executable roots.
+pub struct Binary {
+    analysis: scenario::Analysis,
+    program: crate::Program,
+}
+
+impl Binary {
+    pub fn decode_utf8(bytes: &[u8]) -> Result<Self, crate::ProgramError> {
+        let (program, analysis) = crate::Program::decode_with_analysis_utf8(bytes)?;
+        Ok(Self { analysis, program })
+    }
+
+    pub fn analysis(&self) -> &scenario::Analysis {
+        &self.analysis
+    }
+    pub fn program(&self) -> &crate::Program {
+        &self.program
+    }
+    pub fn into_analysis(self) -> scenario::Analysis {
+        self.analysis
+    }
+
+    pub fn decompile(&self, definitions: &Definitions, context: Context) -> Checked<Decompilation> {
+        let profiles = OperandProfiles::for_bytes(&self.analysis.data, context);
+        decompile_with_profiles(self.analysis.clone(), definitions, context, profiles)
     }
 }
 
@@ -269,20 +291,20 @@ pub fn decompile(
     context: Context,
     encoding: TextEncoding,
 ) -> Checked<Decompilation> {
+    let mut analysis = scenario::Analysis::decode(bytes).map_err(|e| error(e.to_string()))?;
+    analysis.text_encoding = encoding;
     let profiles = OperandProfiles::for_bytes(bytes, context);
-    decompile_with_profiles(bytes, definitions, context, profiles, encoding)
+    decompile_with_profiles(analysis, definitions, context, profiles)
 }
 
 pub(super) fn decompile_with_profiles(
-    bytes: &[u8],
+    mut analysis: scenario::Analysis,
     definitions: &Definitions,
     context: Context,
     operand_profiles: OperandProfiles,
-    encoding: TextEncoding,
 ) -> Checked<Decompilation> {
-    let mut analysis = scenario::Analysis::decode(bytes).map_err(|e| error(e.to_string()))?;
-    analysis.text_encoding = encoding;
     let labels = registry::targets(&mut analysis);
+    let bytes = analysis.data.as_ref();
     let mut rendering =
         Rendering::analyze(&analysis, &labels, definitions, context, operand_profiles);
     let mut body = String::new();
@@ -393,10 +415,11 @@ pub(super) fn decompile_with_profiles(
         )));
     }
     let intrinsic = rendering.intrinsic;
+    let instructions = analysis.instructions().count();
     Ok(Decompilation {
         source,
-        instructions: analysis.instructions.len(),
-        lifted_instructions: analysis.instructions.len() - intrinsic,
+        instructions,
+        lifted_instructions: instructions - intrinsic,
         intrinsic_instructions: intrinsic,
         identities: rendering.identities,
         message_identities: auxiliary_text.identities,
@@ -410,7 +433,7 @@ struct Expression {
     text: String,
     operator: Option<CalculatorSpec>,
     constant: Option<i32>,
-    literal_width: Option<&'static str>,
+    literal_width: Option<Encoding>,
     value_domain: Option<&'static str>,
     /// A temporary snapshot has a comparison domain, not a permanent slot type.
     snapshot_domain: Option<&'static str>,
@@ -489,8 +512,8 @@ impl<'a> Rendering<'a> {
         };
         let domain = self
             .definitions
-            .scoped_flag_base_domain(self.context, base)
-            .unwrap_or("story::StoryFlagBase");
+            .scoped(StoryFlagBase::SCRIPT_DOMAIN, self.context, base)
+            .unwrap_or(StoryFlagBase::SCRIPT_DOMAIN);
         let proof = if self.definitions.name(domain, base).is_some() {
             self.annotate(constant, domain, false);
             (domain, base, Spelling::IndexedBase)
@@ -519,8 +542,10 @@ impl<'a> Rendering<'a> {
         self.use_domain(domain);
         if let Some(width) = expr.literal_width {
             expr.text = spell_literal(width, value, name);
-        } else if matches!(domain, "scenario::DialogueFlag" | "scenario::AnimationFlag")
-            && let Some(("|", left, right)) = &mut expr.binary
+        } else if matches!(
+            domain,
+            DialogueFlag::SCRIPT_DOMAIN | AnimationFlag::SCRIPT_DOMAIN
+        ) && let Some(("|", left, right)) = &mut expr.binary
         {
             self.annotate(left, domain, false);
             self.annotate(right, domain, false);
@@ -536,11 +561,15 @@ impl<'a> Rendering<'a> {
     }
 }
 /// A name or number can omit its width only when the compiler would emit the same push.
-fn spell_literal(width: &str, value: i32, text: String) -> String {
-    if literal_width(value) == width {
+fn spell_literal(width: Encoding, value: i32, text: String) -> String {
+    if literal_encoding(value) == width {
         text
     } else {
-        format!("{width}({text})")
+        let name = width
+            .mnemonic()
+            .strip_prefix("push.")
+            .expect("literal encoding");
+        format!("{name}({text})")
     }
 }
 
@@ -548,7 +577,7 @@ impl Origin {
     fn domain(self, definitions: &Definitions) -> Option<&'static str> {
         match self {
             Self::Global(address) => definitions.global_domains.get(&address).copied(),
-            Self::BattleOutcome => Some("battle::BattleOutcome"),
+            Self::BattleOutcome => Some(BattleOutcome::SCRIPT_DOMAIN),
         }
     }
 }
@@ -557,7 +586,7 @@ impl Rendering<'_> {
     /// Report direct globals and must-proven snapshots. Snapshot slots have no
     /// permanent type: only comparisons are identities, never overwriting literals.
     fn global_constant(&mut self, load: &Instruction) -> Option<IdentityUse> {
-        if load.encoding.mnemonic != "load.s32" || self.roles.contains_key(&load.pc) {
+        if load.encoding != Encoding::Load32 || self.roles.contains_key(&load.pc) {
             return None;
         }
         let address = load.operand;
@@ -571,18 +600,16 @@ impl Rendering<'_> {
         let hint = origin.domain(defs)?;
         let (literal, calculate) = self.following_pair(load)?;
         let op = calculate.operand;
-        if !literal.encoding.mnemonic.starts_with("push.")
-            || calculate.encoding.mnemonic != "calc"
+        if !matches!(literal.decoded(), Some(crate::Op::Push(_)))
+            || calculate.encoding != Encoding::Calc
             || !matches!(op, 0x10 | 0x20..=0x25)
             || (snapshot && op == 0x10)
         {
             return None;
         }
         let value = literal.operand;
-        let domain =
-            defs.scoped_comparison_domain(Some(hint), self.context, Some(value), op == 0x22)?;
+        let (domain, bound) = defs.comparison(hint, self.context, value, op == 0x22);
         let named = defs.name(domain, value).is_some();
-        let bound = !named && op == 0x22 && defs.bound_before(domain, value).is_some();
         if snapshot || bound {
             self.constant_domains.insert(literal.pc, (domain, bound));
         }
@@ -612,7 +639,7 @@ impl Rendering<'_> {
         {
             let name = role
                 .and_then(|domain| definitions.name(domain, index))
-                .or_else(|| definitions.name("story::GlobalId", index));
+                .or_else(|| definitions.name(GlobalId::SCRIPT_DOMAIN, index));
             if let Some(name) = name {
                 imports.insert("story".into());
                 return Expression {
@@ -629,8 +656,8 @@ impl Rendering<'_> {
         // Address aliases are optional and width-specific. They name shared cells,
         // without giving the values in those cells an identity domain.
         let offset_domain = match width {
-            Width::S8 => Some("story::ByteOffset"),
-            Width::S16 => Some("story::HalfwordOffset"),
+            Width::S8 => Some(ByteOffset::SCRIPT_DOMAIN),
+            Width::S16 => Some(HalfwordOffset::SCRIPT_DOMAIN),
             Width::S32 => None,
         };
         let offset = offset_domain
@@ -671,7 +698,7 @@ impl Rendering<'_> {
             return Ok(i.end_offset());
         }
         let indent = regions.indent();
-        if i.encoding.mnemonic == "jump"
+        if i.encoding == Encoding::Jump
             && let Some(first) = regions.shared_exit(start, start, false)
         {
             let switch = self.attempt(|r| {
@@ -742,7 +769,7 @@ impl Rendering<'_> {
         let target = || self.analysis.header.offset(i.operand as u32);
         let op = i
             .operation()
-            .map_err(|_| error(format!("unsupported instruction {}", i.encoding.mnemonic)))?;
+            .map_err(|_| error(format!("unsupported instruction {}", i.encoding.mnemonic())))?;
         let text = match op {
             Op::BranchFalse(_) => return Ok(Lifted::Branch("result".into(), target())),
             Op::Jump(_) => regions.jump_text(target(), &self.labels[&target()].name),
@@ -762,8 +789,8 @@ impl Rendering<'_> {
                         None => format!("vm::native(0x{op:02X});"),
                     },
                     _ => {
-                        let expr = self.operand(i, op).ok_or_else(|| {
-                            error(format!("unsupported instruction {}", i.encoding.mnemonic))
+                        let expr = self.operand(i, &op).ok_or_else(|| {
+                            error(format!("unsupported instruction {}", i.encoding.mnemonic()))
                         })?;
                         format!("push {};", expr.text)
                     }
@@ -829,7 +856,7 @@ impl Rendering<'_> {
         for _ in 0..1024 {
             let i = line.next()?;
             let op = i.operation().ok()?;
-            if let Some(operand) = self.operand(i, op) {
+            if let Some(operand) = self.operand(i, &op) {
                 values.push(operand);
                 continue;
             }
@@ -843,15 +870,15 @@ impl Rendering<'_> {
                     if reserved != 0 && values.len() <= reserved {
                         return None;
                     }
-                    let argument = line.next_if(|i| i.encoding.mnemonic == "arg");
+                    let argument = line.next_if(|i| i.encoding == Encoding::Argument);
                     let expression = values.pop().or_else(|| {
                         // This sequence passes the empty stack depth (-1) as an
                         // argument, then restores the depth with a push. Keep the
                         // original operations when expressing the value.
                         let push = analysis.at_offset(argument?.end_offset())?;
                         let end = analysis.at_offset(push.end_offset())?;
-                        (push.encoding.mnemonic.starts_with("push.")
-                            && end.encoding.mnemonic == "calc"
+                        (matches!(push.decoded(), Some(crate::Op::Push(_)))
+                            && end.encoding == Encoding::Calc
                             && end.operand == 0
                             && !arguments.is_empty())
                         .then(|| Expression::text("stack_depth()".into()))
@@ -859,9 +886,7 @@ impl Rendering<'_> {
                     if argument.is_some() {
                         arguments.push((expression, values.len()));
                     } else if values.is_empty() && arguments.is_empty() {
-                        if let Some(branch) =
-                            line.next_if(|i| i.encoding.mnemonic == "branch_false")
-                        {
+                        if let Some(branch) = line.next_if(|i| i.encoding == Encoding::Branch) {
                             // PC targets are relative to the same code base as i.
                             let target = analysis.header.offset(branch.operand as u32);
                             return Some((
@@ -942,13 +967,10 @@ impl Rendering<'_> {
                         } else {
                             peer.value_domain.or(peer.snapshot_domain)
                         };
-                        let scoped = self.definitions.scoped_comparison_domain(
-                            hint,
-                            self.context,
-                            expr.constant,
-                            bound,
-                        );
-                        if let Some(domain) = scoped {
+                        if let (Some(hint), Some(value)) = (hint, expr.constant) {
+                            let (domain, bound) =
+                                self.definitions
+                                    .comparison(hint, self.context, value, bound);
                             self.annotate(expr, domain, bound);
                         }
                     };
@@ -969,7 +991,8 @@ impl Rendering<'_> {
     ) -> Option<Expression> {
         let values: Vec<_> = args.iter().map(|arg| arg.constant).collect();
         let mut text = format!("native::{}(", native.name);
-        for (index, (mut arg, &parameter)) in args.into_iter().zip(native.arguments).enumerate() {
+        for (index, (mut arg, operand)) in args.into_iter().zip(native.arguments).enumerate() {
+            let parameter = operand.name;
             let defs = self.definitions;
             let name = native.name;
             let proof = if domains::message_slot(native.opcode, index, &values)
@@ -984,7 +1007,7 @@ impl Rendering<'_> {
                 && let (Some(value), Some(width)) = (arg.constant, arg.literal_width)
                 && value == slot.base + slot.index
             {
-                let domain = "story::StoryFlagBase";
+                let domain = StoryFlagBase::SCRIPT_DOMAIN;
                 let alias = defs.name(domain, slot.base)?;
                 let symbol = format!("flag_slot({alias}, {})", slot.index);
                 arg.text = spell_literal(width, value, symbol);
@@ -1003,7 +1026,7 @@ impl Rendering<'_> {
                 && left.literal_width.is_some()
                 && left.constant == Some(TreasureRewardEncoding::GaldBase.into())
             {
-                let domain = "treasure::TreasureRewardEncoding";
+                let domain = TreasureRewardEncoding::SCRIPT_DOMAIN;
                 let value = TreasureRewardEncoding::GaldBase.into();
                 self.annotate(left, domain, false);
                 arg.text = Expression::infix("+", left, right);
@@ -1017,7 +1040,7 @@ impl Rendering<'_> {
                     .or_else(|| domains::argument(native, index, &values, self.context, defs));
                 domain
                     .and_then(|domain| {
-                        if domain == "story::StoryFlag" && arg.constant.is_none() {
+                        if domain == StoryFlag::SCRIPT_DOMAIN && arg.constant.is_none() {
                             self.indexed_base(&mut arg)
                         } else {
                             self.annotate(&mut arg, domain, false)
@@ -1133,7 +1156,7 @@ pub(super) fn message_expression(
     if end + 2 != bytes.len()
         || analysis
             .at_offset(end)
-            .is_none_or(|i| i.encoding.mnemonic != "end")
+            .is_none_or(|i| i.encoding != Encoding::End)
     {
         return Ok(None);
     }
@@ -1141,11 +1164,11 @@ pub(super) fn message_expression(
     let end_pc = (end / 2 - 1) as u32;
     let domain = match control {
         1 if expression.constant == Some(ActorSelector::Controlled.raw()) => {
-            Some("scenario::ActorSelector")
+            Some(ActorSelector::SCRIPT_DOMAIN)
         }
-        1 => Some("characters::CharacterId"),
-        4 => Some("items::ItemId"),
-        9 if matches!(expression.constant, Some(-1 | 0)) => Some("scenario::VoiceControl"),
+        1 => Some(CharacterId::SCRIPT_DOMAIN),
+        4 => Some(ItemId::SCRIPT_DOMAIN),
+        9 if matches!(expression.constant, Some(-1 | 0)) => Some(VoiceControl::SCRIPT_DOMAIN),
         // A high-nibble8 reference is the native direct-stream
         // path, not an archive/member reference.
         9 if expression
@@ -1154,9 +1177,9 @@ pub(super) fn message_expression(
         {
             None
         }
-        9 => Some("resources::VoiceArchiveReference"),
-        17 => Some("characters::TitleId"),
-        18 => Some("techniques::TechniqueId"),
+        9 => Some(VoiceArchiveReference::SCRIPT_DOMAIN),
+        17 => Some(TitleId::SCRIPT_DOMAIN),
+        18 => Some(TechniqueId::SCRIPT_DOMAIN),
         _ => None,
     };
     if let Some(domain) = domain

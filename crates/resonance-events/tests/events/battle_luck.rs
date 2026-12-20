@@ -13,9 +13,9 @@ fn fixture(character: u32) -> (MenuData, Member, Library) {
     let mut member = party.member(&character).unwrap().clone();
     let menus = std::sync::Arc::unwrap_or_clone(session.rules);
     member.equipment = Default::default();
-    member.ex_skills = Default::default();
-    member.compound_ex_skills.clear();
-    member.recent_compound_ex_skills.clear();
+    member.training.ex_skills = Default::default();
+    member.training.compound_ex_skills.clear();
+    member.training.recent_compound_ex_skills.clear();
     (menus, member, library)
 }
 
@@ -75,7 +75,7 @@ fn authored_lucky_ex_uses_base_luck_and_rounds_before_adding_to_equipment() {
             .values()
             .all(|character| !character.compounds.contains_key(&lucky))
     );
-    member.ex_skills = [None, Some(lucky.clone()), None, None];
+    member.training.ex_skills = [None, Some(lucky.clone()), None, None];
     member.equipment[3] = Some(foot.clone());
     // EX luck uses the base value, so Rabbit's Foot does not increase
     // that contribution. Products 400 and 500 straddle its rounding threshold.
@@ -86,7 +86,7 @@ fn authored_lucky_ex_uses_base_luck_and_rounds_before_adding_to_equipment() {
     member.equipment[4] = Some(foot.clone());
     member.luck = 5;
     assert_eq!(member.stats(&menus).luck, 66);
-    member.compound_ex_skills = menus.ex_skills.characters[&member.character]
+    member.training.compound_ex_skills = menus.ex_skills.characters[&member.character]
         .compounds
         .keys()
         .cloned()
@@ -113,9 +113,9 @@ resonance_content::scenarios! {
             previous = luck;
         }
         assert_eq!(previous, 999);
-        member.ex_skills = [Some(lucky.clone()), None, None, None];
+        member.training.ex_skills = [Some(lucky.clone()), None, None, None];
         assert_eq!(member.stats(&menus).luck, 999);
-        member.ex_skills = Default::default();
+        member.training.ex_skills = Default::default();
         menus.items.get_mut(&cursed).unwrap().equipment_stats[6] = i16::MAX;
         assert_eq!(member.stats(&menus).luck, 999);
         menus.items.get_mut(&cursed).unwrap().equipment_stats[6] = i16::MIN;
@@ -157,7 +157,7 @@ resonance_content::scenarios! {
         let bonus = &mut menus.ex_skills.skills.get_mut(&lucky).unwrap().stat_bonuses[0];
         bonus.stat = ExStat::Strength;
         bonus.percent = u8::MAX;
-        member.ex_skills[0] = Some(lucky.clone());
+        member.training.ex_skills[0] = Some(lucky.clone());
     } => [derived(&member, &menus) => [3000, 3000, 3000, 0, 0, 0, 0, 0]];
 
     critical_equipment_bonus_is_monotonic_and_caps_at_a_probability {

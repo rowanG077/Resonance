@@ -1,8 +1,7 @@
 //! Strategy choices, formation lanes and editable preset defaults.
-use crate::{characters, diagnostics::Diagnostics, menu_data as runtime, resources::Catalogue};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::{characters, menu_data as runtime};
 use serde_json::Value;
-use std::collections::BTreeMap;
 
 mod choices;
 pub(crate) use choices::valid_choices;
@@ -124,7 +123,7 @@ impl Document {
             }
         }
         for preset in &self.presets {
-            ensure!(valid_choices(&preset.default), "invalid strategy default");
+            valid_choices(&preset.default).require("invalid strategy default")?;
         }
         Ok(data)
     }
@@ -136,10 +135,9 @@ impl Document {
                 let caption = serde_json::from_value::<Caption>(row.text.clone())
                     .map_err(Into::into)
                     .and_then(|caption| {
-                        ensure!(
-                            (1..=2).contains(&caption.description.len()),
-                            "strategy description needs one or two lines"
-                        );
+                        (1..=2)
+                            .contains(&caption.description.len())
+                            .require("strategy description needs one or two lines")?;
                         Ok(caption)
                     });
                 group.push(diagnostics.attempt("Strategy option", caption)?);
@@ -148,9 +146,8 @@ impl Document {
         let keyboard = serde_json::from_value::<String>(self.keyboard.clone())
             .map_err(Into::into)
             .and_then(|text| {
-                requirements!("strategy keyboard needs nine rows of ten character cells" =>
-                    text.chars().count() == 90, !text.chars().any(char::is_control)
-                );
+                (text.chars().count() == 90 && !text.chars().any(char::is_control))
+                    .require("strategy keyboard needs nine rows of ten character cells")?;
                 Ok(text)
             });
         let names = self.presets.iter().map(|p| p.name.clone()).collect();

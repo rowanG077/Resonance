@@ -4,11 +4,7 @@
 use super::AntiAliasing;
 use crate::renderer::fullscreen::{self, attachment, layout};
 use bevy::{
-    asset::{RenderAssetUsages, embedded_asset, load_embedded_asset},
-    core_pipeline::{
-        FullscreenShader,
-        blit::{BlitPipeline, BlitPipelineKey},
-    },
+    asset::{RenderAssetUsages, embedded_asset},
     image::{ImageLoaderSettings, ToExtents},
     prelude::*,
     render::{
@@ -51,10 +47,8 @@ impl Smaa {
     }
 }
 pub(super) fn install(app: &mut App) {
-    embedded_asset!(app, "smaa.wesl");
     embedded_asset!(app, "SMAAAreaLUT.ktx2");
     embedded_asset!(app, "SMAASearchLUT.ktx2");
-    embedded_asset!(app, "spatial_io.wesl");
     let server = app.world().resource::<AssetServer>();
     let load_lut = |name: &str| {
         server
@@ -101,7 +95,6 @@ struct Pipelines {
 struct SpatialPipelines {
     split: Pipeline,
     calibrate: Pipeline,
-    copy: Pipeline,
 }
 impl Pipelines {
     fn ready(self, cache: &PipelineCache) -> bool {
@@ -111,14 +104,11 @@ impl Pipelines {
             && self.neighborhood.into_iter().all(ready)
             && self
                 .spatial
-                .is_none_or(|p| [p.split, p.calibrate, p.copy].into_iter().all(ready))
+                .is_none_or(|p| [p.split, p.calibrate].into_iter().all(ready))
     }
 }
 #[derive(Resource)]
 struct State {
-    shader: Handle<Shader>,
-    io: Handle<Shader>,
-    fullscreen: FullscreenShader,
     common: [BindGroupLayoutDescriptor; 2],
     edge: BindGroupLayoutDescriptor,
     weight: BindGroupLayoutDescriptor,
@@ -127,19 +117,11 @@ struct State {
     sampler: Sampler,
     pipelines: HashMap<(TextureFormat, AntiAliasing), Pipelines>,
 }
-fn initialize(
-    mut commands: Commands,
-    server: Res<AssetServer>,
-    device: Res<RenderDevice>,
-    fullscreen: Res<FullscreenShader>,
-) {
+fn initialize(mut commands: Commands, device: Res<RenderDevice>) {
     let image = || texture_2d(TextureSampleType::Float { filterable: true });
     let samples = || texture_2d_multisampled(TextureSampleType::Float { filterable: false });
     let linear = || sampler(SamplerBindingType::Filtering);
     commands.insert_resource(State {
-        shader: load_embedded_asset!(server.as_ref(), "smaa.wesl"),
-        io: load_embedded_asset!(server.as_ref(), "spatial_io.wesl"),
-        fullscreen: fullscreen.clone(),
         common: [false, true].map(|s2x| {
             let mut entries = vec![
                 image().build(0, ShaderStages::FRAGMENT),
@@ -193,8 +175,7 @@ fn queue_pipelines(
     cache: &PipelineCache,
     format: TextureFormat,
     mode: Smaa,
-    blit: &BlitPipeline,
-    specialized: &mut SpecializedRenderPipelines<BlitPipeline>,
+    shaders: &crate::FrameShaders,
 ) -> Pipelines {
     let queue = |def: &'static str,
                  vertex: &'static str,
@@ -216,13 +197,13 @@ fn queue_pipelines(
                 layout.clone(),
             ],
             vertex: VertexState {
-                shader: state.shader.clone(),
+                shader: shaders.smaa.clone(),
                 shader_defs: defs.clone(),
                 entry_point: Some(vertex.into()),
                 ..default()
             },
             fragment: Some(FragmentState {
-                shader: state.shader.clone(),
+                shader: shaders.smaa.clone(),
                 shader_defs: defs,
                 entry_point: Some(fragment.into()),
                 targets: vec![Some(target)],
@@ -282,7 +263,7 @@ fn queue_pipelines(
         }));
         let target = Some(ColorTargetState::from(format));
         let fragment = |entry: &'static str| FragmentState {
-            shader: state.io.clone(),
+            shader: shaders.spatial_io.clone(),
             entry_point: Some(entry.into()),
             ..default()
         };
@@ -290,7 +271,7 @@ fn queue_pipelines(
             split: cache.queue_render_pipeline(RenderPipelineDescriptor {
                 label: Some("S2x separate spatial samples".into()),
                 layout: vec![state.split.clone()],
-                vertex: state.fullscreen.to_vertex_state(),
+                vertex: shaders.fullscreen_vertex(),
                 fragment: Some(FragmentState {
                     shader_defs: vec!["SPLIT_SAMPLES".into()],
                     targets: vec![target.clone(), target.clone()],
@@ -301,7 +282,7 @@ fn queue_pipelines(
             calibrate: cache.queue_render_pipeline(RenderPipelineDescriptor {
                 label: Some("S2x sample position calibration".into()),
                 vertex: VertexState {
-                    shader: state.io.clone(),
+                    shader: shaders.spatial_io.clone(),
                     entry_point: Some("calibration_vertex".into()),
                     ..default()
                 },
@@ -315,16 +296,6 @@ fn queue_pipelines(
                 },
                 ..default()
             }),
-            copy: specialized.specialize(
-                cache,
-                blit,
-                BlitPipelineKey {
-                    target_format: format,
-                    blend_state: None,
-                    samples: 2,
-                    source_space: None,
-                },
-            ),
         });
     }
     pipelines
@@ -335,8 +306,7 @@ fn queue_pipelines(
 pub(crate) struct NativeContext<'w> {
     state: Option<ResMut<'w, State>>,
     luts: Option<Res<'w, Luts>>,
-    blit: Option<Res<'w, BlitPipeline>>,
-    specialized: Option<ResMut<'w, SpecializedRenderPipelines<BlitPipeline>>>,
+    shaders: Res<'w, crate::FrameShaders>,
 }
 
 struct Gpu<'a> {
@@ -666,8 +636,7 @@ impl Native {
         let NativeContext {
             state: Some(state),
             luts: Some(luts),
-            blit: Some(blit),
-            specialized: Some(specialized),
+            shaders,
         } = context
         else {
             return None;
@@ -676,7 +645,7 @@ impl Native {
         let pipelines = match state.pipelines.get(&(format, mode.0)) {
             Some(pipelines) => *pipelines,
             None => {
-                let pipelines = queue_pipelines(state, gpu.cache, format, mode, blit, specialized);
+                let pipelines = queue_pipelines(state, gpu.cache, format, mode, shaders);
                 state.pipelines.insert((format, mode.0), pipelines);
                 pipelines
             }
@@ -773,7 +742,7 @@ impl Native {
     }
     /// S2x, after the scene part drew into [`Self::s2x_target`]: measure the
     /// sample order once, separate both samples and reconstruct each into
-    /// `destination`, the second blended at half, as `render_s2x` does.
+    /// `destination`, the second blended at half.
     pub(crate) fn s2x_reconstruct(
         &mut self,
         cache: &PipelineCache,

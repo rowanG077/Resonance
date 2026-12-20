@@ -1,9 +1,8 @@
 //! Opaque fades must cover every sample of the aligned overlay viewport.
 use super::*;
 use crate::anti_aliasing::{AntiAliasingPlugin, AntiAliasingSettings, SceneMsaa};
-use crate::native::MeshMaterial2d;
-use crate::test_support::TestApp;
 use crate::test_support::gpu;
+use crate::test_support::prelude::*;
 
 #[test]
 #[ignore = "requires a GPU; checks full-screen fade coverage with the production camera alignment"]
@@ -16,10 +15,9 @@ fn full_screen_fades_cover_aligned_viewport_with_msaa() -> Result<()> {
     app.update();
     let modes = gpu::msaa_modes(&app)?;
     let [white, _] = Resident::default().images(&mut app.edit_resource::<Assets<Image>>());
-    let material = app.add_asset(Surface::plain(white));
+    let material = Surface::plain(white);
     let world = resonance_events::GameWorld::default();
-    let geometry = batch(&world, default(), None).geometry([1; 2]);
-    app.spawn_node((geometry.clone(), MeshMaterial2d(material)));
+    let canvas = DrawList::new(&mut app.world_mut().commands(), default());
     let camera = app.spawn_node((
         Camera2d,
         SceneMsaa,
@@ -33,7 +31,9 @@ fn full_screen_fades_cover_aligned_viewport_with_msaa() -> Result<()> {
             &target,
             UVec2::new(width, resolution.scene_height()),
         );
-        geometry.replace(batch(&world, resolution, None).vertices([1; 2]));
+        canvas.paint(&mut app.world_mut().commands(), |draw| {
+            draw(0., &material, &batch(&world, resolution, None))
+        });
         app.world_mut()
             .entity_mut(camera)
             .insert(resolution.ui_projection());
@@ -42,10 +42,9 @@ fn full_screen_fades_cover_aligned_viewport_with_msaa() -> Result<()> {
             gpu::advance(&mut app, 20, 0)?;
             let image = gpu::capture(&mut app, &target)?;
             for (x, y, pixel) in image.enumerate_pixels() {
-                anyhow::ensure!(
-                    pixel.0 == [0, 0, 0, 255],
-                    "{mode:?}, {resolution:?}: opaque fade leaked at {x},{y}: {pixel:?}"
-                );
+                (pixel.0 == [0, 0, 0, 255]).require_with(|| {
+                    format!("{mode:?}, {resolution:?}: opaque fade leaked at {x},{y}: {pixel:?}")
+                })?;
             }
             println!("{mode:?}, {resolution:?}: opaque fade covers the viewport");
         }

@@ -1,7 +1,6 @@
 //! A skit owns its portraits and media clock while the field is suspended.
-use anyhow::{Context, Result};
+use crate::prelude::*;
 use resonance_content::skit::{PortraitRecipe, PortraitTile, SkitCatalog, document::portraits};
-use std::collections::BTreeMap;
 
 #[derive(Default, Clone)]
 pub struct Scene {
@@ -189,10 +188,10 @@ impl Portrait {
     }
 
     pub fn play_track(&mut self, asset: &portraits::Document, name: &str) -> Result<()> {
-        anyhow::ensure!(
-            asset.tracks.contains_key(name),
-            "portrait track {name} is absent"
-        );
+        asset
+            .tracks
+            .contains_key(name)
+            .require_with(|| format!("portrait track {name} is absent"))?;
         self.track = Some((name.into(), 0, 0));
         Ok(())
     }

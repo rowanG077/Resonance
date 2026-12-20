@@ -5,13 +5,13 @@ use resonance_content::strategy::{Document, Lane};
 #[ignore = "requires current strategy library; metadata-only mod"]
 fn named_mods_change_eligibility_lanes_defaults_and_keep_saved_preset_edits() -> Result<()> {
     let root = common::asset_root();
-    let files = gameplay(&Library::open(&root, &[])?, true)?;
-    let session = SessionData::load(&files)?;
+    let library = Library::open(&root, &[])?;
+    let session = common::rules(&library)?;
     let menu = session.rules.as_ref();
     let mut party = Party::new(&session, Default::default())?;
     party.preset_mut(&menu.strategy, 0).name = Some("Custom".into());
     let saved = serde_json::to_vec(&party)?;
-    let mut doc = files
+    let mut doc = library
         .document::<Document>(resonance_content::strategy::PATH)?
         .clone();
     doc.groups[0][1].text["name"] = "Nearby enemy".into();
@@ -25,11 +25,7 @@ fn named_mods_change_eligibility_lanes_defaults_and_keep_saved_preset_edits() ->
         resonance_content::items::Characters::Named(vec![colette.clone(), raine.clone()]);
     let output = common::temporary_mod()?;
     common::write_mod(output.path(), resonance_content::strategy::PATH, &doc)?;
-    let modified = gameplay(
-        &Library::open_paths(&root, &[output.path().to_owned()])?,
-        true,
-    )?;
-    let modified = SessionData::load(&modified)?;
+    let modified = common::rules(&Library::open_paths(&root, &[output.path().to_owned()])?)?;
     let modded = &modified.rules;
     let presets = modded.strategy_presets()?;
     let eligible = resonance_content::items::Characters::Named(vec![colette, raine.clone()]);

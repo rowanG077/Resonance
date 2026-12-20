@@ -44,15 +44,15 @@ readers! {
     {
         fn menu(&self) -> Reply<&Menu> => Ok(self.menu), self.canvas.scene().menu().script();
         fn party(&self) -> Reply<&resonance_events::party::Party> => match self.service {
-            Some(ServiceView::Shop(_, p) | ServiceView::Crafting(_, p)) => Ok(p),
+            Some(vendor) if vendor.activity.casino().is_none() => Ok(vendor.party),
             _ => self.live_party(),
         }, self.canvas.scene().party().script();
         fn data(&self) -> Reply<&MenuData> => {
             self.party()?;
             self.text_data()
         }, self.canvas.scene().data().script();
-        fn service_view(&self) -> Reply<ServiceView<'_>> => self.service_view(),
-            self.canvas.scene().service().ok_or_else(|| "no active field service".into());
+        fn vendor(&self) -> Reply<Vendor<'_>> => self.vendor(),
+            self.canvas.scene().vendor().ok_or_else(|| "no active field service".into());
         fn roster(&self, service:Service) -> Reply<Roster<'_>> => {
             self.check_roster(service)?;
             Ok(self.menu.roster_for(self.combat))
@@ -62,7 +62,7 @@ readers! {
         fn art(&self) -> Option<&resonance_content::menu::MenuArt> =>
             self.library()?.document("ui/menu.jsonc").ok(), self.canvas.art();
         fn projection(&self) -> Projection<'_> =>
-            self.service.and_then(ServiceView::vendor_equipment)
+            self.service.and_then(Vendor::vendor_equipment)
                 .or_else(|| self.menu.equipment_roster(self.combat).ok())
                 .map(Roster::stats).unwrap_or_default(),
             self.canvas.scene().equipment(false).map(Roster::stats).unwrap_or_default();
@@ -94,7 +94,7 @@ readers! {
         }, Ok((self.canvas.scene().roster(Some(Service::Tech)).script()?, &mut self.cache.tech));
         fn equipment(&mut self, require_access: bool)
             -> Reply<(Roster<'_>, &mut equip::Cache)> => {
-            if let Some(page) = self.service.and_then(ServiceView::vendor_equipment) {
+            if let Some(page) = self.service.and_then(Vendor::vendor_equipment) {
                 return Ok((page, &mut self.cache.equipment));
             }
             if require_access {
@@ -139,15 +139,13 @@ readers! {
     }
 }
 
-impl<'a> ServiceView<'a> {
+impl<'a> Vendor<'a> {
     /// Vendors borrow the field party without an equipment draft or a menu cursor.
     pub fn vendor_equipment(self) -> Option<Roster<'a>> {
-        let (party, resources, unlocked) = match self {
-            ServiceView::Shop(s, p) => (p, &s.resources, s.scaling_unlocked),
-            ServiceView::Crafting(c, p) => (p, &c.resources, c.scaling_unlocked),
-            ServiceView::Casino(_) => return None,
-        };
-        Some(Roster::formation(party, &resources.session, unlocked))
+        let a = self.activity;
+        a.casino()
+            .is_none()
+            .then(|| Roster::formation(self.party, &a.resources.session, a.scaling_unlocked))
     }
 }
 
@@ -183,7 +181,7 @@ impl Host<'_> {
     fn read_resources(&self) -> Reply<&Resources> {
         self.menu
             .resources
-            .as_deref()
+            .as_ref()
             .ok_or_else(|| "missing menu data".into())
     }
 }

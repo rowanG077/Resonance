@@ -36,7 +36,7 @@ impl CommandSet {
         while let Some((at, opcode)) = input.header()? {
             let at = match self {
                 Opener => {
-                    ensure!(at >= 0, "invalid Unison command time");
+                    (at >= 0).require("invalid Unison command time")?;
                     at as u16
                 }
                 Normal => u16::try_from(at).context("unsupported normal command loop")?,
@@ -80,9 +80,9 @@ impl CommandSet {
                 (Normal | Martial(_) | Participant, 28) => {
                     let [cue, mode] = input.pair()?;
                     if matches!(self, Normal) {
-                        ensure!(mode == 1, "unsupported normal sound mode");
+                        (mode == 1).require("unsupported normal sound mode")?;
                     } else {
-                        ensure!(mode == 0, "unsupported action sound mode");
+                        (mode == 0).require("unsupported action sound mode")?;
                     }
                     Event::sound(audio_effects::id(cue)?)
                 }
@@ -102,10 +102,7 @@ impl CommandSet {
                 }
                 (Martial(Some(TechniqueId::Mirage)), 40) => Command(Op::Turn(input.speed()?)),
                 (Martial(_), 42) => {
-                    ensure!(
-                        matches!(input.half()?, 2 | 3),
-                        "invalid voice-choice priority"
-                    );
+                    matches!(input.half()?, 2 | 3).require("invalid voice-choice priority")?;
                     let choice = resonance_content::battle_voice::Choice {
                         first_chance: input.half()?.try_into()?,
                         sounds: [sound(input.word()?)?, sound(input.word()?)?],
@@ -135,14 +132,9 @@ fn shared_commands_preserve_order_and_participant_restrictions() -> Result<()> {
     };
     // The sound is overdue and command cue zero selects the first SYS recording.
     for set in [Martial(None), Participant] {
-        let events = decode(set, &[6, 0, 15, 2, 28, 0, 0, u16::MAX])?;
-        assert_eq!(
-            events,
-            [
-                (6, Event::Command(Op::forward(1.5))),
-                (6, Event::sound(512))
-            ]
-        );
+        observe!(decode(set, &[6, 0, 15, 2, 28, 0, 0, u16::MAX])? => [
+            (6, Event::Command(Op::forward(1.5))), (6, Event::sound(512)),
+        ]);
     }
     // Normal weapon visibility and priority-three voices only apply to martial tracks here.
     for words in [&[0, 7, 0, u16::MAX][..], &[0, 27, 3, 0, 0, 0, u16::MAX]] {

@@ -1,7 +1,7 @@
 use super::{Observation, Witness};
-use anyhow::{Context as ContextExt, Result, ensure};
+use anyhow::{Context as ContextExt, Result};
 use resonance_battle::{ActorId, Battle, BattleFrame, Pose, WeaponPlayback};
-use resonance_content::requirements;
+use resonance_content::Required;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -42,23 +42,18 @@ pub(super) fn admit(setup: &Value, core: &Battle) -> Result<Vec<Binding>> {
                 .filter(|binding| binding.actor == actor)
                 .witness("secondary rig has no unique independent ready registration")?;
             for layer in layers {
-                ensure!(
-                    matches!(layer.playback, WeaponPlayback::Body {offset, ..} if offset == binding.motion_offset),
-                    "secondary motion mapping differs from its ready registration"
-                );
-                ensure!(
-                    layer
-                        .skeleton
-                        .bones
-                        .iter()
-                        .map(|bone| &bone.name)
-                        .eq(binding.bones.iter()),
-                    "secondary rig differs from its ready registration"
-                );
+                matches!(layer.playback, WeaponPlayback::Body {offset, ..} if offset == binding.motion_offset).require("secondary motion mapping differs from its ready registration")?;
+                layer
+                    .skeleton
+                    .bones
+                    .iter()
+                    .map(|bone| &bone.name)
+                    .eq(binding.bones.iter())
+                    .require("secondary rig differs from its ready registration")?;
             }
         }
     }
-    requirements!("secondary ready registration has no prepared rig" => count == bindings.len());
+    (count == bindings.len()).require("secondary ready registration has no prepared rig")?;
     Ok(bindings)
 }
 
@@ -89,13 +84,15 @@ pub(super) fn observe(bindings: &[Binding], frame: &BattleFrame) -> Result<Vec<V
         let first = layers
             .next()
             .context("secondary rig disappeared from the frame")?;
-        requirements! {
-            "unknown secondary controller" => first.clip.is_some(), first.frame.is_finite();
-            "secondary render layers disagree about their controller" =>
-                layers.all(|layer| layer.clip == first.clip
+        (first.clip.is_some() && first.frame.is_finite())
+            .require("unknown secondary controller")?;
+        layers
+            .all(|layer| {
+                layer.clip == first.clip
                     && layer.frame == first.frame
-                    && layer.visible == first.visible);
-        }
+                    && layer.visible == first.visible
+            })
+            .require("secondary render layers disagree about their controller")?;
         result.push(json!({"actor":binding.actor,"clip":first.clip,"frame":first.frame,"visible":first.visible}));
     }
     Ok(result)

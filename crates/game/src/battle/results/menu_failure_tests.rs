@@ -5,7 +5,8 @@ use resonance_events::input::Button;
 
 fn select_tech(from: &str, to: &str) -> Result<Scenario> {
     let mut f = fixture_with_effect(Effect::Scan, u8::MAX, |_, _| Ok(()))?;
-    f.candidate
+    f.lifecycle
+        .live_mut()
         .set_menu_scripts(Arc::new(test_controller("tech", from, to)?));
     f.open_command(Command::Tech)?;
     Ok(f)
@@ -25,15 +26,15 @@ fn assert_resumed(mut f: Scenario, failed: bool) -> Result<()> {
     observe!("return to strip";
         f.view() => View::Strip;
         f.battle.phase() => BattlePhase::Combat;
-        f.candidate.editor_frame().is_none();
-        f.candidate.menu_party.is_none();
+        f.live().editor_frame().is_none();
+        f.live().menu_party.is_none();
         f.party().settings.battle_controls => f.field.settings.battle_controls;
         f.battle.actors()[0].control => Control::Manual;
     );
 
     // Continue through the script, close the strip and resume live combat.
     f.command(Input::step(1))?;
-    let strip = f.candidate.command_script().context("missing strip")?;
+    let strip = f.live().command_script().context("missing strip")?;
     assert_eq!(
         strip.value("menu::battle_state::selected"),
         Some(i32::from(Command::Unison.index()))

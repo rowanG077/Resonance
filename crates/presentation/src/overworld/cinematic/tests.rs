@@ -33,10 +33,7 @@ fn prepared_actor_tracks_control_layers_materials_opacity_and_uv_clocks() -> Res
         autoplay: false,
         reset_pose: false,
         texture_animations: vec![],
-        prepared_motions: None,
-        prepared_geometry: None,
-        bone_names: vec![],
-        material_nodes: vec![],
+        geometry: Default::default(),
         outline_color: None,
         secondary_motion: Default::default(),
     };

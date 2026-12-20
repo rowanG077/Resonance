@@ -39,10 +39,7 @@ pub(super) fn capture_app(
             .disable::<bevy::gilrs::GilrsPlugin>(),
     )
     .add_plugins(bevy::app::ScheduleRunnerPlugin::run_loop(step))
-    .add_plugins((
-        crate::materials::install_surface_material,
-        crate::materials::install_output_materials,
-    ))
+    .add_plugins(crate::materials::install_surface_material)
     .init_resource::<SampledImages>()
     .insert_resource(crate::display::Display(resolution));
 }
@@ -57,8 +54,7 @@ pub(super) struct AnimatedPart {
 #[derive(Component)]
 pub(super) struct PartRoot;
 
-/// Keep the title scene for a return to the menu, but take its meshes and
-/// skins out of per-frame rendering and bounds queries during gameplay.
+/// Retain the title scene outside the renderer until the next return to the menu.
 #[derive(Resource)]
 struct SuspendedTitle(residency::Dormant<TitleSurface>);
 
@@ -87,7 +83,6 @@ struct TitlePart {
     resource: u32,
     texture_actor: i32,
     order: u32,
-    materials: Vec<Handle<TitleSurface>>,
     bound: bool,
 }
 
@@ -145,7 +140,7 @@ impl FieldAssets {
                     .filter(|part| part.resource == 2)
                     .map(scenery),
             );
-        let loads = super::loading::LoadTasks::default();
+        let loader = crate::model_asset::Loader::new(server, default());
         for (order, (resource, texture_actor, part)) in parts.enumerate() {
             let root = commands
                 .spawn((
@@ -154,12 +149,11 @@ impl FieldAssets {
                 ))
                 .id();
             self.parts.push(TitlePart {
-                art: Part::load(part.clone(), server, &loads),
+                art: loader.part(part.clone()),
                 root,
                 resource,
                 texture_actor,
                 order: order as u32 * MODEL_DRAW_SPAN,
-                materials: Vec::new(),
                 bound: false,
             });
         }
@@ -170,13 +164,16 @@ pub(super) fn animate_field(
     events: Option<Res<Events>>,
     field: Res<FieldAssets>,
     prediction: Option<Res<crate::field_view::Prediction>>,
-    mut roots: Query<(Entity, &mut AnimatedPart)>,
+    mut roots: Query<(
+        Entity,
+        &mut AnimatedPart,
+        &mut super::sparse_animation::affine::Locals,
+    )>,
     mut transforms: Query<&mut Transform>,
-    mut affine: ResMut<super::sparse_animation::affine::Locals>,
     mut visibility: Query<&mut Visibility>,
 ) {
     let Some(events) = events else { return };
-    for (root, mut animation) in &mut roots {
+    for (root, mut animation, mut rig) in &mut roots {
         let part = &field.parts[animation.index];
         let spec = &part.art.spec;
         let mut visibility = visibility.get_mut(root).unwrap();
@@ -248,13 +245,13 @@ pub(super) fn animate_field(
             events.last_changed(),
             future.map(|_| prediction.as_ref().unwrap().counts()[0]),
         );
-        let motion = part.art.motions[clip].as_ref();
+        let motion = part.art.motion(clip);
         let (target, alpha) = future.unwrap_or((time, 0.));
         animation
             .clip
             .sample(key, || [(motion, time), (motion, target)])
             .expect("validated title animation must evaluate");
-        animation.clip.apply(alpha, &mut transforms, &mut affine);
+        animation.clip.apply(alpha, &mut rig);
     }
 }
 
@@ -287,7 +284,7 @@ pub(super) fn prepare_field(
                 continue;
             }
             // The title retains its own lighting, tint and culling defaults.
-            part.materials = part.art.materials(|_, _, surface| {
+            let slots = part.art.materials(|_, _, surface| {
                 surfaces.add(TitleSurface {
                     color: surface.color,
                     sampling: surface.sampling,
@@ -299,17 +296,19 @@ pub(super) fn prepare_field(
                     ..default()
                 })
             });
-            let instance = part.art.instantiate(&mut commands, part.root);
+            let instance = part.art.instantiate(&mut commands, part.root, true);
             if !part.art.spec.clips.is_empty() {
                 commands.entity(part.root).insert(AnimatedPart {
                     index,
-                    clip: instance.binding(part.art.spec.bone_names.len())?.clip(),
+                    clip: instance.clip(),
                 });
             }
-            instance.bind_materials(&mut commands, &part.materials, |mut draw, _, slot| {
-                let order = part.order + part.art.spec.materials[slot].draw_order % MODEL_DRAW_SPAN;
-                draw.insert(DrawOrder(crate::draw_order::Layer::Scene(order), 0, 0));
-            });
+            let mut batch = instance.batch(slots);
+            for (slot, material) in batch.slots.iter_mut().zip(&part.art.spec.materials) {
+                let order = part.order + material.draw_order % MODEL_DRAW_SPAN;
+                slot.order = DrawOrder(crate::draw_order::Layer::Scene(order), 0, 0);
+            }
+            commands.entity(part.root).insert(batch);
             part.bound = true;
         }
         Ok(ready)
@@ -367,6 +366,7 @@ pub(super) fn update_materials(
     field: Res<FieldAssets>,
     mut surfaces: ResMut<Assets<TitleSurface>>,
     mut tracks: Local<TextureTracks>,
+    batches: Query<&crate::model_asset::Batch>,
 ) {
     let Some(events) = events else { return };
     let world = &events.0.world;
@@ -378,8 +378,11 @@ pub(super) fn update_materials(
         let depth_write = world
             .actor_for_resource(part.resource)
             .is_none_or(|actor| actor.depth_write);
-        for (handle, spec) in part.materials.iter().zip(&part.art.spec.materials) {
-            let Some(mut surface) = surfaces.get_mut(handle) else {
+        let Ok(batch) = batches.get(part.root) else {
+            continue;
+        };
+        for (slot, spec) in batch.slots.iter().zip(&part.art.spec.materials) {
+            let Some(mut surface) = surfaces.get_mut(&slot.material) else {
                 continue;
             };
             let [a, b] = [&spec.color, &spec.multiply].map(|binding| {

@@ -10,7 +10,7 @@ pub struct SavedStrategyPreset {
     pub members: BTreeMap<CharacterKey, [u8; 3]>,
 }
 
-impl Party {
+impl PartyData {
     /// Only player names need the font's fallback for unavailable glyphs.
     pub fn preset_name<'a>(
         &'a self,

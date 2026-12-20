@@ -66,11 +66,12 @@ impl Studio {
                 voice.set_shared_controls([self.control; crate::CONTROLS_PER_BLOCK])?;
             }
         }
-        let error = self.synthesizer.advance().err();
-        let mut buses = [[0i32; 2]; 3];
+        let (mut buses, error) = match self.synthesizer.advance() {
+            Ok(buses) => (buses, None),
+            Err(error) => (self.synthesizer.mixed_frame(), Some(error)),
+        };
 
         self.voices.retain_mut(|voice| voice.mix(&mut buses));
-        crate::sequence::add_frame(&mut buses, self.synthesizer.unread_frame());
         if let Some(error) = error {
             on_error(error.context("cue program rendering failed"))?;
         }
@@ -204,16 +205,15 @@ mod tests {
 
     #[test]
     fn cue_volume_fades_resume_after_intervening_level_changes() {
-        let restore = level(127);
         let commands = vec![
             wait_ms(50),
-            Step::FadeVolume(0, 0, None, 100, false).build(),
+            Step::FadeVolume(0, 0, None, 100, false),
             wait_ms(52),
-            restore,
+            level(127),
             wait_ms(48),
-            restore,
+            level(127),
             wait_ms(3),
-            restore,
+            level(127),
         ];
         let output = render_signal([direct(vec![8192; 160 * CONTROL_FRAMES], commands)]);
         let full = output[49 * CONTROL_FRAMES];
@@ -273,7 +273,7 @@ mod tests {
         use crate::data::{ControlTarget, Operand, Variable};
         let writer = direct(vec![0; 16], [set(Variable::Global(0), -8192)]);
         let source = Operand::Variable(Variable::Global(0));
-        let volume = Step::SelectControl(ControlTarget::Volume, source, 65536).build();
+        let volume = Step::SelectControl(ControlTarget::Volume, source, 65536);
         let reader = direct(vec![8192; 64], [volume]);
         let isolated = render_signal([reader.clone()]);
         assert!(audible(&isolated));

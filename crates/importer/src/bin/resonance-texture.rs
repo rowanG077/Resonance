@@ -1,6 +1,7 @@
 //! Optional texture conversion and document inspection.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use resonance_content::Required;
 use resonance_formats::{
     gpu, ktx2,
     texture::{self, Pixels},
@@ -62,28 +63,11 @@ enum Transfer {
     Srgb,
 }
 
-fn regular(path: &Path) -> Result<()> {
-    for ancestor in std::path::absolute(path)?.ancestors() {
-        match fs::symlink_metadata(ancestor) {
-            Ok(metadata) => ensure!(
-                !metadata.file_type().is_symlink(),
-                "symbolic links are unsupported: {}",
-                ancestor.display()
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
 fn read(path: &Path) -> Result<Vec<u8>> {
-    regular(path)?;
+    resonance_content::library::reject_links(path)?;
     let metadata = fs::metadata(path)?;
-    ensure!(
-        metadata.is_file() && metadata.len() <= texture::MAX_BYTES as u64,
-        "expected bounded image: {}",
-        path.display()
-    );
+    (metadata.is_file() && metadata.len() <= texture::MAX_BYTES as u64)
+        .require_with(|| format!("expected bounded image: {}", path.display()))?;
     fs::read(path).with_context(|| format!("read {}", path.display()))
 }
 fn load(path: &Path) -> Result<Vec<Pixels>> {
@@ -102,53 +86,37 @@ fn load(path: &Path) -> Result<Vec<Pixels>> {
     .with_context(|| format!("decode {}", path.display()))
 }
 fn encode(levels: &[Pixels], format: Format, transfer: Transfer) -> Result<Vec<u8>> {
-    texture::validate_levels(levels)?;
     let bytes = match format {
-        Format::Rgba8 => ktx2::encode_levels(
-            levels[0].width,
-            levels[0].height,
-            &levels.iter().map(|p| p.rgba.as_slice()).collect::<Vec<_>>(),
-        )?,
+        Format::Rgba8 => texture::lossless(levels)?,
         Format::Bc7 => gpu::encode(levels)?,
     };
     let bytes = ktx2::with_transfer(bytes, matches!(transfer, Transfer::Srgb))?;
     let decoded = texture::ktx2(&bytes)?;
     if matches!(format, Format::Rgba8) {
-        ensure!(
-            decoded == levels,
-            "lossless encoding changed pixels or mips"
-        );
+        (decoded == levels).require("lossless encoding changed pixels or mips")?;
     }
-    ensure!(
-        levels.iter().zip(&decoded).all(|(a, b)| a
-            .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(b.rgba.as_chunks::<4>().0)
-            .all(|(a, b)| a[3] != 0 || b[3] == 0)),
-        "encoding changed zero alpha"
-    );
+    levels
+        .iter()
+        .zip(&decoded)
+        .all(|(a, b)| {
+            a.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b.rgba.as_chunks::<4>().0)
+                .all(|(a, b)| a[3] != 0 || b[3] == 0)
+        })
+        .require("encoding changed zero alpha")?;
     Ok(bytes)
 }
-fn write(path: &Path, bytes: &[u8]) -> Result<()> {
-    regular(path)?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
-}
 fn output(input: &Path, path: &Path, extension: &str, bytes: &[u8]) -> Result<()> {
-    regular(path)?;
-    ensure!(
-        path.extension().is_some_and(|x| x == extension),
-        "output must end in .{extension}"
-    );
-    ensure!(
-        !path.try_exists()? || !same_file::is_same_file(input, path)?,
-        "output cannot overwrite input"
-    );
-    write(path, bytes)
+    resonance_content::library::reject_links(path)?;
+    path.extension()
+        .is_some_and(|x| x == extension)
+        .require_with(|| format!("output must end in .{extension}"))?;
+    (!path.try_exists()? || !same_file::is_same_file(input, path)?)
+        .require("output cannot overwrite input")?;
+    resonance_importer::output::write(path, bytes)
 }
 fn main() -> Result<()> {
     match Args::parse().command {
@@ -156,10 +124,8 @@ fn main() -> Result<()> {
             let mut snapshot = resonance_content::library::Library::open(&library, &[])?.snapshot();
             let mut documents = Vec::new();
             for path in paths {
-                ensure!(
-                    path.ends_with(".jsonc"),
-                    "expected a JSONC document: {path}"
-                );
+                path.ends_with(".jsonc")
+                    .require_with(|| format!("expected a JSONC document: {path}"))?;
                 documents.push(snapshot.json::<serde_json::Value>(
                     &path,
                     resonance_content::preparation::JSON_LIMIT,

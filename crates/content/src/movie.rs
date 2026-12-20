@@ -1,10 +1,5 @@
-use crate::{
-    font::SubtitleCue,
-    library::{Library, Snapshot, StreamReader},
-    resources::{Key as ResourceKey, Resource},
-    startup,
-};
-use anyhow::{Context, Result};
+use crate::prelude::*;
+use crate::{font::SubtitleCue, library::StreamReader, resources::Key as ResourceKey, startup};
 
 pub const BINDINGS: &str = "bindings/movies.jsonc";
 
@@ -53,7 +48,6 @@ pub struct Captured {
 /// Pin the recording and both language selections to the same snapshot.
 pub fn capture(snapshot: &mut Snapshot, key: &Key) -> Result<Captured> {
     let definition: Definition = snapshot.capture_resource(key)?;
-    definition.validate()?;
     let stream = snapshot
         .open_stream(&definition.file)
         .with_context(|| format!("movie {key}: {}", definition.file))?;

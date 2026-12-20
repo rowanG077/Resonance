@@ -12,7 +12,7 @@ pub(super) fn actors(
     for field in fields {
         let root = &field.key;
         for (resource, filename) in field.retained.drain(..) {
-            let bytes = models.source.require(&filename)?;
+            let bytes = models.job.source.require(&filename)?;
             if !bytes.starts_with(&31u32.to_be_bytes()) {
                 continue;
             }
@@ -24,7 +24,7 @@ pub(super) fn actors(
             } else {
                 ModelKey::new(format!("models/field/{root}/model-{resource}"))?
             };
-            crate::field_npc_models::convert(models.library, resource, &model, &bytes)?;
+            crate::field_npc_models::convert(models.job.output, resource, &model, &bytes)?;
             pending.remove(&filename);
             field.actors.bind_model(resource, model)?;
             added += 1;
@@ -81,7 +81,7 @@ pub(crate) fn motions(
             clips.push((*resource, path, chains));
         }
         if !clips.is_empty() {
-            bank.write(models.library)?;
+            bank.write(models.job.output)?;
         }
         Ok(clips)
     };
@@ -100,10 +100,8 @@ pub(crate) fn motions(
         }
     }
     for part in &mut scenery.scene.parts {
-        let (_, _, skeleton) = scenery
-            .rigs
-            .get(&part.resource)
-            .context("missing scenery rig")?;
+        let (_, _, skeleton) =
+            crate::prelude::lookup!(scenery.rigs[&part.resource] => "missing scenery rig")?;
         for (resource, path, _) in bind(part, skeleton, format!("scenery-{}", part.resource))? {
             part.clips
                 .retain(|clip| clip.animation_resource != Some(resource));

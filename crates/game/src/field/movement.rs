@@ -2,11 +2,9 @@ use super::{
     FieldInput, SLIDING_SURFACE,
     navigation::{PlayerFall, WalkMesh},
 };
+use crate::prelude::*;
 use resonance_content::field::CollisionQuery;
-use resonance_events::{
-    ACTOR_CONTACT_HEIGHT, Actor, ActorContact, ActorMotion, EventRuntime, GameWorld,
-};
-use std::collections::BTreeMap;
+use resonance_events::{ACTOR_CONTACT_HEIGHT, Actor, ActorContact, ActorMotion};
 
 type Point = [f32; 3];
 /// One input sample controls both motion and the attempted touch dispatched afterwards.

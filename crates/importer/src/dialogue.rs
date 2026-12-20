@@ -3,8 +3,8 @@ use crate::prelude::*;
 use crate::{menu_art, ui_images};
 use resonance_content::font::{BitmapFont, DialogueArt, MovieSubtitles, SubtitleCue, SubtitleLine};
 
-pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
-    let package = source.system()?;
+pub(crate) fn cook(job: Import<'_>) -> Result<()> {
+    let package = job.source.system()?;
     let names = [
         "ui/dialogue/symbols",
         "ui/dialogue/window-shading",
@@ -18,8 +18,7 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
     ];
     let textures = read_rows(names.iter().enumerate(), |(index, name)| {
         ui_images::cook(
-            source,
-            output,
+            job,
             package
                 .reference(index)?
                 .context("missing dialogue image")?,
@@ -35,19 +34,18 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
             head_clearance: 2.,
         },
         font: crate::dialogue_font::PATH.into(),
-        glyph_widths: crate::dialogue_font::glyph_widths(&source.executable)?,
+        glyph_widths: crate::dialogue_font::glyph_widths(job.source.image())?,
         textures,
         cursor: ui_images::cook(
-            source,
-            output,
+            job,
             "MENUSTYLE2TEX_PIC013.TOTEXB_D",
             "ui/cursors/gold-blade.ktx2",
             true,
         )?,
-        selection: menu_art::selection(&source.executable)?,
+        selection: menu_art::selection(job.source.image())?,
     };
     art.validate()?;
-    output.save(DialogueArt::PATH, &art)
+    job.output.save(DialogueArt::PATH, &art)
 }
 
 pub(crate) fn subtitles(source: &Source, font: &BitmapFont, id: u32) -> Result<MovieSubtitles> {
@@ -56,7 +54,7 @@ pub(crate) fn subtitles(source: &Source, font: &BitmapFont, id: u32) -> Result<M
     // separate frame table for each language and displays its
     // three lines at y = 603, 630 and 657 on the 720-line canvas.
     let table = menu.word(0x8b4f80 + 4 * id)?;
-    let widths = crate::dialogue_font::glyph_widths(&source.executable)?;
+    let widths = crate::dialogue_font::glyph_widths(source.image())?;
     let (text, timing, top, spacing, height) = match id {
         1 => (menu.directory(0x8b4800)?, None, 360., 29., 30),
         8 => (

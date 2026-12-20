@@ -1,5 +1,5 @@
 //! Sampling metadata shared by physical textures and prepared artwork.
-use anyhow::Result;
+use crate::prelude::*;
 
 #[symphonia_script::asset(sparse, Copy, Default, PartialEq)]
 pub struct TextureLod {
@@ -30,11 +30,10 @@ pub enum Filter {
 
 impl Sampler {
     pub fn validate(&self) -> Result<()> {
-        requirements!("invalid texture sampler" =>
-            matches!(self.mag_filter, Filter::Nearest | Filter::Linear),
-            self.lod.bias.is_finite(), self.lod.min <= self.lod.max
-        );
-        Ok(())
+        (matches!(self.mag_filter, Filter::Nearest | Filter::Linear)
+            && self.lod.bias.is_finite()
+            && self.lod.min <= self.lod.max)
+            .require("invalid texture sampler")
     }
 }
 

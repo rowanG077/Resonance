@@ -20,7 +20,11 @@ const WINGS: &[FieldModelId] = &[
     FieldModelId::RainbowSparkleWings,
 ];
 
-pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) -> Result<usize> {
+pub(super) fn install(
+    source: &mut super::Disc,
+    assets: output::Inputs<'_>,
+    output: &Path,
+) -> Result<usize> {
     let models: document::ModelMappings = assets.load(document::MODELS)?;
     let bank = source.read("npc_all.bin")?;
     for wing in WINGS {
@@ -87,7 +91,8 @@ pub(super) fn accessory(
     part: &mut ScenePart,
 ) -> Result<()> {
     let mut files = Vec::new();
-    let (mesh, mut native) = battle_effect_media::static_model(body, stem, &[], &mut files)?;
+    let (mesh, mut native) =
+        battle_effect_media::static_model(body, stem, &[], &mut files)?.finish()?;
     let steam = part.materials.first().context("missing wing material")?;
     for material in &mut native.materials {
         material.draw_order += steam.draw_order;
@@ -110,6 +115,6 @@ pub(super) fn accessory(
     part.mesh = native.mesh;
     part.textures = native.textures;
     part.materials = native.materials;
-    output::write_files(output, files)?;
+    output.write_files(files)?;
     output.save_bytes(&part.mesh, &mesh)
 }

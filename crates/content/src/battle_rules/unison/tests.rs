@@ -133,7 +133,7 @@ crate::scenarios! {
         let [first, second] = &reverse.execution.roles;
         crate::observe!("duet role assignments";
             matches!(first.source, RoleSource::Phases(_));
-            second.source.action() => Some(&action::Key::new("battle/artes/strike")?);
+            &second.source => &RoleSource::Action(action::Key::new("battle/artes/strike")?);
         );
 
         let first = &doc.members[&characters::Key::new("characters/first")?];

@@ -4,7 +4,7 @@ use crate::field::{
     PredictionBuffer,
     tests::{empty_program, press, timeline},
 };
-use crate::menu::script::{Catalog, UiState};
+use crate::menu::script::UiState;
 use crate::menu_fixture::{self, write};
 use crate::overworld::{Portal, Position, World};
 use crate::overworld::{Prepared, scripts::Programs};
@@ -13,26 +13,21 @@ use crate::overworld::{
         arena, catalogue, character, definitions, formation, item, library, library_with, location,
         pool,
     },
-    travel::tests::{
-        animation_token, controls, parameters, state, terrain, terrain_at_height, terrain_grid,
-    },
+    travel::tests::{animation_token, controls, parameters, state, tile},
 };
 use crate::{
     bytecode::{decode, scenario},
     commands::commands,
+    scene::{checkpoints, scene, scenes},
 };
 use resonance_content::field::document::Key as FieldKey;
+use resonance_content::overworld::{Guidepost, Interaction, Marker};
 use resonance_content::overworld::{Landmarks, TerrainSurface, landmarks::LocationEvent};
 use resonance_content::skit::document as skit_data;
-use resonance_content::{
-    overworld::{Guidepost, Interaction, Marker},
-    session::SessionData,
-};
 use resonance_events::Fork;
 use resonance_events::input::Button;
 use resonance_events::{
-    AudioCommand, NamedAudioCommand, ResourceLibrary, SceneDestination, WorldTarget,
-    WorldTransition,
+    AudioCommand, NamedAudioCommand, SceneDestination, WorldTarget, WorldTransition,
     battle::{DefeatPolicy, Encounter, Outcome},
 };
 use serde_json::json;
@@ -40,50 +35,34 @@ use symphonia_constants::{ItemId, StoryFlag};
 
 mod landmark_menus;
 
-#[test]
-fn player_menu_opening_failure_keeps_world_control_and_travel_audio() -> Result<()> {
-    let mut session = start(definitions())?;
-    let broken = crate::menu::script::test_controller(
-        "main",
-        "roster::present(main_state::Mode::Commands, true);",
-        "ui::select_character(-1);",
-    )?;
-    session.menu_scripts(Arc::new(broken));
-    session.world_mut().audio_commands.clear();
-    session.open_menu()?;
-    assert!(session.menu.is_none() && session.player_has_control());
-    assert!(session.assets.menu.files.diagnostics().has_errors());
-    assert!(matches!(
-        session.audio(),
-        [AudioCommand::Sound { id, .. }]
-            if *id == symphonia_constants::ServiceCue::Error.raw()
-    ));
+scenes! {
+    player_menu_opening_failure_keeps_world_control_and_travel_audio(session) {
+        start start(definitions())?;
+        let broken = crate::menu::script::test_controller(
+            "main", "roster::present(main_state::Mode::Commands, true);", "ui::select_character(-1);",
+        )?;
+        run: session.menu_scripts(Arc::new(broken)), session.world_mut().audio_commands.clear(), session.open_menu()?;
+        now: session.menu.is_none() && session.player_has_control(),
+            session.assets.menu.files.diagnostics().has_errors(),
+            matches!(session.audio(), [AudioCommand::Sound { id, .. }]
+                if *id == symphonia_constants::ServiceCue::Error.raw());
+    }
 
-    Ok(())
-}
-
-#[test]
-fn item_statistics_survives_world_menu_reopening_and_host_transfer() -> Result<()> {
-    const STATISTICS: &str = "menu::item_state::statistics";
-    let mut session = start(definitions())?;
-    let mut memory = UiState::default();
-    memory.retain(STATISTICS, 1);
-    session.set_menu_memory(memory.clone());
-    session.open_menu()?;
-    let menu = session.menu.as_mut().unwrap();
-    assert_eq!(menu.ui.get(STATISTICS, -1), 1);
-    menu.ui.retain(STATISTICS, 0);
-    menu.ui.set("test.transient", 5);
-    session.set_menu_memory(memory);
-    let menu = session.menu.as_mut().unwrap();
-    assert_eq!(menu.ui.get(STATISTICS, -1), 0);
-    menu.closed = true;
-    session.idle()?;
-    observe!(session.menu.is_none(), session.menu_memory().get(STATISTICS, -1) => 0);
-    session.open_menu()?;
-    let menu = session.menu.as_ref().unwrap();
-    observe!(menu.ui.get(STATISTICS, -1) => 0, menu.ui.get("test.transient", -1) => -1);
-    Ok(())
+    item_statistics_survives_world_menu_reopening_and_host_transfer(session) {
+        setup { const STATISTICS: &str = "menu::item_state::statistics"; }
+        start start(definitions())?;
+        let mut memory = UiState::default();
+        run: memory.retain(STATISTICS, 1), session.set_menu_memory(memory.clone()), session.open_menu()?;
+        let menu = session.menu.as_mut().unwrap();
+        run: assert_eq!(menu.ui.get(STATISTICS, -1), 1),
+            menu.ui.retain(STATISTICS, 0), menu.ui.set("test.transient", 5), session.set_menu_memory(memory);
+        let menu = session.menu.as_mut().unwrap();
+        run: assert_eq!(menu.ui.get(STATISTICS, -1), 0), menu.closed = true;
+        after(1): session.menu.is_none(), session.menu_memory().get(STATISTICS, -1) => 0;
+        run: session.open_menu()?;
+        let menu = session.menu.as_ref().unwrap();
+        now: menu.ui.get(STATISTICS, -1) => 0, menu.ui.get("test.transient", -1) => -1;
+    }
 }
 
 fn start(landmarks: Landmarks) -> Result<Session> {
@@ -94,49 +73,38 @@ fn start_in(
     mut landmarks: Landmarks,
     namespace: &resonance_content::library::Library,
 ) -> Result<Session> {
-    let files = menu_fixture::files(namespace)?;
-    let data = Arc::new(SessionData::load(&files)?);
-    let mut party = Party::new(&data, Default::default())?;
+    let menu =
+        crate::menu::Resources::load(menu_fixture::files(namespace)?)?.with_stock_scripts()?;
+    let mut party = Party::new(&menu.session, Default::default())?;
     party.travel.saved_formation = vec![character(1)];
     landmarks.worlds[0][0].position = [3200., 3200.];
     landmarks.worlds[0][0].interaction = Interaction::Active;
     // Main ends. Landmark 1 requests field 100 at [10,20,30], heading 90.
     let entrance = commands!(ChangeField(100, 10, 20, 30, 90));
     let program = decode(scenario(&commands!(), &[(1, 1, &entrance)]))?;
-    let resources = Arc::new(ResourceLibrary {
-        library: Some(namespace.clone()),
-        skits: Some(Arc::new(skit_data::read(&files)?)),
-        session_data: Some(data),
-        fields: namespace
-            .catalogue()?
-            .select([FieldKey::new("fields/test")?])?,
-        ..Default::default()
-    });
-    let package = super::super::package::test_package(landmarks, files, resources, program)?;
-    let assets = package.bind(World::Sylvarant, terrain(TerrainSurface::Grassland));
-    enter(
-        assets,
+    let package = super::super::package::test_package(landmarks, menu, program)?;
+    package.start(
         state(Mount::Foot),
-        PersistentState {
-            party: Some(party),
-            ..Default::default()
-        },
+        PersistentState::new(party),
+        Default::default(),
     )
 }
 
-fn enter(
-    assets: impl Into<Arc<Assets>>,
-    state: travel::State,
-    progress: PersistentState,
-) -> Result<Session> {
-    Session::enter(assets.into(), state, progress, Default::default())
+/// Change authored collision before travel selects its actual map.
+fn set_floor(
+    package: &mut Prepared,
+    world: World,
+    groups: Vec<resonance_content::field::CollisionGroup>,
+) {
+    Arc::make_mut(&mut Arc::make_mut(&mut package.definition).worlds)[world.index()][0]
+        .base
+        .collision = collision::Mesh::new(&groups).unwrap();
 }
 
-/// Some arrivals change terrain or mount after the initial story and entry hooks.
-fn staged(landmarks: Landmarks) -> Result<(Assets, PersistentState)> {
+fn staged(landmarks: Landmarks) -> Result<(Prepared, PersistentState)> {
     let source = start(landmarks)?;
     let progress = source.events.persistent_state()?;
-    Ok((Arc::unwrap_or_clone(source.assets), progress))
+    Ok((source.assets, progress))
 }
 
 fn skip_battle(events: &mut EventRuntime) -> Result<bool> {
@@ -145,7 +113,7 @@ fn skip_battle(events: &mut EventRuntime) -> Result<bool> {
 
 impl Session {
     fn menu_scripts(&mut self, scripts: Arc<crate::menu::script::Catalog>) {
-        Arc::make_mut(&mut Arc::make_mut(&mut self.assets).prepared.menu).scripts = Some(scripts);
+        self.assets.menu.set_scripts(scripts);
     }
 
     fn mount(&mut self, pose: travel::State) -> Result<()> {
@@ -242,57 +210,38 @@ fn predict_repeatedly(
     })
 }
 
-fn restore(assets: Arc<Assets>, checkpoint: Checkpoint) -> Result<Session> {
-    checkpoint.restore_with(&assets, |_, _| Ok(assets.clone()))
-}
-
-#[test]
-fn forced_noishe_dismount_rejects_carried_motion_into_a_blocked_landmark() -> Result<()> {
-    let (mut assets, progress) = staged(definitions())?;
-    let definition = Arc::make_mut(&mut assets.prepared.definition);
-    Arc::make_mut(&mut definition.landmarks).worlds[0][0].interaction = Interaction::Blocked;
-    // The entrance extends to x=3330. Noishe could carry us more than one
-    // maximum Foot step inside it, leaving every attempt to escape rejected.
-    let previous = Position::from_map([3331., 3200., 0.])?;
-    let pose = travel::State {
-        position: previous,
-        ..state(Mount::Noishe)
-    };
-    let mut session = enter(assets, pose, progress)?;
-    session.step(steer([-1., 0.]))?;
-    assert_eq!(session.pose().mount, Mount::Foot);
-    assert_eq!(
-        session.pose().position,
-        previous,
-        "the dismount must retain ordinary landmark collision rejection"
-    );
-    assert!(!session.player_has_control());
-    assert!(session.prompt().is_none());
-    Ok(())
-}
-
-#[test]
-fn automatic_menu_close_retires_compiler_context_and_preserves_caller() -> Result<()> {
-    let mut session = start(definitions())?;
-    let mut memory = symphonia_script::vm::Memory::default();
-    let transient = symphonia_script::COMPILER_TRANSIENT_BYTE;
-    memory.write(transient, Width::S8, 5)?;
-    memory.write(0x20, Width::S32, 1234)?;
-    memory.write(0x800, Width::S32, 789)?;
-    let resources = Arc::new(session.events.resources().clone());
-    let world = std::mem::take(&mut session.events.world);
-    session.events = EventRuntime::with_state(empty_program(), resources, world, memory)?;
-    let mut menu = crate::menu::Menu::new(crate::menu::Page::Main, None, false);
-    menu.closed = true;
-    session.menu = Some(menu);
-    timeline! {
-        1, session.idle() => [
-            session.menu.is_none(), session.events.memory().read(transient, Width::S8)? => 0,
-            session.read_i32(0x20) => 1234,
-            session.read_i32(0x800) => 789
-        ];
+scenes! {
+    forced_noishe_dismount_rejects_carried_motion_into_a_blocked_landmark(session) {
+        setup {
+            let (mut assets, progress) = staged(definitions())?;
+            let definition = Arc::make_mut(&mut assets.definition);
+            Arc::make_mut(&mut definition.landmarks).worlds[0][0].interaction = Interaction::Blocked;
+            // The entrance extends to x=3330. Noishe could carry us more than one
+            // maximum Foot step inside it, leaving every attempt to escape rejected.
+            let previous = Position::from_map([3331., 3200., 0.])?;
+            let pose = travel::State { position: previous, ..state(Mount::Noishe) };
+        }
+        start assets.start(pose, progress, Default::default())?;
+        send(steer([-1., 0.])): session.pose().mount => Mount::Foot, session.pose().position => previous,
+            !session.player_has_control(), session.prompt().is_none();
     }
-    Ok(())
+
+    automatic_menu_close_retires_compiler_context_and_preserves_caller(session) {
+        start start(definitions())?;
+        let mut memory = symphonia_script::vm::Memory::default();
+        let transient = symphonia_script::COMPILER_TRANSIENT_BYTE;
+        run: memory.write(transient, Width::S8, 5)?, memory.write(0x20, Width::S32, 1234)?,
+            memory.write(0x800, Width::S32, 789)?;
+        let resources = session.events.resources().clone();
+        let world = std::mem::take(&mut session.events.world);
+        run: session.events = scene! {
+            from world; using resources; memory: memory; linked: empty_program(); => attempt
+        }?;
+        let mut menu = crate::menu::Menu::new(crate::menu::Page::Main, None, false);
+        run: menu.closed = true, session.menu = Some(menu);
+        after(1): session.menu.is_none(), session.events.memory().read(transient, Width::S8)? => 0,
+            session.read_i32(0x20) => 1234, session.read_i32(0x800) => 789;
+    }
 }
 
 #[test]
@@ -312,14 +261,12 @@ fn flying_clears_landmarks_on_entry_movement_and_restore() -> Result<()> {
             active_only: true,
         });
         let (mut assets, mut persistent) = staged(landmarks)?;
-        assets.world = world;
-        assets.terrain = Arc::new(terrain(TerrainSurface::Barrier));
-        let assets = Arc::new(assets);
+        set_floor(&mut assets, world, tile(TerrainSurface::Barrier, 0.));
         persistent.memory.write(0x40, Width::S32, 22905000)?;
         let mut state = state(Mount::Rheairds);
         state.world = world;
         state.position = Position::from_map([3200. + radius + margin + 1., 3200., 0.])?;
-        let mut session = enter(assets.clone(), state, persistent)?;
+        let mut session = assets.start(state, persistent, Default::default())?;
         assert_eq!(session.pose().altitude, 300.);
 
         let strafe = |x| input!(travel: controls!(secondary: [x, 0.]));
@@ -334,7 +281,7 @@ fn flying_clears_landmarks_on_entry_movement_and_restore() -> Result<()> {
         let mut checkpoint = session.checkpoint()?;
         let travel = &mut checkpoint.progress.party.travel;
         travel.overworld.as_mut().unwrap().altitude = 300.;
-        session = restore(assets, checkpoint)?;
+        session = checkpoint.restore(&assets)?;
         assert_eq!(session.pose().altitude, floor + 300.);
         timeline! {
             1, session.step(strafe(1.)) => [
@@ -357,19 +304,19 @@ fn roaming_caravan_moves_on_world_entry_but_not_refresh_or_restore() -> Result<(
     assert!(persistent.script_state.is_empty());
     persistent.event_flags.insert(1152);
     for expected in [55, 57, 58, 60, 54, 55] {
-        let mut session = enter(assets.clone(), state.clone(), persistent)?;
+        let mut session = assets.start(state.clone(), persistent, Default::default())?;
         timeline! { 3, session.idle(), each [session.locations.visible_camps() => [expected]]; }
         let checkpoint = serde_json::to_vec(&session.checkpoint()?)?;
-        let restored = restore(assets.clone(), serde_json::from_slice(&checkpoint)?)?;
+        let restored = serde_json::from_slice::<Checkpoint>(&checkpoint)?.restore(&assets)?;
         assert_eq!(restored.locations.visible_camps(), [expected]);
         persistent = restored.events.persistent_state()?;
 
         // Visiting Tethe'alla must preserve the Sylvarant camp.
-        let mut other_assets = (*assets).clone();
-        other_assets.world = World::TetheAlla;
-        let mut other_state = state.clone();
-        other_state.world = other_assets.world;
-        let other = enter(other_assets, other_state, persistent)?;
+        let other_state = State {
+            world: World::TetheAlla,
+            ..state.clone()
+        };
+        let other = assets.start(other_state, persistent, Default::default())?;
         assert_eq!(other.locations.visible_camps(), [expected]);
         persistent = other.events.persistent_state()?;
     }
@@ -380,16 +327,22 @@ fn roaming_caravan_moves_on_world_entry_but_not_refresh_or_restore() -> Result<(
 fn temporary_battle_bypass_resumes_world_and_scripted_encounters_as_victories() -> Result<()> {
     let mut session = start(definitions())?;
     session.touch(94)?;
-    let request = session.battle_request().unwrap().clone();
+    let request = session
+        .events
+        .world
+        .battle_request
+        .as_ref()
+        .unwrap()
+        .clone();
     observe!(
         skip_battle(&mut session.events)?,
-        request.result().map_err(anyhow::Error::msg)? => Some(Outcome::Victory),
+        request.operation.battle_outcome().map_err(anyhow::Error::msg)? => Some(Outcome::Victory),
     );
     session.idle()?;
     session.expect_item(ItemId::SoulEater.raw(), true);
     session.step(input!(confirm))?;
     assert!(session.player_has_control());
-    assert!(session.battle_request().is_none());
+    assert!(session.battle.is_none());
 
     // A field script receives the same result in both native return registers,
     // then continues to its next instruction without a combat scene.
@@ -399,22 +352,21 @@ fn temporary_battle_bypass_resumes_world_and_scripted_encounters_as_victories() 
         // combat owner restores the retained track (Tower of Salvation).
         SetAudioFade(0, 0, 1)
     };
+    // This callback shares its first instruction with the program entry.
     let program = decode(scenario(&[], &[(0, 0, &words)]))?;
-    let mut world = GameWorld::default();
-    world.input_enabled = true;
-    world.party = session.world_mut().party.take();
-    let mut events = EventRuntime::with_state(
-        program,
-        session.assets.resources.clone(),
-        world,
-        Default::default(),
-    )?;
+    let mut events = scene! {
+        state: input_enabled = true, party = session.world_mut().party.take();
+        using session.assets.resources.clone(); linked: program;
+        => attempt
+    }?;
     let request = events.world.battle_request.as_ref().unwrap().clone();
     assert!(!events.player_has_control());
     events.step()?;
-    assert!(request.is_pending());
-    assert!(skip_battle(&mut events)?);
-    assert!(!skip_battle(&mut events)?);
+    observe!(
+        request.is_pending(),
+        skip_battle(&mut events)?,
+        !skip_battle(&mut events)?
+    );
     events.step()?;
     assert!(events.player_has_control());
     use AudioCommand::MusicVolume;
@@ -462,7 +414,10 @@ fn sandworm_handoff_freezes_the_source_and_resumes_once_after_results() -> Resul
             (Encounter::Formation(formation(96)), arena(5))
         );
         assert_eq!(request.setup.defeat, DefeatPolicy::GameOver);
-        assert_eq!(session.battle_request().unwrap().id(), request.id());
+        assert_eq!(
+            session.battle.as_ref().unwrap().operation.id(),
+            request.id()
+        );
         assert!(session.checkpoint().is_err());
         assert!(request.complete(Outcome::Defeat).is_err());
         let tick = session.events.tick();
@@ -478,7 +433,7 @@ fn sandworm_handoff_freezes_the_source_and_resumes_once_after_results() -> Resul
         request.complete(outcome).map_err(anyhow::Error::msg)?;
         assert!(request.complete(outcome).is_err());
         session.idle()?;
-        observe!(session.battle_request().is_none(), session.events.tick() => tick);
+        observe!(session.battle.is_none(), session.events.tick() => tick);
         let won = outcome == Outcome::Victory;
         let party = session.party();
         assert_eq!(party.items.get(&reward).copied(), won.then_some(1));
@@ -518,36 +473,30 @@ fn world_encounter_callbacks_retire_with_the_scene_and_cannot_resume_a_new_one()
     let request = old.world_mut().battle_request.take().unwrap();
     old.events.cancel();
     assert!(request.complete(Outcome::Victory).is_err());
-    assert!(request.result().is_err());
+    assert!(request.operation.battle_outcome().is_err());
     let mut next = start(definitions())?;
     next.begin_battle(Encounter::Pool(pool(1)), arena(2), None)?;
-    assert_ne!(request.id(), next.battle_request().unwrap().id());
-    assert!(next.battle_request().unwrap().is_pending());
-    let request = next.battle_request().unwrap().clone();
+    let fresh = next.events.world.battle_request.as_ref().unwrap().clone();
+    assert_ne!(request.id(), fresh.id());
+    assert!(fresh.is_pending());
     drop(next);
-    assert!(request.complete(Outcome::Victory).is_err());
+    assert!(fresh.complete(Outcome::Victory).is_err());
     Ok(())
 }
 
-#[test]
-fn view_controls_obey_prompt_event_and_battle_ownership() -> Result<()> {
-    let mut session = start(definitions())?;
-    let input = input!(travel: controls!(toggle_perspective: true, cycle_map: true));
-    session.prompt = Some(Prompt::Guidepost {
-        name: "Locked".into(),
-    });
-    let before = session.pose().clone();
-    session.step(input)?;
-    assert_eq!(session.pose(), &before);
-    session.prompt = None;
-    session.world_mut().input_enabled = false;
-    session.step(input)?;
-    assert_eq!(session.pose(), &before);
-    session.world_mut().input_enabled = true;
-    session.begin_battle(Encounter::Pool(pool(1)), arena(2), None)?;
-    session.step(input)?;
-    assert_eq!(session.pose(), &before);
-    Ok(())
+scenes! {
+    view_controls_obey_prompt_event_and_battle_ownership(session) {
+        start start(definitions())?;
+        let input = input!(travel: controls!(toggle_perspective: true, cycle_map: true));
+        run: session.prompt = Some(Prompt::Guidepost { name: "Locked".into() });
+        let before = session.pose().clone();
+        send(input): session.pose() => &before;
+        run: session.prompt = None, session.world_mut().input_enabled = false;
+        send(input): session.pose() => &before;
+        run: session.world_mut().input_enabled = true,
+            session.begin_battle(Encounter::Pool(pool(1)), arena(2), None)?;
+        send(input): session.pose() => &before;
+    }
 }
 
 #[test]
@@ -577,13 +526,22 @@ fn symbol_handoffs_observe_mount_surface_and_existing_control_owners() -> Result
         let accepted = session.encounter_symbol(position, 1)?;
         assert_eq!(accepted, matches!(mount, Mount::Foot | Mount::Noishe));
         if accepted {
-            let request = session.battle_request().unwrap().clone();
+            let request = session
+                .events
+                .world
+                .battle_request
+                .as_ref()
+                .unwrap()
+                .clone();
             assert_eq!(
                 (request.setup.encounter.clone(), request.setup.arena.clone()),
                 (Encounter::Pool(pool(1007)), arena(0))
             );
             assert!(!session.encounter_symbol(position, 0)?);
-            assert_eq!(session.battle_request().unwrap().id(), request.id());
+            assert_eq!(
+                session.battle.as_ref().unwrap().operation.id(),
+                request.id()
+            );
         }
     }
     Ok(())
@@ -593,8 +551,8 @@ fn symbol_handoffs_observe_mount_surface_and_existing_control_owners() -> Result
 fn field_arrivals_resolve_height_before_a_town_prompt_can_pause_travel() -> Result<()> {
     let (mut assets, progress) = staged(definitions())?;
     let town = collision::tests::rectangle(TerrainSurface::Grassland, [-400.; 2], [400.; 2], 200.);
-    assets.terrain = Arc::new(terrain_grid(&[town], true));
-    let mut session = enter(assets, state(Mount::Foot), progress)?;
+    set_floor(&mut assets, World::Sylvarant, vec![town]);
+    let mut session = assets.start(state(Mount::Foot), progress, Default::default())?;
     observe!(session.pose().position.map()[2] => 200., session.pose().altitude => 200.);
     session.idle()?;
     session.expect_entrance(1);
@@ -610,13 +568,12 @@ fn flying_into_either_tower_emits_a_barrier_at_the_rejected_position() -> Result
         tower.position = [3200., 3100.];
         tower.radius = 800.;
         tower.interaction = Interaction::Active;
-        let (mut assets, progress) = staged(landmarks)?;
-        assets.world = world;
+        let (assets, progress) = staged(landmarks)?;
         let mut flight = state(Mount::Rheairds);
         flight.world = world;
         let position = flight.position;
         let altitude = flight.altitude;
-        let mut session = enter(assets, flight, progress)?;
+        let mut session = assets.start(flight, progress, Default::default())?;
         let cues = session.step(input!(travel: controls!(throttle: true)))?;
         assert_eq!(session.pose().position, position);
         assert!(cues.iter().any(|cue| matches!(cue,
@@ -669,7 +626,7 @@ fn rheaird_portals_require_progress_and_latch_until_leaving_the_gate() -> Result
         ];
     }
     let before = session.pose().clone();
-    assert!(session.change_world(session.assets.clone()).is_err());
+    assert!(session.portal_arrival().is_err());
     let blocked_input = Input {
         travel: controls!(stick: [1., 1.], throttle: true, vehicle: true, toggle_perspective: true),
         menu: press(Button::Menu),
@@ -699,12 +656,19 @@ fn rheaird_portals_require_progress_and_latch_until_leaving_the_gate() -> Result
     assert_eq!(session.events.tick(), start_tick + 131);
     let departure = |cmd: &&AudioCommand| matches!(cmd, AudioCommand::Sound { id, .. } if *id == PORTAL_DEPARTURE_SOUND);
     assert_eq!(session.audio().iter().filter(departure).count(), 1);
-    assert!(session.change_world(session.assets.clone()).is_err());
+    let arrival = || crate::overworld::Entry::from_transition(&session, Some(&session));
+    let mut assets = session.assets.clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut assets.definition).worlds)[World::TetheAlla.index()]
+        .clear();
+    assert!(arrival()?.start(&assets).is_err());
     assert_eq!(session.pose(), &before);
-    let mut assets = (*session.assets).clone();
-    assets.world = World::TetheAlla;
-    assets.terrain = Arc::new(terrain_at_height(TerrainSurface::Barrier, 348.));
-    let mut arrival = session.change_world(Arc::new(assets))?;
+    let mut assets = session.assets.clone();
+    set_floor(
+        &mut assets,
+        World::TetheAlla,
+        tile(TerrainSurface::Barrier, 348.),
+    );
+    let mut arrival = arrival()?.start(&assets)?;
     observe!("arrival in Tethe'alla";
         arrival.pose().position.map() => [4000., 3500., 348.];
         arrival.pose().altitude => 348. + parameters().flight_clearance;
@@ -734,171 +698,157 @@ fn rheaird_portals_require_progress_and_latch_until_leaving_the_gate() -> Result
 }
 
 #[test]
-fn rheairds_descend_and_zoom_during_field_entry_and_save_a_grounded_return() -> Result<()> {
-    let mut session = start(definitions())?;
-    let mut on_foot = session.pose().clone();
-    on_foot.altitude = 128.;
-    on_foot.position = on_foot.position.translated([0., 0., on_foot.altitude])?;
-    let mut slope =
-        collision::tests::rectangle(TerrainSurface::Grassland, [-500.; 2], [500.; 2], 0.);
-    for vertex in &mut slope.vertices {
-        vertex[2] = vertex[0] + on_foot.altitude;
+fn mounted_entrances_cancel_then_dismount_through_the_blackout_and_return_on_foot() -> Result<()> {
+    for mount in [Mount::Rheairds, Mount::Noishe] {
+        let flight = mount == Mount::Rheairds;
+        let mut scene = start(definitions())?;
+        let mut landed = scene.pose().clone();
+        let mut rider = state(mount);
+        if flight {
+            // The first flight step must sample the slope before the zoom freezes travel.
+            landed.altitude = 128.;
+            landed.position = landed.position.translated([0., 0., landed.altitude])?;
+            let mut slope =
+                collision::tests::rectangle(TerrainSurface::Grassland, [-500.; 2], [500.; 2], 0.);
+            for vertex in &mut slope.vertices {
+                vertex[2] = vertex[0] + landed.altitude;
+            }
+            scene.terrain = Arc::new(crate::overworld::travel::tests::terrain_grid(
+                &[slope],
+                false,
+            ));
+            rider.position = landed.position.translated([0., 0., 500.])?;
+            rider.altitude = 1500.;
+        } else {
+            let region = scene.assets.encounters.area(rider.world, rider.position);
+            scene
+                .world_mut()
+                .event_flags
+                .insert(900 + u16::from(region));
+        }
+        scene.mount(rider.clone())?;
+        let approach = if flight {
+            input!(cancel; controls!(vehicle: true))
+        } else {
+            Input::default()
+        };
+        scene.step(approach)?;
+        scene.expect_entrance(1);
+        assert!(scene.checkpoint().is_err());
+        timeline! {
+            1, scene.step(input!(cancel; controls!(vehicle: flight))) => [
+                scene.prompt().is_none(), scene.world().field_transition.is_none(),
+                scene.pose() => &rider, scene.field_departure_fade() => None
+            ];
+            1, scene.step(approach);
+        }
+        let cues = scene.step(input!(confirm; controls!(throttle: flight)))?;
+        if !flight {
+            observe!("Noishe dismount";
+                cues.iter().any(|cue| matches!(cue, travel::Cue::Animation { mounting: false,.. }));
+                scene.pose().mount => Mount::Foot;
+            );
+            landed = scene.pose().clone();
+        }
+        let distance = scene.travel.camera_distance();
+        let angle = scene.camera.angle();
+        let mut altitude = rider.altitude;
+        // The entire 32-tick fade and three black updates belong to the rider.
+        for tick in 0..35u8 {
+            observe!(format_args!("{mount:?} departure tick {tick}");
+                scene.field_departure_fade() => Some(tick.saturating_mul(8));
+                scene.world().field_transition.is_none();
+                !scene.player_has_control();
+            );
+            if !flight && tick == 32 {
+                assert_ne!(scene.camera.angle(), angle);
+                let distances = &scene.assets.movement.camera_distances;
+                assert_eq!(
+                    scene.travel.camera_distance(),
+                    distances.for_view(landed.alternate_perspective)[0]
+                );
+            }
+            if !flight && tick >= 32 {
+                scene.idle()?;
+                continue;
+            }
+            assert_eq!(scene.travel.displayed_mount(), mount);
+            let input = if flight {
+                controls!(throttle: true)
+            } else {
+                controls!(stick: [1.,0.], toggle_noishe: true)
+            };
+            scene.step(input!(travel: input))?;
+            assert!(scene.travel.camera_distance() < distance);
+            if flight {
+                observe!(scene.pose().position => landed.position, scene.pose().altitude < altitude,
+                    scene.travel.displayed_mount() => mount, scene.field_departure_fade() => Some((tick+1).saturating_mul(8)));
+                altitude = scene.pose().altitude;
+            } else {
+                assert_eq!(scene.pose(), &landed);
+            }
+        }
+        scene.expect_field();
+        assert!(!scene.player_has_control());
+        // High flight can still be descending when the field takes over.
+        if flight {
+            assert!(scene.pose().altitude > landed.altitude);
+        }
+        for _ in 0..2 {
+            let entry = scene.field_entry()?;
+            observe!(entry.persistent.story.party.unwrap().travel.overworld => Some(landed.clone()),
+                scene.field_request().operation.is_pending());
+        }
+        if !flight {
+            let target = WorldTarget::Landmark {
+                key: location(1),
+                direction: 0,
+            };
+            let returned =
+                scene
+                    .assets
+                    .enter(&target, scene.field_entry()?.persistent, scene.play_time)?;
+            assert_eq!(returned.travel.checkpoint()?.mount, Mount::Foot);
+        }
     }
-    Arc::make_mut(&mut session.assets).terrain = Arc::new(terrain_grid(&[slope], false));
-    let mut flight = on_foot.clone();
-    flight.mount = Mount::Rheairds;
-    flight.position = on_foot.position.translated([0., 0., 500.])?;
-    flight.altitude = 1500.;
-    session.mount(flight.clone())?;
-    let vehicle = input!(cancel; controls!(vehicle: true));
-    session.step(vehicle)?;
-    session.expect_entrance(1);
-    assert!(session.checkpoint().is_err());
-    let throttle = controls!(throttle: true);
-    let enter = input!(confirm; throttle);
-    timeline! {
-        1, session.step(vehicle) => [
-            session.prompt().is_none(), session.world().field_transition.is_none(),
-            session.pose() => &flight, session.field_departure_fade() => None
-        ];
-        1, session.step(vehicle);
-        1, session.step(enter);
-    }
-    let mut previous_altitude = flight.altitude;
-    let mounted_distance = session.travel.camera_distance();
-    for tick in 1..=FIELD_DEPARTURE_TICKS {
-        assert!(session.world().field_transition.is_none());
-        assert!(!session.player_has_control());
-        session.step(input!(travel: throttle))?;
-        observe!(format_args!("Rheairds departure tick {tick}");
-            session.pose().position => on_foot.position;
-            session.travel.displayed_mount() => Mount::Rheairds;
-            session.pose().altitude < previous_altitude;
-            session.travel.camera_distance() < mounted_distance;
-            session.field_departure_fade() => Some(tick.saturating_mul(FIELD_FADE_STEP));
-        );
-        previous_altitude = session.pose().altitude;
-    }
-    session.expect_field();
-    let request = session.field_request();
-    for _ in 0..2 {
-        let entry = session.field_entry()?;
-        observe!(
-            entry.persistent.party.unwrap().travel.overworld => Some(on_foot.clone()),
-            request.operation.is_pending(),
-        );
-    }
-    // High flight can still be descending when the field takes over.
-    assert!(session.pose().altitude > on_foot.altitude);
-    assert!(!session.player_has_control());
     Ok(())
 }
 
-#[test]
-fn rheairds_stay_aloft_at_floating_and_automatic_field_entrances() -> Result<()> {
-    use resonance_content::overworld::{EntryOverride, EntryPlacement};
-
-    // Approach from the east (direction 0).
-    for (automatic, direction, lands) in [
-        (false, None, false),
-        (false, Some(0), false),
-        (false, Some(4), true),
-        (true, None, false),
-    ] {
-        let mut landmarks = definitions();
-        let landmark = &mut landmarks.worlds[0][0];
-        landmark.automatic = automatic;
-        if !automatic {
-            landmark.entry_overrides.push(EntryOverride {
-                direction,
-                mount: Some(Mount::Rheairds),
-                placement: EntryPlacement::LandmarkCenter { height: 500. },
-                heading: None,
-                camera_yaw: None,
-            });
+scenes! {
+    rheairds_stay_aloft_at_floating_and_automatic_field_entrances(session;
+        (automatic, direction, lands) in [
+            (false, None, false), (false, Some(0), false), (false, Some(4), true), (true, None, false),
+        ]) {
+        setup {
+            use resonance_content::overworld::{EntryOverride, EntryPlacement};
+            let mut landmarks = definitions();
+            let landmark = &mut landmarks.worlds[0][0];
+            landmark.automatic = automatic;
+            if !automatic {
+                landmark.entry_overrides.push(EntryOverride {
+                    direction, mount: Some(Mount::Rheairds), heading: None, camera_yaw: None,
+                    placement: EntryPlacement::LandmarkCenter { height: 500. },
+                });
+            }
         }
-        let mut session = start(landmarks)?;
+        start start(landmarks)?;
         let mut flight = state(Mount::Rheairds);
-        flight.position = flight.position.translated([20., 0., 0.])?;
-        session.mount(flight)?;
+        // Approach from the east (direction 0).
+        run: flight.position = flight.position.translated([20., 0., 0.])?, session.mount(flight)?;
         let altitude = session.pose().altitude;
-        session.step(input!(cancel; controls!(vehicle: true)))?;
-        if !automatic {
-            assert!(matches!(
-                session.prompt(),
-                Some(Prompt::Enter { direction: 0, .. })
-            ));
-            session.step(input!(confirm))?;
-        }
-        if lands {
+        send(input!(cancel; controls!(vehicle: true)));
+        run: if !automatic {
+            assert!(matches!(session.prompt(), Some(Prompt::Enter { direction: 0, .. })));
+            session.send(input!(confirm));
+        };
+        run: if lands {
             observe!(session.pose().mount => Mount::Foot, session.field_departure_fade().is_some());
             continue;
-        }
-        assert_eq!(session.pose().mount, Mount::Rheairds);
-        assert_eq!(session.field_request().map, FieldKey::new("fields/test")?);
-        assert!(session.field_departure_fade().is_none());
-        assert_eq!(session.pose().altitude, altitude);
+        };
+        now: session.pose().mount => Mount::Rheairds,
+            session.field_request().map => FieldKey::new("fields/test")?,
+            session.field_departure_fade().is_none(), session.pose().altitude => altitude;
     }
-    Ok(())
-}
-
-#[test]
-fn entering_a_field_on_noishe_dismounts_during_the_fade_and_returns_on_foot() -> Result<()> {
-    let mut session = start(definitions())?;
-    let mut rider = session.pose().clone();
-    rider.mount = Mount::Noishe;
-    let region = session.assets.encounters.area(rider.world, rider.position);
-    let unlocked = 900 + u16::from(region);
-    session.world_mut().event_flags.insert(unlocked);
-    session.mount(rider)?;
-
-    session.idle()?;
-    session.expect_entrance(1);
-    timeline! {
-        1, session.step(input!(cancel)) => [session.pose().mount => Mount::Noishe, session.field_departure_fade() => None];
-        1, session.idle();
-    }
-    let cues = session.step(input!(confirm))?;
-    observe!("Noishe dismount";
-        cues.iter().any(|cue| matches!(cue, travel::Cue::Animation { mounting: false,.. }));
-        session.pose().mount => Mount::Foot;
-    );
-    let mounted_distance = session.travel.camera_distance();
-    let initial_angle = session.camera.angle();
-    let on_foot = session.pose().clone();
-    for fade in (0..=248).step_by(8) {
-        assert_eq!(session.field_departure_fade(), Some(fade));
-        assert!(session.world().field_transition.is_none());
-        assert!(!session.player_has_control());
-        assert_eq!(session.travel.displayed_mount(), Mount::Noishe);
-        session.step(input!(travel: controls!(stick: [1., 0.], toggle_noishe: true)))?;
-        observe!(session.pose() => &on_foot, session.travel.camera_distance() < mounted_distance);
-    }
-    assert_ne!(session.camera.angle(), initial_angle);
-    let distances = &session.assets.movement.camera_distances;
-    assert_eq!(
-        session.travel.camera_distance(),
-        distances.for_view(on_foot.alternate_perspective)[0]
-    );
-    for _ in 0..3 {
-        assert_eq!(session.field_departure_fade(), Some(255));
-        assert!(session.world().field_transition.is_none());
-        session.idle()?;
-    }
-    let request = session.field_request();
-    assert_eq!(request.map, FieldKey::new("fields/test")?);
-    let target = WorldTarget::Landmark {
-        key: location(1),
-        direction: 0,
-    };
-    let returned = Session::return_to_target(
-        session.assets.clone(),
-        &target,
-        session.field_entry()?.persistent,
-        session.play_time,
-    )?;
-    assert_eq!(returned.travel.checkpoint()?.mount, Mount::Foot);
-    Ok(())
 }
 
 #[test]
@@ -916,7 +866,7 @@ fn keyed_landmark_tasks_and_travel_music_share_the_prepared_world() -> Result<()
     })?;
     data.worlds[0].push(camp);
     let initial = start_in(data, &library)?;
-    let mut package = initial.assets.prepared.clone();
+    let mut package = initial.assets.clone();
     let rules = r#"script field;
         use game::world; use game::audio; use game::native;
         asset Theme: audio::Music = "audio/music/camp";
@@ -943,13 +893,8 @@ fn keyed_landmark_tasks_and_travel_music_share_the_prepared_world() -> Result<()
         ]);
         let native = (*initial.assets.program).clone();
         let programs = Programs::prepare(native, &package.definition.landmarks, &sources)?;
-        package = Prepared::with_scripts(
-            package.definition,
-            package.menu.files.clone(),
-            package.resources,
-            programs,
-            Default::default(),
-        )?;
+        package.menu.set_scripts(Default::default());
+        package = package.with_scripts(package.menu.files.clone(), programs)?;
         let mut scene = initial.entered(&package)?;
         assert!(scene.audio().iter().any(|cmd| matches!(cmd,
             AudioCommand::Named(NamedAudioCommand::Music { music, .. }) if music.as_str() == "audio/music/camp")));
@@ -963,39 +908,33 @@ fn keyed_landmark_tasks_and_travel_music_share_the_prepared_world() -> Result<()
     Ok(())
 }
 
-#[test]
-fn discovery_rewards_only_once_and_checkpoint_preserves_mount_and_flags() -> Result<()> {
-    let mut landmarks = definitions();
-    landmarks.worlds[0][62].reward_item = Some(item(2));
-    for entry in landmarks.worlds.iter_mut().flatten() {
-        entry.required_character = None;
+scenes! {
+    discovery_rewards_only_once_and_checkpoint_preserves_mount_and_flags(session) {
+        setup {
+            let mut landmarks = definitions();
+            landmarks.worlds[0][62].reward_item = Some(item(2));
+            for entry in landmarks.worlds.iter_mut().flatten() { entry.required_character = None; }
+            landmarks.worlds[0][62].position = [3200., 3200.];
+            landmarks.worlds[0][62].marker = Marker::FieldPoint;
+        }
+        start start(landmarks)?;
+        // Move town 1 away from the player's position to reach the discovery.
+        let mut definitions = (*session.assets.landmarks).clone();
+        run: definitions.worlds[0][0].position = [6000., 3200.],
+            session.locations = Locations::from_test_data(definitions)?;
+        send(steer([1., 0.])): session.travel.speed() => 0.,
+            session.discovery().map(|(key, _)| key) => Some(&location(63));
+        run: session.expect_item(2, true);
+        send(input!(confirm));
+        after(1): session.prompt().is_none(), session.discovery().is_none(),
+            session.party().items.get(&item(2)) => Some(&1);
+        let saved = session.checkpoint()?;
+        let decoded = serde_json::from_str(&serde_json::to_string(&saved)?)?;
+        let restored = Checkpoint::restore(decoded, &session.assets)?;
+        now: restored.pose() => saved.state()?,
+            restored.party().travel.visited_locations.contains(&location(63)),
+            restored.play_time.total() => 3;
     }
-    landmarks.worlds[0][62].position = [3200., 3200.];
-    landmarks.worlds[0][62].marker = Marker::FieldPoint;
-    let mut session = start(landmarks)?;
-    // Move town 1 away from the player's position to reach the discovery.
-    let mut definitions = (*session.assets.landmarks).clone();
-    definitions.worlds[0][0].position = [6000., 3200.];
-    session.locations = Locations::from_test_data(definitions)?;
-    session.step(steer([1., 0.]))?;
-    assert_eq!(session.travel.speed(), 0.);
-    assert_eq!(session.discovery().map(|(key, _)| key), Some(&location(63)));
-    session.expect_item(2, true);
-    timeline! {
-        1, session.step(input!(confirm));
-        1, session.idle() => [
-            session.prompt().is_none(), session.discovery().is_none(),
-            session.party().items.get(&item(2)) => Some(&1)
-        ];
-    }
-    let saved = session.checkpoint()?;
-    let encoded = serde_json::to_string(&saved)?;
-    let decoded = serde_json::from_str(&encoded)?;
-    let restored = restore(session.assets.clone(), decoded)?;
-    assert_eq!(restored.pose(), saved.state()?);
-    let visited = &restored.party().travel.visited_locations;
-    observe!(visited.contains(&location(63)), restored.play_time.total() => 3);
-    Ok(())
 }
 
 #[test]
@@ -1050,24 +989,37 @@ fn field_return_is_prepared_without_consuming_the_fields_pending_operation() -> 
     previous.mount = Mount::Noishe;
     persistent.party.as_mut().unwrap().travel.overworld = Some(previous.clone());
     let field_request = |landmark: i32, persistent: PersistentState| -> Result<EventRuntime> {
-        let command = commands!(ChangeField(3000, landmark, 123, -456, 0));
-        let program = decode(scenario(&command, &[]))?;
         let (world, memory) = persistent.into_world();
-        EventRuntime::with_state(program, session.assets.resources.clone(), world, memory)
+        scene! {
+            from world; using session.assets.resources.clone(); memory: memory;
+            main: ChangeField(3000, landmark, 123, -456, 0);
+            registry: &[];
+            => attempt
+        }
     };
     let return_to_world = |request: &WorldTransition, progress| {
-        Session::return_to_target(
-            session.assets.clone(),
-            &request.target,
-            progress,
-            Default::default(),
-        )
+        session
+            .assets
+            .enter(&request.target, progress, Default::default())
     };
     let field = field_request(1, persistent)?;
     let request = field.world.world_transition.as_ref().unwrap();
+    // A replacement may identify a landmark on a different continent than the active catalogue.
+    let mut mismatched = session.assets.clone();
+    let definitions = &mut Arc::make_mut(&mut mismatched.definition).landmarks;
+    Arc::make_mut(definitions).worlds[0][0].world = World::TetheAlla;
+    assert!(
+        mismatched
+            .enter(
+                &request.target,
+                field.persistent_state()?,
+                Default::default()
+            )
+            .is_err()
+    );
     let mut wrong_world = request.clone();
     wrong_world.target = WorldTarget::Landmark {
-        key: location(257),
+        key: location(999),
         direction: 0,
     };
     assert!(return_to_world(&wrong_world, field.persistent_state()?).is_err());
@@ -1135,7 +1087,7 @@ fn restored_play_time_unlocks_overworld_skits_as_exploration_continues() -> Resu
     session.move_to(4000., 4000.)?;
     let mut checkpoint = session.checkpoint()?;
     checkpoint.played_ticks = (REQUIRED_SECONDS - 1) * 60;
-    let mut session = restore(session.assets.clone(), checkpoint.clone())?;
+    let mut session = checkpoint.clone().restore(&session.assets)?;
     assert_eq!(session.world().played_ticks, checkpoint.played_ticks);
     for _ in 0..60 * 60 {
         session.idle()?;
@@ -1149,7 +1101,7 @@ fn restored_play_time_unlocks_overworld_skits_as_exploration_continues() -> Resu
         session.skits.prompt(&session.events).map(|prompt| prompt.key) => Some(&key),
     );
     let checkpoint = session.checkpoint()?;
-    let restored = restore(session.assets.clone(), checkpoint.clone())?;
+    let restored = checkpoint.clone().restore(&session.assets)?;
     assert_eq!(restored.world().played_ticks, checkpoint.played_ticks);
     Ok(())
 }
@@ -1277,9 +1229,28 @@ fn cinematic_completion_preserves_return_pose_and_publishes_each_destination_onc
             scenes,
         )
     })?;
+    let mut source = start_in(definitions(), &namespace)?;
+    let scenes = &mut Arc::make_mut(&mut source.assets.definition)
+        .visuals
+        .cinematics;
+    for (key, presentation) in namespace.catalogue::<Presentation>()?.iter() {
+        let scene = presentation.clone().try_map(
+            |_| {
+                resonance_content::camera_motion::CameraMotion::from_keys(&[
+                    resonance_content::CameraKey::looking_at(0., [0., -500., 300.], [0.; 3]),
+                    resonance_content::CameraKey::looking_at(
+                        60.,
+                        [100., -500., 300.],
+                        [100., 0., 0.],
+                    ),
+                ])
+            },
+            |_| Ok(Vec::new()),
+        )?;
+        scenes.insert(key.clone(), scene);
+    }
+    let saved = source.travel.checkpoint()?;
     for id in 513..=526 {
-        let source = start_in(definitions(), &namespace)?;
-        let saved = source.travel.checkpoint()?;
         let mut persistent = source.events.persistent_state()?;
         persistent.party.as_mut().unwrap().travel.overworld = Some(saved.clone());
         let following = if id == 518 {
@@ -1305,28 +1276,7 @@ fn cinematic_completion_preserves_return_pose_and_publishes_each_destination_onc
                 &source.assets.resources,
             )
             .map_err(anyhow::Error::msg)?;
-        let source_scene = namespace
-            .catalogue::<Presentation>()?
-            .get(&cinematic_key(id))?;
-        let definition = resonance_content::overworld::Cinematic {
-            world: source_scene.world,
-            return_state: source_scene.return_state.clone(),
-            sky: source_scene.sky,
-            camera_shake: source_scene.camera_shake,
-            completion: source_scene.completion.clone(),
-            presentation: source_scene.presentation.clone(),
-            camera: resonance_content::camera_motion::CameraMotion::from_keys(&[
-                resonance_content::CameraKey::looking_at(0., [0., -500., 300.], [0.; 3]),
-                resonance_content::CameraKey::looking_at(60., [100., -500., 300.], [100., 0., 0.]),
-            ])?,
-            actors: Default::default(),
-            dialogue: source_scene.dialogue.clone(),
-        };
-        let mut prepared = source.assets.prepared.clone();
-        Arc::make_mut(&mut prepared.definition)
-            .visuals
-            .cinematics
-            .insert(cinematic_key(id), definition);
+        let prepared = &source.assets;
         let request = issuer.world_transition.as_ref().unwrap();
         let mut movie = prepared.enter(&request.target, persistent, source.play_time)?;
         assert!(movie.checkpoint().is_err());
@@ -1369,7 +1319,7 @@ fn cinematic_completion_preserves_return_pose_and_publishes_each_destination_onc
             }
             _ => {
                 movie.expect_field();
-                let party = movie.field_entry()?.persistent.party.unwrap();
+                let party = movie.field_entry()?.persistent.story.party.unwrap();
                 assert_eq!(party.travel.overworld.as_ref(), Some(&saved));
                 &movie.field_request().operation
             }

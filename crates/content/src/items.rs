@@ -1,15 +1,23 @@
 //! Item rules, media and captions owned by their resource directory.
-use crate::{
-    diagnostics::Diagnostics,
-    menu_data::{self, EquipmentProperties, ItemText},
-};
-use anyhow::{Context, Result, ensure};
+use crate::menu_data::{self, EquipmentProperties, ItemText};
+use crate::prelude::*;
 use serde_json::Value;
 mod format;
 pub use format::*;
 mod descriptions;
 pub use descriptions::{Description, SuppressingDescription};
-resource_paths!(Description as DescriptionKey; "equipment-description", "equipment-descriptions", "description.jsonc");
+pub type DescriptionKey = crate::resources::Key<Description>;
+impl crate::resources::Resource for Description {
+    resource_paths!(
+        "equipment-description",
+        "equipment-descriptions",
+        "description.jsonc"
+    );
+    fn validate(&self) -> Result<()> {
+        (!matches!(self, Self::Text(value) if value.is_object()))
+            .require("equipment description object needs text and suppresses")
+    }
+}
 
 pub type Key = crate::resources::Key<Entry>;
 impl crate::resources::Resource for Entry {
@@ -51,8 +59,9 @@ pub struct Entry {
     pub meal_recovery_excluded: bool,
     pub model: Option<crate::battle_model::document::EquipmentKey>,
     pub icon: Option<Icon>,
-    #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub text: Value,
+    #[serde(default, skip_serializing_if = "crate::menu::Caption::missing")]
+    #[asset_schema(as = "Value")]
+    pub text: crate::menu::Caption<ItemText>,
 }
 
 #[symphonia_script::asset(strict)]
@@ -109,54 +118,6 @@ impl BattleUse {
                 | Self::Hourglass
         )
     }
-}
-
-impl crate::menu::Captioned for Entry {
-    type Caption = ItemText;
-    const CAPTION_KIND: &'static str = "item";
-    fn text(&self) -> &Value {
-        &self.text
-    }
-}
-
-pub struct Prepared {
-    pub menu: menu_data::MenuItems,
-    pub(crate) entries: crate::resources::Catalogue<Entry>,
-    pub status: menu_data::StatusData,
-    descriptions: crate::resources::Catalogue<Description>,
-}
-pub fn load(files: &crate::prepared::Files) -> Result<Prepared> {
-    let order = files
-        .library()
-        .context("item metadata namespace is unavailable")?
-        .native_priorities::<Entry>("bindings/items.jsonc")?;
-    let mut result = Prepared {
-        menu: menu_data::MenuItems::new(),
-        entries: files.catalogue::<Entry>()?.clone(),
-        status: Default::default(),
-        descriptions: files.catalogue::<Description>()?.clone(),
-    };
-    for (key, description) in result.descriptions.iter() {
-        let (suppresses, _) = description.parts()?;
-        result.status.equipment_effects.insert(
-            key.clone(),
-            menu_data::EquipmentEffect {
-                suppresses: suppresses.to_vec(),
-            },
-        );
-    }
-    for (key, entry) in result.entries.iter() {
-        if entry.properties.battle_form.is_some() {
-            requirements!("Narikiri Dolls must be unique: {key}" => entry.stack_limit == Some(1));
-        }
-        let mut item = entry.clone();
-        item.native_order = item.native_order.or_else(|| order.get(key).copied());
-        if !item.field_usable {
-            item.field_use = None;
-        }
-        result.menu.insert(key.clone(), item);
-    }
-    Ok(result)
 }
 
 #[cfg(test)]

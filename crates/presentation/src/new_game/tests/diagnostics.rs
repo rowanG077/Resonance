@@ -3,14 +3,13 @@ use super::*;
 #[test]
 #[ignore = "requires current opening field/menu assets; no output devices"]
 fn malformed_optional_label_is_admitted_before_startup_and_rejected_on_use() -> Result<()> {
-    use resonance_content::menu_data::{ItemUse, MenuData};
+    use resonance_content::menu_data::ItemUse;
     use resonance_game::menu::{Menu, Page};
     let root = asset_root();
     let package = Install::at(root.clone())?.field(332)?;
     let field = package.assets.key.clone();
-    let healthy = package.menu.files.clone();
-    let mut checkpoint = field_checkpoint(&healthy)?;
-    let original = MenuData::load(&healthy)?;
+    let mut checkpoint = field_checkpoint(&package.menu().session)?;
+    let original = &package.menu().session.rules;
     let item = original
         .items
         .iter()
@@ -26,12 +25,13 @@ fn malformed_optional_label_is_admitted_before_startup_and_rejected_on_use() -> 
         .context("fixture has no Holy Bottle")?;
     checkpoint.progress.party.items = [(item.clone(), 1)].into();
     let item_ui = original.item_ui_handle(&item)?;
-    let namespace = healthy.library().context("fixture namespace is missing")?;
-    let bad_title: resonance_content::titles::Key = native_key(&package.resources, 1)?;
-    let good_title: resonance_content::titles::Key = native_key(&package.resources, 2)?;
-    let shop: resonance_content::menu_data::world_map::ShopKey = native_key(&package.resources, 0)?;
-    let bad_recipe: resonance_content::cooking::Key = native_key(&package.resources, 0)?;
-    let good_recipe: resonance_content::cooking::Key = native_key(&package.resources, 1)?;
+    let namespace = &package.menu().session.namespace;
+    let bad_title: resonance_content::titles::Key = native_key(package.resources(), 1)?;
+    let good_title: resonance_content::titles::Key = native_key(package.resources(), 2)?;
+    let shop: resonance_content::menu_data::world_map::ShopKey =
+        native_key(package.resources(), 0)?;
+    let bad_recipe: resonance_content::cooking::Key = native_key(package.resources(), 0)?;
+    let good_recipe: resonance_content::cooking::Key = native_key(package.resources(), 1)?;
     let mut source = namespace.snapshot();
     let overrides = Overlay::new()?;
     // Change only presentation fields, retaining the underlying gameplay records.
@@ -65,7 +65,7 @@ fn malformed_optional_label_is_admitted_before_startup_and_rejected_on_use() -> 
             || false,
             diagnostics.clone(),
         )
-        .and_then(|package| Session::load_prepared(Arc::new(package), Some(&checkpoint), None));
+        .and_then(|package| Arc::new(package).resume(&checkpoint));
         assert!(
             diagnostics
                 .entries()
@@ -79,13 +79,6 @@ fn malformed_optional_label_is_admitted_before_startup_and_rejected_on_use() -> 
         let session = loaded?;
         assert_shared_definitions(&session);
         let data = session.field().menu_data().unwrap();
-        let item_name = |data: &MenuData| -> Result<_> {
-            Ok(data.items_text()?.items[&item]
-                .as_ref()
-                .unwrap()
-                .name
-                .clone())
-        };
         observe!(
             data.label("holy_aura").is_err(), data.presentation.world_map.is_none(),
             data.world_map_text().is_err(), data.title_text(&bad_title).is_err(),
@@ -94,9 +87,9 @@ fn malformed_optional_label_is_admitted_before_startup_and_rejected_on_use() -> 
             data.strategy_text()?.keyboard().is_err(),
             data.strategy_presets()? => original.strategy_presets()?,
             data.ex_skill_text().is_err(), data.status_text().is_err(),
-            data.cooking_text()?.recipe(&bad_recipe).is_err(),
-            data.cooking_text()?.recipe(&good_recipe)?.name => original.cooking_text()?.recipe(&good_recipe)?.name,
-            item_name(data)? => item_name(&original)?,
+            data.recipe_text(&bad_recipe).is_err(),
+            data.recipe_text(&good_recipe)?.name => original.recipe_text(&good_recipe)?.name,
+            data.item_text(&item)?.name => original.item_text(&item)?.name,
         );
         let mut menu = Menu::new(
             Page::Items,

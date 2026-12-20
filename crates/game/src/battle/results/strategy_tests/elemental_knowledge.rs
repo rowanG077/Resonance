@@ -1,5 +1,6 @@
 use super::*;
 use resonance_battle::{Affinity, Control, Cue, Element, Side};
+use resonance_content::Required;
 
 #[test]
 #[ignore = "requires cooked battle and save assets; CPU only"]
@@ -25,7 +26,7 @@ fn cooked_elemental_contact_knowledge_survives_save_and_next_encounter() -> Resu
                 }
                 Ok(())
             })?;
-        let enemy = &f.candidate.setup.enemies[0];
+        let enemy = &f.live().setup.enemies[0];
         let monster = enemy.reward.monster.clone();
         monster_for_scan = Some(monster.clone());
         let target = enemy.actor;
@@ -35,7 +36,7 @@ fn cooked_elemental_contact_knowledge_survives_save_and_next_encounter() -> Resu
         let caster = ActorId::from_index(1)?;
         let action = f
             .battle
-            .prepared_technique(caster, technique(&f.candidate.session, 66)?)
+            .prepared_technique(caster, technique(&f.live().session, 66)?)
             .context("missing Fire Ball")?
             .action;
         f.battle
@@ -48,10 +49,10 @@ fn cooked_elemental_contact_knowledge_survives_save_and_next_encounter() -> Resu
                 break;
             }
         }
-        ensure!(contact, "spell never reached the enemy");
+        contact.require("spell never reached the enemy")?;
         assert_eq!(f.battle.actors()[target].weakness_known, weak);
         assert_eq!(f.battle.actors()[target].resistance_known, resistant);
-        let restored = f.candidate.escape_save(&mut f.battle)?;
+        let restored = f.escape_save()?;
         observe!("saved elemental discoveries";
             restored.monsters[&monster].weakness_known => weak;
             restored.monsters[&monster].resistance_known => resistant;
@@ -85,7 +86,7 @@ fn cooked_elemental_contact_knowledge_survives_save_and_next_encounter() -> Resu
         .find(|actor| actor.side == Side::Enemy)
         .unwrap();
     assert!(enemy.weakness_known && enemy.resistance_known);
-    let snapshot = scanned.candidate.snapshot_party(&scanned.battle)?;
+    let snapshot = scanned.live().snapshot_party(&scanned.battle)?;
     assert!(!snapshot.monsters[&monster].weakness_known);
     assert!(!snapshot.monsters[&monster].resistance_known);
     Ok(())

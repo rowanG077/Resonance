@@ -8,15 +8,13 @@ pub(super) const RESOURCE_LIMIT: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
-    pub name_hash: u32,
-    pub size: u64,
-    pub stored_size: u64,
-    pub offset: u64,
+    size: u64,
+    stored_size: u64,
+    offset: u64,
     /// Some shipped records have garbage after a NUL or an invalid length.
     /// Keep the original field; never use it as an unchecked filesystem path.
-    pub extension_bytes: [u8; 10],
-    pub extension_length: u8,
-    pub indexed: bool,
+    extension_bytes: [u8; 10],
+    extension_length: u8,
 }
 
 impl Entry {
@@ -27,18 +25,16 @@ impl Entry {
     }
 
     pub fn read(&self, reader: &mut (impl Read + Seek)) -> Result<Vec<u8>> {
-        requirements!("Steam resource exceeds 64 MiB" =>
-            self.size <= RESOURCE_LIMIT, self.stored_size <= RESOURCE_LIMIT
-        );
+        (self.size <= RESOURCE_LIMIT && self.stored_size <= RESOURCE_LIMIT)
+            .require("Steam resource exceeds 64 MiB")?;
         reader.seek(SeekFrom::Start(self.offset))?;
         let mut stored = vec![0; usize::try_from(self.stored_size)?];
         reader.read_exact(&mut stored)?;
         if stored.starts_with(b"TLZC") {
             decode_tlzc(&stored, self.size)
         } else {
-            requirements!("compressed Steam resource has no TLZC header" =>
-                self.size == self.stored_size
-            );
+            (self.size == self.stored_size)
+                .require("compressed Steam resource has no TLZC header")?;
             Ok(stored)
         }
     }
@@ -47,31 +43,21 @@ impl Entry {
 #[derive(Debug)]
 pub(crate) struct Directory {
     /// Physical records include resources omitted from the game's lookup table.
-    pub entries: Vec<Entry>,
-    pub lookup: BTreeMap<u32, usize>,
-}
-
-pub(super) fn u32(bytes: &[u8], offset: usize) -> Result<u32> {
-    Ok(u32::from_le_bytes(
-        *le::chunk(bytes, offset).context("truncated Steam word")?,
-    ))
-}
-
-fn u64(bytes: &[u8], offset: usize) -> Result<u64> {
-    Ok(u64::from_le_bytes(
-        *le::chunk(bytes, offset).context("truncated Steam double word")?,
-    ))
+    entries: Vec<Entry>,
+    /// The native lookup is already sorted. Retain the compact pair table
+    /// and binary-search it directly, keeping physical slot IDs intact.
+    lookup: Vec<(u32, u32)>,
 }
 
 fn table<const WIDTH: usize>(bytes: &[u8], pointer: usize) -> Result<&[[u8; WIDTH]]> {
-    let count = u32(bytes, pointer + 4)? as usize;
+    let count = word(bytes, pointer + 4)? as usize;
     let offset = pointer
-        .checked_add(u32(bytes, pointer)? as usize)
+        .checked_add(word(bytes, pointer)? as usize)
         .context("Steam directory offset overflow")?;
     let size = count
         .checked_mul(WIDTH)
         .context("Steam directory size overflow")?;
-    requirements!("Steam directory table overlaps its header" => offset >= HEADER_SIZE);
+    (offset >= HEADER_SIZE).require("Steam directory table overlaps its header")?;
     bytes
         .get(offset..)
         .and_then(|b| b.get(..size))
@@ -86,44 +72,44 @@ impl Directory {
                 "unsupported Steam virtual archive tables";
         }
         let rows = table::<RECORD_SIZE>(bytes, 24)?;
-        let mut entries = read_rows(rows.iter().enumerate(), |(index, row)| {
-            native! { archive row;
+        let entries = read_rows(rows.iter().enumerate(), |(index, row)| {
+            native! { le row;
                 u64 { size: 0, stored_size: 8, offset: 16 };
                 check offset.checked_add(stored_size).is_some_and(|end| end <= data_size),
                     "Steam archive record {index} exceeds data file";
                 check row[39] == 0, "unsupported Steam archive record flags";
             }
             Ok(Entry {
-                name_hash: u32(row, 24)?,
                 size,
                 stored_size,
                 offset,
                 extension_bytes: row[28..38].try_into()?,
                 extension_length: row[38],
-                indexed: false,
             })
         })?;
 
-        let mut lookup = BTreeMap::new();
         let mut previous = None;
-        for row in table::<8>(bytes, 8)? {
-            native! { archive row;
-                hash: u32 @ 0;
-                index: offset @ 4;
+        let lookup = read_rows(table::<8>(bytes, 8)?, |row| {
+            native! { le row;
+                u32 { hash: 0, index: 4 };
                 check previous.is_none_or(|previous| previous < hash),
                     "unsorted or duplicate Steam lookup hash";
             }
             previous = Some(hash);
-            let entry = lookup!(mut entries[index] => "Steam lookup references an absent record")?;
-            requirements!("Steam lookup hash disagrees with its record" => entry.name_hash == hash);
-            entry.indexed = true;
-            lookup.insert(hash, index);
-        }
+            let record =
+                lookup!(rows[index as usize] => "Steam lookup references an absent record")?;
+            (word(record, 24)? == hash).require("Steam lookup hash disagrees with its record")?;
+            Ok((hash, index))
+        })?;
         Ok(Self { entries, lookup })
     }
 
     pub fn find(&self, name: &str) -> Option<&Entry> {
-        self.entries.get(*self.lookup.get(&name_hash(name))?)
+        let key = self
+            .lookup
+            .binary_search_by_key(&name_hash(name), |entry| entry.0)
+            .ok()?;
+        self.entries.get(self.lookup[key].1 as usize)
     }
 }
 
@@ -138,7 +124,7 @@ pub fn name_hash(name: &str) -> u32 {
 }
 
 fn decode_tlzc(bytes: &[u8], expected: u64) -> Result<Vec<u8>> {
-    native! { archive bytes;
+    native! { le bytes;
         check bytes.len() >= 24, "truncated TLZC header";
         check bytes[..8] == *b"TLZC\x01\x02\0\0", "unsupported TLZC compression method or version";
         stored: offset @ 8 => stored == bytes.len(), "TLZC stored length mismatch";
@@ -149,10 +135,10 @@ fn decode_tlzc(bytes: &[u8], expected: u64) -> Result<Vec<u8>> {
     let mut output = vec![0; usize::try_from(expected)? + 1];
     let mut decoder = flate2::Decompress::new(false);
     let status = decoder.decompress(&bytes[24..], &mut output, flate2::FlushDecompress::Finish)?;
-    requirements!("incomplete TLZC stream or incorrect expanded length" =>
-        status == flate2::Status::StreamEnd,
-        decoder.total_in() == (bytes.len() - 24) as u64, decoder.total_out() == expected
-    );
+    (status == flate2::Status::StreamEnd
+        && decoder.total_in() == (bytes.len() - 24) as u64
+        && decoder.total_out() == expected)
+        .require("incomplete TLZC stream or incorrect expanded length")?;
     output.truncate(expected as usize);
     Ok(output)
 }

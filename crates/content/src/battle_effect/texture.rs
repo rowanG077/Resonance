@@ -1,6 +1,6 @@
 //! Effect images and palette selection shared by native import, mods and playback.
-use crate::{font::UiTexture, texture::Sampler};
-use anyhow::{Context, Result, ensure};
+use crate::{Required, font::UiTexture, texture::Sampler};
+use anyhow::{Context, Result};
 
 /// A palette page. Its authored UV space is independent of the stored pixels.
 #[symphonia_script::asset(strict, PartialEq, Eq)]
@@ -31,22 +31,19 @@ impl From<UiTexture> for EffectImage {
 impl EffectImage {
     pub fn validate(&self) -> Result<()> {
         crate::media::validate_reference(&self.path)?;
-        requirements!("invalid effect image size" =>
-            self.size.iter().all(|n| (1..=4096).contains(n))
-        );
-        Ok(())
+        self.size
+            .iter()
+            .all(|n| (1..=4096).contains(n))
+            .require("invalid effect image size")
     }
 
     pub(super) fn prepare(&mut self, read: &mut impl crate::media::Reader) -> Result<()> {
         use crate::media::Selector;
         use resonance_formats::texture;
         let selected = read.resolve(&self.path)?;
-        ensure!(
-            selected.extension() == "ktx2"
-                && matches!(selected.selector, Selector::Whole | Selector::Region(_)),
-            "expected KTX2 sprite {}",
-            self.path
-        );
+        (selected.extension() == "ktx2"
+            && matches!(selected.selector, Selector::Whole | Selector::Region(_)))
+        .require_with(|| format!("expected KTX2 sprite {}", self.path))?;
         let bytes = read
             .read(&self.path)
             .with_context(|| format!("effect image {}", self.path))?;
@@ -113,21 +110,21 @@ impl Palette {
 
 impl EffectTexture {
     fn validate(&self) -> Result<()> {
-        ensure!(!self.images.is_empty(), "empty effect texture");
+        (!self.images.is_empty()).require("empty effect texture")?;
         for image in &self.images {
             crate::media::validate_reference(&image.path)?;
         }
         self.sampler.validate()?;
-        requirements!("too many effect palette sets" => self.palette_sets.len() <= 256);
+        (self.palette_sets.len() <= 256).require("too many effect palette sets")?;
         for set in &self.palette_sets {
             let present = match set {
                 Palette::Constant(page) => *page < self.images.len(),
                 Palette::Choices(pages) => {
-                    ensure!(pages.len() <= 256, "too many effect palette choices");
+                    (pages.len() <= 256).require("too many effect palette choices")?;
                     pages.iter().flatten().all(|&page| page < self.images.len())
                 }
             };
-            ensure!(present, "effect palette image is missing");
+            present.require("effect palette image is missing")?;
         }
         Ok(())
     }
@@ -141,7 +138,7 @@ impl EffectTexture {
             None => None,
         }
         .context("effect palette selector is not prepared")?;
-        ensure!(page < self.images.len(), "effect palette image is missing");
+        (page < self.images.len()).require("effect palette image is missing")?;
         Ok(page)
     }
 }

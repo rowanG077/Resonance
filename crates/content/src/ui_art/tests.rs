@@ -25,7 +25,7 @@ fn battle_roles_mod_independently_and_bad_portraits_stay_optional() -> Result<()
     fixture.write(&format!("overlay/{portrait}"), b"invalid portrait texture");
     let library = crate::library::Library::open_paths(&root, &mods)?;
     let capture = |diagnostics: &Diagnostics| {
-        battle_ui::document::capture(&mut library.snapshot(), diagnostics, &|| false)
+        battle_ui::document::capture(&mut library.prepare(diagnostics.clone(), &|| false))
     };
     expect_failure(capture(&Diagnostics::new(true)), &[portrait]);
     let diagnostics = Diagnostics::new(false);

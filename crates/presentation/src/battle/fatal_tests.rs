@@ -5,19 +5,16 @@
 use super::*;
 use crate::battle::fixtures::actor_id;
 use crate::battle_audio::Playback;
-use crate::test_support::{TestApp, await_preparation, encode_field_save, run_options, until};
+use crate::test_support::prelude::*;
+use crate::test_support::{encode_field_save, run_options, until};
 use crate::{field_audio::validation, game_over, loading, new_game, saves};
 use bevy::prelude::KeyCode::{ArrowDown, ArrowLeft, ArrowRight, Enter, Escape};
-use resonance_content::observe;
 use resonance_formats::save::{SlotId, Store};
 use resonance_game::battle::command::{InputKind, View};
 use resonance_game::menu::Page;
 use resonance_game::{battle::encounter::fixtures::native_formation, field::FieldCheckpoint};
 use saves::title::TitleMenu;
-use std::{
-    path::{Path, PathBuf},
-    sync::{Mutex, Weak},
-};
+use std::sync::{Mutex, Weak};
 
 #[derive(Clone, Copy)]
 enum Pass {
@@ -54,18 +51,19 @@ fn scene_mut(world: &mut World) -> &mut Scene {
 
 impl Fixture {
     fn new(label: &str) -> Result<Self> {
-        Self::with_package(label, |_| {})
+        Self::with_entry(label, |_| {})
     }
 
-    fn with_package(label: &str, configure: impl FnOnce(&mut Package)) -> Result<Self> {
-        Self::configured(label, &[], |_| {}, |_, package| configure(package))
+    fn with_entry(label: &str, configure: impl FnOnce(&mut Entry)) -> Result<Self> {
+        Self::configured(label, &[], |_| {}, configure, |_| {})
     }
 
     fn configured(
         label: &str,
         overlays: &[PathBuf],
         configure_session: impl FnOnce(&mut new_game::Session),
-        configure_scene: impl FnOnce(&mut World, &mut Package),
+        configure_entry: impl FnOnce(&mut Entry),
+        configure_scene: impl FnOnce(&mut World),
     ) -> Result<Self> {
         let root = crate::test_support::asset_root();
         let directory = tempfile::Builder::new()
@@ -74,18 +72,13 @@ impl Fixture {
         let mut mods = Vec::new();
         mods.extend(std::env::var_os("RESONANCE_NAMED_TITLE_FIELDS").map(PathBuf::from));
         mods.extend_from_slice(overlays);
-        let library = resonance_content::library::Library::open_paths(&root, &mods)?;
+        let library = crate::test_support::Install::layered(root.clone(), &mods)?.base;
         let (field, saved) = crate::test_support::iselia(&library, Diagnostics::new(true))?;
-        let files = field.menu.files.clone();
+        let files = field.menu().files.clone();
         let resident = loading::Resident::default();
         resident.files.install(files);
         let bytes = encode_field_save("Fatal host fixture", "Iselia", saved.clone())?;
-        let mut session = await_preparation(&loading::Pending::start(
-            root.clone(),
-            Some(bytes.clone()),
-            None,
-            &resident,
-        )?)?;
+        let mut session = crate::test_support::load_save(&root, &resident, &bytes)?;
         let audio = validation::Playback::new(
             session.audio.take().context("missing field audio")?,
             session.field_mut(),
@@ -103,7 +96,10 @@ impl Fixture {
         let events = &session.events;
         let field_tick = events.tick();
         let party = serde_json::to_value(&events.world.party)?;
-        let mut package = fixtures::prepare(&session, &request, &resident)?;
+        let mut entry = super::capture_entry(&session, &request, &resident)?;
+        configure_entry(&mut entry);
+        let package =
+            crate::test_support::await_preparation(&super::prepare_entry(entry, &resident)?)?;
         let store = Store::new(directory.path());
         store.write(&SlotId::new("001")?, &bytes)?;
         let title = crate::title_field::prepare(&library, false, resident.diagnostics.clone())?;
@@ -111,14 +107,10 @@ impl Fixture {
         loading::resident_source(&mut app, &resident);
         crate::test_support::image_plugins(&mut app);
         app.init_asset::<Mesh>()
-            .init_asset::<bevy::gltf::Gltf>()
-            .init_asset::<WorldAsset>()
-            .init_asset::<crate::field_ui::Surface>()
+            .init_asset::<crate::model_asset::Model>()
             .init_resource::<crate::field_ui::Resident>()
             .init_asset::<crate::materials::TitleSurface>()
             .init_asset::<crate::materials::TitleOutput>()
-            .init_asset::<crate::audio::GameAudio>()
-            .init_asset::<crate::field_audio::FieldSource>()
             .init_resource::<crate::scene::FieldAssets>()
             .init_resource::<crate::scene::SampledImages>()
             .insert_resource(crate::Art::new(&title.scene.art, vec![]))
@@ -129,9 +121,7 @@ impl Fixture {
                 files: Some(title.files),
                 menu_scripts: title.menu_scripts,
             })
-            .init_resource::<crate::field_view::Controls>()
             .init_resource::<crate::field_view::Prediction>()
-            .init_resource::<input::Controls>()
             .init_resource::<crate::input_icons::DeviceTracker>()
             .insert_resource(MenuMemory {
                 ui: {
@@ -143,7 +133,7 @@ impl Fixture {
                 },
             })
             .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<crate::PendingInput>()
+            .init_resource::<crate::input::Controls>()
             .init_resource::<crate::display::Display>()
             .insert_resource(crate::display::OutputStage::Framebuffer)
             .init_resource::<crate::audio::MenuSounds>()
@@ -158,15 +148,14 @@ impl Fixture {
             .insert_resource(resident.clone())
             .insert_resource(audio.control())
             .insert_resource(session)
-            .add_systems(
-                PreUpdate,
-                (input::gather, crate::field_view::gather_controls),
-            )
+            .add_systems(PreUpdate, crate::input::gather)
             .add_systems(
                 FixedUpdate,
-                crate::field_view::advance_live.run_if(field_running),
+                crate::field_view::advance_live
+                    .in_set(crate::timing::Tick::Field)
+                    .run_if(field_running),
             )
-            .add_systems(FixedUpdate, advance.after(crate::field_view::advance_live));
+            .add_systems(FixedUpdate, fixed_visits());
         saves::install(
             &mut app,
             &saves::SaveOptions {
@@ -175,6 +164,7 @@ impl Fixture {
             },
             false,
         )?;
+        crate::timing::order(&mut app);
         game_over::install(&mut app)?;
         app.world_mut()
             .spawn((Camera::default(), Projection::default(), crate::FieldCamera));
@@ -190,8 +180,8 @@ impl Fixture {
                 source: image.clone(),
                 brightness: Vec4::ONE,
             });
-        configure_scene(world, &mut package);
-        let mut scene = construct_scene(world, package, RenderTarget::default())?;
+        configure_scene(world);
+        let mut scene = construct_scene(world, package, RenderTarget::default(), &request)?;
         let art = scene.game_over.as_mut().context("fatal art missing")?;
         art.prepare(&mut world.commands());
         world.flush();
@@ -207,7 +197,6 @@ impl Fixture {
         app.insert_resource(Owner {
             request: request.clone(),
             phase: Phase::Scene(Box::new(scene)),
-            input_tick: 0,
             publish_field: false,
         });
         // Transfer the running decoder to the real output owner. Observations
@@ -221,7 +210,7 @@ impl Fixture {
             })))
         })?;
         let audio_entity = app.spawn_node((
-            crate::audio_output::Player::<crate::field_audio::FieldSource>(Handle::default()),
+            crate::audio_output::Player::<crate::field_audio::FieldSource>::attached(),
             crate::audio_output::Sink(audio_handle.clone()),
         ));
         Ok(Self {
@@ -258,11 +247,11 @@ impl Fixture {
     }
 
     fn candidate(&self) -> &results::Candidate {
-        self.scene().sim.candidate.as_ref().unwrap()
+        self.scene().sim.lifecycle.candidate().unwrap()
     }
 
     fn command(&self) -> Option<command::Frame> {
-        self.scene().sim.lifecycle.commands().frame()
+        self.scene().sim.lifecycle.commands().frame().cloned()
     }
 
     fn view(&self) -> View {
@@ -338,30 +327,29 @@ impl Fixture {
         world.run_schedule(PreUpdate);
         world.run_schedule(FixedUpdate);
         if let Some(scene) = world.get_resource::<Owner>().and_then(Owner::scene)
-            && let Some(completed) = &scene.completed
+            && let Some(completed) = scene.sim.lifecycle.completed()
         {
-            observe!(completed.result => BattleResult::Defeat, scene.sim.candidate.is_none());
+            observe!(completed.result => BattleResult::Defeat, scene.sim.lifecycle.candidate().is_none());
             self.completions += 1;
         }
         // The live schedule runs manage after field preparation, then the
         // game-over and save UI passes. No GPU preparation pass is simulated.
         manage(world);
         saves::update(world);
+        if world.contains_resource::<new_game::Request>() {
+            new_game::transition(world);
+        }
         world.run_schedule(Update);
         world.flush();
         Self::finish_draws(world);
-        ensure!(
-            world
-                .get_resource::<Owner>()
-                .is_none_or(|owner| !owner.failed()),
-            "fatal host entered failed phase"
-        );
-        ensure!(
-            world
-                .get_resource::<Messages<AppExit>>()
-                .is_none_or(|messages| messages.is_empty()),
-            "fatal host requested application exit"
-        );
+        (world
+            .get_resource::<Owner>()
+            .is_none_or(|owner| !owner.failed()))
+        .require("fatal host entered failed phase")?;
+        (world
+            .get_resource::<Messages<AppExit>>()
+            .is_none_or(|messages| messages.is_empty()))
+        .require("fatal host requested application exit")?;
         self.advance_audio(534)?;
         Ok(())
     }
@@ -369,16 +357,13 @@ impl Fixture {
     fn advance_audio(&mut self, frames: u32) -> Result<()> {
         for _ in 0..frames * 2 {
             let sample = self.mixer.next().context("offline mixer ended")?;
-            ensure!(sample.is_finite(), "nonfinite field audio output");
+            sample.is_finite().require("nonfinite field audio output")?;
         }
         if let Some(audio) = self.audio.upgrade() {
             audio.lock().unwrap().battle_state()?;
         } else {
-            ensure!(
-                self.app.world().get_entity(self.audio_entity).is_err()
-                    && self.audio_handle.empty(),
-                "audio decoder stopped before its owner retired"
-            );
+            (self.app.world().get_entity(self.audio_entity).is_err() && self.audio_handle.empty())
+                .require("audio decoder stopped before its owner retired")?;
         }
         Ok(())
     }
@@ -412,18 +397,14 @@ impl Fixture {
             }
             self.step(None)?;
         }
-        ensure!(
-            self.core().phase() == BattlePhase::Combat,
-            "encounter did not complete entry"
-        );
-        Ok(())
+        (self.core().phase() == BattlePhase::Combat).require("encounter did not complete entry")
     }
 
     fn install_menu_script(&mut self, source: &str) -> Result<()> {
         let candidate = scene_mut(self.app.world_mut())
             .sim
-            .candidate
-            .as_mut()
+            .lifecycle
+            .candidate_mut()
             .unwrap();
         candidate.set_menu_scripts(menu_script::fixture("scripts/menu/battle.sym", source)?);
         Ok(())
@@ -441,9 +422,8 @@ impl Fixture {
         let world = self.app.world_mut();
         let defeat_music = world
             .resource::<new_game::Session>()
-            .files()
-            .library()
-            .context("fixture namespace absent")?
+            .data()
+            .namespace
             .native_key::<resonance_content::music::Definition>(96)?;
         world
             .resource::<Playback>()
@@ -454,16 +434,7 @@ impl Fixture {
             .world
             .gameplay_random;
         let scene = scene_mut(world);
-        let candidate = scene.sim.candidate.take().unwrap();
-        let mut party = candidate.persistent_party().clone();
-        for member in &mut party.members {
-            member.hp = 0;
-        }
-        scene.completed = Some(results::Completed {
-            party,
-            gameplay_random,
-            result: BattleResult::Defeat,
-        });
+        scene.sim.lifecycle.end_defeated(gameplay_random);
         self.step(None)?;
         let world = self.app.world();
         let field = self.session().field();
@@ -553,23 +524,25 @@ impl Fixture {
                 world.flush();
                 let mut queue = bevy::ecs::world::CommandQueue::default();
                 let commands = &mut Commands::new(&mut queue, world);
-                let mut command = scene.sim.lifecycle.commands().frame();
                 let result = match pass {
-                    Hud => render_hud(scene, time, commands, world.resource(), world.resource()),
-                    Pass::Page => render_menu(
+                    Hud => render_hud(
                         scene,
-                        command.as_ref(),
-                        time,
+                        prediction::Draw::from_time(time),
                         commands,
                         world.resource(),
                         world.resource(),
                     ),
+                    Pass::Page => {
+                        render_menu(scene, time, commands, world.resource(), world.resource())
+                    }
                     Strip => {
                         scene.hud.windows.clear_page(commands);
-                        render_command_strip(scene, &mut command, default(), commands)
-                            .map(|_| false)
+                        render_command_strip(scene, default()).map(|_| false)
                     }
                 };
+                // Publish even a failed pass so no stale command geometry remains.
+                let published = scene.hud.publish(commands);
+                let result = result.and_then(|shown| published.map(|()| shown));
                 queue.apply(world);
                 Self::finish_draws(world);
                 (scene.menu_ready, result)
@@ -717,9 +690,8 @@ fn check_recorder(example: &str) -> Result<()> {
         |session| {
             // Teach the remembered character an arte before opening the recorder.
             let owner = session
-                .files()
-                .library()
-                .unwrap()
+                .data()
+                .namespace
                 .native_key::<resonance_content::characters::Entry>(3)
                 .unwrap();
             let technique = session.data().characters[&owner]
@@ -729,10 +701,14 @@ fn check_recorder(example: &str) -> Result<()> {
                 .clone();
             let party = session.events.world.party.as_mut().unwrap();
             let index = party.member_index(&owner).unwrap();
-            party.members[index].techniques.insert(technique.clone());
+            party.members[index]
+                .training
+                .techniques
+                .insert(technique.clone());
             learned = Some(technique);
         },
-        |_, _| {},
+        |_| {},
+        |_| {},
     )?;
     fixture.open_commands(true)?;
     fixture.draw(Hud)?;
@@ -773,12 +749,41 @@ fn check_recorder(example: &str) -> Result<()> {
         .app
         .init_resource::<crate::testing::Controls>()
         .add_message::<KeyboardInput>()
-        .configure_sets(PreUpdate, crate::input::HostActions.before(input::gather))
         .add_systems(
             PreUpdate,
             crate::testing::controls.in_set(crate::input::HostActions),
         );
     crate::input::install(&mut fixture.app);
+    // A recorder can consume a key between two draws without a fixed tick.
+    // The ordinary button sample stays identical, but the next script sees
+    // a different chord. Verify reuse before the edit and a fresh branch after.
+    let mut cache = field_view::Prediction::default();
+    cache.reserve()?;
+    cache.alpha = 0.5;
+    let mut forecast = |fixture: &Fixture| {
+        let world = fixture.app.world();
+        let controls = &world.resource::<crate::input::Controls>().battle;
+        let draw = prediction::Draw::sample(
+            &mut cache,
+            fixture.request.id(),
+            fixture.scene(),
+            controls,
+            world.get_resource::<battle_audio::Playback>(),
+            None,
+        );
+        assert!(draw.time.next.is_some());
+        (cache.counts(), controls.peek(), fixture.scene().source.tick)
+    };
+    let (built, buttons, tick) = forecast(&fixture);
+    assert_eq!(built, [1, 0]);
+    assert_eq!(forecast(&fixture).0, [1, 1]);
+    fixture
+        .app
+        .edit_resource::<ButtonInput<KeyCode>>()
+        .press(F1);
+    fixture.app.world_mut().run_schedule(PreUpdate);
+    assert_eq!(forecast(&fixture), ([2, 1], buttons, tick));
+
     let send = |fixture: &mut Fixture, key_code, logical_key, state| {
         fixture.app.world_mut().write_message(KeyboardInput {
             key_code,
@@ -850,7 +855,7 @@ fn check_recorder(example: &str) -> Result<()> {
 #[test]
 #[ignore = "requires cooked field and battle assets; CPU menu composition and input only"]
 fn linked_painter_uses_the_same_menu_canvas_from_main_and_battle() -> Result<()> {
-    use crate::field_ui::{MenuDraws, MenuOverlay, UiGeometry};
+    use crate::field_ui::{MenuDraws, MenuOverlay, UiCanvas};
     use resonance_events::input::Button;
     use resonance_game::menu::Menu;
 
@@ -916,10 +921,9 @@ fn linked_painter_uses_the_same_menu_canvas_from_main_and_battle() -> Result<()>
         let report = world.resource::<MenuDraws>().0.lock().unwrap();
         let mut frame = crate::materials::GeometryFrame::default();
         for entity in &report.expected {
-            world
-                .get::<UiGeometry>(entity.id())
-                .unwrap()
-                .append_to(&mut frame);
+            for draw in world.get::<UiCanvas>(entity.id()).unwrap().draws().iter() {
+                draw.append_to(&mut frame);
+            }
         }
         frame.finish();
         assert!(
@@ -930,8 +934,13 @@ fn linked_painter_uses_the_same_menu_canvas_from_main_and_battle() -> Result<()>
         );
     };
 
-    let mut fixture =
-        Fixture::configured("linked-paint", &[layer.path().into()], |_| {}, |_, _| {})?;
+    let mut fixture = Fixture::configured(
+        "linked-paint",
+        &[layer.path().into()],
+        |_| {},
+        |_| {},
+        |_| {},
+    )?;
     fixture.open_commands(true)?;
     fixture.press_each(&[ArrowDown, Enter])?;
     let candidate = fixture.candidate();
@@ -961,7 +970,7 @@ fn linked_painter_uses_the_same_menu_canvas_from_main_and_battle() -> Result<()>
     assert!(candidate.replaces_command_page());
     let owner = fixture.app.read_resource::<Owner>();
     let (editor, party, tick) = owner.menu_editor().context("missing editor preview")?;
-    observe!(tick => owner.input_tick, editor.checkpoint.is_none());
+    observe!(tick => owner.scene().unwrap().source.tick, editor.checkpoint.is_none());
     let [resonance_game::menu::script::Draw::Scene(scene)] =
         editor.script_frame().unwrap().commands.as_slice()
     else {
@@ -989,7 +998,6 @@ fn linked_painter_uses_the_same_menu_canvas_from_main_and_battle() -> Result<()>
         |path| Ok(files.read(path)?.to_vec()),
         files.library().unwrap(),
         world.resource(),
-        &mut Assets::default(),
         files.diagnostics(),
         world.resource(),
     )?;
@@ -1051,8 +1059,9 @@ fn battle_menu_script_replaces_the_strip_and_reports_errors_once() -> Result<()>
 #[ignore = "requires current cooked opening/title assets; CPU menu publication and input only"]
 fn failed_battle_page_hides_stale_geometry_and_returns_input_to_commands() -> Result<()> {
     for paranoid in [false, true] {
-        let mut fixture = Fixture::with_package(&format!("menu-{paranoid}"), |package| {
-            for caption in Arc::make_mut(&mut Arc::make_mut(&mut package.data).rules)
+        let mut fixture = Fixture::with_entry(&format!("menu-{paranoid}"), |entry| {
+            let (_, data) = entry.fixture_inputs();
+            for caption in Arc::make_mut(&mut Arc::make_mut(data).rules)
                 .presentation
                 .strategy
                 .as_mut()
@@ -1111,24 +1120,21 @@ fn failed_item_selector_hides_previous_actor_and_recovers_input_by_policy() -> R
     };
     let party = |fixture: &Fixture| serde_json::to_value(fixture.candidate().persistent_party());
     for paranoid in [false, true] {
-        let mut fixture = Fixture::with_package(&format!("selector-{paranoid}"), |package| {
-            let party = &mut package.party;
+        let mut fixture = Fixture::with_entry(&format!("selector-{paranoid}"), |entry| {
+            let (party, data) = entry.fixture_inputs();
             for (slot, name) in [Some("Actor A".into()), None].into_iter().enumerate() {
                 let index = party.member_index(&party.formation[slot]).unwrap();
                 party.members[index].name = name;
             }
             // Unsupported saved names get a fallback glyph. Authored names stay strict.
-            Arc::make_mut(&mut Arc::make_mut(&mut package.data).rules)
+            Arc::make_mut(&mut Arc::make_mut(data).rules)
                 .initial_names
                 .insert(party.formation[1].clone(), "B\u{10ffff}".into());
-            let item = package
-                .assets
-                .files
-                .library()
-                .unwrap()
+            let item = data
+                .namespace
                 .native_key::<resonance_content::items::Entry>(2)
                 .unwrap();
-            package.party.items = [(item, 5)].into();
+            party.items = [(item, 5)].into();
         })?;
         fixture.open_commands(paranoid)?;
         fixture.press_each(&[ArrowRight; 4])?;
@@ -1255,7 +1261,7 @@ resonance_content::scenarios! {
     "requires current cooked opening/title assets; no GPU or audio device";
     setup {}
     battle_activation_retains_the_white_field_cover_without_a_shatter {
-        let fixture = Fixture::configured("white-entry", &[], completed_white_fade, |_, _| {})?;
+        let fixture = Fixture::configured("white-entry", &[], completed_white_fade, |_| {}, |_| {})?;
         let scene = fixture.scene();
         let mut frame = scene.sim.core.snapshot();
         scene.sim.lifecycle.apply_view(&mut frame)?;
@@ -1273,16 +1279,23 @@ resonance_content::scenarios! {
 }
 
 fn check_camera_release(ready_on: u32) -> Result<()> {
-    let mut fixture =
-        Fixture::configured("shatter-reveal", &[], completed_white_fade, |world, _| {
+    let mut fixture = Fixture::configured(
+        "shatter-reveal",
+        &[],
+        completed_white_fade,
+        |_| {},
+        |world| {
             world.insert_resource(transition::State::captured_for_test());
-        })?;
-    transition::install(&mut fixture.app);
+        },
+    )?;
     fixture
         .app
         .init_resource::<crate::boot::Playback>()
         .init_resource::<crate::movie::Playback>()
-        .add_systems(FixedUpdate, crate::timing::advance_clock.before(advance));
+        .add_systems(
+            FixedUpdate,
+            crate::timing::advance_clock.in_set(crate::timing::Tick::Clock),
+        );
     let world = fixture.app.world_mut();
     world
         .resource::<loading::Resident>()
@@ -1325,7 +1338,7 @@ fn check_camera_release(ready_on: u32) -> Result<()> {
             world.resource::<new_game::Session>().play_time.total() - played => u64::from(age);
             owner.view_ready() => tick >= ready_on;
             owner.presenting() => tick >= ready_on && age >= 22;
-            owner.input_tick => battle_update;
+            scene.source.tick => battle_update;
             frame.event_fade.is_none(), "unexpected entry cover";
             frame.update => u64::from(battle_update);
             scene.failure.is_none();
@@ -1345,16 +1358,65 @@ fn check_camera_release(ready_on: u32) -> Result<()> {
 
 #[test]
 #[ignore = "requires current cooked opening/title assets; no GPU or audio device"]
+fn field_motor_stays_silent_from_battle_entry_through_retirement() -> Result<()> {
+    use bevy::input::gamepad::GamepadRumbleRequest::{self, Add, Stop};
+    use resonance_events::rumble::Rumble;
+    let mut fixture = Fixture::new("motor-handoff")?;
+    let app = &mut fixture.app;
+    app.insert_resource(crate::display::OutputStage::Scanout)
+        .init_resource::<Time>()
+        .init_resource::<Time<Fixed>>()
+        .init_resource::<rumble::State>()
+        .add_message::<GamepadRumbleRequest>();
+    let pad = app.spawn_node(Gamepad::default());
+    let world = app.world_mut();
+    let owner = world.remove_resource::<Owner>().unwrap();
+    let resident = world.resource::<loading::Resident>().clone();
+    resident.battle.store(false, Ordering::Release);
+    {
+        let mut session = world.resource_mut::<new_game::Session>();
+        let field = &mut session.events.world;
+        field.party.as_mut().unwrap().settings.preferences.rumble = true;
+        field.rumble = Some(Rumble::new(0, -1, false, field.tick).unwrap());
+    }
+    let mut schedule = Schedule::default();
+    schedule.add_systems(rumble::present);
+    let mut present = |world: &mut World| {
+        schedule.run(world);
+        world
+            .resource_mut::<Messages<GamepadRumbleRequest>>()
+            .drain()
+            .collect::<Vec<_>>()
+    };
+    assert!(matches!(&present(world)[..], [Add { gamepad, .. }] if *gamepad == pad));
+    assert!(present(world).is_empty());
+    // The field's request has already been taken. Its rumble is retained and
+    // its clock suspended throughout the battle and any game-over transition.
+    resident.battle.store(true, Ordering::Release);
+    world.insert_resource(owner);
+    scene_mut(world).state = SceneState::Activating;
+    assert!(matches!(&present(world)[..], [Stop { gamepad }] if *gamepad == pad));
+    scene_mut(world).state = SceneState::Active;
+    assert!(present(world).is_empty());
+    world.remove_resource::<Owner>();
+    assert!(present(world).is_empty());
+    resident.battle.store(false, Ordering::Release);
+    assert!(matches!(&present(world)[..], [Add { gamepad, .. }] if *gamepad == pad));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires current cooked opening/title assets; no GPU or audio device"]
 fn invalid_battle_music_keeps_field_audio_and_state() -> Result<()> {
     let mut fixture = Fixture::new("music-failure")?;
     let random_before = fixture.session().field().events.world.gameplay_random;
     let mut owner = fixture.app.world_mut().remove_resource::<Owner>().unwrap();
-    let mut playback = fixture
+    let playback = fixture
         .app
         .world_mut()
         .remove_resource::<Playback>()
         .unwrap();
-    assert!(playback.finish(&mut fixture.app.edit_resource(), true)?);
+    playback.finish(&mut fixture.app.edit_resource(), true)?;
     let field_music = fixture.sample_battle(1)?;
     assert!(!field_music.0);
     let scene = owner.scene_mut().unwrap();
@@ -1393,36 +1455,27 @@ fn demon_fang_predicts_weapon_trails_without_changing_committed_battle() -> Resu
             .context("Demon Fang was not prepared")?
             .action;
         core.set_control_mode(actor, resonance_battle::Control::Auto)?;
-        ensure!(
-            core.queue_technique(actor, action)?,
-            "Demon Fang was not queued"
-        );
+        core.queue_technique(actor, action)?
+            .require("Demon Fang was not queued")?;
     }
     let mut measurements = crate::test_support::PredictionMeasurements::new()?;
-    let mut cache = interpolation::Cache::default();
     let initial_uses = fixture.core().technique_uses(actor, demon_fang).unwrap();
     let mut sampled_swing = false;
-    for tick in 0..120 {
+    for _ in 0..120 {
         let scene = fixture.scene();
         let input = fixture
             .app
-            .read_resource::<input::Controls>()
-            .clone()
-            .sample();
+            .read_resource::<crate::input::Controls>()
+            .battle
+            .peek();
         let before = scene.sim.core.snapshot();
         let random = scene.sim.core.random_state();
-        let (predicted, sources) = measurements.measure(|storage| {
-            storage.branch(|sources| {
-                prediction::predict(
-                    scene,
-                    &input,
-                    scene.hud.results_on_last_page(),
-                    Default::default(),
-                    sources,
-                )
-            })
+        let visit = super::Visit::new(scene, input, VoiceActivity::default());
+        let (branch, sources) = measurements.measure(|storage| {
+            storage.branch(|sources| prediction::Branch::predict(scene, &visit, sources))
         })?;
-        let predicted = predicted.context("Demon Fang prediction")?;
+        let mut branch = branch.context("Demon Fang prediction")?;
+        let predicted = &branch.next;
         assert_eq!(scene.sim.core.snapshot(), before);
         assert_eq!(scene.sim.core.random_state(), random);
         assert!(sources.sources_unchanged());
@@ -1439,10 +1492,10 @@ fn demon_fang_predicts_weapon_trails_without_changing_committed_battle() -> Resu
                     .iter()
                     .find(|w| w.owner == actor && w.slot == Some(slot) && w.visible)
                     .context("Demon Fang ribbon has no sword")?;
-                ensure!(
-                    sword.attachment.is_some(),
-                    "Demon Fang sword lost its attachment"
-                );
+                sword
+                    .attachment
+                    .is_some()
+                    .require("Demon Fang sword lost its attachment")?;
                 let bone = sword.bones.last().context("Demon Fang sword has no tip")?;
                 Ok(
                     (Mat4::from_cols_array_2d(&sword.world) * Mat4::from_cols_array_2d(bone))
@@ -1452,8 +1505,7 @@ fn demon_fang_predicts_weapon_trails_without_changing_committed_battle() -> Resu
             let (a, b) = (tip(from)?, tip(&predicted.frame)?);
             let travel = a.distance(b);
             if travel > 0.02 {
-                let (frame, _) =
-                    cache.sample((tick, 1), from, &scene.sim.particles, &predicted, 0.5);
+                let frame = branch.blend.sample(from, &predicted.frame, 0.5);
                 let mid = tip(frame)?;
                 assert!(
                     [a, b]
@@ -1466,7 +1518,7 @@ fn demon_fang_predicts_weapon_trails_without_changing_committed_battle() -> Resu
         }
         fixture.step(None)?;
         assert_eq!(predicted.frame, *fixture.frame());
-        assert_eq!(predicted.particles, fixture.scene().sim.particles);
+        assert_eq!(predicted.frame.particles, fixture.frame().particles);
     }
     assert!(
         fixture.core().technique_uses(actor, demon_fang).unwrap() > initial_uses,
@@ -1474,10 +1526,7 @@ fn demon_fang_predicts_weapon_trails_without_changing_committed_battle() -> Resu
         fixture.frame().clock,
         fixture.core().activity(actor)
     );
-    ensure!(
-        sampled_swing,
-        "Demon Fang did not sample a moving sword during its ribbon cue"
-    );
+    sampled_swing.require("Demon Fang did not sample a moving sword during its ribbon cue")?;
     measurements.report("Battle arena 13");
     Ok(())
 }

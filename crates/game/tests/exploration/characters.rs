@@ -1,6 +1,5 @@
-use super::{Party, SessionData, common};
+use super::{Party, common};
 use anyhow::Result;
-use common::gameplay;
 use resonance_content::{
     characters::{Entry, Gain, Growth, GrowthKey},
     titles::Statistic,
@@ -9,8 +8,8 @@ use resonance_content::{
 #[test]
 #[ignore = "requires current character library; only metadata mods"]
 fn shared_growth_mods_preserve_fixed_range_random_draws_and_current_title_fallback() -> Result<()> {
-    let files = gameplay(&common::library(), true)?;
-    let original = SessionData::load(&files)?;
+    let files = common::library();
+    let original = common::rules(&files)?;
     let growth_key = GrowthKey::new("growth-profiles/magic-swordsman")?;
     let zelos = common::original::<Entry>(6);
     let kratos = common::original::<Entry>(9);
@@ -25,7 +24,7 @@ fn shared_growth_mods_preserve_fixed_range_random_draws_and_current_title_fallba
     >>("bindings/titles.jsonc")?;
     let title_key = bindings[&zelos].target(1)?.clone();
     let mut title = files.catalogue()?.get(&title_key)?.clone();
-    title.growth.insert(Statistic::Hp, 4.);
+    title.growth[Statistic::Hp as usize] = 4;
     let edits = tempfile::tempdir()?;
     common::write_mod(edits.path(), &growth_key.entry_path(), &growth)?;
     for key in [&zelos, &kratos] {
@@ -35,7 +34,7 @@ fn shared_growth_mods_preserve_fixed_range_random_draws_and_current_title_fallba
     }
     common::write_mod(edits.path(), &title_key.entry_path(), &title)?;
     let library = common::mod_library("growth edits", edits.path())?;
-    let data = SessionData::load(&gameplay(&library, true)?)?;
+    let data = common::rules(&library)?;
     let mut party = Party::new(&data, Default::default())?;
     for (character, gain) in [(5, 84), (8, 80)] {
         let mut draws = 0;

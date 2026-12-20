@@ -1,12 +1,11 @@
 //! Authored normal attacks, prepared on one elapsed gameplay timeline.
 #[cfg(test)]
 use crate::battle_action::Command as Op;
+use crate::prelude::*;
 use crate::{
     battle_action::{ActionHit, ActionPose, Command, MeleeContact, WeaponSlot},
     battle_voice::Sound,
 };
-use anyhow::Result;
-use serde::{Deserialize, Serialize};
 
 pub mod document;
 
@@ -19,34 +18,34 @@ pub struct CameraShot {
 
 impl CameraShot {
     pub fn validate(&self) -> Result<()> {
-        requirements! {
-            "camera_shot.vertical_fov_degrees must be in [1, 179)" =>
-                (1.0..179.).contains(&self.vertical_fov_degrees);
-            "camera_shot requires at least two keys" => self.keys.len() >= 2;
-            "camera_shot.keys[0].tick must be zero" => self.keys[0].tick == 0;
-        }
+        (1.0..179.)
+            .contains(&self.vertical_fov_degrees)
+            .require("camera_shot.vertical_fov_degrees must be in [1, 179)")?;
+        (self.keys.len() >= 2).require("camera_shot requires at least two keys")?;
+        (self.keys[0].tick == 0).require("camera_shot.keys[0].tick must be zero")?;
         for (i, key) in self.keys.iter().enumerate() {
-            requirements! {
-                "camera_shot.keys[{i}].tick must increase" =>
-                    i == 0 || self.keys[i - 1].tick < key.tick;
-                "camera_shot.keys[{i}].distance must be positive" =>
-                    key.distance.is_finite(), key.distance > 0.;
-                "camera_shot.keys[{i}].pitch must be between -90 and 90 degrees" =>
-                    key.pitch.abs() < 90.;
-                "camera_shot.keys[{i}] needs finite yaw and focus_offset" =>
-                    key.yaw.is_finite(), key.focus_offset.into_iter().all(f32::is_finite);
-            }
+            (i == 0 || self.keys[i - 1].tick < key.tick)
+                .require_with(|| format!("camera_shot.keys[{i}].tick must increase"))?;
+            (key.distance.is_finite() && key.distance > 0.)
+                .require_with(|| format!("camera_shot.keys[{i}].distance must be positive"))?;
+            (key.pitch.abs() < 90.).require_with(|| {
+                format!("camera_shot.keys[{i}].pitch must be between -90 and 90 degrees")
+            })?;
+            (key.yaw.is_finite() && key.focus_offset.into_iter().all(f32::is_finite))
+                .require_with(|| {
+                    format!("camera_shot.keys[{i}] needs finite yaw and focus_offset")
+                })?;
         }
         Ok(())
     }
 
     pub fn validate_end(&self, start: u16, end: u16) -> Result<()> {
-        requirements!("camera_shot starting at tick {start} exceeds the final tick {end}" =>
-            self.keys
-                .last()
-                .is_some_and(|key| key.tick <= end.saturating_sub(start))
-        );
-        Ok(())
+        self.keys
+            .last()
+            .is_some_and(|key| key.tick <= end.saturating_sub(start))
+            .require_with(|| {
+                format!("camera_shot starting at tick {start} exceeds the final tick {end}")
+            })
     }
 }
 
@@ -159,13 +158,7 @@ impl<H, E, S, V, P, F, M> Event<H, E, S, V, P, F, M> {
 
 impl<S, V> Event<ActionHit, u16, S, V> {
     pub(crate) fn uses_skill_projectile_effect(&self) -> bool {
-        let Self::EmitProjectile { definition, .. } = self else {
-            return false;
-        };
-        let row = &definition.bindings;
-        [row.birth_effect, row.trail_effect, row.ground_effect]
-            .iter()
-            .any(|effect| effect.bank == 2 && effect.member != 0)
+        matches!(self, Self::EmitProjectile { definition, .. } if definition.uses_skill_effect())
     }
 
     pub(crate) fn feedback_sounds(&self) -> impl Iterator<Item = Sound> {

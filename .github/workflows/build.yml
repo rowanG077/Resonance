@@ -128,12 +128,6 @@ jobs:
         # The default TMPDIR starts with /var, a symlink the importer rejects.
         run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
 
-      - name: Fetch locked dependencies for offline shader validation
-        # The shader test reads workspace metadata offline. Compiling selected
-        # packages does not download every dependency that metadata resolves.
-        # Fetch all targets so this also works on a fresh runner's Cargo cache.
-        run: cargo fetch --locked
-
       - name: Check architecture and production function sizes
         if: matrix.platform == 'linux-x64'
         run: python3 tools/check-architecture.py
@@ -144,18 +138,25 @@ jobs:
         run: |
           cargo test --locked --profile release-fast -p resonance-formats
           cargo test --locked --profile release-fast -p resonance-importer
-          cargo test --locked --profile release-fast -p symphonia-constants -p symphonia-script -p resonance-script --tests
+          cargo test --locked --profile release-fast -p symphonia-constants -p symphonia-script --features symphonia-script/compiler -p resonance-script --tests
           cargo test --locked --profile release-fast -p resonance-audio -p resonance-media --features resonance-audio/cook,resonance-audio/device
-          cargo test --locked --profile release-fast -p resonance-oracle video::tests
+          cargo test --locked --profile release-fast -p resonance-oracle
           cargo test --locked --profile release-fast -p resonance-game -p resonance-events -p resonance-content -p resonance-battle --features resonance-content/media-export
           cargo test --locked --profile release-fast -p resonance-presentation --lib
+          # A warmed cache can hide a global allocation in the first prediction's arena.
+          cargo test --locked --profile release-fast -p resonance-presentation --lib -- \
+            --exact field_view::prediction::tests::cached_scene_and_pose_endpoints_share_scene_storage_and_release_before_reuse | tee target/prediction.log
+          grep -F 'test result: ok. 1 passed' target/prediction.log
           cargo test --locked --profile release-fast -p resonance --bin resonance
+
+      - name: Check production features on this platform
+        run: python tools/check-architecture.py --features
 
       - name: Load archived player saves
         env:
           RESONANCE_TEST_SAVES: ${{ github.workspace }}/target/save-archive
         run: |
-          python -m zipfile -e tests/save-archive/v32.zip "$RESONANCE_TEST_SAVES"
+          python -m zipfile -e tests/save-archive/v33.zip "$RESONANCE_TEST_SAVES"
           cargo test --locked --profile release-fast -p resonance-presentation --lib -- \
             --ignored --exact saves::menu::archive::load_save_archive | tee target/save-archive.log
           # A stale --exact filter also exits successfully.
@@ -226,7 +227,12 @@ jobs:
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          cargo build --locked --release -p resonance -p resonance-importer
+          set -o pipefail
+          # A joint build enables device audio in the importer and texture compression in the player.
+          cargo build --locked --release -p resonance --message-format=json-render-diagnostics |
+            python tools/check-architecture.py --artifacts player
+          cargo build --locked --release -p resonance-importer --message-format=json-render-diagnostics |
+            python tools/check-architecture.py --artifacts importer
           for BINARY in resonance resonance-import resonance-texture; do
             "target/release/$BINARY$EXE" --help
             test "$("target/release/$BINARY$EXE" --version)" = "$BINARY ${VERSION#v}"

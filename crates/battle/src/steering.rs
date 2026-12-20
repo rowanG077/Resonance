@@ -1,12 +1,10 @@
 //! Automatic obstacle detours and circular arena boundaries.
+use crate::prelude::*;
 use crate::{
-    Actor, ActorId, Battle, BattleResult,
-    Control::{self, Auto, Enemy, Manual, SemiAuto},
-    PreparedBattle, Side,
+    BattleResult,
+    Control::{Auto, Enemy, Manual, SemiAuto},
     distance::{self, planar_delta, planar_direction, planar_gap},
 };
-use anyhow::Result;
-use resonance_content::requirements;
 
 mod recovery_position;
 mod recovery_return;
@@ -67,13 +65,6 @@ impl Steering {
     }
 }
 
-impl PreparedBattle {
-    pub fn with_arena_boundary(mut self) -> Self {
-        self.resources.arena_boundary = true;
-        self
-    }
-}
-
 impl Battle {
     /// Admission chooses a stable side around obstacles near the arena edge.
     pub(crate) fn begin_approach_steering(
@@ -107,7 +98,10 @@ impl Battle {
         target: Option<ActorId>,
     ) -> Result<[f32; 3]> {
         let actor = self.actor(owner)?;
-        requirements!("invalid steering destination" => destination.iter().all(|v| v.is_finite()));
+        destination
+            .iter()
+            .all(|v| v.is_finite())
+            .require("invalid steering destination")?;
         Ok(if actor.control == Manual {
             destination
         } else {
@@ -172,12 +166,12 @@ impl Battle {
 
     /// Apply floor and arena constraints. Placements without a previous
     /// position always slide when outside the arena.
-    pub(crate) fn constrain_actor(&mut self, index: usize, previous: Option<[f32; 3]>) {
-        let actor = &mut self.actors[index];
+    pub(crate) fn constrain_actor(&mut self, id: ActorId, previous: Option<[f32; 3]>) {
+        let actor = &mut self.actors[id];
         crate::movement::floor(actor);
         let steering = &mut actor.movement.steering;
         steering.contact = ArenaContact::None;
-        if !self.prepared.arena_boundary
+        if !self.settings.arena_boundary
             || self.terminal.result == Some(BattleResult::Escaped)
             || steering.unrestricted_arena
             || steering.leaving_arena
@@ -194,8 +188,8 @@ impl Battle {
         if length <= radius {
             return;
         }
-        let previous = previous.filter(|_| self.blocks_arena_slide(index));
-        let actor = &mut self.actors[index];
+        let previous = previous.filter(|_| self.blocks_arena_slide(id));
+        let actor = &mut self.actors[id];
         if let Some(previous) = previous {
             actor.position[0] = previous[0];
             actor.position[2] = previous[2];
@@ -212,8 +206,8 @@ impl Battle {
         }
     }
 
-    fn blocks_arena_slide(&self, index: usize) -> bool {
-        let actor = &self.actors[index];
+    fn blocks_arena_slide(&self, id: ActorId) -> bool {
+        let actor = &self.actors[id];
         if actor.airborne() {
             return true;
         }
@@ -223,8 +217,8 @@ impl Battle {
         let Some(target) = self.target(leader) else {
             return false;
         };
-        if target.index() == index || leader.index() != index {
-            return target.index() == index;
+        if target == id || leader != id {
+            return target == id;
         }
         let position = self.actors[target].position;
         let direction = distance::normalize(planar_delta(position, actor.position));

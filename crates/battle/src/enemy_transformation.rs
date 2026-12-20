@@ -29,11 +29,10 @@ impl ActorId {
 
 impl Battle {
     pub(crate) fn enemy_behavior_allows_choice(&self, owner: ActorId, row: EnemyChoiceId) -> bool {
-        let i = owner.index();
-        let Some(decision) = &self.prepared.actor_setup[i].enemy_decision else {
+        let Some(decision) = &self.prepared.actor_setup[owner].enemy_decision else {
             return true;
         };
-        let stage = self.runtime[i].enemy_behavior.transformation;
+        let stage = self.runtime[owner].enemy_behavior.transformation;
         match &decision.behavior {
             Some(
                 Transformation {
@@ -62,11 +61,10 @@ impl Battle {
     }
 
     /// Called with ordinary actor updates, after scene and hit-stop gates.
-    pub(crate) fn advance_enemy_transformation(&mut self, i: usize) -> Result<()> {
-        let Some(decision) = &self.prepared.actor_setup[i].enemy_decision else {
+    pub(crate) fn advance_enemy_transformation(&mut self, actor: ActorId) -> Result<()> {
+        let Some(decision) = &self.prepared.actor_setup[actor].enemy_decision else {
             return Ok(());
         };
-        let actor = ActorId(i as u8);
         if let Some(HealthStage {
             hp_percent,
             initial_station,
@@ -75,11 +73,11 @@ impl Battle {
             ..
         }) = &decision.behavior
         {
-            let stage = &mut self.runtime[i].enemy_behavior.transformation;
+            let stage = &mut self.runtime[actor].enemy_behavior.transformation;
             if *stage == Shifted {
                 return Ok(());
             }
-            let owner = &mut self.actors[i];
+            let owner = &mut self.actors[actor];
             owner.take_station(initial_station);
             if owner.hp_percent() > i16::from(*hp_percent) {
                 return Ok(());
@@ -101,8 +99,8 @@ impl Battle {
         if !matches!(decision.behavior, Some(Transformation { .. })) {
             return Ok(());
         }
-        self.advance_enemy_behavior(i, false)?;
-        let decision = self.prepared.actor_setup[i]
+        self.advance_enemy_behavior(actor, false)?;
+        let decision = self.prepared.actor_setup[actor]
             .enemy_decision
             .as_ref()
             .unwrap();
@@ -123,14 +121,14 @@ impl Battle {
         // Native neutral state 3 includes walking approaches, but not running
         // approaches or returns to formation.
         let idle = self.activity(actor) == crate::Activity::Idle;
-        let runtime = &mut self.runtime[i];
+        let runtime = &mut self.runtime[actor];
         let choice = runtime
             .enemy_choice
             .and_then(|id| decision.choices.get(id.0));
         let walking = runtime.task().approach().is_some()
             && (runtime.enemy_walk_override.is_some()
                 || choice.is_some_and(|r| r.approach.is_none()));
-        let owner = &mut self.actors[i];
+        let owner = &mut self.actors[actor];
         if !owner.available() || !(idle || walking) {
             return Ok(());
         }
@@ -168,11 +166,10 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::prelude::*;
     use crate::{
-        ActionKey, Activity,
         Side::Enemy,
         enemy_policy::tests::{opponent, restage},
-        tests::{actor, cue_values},
     };
     use resonance_content::battle_action::EnemyStation;
 
@@ -210,8 +207,7 @@ mod tests {
 
     #[test]
     fn anchored_health_stage_starts_at_its_station_before_entry() -> Result<()> {
-        let mut enemy = actor(Enemy);
-        enemy.position = [350., 0., 0.];
+        let mut enemy = actor(Enemy).at([350., 0., 0.]);
         enemy.movement.turning_disabled = true;
 
         let station = EnemyStation {
@@ -220,7 +216,7 @@ mod tests {
         };
         let behavior = health_stage(25, station, vec![]);
         let prepared = restage(opponent(enemy, &[30, 30], behavior))?
-            .with_entry_choices(&[crate::TargetPolicy::Nearest; 2])?
+            .with_entry_choices()?
             .with_entry();
         assert_eq!(prepared.actors[1].position, station.position);
         assert_eq!(prepared.actors[1].heading, station.heading);
@@ -239,8 +235,7 @@ mod tests {
         let owner = ActorId(1);
         for maximum_hp in [36_000, 72_000] {
             let mut enemy = actor(Enemy);
-            enemy.equipment.max_hp = maximum_hp;
-            enemy.hp = maximum_hp * 51 / 100;
+            enemy.set_test_hp(maximum_hp * 51 / 100, maximum_hp);
             enemy.movement.turning_disabled = true;
             enemy.movement.steering.push_immovable = true;
             enemy.reaction.profile.can_knock_down = false;
@@ -251,19 +246,18 @@ mod tests {
             let behavior = health_stage(50, station, vec![(0, Some(30)), (1, None)]);
             let prepared = opponent(enemy, &[30, 30], behavior);
             let mut battle = prepared.finish()?;
-            battle.advance_enemy_transformation(owner.index())?;
+            battle.advance_enemy_transformation(owner)?;
             assert_stage(&battle, 0);
             assert!(battle.actors[owner].movement.turning_disabled);
             assert_eq!(battle.actors[owner].position, [850., 0., 0.]);
             assert_eq!(battle.actors[owner].heading, -90.);
 
-            battle
-                .start_admitted_action(owner.request(ActionKey(0), ActorId(0)), &mut Vec::new())?;
-            let action = *battle.actor_sequence(owner).unwrap().0;
+            battle.start_admitted_action(owner.request(ActionKey(0), ActorId(0)))?;
+            let action = battle.actor_sequence(owner).unwrap().id;
             battle.actors[owner].hp -= 1;
-            battle.advance_enemy_transformation(owner.index())?;
+            battle.advance_enemy_transformation(owner)?;
             assert_eq!(battle.activity(owner), Activity::Action);
-            assert_eq!(battle.actor_sequence(owner).unwrap().0, &action);
+            assert_eq!(battle.actor_sequence(owner).unwrap().id, action);
             assert_stage(&battle, 1);
             let actor = &battle.actors[owner];
             assert!(!actor.movement.turning_disabled);
@@ -277,14 +271,13 @@ mod tests {
 
             battle.actors[owner].hp = maximum_hp;
             battle.actors[owner].position = [200., 0., 30.];
-            battle.advance_enemy_transformation(owner.index())?;
-            battle.advance_enemy_behavior(owner.index(), false)?;
+            battle.advance_enemy_transformation(owner)?;
+            battle.advance_enemy_behavior(owner, false)?;
             assert_eq!(battle.actors[owner].position, [200., 0., 30.]);
             assert_stage(&battle, 1);
         }
         let mut enemy = actor(Enemy);
-        enemy.equipment.max_hp = 1000;
-        enemy.hp = 510;
+        enemy.set_test_hp(510, 1000);
         enemy.reaction.profile.can_knock_down = true;
         enemy.reaction.profile.can_launch = true;
         enemy.reaction.profile.clear_pending = false;
@@ -295,16 +288,16 @@ mod tests {
         };
         let prepared = opponent(enemy, &[30], behavior);
         let mut battle = prepared.finish()?;
-        battle.advance_enemy_behavior(1, false)?;
+        battle.advance_enemy_behavior(ActorId(1), false)?;
         assert!(battle.actors[1].reaction.profile.can_knock_down);
         assert!(!battle.actors[1].reaction.profile.clear_pending);
         battle.actors[1].hp = 500;
-        battle.advance_enemy_behavior(1, false)?;
+        battle.advance_enemy_behavior(ActorId(1), false)?;
         assert!(!battle.actors[1].reaction.profile.can_knock_down);
         assert!(!battle.actors[1].reaction.profile.can_launch);
         assert!(battle.actors[1].reaction.profile.clear_pending);
         battle.actors[1].hp = 1000;
-        battle.advance_enemy_behavior(1, false)?;
+        battle.advance_enemy_behavior(ActorId(1), false)?;
         assert!(!battle.actors[1].reaction.profile.can_knock_down);
         assert!(battle.actors[1].reaction.profile.clear_pending);
         Ok(())
@@ -336,26 +329,23 @@ mod tests {
             let mut battle = prepared.finish()?;
             assert_eq!(battle.choose_enemy_action(owner)?, Some(EnemyChoiceId(0)));
             if running {
-                battle.start_admitted_action(
-                    owner.request(ActionKey(0), ActorId(0)),
-                    &mut Vec::new(),
-                )?;
+                battle.start_admitted_action(owner.request(ActionKey(0), ActorId(0)))?;
             } else {
-                battle.advance_enemy_ai(owner, &mut Vec::new())?;
+                battle.advance_enemy_ai(owner)?;
                 assert_eq!(battle.activity(owner), Activity::Approaching);
             }
 
             battle.model_requests.clear();
             battle.actors[owner].hp = 50;
-            battle.advance_enemy_transformation(owner.index())?;
+            battle.advance_enemy_transformation(owner)?;
             if running {
                 resonance_content::observe!(
                     battle.runtime[owner].enemy_behavior.transformation => State::Grounded,
                     battle.activity(owner) => Activity::Action,
                     battle.actors[owner].reaction.armor.threshold => 0,
                 );
-                battle.set_task(owner.index(), crate::state::ActorTask::None);
-                battle.advance_enemy_transformation(owner.index())?;
+                battle.set_task(owner, crate::state::ActorTask::None);
+                battle.advance_enemy_transformation(owner)?;
             }
             let scales: Vec<_> = cue_values!(
                 battle.model_requests,
@@ -368,7 +358,7 @@ mod tests {
             assert!(!battle.actors[owner].movement.flying);
             assert!(battle.enemy_behavior_allows_choice(owner, EnemyChoiceId(0)));
 
-            battle.advance_enemy_transformation(owner.index())?;
+            battle.advance_enemy_transformation(owner)?;
             assert!(battle.actors[owner].movement.flying);
             assert_eq!(battle.actors[owner].movement.hover_height, 25.);
             assert_stage(&battle, 1);
@@ -377,7 +367,7 @@ mod tests {
             assert!(battle.actors[owner].reaction.recover_in_air);
 
             battle.actors[owner].hp = 100;
-            battle.advance_enemy_transformation(owner.index())?;
+            battle.advance_enemy_transformation(owner)?;
             assert_eq!(battle.choose_enemy_action(owner)?, Some(EnemyChoiceId(1)));
             assert!(battle.actors[owner].movement.flying);
             assert_eq!(battle.runtime[owner].enemy_walk_override, Some(6.5));

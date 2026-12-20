@@ -1,27 +1,9 @@
 //! Named catalogue models. Menu records retain their canonical resource key;
 //! geometry, textures and motions are prepared only when the viewer needs them.
 use super::ModelPreview;
-use anyhow::{Context, Result};
-use std::sync::Arc;
+use crate::prelude::*;
 
 pub const TOON_RAMP: &str = "effects/field/textures/toon-ramp.ktx2";
-
-/// Capture catalogue metadata without cloning the records or loading their models.
-pub(crate) fn capture_catalogue<T: crate::resources::Resource>(
-    snapshot: &mut crate::library::Snapshot,
-    labels: &str,
-    preview: fn(&T) -> &super::Key,
-    cancelled: &impl Fn() -> bool,
-) -> Result<()> {
-    snapshot.read(labels, crate::preparation::JSON_LIMIT)?;
-    let entries = snapshot.catalogue::<T>()?.clone();
-    for (key, entry) in entries.iter() {
-        anyhow::ensure!(!cancelled(), "{} catalogue capture cancelled", T::FAMILY);
-        snapshot.resource(key)?;
-        snapshot.resource(preview(entry))?;
-    }
-    Ok(())
-}
 
 pub fn read(path: &str, mut read: impl FnMut(&str) -> Result<Arc<[u8]>>) -> Result<ModelPreview> {
     crate::library::validate_path(path)?;
@@ -32,7 +14,7 @@ impl super::PreviewPart {
     pub(crate) fn prepare_mesh(&mut self, mut read: impl crate::media::Reader) -> Result<()> {
         self.scene.validate_textures(&mut read)?;
         self.scene
-            .prepare_bones(&read.read(&self.scene.mesh)?)
+            .prepare_bones(read.read(&self.scene.mesh)?)
             .with_context(|| self.scene.mesh.clone())
     }
 }
@@ -53,7 +35,7 @@ pub fn prepare(model: &mut ModelPreview, mut read: impl crate::media::Reader) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{library::tests::Fixture, media::plain};
+    use crate::{Required, library::tests::Fixture, media::plain};
     use serde_json::Value;
 
     #[test]
@@ -143,30 +125,38 @@ mod tests {
                 match node {
                     Value::Array(values) => pending.extend(values),
                     Value::Object(object) => {
-                        requirements!("duplicated GLB joint or geometry metadata in {path}" =>
-                            !object.contains_key("bone_names"), !object.contains_key("material_nodes")
-                        );
+                        (!object.contains_key("bone_names")
+                            && !object.contains_key("material_nodes"))
+                        .require_with(|| {
+                            format!("duplicated GLB joint or geometry metadata in {path}")
+                        })?;
                         pending.extend(object.values());
                     }
                     _ => continue,
                 }
-                let Some(mesh) = node.get("mesh").and_then(Value::as_str) else { continue };
+                let Some(mesh) = node.get("mesh").and_then(Value::as_str) else {
+                    continue;
+                };
                 let glb = source.read_media(mesh)?;
                 if node.get("draws").is_some() {
-                    let mut scene: crate::physical_scene::Scene = serde_json::from_value(node.clone())?;
+                    let mut scene: crate::physical_scene::Scene =
+                        serde_json::from_value(node.clone())?;
                     scene.prepare_bones(&glb)?;
-                    scene.validate().with_context(|| format!("{path}: {mesh}"))?;
+                    scene
+                        .validate()
+                        .with_context(|| format!("{path}: {mesh}"))?;
                 } else {
                     let mut part: crate::ScenePart = serde_json::from_value(node.clone())?;
-                    part.prepare_bones(&glb)?;
-                    part.validate(|_| true).with_context(|| format!("{path}: {mesh}"))?;
+                    part.prepare_bones(glb)?;
+                    part.validate(|_| true)
+                        .with_context(|| format!("{path}: {mesh}"))?;
                 }
                 meshes.insert(mesh.to_owned());
                 count += 1;
             }
             Ok(())
         })?;
-        requirements!("no installed model bindings were checked" => count > 0, !meshes.is_empty());
+        (count > 0 && !meshes.is_empty()).require("no installed model bindings were checked")?;
         println!(
             "All {count} current model/physical-scene bindings derive joints and visibility from {} GLB files.",
             meshes.len()

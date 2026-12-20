@@ -9,9 +9,9 @@ fn all_party_escape_voices_are_prepared() -> Result<()> {
     let fixture = ColdEncounter::load()?;
     let mut party = Party::new(&fixture.session, Default::default())?;
     for member in &mut party.members {
-        member.ex_skills = Default::default();
-        member.compound_ex_skills.clear();
-        member.recent_compound_ex_skills.clear();
+        member.training.ex_skills = Default::default();
+        member.training.compound_ex_skills.clear();
+        member.training.recent_compound_ex_skills.clear();
     }
     let owners = source::formation_keys(&fixture.session, &[1, 2, 3, 4, 5, 6, 7, 8, 9])?;
 
@@ -64,7 +64,7 @@ fn all_party_escape_voices_are_prepared() -> Result<()> {
         );
     }
     let index = party.member_index(kratos).map_err(anyhow::Error::msg)?;
-    party.members[index].ex_skills[0] = Some(native_key(&fixture.files, 6)?);
+    party.members[index].training.ex_skills[0] = Some(native_key(&fixture.files, 6)?);
     assert!(prepare(&party, kratos.clone(), true, 0).is_ok());
     Ok(())
 }

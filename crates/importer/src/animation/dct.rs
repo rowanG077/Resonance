@@ -1,5 +1,6 @@
 //! Quantized DCT-IV residuals, relative to explicitly stored segment anchors.
 use super::*;
+use resonance_content::Required;
 use std::{collections::BTreeMap, sync::LazyLock};
 
 static BASIS: LazyLock<Vec<Vec<f64>>> = LazyLock::new(|| {
@@ -67,10 +68,7 @@ impl Component {
         if self.coefficients.is_empty() {
             return Ok(0.);
         }
-        ensure!(
-            row < self.width,
-            "compressed animation block has too few samples"
-        );
+        (row < self.width).require("compressed animation block has too few samples")?;
         let basis = &BASIS[self.width / 4 - 1][row * self.width..];
         Ok(self
             .coefficients
@@ -88,7 +86,7 @@ pub(super) fn read(
     dimensions: usize,
     normalized: bool,
 ) -> Result<Vec<[f32; 4]>> {
-    ensure!(count >= 2, "compressed animation needs endpoints");
+    (count >= 2).require("compressed animation needs endpoints")?;
     let scale = f64::from(source.float()?);
     let expected = (count - 1).div_ceil(33);
     let segments = if segmented {
@@ -96,7 +94,7 @@ pub(super) fn read(
     } else {
         1
     };
-    requirements!("compressed animation segment count mismatch" => segments == expected);
+    (segments == expected).require("compressed animation segment count mismatch")?;
     let mut offsets = vec![0usize];
     if segmented {
         for _ in 1..segments {
@@ -120,13 +118,11 @@ pub(super) fn read(
         let end = positions
             .get(i + 1)
             .map_or(source.bytes.len(), |next| base + next);
-        let data = source
-            .bytes
-            .get(start..end)
-            .context("compressed animation segment exceeds stream")?;
+        let data = crate::prelude::lookup!(source.bytes[start..end] =>
+            "compressed animation segment exceeds stream")?;
         let mut segment = Cursor::new(data);
         let components = read_rows(0..dimensions, |_| Component::read(&mut segment, scale))?;
-        requirements!("unexpected compressed animation segment extent" => segment.at == data.len());
+        (segment.at == data.len()).require("unexpected compressed animation segment extent")?;
         blocks.insert(offset, components);
     }
     source.at = source.bytes.len();

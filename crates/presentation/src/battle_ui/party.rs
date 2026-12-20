@@ -1,6 +1,8 @@
 //! Compact party portraits, slanted vitals, and matching gauges.
 use super::*;
+use resonance_battle::Ex;
 use resonance_battle::conditions::{Condition, ConditionSet, POISON};
+use resonance_content::Required;
 
 pub(super) const TOP: f32 = 388.;
 const CARD_SPACING: f32 = 112.;
@@ -30,7 +32,7 @@ pub(super) enum StatusIcon {
     DownArrow,
 }
 
-fn status_badges(batches: &mut [Batch], active: ConditionSet, [x, y]: [f32; 2], tick: u64) {
+fn status_badges(batches: &mut [HudLayer], active: ConditionSet, [x, y]: [f32; 2], tick: u64) {
     use Condition::*;
     use StatusIcon as Icon;
     const SIZE: f32 = 24.;
@@ -349,7 +351,18 @@ fn cast_target_label(
 }
 
 impl Artwork {
-    pub(super) fn render_party(&mut self, input: HudInput, commands: &mut Commands) -> Result<()> {
+    pub(super) fn render_party(&mut self, input: HudInput) -> Result<()> {
+        let clear = |ui: &mut UiLayers| {
+            layers::clear(&mut ui.portraits);
+            layers::clear(&mut ui.petrified_portraits);
+            layers::clear(&mut ui.stat_icons);
+            layers::clear(&mut ui.vitals);
+        };
+        clear(&mut self.ui);
+        self.draw_party(input).inspect_err(|_| clear(&mut self.ui))
+    }
+
+    fn draw_party(&mut self, input: HudInput) -> Result<()> {
         let HudInput {
             frame,
             time,
@@ -358,23 +371,17 @@ impl Artwork {
             ..
         } = input;
         let actors = input.party();
-        ensure!(
-            characters.len() <= 4
-                && actors.clone().count() == characters.len()
-                && markers.len() == frame.actors.len(),
-            "battle HUD party differs from frame"
-        );
-        let mut portraits = self.ui.portraits.each_mut().map(HudLayer::begin);
-        let mut petrified_portraits = self.ui.petrified_portraits.each_mut().map(HudLayer::begin);
-        let mut stat_icons = self.ui.stat_icons.each_mut().map(HudLayer::begin);
-        let mut vitals = self.ui.vitals.each_mut().map(HudLayer::begin);
+        (characters.len() <= 4
+            && actors.clone().count() == characters.len()
+            && markers.len() == frame.actors.len())
+        .require("battle HUD party differs from frame")?;
         let [
             rhythm_prompt,
             gauges,
             digits,
             patterned_digits,
             reserved_commands,
-        ] = &mut vitals;
+        ] = &mut self.ui.vitals;
         let mut cast_targets = [None; 4];
         let mut count = 0;
         let tick = self.numbers.presentation_tick;
@@ -384,23 +391,24 @@ impl Artwork {
             }
             let slot = actor.control_slot.index();
             let x = left(slot);
-            let portrait = self.party_portrait(
-                frame,
-                id,
+            let portrait = portrait(
+                actor,
+                frame.victory_results_active,
+                tick,
                 time.next
                     .and_then(|n| n.frame.actors.get(id))
                     .map(|a| (a, time.visit)),
             );
-            let role = self.character_role(character)?;
+            let role = character_role(&self.session, character)?;
             if let Some(character) = role.map(|role| role.index())
                 && self.art.portraits[character].is_some()
             {
                 let source_top = f32::from(portrait.row) * 64.;
                 let top = TOP + 8. + portrait.offset_y;
                 let portraits = if actor.conditions.effective().contains(Condition::Petrified) {
-                    &mut petrified_portraits
+                    &mut self.ui.petrified_portraits
                 } else {
-                    &mut portraits
+                    &mut self.ui.portraits
                 };
                 portraits[character].quad(
                     [x, top, x + PORTRAIT_SIZE, top + PORTRAIT_SIZE],
@@ -418,19 +426,24 @@ impl Artwork {
                 )?;
             }
             status_badges(
-                &mut stat_icons,
+                &mut self.ui.stat_icons,
                 actor.conditions.effective(),
                 [x, TOP - 6. + portrait.offset_y],
                 self.numbers.presentation_tick,
             );
-            if actor.equipment.casting.rhythm
+            if actor.has_ex(Ex::Rhythm)
                 && actor.control != resonance_battle::Control::Auto
                 && matches!(actor.activity, Activity::Casting { held: false })
                 && !actor.cast_releasing
             {
                 let top = TOP + 48.;
                 let pressed = !(tick / 8).is_multiple_of(2);
-                let uv = self.prompt(StandardAction::Confirm, pressed);
+                let uv = prompt(
+                    &self.windows,
+                    &self.settings.keymap,
+                    StandardAction::Confirm,
+                    pressed,
+                );
                 rhythm_prompt.quad([x, top, x + 32., top + 32.], uv, [1.; 4]);
             }
             if actor.control_label_ticks != 0 {
@@ -524,14 +537,7 @@ impl Artwork {
                 (tick % 60) as f32 + time.visit,
             )?;
         }
-        layers::upload(&mut self.ui.portraits, portraits, commands)?;
-        layers::upload(
-            &mut self.ui.petrified_portraits,
-            petrified_portraits,
-            commands,
-        )?;
-        layers::upload(&mut self.ui.stat_icons, stat_icons, commands)?;
-        layers::upload(&mut self.ui.vitals, vitals, commands)
+        Ok(())
     }
 }
 
@@ -539,8 +545,7 @@ impl Artwork {
 mod tests {
     use super::*;
     use crate::battle::fixtures::actor_id;
-    use crate::test_support::TestApp;
-    use resonance_content::observe;
+    use crate::test_support::prelude::*;
 
     fn heal(amount: i32) -> resonance_battle::Cue {
         resonance_battle::Cue::Recovered {
@@ -633,8 +638,7 @@ mod tests {
     #[test]
     #[ignore = "requires current battle artwork; CPU character-switch HUD regression"]
     fn portraits_and_recovery_follow_rotated_slots() -> Result<()> {
-        let (mut artwork, _, _app) = test_artwork()?;
-        let mut world = artwork.prepare_world();
+        let (mut artwork, _app) = test_artwork()?;
 
         let mut frame = fixtures::frame(2, 0);
         frame.actors[0].control_slot = resonance_battle::ControllerPort::Two;
@@ -658,9 +662,9 @@ mod tests {
             markers: &markers,
             ..HudInput::new(&frame)
         };
-        artwork.render_party(input, &mut world.commands())?;
+        artwork.render_party(input)?;
         for (character, slot) in [(Character::Lloyd, 1), (Character::Colette, 0)] {
-            let batch = artwork.ui.portraits[character.index()].batch();
+            let batch = &artwork.ui.portraits[character.index()].batch;
             let actual = batch
                 .iter()
                 .flat_map(|q| &q.positions)
@@ -669,7 +673,7 @@ mod tests {
             assert_eq!(actual, left(slot) - 320.);
         }
         let [.., commands] = &artwork.ui.vitals;
-        let markers = commands.batch();
+        let markers = &commands.batch;
         // Both players select Colette. Her mode label is underneath both selectors,
         // and the player in slot two draws over the player in slot one.
         let mut start = 0;
@@ -699,12 +703,8 @@ mod tests {
         }
         observe!(start => markers.len(), commands.depth < Depth::Commands.value());
         let mut number_positions = |time| -> Result<_> {
-            artwork.render_numbers(HudInput { time, ..input }, &mut world.commands())?;
-            Ok(artwork
-                .ui
-                .numbers
-                .each_ref()
-                .map(|layer| layer.batch().positions()))
+            artwork.render_numbers(HudInput { time, ..input })?;
+            Ok(artwork.ui.numbers.each_ref().map(|layer| layer.positions()))
         };
         let [hit, recovered] = number_positions(HudTime::default())?;
         let [hit_half, recovery_half] = number_positions(HudTime {
@@ -741,16 +741,15 @@ mod tests {
         let path = resonance_content::battle_ui::document::PATH;
         assert!(test_artwork_with(path, edit, &Diagnostics::new(true)).is_err());
         let diagnostics = Diagnostics::new(false);
-        let (mut artwork, materials, app) = test_artwork_with(path, edit, &diagnostics)?;
-        assert!(
-            artwork
-                .layers()
-                .all(|layer| { app.read_resource::<Assets<Image>>().contains(&layer.image) })
-        );
+        let (mut artwork, app) = test_artwork_with(path, edit, &diagnostics)?;
+        assert!(artwork.layers().all(|layer| {
+            app.read_resource::<Assets<Image>>()
+                .contains(&layer.material.source)
+        }));
         assert!(diagnostics.has_errors());
         let mut world = artwork.prepare_world();
 
-        let count = materials.len();
+        let count = artwork.layers().count();
         let mut frame = fixtures::frame(4, 0);
         for (slot, actor) in frame.actors.iter_mut().enumerate() {
             actor.control_slot = resonance_battle::ControllerPort::from_index(slot)?;
@@ -776,22 +775,23 @@ mod tests {
                 ..HudInput::new(&frame)
             };
             artwork.render(input, None, &mut world.commands())?;
+            artwork.publish(&mut world.commands())?;
             world.flush();
-            assert!(artwork.ui.portraits[0].batch().is_empty());
-            assert!(!artwork.ui.portraits[4].batch().is_empty());
+            assert!(artwork.ui.portraits[0].is_empty());
+            assert!(!artwork.ui.portraits[4].is_empty());
             let [_, gauges, digits, patterned, commands] = &artwork.ui.vitals;
             let [_, recovery] = &artwork.ui.numbers;
             for layer in [digits, patterned, gauges, recovery] {
-                let batch = layer.batch();
+                let batch = &layer.batch;
                 assert!(!batch.is_empty());
                 fixtures::assert_bounds(std::slice::from_ref(batch), [-320., -240., 320., 240.]);
             }
-            let markers = commands.batch();
+            let markers = &commands.batch;
             assert_eq!(markers.len(), if queued { 8 * 2 } else { 0 });
             for vitals in [digits, patterned] {
                 assert!(commands.depth > vitals.depth);
             }
-            assert_eq!(materials.len(), count);
+            assert_eq!(artwork.layers().count(), count);
         }
         Ok(())
     }

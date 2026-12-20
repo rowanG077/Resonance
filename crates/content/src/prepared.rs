@@ -1,22 +1,19 @@
 //! Immutable bytes captured from current named content. Media streams retain their own handles.
+use crate::prelude::*;
 use crate::{
-    diagnostics::Diagnostics,
-    library::{Library, Override, OverrideChain, Snapshot, StreamReader, script_input},
+    library::{Override, OverrideChain, StreamReader, script_input},
     media::{Binding, StorageKey},
-    resources::{Catalogue, Key, Resource},
+    resources::Key,
 };
-use anyhow::{Context, Result, ensure};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+
+use symphonia_script::compiler::{Diagnostic, Import, SourceResolver, scenario::Definitions};
 
 /// Startup and scene selections have the same representation. Sharing these
 /// three sets never retains a scene's streams, diagnostic report or counters.
 #[derive(Clone, Default)]
 pub(crate) struct Inputs {
     pub(crate) bytes: Arc<BTreeMap<StorageKey, Arc<[u8]>>>,
-    pub(crate) bindings: Arc<BTreeMap<String, Binding>>,
+    pub(crate) bindings: Arc<BTreeMap<Arc<str>, Binding>>,
     /// Songs and sounds can share a FLAC. Opening a stream does not make
     /// any of its public aliases resident.
     resident_recordings: Arc<BTreeSet<String>>,
@@ -97,7 +94,117 @@ impl Overrides {
     }
 }
 
+/// A compiler sees precisely the immutable modules read for this entry.
+/// Holding their bytes leaves the snapshot free to capture dependent media.
+#[derive(Clone)]
+pub struct ScriptSources(Arc<Modules>);
+
+struct Module {
+    path: Arc<str>,
+    bytes: Arc<[u8]>,
+    import: Import,
+}
+
+struct Modules {
+    // In capture order, so an unchanged tree compares without reindexing it.
+    files: indexmap::IndexMap<Arc<str>, Arc<Module>>,
+    definitions: std::sync::OnceLock<Result<Definitions, Diagnostic>>,
+}
+
+impl ScriptSources {
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0
+            .files
+            .iter()
+            .map(|(name, file)| (name.as_ref(), std::str::from_utf8(&file.bytes).unwrap()))
+    }
+
+    pub(crate) fn definitions(&self) -> Result<&Definitions> {
+        let registry = crate::resources::registry()?.0;
+        Ok(self
+            .0
+            .definitions
+            .get_or_init(|| {
+                let mut definitions = Definitions::from_sources(self)?;
+                for descriptor in &registry.descriptors {
+                    if let crate::resources::Pattern::Resource { family, root, .. } =
+                        descriptor.pattern
+                    {
+                        definitions.register_asset_root(family, root);
+                    }
+                }
+                Ok(definitions)
+            })
+            .as_ref()
+            .map_err(Clone::clone)?)
+    }
+}
+
+impl SourceResolver for ScriptSources {
+    fn source(&self, module: &str) -> Option<&str> {
+        std::str::from_utf8(&self.0.files.get(module)?.bytes).ok()
+    }
+    fn import(&self, module: &str) -> Option<&Import> {
+        Some(&self.0.files.get(module)?.import)
+    }
+}
+
 impl Captured {
+    // Executable inputs are always local, even during startup inheritance.
+    fn modules(&self) -> impl Iterator<Item = (&Arc<str>, &Arc<[u8]>)> {
+        self.local
+            .bytes
+            .range(StorageKey::from("scripts/")..)
+            .take_while(|(path, _)| path.layer.is_none() && path.as_str().starts_with("scripts/"))
+            .filter(|(path, _)| path.as_str().ends_with(".sym"))
+            .map(|(path, bytes)| (&path.path, bytes))
+    }
+
+    pub(crate) fn script_sources(&self, library: Option<&Library>) -> Result<ScriptSources> {
+        // File discovery, validation and compilation all run outside the cache lock.
+        let cached = library.and_then(|l| l.script_cache().clone());
+        let last = cached.as_ref();
+        if let Some(tree) = last
+            && tree
+                .0
+                .files
+                .values()
+                .map(|m| (&m.path, &m.bytes))
+                .eq(self.modules())
+        {
+            return Ok(tree.clone());
+        }
+        let mut files = indexmap::IndexMap::with_capacity(last.map_or(0, |s| s.0.files.len()));
+        // Within a namespace a fresh read can change a module without
+        // changing its neighbours. Only syntax is independent of its imports.
+        for (index, (path, bytes)) in self.modules().enumerate() {
+            if let Some((name, module)) = last.and_then(|s| s.0.files.get_index(index))
+                && module.path == *path
+                && module.bytes == *bytes
+            {
+                files.insert(name.clone(), module.clone());
+                continue;
+            }
+            std::str::from_utf8(bytes)
+                .with_context(|| format!("invalid cooked script UTF-8: {path}"))?;
+            let name = path["scripts/".len()..path.len() - ".sym".len()].replace('/', "::");
+            let module = Module {
+                path: path.clone(),
+                bytes: bytes.clone(),
+                import: Import::default(),
+            };
+            files.insert(name.into(), Arc::new(module));
+        }
+        let sources = ScriptSources(Arc::new(Modules {
+            files,
+            definitions: Default::default(),
+        }));
+        if let Some(library) = library {
+            *library.script_cache() = Some(sources.clone());
+        }
+        Ok(sources)
+    }
+
     fn inputs(&self) -> impl DoubleEndedIterator<Item = &Inputs> {
         std::iter::once(&self.local).chain(&self.common)
     }
@@ -173,6 +280,37 @@ impl Default for Files {
     }
 }
 
+impl Snapshot<'_> {
+    /// A worker may have captured only part of the joined startup inputs.
+    /// Both maps are ordered, so each iterator advances once. Executable
+    /// sources are recaptured on every entry, even with a matching seed.
+    pub fn inherits(&self, files: &Files) -> bool {
+        let Some(seed) = &self.captured.common else {
+            return false;
+        };
+        let part = &files.captured.local;
+        let mut bytes = seed.bytes.iter();
+        let mut bindings = seed.bindings.iter();
+        files.captured.common.is_none()
+            && files
+                .library()
+                .is_some_and(|library| self.uses_library(library))
+            && (Arc::ptr_eq(&seed.bytes, &part.bytes)
+                || part.bytes.iter().all(|(path, value)| {
+                    script_input(path.as_str())
+                        || bytes.any(|(name, held)| name == path && Arc::ptr_eq(held, value))
+                }))
+            && (Arc::ptr_eq(&seed.bindings, &part.bindings)
+                || part
+                    .bindings
+                    .iter()
+                    .all(|entry| bindings.any(|held| held == entry)))
+            && part
+                .resident_recordings
+                .is_subset(&seed.resident_recordings)
+    }
+}
+
 impl Files {
     pub fn new(diagnostics: Diagnostics) -> Self {
         Self {
@@ -182,6 +320,10 @@ impl Files {
             #[cfg(any(test, feature = "test-support"))]
             edited_metadata: BTreeMap::new(),
         }
+    }
+
+    pub fn artes(&self) -> Result<Arc<crate::arte::Catalogue>> {
+        self.namespace()?.artes()
     }
 
     pub fn catalogue<T: Resource>(&self) -> Result<&Catalogue<T>> {
@@ -207,8 +349,8 @@ impl Files {
     where
         T: serde::de::DeserializeOwned + Send + Sync + 'static,
     {
-        if self.library().is_some() {
-            return self.document_arc(path);
+        if let Some(library) = self.library() {
+            return library.document_arc(path);
         }
         let value = self.json(path)?;
         validate(&value)?;
@@ -216,14 +358,12 @@ impl Files {
     }
 
     pub fn resource<T: Resource>(&self, key: &Key<T>) -> Result<&T> {
-        ensure!(
-            self.contains_key(&key.entry_path()),
-            "unprepared resource {key}"
-        );
+        self.contains_key(&key.entry_path())
+            .require_with(|| format!("unprepared resource {key}"))?;
         self.namespace()?.entry(key)
     }
 
-    fn namespace(&self) -> Result<&Library> {
+    pub fn namespace(&self) -> Result<&Library> {
         self.library()
             .context("prepared content namespace is unavailable")
     }
@@ -246,39 +386,31 @@ impl Files {
     }
 
     pub(crate) fn startup_bytes(&self) -> Result<Inputs> {
-        ensure!(
-            self.captured.common.is_none(),
-            "startup inputs cannot inherit a scene"
-        );
+        self.captured
+            .common
+            .is_none()
+            .require("startup inputs cannot inherit a scene")?;
         Ok(self.captured.local.clone())
     }
 
-    pub fn from_snapshot(
-        snapshot: Snapshot,
-        cancelled: impl Fn() -> bool,
-        diagnostics: Diagnostics,
-    ) -> Result<Self> {
-        ensure!(!cancelled(), "asset preparation cancelled");
+    pub fn from_snapshot(snapshot: Snapshot) -> Result<Self> {
+        snapshot.check()?;
         Ok(Self {
             captured: snapshot.captured,
             library: Some(snapshot.library),
-            ..Self::new(diagnostics)
+            ..Self::new(snapshot.diagnostics)
         })
     }
 
     /// Read an immutable runtime view while the same preparation continues to
     /// discover dependencies, for example action-selected battle audio. Bytes
     /// are shared; this neither reopens paths nor starts a second snapshot.
-    pub fn capture_snapshot(
-        snapshot: &Snapshot,
-        cancelled: impl Fn() -> bool,
-        diagnostics: Diagnostics,
-    ) -> Result<Self> {
-        ensure!(!cancelled(), "asset preparation cancelled");
+    pub fn capture_snapshot(snapshot: &Snapshot) -> Result<Self> {
+        snapshot.check()?;
         Ok(Self {
             captured: snapshot.captured.clone(),
             library: Some(snapshot.library.clone()),
-            ..Self::new(diagnostics)
+            ..Self::new(snapshot.diagnostics.clone())
         })
     }
 
@@ -288,12 +420,10 @@ impl Files {
 
     /// Merge inputs selected at a later preparation boundary in this namespace.
     pub fn extend(&mut self, other: &Files) -> Result<()> {
-        ensure!(
-            self.library()
-                .zip(other.library())
-                .is_some_and(|(a, b)| a.same_namespace(b)),
-            "prepared inputs belong to different content namespaces"
-        );
+        self.library()
+            .zip(other.library())
+            .is_some_and(|(a, b)| a.same_namespace(b))
+            .require("prepared inputs belong to different content namespaces")?;
         self.captured.pinned.extend(other.captured.pinned.clone());
         // Import common mappings first, then let the local view take precedence.
         for inputs in other.captured.inputs().rev() {
@@ -329,31 +459,11 @@ impl Files {
         self.library()
             .zip(other.library())
             .is_some_and(|(a, b)| a.same_namespace(b))
-            && self.modules().eq(other.modules())
+            && self.captured.modules().eq(other.captured.modules())
     }
 
-    // Executable inputs are always local, even during startup inheritance.
-    fn modules(&self) -> impl Iterator<Item = (&str, &Arc<[u8]>)> {
-        self.captured
-            .local
-            .bytes
-            .range(StorageKey::from("scripts/")..)
-            .take_while(|(path, _)| path.layer.is_none() && path.as_str().starts_with("scripts/"))
-            .filter_map(|(path, bytes)| {
-                path.as_str()
-                    .ends_with(".sym")
-                    .then_some((path.as_str(), bytes))
-            })
-    }
-
-    /// Authored code comes from the captured bytes, without a second disk read.
-    pub fn script_sources(&self) -> Result<BTreeMap<String, String>> {
-        self.modules()
-            .map(|(path, bytes)| {
-                crate::preparation::module(path, bytes)
-                    .with_context(|| format!("invalid cooked script UTF-8: {path}"))
-            })
-            .collect()
+    pub fn script_sources(&self) -> Result<ScriptSources> {
+        self.captured.script_sources(self.library())
     }
     pub fn resolve(&self, name: &str) -> Result<Binding> {
         if !name.contains('#') {
@@ -365,14 +475,18 @@ impl Files {
             .with_context(|| format!("unprepared media {name}"))
     }
 
-    pub fn bindings(&self) -> impl Iterator<Item = (&String, &Binding)> {
-        self.captured.local.bindings.iter().chain(
-            self.captured
-                .common
-                .iter()
-                .flat_map(|c| c.bindings.iter())
-                .filter(|(name, _)| !self.captured.local.bindings.contains_key(*name)),
-        )
+    pub fn bindings(&self) -> impl Iterator<Item = (&str, &Binding)> {
+        let local = &self.captured.local.bindings;
+        let inherited = self
+            .captured
+            .common
+            .iter()
+            .flat_map(|c| c.bindings.iter())
+            .filter(|(name, _)| !local.contains_key(*name));
+        local
+            .iter()
+            .chain(inherited)
+            .map(|(name, binding)| (name.as_ref(), binding))
     }
 
     pub fn read_optional(&self, path: &str) -> Option<Arc<[u8]>> {
@@ -411,16 +525,16 @@ impl Files {
         })
     }
     /// Public dependency names, including each resident alias for a shared file.
-    pub fn iter(&self) -> impl Iterator<Item = (&String, &Arc<[u8]>)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Arc<[u8]>)> {
         self.stored()
             .filter(|(key, _)| key.layer.is_none())
-            .map(|(key, bytes)| (&key.path, bytes))
+            .map(|(key, bytes)| (key.as_str(), bytes))
             .chain(self.bindings().filter_map(|(name, binding)| {
                 Some((name, self.captured.get_member(name, binding)?))
             }))
     }
 
-    pub fn keys(&self) -> impl Iterator<Item = &String> {
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.iter().map(|(path, _)| path)
     }
     pub fn len(&self) -> usize {
@@ -437,11 +551,7 @@ impl Files {
     }
     /// Read a field from this captured named namespace.
     pub fn field(&self, key: &crate::field::document::Key) -> Result<crate::field::FieldAssets> {
-        self.resource(key)?.assemble(
-            key,
-            self.library().context("field has no metadata namespace")?,
-            self,
-        )
+        self.resource(key)?.assemble(key, self)
     }
 
     /// Let fixture variants share captured inputs while keeping failures and
@@ -532,11 +642,11 @@ mod tests {
         fixture.write("base/scripts/menu/load.sym", b"first");
         let library = fixture.open(&[])?;
         let capture = |mut snapshot: Snapshot| {
-            crate::preparation::scripts(&mut snapshot, &|| false)?;
-            Files::from_snapshot(snapshot, || false, Diagnostics::default())
+            crate::preparation::scripts(&mut snapshot)?;
+            Files::from_snapshot(snapshot)
         };
         let common = capture(library.snapshot())?;
-        let mut scene = capture(library.snapshot_with(&common)?)?;
+        let mut scene = capture(library.snapshot().with_common(&common)?)?;
         scene.insert(
             "fields/map/scenario.sym".into(),
             Arc::from(b"scene".as_slice()),
@@ -544,7 +654,7 @@ mod tests {
         assert!(common.same_script_sources(&scene));
         assert!(!common.same_script_sources(&capture(fixture.snapshot(&[])?)?));
         fixture.write("base/scripts/menu/load.sym", b"second");
-        assert!(!common.same_script_sources(&capture(library.snapshot_with(&common)?)?));
+        assert!(!common.same_script_sources(&capture(library.snapshot().with_common(&common)?)?));
         scene.remove("scripts/menu/load.sym");
         assert!(!common.same_script_sources(&scene));
         Ok(())

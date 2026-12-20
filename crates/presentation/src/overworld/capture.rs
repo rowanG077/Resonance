@@ -1,8 +1,8 @@
 //! Render a documented world observer using the production package and renderer.
 use super::*;
 use crate::field_view::observer::{Snapshot, Target};
+use crate::prelude::*;
 use resonance_events::input::Button;
-use std::path::Path;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,19 +125,19 @@ pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()
         })
         .transpose()?;
     let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
-    let mut selected = library.snapshot();
-    resonance_content::preparation::gameplay(&mut selected, &diagnostics, &|| false)?;
-    let selected =
-        resonance_content::prepared::Files::from_snapshot(selected, || false, diagnostics.clone())?;
+    let mut selected = library.prepare(diagnostics.clone(), &|| false);
+    resonance_content::preparation::gameplay(&mut selected)?;
+    let selected = resonance_content::prepared::Files::from_snapshot(selected)?;
     let data = resonance_content::session::SessionData::load(&selected)?;
     let mut persistent = crate::new_game::story_progress(&data, probe.story)?;
     persistent.event_flags = probe.event_flags.clone();
     let party = persistent
+        .story
         .party
         .as_mut()
         .context("missing world capture party")?;
     if let Some(formation) = &probe.formation {
-        anyhow::ensure!(!formation.is_empty(), "capture needs a party leader");
+        (!formation.is_empty()).require("capture needs a party leader")?;
         party.formation = formation
             .iter()
             .map(|id| library.native_key::<resonance_content::characters::Entry>(u32::from(*id)))
@@ -173,7 +173,7 @@ pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()
                     original: Some(id),
                     following: resonance_events::SceneDestination::ResumeWorld,
                 },
-                &package.resources,
+                package.resources(),
             )
             .map_err(anyhow::Error::msg)?;
         let request = source.world_transition.as_ref().unwrap();
@@ -192,8 +192,8 @@ pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()
         let key =
             library.native_key::<resonance_content::skit::document::Definition>(u32::from(id))?;
         let selected = crate::new_game::PreparedSkit::capture(
-            package.menu.files.clone(),
-            (*package.resources).clone(),
+            package.menu().files.clone(),
+            package.resources(),
             key,
             audio.clone(),
             session.events.skit_assets()?,
@@ -214,9 +214,8 @@ pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()
             ..Default::default()
         })?;
         clock.advance();
-        if let Some(destination) = session.world_destination() {
-            let persistent = session.events.persistent_state()?;
-            session = session.change_world(package.assets(destination, &persistent)?)?;
+        if session.world_destination().is_some() {
+            session = game::Entry::from_transition(&session, Some(&session))?.start(&package)?;
         }
     }
     if probe.menu {
@@ -248,7 +247,7 @@ pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()
     crate::scene::capture_app(
         &mut app,
         &root,
-        &package.menu.files,
+        &package.menu().files,
         probe.resolution,
         crate::renderer::render_plugins(render_plugin),
         resonance_game::clock::UPDATE_STEP,
@@ -270,20 +269,7 @@ pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()
         .add_systems(Startup, setup)
         .add_systems(
             Update,
-            (
-                load,
-                prepare,
-                instances,
-                publish_ready,
-                pose,
-                super::residency::sync_hidden,
-                camera,
-                particles::render,
-                ui,
-                crate::skin_bounds,
-                capture,
-            )
-                .chain(),
+            (load, prepare, pose, particles::render, ui, capture).chain(),
         )
         .add_systems(
             PostUpdate,
@@ -321,8 +307,7 @@ fn capture(
     images: Res<Assets<Image>>,
     server: Res<AssetServer>,
     parts: Query<(Entity, &Instance, &Visibility)>,
-    children: Query<&Children>,
-    geometry: Query<(&super::super::materials::MaterialSlot, &Visibility)>,
+    geometry: Query<&ModelBatch>,
     surfaces: Res<Assets<WorldSurface>>,
     framebuffer: Res<crate::Framebuffer>,
     ready: Res<crate::RenderReady>,
@@ -387,10 +372,10 @@ fn capture(
         .iter()
         .filter(|(_, p, _)| p.role.model == leader)
         .map(|(root, p, _)| {
-            serde_json::json!({"part": local_part(p), "model": scene.0.selected_models.get(&p.role.model), "hidden_materials": children.iter_descendants(root)
-            .filter_map(|entity| geometry.get(entity).ok())
-            .filter(|(_, visibility)| **visibility == Visibility::Hidden)
-            .map(|(slot, _)| slot.0).collect::<Vec<_>>()})
+            let hidden = geometry.get(root).into_iter().flat_map(|batch| {
+                batch.data.draws.iter().zip(&batch.visible).filter_map(|(draw, &visible)| (!visible).then_some(draw.slot.0))
+            }).collect::<Vec<_>>();
+            serde_json::json!({"part": local_part(p), "model": scene.0.selected_models.get(&p.role.model), "hidden_materials": hidden})
         })
         .collect();
     let enemy_symbols: Vec<_> = (0..game::enemies::SLOTS)
@@ -404,15 +389,15 @@ fn capture(
         .collect();
     let enemy_materials: Vec<_> = parts
         .iter()
-        .filter_map(|(_, part, visibility)| {
+        .filter_map(|(root, part, visibility)| {
             let Placement::Enemy(slot) = part.role.placement else {
                 return None;
             };
             Some(
                 serde_json::json!({"slot": slot, "model": format!("{:?}", part.role.model),
                     "part": local_part(part), "visible": *visibility != Visibility::Hidden,
-                    "surfaces": part.materials.iter()
-                        .filter_map(|handle| surfaces.get(handle))
+                    "surfaces": geometry.get(root).into_iter().flat_map(|batch| &batch.slots)
+                        .filter_map(|slot| surfaces.get(&slot.material))
                         .map(|surface| serde_json::json!({"tint": surface.uniform.tint.to_array(),
                             "alpha_blend": surface.blend() == Some(Blend::Alpha)}))
                         .collect::<Vec<_>>()}),

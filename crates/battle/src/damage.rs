@@ -3,7 +3,7 @@
 #[cfg(test)]
 use crate::Random;
 use crate::conditions::{Condition, ConditionLabel, ConditionSet};
-use crate::{Activity, Actor, GuardKind, GuardResult, HitProtection, guard};
+use crate::{Activity, Actor, Ex, GuardKind, GuardResult, HitProtection, guard};
 pub use resonance_content::menu_data::Element;
 
 pub use resonance_content::battle_action::{HitCondition, HitElement, Power};
@@ -104,64 +104,18 @@ pub struct CombatAdjustments {
     pub accuracy_quarters: u8,
 }
 
-ex_traits! {
-    pub struct DamageTraits {
-        /// Normal guard also blocks attacks from behind.
-        pub rear_guard: bool = REAR_GUARD,
-        /// Directly equipped G. Breaker prevents P. Charge from breaking this actor's guard.
-        pub charge_guard_break: bool,
-        /// Deal 15 percentage points more damage through normal physical guard.
-        pub guard_damage_boost: bool = GUARD_DAMAGE_BOOST,
-        /// Special Guard takes 15% damage instead of 20%.
-        pub special_guard_reduction: bool = SPECIAL_GUARD_REDUCTION,
-        /// Special Guard avoids damage when the whole HP percentage is at most 10.
-        pub low_hp_special_guard: bool = LOW_HP_SPECIAL_GUARD,
-        /// Retain one HP while actively using Special Guard.
-        pub special_guard_survival: bool = SPECIAL_GUARD_SURVIVAL,
-        /// Physical and elemental stability share one 10% chance.
-        pub physical_stability: bool = PHYSICAL_STABILITY,
-        pub elemental_stability: bool = ELEMENTAL_STABILITY,
-        /// Prevent hit reactions while chanting.
-        pub casting_stability: bool = CASTING_STABILITY | CASTING_STABILITY_COMPOUND,
-        /// Prevent elemental hit reactions while holding a stored spell.
-        pub stored_spell_stability: bool = STORED_SPELL_STABILITY,
-        /// A 5% chance to halve elemental damage.
-        pub elemental_damage_reduction: bool = ELEMENTAL_DAMAGE_REDUCTION,
-        /// Prevent magic hit reactions while running.
-        pub run_magic_stability: bool = RUN_MAGIC_STABILITY,
-        /// Charged stability requires a live physical charge.
-        pub charged_neutral_stability: bool = CHARGED_NEUTRAL_STABILITY,
-        pub charged_run_stability: bool = CHARGED_RUN_STABILITY,
-        /// Prevent ordinary hit reactions.
-        pub stability: bool = STABILITY,
-        pub alone: bool = ALONE,
-        /// Only the equipped weapon's primary effect selects a species bonus.
-        pub weapon_species: Option<crate::Species>,
-        /// Combined equipment critical chance bonus, bounded to 100%.
-        pub critical_chance_bonus: u16,
-        /// Increase physical arte damage.
-        pub physical_arte_boost: bool = PHYSICAL_ARTE_BOOST,
-        /// Attack Ring increases physical damage.
-        pub physical_damage_boost: bool,
-        /// Defense Ring reduces physical damage.
-        pub physical_damage_reduction: bool,
-        /// Magic Ring increases magical damage.
-        pub magic_damage_boost: bool,
-        /// Reduce incoming damage by 10%.
-        pub damage_reduction: bool = DAMAGE_REDUCTION,
-        /// Grant a separate saving throw against physical ailments.
-        pub ailment_resistance: bool = AILMENT_RESISTANCE,
-        /// Counter guarantees a physical critical against an attacking opponent.
-        pub physical_counter: bool = PHYSICAL_COUNTER,
-        /// E. Plus increases elemental physical damage.
-        pub elemental_physical_boost: bool = ELEMENTAL_PHYSICAL_BOOST,
-        /// Variable increases physical attack as HP falls.
-        pub variable_attack: bool = VARIABLE_ATTACK,
-        /// Suppress hits below 1% of maximum HP after mitigation and battle scaling.
-        pub suppress_small_hits: bool = SUPPRESS_SMALL_HITS,
-        /// A 5% chance to avoid damage.
-        pub nullify_damage: bool = NULLIFY_DAMAGE | NULLIFY_DAMAGE_COMPOUND,
-    }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DamageTraits {
+    /// Only the equipped weapon's primary effect selects a species bonus.
+    pub weapon_species: Option<crate::Species>,
+    /// Combined equipment critical chance bonus, bounded to 100%.
+    pub critical_chance_bonus: u16,
+    /// Attack Ring increases physical damage.
+    pub physical_damage_boost: bool,
+    /// Defense Ring reduces physical damage.
+    pub physical_damage_reduction: bool,
+    /// Magic Ring increases magical damage.
+    pub magic_damage_boost: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -280,7 +234,7 @@ fn physical_attack(owner: &Actor, kind: DamageKind) -> i32 {
         _ => owner.equipment.stats.thrust,
     };
     // Each HP quarter below 75% adds 8%; proficiency applies afterward.
-    let variable = if owner.equipment.damage.variable_attack {
+    let variable = if owner.has_ex(Ex::VariableAttack) {
         i64::from((3 - owner.hp_percent() / 25).max(0)) * 8
     } else {
         0
@@ -306,8 +260,7 @@ fn physical_accuracy(owner: &Actor, target: &Actor, conditions: ConditionSet) ->
 }
 
 fn strike_bonus(owner: &Actor, amount: i64) -> i64 {
-    let strike =
-        owner.side == crate::Side::Party && owner.equipment.contact.technique_balance >= 100;
+    let strike = owner.side == crate::Side::Party && owner.equipment.technique_balance >= 100;
     amount + if strike { percentage(amount, 5) } else { 0 }
 }
 
@@ -324,7 +277,7 @@ fn physical_bonuses(
         crate::ChargeLevel::Strong => 40,
     };
     amount += percentage(amount, charge);
-    if owner.equipment.damage.elemental_physical_boost && element.is_some() {
+    if owner.has_ex(Ex::ElementalPhysicalBoost) && element.is_some() {
         amount += percentage(amount, 10);
     }
     let species_match = owner.equipment.damage.weapon_species == Some(species);
@@ -417,8 +370,10 @@ impl HitContext {
                     90 + ((accuracy - i64::from(evasion) - 5) >> 1).clamp(-10, 10)
                 };
                 let base = percentage(((attack >> 1) - defense).max(1), strength);
-                let attacking_alone = atk.alone && self.available[owner.side as usize] == 1;
-                let defending_alone = def.alone && self.available[target.side as usize] == 1;
+                let attacking_alone =
+                    owner.has_ex(Ex::Alone) && self.available[owner.side as usize] == 1;
+                let defending_alone =
+                    target.has_ex(Ex::Alone) && self.available[target.side as usize] == 1;
                 scaled(
                     vary(base, roll),
                     &[
@@ -427,7 +382,7 @@ impl HitContext {
                         (protected, 80, 100),
                         (atk.physical_damage_boost, 110, 100),
                         (def.physical_damage_reduction, 90, 100),
-                        (rule.arte && atk.physical_arte_boost, 120, 100),
+                        (rule.arte && owner.has_ex(Ex::PhysicalArteBoost), 120, 100),
                         (attacking_alone, 12, 10),
                         (defending_alone, 10, 12),
                         (true, accuracy_percent, 100),
@@ -464,7 +419,7 @@ impl HitContext {
                     ],
                 )
             };
-            if physical || owner.equipment.recovery.lucky {
+            if physical || owner.has_ex(Ex::LuckyRecovery) {
                 let luck = owner.equipment.luck.saturating_sub(target.equipment.luck);
                 let chance = (BASE_CRITICAL_CHANCE
                     + i32::from(luck) / LUCK_PER_CRITICAL_POINT
@@ -472,7 +427,9 @@ impl HitContext {
                     + i32::from(roll(Draw::CriticalChance) % CRITICAL_CHANCE_SPREAD))
                 .clamp(0, 100);
                 critical = i32::from(roll(Draw::Critical) % 100) < chance
-                    || (physical && atk.physical_counter && self.activity == Activity::Action);
+                    || (physical
+                        && owner.has_ex(Ex::PhysicalCounter)
+                        && self.activity == Activity::Action);
                 if critical {
                     base += base >> 1;
                 }
@@ -488,7 +445,7 @@ impl HitContext {
         } else {
             (amount, false)
         };
-        if target.equipment.damage.damage_reduction {
+        if target.has_ex(Ex::DamageReduction) {
             amount -= percentage(amount, 10);
         }
         (amount.clamp(0, i64::from(i32::MAX)), critical, boosted)
@@ -562,8 +519,8 @@ impl HitContext {
         let special_guard = target.guard.active && target.guard.kind == GuardKind::Special;
         let force_reaction = rule.force_reaction && !single_point && !overlimit && !special_guard;
         let avoids = !unison && protection == HitProtection::Avoided;
-        let traits = target.equipment.damage;
-        let nullified = !avoids && traits.nullify_damage && roll(Draw::Avoidance) % 100 < 5;
+        let ex = target.equipment.ex;
+        let nullified = !avoids && ex.has(Ex::NullifyDamage) && roll(Draw::Avoidance) % 100 < 5;
         let mut label = nullified.then_some(ConditionLabel::ExSkillEffect);
         if avoids || (nullified && !unison) {
             hit.protection = HitProtection::Avoided;
@@ -577,7 +534,7 @@ impl HitContext {
         }
 
         if element.is_some()
-            && traits.elemental_damage_reduction
+            && ex.has(Ex::ElementalDamageReduction)
             && roll(Draw::ElementalReduction) % 100 < 5
         {
             amount /= 2;
@@ -597,11 +554,11 @@ impl HitContext {
             amount += amount / 10;
         }
         amount = self.scale.apply(amount);
-        let low_hp_guard = traits.low_hp_special_guard
+        let low_hp_guard = ex.has(Ex::LowHpSpecialGuard)
             && matches!(hit.guard, GuardResult::Blocked { special: true, .. })
             && target.hp_percent() <= 10;
         let small_hit =
-            traits.suppress_small_hits && amount < i64::from(target.equipment.max_hp) / 100;
+            ex.has(Ex::SuppressSmallHits) && amount < i64::from(target.equipment.max_hp) / 100;
         if !unison && (low_hp_guard || small_hit) {
             hit.protection = HitProtection::Avoided;
             if hit.guard == GuardResult::Broken {
@@ -610,7 +567,7 @@ impl HitContext {
             return (hit, label);
         }
         hit.amount = contact_amount(amount);
-        let survives = rule.prevents_defeat || (traits.special_guard_survival && special_guard);
+        let survives = rule.prevents_defeat || (ex.has(Ex::SpecialGuardSurvival) && special_guard);
         target.hp = target
             .hp
             .saturating_sub(hit.amount)
@@ -703,21 +660,23 @@ impl HitContext {
         label: &mut Option<ConditionLabel>,
     ) -> bool {
         let element = self.element;
-        let traits = &target.equipment.damage;
+        let ex = target.equipment.ex;
         let running = target.movement.locomotion == crate::Locomotion::Run;
         let charged = target.control_ex_state.charge.charged();
-        if traits.stability
-            || (traits.run_magic_stability && kind == DamageKind::Magic && running)
-            || (traits.charged_run_stability && charged && running)
-            || (traits.charged_neutral_stability && charged && element.is_none())
-            || (traits.casting_stability
+        if ex.has(Ex::Stability)
+            || (ex.has(Ex::RunMagicStability) && kind == DamageKind::Magic && running)
+            || (ex.has(Ex::ChargedRunStability) && charged && running)
+            || (ex.has(Ex::ChargedNeutralStability) && charged && element.is_none())
+            || (ex.has(Ex::CastingStability)
                 && matches!(self.activity, Activity::Casting { held: false }))
-            || (traits.stored_spell_stability && element.is_some() && target.stored_spell.is_some())
+            || (ex.has(Ex::StoredSpellStability)
+                && element.is_some()
+                && target.stored_spell.is_some())
         {
             return true;
         }
-        let stable = ((traits.physical_stability && kind != DamageKind::Magic)
-            || (traits.elemental_stability && element.is_some()))
+        let stable = ((ex.has(Ex::PhysicalStability) && kind != DamageKind::Magic)
+            || (ex.has(Ex::ElementalStability) && element.is_some()))
             && roll(Draw::Stability) % 100 < 10;
         if stable {
             *label = Some(ConditionLabel::ExSkillEffect);
@@ -909,7 +868,7 @@ mod tests {
         c.health(1000);
         for (kind, lucky) in [(Slash, false), (Magic, true), (Magic, false)] {
             c.rule.kind = kind;
-            c.owner.equipment.recovery.lucky = lucky;
+            c.owner.equipment.ex.set(Ex::LuckyRecovery, lucky);
             for power in [Normal, Percent(150), Fixed(40)] {
                 c.rule.power = power;
                 let ordinary = c.probe();
@@ -1072,7 +1031,7 @@ mod tests {
                 c.target.equipment.max_hp = 5000;
                 c.guard(Some(stance));
                 c.target.guard.auto_chance = 100;
-                c.target.equipment.damage.suppress_small_hits = suppress;
+                c.target.equipment.ex.set(Ex::SuppressSmallHits, suppress);
                 c.rule.bypass_guard = true;
                 let hit = c.strike().hit;
             } => [hit.amount => amount, hit.guard => guard, c.target.guard.active => active];
@@ -1098,7 +1057,7 @@ mod tests {
             let mut probe = c.clone();
             probe.owner.casting_state.power_percent = casting;
             probe.target.equipment.stats.level = level;
-            probe.owner.equipment.contact.technique_balance = balance;
+            probe.owner.equipment.technique_balance = balance;
             probe.rolls.push((Draw::Variance, variance));
             assert_eq!(
                 probe.strike().hit.amount,
@@ -1148,8 +1107,7 @@ mod tests {
             );
         }
         let mut c = Combat::new(Slash, Fixed(u16::MAX));
-        c.target.hp = 100_000;
-        c.target.equipment.max_hp = 200_000;
+        c.target.set_test_hp(100_000, 200_000);
         let hit = c.strike().hit;
         assert_eq!(
             (hit.amount, hit.hp_change, c.target.hp),
@@ -1210,7 +1168,7 @@ mod tests {
         };
         assert_eq!(after(&target, Hp, 50), (100_010, 100_000));
         assert_eq!(after(&target, Tp, 50), (i32::from(u16::MAX), 32_767));
-        target.equipment.recovery.boost = true;
+        target.equip_ex([Ex::Boost]);
         assert_eq!(after(&target, Hp, 50), (120_010, 120_000));
         target.equipment.max_hp = i32::MAX;
         assert_eq!(after(&target, Hp, i32::MAX), (i32::MAX, i32::MAX));

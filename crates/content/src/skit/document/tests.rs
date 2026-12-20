@@ -96,15 +96,11 @@ fn skit_media_defaults_to_source_speed_and_rejects_invalid_selection() -> Result
         f.base(&format!("skits/{name}/skit.jsonc"), definition);
     }
     let library = f.open(&[])?;
-    assert!(
-        capture(&mut library.snapshot(), &|| false)?
-            .voices
-            .is_empty()
-    );
+    assert!(capture(&mut library.snapshot())?.voices.is_empty());
     for (name, _, rate) in skits {
         let skit = Key::new(format!("skits/{name}"))?;
         let mut snapshot = library.snapshot();
-        let (mut selected, _) = capture_scenario(&mut snapshot, &skit, &|| false)?;
+        let (mut selected, _) = capture_scenario(&mut snapshot, &skit)?;
         observe!(selected.voices.len() => 1, selected.portrait_scales.is_empty());
         let media = &selected.voices[&key];
         observe!(media.source.sample_rate => 44100, media.playback_rate => rate);
@@ -113,13 +109,13 @@ fn skit_media_defaults_to_source_speed_and_rejects_invalid_selection() -> Result
             family: crate::sound::Definition::FAMILY.into(),
             key: retained.as_str().into(),
         };
-        capture_assets(&mut snapshot, &mut selected, [&reference], &|| false)?;
+        capture_assets(&mut snapshot, &mut selected, [&reference])?;
         observe!(selected.voices.len() => 2, selected.voices.contains_key(&retained));
         let missing_image = symphonia_script::authored::AssetReference {
             family: portraits::Document::FAMILY.into(),
             key: unrelated_portrait.as_str().into(),
         };
-        assert!(capture_assets(&mut snapshot, &mut selected, [&missing_image], &|| false).is_err());
+        assert!(capture_assets(&mut snapshot, &mut selected, [&missing_image]).is_err());
     }
     let sounds = library.catalogue::<crate::sound::Definition>()?;
     let mut invalid = BTreeSet::from([crate::sound::Key::new("audio/sounds/absent")?]);

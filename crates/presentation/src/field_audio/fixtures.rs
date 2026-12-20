@@ -127,6 +127,38 @@ pub(super) fn synthetic_assets() -> Assets {
 }
 
 impl Control {
+    pub(super) fn leave_field(&mut self) -> Result<()> {
+        self.commit(None, self.settings, &[], true)
+    }
+
+    pub(super) fn enter_field(&mut self, assets: impl Into<Arc<Assets>>) -> Result<()> {
+        self.commit(Some((assets.into(), true)), self.settings, &[], false)
+    }
+
+    pub(super) fn levels(&mut self, levels: [u8; 3]) -> Result<()> {
+        self.commit(
+            None,
+            Settings {
+                levels,
+                ..self.settings
+            },
+            &[],
+            false,
+        )
+    }
+
+    pub(super) fn movie(&mut self, movie: bool) -> Result<()> {
+        self.commit(
+            None,
+            Settings {
+                movie,
+                ..self.settings
+            },
+            &[],
+            false,
+        )
+    }
+
     pub(super) fn queue_voice(&self, id: u32) -> Result<Arc<AtomicBool>> {
         let (command, completed) = tracked_voice(id);
         self.send(command)?;
@@ -150,12 +182,12 @@ impl Control {
     }
 
     pub(super) fn pending_completions(&self) -> usize {
-        self.feedback.state.completions.0.lock().unwrap().len()
+        self.feedback.queue().completions.len()
     }
 
     pub(super) fn leave_one_slot(&self) -> Result<()> {
         for _ in 1..COMMAND_CAPACITY {
-            self.enqueue(Message::Stereo(true))?;
+            self.enqueue(Message::Script(AudioCommand::StopSound(255)))?;
         }
         Ok(())
     }
@@ -163,9 +195,14 @@ impl Control {
     pub(super) fn expire_queue(&mut self) {
         self.stalled.as_mut().expect("queue was not blocked").1 -= QUEUE_STALL;
     }
+}
 
+impl Feedback {
     pub(super) fn fill_queue(&self) {
-        while self.enqueue(Message::Stereo(true)).is_ok() {}
+        while self
+            .enqueue(Message::Script(AudioCommand::StopSound(255)))
+            .is_ok()
+        {}
     }
 }
 
@@ -188,19 +225,16 @@ impl Frames {
     }
 
     pub(super) fn message(&self) -> Result<Message> {
-        Ok(self
-            .receive
-            .as_ref()
-            .context("missing decoder queue")?
-            .try_recv()?)
+        self.feedback
+            .queue()
+            .messages
+            .pop_front()
+            .context("missing queued cue")
     }
 
     #[track_caller]
     pub(super) fn assert_queue_empty(&self) {
-        assert!(matches!(
-            self.receive.as_ref().unwrap().try_recv(),
-            Err(mpsc::TryRecvError::Empty)
-        ));
+        assert!(self.batch.is_empty() && self.feedback.queue().messages.is_empty());
     }
 
     pub(super) fn peak(&mut self, count: usize) -> Result<f32> {
@@ -387,19 +421,10 @@ impl Cache {
         &mut self,
         snapshot: &mut resonance_content::library::Snapshot,
     ) -> Result<Arc<Assets>> {
-        self.capture_test_field(snapshot, Diagnostics::new(true), || false)
-    }
-
-    pub(super) fn capture_test_field(
-        &mut self,
-        snapshot: &mut resonance_content::library::Snapshot,
-        diagnostics: Diagnostics,
-        cancelled: impl Fn() -> bool,
-    ) -> Result<Arc<Assets>> {
-        ensure!(!cancelled(), "audio preparation cancelled");
+        snapshot.check()?;
         let key = resonance_content::field::document::Key::new("fields/iselia")?;
         let field = resonance_content::field::document::Definition::read(snapshot, &key)?;
-        self.capture_named(&field.audio, snapshot, diagnostics, cancelled)
+        self.capture_named(&field.audio, snapshot)
     }
 }
 
@@ -451,7 +476,7 @@ impl Assets {
 impl Overlay {
     /// Reopen the namespace on each call, but keep the caller's playback cache.
     pub(super) fn field(&self, cache: &mut Cache) -> Result<Arc<Assets>> {
-        cache.capture_fixture(&mut self.library()?.snapshot())
+        cache.capture_fixture(&mut self.library()?.prepare(Diagnostics::new(true), &|| false))
     }
 
     pub(super) fn choices(&self) -> Result<document::Definition> {

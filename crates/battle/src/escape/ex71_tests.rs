@@ -17,7 +17,7 @@ fn ex71_adds_once_before_clamp_and_composes_with_the_independent_gear_flag() {
         ] {
             let mut battle = battle(2, difference);
             for actor in &mut battle.actors[..2] {
-                actor.equipment.quick_escape = learned_recipe;
+                actor.equipment.ex.set(Ex::QuickEscape, learned_recipe);
             }
             battle.refresh_escape_magic_mist(mist);
             battle.toggle_escape(ActorId(0)).unwrap();
@@ -27,8 +27,8 @@ fn ex71_adds_once_before_clamp_and_composes_with_the_independent_gear_flag() {
         }
     }
     let mut battle = battle(1, 8);
-    battle.prepared.escape.as_mut().unwrap().level_difference = 30;
-    battle.actors[0].equipment.quick_escape = true;
+    battle.rules_mut().escape.as_mut().unwrap().level_difference = 30;
+    battle.actors[0].equip_ex([Ex::QuickEscape]);
     battle.refresh_escape_magic_mist(true);
     battle.escape.requested = true;
     battle.escape.gauge = i16::MAX;
@@ -39,8 +39,8 @@ fn ex71_adds_once_before_clamp_and_composes_with_the_independent_gear_flag() {
 #[test]
 fn ex71_queries_current_available_party_actors_while_magic_mist_survives_ko() {
     let mut battle = battle(2, 0);
-    battle.actors[0].equipment.quick_escape = true;
-    battle.actors[2].equipment.quick_escape = true;
+    battle.actors[0].equip_ex([Ex::QuickEscape]);
+    battle.actors[2].equip_ex([Ex::QuickEscape]);
     battle.refresh_escape_magic_mist(true);
     battle.toggle_escape(ActorId(0)).unwrap();
     battle.items.damage.divide = true;
@@ -60,7 +60,7 @@ fn ex71_queries_current_available_party_actors_while_magic_mist_survives_ko() {
     let before = battle.escape.gauge;
     battle.advance_escape();
     assert_eq!(battle.escape.gauge - before, 15);
-    battle.actors[0].equipment.quick_escape = false;
+    battle.actors[0].equipment.ex.set(Ex::QuickEscape, false);
     let before = battle.escape.gauge;
     battle.refresh_escape_magic_mist(false);
     assert_eq!(battle.escape.gauge, before);

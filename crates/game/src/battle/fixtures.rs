@@ -2,21 +2,22 @@
 //! Both sources admit a real candidate, battle and lifecycle with a separate
 //! field snapshot for checking persistence at the return boundary.
 use super::{
+    Presentation,
     command::Input,
     encounter::{Assets, PrepareOptions},
     lifecycle,
-    results::{Candidate, Presentation, Setup},
+    results::{Candidate, Setup},
 };
 use crate::common::battle::{self as source, fixture_party};
 pub(super) use crate::common::battle::{Source, fixture_options, formation_keys};
 use crate::menu::MenuAction;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use resonance_battle::{
     Actor, ActorId, Battle, BattleFrame, BattleInput, BattleResult, ButtonInput, TechniqueId,
     item::Release,
 };
 use resonance_content::{
-    arte::document::Entry as ArteEntry, diagnostics::Diagnostics, items::Key as ItemKey,
+    Required, arte::document::Entry as ArteEntry, diagnostics::Diagnostics, items::Key as ItemKey,
     library::Library, session::SessionData,
 };
 use resonance_events::party::Party;
@@ -28,7 +29,6 @@ pub(super) use native::*;
 /// The field is the suspended caller. Only the candidate and battle may
 /// change during a visit. Every scenario has both menu and simulation input.
 pub(super) struct Scenario {
-    pub candidate: Candidate,
     pub battle: Battle,
     pub field: Party,
     pub lifecycle: lifecycle::Lifecycle,
@@ -42,7 +42,7 @@ impl Scenario {
         field: Party,
         setup: Setup,
         battle: Battle,
-        lifecycle: lifecycle::Lifecycle,
+        mut lifecycle: lifecycle::Lifecycle,
     ) -> Result<Self> {
         let candidate = Candidate::new(
             setup,
@@ -51,12 +51,16 @@ impl Scenario {
             Default::default(),
             session,
         )?;
+        lifecycle.admit(candidate);
         Ok(Self {
-            candidate,
             battle,
             field,
             lifecycle,
         })
+    }
+
+    pub(super) fn live(&self) -> &Candidate {
+        self.lifecycle.candidate().expect("encounter is not active")
     }
 
     pub(super) fn active(formation: &[u8], encounter: u16) -> Result<Self> {
@@ -90,12 +94,11 @@ impl Scenario {
         input: lifecycle::Input,
         display: &mut impl Presentation,
     ) -> Result<BattleFrame> {
-        self.lifecycle
-            .step(&mut self.battle, input, &mut self.candidate, display)
+        self.lifecycle.step(&mut self.battle, input, display)
     }
 
     pub(super) fn enable_commands(&mut self, enabled: u8) {
-        self.lifecycle = lifecycle::Lifecycle::new(Some(enabled));
+        self.lifecycle.enable_commands(enabled);
     }
 
     pub(super) fn victory(&mut self) -> Result<()> {
@@ -124,7 +127,10 @@ impl Scenario {
 
     /// Drive the simulation without menu or lifecycle processing.
     pub(super) fn world(&mut self, input: BattleInput) -> Result<BattleFrame> {
-        let cues = self.candidate.world_update(&mut self.battle, input)?;
+        let cues = self
+            .lifecycle
+            .live_mut()
+            .world_update(&mut self.battle, input)?;
         Ok(self.battle.publish(cues))
     }
 
@@ -133,17 +139,17 @@ impl Scenario {
     }
 
     pub(super) fn enter(&mut self) -> Result<()> {
-        for _ in 0..600 {
-            let frame = self.step()?;
-            if source::running(&self.battle, &frame) {
-                return Ok(());
-            }
-            ensure!(
-                !self.battle.is_diagnostic(),
-                "battle entry entered diagnostics"
-            );
-        }
-        anyhow::bail!("battle entry did not enable actor control")
+        let candidate = self.lifecycle.live_mut();
+        source::await_combat(
+            &mut self.battle,
+            600,
+            |battle| {
+                let cues = candidate.world_update(battle, Default::default())?;
+                (!battle.is_diagnostic()).require("battle entry entered diagnostics")?;
+                Ok(battle.publish(cues))
+            },
+            |_, _| true,
+        )
     }
 
     pub(super) fn use_item(&mut self, user: ActorId, item: u16) -> Result<()> {
@@ -340,8 +346,8 @@ impl Installed {
         let session = source.session.as_ref();
         let mut party = source.party(formation)?;
         party.settings.battle_controls = [0; 4];
-        for character in party.formation.clone() {
-            let index = party.member_index(&character).map_err(anyhow::Error::msg)?;
+        for slot in 0..party.formation.len() {
+            let index = source::formation_index(&party, slot)?;
             party
                 .raise_level(session, index, 30, None, || 7)
                 .map_err(anyhow::Error::msg)?;
@@ -353,6 +359,7 @@ impl Installed {
         for &(character, technique) in techniques {
             let index = native_member(&party, session, u32::from(character))?;
             party.members[index]
+                .training
                 .techniques
                 .insert(native_key(session, u32::from(technique))?);
         }
@@ -403,7 +410,11 @@ pub(super) fn load_fixture(
     configure(
         &mut installed.party,
         &installed.source.session,
-        &mut installed.source.session.namespace.snapshot(),
+        &mut installed
+            .source
+            .session
+            .namespace
+            .prepare(diagnostics.clone(), &|| false),
         modification.path(),
     )?;
     if modification
@@ -429,9 +440,7 @@ impl LoadedFixture {
     #[cfg(feature = "test-support")]
     pub(super) fn with_actors(
         self,
-        configure: impl FnOnce(
-            &mut [(resonance_battle::Actor, resonance_battle::ActorSetup)],
-        ) -> Result<()>,
+        configure: impl FnOnce(&mut [resonance_battle::ParticipantMut<'_>]) -> Result<()>,
     ) -> Result<Scenario> {
         self.activate(|assets, options| {
             assets.prepare_fixture(options, |sound| Ok(Some(sound)), configure)
@@ -444,7 +453,7 @@ impl LoadedFixture {
     ) -> Result<Scenario> {
         let scripts = self.source.scripts()?;
         let mut options = self.source.options()?;
-        options.victory_story_flags = [true; 2];
+        options.event_flags.extend([27, 28]);
         let prepared = prepare(&self.inputs, options)?;
         let mut scene = Scenario::admit(
             self.source.session,
@@ -453,7 +462,7 @@ impl LoadedFixture {
             prepared.core,
             prepared.lifecycle,
         )?;
-        scene.candidate.set_menu_scripts(scripts);
+        scene.lifecycle.live_mut().set_menu_scripts(scripts);
         Ok(scene)
     }
 }

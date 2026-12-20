@@ -1,7 +1,6 @@
 //! Decode independent UI sections with local recovery for optional artwork.
 use crate::font::UiTexture;
-use anyhow::{Context, Result};
-use std::collections::BTreeMap;
+use crate::prelude::*;
 #[cfg(test)]
 mod tests;
 
@@ -70,10 +69,8 @@ pub fn ordered<T>(mut values: BTreeMap<String, T>, names: &[&str]) -> Result<Vec
                 .with_context(|| format!("missing UI role {name}"))
         })
         .collect::<Result<_>>()?;
-    anyhow::ensure!(
-        values.is_empty(),
-        "unknown UI role: {}",
-        values.keys().next().unwrap()
-    );
+    values
+        .is_empty()
+        .require_with(|| format!("unknown UI role: {}", values.keys().next().unwrap()))?;
     Ok(result)
 }

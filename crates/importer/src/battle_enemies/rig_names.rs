@@ -10,10 +10,10 @@ fn source_name(name: &str, nodes: &[String]) -> Result<String> {
     let found = matches
         .next()
         .with_context(|| format!("enemy controller bone {name} is absent from its source rig"))?;
-    ensure!(
-        matches.next().is_none(),
-        "enemy controller bone {name} has ambiguous source spelling"
-    );
+    matches
+        .next()
+        .is_none()
+        .require_with(|| format!("enemy controller bone {name} has ambiguous source spelling"))?;
     Ok(found.clone())
 }
 

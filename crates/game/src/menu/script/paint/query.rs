@@ -3,7 +3,7 @@
 //! list of registers in the renderer.
 use super::super::{WriteSlots, write_field};
 use super::{MenuScene, NativeBindings, Painter, ScriptResult, TextStore, Type};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::{
     menu_data::{MenuSpan, MenuText},
     menu_screen::Access as Service,
@@ -134,20 +134,18 @@ impl<'b> Text<'b> {
     pub fn ex_description(&mut self, skill: i32) -> Result<ExDescription> {
         use resonance_content::menu_data::ExTendency;
         let menu = self.owner.menu()?;
-        ensure!(
-            menu.supports_service(Service::ExSkills, None),
-            "EX Skills unavailable"
-        );
+        menu.supports_service(Service::ExSkills, None)
+            .require("EX Skills unavailable")?;
         let data = self.owner.data()?;
         let id = menu
             .ex_skill_key(skill)
             .context("invalid EX skill handle")?;
         let captions = data.ex_skill_text()?;
-        let text = captions
-            .skills
-            .get(id)
-            .context("EX skill caption was not prepared")?;
         let skill = data.ex_skills.skills.get(id).context("invalid EX skill")?;
+        let text = skill
+            .text
+            .as_ref()
+            .context("EX skill caption was not prepared")?;
         text.description.validate()?;
         let activation = captions
             .activation_labels
@@ -200,7 +198,7 @@ macro_rules! queries {
                 }
                 impl WriteSlots for $ty {
                     const WIDTH: usize = Self::TYPE.slots();
-                    fn write(self, dest: &mut &mut [i32]) {
+                    fn write(self, dest: &mut &mut [impl From<i32>]) {
                         $(write_field::<{ queries!(@ty $kind).slots() }, _>(self.$field, dest);)+
                     }
                 }

@@ -1,6 +1,6 @@
 //! Steam enemy packages contain a halfword section directory and absolute member pointers.
 use crate::{
-    battle_martial::Catalogue, battle_profiles, battle_voices, monsters::section, prelude::*,
+    battle_martial::Catalogue, battle_profiles, battle_voices, monsters::Enemy, prelude::*,
 };
 use resonance_content::{
     action, arte,
@@ -19,15 +19,11 @@ pub(crate) use owner::cook;
 type ArteKeys = NativeBindings<arte::document::Entry>;
 
 struct ActionBindings<'a> {
-    source: &'a Source,
-    common: Package<'a>,
+    job: Import<'a>,
     banks: battle_voices::EnemyBanks,
-    martial: Catalogue,
-    keys: ArteKeys,
-    spells: BTreeMap<u16, arte::document::Key>,
+    martial: &'a Catalogue,
+    artes: &'a crate::techniques::Artes,
     audio: &'a crate::battle_audio::Audio<'a>,
-    inputs: &'a Path,
-    output: &'a Path,
 }
 
 fn action_key(owner: &str, index: usize) -> Result<action::Key> {
@@ -52,27 +48,23 @@ fn attachment_slot(name: &str) -> Option<u8> {
 
 fn physical_effect(bytes: &[u8], effect: u16) -> Result<u16> {
     let start = word(bytes, 0x1cc)? as usize;
-    ensure!(start >= 0x1f8, "physical contact has no enemy effect bank");
+    (start >= 0x1f8).require("physical contact has no enemy effect bank")?;
     // Aliases may address the original bounded package tail beyond the bank's
     // declared roots. Do not bound this read by the next member.
     let bank = lookup!(bytes[start..] => "enemy effect bank exceeds package")?;
-    requirements!("invalid enemy effect bank" => bank.starts_with(b"ef1\0"), bank.len() >= 40);
+    (bank.starts_with(b"ef1\0") && bank.len() >= 40).require("invalid enemy effect bank")?;
     if effect < u16::from(bank[4]) {
         return Ok(effect);
     }
     let table = word(bank, 24)? as usize;
     let offset = half(bank, table + usize::from(effect) * 2)? as i16;
-    ensure!(
-        offset == half(bank, table)? as i16,
-        "physical contact effect {effect} is not an empty alias"
-    );
+    (offset == half(bank, table)? as i16)
+        .require_with(|| format!("physical contact effect {effect} is not an empty alias"))?;
     let program = (word(bank, 12)? as usize)
         .checked_add_signed(isize::from(offset))
         .context("physical contact alias exceeds bank")?;
-    ensure!(
-        bank.get(program..program + 8) == Some(&[0, 0, 254, 0, 0, 0, 0, 0]),
-        "physical contact effect {effect} aliases a nonempty program"
-    );
+    (bank.get(program..program + 8) == Some(&[0, 0, 254, 0, 0, 0, 0, 0]))
+        .require_with(|| format!("physical contact effect {effect} aliases a nonempty program"))?;
     Ok(0)
 }
 
@@ -84,7 +76,7 @@ mod tests {
     fn focused_update_retires_only_changed_enemy_action_translations() -> Result<()> {
         use crate::{Language, translations};
         use crate::{
-            authoring, descriptor, output,
+            descriptor,
             publication::{cook_library, update_library},
         };
         use resonance_content::{library::Library, localization};
@@ -105,7 +97,7 @@ mod tests {
         let publish = |stage: &Path, keys: &[&action::Key], text: &str| -> Result<()> {
             for key in keys {
                 let track = Box::new(track(text)?);
-                output::action(stage, key, action::Execution::Enemy { track })?;
+                stage.action(key, action::Execution::Enemy { track })?;
             }
             Ok(())
         };
@@ -120,15 +112,13 @@ mod tests {
         assert!(root.join("battle/enemies/test.collection.jsonc").is_file());
         let french = |key: &action::Key| localization::path(Language::French, &key.entry_path());
         update_library(source.path(), root, |inputs, stage| {
-            assert!(authoring::optional_document(inputs, &french(&changed))?.is_some());
+            assert!(inputs.optional_bytes(&french(&changed))?.is_some());
             publish(stage, &[&changed], "Stop")?;
-            let mut retired = vec![removed.entry_path()];
-            translations::retire(inputs, stage, &mut retired)?;
-            Ok(retired)
+            Ok(vec![removed.entry_path()])
         })?;
-        assert!(authoring::optional_document(root, &removed.entry_path())?.is_none());
+        assert!(root.optional_bytes(&removed.entry_path())?.is_none());
         for key in [&changed, &removed] {
-            assert!(authoring::optional_document(root, &french(key))?.is_none());
+            assert!(root.optional_bytes(&french(key))?.is_none());
         }
         let localized = Library::open_with_languages(root, &[], "french", "english")?;
         for (key, expected) in [(&changed, "Stop"), (&other, "Attention")] {

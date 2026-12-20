@@ -1,12 +1,11 @@
 //! Party profiles and policies directly into the shared named rules document.
 use crate::{
-    audio_effects, battle_audio::Audio, battle_martial, battle_normal::Normals, battle_profiles,
-    battle_voices, characters, prelude::*, recoil, techniques,
+    audio_effects, battle_audio::Audio, battle_normal::Normals, battle_profiles, battle_voices,
+    characters, prelude::*, recoil,
 };
 use resonance_content::{
     battle_action::{ActionPose, TargetPolicy},
-    battle_profile as profile,
-    battle_profile::VoicePolicy,
+    battle_profile::{self as profile, VoicePolicy},
     battle_rules::{self, Party},
     battle_voice::Sound,
     strategy::TechniqueStrategy,
@@ -15,8 +14,9 @@ use symphonia_constants::{
     BattleSequenceId, BattleStream, ExSkillId, ItemId, MartialActionId, PartyCharacterId,
 };
 
-pub(crate) fn localized(english: &Path, stage: &Path) -> Result<()> {
-    let mut rules: Party = english.load(battle_rules::PARTY)?;
+pub(crate) fn localized(job: Import<'_>) -> Result<()> {
+    let stage = job.output;
+    let mut rules: Party = job.inputs().load(battle_rules::PARTY)?;
     rules.lethal_rescue_names = rescue_names(stage)?.into();
     stage.save(battle_rules::PARTY, &rules)
 }
@@ -94,7 +94,8 @@ fn companion_tactics(
 }
 
 /// The hidden commands are selected by the executable, outside the learning table.
-fn finishers(image: &PeImage, owner: PartyCharacterId) -> Result<Vec<battle_rules::Finisher>> {
+fn finishers(source: &Source, owner: PartyCharacterId) -> Result<Vec<battle_rules::Finisher>> {
+    let image = source.image();
     use crate::techniques::source_key as arte;
     use battle_rules::{
         CastReplacementTrigger::*, Finisher, FinisherCondition::*, FinisherTrigger::*,
@@ -103,9 +104,8 @@ fn finishers(image: &PeImage, owner: PartyCharacterId) -> Result<Vec<battle_rule
 
     let uses = |at| -> Result<u16> {
         let compare = image.slice(at, 5)?;
-        requirements!("finisher training check changed at {at:#x}" =>
-            compare[..3] == [0x66, 0x83, 0xf8], compare[4] == 0x7c
-        );
+        (compare[..3] == [0x66, 0x83, 0xf8] && compare[4] == 0x7c)
+            .require_with(|| format!("finisher training check changed at {at:#x}"))?;
         Ok(u16::from(compare[3]))
     };
     let rule = |output, trigger| -> Result<Finisher> {
@@ -167,7 +167,7 @@ fn finishers(image: &PeImage, owner: PartyCharacterId) -> Result<Vec<battle_rule
         PartyCharacterId::Genis => vec![learned_cast(0x425acc, 0x425a99, 0x425aa4)?],
         PartyCharacterId::Raine => {
             // Sacred Light checks action selectors rather than arte IDs.
-            let actions = techniques::primary_artes(image)?;
+            let actions = &source.artes()?.primary;
             let mut rules = vec![learned_cast(0x425b73, 0x425b20, 0x425b2b)?];
             for selector in [image.word(0x425b90)?, image.word(0x425b9a)?] {
                 rules.push(cast(
@@ -249,17 +249,18 @@ fn finishers(image: &PeImage, owner: PartyCharacterId) -> Result<Vec<battle_rule
 
 fn chant(image: &PeImage) -> Result<Vec<(u16, ActionPose)>> {
     let rows = image.slice(0x8e9dc8, 48)?;
-    requirements!("invalid chant termination" =>
-        half(rows, 36)? == 0xfffe, rows[38..].iter().all(|&v| v == 0)
-    );
+    (half(rows, 36)? == 0xfffe && rows[38..].iter().all(|&v| v == 0))
+        .require("invalid chant termination")?;
     read_rows(
         rows[..36].as_chunks::<12>().0.iter().enumerate(),
         |(index, row)| {
             let mut pose = crate::battle_party_native::action_pose(row)?;
-            requirements!("unsupported chant pose" =>
-                row[4..6] == [0, 0], row[6] & !0x40 == 8, row[7] == 255,
-                pose.rate > 0., pose.repeat == (index == 2)
-            );
+            (row[4..6] == [0, 0]
+                && row[6] & !0x40 == 8
+                && row[7] == 255
+                && pose.rate > 0.
+                && pose.repeat == (index == 2))
+                .require("unsupported chant pose")?;
             let tick = half(row, 0)?
                 .checked_add(index as u16)
                 .context("chant time overflow")?;
@@ -270,21 +271,25 @@ fn chant(image: &PeImage) -> Result<Vec<(u16, ActionPose)>> {
 }
 
 fn rescue_names(library: &Path) -> Result<[String; 5]> {
-    let caption = |text: &serde_json::Value| -> Result<String> {
-        Ok(text["name"]
-            .as_str()
-            .context("missing rescue caption")?
-            .into())
-    };
     let skill = |id: ExSkillId| -> Result<String> {
         let key = crate::ex_skills::source_key(id.into())?;
         let skill: resonance_content::ex_skills::Skill = library.entry(&key)?;
-        caption(&skill.text)
+        Ok(skill
+            .text
+            .as_ref()
+            .context("missing rescue caption")?
+            .name
+            .clone())
     };
     let item = |id: ItemId| -> Result<String> {
         let key = crate::items::source_key(id.into())?;
         let item: resonance_content::items::Entry = library.entry(&key)?;
-        caption(&item.text)
+        Ok(item
+            .text
+            .as_ref()
+            .context("missing rescue caption")?
+            .name
+            .clone())
     };
     Ok([
         skill(ExSkillId::AngelsTear)?,
@@ -337,14 +342,9 @@ fn steam_combat_rules_preserve_party_limits_and_weapon_rigs() {
     );
 }
 
-pub(crate) fn cook(
-    source: &Source,
-    library: &Path,
-    mut normals: Normals,
-    martial: &battle_martial::Catalogue,
-    audio: &Audio<'_>,
-) -> Result<()> {
-    let image = source.executable.as_ref();
+pub(crate) fn cook(job: Import<'_>, mut normals: Normals, audio: &Audio<'_>) -> Result<()> {
+    let source = job.source;
+    let image = source.image();
     let durations = source
         .battle()?
         .data(12, "missing casting voice durations")?;
@@ -383,20 +383,18 @@ pub(crate) fn cook(
             audio(Sound::Cue(audio_effects::id(cue)?))?,
         );
     }
-    ensure!(
-        image.matches(0x4659ad, &[0x0f, 0xb7, 0x3c, 0x55, 0x50, 0x91, 0x91, 0])?,
-        "elemental contact table changed"
-    );
+    image
+        .matches(0x4659ad, &[0x0f, 0xb7, 0x3c, 0x55, 0x50, 0x91, 0x91, 0])?
+        .require("elemental contact table changed")?;
     let impact = image.slice(0x919150, 20)?;
     let elements: [resonance_content::sound::Key; 8] = read_rows(1..=8, |index| {
         audio(Sound::Cue(audio_effects::id(half(impact, index * 2)?)?))
     })?
     .try_into()
     .unwrap();
-    ensure!(
-        image.matches(0x488ea9, &[0x8d, 0x04, 0x85, 0x5c, 0x93, 0x91, 0])?,
-        "item offset table changed"
-    );
+    image
+        .matches(0x488ea9, &[0x8d, 0x04, 0x85, 0x5c, 0x93, 0x91, 0])?
+        .require("item offset table changed")?;
     // The party item table stores nine consecutive Z/Y/X vectors.
     let item_use_offsets = image.floats::<27>(0x919368)?;
     let targets = read_rows(1..=8, |index| target_policy(image, index))?;
@@ -415,32 +413,28 @@ pub(crate) fn cook(
     }
     let guard_effects = party_column(image, 0x407e0c, 0x407e14, 0x407e02)?;
     let guard_sound = audio(Sound::Cue(cue(0x4080d5)?))?;
-    let casting = battle_voices::casting_policies(image, durations, &martial.elemental, audio)?;
+    let artes = source.artes()?;
+    let casting = battle_voices::casting_policies(image, durations, artes, audio)?;
     let overlimit = battle_voices::overlimit(image)?;
     let contacts = [
         slash, slash, blunt, blunt, blunt, slash, slash, blunt, slash,
     ];
-    requirements!("incomplete party profiles" =>
-        records.len() == PartyCharacterId::ALL.len(), casting.len() == records.len()
-    );
+    (records.len() == PartyCharacterId::ALL.len() && casting.len() == records.len())
+        .require("incomplete party profiles")?;
     for (original, (profile, casting_voices)) in PartyCharacterId::ALL
         .into_iter()
         .zip(records.into_iter().zip(casting))
     {
         let index = original.index();
         // The learning list binds each owner's own arte to the same guard action.
-        let guard = martial
-            .bindings
-            .iter()
-            .find_map(|(&arte, owners)| {
-                let binding = owners.get(&original)?;
-                (binding.member == MartialActionId::Guardian.raw()).then_some(arte)
-            })
+        let guard = artes
+            .aliases(MartialActionId::Guardian.raw())
+            .find(|key| artes.lessons[&original].contains_key(*key))
             .with_context(|| format!("missing guard for {original:?}"))?;
-        library.publish(
+        job.output.publish(
             &authoring::source_key(original)?,
             &battle_rules::Character {
-                finishers: finishers(image, original)?,
+                finishers: finishers(source, original)?,
                 profile: profile.try_map(audio)?,
                 combat: combat(original),
                 body_collider: body_collider(original),
@@ -452,7 +446,7 @@ pub(crate) fn cook(
                     .remove(&original)
                     .with_context(|| format!("missing normal attacks for {original:?}"))?,
                 special_guard: Some(battle_rules::SpecialGuard {
-                    arte: techniques::logical_key(guard.into())?,
+                    arte: guard.clone(),
                     effect: guard_effects[index].into(),
                     sound: guard_sound.clone(),
                     voice: guard_voice(image, index)?.map(audio).transpose()?,
@@ -475,13 +469,12 @@ pub(crate) fn cook(
             .into_iter()
             .map(|kind| (kind, limits[kind as usize]))
             .collect(),
-        companion_positioning: profile::CompanionPositioning {
-            idle_arrival_distance: image.float(0x72f838)?,
-            formation_radius: image.double_as_float(0x883028)?,
-            formation_occupancy_unit: image.double_as_float(0x882968)?,
+        companion_positioning: columns! { profile::CompanionPositioning from pe image {
+            idle_arrival_distance: f32 @ 0x72f838, formation_radius: double @ 0x883028,
+            formation_occupancy_unit: double @ 0x882968,
             // The approach timer advances two ticks per update.
-            approach_timeout_ticks: image.half(0x485bdc)?,
-        },
+            approach_timeout_ticks: u16 @ 0x485bdc,
+        } },
         companion_normal_selection: profile::CompanionNormalSelection {
             airborne_target_height: image.double_as_float(0x882968)?,
         },
@@ -501,10 +494,10 @@ pub(crate) fn cook(
         }),
         elemental_contact_sounds: elements.into(),
         weapon_contact_sounds,
-        lethal_rescue_names: rescue_names(library)?.into(),
+        lethal_rescue_names: rescue_names(job.output)?.into(),
     };
     party.validate()?;
-    library.save(battle_rules::PARTY, &party)
+    job.output.save(battle_rules::PARTY, &party)
 }
 
 /// Colette has shorter lines for Holy Song and Judgment in both releases.

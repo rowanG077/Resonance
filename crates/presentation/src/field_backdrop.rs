@@ -1,5 +1,6 @@
 //! Stationary tiles that make distortion visible in effect comparisons.
-use anyhow::{Result, ensure};
+use anyhow::Result;
+use resonance_content::Required;
 use resonance_events::{
     GameWorld,
     effect::{BillboardEffect, Blend},
@@ -16,15 +17,13 @@ pub struct Backdrop {
 
 impl Backdrop {
     pub(super) fn validate(&self) -> Result<()> {
-        ensure!(
-            self.position
-                .iter()
-                .chain(&self.size)
-                .all(|v| v.is_finite())
-                && self.size.iter().all(|v| *v > 0.),
-            "invalid backdrop tile"
-        );
-        Ok(())
+        (self
+            .position
+            .iter()
+            .chain(&self.size)
+            .all(|v| v.is_finite())
+            && self.size.iter().all(|v| *v > 0.))
+        .require("invalid backdrop tile")
     }
 
     pub(super) fn apply(&self, world: &mut GameWorld, index: usize) {

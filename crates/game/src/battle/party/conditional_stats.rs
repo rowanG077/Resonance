@@ -1,13 +1,13 @@
 use resonance_battle::CombatStats;
 
-use resonance_content::menu_data::{ExEffect, ex_effect as ex};
+use resonance_content::menu_data::{ExEffect, ExSet};
 
 pub(super) fn project(
     base: CombatStats,
     kills_damage: bool,
     kills: u16,
     unlocked: bool,
-    has: impl Fn(ExEffect) -> bool,
+    ex: ExSet,
     formation: &[u8],
 ) -> CombatStats {
     let weapon_bonus = if unlocked && kills_damage {
@@ -16,8 +16,8 @@ pub(super) fn project(
         0
     };
     let mut formation = formation.iter().take(4).take_while(|&&id| id != 0);
-    let percent = i64::from(has(ex::BATTLE_CRY)) * 10
-        + if has(ex::CHIVALRY) {
+    let percent = i64::from(ex.has(ExEffect::BattleCry)) * 10
+        + if ex.has(ExEffect::Chivalry) {
             5 * formation
                 .clone()
                 .filter(|&&id| matches!(id, 2 | 4 | 5 | 7))
@@ -25,7 +25,7 @@ pub(super) fn project(
         } else {
             0
         };
-    let guilt = has(ex::GUILT) && formation.any(|&id| id == 7);
+    let guilt = ex.has(ExEffect::Guilt) && formation.any(|&id| id == 7);
     // Conditional percentages share the saved derived base. Flat weapon and
     // formation bonuses are added afterward, without compounding on refresh.
     let boosted = |base: i32, flat: i64| {
@@ -57,15 +57,12 @@ mod tests {
             level: 20,
         }
     }
-    fn formation_bonus(effect: ExEffect) -> bool {
-        matches!(effect, ex::CHIVALRY | ex::GUILT)
-    }
-    fn all_bonuses(effect: ExEffect) -> bool {
-        effect == ex::BATTLE_CRY || formation_bonus(effect)
+    fn all_bonuses() -> ExSet {
+        [ExEffect::BattleCry, ExEffect::Chivalry, ExEffect::Guilt].into()
     }
     #[test]
     fn saved_base_receives_combined_percentages_and_flat_bonuses() {
-        let stats = project(base(), true, 1234, true, all_bonuses, &[2, 4, 5, 7]);
+        let stats = project(base(), true, 1234, true, all_bonuses(), &[2, 4, 5, 7]);
         observe!("conditional battle bonuses";
             (stats.slash, stats.thrust, stats.defense, stats.intelligence) => (1415, 1399, 84, 128);
             (stats.accuracy, stats.evasion, stats.level) => (83, 17, 20);
@@ -73,7 +70,16 @@ mod tests {
     }
     #[test]
     fn formation_is_first_four_until_zero_and_ignores_current_availability() {
-        let project = |party: &[u8]| project(base(), false, 0, false, formation_bonus, party);
+        let project = |party: &[u8]| {
+            project(
+                base(),
+                false,
+                0,
+                false,
+                [ExEffect::Chivalry, ExEffect::Guilt].into(),
+                party,
+            )
+        };
         observe!("nonparticipating formation";
             project(&[1, 3, 6, 8, 7]) => base();
             project(&[1, 0, 7]) => base();
@@ -88,12 +94,12 @@ mod tests {
     fn devils_arms_requires_an_unlocked_matching_weapon_and_kills_never_wrap() {
         for (weapon, unlocked) in [(false, false), (false, true), (true, false)] {
             assert_eq!(
-                project(base(), weapon, 5000, unlocked, |_| false, &[]),
+                project(base(), weapon, 5000, unlocked, ExSet::default(), &[]),
                 base()
             );
         }
         for kills in [0, 255, 256, 32767, 32768, u16::MAX] {
-            let projected = project(base(), true, kills, true, |_| false, &[]);
+            let projected = project(base(), true, kills, true, ExSet::default(), &[]);
             assert_eq!(projected.slash, base().slash + i32::from(kills));
         }
     }
@@ -104,7 +110,7 @@ mod tests {
         stats.thrust = i32::MAX;
         stats.defense = i32::MAX;
         stats.intelligence = i32::MAX;
-        let projected = project(stats, true, u16::MAX, true, all_bonuses, &[2, 4, 5, 7]);
+        let projected = project(stats, true, u16::MAX, true, all_bonuses(), &[2, 4, 5, 7]);
         assert_eq!(
             (
                 projected.slash,
@@ -117,7 +123,7 @@ mod tests {
         stats.slash = -1;
         stats.defense = i32::MIN;
         stats.accuracy = -10;
-        let projected = project(stats, false, 0, false, |_| false, &[]);
+        let projected = project(stats, false, 0, false, ExSet::default(), &[]);
         assert_eq!(
             (projected.slash, projected.defense, projected.accuracy),
             (0, 0, 0)
@@ -149,11 +155,11 @@ mod tests {
         ] {
             let index = native_member(&party, session, character.raw().into())?;
             let member = &mut party.members[index];
-            member.ex_gems = [5; 4];
-            for (slot, id) in member.ex_skills.iter_mut().zip(skills) {
+            member.training.ex_gems = [5; 4];
+            for (slot, id) in member.training.ex_skills.iter_mut().zip(skills) {
                 *slot = (id != 0).then(|| library.native_key(id)).transpose()?;
             }
-            member.compound_ex_skills.clear();
+            member.training.compound_ex_skills.clear();
             let before = serde_json::to_value(&*member).unwrap();
             let base = member.stats(menus);
             let projected = project_member(member)?;
@@ -164,14 +170,13 @@ mod tests {
             );
             member.hp = 0;
             assert_eq!(project_member(member)?, projected);
-            member.compound_ex_skills.extend(
-                menus.ex_skills.characters[&member.character]
-                    .compounds
-                    .keys()
-                    .cloned(),
-            );
+            let compounds = &menus.ex_skills.characters[&member.character].compounds;
+            member
+                .training
+                .compound_ex_skills
+                .extend(compounds.keys().cloned());
             assert_eq!(project_member(member)?, projected);
-            member.ex_skills[0] = None;
+            member.training.ex_skills[0] = None;
             let removed = project_member(member)?;
             let base = member.stats(menus);
             assert_eq!(removed.slash, i32::from(base.slash));

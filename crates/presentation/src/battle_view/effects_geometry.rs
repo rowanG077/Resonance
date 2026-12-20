@@ -1,15 +1,15 @@
 //! Draw-only particle geometry. Motion, palette selection and lifetime come from
 //! the authoritative frame; drawing never advances a particle or consumes RNG.
 pub(super) use crate::weapon_geometry::Vertices;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, bail};
 use bevy::prelude::*;
 use resonance_battle::{ParticleFrame, ParticleGeometry, ParticleState};
+use resonance_content::Required;
 use resonance_content::battle_effect::{
     ParticleTemplate,
     declaration::Declaration,
     visual::{Orientation, ParticleShape, ParticleVisual, UvLayout},
 };
-use resonance_content::requirements;
 
 const DEGREES: f32 = std::f32::consts::PI / 180.;
 
@@ -83,10 +83,7 @@ fn validate_shape(visual: &ParticleVisual, state: &ParticleState) -> Result<()> 
     use ParticleShape::*;
     let segmented = state.geometry_count > 0;
     let single = visual.copies == 0;
-    let segments = |count| {
-        ensure!(count > 0, "particle has no geometry segments");
-        Ok(())
-    };
+    let segments = |count| (count > 0).require("particle has no geometry segments");
     match visual.geometry {
         Unsupported { ref reason } => bail!("{reason}"),
         Ring {
@@ -104,24 +101,24 @@ fn validate_shape(visual: &ParticleVisual, state: &ParticleState) -> Result<()> 
         }
         Disc { segments: n, .. } => segments(n)?,
         Sphere { columns } | Hemisphere { columns } => {
-            ensure!(columns > 0, "sphere has no columns")
+            (columns > 0).require("sphere has no columns")?
         }
-        VertexQuad { copy_axis, .. } => ensure!(copy_axis < 3, "invalid particle copy axis"),
+        VertexQuad { copy_axis, .. } => (copy_axis < 3).require("invalid particle copy axis")?,
         Ribbon { depth } => {
             let valid = match state.geometry {
                 ParticleGeometry::Ribbon { jitter, .. } => jitter >= 0.,
                 ParticleGeometry::MotionTrail { .. } => !depth && !visual.ground_relative,
                 _ => false,
             };
-            ensure!(valid && single, "invalid ribbon geometry");
+            (valid && single).require("invalid ribbon geometry")?;
             segments(state.geometry_count)?;
         }
         TriangleBand | SquareBand => {
             let sized = matches!(state.geometry, ParticleGeometry::Size { .. });
-            ensure!(sized && single, "invalid polygon band geometry");
+            (sized && single).require("invalid polygon band geometry")?;
         }
         RadialQuads { uv_layout, .. } => {
-            ensure!(segmented && single, "invalid radial quad geometry");
+            (segmented && single).require("invalid radial quad geometry")?;
             uv_layout.validate()?;
         }
         Spiral {
@@ -131,7 +128,7 @@ fn validate_shape(visual: &ParticleVisual, state: &ParticleState) -> Result<()> 
             uv_layout,
         } => {
             let finite = radius_step.is_finite() && segment_offset.iter().all(|v| v.is_finite());
-            ensure!(steps_per_segment > 0 && finite, "invalid spiral geometry");
+            (steps_per_segment > 0 && finite).require("invalid spiral geometry")?;
             uv_layout.validate()?;
             segments(state.geometry_count)?;
         }
@@ -195,7 +192,7 @@ impl<'a> Draw<'a> {
             }
             // Place the billboard at the animated joint while keeping its axes camera-facing.
             let origin = matrix.transform_point3(offset);
-            ensure!(origin.is_finite(), "invalid billboard attachment");
+            origin.is_finite().require("invalid billboard attachment")?;
             origin
         } else {
             let mut origin = Vec3::from_array(origin) + offset;
@@ -218,13 +215,14 @@ impl<'a> Draw<'a> {
         out: &mut Vertices,
         mut points: impl Iterator<Item = Result<Vec3>>,
     ) -> Result<()> {
-        requirements!("effect group requires billboard geometry" =>
-            matches!(self.visual.geometry, ParticleShape::Quad)
-        );
+        matches!(self.visual.geometry, ParticleShape::Quad)
+            .require("effect group requires billboard geometry")?;
         let Some(first) = points.next().transpose()? else {
             return Ok(());
         };
-        ensure!(first.is_finite(), "invalid particle group position");
+        first
+            .is_finite()
+            .require("invalid particle group position")?;
         self.fill(out)?;
         let base_len = out.len();
         let offset = Vec3::from_array(self.state.offset);
@@ -235,7 +233,9 @@ impl<'a> Draw<'a> {
         };
         for point in points {
             let point = point?;
-            ensure!(point.is_finite(), "invalid particle group position");
+            point
+                .is_finite()
+                .require("invalid particle group position")?;
             // Keep the first quad local until all copies have been appended.
             let start = out.len();
             out.extend_from_within(..base_len);
@@ -259,9 +259,8 @@ impl<'a> Draw<'a> {
             camera,
         } = self;
         use ParticleShape::*;
-        requirements!("invalid particle texture size or orientation" =>
-            uv.size.iter().all(|&v| v > 0), camera.is_finite(), heading.is_finite()
-        );
+        (uv.size.iter().all(|&v| v > 0) && camera.is_finite() && heading.is_finite())
+            .require("invalid particle texture size or orientation")?;
         let size = dimensions(state);
         let anchor = Vec3::Y * if p.anchored { size.x * 0.5 } else { 0. };
         let colors = particle_colors(state);
@@ -308,7 +307,7 @@ impl<'a> Draw<'a> {
             }
             RadialQuads { flat, uv_layout } => {
                 let count = state.geometry_count;
-                ensure!(count > 0, "radial particle has no segments");
+                (count > 0).require("radial particle has no segments")?;
                 let mut points = quad(size, Vec3::ZERO);
                 if !*flat {
                     points = points.map(|point| Vec3::new(0., point.x, point.y));
@@ -376,11 +375,9 @@ impl<'a> Draw<'a> {
             }
             Unsupported { reason } => bail!("{reason}"),
         }
-        requirements!("particle geometry overflow" =>
-            out.iter()
-                .all(|v| Vec3::from_slice(&v.position).is_finite())
-        );
-        Ok(())
+        out.iter()
+            .all(|v| Vec3::from_slice(&v.position).is_finite())
+            .require("particle geometry overflow")
     }
 }
 
@@ -397,7 +394,7 @@ fn transform_bone(data: &mut Vertices, matrix: Mat4, offset: Vec3) -> Result<()>
     if linear.determinant() < 0. {
         normal_matrix = -normal_matrix;
     }
-    requirements!("invalid particle bone matrix" => matrix.is_finite(), normal_matrix.is_finite());
+    (matrix.is_finite() && normal_matrix.is_finite()).require("invalid particle bone matrix")?;
     for v in data.iter_mut() {
         v.position = matrix
             .transform_point3(Vec3::from_slice(&v.position) + offset)
@@ -466,7 +463,7 @@ fn ribbon(
     else {
         bail!("ribbon particle has no ribbon dimensions")
     };
-    ensure!(count > 0 && jitter >= 0., "invalid ribbon dimensions");
+    (count > 0 && jitter >= 0.).require("invalid ribbon dimensions")?;
     let span = ((jitter * 0.5) as i32).max(1);
     let half = width * 0.5;
     let mut edge = [-half, half].map(|x| Vec3::new(x, length, 0.));
@@ -950,26 +947,33 @@ mod tests {
     fn changing_particle_geometry_keeps_hidden_and_failed_draws_valid() -> Result<()> {
         let mut sample = guard_particle();
 
-        let data = crate::materials::GeometryData::default();
-        data.replace(sample.vertices(512)?.0.into_iter().take(3));
         use super::super::{DrawOrder, GeometryStream, Layer};
+        use crate::native::Stream;
         let mut world = World::new();
         let mut stream = GeometryStream::default();
-        stream.draws.push((world.spawn_empty().id(), data.clone()));
-        let mut publish = |draw: &mut dyn FnMut(&mut Vertices) -> Result<()>| -> Result<bool> {
-            stream.next = 0;
-            stream.publish(
-                &mut world.commands(),
-                &default(),
-                None,
-                DrawOrder(Layer::Effects, 0, 0),
-                draw,
-            )?;
-            Ok(stream.next > 0)
+        let order = DrawOrder(Layer::Effects, 0, 0);
+        let mut publish = |draw: &mut dyn FnMut(&mut Vertices) -> Result<()>| -> Result<_> {
+            let mut writer = stream.record();
+            writer.publish(&default(), None, order, draw)?;
+            writer.submit(&mut world.commands(), GlobalTransform::IDENTITY, ());
+            world.flush();
+            let root = world.entity(stream.root.unwrap());
+            Ok((
+                root.get::<Stream>().unwrap().clone(),
+                *root.get::<Visibility>().unwrap() == Visibility::Inherited,
+            ))
+        };
+        let (data, _) = publish(&mut |out| {
+            out.extend(sample.vertices(512)?.0.into_iter().take(3));
+            Ok(())
+        })?;
+        let storage = || {
+            let v = &data.draws()[0].vertices;
+            (v.as_ptr(), v.capacity())
         };
         let snapshot = || {
             let mut stream = crate::materials::GeometryFrame::default();
-            data.append_to(&mut stream);
+            data.draws()[0].append_to(&mut stream);
             stream.finish();
             stream.vertices
         };
@@ -982,8 +986,9 @@ mod tests {
             sample.visual.geometry = shape;
             sample.visual.copies = 0;
             let previous = snapshot();
-            let storage = data.storage();
-            let visible = publish(&mut |vertices| sample.draw(512, Mat3::IDENTITY).fill(vertices))?;
+            let original = storage();
+            let (_, visible) =
+                publish(&mut |vertices| sample.draw(512, Mat3::IDENTITY).fill(vertices))?;
             assert_eq!(visible, count > 0);
             let published = snapshot();
             assert!(
@@ -991,7 +996,7 @@ mod tests {
                 "empty geometry must never be published"
             );
             if !visible {
-                resonance_content::observe!(data.storage() => storage, published => previous);
+                resonance_content::observe!(storage() => original, published => previous);
                 continue;
             }
             assert_eq!(published.len(), count);
@@ -1005,7 +1010,7 @@ mod tests {
         }
         // Failed generation must not publish partial or empty geometry either.
         let previous = snapshot();
-        let storage = data.storage();
+        let original = storage();
         assert!(
             publish(&mut |vertices| {
                 vertices.vertex(Vec3::ZERO, Vec3::Z, [0.; 2], [1.; 4]);
@@ -1013,7 +1018,7 @@ mod tests {
             })
             .is_err()
         );
-        resonance_content::observe!(storage => data.storage(), snapshot() => previous);
+        resonance_content::observe!(original => storage(), snapshot() => previous);
         Ok(())
     }
 

@@ -70,7 +70,7 @@ fn check_slots(
     let padding = match layout {
         Scalar(crate::stdlib::TEXT) if !native => return Err(Fault::CallShape),
         Managed(_) => return Err(Fault::CallShape),
-        Sequence(items) => return items.iter().try_for_each(|item| fields(item, 1)),
+        Sequence(items) => return items.members.iter().try_for_each(|item| fields(item, 1)),
         Scalar(Type::Record { fields: items, .. }) => {
             return items
                 .iter()
@@ -81,7 +81,7 @@ fn check_slots(
         Scalar(Type::Array { element, len }) => return fields(&Scalar(**element), *len),
         Variants(variants) => {
             let tag = values[0].as_scalar().map_err(Fault::ResourceValue)?;
-            fields(variants.get(&tag).ok_or(Fault::CallShape)?, 1)?;
+            fields(variants.members.get(&tag).ok_or(Fault::CallShape)?, 1)?;
             Fault::CallShape
         }
         Scalar(ty @ Type::Enum { variants, .. }) => {
@@ -225,13 +225,6 @@ impl Vm {
         Ok(())
     }
 
-    fn screen_interface(&self, index: u16) -> Execution<&Arc<ScreenInterface>> {
-        self.program
-            .authored()
-            .and_then(|module| module.screen_calls.get(usize::from(index)))
-            .ok_or(Fault::Pc)
-    }
-
     fn check_screen(&self, layout: &ValueLayout, values: &[NativeValue]) -> Execution {
         if layout.slots() != Some(values.len()) {
             return Err(Fault::CallShape);
@@ -249,8 +242,11 @@ impl Vm {
         Ok(values)
     }
 
-    pub(super) fn call_screen(&mut self, host: &mut impl Host, index: u16) -> Execution {
-        let interface = self.screen_interface(index)?;
+    pub(super) fn call_screen(
+        &mut self,
+        host: &mut impl Host,
+        interface: &Arc<ScreenInterface>,
+    ) -> Execution {
         let layout = &interface.request.layout;
         let start = self.value_start(1 + layout.slots().ok_or(Fault::CallShape)?)?;
         let Value::Native(NativeValue::Asset(screen)) = &self.values[start] else {
@@ -277,67 +273,85 @@ impl Vm {
             let Completion::Screen(interface) = completion else {
                 return None;
             };
-            Some(vm.screen_results(interface, results))
+            Some(
+                vm.check_screen(&interface.result.layout, results)
+                    .and_then(|()| vm.push_results(results.iter().cloned())),
+            )
         })
     }
 
-    fn screen_results(&mut self, index: u16, results: &[NativeValue]) -> Execution {
-        let layout = &self.screen_interface(index)?.result.layout;
-        self.check_screen(layout, results)?;
-        self.push_results(results.iter().cloned())
-    }
-
-    pub(super) fn local(&self, index: u16) -> Execution<usize> {
+    pub(super) fn local(&self, offset: u16, count: u16) -> Execution<usize> {
         let frame = self.frames.last().ok_or(Fault::Local)?;
-        let index = frame.local_base + usize::from(index);
-        if index < self.locals.len() {
-            Ok(index)
-        } else {
-            Err(Fault::Local)
-        }
+        let at = frame.locals.start + usize::from(offset);
+        (at < frame.locals.end && at + usize::from(count) <= frame.locals.end)
+            .then_some(at)
+            .ok_or(Fault::Local)
     }
 
     pub(super) fn access(
         &mut self,
         host: &mut impl Host,
         place: Place,
-        base: u16,
+        mut base: u16,
+        count: u16,
         writing: bool,
     ) -> Execution {
-        let take = |vm: &mut Self| writing.then(|| vm.pop()).transpose();
-        let (index, value) = match place {
-            Place::Path(path) => return self.access_path(base, path, writing),
-            Place::State | Place::StateAt(_) => {
-                let value = take(self)?.map(Value::into_native).transpose()?;
-                let index = match place {
-                    Place::StateAt(len) => self.indexed_slot(base, len)?,
-                    _ => base,
-                };
-                return self.state_slot(host, index, value);
-            }
-            Place::Local => (self.local(base)?, take(self)?),
-            Place::LocalAt(len) => {
-                // Indexed writes have the value above the index.
-                let value = take(self)?;
-                let slot = self.indexed_slot(base, len)?;
-                (self.local(slot)?, value)
+        if count == 0 {
+            return Ok(());
+        }
+        let state = match place {
+            Place::Path(path) => return self.access_path(base, &path, writing),
+            Place::Local => false,
+            Place::State => true,
+            Place::Indexed {
+                offset,
+                bound,
+                state,
+            } => {
+                let offset = self.slots[self.local(offset, 1)?].scalar_number()?;
+                if !(0..i32::from(bound)).contains(&offset) {
+                    return Err(Fault::Bounds);
+                }
+                base = base.checked_add(offset as u16).ok_or(Fault::Local)?;
+                state
             }
         };
-        match value {
-            Some(value) => {
-                self.locals[index] = value;
-                Ok(())
+        if !state {
+            let start = self.local(base, count)?;
+            let end = start + usize::from(count);
+            if writing {
+                let from = self.value_start(count.into())?;
+                for (slot, value) in self.slots[start..end]
+                    .iter_mut()
+                    .zip(self.values.drain(from..))
+                {
+                    *slot = value;
+                }
+            } else {
+                if self.values.len() + usize::from(count) > super::AUTHORED_VALUE_LIMIT {
+                    return Err(Fault::AuthoredLimit);
+                }
+                self.values.extend_from_slice(&self.slots[start..end]);
             }
-            None => self.push(self.locals[index].clone()),
+            return Ok(());
         }
-    }
-
-    fn indexed_slot(&mut self, base: u16, len: u16) -> Execution<u16> {
-        let index = self.pop()?.scalar_number()?;
-        if index < 0 || index >= i32::from(len) {
-            return Err(Fault::Bounds);
+        // Indexed state writes publish in declaration order. Direct writes
+        // expose the top of the stack to the host first.
+        let reverse = writing && matches!(place, Place::State);
+        if writing && !reverse {
+            let start = self.value_start(count.into())?;
+            self.values[start..].reverse();
         }
-        base.checked_add(index as u16).ok_or(Fault::Local)
+        for i in 0..count {
+            let slot = base + if reverse { count - i - 1 } else { i };
+            let value = if writing {
+                Some(self.pop()?.into_native()?)
+            } else {
+                None
+            };
+            self.state_slot(host, slot, value)?;
+        }
+        Ok(())
     }
 
     fn state_slot(
@@ -360,7 +374,7 @@ impl Vm {
                 Some(value) => value,
                 None if matches!(state.layout, ValueLayout::Scalar(Type::Asset(_))) => {
                     let declaration = module.assets.get(state.initial as usize).ok_or(Fault::Pc)?;
-                    NativeValue::Asset(host.resolve_asset(declaration).map_err(Fault::Host)?)
+                    host.resolve_asset(declaration).map_err(Fault::Host)?.into()
                 }
                 None => NativeValue::Scalar(state.initial),
             },
@@ -401,7 +415,6 @@ impl Vm {
         &mut self,
         index: u16,
         pc: u32,
-        next: u32,
         host: &mut impl Host,
         spawn: bool,
     ) -> Execution {
@@ -412,17 +425,17 @@ impl Vm {
             .ok_or(Fault::Pc)?;
         let start = self.argument_start(usize::from(function.parameters))?;
         if spawn {
-            let arguments = self.arguments[start..]
+            let arguments = self.slots[start..]
                 .iter()
                 .map(Value::native_value)
                 .collect::<Result<Vec<_>, _>>()?;
             let handle = host.spawn_values(index, &arguments).map_err(Fault::Host)?;
-            self.arguments.truncate(start);
+            self.slots.truncate(start);
             return self.push(Value::scalar(handle));
         }
         let entry = function.entry;
         let size = function.locals;
-        self.enter_frame(index, size, pc, Some(next), start)?;
+        self.enter_frame(index, size, Some(pc), start)?;
         self.pc = entry;
         Ok(())
     }
@@ -431,24 +444,23 @@ impl Vm {
         &mut self,
         index: u16,
         size: u16,
-        pc: u32,
-        next: Option<u32>,
+        caller: Option<u32>,
         start: usize,
     ) -> Execution {
-        let base = self.locals.len();
-        let end = base + usize::from(size);
-        if end > AUTHORED_LOCAL_LIMIT || self.frames.len() >= AUTHORED_CALL_LIMIT {
+        let size = usize::from(size);
+        if self.local_count + size > AUTHORED_LOCAL_LIMIT
+            || self.frames.len() >= AUTHORED_CALL_LIMIT
+        {
             return Err(Fault::AuthoredLimit);
         }
-        self.locals.extend(self.arguments.drain(start..));
-        self.locals.resize_with(end, || Value::scalar(0));
+        let locals = start..start + size;
+        self.slots.resize_with(locals.end, || Value::scalar(0));
+        self.local_count += size;
         self.frames.push(Frame {
             function: index,
-            local_base: base,
+            locals,
             value_base: self.values.len(),
-            argument_base: start,
-            return_pc: next,
-            call_pc: pc,
+            caller,
         });
         Ok(())
     }
@@ -459,20 +471,21 @@ impl Vm {
         let function = &module.functions[usize::from(frame.function)];
         if function.results != count
             || self.values.len() != frame.value_base + usize::from(count)
-            || self.arguments.len() != frame.argument_base
+            || self.slots.len() != frame.locals.end
         {
             return Err(Fault::CallShape);
         }
-        if frame.return_pc.is_none()
+        if frame.caller.is_none()
             && function.entry == self.program.entry()
             && let Some(screen) = &module.screen
         {
             self.screen_values(&screen.result.layout, &self.values[frame.value_base..])?;
         }
         let frame = self.frames.pop().unwrap();
-        self.locals.truncate(frame.local_base);
-        if let Some(pc) = frame.return_pc {
-            self.pc = pc;
+        self.local_count -= frame.locals.len();
+        self.slots.truncate(frame.locals.start);
+        if let Some(pc) = frame.caller {
+            self.pc = pc + 1;
             Ok(false)
         } else {
             self.status = Status::Halted;

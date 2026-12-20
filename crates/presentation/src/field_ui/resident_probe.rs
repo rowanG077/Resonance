@@ -1,10 +1,10 @@
 //! Driver for tools/residency_probe.py; diagnostics stay outside the regression.
 use super::scenario::Scenario;
-use crate::test_support::TestApp;
-use anyhow::{Result, ensure};
+use crate::test_support::prelude::*;
+use anyhow::Result;
 use bevy::prelude::*;
 use resonance_game::clock::UPDATE_STEP;
-use std::{io::Write, path::Path, time::Duration};
+use std::io::Write;
 
 #[test]
 #[ignore = "diagnostic tool; run through tools/residency_probe.py"]
@@ -103,7 +103,7 @@ fn residency_probe() -> Result<()> {
 }
 
 fn benchmark(scenario: &mut Scenario, resolution: crate::Resolution, rounds: u32) -> Result<()> {
-    ensure!(rounds > 0, "benchmark rounds must be positive");
+    (rounds > 0).require("benchmark rounds must be positive")?;
     let path = std::env::var_os("RESONANCE_BENCHMARK_JSONL")
         .ok_or_else(|| anyhow::anyhow!("benchmark output path required"))?;
     let mut output = std::fs::File::create(path)?;
@@ -162,7 +162,7 @@ fn settle_field(scenario: &mut Scenario) -> Result<()> {
 
 fn record(scenario: &Scenario, output: &mut std::fs::File, kind: &str, round: u32) -> Result<()> {
     let transition = scenario.last_transition();
-    ensure!(transition.outcome == "ready", "benchmark transition failed");
+    (transition.outcome == "ready").require("benchmark transition failed")?;
     let value = serde_json::json!({
         "kind": kind, "round": round, "transition": transition,
         "preparation_scopes": crate::preparation_profile::take(),

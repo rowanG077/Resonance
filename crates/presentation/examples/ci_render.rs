@@ -2,7 +2,7 @@
 //! windowed, without game assets. One frame mirrors the game's display: a scene
 //! image (surface patches on the left, movie text and blending on the right)
 //! shown through the output conversion into an image or the window.
-use anyhow::{Context as ContextExt, Result, ensure};
+use anyhow::{Context as ContextExt, Result};
 use bevy::{
     app::{AppExit, ScheduleRunnerPlugin},
     asset::RenderAssetUsages,
@@ -20,11 +20,12 @@ use bevy::{
     },
     window::ExitCondition,
 };
+use resonance_content::Required;
 use resonance_events::effect::Blend;
 use resonance_presentation::{
-    MeshMaterial2d, MeshMaterial3d, TitleOutput, TitleSurface, TitleText,
-    anti_aliasing::AntiAliasingPlugin, install_output_materials, install_surface_material,
-    render_plugins, set_display_targets,
+    FrameShaders, MeshMaterial2d, MeshMaterial3d, TitleOutput, TitleSurface, TitleText,
+    anti_aliasing::AntiAliasingPlugin, install_surface_material, render_plugins,
+    set_display_targets,
 };
 use std::{
     path::PathBuf,
@@ -90,10 +91,9 @@ fn main() -> Result<()> {
         } else if value == "--windowed" {
             windowed = true;
         } else {
-            ensure!(
-                overlay_shader_delay.is_none(),
-                "unexpected argument: {value:?}"
-            );
+            overlay_shader_delay
+                .is_none()
+                .require_with(|| format!("unexpected argument: {value:?}"))?;
             overlay_shader_delay = Some(
                 value
                     .to_string_lossy()
@@ -153,11 +153,7 @@ fn main() -> Result<()> {
         plugins = plugins.disable::<bevy::winit::WinitPlugin>();
     }
     app.add_plugins(plugins)
-        .add_plugins((
-            install_surface_material,
-            install_output_materials,
-            AntiAliasingPlugin,
-        ))
+        .add_plugins((install_surface_material, AntiAliasingPlugin))
         .add_systems(Startup, setup)
         .add_systems(Update, capture);
     if !windowed {
@@ -165,23 +161,14 @@ fn main() -> Result<()> {
     }
     // The native frame's shaders: flat quads (movie text, overlay and output
     // conversion) first, which the delay test withholds, then the surfaces.
-    let required_shaders = [
-        ("flat", "native_flat.wesl"),
-        ("surface vertex", "native_surface_vertex.wesl"),
-        ("surface", "title_surface.wesl"),
-    ]
-    .map(|(name, path)| {
-        (
-            name,
-            app.world()
-                .resource::<AssetServer>()
-                .load(format!("embedded://resonance_presentation/{path}")),
-        )
-    })
-    .to_vec();
+    let shaders = app.sub_app(RenderApp).world().resource::<FrameShaders>();
     let readiness = Readiness {
-        overlay_shader: required_shaders[0].1.clone(),
-        required_shaders,
+        overlay_shader: shaders.flat.clone(),
+        required_shaders: vec![
+            ("flat", shaders.flat.clone()),
+            ("surface vertex", shaders.surface_vertex.clone()),
+            ("surface", shaders.surface_fragment.clone()),
+        ],
         status: default(),
     };
     app.insert_resource(readiness.clone());
@@ -189,8 +176,7 @@ fn main() -> Result<()> {
         .insert_resource(readiness)
         .add_systems(Render, wait_for_frame.after(RenderSystems::Render));
     let exit = app.run();
-    ensure!(exit == AppExit::Success, "rendering smoke test failed");
-    Ok(())
+    (exit == AppExit::Success).require("rendering smoke test failed")
 }
 
 #[expect(
@@ -556,23 +542,20 @@ fn capture(
 fn check_image(image: &Image, directory: &std::path::Path) -> Result<()> {
     let pixels = image.clone().try_into_dynamic()?.to_rgba8();
     pixels.save(directory.join("render.png"))?;
-    ensure!(
-        pixels.dimensions() == (WIDTH, HEIGHT),
-        "wrong render dimensions: {:?}",
-        pixels.dimensions()
-    );
+    (pixels.dimensions() == (WIDTH, HEIGHT))
+        .require_with(|| format!("wrong render dimensions: {:?}", pixels.dimensions()))?;
     for (x, y, expected) in EXPECTED {
         // Sample patches away from edges; tolerate small backend rounding differences.
         for py in y - 2..=y + 2 {
             for px in x - 2..=x + 2 {
                 let actual = pixels.get_pixel(px, py).0;
-                ensure!(
-                    actual
-                        .iter()
-                        .zip(expected)
-                        .all(|(&a, b)| a.abs_diff(b) <= 2),
-                    "pixel ({px}, {py}): expected {expected:?}, got {actual:?}"
-                );
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(&a, b)| a.abs_diff(b) <= 2)
+                    .require_with(|| {
+                        format!("pixel ({px}, {py}): expected {expected:?}, got {actual:?}")
+                    })?;
             }
         }
     }

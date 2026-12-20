@@ -1,7 +1,7 @@
 //! Fixtures shared by bank decoding and arrangement binding.
 use super::song::{Event, EventKind, Song, Track};
 use super::{
-    bank::{Bank, Channel, MusicSetup, Page},
+    bank::{Bank, Channel, MusicGroup, Page},
     decode::programs,
     parameters::test_sustains,
 };
@@ -84,7 +84,7 @@ pub(super) fn command(command: u8, value: u8) -> EventKind {
 }
 
 /// Map authored program numbers to instrument IDs on all non-drum channels.
-pub(super) fn setup(bindings: &[(u8, u16)], channel: Channel) -> MusicSetup {
+pub(super) fn setup(bindings: &[(u8, u16)], channel: Channel) -> MusicGroup {
     let normal = bindings
         .iter()
         .map(|&(program, object)| {
@@ -96,11 +96,11 @@ pub(super) fn setup(bindings: &[(u8, u16)], channel: Channel) -> MusicSetup {
             (program, page)
         })
         .collect();
-    MusicSetup {
-        group: 0,
+    MusicGroup {
+        id: 0,
         normal,
         drums: Default::default(),
-        channels: [channel; 16],
+        setups: [(0, [channel; 16])].into(),
     }
 }
 

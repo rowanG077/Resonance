@@ -1,4 +1,6 @@
 use super::*;
+use AntiAliasing::{Msaa4, SmaaUltra};
+use DisplayMode::{Borderless, Fullscreen, Windowed};
 use Step::*;
 use action::Action::{self, *};
 use resonance_content::{
@@ -66,13 +68,14 @@ fn drive(menu: &mut Menu, step: impl Into<Step>) {
             let previous = menu.customize.display_state();
             drive(menu, Accept);
             assert_eq!(menu.customize.draft.resolution, value);
-            if value == previous.resolution {
-                assert!(menu.customize.display_preview.is_none());
-            } else {
-                let preview = menu.customize.display_preview.unwrap();
-                assert_eq!(preview.previous, previous);
-                assert_eq!(preview.remaining_secs, 15);
-            }
+            let preview = menu
+                .customize
+                .display_preview
+                .map(|p| (p.previous, p.remaining_secs));
+            assert_eq!(
+                preview,
+                (value != previous.resolution).then_some((previous, 15))
+            );
         }
     }
 }
@@ -83,11 +86,14 @@ fn open(settings: CustomizeSettings) -> Result<Menu> {
     Ok(menu)
 }
 
-const AA_CHOICES: [AntiAliasing; 3] = [
-    AntiAliasing::Off,
-    AntiAliasing::SmaaUltra,
-    AntiAliasing::Msaa4,
-];
+const AA_CHOICES: [AntiAliasing; 3] = [AntiAliasing::Off, SmaaUltra, Msaa4];
+
+// A restart-only choice must never trigger the display countdown.
+fn graphics(menu: &Menu) -> (GraphicsBackend, AntiAliasing) {
+    let c = &menu.customize;
+    assert!(c.display_preview.is_none());
+    (c.draft.graphics_backend, c.draft.anti_aliasing)
+}
 
 fn select_reset(menu: &mut Menu) -> usize {
     drive(menu, Row(0));
@@ -105,17 +111,17 @@ fn selected_resolution(menu: &Menu) -> [u32; 2] {
 #[test]
 fn resolution_preview_preserves_the_session_override_and_saved_mode() -> Result<()> {
     let original = CustomizeSettings {
-        display_mode: DisplayMode::Fullscreen,
+        display_mode: Fullscreen,
         ..Default::default()
     };
     let mut menu = open(original.clone())?;
-    menu.customize.display_mode_override = Some(DisplayMode::Windowed);
+    menu.customize.display_mode_override = Some(Windowed);
     run_steps!(|key| drive(&mut menu, key);
         [Row(RESOLUTION_OPTION), Size([800, 600])]
-            menu.customize.display_mode() => DisplayMode::Windowed;
-        [] menu.customize.draft.display_mode => DisplayMode::Fullscreen;
+            menu.customize.display_mode() => Windowed;
+        [] menu.customize.draft.display_mode => Fullscreen;
         [Cancel] menu.customize.draft => original;
-        [] menu.customize.display_mode() => DisplayMode::Windowed;
+        [] menu.customize.display_mode() => Windowed;
         [Cancel] menu.closed;
         [] menu.customize.draft => original;
     );
@@ -124,37 +130,36 @@ fn resolution_preview_preserves_the_session_override_and_saved_mode() -> Result<
 
 #[test]
 fn only_kept_display_choices_adopt_the_session_mode() -> Result<()> {
-    use DisplayMode::{Borderless, Fullscreen, Windowed};
     // Resets offer the windowed default, direct edits advance to fullscreen.
+    let original = CustomizeSettings::default();
+    let mut base = open(original.clone())?;
+    base.customize.display_mode_override = Some(Borderless);
+    let branch = |base: &Menu, steps: &[Step]| {
+        let mut menu = base.clone();
+        for &step in steps {
+            drive(&mut menu, step);
+        }
+        menu
+    };
     for (open_preview, mode) in [
         (&[Row(DISPLAY_MODE_OPTION), Button(Right)][..], Fullscreen),
         (&[Reset(false)], Windowed),
         (&[Reset(true)], Windowed),
     ] {
-        for close in [&[Cancel][..], &[Down, Accept], &[Accept]] {
-            let original = CustomizeSettings::default();
-            let mut menu = open(original.clone())?;
-            menu.customize.display_mode_override = Some(Borderless);
-            for step in open_preview {
-                drive(&mut menu, *step);
-            }
-            assert!(menu.customize.display_preview.is_some());
-            for &key in close {
-                drive(&mut menu, key);
-            }
-            assert!(menu.customize.display_preview.is_none());
-            if matches!(close, [Accept]) {
-                assert_eq!(menu.customize.display_mode_override, None);
-                assert_eq!(menu.customize.draft.display_mode, mode);
-            } else {
-                run_steps!(|key| drive(&mut menu, key);
-                    [] menu.customize.draft => original;
-                    [] menu.customize.display_mode_override => Some(Borderless);
-                    [Cancel] menu.closed;
-                    [] menu.customize.draft => original;
-                );
-            }
+        let mut pending = branch(&base, open_preview);
+        assert!(pending.customize.display_preview.is_some());
+        for close in [&[Button(Cancel)][..], &[Button(Down), Button(Accept)]] {
+            let mut menu = branch(&pending, close);
+            run_steps!(|key| drive(&mut menu, key);
+                [] menu.customize.display_preview.is_none();
+                [] menu.customize.draft => original;
+                [] menu.customize.display_mode_override => Some(Borderless);
+                [Cancel] menu.closed;
+                [] menu.customize.draft => original;
+            );
         }
+        drive(&mut pending, Keep);
+        observe!(pending.customize.display_mode_override => None, pending.customize.draft.display_mode => mode);
     }
     Ok(())
 }
@@ -162,7 +167,7 @@ fn only_kept_display_choices_adopt_the_session_mode() -> Result<()> {
 #[test]
 fn desktop_menu_edits_restore_reset_and_exit_with_committed_choices() -> Result<()> {
     let mut data = data();
-    data.defaults.display_mode = DisplayMode::Fullscreen;
+    data.defaults.display_mode = Fullscreen;
     data.defaults.resolution = [1920, 1080];
     data.defaults.vsync = true;
     data.defaults.experimental_high_fps = true;
@@ -188,11 +193,7 @@ fn desktop_menu_edits_restore_reset_and_exit_with_committed_choices() -> Result<
         [] menu.customize.draft.experimental_high_fps;
         [Row(DISPLAY_MODE_OPTION)];
     );
-    for expected in [
-        DisplayMode::Borderless,
-        DisplayMode::Fullscreen,
-        DisplayMode::Windowed,
-    ] {
+    for expected in [Borderless, Fullscreen, Windowed] {
         drive(&mut menu, Right);
         assert_eq!(menu.customize.draft.display_mode, expected);
         drive(&mut menu, Keep);
@@ -222,7 +223,7 @@ fn desktop_menu_edits_restore_reset_and_exit_with_committed_choices() -> Result<
         [Reset(false)] menu.customize.draft => original;
         [Keep, Reset(true)] menu.customize.draft => data.validated_defaults()?;
         [Keep, Cancel] menu.closed;
-        [] menu.customize.draft.display_mode => DisplayMode::Fullscreen;
+        [] menu.customize.draft.display_mode => Fullscreen;
         [] menu.customize.draft.resolution => [1920, 1080];
     );
     let saved = menu.preferences().unwrap();
@@ -297,7 +298,7 @@ fn resolution_changes_require_confirmation_and_revert_to_the_last_kept_size() ->
 #[test]
 fn native_and_monitor_resolutions_join_the_presets_and_keep_confirmation() -> Result<()> {
     let original = CustomizeSettings {
-        display_mode: DisplayMode::Fullscreen,
+        display_mode: Fullscreen,
         resolution: [2001, 1301],
         ..Default::default()
     };
@@ -336,21 +337,23 @@ fn native_and_monitor_resolutions_join_the_presets_and_keep_confirmation() -> Re
 #[test]
 fn held_directions_cannot_restart_a_display_preview_until_released() -> Result<()> {
     // A held direction accompanies every answer except the wall-clock timeout.
+    let mut initial = open(CustomizeSettings::default())?;
+    drive(&mut initial, Row(DISPLAY_MODE_OPTION));
     for direction in [Left, Right] {
+        let mut held = initial.clone();
+        let previous = held.customize.display_state();
+        for _ in 0..60 {
+            held.step(direction.input());
+        }
+        let candidate = held.customize.display_state();
+        assert_ne!(candidate, previous);
         for (close, answer, revert) in [
             ("timeout", None, true),
             ("cancel", Some(Cancel), true),
             ("revert", Some(Accept), true),
             ("keep", Some(Accept), false),
         ] {
-            let mut menu = open(CustomizeSettings::default())?;
-            drive(&mut menu, Row(DISPLAY_MODE_OPTION));
-            let previous = menu.customize.display_state();
-            for _ in 0..60 {
-                menu.step(direction.input());
-            }
-            let candidate = menu.customize.display_state();
-            assert_ne!(candidate, previous);
+            let mut menu = held.clone();
             if let Some(action) = answer {
                 if matches!(action, Accept) && revert {
                     menu.ui.set_instance("menu::customize_state::keep", 0);
@@ -374,17 +377,11 @@ fn held_directions_cannot_restart_a_display_preview_until_released() -> Result<(
                 if released_before_close {
                     menu.customize.revert_display_change();
                 }
-                let previous = if released_before_close {
-                    menu.customize.display_state()
-                } else {
-                    expected
-                };
+                let previous = menu.customize.display_state();
+                assert_eq!(previous, expected);
                 menu.step(direction.input());
-                assert_ne!(
-                    menu.customize.display_state(),
-                    previous,
-                    "{close} fresh press"
-                );
+                let fresh = menu.customize.display_state();
+                assert_ne!(fresh, previous, "{close} fresh press");
                 assert!(menu.customize.display_preview.is_some());
             }
         }
@@ -393,76 +390,30 @@ fn held_directions_cannot_restart_a_display_preview_until_released() -> Result<(
 }
 
 #[test]
-fn display_defaults_validate_before_the_menu_can_open() -> Result<()> {
-    let doc = data();
-    for resolution in [[0, 480], [640, 0], [8193, 480]] {
-        let mut invalid = doc.clone();
-        invalid.defaults.resolution = resolution;
-        assert!(invalid.validated_defaults().is_err());
-    }
-    let mut missing = doc;
-    missing.options.remove("resolution");
-    assert!(
-        missing.validated_defaults().is_err(),
-        "every engine option must be authored"
-    );
-    Ok(())
-}
-
-#[test]
-fn aa_dropdown_filters_choices_and_cancel_keeps_the_draft() -> Result<()> {
+fn graphics_dropdowns_filter_choices_without_a_countdown_and_apply_on_restart() -> Result<()> {
+    use GraphicsBackend::*;
     let mut menu = open(CustomizeSettings::default())?;
     drive(&mut menu, Row(ANTI_ALIASING_OPTION));
     menu.customize.set_anti_aliasing_choices(&AA_CHOICES);
     run_steps!(|key| drive(&mut menu, key);
-        [Accept, Down, Down] menu.customize.draft.anti_aliasing => AntiAliasing::Msaa4;
-        [Cancel] menu.customize.display_preview.is_none();
-        [] menu.customize.draft.anti_aliasing => AntiAliasing::Msaa4;
-        [Accept, Up, Accept] menu.customize.display_preview.is_none();
-        [] menu.customize.draft.anti_aliasing => AntiAliasing::SmaaUltra;
+        [Accept, Down, Down] graphics(&menu) => (Automatic, Msaa4);
+        [Cancel] graphics(&menu) => (Automatic, Msaa4);
+        [Accept, Up, Accept] graphics(&menu) => (Automatic, SmaaUltra);
     );
-    Ok(())
-}
-
-#[test]
-fn unavailable_aa_is_normalized_on_open_reset_and_cancel_without_another_frame() -> Result<()> {
-    let mut data = data();
-    data.defaults.anti_aliasing = AntiAliasing::SmaaS2x;
-    let settings = CustomizeSettings {
-        anti_aliasing: AntiAliasing::Msaa8,
-        ..Default::default()
-    };
-    let mut menu = Menu::title_customize(settings, data)?;
-    menu.customize.set_anti_aliasing_choices(&AA_CHOICES);
-    run_steps!(|key| drive(&mut menu, key);
-        [] menu.customize.draft.anti_aliasing => AntiAliasing::Msaa4;
-        [Idle, Reset(true)] menu.customize.draft.anti_aliasing => AntiAliasing::SmaaUltra;
-        [Reset(false)] menu.customize.draft.anti_aliasing => AntiAliasing::Msaa4;
-    );
-    Ok(())
-}
-
-#[test]
-fn backend_dropdown_selects_without_a_countdown_and_applies_on_restart() -> Result<()> {
-    use GraphicsBackend::*;
-    let mut menu = open(CustomizeSettings::default())?;
     menu.customize
         .set_backend_choices(&[Automatic, Dx12, Vulkan], Dx12, false);
     run_steps!(|key| drive(&mut menu, key);
-        [Row(GRAPHICS_BACKEND_OPTION), Accept, Down]
-            menu.customize.draft.graphics_backend => Automatic;
-        [Cancel] menu.customize.draft.graphics_backend => Automatic;
-        [Accept, Down, Accept] menu.customize.display_preview.is_none();
-        [] menu.customize.draft.graphics_backend => Dx12;
-        [Accept, Down, Accept] menu.customize.display_preview.is_none();
-        [] menu.customize.draft.graphics_backend => Vulkan;
+        [Row(GRAPHICS_BACKEND_OPTION), Accept, Down] graphics(&menu) => (Automatic, SmaaUltra);
+        [Cancel] graphics(&menu) => (Automatic, SmaaUltra);
+        [Accept, Down, Accept] graphics(&menu) => (Dx12, SmaaUltra);
+        [Accept, Down, Accept] graphics(&menu) => (Vulkan, SmaaUltra);
         [] menu.customize.active_backend => Some(Dx12);
         [] serde_json::to_value(&menu.customize.draft)?["graphics_backend"] => "vulkan";
         // Display previews still need confirmation and never undo the next-launch backend.
         [Row(RESOLUTION_OPTION), Size([800, 600]), Cancel]
             menu.customize.draft.resolution => [640, 480];
-        [] menu.customize.draft.graphics_backend => Vulkan;
-        [Cancel] menu.customize.draft.graphics_backend => Vulkan;
+        [] graphics(&menu) => (Vulkan, SmaaUltra);
+        [Cancel] graphics(&menu) => (Vulkan, SmaaUltra);
     );
     Ok(())
 }
@@ -476,13 +427,16 @@ fn graphics_options_require_named_rows_and_keep_declared_defaults() -> Result<()
     assert_eq!(doc.option_name(VSYNC_OPTION), "vsync");
     assert_eq!(defaults.graphics_backend, GraphicsBackend::Automatic);
     assert!(!defaults.vsync);
-    for key in ["graphics_backend", "vsync"] {
+    for resolution in [[0, 480], [640, 0], [8193, 480]] {
+        let mut invalid = doc.clone();
+        invalid.defaults.resolution = resolution;
+        assert!(invalid.validated_defaults().is_err());
+    }
+    for key in ["resolution", "graphics_backend", "vsync"] {
         let mut incomplete = doc.clone();
         incomplete.options.remove(key);
-        assert_eq!(
-            incomplete.validated_defaults().unwrap_err().to_string(),
-            format!("missing option entry {key}")
-        );
+        let error = incomplete.validated_defaults().unwrap_err();
+        assert_eq!(error.to_string(), format!("missing option entry {key}"));
     }
     for key in ["graphics_backend", "vsync", "experimental_high_fps"] {
         let mut defaults = serde_json::to_value(&doc.defaults)?;
@@ -496,32 +450,32 @@ fn graphics_options_require_named_rows_and_keep_declared_defaults() -> Result<()
 }
 
 #[test]
-fn backend_choices_handle_moved_configs_and_default_and_cancel_actions() -> Result<()> {
+fn moved_graphics_settings_reconcile_on_open_reset_and_cancel() -> Result<()> {
     use GraphicsBackend::*;
     let mut data = data();
     data.defaults.graphics_backend = Metal;
+    data.defaults.anti_aliasing = AntiAliasing::SmaaS2x;
     let settings = CustomizeSettings {
         graphics_backend: Dx12,
+        anti_aliasing: AntiAliasing::Msaa8,
         ..Default::default()
     };
     let mut menu = Menu::title_customize(settings, data)?;
+    menu.customize.set_anti_aliasing_choices(&AA_CHOICES);
+    assert_eq!(menu.customize.draft.anti_aliasing, Msaa4);
     drive(&mut menu, Idle);
     menu.customize
         .set_backend_choices(&[Automatic, Vulkan], Vulkan, true);
     run_steps!(|key| drive(&mut menu, key);
-        [] menu.customize.draft.graphics_backend => Dx12;
+        [] graphics(&menu) => (Dx12, Msaa4);
         [] menu.customize.backend_override;
-        [Row(GRAPHICS_BACKEND_OPTION), Accept, Cancel]
-            menu.customize.draft.graphics_backend => Dx12;
+        [Row(GRAPHICS_BACKEND_OPTION), Accept, Cancel] graphics(&menu) => (Dx12, Msaa4);
         [Accept, Down, Accept] menu.customize.display_preview.is_none();
         // Reset only uses modes this host can support, even with modded defaults.
-        [Reset(true)] menu.customize.draft.graphics_backend => Automatic;
-        [] menu.customize.display_preview.is_none();
-        [Row(GRAPHICS_BACKEND_OPTION), Accept, Down, Accept]
-            menu.customize.draft.graphics_backend => Vulkan;
+        [Reset(true)] graphics(&menu) => (Automatic, SmaaUltra);
+        [Row(GRAPHICS_BACKEND_OPTION), Accept, Down, Accept] graphics(&menu) => (Vulkan, SmaaUltra);
         // The top Cancel action restores the editor's original settings.
-        [Reset(false)] menu.customize.draft.graphics_backend => Dx12;
-        [] menu.customize.display_preview.is_none();
+        [Reset(false)] graphics(&menu) => (Dx12, Msaa4);
     );
     Ok(())
 }
@@ -534,7 +488,7 @@ fn empty_host_action_cannot_steal_confirm_but_can_record_a_free_function_key() -
     };
     let mut settings = CustomizeSettings::default();
     settings.keymap.assign(Confirm, Key("F1".into()));
-    settings.keymap.bindings[Fullscreen as usize].clear();
+    settings.keymap.bindings_mut()[Fullscreen as usize].clear();
     let mut menu = open(settings)?;
     let key = |id: &str| Key(id.to_owned());
     drive(&mut menu, Row(6));

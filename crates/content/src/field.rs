@@ -1,8 +1,6 @@
 //! High-level field data. Coordinates retain the authored Z-up world space.
+use crate::prelude::*;
 use crate::{ScenePart, validate_asset_path};
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
 use symphonia_constants::{ActorSelector, FieldModelId};
 
 pub mod attachments;
@@ -82,6 +80,11 @@ impl DrawStage {
         }
     }
 }
+/// Model handle shared by event resources and the renderer.
+pub fn scenery_handle(section: u16) -> u32 {
+    SCENERY_RESOURCE_BASE + u32::from(section)
+}
+
 /// Reserved script actor ID for an authored scenery section.
 pub fn scenery_actor(section: u16) -> i32 {
     match section {
@@ -89,7 +92,7 @@ pub fn scenery_actor(section: u16) -> i32 {
         10 => ActorSelector::SecondScenery.raw(),
         2 => ActorSelector::ThirdScenery.raw(),
         12 => ActorSelector::FourthScenery.raw(),
-        _ => -((SCENERY_RESOURCE_BASE + u32::from(section)) as i32),
+        _ => -(scenery_handle(section) as i32),
     }
 }
 
@@ -125,17 +128,18 @@ impl CollisionQuery {
 impl CollisionGroup {
     pub fn validate(&self) -> Result<()> {
         // Authored empty groups retain their slot and surface classification.
-        requirements! {
-            "invalid collision vertex count" => self.vertices.len() <= 65536;
-            "invalid collision triangle count" => self.triangles.len() <= 65536;
-            "nonfinite collision vertex" => self.vertices.iter().flatten().all(|v| v.is_finite());
-            "collision index exceeds vertices" =>
-                self.triangles
-                    .iter()
-                    .flatten()
-                    .all(|v| usize::from(*v) < self.vertices.len());
-        }
-        Ok(())
+        (self.vertices.len() <= 65536).require("invalid collision vertex count")?;
+        (self.triangles.len() <= 65536).require("invalid collision triangle count")?;
+        self.vertices
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite())
+            .require("nonfinite collision vertex")?;
+        self.triangles
+            .iter()
+            .flatten()
+            .all(|v| usize::from(*v) < self.vertices.len())
+            .require("collision index exceeds vertices")
     }
 }
 
@@ -164,7 +168,7 @@ pub struct FieldAssets {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub texture_animations: Vec<FieldTextureAnimation>,
     #[serde(default)]
-    pub actors: Vec<ActorAssets>,
+    pub actors: Vec<Arc<ActorAssets>>,
     /// Explicit native selector routing; values are current model catalogue handles.
     #[serde(skip)]
     pub model_bindings: BTreeMap<u32, u32>,
@@ -254,16 +258,15 @@ pub struct ContactShadow<Image = String> {
 impl<Image: AsRef<str>> ContactShadow<Image> {
     pub fn validate(&self) -> Result<()> {
         validate_asset_path(self.texture.as_ref())?;
-        requirements!("invalid contact shadow recipe" =>
-            self.uv_size
-                .iter()
-                .all(|v| v.is_finite() && *v > 0. && *v <= 1.),
-            self.half_size.is_finite(),
-            (0. ..=1024.).contains(&self.half_size),
-            self.height_offset.is_finite(),
-            (0. ..=32.).contains(&self.height_offset)
-        );
-        Ok(())
+        (self
+            .uv_size
+            .iter()
+            .all(|v| v.is_finite() && *v > 0. && *v <= 1.)
+            && self.half_size.is_finite()
+            && (0. ..=1024.).contains(&self.half_size)
+            && self.height_offset.is_finite()
+            && (0. ..=32.).contains(&self.height_offset))
+        .require("invalid contact shadow recipe")
     }
 }
 
@@ -295,7 +298,30 @@ pub struct UnboundGeometry {
     pub scenes: Vec<String>,
 }
 
+/// Events and graphics must agree on each model handle and its ordered parts.
+#[derive(Clone, Copy)]
+pub enum FieldModel<'a> {
+    Actor(&'a ActorAssets),
+    Scenery(&'a ScenePart),
+}
+
+impl<'a> FieldModel<'a> {
+    pub fn parts(self) -> (u32, &'a [ScenePart]) {
+        match self {
+            Self::Actor(actor) => (actor.resource, &actor.parts),
+            Self::Scenery(part) => (scenery_handle(part.resource), std::slice::from_ref(part)),
+        }
+    }
+}
+
 impl FieldAssets {
+    pub fn models(&self) -> impl Iterator<Item = FieldModel<'_>> {
+        self.actors
+            .iter()
+            .map(|actor| FieldModel::Actor(actor))
+            .chain(self.parts.iter().map(FieldModel::Scenery))
+    }
+
     pub fn all_parts(&self) -> impl Iterator<Item = &ScenePart> {
         self.parts
             .iter()
@@ -303,9 +329,11 @@ impl FieldAssets {
     }
 
     fn all_parts_mut(&mut self) -> impl Iterator<Item = &mut ScenePart> {
-        self.parts
-            .iter_mut()
-            .chain(self.actors.iter_mut().flat_map(|actor| &mut actor.parts))
+        self.parts.iter_mut().chain(
+            self.actors
+                .iter_mut()
+                .flat_map(|actor| &mut Arc::make_mut(actor).parts),
+        )
     }
 
     pub fn references(&self) -> impl Iterator<Item = &str> {
@@ -331,18 +359,17 @@ impl FieldAssets {
 
     pub fn validate(&self) -> Result<()> {
         if let Some(water) = &self.water {
-            requirements!("invalid field water plane" =>
-                water.height.is_finite(),
-                water
+            (water.height.is_finite()
+                && water
                     .bounds
                     .iter()
                     .flatten()
                     .chain(&water.tint)
-                    .all(|v| v.is_finite()),
-                (0..2).all(|i| water.bounds[0][i] < water.bounds[1][i]),
-                water.tint[..3].iter().all(|v| *v >= 0.),
-                (0. ..=1.).contains(&water.tint[3])
-            );
+                    .all(|v| v.is_finite())
+                && (0..2).all(|i| water.bounds[0][i] < water.bounds[1][i])
+                && water.tint[..3].iter().all(|v| *v >= 0.)
+                && (0. ..=1.).contains(&water.tint[3]))
+            .require("invalid field water plane")?;
         }
         self.environment.validate()?;
         for animation in &self.texture_animations {
@@ -357,59 +384,54 @@ impl FieldAssets {
             track.validate()?;
         }
         for actor in &self.actors {
-            requirements!("field actor exceeds its body/outline draw range" =>
-                actor.parts.len() <= 2,
-                actor.parts.iter().all(|part| {
+            (actor.parts.len() <= 2
+                && actor.parts.iter().all(|part| {
                     part.resource < 2
                         && part.materials.iter().all(|material| {
                             material.draw_order / MODEL_DRAW_SPAN == u32::from(part.resource)
                         })
-                })
-            );
+                }))
+            .require("field actor exceeds its body/outline draw range")?;
         }
         for part in &self.parts {
-            requirements!("invalid field scenery draw range; recook the field" =>
-                DrawStage::scenery(part.resource).is_some_and(|stage| {
+            DrawStage::scenery(part.resource)
+                .is_some_and(|stage| {
                     part.materials
                         .iter()
                         .all(|material| material.draw_order / MODEL_DRAW_SPAN == stage as u32)
                 })
-            );
+                .require("invalid field scenery draw range; recook the field")?;
         }
         validate_asset_path(&self.script)?;
         self.blink.validate()?;
-        ensure!(self.doors.len() <= 128, "too many scenery doors");
+        (self.doors.len() <= 128).require("too many scenery doors")?;
         let mut hinges = std::collections::BTreeSet::new();
         for door in &self.doors {
-            requirements!("invalid scenery door" =>
-                hinges.insert(door.bone),
-                self
-                    .parts
-                    .iter()
-                    .any(|part| part.resource == 0
-                        && usize::from(door.bone) < part.bone_names.len()),
-                door
+            (hinges.insert(door.bone)
+                && self.parts.iter().any(|part| {
+                    part.resource == 0 && usize::from(door.bone) < part.bone_names.len()
+                })
+                && door
                     .position
                     .iter()
                     .chain(&door.approach)
-                    .all(|v| v.is_finite()),
-                (0. ..360.).contains(&door.heading),
-                (1. ..=180.).contains(&door.angle.abs())
-            );
+                    .all(|v| v.is_finite())
+                && (0. ..360.).contains(&door.heading)
+                && (1. ..=180.).contains(&door.angle.abs()))
+            .require("invalid scenery door")?;
         }
         if let Some(path) = &self.panorama {
             validate_asset_path(path)?;
         }
         let mut geometry_resources = std::collections::BTreeSet::new();
         for geometry in &self.unbound_geometry {
-            requirements!("duplicate or empty unbound geometry" =>
-                geometry_resources.insert(geometry.resource),
-                !self
+            (geometry_resources.insert(geometry.resource)
+                && !self
                     .actors
                     .iter()
-                    .any(|actor| actor.resource == geometry.resource),
-                !geometry.scenes.is_empty()
-            );
+                    .any(|actor| actor.resource == geometry.resource)
+                && !geometry.scenes.is_empty())
+            .require("duplicate or empty unbound geometry")?;
             for scene in &geometry.scenes {
                 validate_asset_path(scene)?;
             }
@@ -417,7 +439,7 @@ impl FieldAssets {
         let shadow = &self.contact_shadow;
         validate_asset_path(&self.toon_ramp)?;
         validate_asset_path(&self.effects)?;
-        ensure!(self.particles.len() <= 256, "too many particle recipes");
+        (self.particles.len() <= 256).require("too many particle recipes")?;
         self.save_point.validate(&self.model_bindings)?;
         for overlay in self.overlays.values() {
             validate_asset_path(overlay)?;
@@ -435,12 +457,16 @@ impl FieldAssets {
             part.validate(|_| true)?;
         }
         for actor in &self.actors {
-            requirements!("invalid initial actor visibility" =>
-                actor.parts.first().is_some_and(|part| actor
-                    .hidden_nodes
-                    .iter()
-                    .all(|node| usize::from(*node) < part.bone_names.len()))
-            );
+            actor
+                .parts
+                .first()
+                .is_some_and(|part| {
+                    actor
+                        .hidden_nodes
+                        .iter()
+                        .all(|node| usize::from(*node) < part.bone_names.len())
+                })
+                .require("invalid initial actor visibility")?;
         }
         Ok(())
     }
@@ -465,16 +491,13 @@ impl crate::ScenePart {
     /// Validate the part against its current GLB after checking the declaration.
     pub(crate) fn validate_bindings(&self) -> Result<()> {
         self.secondary_motion.prepare(&self.bone_names)?;
-        requirements! {
-            "field material node mapping is incomplete" =>
-                self.material_nodes.is_empty() || self.material_nodes.len() == self.materials.len();
-            "field material node index exceeds skeleton" =>
-                self.material_nodes
-                    .iter()
-                    .flatten()
-                    .all(|node| usize::from(*node) < self.bone_names.len());
-        }
-        Ok(())
+        (self.material_nodes.is_empty() || self.material_nodes.len() == self.materials.len())
+            .require("field material node mapping is incomplete")?;
+        self.material_nodes
+            .iter()
+            .flatten()
+            .all(|node| usize::from(*node) < self.bone_names.len())
+            .require("field material node index exceeds skeleton")
     }
 
     /// Metadata admission validates authored values without reading every GLB.
@@ -482,37 +505,30 @@ impl crate::ScenePart {
         self.secondary_motion.validate()?;
         for clip in &self.clips {
             crate::animation::validate_reference(&clip.motion)?;
-            ensure!(
-                available(&clip.motion),
-                "field animation is missing from dependency inventory"
-            );
+            available(&clip.motion)
+                .require("field animation is missing from dependency inventory")?;
             self.secondary_motion
                 .validate_selection(&clip.pose_chains)?;
         }
-        ensure!(!self.mesh.contains('#'), "expected a model mesh path");
+        (!self.mesh.contains('#')).require("expected a model mesh path")?;
         crate::media::validate_reference(&self.mesh)?;
-        ensure!(
-            available(&self.mesh),
-            "field mesh is missing from dependency inventory"
-        );
+        available(&self.mesh).require("field mesh is missing from dependency inventory")?;
         for texture in &self.textures {
             crate::media::validate_reference(texture)?;
-            ensure!(
-                available(texture),
-                "field texture is missing from dependency inventory"
-            );
+            available(texture).require("field texture is missing from dependency inventory")?;
         }
-        requirements!("invalid field translation" =>
-            self.translation.iter().all(|v| v.is_finite())
-        );
+        self.translation
+            .iter()
+            .all(|v| v.is_finite())
+            .require("invalid field translation")?;
         for track in &self.texture_animations {
             track.validate()?;
         }
-        requirements!("invalid field material texture" =>
-            self.materials.iter().flat_map(crate::SceneMaterial::stages)
-                .all(|(_, binding)| binding.texture < self.textures.len())
-        );
-        Ok(())
+        self.materials
+            .iter()
+            .flat_map(crate::SceneMaterial::stages)
+            .all(|(_, binding)| binding.texture < self.textures.len())
+            .require("invalid field material texture")
     }
 }
 

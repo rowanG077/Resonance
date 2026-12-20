@@ -4,6 +4,7 @@ use bevy::input::{
     ButtonState,
     keyboard::{Key as Logical, KeyboardInput},
 };
+use resonance_content::Required;
 
 // Keep each wire name with its physical, logical, and controller bindings.
 macro_rules! bindings {
@@ -61,7 +62,12 @@ impl Key {
         }
     }
 }
-pub(super) fn send_input(world: &mut World, held: &[Key], keys: &[Key], pad: Option<Entity>) {
+pub(in crate::saves) fn send_input(
+    world: &mut World,
+    held: &[Key],
+    keys: &[Key],
+    pad: Option<Entity>,
+) {
     use bevy::input::gamepad::{RawGamepadButtonChangedEvent, RawGamepadEvent};
     let releases = held
         .iter()
@@ -88,45 +94,44 @@ pub(super) fn send_input(world: &mut World, held: &[Key], keys: &[Key], pad: Opt
 /// Recorders service capture boundaries; live probes omit those observations.
 #[derive(Resource, Default)]
 pub(crate) struct ScenarioInput {
-    steps: Vec<Step>,
+    steps: Arc<Vec<Step>>,
     pub(super) index: usize,
     elapsed: u32,
     pub(super) updates: u32,
-    consumed: u64,
-    before: Option<(u32, u64)>,
+    before: Option<u32>,
     /// Index the immutable scenario rather than copying the same chord each tick.
     held: Option<usize>,
     pad: Option<Entity>,
     pub(super) failed: bool,
 }
 impl ScenarioInput {
-    /// A native consumer accepted this fixed update. Overlapping ownership
-    /// during a transition still acknowledges the input only once.
-    pub(crate) fn acknowledge_input(&mut self) {
-        if self
-            .before
-            .is_some_and(|(_, serial)| serial == self.consumed)
-        {
-            self.consumed += 1;
-        }
-    }
-
     pub(crate) fn complete(&self) -> bool {
         self.index == self.steps.len() && !self.failed
     }
 
-    fn settle(&mut self, world: &World) -> Result<Option<usize>> {
-        while let Some(step) = self.steps.get(self.index) {
-            if matches!(step, Step::Capture { .. } | Step::Travel { .. }) {
-                return Ok(None);
-            }
-            if let Some(keys) = step.input(world, self.elapsed)? {
-                return Ok((!keys.is_empty()).then_some(self.index));
+    /// Skip completed steps and let the existing diagnostics policy decide
+    /// whether a rejected step can be skipped. Captures wait for their own
+    /// observer, which can run on a different schedule than native updates.
+    fn resolve(&mut self, world: &mut World) -> Option<usize> {
+        while let Some(step) = self.steps.get(self.index).filter(|_| !self.failed) {
+            match step.input(world, self.elapsed) {
+                Ok(Some(keys)) => return (!keys.is_empty()).then_some(self.index),
+                Ok(None) => {}
+                Err(error) => {
+                    if world
+                        .get_resource::<crate::diagnostics::Diagnostics>()
+                        .is_none_or(|d| d.0.report("native scenario", error).is_err())
+                    {
+                        self.failed = true;
+                        world.write_message(AppExit::error());
+                        return None;
+                    }
+                }
             }
             self.index += 1;
             self.elapsed = 0;
         }
-        Ok(None)
+        None
     }
 
     pub(super) fn capture(&self) -> Option<&str> {
@@ -137,7 +142,11 @@ impl ScenarioInput {
     }
 }
 
-pub(super) fn install_cursor(app: &mut App, steps: Vec<Step>, pad: Option<Entity>) -> Result<()> {
+pub(super) fn install_cursor(
+    app: &mut App,
+    steps: Arc<Vec<Step>>,
+    pad: Option<Entity>,
+) -> Result<()> {
     use bevy::input::{
         InputSystems,
         gamepad::{gamepad_connection_system, gamepad_event_processing_system},
@@ -211,26 +220,7 @@ pub(crate) fn install_benchmark_replay(
     // Last can observe one or more later catch-up ticks in the same render.
     let observe = observe_live("Benchmark", move |world, cursor| {
         cursor.resolve(world);
-        ensure!(!cursor.failed, "benchmark replay input failed");
-        while let Some(Step::Travel { map }) = cursor.steps.get(cursor.index) {
-            let mut session = world.resource_mut::<crate::new_game::Session>();
-            let field = session.data().namespace.native_key(*map)?;
-            let events = &mut session.events;
-            let resources = events.resources().clone();
-            events
-                .world
-                .request_destination(
-                    resonance_events::SceneDestination::Field {
-                        field,
-                        position: [-100., -100., 0.],
-                        heading: 0.,
-                    },
-                    &resources,
-                )
-                .map_err(anyhow::Error::msg)?;
-            cursor.index += 1;
-            cursor.resolve(world);
-        }
+        (!cursor.failed).require("benchmark replay input failed")?;
         while let Some(name) = cursor.capture() {
             let battle = world.get_resource::<crate::battle::Owner>();
             serde_json::to_writer(
@@ -279,30 +269,6 @@ pub(crate) fn install_benchmark_replay(
     Ok(())
 }
 
-impl ScenarioInput {
-    fn resolve(&mut self, world: &mut World) -> Option<usize> {
-        while !self.failed {
-            match self.settle(world) {
-                Ok(keys) => return keys,
-                Err(error) => {
-                    if world
-                        .get_resource::<crate::diagnostics::Diagnostics>()
-                        .is_some_and(|diagnostics| {
-                            diagnostics.0.report("native scenario", error).is_ok()
-                        })
-                    {
-                        self.index += 1;
-                        self.elapsed = 0;
-                    } else {
-                        self.failed = true;
-                        world.write_message(AppExit::error());
-                    }
-                }
-            }
-        }
-        None
-    }
-}
 pub(super) fn settle_cursor(world: &mut World) -> Option<usize> {
     world.resource_scope(|world, mut input: Mut<ScenarioInput>| input.resolve(world))
 }
@@ -320,13 +286,13 @@ fn scenario_input(world: &mut World) {
             }
         };
         let before = (!input.complete() && !input.failed && input.capture().is_none())
-            .then(|| (world.resource::<Clock>().0.tick(), input.consumed));
+            .then(|| world.resource::<Clock>().0.tick());
         if before.is_some() && scene::shattering(world, phase) {
             // Count visible time without changing held keys or consuming an edge.
             input.before = before;
             return;
         }
-        if before.is_some() && !scene::ready(world, phase) {
+        if before.is_some() && (scene::polling_movie(world, phase) || !scene::ready(world, phase)) {
             input.before = None;
             return;
         }
@@ -340,9 +306,10 @@ fn scenario_input(world: &mut World) {
 
 pub(crate) fn scenario_consumed(world: &mut World) {
     let presentation = world.resource::<Clock>().0.tick();
+    let accepted = world.resource::<crate::input::Controls>().accepted;
     let mut input = world.resource_mut::<ScenarioInput>();
-    if let Some((before_presentation, before_input)) = input.before.take() {
+    if let Some(before_presentation) = input.before.take() {
         input.updates += u32::from(before_presentation != presentation);
-        input.elapsed += u32::from(input.consumed != before_input);
+        input.elapsed += u32::from(accepted);
     }
 }

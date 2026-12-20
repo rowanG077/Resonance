@@ -3,21 +3,18 @@
 use super::field_audit::Request::SecondaryMotion;
 use super::field_view::{ActorPart, Art, State};
 use super::sparse_animation::affine::{
-    Helper as TransformHelper, Locals, Pose, ProjectedPose, rotation,
+    ActorFrame, Helper as TransformHelper, Joint, Pose, PoseEndpoint, PoseSpace, PoseWorkspace,
+    Poses, rotation,
 };
 use bevy::prelude::*;
-use resonance_content::secondary_motion::{Chain, Forces};
-type Simulation = resonance_content::secondary_motion::Simulation<Vec3>;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use resonance_content::secondary_motion::{Chain, Forces, Simulation};
+use std::{collections::BTreeMap, sync::Arc};
 
 const SETTLE_UPDATES: u32 = 300;
 
 #[derive(Component, Clone)]
 pub(super) struct Rig {
-    root: Entity,
+    pub(super) root: Entity,
     binding: Arc<Binding>,
     simulations: Vec<Simulation>,
     tick: Option<u32>,
@@ -28,49 +25,23 @@ pub(super) struct Rig {
 /// Predictions copy only evolving state. The live pose and every speculative
 /// branch refer to the same validated joint map and chain definitions.
 struct Binding {
-    bones: BTreeMap<u16, Bone>,
-    authored_nodes: Vec<u16>,
+    bones: BTreeMap<u16, Joint>,
+    /// Every node sampled by the solver, including guides and collisions.
+    /// A driven node records its controlling chain, shared by every endpoint.
+    drivers: BTreeMap<u16, Option<usize>>,
     chains: Vec<Chain>,
 }
-struct Bone {
-    entity: Entity,
-    parent: Entity,
+impl Binding {
+    fn driver(&self, node: u16) -> Option<(usize, u16)> {
+        let i = self.drivers[&node]?;
+        Some((i, self.chains[i].joints[0].node))
+    }
 }
 struct Authored {
     world: GlobalTransform,
     affine: bool,
 }
-pub(super) enum Deformation {
-    Local(Pose),
-    World(GlobalTransform),
-}
-impl Deformation {
-    pub(super) fn apply(self, entity: Entity, transform: &mut Transform, poses: &mut Locals) {
-        match self {
-            Self::Local(pose) => poses.set(entity, transform, pose),
-            Self::World(pose) => poses.set_world(entity, pose),
-        }
-    }
-}
-
-/// A committed solver may retain the authored pose for prediction. Equipment
-/// already visits committed and predicted frames independently.
-pub(super) fn publish(
-    locals: Vec<(Entity, Deformation)>,
-    (mut nodes, mut affine): (Query<&mut Transform>, ResMut<Locals>),
-    remember: bool,
-) {
-    for (entity, local) in locals {
-        if let Ok(mut transform) = nodes.get_mut(entity) {
-            if remember {
-                affine.remember_authored(entity, *transform);
-            }
-            local.apply(entity, &mut transform, &mut affine);
-        }
-    }
-}
-
-impl ProjectedPose {
+impl ActorFrame {
     /// Solve from the authored hierarchy before overlaying the projected joints.
     pub fn predict(
         &self,
@@ -82,42 +53,27 @@ impl ProjectedPose {
         chains: &[String],
     ) -> Option<Rig> {
         rig.tick?;
-        let Pose::Trs(mut root) = self.locals[&rig.root] else {
+        let Pose::Trs(root) = self.rows[&Joint::from(rig.root)].pose else {
             return None;
         };
         let mut branch = rig.clone();
-        if let Some((actor, world)) = field {
+        let rotation = if let Some((actor, world)) = field {
             branch.controls(actor, world);
-            root.rotation = model_rotation(actor);
-        }
-        let mut cache = default();
-        branch.solve(root, carrier, tick, false, chains, |e| {
-            let world = helper.predicted_global(e, self, Some(&mut cache)).ok()?;
-            Some((world, helper.predicted_has_affine(e, &self.locals)))
-        })?;
+            model_rotation(actor)
+        } else {
+            root.rotation
+        };
+        branch.advance(helper, self, rotation, carrier, tick, false, chains)?;
         Some(branch)
     }
 
     /// The primary and its outline bind the same joint indices to their own entities.
     pub fn bind(&mut self, rig: &Rig, solved: &Rig) {
-        let joint = |node: &u16| rig.binding.bones.get(node).map(|bone| bone.entity);
-        for (node, &world) in &solved.pose {
-            if let Some(entity) = joint(node) {
-                self.dynamics.insert(entity, world);
-            }
-        }
-        for chain in &solved.binding.chains {
-            let joints = &chain.joints;
-            let Some(pin) = joint(&joints[0].node) else {
-                continue;
-            };
-            for target in &joints[..joints.len() - 1] {
-                if solved.pose.contains_key(&target.node)
-                    && let Some(entity) = joint(&target.node)
-                {
-                    self.driven.insert(entity, pin);
-                }
-            }
+        let joint = |node| rig.binding.bones.get(&node).copied();
+        for (&node, &world) in &solved.pose {
+            let Some(entity) = joint(node) else { continue };
+            let pin = solved.binding.driver(node).and_then(|(_, pin)| joint(pin));
+            self.solved.insert(entity, (world, pin));
         }
     }
 }
@@ -155,7 +111,7 @@ impl Rig {
         root: Entity,
         spec: &resonance_content::ScenePart,
         chains: Vec<Chain>,
-        joint: impl Fn(&str) -> Option<(Entity, Entity)>,
+        joint: impl Fn(&str) -> Option<Joint>,
     ) -> Option<Self> {
         if chains.is_empty() {
             return None;
@@ -164,25 +120,24 @@ impl Rig {
             .bone_names
             .iter()
             .enumerate()
-            .filter_map(|(index, name)| {
-                let (entity, parent) = joint(name)?;
-                Some((index as u16, Bone { entity, parent }))
-            })
+            .filter_map(|(index, name)| Some((index as u16, joint(name)?)))
             .collect();
         Self::assembled(root, bones, chains)
     }
 
-    fn assembled(root: Entity, bones: BTreeMap<u16, Bone>, chains: Vec<Chain>) -> Option<Self> {
+    fn assembled(root: Entity, bones: BTreeMap<u16, Joint>, chains: Vec<Chain>) -> Option<Self> {
         // Only chain joints and collision-plane anchors need authored world
         // transforms. Validate that same set before allocating the simulation.
-        let mut active = BTreeSet::new();
-        for chain in &chains {
-            active.extend(chain.joints.iter().map(|j| j.node));
+        let mut drivers = BTreeMap::new();
+        for (index, chain) in chains.iter().enumerate() {
+            let (guide, driven) = chain.joints.split_last()?;
+            drivers.entry(guide.node).or_insert(None);
+            drivers.extend(driven.iter().map(|j| (j.node, Some(index))));
             if let Some(plane) = &chain.collision_plane {
-                active.insert(plane.anchor);
+                drivers.entry(plane.anchor).or_insert(None);
             }
         }
-        if !active.iter().all(|node| bones.contains_key(node)) {
+        if !drivers.keys().all(|node| bones.contains_key(node)) {
             return None;
         }
         Some(Self {
@@ -190,59 +145,13 @@ impl Rig {
             simulations: vec![Simulation::default(); chains.len()],
             binding: Arc::new(Binding {
                 bones,
-                authored_nodes: active.into_iter().collect(),
+                drivers,
                 chains,
             }),
             tick: None,
             pose: BTreeMap::new(),
             impulses: BTreeMap::new(),
             disabled: false,
-        })
-    }
-
-    pub(super) fn advance(
-        &mut self,
-        helper: &TransformHelper,
-        model_rotation: Quat,
-        carrier: Option<GlobalTransform>,
-        tick: u32,
-        settle: bool,
-        pose_chains: &[String],
-    ) -> Option<()> {
-        let Pose::Trs(actor) = helper.local(self.root).ok()? else {
-            panic!("secondary-motion actor root must expose its scale")
-        };
-        self.solve(
-            actor.with_rotation(model_rotation),
-            carrier,
-            tick,
-            settle,
-            pose_chains,
-            |entity| {
-                Some((
-                    helper.compute_global_transform(entity).ok()?,
-                    helper.has_affine(entity),
-                ))
-            },
-        )
-    }
-
-    /// Sample a complete animation endpoint without publishing it to the live hierarchy.
-    pub(super) fn advance_sample(
-        &mut self,
-        helper: &TransformHelper,
-        root: Transform,
-        tick: u32,
-        pose_chains: &[String],
-        mut locals: BTreeMap<Entity, Pose>,
-    ) -> Option<()> {
-        locals.insert(self.root, root.into());
-        let mut cache = default();
-        self.solve(root, None, tick, true, pose_chains, |entity| {
-            Some((
-                helper.global_with(entity, &locals, Some(&mut cache)).ok()?,
-                helper.predicted_has_affine(entity, &locals),
-            ))
         })
     }
 
@@ -288,63 +197,35 @@ impl Rig {
 
     /// The same world-space overlay can be bound to a matching outline.
     /// Pins and terminal guides on both layers use the primary authored skeleton.
-    pub(super) fn overlay_endpoints(
-        &self,
-        future: &Self,
-    ) -> Vec<(u16, crate::sparse_animation::affine::PoseEndpoint)> {
-        use crate::sparse_animation::affine::{PoseEndpoint, PosePair, PoseSpace};
-        let mut endpoints = BTreeMap::new();
-        for ((chain, from), to) in self
-            .binding
-            .chains
+    pub(super) fn overlay_endpoints(&self, future: &Self) -> Vec<(u16, PoseEndpoint)> {
+        self.pose
             .iter()
-            .zip(&self.simulations)
-            .zip(&future.simulations)
-        {
-            let joints = &chain.joints;
-            let pin = joints[0].node;
-            let guide = joints.last().unwrap().node;
-            let targets = from.targets.first().zip(to.targets.first());
-            for joint in joints {
-                let node = joint.node;
-                let entity = self.binding.bones[&node].entity;
-                let Some((a, b)) = self.pose.get(&node).zip(future.pose.get(&node)) else {
-                    continue;
-                };
-                let space = if node == guide {
-                    if endpoints.contains_key(&node) {
-                        continue;
+            .filter_map(|(&node, &from)| {
+                let to = *future.pose.get(&node)?;
+                let entity = self.binding.bones[&node];
+                let space = match self.binding.driver(node) {
+                    None => PoseSpace::Guide(entity),
+                    Some((i, pin)) if pin == node => {
+                        let targets = self.simulations[i]
+                            .targets
+                            .first()
+                            .zip(future.simulations[i].targets.first());
+                        targets.map_or(PoseSpace::Dynamic(entity), |(&a, &b)| {
+                            PoseSpace::Pinned([a, b])
+                        })
                     }
-                    PoseSpace::Guide(entity)
-                } else if node == pin
-                    && let Some((&a, &b)) = targets
-                {
-                    PoseSpace::Pinned([a, b])
-                } else {
-                    PoseSpace::Dynamic(self.binding.bones[&pin].entity)
+                    Some((_, pin)) => PoseSpace::Dynamic(self.binding.bones[&pin]),
                 };
-                endpoints.insert(
-                    node,
-                    PoseEndpoint {
-                        entity,
-                        space,
-                        poses: PosePair::new(Pose::Affine(a.affine()), Pose::Affine(b.affine())),
-                    },
-                );
-            }
-        }
-        endpoints.into_iter().collect()
+                Some((node, PoseEndpoint::overlay(entity, space, from, to)))
+            })
+            .collect()
     }
 
-    pub(super) fn bind_overlay(
-        &self,
-        endpoints: &[(u16, crate::sparse_animation::affine::PoseEndpoint)],
-    ) -> Vec<crate::sparse_animation::affine::PoseEndpoint> {
-        use crate::sparse_animation::affine::PoseSpace;
+    pub(super) fn bind_overlay(&self, endpoints: &[(u16, PoseEndpoint)]) -> Vec<PoseEndpoint> {
         endpoints
             .iter()
             .filter_map(|&(node, mut endpoint)| {
-                let entity = self.binding.bones.get(&node)?.entity;
+                let &entity = self.binding.bones.get(&node)?;
                 if entity != endpoint.entity && matches!(endpoint.space, PoseSpace::Pinned(_)) {
                     endpoint.space = PoseSpace::Dynamic(endpoint.entity);
                 }
@@ -356,33 +237,38 @@ impl Rig {
 
     /// Committed, predicted and world-map samples differ only in which
     /// hierarchy supplies authored joints and how the actor is placed.
-    fn solve(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn advance(
         &mut self,
-        root: Transform,
+        helper: &TransformHelper,
+        frame: &ActorFrame,
+        rotation: Quat,
         carrier: Option<GlobalTransform>,
         tick: u32,
         settle: bool,
         chains: &[String],
-        mut sample: impl FnMut(Entity) -> Option<(GlobalTransform, bool)>,
     ) -> Option<()> {
+        let Pose::Trs(root) = frame.local(helper, self.root).ok()? else {
+            panic!("secondary-motion actor root must expose its scale")
+        };
+        let mut sample = frame.reader(helper);
         let authored = self
             .binding
-            .authored_nodes
-            .iter()
+            .drivers
+            .keys()
             .map(|&node| {
-                let (world, affine) = sample(self.binding.bones[&node].entity)?;
-                Some((node, Authored { world, affine }))
+                let placed = sample(self.binding.bones[&node]).ok()?;
+                Some((
+                    node,
+                    Authored {
+                        world: placed.global(),
+                        affine: placed.affine,
+                    },
+                ))
             })
             .collect::<Option<_>>()?;
         let forces = self.forces(tick, settle);
-        self.pose = self.evaluate(
-            authored,
-            root.scale,
-            root.rotation,
-            carrier,
-            chains,
-            &forces,
-        );
+        self.pose = self.evaluate(authored, root.scale, rotation, carrier, chains, &forces);
         self.tick = Some(tick);
         Some(())
     }
@@ -436,7 +322,7 @@ impl Rig {
                 &targets,
                 plane,
                 attraction,
-                Forces::Field(forces, model_rotation.to_array()),
+                Forces::Field(forces, model_rotation),
             );
             // Keep the terminal guide at its animated world pose.
             let tip = chain.joints.last().unwrap().node;
@@ -451,9 +337,8 @@ impl Rig {
                 if !chain.preserve_rotation {
                     let inverse = model_rotation.inverse();
                     if chain.rotation_locks == [false; 2] {
-                        let correction = simulation.rotations[index].orientation().to_array();
                         pose.rotation =
-                            model_rotation * Quat::from_array(correction) * inverse * pose.rotation;
+                            model_rotation * simulation.rotations[index] * inverse * pose.rotation;
                     } else {
                         let rest = inverse * (targets[index + 1] - targets[index]);
                         let solved = inverse
@@ -475,47 +360,37 @@ impl Rig {
         output
     }
 
-    pub(super) fn locals(
+    pub(super) fn stage(
         &self,
         helper: &TransformHelper,
         pose: &BTreeMap<u16, GlobalTransform>,
-    ) -> Vec<(Entity, Deformation)> {
-        let mut locals = Vec::new();
+        remember: bool,
+        work: &mut PoseWorkspace,
+    ) {
         let Ok(Pose::Trs(actor)) = helper.local(self.root) else {
             panic!("secondary-motion actor root must expose its scale")
         };
-        let mut cache = bevy::ecs::entity::EntityHashMap::default();
-        let empty = BTreeMap::new();
-        for (&node, &world) in pose {
-            if let Some(bone) = self.binding.bones.get(&node) {
-                helper.cache_world(&mut cache, bone.entity, world);
+        work.replace_worlds(
+            pose.iter()
+                .filter_map(|(node, &world)| Some((*self.binding.bones.get(node)?, world))),
+        );
+        work.resolve(helper, &default(), |row, world, placed, parent| {
+            let parent = parent?.global();
+            // Attachments move the complete chain. Keep a direct placement
+            // when the inverse is singular or a scripted boundary intervenes.
+            if remember {
+                row.authored = Some(row.pose);
             }
-        }
-        for (&node, world) in pose {
-            let Some(bone) = self.binding.bones.get(&node) else {
-                continue;
+            if row.offset.is_some()
+                || parent.affine().matrix3.determinant() == 0.
+                || world.affine().matrix3.determinant() == 0.
+            {
+                row.set_world(world);
+            } else {
+                row.pose = local_pose(world, parent, placed.affine, actor.scale);
             };
-            if let Ok(parent) = helper.global_with(bone.parent, &empty, Some(&mut cache)) {
-                // Retain the guide's authored position relative to its deformed
-                // parent, so attaching the model also moves the complete chain.
-                let pose = if helper.has_world_translation(bone.entity)
-                    || parent.affine().matrix3.determinant() == 0.
-                    || world.affine().matrix3.determinant() == 0.
-                {
-                    Deformation::World(*world)
-                } else {
-                    Deformation::Local(local_pose(
-                        *world,
-                        parent,
-                        helper.has_affine(bone.entity),
-                        actor.scale,
-                    ))
-                };
-                locals.push((bone.entity, pose));
-            }
-        }
-
-        locals
+            Some(())
+        });
     }
 }
 
@@ -599,10 +474,10 @@ fn plane_normal(world: GlobalTransform, normal: Vec3, affine: bool) -> Vec3 {
 
 /// Read-only solver evidence for silent replay checkpoints.
 pub(super) fn diagnostic(world: &mut World) -> serde_json::Value {
-    let mut query = world.query::<(&ActorPart, &Rig)>();
-    serde_json::json!(query.iter(world).filter(|(part, _)| part.part == 0).map(|(part, rig)| {
+    let mut query = world.query::<(&ActorPart, &Rig, &crate::model_asset::Batch)>();
+    serde_json::json!(query.iter(world).filter(|(part, _, _)| part.part == 0).map(|(part, rig, batch)| {
         serde_json::json!({"actor":part.actor,"tick":rig.tick,
-            "nodes":rig.binding.bones.iter().filter_map(|(node,bone)|world.get::<GlobalTransform>(bone.entity).map(|pose|serde_json::json!({"node":node,"world":pose.to_matrix().to_cols_array()}))).collect::<Vec<_>>(),
+            "nodes":rig.binding.bones.iter().filter_map(|(node,bone)|batch.transforms.get(bone.slot()).map(|pose|serde_json::json!({"node":node,"world":pose.to_matrix().to_cols_array()}))).collect::<Vec<_>>(),
             "chains":rig.binding.chains.iter().zip(&rig.simulations).map(|(chain,simulation)| {
             serde_json::json!({"root":chain.joints[0].node,"positions":simulation.positions.iter().map(|p|p.to_array()).collect::<Vec<_>>(),
                 "targets":simulation.targets.iter().map(|p|p.to_array()).collect::<Vec<_>>(),
@@ -619,7 +494,7 @@ pub(super) fn apply(
     mut rigs: Query<(&ActorPart, &mut Rig)>,
     parts: Query<&ActorPart>,
     attachments: crate::field_pose::AttachedActors,
-    mut transforms: ParamSet<(TransformHelper, (Query<&mut Transform>, ResMut<Locals>))>,
+    mut poses: Poses,
     mut applied: ResMut<super::field_audit::Applied>,
 ) {
     let events = &state.events;
@@ -627,7 +502,7 @@ pub(super) fn apply(
     let tick = events.tick();
     let settle = capture.is_some();
     let mut primary = BTreeMap::new();
-    let helper = transforms.p0();
+    let helper = poses.actors.p0();
     let mut frames = None;
     for (part, mut rig) in &mut rigs {
         if part.part != 0 {
@@ -643,20 +518,15 @@ pub(super) fn apply(
             rig.tick = Some(tick);
         } else {
             let carrier = actor.attachment.as_ref().and_then(|_| {
-                let frames = frames.get_or_insert_with(|| {
-                    attachments.carrier_frames(
-                        world,
-                        |root, _| helper.local(root).ok(),
-                        |_, bone, parents| helper.global_with(bone, parents, None).ok(),
-                    )
-                });
+                let frames =
+                    frames.get_or_insert_with(|| attachments.carriers(world, &helper, &default()));
                 frames.get(&rig.root).copied()
             });
             let model = &art.models[&part.resource][part.part];
             let chains = model.pose_chains(part.active_clip);
             let heading = model_rotation(actor);
             if rig
-                .advance(&helper, heading, carrier, tick, settle, chains)
+                .advance(&helper, &default(), heading, carrier, tick, settle, chains)
                 .is_none()
             {
                 continue;
@@ -666,7 +536,6 @@ pub(super) fn apply(
     }
     // Parent transforms must also use the deformed pose. Copying the same
     // world joints to the outline prevents a second, independently moving hull.
-    let mut locals = Vec::new();
     for (part, rig) in &rigs {
         let request = SecondaryMotion(part.actor, part.part);
         let Some(&entity) = primary.get(&part.actor) else {
@@ -680,23 +549,26 @@ pub(super) fn apply(
             }
             continue;
         };
-        locals.extend(rig.locals(&helper, &rigs.get(entity).unwrap().1.pose));
+        rig.stage(
+            &helper,
+            &rigs.get(entity).unwrap().1.pose,
+            true,
+            &mut poses.work,
+        );
         applied.ack(request);
     }
-    publish(locals, transforms.p1(), true);
+    poses.flush();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        sparse_animation::affine::PoseFixture,
-        test_support::{TestApp, observe},
-    };
+    use crate::sparse_animation::affine::PoseFixture;
+    use crate::test_support::prelude::*;
     use bevy::math::Affine3A;
 
-    pub(super) fn impulses(forces: &[Vec3]) -> Forces<'_, Vec3> {
-        Forces::Field(forces, Quat::IDENTITY.to_array())
+    pub(super) fn impulses(forces: &[Vec3]) -> Forces<'_> {
+        Forces::Field(forces, Quat::IDENTITY)
     }
 
     /// Evaluate the specified world-space targets directly, bypassing carrier transforms.
@@ -739,7 +611,7 @@ mod tests {
 
     pub(super) fn rig(
         root: Entity,
-        bones: &[(Entity, Entity)],
+        bones: &[Joint],
         name: &str,
         chain: Chain,
         pose_attraction: f32,
@@ -748,7 +620,7 @@ mod tests {
             .joints
             .iter()
             .zip(bones)
-            .map(|(joint, &(entity, parent))| (joint.node, Bone { entity, parent }))
+            .map(|(joint, &entity)| (joint.node, entity))
             .collect();
         let chain = Chain {
             name: name.into(),
@@ -761,7 +633,7 @@ mod tests {
     fn speculative_physics_matches_a_real_step_without_mutation_or_heap_calls() {
         let mut world = World::new();
         let root = world.spawn_empty().id();
-        let entities = std::array::from_fn::<_, 3, _>(|_| world.spawn_empty().id());
+        let entities = world.joints(root, [(None, Transform::IDENTITY); 3]);
         let chain = chain(0..3, 0.333, 0.766, 0.2, false);
         let targets = [Vec3::ZERO, Vec3::Z * 10., Vec3::Z * 20.];
         let mut simulation = Simulation::default();
@@ -772,16 +644,16 @@ mod tests {
             chain.attraction,
             impulses(&[Vec3::ZERO; 30]),
         );
-        let mut rig = rig(root, &entities.map(|e| (e, root)), "test", chain, 0.2);
+        let mut rig = rig(root, &entities, "test", chain, 0.2);
         rig.simulations[0] = simulation;
         rig.tick = Some(30);
         let actor = resonance_events::Actor::new(1, [0.; 3]);
         let targets_now = targets.map(|p| Transform::from_translation(p + Vec3::X * 2.));
-        let mut frame = ProjectedPose::default();
-        frame.locals.insert(root, Transform::IDENTITY.into());
-        frame
-            .locals
-            .extend(entities.into_iter().zip(targets_now.map(Pose::from)));
+        let mut frame = ActorFrame::prediction();
+        frame.write(root, Transform::IDENTITY);
+        for (joint, pose) in entities.into_iter().zip(targets_now) {
+            frame.write(joint, pose);
+        }
         let mut helpers = bevy::ecs::system::SystemState::<TransformHelper>::new(&mut world);
         let helper = helpers.get(&world).unwrap();
         // The carried rig returns poses relative to its carrier, while the
@@ -836,13 +708,12 @@ mod tests {
     #[test]
     fn terminal_joint_follows_the_models_moving_attachment() {
         let mut world = World::new();
-        world.init_resource::<Locals>();
         let root = world.spawn_node(Transform::IDENTITY);
         let [parent, tip] =
             world.hierarchy(root, [10., 5.].map(|z| Transform::from_xyz(0., 0., z)));
         let rig = rig(
             root,
-            &[(parent, root), (tip, parent)],
+            &[parent, tip],
             "hair",
             chain(0..2, 0., 0., 0., true),
             0.2,
@@ -852,9 +723,9 @@ mod tests {
             (1, GlobalTransform::from_xyz(0., 0., 15.)),
         ]
         .into();
-        let mut solved = world.run_once(move |helper: TransformHelper| rig.locals(&helper, &poses));
-        world.run_once(move |transforms: (Query<&mut Transform>, ResMut<Locals>)| {
-            publish(std::mem::take(&mut solved), transforms, false)
+        world.run_once(move |mut transforms: Poses| {
+            rig.stage(&transforms.actors.p0(), &poses, false, &mut transforms.work);
+            transforms.flush();
         });
         for x in [100., 150., 240.] {
             let attachment =
@@ -954,14 +825,10 @@ mod tests {
         }
         caught_up.advance(&chain, &targets, None, 0., impulses(&forces));
         assert_eq!(caught_up.positions, per_tick.positions);
-        let expected = per_tick.rotations[0].orientation();
-        assert_eq!(caught_up.rotations[0].orientation(), expected);
+        let expected = per_tick.rotations[0];
+        assert_eq!(caught_up.rotations[0], expected);
         let direction = caught_up.positions[1] - caught_up.positions[0];
-        let direct = resonance_content::secondary_motion::SegmentRotation::default().update(
-            &chain,
-            Vec3::Z.to_array().into(),
-            direction.to_array().into(),
-        );
+        let direct = chain.rotation(Quat::IDENTITY, Vec3::Z, direction);
         assert!(
             expected.angle_between(direct) > 1.,
             "fixture must cross the reversal"
@@ -1014,7 +881,7 @@ fn named_pose_selection_uses_the_chain_setting_without_changing_the_solver() {
     for selected in [vec![], vec!["cape-left".into()]] {
         let mut rig = tests::rig(
             Entity::PLACEHOLDER,
-            &[(Entity::PLACEHOLDER, Entity::PLACEHOLDER); 3],
+            &[Entity::PLACEHOLDER.into(); 3],
             "cape-left",
             chain.clone(),
             0.7,

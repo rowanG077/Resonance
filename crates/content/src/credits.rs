@@ -1,6 +1,5 @@
 //! Prepared credits, independent of the source text control language.
-use anyhow::Result;
-use std::sync::Arc;
+use crate::prelude::*;
 
 pub mod document;
 

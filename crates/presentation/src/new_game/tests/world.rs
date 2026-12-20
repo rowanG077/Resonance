@@ -1,6 +1,7 @@
 //! Cold world startup, walking the imported catalogue and checkpoint restoration.
 use super::*;
 use crate::{field_test::dialogue_input, saves::SceneCheckpoint};
+use resonance_content::Required;
 use resonance_content::overworld::document::{Presentation, cinematics::BINDINGS};
 use resonance_content::overworld::{
     Marker,
@@ -20,6 +21,7 @@ fn restore_world(package: &WorldPackage, saved: game::Checkpoint) -> Result<Sess
         SceneCheckpoint::World(saved),
         &mut Cache::default(),
         || false,
+        None,
     )
 }
 
@@ -48,15 +50,14 @@ fn camera_target(world: &GameWorld) -> Result<i32> {
 #[test]
 #[ignore = "requires RESONANCE_TEST_ASSETS; runs every named world cinematic without output devices"]
 fn named_world_cinematics_prepare_chain_and_return_without_resuming_the_caller() -> Result<()> {
-    let root = installed_assets()?;
     let mut cache = Cache::default();
     let diagnostics = Diagnostics::new(true);
-    let library = Library::open(&root, &[])?;
+    let library = crate::test_support::required_library()?;
     let package = prepared_world(&library, &mut cache, &diagnostics)?;
-    let library = package.world.namespace()?;
+    let library = package.world.namespace();
     let bindings = library.document::<NativeBindings<Presentation>>(BINDINGS)?;
     let prepared = &package.world;
-    let persistent = story_progress(&prepared.menu.session, 14_000_000)?;
+    let persistent = story_progress(&prepared.menu().session, 14_000_000)?;
     let state = on_foot(MapWorld::Sylvarant, [9770., 24160.])?;
     let world = prepared.start(state, persistent, default())?;
     let mut owner = restore_world(&package, world.checkpoint()?)?;
@@ -72,7 +73,7 @@ fn named_world_cinematics_prepare_chain_and_return_without_resuming_the_caller()
         let mut selection = crate::overworld::Selection::transition(library, &owner.events)?;
         selection.cinematic = Some(bindings.target(u32::from(id))?.clone());
         // The cinematic test isolates authored media from the live session bank.
-        selection.assets.clear();
+        selection.audio = Default::default();
         let selected = selection.capture(library, &mut cache, || false, diagnostics.clone())?;
         owner.change_world(selected.clone())?;
         assert_eq!(request.progress().outcome, Some(Cancelled));
@@ -133,13 +134,10 @@ fn named_world_cinematics_prepare_chain_and_return_without_resuming_the_caller()
 #[ignore = "requires the complete cooked field catalogue in RESONANCE_TEST_ASSETS"]
 fn original_world_landmarks_prepare_and_enter_their_fields() -> Result<()> {
     let prepared = capture_world(&Install::new()?.base)?.world;
-    ensure!(
-        prepared.resources.fields.len() > 490,
-        "full field catalogue required"
-    );
-    let caravan: Landmark = native_key(&prepared.resources, 53)?;
+    (prepared.resources().fields.len() > 490).require("full field catalogue required")?;
+    let caravan: Landmark = native_key(prepared.resources(), 53)?;
     let selected = selected_ids("RESONANCE_WORLD_LANDMARKS", |id| {
-        native_key::<resonance_content::overworld::landmarks::Landmark>(&prepared.resources, id)
+        native_key::<resonance_content::overworld::landmarks::Landmark>(prepared.resources(), id)
     })?;
     let mut failures = Vec::new();
     let mut destinations = BTreeSet::new();
@@ -164,12 +162,9 @@ fn original_world_landmarks_prepare_and_enter_their_fields() -> Result<()> {
         "Prepared and entered {} distinct destination fields",
         destinations.len()
     );
-    ensure!(
-        failures.is_empty(),
-        "landmark failures:\n{}",
-        failures.join("\n")
-    );
-    Ok(())
+    failures
+        .is_empty()
+        .require_with(|| format!("landmark failures:\n{}", failures.join("\n")))
 }
 
 fn selected_ids<T: Ord>(
@@ -188,7 +183,7 @@ fn check_landmark(
     caravan: &Landmark,
 ) -> Result<Option<FieldKey>> {
     let world = landmark.world;
-    let mut progress = exploration_progress(&prepared.menu.session)?;
+    let mut progress = exploration_progress(&prepared.menu().session)?;
     progress
         .memory
         .write(0x50, symphonia_script::Width::S32, world.index() as i32)?;
@@ -200,7 +195,7 @@ fn check_landmark(
         return Ok(None);
     };
     let map = request.map.clone();
-    let package = capture_field(prepared.namespace()?, &map, &mut Cache::default())
+    let package = capture_field(prepared.namespace(), &map, &mut Cache::default())
         .with_context(|| format!("prepare map {map}"))?;
     let mut entry = scene.field_entry()?;
     let carried_camera = entry.camera.is_some();
@@ -217,11 +212,9 @@ fn check_landmark(
             .and_then(|party| party.field_leader.as_ref())
             .context("entered field has no leader")?;
         let camera = camera_target(scene)?;
-        ensure!(
-            scene.party_actor(leader).map_err(anyhow::Error::msg)? == Some(scene.controlled_actor)
-                && scene.actors.contains_key(&camera),
-            "map {map} lost its leader or camera target {camera} on entry"
-        );
+        (scene.party_actor(leader).map_err(anyhow::Error::msg)? == Some(scene.controlled_actor)
+            && scene.actors.contains_key(&camera))
+        .require_with(|| format!("map {map} lost its leader or camera target {camera} on entry"))?;
     }
     let entered = |field: &FieldSession| {
         let scene = &field.events.world;
@@ -238,11 +231,12 @@ fn check_landmark(
     let control = field.player_has_control();
     if carried_camera && control {
         let target = camera_target(scene)?;
-        ensure!(
-            target == scene.controlled_actor,
-            "map {map} left camera on actor {target} instead of {}",
-            scene.controlled_actor
-        );
+        (target == scene.controlled_actor).require_with(|| {
+            format!(
+                "map {map} left camera on actor {target} instead of {}",
+                scene.controlled_actor
+            )
+        })?;
     }
     println!(
         "Landmark {} ({}) entered map {map}; control={control}",
@@ -263,10 +257,9 @@ fn check_landmark(
             scene.world_transition
         );
     }
-    ensure!(
-        entered(&field),
-        "map {map} entrance remained suspended without a scene handoff"
-    );
+    entered(&field).require_with(|| {
+        format!("map {map} entrance remained suspended without a scene handoff")
+    })?;
     if landmark.key == *caravan {
         check_caravan(&mut field)?;
     }
@@ -277,43 +270,34 @@ fn check_landmark(
         .world_transition
         .as_ref()
         .context("test return control did not request the overworld")?;
-    ensure!(
-        matches!(request.target, WorldTarget::Resume),
-        "test return lost its saved world position"
-    );
+    matches!(request.target, WorldTarget::Resume)
+        .require("test return lost its saved world position")?;
     let progress = field.events.persistent_state()?;
     let resumed = prepared.enter(&request.target, progress, field.play_time)?;
-    ensure!(
-        resumed.travel.state().world == world,
-        "test returned to the wrong world"
-    );
+    (resumed.travel.state().world == world).require("test returned to the wrong world")?;
     Ok(Some(map))
 }
 
 fn check_caravan(field: &mut FieldSession) -> Result<()> {
-    ensure!(
-        field.player_has_control(),
-        "caravan introduction did not finish"
-    );
-    ensure!(
-        field.events.interact(102)?,
-        "caravan NPC interaction missing"
-    );
+    field
+        .player_has_control()
+        .require("caravan introduction did not finish")?;
+    field
+        .events
+        .interact(102)?
+        .require("caravan NPC interaction missing")?;
     let mut seen = false;
     updates(2400, || {
         silent_step(field, dialogue_input())?;
         seen |= !field.events.world.dialogue.is_empty();
         Ok(field.player_has_control())
     })?;
-    ensure!(
-        seen && field.player_has_control(),
-        "caravan NPC dialogue did not finish"
-    );
-    ensure!(field.events.trigger(1000, true)?, "caravan exit missing");
-    ensure!(
-        exit_to_world(field, 180)?,
-        "caravan did not return to the world"
-    );
+    (seen && field.player_has_control()).require("caravan NPC dialogue did not finish")?;
+    field
+        .events
+        .trigger(1000, true)?
+        .require("caravan exit missing")?;
+    exit_to_world(field, 180)?.require("caravan did not return to the world")?;
     println!("Nova's Caravan NPC dialogue and world return passed");
     Ok(())
 }
@@ -330,10 +314,10 @@ fn exit_to_world(field: &mut FieldSession, limit: usize) -> Result<bool> {
 fn original_all_fields_have_complete_preparation_inventories() -> Result<()> {
     use resonance_content::field::document;
 
-    let root = installed_assets()?;
-    let namespace = Library::open(&root, &[])?;
+    let namespace = crate::test_support::required_library()?;
     let fields = namespace.catalogue::<document::Definition>()?;
-    ensure!(fields.len() > 490, "full field catalogue required");
+    (fields.len() > 490).require("full field catalogue required")?;
+    let script_only = namespace.native_key::<document::Definition>(393)?;
     let selected = selected_ids("RESONANCE_FIELD_MAPS", |id| {
         namespace.native_key::<document::Definition>(id)
     })?;
@@ -348,11 +332,17 @@ fn original_all_fields_have_complete_preparation_inventories() -> Result<()> {
         checked += 1;
         let result = (|| -> Result<()> {
             let package = capture_field(&namespace, map, &mut Cache::default())?;
-            if package.assets.ground.is_empty() && package.assets.parts.is_empty() {
-                println!("Map {map} has no room geometry or collision; checked its inventory only");
+            if map == &script_only {
+                assert!(package.assets.ground.is_empty() && package.assets.parts.is_empty());
+                let error = package
+                    .enter(default())
+                    .err()
+                    .context("entered an empty field")?;
+                assert_eq!(error.to_string(), "field has no walkable surface");
+                println!("Map {map} has an inventory but no playable room");
                 return Ok(());
             }
-            let progress = exploration_progress(&package.menu.session)?;
+            let progress = exploration_progress(&package.menu().session)?;
             let mut field = package.enter(FieldEntry {
                 allow_incomplete_scripts: true,
                 persistent: progress,
@@ -360,10 +350,9 @@ fn original_all_fields_have_complete_preparation_inventories() -> Result<()> {
                 ..default()
             })?;
             field.enter_exploration("Field catalogue walking check".into())?;
-            ensure!(
-                field.player_has_control(),
-                "exploration did not grant control"
-            );
+            field
+                .player_has_control()
+                .require("exploration did not grant control")?;
             let position = |field: &FieldSession| {
                 let scene = &field.events.world;
                 scene.actors[&scene.controlled_actor].position
@@ -376,12 +365,7 @@ fn original_all_fields_have_complete_preparation_inventories() -> Result<()> {
                     walked |= position(&field) != initial;
                 }
             }
-            ensure!(
-                walked,
-                "player could not walk from exploration spawn {initial:?}; final={:?}, control={}",
-                position(&field),
-                field.player_has_control(),
-            );
+            walked.require_with(|| format!("player could not walk from exploration spawn {initial:?}; final={:?}, control={}", position(&field), field.player_has_control()))?;
             // On a sliding floor the player keeps moving until something stops
             // them, and a save waits for that.
             for _ in 0..600 {
@@ -399,12 +383,9 @@ fn original_all_fields_have_complete_preparation_inventories() -> Result<()> {
         }
     }
     println!("Checked {checked} field preparation inventories and {walking} walking sessions");
-    ensure!(
-        failures.is_empty(),
-        "field preparation failures:\n{}",
-        failures.join("\n")
-    );
-    Ok(())
+    failures
+        .is_empty()
+        .require_with(|| format!("field preparation failures:\n{}", failures.join("\n")))
 }
 
 #[test]
@@ -417,16 +398,20 @@ fn salvation_doorways_return_to_the_requested_field() -> Result<()> {
     })?;
     for (trigger, destination) in [(1002, 95), (1000, 81)] {
         field.advance_until(|f| f.player_has_control())?;
-        ensure!(
-            field.events.exploration_error.is_none(),
-            "arrival script failed"
-        );
-        ensure!(
-            field.events.trigger(trigger, true)?,
-            "doorway trigger missing"
-        );
+        field
+            .events
+            .exploration_error
+            .is_none()
+            .require("arrival script failed")?;
+        field
+            .events
+            .trigger(trigger, true)?
+            .require("doorway trigger missing")?;
         field.until(default(), |f| {
-            ensure!(f.events.exploration_error.is_none(), "door script failed");
+            f.events
+                .exploration_error
+                .is_none()
+                .require("door script failed")?;
             Ok(f.events.world.field_transition.is_some())
         })?;
         assert_eq!(
@@ -444,19 +429,19 @@ fn original_world_discovery_skits_show_dialogue_and_complete_choices() -> Result
     let package = capture_world(&Install::new()?.base)?;
     let audio = package.audio.clone();
     let prepared = package.world;
-    let data = &prepared.menu.session;
+    let data = &prepared.menu().session;
     let mut world = GameWorld::default();
     world.party = Some(Party::new(data, default())?);
     world.input_enabled = true;
     let program =
-        resonance_content::scenario::program(&prepared.menu.files, &prepared.definition.script)?;
+        resonance_content::scenario::program(&prepared.menu().files, &prepared.definition.script)?;
     let mut parent =
-        EventRuntime::with_state(program, prepared.resources.clone(), world, default())?;
-    let library = prepared.namespace()?;
+        EventRuntime::with_state(program, prepared.resources().clone(), world, default())?;
+    let library = prepared.namespace();
     let prepare_skit = |key, events: &EventRuntime| {
         PreparedSkit::capture(
-            prepared.menu.files.clone(),
-            (*prepared.resources).clone(),
+            prepared.menu().files.clone(),
+            prepared.resources(),
             key,
             audio.clone(),
             events.skit_assets()?,
@@ -503,10 +488,9 @@ fn original_world_discovery_skits_show_dialogue_and_complete_choices() -> Result
                 break;
             }
         }
-        ensure!(
-            done && text_seen && choice_seen,
-            "skit {id} failed: complete={done}, text={text_seen}, choice={choice_seen}"
-        );
+        (done && text_seen && choice_seen).require_with(|| {
+            format!("skit {id} failed: complete={done}, text={text_seen}, choice={choice_seen}")
+        })?;
         assert!(playback.step(&mut parent, default())?);
         assert_eq!(visits(&parent.world)?, before + 1);
     }
@@ -538,7 +522,7 @@ fn original_world_discovery_skits_show_dialogue_and_complete_choices() -> Result
         .memory
         .write(0x40, symphonia_script::Width::S32, 14_000_000)?;
     persistent.party.as_mut().unwrap().formation = (1..=4)
-        .map(|id| native_key(&prepared.resources, id))
+        .map(|id| native_key(prepared.resources(), id))
         .collect::<Result<_>>()?;
     let start = on_foot(MapWorld::Sylvarant, [2763., 49152.])?;
     let mut scene = prepared.start(start, persistent, default())?;
@@ -558,34 +542,32 @@ fn original_world_discovery_skits_show_dialogue_and_complete_choices() -> Result
             break;
         }
     }
-    ensure!(
-        started && scene.player_has_control() && scene.active_skit.is_none(),
-        "coastal discovery did not restore world control"
-    );
+    (started && scene.player_has_control() && scene.active_skit.is_none())
+        .require("coastal discovery did not restore world control")?;
     let party = scene.events.world.party.as_ref().unwrap();
     let coastal: Landmark = prepared
-        .resources
+        .resources()
         .key(&65.into())
         .map_err(anyhow::Error::msg)?;
-    ensure!(
-        party.travel.visited_locations.contains(&coastal),
-        "coastal discovery was not consumed"
-    );
-    Ok(())
+    party
+        .travel
+        .visited_locations
+        .contains(&coastal)
+        .require("coastal discovery was not consumed")
 }
 
 #[test]
 #[ignore = "requires RESONANCE_TEST_ASSETS; named save admission, all mounts, menu save and Iselia round trip"]
 fn named_world_checkpoint_restores_all_mounts_without_running_field_entry() -> Result<()> {
-    let root = installed_assets()?;
+    let install = Install::new()?;
     let mut cache = Cache::default();
     let diagnostics = Diagnostics::new(true);
-    let library = Library::open(&root, &[])?;
+    let library = install.base;
     let package = prepared_world(&library, &mut cache, &diagnostics)?;
     let prepared = package.world.clone();
     let mut resident = Resident::default();
     resident.library = Some(library);
-    let data = &prepared.menu.session;
+    let data = &prepared.menu().session;
     let header = resonance_formats::save::Header {
         version: resonance_formats::save::VERSION,
         label: "World test".into(),
@@ -612,7 +594,7 @@ fn named_world_checkpoint_restores_all_mounts_without_running_field_entry() -> R
         saved.progress.party.members[0].tp = u16::MAX;
         let (bytes, saved) = roundtrip(&header, &SceneCheckpoint::World(saved))?;
         let mut restored = if mount == Mount::Foot {
-            load_save(&root, &resident, &bytes)?
+            load_save(&install.root, &resident, &bytes)?
         } else {
             restore_world(&package, saved)?
         };
@@ -669,7 +651,7 @@ fn named_world_checkpoint_restores_all_mounts_without_running_field_entry() -> R
                 .field_transition
                 .clone()
                 .context("Iselia entry did not request a field")?;
-            assert_eq!(request.map, prepared.namespace()?.native_key(330)?);
+            assert_eq!(request.map, prepared.namespace().native_key(330)?);
             // A failed asynchronous preparation leaves both the request and its
             // source session intact, and does not automatically retry each frame.
             let mut owner = bevy::prelude::World::new();
@@ -684,8 +666,7 @@ fn named_world_checkpoint_restores_all_mounts_without_running_field_entry() -> R
             assert!(request.operation.is_pending());
             assert!(owner.resource::<Session>().overworld().is_some());
             restored = owner.remove_resource::<Session>().unwrap();
-            let destination = FieldPackage::prepare(&root, &request.map, &mut cache)?;
-            restored.change_field(Arc::new(destination))?;
+            restored.change_field(&mut cache)?;
             assert!(!request.operation.is_pending());
             assert!(restored.is_field());
             let field = restored.field_mut();

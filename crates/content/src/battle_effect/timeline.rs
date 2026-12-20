@@ -1,26 +1,28 @@
 //! Scheduled feedback with direct settings for each particle birth.
 pub use super::range::ValueRange;
-use anyhow::{Result, ensure};
+use crate::prelude::*;
+use std::sync::LazyLock;
+
+static EMPTY_BIRTH: LazyLock<Arc<ParticleBirth>> = LazyLock::new(Arc::default);
 
 #[symphonia_script::asset(PartialEq)]
 pub struct ScheduledEvent {
     pub at: u32,
     pub operation: EffectOperation,
 }
-#[symphonia_script::asset(sparse(blend, palette, birth, priority), kind, strict, PartialEq)]
+#[symphonia_script::asset(sparse(blend, palette, priority), kind, strict, PartialEq)]
 #[derive(symphonia_script::TryMap)]
 pub enum EffectOperation<Particle = u8> {
     Spawn {
         particle: Particle,
         blend: Option<super::ParticleBlend>,
         palette: Option<u8>,
-        birth: Box<ParticleBirth>,
+        #[initial(EMPTY_BIRTH.clone())]
+        birth: Arc<ParticleBirth>,
     },
-    /// Change one earlier birth in this emitter; sound filtering cannot change
-    /// the ordinal among spawn operations.
+    /// Count back from this operation, skipping non-spawn events.
     SetMotion {
-        #[serde(rename = "previous_spawn")]
-        spawn: usize,
+        previous_spawn: usize,
         #[serde(flatten)]
         motion: Box<MotionChange>,
     },
@@ -84,14 +86,14 @@ pub struct PolarSpread {
 }
 impl PolarSpread {
     pub fn validate(self) -> Result<()> {
-        requirements!("invalid particle spread" =>
-            self.angles
-                .into_iter()
-                .chain([self.radius, self.radius_jitter, self.angle_jitter])
-                .all(f32::is_finite),
-            self.radius_jitter >= 0., self.angle_jitter >= 0.
-        );
-        Ok(())
+        (self
+            .angles
+            .into_iter()
+            .chain([self.radius, self.radius_jitter, self.angle_jitter])
+            .all(f32::is_finite)
+            && self.radius_jitter >= 0.
+            && self.angle_jitter >= 0.)
+            .require("invalid particle spread")
     }
 }
 
@@ -99,8 +101,7 @@ type QuadEdits = [[Option<Parameter>; 3]; 4];
 
 #[symphonia_script::asset(strict, Copy, PartialEq, Eq)]
 pub struct ModelParent {
-    #[serde(rename = "previous_spawn")]
-    pub spawn: usize,
+    pub previous_spawn: usize,
     pub joint: u8,
 }
 
@@ -116,12 +117,9 @@ pub struct ModelAnimation {
 }
 impl ModelAnimation {
     pub fn validate(self) -> Result<()> {
-        requirements! {
-            "invalid effect model playback rate" =>
-                self.rate.is_finite(), (self.rate == 0. || (0.01..=4.).contains(&self.rate));
-            "invalid effect model initial frame" => self.frame.is_finite(), self.frame >= 0.;
-        }
-        Ok(())
+        (self.rate.is_finite() && (self.rate == 0. || (0.01..=4.).contains(&self.rate)))
+            .require("invalid effect model playback rate")?;
+        (self.frame.is_finite() && self.frame >= 0.).require("invalid effect model initial frame")
     }
 }
 
@@ -255,7 +253,20 @@ impl ParticleBirth {
         ]
     }
 
-    /// Rewrite every correlated sample reference at the document boundary.
+    /// Draws are relative to the first sample consumed at this birth.
+    /// Negative offsets can read earlier births, never another program.
+    pub fn next_draw(&self, first: u32) -> Result<u32> {
+        let next = first
+            .checked_add(self.random_draws)
+            .context("too many effect random samples")?;
+        let valid = -i64::from(first)..i64::from(self.random_draws);
+        self.draw_references()
+            .all(|draw| valid.contains(&draw))
+            .require("unbound effect random sample")?;
+        Ok(next)
+    }
+
+    /// Convert correlated draws at the native import and evidence boundaries.
     pub fn map_draws(&mut self, mut map: impl FnMut(i64) -> Result<i64>) -> Result<()> {
         for range in self.ranges_mut() {
             if let Some(draw) = &mut range.draw {
@@ -285,31 +296,34 @@ impl ParticleBirth {
         )
     }
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.yaw_heading.is_finite(), "nonfinite particle heading");
+        self.yaw_heading
+            .is_finite()
+            .require("nonfinite particle heading")?;
         for parameter in self.parameters() {
             if let Parameter::Sum(terms) = parameter {
-                requirements!("invalid particle sum" =>
-                    terms.len() >= 2,
-                    terms.iter().all(|term| term.draw.is_some() || term.min == term.max)
-                );
+                (terms.len() >= 2
+                    && (terms
+                        .iter()
+                        .all(|term| term.draw.is_some() || term.min == term.max)))
+                .require("invalid particle sum")?;
                 let (low, high) = bounds(terms);
-                requirements!("unbounded particle sum" => low.is_finite(), high.is_finite());
+                (low.is_finite() && high.is_finite()).require("unbounded particle sum")?;
             }
         }
         for parameter in self.uv.iter().flatten() {
             if let Parameter::Sum(terms) = parameter {
                 let (low, high) = bounds(terms);
-                requirements!("particle UV sum requires bounded integer choices" =>
-                    low >= f32::from(i16::MIN), high <= f32::from(i16::MAX),
-                    terms.iter().all(|term| term.min.fract() == 0.
-                        && term.max.fract() == 0. && term.step.fract() == 0.)
-                );
+                (low >= f32::from(i16::MIN)
+                    && high <= f32::from(i16::MAX)
+                    && terms.iter().all(|term| {
+                        term.min.fract() == 0. && term.max.fract() == 0. && term.step.fract() == 0.
+                    }))
+                .require("particle UV sum requires bounded integer choices")?;
             }
         }
-        requirements!("invalid particle effect group" =>
-            self.effect_group.is_none_or(|group| group < 16),
-            (self.effect_group.is_none() || self.attachment_bone.is_none())
-        );
+        (self.effect_group.is_none_or(|group| group < 16)
+            && (self.effect_group.is_none() || self.attachment_bone.is_none()))
+        .require("invalid particle effect group")?;
         for value in self.ranges() {
             value.validate()?;
         }
@@ -318,24 +332,21 @@ impl ParticleBirth {
             (self.fade_from, 255.),
         ] {
             if let Some(range) = range {
-                ensure!(
-                    range.is_integer_choice(maximum),
-                    "particle duration requires bounded integer choices"
-                );
+                range
+                    .is_integer_choice(maximum)
+                    .require("particle duration requires bounded integer choices")?;
             }
         }
-        requirements!("model animation start has no model selection" =>
-            self.animation.is_none() || self.model.is_some()
-        );
+        (self.animation.is_none() || self.model.is_some())
+            .require("model animation start has no model selection")?;
         if let Some(animation) = self.animation {
             animation.validate()?;
-            requirements!("model birth cannot blend a previous pose" => animation.blend_ticks == 0);
+            (animation.blend_ticks == 0).require("model birth cannot blend a previous pose")?;
         }
         if let Some(model) = self.model {
-            ensure!(
-                model.is_integer_choice(255.),
-                "particle model requires discrete byte-sized choices"
-            );
+            model
+                .is_integer_choice(255.)
+                .require("particle model requires discrete byte-sized choices")?;
         }
         for spread in [self.offset_spread, self.velocity_spread]
             .into_iter()

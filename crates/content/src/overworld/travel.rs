@@ -1,5 +1,5 @@
 use super::{Position, World};
-use anyhow::Result;
+use crate::prelude::*;
 use std::f32::consts::TAU;
 
 pub use symphonia_constants::MountId as Mount;
@@ -59,12 +59,10 @@ impl TravelState {
     }
 
     pub fn validate_shape(&self) -> Result<()> {
-        requirements!("invalid saved world heading or altitude" =>
-            [self.heading, self.camera_yaw]
-                .into_iter()
-                .all(|v| v.is_finite() && (0.0..TAU).contains(&v)),
-            self.altitude.is_finite()
-        );
-        Ok(())
+        ([self.heading, self.camera_yaw]
+            .into_iter()
+            .all(|v| v.is_finite() && (0.0..TAU).contains(&v))
+            && self.altitude.is_finite())
+        .require("invalid saved world heading or altitude")
     }
 }

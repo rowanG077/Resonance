@@ -137,12 +137,12 @@ mod tests {
             [4, 1, 2, 3, 5],
             [1, 2, 3, 4, 5],
         ] {
-            let expected = formation_keys(&f.candidate.session, &expected)?;
+            let expected = formation_keys(&f.live().session, &expected)?;
             let before = f.battle.snapshot();
             observe!("controller rotation";
                 change(&mut f)? => [Event::Cue(1)];
-                f.candidate.persistent_party().formation => expected;
-                f.candidate.persistent_party().settings.battle_controls => [1, 2, 2, 2];
+                f.live().persistent_party().formation => expected;
+                f.live().persistent_party().settings.battle_controls => [1, 2, 2, 2];
             );
             let menu = f.lifecycle.commands().frame().unwrap();
             assert_eq!(menu.actor, f.leader());
@@ -152,7 +152,7 @@ mod tests {
             assert_ne!(held.camera.unwrap().focus, switched.focus);
             assert_eq!(held.update, before.update);
             assert_eq!(f.actor(selected_actor).control_label_ticks, 60);
-            for (slot, &(id, ref character)) in f.candidate.setup.actors.iter().enumerate() {
+            for (slot, &(id, ref character)) in f.live().setup.actors.iter().enumerate() {
                 let actor = &f.actor(id);
                 observe!(format_args!("formation slot {slot}");
                     character => &expected[slot];
@@ -161,7 +161,14 @@ mod tests {
                     actor.position => before.actors[id].position;
                 );
             }
-            assert_eq!(f.battle.snapshot().targets, before.targets);
+            assert!(
+                f.battle
+                    .snapshot()
+                    .actors
+                    .iter()
+                    .map(|a| a.target)
+                    .eq(before.actors.iter().map(|a| a.target))
+            );
             assert_eq!(f.battle.random_state(), random);
             assert_eq!(f.battle.ledger().elapsed_ticks, ticks);
         }
@@ -173,9 +180,8 @@ mod tests {
         assert_eq!(f.actor(next).control, Control::SemiAuto);
         assert_eq!(f.actor(next).control_label_ticks, 60);
         assert_eq!(f.actor(selected_actor).control_label_ticks, 60);
-        let outcome = f.candidate.finish_as_escaped(&mut f.battle)?;
-        let expected = formation_keys(&f.candidate.session, &[2, 3, 4, 1, 5])?;
-        let completed = f.candidate.finish(&f.battle, &outcome)?;
+        let expected = formation_keys(&f.live().session, &[2, 3, 4, 1, 5])?;
+        let completed = f.settle_escape()?;
         assert_eq!(completed.party.formation, expected);
         assert_eq!(completed.party.settings.battle_controls, [1, 2, 2, 2]);
         Ok(())
@@ -191,8 +197,8 @@ mod tests {
         f.command(Input::open())?;
         change(&mut f)?;
         assert_eq!(
-            f.candidate.persistent_party().formation,
-            formation_keys(&f.candidate.session, &[3, 2, 4, 1])?
+            f.live().persistent_party().formation,
+            formation_keys(&f.live().session, &[3, 2, 4, 1])?
         );
         let other_player = &f.battle.actors()[1];
         assert_eq!(other_player.control, Control::Manual);
@@ -206,7 +212,7 @@ mod tests {
             }
             f.command(control_mode()) => {
                 f.actor(actor).control => Control::Auto,
-                f.candidate.persistent_party().settings.battle_controls => [2, 0, 2, 2],
+                f.live().persistent_party().settings.battle_controls => [2, 0, 2, 2],
             }
         }
         Ok(())
@@ -230,8 +236,8 @@ mod tests {
             };
             let (_, events) = f.command(input)?;
             assert!(events.is_empty(), "{controller:?}, {modes:?}");
-            let expected = formation_keys(&f.candidate.session, formation)?;
-            assert_eq!(f.candidate.persistent_party().formation, expected);
+            let expected = formation_keys(&f.live().session, formation)?;
+            assert_eq!(f.live().persistent_party().formation, expected);
         }
         Ok(())
     }

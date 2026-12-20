@@ -56,9 +56,7 @@ impl Hud {
             definition.depth += [1., 2., 3., 1.][index];
             layers.push(definition);
         }
-        let mut unison_shadow = layers[METERS + 2].clone();
-        unison_shadow.depth = Depth::Meters.value() - 1.;
-        layers.push(unison_shadow);
+        layers.push(layers[METERS + 2].material.at(Depth::Meters, -1.));
         let mut icon_layers = vec![None; enemy_group_count(enemies)];
         for enemy in enemies {
             let layer = icon_layers
@@ -71,7 +69,7 @@ impl Hud {
                 layers.push(
                     palette
                         .texture(&icon.texture, Depth::Enemies, false, false)
-                        .nearest(),
+                        .nearest(palette),
                 );
             }
         }
@@ -84,7 +82,7 @@ impl Hud {
             targets
                 .iter()
                 .enumerate()
-                .map(|(i, target)| target.at(Depth::Enemies, 2. + i as f32)),
+                .map(|(i, target)| target.material.at(Depth::Enemies, 2. + i as f32)),
         );
         layers.extend(
             targets
@@ -115,7 +113,13 @@ impl Hud {
         self.combos.advance(frame, elapsed)
     }
 
-    fn draw(&mut self, input: HudInput, art: &Art, batch: &mut [Batch]) -> Result<()> {
+    pub(super) fn draw(&mut self, input: HudInput, art: &Art) -> Result<()> {
+        layers::clear(&mut self.layers);
+        self.draw_frame(input, art)
+            .inspect_err(|_| layers::clear(&mut self.layers))
+    }
+
+    fn draw_frame(&mut self, input: HudInput, art: &Art) -> Result<()> {
         use resonance_game::battle::command::View;
         let frame = input.frame;
         let time = input.time;
@@ -128,9 +132,10 @@ impl Hud {
         self.ui_steps = 0;
         self.motion_steps = 0;
         self.motion_tick = ((u32::from(self.motion_tick) + elapsed) % 360) as u16;
-        meters::draw(input, art, &mut batch[METERS..METERS + meters::COUNT])?;
+        meters::draw(input, art, &mut self.layers[METERS..METERS + meters::COUNT])?;
         let selection = input.command_target();
-        self.draw_enemies(frame, selection, &art.font, fraction, batch)?;
+        self.draw_enemies(frame, selection, &art.font, fraction)?;
+        let batch = &mut self.layers;
         self.markers.draw_into(
             input,
             selection,
@@ -174,13 +179,13 @@ pub(super) fn living_groups<'a>(
 
 impl Hud {
     fn draw_enemies(
-        &self,
+        &mut self,
         frame: &BattleFrame,
         selection: Option<(ActorId, ActorId)>,
         font: &BitmapFont,
         fraction: f32,
-        batch: &mut [Batch],
     ) -> Result<()> {
+        let batch = &mut self.layers;
         if frame.recognized_result.is_some() {
             return Ok(());
         }
@@ -190,7 +195,7 @@ impl Hud {
                 actor.side == Side::Party
                     && actor.control_slot == resonance_battle::ControllerPort::One
             })?;
-            frame.targets.get(owner).copied().flatten()
+            frame.actors.get(owner).and_then(|a| a.target)
         });
         let mut portraits = Vec::with_capacity(self.enemies.len());
         let mut group_count = 0;
@@ -311,14 +316,6 @@ impl Hud {
     }
 }
 
-impl Artwork {
-    pub(super) fn render_combat(&mut self, input: HudInput, commands: &mut Commands) -> Result<()> {
-        let mut batches = layers::begin(&mut self.combat.layers);
-        self.combat.draw(input, &self.art, &mut batches)?;
-        layers::upload(&mut self.combat.layers, batches, commands)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,11 +329,10 @@ mod tests {
         feedback: f32,
         layers: [usize; N],
     ) -> Result<[Batch; N]> {
-        let mut batches = vec![Batch::default(); hud.combat.layers.len()];
         let mut input = HudInput::new(frame);
         input.time.feedback = feedback;
-        hud.combat.draw(input, &hud.art, &mut batches)?;
-        Ok(layers.map(|i| std::mem::take(&mut batches[i])))
+        hud.combat.draw(input, &hud.art)?;
+        Ok(layers.map(|i| hud.combat.layers[i].batch.clone()))
     }
 
     fn enemy(index: usize, group: u8) -> EnemyHud {
@@ -359,7 +355,7 @@ mod tests {
     #[test]
     #[ignore = "requires current HUD assets; CPU layer composition only"]
     fn feedback_layers_preserve_draw_order_in_the_same_frame() -> Result<()> {
-        let (mut hud, _, _app) = test_artwork()?;
+        let (mut hud, _app) = test_artwork()?;
 
         let mut frame = fixtures::frame(1, 1);
         frame.cues.push(resonance_battle::Cue::TechnicalSmash {
@@ -377,15 +373,28 @@ mod tests {
 
         let mut world = hud.prepare_world();
 
+        let canvas = hud.canvas.as_ref().unwrap().data.clone();
         let cover = resonance_battle::TransitionFrame {
             color: [255; 3],
             alpha: 255,
             wipe: None,
         };
         for victory_fade in [false, true, false] {
-            hud.render_transition(Some(&cover), victory_fade, 0, None, &mut world.commands())?;
+            hud.render_transition(Some(&cover), victory_fade, 0, None)?;
+            hud.publish(&mut world.commands())?;
             world.flush();
-            let depth = hud.ui.transition.depth(&world);
+            let visible = canvas.draws();
+            let at_depth = |batch: &Batch| {
+                visible
+                    .iter()
+                    .find(|draw| draw.batch == *batch)
+                    .unwrap()
+                    .pose
+                    .translation
+                    .z
+            };
+            let depth = at_depth(&hud.ui.transition);
+            assert_eq!(at_depth(&smash), smash_depth);
             assert_eq!(depth < smash_depth, victory_fade);
             assert!(hud.ui.results.iter().all(|layer| layer.depth < depth));
         }
@@ -393,12 +402,21 @@ mod tests {
         // Depth must update in the same frame, without transform propagation.
         for actor in [0, 1, 0] {
             hud.notice(actor_id(actor), Notice::Effect("Fire Ball"), 90, &frame)?;
-            hud.render_notices(&frame, party, 0., &mut world.commands())?;
+            hud.render_notices(&frame, party, 0.)?;
+            hud.publish(&mut world.commands())?;
             world.flush();
-            for layer in &hud.ui.notice {
-                let global = layer.depth(&world);
-                observe!(global => layer.depth, smash_depth > global);
-            }
+            let expected = hud
+                .layers()
+                .filter(|l| !l.is_empty())
+                .map(|layer| layer.depth);
+            let visible = canvas.draws();
+            assert!(
+                visible
+                    .iter()
+                    .map(|draw| draw.pose.translation.z)
+                    .eq(expected)
+            );
+            assert!(hud.ui.notice.iter().all(|layer| layer.depth < smash_depth));
         }
         Ok(())
     }
@@ -441,7 +459,7 @@ mod tests {
         use resonance_battle::Affinity;
         use resonance_game::battle::lifecycle::Request;
 
-        let (mut hud, _, _app) = test_artwork()?;
+        let (mut hud, _app) = test_artwork()?;
         let mut frame = fixtures::frame(1, 2);
         frame.camera = None;
         hud.combat.enemies = (1..=2)
@@ -591,13 +609,13 @@ mod tests {
         };
         let packed = EnemyIcon::prepare(&page, &bytes)?;
         observe!(
-            HudLayer::texture(default(), &packed.texture, Depth::Notice).size => [128, 64],
+            HudLayer::texture(default(), &packed.texture, Depth::Notice).material.size => [128, 64],
             packed.notice_uv => [8., 16., 104., 32.],
         );
         page.region = None;
         let whole = EnemyIcon::prepare(&page, &bytes)?;
         observe!(
-            HudLayer::texture(default(), &whole.texture, Depth::Notice).size => [64, 32],
+            HudLayer::texture(default(), &whole.texture, Depth::Notice).material.size => [64, 32],
             whole.notice_uv => [0., 0., 64., 32.],
         );
         let enemies = [packed.clone(), packed, whole]
@@ -612,17 +630,20 @@ mod tests {
         let mut party = frame.actors[0].clone();
         party.control_slot = ControllerPort::Three;
         frame.actors.push(party);
-        frame.targets = vec![None; frame.actors.len()];
-        let hud = Hud {
+        for actor in &mut frame.actors {
+            actor.target = None;
+        }
+        let mut hud = Hud {
+            layers: vec![default(); 8],
             enemies,
             icon_layers: vec![Some(1), Some(2), None, None],
             ornaments: 3,
             ..default()
         };
-        let draw = |frame: &BattleFrame, selection| -> Result<[Batch; 8]> {
-            let mut batches = std::array::from_fn(|_| Batch::default());
-            hud.draw_enemies(frame, selection, &font, 0., &mut batches)?;
-            Ok(batches)
+        let mut draw = |frame: &BattleFrame, selection| -> Result<[Batch; 8]> {
+            layers::clear(&mut hud.layers);
+            hud.draw_enemies(frame, selection, &font, 0.)?;
+            Ok(std::array::from_fn(|i| hud.layers[i].batch.clone()))
         };
         let all = draw(&frame, None)?;
         observe!(
@@ -633,7 +654,7 @@ mod tests {
             fixtures::blank(&all[3..]),
         );
         frame.target_selector = Some(owner);
-        frame.targets[owner.index()] = Some(actor_id(1));
+        frame.actors[owner.index()].target = Some(actor_id(1));
         let selected = draw(&frame, None)?;
         observe!("manual target selection";
             selected[3].len() => 2, "frame and shadow";
@@ -678,7 +699,7 @@ mod tests {
         use resonance_battle::{BattleResult, EscapeFrame, MAX_ESCAPE_GAUGE, MAX_UNISON_GAUGE};
         let art = fixtures::battle_art()?;
         let sample = |frame: &BattleFrame, time| -> Result<[Batch; meters::COUNT]> {
-            let mut batches = std::array::from_fn(|_| Batch::default());
+            let mut batches: [HudLayer; meters::COUNT] = default();
             meters::draw(
                 HudInput {
                     time,
@@ -687,7 +708,7 @@ mod tests {
                 &art,
                 &mut batches,
             )?;
-            Ok(batches)
+            Ok(batches.map(|layer| layer.batch))
         };
         let mut frame = fixtures::frame(1, 0);
         let draw = |frame: &BattleFrame| sample(frame, HudTime::default());

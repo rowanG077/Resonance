@@ -1,11 +1,10 @@
 use super::*;
-use resonance_content::observe;
+use crate::test_support::prelude::*;
 
 use resonance_game::{
     MenuInput, TitleSession,
     menu::script::{Catalog, Draw, UiState, paint::art::WindowStyle},
 };
-use std::sync::Arc;
 
 pub(crate) fn selector(replacement: Option<&str>) -> Result<Selector> {
     prepared(replacement, None, default(), &[])

@@ -1,10 +1,7 @@
 //! Title menus share the field menu controller and artwork without a live field.
 use super::*;
-use crate::{
-    PendingInput, audio,
-    config::Preferences,
-    field_ui::{MenuOverlay, Surface},
-};
+use crate::input::Controls as PlayerInput;
+use crate::{audio, config::Preferences, field_ui::MenuOverlay};
 use resonance_content::library::Library;
 use resonance_content::menu_data::CustomizeSettings;
 use resonance_game::TitleAction;
@@ -63,12 +60,7 @@ impl TitleMenu {
 
 pub(super) fn install(app: &mut App) {
     app.init_resource::<Preferences>()
-        .add_systems(
-            FixedUpdate,
-            advance
-                .before(field_view::advance_live)
-                .before(crate::advance),
-        )
+        .add_systems(FixedUpdate, advance.in_set(crate::timing::Tick::Menu))
         .add_systems(Update, (prepare, render).chain().after(crate::layout))
         .add_systems(
             Update,
@@ -84,7 +76,7 @@ fn prepare(world: &mut World) {
     {
         return;
     }
-    let result = world.resource_scope(|world, mut materials: Mut<Assets<Surface>>| {
+    let result = (|| {
         let resident = world.resource::<loading::Resident>();
         let files = resident
             .files
@@ -100,11 +92,10 @@ fn prepare(world: &mut World) {
                 .library()
                 .context("title menu needs a captured library")?,
             world.resource(),
-            &mut materials,
             &crate::diagnostics::policy(world),
             &ui,
         )
-    });
+    })();
     match result {
         Ok(overlay) => {
             world.insert_resource(overlay);
@@ -121,14 +112,12 @@ fn advance(
     selector: Option<ResMut<Selector>>,
     art: Option<Res<MenuOverlay>>,
     images: Res<Assets<Image>>,
-    mut controls: ResMut<field_view::Controls>,
-    mut pending: ResMut<PendingInput>,
+    mut controls: ResMut<PlayerInput>,
     sounds: Res<audio::MenuSounds>,
     mut preferences: ResMut<Preferences>,
     game_over: Option<Res<crate::game_over::Active>>,
     battle_audio: Option<Res<crate::battle_audio::Playback>>,
     mut failures: field_view::Failures,
-    scenario: Option<ResMut<ScenarioInput>>,
 ) {
     let Some(mut menu) = menu else {
         return;
@@ -138,9 +127,7 @@ fn advance(
         return;
     }
     let input = controls.consume();
-    if let Some(mut scenario) = scenario {
-        scenario.acknowledge_input();
-    }
+    controls.accept();
     let menu = &mut menu.0;
     let committed = menu.customize.committed;
     let cue = menu.step(input);
@@ -191,12 +178,19 @@ fn advance(
     }
     if menu.closed {
         if let Some(mut selector) = selector {
-            selector.ui_mut().merge_retained(&menu.ui);
+            selector.ui.merge_retained(&menu.ui);
         }
-        commands.remove_resource::<TitleMenu>();
-        pending.reset_edges();
+        commands.queue(close);
+        controls.title.reset_edges();
     }
 }
+/// Complete the handoff before replay or another fixed tick observes the
+/// scene. A defeat that opened Load has already retired the field session.
+fn close(world: &mut World) {
+    world.remove_resource::<TitleMenu>();
+    crate::game_over::load_closed(world);
+}
+
 pub(crate) fn cue_name(cue: i16) -> &'static str {
     match cue {
         1 | 38 => "navigate",
@@ -255,7 +249,8 @@ fn unavailable(world: &mut World, error: anyhow::Error) {
     }
     let scope = "load menu artwork";
     retire(world);
-    world.resource_mut::<PendingInput>().reset_edges();
+    crate::game_over::load_closed(world);
+    world.resource_mut::<PlayerInput>().title.reset_edges();
     if let Err(error) = crate::diagnostics::policy(world).report(scope, error) {
         crate::diagnostics::fatal(world, scope, error);
     }

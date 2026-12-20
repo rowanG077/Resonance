@@ -1,11 +1,10 @@
 //! Prepare the selected track. Only mechanics that need a runtime choice
 //! or a landing wait extend the ordinary authored timeline.
-use super::{ActionDefinition, PreparedAttack, Technique};
+use super::{PreparedAttack, Technique};
 use crate::battle::encounter::resources::Resources;
 use anyhow::Result;
 use resonance_battle::{AttackEntry, EntryCondition};
 use resonance_content::action::TechniqueTrack as Attack;
-use std::sync::Arc;
 
 /// The ordinary track remains playable when the entry condition fails.
 pub(super) fn entry_choice(
@@ -15,7 +14,7 @@ pub(super) fn entry_choice(
 ) -> PreparedAttack {
     primary.entry = Some(AttackEntry {
         condition,
-        alternate: Arc::new(ActionDefinition::attack(alternate, tp_cost)),
+        alternate: alternate.priced(tp_cost),
     });
     primary
 }

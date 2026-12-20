@@ -60,7 +60,7 @@ pub fn saved_slot(party: &Party, played_ticks: u64, [location, synopsis]: [&str;
         synopsis: synopsis.into(),
         screenshot: None,
         played_ticks,
-        party: party.clone().into(),
+        party: party.clone(),
     }
 }
 
@@ -76,7 +76,7 @@ pub fn rules_mut(session: &mut Arc<SessionData>) -> &mut MenuData {
 }
 
 pub fn menu_rules_mut(menu: &mut Menu) -> &mut MenuData {
-    rules_mut(&mut Arc::make_mut(menu.resources.as_mut().unwrap()).session)
+    menu.resources.as_mut().unwrap().rules_mut()
 }
 
 /// Jump the script cursor while keeping its nine-row window aligned.
@@ -98,12 +98,12 @@ pub fn with_scripts(
     (session, party): (Arc<SessionData>, Party),
     scripts: Option<Arc<Catalog>>,
 ) -> Menu {
-    let resources = Resources::prepared(Default::default(), session, scripts);
+    let resources = Resources::editor(session, scripts);
     from_checkpoint(resources, page, SavedProgress::new(party), false)
 }
 
 pub fn from_checkpoint(
-    resources: Arc<Resources>,
+    resources: Resources,
     page: Page,
     progress: SavedProgress,
     at_save_point: bool,

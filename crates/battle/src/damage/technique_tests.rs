@@ -1,9 +1,9 @@
 use super::cases::Combat;
 use super::*;
+use crate::tests::prelude::*;
 use crate::{
-    Cue,
-    contact::Contacts,
-    tests::{contact_projectile, cue_values, fire, prepared},
+    state::ActionPass,
+    tests::{contact_projectile, fire, prepared},
 };
 
 fn pair(kind: DamageKind) -> Combat {
@@ -57,7 +57,7 @@ fn emitted_projectile_reads_changed_owner_proficiency_but_retains_combo_power() 
         let mut projectile = contact_projectile(false, true);
         projectile.lifetime = Some(100);
         projectile.clamp_ground = false;
-        let contact = projectile.contact.as_mut().unwrap();
+        let contact = projectile.volume();
         contact.hit = c.rule;
         contact.hit.cooldown = 0;
         contact.radius = 10.;
@@ -74,9 +74,9 @@ fn emitted_projectile_reads_changed_owner_proficiency_but_retains_combo_power() 
         let expected = c.strike().hit.amount;
         let projectile = battle.projectiles.get_mut(&projectile_id).unwrap();
         projectile.frame.contact_active = true;
-        let mut contacts = Contacts::default();
-        contacts.submit(projectile).unwrap();
-        let cues = contacts.resolve_test(&mut battle).unwrap();
+        let mut pass = ActionPass::default();
+        pass.submit_projectile(projectile).unwrap();
+        let cues = pass.resolve_test(&mut battle).unwrap();
         let hit = cue_values!(cues, Cue::Hit { result, .. } => result)
             .next()
             .unwrap();

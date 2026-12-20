@@ -14,7 +14,7 @@ scenarios! {
             let library = s.namespace()?;
             let package = crate::test_support::capture_field(library, &library.native_key(366)?, &mut Default::default())?;
             let mut reunion = Scene::enter(&package, FieldEntry {
-                persistent, available_fields: package.menu.files.catalogue()?.clone(),
+                persistent, available_fields: package.menu().files.catalogue()?.clone(),
                 position: [-400., 2600., 913.], ..Default::default()
             })?;
             reunion.regain_control()?;

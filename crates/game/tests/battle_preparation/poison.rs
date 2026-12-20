@@ -28,13 +28,15 @@ fn saved_poison_emits_scene_feedback_that_expires() -> Result<()> {
     .with_head_anchors(prepared.programs.head_anchors);
     let mut battle = prepared.core;
     let owner = ActorId::from_index(0)?;
-    let pulse = Cue::PoisonPulse { actor: owner };
     let mut pulsed = false;
     let mut emitted = false;
     for _ in 0..1200 {
         let frame = step_and_animate(&mut battle, BattleInput::default(), true)?;
         effects.advance(&frame, false)?;
-        pulsed |= frame.cues.contains(&pulse);
+        pulsed |= frame
+            .cues
+            .iter()
+            .any(|cue| matches!(cue,Cue::PoisonPulse{actor,..} if *actor == owner));
         if pulsed {
             let actor = &frame.actors[0];
             emitted = effects.frames().iter().any(|particle| {

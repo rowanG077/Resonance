@@ -190,8 +190,8 @@ pub(super) fn present_with_clips(
     for clip in &scene.clips {
         let selected = crate::animation::resolve(library, &clip.motion)?;
         let bank = intern(&mut banks, selected.source, |source| {
-            let bytes = authoring::read_document(library, source.as_str())?;
-            Bank::parse(&bytes)
+            let bytes = library.bytes(source.as_str())?;
+            Bank::parse(bytes)
         })?;
         let Ok(motion) = bank.world_nodes(selected.clip.as_deref(), &names) else {
             // An unbound or unsupported clip cannot prove shell correspondence.
@@ -208,7 +208,7 @@ pub(super) fn present_with_clips(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_content::animation::{Channel, Interpolation, NodeTrack, Track, Transform};
+    use resonance_content::animation::{Interpolation, NodeTrack, Track, Transform, keys};
 
     #[test]
     fn animated_frames_require_equal_complete_tracks() {
@@ -217,15 +217,12 @@ mod tests {
         let track = |bone, angle| {
             let mut node = NodeTrack::new(Transform::default());
             let end = glam::Quat::from_rotation_x(angle).to_array();
-            node.rotation = Some(Channel {
-                interpolation: Interpolation::Linear,
-                times: vec![0., 1.],
-                values: vec![Transform::default().rotation, end],
-            });
-            Track {
-                bone,
-                nodes: vec![node.into()],
-            }
+            node.rotation = Some(keys(
+                Interpolation::Linear,
+                [0., 1.],
+                [Transform::default().rotation, end],
+            ));
+            Track::single(bone, node)
         };
         let matching = |tracks| {
             let motion = Motion {

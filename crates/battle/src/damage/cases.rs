@@ -1,7 +1,7 @@
 //! Test a single contact with real actors, preserving the distinction between
 //! probing alternative inputs and landing successive hits on the same target.
 use super::*;
-use crate::{Activity, ProtectionMode, Side, conditions::ConditionLabel, tests::actor};
+use crate::{Activity, Ex, ProtectionMode, Side, conditions::ConditionLabel, tests::actor};
 
 /// Common inputs for direct damage and full-battle contact tables. Each
 /// change applies to the actual recipient and marker before resolution.
@@ -36,7 +36,7 @@ impl ContactCase {
             }
             HitArmor => target.reaction.armor.threshold = 10,
             Avoid => {
-                target.equipment.damage.suppress_small_hits = true;
+                target.equip_ex([Ex::SuppressSmallHits]);
                 target.equipment.max_hp = 10_000;
             }
             Absorb => target.equipment.affinities[0] = Affinity::Absorb,
@@ -44,7 +44,7 @@ impl ContactCase {
             Active(ticks) => target.overlimit = crate::OverLimit::active(ticks).unwrap(),
             Lethal => target.hp = 1,
             Protected(mode) => target.reaction.protection.mode = mode,
-            Nullified => target.equipment.damage.nullify_damage = true,
+            Nullified => target.equip_ex([Ex::NullifyDamage]),
             Suppressed => rule.suppress_reaction = true,
         }
     }
@@ -73,8 +73,7 @@ pub(crate) fn fixed_arte_hit(power: u16) -> HitRule {
     HitRule {
         overlimit_pause: true,
         arte: true,
-        power: Power::Fixed(power),
-        ..crate::tests::hit()
+        ..crate::tests::fixed_hit(power)
     }
 }
 
@@ -169,8 +168,7 @@ impl Combat {
     }
 
     pub fn health(&mut self, hp: i32) {
-        self.target.hp = hp;
-        self.target.equipment.max_hp = hp;
+        self.target.set_test_hp(hp, hp);
     }
 
     pub fn guard(&mut self, stance: Option<GuardKind>) {

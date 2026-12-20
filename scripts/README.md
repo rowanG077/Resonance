@@ -44,7 +44,7 @@ Only registered calls run. Use a resource-aware handler for named operands.
 For authored scripts, register the signature and handler together in the
 host's `AUTHORED_NATIVES`. The [field host](../crates/resonance-events/src/authored.rs)
 uses these same declarations for compilation and `resonance-script api field`.
-The [compiler](../crates/symphonia-script-compiler/src/compile.rs) records
+The [compiler](../crates/symphonia-script/src/compiler/compile.rs) records
 static dependencies. [Field preparation](../crates/game/src/authored.rs)
 checks assets, glyphs and entry arguments before activation.
 
@@ -87,7 +87,7 @@ The limits are 4 MiB of bytecode and 64 MiB of source or assembly.
 
 ```sh
 cargo run -p resonance-script --example verify_cooked_sources -- local/steam-assets
-cargo test -p symphonia-script -p symphonia-script-compiler -p resonance-script -p resonance-events
+cargo test -p symphonia-script --features symphonia-script/compiler -p resonance-script -p resonance-events
 RESONANCE_TEST_ASSETS="$PWD/local/steam-assets" cargo test -p resonance-game --test exploration -- --ignored classroom_script::
 RESONANCE_TEST_ASSETS="$PWD/local/steam-assets" cargo test -p resonance-game --test menus -- --ignored new_game_setup::
 ```

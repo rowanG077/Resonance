@@ -1,4 +1,5 @@
 use super::*;
+use crate::Required;
 use symphonia_constants::PartyCharacterId;
 
 pub use symphonia_constants::ItemCategory as Category;
@@ -33,7 +34,7 @@ impl Characters {
         bindings: &crate::resources::NativeBindings<crate::characters::Entry>,
     ) -> Result<Self> {
         const ALL: u16 = (1 << PartyCharacterId::ALL.len()) - 1;
-        ensure!(mask <= ALL, "unknown native item character mask");
+        (mask <= ALL).require("unknown native item character mask")?;
         if mask == ALL {
             return Ok(Self::Group(CharacterGroup::All));
         }

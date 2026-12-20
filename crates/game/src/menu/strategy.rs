@@ -1,7 +1,7 @@
 //! Strategy orders are resolved against the current formation, including a
 //! suspended battle's filtered roster. Presets and personal orders are distinct.
 use super::Roster;
-use anyhow::{Context, Result};
+use crate::prelude::*;
 use resonance_content::menu_data::StrategyPreset;
 
 impl<'a> Roster<'a> {
@@ -22,7 +22,7 @@ impl<'a> Roster<'a> {
             return Ok(member.strategy);
         };
         let rules = &self.data().strategy;
-        anyhow::ensure!(index < rules.presets.len(), "invalid Strategy preset");
+        (index < rules.presets.len()).require("invalid Strategy preset")?;
         let orders = self.party.preset_orders(rules, index);
         orders
             .get(character)

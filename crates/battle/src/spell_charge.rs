@@ -1,4 +1,4 @@
-use crate::{ActionId, ActorId, Battle, Cue, SpellSlot, TechniqueTarget};
+use crate::{ActionId, ActorId, Battle, Cue, Ex, SpellSlot, TechniqueTarget};
 use crate::{ActionKey, CastPhase, CastReleasePose, Control, VoicePriority};
 use anyhow::{Context, Result};
 
@@ -13,7 +13,7 @@ impl Battle {
         self.aimed_target(
             actor,
             self.spell_aim(actor, action),
-            self.runtime[actor].target,
+            self.actors[actor].opponent(),
         )
     }
 
@@ -27,7 +27,9 @@ impl Battle {
             TechniqueTarget::Ally => self.runtime[actor].support_target,
             TechniqueTarget::SelfTarget => actor,
             // An allied action can still release a spell at its owner's opponent.
-            _ if self.actors[target].side == self.actors[actor].side => self.runtime[actor].target,
+            _ if self.actors[target].side == self.actors[actor].side => {
+                self.actors[actor].opponent()
+            }
             _ => target,
         }
     }
@@ -74,21 +76,16 @@ impl Battle {
         })
     }
 
-    pub(crate) fn store_committed_cast(
-        &mut self,
-        actor: ActorId,
-        action: ActionKey,
-        cues: &mut Vec<Cue>,
-    ) {
-        cues.push(CastPhase::Stored.cue(actor, action, None));
+    pub(crate) fn store_committed_cast(&mut self, actor: ActorId, action: ActionKey) {
+        self.cues.push(CastPhase::Stored.cue(actor, action, None));
         let owner = &mut self.actors[actor];
         owner.casting_state.previous_spell = Some(action);
         owner.stored_spell = Some(action);
-        cues.push(Cue::ExSkillLabel {
+        self.cues.push(Cue::ExSkillLabel {
             actor,
             position: owner.condition_label_origin(),
         });
-        self.stop_voice(actor, VoicePriority::Action, cues);
+        self.stop_voice(actor, VoicePriority::Action);
         if self.cast_interrupted(actor, action) {
             self.clear_cast_memory(actor);
         }
@@ -99,14 +96,13 @@ impl Battle {
         &mut self,
         parent: ActionId,
         actor: ActorId,
-        cues: &mut Vec<Cue>,
     ) -> Result<()> {
         let Some(action) = self.actors[actor].stored_spell else {
             return Ok(());
         };
         if self.phase() == crate::BattlePhase::Combat
             && !self.spell_active(actor, SpellSlot::Primary)
-            && self.dispatch_spell(actor, action, SpellSlot::Primary, Some(parent), cues)?
+            && self.dispatch_spell(actor, action, SpellSlot::Primary, Some(parent))?
         {
             self.actors[actor].casting_state.power_percent = 100;
             self.actors[actor].stored_spell = None;
@@ -134,7 +130,6 @@ impl Battle {
         action: ActionKey,
         slot: SpellSlot,
         parent: Option<ActionId>,
-        cues: &mut Vec<Cue>,
     ) -> Result<bool> {
         let casting = self
             .prepared
@@ -155,12 +150,12 @@ impl Battle {
                 sound: summon.timeline.entry_sound,
             };
             if slot != SpellSlot::Primary
-                || !self.begin_summon_entry(entry, release, actor, target, parent, cues)?
+                || !self.begin_summon_entry(entry, release, actor, target, parent)?
             {
                 return Ok(false);
             }
         } else {
-            let Some(id) = self.release_volley(release, actor, target, slot, parent, cues)? else {
+            let Some(id) = self.release_volley(release, actor, target, slot, parent)? else {
                 return Ok(false);
             };
             let volley = self.volleys.get_mut(&id).unwrap();
@@ -177,9 +172,9 @@ impl Battle {
         if slot == SpellSlot::Secondary {
             self.spend_cast_overlimit(actor, action)?;
         }
-        cues.push(phase.cue(actor, action, parent));
+        self.cues.push(phase.cue(actor, action, parent));
         if let Some(sound) = release_voice {
-            cues.push(self.actors[actor].voice(
+            self.cues.push(self.actors[actor].voice(
                 actor,
                 sound,
                 VoicePriority::Action,
@@ -191,23 +186,17 @@ impl Battle {
         Ok(true)
     }
 
-    pub(crate) fn try_spell_revenge(
-        &mut self,
-        actor: ActorId,
-        inputs: &[crate::ControlInput],
-        cues: &mut Vec<Cue>,
-    ) -> Result<()> {
+    pub(crate) fn try_spell_revenge(&mut self, input: crate::ControlInput) -> Result<()> {
+        let actor = input.actor;
         let reaction = &self.actors[actor].reaction;
-        if !self.actors[actor].equipment.spell_revenge
+        if !self.actors[actor].has_ex(Ex::SpellRevenge)
             || reaction.spell_revenge_used
             || reaction.recoil.kind == crate::RecoilKind::Normal
         {
             return Ok(());
         }
-        let Some(command) = inputs
-            .iter()
-            .find(|input| input.actor == actor)
-            .and_then(|input| input.assigned_arte)
+        let Some(command) = input
+            .assigned_arte
             .and_then(|id| self.prepared_technique(actor, id))
         else {
             return Ok(());
@@ -219,7 +208,7 @@ impl Battle {
         {
             return Ok(());
         }
-        if self.dispatch_spell(actor, action, SpellSlot::Secondary, None, cues)? {
+        if self.dispatch_spell(actor, action, SpellSlot::Secondary, None)? {
             self.actors[actor].casting_state.power_percent = 100;
             self.actors[actor].reaction.spell_revenge_used = true;
         }

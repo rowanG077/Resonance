@@ -24,6 +24,7 @@ pub(crate) fn normalized(v: [f32; 3]) -> [f32; 3] {
 /// Every random effect advances the field stream, even if its output
 /// won't fit in the draw pool. Sampling order is part of the scenario.
 pub(crate) trait ParticleRandom {
+    fn pick<T: Copy, const N: usize>(&mut self, choices: [T; N]) -> T;
     fn sample(&mut self, bound: u32) -> f32;
     fn spread(&mut self, range: u32) -> u32;
     fn palette(&mut self, color: i32) -> u16;
@@ -31,6 +32,9 @@ pub(crate) trait ParticleRandom {
     fn tumble(&mut self, direction: [f32; 3]) -> [f32; 3];
 }
 impl ParticleRandom for u32 {
+    fn pick<T: Copy, const N: usize>(&mut self, choices: [T; N]) -> T {
+        choices[crate::world::random(self) as usize % N]
+    }
     fn sample(&mut self, bound: u32) -> f32 {
         (crate::world::random(self) % bound) as f32
     }
@@ -44,15 +48,11 @@ impl ParticleRandom for u32 {
         if color < 105 {
             color as u16
         } else {
-            COLORS[crate::world::random(self) as usize % COLORS.len()] + (color - 105) as u16
+            self.pick(COLORS) + (color - 105) as u16
         }
     }
     fn signed(&mut self, magnitude: f32) -> f32 {
-        if crate::world::random(self).is_multiple_of(2) {
-            -magnitude
-        } else {
-            magnitude
-        }
+        self.pick([-magnitude, magnitude])
     }
     fn tumble(&mut self, mut direction: [f32; 3]) -> [f32; 3] {
         for axis in [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]] {

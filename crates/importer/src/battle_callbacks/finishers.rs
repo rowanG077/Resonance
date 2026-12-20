@@ -1,6 +1,7 @@
 //! Stored finishers share an initializer for the camera, stage and protective
 //! timers. Their per-frame callbacks schedule projectiles and presentation.
 use super::*;
+use resonance_content::Required;
 use resonance_content::battle_action::Command as Op;
 use resonance_content::battle_action::WeaponSlot;
 
@@ -76,7 +77,7 @@ pub(super) fn attach(
     attack: &mut Attack,
 ) -> Result<()> {
     let image = script.image;
-    let package = skill_package(source, image, script.member)?;
+    let package = skill_package(source, script.member)?;
     let projectiles = scene_member(&package, 0x18c)?.context("missing finisher projectiles")?;
     for launch in script.launches()? {
         let row = crate::le::chunk::<400>(projectiles, launch.offset)
@@ -270,7 +271,7 @@ impl Callback<'_> {
             .context("missing portrait hold")?[4];
         // The style-5 HUD decrements alpha every two ticks after its hold.
         let fade = (image.byte(0x451187)? as i8).unsigned_abs();
-        ensure!(fade != 0, "missing portrait fade");
+        (fade != 0).require("missing portrait fade")?;
         let duration = image.small(0x451139)? + 2 + 2 * 255u16.div_ceil(fade.into());
         let mut costume_images = std::collections::BTreeMap::new();
         if self.member == 148 {

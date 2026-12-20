@@ -981,7 +981,6 @@ dependencies = [
  "bevy_asset",
  "bevy_camera",
  "bevy_color",
- "bevy_core_pipeline",
  "bevy_curve",
  "bevy_derive",
  "bevy_diagnostic",
@@ -1113,7 +1112,7 @@ dependencies = [
  "approx",
  "bevy_reflect",
  "derive_more",
- "glam 0.33.12",
+ "glam",
  "libm",
  "rand",
  "serde",
@@ -1142,7 +1141,7 @@ dependencies = [
  "bytemuck",
  "derive_more",
  "encase",
- "glam 0.33.12",
+ "glam",
  "half",
  "hexasphere",
  "serde",
@@ -1247,7 +1246,7 @@ dependencies = [
  "downcast-rs 2.0.2",
  "erased-serde",
  "foldhash",
- "glam 0.33.12",
+ "glam",
  "indexmap",
  "inventory",
  "serde",
@@ -1311,7 +1310,7 @@ dependencies = [
  "derive_more",
  "downcast-rs 2.0.2",
  "encase",
- "glam 0.33.12",
+ "glam",
  "image",
  "indexmap",
  "itertools 0.14.0",
@@ -2671,12 +2670,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "glam"
-version = "0.34.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc148d4ddd3930c52f9e5ae79b89805c6f07e9ff417e7b083e0348cea60a5aba"
-
-[[package]]
 name = "glob"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2843,7 +2836,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "163385eff5a0cf606ebe2c10b3a44ab02f4306e83fbd068a64f5e1d72a3049ac"
 dependencies = [
  "constgebra",
- "glam 0.33.12",
+ "glam",
  "tinyvec",
 ]
 
@@ -4533,7 +4526,7 @@ name = "resonance-battle"
 version = "0.7.0"
 dependencies = [
  "anyhow",
- "glam 0.34.1",
+ "glam",
  "resonance-content",
  "serde",
  "serde_json",
@@ -4545,13 +4538,14 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "diffy",
- "glam 0.34.1",
+ "glam",
  "gltf",
  "indexmap",
  "resonance-audio",
  "resonance-formats",
  "serde",
  "serde_json",
+ "smallvec",
  "symphonia-constants",
  "symphonia-script",
  "tempfile",
@@ -4601,6 +4595,7 @@ name = "resonance-game"
 version = "0.7.0"
 dependencies = [
  "anyhow",
+ "glam",
  "resonance-battle",
  "resonance-content",
  "resonance-events",
@@ -4624,7 +4619,7 @@ dependencies = [
  "clap",
  "encoding_rs",
  "flate2",
- "glam 0.34.1",
+ "glam",
  "image",
  "nod",
  "resonance-audio",
@@ -4686,9 +4681,12 @@ dependencies = [
  "bevy",
  "bevy_winit",
  "bytemuck",
+ "glam",
+ "gltf",
  "hound",
  "image",
  "libc",
+ "percent-encoding",
  "raw-window-handle",
  "resonance-audio",
  "resonance-battle",
@@ -4698,6 +4696,7 @@ dependencies = [
  "resonance-game",
  "resonance-importer",
  "resonance-media",
+ "resonance-script-content",
  "serde",
  "serde_json",
  "sha2",
@@ -5045,6 +5044,9 @@ name = "smallvec"
 version = "1.16.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "smart-default"

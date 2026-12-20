@@ -48,7 +48,7 @@ fn check_published_programs(catalog: &menu::script::Catalog) {
     assert_eq!(pages, 24);
 }
 
-fn new_menu(resources: Arc<Resources>, page: Page) -> Result<GameMenu> {
+fn new_menu(resources: Resources, page: Page) -> Result<GameMenu> {
     let mut party = menu_fixture::formation(&resources.session, 8)?;
     let session = &resources.session;
     let first = &party.members[0];
@@ -84,6 +84,15 @@ impl Trace {
 
     fn record_changes(&self, page: Page, before: &Value, after: &Value) {
         if let Some(mut delta) = changes(Some(before), Some(after)) {
+            // The native trace recorded character training directly on the member.
+            if let Some(Value::Object(members)) = delta.pointer_mut("/field/progress/party/members")
+            {
+                for member in members.values_mut().filter_map(Value::as_object_mut) {
+                    if let Some(Value::Object(training)) = member.remove("training") {
+                        member.extend(training);
+                    }
+                }
+            }
             delta.sort_all_objects();
             let mut pages = self.0.borrow_mut();
             let (_, hash) = pages.get_mut(page.screen()).unwrap();
@@ -145,8 +154,8 @@ struct Replay<'a> {
 
 impl<'a> Replay<'a> {
     fn new(
-        bundled: &Arc<Resources>,
-        published: &Arc<Resources>,
+        bundled: &Resources,
+        published: &Resources,
         page: Page,
         trace: &'a Trace,
     ) -> Result<Self> {
@@ -237,7 +246,7 @@ impl<'a> Replay<'a> {
         self.published.ui.get(&format!("menu::{key}"), default)
     }
 
-    fn play(&mut self, buttons: &[Button], wait: usize) {
+    fn play(&mut self, buttons: &[Button], wait: usize) -> &Self {
         let mut samples = menu_fixture::inputs(buttons, wait);
         for input in samples.by_ref().take(buttons.len()) {
             self.step(input);
@@ -254,6 +263,11 @@ impl<'a> Replay<'a> {
             }
             self.check_progress(before);
         }
+        self
+    }
+
+    fn press(&mut self, button: Button) {
+        self.step(menu_fixture::tap(button));
     }
 
     fn hold_direction(&mut self, direction: [f32; 2], ticks: usize) {
@@ -267,7 +281,7 @@ impl<'a> Replay<'a> {
 
     // Fork before every input so accepting or leaving a page cannot prevent
     // the remaining controls from being exercised in the same focus state.
-    fn probe_controls(&self) {
+    fn probe_controls(&self) -> &GameMenu {
         for button in [
             Left,
             Right,
@@ -281,7 +295,7 @@ impl<'a> Replay<'a> {
             Accept,
             Cancel,
         ] {
-            self.clone().step(menu_fixture::tap(button));
+            self.clone().press(button);
         }
         // The wheel and shoulder buttons resolve to different actions.
         for scroll_pressed in [[true, false], [false, true]] {
@@ -290,20 +304,21 @@ impl<'a> Replay<'a> {
                 ..Default::default()
             });
         }
+        &self.published
     }
 
     #[track_caller]
-    fn expect(&self, page: Page, key: &str) {
-        observe!(format_args!("notice: {:?}",self.bundled.notice);
-            self.bundled.page() => page;
-            self.published.script_key().map(|k| k.as_str()) => Some(key);
-        );
+    fn expect(&self, page: Page) -> &Self {
+        // step checks both script keys against the page. The archive pins
+        // their exact names on every tick except the separate file browser.
+        let menu = &self.bundled;
+        assert_eq!(menu.page(), page, "notice: {:?}", menu.notice);
+        self
     }
 
-    fn visit(&self, page: Page, key: &str) -> Self {
+    fn visit(&self, page: Page) -> Self {
         let replay = self.open(page);
-        replay.expect(page, key);
-        replay.probe_controls();
+        replay.expect(page).probe_controls();
         replay
     }
 
@@ -314,14 +329,14 @@ impl<'a> Replay<'a> {
             .position(|&(p, _)| p == page)
             .unwrap();
         for _ in 0..index {
-            replay.step(menu_fixture::tap(Right));
+            replay.press(Right);
         }
         replay.play(&[Accept], 1);
         if matches!(
             page,
             Page::Tech | Page::Status | Page::Equip | Page::ExSkills
         ) {
-            replay.expect(Page::Character, "menus/character");
+            replay.expect(Page::Character);
             assert_eq!(common::selected_main_page(&replay.bundled), page);
             replay.probe_controls();
             replay.play(&[Down, Up, Accept], 0);
@@ -342,7 +357,7 @@ impl<'a> Replay<'a> {
             menu.ui.set("menu::items_state::category", 0);
         }
         let mut items = replay.open(Page::Items);
-        items.expect(Page::Items, "menus/items");
+        items.expect(Page::Items);
         items.play(&[Accept], 28);
         Ok(items)
     }
@@ -351,7 +366,7 @@ impl<'a> Replay<'a> {
 // A stock visit exercises both layouts. The first member edits directional
 // and assist slots, while the second edits AI usage on the two-column list.
 fn exercise_tech(main: &Replay) {
-    use tech::{Focus, TestTech};
+    use tech::{Focus::*, TestTech};
 
     let mut setup = main.clone();
     for menu in setup.both() {
@@ -360,76 +375,50 @@ fn exercise_tech(main: &Replay) {
         party.assign_technique(0, 0, None).unwrap();
         party.assign_technique(0, 4, None).unwrap();
     }
-    let mut tech = setup.visit(Page::Tech, "menus/tech");
-    observe!(tech.published.tech_focus() => Focus::Shortcuts, tech.published.tech_columns() => 1);
-    let frame = tech.published.script_frame().unwrap();
-    assert!(frame.paint.is_some());
-
+    let mut tech = setup.visit(Page::Tech);
     let value = |replay: &Replay, field: &str| replay.ui(&format!("tech_state::{field}"), 0);
-    run_steps!(|key| tech.step(menu_fixture::tap(key));
-        [Accept, Down] tech.published.tech_focus() => Focus::List;
+    run_steps!(|key| tech.press(key);
+        [] tech.published.tech_focus() => Shortcuts;
+        [] tech.published.tech_columns() => 1;
+        [] tech.published.script_frame().unwrap().paint.is_some();
+        [Accept, Down] tech.published.tech_focus() => List;
         [] value(&tech, "row") => 1;
-    );
-    tech.probe_controls();
-    let choice = tech.published.selected_technique().unwrap();
-    run_steps!(|key| tech.step(menu_fixture::tap(key));
-        [Accept] tech.published.tech_focus() => Focus::Shortcuts;
+        let choice = tech.probe_controls().selected_technique().unwrap();
+        [Accept] tech.published.tech_focus() => Shortcuts;
         [] !tech.published.needs_physical_capture();
         [] tech.published.party().members[0].shortcut(0).as_ref() => Some(&choice);
         [Accept] tech.published.selected_technique() => Some(choice);
         [Cancel, Ring] tech.published.party().members[0].shortcut(0) => None;
-        [Down, Down, Down, Down, Accept] tech.published.tech_focus() => Focus::AssistCharacter;
-    );
-    tech.probe_controls();
-    run_steps!(|key| tech.step(menu_fixture::tap(key));
-        [Right, Accept] tech.published.tech_focus() => Focus::AssistList;
+        [Down, Down, Down, Down, Accept] tech.probe_controls().tech_focus() => AssistCharacter;
+        [Right, Accept] tech.published.tech_focus() => AssistList;
         [] tech.published.tech_columns() => 2;
         [] tech.published.script_frame().unwrap().paint.is_some();
-    );
-    tech.probe_controls();
-    let assist = tech.published.selected_technique().unwrap();
-    run_steps!(|key| tech.step(menu_fixture::tap(key));
+        let assist = tech.probe_controls().selected_technique().unwrap();
         [] assist.character => tech.published.party().formation[1];
-        [Accept] tech.published.tech_focus() => Focus::Shortcuts;
+        [Accept] tech.published.tech_focus() => Shortcuts;
         [] tech.published.party().members[0].shortcut(4) => Some(assist);
-        [NextPage] tech.published.tech_focus() => Focus::List;
+        [NextPage] tech.probe_controls().tech_focus() => List;
         [] tech.published.tech_columns() => 2;
-    );
-    tech.probe_controls();
-    tech.step(menu_fixture::tap(Down));
-    assert_eq!(value(&tech, "row"), 2);
-    let ai = tech.published.selected_technique().unwrap().technique;
-    let enabled = |replay: &Replay| {
-        !replay.published.party().members[1]
-            .disabled_techniques
-            .contains(&ai)
-    };
-    let before = enabled(&tech);
-    run_steps!(|key| tech.step(menu_fixture::tap(key));
+        [Down] value(&tech, "row") => 2;
+        let ai = tech.published.selected_technique().unwrap().technique;
+        let enabled = |r: &Replay| !r.published.party().members[1].disabled_techniques.contains(&ai);
+        let before = enabled(&tech);
         [Menu] enabled(&tech) != before;
         [Menu] enabled(&tech) => before;
-        [Cancel] tech.published.tech_focus() => Focus::Character;
-    );
-    tech.probe_controls();
-    run_steps!(|key| tech.step(menu_fixture::tap(key));
+        [Cancel] tech.probe_controls().tech_focus() => Character;
         [Menu] value(&tech, "directions_only") => 1;
         [] tech.published.tech_columns() => 1;
-        [] value(&tech, "slot") => 0;
-    );
-    tech.probe_controls();
-    run_steps!(|key| tech.step(menu_fixture::tap(key));
+        [] tech.probe_controls().ui.get("menu::tech_state::slot", 0) => 0;
         [Up, Accept] value(&tech, "slot") => 3;
-        [Accept, Cancel, Up] tech.published.tech_focus() => Focus::Control;
+        [Accept, Cancel, Up] tech.published.tech_focus() => Control;
     );
     tech.probe_controls();
-    tech.play(&[Left, Cancel], 28);
-    tech.expect(Page::Main, "menus/main");
+    tech.play(&[Left, Cancel], 28).expect(Page::Main);
     assert_eq!(tech.published.party().settings.battle_controls[1], 1);
 }
 
 fn exercise_field(main: &Replay) {
-    main.expect(Page::Main, "menus/main");
-    main.probe_controls();
+    main.expect(Page::Main).probe_controls();
     // Visit every edge of the two-row command grid from its first and last column.
     let grid = main.fork(&[Left, Up, Down, Right, Down, Up], 0);
     assert_eq!(grid.ui("main_state::selected", 0), 0);
@@ -440,11 +429,9 @@ fn exercise_field(main: &Replay) {
         menu_fixture::set_story(progress, 0);
         menu.at_save_point = false;
     }
-    locked.play(&[Right, Accept], 28);
-    locked.expect(Page::Main, "menus/main");
+    locked.play(&[Right, Accept], 28).expect(Page::Main);
     locked.play(&[Left, Left, Accept], 12);
-    locked.play(&[Accept], 32);
-    locked.expect(Page::System, "menus/system");
+    locked.play(&[Accept], 32).expect(Page::System);
 
     let mut repeat = main.clone();
     repeat.hold_direction([1., 0.], 40);
@@ -456,10 +443,9 @@ fn exercise_field(main: &Replay) {
     assert!(repeat.published.closed);
 
     let mut party = main.fork(&[Start, Down, Down], 1);
-    party.expect(Page::Party, "menus/party");
-    party.probe_controls();
+    party.expect(Page::Party).probe_controls();
     let cancelled = party.fork(&[Menu, NextPage, Cancel], 0);
-    cancelled.expect(Page::Party, "menus/party");
+    cancelled.expect(Page::Party);
     let formation = &main.published.party().formation;
     observe!("cancel swap";
         cancelled.ui("main_state::swap",-1) => -1;
@@ -467,42 +453,31 @@ fn exercise_field(main: &Replay) {
     );
     party.play(&[Menu, Down, Menu, NextPage, PreviousPage, Cancel], 1);
     assert_ne!(&party.published.party().formation, formation);
-    party.expect(Page::Main, "menus/main");
+    party.expect(Page::Main);
 
-    let mut status = main.visit(Page::Status, "menus/status");
+    let mut status = main.visit(Page::Status);
     status.play(&[NextPage, PreviousPage], 0);
     for _ in 0..2 {
-        status.play(&[Down, Accept], 16);
-        status.expect(Page::Titles, "menus/titles");
-        status.probe_controls();
-        status.play(&[Down, Up, Cancel], 16);
-        status.expect(Page::Status, "menus/status");
+        let titles = status.play(&[Down, Accept], 16);
+        titles.expect(Page::Titles).probe_controls();
+        status.play(&[Down, Up, Cancel], 16).expect(Page::Status);
     }
-    status.play(&[Cancel], 28);
-    status.expect(Page::Main, "menus/main");
+    status.play(&[Cancel], 28).expect(Page::Main);
 
     exercise_tech(main);
 
-    for (page, key, actions) in [
-        (Page::Unison, "menus/unison", &[Accept, Down, Accept][..]),
-        (
-            Page::Strategy,
-            "menus/strategy",
-            &[Right, Down, Accept, Down, Accept],
-        ),
-        (Page::Items, "menus/items", &[Start, Cancel, Right, Accept]),
-        (Page::ExSkills, "menus/ex-skill", &[Down, Up, Accept]),
-        (
-            Page::Equip,
-            "menus/equip",
-            &[Start, Accept, Down, Up, Accept],
-        ),
-        (Page::Cooking, "menus/cooking", &[NextPage, Down, Up]),
+    for (page, actions) in [
+        (Page::Unison, &[Accept, Down, Accept][..]),
+        (Page::Strategy, &[Right, Down, Accept, Down, Accept]),
+        (Page::Items, &[Start, Cancel, Right, Accept]),
+        (Page::ExSkills, &[Down, Up, Accept]),
+        (Page::Equip, &[Start, Accept, Down, Up, Accept]),
+        (Page::Cooking, &[NextPage, Down, Up]),
     ] {
-        let mut replay = main.visit(page, key);
+        let mut replay = main.visit(page);
         if page == Page::Equip {
             let mut preview = replay.clone();
-            run_steps!(|key| preview.step(menu_fixture::tap(key));
+            run_steps!(|key| preview.press(key);
                 [Ring, Menu, Accept, Down, Menu, Up, Cancel]
                     preview.ui("equip_state::focus", -1) => 1, "equipment slots";
                 [] preview.published.party().members[0].equipped(WEAPON)
@@ -534,13 +509,12 @@ fn exercise_field(main: &Replay) {
             assert_eq!(focus(&presets), 0, "strategy Character");
         }
         replay.play(actions, 0);
-        assert!(!replay.bundled.needs_physical_capture());
-        assert!(!replay.published.needs_physical_capture());
+        for menu in replay.both() {
+            assert!(!menu.needs_physical_capture());
+        }
         if page == Page::Equip {
-            assert_ne!(
-                main.published.party().members[0].equipped(WEAPON),
-                replay.published.party().members[0].equipped(WEAPON),
-            );
+            let before = main.published.party().members[0].equipped(WEAPON);
+            assert_ne!(before, replay.published.party().members[0].equipped(WEAPON));
         }
         replay.play(&[], 18);
         for _ in 0..6 {
@@ -549,20 +523,21 @@ fn exercise_field(main: &Replay) {
             }
             replay.play(&[Cancel], 28);
         }
-        replay.expect(Page::Main, "menus/main");
+        replay.expect(Page::Main);
     }
 
-    let system = main.visit(Page::System, "menus/system");
+    let system = main.visit(Page::System);
     for (mode, key, command) in [
         (Mode::Save, "menus/save", Command::Save(0)),
         (Mode::Load, "menus/load", Command::Load(0)),
     ] {
         let mut slots = system.clone();
         if mode == Mode::Load {
-            slots.step(menu_fixture::tap(Down));
+            slots.press(Down);
         }
         slots.play(&[Accept], 32);
-        slots.expect(Page::Slots(mode), key);
+        slots.expect(Page::Slots(mode));
+        assert_eq!(slots.published.script_key().unwrap().as_str(), key);
         for menu in slots.both() {
             assert_eq!(menu.take_command(), Some(Command::ReadSlots));
             let saved = menu_fixture::saved_slot(menu.party(), 120, ["Field", "Chapter one"]);
@@ -605,8 +580,7 @@ fn exercise_field(main: &Replay) {
         }
         // Keep the notice fade at the same tick when returning to Main.
         slots.play(&[Accept], 1);
-        slots.play(&[Cancel], 28);
-        slots.expect(Page::Main, "menus/main");
+        slots.play(&[Cancel], 28).expect(Page::Main);
     }
 }
 
@@ -616,7 +590,7 @@ fn bundled_and_published_stock_screens_match_native_trace() -> Result<()> {
     let bundled = bundled_resources(&library)?;
     let layer = common::published_menus()?;
     let composed = Library::open_paths(root.path(), &[layer.path().to_owned()])?;
-    let published = common::menu_resources(scripted_files(composed.metadata_snapshot()?)?)?;
+    let published = Resources::prepare(scripted_files(composed.snapshot())?)?;
     check_published_programs(published.scripts.as_ref().unwrap());
     let trace = Trace::default();
     let mut main = Replay::new(&bundled, &published, Page::Main, &trace)?;
@@ -629,9 +603,7 @@ fn bundled_and_published_stock_screens_match_native_trace() -> Result<()> {
         party.new_game_plus.cleared = true;
         party.grade_hundredths = 1_000;
     }
-    grade.play(&[], 1);
-    grade.expect(Page::GradeShop, "menus/grade-shop");
-    grade.probe_controls();
+    grade.play(&[], 1).expect(Page::GradeShop).probe_controls();
     grade.play(
         &[Down, Accept, Start, Accept, Up, Cancel, Accept, Up, Accept],
         0,
@@ -645,23 +617,15 @@ fn bundled_and_published_stock_screens_match_native_trace() -> Result<()> {
 #[test]
 #[ignore = "requires unmodified imported Steam library (RESONANCE_TEST_ASSETS)"]
 fn imported_stock_screens_match_native_trace_including_item_subpages() -> Result<()> {
-    let resources = common::menu_resources(common::gameplay(&common::library(), true)?)?;
+    let resources = Resources::prepare(common::gameplay(&common::library(), true)?)?;
     // Compare bundled programs to the actual imported scripts on identical data.
-    let mut bundled = resources.clone();
-    Arc::make_mut(&mut bundled).scripts = Some(menu::script::Catalog::stock()?);
-    let published = resources.clone();
-    check_published_programs(published.scripts.as_ref().unwrap());
+    let bundled = resources.clone().with_stock_scripts()?;
+    check_published_programs(resources.scripts.as_ref().unwrap());
     let trace = Trace::default();
-    let mut main = Replay::new(&bundled, &published, Page::Main, &trace)?;
+    let mut main = Replay::new(&bundled, &resources, Page::Main, &trace)?;
     let files = &resources.files;
     let figurines = files.catalogue::<resonance_content::figurine::Figurine>()?;
-    let monsters = resources
-        .session
-        .rules
-        .presentation
-        .monsters
-        .as_ref()
-        .context("missing monster book")?;
+    let monsters = &resources.session.rules.monsters;
     for menu in main.both() {
         let progress = menu.checkpoint.as_mut().unwrap().progress_mut();
         menu_fixture::learn_manual(progress, files)?;
@@ -670,7 +634,7 @@ fn imported_stock_screens_match_native_trace_including_item_subpages() -> Result
         party
             .figurines
             .extend(figurines.iter().take(3).map(|(k, _)| k.clone()));
-        for key in monsters.records.keys().take(3) {
+        for key in monsters.keys().take(3) {
             party.monsters.insert(key.clone(), Default::default());
         }
         for id in 0..3 {
@@ -680,38 +644,36 @@ fn imported_stock_screens_match_native_trace_including_item_subpages() -> Result
     main.play(&[], 12);
     exercise_field(&main);
 
-    let mut synopsis = main.visit(Page::Synopsis, "menus/synopsis");
+    let mut synopsis = main.visit(Page::Synopsis);
     synopsis.play(&[Down, Accept], 16);
     assert_ne!(synopsis.ui("synopsis_state::view.reading", 0), 0);
     synopsis.probe_controls();
     synopsis.play(&[Down], 6);
     synopsis.play(&[Cancel], 16);
-    synopsis.play(&[Cancel], 28);
-    synopsis.expect(Page::Main, "menus/main");
+    synopsis.play(&[Cancel], 28).expect(Page::Main);
 
     let mut customize = main.open(Page::System);
-    customize.play(&[Up, Accept], 40);
-    customize.expect(Page::Customize, "menus/customize");
-    customize.probe_controls();
+    customize
+        .play(&[Up, Accept], 40)
+        .expect(Page::Customize)
+        .probe_controls();
     customize.play(&[Down, Right, Left, Up, Cancel], 28);
 
     let mut gel = main.use_item(&resonance_content::items::Key::new("items/apple-gel")?)?;
     gel.probe_controls();
     gel.play(&[Accept], 16);
     assert!(gel.published.party().members[0].hp > 1);
-    for (view, page, screen) in [
-        (CollectorsBook, Page::Collection, "menus/collection"),
-        (MonsterList, Page::Monsters, "menus/monsters"),
-        (FigurineBook, Page::Figurines, "menus/figurines"),
-        (TrainingManual, Page::Manual, "menus/manual"),
-        (SylvarantMap, Page::WorldMap, "menus/world-map"),
-        (TetheallaMap, Page::WorldMap, "menus/world-map"),
-        (NameEditor, Page::Rename, "menus/rename"),
+    let items = &resources.session.rules.items;
+    for (view, page) in [
+        (CollectorsBook, Page::Collection),
+        (MonsterList, Page::Monsters),
+        (FigurineBook, Page::Figurines),
+        (TrainingManual, Page::Manual),
+        (SylvarantMap, Page::WorldMap),
+        (TetheallaMap, Page::WorldMap),
+        (NameEditor, Page::Rename),
     ] {
-        let (key, _) = resources
-            .session
-            .rules
-            .items
+        let (key, _) = items
             .iter()
             .find(|(_, item)| item.view == Some(view))
             .with_context(|| format!("missing {view:?}"))?;
@@ -719,22 +681,17 @@ fn imported_stock_screens_match_native_trace_including_item_subpages() -> Result
         if view == NameEditor {
             replay.play(&[Accept], 28);
         }
-        replay.expect(page, screen);
-        replay.probe_controls();
+        replay.expect(page).probe_controls();
         if page == Page::Rename {
             replay.play(&[Accept, Right, Accept, Cancel, Up, Accept], 28);
-            assert_ne!(
-                replay.published.character_name(0),
-                main.published.character_name(0)
-            );
+            let original = main.published.character_name(0);
+            assert_ne!(replay.published.character_name(0), original);
         } else {
             if page == Page::Manual {
-                replay.step(menu_fixture::tap(Accept));
+                replay.press(Accept);
                 let frame = replay.published.script_frame().unwrap();
-                assert_eq!(
-                    frame.instance_value("menu::manual_state::view.reading"),
-                    Some(1)
-                );
+                let reading = frame.instance_value("menu::manual_state::view.reading");
+                assert_eq!(reading, Some(1));
                 replay.probe_controls();
             }
             replay.play(&[Down, Right, NextPage, PreviousPage], 0);
@@ -744,11 +701,11 @@ fn imported_stock_screens_match_native_trace_including_item_subpages() -> Result
             });
             replay.play(&[], 18);
             if matches!(page, Page::Collection | Page::Manual) {
-                replay.step(menu_fixture::tap(Cancel));
+                replay.press(Cancel);
             }
             replay.play(&[Cancel], 28);
         }
-        replay.expect(Page::Items, "menus/items");
+        replay.expect(Page::Items);
     }
     trace.assert_matches(include_str!("../fixtures/menu-replay-steam.sha256"));
     Ok(())

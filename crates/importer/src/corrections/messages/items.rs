@@ -24,7 +24,7 @@ pub(super) fn correct(id: u32, language: Language, slot: usize, body: &str) -> R
                 .iter()
                 .position(|p| p == EIGHT)
                 .context("missing reward price")?;
-            ensure!(price > 0, "missing reward label");
+            (price > 0).require("missing reward label")?;
             let (before, row) = parts[price - 1]
                 .rsplit_once("\\n")
                 .context("missing reward row")?;
@@ -41,9 +41,8 @@ pub(super) fn correct(id: u32, language: Language, slot: usize, body: &str) -> R
         }
         // These translations spell out the item inside a single text literal.
         (91, 218, French | Spanish) | (469, 3 | 6, French | Spanish) => {
-            requirements!("expected one item literal" =>
-                parts.len() == 1, body.starts_with("u\""), body.ends_with("\\0\"")
-            );
+            (parts.len() == 1 && body.starts_with("u\"") && body.ends_with("\\0\""))
+                .require("expected one item literal")?;
             let (words, item) = match (id, language) {
                 (91, French) => (2, ItemId::MetalSphere),
                 (91, _) => (3, ItemId::MetalSphere),
@@ -68,10 +67,9 @@ pub(super) fn correct(id: u32, language: Language, slot: usize, body: &str) -> R
             let [_, color, label, ..] = &parts[..] else {
                 bail!("missing reward highlight")
             };
-            requirements!("unexpected reward label" =>
-                color == "message_control(scenario::MessageControl::Color, 5)",
-                label.ends_with("\\x1F\"")
-            );
+            (color == "message_control(scenario::MessageControl::Color, 5)"
+                && label.ends_with("\\x1F\""))
+            .require("unexpected reward label")?;
             parts.splice(2..3, [name(ItemId::MetalSphere), "u\"\\x1F\"".to_owned()]);
         }
         (91, 218 | 220, German | Italian) | (469, 3 | 6, _) => {

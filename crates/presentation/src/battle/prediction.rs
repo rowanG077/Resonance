@@ -1,134 +1,119 @@
-//! One isolated ordinary visit, cached until its source or latched input changes.
+//! Prepare a single next visit at publication. The device latch and simulation
+//! stay committed. A cache miss drops all derived poses with the old branch.
 use super::*;
-use crate::field_view::prediction::{Endpoint as CachedScene, Key, Prediction};
-use resonance_events::{Fork, OperationFork};
+use crate::field_view::prediction::Prediction;
+use crate::performance::smoothing_profile::Timer;
+use resonance_events::OperationFork;
+pub(crate) use resonance_game::battle::Prediction as Endpoint;
 
-#[derive(Default)]
-pub(crate) struct Endpoint {
-    pub frame: BattleFrame,
-    pub menu: Option<Box<resonance_game::battle::command::Frame>>,
-    pub editor: Option<Box<resonance_game::menu::script::Frame>>,
-    pub event: Option<Box<resonance_game::battle::event::Playback>>,
-    pub cover: Option<resonance_battle::TransitionFrame>,
-    pub particles: Vec<resonance_battle::ParticleFrame>,
+/// Identity of one battle forecast, including external inputs that can
+/// change while the simulation clock is stopped.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Sample {
+    request: u64,
+    source: Source,
+    visit: Visit,
 }
 
-struct Presentation {
-    last_page: bool,
+/// Born in the same prediction arena and valid for exactly the same visits.
+pub(crate) struct Branch {
+    pub(super) next: Endpoint,
+    pub(super) blend: interpolation::Blend,
 }
-impl results::Presentation for Presentation {
-    fn results_on_last_page(&self) -> bool {
-        self.last_page
-    }
-    fn request(
-        &mut self,
-        _: lifecycle::Request,
-        _: Option<&results::Results>,
-        _: &Battle,
-    ) -> Result<()> {
-        Ok(())
+
+impl Branch {
+    pub(super) fn predict(
+        scene: &Scene,
+        visit: &Visit,
+        sources: &mut OperationFork,
+    ) -> Result<Option<Box<Self>>> {
+        let next = {
+            let _timer = Timer::start(0);
+            scene.sim.predict(visit.resolve(scene)?, sources)?
+        };
+        Ok(next.map(|next| {
+            let _timer = Timer::start(5);
+            let blend = interpolation::Blend::new(&scene.frame, &next.frame);
+            Box::new(Self { next, blend })
+        }))
     }
 }
 
-pub(super) fn update(
-    mut prediction: ResMut<Prediction>,
-    owner: Option<Res<Owner>>,
-    controls: Res<input::Controls>,
-    playback: Option<Res<crate::battle_audio::Playback>>,
-) {
-    let Some(owner) = owner else { return };
-    let Some(scene) = owner.active_scene() else {
-        return;
-    };
-    if prediction.alpha <= 0.
-        || scene.completed.is_some()
-        || scene.sim.candidate.is_none()
-        || !scene.sim.lifecycle.prediction_available()
-    {
-        return;
-    }
-    let input = controls.clone().sample();
-    let last_page = scene.hud.results_on_last_page();
-    let voice_busy = playback.as_ref().map_or_default(|p| p.busy_voices());
-    let key = Key::Battle {
-        request: owner.request.id(),
-        revision: scene.prediction_revision,
-        tick: owner.input_tick,
-        input: input.clone(),
-        last_page,
-        voice_busy,
-    };
-    prediction.predict(key, |sources| {
-        let _timer = crate::performance::smoothing_profile::Timer::start(0);
-        Ok(predict(scene, &input, last_page, voice_busy, sources)?
-            .map_or(CachedScene::Hold, CachedScene::Battle))
-    });
+/// World, HUD, dialogue and transition layers see one immutable draw sample.
+/// A held visit can still move a menu cursor without moving a battle actor.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Draw<'a> {
+    pub time: HudTime<'a>,
+    interpolated: Option<&'a BattleFrame>,
+    generation: u64,
 }
 
-pub(super) fn predict(
-    scene: &Scene,
-    input: &input::Frame,
-    last_page: bool,
-    voice_busy: resonance_battle::ActorSet,
-    sources: &mut OperationFork,
-) -> Result<Option<Endpoint>> {
-    let source = &scene.sim;
-    let had_event = source.lifecycle.event().is_some();
-    let mut sim = Simulation {
-        core: source.core.clone(),
-        lifecycle: source.lifecycle.fork(sources),
-        candidate: source.candidate.clone(),
-        feedback: source.feedback.clone(),
-        effects: source.effects.clone(),
-        event_models: source.event_models.clone(),
-        particles: Vec::with_capacity(source.particles.len()),
-    };
-    let mut frame = sim.step(
-        input,
-        &scene.frame,
-        &mut Presentation { last_page },
-        voice_busy,
-    )?;
-    let candidate = sim
-        .candidate
-        .context("battle result candidate was already consumed")?;
-    let lifecycle = sim.lifecycle;
-    if frame.outcome.is_some() || lifecycle.event().is_some() != had_event {
-        return Ok(None);
+impl<'a> Draw<'a> {
+    #[cfg(test)]
+    pub fn from_time(time: HudTime<'a>) -> Self {
+        Self { time, ..default() }
     }
-    if lifecycle.event().is_none() {
-        let paused = frame.clock.feedback_paused();
-        sim.feedback
-            .advance(&mut frame, paused, sim.effects.actor_effect_ticks());
-    }
-    use resonance_game::{
-        battle::command::{InputKind, View},
-        menu::Page,
-    };
-    let menu = (lifecycle.commands().input_kind() == InputKind::SharedMenu)
-        .then(|| lifecycle.commands().frame())
-        .flatten()
-        .filter(|command| {
-            // Equipment previews borrow the current actor's committed loadout.
-            !matches!(command.view, View::Editor(Page::Equip))
-                || candidate.editor_character()
-                    == scene
-                        .sim
-                        .candidate
-                        .as_ref()
-                        .and_then(|current| current.editor_character())
+
+    pub fn sample(
+        cache: &'a mut Prediction,
+        request: u64,
+        scene: &Scene,
+        controls: &input::Controls,
+        playback: Option<&battle_audio::Playback>,
+        viewer: Option<&'a crate::menu_scene::Viewer>,
+    ) -> Self {
+        let mut draw = Self {
+            time: HudTime {
+                tick: scene.source.tick,
+                viewer,
+                ..default()
+            },
+            ..default()
+        };
+        if !scene.active() || cache.alpha <= 0. || !scene.sim.lifecycle.prediction_available() {
+            return draw;
+        }
+        let visit = Visit::new(
+            scene,
+            controls.peek(),
+            playback.map_or_default(|p| p.voice_activity()),
+        );
+        let sample = Sample {
+            request,
+            source: scene.source,
+            visit,
+        };
+        cache.predict_battle(sample, |sample, sources| {
+            Branch::predict(scene, &sample.visit, sources)
         });
-    let editor = match menu.as_ref().map(|command| &command.view) {
-        Some(View::Inventory(..)) => candidate.command_script().cloned(),
-        Some(View::Editor(_)) => candidate.editor_frame().cloned(),
-        _ => None,
-    };
-    Ok(Some(Endpoint {
-        menu: menu.map(Box::new),
-        editor: editor.map(Box::new),
-        event: lifecycle.into_event().map(Box::new),
-        cover: scene_cover(&frame).or_else(|| sim.core.transition().cloned()),
-        frame,
-        particles: sim.particles,
-    }))
+        let alpha = cache.alpha;
+        if let Some((branch, generation)) = cache.battle() {
+            let _timer = Timer::start(5);
+            let frame = &branch.next.frame;
+            draw.generation = generation;
+            draw.interpolated = Some(branch.blend.sample(&scene.frame, frame, alpha));
+            draw.time.next = Some(&branch.next);
+            draw.time.visit = alpha;
+            if frame.update != scene.frame.update {
+                draw.time.update = alpha;
+            }
+            if !frame.clock.feedback_paused() {
+                draw.time.feedback = alpha;
+            }
+        }
+        draw
+    }
+
+    pub fn frame<'b>(&'b self, committed: &'b BattleFrame) -> &'b BattleFrame {
+        self.interpolated.unwrap_or(committed)
+    }
+
+    pub fn view<'b>(&'b self, source: &'b BattleFrame) -> battle_view::interpolation::Input<'b> {
+        battle_view::interpolation::Input {
+            source,
+            next: self.time.next.map(|next| &next.frame),
+            revision: (self.time.tick, self.generation),
+            alpha: self.time.visit,
+        }
+    }
 }

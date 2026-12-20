@@ -1,10 +1,8 @@
 //! Named battle effect banks. Programs and particle declarations are editable
 //! semantic data; artwork is reached through explicit model and image references.
 use super::{Art, EffectTexture, SourceBank};
-use crate::{diagnostics::Diagnostics, library::Snapshot, media::Reader, preparation::JSON_LIMIT};
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use crate::prelude::*;
+use crate::{library::Documents, media::Reader};
 
 pub const COMMON: &str = "battle/effects/common/effects.jsonc";
 pub const TECHNIQUES: &str = "battle/effects/techniques/effects.jsonc";
@@ -46,6 +44,15 @@ struct Authored<P = programs::Programs, Child = u16, Media = Artwork> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     artwork: Option<Media>,
 }
+impl<Child, Media> Definition<Child, Media> {
+    /// Only the evidence export uses absolute draw and particle numbers.
+    pub fn observed_programs(&self) -> Result<impl Serialize> {
+        self.programs
+            .iter()
+            .map(|p| programs::observed(p))
+            .collect::<Result<Vec<_>>>()
+    }
+}
 impl<Child: Clone> Definition<Child> {
     fn authored(&self) -> Result<Authored<programs::Programs, Child>> {
         templates::validate(&self.template_names, self.actors.len())?;
@@ -74,7 +81,12 @@ impl Serialize for SourceBank {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let mut bank = serializer.serialize_struct("SourceBank", 4)?;
-        bank.serialize_field("programs", &self.programs)?;
+        bank.serialize_field(
+            "programs",
+            &self
+                .observed_programs()
+                .map_err(serde::ser::Error::custom)?,
+        )?;
         bank.serialize_field("template_names", &self.template_names)?;
         bank.serialize_field("actors", &self.actors)?;
         bank.serialize_field("art", &self.art)?;
@@ -109,7 +121,7 @@ pub struct Artwork<Model = crate::battle_model::document::Model> {
 
 /// Assemble a source bank from the captured documents.
 pub fn read(path: &str, diagnostics: &Diagnostics, mut read: impl Reader) -> Result<SourceBank> {
-    let definition = json(path, &mut read)?;
+    let definition = Arc::unwrap_or_clone(read.selected_json(path, JSON_LIMIT)?);
     prepare(definition, path, diagnostics, read)
 }
 
@@ -124,7 +136,7 @@ fn prepare(
         for (slot, model) in artwork.models {
             let candidate = model.prepare(&mut read);
             if let Some(model) = diagnostics.attempt(&format!("{path} model {slot}"), candidate)? {
-                models.insert(slot, model);
+                models.insert(slot, model.into());
             }
         }
         for texture in artwork.textures.values_mut().flatten() {
@@ -141,14 +153,9 @@ fn prepare(
     Ok(bank)
 }
 
-pub fn capture(
-    snapshot: &mut Snapshot,
-    path: &str,
-    diagnostics: &Diagnostics,
-    cancelled: &impl Fn() -> bool,
-) -> Result<SourceBank> {
-    let definition = json(path, &mut snapshot.reader(cancelled))?;
-    capture_definition(definition, snapshot, path, diagnostics, cancelled)
+pub fn capture(snapshot: &mut Snapshot, path: &str) -> Result<SourceBank> {
+    let definition = Arc::unwrap_or_clone(snapshot.selected_json(path, JSON_LIMIT)?);
+    capture_definition(definition, snapshot, path, &snapshot.diagnostics.clone())
 }
 
 fn capture_definition(
@@ -156,25 +163,11 @@ fn capture_definition(
     snapshot: &mut Snapshot,
     path: &str,
     diagnostics: &Diagnostics,
-    cancelled: &impl Fn() -> bool,
 ) -> Result<SourceBank> {
-    let result = prepare(definition, path, diagnostics, snapshot.reader(cancelled));
-    ensure!(!cancelled(), "battle effect preparation cancelled");
+    let result = prepare(definition, path, diagnostics, &mut *snapshot);
+    snapshot.check()?;
     let bank = result?;
     let models = bank.art.iter().flat_map(|art| art.models.values());
-    crate::battle_model::document::ModelLoader::new(snapshot, diagnostics, cancelled).textures(
-        path,
-        models,
-        "battle effect",
-    )?;
+    snapshot.textures(path, models, diagnostics)?;
     Ok(bank)
-}
-
-fn json(path: &str, read: &mut impl Reader) -> Result<Definition> {
-    crate::library::validate_path(path)?;
-    let bytes = read.read(path)?;
-    requirements!("battle document exceeds size limit: {path}" => bytes.len() <= JSON_LIMIT);
-    crate::library::decode_selected(read, path, &bytes)
-        .map(std::sync::Arc::unwrap_or_clone)
-        .with_context(|| format!("decode battle document {path}"))
 }

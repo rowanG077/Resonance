@@ -2,7 +2,8 @@ use super::{Execution, Fault, Value as Slot, Vm, VmError};
 use crate::{
     Program,
     authored::ValueLayout,
-    managed::{Instruction as Op, Module, PathStep, Selector},
+    managed::{Instruction as Op, PathStep},
+    schema::Graph,
     value::Value,
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -26,7 +27,7 @@ impl Vm {
             return Err(error(Fault::CallShape));
         };
         if managed.result != ty
-            || !matches!(layout.as_slice(), [ValueLayout::Managed(id)] if *id == ty)
+            || !matches!(layout.members.as_slice(), [ValueLayout::Managed(id)] if *id == ty)
         {
             return Err(error(Fault::CallShape));
         }
@@ -61,44 +62,98 @@ impl Vm {
         values.reverse();
         Ok(values)
     }
-    fn managed_path(&self, managed: &Module, index: u32) -> Execution<Vec<PathStep<Value>>> {
-        managed
-            .paths
-            .get(index as usize)
-            .ok_or(Fault::Pc)?
-            .iter()
-            .map(|step| match step {
-                PathStep::Project(ty) => Ok(PathStep::Project(*ty)),
-                PathStep::Member(Selector::Field(name)) => {
-                    Ok(PathStep::Member(Value::String(name.clone())))
-                }
-                PathStep::Member(Selector::Index(slot)) => {
-                    match &self.locals[self.local(*slot)?] {
-                        Slot::Managed(value) => Ok(PathStep::Member(value.clone())),
-                        _ => Err(Fault::Managed(
-                            "metadata index requires a metadata value".into(),
-                        )),
-                    }
-                }
-            })
-            .collect()
-    }
-    pub(super) fn access_path(&mut self, local: u16, path: u32, writing: bool) -> Execution {
+    pub(super) fn access_path(&mut self, base: u16, path: &[PathStep], writing: bool) -> Execution {
         let program = self.program.clone();
-        let managed = program.managed_module().ok_or(Fault::Pc)?;
-        let graph = &managed.graph;
-        let value = writing.then(|| self.managed_pop()).transpose()?;
-        let path = self.managed_path(managed, path)?;
-        let slot = self.local(local)?;
-        let Slot::Managed(root) = &mut self.locals[slot] else {
+        let graph = &program.managed_module().ok_or(Fault::Pc)?.graph;
+        let update = writing.then(|| self.managed_pop()).transpose()?;
+        let root = self.local(base, 1)?;
+        let Slot::Managed(value) = &mut self.slots[root] else {
             return Err(Fault::CallShape);
         };
-        if let Some(value) = value {
-            root.set_path(&path, value, graph).map_err(Fault::Managed)?;
+        // Temporarily own the root to read saved index slots without forcing
+        // a copy of the edited map or list on every write.
+        let mut value = std::mem::replace(value, Value::Null);
+        let result = if let Some(update) = update {
+            self.write_path(&mut value, path, update, graph)
+                .map(|()| None)
+        } else {
+            path.iter()
+                .try_fold(value.clone(), |current, step| match step {
+                    PathStep::Project(ty) => graph
+                        .project(*ty, &current.into())
+                        .map(Value::from)
+                        .map_err(Fault::Managed),
+                    _ => current
+                        .get(self.key(step)?)
+                        .cloned()
+                        .map_err(Fault::Managed),
+                })
+                .map(Some)
+        };
+        self.slots[root] = Slot::Managed(value);
+        if let Some(read) = result? {
+            self.push(Slot::Managed(read))?;
+        }
+        Ok(())
+    }
+
+    fn key<'a>(&'a self, step: &'a PathStep) -> Execution<&'a Value> {
+        match step {
+            PathStep::Field(key) => Ok(key),
+            PathStep::Index(local) => match &self.slots[self.local(*local, 1)?] {
+                Slot::Managed(value) => Ok(value),
+                _ => Err(Fault::Managed(
+                    "metadata index requires a metadata value".into(),
+                )),
+            },
+            PathStep::Project(_) => unreachable!(),
+        }
+    }
+
+    fn write_path(
+        &self,
+        root: &mut Value,
+        path: &[PathStep],
+        value: Value,
+        graph: &Graph,
+    ) -> Execution {
+        let Some((step, tail)) = path.split_first() else {
+            *root = value;
+            return Ok(());
+        };
+        if let PathStep::Project(ty) = step {
+            let mut payload = Value::from(
+                graph
+                    .project(*ty, &root.clone().into())
+                    .map_err(Fault::Managed)?,
+            );
+            self.write_path(&mut payload, tail, value, graph)?;
+            *root = Value::from(
+                graph
+                    .construct(*ty, payload.into())
+                    .map_err(Fault::Managed)?,
+            );
             return Ok(());
         }
-        let value = root.get_path(&path, graph).map_err(Fault::Managed)?;
-        self.push(Slot::Managed(value))
+        let key = self.key(step)?;
+        let child = match root {
+            Value::List(items) => Arc::make_mut(items)
+                .get_mut(key.index().map_err(Fault::Managed)?)
+                .ok_or_else(|| Fault::Managed("list index out of bounds".into()))?,
+            Value::Map(fields) => {
+                let key = key.key().map_err(Fault::Managed)?;
+                let fields = Arc::make_mut(fields);
+                if tail.is_empty() {
+                    fields.insert(key.into_owned(), value);
+                    return Ok(());
+                }
+                fields
+                    .get_mut(key.as_ref())
+                    .ok_or_else(|| Fault::Managed(format!("missing key {key:?}")))?
+            }
+            _ => return Err(Fault::Managed("assignment requires a list or map".into())),
+        };
+        self.write_path(child, tail, value, graph)
     }
     pub(super) fn managed_op(&mut self, op: Op) -> Execution {
         let program = self.program.clone();
@@ -138,14 +193,9 @@ impl Vm {
                     normalize(ty, result)?
                 }
             }
-            Op::Literal(index) => managed
-                .literals
-                .get(index as usize)
-                .cloned()
-                .ok_or(Fault::Pc)?,
+            Op::Literal(value) => value,
             Op::List(count) => Value::List(Arc::new(self.managed_values(count.into())?)),
-            Op::Record(index) => {
-                let names = managed.records.get(index as usize).ok_or(Fault::Pc)?;
+            Op::Record(names) => {
                 let mut fields = BTreeMap::new();
                 for name in names.iter().rev() {
                     fields.insert(name.clone(), self.managed_pop()?);

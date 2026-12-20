@@ -2,9 +2,9 @@
 use super::*;
 use ffv1::decoder::Decoder;
 use matroska_demuxer::{MatroskaFile, TrackEntry, TrackType};
+use resonance_content::Required;
 #[cfg(test)]
 use resonance_content::observe;
-use resonance_content::requirements;
 use std::{collections::BTreeSet, io::BufReader};
 
 const RESOLUTION: (u32, u32) = (640, 480);
@@ -25,9 +25,8 @@ impl Timestamp {
         // GQSEAF uses the NTSC 60000/1001 Hz VI clock. Matroska rounds PTS to
         // milliseconds; permit that quantization, never a half-tick ambiguity.
         let tick = self.pts as f64 * time_base * (60_000. / 1001.);
-        requirements!("timestamp is not on the NTSC VI clock" =>
-            self.pts >= 0, tick <= f64::from(u32::MAX), (tick - tick.round()).abs() <= 0.04
-        );
+        (self.pts >= 0 && tick <= f64::from(u32::MAX) && (tick - tick.round()).abs() <= 0.04)
+            .require("timestamp is not on the NTSC VI clock")?;
         first_vi
             .checked_add(tick.round() as i64)
             .context("VI index overflow")
@@ -35,16 +34,17 @@ impl Timestamp {
 }
 
 fn index(timestamps: &[Timestamp], time_base: f64, first_vi: i64) -> Result<Vec<Frame>> {
-    requirements!("video must start at PTS zero" => timestamps.first().is_some_and(|f| f.pts == 0));
+    timestamps
+        .first()
+        .is_some_and(|f| f.pts == 0)
+        .require("video must start at PTS zero")?;
     let mut frames = Vec::with_capacity(timestamps.len());
     for (index, sample) in timestamps.iter().enumerate() {
         let vi = sample.vi(time_base, first_vi)?;
-        ensure!(
-            frames
-                .last()
-                .is_none_or(|previous: &Frame| previous.vi < vi && previous.pts < sample.pts),
-            "video timestamps repeat or go backward"
-        );
+        frames
+            .last()
+            .is_none_or(|previous: &Frame| previous.vi < vi && previous.pts < sample.pts)
+            .require("video timestamps repeat or go backward")?;
         frames.push(Frame {
             index,
             pts: sample.pts,
@@ -78,12 +78,11 @@ pub(super) fn reuse(
             return Ok(false);
         };
         let name = format!("vi-{vi:06}.png");
-        requirements!("cached video image differs from its extraction manifest" =>
-            image["path"] == name, image["sha256"] == pair::file_hash(&cache.join(&name))?
-        );
+        (image["path"] == name && image["sha256"] == pair::file_hash(&cache.join(&name))?)
+            .require("cached video image differs from its extraction manifest")?;
         selected.push(image.clone());
     }
-    ensure!(!output.exists(), "video-frame output already exists");
+    (!output.exists()).require("video-frame output already exists")?;
     fs::create_dir_all(output)?;
     for image in &selected {
         let name = image["path"].as_str().unwrap();
@@ -101,39 +100,37 @@ fn rgb_decoder(track: &TrackEntry) -> Result<Decoder> {
     let video = track.video().context("missing movie video dimensions")?;
     let width = u32::try_from(video.pixel_width().get())?;
     let height = u32::try_from(video.pixel_height().get())?;
-    requirements! {
-        "expected native-resolution lossless RGB FFV1" => (width, height) == RESOLUTION;
-        "expected an FFV1 movie track" => track.codec_id() == "V_FFV1";
-    }
+    ((width, height) == RESOLUTION).require("expected native-resolution lossless RGB FFV1")?;
+    (track.codec_id() == "V_FFV1").require("expected an FFV1 movie track")?;
     let config = track
         .codec_private()
         .context("expected FFV1 version 3 with a configuration record")?;
     let decoder = Decoder::new(config, width, height)?;
     let record = decoder.config_record();
-    requirements!("expected lossless 8-bit RGB FFV1" =>
-        record.colorspace_type == 1, record.bits_per_raw_sample == 8, record.chroma_planes,
-        !record.extra_plane, record.log2_h_chroma_subsample == 0,
-        record.log2_v_chroma_subsample == 0
-    );
+    (record.colorspace_type == 1
+        && record.bits_per_raw_sample == 8
+        && record.chroma_planes
+        && !record.extra_plane
+        && record.log2_h_chroma_subsample == 0
+        && record.log2_v_chroma_subsample == 0)
+        .require("expected lossless 8-bit RGB FFV1")?;
     // rust-av allocates entropy contexts by table count but RGB uses
     // two plane groups. Reject this unsupported profile before decoding.
-    requirements!("RGB FFV1 requires two quantization tables with this decoder" =>
-        record.quant_table_set_count >= 2
-    );
+    (record.quant_table_set_count >= 2)
+        .require("RGB FFV1 requires two quantization tables with this decoder")?;
     Ok(decoder)
 }
 
 pub(super) fn run(video: &Path, output: &Path, first_vi: i64, requested: &[u32]) -> Result<()> {
-    ensure!(!output.exists(), "video-frame output already exists");
+    (!output.exists()).require("video-frame output already exists")?;
     let mut input = MatroskaFile::open(BufReader::new(fs::File::open(video)?))?;
     let mut tracks = input
         .tracks()
         .iter()
         .filter(|t| t.track_type() == TrackType::Video);
     let track = tracks.next().context("missing video track")?;
-    requirements!("expected one unencoded video track" =>
-        tracks.next().is_none(), track.content_encodings().is_none()
-    );
+    (tracks.next().is_none() && track.content_encodings().is_none())
+        .require("expected one unencoded video track")?;
     let id = track.track_number().get();
     let mut decoder = rgb_decoder(track)?;
     let scale = input.info().timestamp_scale().get();
@@ -147,7 +144,7 @@ pub(super) fn run(video: &Path, output: &Path, first_vi: i64, requested: &[u32])
         if packet.track != id {
             continue;
         }
-        ensure!(!packet.is_invisible, "invisible video frame is unsupported");
+        (!packet.is_invisible).require("invisible video frame is unsupported")?;
         let pts = i64::try_from(
             packet
                 .timestamp
@@ -157,9 +154,8 @@ pub(super) fn run(video: &Path, output: &Path, first_vi: i64, requested: &[u32])
         // Unselected frames still advance FFV1 entropy state.
         let frame = decoder.decode_frame(&packet.data)?;
         let pixels = (width * height) as usize;
-        requirements!("invalid decoded RGB planes" =>
-            frame.buf.len() == 3, frame.buf.iter().all(|p| p.len() == pixels)
-        );
+        (frame.buf.len() == 3 && frame.buf.iter().all(|p| p.len() == pixels))
+            .require("invalid decoded RGB planes")?;
         let frame_index = timestamps.len();
         let stamp = Timestamp { pts };
         let vi = stamp.vi(TIME_BASE, first_vi)?;
@@ -179,9 +175,10 @@ pub(super) fn run(video: &Path, output: &Path, first_vi: i64, requested: &[u32])
     // marking an extraction complete. Never substitute a neighboring image.
     let frames = index(&timestamps, TIME_BASE, first_vi)?;
     for vi in requested {
-        requirements!("no video presentation at VI {vi}" =>
-            frames.iter().any(|frame| frame.vi == i64::from(vi))
-        );
+        frames
+            .iter()
+            .any(|frame| frame.vi == i64::from(vi))
+            .require_with(|| format!("no video presentation at VI {vi}"))?;
     }
     fs::write(
         output.join("frames.json"),

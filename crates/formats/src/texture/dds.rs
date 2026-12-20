@@ -1,85 +1,131 @@
-//! Single 2D DDS images and their authored mip levels, without color conversion.
+//! Checked 2D DDS images. All authored extents must exist before a caller
+//! can expand a single pixel, including readers that only need the base image.
 use super::*;
 
 pub fn decode(bytes: &[u8]) -> Result<Vec<Pixels>> {
-    let word = |at| -> Result<u32> {
-        Ok(u32::from_le_bytes(
-            bytes
-                .get(at..at + 4)
-                .context("truncated DDS header")?
-                .try_into()?,
-        ))
-    };
+    Ok(read(bytes, None)?.collect())
+}
+
+/// Steam TOTEXP_P stores a length-prefixed legacy surface. Its RGB565 expansion
+/// and interpolation differ from those of the general-purpose DDS codecs.
+pub fn steam(
+    bytes: &[u8],
+    expected: [u32; 2],
+) -> Result<impl ExactSizeIterator<Item = Pixels> + '_> {
+    let (length, image) = bytes.split_first_chunk().context("truncated Steam word")?;
     ensure!(
-        bytes.len() <= MAX_BYTES && bytes.get(..4) == Some(b"DDS "),
+        u32::from_le_bytes(*length) as usize == image.len(),
+        "Steam DDS length mismatch"
+    );
+    read(image, Some(expected))
+}
+
+fn read(
+    bytes: &[u8],
+    descriptor: Option<[u32; 2]>,
+) -> Result<impl ExactSizeIterator<Item = Pixels> + '_> {
+    ensure!(
+        bytes.len() <= MAX_BYTES && bytes.starts_with(b"DDS "),
         "expected bounded DDS image"
     );
+    let (header, mut data) = bytes
+        .split_first_chunk::<128>()
+        .context("truncated DDS header")?;
+    let word = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
+    ensure!(word(4) == 124 && word(76) == 32, "invalid DDS header size");
+    let (flags, width, height, count) = (word(8), word(16), word(12), word(28));
     ensure!(
-        word(4)? == 124 && word(76)? == 32,
-        "invalid DDS header size"
-    );
-    let (width, height) = (word(16)?, word(12)?);
-    byte_count(width, height)?;
-    ensure!(
-        word(24)? <= 1 && word(112)? == 0,
+        word(24) <= 1 && word(112) == 0,
         "DDS arrays, volumes and cube maps are unsupported"
     );
-    let count = word(28)?.max(1);
-    ensure!(count <= width.max(height).ilog2() + 1, "too many DDS mips");
-    let fourcc = word(84)?;
-    let (mut at, format, opaque) = if fourcc == u32::from_le_bytes(*b"DX10") {
+    let steam = descriptor.is_some();
+    if steam {
+        ensure!(flags & 0x1007 == 0x1007, "missing DDS texture fields");
         ensure!(
-            word(132)? == 3 && word(136)? & 4 == 0 && word(140)? == 1,
-            "expected one 2D DDS image"
+            word(24) == 0 && word(116) == 0 && word(120) == 0 && flags & 0x800000 == 0,
+            "unsupported DDS volume, cube or complex surface"
         );
-        let opaque = match word(144)? {
-            0 | 1 => false,
-            3 => true, // DDS_ALPHA_MODE_OPAQUE
-            mode => anyhow::bail!("unsupported DDS alpha mode {mode}"),
-        };
-        (148, word(128)?, opaque)
-    } else {
-        let format = match &fourcc.to_le_bytes() {
-            b"DXT1" => 71,
-            b"DXT3" => 74,
-            b"DXT5" => 77,
-            _ if fourcc == 0 && word(88)? == 32 => {
-                match [word(92)?, word(96)?, word(100)?, word(104)?] {
-                    [0xff, 0xff00, 0xff0000, 0xff000000] => 28,
-                    [0xff0000, 0xff00, 0xff, 0xff000000] => 87,
-                    _ => anyhow::bail!("expected RGBA8 or BGRA8 DDS channels"),
-                }
-            }
-            _ => anyhow::bail!("unsupported DDS pixel format"),
-        };
-        (128, format, false)
+        ensure!(word(108) & 0x1000 != 0, "DDS is not a texture");
+        ensure!(
+            word(80) == 4 && header[88..108] == [0; 20],
+            "unsupported DDS pixel format"
+        );
+        if flags & 0x20000 != 0 {
+            ensure!(count != 0, "DDS mip count is zero");
+        } else {
+            ensure!(count <= 1, "DDS mip count has no flag");
+        }
+    }
+
+    let mut opaque = false;
+    let format = match &header[84..88] {
+        b"DXT1" => 71,
+        b"DXT3" => 74,
+        b"DXT5" => 77,
+        other if steam => anyhow::bail!("unsupported DDS compression {other:?}"),
+        b"DX10" => {
+            let (dx, rest) = data
+                .split_first_chunk::<20>()
+                .context("truncated DDS header")?;
+            data = rest;
+            let fields = dx.as_chunks::<4>().0;
+            let [format, dimension, flags, layers, alpha] =
+                std::array::from_fn(|i| u32::from_le_bytes(fields[i]));
+            ensure!(
+                dimension == 3 && flags & 4 == 0 && layers == 1,
+                "expected one 2D DDS image"
+            );
+            opaque = match alpha {
+                0 | 1 => false,
+                3 => true,
+                mode => anyhow::bail!("unsupported DDS alpha mode {mode}"),
+            };
+            format
+        }
+        _ if word(84) == 0 && word(88) == 32 => match [word(92), word(96), word(100), word(104)] {
+            [0xff, 0xff00, 0xff0000, 0xff000000] => 28,
+            [0xff0000, 0xff00, 0xff, 0xff000000] => 87,
+            _ => anyhow::bail!("expected RGBA8 or BGRA8 DDS channels"),
+        },
+        _ => anyhow::bail!("unsupported DDS pixel format"),
     };
     let codec = match format {
-        28 | 29 | 87 | 91 => None,
-        71 | 72 => Some(Codec(8, bcdec_rs::bc1)),
-        74 | 75 => Some(Codec(16, bcdec_rs::bc2)),
-        77 | 78 => Some(Codec(16, bcdec_rs::bc3)),
-        98 | 99 => Some(Codec::BC7),
+        28 | 29 | 87 | 91 => Codec::Rgba,
+        71 | 72 => Codec::Blocks(8, if steam { block::bc1 } else { bcdec_rs::bc1 }),
+        74 | 75 => Codec::Blocks(16, if steam { block::bc2 } else { bcdec_rs::bc2 }),
+        77 | 78 => Codec::Blocks(16, if steam { block::bc3 } else { bcdec_rs::bc3 }),
+        98 | 99 => Codec::BC7,
         _ => anyhow::bail!("unsupported DDS format {format}"),
     };
-    if codec.is_none() {
+    let ranges: Vec<_> = read_mips([width, height], count.max(1) as usize, |index, size| {
+        let length = codec.size(size);
+        if index == 0 {
+            if matches!(codec, Codec::Rgba) {
+                ensure!(
+                    flags & 8 == 0 || word(20) == width * 4,
+                    "DDS rows must be tightly packed"
+                );
+            } else if steam && flags & 0x80000 != 0 {
+                ensure!(
+                    word(20) as usize == length,
+                    "incorrect DDS base level length"
+                );
+            }
+        }
+        let (payload, rest) = data.split_at_checked(length).context("truncated DDS mip")?;
+        data = rest;
+        Ok((size, payload))
+    })?;
+    ensure!(data.is_empty(), "unexpected trailing DDS bytes");
+    if let Some(size) = descriptor {
         ensure!(
-            word(8)? & 8 == 0 || word(20)? == width * 4,
-            "DDS rows must be tightly packed"
+            size == [width, height],
+            "Steam texture descriptor and DDS dimensions differ"
         );
     }
-    let mut levels = Vec::new();
-    let mut total = 0;
-    for index in 0..count as usize {
-        let [w, h] = mip(width, height, index);
-        let size = byte_count(w, h)?;
-        let length = codec.map_or(size, |c| c.size(w, h));
-        let payload = bytes.get(at..at + length).context("truncated DDS mip")?;
-        at += length;
-        total += size;
-        ensure!(total <= MAX_BYTES, "DDS mip chain exceeds decoded budget");
-        let mut level = decode_level(w, h, Cow::Borrowed(payload), codec)?;
-        let bgra = matches!(format, 87 | 91);
+    let bgra = matches!(format, 87 | 91);
+    Ok(ranges.into_iter().map(move |(size, payload)| {
+        let mut level = codec.decode(size, Cow::Borrowed(payload));
         if opaque || bgra {
             for pixel in level.rgba.as_chunks_mut::<4>().0 {
                 if bgra {
@@ -90,11 +136,8 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Pixels>> {
                 }
             }
         }
-        levels.push(level);
-    }
-    ensure!(at == bytes.len(), "unexpected trailing DDS bytes");
-    validate_levels(&levels)?;
-    Ok(levels)
+        level
+    }))
 }
 
 #[cfg(test)]

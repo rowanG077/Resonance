@@ -1,6 +1,5 @@
 //! Parameters for the native Defense System coordination controller.
-use anyhow::Result;
-use std::collections::BTreeSet;
+use crate::prelude::*;
 
 pub const PATH: &str = "battle/defense-system.jsonc";
 
@@ -101,11 +100,11 @@ impl<Enemy: PartialEq + Clone, Audio> Definition<Enemy, Audio> {
 }
 impl Definition {
     pub fn validate(&self) -> Result<()> {
-        requirements! {
-            "invalid native Defense System member identity" =>
-                self.enemies().iter().all(|&&id| usize::from(id) < crate::monster::MONSTER_COUNT);
-            "missing native Defense System repair sound" => self.repair_sound != 0;
-        }
+        self.enemies()
+            .iter()
+            .all(|&&id| usize::from(id) < crate::monster::MONSTER_COUNT)
+            .require("invalid native Defense System member identity")?;
+        (self.repair_sound != 0).require("missing native Defense System repair sound")?;
         self.validate_rules()
     }
 }
@@ -113,16 +112,17 @@ impl<Enemy: Ord, Audio> Definition<Enemy, Audio> {
     pub fn validate_rules(&self) -> Result<()> {
         let ids = self.enemies();
         let parts = &self.parts;
-        requirements! {
-            "Defense System members must be distinct" =>
-                ids.into_iter().collect::<BTreeSet<_>>().len() == ids.len();
-            "Defense System exceeds formation capacity" => (1..=2).contains(&parts.orbit_count);
-            "invalid Defense System attachment slots" =>
-                parts.arm_joints.iter().collect::<BTreeSet<_>>().len() == 4,
-                parts.arm_joints
-                    .iter()
-                    .all(|joint| !joint.is_empty() && !joint.chars().any(char::is_control));
-        }
+        (ids.into_iter().collect::<BTreeSet<_>>().len() == ids.len())
+            .require("Defense System members must be distinct")?;
+        (1..=2)
+            .contains(&parts.orbit_count)
+            .require("Defense System exceeds formation capacity")?;
+        (parts.arm_joints.iter().collect::<BTreeSet<_>>().len() == 4
+            && parts
+                .arm_joints
+                .iter()
+                .all(|joint| !joint.is_empty() && !joint.chars().any(char::is_control)))
+        .require("invalid Defense System attachment slots")?;
         self.validate_controller()
     }
 }
@@ -130,34 +130,31 @@ impl<Enemy: Ord, Audio> Definition<Enemy, Audio> {
 impl<Enemy, Audio, Parts> Definition<Enemy, Audio, Parts> {
     pub fn validate_controller(&self) -> Result<()> {
         for member in [&self.core, &self.repair] {
-            requirements!("invalid Defense System fixed placement" =>
-                member.position.into_iter().all(f32::is_finite), member.heading.is_finite()
-            );
+            (member.position.into_iter().all(f32::is_finite) && member.heading.is_finite())
+                .require("invalid Defense System fixed placement")?;
         }
         let deployment = self.deployment;
         let cycle = self.repair_cycle;
         let messages = &self.messages;
-        requirements! {
-            "invalid Defense System repair cycle" =>
-                cycle.self_ticks > 0, cycle.orbit_ticks > 0,
-                (1..=100).contains(&cycle.self_percent),
-                (1..=100).contains(&cycle.orbit_percent),
-                cycle.defense_divisor > 0, cycle.defense_multiplier <= cycle.defense_divisor;
-            "invalid Defense System messages" =>
-                messages.duration > 0,
-                [&messages.automatic, &messages.orbit, &messages.deployment]
-                    .into_iter()
-                    .all(|text| !text.trim().is_empty() && !text.contains('\0'));
-        }
-        requirements!("invalid Defense System deployment" =>
-            deployment.ticks > 0,
-            (1..=100).contains(&deployment.hp_percent),
-            deployment.rate.is_finite(), deployment.rate > 0.
-        );
+        (cycle.self_ticks > 0
+            && cycle.orbit_ticks > 0
+            && (1..=100).contains(&cycle.self_percent)
+            && (1..=100).contains(&cycle.orbit_percent)
+            && cycle.defense_divisor > 0
+            && cycle.defense_multiplier <= cycle.defense_divisor)
+            .require("invalid Defense System repair cycle")?;
+        (messages.duration > 0
+            && [&messages.automatic, &messages.orbit, &messages.deployment]
+                .into_iter()
+                .all(|text| !text.trim().is_empty() && !text.contains('\0')))
+        .require("invalid Defense System messages")?;
+        (deployment.ticks > 0
+            && (1..=100).contains(&deployment.hp_percent)
+            && deployment.rate.is_finite()
+            && deployment.rate > 0.)
+            .require("invalid Defense System deployment")?;
         let [start, end] = self.camera_yaw_limits;
-        requirements!("invalid Defense System camera limits" =>
-            start.is_finite(), end.is_finite(), start >= 0., start < end, end <= 360.
-        );
-        Ok(())
+        (start.is_finite() && end.is_finite() && start >= 0. && start < end && end <= 360.)
+            .require("invalid Defense System camera limits")
     }
 }

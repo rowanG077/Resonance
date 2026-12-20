@@ -1,8 +1,6 @@
 use super::*;
-use crate::{
-    loading::Resident,
-    test_support::{TestApp, observe},
-};
+use crate::loading::Resident;
+use crate::test_support::prelude::*;
 use std::sync::atomic::Ordering::{Acquire, Release};
 
 #[test]
@@ -21,13 +19,13 @@ fn failed_costume_loading_recovers_once_instead_of_resetting_readiness() -> Resu
         .as_ref()
         .context("alternate field model missing")?;
     let resource = u32::try_from(library.catalogue()?.resolve(model)?)?;
-    let mut snapshot = library.snapshot_with(&package.menu.files)?;
-    resonance_content::field::document::script::capture_model(
-        &mut snapshot,
-        &mut package.assets,
-        model,
-        &|| false,
-    )?;
+    let mut snapshot = library.snapshot().with_common(&package.menu().files)?;
+    let selected = resonance_content::field::document::ResourceSelection::Model {
+        model: model.clone(),
+        binding: None,
+    };
+    let active = package.resources().clone();
+    package.extend(&mut snapshot, &selected, active)?;
     // Corrupt an already captured model to exercise renderer failure retirement,
     // independently of the selected-resource worker's strict source validation.
     let actor = package
@@ -36,17 +34,10 @@ fn failed_costume_loading_recovers_once_instead_of_resetting_readiness() -> Resu
         .iter_mut()
         .find(|actor| actor.resource == resource)
         .context("missing captured costume")?;
-    for part in &mut actor.parts {
+    for part in &mut Arc::make_mut(actor).parts {
         part.mesh = "missing-costume.glb".into();
     }
-    Arc::make_mut(&mut package.menu).files =
-        Arc::new(resonance_content::prepared::Files::from_snapshot(
-            snapshot,
-            || false,
-            resonance_content::diagnostics::Diagnostics::default(),
-        )?);
-    let mut session =
-        crate::new_game::Session::load_prepared(Arc::new(package), Some(&checkpoint), None)?;
+    let mut session = Arc::new(package).resume(&checkpoint)?;
     // The test app has no GLTF loader. Only request the deliberately broken model.
     let world = &mut session.events.world;
     world.party = None;
@@ -56,8 +47,7 @@ fn failed_costume_loading_recovers_once_instead_of_resetting_readiness() -> Resu
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, AssetPlugin::default()))
         .init_asset::<Image>()
-        .init_asset::<bevy::gltf::Gltf>()
-        .init_asset::<WorldAsset>()
+        .init_asset::<crate::model_asset::Model>()
         .init_resource::<Assets<Mesh>>()
         .init_resource::<crate::scene::SampledImages>()
         .init_resource::<Resident>()
@@ -106,9 +96,9 @@ fn battle_return_removes_actor_rendering_before_resuming_animation() -> Result<(
     let install = crate::test_support::Install::at(crate::test_support::asset_root())?;
     let package = install.field(7)?;
     let manifest = &package.assets;
-    let progress = crate::test_support::field_checkpoint(&package.menu.files)?.progress;
+    let progress = crate::test_support::field_checkpoint(&package.menu().session)?.progress;
     let mut field = package.enter(resonance_game::field::FieldEntry {
-        persistent: progress.into_state(&package.menu.session)?,
+        persistent: progress.into_state(&package.menu().session)?,
         ..Default::default()
     })?;
     field.events.world.actors.clear();
@@ -125,19 +115,19 @@ fn battle_return_removes_actor_rendering_before_resuming_animation() -> Result<(
     let mut roots = Vec::new();
     for id in [1, 2] {
         let actor = &app.read_resource::<Session>().events.world.actors[&id];
-        let mut part = ActorPart::new(id, actor, 0, 0, vec![]);
+        let mut part = ActorPart::new(id, actor, 0, 0);
         part.prepared = true;
         let entity = app.spawn_node(part);
         art.instances.insert(id, vec![entity]);
         roots.push(entity);
     }
-    let bone = app.spawn_node((Transform::IDENTITY, ChildOf(roots[0])));
+    use crate::sparse_animation::affine::PoseFixture;
+    let [bone] = app.hierarchy(roots[0], [Transform::IDENTITY]);
     app.world_mut()
         .entity_mut(roots[0])
-        .insert(crate::field_animation::Rig::new(vec![(
-            bone,
-            Transform::IDENTITY,
-        )]));
+        .insert(crate::field_animation::Rig::new(
+            crate::model_asset::Instance::fixture(bone.root, [Transform::IDENTITY]),
+        ));
     app.insert_resource(art);
     app.run_once(shadows::sync);
     app.read_resource::<Resident>().battle.store(true, Release);
@@ -162,7 +152,7 @@ fn battle_return_removes_actor_rendering_before_resuming_animation() -> Result<(
     resonance_content::observe! {
         "after battle victory";
         app.world().get_entity(roots[0]).is_err();
-        app.world().get_entity(bone).is_err();
+        app.world().get::<Batch>(bone.root).is_none();
         app.world().get_entity(roots[1]).is_ok();
         art.instances.keys().copied().collect::<Vec<_>>() => [2];
     }

@@ -3,13 +3,13 @@ use crate::prelude::*;
 use crate::{menu_labels, text};
 use resonance_content::{menu_data::*, options};
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
-    let menu = source.menu()?;
-    library.save(MANUAL_PATH, &manual(&menu)?)?;
-    library.save(RENAME_PATH, &rename(&menu)?)?;
-    let options = customize(&menu, source)?;
+pub(crate) fn cook(job: Import<'_>) -> Result<()> {
+    let menu = job.source.menu()?;
+    job.output.save(MANUAL_PATH, &manual(&menu)?)?;
+    job.output.save(RENAME_PATH, &rename(&menu)?)?;
+    let options = customize(&menu, job.source)?;
     options.validated_defaults()?;
-    library.save(options::PATH, &options)
+    job.output.save(options::PATH, &options)
 }
 
 fn manual(source: &Menu<'_>) -> Result<TrainingManual> {
@@ -18,10 +18,9 @@ fn manual(source: &Menu<'_>) -> Result<TrainingManual> {
     let counts = source.image.slice(0x768e9c, MANUAL_CHAPTERS)?;
     let flags = source.image.slice(0x770a68, MANUAL_CHAPTERS * 5)?;
     let chapters = read_rows(counts.iter().enumerate(), |(chapter, &count)| {
-        ensure!(
-            (1..=5).contains(&count),
-            "invalid Steam manual chapter length"
-        );
+        (1..=5)
+            .contains(&count)
+            .require("invalid Steam manual chapter length")?;
         let mut entries = Vec::new();
         for topic in 0..usize::from(count) {
             let index = chapter * 5 + topic;
@@ -95,7 +94,7 @@ fn colors(row: &[u8]) -> WindowColors {
 pub(super) fn window_themes(image: &PeImage) -> Result<([WindowColors; 3], u8)> {
     let rows = image.rows::<28>(0x7838d4, 3)?;
     let window = (image.byte(0x8c5b0c + 0xaa)? >> 2) & 3;
-    ensure!(window < 3, "invalid default window");
+    (window < 3).require("invalid default window")?;
     Ok((std::array::from_fn(|i| colors(&rows[i])), window))
 }
 
@@ -132,11 +131,8 @@ fn customize(source: &Menu<'_>, steam: &Source) -> Result<options::Document> {
         "display".into(),
         caption("mn_custom_text_ask_settings")?.replace('\u{a0}', " "),
     );
-    engine
-        .options
-        .get_mut("resolution")
-        .context("missing resolution option")?
-        .name = caption("mn_custom_text_resolution")?;
+    lookup!(mut engine.options["resolution"] => "missing resolution option")?.name =
+        caption("mn_custom_text_resolution")?;
     native!(reader source; directory { names: 0x8c6550, help: 0x8c6568, labels: 0x8c6688 });
     // Movie subtitles use the string eleven places after the first caption,
     // with no row in the language directory. The controls row keeps its engine text.
@@ -155,28 +151,24 @@ fn customize(source: &Menu<'_>, steam: &Source) -> Result<options::Document> {
     }
     let (themes, window) = window_themes(source.image)?;
     let native = source.image.slice(0x8c5b0c, 0x11c)?;
-    let defaults = CustomizeSettings {
-        message_speed: native[0],
-        battle_rank: native[0xb9],
+    let defaults = columns! { CustomizeSettings {
+        bytes native => { message_speed: 0, battle_rank: 0xb9 };
+        bits native[0xa4] => { stereo: 1 };
+        bits native[1] => {
+            battle_voiceover: 1, event_voiceover: 2, skit_notifications: 4,
+            movie_subtitles: 8, battle_auto_zoom: 16, rumble: 32,
+        };
+    } with {
         window,
         background: native[0xaa] >> 4,
         colors: themes[usize::from(window)].clone(),
-        volumes: Volumes {
-            music: native[0xa5],
-            effects: native[0xa6],
-            voice: native[0xa7],
-            battle_effects: native[0xa8],
-            battle_voice: native[0xa9],
-        },
-        stereo: native[0xa4] & 1 != 0,
-        battle_voiceover: native[1] & 1 != 0,
-        event_voiceover: native[1] & 2 != 0,
-        skit_notifications: native[1] & 4 != 0,
-        movie_subtitles: native[1] & 8 != 0,
-        battle_auto_zoom: native[1] & 16 != 0,
-        rumble: native[1] & 32 != 0,
+        volumes: columns! { Volumes {
+            bytes native => {
+                music: 0xa5, effects: 0xa6, voice: 0xa7, battle_effects: 0xa8, battle_voice: 0xa9,
+            };
+        } },
         ..Default::default()
-    };
+    } };
     let controls = named(&options::BUTTONS, options::ACTIONS.map(String::from));
     let mut captions = engine.labels;
     captions.extend([
@@ -185,15 +177,12 @@ fn customize(source: &Menu<'_>, steam: &Source) -> Result<options::Document> {
         ("color".into(), "□".into()),
         ("volume".into(), "♪".into()),
     ]);
-    for (directory, keys) in [
-        (0x8c66a0, ["audio_english", "audio_japanese"]),
-        (0x8c6640, ["cancel_help", "default_help"]),
-        (0x8c6580, ["on", "off"]),
-    ] {
-        for (key, value) in keys.into_iter().zip(source.strings(directory, 2)?) {
-            captions.insert(key.into(), value);
-        }
-    }
+    captions.extend(captions! {
+        directories |_, dir, i| source.caption(source.directory(dir)?, i);
+        0x8c66a0, 0, "" => [audio_english, audio_japanese],
+        0x8c6640, 0, "" => [cancel_help, default_help],
+        0x8c6580, 0, "" => [on, off],
+    }?);
     captions.insert("cancel".into(), source.caption(labels, 13)?);
     captions.insert("default".into(), source.caption(labels, 14)?);
     let mut actions = source.strings(0x8c6628, 6)?;

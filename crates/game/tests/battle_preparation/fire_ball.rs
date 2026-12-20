@@ -4,60 +4,110 @@ use std::collections::BTreeSet;
 
 /// Follow the released action, independently of interruptions to the caster.
 /// A frame can both launch and land a projectile, so consume cues in order.
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq)]
 pub(super) struct Volley {
     pub parent: Option<ActionId>,
     pub release: Option<ActionId>,
     pub released_at: Option<u32>,
+    pub slot: Option<resonance_battle::SpellSlot>,
     pub shots: Vec<u32>,
     pub completed: Option<u32>,
     pub hits: usize,
+    pub parent_done: bool,
+    pub expired: BTreeSet<ProjectileId>,
+    admission_tp: Option<u16>,
     damaging_hit: bool,
-    projectiles: BTreeSet<ProjectileId>,
+    pub projectiles: BTreeSet<ProjectileId>,
 }
 
 impl Volley {
-    pub fn record(&mut self, frame: BattleFrame, owner: ActorId, tick: u32, require_parent: bool) {
-        for cue in frame.cues {
-            match cue {
+    #[cfg(feature = "test-support")]
+    pub fn tracking(parent: ActionId) -> Self {
+        Self {
+            parent: Some(parent),
+            ..Default::default()
+        }
+    }
+
+    pub fn record(
+        &mut self,
+        frame: &BattleFrame,
+        owner: ActorId,
+        tick: u32,
+        require_parent: bool,
+        party_targets: Option<&[ActorId]>,
+    ) {
+        for cue in &frame.cues {
+            match *cue {
                 Cue::Started { actor, action, .. } if actor == owner && self.parent.is_none() => {
+                    if party_targets.is_some()
+                        && !matches!(
+                            frame.actors[actor].activity,
+                            resonance_battle::Activity::Casting { .. }
+                        )
+                    {
+                        continue;
+                    }
                     self.parent = Some(action);
+                    self.admission_tp = Some(frame.actors[actor].tp);
                 }
                 Cue::Released {
                     actor,
                     action,
                     parent,
-                    ..
-                } if actor == owner && (!require_parent || parent.is_some()) => {
+                    slot,
+                } if (!require_parent && actor == owner)
+                    || (parent.is_some() && parent == self.parent) =>
+                {
+                    assert_eq!(actor, owner);
                     assert!(
                         self.release.replace(action).is_none(),
                         "{owner:?} cast released twice"
                     );
                     self.released_at = Some(tick);
+                    self.slot = Some(slot);
+                    if party_targets.is_some() {
+                        assert!(frame.actors[actor].tp < self.admission_tp.unwrap());
+                    }
                 }
                 Cue::ProjectileStarted {
                     projectile, action, ..
                 } if Some(action) == self.release => {
                     self.shots.push(tick - self.released_at.unwrap());
-                    self.projectiles.insert(projectile);
+                    assert!(self.projectiles.insert(projectile));
+                    if let Some(party) = party_targets {
+                        let shown = frame
+                            .projectiles
+                            .iter()
+                            .find(|row| row.id == projectile)
+                            .expect("emitted Fire Ball is absent");
+                        assert_eq!(shown.owner, owner);
+                        assert!(party.contains(&shown.target));
+                    }
                 }
                 Cue::Hit {
                     source: ContactSource::Projectile(id),
+                    actor,
                     result,
                     ..
                 } if self.projectiles.contains(&id) => {
+                    assert!(party_targets.is_none_or(|party| party.contains(&actor)));
                     self.hits += 1;
                     self.damaging_hit |= result.hp_change < 0;
+                }
+                Cue::ProjectileExpired { projectile } if self.projectiles.contains(&projectile) => {
+                    self.expired.insert(projectile);
                 }
                 Cue::Completed { action } if Some(action) == self.release => {
                     self.completed = Some(tick - self.released_at.unwrap());
                 }
+                Cue::Completed { action } if Some(action) == self.parent => self.parent_done = true,
                 _ => {}
             }
         }
     }
 
-    fn damaging_triple(&self) -> bool {
+    pub fn damaging_triple(&self) -> bool {
         self.projectiles.len() == 3 && self.damaging_hit
     }
 }
@@ -83,7 +133,13 @@ fn prepared_genis_cast_pays_once_and_releases_a_damaging_volley() -> Result<()> 
     let mut volley = Volley::default();
     let mut input = request(owner, action, target);
     for tick in 0..600 {
-        volley.record(battle.step(std::mem::take(&mut input))?, owner, tick, true);
+        volley.record(
+            &battle.step(std::mem::take(&mut input))?,
+            owner,
+            tick,
+            true,
+            None,
+        );
         if volley.damaging_triple() {
             break;
         }

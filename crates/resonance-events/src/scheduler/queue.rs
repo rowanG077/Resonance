@@ -1,14 +1,11 @@
-//! The VM issues commands against a snapshot of vacant slots. All commands are
-//! applied in call order after this VM yields, including edits to the caller.
-use super::{EventRuntime, GameWorld, Instance, Program, ResourceLibrary, Role, Wait};
+//! Each VM dispatch borrows the same slot pool used for foreground events.
+//! A launch occupies its slot immediately. Releases take effect only at the
+//! end of the turn, so scripts cannot recycle slots or evict their own VM.
+use super::{GameWorld, Instance, Program, ResourceLibrary, Role, SLOTS, Wait};
 use crate::native::{Reply, answer};
-use anyhow::{Result, ensure};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use crate::prelude::*;
 use symphonia_constants::EventControl;
-use symphonia_script::vm::{NativeResult, NativeValue};
+use symphonia_script::vm::NativeResult;
 
 const RETAINED_TASK_LIMIT: usize = 256;
 
@@ -26,19 +23,6 @@ pub(super) struct Tasks {
 }
 
 impl Tasks {
-    fn register(&mut self, parent: i32, handle: i32) -> Result<(), String> {
-        if self.children.len() >= RETAINED_TASK_LIMIT {
-            return Err("too many unjoined child tasks".into());
-        }
-        let std::collections::btree_map::Entry::Vacant(slot) = self.children.entry(handle) else {
-            return Err("duplicate child task handle".into());
-        };
-        slot.insert(Child {
-            parent,
-            result: None,
-        });
-        Ok(())
-    }
     pub(super) fn join(
         &mut self,
         parent: i32,
@@ -86,15 +70,58 @@ impl Tasks {
     }
 }
 
-/// A slot can be edited after a turn, including by its own script. Only
-/// child tasks acquire an execution handle before that turn has ended.
-pub(super) enum Action {
-    // Decode child arguments directly from the VM stack. An abandoned caller
-    // discards both its children and any entry error at the end of the turn.
-    Start(i32, Result<Box<Instance>>),
-    Background { entry: u32, key: u32 },
-    Edit(Option<EventControl>),
+scene_state! {
+pub(super) struct Pool {
+    pub slots: [Option<Box<Instance>>; SLOTS] => fork,
+    pub next_handle: i32 = 1 => copy,
 }
+}
+impl Pool {
+    // All entry points validate the same VM layout before publishing an owner.
+    pub(super) fn start(
+        &mut self,
+        program: &Arc<Program>,
+        entry: u32,
+        args: &[NativeValue],
+        key: Option<u32>,
+        running: Option<usize>,
+    ) -> Result<(usize, &mut Instance)> {
+        let (slot, place) = self
+            .slots
+            .iter_mut()
+            .enumerate()
+            .find(|(slot, place)| Some(*slot) != running && place.is_none())
+            .context("event pool exhausted (32 instances)")?;
+        let vm = symphonia_script::vm::Vm::with_values(program.clone(), entry, args)?;
+        let handle = self.next_handle;
+        self.next_handle = handle.checked_add(1).context("event handle overflow")?;
+        Ok((
+            slot,
+            place.insert(Box::new(Instance::from_vm(handle, key, vm))),
+        ))
+    }
+
+    pub(super) fn edit(&mut self, slot: usize, control: Option<EventControl>) {
+        let Some(place) = self.slots.get_mut(slot) else {
+            return;
+        };
+        let Some(Instance {
+            role: Role::Background(bg),
+            ..
+        }) = place.as_deref_mut()
+        else {
+            return;
+        };
+        match control {
+            None => *place = None,
+            Some(EventControl::Resume) => bg.paused = false,
+            Some(EventControl::Pause) => bg.paused = true,
+            Some(EventControl::ReleaseControlGate) => bg.require_control = false,
+            Some(EventControl::HoldControlGate) => bg.require_control = true,
+        }
+    }
+}
+
 pub(crate) struct NativeHost<'a> {
     pub(crate) world: &'a mut GameWorld,
     pub(crate) resources: &'a ResourceLibrary,
@@ -103,12 +130,13 @@ pub(crate) struct NativeHost<'a> {
     pub(super) scenario: &'a Arc<Program>,
     pub(crate) handle: i32,
     pub(super) tasks: &'a mut Tasks,
-    pub(super) next_handle: &'a mut i32,
+    pub(super) pool: &'a mut Pool,
+    pub(super) running: usize,
     pub(crate) event_actor: i16,
     pub(crate) foreground: bool,
     pub(crate) registers: &'a mut symphonia_script::vm::NativeRegisters,
-    pub(super) commands: Vec<(usize, Action)>,
-    pub(super) vacancies: u32,
+    pub(super) edits: Vec<(usize, Option<EventControl>)>,
+    pub(super) commands: usize,
     pub(super) wait: Option<Wait>,
 }
 
@@ -121,18 +149,36 @@ impl NativeHost<'_> {
         self.tasks.join(self.handle, handle)
     }
 
-    fn reserve_slot(&mut self) -> Result<usize, String> {
-        let slot = self.vacancies.trailing_zeros();
-        if slot == u32::BITS {
-            return Err("event pool exhausted (32 instances)".into());
+    fn child(
+        &mut self,
+        entry: u32,
+        args: &[NativeValue],
+        key: Option<u32>,
+    ) -> Result<&mut Instance, String> {
+        if self.tasks.children.len() >= RETAINED_TASK_LIMIT {
+            return Err("too many unjoined child tasks".into());
         }
-        self.vacancies &= self.vacancies - 1;
-        Ok(slot as usize)
+        let program = if key.is_some() {
+            self.scenario
+        } else {
+            self.program
+        };
+        let (_, child) = self
+            .pool
+            .start(program, entry, args, key, Some(self.running))
+            .script()?;
+        self.tasks.children.insert(
+            child.handle,
+            Child {
+                parent: self.handle,
+                result: None,
+            },
+        );
+        Ok(child)
     }
 
     pub(crate) fn spawn_script(&mut self, entry: u32, args: &[NativeValue]) -> Result<i32, String> {
-        let program = self.program;
-        self.queue_child(|id| Instance::new(program, entry, id, None, args))
+        Ok(self.child(entry, args, None)?.handle)
     }
 
     pub(crate) fn interact_actor(&mut self, actor: i32, key: u32) -> Reply {
@@ -142,93 +188,44 @@ impl NativeHost<'_> {
             return crate::native::DONE;
         };
         let completion = self.world.operations.begin()?;
-        self.queue_child(|id| {
-            let mut child = Instance::new(program, entry, id, Some(key), &[])?;
-            child.role = Role::Owned(completion.clone(), Some(actor));
-            Ok(child)
-        })?;
+        self.child(entry, &[], Some(key))?.role = Role::Owned(completion.clone(), Some(actor));
         self.suspend(Wait::Complete(completion))
     }
 
-    fn queue_child(
-        &mut self,
-        start: impl FnOnce(i32) -> Result<Box<Instance>>,
-    ) -> Result<i32, String> {
-        let slot = self.reserve_slot()?;
-        let handle = super::allocate_handle(self.next_handle).map_err(|e| e.to_string())?;
-        self.tasks.register(self.handle, handle)?;
-        self.commands
-            .push((slot, Action::Start(handle, start(handle))));
-        Ok(handle)
-    }
-
-    fn command_capacity(&self) -> Result<(), String> {
-        if self.commands.len() >= super::SLOTS {
+    fn command(&mut self) -> Result<(), String> {
+        if self.commands >= SLOTS {
             return Err("event command limit exceeded".into());
         }
+        self.commands += 1;
         Ok(())
     }
 
     pub(crate) fn queue_background(&mut self, entry: u32, key: u32) -> Reply {
-        self.command_capacity()?;
-        let slot = self.reserve_slot()?;
-        self.commands
-            .push((slot, Action::Background { entry, key }));
+        self.command()?;
+        let (slot, event) = self
+            .pool
+            .start(self.scenario, entry, &[], Some(key), Some(self.running))
+            .script()?;
+        event.role = Role::Background(Default::default());
         answer(slot as i32 + 1)
     }
 
     pub(crate) fn edit_background(&mut self, handle: i32, action: Option<i32>) -> Reply {
-        self.command_capacity()?;
+        self.command()?;
         let control = action
             .map(|code| EventControl::try_from(code as u8))
             .transpose()
             .map_err(|_| "unknown event control command")?;
         let slot = handle.wrapping_sub(1) as usize;
-        self.commands.push((slot, Action::Edit(control)));
+        // An edit before a spawn cannot affect that later occupant.
+        if slot == self.running || self.pool.slots.get(slot).is_some_and(Option::is_some) {
+            self.edits.push((slot, control));
+        }
         crate::native::DONE
     }
 
     pub(crate) fn suspend(&mut self, wait: Wait) -> Reply {
         self.wait = Some(wait);
         Ok(NativeResult::Suspend)
-    }
-}
-
-impl EventRuntime {
-    pub(super) fn apply_command(&mut self, slot: usize, change: Action) -> Result<()> {
-        use Action::*;
-        let instance = match change {
-            Edit(control) => {
-                if let Some(place) = self.instances.get_mut(slot)
-                    && let Some(Instance {
-                        role: Role::Background(bg),
-                        ..
-                    }) = place.as_deref_mut()
-                {
-                    match control {
-                        None => *place = None,
-                        Some(EventControl::Resume) => bg.paused = false,
-                        Some(EventControl::Pause) => bg.paused = true,
-                        Some(EventControl::ReleaseControlGate) => bg.require_control = false,
-                        Some(EventControl::HoldControlGate) => bg.require_control = true,
-                    }
-                }
-                return Ok(());
-            }
-            Start(handle, _) if !self.tasks.contains(handle) => return Ok(()),
-            Start(_, child) => child?,
-            Background { entry, key } => {
-                let handle = super::allocate_handle(&mut self.next_handle)?;
-                let mut event = Instance::new(&self.program, entry, handle, Some(key), &[])?;
-                event.role = Role::Background(Default::default());
-                event
-            }
-        };
-        ensure!(
-            self.instances[slot].is_none(),
-            "reserved event slot is occupied"
-        );
-        self.instances[slot] = Some(instance);
-        Ok(())
     }
 }

@@ -1,13 +1,10 @@
 //! Named titles: one owner for growth, costumes, captions and award parameters.
+use crate::prelude::*;
 use crate::{
     characters::{self, CharacterBound},
-    library::Library,
     menu_data,
-    resources::Resource,
 };
-use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use std::collections::BTreeMap;
 
 pub type Key = crate::resources::Key<Entry>;
 
@@ -18,15 +15,16 @@ impl crate::characters::CharacterBound for Entry {
 impl Key {
     /// The high byte is a zero-based roster index. The low byte selects the owner's title.
     pub fn from_native(library: &Library, number: u16) -> Result<Option<&Self>> {
-        let Some(owner) =
-            library.native_asset_if_bound(characters::Entry::FAMILY, u32::from(number >> 8) + 1)?
+        let Some(owner) = library.native_binding::<characters::Entry>(
+            characters::Entry::FAMILY,
+            u32::from(number >> 8) + 1,
+        )?
         else {
             return Ok(None);
         };
         if !library.contains_key(Entry::BINDINGS) {
             return Ok(None);
         }
-        let owner = characters::Key::new(owner.key)?;
         // Binding ownership was checked against the selected catalogue when opening the library.
         Ok(owner
             .bindings::<Entry>(library)?
@@ -39,21 +37,15 @@ impl Key {
             .bindings::<Entry>(library)?
             .context("character has no native title selectors")?
             .original(self)?;
-        let character = library
-            .original_asset(&library.asset_reference(characters::Entry::FAMILY, owner.as_str())?)?;
-        requirements!("native title selector exceeds packed16 layout" =>
-            (1..=256).contains(&character), local <= 255
-        );
+        let character = library.original_asset(&owner.reference())?;
+        ((1..=256).contains(&character) && local <= 255)
+            .require("native title selector exceeds packed16 layout")?;
         Ok((((character - 1) << 8) | local) as u16)
     }
 }
 
 impl crate::resources::Resource for Entry {
     resource_paths!("title", "titles");
-    fn validate(&self) -> Result<()> {
-        self.growth()?;
-        Ok(())
-    }
     fn validate_links(&self, _owner: &Key, library: &crate::library::Library) -> Result<()> {
         if let Some(costume) = &self.costume {
             crate::resources::property(
@@ -71,18 +63,26 @@ pub use awards::*;
 #[cfg(test)]
 mod tests;
 
-#[symphonia_script::asset(sparse(growth, awards), omit_none, strict)]
+#[symphonia_script::asset(sparse(awards), omit_none, strict)]
 pub struct Entry {
     pub character: crate::characters::Key,
     #[serde(default)]
     pub order: i32,
     /// Ranked battle awards compete for one slot per character. Lower values win.
     pub battle_priority: Option<i32>,
-    pub growth: BTreeMap<Statistic, f64>,
+    /// Native units in statistic order, converted from points at admission.
+    #[asset_schema(as = "BTreeMap<Statistic, f64>")]
+    #[serde(
+        default,
+        with = "growth",
+        skip_serializing_if = "crate::defaults::is_default"
+    )]
+    pub growth: [u8; 7],
     pub costume: Option<crate::costumes::Key>,
     pub awards: BTreeMap<String, Award>,
-    #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub text: Value,
+    #[serde(default, skip_serializing_if = "crate::menu::Caption::missing")]
+    #[asset_schema(as = "Value")]
+    pub text: crate::menu::Caption<menu_data::NamedText>,
 }
 
 asset_choices! {
@@ -109,52 +109,35 @@ impl Statistic {
     }
 }
 
-impl Entry {
-    fn growth(&self) -> Result<[u8; 7]> {
-        let mut growth = [0; 7];
-        for (i, stat) in Statistic::ALL.into_iter().enumerate() {
-            let value = self.growth.get(&stat).copied().unwrap_or_default() * stat.scale();
-            ensure!(
-                value.is_finite()
-                    && (0. ..=255.).contains(&value)
-                    && (value - value.round()).abs() < 1e-9,
-                "invalid title growth for {stat:?}: HP/TP use whole points, other stats use tenths"
-            );
-            growth[i] = value.round() as u8;
+mod growth {
+    use super::*;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(growth: &[u8; 7], out: S) -> Result<S::Ok, S::Error> {
+        out.collect_map(
+            Statistic::ALL
+                .into_iter()
+                .zip(growth)
+                .filter_map(|(stat, &n)| (n != 0).then(|| (stat, f64::from(n) / stat.scale()))),
+        )
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<[u8; 7], D::Error> {
+        let mut units = [0; 7];
+        for (stat, points) in BTreeMap::<Statistic, f64>::deserialize(input)? {
+            let value = points * stat.scale();
+            if !(0. ..=255.).contains(&value) || (value - value.round()).abs() >= 1e-9 {
+                return Err(D::Error::custom(format!(
+                    "invalid title growth for {stat:?}: HP/TP use whole points, other stats use tenths"
+                )));
+            }
+            units[stat as usize] = value.round() as u8;
         }
-        Ok(growth)
+        Ok(units)
     }
 }
 
-impl crate::menu::Captioned for Entry {
-    type Caption = menu_data::NamedText;
-    const CAPTION_KIND: &'static str = "title";
-    fn text(&self) -> &Value {
-        &self.text
-    }
-}
-
-pub struct Prepared {
-    pub rules: BTreeMap<Key, menu_data::Title>,
-    pub awards: menu_data::TitleAwardRules,
-    pub(crate) entries: crate::resources::Catalogue<Entry>,
-}
-pub fn load(files: &crate::prepared::Files) -> Result<Prepared> {
-    let catalogue = files.catalogue::<Entry>()?;
-    let rules = catalogue
-        .iter()
-        .map(|(key, entry)| {
-            Ok((
-                key.clone(),
-                menu_data::Title {
-                    character: entry.character.clone(),
-                    order: entry.order,
-                    growth: entry.growth()?,
-                    costume: entry.costume.clone(),
-                },
-            ))
-        })
-        .collect::<Result<_>>()?;
+pub(crate) fn awards(catalogue: &crate::resources::Catalogue<Entry>) -> menu_data::TitleAwardRules {
     let mut awards = Vec::new();
     for (title, entry) in catalogue.iter() {
         awards.extend(entry.awards.values().map(|award| menu_data::TitleAward {
@@ -165,9 +148,5 @@ pub fn load(files: &crate::prepared::Files) -> Result<Prepared> {
         }));
     }
     awards.sort_by_key(menu_data::TitleAward::notice_order);
-    Ok(Prepared {
-        rules,
-        awards,
-        entries: catalogue.clone(),
-    })
+    awards
 }

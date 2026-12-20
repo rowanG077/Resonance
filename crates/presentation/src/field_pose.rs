@@ -1,5 +1,7 @@
-//! Apply native skeletal adjustments and attachments to ordinary scene bones.
-use super::sparse_animation::affine::{Helper as TransformHelper, Locals, Pose};
+//! Apply native skeletal adjustments and attachments to model-local joints.
+use super::sparse_animation::affine::{
+    Cell, Cells, Helper as TransformHelper, Joint, Locals, Pose, Poses,
+};
 use super::{
     field_audit::{Applied, Request},
     field_view::{ActorPart, State, save_point_for_actor},
@@ -17,31 +19,32 @@ pub(super) fn has_relative_translation(actor: &resonance_events::Actor) -> bool 
 
 /// A model and its outline keep their material handles for the instance's lifetime.
 #[derive(Default)]
-pub(super) struct Winding(Option<(bool, bool)>);
+pub(super) struct Winding(Option<crate::materials::Facing>);
 
 impl Winding {
     pub(super) fn apply(
         &mut self,
         surfaces: &mut Assets<crate::materials::TitleSurface>,
-        handles: &[Handle<crate::materials::TitleSurface>],
+        batch: &crate::model_asset::Batch,
         spec: &resonance_content::ScenePart,
         world: bevy::math::Affine3A,
         double_sided: bool,
     ) {
-        use resonance_content::CullFace;
-        let mirrored = !double_sided && world.matrix3.determinant() < 0.;
-        let mode = Some((double_sided, mirrored));
-        if self.0 == mode {
+        use crate::materials::Facing;
+        let mode = if double_sided {
+            Facing::Both
+        } else if world.matrix3.determinant() < 0. {
+            Facing::Mirrored
+        } else {
+            Facing::Authored
+        };
+        if self.0 == Some(mode) {
             return;
         }
-        self.0 = mode;
-        for (handle, material) in handles.iter().zip(&spec.materials) {
-            let cull = match (material.cull, mirrored) {
-                _ if double_sided => CullFace::None,
-                (CullFace::Back, true) => CullFace::Front,
-                (CullFace::Front, true) => CullFace::Back,
-                (cull, _) => cull,
-            };
+        self.0 = Some(mode);
+        for (slot, material) in batch.slots.iter().zip(&spec.materials) {
+            let handle = &slot.material;
+            let cull = mode.cull(material.cull);
             if surfaces.get(handle).is_some_and(|s| s.cull != cull) {
                 surfaces.get_mut(handle).unwrap().cull = cull;
             }
@@ -52,15 +55,20 @@ impl Winding {
 pub(super) fn finish_models(
     art: Res<super::field_view::Art>,
     state: State,
-    mut actors: Query<(Entity, &mut ActorPart, Option<&super::field_animation::Rig>)>,
+    mut actors: Query<(
+        Entity,
+        &mut ActorPart,
+        Option<&super::field_animation::Rig>,
+        &crate::model_asset::Batch,
+    )>,
     mut surfaces: ResMut<Assets<crate::materials::TitleSurface>>,
-    mut transforms: ParamSet<(TransformHelper, ResMut<Locals>)>,
+    mut transforms: ParamSet<(TransformHelper, Query<&mut Locals>)>,
 ) {
     let helper = transforms.p0();
     let primary: BTreeMap<_, Vec<_>> = actors
         .iter()
-        .filter(|(_, part, _)| part.part == 0 && part.prepared)
-        .filter_map(|(_, part, rig)| {
+        .filter(|(_, part, ..)| part.part == 0 && part.prepared)
+        .filter_map(|(_, part, rig, _)| {
             let rig = rig?;
             let matrices = helper
                 .compute_global_transforms((0..).map_while(|i| rig.bone_at(i)))
@@ -70,7 +78,7 @@ pub(super) fn finish_models(
         .collect();
     let mut poses = Vec::new();
     let scene = &state.events.world;
-    for (entity, mut part, rig) in &mut actors {
+    for (entity, mut part, rig, batch) in &mut actors {
         let part = &mut *part;
         if part.disabled || !part.prepared {
             continue;
@@ -85,7 +93,7 @@ pub(super) fn finish_models(
             .expect("prepared model root")
             .affine();
         part.winding
-            .apply(&mut surfaces, &part.materials, spec, world, double_sided);
+            .apply(&mut surfaces, batch, spec, world, double_sided);
         let Some(rig) = rig.filter(|_| spec.outline_color.is_some()) else {
             continue;
         };
@@ -101,63 +109,41 @@ pub(super) fn finish_models(
     }
     let mut affine = transforms.p1();
     for (bone, pose) in poses {
-        affine.set_world(bone, pose);
-    }
-}
-
-pub(super) fn adjust_bone(
-    entity: Entity,
-    transform: &mut Transform,
-    affine: &mut Locals,
-    adjustment: &resonance_events::BoneAdjustment,
-    bind_scale: Vec3,
-    tick: u32,
-) {
-    rotate_bone(entity, transform, affine, adjustment, tick);
-    if let Some(scale) = &adjustment.scale {
-        affine.scale(
-            entity,
-            transform,
-            Vec3::from_array(scale.sample(tick, bind_scale.to_array())),
-        );
-    }
-    if let Some(translation) = &adjustment.translation {
-        let position = Vec3::from_array(adjustment.translation(tick));
-        if translation.absolute {
-            let pose = match affine.get(entity, *transform) {
-                Pose::Trs(mut value) => {
-                    value.translation = position;
-                    Pose::Trs(value)
-                }
-                Pose::Affine(mut value) => {
-                    value.translation = position.into();
-                    Pose::Affine(value)
-                }
-            };
-            affine.set(entity, transform, pose);
-        } else {
-            affine.translate(entity, position);
+        if let Ok(mut rig) = affine.get_mut(bone.root) {
+            rig.cell(bone).set_world(pose);
         }
     }
 }
 
-fn rotate_bone(
-    entity: Entity,
-    transform: &mut Transform,
-    affine: &mut Locals,
+pub(super) fn adjust_bone(
+    row: &mut Cell,
     adjustment: &resonance_events::BoneAdjustment,
+    rest: Transform,
     tick: u32,
 ) {
     let [x, y, z] = adjustment.sample(tick).map(f32::to_radians);
     let rotation = Quat::from_euler(EulerRot::ZYX, z, y, x);
     if adjustment.absolute_rotation {
-        // Door scripts supply the complete angle, including the closed door's
-        // authored rotation (Salvation starts at -45°).
-        let mut pose = *transform;
-        pose.rotation = rotation;
-        affine.set(entity, transform, Pose::Trs(pose));
+        // Door scripts supply the complete angle including the authored hinge.
+        row.pose = Pose::Trs(row.trs(rest).with_rotation(rotation));
     } else if [x, y, z] != [0.; 3] {
-        affine.rotate_local(entity, transform, rotation);
+        row.rotate_local(rotation);
+    }
+    if let Some(scale) = &adjustment.scale {
+        row.pose = row
+            .pose
+            .with_scale(Vec3::from_array(scale.sample(tick, rest.scale.to_array())));
+    }
+    if let Some(translation) = &adjustment.translation {
+        let position = Vec3::from_array(adjustment.translation(tick));
+        if translation.absolute {
+            match &mut row.pose {
+                Pose::Trs(t) => t.translation = position,
+                Pose::Affine(a) => a.translation = position.into(),
+            }
+        } else {
+            *row.offset.get_or_insert_default() += position;
+        }
     }
 }
 
@@ -171,50 +157,32 @@ pub(super) struct AttachmentFrame {
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct AttachedActors<'w, 's> {
     actors: Query<'w, 's, (Entity, &'static ActorPart, Option<&'static AttachmentFrame>)>,
-    children: Query<'w, 's, &'static Children>,
-    names: Query<'w, 's, &'static Name>,
 }
 
 impl AttachedActors<'_, '_> {
-    /// Resolve nested attachments without changing the sampled actor skeletons.
+    pub(super) fn carriers(
+        &self,
+        world: &resonance_events::GameWorld,
+        helper: &TransformHelper,
+        cells: &Cells,
+    ) -> BTreeMap<Entity, GlobalTransform> {
+        let mut carriers = BTreeMap::new();
+        self.roots(world, helper, cells, |root, _, frame| {
+            if let Some((_, parent)) = frame {
+                carriers.insert(root, parent.into());
+            }
+        });
+        carriers
+    }
+    /// Resolve each carrier from the same actor cells used by animation and equipment.
     pub(super) fn roots(
         &self,
         world: &resonance_events::GameWorld,
         helper: &TransformHelper,
-        resolved: impl FnMut(Entity, &ActorPart, Option<(&resonance_events::Attachment, Transform)>),
-    ) -> BTreeMap<Entity, Pose> {
-        self.roots_with(
-            world,
-            |root, _| helper.local(root).ok(),
-            |_, bone, parents| helper.global_with(bone, parents, None).ok(),
-            resolved,
-        )
-    }
-
-    /// Sample the same rigid sockets used to place the finished models.
-    pub(super) fn carrier_frames(
-        &self,
-        world: &resonance_events::GameWorld,
-        local: impl Fn(Entity, &ActorPart) -> Option<Pose>,
-        socket: impl FnMut(Entity, Entity, &BTreeMap<Entity, Pose>) -> Option<GlobalTransform>,
-    ) -> BTreeMap<Entity, GlobalTransform> {
-        let mut frames = BTreeMap::new();
-        self.roots_with(world, local, socket, |root, _, frame| {
-            if let Some((_, parent)) = frame {
-                frames.insert(root, parent.into());
-            }
-        });
-        frames
-    }
-
-    fn roots_with(
-        &self,
-        world: &resonance_events::GameWorld,
-        local: impl Fn(Entity, &ActorPart) -> Option<Pose>,
-        mut socket: impl FnMut(Entity, Entity, &BTreeMap<Entity, Pose>) -> Option<GlobalTransform>,
+        cells: &Cells,
         mut resolved: impl FnMut(Entity, &ActorPart, Option<(&resonance_events::Attachment, Transform)>),
-    ) -> BTreeMap<Entity, Pose> {
-        let mut parents = BTreeMap::new();
+    ) -> Cells {
+        let mut parents = Cells::default();
         let mut ordered: Vec<_> = self.actors.iter().collect();
         ordered.sort_by_key(|(_, part, _)| {
             std::iter::successors(Some(part.actor), |id| {
@@ -248,18 +216,16 @@ impl AttachedActors<'_, '_> {
                 continue;
             }
             let parent = if let Some((owner, _, _)) = owner {
-                self.children.iter_descendants(owner).find_map(|entity| {
-                    self.names
-                        .get(entity)
-                        .ok()
-                        .filter(|name| name.as_str() == attachment.bone)?;
-                    let pose = socket(owner, entity, &parents)?;
-                    Some(
-                        Transform::from_translation(pose.translation()).with_rotation(
-                            super::sparse_animation::affine::rotation(pose.affine()),
-                        ),
-                    )
-                })
+                helper
+                    .socket(owner, |name| name == attachment.bone)
+                    .and_then(|entity| {
+                        let pose = helper.attached(&parents, cells)(entity).ok()?.global();
+                        Some(
+                            Transform::from_translation(pose.translation()).with_rotation(
+                                super::sparse_animation::affine::rotation(pose.affine()),
+                            ),
+                        )
+                    })
             } else {
                 // Triet removes and recreates Colette while her wings remain;
                 // retain the last resolved frame during that gap. A never-resolved
@@ -273,11 +239,15 @@ impl AttachedActors<'_, '_> {
             if let Some(parent) = parent {
                 // sync() already applied the child's own scale, Euler rotation,
                 // fixed facing and visual displacement to its root.
-                let Some(local) = local(root, part) else {
+                let Some(local) = cells
+                    .get(&Joint::from(root))
+                    .map(|r| r.pose)
+                    .or_else(|| helper.local(root).ok())
+                else {
                     continue;
                 };
                 let target = Pose::Affine(parent.compute_affine() * local.global().affine());
-                parents.insert(root, target);
+                parents.insert(root.into(), Cell::new(target));
                 resolved(root, part, Some((attachment, parent)));
             }
         }
@@ -285,17 +255,17 @@ impl AttachedActors<'_, '_> {
     }
 }
 
-#[allow(clippy::type_complexity)]
 pub(super) fn attachments(
     mut commands: Commands,
     state: State,
     actors: AttachedActors,
-    mut transforms: ParamSet<(TransformHelper, (Query<&mut Transform>, ResMut<Locals>))>,
+    mut transforms: Poses,
     mut applied: ResMut<Applied>,
 ) {
     let parents = actors.roots(
         &state.events.world,
-        &transforms.p0(),
+        &transforms.actors.p0(),
+        &default(),
         |root, part, frame| {
             let request = Request::Attachment(part.actor, part.part);
             if let Some((attachment, parent)) = frame {
@@ -310,12 +280,7 @@ pub(super) fn attachments(
             }
         },
     );
-    let (mut nodes, mut affine) = transforms.p1();
-    for (root, target) in parents {
-        if let Ok(mut transform) = nodes.get_mut(root) {
-            affine.set(root, &mut transform, target);
-        }
-    }
+    transforms.publish(parents);
 }
 
 #[cfg(test)]
@@ -324,11 +289,8 @@ mod tests {
 
     #[test]
     fn door_setters_do_not_add_the_authored_hinge_angle_twice() {
-        let mut world = World::new();
-        let entity = world.spawn_empty().id();
         let rest = Transform::from_xyz(40., 20., 10.)
             .with_rotation(Quat::from_rotation_z(-45_f32.to_radians()));
-        let mut affine = Locals::default();
         for (absolute_rotation, angle, expected) in [
             (true, -45., -45_f32),
             (true, -60., -60.),
@@ -345,8 +307,9 @@ mod tests {
                 translation: None,
                 scale: None,
             };
-            let mut pose = rest;
-            rotate_bone(entity, &mut pose, &mut affine, &adjustment, 0);
+            let mut row = Cell::new(rest);
+            adjust_bone(&mut row, &adjustment, rest, 0);
+            let Pose::Trs(pose) = row.pose else { panic!() };
             let direction = pose.rotation * Vec3::X;
             let expected = Quat::from_rotation_z(expected.to_radians()) * Vec3::X;
             assert!(direction.distance(expected) < 0.0001);

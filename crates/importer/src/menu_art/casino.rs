@@ -32,12 +32,14 @@ fn picture(source: &Source, bank: &str, group: usize, index: usize) -> Result<Rg
     )
 }
 
-pub(super) fn cook(source: &Source, output: &Path, art: &mut Definition) -> Result<()> {
+pub(super) fn cook(job: Import<'_>, art: &mut Definition) -> Result<()> {
+    let source = job.source;
+    let output = job.output;
     let blackjack = |group, index| picture(source, "bj", group, index);
     let mut cards = read_rows((47..=98).chain([46, 99, 100]), |id| {
         // The rightmost 58 columns of every 256-square card are empty.
         let image = blackjack(id, 0)?;
-        ensure!(image.dimensions() == (256, 256), "unexpected card size");
+        (image.dimensions() == (256, 256)).require("unexpected card size")?;
         Ok(imageops::crop_imm(&image, 0, 0, 198, 256).to_image())
     })?;
     for (group, count) in [(105, 1), (101, 1), (103, 5), (104, 8), (45, 13)] {
@@ -75,7 +77,7 @@ pub(super) fn cook(source: &Source, output: &Path, art: &mut Definition) -> Resu
         3072,
         portraits(source)?,
     )?;
-    localized(source, output, art)
+    localized(job, art)
 }
 
 // Both games share the same portraits and the same eye and mouth
@@ -119,10 +121,10 @@ fn portraits(source: &Source) -> Result<Vec<RgbaImage>> {
     Ok(images)
 }
 
-pub(super) fn localized(source: &Source, output: &Path, art: &mut Definition) -> Result<()> {
+pub(super) fn localized(job: Import<'_>, art: &mut Definition) -> Result<()> {
     // The result bank is a consecutive row of letters with a variable
     // number of sprites in each word. Expose one named cell per result.
-    let counts = match source.language {
+    let counts = match job.source.language {
         Language::English => [3, 4, 4],
         Language::French => [8, 7, 7],
         Language::Spanish => [8, 7, 6],
@@ -133,7 +135,7 @@ pub(super) fn localized(source: &Source, output: &Path, art: &mut Definition) ->
     let mut start = 0;
     for count in counts {
         let letters = read_rows(start..start + count, |index| {
-            picture(source, "bj", 102, index)
+            picture(job.source, "bj", 102, index)
         })?;
         let width = letters.iter().map(RgbaImage::width).sum();
         let mut word = RgbaImage::new(width, letters[0].height());
@@ -146,7 +148,12 @@ pub(super) fn localized(source: &Source, output: &Path, art: &mut Definition) ->
         start += count;
     }
     for group in 1..=6 {
-        labels.push(picture(source, "slot_obj", group, usize::from(group <= 2))?);
+        labels.push(picture(
+            job.source,
+            "slot_obj",
+            group,
+            usize::from(group <= 2),
+        )?);
     }
-    sheet(output, art, Sprite::CasinoLabels, 2048, labels)
+    sheet(job.output, art, Sprite::CasinoLabels, 2048, labels)
 }

@@ -1,21 +1,20 @@
 //! Resolve a projectile and its effect banks in one preparation step.
-use super::{ActionResources, EffectResource};
-use anyhow::{Context, Result};
+use super::EffectBanks;
+use crate::prelude::*;
 use resonance_battle::{
     EffectAppearance, HitShape, ProjectileContact, ProjectileDefinition, ProjectileEffects,
 };
-use resonance_content::{battle_projectile, prepared::Files};
-use std::sync::Arc;
+use resonance_content::battle_projectile;
 use symphonia_constants::CommonEffect;
 
-impl ActionResources {
+impl EffectBanks {
     /// Bank keys come from the projectile catalogue; values belong to this encounter.
     pub fn projectile(
         &mut self,
         files: &Files,
         row: &battle_projectile::Projectile,
         hit: resonance_battle::HitRule,
-        banks: &[(u8, &EffectResource)],
+        banks: &[(u8, resonance_battle::ResourceId)],
     ) -> Result<Arc<ProjectileDefinition>> {
         if let Some(reason) = &row.bindings.unsupported_reason {
             anyhow::bail!("{reason}");
@@ -28,7 +27,11 @@ impl ActionResources {
                 let binding = banks
                     .iter()
                     .find_map(|&(key, binding)| (key == bank).then_some(binding))
-                    .filter(|binding| binding.bank.is_some())
+                    .filter(|binding| {
+                        self.0
+                            .get(binding)
+                            .is_some_and(|bank| bank.source.is_some())
+                    })
                     .with_context(|| {
                         format!("projectile effect {member} has no prepared bank {bank}")
                     })?;
@@ -82,7 +85,7 @@ pub(super) fn stationary_contact(
         hit,
         &resources.rules.recoil,
         resources.sound,
-        Some(&resources.techniques),
+        Some(resources.techniques),
     )?;
     Ok(ProjectileDefinition {
         lifetime: Some(lifetime),

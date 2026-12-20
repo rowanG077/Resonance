@@ -1,8 +1,6 @@
 use super::*;
-use crate::test_support::TestApp;
+use crate::test_support::prelude::*;
 use bevy::time::TimeUpdateStrategy;
-use resonance_content::observe;
-use std::time::Duration;
 
 #[derive(Resource, Default)]
 struct Ticks(u32);
@@ -24,12 +22,15 @@ fn app() -> App {
 fn press(app: &mut App, action: StandardAction) {
     app.world_mut()
         .resource_scope(|world, mut controls: Mut<Controls>| {
-            toggle(
-                &mut controls,
-                &mut world.resource_mut::<Time<Virtual>>(),
-                action,
-                false,
-            );
+            world.resource_scope(|world, mut time: Mut<Time<Virtual>>| {
+                toggle(
+                    &mut controls,
+                    &mut time,
+                    action,
+                    false,
+                    world.get_resource(),
+                );
+            });
         });
 }
 
@@ -111,16 +112,35 @@ fn pause_resumes_virtual_time_without_losing_the_selected_speed() {
     use StandardAction::*;
     let mut controls = Controls::default();
     let mut time = Time::<Virtual>::default();
-    toggle(&mut controls, &mut time, SpeedToggle, false);
+    toggle(&mut controls, &mut time, SpeedToggle, false, None);
     assert_eq!(time.relative_speed(), 2.);
-    toggle(&mut controls, &mut time, Pause, false);
+    toggle(&mut controls, &mut time, Pause, false, None);
     assert!(controls.paused && time.is_paused());
-    toggle(&mut controls, &mut time, SpeedToggle, false);
+    toggle(&mut controls, &mut time, SpeedToggle, false, None);
     observe!(time.is_paused(), time.relative_speed() => 1.);
-    toggle(&mut controls, &mut time, Pause, false);
+    toggle(&mut controls, &mut time, Pause, false, None);
     assert!(!controls.paused && !time.is_paused());
-    toggle(&mut controls, &mut time, SkipEvent, false);
+    toggle(&mut controls, &mut time, SkipEvent, false, None);
     assert!(!controls.skipping);
-    toggle(&mut controls, &mut time, SkipEvent, true);
+    toggle(&mut controls, &mut time, SkipEvent, true, None);
     assert!(controls.skipping);
+}
+
+#[test]
+fn reconnect_respects_pause_changes_and_title_reset_during_device_loss() {
+    let mut app = app();
+    for (before, after) in [(false, true), (true, false)] {
+        assert_eq!(app.read_resource::<Controls>().paused, before);
+        Recovery::begin(app.world_mut());
+        press(&mut app, StandardAction::Pause);
+        assert!(app.read_resource::<Time<Virtual>>().is_paused());
+        Recovery::finish(app.world_mut());
+        assert_eq!(app.read_resource::<Time<Virtual>>().is_paused(), after);
+    }
+    press(&mut app, StandardAction::Pause);
+    Recovery::begin(app.world_mut());
+    reset(app.world_mut());
+    assert!(app.read_resource::<Time<Virtual>>().is_paused());
+    Recovery::finish(app.world_mut());
+    assert!(!app.read_resource::<Time<Virtual>>().is_paused());
 }

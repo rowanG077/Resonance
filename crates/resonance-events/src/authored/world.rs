@@ -45,7 +45,7 @@ field_api! {
         h.scenario(NativeCall::RandomMod, a, m)
     };
     field::is_current(map: FIELD) -> Bool => |h, a, m| {
-        let NativeResult::Resource(current) = h.scenario(NativeCall::GetCurrentField, &[], m)? else {
+        let NativeResult::Continue(Some(current)) = h.scenario(NativeCall::GetCurrentField, &[], m)? else {
             return Err("invalid current field result".into());
         };
         answer(current == a[0])
@@ -69,7 +69,7 @@ field_api! {
     skits::viewed(skit: SKIT) -> Bool => IsSkitViewed;
     skits::set_prompts(enabled: Bool) -> Bool => |h, a, m| {
         let command = NativeValue::Scalar(FieldSystemCommand::SetSkitPrompts.into());
-        let NativeResult::Continue(Some(previous)) = h.scenario(NativeCall::FieldSystem, &[command, a[0].clone()], m)? else {
+        let NativeResult::Continue(Some(NativeValue::Scalar(previous))) = h.scenario(NativeCall::FieldSystem, &[command, a[0].clone()], m)? else {
             return Err("missing skit prompt status".into());
         };
         answer(previous != 0)
@@ -79,7 +79,7 @@ field_api! {
     };
     skits::replay_at(index: I32) -> SKIT => |h, a, m| {
         match h.scenario(NativeCall::GetReplaySkit, a, m)? {
-            result @ NativeResult::Resource(NativeValue::Asset(_)) => Ok(result),
+            result @ NativeResult::Continue(Some(NativeValue::Asset(_))) => Ok(result),
             _ => Err("skit replay index out of range".into()),
         }
     };

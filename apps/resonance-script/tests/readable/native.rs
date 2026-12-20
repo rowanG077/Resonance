@@ -1,5 +1,7 @@
 use crate::*;
 
+const PROGRAMS: &str = include_str!("native.tsv");
+
 fn command_names<T: symphonia_constants::KnownId>(source: &str, prefix: &str) {
     for command in T::ALL {
         let expected = format!("{prefix}::{}", command.name());
@@ -11,34 +13,11 @@ impl Rendering {
     fn compact_source(&self) -> String {
         self.source.split_whitespace().collect::<Vec<_>>().join(" ")
     }
-    fn check_field_actor_selectors(&self) {
-        self.prefixed(
-            "actor_id: scenario::ActorSelector::",
-            &[
-                "Controlled",
-                "MainScenery",
-                "SecondScenery",
-                "ThirdScenery",
-                "FourthScenery",
-            ],
-        );
-    }
 }
 
 #[test]
 fn sealed_save_points_name_only_the_persisted_unlock_flag() {
-    let (_, result) = projections! {
-        Unspecified, "native::create_sealed_save_point({});", "result = 850;";
-        "s16(850), u16(491), s32(73), u16(850)" =>
-            "unlock_flag: u16(story::StoryFlag::TrietRuins0220MemoryCircleUnlocked)";
-        "0, 0, 0, (849 + 1)" =>
-            "encoded(story::StoryFlag::TrietRuins0220MemoryCircleUnlocked, 849 + 1)";
-        "0, 0, 0, 9999" => "unlock_flag: 9999";
-    };
-    assert_contains_all(
-        &result.source,
-        &["x: 850,", "y: u16(491),", "z: s32(73),", "result = 850;"],
-    );
+    let result = projections(PROGRAMS, "save_points", 4).render(Unspecified);
     let flags = result.origin("create_sealed_save_point").map(|id| {
         assert_eq!(id.domain, "story::StoryFlag");
         assert_eq!(id.parameter, "unlock_flag");
@@ -52,63 +31,35 @@ fn sealed_save_points_name_only_the_persisted_unlock_flag() {
 
 #[test]
 fn battle_music_distinguishes_automatic_encodings_from_tracks_and_stop_controls() {
-    let (_, result) = projections! {
-        Unspecified, "result = native::start_battle(4, 13, 0, {}, 0, 0, 0, 0, 0, 0, 0, 0);",
-        "result = -1; result = 0;";
-        "s16(-1)" => "music_id: s16(battle::BattleMusicSelection::Automatic)";
-        "u16(0)" => "music_id: u16(battle::BattleMusicSelection::AutomaticEncodedZero)";
-        "s32(87)" => "music_id: s32(music::MusicId::TheStruggleToSurvive)";
-        "(86 + 1)" => "encoded(music::MusicId::TheStruggleToSurvive, 86 + 1)";
-        "-2" => "music_id: -2";
-        "32768" => "music_id: 32768";
-        "65535" => "music_id: 65535";
-        "30000" => "music_id: 30000";
-    };
-    result
-        .shows(&["result = -1;", "result = 0;"])
-        .omits(&["MusicControl::", "MusicId::Placeholder0"]);
+    let result = projections(PROGRAMS, "battle_music", 10).render(Unspecified);
+    result.omits(&["MusicControl::", "MusicId::Placeholder0"]);
 }
 
 #[test]
 fn trigger_query_kinds_use_record_types_and_supplied_names() {
-    let (bytes, result) = projections! {
-        Unspecified, "result = native::trigger_exists({}, 1302);",
-        "result = 3;";
-        "u16(1)" => "u16(scenario::TriggerKind::Touch)";
-        "s32(2)" => "s32(scenario::TriggerKind::Automatic)";
-        "3" => "kind: scenario::TriggerKind::Confirmed";
-        "0" => "kind: 0";
-        "4" => "kind: 4";
-    };
-    result.shows(&["result = 3;"]).omits(&["EventKind::"]);
+    let program = projections(PROGRAMS, "trigger_kinds", 6);
+    let result = program.render(Unspecified);
+    result.omits(&["EventKind::"]);
     let mut modules = ModuleEdits::default();
     modules
-        .scenario(&bytes, &[("Confirmed = 3,", "ModConfirmed = 3,")])
+        .scenario(&program.bytes, &[("Confirmed = 3,", "ModConfirmed = 3,")])
         .shows(&["scenario::TriggerKind::ModConfirmed"]);
     modules
-        .scenario(&bytes, &[("Touch = 1,", "")])
+        .scenario(&program.bytes, &[("Touch = 1,", "")])
         .shows(&["kind: u16(1)"])
         .omits(&["EventKind::"]);
 }
 
 #[test]
 fn dialogue_timer_and_yellow_flags_preserve_masks_widths_and_custom_definitions() {
-    let (bytes, result) = projections! {
-        Unspecified, "native::configure_dialogue(0, {}, -2, 4, 0, 0, 0, 0);",
-        "result = 512;";
-        "1" => "flags: scenario::DialogueFlag::TimedClose";
-        "u16(512)" => "flags: u16(scenario::DialogueFlag::Yellow)";
-        "s32(513)" =>
-            "s32(flags(scenario::DialogueFlag::TimedClose, scenario::DialogueFlag::Yellow))";
-        "s32(8704)" => "scenario::DialogueFlag::Yellow, 0x2000";
-    };
-    result.has("result = 512;");
+    let program = projections(PROGRAMS, "dialogue_flags", 5);
+    let result = program.render(Unspecified);
     result.any(|id| id.domain == "scenario::DialogueFlag" && id.value == 8704 && id.partial_mask);
 
     let mut modules = ModuleEdits::default();
     let custom = modules
         .scenario(
-            &bytes,
+            &program.bytes,
             &[
                 ("TimedClose = 1,", "Mod0xTimer = 1,"),
                 ("Yellow = 512,", "ModTint = 512,"),
@@ -134,7 +85,10 @@ fn dialogue_timer_and_yellow_flags_preserve_masks_widths_and_custom_definitions(
     );
 
     let result = modules
-        .scenario(&bytes, &[("Mod0xTimer = 1,", ""), ("ModTint = 512,", "")])
+        .scenario(
+            &program.bytes,
+            &[("Mod0xTimer = 1,", ""), ("ModTint = 512,", "")],
+        )
         .omits(&["Mod0xTimer", "ModTint"]);
     for value in [1, 512] {
         result.identity("scenario::DialogueFlag", value, false);
@@ -181,22 +135,7 @@ fn emitter_parameter_properties_preserve_slots_widths_and_supplied_names() {
 
 #[test]
 fn treasure_save_flags_and_gald_encoding_keep_item_and_story_domains_separate() {
-    let text = source(
-        "native::create_treasure_chest(22, 2, 0, 0, 0, 0, 0);
-        native::create_treasure_chest(22, (1024 + 500), 0, 0, 0, 0, 0);
-        native::create_treasure_chest(22, u16(1024), 0, 0, 0, 0, 0);
-        result = native::is_treasure_opened(22); native::mark_treasure_opened(22);
-        native::set_event_bit(22);",
-    )
-    .replace("use std::story;", "use std::story; use std::treasure;");
-    let bytes = assemble("loot", &text);
-    let result = render(Field, &bytes).shows(&[
-        "treasure::TreasureFlag::TrietRuins0219LemonGel",
-        "items::ItemId::LemonGel",
-        "reward: treasure::TreasureRewardEncoding::GaldBase + 500",
-        "u16(treasure::TreasureRewardEncoding::GaldBase)",
-        "story::StoryFlag::RheairdsAvailable",
-    ]);
+    let result = projections_with(PROGRAMS, "treasure", 6, "use std::treasure;\n").render(Field);
     result
         .any(|id| id.domain == "treasure::TreasureRewardEncoding" && id.parameter == "reward_base");
     result.matching(0, |id| id.domain == "items::ItemId" && id.value == 1024);
@@ -204,20 +143,8 @@ fn treasure_save_flags_and_gald_encoding_keep_item_and_story_domains_separate() 
 
 #[test]
 fn ordinary_spawn_domains_follow_the_field_emote_and_battle_branches() {
-    let bytes = compile_body(
-        "native::spawn_actor(1, 0, 0, 0, s16(13), 1, u16(0), s32(-1));
-        native::spawn_actor(-100, 0, 0, 0, 13, 999999, 0, native::random_mod(2));
-        native::spawn_actor(999999, 0, 0, 0, 13, 363, 0, native::random_mod(2));",
-    );
-    let field = render(Field, &bytes).shows(&[
-        "actor_id: characters::CharacterId::Lloyd",
-        "movement_kind: u16(scenario::ActorBehavior::Stationary)",
-        "yaw: scenario::EmoteId::Hearts",
-        "resource_id: scenario::ActorSelector::Controlled",
-        "actor_id: 999999",
-        "resource_id: 363",
-        "speed_or_emote_duration: native::random_mod(",
-    ]);
+    let program = projections(PROGRAMS, "emotes", 3);
+    let field = program.render(Field);
     field.total(4);
     field.occurrences("ActorSelector::Controlled", 1);
     field.occurrences("SorcerersRingStation", 0);
@@ -229,7 +156,7 @@ fn ordinary_spawn_domains_follow_the_field_emote_and_battle_branches() {
     );
     let partial = partial_sources.definitions();
     for context in [Battle, Unspecified] {
-        let result = render_with(context, &bytes, &partial).shows(&[
+        let result = render_with(context, &program.bytes, &partial).shows(&[
             "movement_kind: u16(0)",
             "yaw: s16(13)",
             "resource_id: 999999",
@@ -239,38 +166,16 @@ fn ordinary_spawn_domains_follow_the_field_emote_and_battle_branches() {
         result.all(|id| id.domain == "characters::CharacterId");
     }
     assert_diagnostic(
-        scenario::decompile(&bytes, &partial, Field, ShiftJis),
+        scenario::decompile(&program.bytes, &partial, Field, ShiftJis),
         "missing std::scenario::ActorBehavior definitions",
     );
 }
 
 #[test]
 fn model_node_queries_name_field_selectors_and_distinguish_names_from_body_parts() {
-    let body = "result = native::find_actor_node(999996,u16(50));
-        result = native::find_actor_node(999998,memory::i32[0x810]);
-        result = native::find_actor_node(999997,0);
-        result = native::find_actor_node(999980,2);
-        result = native::find_actor_node(999999,52);
-        native::set_actor_node_visibility(999996,52,1);
-        native::set_actor_node_visibility(999999,-1,0);
-        result = native::find_actor_body_part(999999,u16(2));
-        result = native::find_actor_body_part(999996,(1 + 1));
-        result = native::find_actor_body_part(2,56);
-        result = native::find_actor_body_part(0,2);";
-
-    let bytes = compile_body(body);
+    let program = projections(PROGRAMS, "model_nodes", 11);
     for context in [Field, FieldScene(373)] {
-        let result = render(context, &bytes).shows(&[
-            "name_index: u16(50)",
-            "name_index: memory::i32[0x0810]",
-            "name_index: 52",
-            "actor_id: 999999, node_index: -1, visible: 0",
-            "body_part: u16(scenario::BodyPartId::Spine1)",
-            "encoded(scenario::BodyPartId::Spine1, 1 + 1)",
-            "body_part: 56",
-            "actor_id: characters::CharacterId::Colette",
-        ]);
-        result.check_field_actor_selectors();
+        let result = program.render(context);
         result.total(13);
         result.any(|id| {
             id.native == "set_actor_node_visibility"
@@ -282,7 +187,7 @@ fn model_node_queries_name_field_selectors_and_distinguish_names_from_body_parts
         result.numeric(1);
     }
     for context in [Battle, Unspecified] {
-        render(context, &bytes)
+        render(context, &program.bytes)
             .shows(&[
                 "actor_id: 999999",
                 "body_part: scenario::BodyPartId::Spine1",
@@ -293,78 +198,29 @@ fn model_node_queries_name_field_selectors_and_distinguish_names_from_body_parts
 
 #[test]
 fn attachment_queries_name_field_actors_and_preserve_battle_ignored_operands() {
-    let body = "native::read_actor_attachment(999999,84);
-        native::read_actor_attachment(999996,1);
-        native::read_actor_attachment(999997,0);
-        native::read_actor_attachment(999998,memory::i32[0x810]);
-        native::read_actor_attachment(999980,84);
-        native::read_actor_attachment((1 + 0),84);
-        native::read_actor_attachment(5,0);
-        native::read_actor_attachment(1,-1);
-        native::read_actor_attachment(999999,-1);";
-
-    let bytes = compile_body(body);
+    let program = projections(PROGRAMS, "attachments", 9);
     for context in [Field, FieldScene(511)] {
-        let result = render(context, &bytes).shows(&[
-            "encoded(characters::CharacterId::Lloyd, 1 + 0)",
-            "actor_id: characters::CharacterId::Sheena",
-            "bone_index: 84",
-            "bone_index: memory::i32[0x0810]",
-            "actor_id: 1, bone_index: -1",
-            "actor_id: 999999, bone_index: -1",
-        ]);
-        result.check_field_actor_selectors();
+        let result = program.render(context);
         result.total(7);
         result.all(|id| id.parameter == "actor_id" && id.symbolic);
     }
     for context in [Battle, Unspecified] {
-        let result = render(context, &bytes).shows(&["actor_id: 999999, bone_index: 84"]);
+        let result = render(context, &program.bytes).shows(&["actor_id: 999999, bone_index: 84"]);
         result.total(0);
     }
 }
 
 #[test]
 fn bone_rotation_and_scale_signatures_distinguish_axes_slots_and_duration() {
-    let body = "native::configure_actor_bone_rotation(999999,u16(2),84,s32(10),u16(20),s16(30));
-        native::configure_actor_attachment(999996,(1 + 1),memory::i32[0x810],10,20,30,0);
-        native::configure_actor_bone_scale(999998,7,84,-100,0,200,0);
-        native::configure_actor_bone_rotation(1,99,-1,native::random_mod(2),0,0);
-        native::configure_actor_attachment(999999,99,-1,0,0,0,-1);
-        native::configure_actor_bone_scale(1,99,-1,0,0,0,-1);
-        native::configure_actor_attachment(4,8,84,0,0,0,1);";
-
-    let bytes = compile_body(body);
+    let program = projections(PROGRAMS, "controllers", 7);
     for context in [Field, FieldScene(511)] {
-        let result = render(context, &bytes).shows(&[
-            "actor_id: scenario::ActorSelector::Controlled",
-            "actor_id: scenario::ActorSelector::MainScenery",
-            "actor_id: scenario::ActorSelector::ThirdScenery",
-            "controller_slot: u16(scenario::BoneControllerSlot::Slot2)",
-            "encoded(scenario::BoneControllerSlot::Slot2, 1 + 1)",
-            "controller_slot: scenario::BoneControllerSlot::Slot7",
-            "rotation_x: s32(10)",
-            "rotation_z: u16(20)",
-            "rotation_y: s16(30)",
-            "duration: 0",
-            "bone_index: 84",
-            "bone_index: memory::i32[0x0810]",
-            "scale_x_percent: -100",
-            "scale_y_percent: 0",
-            "scale_z_percent: 200",
-            "actor_id: 1",
-            "bone_index: -1",
-            "rotation_x: native::random_mod(",
-            "controller_slot: 99",
-            "duration: -1",
-            "controller_slot: 8",
-            "actor_id: characters::CharacterId::Raine",
-        ]);
+        let result = program.render(context);
         result.matching(0, |id| id.parameter == "bone_index");
         result.total(8);
         result.numeric(1);
     }
     for context in [Battle, Unspecified] {
-        render(context, &bytes)
+        render(context, &program.bytes)
             .shows(&["actor_id: 999999"])
             .omits(&["scenario::ActorSelector"]);
     }
@@ -423,47 +279,9 @@ fn session_commands_type_only_consumed_toggle_values_and_keep_ignored_expression
 
 #[test]
 fn scenery_animation_domains_follow_each_handlers_layer_routing() {
-    let body = "native::configure_scenery_animation(999980, s16(-1), u16(178), 0, -100, (2 | 8));
-        native::configure_scenery_animation(999997, 0, (177 + 1), 1, 100, 1);
-        native::configure_scenery_animation(4, 3, -1179648, 0, 0, 0);
-        native::configure_scenery_animation(0, 4, 60000, 0, 100, 64);
-        native::configure_scenery_animation(999996, 2, -1179648, 0, 100, s32(65544));
-        native::clear_scenery_animation(999980, -1);
-        native::seek_scenery_animation(999997, 0, 178);
-        native::set_scenery_animation_rate(999998, 1, -100);
-        native::clear_scenery_animation(4, 2);
-        native::clear_scenery_animation(2, 3);
-        native::seek_scenery_animation(3, -1, 10);
-        native::set_scenery_animation_rate(999996, 0, 100);";
-
-    let bytes = compile_body(body);
+    let program = projections(PROGRAMS, "scenery", 12);
     for context in [Field, FieldScene(520)] {
-        let result = render(context, &bytes).shows(&[
-            "layer: scenario::SceneryLayer::FourthActor",
-            "layer: scenario::SceneryLayer::SecondActor",
-            "layer: scenario::SceneryLayer::Fourth",
-            "layer: scenario::SceneryLayer::Default",
-            "channel: s16(scenario::SceneryAnimationChannel::Base)",
-            "channel: scenario::SceneryAnimationChannel::Slot3",
-            "resource_id: u16(resources::FieldAnimationId::UnassignedMotion178)",
-            "encoded(resources::FieldAnimationId::UnassignedMotion178, 177 + 1)",
-            "flags: scenario::AnimationFlag::Paused | scenario::AnimationFlag::Once",
-            "flags: scenario::AnimationFlag::Default",
-            "flags: scenario::AnimationFlag::None",
-            "flags: flags(scenario::AnimationFlag::Once, 0x10000)",
-            "layer: 999980",
-            "layer: 999997",
-            "layer: 999998",
-            "layer: 4",
-            "layer: scenario::SceneryLayer::Second",
-            "layer: scenario::SceneryLayer::Third",
-            "layer: scenario::SceneryLayer::MainActor",
-            "resource_id: -1179648",
-            "resource_id: 60000",
-            "channel: 4",
-            "flags: 64",
-            "frame: 178",
-        ]);
+        let result = program.render(context);
         result.matching(0, |id| {
             id.native != "configure_scenery_animation"
                 && id.parameter == "layer"
@@ -472,7 +290,7 @@ fn scenery_animation_domains_follow_each_handlers_layer_routing() {
         result.count("resources::FieldAnimationId", 3);
     }
     for context in [Battle, Unspecified] {
-        render(context, &bytes)
+        render(context, &program.bytes)
             .shows(&["scenario::AnimationFlag::Once"])
             .omits(&["resources::FieldAnimationId"]);
     }
@@ -524,31 +342,9 @@ fn builtin_sphere_uses_optional_selected_names_and_explicit_scene_overrides() {
 
 #[test]
 fn ring_station_source_names_only_the_model_and_keeps_the_skipped_expression() {
-    let bytes = compile_body(
-        "native::create_ring_station(999999, u16(363), s32(13), s16(-1), 13, u16(363));
-        native::create_ring_station(4, 0, 0, 363, (10 + 3), (360 + 3));
-        native::create_ring_station(100, 0, 0, 0, native::random_mod(2), memory::i32[0x810]);
-        native::create_ring_station(100, 0, 0, 0, 13, 60000);
-        native::create_ring_station(100, 0, 0, 0, 13, 24);
-        native::create_ring_station(100, 0, 0, 0, 13, -1);",
-    );
+    let program = projections(PROGRAMS, "ring_station", 6);
     for context in [Field, FieldScene(412)] {
-        let result = render(context, &bytes).shows(&[
-            "actor_id: 999999",
-            "actor_id: 4",
-            "x: u16(363)",
-            "y: s32(13)",
-            "z: s16(-1)",
-            "unused_4: 13",
-            "unused_4: 10 + 3",
-            "unused_4: native::random_mod(",
-            "resource_id: u16(resources::FieldModelId::SorcerersRingStation)",
-            "encoded(resources::FieldModelId::SorcerersRingStation, 360 + 3)",
-            "resource_id: memory::i32[0x0810]",
-            "resource_id: 60000",
-            "resource_id: resources::BuiltinFieldModelId::Sphere",
-            "resource_id: -1",
-        ]);
+        let result = program.render(context);
         result.total(4);
         result.all(|id| {
             id.native == "create_ring_station"
@@ -666,43 +462,21 @@ fn automatic_animation_keeps_ignored_flags_numeric_and_preserves_their_encodings
 
 #[test]
 fn model_animation_slots_require_the_current_model_selector() {
-    let body = "native::configure_actor_animation(1, -1, u16(12), 0, 8);
-        native::configure_actor_animation(1, -1, s16(0), 0, 8);
-        native::configure_actor_animation(1, -1, (8 + 4), 0, 8);
-        native::configure_actor_animation(1, 65536, u16(12), 0, 8);
-        native::configure_actor_animation(1, memory::i32[0x0810], s32(12), 0, 8);
-        native::configure_actor_animation(1, 0, s16(12), 0, 8);
-        native::configure_actor_animation(1, -2, 12, 0, 8);";
-
-    let bytes = compile_body(body);
+    let program = projections(PROGRAMS, "animation_slots", 7);
     for context in [Field, FieldScene(13), Battle, World, Skit, Unspecified] {
         let count = if matches!(context, Field | FieldScene(_)) {
             3
         } else {
             0
         };
-        let result = render(context, &bytes);
+        let result = render(context, &program.bytes);
         result.count("scenario::AnimationSlot", count);
         result.contains(
             "AnimationSource::Automatic",
             !matches!(context, Battle | Unspecified),
         );
         if count != 0 {
-            result.prefixed(
-                "resource_index: ",
-                &[
-                    "u16(scenario::AnimationSlot::Idle)",
-                    "s16(scenario::AnimationSlot::Default)",
-                    "u16(12)",
-                    "s32(12)",
-                    "s16(12)",
-                    "12",
-                ],
-            );
-            assert_contains_all(
-                &result.source,
-                &["encoded(scenario::AnimationSlot::Idle, 8 + 4)"],
-            );
+            program.check(&result.source);
         }
     }
 }
@@ -765,19 +539,7 @@ fn operand_context_distinguishes_resources_grid_coordinates_and_update_sentinels
 
 #[test]
 fn world_transfers_name_landmarks_without_retyping_field_coordinates() {
-    let result = render_plain(
-        "native::change_field(3000, s32(2), 0, 0, 2);
-        native::change_field((3000 + 1), (260 + 7), 0, 0, 2);
-        native::change_field(5, 2, 0, 0, 2);
-        native::change_field(memory::i32[0x0810], 2, 0, 0, 2);
-        native::play_world_cinematic(514, 3000, 19, 0, 0, 2);
-        native::play_world_cinematic(514, 5, 19, 0, 0, 2);
-        native::play_world_cinematic(514, memory::i32[0x0810], 19, 0, 0, 2);",
-    )
-    .shows(&[
-        "scenario::WorldTransferId::Standard",
-        "encoded(scenario::WorldTransferId::Alternate, 3000 + 1)",
-    ]);
+    let result = projections(PROGRAMS, "world_transfers", 7).render(Unspecified);
     assert_eq!(
         result
             .domain("scenario::WorldTransferId")
@@ -789,9 +551,6 @@ fn world_transfers_name_landmarks_without_retyping_field_coordinates() {
             ("play_world_cinematic", 3000, true)
         ]
     );
-    result.has("s32(locations::WorldLocationId::Iselia)");
-    result.has("encoded(locations::WorldLocationId::FoojiMountains, 260 + 7)");
-    result.has("locations::WorldLocationId::ThodaGeyser");
     let landmarks: Vec<_> = result
         .domain("locations::WorldLocationId")
         .map(|id| {
@@ -815,24 +574,14 @@ fn world_transfers_name_landmarks_without_retyping_field_coordinates() {
 
 #[test]
 fn shared_overlay_resources_use_image_names_without_retyping_animation_sources() {
-    let bytes = compile_body(
-        "result = native::resolve_script_resource(s32(68611));
-        result = native::resolve_script_resource((68600 + 14));
-        native::configure_actor_animation(1, 68611, 12, 10, 0);
-        result = native::resolve_script_resource(68612);
-        result = 68611;",
-    );
+    let program = projections(PROGRAMS, "overlays", 5);
     let mut sources = ModuleEdits::default();
     let renamed = sources.replace_members(
         "std::resources",
         &[("RadialBurst = 68611", "RadialBurstForMod = 68611")],
     );
-    let result = render_with(Field, &bytes, &renamed).shows(&[
-        "packed_resource: resources::FieldOverlayId::RadialBurstForMod",
-        "encoded(resources::FieldOverlayId::OrnateRing, 68600 + 14)",
-        "resource_id: 68611",
-        "result = 68611;",
-    ]);
+    let result = render_with(Field, &program.bytes, &renamed);
+    program.check(&result.source);
     result.count("resources::FieldOverlayId", 2);
     result.any(|id| {
         id.domain == "resources::FieldModelId"
@@ -845,60 +594,23 @@ fn shared_overlay_resources_use_image_names_without_retyping_animation_sources()
         "std::resources",
         &[("RadialBurstForMod = 68611", "RadialBurstForMod = 68612")],
     );
-    let result = render_with(Field, &bytes, &moved);
+    let result = render_with(Field, &program.bytes, &moved);
     result.identity("resources::FieldOverlayId", 68611, false);
     result.has("packed_resource: resources::FieldOverlayId::RadialBurstForMod");
 
     sources.remove_enums("std::resources", &["FieldOverlayId"]);
     let partial = sources.definitions();
     assert_diagnostic(
-        scenario::decompile(&bytes, &partial, Field, ShiftJis),
+        scenario::decompile(&program.bytes, &partial, Field, ShiftJis),
         "missing std::resources::FieldOverlayId definitions",
     );
 }
 
 #[test]
 fn sound_default_selectors_follow_consuming_branches_and_preserve_encoding() {
-    let result = render_plain(
-        "native::play_sound(30, s16(255), u16(255), s32(255));
-        native::play_sound(-1, 0, 255, 0);
-        native::play_sound(-1, 0, 255, 255);
-        native::play_sound(memory::i32[0x0810], 0, 255, 4);
-        native::play_sound(30, 0, (250 + 5), (250 + 5));
-        native::play_sound(30, 0, -1, 65535);
-        native::play_sound(30, 0, 511, 511);
-        native::play_sound(30, 0, 200, 4);
-        native::play_sound(30, 0, -80, 255);
-        native::play_sound(30, 0, 255, memory::i32[0x0810]);
-        native::play_sound(memory::i32[0x0810], 0, 255, 255);
-        native::play_sound_simple(30, 255);
-        native::configure_sound(255, 100, s16(255));
-        native::configure_sound(0, 101, 255);
-        native::configure_sound(0, 102, 255);
-        native::configure_sound(0, 255, 255);
-        native::configure_sound(0, memory::i32[0x0810], 255);
-        result = 255;",
-    );
-    let compact = result.compact_source();
-    assert_contains_all(
-        &compact,
-        &[
-            "pan_offset: 255",
-            "volume: u16(scenario::SoundVolume::FieldDefault)",
-            "binding_index: s32(scenario::SoundBinding::Unbound)",
-            "encoded(scenario::SoundVolume::FieldDefault, 250 + 5)",
-            "encoded(scenario::SoundBinding::Unbound, 250 + 5)",
-            "volume: -1, binding_index: 65535",
-            "volume: 511, binding_index: 511",
-            "volume: 200, binding_index: 4",
-            "volume: -80, binding_index: scenario::SoundBinding::Unbound",
-            "binding_index: 255, operation: scenario::SoundSlotOperation::Volume, value: scenario::SoundVolume::FieldDefault",
-            "operation: scenario::SoundSlotOperation::Pan, value: 255",
-            "operation: scenario::SoundSlotOperation::Stop, value: 255",
-            "operation: 255, value: 255",
-            "result = 255;",
-        ],
-    );
+    let program = projections(PROGRAMS, "sound_defaults", 18);
+    let result = render(Unspecified, &program.bytes);
+    program.check(&result.compact_source());
     for (domain, count) in [("scenario::SoundVolume", 6), ("scenario::SoundBinding", 5)] {
         let identities: Vec<_> = result.domain(domain).collect();
         assert_eq!(identities.len(), count, "{domain}: {}", result.source);
@@ -908,30 +620,7 @@ fn sound_default_selectors_follow_consuming_branches_and_preserve_encoding() {
 
 #[test]
 fn sound_control_names_require_the_original_slot_branch_and_keep_encoding() {
-    let result = render_plain(
-        "native::play_sound(-1, 0, 255, 0);
-        native::play_sound(s16(-1), 0, 255, 4);
-        native::play_sound((0 - 1), 0, 255, (1 + 2));
-        native::play_sound(-1, 0, 255, 255);
-        native::play_sound(-1, 0, 255, memory::i32[0x0810]);
-        native::play_sound_simple(-1, 0);
-        native::audio_command(-1);
-        native::configure_sound(0, s16(100), 75);
-        native::configure_sound(0, 101, 0);
-        native::configure_sound(4, (100 + 2), 0);
-        native::configure_sound(0, 255, 0);
-        result = -1;",
-    )
-    .shows(&[
-        "s16(scenario::SoundControl::StopSlot)",
-        "encoded(scenario::SoundControl::StopSlot, 0 - 1)",
-        "scenario::MusicControl::Stop",
-        "s16(scenario::SoundSlotOperation::Volume)",
-        "scenario::SoundSlotOperation::Pan",
-        "encoded(scenario::SoundSlotOperation::Stop, 100 + 2)",
-        "operation: 255",
-        "result = -1;",
-    ]);
+    let result = projections(PROGRAMS, "sound_controls", 12).render(Unspecified);
     result.count("scenario::SoundControl", 3);
     result.matching(3, |id| {
         id.domain == "effects::EffectId" && id.value == -1 && !id.symbolic
@@ -941,41 +630,7 @@ fn sound_control_names_require_the_original_slot_branch_and_keep_encoding() {
 
 #[test]
 fn domain_metadata_resolves_selectors_catalogues_bitmasks_and_packed_titles() {
-    let text = source("native::yield_command(0, 1);
-        result = native::set_actor_property(999999, 10, 1);
-        result = native::set_camera_property(10, 20);
-        native::set_camera_orbit(330,0,270,1510);
-        native::set_camera_target_actor(999999);
-        native::set_camera_target_offset(0,0,87);
-        native::camera_path_command(19,999999,0,0,87,0);
-        native::camera_path_command(14,999999,0,0,1,0);
-        native::configure_dialogue(0, s16(flags(scenario::DialogueFlag::AutoSide, scenario::DialogueFlag::Persistent)), -1, 1, 0, 0, u16(4), u16(5));
-        native::learn_title(257); native::learn_technique(1, 1);
-        native::learn_recipe(0); native::configure_ex_gem(1, 0, 1, 1);
-        result = native::set_equipped_title(2, 257);
-        result = native::load_portrait(851968);
-        native::set_portrait_talking(1, 714523);")
-        .replace("use std::story;", "use std::story; use std::scenario;");
-    let bytes = assemble("typed", &text);
-    let result = render(Field, &bytes).shows(&[
-        "scenario::WaitCondition::Ticks",
-        "scenario::ActorSelector::Controlled",
-        "scenario::ActorProperty::DisableGrounding",
-        "scenario::CameraProperty::PositionMinY",
-        "x_degrees: 330",
-        "distance: 1510",
-        "scenario::CameraPathCommand::ReadAnglesToActor",
-        "x_or_value: scenario::ActorSelector::Controlled",
-        "timing_or_offset_z: 87",
-        "x_or_value: 999999",
-        "characters::TitleId::ColetteFledglingChosen",
-        "techniques::TechniqueId::DemonFangLloyd",
-        "recipes::RecipeId::Sandwich",
-        "characters::ExSkillId::Strong",
-        "skits::PortraitId::LloydNeutral",
-        "skits::PortraitTalkMode::Exclusive",
-        "flags(scenario::DialogueFlag::Persistent, scenario::DialogueFlag::AutoSide)",
-    ]);
+    let result = projections_with(PROGRAMS, "catalogues", 16, "use std::scenario;\n").render(Field);
 
     result.identity("characters::TitleId", 257, true);
 }

@@ -1,6 +1,5 @@
 //! New Game Plus purchases use named benefits and authored prices.
-use anyhow::{Result, ensure};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::prelude::*;
 
 pub const UNITS_PER_GRADE: u32 = 100;
 pub const MAX_GRADE: u32 = 99_999_999;
@@ -48,7 +47,7 @@ asset_choices! {
     }
 }
 
-#[symphonia_script::asset(PartialEq)]
+#[symphonia_script::asset(PartialEq, Default)]
 pub struct Shop {
     pub options: Vec<Purchase>,
     pub labels: BTreeMap<String, String>,
@@ -84,22 +83,21 @@ pub fn fixture() -> Shop {
 impl Shop {
     pub fn validate(&self) -> Result<()> {
         let benefits: BTreeSet<_> = self.options.iter().map(|p| p.benefit).collect();
-        requirements!("incomplete Grade Shop" =>
-            self.options.len() == Benefit::ALL.len(), benefits.len() == Benefit::ALL.len()
-        );
+        (self.options.len() == Benefit::ALL.len() && benefits.len() == Benefit::ALL.len())
+            .require("incomplete Grade Shop")?;
         for option in &self.options {
-            requirements! {
-                "invalid Grade Shop purchase" =>
-                    !option.name.is_empty(), !option.description.is_empty(),
-                    option.price <= MAX_GRADE / UNITS_PER_GRADE;
-                "Grade Shop purchase excludes itself" => !option.excludes.contains(&option.benefit);
-            }
+            (!option.name.is_empty()
+                && !option.description.is_empty()
+                && option.price <= MAX_GRADE / UNITS_PER_GRADE)
+                .require("invalid Grade Shop purchase")?;
+            (!option.excludes.contains(&option.benefit))
+                .require("Grade Shop purchase excludes itself")?;
         }
         for label in LABELS {
-            ensure!(
-                self.labels.get(label).is_some_and(|s| !s.is_empty()),
-                "missing Grade Shop label {label}"
-            );
+            self.labels
+                .get(label)
+                .is_some_and(|s| !s.is_empty())
+                .require_with(|| format!("missing Grade Shop label {label}"))?;
         }
         Ok(())
     }
@@ -111,9 +109,11 @@ impl Shop {
                 .iter()
                 .find(|p| p.benefit == *benefit)
                 .ok_or_else(|| anyhow::anyhow!("Grade Shop purchase is missing"))?;
-            requirements!("conflicting Grade Shop purchases" =>
-                option.excludes.iter().all(|b| !selected.contains(b))
-            );
+            option
+                .excludes
+                .iter()
+                .all(|b| !selected.contains(b))
+                .require("conflicting Grade Shop purchases")?;
             total = total
                 .checked_add(option.price * UNITS_PER_GRADE)
                 .ok_or_else(|| anyhow::anyhow!("Grade Shop total overflow"))?;

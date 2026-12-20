@@ -1,5 +1,5 @@
 //! Decode Steam’s 512-byte actor records into editable battle profiles.
-use crate::{battle_party_native::columns, prelude::*};
+use crate::prelude::*;
 use resonance_content::{
     battle_conditions::{Condition, ConditionSet},
     battle_profile::{
@@ -59,14 +59,13 @@ fn conditions(mut flags: u64, immunity: bool) -> Result<ConditionSet> {
     let mut result = ConditionSet::EMPTY;
     for (mask, condition) in native_conditions() {
         if flags & mask != 0 {
-            requirements!("{condition:?} is only supported as immunity" =>
-                immunity || !matches!(condition, Condition::Stun | Condition::ShortStun)
-            );
+            (immunity || !matches!(condition, Condition::Stun | Condition::ShortStun))
+                .require_with(|| format!("{condition:?} is only supported as immunity"))?;
             result = result.union(condition.into());
             flags &= !mask;
         }
     }
-    ensure!(flags == 0, "unsupported profile condition flags {flags:#x}");
+    (flags == 0).require_with(|| format!("unsupported profile condition flags {flags:#x}"))?;
     Ok(result)
 }
 
@@ -136,7 +135,7 @@ pub(crate) fn read_profile(
         },
         offset: values.vector(0x6c)?,
     };
-    ensure!(!party || b[0x51] == 0, "unsupported party target anchor");
+    (!party || b[0x51] == 0).require("unsupported party target anchor")?;
     let target = if b[0x51] == 0 {
         TargetAnchor::Reference(TargetOrigin::Center)
     } else {
@@ -203,19 +202,16 @@ pub(crate) fn read_profile(
                 idle_variation: 0x95, initial_motion: 0x97, body_alpha: 0x9b,
                 death_motion: 0x9c, overlimit_gain: 0xb1, initial_motion_override: 0xc5, armor: 0x127,
             };
+            read |at| values.get(at) => { walk_speed: 0x20, run_speed: 0x24 };
         } with {
             marker_radii: Default::default(),
             sole_points: Default::default(),
-            walk_speed: values.get(0x20)?,
-            run_speed: values.get(0x24)?,
             expressions,
             weapon_styles: std::array::from_fn(|slot| {
                 let flags = b[0x130 + slot * 24];
-                WeaponStyle {
-                    before_body: flags & 1 != 0,
-                    toon: flags & 2 != 0,
-                    additive: flags & 0x10 != 0,
-                }
+                columns! { WeaponStyle {
+                    bits flags => { before_body: 1, toon: 2, additive: 0x10 };
+                } }
             }),
             initial_conditions: conditions(mask(0x10), false)?,
             intrinsic_conditions: conditions(mask(0x38), false)?,
@@ -235,12 +231,12 @@ pub(crate) fn read_profile(
             )?,
             guard_pressure_limit: signed(b, 0x58)?.max(0) as u32,
             traits: traits(flags, body),
-            hosted_body: (body & 0x20 != 0).then_some(HostedBody {
-                release_on_hurt: body & 0x40 != 0,
-                release_below_half_health: body & 0x2000 != 0,
-                release_on_defeat: body & 0x1000 != 0,
-                launch_on_release: body & 0x80 != 0,
-            }),
+            hosted_body: (body & 0x20 != 0).then_some(columns! { HostedBody {
+                bits body => {
+                    release_on_hurt: 0x40, release_below_half_health: 0x2000,
+                    release_on_defeat: 0x1000, launch_on_release: 0x80,
+                };
+            } }),
             center_offset: values.vector(0x60)?,
             target_anchor: target,
             head_anchor: head,
@@ -309,23 +305,16 @@ mod information_tests {
 
     #[test]
     fn native_profile_rejects_nonfinite_rates_and_casting_frame_overflow() -> Result<()> {
-        let mut source = [0; 512];
         let decode = |row: &[u8]| read_profile(row, Some(&["root".to_owned()]), None);
-        for rate in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            native_row!(mut source; 0xa0 => rate);
-            assert!(decode(&source).is_err());
-        }
-        native_row!(mut source; 0xa0 => f32::MAX);
-        for offset in [0x9d, 0xa4, 0xa8] {
-            source[offset] = 2;
-            assert!(decode(&source).is_err(), "frame {offset:#x}");
-            source[offset] = 0;
-        }
+        let mut source = native_row!(512; 0xa0 => f32::MAX);
+        crate::tests::rejects_native!(source, decode;
+            0xa0 => f32::NAN, 0xa0 => f32::INFINITY, 0xa0 => f32::NEG_INFINITY,
+            0x9d => 2u8, 0xa4 => 2u8, 0xa8 => 2u8,
+        );
         native_row!(mut source; 0xa0 => -0.5f32, 0x9d => 2u8, 0xa4 => 4u8, 0xa8 => 6u8);
-        let prepared = decode(&source)?;
-        assert_eq!(prepared.casting.chant_loop_start, 1.);
-        assert_eq!(prepared.casting.release.start, -2.);
-        assert_eq!(prepared.casting.release_loop_start, -3.);
+        let casting = decode(&source)?.casting;
+        observe!(casting.chant_loop_start => 1., casting.release.start => -2.,
+            casting.release_loop_start => -3.);
         Ok(())
     }
 }

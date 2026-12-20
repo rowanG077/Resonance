@@ -1,7 +1,7 @@
 //! Conservative expression values; no initial event-memory values are assumed.
 pub(super) mod replay;
 use crate::{
-    NativeCall, Op, Program, Width, scenario,
+    NativeCall, Op, Width, scenario,
     semantics::{self, NativeProcedure},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -309,37 +309,28 @@ impl Expressions {
     }
 }
 
-struct Flow {
-    incoming: BTreeMap<u32, BTreeSet<u32>>,
-    entries: BTreeSet<u32>,
-}
-
-impl Flow {
-    fn read(analysis: &scenario::Analysis) -> Self {
-        let mut incoming = BTreeMap::<_, BTreeSet<_>>::new();
-        for (&pc, instruction) in analysis.instructions.iter() {
-            for target in instruction.successors() {
-                incoming.entry(target).or_default().insert(pc);
-            }
-        }
-        Self {
-            incoming,
-            entries: analysis.roots.clone(),
-        }
+impl scenario::Analysis {
+    fn predecessors(&self, pc: u32) -> impl Iterator<Item = u32> {
+        let fallthrough = self
+            .code
+            .previous(pc)
+            .filter(|i| i.continues() && i.target() != Some(pc));
+        self.targets
+            .get(&pc)
+            .into_iter()
+            .flatten()
+            .copied()
+            .chain(fallthrough.map(|i| i.pc))
     }
-
     fn covers(&self, entry: u32, runs: &[Run]) -> bool {
         let visited: BTreeSet<_> = runs
             .iter()
-            .flat_map(|r| r.visited.iter().copied())
+            .flat_map(|run| run.visited.iter().copied())
             .collect();
-        visited.iter().all(|pc| {
-            *pc == entry
-                || (!self.entries.contains(pc)
-                    && self
-                        .incoming
-                        .get(pc)
-                        .is_none_or(|sources| sources.is_subset(&visited)))
+        visited.iter().all(|&pc| {
+            pc == entry
+                || (!self.roots.contains(&pc)
+                    && self.predecessors(pc).all(|p| visited.contains(&p)))
         })
     }
 }
@@ -359,7 +350,7 @@ struct Run {
 /// Execute only a finite, pure lookup continuation. Unknown branches, native
 /// effects and cyclic paths cannot establish a resource declaration.
 fn run(
-    program: &Program,
+    analysis: &scenario::Analysis,
     mut pc: u32,
     mut expressions: Expressions,
     query: Option<(u32, i32)>,
@@ -371,7 +362,7 @@ fn run(
         if !visited.insert(pc) || visited.len() > LOOKUP_INSTRUCTIONS {
             return None;
         }
-        let (op, next) = program.instruction(pc)?;
+        let (op, next) = analysis.operation(pc)?;
         match op {
             Op::Jump(target) => {
                 pc = target;
@@ -439,35 +430,28 @@ fn argument_values(runs: &[Run]) -> Option<BTreeMap<u32, BTreeSet<i32>>> {
 /// result must traverse a complete lookup to a call or the same balanced return.
 /// No map name, resource ID, local address or lookup output is prescribed.
 pub fn finite_arguments(
-    program: &Program,
     analysis: &scenario::Analysis,
     call: NativeCall,
 ) -> BTreeMap<u32, BTreeSet<i32>> {
-    fn query(program: &Program, mut at: u32) -> Option<u32> {
-        let (Op::Load(..), next) = program.instruction(at)? else {
+    fn query(analysis: &scenario::Analysis, mut at: u32) -> Option<u32> {
+        let (Op::Load(..), next) = analysis.operation(at)? else {
             return None;
         };
-        at = next;
-        for expected in [Op::Push(-1), Op::Calculate(0), Op::Argument] {
-            let (op, next) = program.instruction(at)?;
-            if op != expected {
-                return None;
-            }
-            at = next;
-        }
-        (program.instruction(at)?.0 == Op::Native(NativeCall::SelectPartyMember as u8))
-            .then_some(at)
+        at = analysis
+            .code
+            .after(next, &[Op::Push(-1), Op::Calculate(0), Op::Argument])?;
+        (analysis.operation(at)?.0 == Op::Native(NativeCall::SelectPartyMember as u8)).then_some(at)
     }
-    let flow = Flow::read(analysis);
     let mut output = BTreeMap::new();
-    for &entry in analysis.instructions.keys() {
-        let Some(query) = query(program, entry) else {
+    for i in analysis.instructions() {
+        let entry = i.pc;
+        let Some(query) = query(analysis, entry) else {
             continue;
         };
         let runs = (1..=9)
             .map(|member| {
                 run(
-                    program,
+                    analysis,
                     entry,
                     Expressions::default(),
                     Some((query, member)),
@@ -478,7 +462,7 @@ pub fn finite_arguments(
         let Some(runs) = runs else {
             continue;
         };
-        if !flow.covers(entry, &runs) {
+        if !analysis.covers(entry, &runs) {
             continue;
         }
         if let Some(values) = argument_values(&runs) {
@@ -493,23 +477,22 @@ pub fn finite_arguments(
         }
         // Only actual calls to this pure helper may use its output. An extra
         // branch/event entry at the return continuation would bypass the lookup.
-        for &caller in flow.incoming.get(&entry).into_iter().flatten() {
-            let (op, next) = program.instruction(caller).unwrap();
+        for caller in analysis.predecessors(entry).collect::<BTreeSet<_>>() {
+            let Some((op, next)) = analysis.operation(caller) else {
+                continue;
+            };
             if op != Op::Call(entry)
-                || flow.entries.contains(&next)
-                || flow
-                    .incoming
-                    .get(&next)
-                    .is_none_or(|sources| sources.len() != 1 || !sources.contains(&caller))
+                || analysis.roots.contains(&next)
+                || !analysis.predecessors(next).eq([caller])
             {
                 continue;
             }
             let callers = runs
                 .iter()
-                .map(|r| run(program, next, r.expressions.clone(), None, call))
+                .map(|r| run(analysis, next, r.expressions.clone(), None, call))
                 .collect::<Option<Vec<_>>>();
             if let Some(callers) = callers
-                && flow.covers(next, &callers)
+                && analysis.covers(next, &callers)
                 && let Some(values) = argument_values(&callers)
             {
                 output.extend(values);

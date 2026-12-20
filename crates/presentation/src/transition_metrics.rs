@@ -1,4 +1,5 @@
 //! Transition readiness ends at the GPU fence for a ready frame, not CPU load.
+use crate::prelude::*;
 use bevy::{
     prelude::*,
     render::{
@@ -7,12 +8,9 @@ use bevy::{
         renderer::{RenderDevice, RenderQueue},
     },
 };
-use std::{
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Instant,
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
 };
 
 #[derive(Clone, PartialEq, Eq, Debug)]

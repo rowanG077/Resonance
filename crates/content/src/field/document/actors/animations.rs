@@ -1,6 +1,7 @@
 //! A named bank owns its motion and per-rig overrides. Aliases inherit only
 //! the source motion and tracks, retaining their requested selector and rows.
 use super::*;
+use crate::Required;
 
 #[symphonia_script::asset(sparse(rigs, joint_maps), strict, Default)]
 pub struct AnimationMappings {
@@ -74,7 +75,9 @@ fn resolve(banks: &Banks, mut id: u32, resolved: &mut BTreeMap<u32, u32>) -> Res
         match bank.source {
             AnimationTarget::Shared { .. } => break id,
             AnimationTarget::Alias { resource } => {
-                ensure!(visited.insert(id), "animation alias cycle at {id}");
+                visited
+                    .insert(id)
+                    .require_with(|| format!("animation alias cycle at {id}"))?;
                 id = resource;
             }
         }
@@ -115,7 +118,7 @@ impl AnimationMappings {
         &self,
         resource: u32,
         models: &crate::resources::Catalogue<Model>,
-        actors: &mut [ActorAssets],
+        actors: &mut [Arc<ActorAssets>],
     ) -> Result<()> {
         let (motion, tracks) = self.source(resource)?;
         if tracks.is_empty() {
@@ -133,7 +136,8 @@ impl AnimationMappings {
         }
         for actor in actors {
             let model = models.key(usize::try_from(actor.resource)?)?;
-            for (part_index, target) in actor.parts.iter_mut().enumerate() {
+            for part_index in 0..actor.parts.len() {
+                let target = &actor.parts[part_index];
                 let Some(rig) = self.rigs.get(&target.mesh) else {
                     continue;
                 };
@@ -166,9 +170,9 @@ impl AnimationMappings {
                     resource_slot: DEFAULT_SLOT,
                     pose_chains,
                     animation_resource: Some(resource),
-                    duration_seconds: 0.,
+                    ..Default::default()
                 };
-                target.assign_clip(clip, |_| false);
+                Arc::make_mut(actor).parts[part_index].assign_clip(clip, |_| false);
             }
         }
         Ok(())

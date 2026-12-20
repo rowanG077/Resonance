@@ -4,12 +4,12 @@ use crate::test_support::TestApp;
 use crate::test_support::gpu;
 use crate::{
     gpu_prepare,
-    materials::{
-        GeometryData, GeometryMesh, GeometryVertex, SurfaceRecords, TitleSurface, WorldSurface,
+    materials::{GeometryVertex, SurfaceRecords, TitleSurface, WorldSurface},
+    native::{
+        DistanceFog, MeshMaterial2d, MeshMaterial3d, Prepare, Stream, StreamDraw, StreamMaterial,
     },
-    native::{DistanceFog, MeshMaterial2d, MeshMaterial3d, Prepare},
 };
-use bevy::{camera::visibility::NoFrustumCulling, mesh::skinning::SkinnedMesh};
+use bevy::camera::visibility::NoFrustumCulling;
 use resonance_content::menu_data::AntiAliasing;
 
 #[test]
@@ -20,7 +20,6 @@ fn prepared_recipes_render_without_first_use_pipeline_creation() -> anyhow::Resu
     gpu_prepare::install(&mut app);
     let mesh = gpu::square(&mut app, 1.);
     let skinned = gpu::skinned_quad(&mut app);
-    let streamed = app.read_resource::<GeometryMesh>().0.clone();
     let title = TitleSurface {
         constant_color: true,
         tint: Vec4::new(1., 0., 0., 1.),
@@ -39,22 +38,22 @@ fn prepared_recipes_render_without_first_use_pipeline_creation() -> anyhow::Resu
         false,
         false,
     );
+    let mut field = crate::model_asset::Data::fixture([0]);
+    field.draws[0].mesh = mesh.clone();
     let preparation = gpu::requests(&app, |report| {
+        report.field_model(&field.draws[0], (&title).into(), 1);
         for fog in [true, false] {
             for samples in [1, 4] {
-                for (mesh, streamed) in [(&mesh, false), (&skinned, false), (&streamed, true)] {
-                    let surface = if streamed { &sprite } else { &title };
-                    report.prepare(
-                        DrawRecipe::new(mesh.id(), surface, streamed, fog),
-                        Some(samples),
-                    );
+                for (layout, surface) in [
+                    (Some(mesh.id()), &title),
+                    (Some(skinned.id()), &title),
+                    (None, &sprite),
+                ] {
+                    report.prepare(DrawRecipe::new(layout, surface, fog), Some(samples));
                 }
+                report.prepare(DrawRecipe::new(mesh.id(), &world, fog), Some(samples));
                 report.prepare(
-                    DrawRecipe::new(mesh.id(), &world, false, fog),
-                    Some(samples),
-                );
-                report.prepare(
-                    DrawRecipe::new(mesh.id(), Prepare::Backdrop, false, fog),
+                    DrawRecipe::new(mesh.id(), Prepare::Backdrop, fog),
                     Some(samples),
                 );
             }
@@ -69,6 +68,11 @@ fn prepared_recipes_render_without_first_use_pipeline_creation() -> anyhow::Resu
 
     // Real material assets are only created after preparation completes. Pipeline
     // readiness must not depend on placeholder asset lifetime or asset events.
+    // A later script may mirror an originally back-culled actor.
+    let mirrored = app.add_asset(TitleSurface {
+        cull: resonance_content::CullFace::Front,
+        ..title.clone()
+    });
     let title = app.add_asset(title);
     // The streamed particle needs the red texel's RGB and the black texel's
     // opacity. UVs beyond either edge must never pick up the green neighbours.
@@ -91,8 +95,7 @@ fn prepared_recipes_render_without_first_use_pipeline_creation() -> anyhow::Resu
     let backdrop = app.add_asset(
         crate::menu_backdrop::Material::visible(captured).with_cover(Vec4::new(1., 0., 0., 0.5)),
     );
-    let inverse_bindposes = gpu::identity_bindpose(&mut app);
-    let joint = app.spawn_node(Transform::IDENTITY);
+    let skin = crate::model_asset::identity_skin();
     let camera = app.spawn_node((Camera3d::default(), gpu::unit_view(&target, true)));
     let overlay = app.spawn_node((
         Camera2d,
@@ -112,7 +115,8 @@ fn prepared_recipes_render_without_first_use_pipeline_creation() -> anyhow::Resu
             } else {
                 app.world_mut().entity_mut(camera).remove::<DistanceFog>();
             }
-            for kind in 0..5 {
+            let field_pass = fog && mode == AntiAliasing::Off;
+            for kind in 0..(5 + u32::from(field_pass)) {
                 app.edit_component::<Camera>(camera).is_active = kind != 4;
                 app.edit_component::<Camera>(overlay).is_active = kind == 4;
                 let mut draw = app
@@ -124,16 +128,20 @@ fn prepared_recipes_render_without_first_use_pipeline_creation() -> anyhow::Resu
                     }
                     1 => {
                         draw.insert((
-                            Mesh3d(skinned.clone()),
-                            MeshMaterial3d(title.clone()),
-                            SkinnedMesh {
-                                inverse_bindposes: inverse_bindposes.clone(),
-                                joints: vec![joint],
-                            },
+                            Visibility::Inherited,
+                            crate::model_asset::Batch::skinned(
+                                skinned.clone(),
+                                title.clone(),
+                                skin.clone(),
+                            ),
                         ));
                     }
                     2 => {
-                        let geometry = GeometryData::default();
+                        let mut geometry = StreamDraw::new(
+                            crate::draw_order::DrawOrder(crate::draw_order::Layer::Effects, 0, 0),
+                            StreamMaterial::Title(sprite.clone()),
+                        );
+
                         geometry.replace(
                             [[-0.5, -0.5, 0., 1.], [0.5, -0.5, 0., 1.], [0., 0.5, 0., 1.]]
                                 .into_iter()
@@ -144,17 +152,30 @@ fn prepared_recipes_render_without_first_use_pipeline_creation() -> anyhow::Resu
                                     color: [1.; 4],
                                 }),
                         );
-                        draw.insert((
-                            Mesh3d(streamed.clone()),
-                            MeshMaterial3d(sprite.clone()),
-                            geometry,
-                        ));
+                        draw.insert(Stream::single(geometry));
                     }
                     3 => {
-                        draw.insert((Mesh3d(mesh.clone()), MeshMaterial3d(world.clone())));
+                        // A static world tile combines the root and authored
+                        // offsets without a live hierarchy.
+                        use crate::model_asset::Data;
+                        let mut data = Data::fixture([0]);
+                        data.draws[0].mesh = mesh.clone();
+                        data.nodes[0].global = Mat4::from_translation(Vec3::NEG_X * 2.);
+                        let tile = data.instance(draw.id());
+                        draw.insert((
+                            Transform::from_xyz(2., 0., 0.),
+                            tile.batch(vec![crate::model_asset::Slot::new(world.clone())]),
+                        ));
+                    }
+                    4 => {
+                        draw.insert((Mesh2d(mesh.clone()), MeshMaterial2d(backdrop.clone())));
                     }
                     _ => {
-                        draw.insert((Mesh2d(mesh.clone()), MeshMaterial2d(backdrop.clone())));
+                        draw.insert((
+                            Transform::from_scale(Vec3::new(-1., 1., 1.)),
+                            Mesh3d(mesh.clone()),
+                            MeshMaterial3d(mirrored.clone()),
+                        ));
                     }
                 }
                 let entity = draw.id();

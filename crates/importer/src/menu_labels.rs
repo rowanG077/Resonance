@@ -13,10 +13,9 @@ pub(super) fn engine(language: Language) -> Result<EngineLabels> {
         Language::Italian => include_str!("menu_labels/italian.json"),
     };
     let captions: EngineLabels = serde_json::from_str(text)?;
-    requirements!("incomplete {language:?} menu translations" =>
-        captions.ui.keys().eq(english.ui.keys()),
-        captions.presentation.keys().eq(english.presentation.keys())
-    );
+    (captions.ui.keys().eq(english.ui.keys())
+        && captions.presentation.keys().eq(english.presentation.keys()))
+    .require_with(|| format!("incomplete {language:?} menu translations"))?;
     Ok(captions)
 }
 
@@ -31,56 +30,45 @@ pub(super) const EQUIPMENT_STATS: [&str; 7] = [
     "luck",
 ];
 
-// Language directory, first row, key prefix and consecutive caption names.
-#[rustfmt::skip]
-const CAPTIONS: &[(u32, u32, &str, &[&str])] = &[
-    // The shop uses short stat labels.
-    (0x8b88e4,  0, "shop_", &["buy", "sell", "equip", "exit"]),
-    (0x8b88fc,  0, "shop_", &EQUIPMENT_STATS),
-    (0x8b8914,  0, "shop_", &[
-        "status", "empty", "confirm", "yes", "no", "total", "gald", "select",
-        "add", "reduce", "ok", "info",
-    ]),
-    (0x8b8914, 15, "shop_", &["attack"]),
-    (0x8b8914, 17, "shop_", &["cannot_equip"]),
-    (0x8b9328,  0, "", &[
-        "tech", "unison", "strategy", "status", "synopsis", "items", "ex_skill",
-        "equip", "cooking", "system", "save", "load", "customize",
-    ]),
-    (0x8b9310,  0, "", &["gald", "time", "encounter", "combo", "next"]),
-    (0x8b9340,  0, "", &["hp", "tp"]),
-    (0x8b87e8,  1, "", &["level", "experience"]),
-    (0x8dfa9c,  0, "world_", &["item_full"]),
-    (0x8dfab4,  0, "world_", &["item"]),
-    (0x8dfacc,  0, "world_", &["guidepost"]),
-    (0x8dfae4,  0, "world_", &["enter", "leave"]),
-    (0x8dfafc,  0, "world_", &["to_tethe_alla", "to_sylvarant"]),
-    (0x8dfbbc,  0, "world_", &["disembark", "embark"]),
-];
-
 pub(crate) fn read(source: &Source) -> Result<BTreeMap<String, String>> {
     let menu = source.menu()?;
-    let mut labels = BTreeMap::new();
-    casino::read(&menu, &mut labels)?;
-    for &(directory, first, prefix, keys) in CAPTIONS {
-        let table = menu.directory(directory)?;
-        for (index, key) in (first..).zip(keys) {
-            let key = format!("{prefix}{key}");
-            let id = menu.word(table + index * 4)?;
+    let mut labels = casino::read(&menu)?;
+    labels.extend(captions! {
+        directories |key, directory, index| {
+            let id = menu.word(menu.directory(directory)? + index * 4)?;
             let mut text = menu.bank.menu(id, encoding_rs::WINDOWS_1252)?;
             // The Spanish inventory-full notice has a corrupt final consonant.
             if source.language == Language::Spanish && key == "world_item_full" {
                 text = text.replace('Ô', "s");
             }
-            if matches!(
-                key.as_str(),
-                "world_item" | "world_item_full" | "world_guidepost"
-            ) {
-                ensure!(text.matches("%s").count() == 1, "invalid world notice {id}");
+            if matches!(key, "world_item" | "world_item_full" | "world_guidepost") {
+                (text.matches("%s").count() == 1).require_with(|| format!("invalid world notice {id}"))?;
             }
-            labels.insert(key, text);
-        }
-    }
+            Ok(text)
+        };
+        // The shop uses short stat labels.
+        0x8b88e4, 0, "shop_" => [buy, sell, equip, exit],
+        0x8b88fc, 0, "shop_" => EQUIPMENT_STATS,
+        0x8b8914, 0, "shop_" => [
+            status, empty, confirm, yes, no, total, gald, select,
+            add, reduce, ok, info,
+        ],
+        0x8b8914, 15, "shop_" => [attack],
+        0x8b8914, 17, "shop_" => [cannot_equip],
+        0x8b9328, 0, "" => [
+            tech, unison, strategy, status, synopsis, items, ex_skill,
+            equip, cooking, system, save, load, customize,
+        ],
+        0x8b9310, 0, "" => [gald, time, encounter, combo, next],
+        0x8b9340, 0, "" => [hp, tp],
+        0x8b87e8, 1, "" => [level, experience],
+        0x8dfa9c, 0, "world_" => [item_full],
+        0x8dfab4, 0, "world_" => [item],
+        0x8dfacc, 0, "world_" => [guidepost],
+        0x8dfae4, 0, "world_" => [enter, leave],
+        0x8dfafc, 0, "world_" => [to_tethe_alla, to_sylvarant],
+        0x8dfbbc, 0, "world_" => [disembark, embark],
+    }?);
     // The technique panel changes color before printing the numeric cost.
     let cost = menu.caption(menu.directory(0x8b8890)?, 0)?;
     labels.insert(
@@ -121,9 +109,8 @@ fn save(source: &Source, labels: &mut BTreeMap<String, String>) -> Result<()> {
     // Keep the placeholder so the browser can insert the selected file number.
     for action in ["save", "load", "overwrite"] {
         let text = caption(&format!("mn_data_{action}confirm"))?;
-        requirements!("unexpected Steam save prompt format" =>
-            text.matches('%').count() == 1, text.contains("%d")
-        );
+        (text.matches('%').count() == 1 && text.contains("%d"))
+            .require("unexpected Steam save prompt format")?;
         labels.insert(format!("confirm_{action}"), text);
     }
     Ok(())
@@ -132,9 +119,9 @@ fn save(source: &Source, labels: &mut BTreeMap<String, String>) -> Result<()> {
 pub(crate) fn localization(source: &Source) -> Result<impl Fn(&str) -> Result<String>> {
     let resource = source.require("LOC.TXT")?;
     let (text, invalid) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(&resource);
-    ensure!(!invalid, "invalid Steam menu localization encoding");
+    (!invalid).require("invalid Steam menu localization encoding")?;
     let rows = text.lines().map(row).collect::<Result<Vec<_>>>()?;
-    ensure!(rows.len() == 7, "unexpected Steam localization languages");
+    (rows.len() == 7).require("unexpected Steam localization languages")?;
     native!(keys = &rows[0] =>
         !keys.is_empty() && rows.iter().all(|row| row.len() == keys.len()),
         "inconsistent Steam localization columns");
@@ -142,15 +129,13 @@ pub(crate) fn localization(source: &Source) -> Result<impl Fn(&str) -> Result<St
     let index = source.language.slot() as usize + 1;
     let mut labels = BTreeMap::<String, String>::new();
     for (key, value) in keys.iter().zip(&rows[index]) {
-        requirements!("duplicate Steam localization key {key}" =>
-            !key.is_empty(), labels.insert(key.clone(), value.trim().into()).is_none()
-        );
+        (!key.is_empty() && labels.insert(key.clone(), value.trim().into()).is_none())
+            .require_with(|| format!("duplicate Steam localization key {key}"))?;
     }
     Ok(move |key: &str| {
         let text = lookup!(labels[key] => "missing Steam menu label {key}")?;
-        requirements!("invalid Steam menu label {key}" =>
-            !text.is_empty(), text.chars().all(|ch| !ch.is_control())
-        );
+        (!text.is_empty() && text.chars().all(|ch| !ch.is_control()))
+            .require_with(|| format!("invalid Steam menu label {key}"))?;
         Ok(text.clone())
     })
 }
@@ -178,7 +163,7 @@ fn row(line: &str) -> Result<Vec<String>> {
         } else {
             while chars.peek().is_some_and(|&ch| ch != ',') {
                 let ch = chars.next().unwrap();
-                ensure!(ch != '"', "unexpected Steam localization quote");
+                (ch != '"').require("unexpected Steam localization quote")?;
                 cell.push(ch);
             }
         }

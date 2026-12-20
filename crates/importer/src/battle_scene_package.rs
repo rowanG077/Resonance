@@ -1,18 +1,18 @@
 //! Stored spell media. Scene rules, cut-ins and combat actions stay with Steam.
 
 use crate::{
-    battle_effect_media::{self, AtlasEntry, intern, store},
-    character_models,
+    battle_effect_media::{self, store},
+    character_dynamics,
     prelude::*,
     world_gpl, world_motion, world_texture,
 };
 use resonance_content::{
-    battle_effect::{EffectImage, EffectTexture},
+    battle_effect::{EffectImage, EffectTexture, Palette},
     battle_model::document::Model,
 };
 
 pub(crate) fn member(package: &[u8], field: usize) -> Result<Option<&[u8]>> {
-    ensure!(package.len() >= 0x114, "truncated executable word");
+    (package.len() >= 0x114).require("truncated executable word")?;
     crate::native_archive::battle_member(package, field, 4..0x114, "invalid scene member pointer")
 }
 
@@ -38,30 +38,33 @@ pub(crate) fn model(
             &[]
         };
         let stem = format!("{owner}/models/model-{slot}-layer-{layer}");
-        let (mesh, mut scene) = battle_effect_media::static_model(&source, &stem, shared, files)?;
+        let mut model = battle_effect_media::static_model(&source, &stem, shared, files)?;
+        let scene = &mut model.scene;
         scene.resource = layer as u16;
         if layer != 0 {
-            world_gpl::outline(&mut scene, 65536);
+            world_gpl::outline(scene, 65536);
         } else if outline.is_some() {
-            world_gpl::opaque_untextured(&mut scene);
+            world_gpl::opaque_untextured(scene);
         }
         if motions.iter().any(Option::is_some) {
-            scene.prepare_bones(&mesh)?;
-            let bindings = world_gpl::animation_bindings(&source)?;
+            let original = model.geometry.skeleton()?;
+            let bindings = &model.bindings;
+            let names = map_rows(bindings, |(_, name)| name.clone());
             scene.secondary_motion =
-                character_models::dynamics(&mesh, &bindings, &scene.bone_names)?;
+                character_dynamics::bind(&model.geometry.nodes, &names, &scene.bone_names)?;
             for (index, motion) in motions.iter().enumerate() {
                 let Some(motion) = motion else { continue };
                 let motion = world_motion::Decoded::read(motion)?;
-                let mut skeleton = resonance_content::animation::Skeleton::from_glb(&mesh)?;
-                let bytes = motion.bind(&mut skeleton, &bindings)?.encode(&skeleton)?;
+                let mut skeleton = original.clone();
+                let bytes = motion.bind(&mut skeleton, bindings)?.encode(&skeleton)?;
                 let path = store(files, format!("{stem}-animation-{index}.glb"), bytes);
                 let mut clip = output::clip(path, index as u16, None);
                 clip.pose_chains =
-                    motion.pose_chains(&bindings, &scene.bone_names, &scene.secondary_motion);
+                    motion.pose_chains(bindings, &scene.bone_names, &scene.secondary_motion);
                 scene.clips.push(clip);
             }
         }
+        let (mesh, mut scene) = model.finish()?;
         scene.mesh = store(files, scene.mesh, mesh);
         layers.push(scene);
     }
@@ -80,18 +83,14 @@ pub(crate) fn atlas(
     slot: u8,
     requested: &BTreeMap<u8, BTreeSet<u8>>,
 ) -> Result<SceneAtlas> {
-    ensure!(dol::u32(tpl, 0)? == 0x0020_af30, "scene atlas is not a TPL");
+    (dol::u32(tpl, 0)? == 0x0020_af30).require("scene atlas is not a TPL")?;
     let count = dol::u32(tpl, 4)? as usize;
-    let table = dol::u32(tpl, 8)? as usize;
-    let mut files = Vec::<(String, Vec<u8>)>::new();
-    let mut seen = BTreeMap::<[u8; 32], String>::new();
-    let mut entries = Vec::new();
-    for index in 0..count {
-        let descriptor = dol::u32(tpl, table + index * 8)? as usize;
-        let width = u32::from(dol::u16(tpl, descriptor + 2)?);
-        let height = u32::from(dol::u16(tpl, descriptor)?);
-        let capacity = world_texture::tpl_palette_capacity(tpl, index)?;
-        let colors = world_texture::tpl_palette_entries(tpl, index)?;
+    let mut files = Vec::new();
+    let mut seen = BTreeMap::new();
+    let mut layers = read_rows(0..count, |index| {
+        let texture = world_texture::Texture::read(tpl, index)?;
+        let capacity = texture.capacity();
+        let colors = texture.entries()?;
         let pages = if capacity == 0 {
             1
         } else {
@@ -101,7 +100,7 @@ pub(crate) fn atlas(
         let mut offsets = BTreeMap::new();
         let mut extra_page = pages;
         let mut image_at = |offset, page: Option<usize>, explicit| -> Result<usize> {
-            let pixels = world_texture::tpl_pixels(tpl, index, offset, explicit, true)?;
+            let pixels = texture.pixels(offset, explicit, true)?;
             let key = world_texture::texture_key(&pixels);
             let path = output::shared_path(&mut seen, key, |_| {
                 let page = page.unwrap_or_else(|| {
@@ -110,7 +109,7 @@ pub(crate) fn atlas(
                     page
                 });
                 let path = format!("{owner}/textures/atlas-{slot}-{index}-palette-{page}.ktx2");
-                files.push((path.clone(), battle_effect_media::texture(&pixels)?));
+                files.push((path.clone(), crate::texture::lossless(&pixels)?));
                 Ok(path)
             })?;
             Ok(images
@@ -119,7 +118,7 @@ pub(crate) fn atlas(
                 .unwrap_or_else(|| {
                     images.push(EffectImage {
                         path,
-                        size: [width, height],
+                        size: texture.size,
                         source: None,
                         region: None,
                     });
@@ -130,56 +129,67 @@ pub(crate) fn atlas(
             let offset = page * capacity;
             offsets.insert(offset, image_at(offset, Some(page), false)?);
         }
-        // Extra sliding/tail windows must not become default selector pages.
-        let default = AtlasEntry::selectors(&offsets, capacity);
+        // Only full pages belong to set zero. Resolve each sliding window
+        // once before admitting the explicit tail selectors from the programs.
+        let mut palette_sets = vec![selectors(&offsets, capacity)];
         if capacity != 0 {
-            let window = colors.min(capacity);
-            for &stride in requested.keys().filter(|&&stride| stride != 0) {
-                for selector in 0..=u8::MAX {
-                    let offset = usize::from(selector) * usize::from(stride);
-                    if offset + window > colors {
-                        break;
-                    }
+            let last = colors.saturating_sub(capacity);
+            for &stride in requested.keys().filter(|&&s| s != 0) {
+                for offset in (0..=last).step_by(stride.into()).take(256) {
                     intern(&mut offsets, offset, |&at| image_at(at, None, false))?;
                 }
             }
         }
-        for (&stride, selectors) in requested {
-            if stride != 0 {
-                for &selector in selectors {
-                    let offset = usize::from(stride) * usize::from(selector);
-                    intern(&mut offsets, offset, |&at| image_at(at, None, true))?;
-                }
+        for (&stride, requested) in requested {
+            for &selector in requested {
+                let offset = usize::from(stride) * usize::from(selector);
+                intern(&mut offsets, offset, |&at| image_at(at, None, true))?;
             }
         }
-        let entry = AtlasEntry {
-            effect: EffectTexture {
-                images,
-                sampler: world_texture::sampler(tpl, descriptor)?,
-                palette_sets: vec![default],
-            },
-            capacity,
-            pages: offsets,
-        };
-        entries.push(entry);
-    }
-    ensure!(!entries.is_empty(), "scene atlas has no textures");
-    let mut sets = BTreeMap::new();
-    for &stride in requested.keys() {
-        let set = AtlasEntry::register(&mut entries, |capacity| {
-            if stride == 0 {
-                capacity
-            } else {
-                usize::from(stride)
+        for &stride in requested.keys() {
+            palette_sets.push(selectors(
+                &offsets,
+                if stride == 0 { capacity } else { stride.into() },
+            ));
+        }
+        Ok(EffectTexture {
+            images,
+            sampler: texture.sampler()?,
+            palette_sets,
+        })
+    })?;
+    (!layers.is_empty()).require("scene atlas has no textures")?;
+    // All layers use the same set index. Compact equivalent sets in place,
+    // preserving the first stride's index and the reserved default set.
+    let mut next = 1;
+    let sets = read_table(requested.keys().zip(1..), |(&stride, index)| {
+        let shared = (0..next).find(|&other| {
+            layers
+                .iter()
+                .all(|layer| layer.palette_sets[other] == layer.palette_sets[index])
+        });
+        let set = shared.unwrap_or_else(|| {
+            for layer in &mut layers {
+                layer.palette_sets.swap(next, index);
             }
-        })?;
-        sets.insert(stride, set);
+            next += 1;
+            next - 1
+        });
+        Ok((stride, u8::try_from(set)?))
+    })?;
+    for layer in &mut layers {
+        layer.palette_sets.truncate(next);
     }
-    Ok((
-        entries.into_iter().map(|entry| entry.effect).collect(),
-        sets,
-        files,
-    ))
+    Ok((layers, sets, files))
+}
+
+fn selectors(pages: &BTreeMap<usize, usize>, step: usize) -> Palette {
+    if step == 0 {
+        return Palette::Constant(0);
+    }
+    Palette::choices(map_rows(0..256, |selector| {
+        pages.get(&(selector * step)).copied()
+    }))
 }
 
 #[cfg(test)]

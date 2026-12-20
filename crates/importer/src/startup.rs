@@ -30,29 +30,25 @@ const TITLE: [&str; 16] = [
     "lloyd-in-a-field",
 ];
 
-fn title_images(
-    source: &Source,
-    output: &Path,
-    localized: bool,
-) -> Result<BTreeMap<&'static str, UiTexture>> {
-    native!(package = source.package("TITLE.PAC")? =>
+fn title_images(job: Import<'_>, localized: bool) -> Result<BTreeMap<&'static str, UiTexture>> {
+    native!(package = job.source.package("TITLE.PAC")? =>
         package.len() == TITLE.len(), "unexpected title image directory");
     let mut images = BTreeMap::new();
     for (index, name) in TITLE.into_iter().enumerate() {
         let image = package.name(index, "missing title image")?;
-        if localized && !source.has_localized(image) {
+        if localized && !job.source.has_localized(image) {
             continue;
         }
         let path = format!("ui/title/{name}.ktx2");
-        let texture = ui_images::cook(source, output, image, &path, localized || index != 15)?;
+        let texture = ui_images::cook(job, image, &path, localized || index != 15)?;
         images.insert(name, texture);
     }
     Ok(images)
 }
 
-pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result<()> {
-    let mut title: startup::Definition = english.load(startup::PATH)?;
-    let images = title_images(source, stage, true)?;
+pub(crate) fn localized(job: Import<'_>) -> Result<()> {
+    let mut title: startup::Definition = job.inputs().load(startup::PATH)?;
+    let images = title_images(job, true)?;
     for art in &mut title.artwork {
         for slot in std::iter::once(&mut art.image).chain(&mut art.selected_image) {
             if let Some(texture) = images.values().find(|image| image.path == slot.path) {
@@ -61,11 +57,11 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
         }
     }
     title.validate()?;
-    stage.save(startup::PATH, &title)
+    job.output.save(startup::PATH, &title)
 }
 
-pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
-    let images = title_images(source, output, false)?;
+pub(crate) fn cook(job: Import<'_>) -> Result<()> {
+    let images = title_images(job, false)?;
     let mut logos = Vec::new();
     for (name, path, timing) in [
         ("BOOT_PIC000.TOTEXB_D", "controller-notice", None),
@@ -77,7 +73,7 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
         ("BOOT_PIC002.TOTEXB_D", "namco", Some((180, None))),
         ("CRIWARE_LOGO.TOTEXB_D", "criware", Some((120, None))),
     ] {
-        let image = ui_images::cook(source, output, name, &format!("ui/boot/{path}.ktx2"), true)?;
+        let image = ui_images::cook(job, name, &format!("ui/boot/{path}.ktx2"), true)?;
         if let Some((fade_out_at, skip_after)) = timing {
             logos.push(Logo {
                 image: image.path,
@@ -91,7 +87,7 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
     }
     let boot = Sequence(logos);
     boot.duration()?;
-    output.save(startup::BOOT, &boot)?;
+    job.output.save(startup::BOOT, &boot)?;
     let artwork = |name: &str, choice: Option<Choice>, top| Artwork {
         image: images[name].clone(),
         selected_image: choice.map(|_| images[format!("{name}-highlighted").as_str()].clone()),
@@ -114,5 +110,5 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
         alternate_opening: Some(13),
     };
     title.validate()?;
-    output.save(startup::PATH, &title)
+    job.output.save(startup::PATH, &title)
 }

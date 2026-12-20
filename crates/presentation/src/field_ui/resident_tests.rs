@@ -35,7 +35,7 @@ fn first_menu_open_reuses_startup_pipelines_and_canvases() -> Result<()> {
     // Loading can finish while playback is still waiting for the renderer.
     scenario.wait_for_playback()?;
     let resident = scenario.app.read_resource::<Resident>().clone();
-    for layer in resident.0.lock().unwrap().menu.as_ref().unwrap().layers() {
+    for layer in resident.0.lock().unwrap().menu.as_ref().unwrap().canvases() {
         assert_eq!(
             *scenario.app.component::<Visibility>(layer.entity),
             Visibility::Hidden
@@ -54,22 +54,14 @@ fn first_menu_open_reuses_startup_pipelines_and_canvases() -> Result<()> {
             let world = app.world();
             let menu = world.resource::<Session>().menu().unwrap();
             let artwork = &world.resource::<Artwork>().menu;
-            if let Some((shade, _)) = artwork
-                .layers
-                .get(&(0, menu::DrawRole::Background, menu::MaterialKey::Font))
-                .filter(|layer| layer.visible)
-                .and_then(|layer| layer.uploaded.as_ref())
+            if let Some(shade) =
+                artwork.layer((0, menu::DrawRole::Background, menu::MaterialKey::Font))
             {
                 let opacity = shade[0].colors[0][3];
                 moved |= previous.is_some_and(|(tick, alpha)| tick == menu.tick && opacity > alpha);
                 previous = Some((menu.tick, opacity));
             }
-            assert!(
-                artwork
-                    .layers
-                    .values()
-                    .all(|layer| entities.contains(&layer.entity))
-            );
+            assert!(artwork.entities().all(|entity| entities.contains(&entity)));
             if let Some(draws) = world.get_resource::<MenuDraws>() {
                 let report = draws.0.lock().unwrap();
                 assert!(
@@ -233,15 +225,22 @@ fn save_installation_renders_overworld_and_field_replacements() -> Result<()> {
     scenario.wait("initial world save did not render", scene_visible)?;
     for (index, path) in [&field, &overworld, &field, &field].into_iter().enumerate() {
         let options = scenario.app.read_resource::<crate::RunOptions>();
-        let pending = loading::Pending::start(
-            options.assets.clone(),
-            Some(std::fs::read(path)?),
-            None,
+        let bytes = std::fs::read(path)?;
+        let pending = loading::Pending::restore(
+            &options.assets,
             scenario.app.read_resource::<loading::Resident>(),
+            None,
+            move || Ok(bytes),
         )?;
-        let candidate =
-            scenario.poll("save replacement timed out", || pending.poll()?.transpose())?;
-        crate::saves::install_loaded(scenario.app.world_mut(), candidate);
+        scenario
+            .app
+            .insert_resource(crate::new_game::Request::Preparing(
+                crate::new_game::Source::Menu,
+                pending,
+            ));
+        scenario.wait("save replacement timed out", |app| {
+            !app.world().contains_resource::<crate::new_game::Request>()
+        })?;
         let visible = crate::test_support::until(15, 0, "save did not become visible", || {
             scenario.update()?;
             Ok(scene_visible(&mut scenario.app).then_some(()))
@@ -437,7 +436,7 @@ resonance_content::scenarios! {
 
     #[ignore = "requires RESONANCE_TEST_ASSETS and a native GPU; run serially"]
     unused_world_gpu_failure_does_not_block_field_admission {
-        let image = "world/models/skies/normal/textures/part-0-texture-0.ktx2";
+        let image = "world/models/skies/normal/textures/body-texture-0.ktx2";
         let options = broken_image(&overlay, image)?;
         assert!(
             options.assets.join(image).is_file(),
@@ -465,20 +464,27 @@ fn common_images_share_identity_and_retirement_keeps_only_resident_entities() {
     observe!(first => resident.images(&mut images), images.len() => 2);
     let weak = resident.downgrade();
     let mut world = World::new();
-    let mut dialogue = DialogueOverlay {
-        images: vec![Handle::default(); CURSOR_ATLAS + 1],
-        ..default()
-    };
-    dialogue.prepare(&mut world.commands(), &mut Assets::<Surface>::default());
-    world.flush();
-    let [common, transient] = [dialogue.windows[0][0].entity, dialogue.windows[0][1].entity];
-    world
-        .entity_mut(common)
-        .insert((Canvas, Visibility::Visible));
-    world.entity_mut(transient).insert(Visibility::Visible);
-    dialogue.despawn(&mut world);
-    assert_eq!(world.get::<Visibility>(common), Some(&Visibility::Hidden));
-    assert!(world.get_entity(transient).is_err());
+    for retained in [true, false] {
+        let mut dialogue = DialogueOverlay::default();
+        let mut commands = world.commands();
+        dialogue.prepare(&mut commands);
+        let pass = dialogue.canvas.as_ref().unwrap();
+        let entity = pass.entity;
+        pass.paint(&mut commands, |draw| {
+            draw(0., &Surface::plain(first[0].clone()), &Batch::screen(1.))
+        });
+        world.flush();
+        if retained {
+            world.entity_mut(entity).insert(Canvas);
+        }
+        dialogue.despawn(&mut world);
+        if retained {
+            assert_eq!(world.get::<Visibility>(entity), Some(&Visibility::Hidden));
+            assert!(world.get::<UiCanvas>(entity).unwrap().draws().is_empty());
+        } else {
+            assert!(world.get_entity(entity).is_err());
+        }
+    }
     drop(resident);
     assert!(weak.upgrade().is_none());
 }
@@ -532,7 +538,6 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
     let shared_effects: Vec<_> = world
         .resource::<field_effects::Shared>()
         .bindings()
-        .map(|(mesh, material)| (mesh.id(), material.id()))
         .collect();
     let shared_shadow = world.resource::<field_view::SharedShadows>().binding();
     let entities: std::collections::HashSet<_> = resident.entities().into_iter().collect();
@@ -579,8 +584,8 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
         if visit == 3 {
             // Field reentry and same-map save reloads both create fresh bindings.
             let package = scenario.session().field_package().clone();
-            let saved = crate::test_support::field_checkpoint(&package.menu.files)?;
-            let candidate = Session::load_prepared(package, Some(&saved), None)?;
+            let saved = crate::test_support::field_checkpoint(&package.menu().session)?;
+            let candidate = package.resume(&saved)?;
             crate::saves::install_loaded(scenario.app.world_mut(), candidate);
             scenario.wait("reloaded field did not become visible", scene_visible)?;
         }
@@ -594,10 +599,7 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
         let world = scenario.app.world();
         let effects = world.resource::<field_effects::Artwork>();
         let art = world.resource::<field_view::Art>();
-        let bindings: std::collections::HashSet<_> = effects
-            .prepared_bindings()
-            .map(|(mesh, material)| (mesh.id(), material.id()))
-            .collect();
+        let bindings: std::collections::HashSet<_> = effects.prepared_bindings().collect();
         observe!(format_args!("field {map:?}, visit {visit}");
             shared_effects.iter().all(|binding| bindings.contains(binding)), "field entry rebuilt default effect bindings";
             art.shadow_binding() => Some(shared_shadow.clone());
@@ -611,9 +613,9 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
         }
         if map == Some(332) {
             let package = session.field_package();
-            let checkpoint = crate::test_support::field_checkpoint(&package.menu.files)?;
+            let checkpoint = crate::test_support::field_checkpoint(&package.menu().session)?;
             let (mut field, _) =
-                package.restore(&checkpoint, package.menu.files.catalogue()?.clone())?;
+                package.restore(&checkpoint, package.menu().files.catalogue()?.clone())?;
             for _ in 0..8 {
                 field.step(Default::default())?;
             }
@@ -624,13 +626,9 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
             assert!(entities.contains(&layer.entity));
         }
         for part in art.models.values().flatten() {
-            let motions = part
-                .spec
-                .prepared_motion_snapshot()
-                .context("field motions missing")?;
             observe!(format_args!("field {map:?}, visit {visit}");
-                motions.len() => part.motions.len();
-                motions.iter().zip(&part.motions).all(|(a, b)| Arc::ptr_eq(a, b));
+                part.spec.has_motions();
+                (0..part.spec.clips.len()).all(|i| part.spec.motion(i).is_some_and(|motion| std::ptr::eq(motion.as_ref(), part.motion(i))));
             );
         }
     }
@@ -661,7 +659,7 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
     observe!("cinematic isolation";
         !common_audio.iter().any(|shared| exclusive_source.ptr_eq(shared));
         !key_is_shared;
-        !common.files.contains_key(&wave);
+        !common.menu.files.contains_key(&wave);
     );
     let exclusive_bytes = Arc::downgrade(&session.files().read(&wave)?);
     scenario.enter(332)?;
@@ -693,7 +691,7 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
 
     // Reenter battle with a different costume; materials and effects still reuse
     // their fixed owners, while the selected alternate retires when deselected.
-    let namespace = &common.data.namespace;
+    let namespace = &common.menu.session.namespace;
     let owner = namespace.native_key::<resonance_content::characters::Entry>(1)?;
     let costumes = owner
         .bindings::<resonance_content::costumes::Entry>(namespace)?

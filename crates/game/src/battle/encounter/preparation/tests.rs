@@ -101,26 +101,28 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
         let id = |original| technique(session, original);
         let (fang, followup, guard) = (id(1)?, id(2)?, id(34)?);
         let (fire_ball, stalagmite) = (id(66)?, id(75)?);
-        party.members[genis_member].techniques.clear();
+        party.members[genis_member].training.techniques.clear();
         party.members[genis_member].disabled_techniques.clear();
-        party.members[genis_member].arte_bindings.clear();
-        party.members[lloyd].techniques = [first.clone(), second.clone()].into();
+        party.members[genis_member].training.arte_bindings.clear();
+        party.members[lloyd].training.techniques = [first.clone(), second.clone()].into();
         let initial = [Some(first.clone()), Some(second.clone()), None, None];
         party.members[lloyd].set_active_shortcuts(initial.clone());
-        party.members[lloyd].technique_uses = [(first.clone(), 17), (second.clone(), 23)].into();
+        party.members[lloyd].training.technique_uses =
+            [(first.clone(), 17), (second.clone(), 23)].into();
         party.validate(session)?;
         let inputs = source.capture(&party, 2)?;
         let spell = resonance_battle::ArteScene::Spell(stalagmite.0);
         assert!(inputs.scenes.artes.contains_key(&spell));
-        use resonance_battle::learning::{
-            LearningAttempt, LearningCatalogue, LearningEntry, LearningMode,
-        };
-        let learner = LearningCatalogue::new(&inputs.rules.techniques)?.prepare_member(
-            ActorId::from_index(1)?,
+        use resonance_battle::learning::{LearningAttempt, LearningEntry, LearningMode, Training};
+        let learner = Training::new(
+            &inputs.rules.techniques,
+            inputs
+                .rules
+                .techniques
+                .learned_by(&party.members[genis_member].character)?,
             LearningEntry {
                 learn_elemental_artes: false,
                 learn_both_arte_paths: false,
-                character: party.members[genis_member].character.clone(),
                 level: 5,
                 balance: 0,
                 angel_progress: 0,
@@ -154,7 +156,7 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
             .named_particle(resonance_content::battle_effect::document::STUN_BIRD)?;
         observe!("stun particle matches the rendered bank";
             stun.member => u16::from(member);
-            &stun.data => template;
+            stun.template() => template;
             render.members.contains_key(&stun.member);
         );
         let mut battle = result.core;
@@ -231,7 +233,7 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
                 } else {
                     battle.forget_technique(actor, guard_action)?;
                 }
-                Candidate::project_learning(session, battle, &result.results.actors, party)?;
+                Candidate::project_learning(battle, &result.results.actors, party)?;
                 if let Some([a, b, c]) = slots {
                     let expected = [a, b, c, None].map(|key: Option<&ArteKey>| key.cloned());
                     assert_eq!(party.members[lloyd].active_shortcuts(), expected);
@@ -359,9 +361,14 @@ fn optional_body_art_preserves_placement_casting_items_and_results() -> Result<(
             // Optional mesh loss is tolerated. Broken bindings must still fail.
             for actor in &mut inputs.party_actors {
                 match fault {
-                    EntryClips => Arc::make_mut(&mut actor.motions).clear(),
+                    EntryClips => Arc::make_mut(&mut actor.body).motions.clear(),
                     Body => {
-                        Arc::make_mut(&mut actor.source).body.skeleton.bones[0].parent = Some(0)
+                        Arc::make_mut(&mut actor.body)
+                            .source
+                            .body
+                            .skeleton
+                            .bones_mut()[0]
+                            .parent = Some(0)
                     }
                     _ => {}
                 }
@@ -373,7 +380,7 @@ fn optional_body_art_preserves_placement_casting_items_and_results() -> Result<(
                     EntryClips => input.motions.clear(),
                     Body => {
                         if let Some(source) = &mut input.model {
-                            source.body.skeleton.bones[0].parent = Some(0);
+                            source.body.skeleton.bones_mut()[0].parent = Some(0);
                         }
                     }
                     _ => {}
@@ -420,8 +427,8 @@ fn optional_body_art_preserves_placement_casting_items_and_results() -> Result<(
             assert_ne!(fixture.actor(user).position, origin, "{fault:?}");
             fixture.use_item(user, item_handle)?;
             observe!(format_args!("{fault:?} uses an item");
-                fixture.battle.ledger().items[user.index()] => 1;
-                fixture.candidate.items().party.items[&item] => 1;
+                fixture.battle.ledger().achievements[user].items => 1;
+                fixture.live().items().party.items[&item] => 1;
             );
             for _ in 0..120 {
                 if fixture.battle.activity(user) == Activity::Idle {
@@ -431,7 +438,7 @@ fn optional_body_art_preserves_placement_casting_items_and_results() -> Result<(
             }
             let tp = fixture.actor(user).tp;
             let mut cast = fixture.cast_request(user, technique)?;
-            let candidate = &mut fixture.candidate;
+            let candidate = fixture.lifecycle.live_mut();
             let battle = &mut fixture.battle;
             let mut released = false;
             for _ in 0..600 {
@@ -449,11 +456,10 @@ fn optional_body_art_preserves_placement_casting_items_and_results() -> Result<(
                 battle.technique_uses(user, technique) => Some(1);
                 !battle.is_diagnostic();
             );
-            let outcome = candidate.finish_as_escaped(battle)?;
-            let saved = fixture.candidate.finish(battle, &outcome)?.party;
+            let saved = fixture.settle_escape()?.party;
             observe!(format_args!("{fault:?} escapes");
                 saved.items[&item] => 1;
-                saved.member(&genis).context("completed party lost Genis")?.technique_uses[&arte] => 1;
+                saved.member(&genis).context("completed party lost Genis")?.training.technique_uses[&arte] => 1;
                 fixture.field.items[&item] => 2;
             );
         }
@@ -467,7 +473,9 @@ use resonance_battle::{
     WeaponTrailDuration,
 };
 #[cfg(feature = "test-support")]
-use resonance_content::{action, assert_member, battle_action::Command as Op, matching_values};
+use resonance_content::{
+    Required, action, assert_member, battle_action::Command as Op, matching_values,
+};
 
 #[cfg(feature = "test-support")]
 struct GhostWolfFixture {
@@ -507,10 +515,8 @@ impl GhostWolfFixture {
         let key = ArteKey::new("battle/artes/ghost-wolf")?;
         let (id, entry) = library.catalogue()?.lookup(&key)?;
         let authored = library.catalogue()?.get(&entry.action)?.clone();
-        ensure!(
-            matches!(authored.execution, action::Execution::Martial(_)),
-            "Ghost Wolf is not an ordinary martial action"
-        );
+        matches!(authored.execution, action::Execution::Martial(_))
+            .require("Ghost Wolf is not an ordinary martial action")?;
         let diagnostics = Diagnostics::new(true);
         let source = Source::open(&library, diagnostics.clone())?;
         let session = &source.session;
@@ -518,7 +524,7 @@ impl GhostWolfFixture {
         let member = native_member(&party, session, 1).context("Lloyd is absent")?;
         party.settings.battle_controls = [1; 4];
         assert!(
-            !party.members[member].techniques.contains(&key),
+            !party.members[member].training.techniques.contains(&key),
             "{imported}"
         );
         for (level, learned) in [(5, false), (6, true)] {
@@ -526,7 +532,7 @@ impl GhostWolfFixture {
                 .raise_level(session, member, level, None, || 0)
                 .map_err(anyhow::Error::msg)?;
             assert_eq!(
-                party.members[member].techniques.contains(&key),
+                party.members[member].training.techniques.contains(&key),
                 learned,
                 "{imported} at level {level}"
             );
@@ -535,11 +541,11 @@ impl GhostWolfFixture {
         // acquire the native Demon Fang arte on that first normal attack.
         let member = &mut party.members[member];
         let arte = |id| library.native_key::<ArteEntry>(id);
-        member.techniques.insert(arte(1)?);
+        member.training.techniques.insert(arte(1)?);
         if ability_plus {
-            member.techniques.extend([arte(14)?, arte(254)?]);
-            member.ex_gems = [4, 0, 0, 0];
-            member.ex_skills = [Some(library.native_key(15)?), None, None, None];
+            member.training.techniques.extend([arte(14)?, arte(254)?]);
+            member.training.ex_gems = [4, 0, 0, 0];
+            member.training.ex_skills = [Some(library.native_key(15)?), None, None, None];
             member.base_stats[1] = 100;
             member.tp = 100;
         }
@@ -568,7 +574,7 @@ impl GhostWolfFixture {
 
     fn technique(&self, id: u32) -> Result<TechniqueId> {
         let key = self.library.native_key::<ArteEntry>(id)?;
-        Ok(TechniqueId(self.inputs.arte_handle(&key)?))
+        self.inputs.rules.techniques.technique_id(&key)
     }
 
     fn duel(
@@ -1122,7 +1128,7 @@ fn ghost_wolf_ability_plus_chains_lightning_tiger_into_sword_rain_alpha() -> Res
     for initial_distance in [60., 80., 100.] {
         let (mut battle, duel) = fixture.duel(0, 0., initial_distance, 0.)?;
         let owner = duel.actor;
-        assert!(battle.actors()[0].equipment.combo_traits.ability_plus);
+        assert!(battle.actors()[0].has_ex(resonance_battle::Ex::AbilityPlus));
         let techniques = [
             fixture.ghost,
             fixture.technique(254)?,

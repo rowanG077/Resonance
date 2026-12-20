@@ -35,7 +35,11 @@ fn customize_renders_modded_labels_dropdown_and_confirmation() -> Result<()> {
     use resonance_content::localization::{Language, TextLanguage};
     use resonance_content::options::Document;
     let fixture = Fixture::load()?;
-    let mut doc: Document = fixture.resources.files.json(options::PATH)?;
+    let mut doc = fixture
+        .resources
+        .session
+        .document::<Document>(options::PATH)?
+        .clone();
     doc.options.get_mut("combined_battles").unwrap().name = "Nearby Battles".into();
     doc.confirmations
         .insert("forget_artes".into(), "Forget both kinds?".into());
@@ -102,8 +106,9 @@ fn keymap(fixture: &Fixture) -> Result<Menu> {
         Default::default(),
         fixture
             .resources
-            .files
-            .json::<options::Document>(options::PATH)?,
+            .session
+            .namespace
+            .document_arc::<options::Document>(options::PATH)?,
     )?;
     menu.install_scripts(fixture.scripts())?;
     set(&mut menu, "fade", 0);
@@ -171,13 +176,16 @@ fn keymap_scrolls_with_one_visible_cursor() -> Result<()> {
     let mut stage = fixture.stage()?;
     stage.render(Some(&menu), 0, None)?;
     let mut stream = crate::materials::GeometryFrame::default();
+    let draws = stage.art.canvas.as_ref().unwrap().data.draws();
     let cursor_vertices: usize = stage
         .art
         .layers
         .iter()
-        .filter(|((_, role, _), layer)| *role == DrawRole::Cursor && layer.visible)
-        .map(|(_, layer)| layer.geometry.append_to(&mut stream).len())
+        .zip(draws.iter())
+        .filter(|((_, role, _), _)| *role == DrawRole::Cursor)
+        .map(|(_, draw)| draw.append_to(&mut stream).len())
         .sum();
+    drop(draws);
     assert_eq!(
         cursor_vertices, 12,
         "keymap must publish only one cursor and its shadow"
@@ -190,7 +198,11 @@ fn keymap_scrolls_with_one_visible_cursor() -> Result<()> {
 #[ignore = "requires locally cooked menu artwork and options"]
 fn scripted_customize_positions_cursors_for_editors_and_popups() -> Result<()> {
     let fixture = Fixture::load()?;
-    let doc: options::Document = fixture.resources.files.json(options::PATH)?;
+    let doc = fixture
+        .resources
+        .session
+        .namespace
+        .document_arc::<options::Document>(options::PATH)?;
     let template = Menu::title_customize(
         resonance_content::menu_data::CustomizeSettings {
             learn_elemental_artes: true,

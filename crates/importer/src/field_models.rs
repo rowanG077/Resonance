@@ -2,6 +2,7 @@
 use crate::prelude::*;
 use crate::{
     actor_model::{self, Actor},
+    corrections::{Owner, filters},
     resources::Resources,
     source::validate_name,
 };
@@ -15,25 +16,25 @@ pub(crate) type Selections = BTreeMap<u32, ModelKey>;
 /// One registry holds the published routes and the exact rigs needed to
 /// bind each event. Aliases share the first owner's captured media.
 pub(crate) struct Models<'a> {
-    pub source: &'a Source,
-    pub library: &'a Path,
+    pub job: Import<'a>,
     pub resources: Resources,
     pub mappings: ModelMappings,
     pub party: Selections,
     pub names: ModelMappings,
+    pub pending_filters: BTreeMap<Owner, filters::Filter>,
     pub owners: BTreeMap<String, ModelKey>,
-    pub targets: BTreeMap<ModelKey, Rc<Actor<crate::model::Rig>>>,
+    pub targets: BTreeMap<ModelKey, Rc<Actor>>,
 }
 
 impl<'a> Models<'a> {
-    pub fn new(source: &'a Source, library: &'a Path) -> Result<Self> {
+    pub fn new(job: Import<'a>) -> Result<Self> {
         Ok(Self {
-            source,
-            library,
-            resources: Resources::read(source)?,
+            job,
+            resources: Resources::read(job.source)?,
             names: mesh_mappings::source_bindings()?,
             mappings: Default::default(),
             party: Selections::new(),
+            pending_filters: filters::actors(),
             owners: BTreeMap::new(),
             targets: BTreeMap::new(),
         })
@@ -44,37 +45,40 @@ impl<'a> Models<'a> {
         name: &str,
         id: u32,
         key: &ModelKey,
+        owner: Owner,
         cook: impl FnOnce(crate::model::Writer<'_>) -> Result<Actor>,
     ) -> Result<()> {
         let member = name.to_ascii_lowercase();
-        if let Some(owner) = self.owners.get(&member) {
-            let target = self.targets[owner].clone();
-            let mut document = target.document.clone();
-            document.native_resource = Some(id);
-            self.targets.insert(key.clone(), target);
-            return self.library.publish(key, &document);
+        let target = if let Some(first) = self.owners.get(&member) {
+            self.targets[first].clone()
+        } else {
+            let actor = cook(self.job.model(key.as_str()))?;
+            self.owners.insert(member, key.clone());
+            if !owner.has_rules() && !self.pending_filters.contains_key(&owner) {
+                return self.install(id, key, actor);
+            }
+            Rc::new(actor)
+        };
+        // Keep the native rig intact for event bindings and other aliases.
+        let mut document = target.document.clone();
+        document.native_resource = Some(id);
+        if let Some(filter) = self.pending_filters.remove(&owner) {
+            filters::apply(&mut document.parts[0], filter);
         }
-        let actor = cook(self.source.model(self.library, key.as_str()))?;
-        self.owners.insert(member, key.clone());
-        self.install(id, key, actor)
+        owner.apply(&mut document.parts);
+        self.job.output.publish(key, &document)?;
+        self.targets.insert(key.clone(), target);
+        Ok(())
     }
 
     pub fn install(&mut self, id: u32, key: &ModelKey, mut actor: Actor) -> Result<()> {
         actor.document.native_resource = Some(id);
-        self.library.publish(key, &actor.document)?;
-        let (descriptor, native, skeleton) = actor.body;
-        self.targets.insert(
-            key.clone(),
-            Rc::new(Actor {
-                document: actor.document,
-                body: (descriptor, native.rig, skeleton),
-                outline: actor.outline,
-            }),
-        );
+        self.job.output.publish(key, &actor.document)?;
+        self.targets.insert(key.clone(), Rc::new(actor));
         Ok(())
     }
 
-    pub fn target(&self, key: &ModelKey) -> Result<&Actor<crate::model::Rig>> {
+    pub fn target(&self, key: &ModelKey) -> Result<&Actor> {
         self.targets
             .get(key)
             .map(Rc::as_ref)
@@ -82,14 +86,16 @@ impl<'a> Models<'a> {
     }
 
     fn shared(&mut self, name: &str, id: u32, selector: u32, key: ModelKey) -> Result<()> {
-        self.publish(name, id, &key, |writer| {
+        self.publish(name, id, &key, Owner::Field(id), |writer| {
             writer.actor(name, actor_model::Origin::Shared)
         })?;
         self.mappings.bind(selector, key)
     }
 }
 
-pub(crate) fn cook(source: &Source, library: &Path, models: &mut Models) -> Result<()> {
+pub(crate) fn cook(models: &mut Models) -> Result<()> {
+    let job = models.job;
+    let source = job.source;
     let mut missing_sources = 0;
     let mut incomplete_packages = 0;
     let mut missing_tile_collisions = 0;
@@ -160,7 +166,8 @@ pub(crate) fn cook(source: &Source, library: &Path, models: &mut Models) -> Resu
             .shared(&name, id, document::model_selector(id), key)
             .with_context(|| format!("global actor {id:#x}: {name}"))?;
     }
-    library.save(document::JOINT_MAPPINGS, &*crate::catalogue::JOINTS)?;
+    job.output
+        .save(document::JOINT_MAPPINGS, &*crate::catalogue::JOINTS)?;
     if missing_tile_collisions > 0 {
         eprintln!(
             "  Field tiles: {missing_tile_collisions} collision files absent from source archives"

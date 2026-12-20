@@ -23,7 +23,7 @@ commands! {
 
     automatic_down_recovery_uses_actor_state_without_a_pose(b[PLAYER] = recovery_battle(Auto)) {
         {
-            b.enter_knockdown(PLAYER, &mut vec![]);
+            b.enter_knockdown(PLAYER);
             b.actors[PLAYER].reaction.recoil.kind = RecoilKind::Down;
         }
         Tick [p] => [b.activity(PLAYER) => Jumping, p.reaction.recoil.kind => Normal];
@@ -33,8 +33,7 @@ commands! {
         {
             hit_recoil(b, 0, true);
             let p = &mut b.actors[PLAYER];
-            p.position[1] = 100.;
-            p.movement.vertical = 2.;
+            p.set_vertical_motion(100., 2.);
             p.hp = p.equipment.max_hp;
         }
         Tick => [b.activity(PLAYER) => Hurt];
@@ -55,7 +54,7 @@ commands! {
             crate::tests::equip(b, PLAYER, replacement)?;
         } [p] => [
             p.reaction.recoil.kind => SettledLaunch,
-            PreparedBattle::new(vec![(p.clone(), Default::default())], Default::default(), 1).is_err(),
+            PreparedBattle::from_actors([p.clone()], 1).is_err(),
         ];
     }
 }
@@ -79,7 +78,7 @@ fn launch_impact_preserves_landed_bit_for_contact_getup_and_is_once_only() -> Re
             breakfall: Some(6),
             ..Default::default()
         };
-        set_model(&mut battle, model);
+        battle.show_models_with([(PLAYER, model)], Default::default())?;
 
         hit_recoil(&mut battle, 0, true);
         let hp = battle.actors[0].hp;

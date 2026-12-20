@@ -19,9 +19,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let (listing, analysis) = scenario::disassemble(bytes)?;
     let calls: BTreeSet<_> = analysis
-        .instructions
-        .values()
-        .filter(|i| i.encoding.mnemonic == "proc")
+        .instructions()
+        .filter(|i| i.encoding == scenario::Encoding::Native)
         .map(|i| i.operand as u8)
         .collect();
     for id in calls {

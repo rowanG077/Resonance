@@ -65,7 +65,8 @@ impl Menu {
             return false;
         };
         progress.party.items.keys().any(|key| {
-            data.items.get(key).and_then(|item| item.view) == Some(menu_data::ItemView::NameEditor)
+            data.items.get(key).ok().and_then(|item| item.view)
+                == Some(menu_data::ItemView::NameEditor)
         })
     }
     pub(super) fn open_rename(&mut self, character: usize) -> bool {

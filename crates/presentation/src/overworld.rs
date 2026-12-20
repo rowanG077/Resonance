@@ -6,6 +6,7 @@ use super::{
     sparse_animation::{self, affine},
 };
 use crate::native::DistanceFog;
+type ModelBatch = crate::model_asset::Batch<WorldSurface>;
 #[cfg(test)]
 use crate::native::MeshMaterial3d;
 use resonance_events::effect::Blend;
@@ -22,12 +23,13 @@ mod particles;
 mod preparation;
 mod residency;
 mod shadows;
-pub(crate) use preparation::{Inputs, Selection};
+pub(crate) use preparation::{Inputs, ModelRequest, Selection};
 pub(crate) use residency::Stats as ResidencyStats;
 pub(crate) mod warm;
 use anyhow::{Context as ContextExt, Result};
-use bevy::prelude::*;
+use bevy::{camera::visibility::RenderLayers, prelude::*};
 mod prediction;
+use crate::prelude::*;
 pub use capture::{Probe, capture_overworld};
 use resonance_content::{
     ScenePart,
@@ -39,16 +41,13 @@ use resonance_content::{
     },
 };
 use resonance_game::overworld::{self as game, Position};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, atomic::Ordering},
-};
+use std::sync::atomic::Ordering;
 
 #[derive(bevy::ecs::system::SystemParam)]
 struct State<'w> {
     live: Option<Res<'w, super::new_game::Session>>,
     capture: Option<Res<'w, capture::Scene>>,
-    candidate: Option<Res<'w, warm::Candidate>>,
+    candidate: Option<Res<'w, crate::new_game::Request>>,
 }
 impl State<'_> {
     fn get(&self) -> Option<&Scene> {
@@ -58,8 +57,10 @@ impl State<'_> {
     // While loading, the destination can replace a live scene or precede the
     // first session. Always key the pose by the resource that owns that scene.
     fn scene_with_tick(&self) -> Option<(&Scene, bevy::ecs::change_detection::Tick)> {
-        if let Some(candidate) = &self.candidate {
-            return Some((candidate.scene(), candidate.last_changed()));
+        if let Some(candidate) = &self.candidate
+            && let Some(scene) = candidate.candidate()
+        {
+            return Some((scene, candidate.last_changed()));
         }
         if let Some(session) = &self.live
             && !session.media_capturing()
@@ -95,7 +96,7 @@ pub(super) struct Package {
 pub(super) struct Scene {
     pub session: game::Session,
     pub package: Arc<game::Prepared>,
-    alternates: std::collections::BTreeSet<usize>,
+    alternates: [bool; TILE_COUNT],
     sky: usize,
     landmarks: Arc<BTreeMap<LocationKey, Position>>,
     /// The selection Arc is also the generation shared with the resident scene.
@@ -135,11 +136,53 @@ enum Model {
 }
 impl Scene {
     pub fn new(session: game::Session, package: Arc<game::Prepared>) -> Result<Self> {
-        let persistent = session.events.persistent_state()?;
         let world = session.travel.state().world;
-        let (terrain, alternates) = package.terrain(world, &persistent)?;
+        let (terrain, tiles) = session.presentation_terrain()?;
+        let mut alternates = [false; TILE_COUNT];
+        for tile in tiles {
+            alternates[tile.index()] = true;
+        }
+        let selected_models = Self::initial_models(&package, &session)?;
+        let landmarks = Self::landmark_positions(&package, world, &terrain)?;
+        let story = session.events.memory().read(
+            known_global_address(GlobalId::Story),
+            symphonia_script::Width::S32,
+        )?;
+        let sky = usize::from(story >= StoryStage::DirkEternalRingJourneyAgreed.raw() as i32);
+        Ok(Self {
+            session,
+            package,
+            alternates,
+            sky,
+            landmarks: Arc::new(landmarks),
+            selected_models: Arc::new(selected_models),
+            pending_step: None,
+            animation: None,
+            effects: Default::default(),
+        })
+    }
+
+    /// A translated landmark can use a different model or move. Validate
+    /// the replacement while the VM, active renderer and map still agree.
+    pub(super) fn change_language(&mut self, package: Arc<game::Prepared>) -> Result<()> {
+        let models = Self::initial_models(&package, &self.session)?;
+        let (terrain, _) = self.session.presentation_terrain()?;
+        let landmarks =
+            Self::landmark_positions(&package, self.session.travel.state().world, &terrain)?;
+        self.session.change_language(&package)?;
+        self.package = package;
+        self.landmarks = Arc::new(landmarks);
+        // Retire the old artwork even if the native roles have the same keys.
+        self.selected_models = Arc::new(models);
+        Ok(())
+    }
+
+    fn initial_models(
+        package: &game::Prepared,
+        session: &game::Session,
+    ) -> Result<BTreeMap<Model, ModelKey>> {
         let visuals = &package.definition.visuals;
-        let mut selected_models = Self::party_models(&package, &session)?;
+        let mut selected_models = Self::party_models(package, session)?;
         for (original, key) in visuals.native_actors.iter() {
             if !(u32::from(WorldActorId::Lloyd)..=u32::from(WorldActorId::Kratos))
                 .contains(&original)
@@ -155,12 +198,15 @@ impl Scene {
         for (variant, key) in visuals.skies.iter().enumerate() {
             selected_models.insert(Model::Sky(variant), key.clone());
         }
-        Self::validate_models(&package, &selected_models)?;
-        let story = persistent.memory.read(
-            known_global_address(GlobalId::Story),
-            symphonia_script::Width::S32,
-        )?;
-        let sky = usize::from(story >= StoryStage::DirkEternalRingJourneyAgreed.raw() as i32);
+        Self::validate_models(package, &selected_models)?;
+        Ok(selected_models)
+    }
+
+    fn landmark_positions(
+        package: &game::Prepared,
+        world: game::World,
+        terrain: &game::collision::Terrain,
+    ) -> Result<BTreeMap<LocationKey, Position>> {
         let mut landmarks = BTreeMap::new();
         for landmark in &package.definition.landmarks.worlds[world.index()] {
             let mut position =
@@ -175,20 +221,7 @@ impl Scene {
             position = Position::from_map([landmark.position[0], landmark.position[1], height])?;
             landmarks.insert(landmark.key.clone(), position);
         }
-        Ok(Self {
-            session,
-            package,
-            alternates: alternates
-                .into_iter()
-                .map(game::TileCoordinate::index)
-                .collect(),
-            sky,
-            landmarks: Arc::new(landmarks),
-            selected_models: Arc::new(selected_models),
-            pending_step: None,
-            animation: None,
-            effects: Default::default(),
-        })
+        Ok(landmarks)
     }
     fn validate_models(
         package: &game::Prepared,
@@ -196,13 +229,12 @@ impl Scene {
     ) -> Result<()> {
         let models = &package.visuals.models;
         for key in selected.values() {
-            anyhow::ensure!(
-                models.contains_key(key),
-                "selected world model {key} was not prepared"
-            );
+            models
+                .contains_key(key)
+                .require_with(|| format!("selected world model {key} was not prepared"))?;
         }
         let catalogue = package
-            .resource_library()?
+            .namespace()
             .catalogue::<resonance_content::overworld::document::Model>()?;
         for key in models.keys() {
             catalogue.get(key)?;
@@ -219,7 +251,7 @@ impl Scene {
             .party
             .as_ref()
             .context("world requires party")?;
-        Self::character_models(package.resource_library()?, party)
+        Self::character_models(package.namespace(), party)
     }
     fn character_models(
         library: &resonance_content::library::Library,
@@ -308,15 +340,13 @@ impl Scene {
         Ok(true)
     }
     pub(super) fn install_prepared(&mut self, package: Arc<game::Prepared>) -> Result<()> {
-        anyhow::ensure!(
-            self.package
-                .resource_library()?
-                .same_namespace(package.resource_library()?),
-            "world models changed namespace"
-        );
+        self.package
+            .namespace()
+            .same_namespace(package.namespace())
+            .require("world models changed namespace")?;
         let mut selected = self.desired_models()?;
         Self::validate_models(&package, &selected)?;
-        self.session.install_prepared_sources(&package)?;
+        self.session.install_models(&package)?;
         selected.retain(|role, _| !matches!(role, Model::Marker(_)));
         if selected
             .iter()
@@ -357,8 +387,7 @@ impl Scene {
             return None;
         };
         self.package
-            .resource_library()
-            .ok()?
+            .namespace()
             .entry(owner)
             .ok()?
             .native_role
@@ -366,12 +395,7 @@ impl Scene {
     }
     fn marker_policy(&self, model: &Model) -> Result<MarkerPresentation> {
         Ok(match model {
-            Model::Marker(key) => {
-                self.package
-                    .resource_library()?
-                    .entry(key)?
-                    .marker_presentation
-            }
+            Model::Marker(key) => self.package.namespace().entry(key)?.marker_presentation,
             _ => MarkerPresentation::Plain,
         })
     }
@@ -384,7 +408,7 @@ impl Scene {
                 Some(Model::Actor(FIELD_POINT))
             }
             Some(Marker::FieldPoint) => {
-                let library = self.package.resource_library()?;
+                let library = self.package.namespace();
                 let bindings =
                     library.document::<NativeBindings<document::Model>>(document::MARKERS)?;
                 let world = u32::from(self.session.travel.state().world.raw());
@@ -454,11 +478,12 @@ impl Scene {
 // A destination can warm behind a resident battle. Its draw readiness
 // depends on all three presentation chains, while gameplay stays paused.
 fn presenting(
-    candidate: Option<Res<warm::Candidate>>,
+    candidate: Option<Res<crate::new_game::Request>>,
     owner: Option<Res<super::battle::Owner>>,
     resident: Option<Res<super::loading::Resident>>,
 ) -> bool {
-    candidate.is_some() || super::battle::field_presenting(owner, resident)
+    candidate.is_some_and(|r| r.candidate().is_some())
+        || super::battle::field_presenting(owner, resident)
 }
 
 pub(super) struct OverworldPlugin;
@@ -471,40 +496,17 @@ pub(super) fn init_renderer_resources(app: &mut App) {
 impl Plugin for OverworldPlugin {
     fn build(&self, app: &mut App) {
         warm::install(app);
-        install_controls(app);
         init_renderer_resources(app);
-        app.init_resource::<residency::Suspension>()
-            .add_systems(First, residency::resume)
-            .add_systems(FixedFirst, residency::resume)
-            .add_systems(Last, residency::suspend);
         app.add_systems(
             FixedUpdate,
             advance
                 .run_if(not(resource_exists::<super::language::Pending>))
                 .run_if(super::battle::field_running)
-                .before(super::new_game::advance)
-                .before(super::field_view::advance_live),
+                .in_set(super::timing::Tick::Travel),
         )
         .add_systems(
             Update,
-            residency::resume
-                .before(retire)
-                .before(super::new_game::transition),
-        )
-        .add_systems(
-            PostUpdate,
-            residency::resume.before(pose).before(warm::Draw),
-        )
-        .add_systems(
-            Update,
-            (
-                retire,
-                load,
-                prepare,
-                instances,
-                publish_ready,
-                prediction::update,
-            )
+            (retire, load, prepare, prediction::update)
                 .chain()
                 .after(super::new_game::transition)
                 .after(super::field_view::FieldPreparation)
@@ -512,14 +514,14 @@ impl Plugin for OverworldPlugin {
         )
         .add_systems(
             PostUpdate,
-            (pose, residency::sync_hidden, camera, particles::render, ui)
+            (pose, particles::render, ui)
                 .chain()
                 .before(animate)
                 .before(bevy::asset::AssetEventSystems)
                 .before(bevy::transform::TransformSystems::Propagate)
                 .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
                 // The loading cover and scene fades scale the brightness
-                // `camera` publishes.
+                // the world camera publishes.
                 .before(super::loading::black_hold)
                 .run_if(presenting),
         )
@@ -531,38 +533,14 @@ impl Plugin for OverworldPlugin {
         );
     }
 }
-#[derive(Resource, Default)]
-pub(super) struct Controls(game::Input);
-impl Controls {
-    pub(crate) fn consume(&mut self) -> game::Input {
-        let input = self.0;
-        self.0.confirm = false;
-        self.0.cancel = false;
-        self.0.skit = false;
-        self.0.skip_skit = false;
-        self.0.travel.toggle_noishe = false;
-        self.0.travel.vehicle = false;
-        self.0.travel.toggle_perspective = false;
-        self.0.travel.cycle_map = false;
-        input
-    }
-}
-pub(crate) fn install_controls(app: &mut App) {
-    app.init_resource::<Controls>();
-    super::field_view::schedule_controls(app, controls);
-}
-pub(super) fn controls(
-    mut devices: super::field_view::Devices,
-    mut controls: ResMut<Controls>,
-    session: Option<Res<super::new_game::Session>>,
-    preferences: Option<Res<super::config::Preferences>>,
+pub(super) fn controls<'a>(
+    input: &mut game::Input,
+    physical: crate::input::PhysicalState,
+    map: &resonance_content::input::Keymap,
+    pads: impl IntoIterator<Item = &'a Gamepad>,
+    mount: Option<Mount>,
 ) {
     use resonance_content::input::StandardAction as A;
-    let settings = crate::input::settings(session.as_deref(), preferences.as_deref());
-    let map = &settings.keymap;
-    let physical = devices.read();
-    let pads = &devices.pads;
-    let input = &mut controls.0;
     input.travel.walk = physical.down(map, A::Walk);
     input.travel.secondary = physical.camera(map).to_array();
     input.travel.throttle = physical.down(map, A::Confirm);
@@ -580,10 +558,6 @@ pub(super) fn controls(
     input.skip_skit |= physical.edge(map, A::Start);
     input.accelerate_dialogue = input.travel.throttle;
     let orders = physical.orders(map);
-    let mount = session
-        .as_deref()
-        .and_then(|owner| owner.overworld())
-        .map(|scene| scene.session.travel.state().mount);
     let movement = match mount {
         Some(Mount::Rheairds) => physical.flight_movement(map, pads),
         Some(Mount::Ship) => physical.movement(map),
@@ -602,16 +576,14 @@ fn advance(
     images: Res<Assets<Image>>,
     server: Res<AssetServer>,
     resident: Res<super::loading::Resident>,
-    mut controls: ResMut<Controls>,
-    mut menu_controls: ResMut<super::field_view::Controls>,
+    mut controls: ResMut<crate::input::Controls>,
     mut menu_memory: Option<ResMut<super::battle::MenuMemory>>,
-    scenario: Option<ResMut<super::saves::ScenarioInput>>,
     audio: Option<Res<super::field_audio::Control>>,
     mut exit: Failures,
 ) {
-    let mut input = controls.consume();
+    let mut input = controls.consume_travel();
     if let Some(scene) = owner.as_ref().and_then(|s| s.overworld()) {
-        input = scene.player_input(input, menu_controls.consume());
+        input = scene.player_input(input, controls.consume());
     }
     if owner.as_ref().is_some_and(|s| s.audio.is_some()) {
         return;
@@ -642,9 +614,7 @@ fn advance(
             return;
         }
     }
-    if let Some(mut scenario) = scenario {
-        scenario.acknowledge_input();
-    }
+    controls.accept();
     if let Some(memory) = &menu_memory
         && &memory.ui != scene.session.menu_memory()
     {
@@ -678,16 +648,15 @@ struct Art {
     models: BTreeMap<Model, std::ops::Range<usize>>,
     parts: Vec<Part>,
     selected_models: Arc<BTreeMap<Model, ModelKey>>,
-    loads: super::loading::LoadTasks,
+    loads: super::loading::LoadProgress,
     ready: bool,
-    spawned: bool,
     barriers: usize,
     landmarks: std::collections::BTreeSet<(LocationKey, Model)>,
     since: std::time::Instant,
     ui: Option<super::field_ui::WorldArtwork>,
     particles: particles::Artwork,
-    retired: Vec<(Entity, Instance)>,
-    dormant: residency::Dormant,
+    /// Neither the motion system nor the renderer can see a parked model.
+    retired: Vec<(Entity, (Instance, ModelBatch))>,
 }
 
 pub(super) fn active_menu(world: &mut World) -> Option<Mut<'_, super::field_ui::Artwork>> {
@@ -701,6 +670,51 @@ pub(super) fn menu_artwork(world: &World) -> Option<&super::field_ui::Artwork> {
 }
 
 impl Art {
+    // A cold map places everything in draw order. A returning map already
+    // owns every unchanged placement, including the hidden terrain variants.
+    fn place_models(&mut self, mut spawn: impl FnMut(Model, Placement)) {
+        for (role, key) in self.selected_models.iter() {
+            if self.models.contains_key(role) {
+                continue;
+            }
+            let parts = self.models[&Model::Marker(key.clone())].clone();
+            self.models.insert(role.clone(), parts);
+            if self.ready {
+                spawn(role.clone(), Placement::Single);
+            }
+        }
+        if self.ready {
+            return;
+        }
+        for model in self.models.keys() {
+            if matches!(
+                model,
+                Model::Sky(_)
+                    | Model::Tile(..)
+                    | Model::Cinematic(_)
+                    | Model::Character(..)
+                    | Model::Actor(SHIP | NOISHE | SHIP_TRAVEL_EFFECT)
+            ) {
+                spawn(model.clone(), Placement::Single);
+            }
+        }
+        for member in 0..4 {
+            for id in [RHEAIRD, RHEAIRD_EXHAUST, effects::PORTAL_MODEL] {
+                spawn(Model::Actor(id), Placement::Flight(member));
+            }
+        }
+        // Both appearances for each stable simulation slot are resident before
+        // activation. Spawning or changing a symbol never starts asset loading.
+        for slot in 0..game::enemies::SLOTS {
+            for id in ENEMY_SYMBOL_0..=ENEMY_SYMBOL_1 {
+                spawn(Model::Actor(id), Placement::Enemy(slot));
+            }
+        }
+        for index in 0..effects::WAKE_COUNT {
+            spawn(Model::Actor(SHIP_WAKE), Placement::Wake(index));
+        }
+    }
+
     fn skit_ready(
         &mut self,
         session: &game::Session,
@@ -758,22 +772,13 @@ struct Instance {
     role: Role,
     /// Absolute index in Art::parts, shared by every alias of this model.
     part: usize,
-    materials: Vec<Handle<WorldSurface>>,
-    draws: Vec<(Entity, usize)>,
-    motion_draws: Vec<Entity>,
-    clip: Option<(u16, u32)>,
+    sleeping: bool,
     render: interpolation::Cache,
-}
-#[derive(Component)]
-struct TerrainDraw {
-    tile: usize,
-    material: u32,
-    secondary: bool,
 }
 fn retire(world: &mut World) {
     let current = world
-        .get_resource::<warm::Candidate>()
-        .map(|candidate| candidate.scene())
+        .get_resource::<crate::new_game::Request>()
+        .and_then(crate::new_game::Request::candidate)
         .or_else(|| {
             world
                 .get_resource::<super::new_game::Session>()
@@ -792,7 +797,6 @@ fn retire(world: &mut World) {
     }
     let common = world.resource::<super::loading::Resident>().common.get();
     let retain = art.ready
-        && art.spawned
         && art.cinematic.is_none()
         && common
             .as_ref()
@@ -805,22 +809,15 @@ fn retire(world: &mut World) {
     if retain {
         for entity in entities {
             let mut root = world.entity_mut(entity);
-            let mut instance = root.take::<Instance>().unwrap();
-            instance.clip = None;
+            let (mut instance, batch) = root.take::<(Instance, ModelBatch)>().unwrap();
+            instance.render.from.clip = None;
             if let Some(mut layer) = root.get_mut::<motion::Layer>() {
                 layer.hide();
             }
             root.insert(Visibility::Hidden);
-            art.retired.push((entity, instance));
+            art.retired.push((entity, (instance, batch)));
         }
         art.particles.hide(world);
-        art.dormant = residency::Dormant::suspend(
-            world,
-            art.retired
-                .iter()
-                .map(|&(entity, _)| entity)
-                .chain(art.particles.entities()),
-        );
         let index = art.world.index();
         let previous = world.resource_mut::<Retained>().0[index].replace(art);
         if let Some(previous) = previous {
@@ -856,11 +853,11 @@ pub(super) fn model_paths(
     world: Option<&game::Prepared>,
 ) -> impl Fn(&str) -> bevy::asset::AssetPath<'static> + '_ {
     let aliases = world
-        .and_then(|world| {
-            let library = world.menu.files.library()?;
+        .map(|world| {
+            let library = world.namespace();
             let names =
                 terrain_parts(world).flat_map(|part| part.textures.iter().map(String::as_str));
-            Some(library.texture_aliases(names))
+            library.texture_aliases(names)
         })
         .unwrap_or_default();
     move |name| crate::texture::model_path(aliases.get(name).copied().unwrap_or(name))
@@ -872,6 +869,7 @@ fn load(
     art: Option<Res<Art>>,
     mut retained: ResMut<Retained>,
     server: Res<AssetServer>,
+    resident: Res<super::loading::Resident>,
 ) {
     let Some(scene) = owner.get() else {
         return;
@@ -883,34 +881,39 @@ fn load(
     if scene.session.cinematic.is_none()
         && let Some(mut cached) = retained.0[world.index()].take()
     {
-        // Both terrain appearances and skies belong to this immutable package;
-        // fresh travel selects their visibility without rebuilding the graph.
-        if Arc::ptr_eq(&scene.package.definition, &cached.definition)
-            && scene.selected_models == cached.selected_models
-        {
-            cached.selected_models = scene.selected_models.clone();
-            let dormant = std::mem::take(&mut cached.dormant);
-            commands.queue(move |world: &mut World| dormant.resume(world));
-            for (entity, instance) in cached.retired.drain(..) {
-                commands.entity(entity).insert(instance);
+        if Arc::ptr_eq(&scene.package.definition, &cached.definition) {
+            // Terrain, markers, and vehicles belong to the map. Only player
+            // bodies and riders can change within one prepared definition.
+            if scene.selected_models != cached.selected_models {
+                cached.models.retain(|role, _| {
+                    cached.selected_models.get(role) == scene.selected_models.get(role)
+                });
+                cached.retired.retain(|(entity, (instance, _))| {
+                    if cached.models.contains_key(&instance.role.model) {
+                        return true;
+                    }
+                    commands.entity(*entity).despawn();
+                    false
+                });
             }
+            cached.selected_models = scene.selected_models.clone();
+            commands.insert_batch(std::mem::take(&mut cached.retired));
             commands.insert_resource(cached);
             return;
         }
         commands.queue(move |world: &mut World| discard(cached, world));
     }
     let path = model_paths(Some(&scene.package));
-    let loads = super::loading::LoadTasks::default();
+    let loader = crate::model_asset::Loader::new(
+        &server,
+        resident.scope(scene.package.menu().files.clone()),
+    )
+    .paths(&path);
     let mut models = BTreeMap::new();
     let mut parts = Vec::new();
     let mut load = |model, specs: &[ScenePart]| {
         let start = parts.len();
-        parts.extend(
-            specs
-                .iter()
-                .cloned()
-                .map(|p| Part::load_in(p, &server, &loads, &path)),
-        );
+        parts.extend(specs.iter().cloned().map(|spec| loader.part(spec)));
         models.insert(model, start..parts.len());
     };
     let definition = &scene.package.definition;
@@ -928,10 +931,6 @@ fn load(
             load(Model::Cinematic(id), specs);
         }
     }
-    for (role, key) in scene.selected_models.iter() {
-        let shared = models[&Model::Marker(key.clone())].clone();
-        models.insert(role.clone(), shared);
-    }
     commands.insert_resource(Art {
         definition: scene.package.definition.clone(),
         world: scene.session.travel.state().world,
@@ -940,76 +939,61 @@ fn load(
         models,
         parts,
         retired: Vec::new(),
-        dormant: Default::default(),
-        particles: particles::Artwork::load(
-            &scene.package.definition.visuals.dust,
-            &server,
-            &loads,
-        ),
-        loads,
+        particles: particles::Artwork::load(&definition.visuals.dust, &loader),
+        loads: loader.tasks.progress,
         ready: false,
-        spawned: false,
         barriers: 0,
         landmarks: Default::default(),
         since: std::time::Instant::now(),
         ui: None,
     });
 }
-fn prepare(
-    mut art: Option<ResMut<Art>>,
-    mut assets: super::model_asset::ModelAssets,
-    mut exit: Failures,
-) {
-    let Some(art) = art.as_mut() else {
-        return;
-    };
-    if art.ready {
-        return;
-    }
-    let result = (|| -> Result<()> {
-        let mut ready = art.loads.complete() && art.particles.ready(&assets.images);
-        for part in &mut art.parts {
-            ready &= part.resolve(&mut assets)?;
-        }
-        art.ready = ready;
-        anyhow::ensure!(
-            ready || art.since.elapsed().as_secs() < 120,
-            "world graphics preparation timed out"
-        );
-        Ok(())
-    })();
-    if let Err(error) = result {
-        exit.fail("World graphics failed", error);
-    }
-}
+/// A single transaction resolves graphics, installs the active slots and
+/// hands either the warmup fence or live travel a complete graph.
 #[allow(clippy::too_many_arguments)]
-fn instances(
+fn prepare(
     mut commands: Commands,
     owner: State,
-    mut art: Option<ResMut<Art>>,
-    mut images: ResMut<Assets<Image>>,
+    art: Option<ResMut<Art>>,
+    mut assets: super::model_asset::ModelAssets,
     mut materials: ResMut<Assets<WorldSurface>>,
     mut records: ResMut<SurfaceRecords>,
-    server: Res<AssetServer>,
     ui_resident: Res<super::field_ui::Resident>,
-    mut ui_materials: ResMut<Assets<super::field_ui::Surface>>,
+    resident: Res<super::loading::Resident>,
     mut exit: Failures,
 ) {
-    let Some(scene) = owner.get() else {
+    let Some(mut art) = art else {
         return;
     };
-    let Some(art) = art.as_mut().filter(|a| a.ready) else {
-        return;
-    };
+    if !art.ready {
+        let result = (|| -> Result<bool> {
+            let mut ready = art.loads.complete() && art.particles.ready(&assets.images);
+            for part in &mut art.parts {
+                ready &= part.resolve(&mut assets)?;
+            }
+            (ready || art.since.elapsed().as_secs() < 120)
+                .require("world graphics preparation timed out")?;
+            Ok(ready)
+        })();
+        match result {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                exit.fail("World graphics failed", error);
+                return;
+            }
+        }
+    }
+    let Some(scene) = owner.get() else { return };
+    let super::model_asset::ModelAssets { server, images, .. } = &mut assets;
     // Shared UI has its own startup preparation. World warmup only needs models;
     // optional map artwork remains validated when the live world uses it.
     if art.ui.is_none() && (exit.warming.is_none() || owner.candidate.is_some()) {
         match super::field_ui::WorldArtwork::load(
-            &scene.package.menu.files,
-            &server,
+            &scene.package.menu().files,
+            server,
             &mut commands,
-            &mut ui_materials,
-            &mut images,
+            images,
             &ui_resident,
         ) {
             Ok(ui) => art.ui = Some(ui),
@@ -1021,34 +1005,8 @@ fn instances(
     }
     let mut plans = Vec::new();
     let mut spawn = |model, placement| plans.push((model, placement, 0));
-    if !art.spawned {
-        for model in art.models.keys() {
-            if matches!(
-                model,
-                Model::Sky(_)
-                    | Model::Tile(..)
-                    | Model::Cinematic(_)
-                    | Model::Character(..)
-                    | Model::Actor(SHIP | NOISHE | SHIP_TRAVEL_EFFECT)
-            ) {
-                spawn(model.clone(), Placement::Single);
-            }
-        }
-        for member in 0..4 {
-            for id in [RHEAIRD, RHEAIRD_EXHAUST, effects::PORTAL_MODEL] {
-                spawn(Model::Actor(id), Placement::Flight(member));
-            }
-        }
-        // Both appearances for each stable simulation slot are resident before
-        // activation. Spawning or changing a symbol never starts asset loading.
-        for slot in 0..game::enemies::SLOTS {
-            for id in ENEMY_SYMBOL_0..=ENEMY_SYMBOL_1 {
-                spawn(Model::Actor(id), Placement::Enemy(slot));
-            }
-        }
-        for index in 0..effects::WAKE_COUNT {
-            spawn(Model::Actor(SHIP_WAKE), Placement::Wake(index));
-        }
+    if !art.ready || art.is_added() {
+        art.place_models(&mut spawn);
     }
     // Prepare the first impact on entry and reuse slots after their effects expire.
     let barriers = art.barriers.max(scene.effects.barriers.len()).max(1);
@@ -1097,7 +1055,18 @@ fn instances(
                     placement: placement.clone(),
                 };
                 for (index, part) in parts.iter().enumerate() {
-                    let surfaces = part.materials(|_, _, mut s| {
+                    // Complete terrain before actors and actors before water.
+                    let secondary = part.spec.resource == 2;
+                    let phase = match model {
+                        Model::Sky(_) => 0,
+                        Model::Tile(..) if secondary => 3,
+                        Model::Tile(..) => 1,
+                        _ if model.additive() => 4,
+                        _ => 2,
+                    };
+
+                    let tile = matches!(model, Model::Tile(..));
+                    let mut surfaces = part.materials(|_, _, mut s| {
                         if model.additive() {
                             s.blend = Some(Blend::Additive);
                             s.depth_write = false;
@@ -1114,6 +1083,7 @@ fn instances(
                             s.blend = Some(Blend::Alpha);
                             s.depth_write = false;
                         }
+
                         if let Model::Cinematic(actor) = model {
                             cinematic::surface(
                                 &scene.session.cinematic.as_ref().unwrap().definition,
@@ -1121,61 +1091,15 @@ fn instances(
                                 &mut s,
                             );
                         }
-                        let surface = WorldSurface::new(s, matches!(model, Model::Tile(..)), false);
-                        records.add_world(surface, &mut materials)
+                        records.add_world(WorldSurface::new(s, tile, false), &mut materials)
                     });
-                    // Complete terrain before actors and actors before water.
-                    let secondary = part.spec.resource == 2;
-                    let phase = match model {
-                        Model::Sky(_) => 0,
-                        Model::Tile(..) if secondary => 3,
-                        Model::Tile(..) => 1,
-                        _ if model.additive() => 4,
-                        _ => 2,
-                    };
-                    let (root, live) = part.spawn(
-                        &mut commands,
-                        (WorldRoot, Transform::default(), Visibility::Hidden),
-                    );
-                    let mut instance = Instance {
-                        role: role.clone(),
-                        part: range.start + index,
-                        materials: surfaces,
-                        draws: Vec::new(),
-                        motion_draws: Vec::new(),
-                        clip: None,
-                        render: interpolation::Cache {
-                            bones: live.binding(part.spec.bone_names.len())?.clip(),
-                            motion_source: body
-                                .filter(|_| motion::shares_motion(&parts[0].spec, &part.spec)),
-                            ..default()
-                        },
-                    };
-                    if part.spec.secondary_motion.has_active_chains() {
-                        let layer = motion::Layer::bind(
-                            root,
-                            &part.spec,
-                            &live,
-                            instance.render.motion_source,
-                        );
-                        if layer.is_err() {
-                            commands.entity(root).despawn();
-                        }
-                        commands.entity(root).insert(layer?);
-                    }
-                    if let Model::Tile(..) = model
-                        && live
-                            .draws()
-                            .any(|(_, _, slot)| part.spec.materials[slot].draw_order >= 4096)
-                    {
-                        commands.entity(root).despawn();
-                        anyhow::bail!("world tile draw order exceeds its span");
-                    }
-                    let casts = shadows::casts(&instance);
-                    live.bind_materials(&mut commands, &instance.materials, |mut draw, _, slot| {
-                        instance.draws.push((draw.id(), slot));
+                    for draw in &part.resolved().layout.draws {
+                        let slot = draw.slot.0;
                         let material = part.spec.materials[slot].draw_order;
-                        let order = if let Model::Cinematic(actor) = model {
+                        if tile && material >= 4096 {
+                            anyhow::bail!("world tile draw order exceeds its span");
+                        }
+                        surfaces[slot].order = if let Model::Cinematic(actor) = model {
                             cinematic::draw_order(
                                 &art.definition.visuals.cinematics[art.cinematic.as_ref().unwrap()],
                                 actor,
@@ -1184,19 +1108,39 @@ fn instances(
                         } else {
                             DrawOrder(Layer::Scene(material + (phase << 20)), landmark_order, 0)
                         };
-                        draw.insert((order, bevy::mesh::MeshTag::with_type::<Instance>(0)));
-                        if casts {
-                            draw.insert(shadows::caster_layers());
+                    }
+                    let root = commands
+                        .spawn((WorldRoot, Transform::default(), Visibility::Hidden))
+                        .id();
+                    let live = part.instantiate(&mut commands, root, true);
+                    let instance = Instance {
+                        role: role.clone(),
+                        part: range.start + index,
+                        sleeping: false,
+                        render: interpolation::Cache {
+                            bones: live.clip(),
+                            key: None,
+                            from: default(),
+                            to: default(),
+                        },
+                    };
+                    if part.spec.secondary_motion.has_active_chains() {
+                        let layer = motion::Layer::bind(
+                            root,
+                            &part.spec,
+                            &live,
+                            body.filter(|_| motion::shares_motion(&parts[0].spec, &part.spec)),
+                        );
+                        if layer.is_err() {
+                            commands.entity(root).despawn();
                         }
-                        if let Model::Tile(tile, _) = model {
-                            draw.insert(TerrainDraw {
-                                tile,
-                                material,
-                                secondary,
-                            });
-                        }
-                    });
-                    commands.entity(root).insert(instance);
+                        commands.entity(root).insert(layer?);
+                    }
+                    let batch = live.batch(surfaces);
+                    if shadows::casts(&instance) {
+                        commands.entity(root).insert(shadows::caster_layers());
+                    }
+                    commands.entity(root).insert((instance, batch));
                     if index == 0 {
                         body = Some(root);
                         if shadows::is_anchor(&model, &placement) {
@@ -1207,29 +1151,18 @@ fn instances(
                 Ok(())
             });
     if let Err(error) = result {
+        // A failed rebind may have installed only part of the new party.
+        art.ready = false;
         exit.fail("World model binding failed", error);
         return;
     }
     art.landmarks.extend(added);
     art.barriers = barriers;
-    art.spawned = true;
-}
-fn publish_ready(
-    owner: State,
-    art: Option<Res<Art>>,
-    resident: Res<super::loading::Resident>,
-    mut exit: Failures,
-    images: Res<Assets<Image>>,
-    server: Res<AssetServer>,
-) {
-    let Some(art) = art.filter(|a| a.ready && a.spawned) else {
-        return;
-    };
-    let Some(scene) = owner.get() else { return };
+    art.ready = true;
     let ready = match art
         .ui
         .as_ref()
-        .map(|ui| ui.ready(&images, &server))
+        .map(|ui| ui.ready(images, server))
         .transpose()
     {
         Ok(ready) => ready.unwrap_or(false),
@@ -1275,11 +1208,7 @@ static TILE_CENTERS: std::sync::LazyLock<[Position; TILE_COUNT]> = std::sync::La
     })
 });
 
-fn terrain_order(
-    origin: Position,
-    direction: Vec2,
-    draws: &mut Query<(&TerrainDraw, &mut DrawOrder)>,
-) {
+fn terrain_order(origin: Position, direction: Vec2) -> [u32; TILE_COUNT] {
     // Submit complete tiles from far to near. Interleaving their materials lets
     // translucent tree edges write depth in front of neighboring ground.
     let centers = &*TILE_CENTERS;
@@ -1293,13 +1222,7 @@ fn terrain_order(
     for (order, (tile, _)) in tiles.into_iter().enumerate() {
         rank[tile] = order as u32;
     }
-    for (draw, mut order) in draws {
-        let key =
-            ((if draw.secondary { 3 } else { 1 }) << 20) + rank[draw.tile] * 4096 + draw.material;
-        if order.0 != Layer::Scene(key) {
-            order.0 = Layer::Scene(key);
-        }
-    }
+    rank
 }
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn pose(
@@ -1307,22 +1230,26 @@ fn pose(
     clock: Res<super::Clock>,
     prediction: Res<crate::field_view::Prediction>,
     art: Option<Res<Art>>,
-    mut roots: Query<(&mut Instance, &mut Transform, &mut Visibility)>,
+    mut camera: View,
+    mut roots: Query<
+        (
+            &mut Instance,
+            &mut Transform,
+            &mut Visibility,
+            &mut ModelBatch,
+            Option<&mut RenderLayers>,
+        ),
+        Without<super::FieldCamera>,
+    >,
     mut surfaces: ResMut<Assets<WorldSurface>>,
     records: Res<SurfaceRecords>,
-    mut shadow_layers: Query<&mut bevy::camera::visibility::RenderLayers>,
-    mut draws: Query<(&mut Visibility, &mut bevy::mesh::MeshTag), Without<Instance>>,
     warming: Option<Res<warm::Draws>>,
     mut residency: ResMut<ResidencyStats>,
 ) {
-    residency.skipped_publications = 0;
+    residency.begin();
     let Some((scene, source)) = owner.scene_with_tick() else {
         return;
     };
-    let Some(art) = art.filter(|a| a.ready) else {
-        return;
-    };
-    let _timer = crate::performance::smoothing_profile::Timer::start(1);
     let future = prediction
         .world()
         .filter(|next| interpolation::continuous(scene, next));
@@ -1336,29 +1263,45 @@ fn pose(
     let anchor = render_origin(scene);
     let frame = Frame::new(scene, key.clock, anchor);
     let next = future.map(|s| Frame::new(s, key.clock.wrapping_add(1), anchor));
-    for (mut instance, mut transform, mut visibility) in &mut roots {
+    let rank = camera.publish(&frame, next.as_ref(), prediction.alpha, warming.is_some());
+    let Some(art) = art.filter(|a| a.ready) else {
+        return;
+    };
+    let _timer = crate::performance::smoothing_profile::Timer::start(1);
+    for (mut instance, mut transform, mut visibility, mut batch, layers) in &mut roots {
         let instance = &mut *instance;
-        let part = &art.parts[instance.part];
-        let endpoints_changed = instance.render.key != Some(key);
-        if endpoints_changed {
-            let role = &instance.role;
-            let cache = &mut instance.render;
-            frame.sample(role, part, &mut cache.from);
-            if let Some(next) = &next {
-                next.sample(role, part, &mut cache.to)
-            }
-            cache.key = Some(key);
-            let slot = cache.from.slot;
-            if instance.clip.map(|c| c.0) != slot {
-                instance.clip = slot.map(|slot| (slot, scene.session.events.tick()));
+        if let Model::Tile(tile, _) = instance.role.model {
+            for slot in &mut batch.slots {
+                // Material occupies the low 12 bits. Only replace the 8-bit tile rank.
+                if let Layer::Scene(order) = &mut slot.order.0 {
+                    *order = (*order & !(0xff << 12)) | (rank[tile] << 12);
+                }
             }
         }
-        let cache = &instance.render;
-        if sleep_hidden && !cache.from.visible {
+        let part = &art.parts[instance.part];
+        let role = &instance.role;
+        let cache = &mut instance.render;
+        let samples = if cache.key != Some(key) {
+            let committed = frame.sample(role, part, &mut cache.from);
+            let predicted = next.as_ref().map(|future| {
+                // The next clip starts from this frame, never a prior prediction.
+                cache.to.clip = cache.from.clip;
+                future.sample(role, part, &mut cache.to)
+            });
+            cache.key = Some(key);
+            Some((committed, predicted))
+        } else {
+            None
+        };
+        residency.observe(
+            &mut instance.sleeping,
+            sleep_hidden && !cache.from.visible,
+            batch.data.draws.len(),
+        );
+        if instance.sleeping {
             // Native simulation and clip clocks continue. Publish the fresh
             // transform/material/skin state on the first visible frame.
             visibility.set_if_neq(Visibility::Hidden);
-            residency.skipped_publications += 1;
             continue;
         }
         let from = &cache.from;
@@ -1374,58 +1317,58 @@ fn pose(
         };
         transform.set_if_neq(placement);
         visibility.set_if_neq(visible_when(from.visible));
-        if endpoints_changed {
-            // Visibility/camera discontinuities keep their committed fog. Ordinary
-            // draws share the interpolated range in the camera buffer.
-            let view_fog = from.fog_range != Vec4::ZERO
-                && (next.is_none() || to.is_some() || from.fog_range == cache.to.fog_range);
-            let fog = if view_fog {
-                Vec4::W * 2.
-            } else {
-                from.fog_range.truncate().extend(0.)
-            };
-            for (index, handle) in instance.materials.iter().enumerate() {
-                let Some(surface) = surfaces.get_mut_untracked(handle) else {
-                    continue;
-                };
-                let draw = &from.materials[index];
-                let end = to.map(|pose| &pose.materials[index]);
-                records.update_world(surface, draw.blend, |state| {
-                    state.uv_offsets = draw.offsets;
-                    state.uv_motion = end.map_or(Vec4::ZERO, |t| {
-                        crate::field_view::prediction::uv_scrolls(
-                            draw.offsets,
-                            t.offsets,
-                            draw.scrolls,
-                            1.,
-                        ) - draw.offsets
-                    });
-                    state.tint = draw.tint;
-                    state.tint_motion = end.map_or(Vec4::ZERO, |t| t.tint - draw.tint);
-                    state.fog_color = fog_color;
-                    state.fog_range = fog;
-                });
-            }
-            instance.motion_draws.clear();
-            instance
-                .motion_draws
-                .extend(instance.draws.iter().filter_map(|&(entity, slot)| {
-                    surfaces
-                        .get(&instance.materials[slot])?
-                        .uniform
-                        .moving()
-                        .then_some(entity)
-                }));
-        }
-        for &entity in &instance.motion_draws {
-            if let Ok((_, mut tag)) = draws.get_mut(entity) {
-                tag.set_if_neq(bevy::mesh::MeshTag::with_type::<Instance>(alpha.to_bits()));
-            }
-        }
-        if !endpoints_changed {
+        batch.fraction = alpha;
+        let Some((committed, predicted)) = samples else {
             continue;
+        };
+
+        // Visibility/camera discontinuities keep their committed fog. Ordinary
+        // draws share the interpolated range in the camera buffer.
+        let view_fog = from.fog_range != Vec4::ZERO
+            && (next.is_none() || to.is_some() || from.fog_range == cache.to.fog_range);
+        let fog = if view_fog {
+            Vec4::W * 2.
+        } else {
+            from.fog_range.truncate().extend(0.)
+        };
+        for (index, slot) in batch.slots.iter().enumerate() {
+            let Some(surface) = surfaces.get_mut_untracked(&slot.material) else {
+                continue;
+            };
+            let material = &part.spec.materials[index];
+            let (offsets, scrolls) = committed(material);
+            let tint = part.outline_tint(material);
+            let blend = from.fade.then(|| {
+                if role.model == Model::Actor(RHEAIRD_EXHAUST) {
+                    Some(Blend::Additive)
+                } else {
+                    crate::materials::scene_blend(material, from.tint.w < 1.)
+                }
+            });
+            records.update_world(surface, blend, |state| {
+                state.uv_offsets = offsets;
+                state.tint = tint * from.tint;
+                if let Some((target, predicted)) = to.zip(predicted.as_ref()) {
+                    let (uv, _) = predicted(material);
+                    state.uv_motion =
+                        crate::field_view::prediction::uv_scrolls(offsets, uv, scrolls, 1.)
+                            - offsets;
+                    state.tint_motion = tint * target.tint - state.tint;
+                } else {
+                    state.uv_motion = Vec4::ZERO;
+                    state.tint_motion = Vec4::ZERO;
+                }
+                state.fog_color = fog_color;
+                state.fog_range = fog;
+            });
         }
-        shadows::update_range(scene, instance, &mut shadow_layers);
+        if let (Some(mut layers), Some(cast)) = (layers, from.shadow) {
+            layers.set_if_neq(if cast {
+                shadows::caster_layers()
+            } else {
+                RenderLayers::layer(0)
+            });
+        }
         let Some(character) = instance.role.character else {
             continue;
         };
@@ -1433,15 +1376,12 @@ fn pose(
             character,
             &scene.session.events.world.event_flags,
         );
-        for &(entity, slot) in &instance.draws {
-            if let Ok((mut visibility, _)) = draws.get_mut(entity) {
-                // Hide accessory geometry without removing its animated bones.
-                let hide = part.hides_material(slot, |name| {
-                    name.starts_with("kk") || hidden == Some(name.as_str())
-                });
-                visibility.set_if_neq(visible_when(!hide));
-            }
-        }
+        // Hide accessory geometry without removing its animated bones.
+        batch.set_visibility(|_, draw| {
+            !part.hides_material(draw.slot.0, |name| {
+                name.starts_with("kk") || hidden == Some(name.as_str())
+            })
+        });
     }
 }
 
@@ -1451,7 +1391,7 @@ struct Frame<'a> {
     clock: u32,
     anchor: Option<Position>,
     origin: Position,
-    fog: Vec4,
+    far: f32,
     angel_progress: i32,
 }
 impl<'a> Frame<'a> {
@@ -1466,7 +1406,6 @@ impl<'a> Frame<'a> {
         } else {
             session.travel.camera_distance() + 10000.
         };
-        let fog = Vec4::new(far * 0.5, far * 0.75, 0., 0.);
         let angel_progress = session
             .events
             .memory()
@@ -1480,17 +1419,23 @@ impl<'a> Frame<'a> {
             clock,
             anchor,
             origin,
-            fog,
+            far,
             angel_progress,
         }
     }
-    fn sample(&self, role: &Role, part: &Part, out: &mut interpolation::ModelPose) {
+    /// Transform endpoints persist across interpolation frames. Consume the
+    /// material sampler directly into the render records on each revision.
+    fn sample<'b>(
+        &'b self,
+        role: &'b Role,
+        part: &'b Part,
+        out: &mut interpolation::ModelPose,
+    ) -> impl Fn(&resonance_content::SceneMaterial) -> (Vec4, [bool; 2]) + use<'a, 'b> {
         let scene = self.scene;
         let origin = self.origin;
         let session = &scene.session;
         let state = session.travel.state();
         let travel = &session.travel;
-        let flags = &session.events.world.event_flags;
         let mount = travel.displayed_mount();
         let tick = session.events.tick();
         let formation = &session.events.world.party.as_ref().unwrap().formation;
@@ -1504,6 +1449,7 @@ impl<'a> Frame<'a> {
             let [x, y, _] = position.map();
             Position::from_map([x, y, height]).unwrap()
         };
+        out.shadow = None;
         let mut visible = true;
         let mut slot = None;
         let mut heading = 0.;
@@ -1562,6 +1508,7 @@ impl<'a> Frame<'a> {
             }
             Placement::Enemy(index) => {
                 if let Some(symbol) = session.enemies.get(index) {
+                    out.shadow = Some(travel.within_ground_shadow_range(symbol.position));
                     alpha = f32::from(travel.enemy_opacity(symbol.position)) / 255.;
                     visible = *model == Model::Actor(ENEMY_SYMBOL_0 + u16::from(symbol.variant))
                         && alpha > 0.;
@@ -1625,7 +1572,7 @@ impl<'a> Frame<'a> {
                     cinema.map_or_else(|| at_height(origin, -100.), cinematic::sky_position)
                 }
                 Model::Tile(index, alternate) => {
-                    visible = scene.alternates.contains(&index) == alternate;
+                    visible = scene.alternates[index] == alternate;
                     if part.spec.autoplay {
                         slot = Some(0);
                     }
@@ -1709,6 +1656,7 @@ impl<'a> Frame<'a> {
         }
         let delta = origin.displacement_to(position);
         if *model == Model::Actor(FIELD_POINT) {
+            out.shadow = Some(travel.within_ground_shadow_range(position));
             // Keep discoveries visible across the same ground horizon as other
             // landmarks; the contact radius must not become their draw distance.
             // Long-range vehicle travel still suppresses their interaction/model.
@@ -1727,10 +1675,39 @@ impl<'a> Frame<'a> {
         let background = matches!(*model, Model::Sky(_))
             || matches!(*model, Model::Cinematic(actor)
                     if cinematic::background(&cinema.unwrap().definition, actor));
-        out.fog_range = if background { Vec4::ZERO } else { self.fog };
+        out.fog_range = if background { Vec4::ZERO } else { self.fog() };
+        out.tint = Vec3::splat(brightness).extend(alpha);
+        out.fade = fading_vehicle || matches!(*placement, Placement::Enemy(_));
+        let rotation = if matches!(
+            *placement,
+            Placement::Barrier(_) | Placement::Landmark(_) | Placement::Enemy(_)
+        ) {
+            Quat::from_rotation_z(heading)
+        } else {
+            travel_rotation(
+                model,
+                mount,
+                heading,
+                state.camera_yaw,
+                travel.pitch(),
+                travel.bank(),
+            )
+        };
+        out.transform = Transform {
+            translation,
+            rotation,
+            scale,
+        };
+        out.visible = visible;
+        let clip =
+            slot.and_then(|slot| part.spec.clips.iter().position(|c| c.resource_slot == slot));
+        if out.clip.map(|(index, _)| index) != clip {
+            out.clip = clip.map(|index| (index, tick));
+        }
+        let flags = &session.events.world.event_flags;
         // Compute stage coordinates and their interpolation policy together.
         // Atlas frame choices are discrete, whereas scrolls follow the shortest wrap.
-        let stage = |stage: usize, binding: &Option<resonance_content::TextureBinding>| {
+        let stage = move |stage: usize, binding: &Option<resonance_content::TextureBinding>| {
             let texture = binding.as_ref().map(|b| b.texture);
             if *model == Model::Actor(effects::BARRIER_MODEL) {
                 // The impact moves the primary UVs even without a sampled texture.
@@ -1788,48 +1765,12 @@ impl<'a> Frame<'a> {
                 }
             }
         };
-        let tint = Vec3::splat(brightness).extend(alpha);
-        let fade = fading_vehicle || matches!(*placement, Placement::Enemy(_));
-        out.materials.clear();
-        out.materials
-            .extend(part.spec.materials.iter().map(|binding| {
-                let (a, scroll_a) = stage(0, &binding.color);
-                let (b, scroll_b) = stage(1, &binding.multiply);
-                interpolation::SurfacePose {
-                    offsets: Vec4::new(a.x, a.y, b.x, b.y),
-                    tint: part.outline_tint(binding) * tint,
-                    blend: fade.then(|| {
-                        if *model == Model::Actor(RHEAIRD_EXHAUST) {
-                            Some(Blend::Additive)
-                        } else {
-                            crate::materials::scene_blend(binding, alpha < 1.)
-                        }
-                    }),
-                    scrolls: [scroll_a, scroll_b],
-                }
-            }));
-        let rotation = if matches!(
-            *placement,
-            Placement::Barrier(_) | Placement::Landmark(_) | Placement::Enemy(_)
-        ) {
-            Quat::from_rotation_z(heading)
-        } else {
-            travel_rotation(
-                model,
-                mount,
-                heading,
-                state.camera_yaw,
-                travel.pitch(),
-                travel.bank(),
-            )
-        };
-        out.transform = Transform {
-            translation,
-            rotation,
-            scale,
-        };
-        out.visible = visible;
-        out.slot = slot;
+
+        move |binding| {
+            let (a, scroll_a) = stage(0, &binding.color);
+            let (b, scroll_b) = stage(1, &binding.multiply);
+            (Vec4::new(a.x, a.y, b.x, b.y), [scroll_a, scroll_b])
+        }
     }
 }
 
@@ -1897,23 +1838,20 @@ fn gait_rate(slot: u16, speed: f32) -> f32 {
 
 fn animation_sample<'a>(
     scene: &Scene,
-    instance: &Instance,
+    role: &Role,
     part: &'a Part,
-    slot: u16,
-    start: u32,
+    pose: &interpolation::ModelPose,
 ) -> Option<(&'a resonance_content::animation::Motion, f32)> {
-    let index = part
-        .spec
-        .clips
-        .iter()
-        .position(|c| c.resource_slot == slot)?;
     use resonance_content::ANIMATION_HZ;
+    let (index, start) = pose.clip?;
+    let clip = &part.spec.clips[index];
+    let slot = clip.resource_slot;
     let session = &scene.session;
-    let model = &instance.role.model;
-    let duration = part.spec.clips[index].duration_seconds;
+    let model = &role.model;
+    let duration = clip.duration_seconds;
     let elapsed = |start| session.events.tick().saturating_sub(start);
     let bounded = |start| (elapsed(start) as f32 / ANIMATION_HZ).min(duration);
-    let seconds = match (model, &instance.role.placement) {
+    let seconds = match (model, &role.placement) {
         (Model::Cinematic(_), _) => session.cinematic.as_ref().unwrap().seconds().min(duration),
         (Model::Actor(effects::PORTAL_MODEL), _) => {
             let age = session.portal().and_then(game::Portal::effect_ticks);
@@ -1934,11 +1872,11 @@ fn animation_sample<'a>(
                 .effects
                 .particles
                 .gait_elapsed(model, slot)
-                .unwrap_or_else(|| part.spec.clips[index].loop_tick(elapsed(start)) as f32)
+                .unwrap_or_else(|| clip.loop_tick(elapsed(start)) as f32)
                 / ANIMATION_HZ
         }
     };
-    Some((part.motions[index].as_ref(), seconds))
+    Some((part.motion(index), seconds))
 }
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn animate(
@@ -1947,12 +1885,8 @@ fn animate(
     prediction: Res<crate::field_view::Prediction>,
     mut roots: Query<(Entity, &mut Instance)>,
     mut layers: Query<&mut motion::Layer, With<Instance>>,
-    mut transforms: ParamSet<(
-        affine::Helper,
-        (Query<&mut Transform>, ResMut<affine::Locals>),
-    )>,
+    mut poses: affine::Poses,
     mut overlays: Local<Vec<affine::PoseEndpoint>>,
-    mut workspace: Local<affine::PoseWorkspace>,
     mut exit: Failures,
 ) {
     let Some(scene) = owner.get() else { return };
@@ -1966,29 +1900,24 @@ fn animate(
     for (root, mut instance) in &mut roots {
         // Native animation sampling is absolute in time. Hidden models can
         // sample the current endpoints immediately on becoming visible again.
-        let current = instance
-            .clip
-            .filter(|_| instance.render.from.visible)
-            .and_then(|(slot, start)| {
-                let part = &art.parts[instance.part];
-                Some((part, animation_sample(scene, &instance, part, slot, start)?))
-            });
-        let Some((part, current)) = current else {
+        let part = &art.parts[instance.part];
+        let render = &instance.render;
+        let sample = |scene: &Scene, pose: &interpolation::ModelPose| {
+            if pose.visible {
+                animation_sample(scene, &instance.role, part, pose)
+            } else {
+                None
+            }
+        };
+        let Some(current) = sample(scene, &render.from) else {
             if let Ok(mut layer) = layers.get_mut(root) {
                 layer.hide();
             }
             continue;
         };
         let next = future
-            .filter(|_| instance.render.from.continuous(&instance.render.to))
-            .and_then(|scene| {
-                let slot = instance.render.to.slot?;
-                let start = instance
-                    .clip
-                    .filter(|clip| clip.0 == slot)
-                    .map_or(scene.session.events.tick(), |clip| clip.1);
-                animation_sample(scene, &instance, part, slot, start)
-            });
+            .filter(|_| render.from.continuous(&render.to))
+            .and_then(|scene| sample(scene, &render.to));
         let render = &mut instance.render;
         let key = render.key.expect("visible world pose has a revision");
         let changed = match render
@@ -2004,7 +1933,7 @@ fn animate(
         if changed
             && let Ok(mut layer) = layers.get_mut(root)
             && let Err(error) = layer.sample(
-                &transforms.p0(),
+                &poses.actors.p0(),
                 scene,
                 future.filter(|_| next.is_some()),
                 &part.spec,
@@ -2016,19 +1945,13 @@ fn animate(
             return;
         }
         let alpha = if next.is_some() { prediction.alpha } else { 0. };
-        let (mut nodes, mut affine) = transforms.p1();
-        for (entity, pair) in render.bones.iter() {
-            if let Ok(mut transform) = nodes.get_mut(entity) {
-                let sampled = pair.sample(alpha);
-                if affine.get(entity, *transform) != sampled {
-                    affine.set(entity, &mut transform, sampled);
-                }
-            }
+        if let Ok(mut rig) = poses.actors.p1().1.get_mut(root) {
+            render.bones.apply(alpha, &mut rig);
         }
     }
     motion::collect(&layers, &mut overlays);
     if !overlays.is_empty() {
-        affine::apply_poses(&overlays, prediction.alpha, &mut transforms, &mut workspace);
+        poses.apply(&overlays, prediction.alpha);
     }
 }
 
@@ -2049,156 +1972,166 @@ fn render_origin(scene: &Scene) -> Option<Position> {
         .then(|| interpolation::render_origin(scene.session.travel.state().position))
 }
 
-fn camera_pose(
-    scene: &Scene,
-    render_origin: Option<Position>,
-    allow_departure_fade: bool,
-) -> CameraPose {
-    let state = scene.session.travel.state();
-    let distance = scene.session.travel.camera_distance();
-    let angle = scene.session.camera.angle();
-    let direction = Vec3::new(state.camera_yaw.sin(), state.camera_yaw.cos(), 0.);
-    let lead = scene.session.camera.lead(state.alternate_perspective);
-    let target = -direction * lead + Vec3::Z * (state.altitude * 0.75 + 85.);
-    let eye = target + direction * distance * angle.cos() + Vec3::Z * distance * angle.sin();
-    let bank = if is_airborne(scene.session.travel.displayed_mount()) {
-        scene.session.travel.bank() / 400.
-    } else {
-        0.
-    };
-    let up = Vec3::new(-bank * direction.y, bank * direction.x, 1.);
-    let (mut eye, rotation, fov, far) = if let Some(playback) = &scene.session.cinematic {
-        let camera = playback.camera();
-        let mut eye = Vec3::from_array(camera.position);
-        let mut target = Vec3::from_array(camera.target);
-        let mut rotation = Quat::from_array(camera.orientation);
-        let center = Vec3::new(eye.x, eye.y, 0.);
-        if playback
-            .definition
-            .camera_shake
-            .is_some_and(|start| playback.ticks() >= start)
-        {
-            // Cosmetic shake is deterministic without consuming encounter RNG.
-            let jitter = |axis: u32| {
-                let value = playback
-                    .ticks()
-                    .wrapping_mul(1664525)
-                    .wrapping_add(axis.wrapping_mul(1013904223));
-                ((value ^ (value >> 16)) % 500) as f32 - 250.
-            };
-            eye += Vec3::new(jitter(0), jitter(1), jitter(2)) / 500.;
-            target += Vec3::new(jitter(3), jitter(4), jitter(5)) / 50.;
-            rotation = Quat::from_rotation_arc(
-                (Vec3::from_array(camera.target) - Vec3::from_array(camera.position)).normalize(),
-                (target - eye).normalize(),
-            ) * rotation;
-        }
-        (eye - center, rotation, 18.9f32, cinematic::FAR_CLIP)
-    } else {
-        (
-            eye,
-            Transform::from_translation(eye)
-                .looking_at(target, up)
-                .rotation,
-            31.668,
-            distance + 10000.,
-        )
-    };
-    if let Some(anchor) = render_origin {
-        let delta = anchor.displacement_to(state.position);
-        eye += Vec3::new(delta[0], delta[1], 0.);
+impl Frame<'_> {
+    fn fog(&self) -> Vec4 {
+        Vec4::new(self.far * 0.5, self.far * 0.75, 0., 0.)
     }
-    let (fade, white) =
-        if allow_departure_fade && let Some(fade) = scene.session.field_departure_fade() {
-            (f32::from(fade) / 255., false)
-        } else if let Some(portal) = scene.session.portal() {
-            (f32::from(portal.fade()) / 255., true)
+    fn camera(&self, allow_departure_fade: bool) -> CameraPose {
+        let scene = self.scene;
+        let render_origin = self.anchor;
+        let state = scene.session.travel.state();
+        let distance = scene.session.travel.camera_distance();
+        let angle = scene.session.camera.angle();
+        let direction = Vec3::new(state.camera_yaw.sin(), state.camera_yaw.cos(), 0.);
+        let lead = scene.session.camera.lead(state.alternate_perspective);
+        let target = -direction * lead + Vec3::Z * (state.altitude * 0.75 + 85.);
+        let eye = target + direction * distance * angle.cos() + Vec3::Z * distance * angle.sin();
+        let bank = if is_airborne(scene.session.travel.displayed_mount()) {
+            scene.session.travel.bank() / 400.
         } else {
-            scene
-                .session
-                .cinematic
-                .as_ref()
-                .map_or((0., false), |c| c.fade())
+            0.
         };
-    CameraPose {
-        transform: Transform::from_translation(eye).with_rotation(rotation),
-        fov,
-        far,
-        brightness: Vec4::new(1. - fade, if white { fade } else { 0. }, 0., 0.),
+        let up = Vec3::new(-bank * direction.y, bank * direction.x, 1.);
+        let (mut eye, rotation, fov) = if let Some(playback) = &scene.session.cinematic {
+            let camera = playback.camera();
+            let mut eye = Vec3::from_array(camera.position);
+            let mut target = Vec3::from_array(camera.target);
+            let mut rotation = Quat::from_array(camera.orientation);
+            let center = Vec3::new(eye.x, eye.y, 0.);
+            if playback
+                .definition
+                .camera_shake
+                .is_some_and(|start| playback.ticks() >= start)
+            {
+                // Cosmetic shake is deterministic without consuming encounter RNG.
+                let jitter = |axis: u32| {
+                    let value = playback
+                        .ticks()
+                        .wrapping_mul(1664525)
+                        .wrapping_add(axis.wrapping_mul(1013904223));
+                    ((value ^ (value >> 16)) % 500) as f32 - 250.
+                };
+                eye += Vec3::new(jitter(0), jitter(1), jitter(2)) / 500.;
+                target += Vec3::new(jitter(3), jitter(4), jitter(5)) / 50.;
+                rotation = Quat::from_rotation_arc(
+                    (Vec3::from_array(camera.target) - Vec3::from_array(camera.position))
+                        .normalize(),
+                    (target - eye).normalize(),
+                ) * rotation;
+            }
+            (eye - center, rotation, 18.9f32)
+        } else {
+            (
+                eye,
+                Transform::from_translation(eye)
+                    .looking_at(target, up)
+                    .rotation,
+                31.668,
+            )
+        };
+        if let Some(anchor) = render_origin {
+            let delta = anchor.displacement_to(state.position);
+            eye += Vec3::new(delta[0], delta[1], 0.);
+        }
+        let (fade, white) =
+            if allow_departure_fade && let Some(fade) = scene.session.field_departure_fade() {
+                (f32::from(fade) / 255., false)
+            } else if let Some(portal) = scene.session.portal() {
+                (f32::from(portal.fade()) / 255., true)
+            } else {
+                scene
+                    .session
+                    .cinematic
+                    .as_ref()
+                    .map_or((0., false), |c| c.fade())
+            };
+        CameraPose {
+            transform: Transform::from_translation(eye).with_rotation(rotation),
+            fov,
+            far: self.far,
+            brightness: Vec4::new(1. - fade, if white { fade } else { 0. }, 0., 0.),
+        }
     }
 }
-#[allow(clippy::too_many_arguments)] // Publishes the camera and its terrain submission order together.
-fn camera(
-    owner: State,
-    warming: Option<Res<warm::Draws>>,
-    transition_failure: Option<Res<crate::new_game::TransitionFailure>>,
-    prediction: Res<crate::field_view::Prediction>,
-    display: Res<super::display::Display>,
-    mut cameras: Query<
-        (&mut Transform, &mut Projection, &mut DistanceFog),
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct View<'w, 's> {
+    transition_failure: Option<Res<'w, crate::new_game::TransitionFailure>>,
+    display: Res<'w, super::display::Display>,
+    cameras: Query<
+        'w,
+        's,
+        (
+            &'static mut Transform,
+            &'static mut Projection,
+            &'static mut DistanceFog,
+        ),
         With<super::FieldCamera>,
     >,
-    mut terrain: Query<(&TerrainDraw, &mut DrawOrder)>,
-    mut outputs: ResMut<Assets<TitleOutput>>,
-    mut clear: ResMut<ClearColor>,
-) {
-    let Some(scene) = owner.get() else {
-        return;
-    };
-    let state = scene.session.travel.state();
-    let mut center = state.position;
-    let mut direction = Vec2::new(state.camera_yaw.sin(), state.camera_yaw.cos());
-    if warming.is_some() {
-        terrain_order(center, direction, &mut terrain);
-        return;
-    }
-    clear.0 = Color::linear_rgb(60. / 255., 130. / 255., 30. / 255.);
-    let render_origin = render_origin(scene);
-    let mut pose = camera_pose(scene, render_origin, transition_failure.is_none());
-    let mut fog_range = Vec2::new(pose.far * 0.5, pose.far * 0.75);
-    if let Some(next_scene) = prediction
-        .world()
-        .filter(|next| interpolation::continuous(scene, next))
-    {
-        let next = camera_pose(next_scene, render_origin, transition_failure.is_none());
-        fog_range = fog_range.lerp(Vec2::new(next.far * 0.5, next.far * 0.75), prediction.alpha);
-        if pose
-            .transform
-            .translation
-            .distance(next.transform.translation)
-            < 1024.
-        {
-            pose.transform = affine::interpolate(pose.transform, next.transform, prediction.alpha);
-            if scene.session.cinematic.is_none() && prediction.alpha > 0. {
-                let next_state = next_scene.session.travel.state();
-                center = travel_center(center, next_state.position, prediction.alpha);
-                if state.camera_yaw != next_state.camera_yaw {
-                    direction = pose.transform.back().as_vec3().truncate();
-                }
-            }
-            pose.fov += (next.fov - pose.fov) * prediction.alpha;
-            pose.far += (next.far - pose.far) * prediction.alpha;
-            pose.brightness = pose.brightness.lerp(next.brightness, prediction.alpha);
+    outputs: ResMut<'w, Assets<TitleOutput>>,
+    clear: ResMut<'w, ClearColor>,
+}
+impl View<'_, '_> {
+    /// Sample the map origin once for both the camera and tile ordering.
+    fn publish(
+        &mut self,
+        frame: &Frame,
+        target: Option<&Frame>,
+        alpha: f32,
+        warming: bool,
+    ) -> [u32; TILE_COUNT] {
+        let scene = frame.scene;
+        let state = scene.session.travel.state();
+        let mut center = state.position;
+        let mut direction = Vec2::new(state.camera_yaw.sin(), state.camera_yaw.cos());
+        if warming {
+            return terrain_order(center, direction);
         }
+        self.clear.0 = Color::linear_rgb(60. / 255., 130. / 255., 30. / 255.);
+        let mut pose = frame.camera(self.transition_failure.is_none());
+        let mut fog_range = frame.fog();
+        if let Some(target) = target {
+            let next = target.camera(self.transition_failure.is_none());
+            let next_scene = target.scene;
+            fog_range = fog_range.lerp(target.fog(), alpha);
+            if pose
+                .transform
+                .translation
+                .distance(next.transform.translation)
+                < 1024.
+            {
+                pose.transform = affine::interpolate(pose.transform, next.transform, alpha);
+                if scene.session.cinematic.is_none() && alpha > 0. {
+                    let next_state = next_scene.session.travel.state();
+                    center = travel_center(center, next_state.position, alpha);
+                    if state.camera_yaw != next_state.camera_yaw {
+                        direction = pose.transform.back().as_vec3().truncate();
+                    }
+                }
+                pose.fov += (next.fov - pose.fov) * alpha;
+                pose.far += (next.far - pose.far) * alpha;
+                pose.brightness = pose.brightness.lerp(next.brightness, alpha);
+            }
+        }
+        let fog_color = scene.fog_color();
+        for (mut transform, mut projection, mut fog) in &mut self.cameras {
+            *fog = DistanceFog {
+                color: Color::linear_rgb(fog_color.x, fog_color.y, fog_color.z),
+                start: fog_range.x,
+                end: fog_range.y,
+            };
+            *transform = pose.transform;
+            *projection = super::camera::perspective(
+                pose.fov.to_radians(),
+                self.display.0.aspect(),
+                100.,
+                pose.far,
+                super::camera::Framing::Scene,
+            );
+        }
+        TitleOutput::update(&mut self.outputs, |value| *value = pose.brightness);
+        terrain_order(center, direction)
     }
-    terrain_order(center, direction, &mut terrain);
-    let fog_color = scene.fog_color();
-    for (mut transform, mut projection, mut fog) in &mut cameras {
-        *fog = DistanceFog {
-            color: Color::linear_rgb(fog_color.x, fog_color.y, fog_color.z),
-            start: fog_range.x,
-            end: fog_range.y,
-        };
-        *transform = pose.transform;
-        *projection = super::camera::perspective(
-            pose.fov.to_radians(),
-            display.0.aspect(),
-            100.,
-            pose.far,
-            super::camera::Framing::Scene,
-        );
-    }
-    TitleOutput::update(&mut outputs, |value| *value = pose.brightness);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2211,7 +2144,6 @@ fn ui(
     display: Res<super::display::Display>,
     mut images: ResMut<Assets<Image>>,
     server: Res<AssetServer>,
-    mut materials: ResMut<Assets<super::field_ui::Surface>>,
     mut exit: Failures,
     prompt_device: Res<crate::input_icons::DeviceTracker>,
 ) {
@@ -2235,11 +2167,9 @@ fn ui(
         &scene.session,
         viewer.as_deref(),
         Some(&mut prediction),
-        &scene.package.resources.text,
         display.0,
         &mut commands,
         &mut images,
-        &mut materials,
         &server,
     ) {
         exit.fail("World interface failed", error);
@@ -2247,9 +2177,7 @@ fn ui(
 }
 
 pub(super) fn ready(world: &mut World) -> bool {
-    world
-        .get_resource::<Art>()
-        .is_some_and(|a| a.ready && a.spawned)
+    world.get_resource::<Art>().is_some_and(|a| a.ready)
         && world
             .resource::<super::loading::Resident>()
             .active
@@ -2260,12 +2188,12 @@ pub(super) fn ready(world: &mut World) -> bool {
 pub(crate) fn residency_roots(world: &mut World) -> std::collections::BTreeSet<Entity> {
     let retained = world.resource::<Retained>();
     for art in retained.0.iter().flatten() {
-        art.dormant.assert_suspended(world);
-        for (entity, instance) in &art.retired {
+        for (entity, (instance, _)) in &art.retired {
+            assert!(world.get::<ModelBatch>(*entity).is_none());
             assert!(world.get::<Instance>(*entity).is_none());
             assert_eq!(world.get::<Visibility>(*entity), Some(&Visibility::Hidden));
             assert!(
-                instance.clip.is_none(),
+                instance.render.from.clip.is_none(),
                 "retired world retained animation playback"
             );
         }
@@ -2343,10 +2271,11 @@ mod keymap_tests {
     #[test]
     fn a_remapped_stick_direction_can_start_skits_without_repeating_while_held() {
         let mut app = App::new();
+        use crate::input::Controls;
         app.init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<Controls>()
             .init_resource::<crate::config::Preferences>()
-            .add_systems(Update, controls);
+            .add_systems(Update, crate::input::gather);
         app.edit_resource::<crate::config::Preferences>()
             .settings
             .keymap
@@ -2358,10 +2287,10 @@ mod keymap_tests {
         pad.analog_mut().set(GamepadAxis::RightStickY, 0.9);
         let entity = app.spawn_node(pad);
         app.update();
-        assert!(app.read_resource::<Controls>().0.skit);
-        app.edit_resource::<Controls>().0.skit = false;
+        assert!(app.read_resource::<Controls>().world.skit);
+        app.edit_resource::<Controls>().world.skit = false;
         app.update();
-        assert!(!app.read_resource::<Controls>().0.skit);
+        assert!(!app.read_resource::<Controls>().world.skit);
         app.edit_component::<Gamepad>(entity)
             .analog_mut()
             .set(GamepadAxis::RightStickY, 0.);
@@ -2370,6 +2299,6 @@ mod keymap_tests {
             .analog_mut()
             .set(GamepadAxis::RightStickY, 0.9);
         app.update();
-        assert!(app.read_resource::<Controls>().0.skit);
+        assert!(app.read_resource::<Controls>().world.skit);
     }
 }

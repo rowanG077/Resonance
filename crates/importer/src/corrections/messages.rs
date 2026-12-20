@@ -63,7 +63,7 @@ fn button_labels(mut body: &[u8], labels: &[(usize, usize)]) -> Result<Vec<u8>> 
                 .windows(reset.len())
                 .position(|w| w == reset)
                 .context("missing button label reset")?;
-            ensure!(start < end, "empty button label");
+            (start < end).require("empty button label")?;
             if next == slot {
                 result.extend_from_slice(&body[..start]);
                 result.extend(glyph(glyph_id));
@@ -165,7 +165,7 @@ fn quiz(body: &[u8], question: usize, language: Language) -> Result<Cow<'_, [u8]
         .context("unterminated quiz")?
         .split(|&b| b == b'\n')
         .collect();
-    ensure!(rows.len() >= from.max(to), "missing quiz answer");
+    (rows.len() >= from.max(to)).require("missing quiz answer")?;
     rows.swap(from - 1, to - 1);
     let mut updated = body[..body.len() - text.len()].to_vec();
     updated.extend(rows.join(&b'\n'));

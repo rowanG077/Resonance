@@ -32,35 +32,6 @@ pub(super) fn caster_layers() -> RenderLayers {
     RenderLayers::layer(0).with(LAYER)
 }
 
-pub(super) fn update_range(
-    scene: &Scene,
-    instance: &Instance,
-    layers: &mut Query<&mut RenderLayers>,
-) {
-    let position = match &instance.role.placement {
-        Placement::Landmark(id) if instance.role.model == TREASURE => {
-            scene.landmarks.get(id).copied()
-        }
-        Placement::Enemy(slot) => scene
-            .session
-            .enemies
-            .get(*slot)
-            .map(|symbol| symbol.position),
-        _ => None,
-    };
-    let Some(position) = position else { return };
-    let target = if scene.session.travel.within_ground_shadow_range(position) {
-        caster_layers()
-    } else {
-        RenderLayers::layer(0)
-    };
-    for &(entity, _) in &instance.draws {
-        if let Ok(mut current) = layers.get_mut(entity) {
-            current.set_if_neq(target.clone());
-        }
-    }
-}
-
 pub(super) fn install(app: &mut App) {
     app.add_systems(Startup, setup).add_systems(
         PostUpdate,

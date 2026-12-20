@@ -7,6 +7,7 @@ use std::{
     io::{Cursor, Read},
 };
 
+pub mod block;
 pub mod dds;
 
 #[cfg(test)]
@@ -169,38 +170,57 @@ pub fn png(bytes: &[u8]) -> Result<Pixels> {
     Ok(Pixels::new(width, height, rgba))
 }
 
-/// Check the complete decoded allocation before creating or expanding pixel buffers.
-pub fn validate_mip_layout(width: u32, height: u32, count: usize) -> Result<()> {
+/// Visit an authored chain in order. Check the dimensions, mip count and
+/// cumulative RGBA budget as each level is admitted. Readers can collect
+/// borrowed payloads or decoded pixels. Validators collect into ().
+pub fn read_mips<T, C: FromIterator<T>>(
+    [width, height]: [u32; 2],
+    count: usize,
+    mut read: impl FnMut(usize, [u32; 2]) -> Result<T>,
+) -> Result<C> {
     byte_count(width, height)?;
     ensure!(
         count > 0 && count <= width.max(height).ilog2() as usize + 1,
         "invalid texture mip level count"
     );
-    let total: u64 = (0..count)
-        .map(|i| {
-            let [w, h] = mip(width, height, i);
-            u64::from(w) * u64::from(h) * 4
+    let mut total = 0;
+    (0..count)
+        .map(|index| {
+            let [w, h] = mip(width, height, index);
+            total += (w * h * 4) as usize;
+            ensure!(
+                total <= MAX_BYTES,
+                "complete mip chain exceeds decoded budget"
+            );
+            read(index, [w, h])
         })
-        .sum();
-    ensure!(
-        total <= MAX_BYTES as u64,
-        "complete mip chain exceeds decoded budget"
-    );
-    Ok(())
+        .collect()
+}
+
+pub fn validate_mip_layout(width: u32, height: u32, count: usize) -> Result<()> {
+    read_mips([width, height], count, |_, _| Ok(()))
 }
 
 pub fn validate_levels(levels: &[Pixels]) -> Result<()> {
     let first = levels.first().context("texture has no image levels")?;
-    validate_mip_layout(first.width, first.height, levels.len())?;
-    for (index, level) in levels.iter().enumerate() {
-        level.validate()?;
-        let [w, h] = mip(first.width, first.height, index);
+    read_mips(first.size(), levels.len(), |index, [w, h]| {
+        let level = &levels[index];
         ensure!(
             level.size() == [w, h],
             "mip {index} dimensions must be {w}×{h}"
         );
-    }
-    Ok(())
+        level.validate()
+    })
+}
+
+/// Preserve the original pixels and mip levels with lossless compression.
+pub fn lossless(levels: &[Pixels]) -> Result<Vec<u8>> {
+    validate_levels(levels)?;
+    Ok(crate::ktx2::encode_levels(
+        levels[0].width,
+        levels[0].height,
+        &payloads(levels),
+    )?)
 }
 
 /// Read dimensions from the KTX2 header without decoding its image payload.
@@ -285,7 +305,11 @@ pub(crate) fn decoded(bytes: &[u8]) -> Result<(Vec<Pixels>, Format)> {
         .context("texture requires a native pixel format")?;
     const EXPECTED: &str = "expected converter RGBA8 or BC7 KTX2 profile";
     let (storage, transfer) = profile(Some(format)).context(EXPECTED)?;
-    let codec = (storage == BC7).then_some(Codec::BC7);
+    let codec = if storage == BC7 {
+        Codec::BC7
+    } else {
+        Codec::Rgba
+    };
     ensure!(
         header.type_size == 1
             && header.pixel_depth == 0
@@ -317,25 +341,21 @@ pub(crate) fn decoded(bytes: &[u8]) -> Result<(Vec<Pixels>, Format)> {
         metadata_length == header.index.kvd_byte_length as usize,
         "malformed converter texture metadata"
     );
-    ensure!(
-        (1..=header.pixel_width.max(header.pixel_height).ilog2() + 1).contains(&header.level_count),
-        "invalid converter mip count"
-    );
-    let mut total = 0;
-    let mut levels = Vec::new();
-    for (index, level) in reader.levels().enumerate() {
-        let [width, height] = mip(header.pixel_width, header.pixel_height, index);
-        let size = byte_count(width, height)?;
-        let stored_size = codec.map_or(size, |c| c.size(width, height));
-        total += size;
-        ensure!(
-            total <= MAX_BYTES && level.uncompressed_byte_length == stored_size as u64,
-            "invalid converter mip length"
-        );
-        let data = level_bytes(level.data, header.supercompression_scheme, stored_size)?;
-        levels.push(decode_level(width, height, data, codec)?);
-    }
-    validate_levels(&levels)?;
+    let mut source = reader.levels();
+    let levels = read_mips(
+        [header.pixel_width, header.pixel_height],
+        header.level_count as usize,
+        |_, size| {
+            let level = source.next().context("missing converter mip")?;
+            let length = codec.size(size);
+            ensure!(
+                level.uncompressed_byte_length == length as u64,
+                "invalid converter mip length"
+            );
+            let data = level_bytes(level.data, header.supercompression_scheme, length)?;
+            Ok(codec.decode(size, data))
+        },
+    )?;
     Ok((levels, RGBA[transfer]))
 }
 
@@ -367,40 +387,40 @@ fn level_bytes(
 // All supported block codecs decode into one RGBA 4×4 tile. Only the
 // in-bounds portion of an edge tile belongs to the authored mip.
 #[derive(Clone, Copy)]
-struct Codec(usize, fn(&[u8], &mut [u8], usize));
-impl Codec {
-    const BC7: Self = Self(crate::ktx2::BLOCK_BYTES, bcdec_rs::bc7);
-    fn size(self, width: u32, height: u32) -> usize {
-        (width.div_ceil(4) * height.div_ceil(4)) as usize * self.0
-    }
+enum Codec {
+    Rgba,
+    Blocks(usize, fn(&[u8], &mut [u8], usize)),
 }
 
-fn decode_level(
-    width: u32,
-    height: u32,
-    bytes: Cow<'_, [u8]>,
-    codec: Option<Codec>,
-) -> Result<Pixels> {
-    let Some(codec @ Codec(stride, decode)) = codec else {
-        return Ok(Pixels::new(width, height, bytes.into_owned()));
-    };
-    let columns = width.div_ceil(4);
-    ensure!(
-        bytes.len() == codec.size(width, height),
-        "invalid GPU block payload"
-    );
-    let mut pixels = vec![0; (width * height * 4) as usize];
-    for (index, block) in bytes.chunks_exact(stride).enumerate() {
-        let (bx, by) = (index as u32 % columns * 4, index as u32 / columns * 4);
-        let mut decoded = [0; 64];
-        decode(block, &mut decoded, 16);
-        // Mips below one block keep only their own pixels.
-        let length = 4.min(width - bx) as usize * 4;
-        for y in 0..4.min(height - by) {
-            let to = (((by + y) * width + bx) * 4) as usize;
-            let from = y as usize * 16;
-            pixels[to..to + length].copy_from_slice(&decoded[from..from + length]);
+impl Codec {
+    const BC7: Self = Self::Blocks(crate::ktx2::BLOCK_BYTES, bcdec_rs::bc7);
+
+    fn size(self, [w, h]: [u32; 2]) -> usize {
+        match self {
+            Self::Rgba => (w * h * 4) as usize,
+            Self::Blocks(n, _) => (w.div_ceil(4) * h.div_ceil(4)) as usize * n,
         }
     }
-    Ok(Pixels::new(width, height, pixels))
+
+    /// The container has already checked the complete payload length.
+    fn decode(self, [width, height]: [u32; 2], bytes: Cow<'_, [u8]>) -> Pixels {
+        debug_assert_eq!(bytes.len(), self.size([width, height]));
+        let Self::Blocks(stride, decode) = self else {
+            return Pixels::new(width, height, bytes.into_owned());
+        };
+        let columns = width.div_ceil(4);
+        let mut pixels = vec![0; (width * height * 4) as usize];
+        for (index, block) in bytes.chunks_exact(stride).enumerate() {
+            let (bx, by) = (index as u32 % columns * 4, index as u32 / columns * 4);
+            let mut decoded = [0; 64];
+            decode(block, &mut decoded, 16);
+            let length = 4.min(width - bx) as usize * 4;
+            for y in 0..4.min(height - by) {
+                let to = (((by + y) * width + bx) * 4) as usize;
+                let from = y as usize * 16;
+                pixels[to..to + length].copy_from_slice(&decoded[from..from + length]);
+            }
+        }
+        Pixels::new(width, height, pixels)
+    }
 }

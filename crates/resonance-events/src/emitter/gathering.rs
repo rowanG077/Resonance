@@ -13,23 +13,17 @@ const CHARGING: u8 = 1;
 const RELEASE: u8 = 2;
 pub(super) const DONE: u8 = 3;
 
-parameters! {
-    Gathering {
-        0 => delay: u32 => NONNEGATIVE,
-    }
-    state { size: f32, charge_ticks: u32, }
-}
-impl Gathering {
-    pub fn emit(&mut self, visit: super::Visit<'_, '_>, phase: &mut u8) {
+impl super::Emitter {
+    pub(super) fn gathering(&mut self, visit: super::Visit<'_, '_>) {
         let super::Visit { src, rng, out } = visit;
-        if *phase == DONE {
+        if self.phase == DONE {
             return;
         }
-        let charged = *phase == CHARGING && src.age >= self.charge_ticks;
-        let release = charged || *phase == RELEASE;
+        let charged = self.phase == CHARGING && src.age >= self.charge_ticks;
+        let release = charged || self.phase == RELEASE;
         let mut glow = |release| {
             let mut p = src.particle(PALETTE, if release { 181 } else { 2 });
-            p.size = [self.size + rng.sample(10); 2];
+            p.size = [self.charge_size + rng.sample(10); 2];
             p.rgba[3] = if release { 200 } else { 100 };
             p.fade = Fade::Linear(if release { -2. } else { 0. });
             p.size_delta = if release { 7. } else { 0. };
@@ -42,7 +36,7 @@ impl Gathering {
         for _ in 0..if release {
             RELEASE_STARS
         } else {
-            usize::from(*phase == GATHERING)
+            usize::from(self.phase == GATHERING)
         } {
             let spin = rng.signed(3.);
             let direction = rng.tumble([if release { 1. } else { 100. }; 3]);
@@ -52,10 +46,7 @@ impl Gathering {
             } else {
                 ((distance / INWARD_SPEED) as u32 + 1, -INWARD_SPEED)
             };
-            let mut star = src.particle(PALETTE, lifetime);
-            star.recipe = STAR_SPRITE;
-            star.size = [STAR_SIZE; 2];
-            star.rotation[2] = 45.;
+            let mut star = src.light(STAR_SPRITE, PALETTE, lifetime, STAR_SIZE, 255);
             star.angular_velocity[2] = spin;
             if release {
                 star.fade = Fade::Linear(-5.);
@@ -67,9 +58,9 @@ impl Gathering {
             out.push(star);
         }
         if release {
-            *phase = DONE;
+            self.phase = DONE;
         } else if src.clock.is_multiple_of(5) {
-            self.size = (self.size + 4.).min(200.);
+            self.charge_size = (self.charge_size + 4.).min(200.);
         }
     }
 }

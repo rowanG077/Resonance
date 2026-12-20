@@ -7,6 +7,12 @@ and gain automation. The [GameCube augmentation](../importer/src/augment/music.r
 uses this module to render the disc's music to stereo FLAC at 32,028 Hz.
 Only the recordings change. Steam's track keys and mixer settings still apply.
 
+Call `Bank::music_group` once before rendering the batch. All tracks share
+the normal and drum program tables. Each track selects its sixteen initial
+channel settings by setup ID, independent of directory order. The reader
+rejects duplicate IDs and invalid controls anywhere in the group. Playback
+keeps its own channel state for each track.
+
 | Modules | Responsibility |
 |---|---|
 | `bank`, `dsp`, `parameters` | Checked resource tables, samples and audio parameters |

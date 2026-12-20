@@ -3,15 +3,12 @@ use resonance_content::observe;
 
 #[test]
 fn entry_voice_gets_a_deadline_when_its_recording_is_ready() {
-    use symphonia_script::authored::{AssetReference, ScriptValue};
+    use symphonia_script::authored::ScriptValue;
     let mut world = resonance_events::GameWorld::default();
     let mut bank = Assets::silent(Diagnostics::new(true));
     let id = 0x10007;
     bank.add_voice(id, Arc::new(test_clip([0; 32], RATE, 1)));
-    let named = ScriptValue::Asset(AssetReference {
-        family: "sound".into(),
-        key: bank.bindings.voices.find(id).unwrap().as_str().into(),
-    });
+    let named = bank.bindings.voices.find(id).unwrap().script_value();
     for resource in [ScriptValue::Scalar(id as i32), named] {
         world.tick = 10;
         world.voice = Some(resonance_events::VoicePlayback {

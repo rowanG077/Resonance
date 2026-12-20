@@ -1,57 +1,231 @@
 //! Translate scenario constructors and properties into the live effect settings.
-use super::{Emitter, Kind, PHASE_PROPERTY};
+use super::{Emitter, PHASE_PROPERTY};
 use crate::effect::BILLBOARD_LIMIT;
-use symphonia_constants::{ActorProperty, EmitterRecipe};
+use symphonia_constants::{
+    ActorProperty,
+    EmitterRecipe::{self, *},
+};
 
-macro_rules! setting {
-    ($field:expr, $value:expr) => {
-        setting!($field, $value, Ok::<i32, String>)
-    };
-    ($field:expr, $value:expr, $parse:expr) => {{
-        let field = &mut $field;
-        let previous = *field as i32;
-        if let Some(value) = $value {
-            *field = $parse(value)? as _;
-        }
-        Ok::<i32, String>(previous)
-    }};
+// Each row follows the ten editable slots in the scenario ABI. Omitted
+// trailing slots and gaps read as zero and ignore writes. The constructor
+// runs exactly the same conversions as a live property edit.
+#[derive(Clone, Copy)]
+enum Input {
+    Skip,
+    Int,
+    Float,
+    Size,
+    Positive,
+    Natural,
+    AtLeastOne,
+    AtLeastZero,
+    CardinalCount,
+    Count,
+    Byte,
+    Color,
+    Group,
+    Palette,
+    Alpha,
+    Cluster,
+    Flag,
+    Short,
+    LowByte,
+    Magnitude,
+    Orientation,
+    FixedAlpha,
+    FixedFade,
+    Degrees,
+    Hundredths,
+    Cleanup,
+    AlwaysClear,
+}
+use Input::*;
+
+fn slots(recipe: EmitterRecipe) -> &'static [Input] {
+    match recipe {
+        Fire | FireWithSmoke | Awakening => &[Size],
+        Splash | FilledSplash => &[
+            Color, Natural, Natural, Positive, Positive, Float, Alpha, Float, Float, Natural,
+        ],
+        VioletProjectile | WhiteProjectile => &[
+            Int, Size, Skip, Skip, Float, Float, Float, Float, Float, Float,
+        ],
+        ColorChangingProjectile | ColorChangingProjectileWithImpact => &[
+            Int, Size, Skip, Float, Float, Float, Float, Float, Float, Float,
+        ],
+        PaletteProjectile => &[
+            Int, Color, Size, Skip, Float, Float, Float, Float, Float, Float,
+        ],
+        Gathering | SparkFlash => &[Natural],
+        Glow => &[Color, Int, Skip, Skip, Skip, Skip, Skip, Skip, Skip, Flag],
+        Scatter => &[
+            Group, Float, AtLeastOne, Float, AtLeastOne, Natural, Natural,
+        ],
+        Portal => &[Color, Size, Skip, Skip, Skip, Skip, Skip, Skip, Skip, Flag],
+        RisingOrbs => &[
+            Color, Size, Float, AtLeastOne, Skip, AtLeastOne, Skip, Skip, AtLeastOne, Cleanup,
+        ],
+        DriftingOrbs => &[
+            Palette,
+            Size,
+            Float,
+            AtLeastOne,
+            Skip,
+            AtLeastOne,
+            Skip,
+            Skip,
+            AtLeastOne,
+            AlwaysClear,
+        ],
+        DestinationOrbs => &[
+            Palette,
+            Size,
+            Float,
+            AtLeastOne,
+            Flag,
+            AtLeastOne,
+            Alpha,
+            FixedFade,
+            AtLeastOne,
+            AlwaysClear,
+        ],
+        Crown => &[Color, Float, Float],
+        Rain | ConvergingShafts | Spiral | Quake | Flash => &[],
+        Mote => &[Int, Float, Skip, Skip, Float, Float, Float],
+        Charge => &[Color, Positive, Flag, Int, Float, Float, Float],
+        Column | ExpandingColumn => &[Color, Float, Count, Int, Skip, Float, Natural, Float],
+        Smoke => &[
+            Natural, Positive, Natural, Natural, Float, Float, Natural, Alpha, Skip, Short,
+        ],
+        RisingSmoke => &[
+            Natural, Natural, Natural, Natural, Float, Float, Natural, Alpha, Natural,
+        ],
+        Flame => &[
+            Natural, Color, LowByte, LowByte, LowByte, Skip, Skip, Skip, Skip, Flag,
+        ],
+        Shafts => &[
+            Palette, AtLeastOne, Float, Float, AtLeastOne, Float, AtLeastOne, Float, Cluster,
+        ],
+        Convergence => &[Color, Float, Float, AtLeastZero, AtLeastOne],
+        Aura => &[Palette, Float],
+        Burst => &[
+            Skip, Skip, Skip, Float, Positive, Float, Skip, Float, Float, Float,
+        ],
+        Contract => &[
+            Color, Float, Natural, Positive, Float, Float, Float, Int, Short, Float,
+        ],
+        Ray => &[Color, Float, Skip, Skip, Float, Float, Float],
+        TwinTrail => &[Palette, Float, Float, FixedAlpha, Short],
+        Bloom => &[Color, Natural, Count, Float, AtLeastOne, Float, AtLeastOne],
+        TargetedStars => &[Group, Natural, Float, Natural, Float, Float, Float, Natural],
+        Inward => &[
+            Palette, Natural, Count, Degrees, Int, Skip, Skip, Skip, Int, Int,
+        ],
+        Lightning => &[Color, Natural, Natural],
+        TwinGlow => &[Skip, Int, Int, Float, Float],
+        Explosion => &[Color, Float, Natural, Count, Int],
+        FilledStars => &[
+            Color, Size, Float, Natural, Natural, Natural, Alpha, Short, Positive,
+        ],
+        RadialSpray | Cylinder => &[Color],
+        Travel | TravelWithAfterimages => &[Color, Int, Int, Int, Float, Float, Float],
+        Rising => &[
+            Color, Size, Float, AtLeastOne, Float, AtLeastOne, Byte, AtLeastOne, Magnitude, Natural,
+        ],
+        Seal => &[Group, Float, Float, Natural, Float],
+        ModelTrail => &[Skip, Natural, Skip, Skip, Float, Float, Float],
+        Fireball => &[Size, Positive, Skip, Skip, Float, Float, Float],
+        Stars => &[
+            Color, Size, Float, Natural, Skip, Natural, Flag, Natural, Positive,
+        ],
+        AttachedTrail => &[
+            Palette,
+            Float,
+            Natural,
+            Float,
+            Alpha,
+            Flag,
+            Float,
+            Positive,
+            Orientation,
+        ],
+        LinearTrail => &[Color, Float, Natural, Short, Float, Float, Float],
+        PlanarLights => &[
+            Natural, Natural, Float, Natural, Alpha, FixedFade, Positive, Float,
+        ],
+        ChargedTrail => &[Skip, Float, Skip, Float, Float, Float, Float],
+        Cloud => &[
+            Group, Float, Float, Natural, Natural, Natural, Natural, Short, Short, Flag,
+        ],
+        Cardinal => &[CardinalCount],
+        Embers => &[Natural, Float, Natural],
+        RisingCircle => &[Float, Float, Natural, Natural, Natural],
+        Orbiting | ExpandingOrbit => &[
+            Float, Count, Float, Natural, Float, Float, Float, Float, Float, Float,
+        ],
+        ChargedRay => &[
+            Group, Float, AtLeastOne, AtLeastOne, Float, Float, Float, Float, AtLeastOne,
+            Hundredths,
+        ],
+        Sheet | BurstSheet => &[
+            Color, Float, Natural, Float, Float, Alpha, Float, Float, Count,
+        ],
+        SoftBurst => &[
+            Count, Natural, AtLeastOne, Float, AtLeastOne, AtLeastOne, AtLeastOne,
+        ],
+    }
 }
 
-// The script slot, storage type and input rule form one declaration. Arrays
-// list their slots in component order because several recipes interleave
-// sizes and variations. State fields are never exposed to script writes.
-macro_rules! parameters {
-    ($name:ident { $($index:tt => $field:ident : $ty:ty $(=> $rule:ident)?,)+ }
-        $(state { $($state:ident : $other:ty,)+ })?) => {
-        #[derive(Debug, Clone, Default)]
-        pub(super) struct $name {
-            $(pub $field: $ty,)+
-            $($(pub $state: $other,)+)?
+impl Input {
+    fn store(self, v: i32) -> Result<i32, String> {
+        const COLORS: i32 = resonance_content::effect::FIELD_PALETTE_COLORS as i32;
+        let bounded = |min, max| {
+            (min..=max)
+                .contains(&v)
+                .then_some(v)
+                .ok_or("invalid emitter settings")
+        };
+        Ok(match self {
+            Skip => 0,
+            Int | FixedFade | Hundredths => v,
+            Float => v as f32 as i32,
+            Size => bounded(0, i32::MAX)? as f32 as i32,
+            Positive => bounded(1, i32::MAX)?,
+            Natural => bounded(0, i32::MAX)?,
+            Count => bounded(0, BILLBOARD_LIMIT as i32)?,
+            CardinalCount => bounded(0, 4)?,
+            Byte => bounded(0, 255)?,
+            Palette => bounded(0, 108)?,
+            Color => bounded(0, COLORS - 1)?,
+            Group => bounded(0, COLORS - 4)?,
+            AtLeastOne => v.max(1),
+            AtLeastZero => v.max(0),
+            Alpha => v.clamp(0, 255),
+            Cluster => v.clamp(1, 100),
+            Flag => i32::from(v != 0),
+            Short => i32::from(v as i16),
+            LowByte => i32::from(v as u8),
+            Magnitude => v.unsigned_abs() as i32,
+            Orientation => bounded(0, 1).map_err(|_| "invalid sprite orientation")?,
+            FixedAlpha => (v / 16).clamp(0, 255) * 16,
+            Degrees => v / 100,
+            Cleanup => i32::from(v == 1),
+            AlwaysClear => 1,
+        })
+    }
+
+    fn read(self, v: i32) -> i32 {
+        match self {
+            Degrees => (v as f32 * 100.) as i32,
+            Hundredths => (v as f32 / 100. * 100.) as i32,
+            FixedFade => fixed_fade(v) as i32,
+            _ => v,
         }
-        impl $name {
-            pub(super) fn property(&mut self, slot: usize, value: Option<i32>) -> Result<i32, String> {
-                $(parameters!(@slot slot, value, self.$field, $index $(, $rule)?);)+
-                Ok(0)
-            }
-        }
-    };
-    (@slot $slot:ident, $v:ident, $field:expr, [$($i:literal),+] $(, $rule:ident)?) => {
-        if let Some(axis) = [$($i),+].iter().position(|&i| i == $slot) {
-            return parameters!(@set $field[axis], $v $(, $rule)?);
-        }
-    };
-    (@slot $slot:ident, $v:ident, $field:expr, $i:literal $(, $rule:ident)?) => {
-        if $slot == $i {
-            return parameters!(@set $field, $v $(, $rule)?);
-        }
-    };
-    (@set $field:expr, $v:ident, flag) => { super::native::flag(&mut $field, $v) };
-    (@set $field:expr, $v:ident, whole_degrees) => { super::native::whole_degrees(&mut $field, $v) };
-    (@set $field:expr, $v:ident, duration) => { super::native::duration(&mut $field, $v) };
-    (@set $field:expr, $v:ident, hundredths) => { super::native::scaled(&mut $field, $v, 100.) };
-    (@set $field:expr, $v:ident $(, $rule:ident)?) => {
-        setting!($field, $v $(, super::native::$rule)?)
-    };
+    }
+}
+
+pub(super) fn fixed_fade(v: i32) -> f32 {
+    v.wrapping_mul(16) as i16 as f32 / 16.
 }
 
 impl Emitter {
@@ -61,32 +235,57 @@ impl Emitter {
         }
         // Selectors 2 and 3 share the smoke variant of the fire emitter.
         let recipe = match a[5] {
-            2 | 3 => EmitterRecipe::FireWithSmoke,
+            2 | 3 => FireWithSmoke,
             id => EmitterRecipe::try_from(id).map_err(|_| format!("unsupported emitter {id}"))?,
         };
-        let mut kind = Kind::new(recipe, assets)?;
-        for (slot, &value) in a[8..].iter().enumerate() {
-            kind.property(slot, Some(value))?;
+        match recipe {
+            Cylinder => {
+                assets.textures[0].ok_or("cylinder texture 0 is not bound")?;
+                assets.textures[1].ok_or("cylinder texture 1 is not bound")?;
+            }
+            DestinationOrbs => {
+                assets
+                    .rising_light_destination
+                    .ok_or("light destination is not cooked")?;
+            }
+            WhiteProjectile => {
+                assets.textures[0].ok_or("projectile impact texture is not bound")?;
+            }
+            _ => {}
         }
-        Ok(Self {
-            kind,
-            phase: 0,
-            age: 0,
-        })
+        let mut emitter = Self::new(recipe, assets);
+        for ((target, rule), &value) in emitter.args.iter_mut().zip(slots(recipe)).zip(&a[8..]) {
+            *target = rule.store(value)?;
+        }
+        Ok(emitter)
     }
 
     pub fn property(&mut self, property: i32, value: Option<i32>) -> Result<i32, String> {
         if property == PHASE_PROPERTY {
             return self.phase_property(value);
         }
-        const FIRST_PARAMETER: i32 = ActorProperty::EmitterParameter0.raw() as i32;
-        let Some(slot @ 0..10) = property
-            .checked_sub(FIRST_PARAMETER)
-            .and_then(|i| usize::try_from(i).ok())
-        else {
+        const FIRST: i32 = ActorProperty::EmitterParameter0.raw() as i32;
+        let slot = property.wrapping_sub(FIRST) as usize;
+        let Some(&rule) = slots(self.recipe).get(slot) else {
             return Ok(0);
         };
-        self.kind.property(slot, value)
+        // Most flights expose their live displacement in the original target words.
+        if (4..=6).contains(&slot)
+            && self.recipe != LinearTrail
+            && let Some(v) = &mut self.velocity
+        {
+            let field = &mut v[slot - 4];
+            let old = *field as i32;
+            if let Some(value) = value {
+                *field = value as f32;
+            }
+            return Ok(old);
+        }
+        let old = rule.read(self.args[slot]);
+        if let Some(value) = value {
+            self.args[slot] = rule.store(value)?;
+        }
+        Ok(old)
     }
 
     fn phase_property(&mut self, value: Option<i32>) -> Result<i32, String> {
@@ -94,13 +293,11 @@ impl Emitter {
         let Some(value) = value else {
             return Ok(previous);
         };
-        // Birth counters restart even when a script writes the current phase.
-        // The delay selected at the start of charging survives edits to its template.
-        let (last, name) = match &self.kind {
-            Kind::Gathering(_) => (super::gathering::DONE, "gathering"),
-            Kind::Seal(_) => (super::seal::DONE, "seal"),
-            Kind::Column(_) => (super::column::DONE, "column"),
-            Kind::Contract(_) => (super::contract::DONE, "contraction"),
+        let (last, name) = match self.recipe {
+            Gathering => (super::gathering::DONE, "gathering"),
+            Seal => (super::seal::DONE, "seal"),
+            Column | ExpandingColumn => (super::column::DONE, "column"),
+            Contract => (super::contract::DONE, "contraction"),
             _ => (4, ""),
         };
         if !(0..=i32::from(last)).contains(&value) {
@@ -112,144 +309,21 @@ impl Emitter {
         }
         self.phase = value as u8;
         self.age = 0;
-        match (&mut self.kind, value) {
-            (Kind::Stream(s), 1) if s.recipe == EmitterRecipe::Awakening => s.args[0] = 0,
-            (Kind::Gathering(g), 1) => g.charge_ticks = g.delay,
-            (Kind::Moving(motion), 0) => motion.velocity = None,
-            (Kind::Arcing(motion), 0) => motion.path = None,
-            (Kind::Contract(c), 0) => c.batches = 0,
-            (Kind::Stream(s), 0) if s.recipe == EmitterRecipe::Smoke => s.emitted = 0,
+        // Restart the live flight or batch, keeping editable templates intact.
+        match (self.recipe, value) {
+            (Awakening, 1) => self.args[0] = 0,
+            (Gathering, 1) => self.charge_ticks = self.args[0] as u32,
+            (Contract | Smoke, 0) => self.emitted = 0,
+            (ChargedRay, _) => {}
+            (_, 0) => {
+                self.velocity = None;
+                self.path = None;
+            }
             _ => {}
         }
         Ok(previous)
     }
 }
-
-impl super::rays::RisingOrbs {
-    pub(super) fn property(&mut self, slot: usize, value: Option<i32>) -> Result<i32, String> {
-        match slot {
-            0 => setting!(
-                self.palette,
-                value,
-                if self.drifting {
-                    PALETTE
-                } else {
-                    PALETTE_INDEX
-                }
-            ),
-            1 => setting!(self.radius, value, NONNEGATIVE),
-            2 => setting!(self.size, value),
-            3 => setting!(self.variation, value, AT_LEAST_ONE),
-            4 if self.destination.is_some() => flag(&mut self.field_fog, value),
-            5 => setting!(self.speed_variation, value, AT_LEAST_ONE),
-            6 if self.destination.is_some() => setting!(self.alpha, value, ALPHA),
-            7 if self.destination.is_some() => {
-                let previous = self.fade as i32;
-                if let Some(v) = value {
-                    self.fade = v.wrapping_mul(16) as i16 as f32 / 16.;
-                }
-                Ok(previous)
-            }
-            8 => setting!(self.interval, value, AT_LEAST_ONE),
-            9 => {
-                let old = i32::from(!self.preserve_particles);
-                if let Some(v) = value {
-                    self.preserve_particles = !self.drifting && v != 1;
-                }
-                Ok(old)
-            }
-            _ => Ok(0),
-        }
-    }
-}
-impl super::scatter::Scatter {
-    pub(super) fn property(&mut self, slot: usize, value: Option<i32>) -> Result<i32, String> {
-        if let Some(cloud) = &mut self.cloud {
-            return match slot {
-                0 => setting!(self.palette, value, PALETTE_GROUP),
-                1..=2 => setting!(self.size[slot - 1], value),
-                3..=4 => setting!(self.lifetime[slot - 3], value, NONNEGATIVE),
-                5..=6 => setting!(cloud.alpha[slot - 5], value, NONNEGATIVE),
-                7..=8 => scaled(
-                    &mut cloud.fade[slot - 7],
-                    value.map(|v| i32::from(v as i16)),
-                    16.,
-                ),
-                9 => flag(&mut cloud.cleanup, value),
-                _ => Ok(0),
-            };
-        }
-        match slot {
-            0 => setting!(self.palette, value, |v| bounded(
-                v,
-                0,
-                super::scatter::MAX_PALETTE
-            )),
-            1 => setting!(self.size[0], value),
-            2 => setting!(self.variation[0], value, AT_LEAST_ONE),
-            3 => setting!(self.size[1], value),
-            4 => setting!(self.variation[1], value, AT_LEAST_ONE),
-            5..=6 => duration(&mut self.lifetime[slot - 5], value),
-            _ => Ok(0),
-        }
-    }
-}
-pub(super) fn whole_degrees(field: &mut f32, value: Option<i32>) -> Result<i32, String> {
-    let old = (*field * 100.) as i32;
-    if let Some(v) = value {
-        *field = (v / 100) as f32;
-    }
-    Ok(old)
-}
-pub(super) fn flag(field: &mut bool, value: Option<i32>) -> Result<i32, String> {
-    let previous = i32::from(*field);
-    if let Some(v) = value {
-        *field = v != 0;
-    }
-    Ok(previous)
-}
-pub(super) fn scaled(field: &mut f32, value: Option<i32>, divisor: f32) -> Result<i32, String> {
-    let previous = (*field * divisor) as i32;
-    if let Some(v) = value {
-        *field = v as f32 / divisor;
-    }
-    Ok(previous)
-}
-pub(super) fn duration(field: &mut u32, value: Option<i32>) -> Result<i32, String> {
-    let previous = field.saturating_sub(1) as i32;
-    if let Some(v) = value {
-        *field = NONNEGATIVE(v)? as u32 + 1;
-    }
-    Ok(previous)
-}
-pub(super) fn bounded(value: i32, min: i32, max: i32) -> Result<i32, String> {
-    (min..=max)
-        .contains(&value)
-        .then_some(value)
-        .ok_or_else(|| "invalid emitter settings".into())
-}
-// Constructor and runtime writes share both the rejection bounds and
-// the handful of native slots that clamp or wrap instead.
-pub(super) type Rule = fn(i32) -> Result<i32, String>;
-const COLORS: i32 = resonance_content::effect::FIELD_PALETTE_COLORS as i32;
-pub(super) const COUNT: Rule = |v| bounded(v, 0, BILLBOARD_LIMIT as i32);
-pub(super) const CARDINAL_COUNT: Rule = |v| bounded(v, 0, 4);
-pub(super) const POSITIVE: Rule = |v| bounded(v, 1, i32::MAX);
-pub(super) const NONNEGATIVE: Rule = |v| bounded(v, 0, i32::MAX);
-pub(super) const BYTE: Rule = |v| bounded(v, 0, 255);
-pub(super) const PALETTE: Rule = |v| bounded(v, 0, 108);
-pub(super) const PALETTE_INDEX: Rule = |v| bounded(v, 0, COLORS - 1);
-pub(super) const PALETTE_GROUP: Rule = |v| bounded(v, 0, COLORS - 4);
-pub(super) const AT_LEAST_ONE: Rule = |v| Ok(v.max(1));
-pub(super) const AT_LEAST_ZERO: Rule = |v| Ok(v.max(0));
-pub(super) const ALPHA: Rule = |v| Ok(v.clamp(0, 255));
-pub(super) const CLUSTER: Rule = |v| Ok(v.clamp(1, 100));
-// Settings with floating-point storage round on both writes and reads.
-pub(super) const FLOAT: Rule = |v| Ok(v as f32 as i32);
-pub(super) const SIZE: Rule = |v| FLOAT(NONNEGATIVE(v)?);
-pub(super) const BOOL: Rule = |v| Ok(i32::from(v != 0));
-pub(super) const SIGNED_SHORT: Rule = |v| Ok(i32::from(v as i16));
-pub(super) const MAGNITUDE: Rule = |v| Ok(v.unsigned_abs() as i32);
 
 #[cfg(test)]
 mod tests {
@@ -279,7 +353,7 @@ mod tests {
         world.random_state = 1;
         let mut actor = Actor::empty([0.; 3]);
         actor.set_movement_speed(speed);
-        actor.emitter = Some(emitter);
+        actor.emitter = Some(Box::new(emitter));
         world.insert_actor(500, actor);
         world
     }
@@ -352,6 +426,33 @@ mod tests {
             .next_back()
             .expect("expected a descending sprite");
         assert_eq!(latest.rgba[3], 128);
+    }
+
+    #[test]
+    fn orbit_trails_reuse_drawn_slots_on_the_next_frame() -> Result<(), String> {
+        use crate::effect::{BillboardEffect, RefractionPulse};
+        let inward = recipe(38, &[33, 20, 2, 100, 5], false)?;
+        let mut world = scene(inward, 1.);
+        world.effects.emit_billboard(BillboardEffect {
+            lifetime: 1,
+            ..Default::default()
+        })?;
+        world
+            .effects
+            .emit_refraction(RefractionPulse::ripple([0.; 3], 0, 1))?;
+        emit(&mut world, 0);
+        world.emit_orbit_trails()?;
+        // Sprites and refractions occupy 0 and 1 for their last draw. Only
+        // the two trails submitted beyond both leading orbs appear today.
+        let trails = world
+            .effects
+            .billboards
+            .values()
+            .skip(3)
+            .map(|p| (p.draw_order, p.born))
+            .collect::<Vec<_>>();
+        assert_eq!(trails, [(0, 1), (1, 1), (4, 0), (5, 0)]);
+        Ok(())
     }
 
     #[test]

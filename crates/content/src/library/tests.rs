@@ -8,7 +8,7 @@ pub(super) use fixture::Destination;
 pub(crate) use fixture::{Fixture, expect_failure, installed_root, observe_error, prepare};
 type FieldBindings = crate::resources::NativeBindings<crate::field::document::Definition>;
 impl Library {
-    fn capture_paths(&self, paths: &[&str]) -> Result<Snapshot> {
+    fn capture_paths(&self, paths: &[&str]) -> Result<Snapshot<'static>> {
         let mut snapshot = self.snapshot();
         for path in paths {
             snapshot.read(path, 4096)?;
@@ -32,13 +32,13 @@ crate::scenarios! {
             let mut snapshot = library.snapshot();
             let bytes = snapshot.read("common.bin", 64)?;
             let common = prepare(snapshot, false)?;
-            let mut snapshot = library.snapshot_with(&common)?;
+            let mut snapshot = library.snapshot().with_common(&common)?;
             snapshot.verify_shared("common.bin", 64, &bytes)?;
             let field = Arc::downgrade(&snapshot.read("field-a.bin", 64)?);
             let first = prepare(snapshot, false)?;
-        } => [library.snapshot_with(&first).is_err()];
+        } => [library.snapshot().with_common(&first).is_err()];
         {
-            let second = prepare(library.snapshot_with(&common)?, false)?;
+            let second = prepare(library.snapshot().with_common(&common)?, false)?;
         } => [!second.contains_key("field-a.bin")];
         { drop(first); } => [
             field.upgrade().is_none(),
@@ -47,16 +47,18 @@ crate::scenarios! {
         {
             // Inherited bytes keep their limits and namespace. Fresh reads see edits.
             f.write("base/common.bin", b"edited");
-            let mut scene = library.snapshot_with(&common)?;
+            let mut scene = library.snapshot().with_common(&common)?;
             scene.verify("common.bin", 64, b"common")?;
         } => [scene.read("common.bin", 2).is_err()];
         {
             library.snapshot().verify("common.bin", 64, b"edited")?;
         } => [
-            f.open(&[])?.snapshot_with(&common).is_err(),
-            library.clone().snapshot_with(&common).is_ok()
+            f.open(&[])?.snapshot().with_common(&common).is_err(),
+            library.clone().snapshot().with_common(&common).is_ok()
         ];
-        { f.write("mod/common.bin", b"mod"); } => [f.open(&["mod"])?.snapshot_with(&common).is_err()];
+        { f.write("mod/common.bin", b"mod"); } => [
+            f.open(&["mod"])?.snapshot().with_common(&common).is_err(),
+        ];
     }
 
     inherited_files_keep_ordered_unique_keys_and_local_editing(f = Fixture::new()) {
@@ -66,13 +68,13 @@ crate::scenarios! {
             }
             let library = f.open(&[])?;
             let common = prepare(library.capture_paths(&["a.bin", "z.bin"])?, false)?;
-            let mut snapshot = library.snapshot_with(&common)?;
+            let mut snapshot = library.snapshot().with_common(&common)?;
             snapshot.read("m.bin", 64)?;
             let original = prepare(snapshot, false)?;
             let mut edited = original.clone();
             edited.insert("a.bin".into(), Arc::from(b"edited".as_slice()));
         } => [
-            edited.keys().map(String::as_str).collect::<Vec<_>>() => ["a.bin", "m.bin", "z.bin"],
+            edited.keys().collect::<Vec<_>>() => ["a.bin", "m.bin", "z.bin"],
             edited.len() => 3
         ];
         { edited.remove("z.bin"); } => [
@@ -114,12 +116,11 @@ crate::scenarios! {
             original["rules"].get("version").is_none();
             original.get("effects").is_none();
         );
-        let mut retained = fixture.snapshot(&[])?;
-        let read = |snapshot: &mut Snapshot, diagnostics: &Diagnostics| {
-            enemies::capture(snapshot, &key, diagnostics, &|| false)
+        let mut retained = fixture.open(&[])?.prepare(Diagnostics::new(true), &|| false);
+        let read = |snapshot: &mut Snapshot| {
+            enemies::capture(snapshot, &key, &mut Default::default())
         };
-        let strict = Diagnostics::new(true);
-        let base = read(&mut retained, &strict)?;
+        let base = read(&mut retained)?;
         assert_eq!(base.definition.guard_recovery_bonus, 0);
         assert_eq!(base.artwork.unwrap().body.attachments[&0], 0);
         let mut edited = original.clone();
@@ -127,17 +128,19 @@ crate::scenarios! {
         edited["rules"]["guard_recovery_bonus"] = 7.into();
         publish(&edited);
         let modified = fixture.open(&["mod"])?;
-        let modified_bonus =
-            || read(&mut modified.snapshot(), &strict).map(|row| row.definition.guard_recovery_bonus);
+        let modified_bonus = || {
+            read(&mut modified.prepare(Diagnostics::new(true), &|| false))
+                .map(|row| row.definition.guard_recovery_bonus)
+        };
         assert_eq!(modified_bonus()?, 7);
         edited["artwork"]["attachment_nodes"]["0"] = "missing".into();
         publish(&edited);
         // An explicitly selected malformed body is fatal in both diagnostic modes.
         for diagnostics in [Diagnostics::default(), Diagnostics::new(true)] {
-            assert!(read(&mut fixture.snapshot(&["mod"])?, &diagnostics).is_err());
+            assert!(read(&mut fixture.open(&["mod"])?.prepare(diagnostics, &|| false)).is_err());
         }
         assert_eq!(modified_bonus()?, 7);
-        let old = read(&mut retained, &strict)?;
+        let old = read(&mut retained)?;
         assert_eq!(old.definition.guard_recovery_bonus, 0);
         assert!(old.artwork.is_some());
         edited["artwork"] = json!({"model":42});
@@ -147,7 +150,7 @@ crate::scenarios! {
         publish(&edited);
         let quiet = Diagnostics::default();
         crate::observe!("optional enemy artwork";
-            read(&mut fixture.snapshot(&["mod"])?, &quiet)?.artwork.is_none();
+            read(&mut fixture.open(&["mod"])?.prepare(quiet.clone(), &|| false))?.artwork.is_none();
             !quiet.has_errors();
         );
         edited["rules"] = json!({});
@@ -361,7 +364,7 @@ crate::scenarios! {
         // patch. A new preparation must reopen it even when inheriting other files.
         snapshot.verify(french, 128, messages("Salut"))?;
         let seed = Arc::new(prepare(snapshot, false)?);
-        let mut next = selected.snapshot_with(&seed)?;
+        let mut next = selected.snapshot().with_common(&seed)?;
         next.reuse(seed)?;
         assert!(next.read(french, 128).is_err());
         assert!(next.read(script, 128).is_err());
@@ -381,17 +384,17 @@ crate::scenarios! {
         fixture.put("mod", "scripts/field/custom.sym", b"new module");
         let library = fixture.open(&["mod"])?;
         let mut snapshot = library.snapshot();
-        let paths = snapshot.files_under("scripts")?;
+        let paths = || library.files_under("scripts").map(Iterator::collect::<Vec<_>>);
         let expected = ["scripts/field/custom.sym", "scripts/field/memory.sym"];
-        assert_eq!(paths, expected.map(String::from).into());
-        let sources = crate::preparation::scripts(&mut snapshot, &|| false)?;
-        assert_eq!(sources["field::memory"], "edited");
-        assert_eq!(sources["field::custom"], "new module");
+        assert_eq!(paths()?, expected);
+        use symphonia_script::compiler::SourceResolver;
+        let sources = crate::preparation::scripts(&mut snapshot)?;
+        assert_eq!(sources.source("field::memory").unwrap(), "edited");
+        assert_eq!(sources.source("field::custom").unwrap(), "new module");
         fixture.write("mod/scripts/later.sym", b"later");
-        assert_eq!(snapshot.files_under("scripts")?, paths);
-        assert_eq!(library.snapshot().files_under("scripts")?.len(), 2);
-        assert_eq!(fixture.snapshot(&["mod"])?.files_under("scripts")?.len(), 3);
-        assert!(crate::preparation::scripts(&mut library.snapshot(), &|| true).is_err());
+        assert_eq!(paths()?, expected);
+        assert_eq!(fixture.open(&["mod"])?.files_under("scripts")?.count(), 3);
+        assert!(crate::preparation::scripts(&mut library.prepare(Default::default(), &|| true)).is_err());
         let input = Fixture::new();
         let key = crate::items::Key::new("items/gel")?;
         let price = |library: &Library| -> Result<_> { Ok(library.entry(&key)?.price) };
@@ -413,7 +416,7 @@ crate::scenarios! {
             let mut snapshot = library.snapshot();
             snapshot.verify(path, 4096, expected)?;
             crate::observe!("retained script and patch provenance";
-                crate::preparation::scripts(&mut snapshot, &|| false)?["shared"] => *expected;
+                crate::preparation::scripts(&mut snapshot)?.source("shared") => Some(expected.as_str());
                 library.provenance(&key.entry_path(), "$[\"price\"]").unwrap().origin => origin;
             );
         }
@@ -454,11 +457,18 @@ crate::scenarios! {
         let library = fixture.open(&[])?;
         let read = || library.capture_paths(&[dialogue, wall]);
         let first = read()?;
+        let stopped = first.scoped(Diagnostics::default(), &|| true)?.concurrent();
+        let mut view = stopped.view();
+        let cached = view.read(wall, 4096).context("optional texture");
+        assert!(view.diagnostics().attempt("wall", cached).is_err());
+        assert!(!view.diagnostics().has_errors());
+        drop(view);
+        let first = stopped.finish()?.scoped(Diagnostics::new(true), &|| false)?;
         fixture.put("base", dialogue, br#"["edited"]"#);
     } => [
         &*prepare(first, true)?.read(dialogue)? => br#"["original"]"#,
         &*prepare(read()?, true)?.read(dialogue)? => br#"["edited"]"#,
-        Files::from_snapshot(library.snapshot(), || true, Diagnostics::new(true)).is_err(),
+        Files::from_snapshot(library.prepare(Diagnostics::new(true), &|| true)).is_err(),
     ];
 }
 
@@ -555,7 +565,7 @@ crate::scenarios! {
         startup.open_stream(RULES)?;
         let startup = prepare(startup, false)?;
         for stream_first in [false, true] {
-            let mut inherited = library.snapshot_with(&startup)?;
+            let mut inherited = library.snapshot().with_common(&startup)?;
             if stream_first {
                 inherited.open_stream(RULES)?;
             }
@@ -614,7 +624,7 @@ fn bank_scopes_are_independent_and_missing_targets_name_the_mapping() -> Result<
         .unwrap_err();
     crate::observe!("rejected duplicate selector domain";
         error.to_string() => "duplicate native selector domain voice";
-        registry.native_selector("voice").unwrap().1.path => crate::field_audio::document::SPEECH;
+        registry.native_domains["voice"].path => crate::field_audio::document::SPEECH;
     );
 
     let fixture = Fixture::new();
@@ -630,7 +640,8 @@ fn bank_scopes_are_independent_and_missing_targets_name_the_mapping() -> Result<
     }
     let library = fixture.open(&[])?;
     for (domain, name) in [("sound", bell), ("voice", bird)] {
-        assert_eq!(library.native_asset(domain, 12)?.key, name);
+        let sound = library.native_binding::<crate::sound::Definition>(domain, 12)?;
+        assert_eq!(sound.unwrap().as_str(), name);
     }
     let missing = "audio/sounds/forest/missing";
     fixture.publish("mod", voices, json!({"12":missing}));
@@ -694,18 +705,17 @@ crate::scenarios! {
             }
         }
         let library = fixture.open(&[])?;
-        let mut snapshot = library.snapshot();
+        let mut snapshot = library.prepare(Diagnostics::new(true), &|| false);
         let item = |snapshot: &mut Snapshot, id| -> Result<items::Entry> {
             let key = snapshot.library().native_key::<items::Entry>(id)?;
             snapshot.capture_resource(&key)
         };
-        let diagnostics = Diagnostics::new(true);
         let sword = item(&mut snapshot, 777)?;
         let shield = item(&mut snapshot, 778)?;
         assert_ne!(sword.category.index(), shield.category.index());
         for selected in [&sword, &shield] {
             let model = selected.model.as_ref().unwrap();
-            let weapon = document::capture_equipment(&mut snapshot, model, &diagnostics, &|| false)?;
+            let weapon = document::capture_equipment(&mut snapshot, model)?;
             assert!(weapon.parts.is_empty());
         }
         assert!(item(&mut snapshot, 367)?.model.is_none());
@@ -814,11 +824,11 @@ crate::scenarios! {
         edit("songs", "1", duel);
         edit("override", duel, remix);
         let library = fixture.open(&["songs", "override"])?;
-        let prepare = || crate::scenario::capture_program(&mut library.snapshot(), script, &|| false);
+        let prepare = || crate::scenario::capture_program(&mut library.snapshot(), script);
         let first = prepare()?;
         assert_eq!(first.assets()[0].kind, "music");
         assert_eq!(first.assets()[0].path, "audio/music/remix");
-        assert!(crate::scenario::capture(&mut library.snapshot(), script, &|| false).is_err());
+        assert!(crate::scenario::capture(&mut library.snapshot(), script).is_err());
         edit("override", duel, "2");
         assert!(prepare()?.assets().is_empty());
         assert_eq!(first.assets()[0].path, "audio/music/remix");

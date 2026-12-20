@@ -1,14 +1,15 @@
 use super::*;
+use crate::test_support::prelude::*;
 use crate::{
     field_ui::MenuDraws,
-    test_support::{Overlay, TestApp, asset_root, image_app, observe},
+    test_support::{Overlay, asset_root, image_app},
 };
-use resonance_content::{diagnostics::Diagnostics, font::DialogueArt, preparation::ASSET_LIMIT};
-use std::{fs, path::Path};
+use resonance_content::{font::DialogueArt, preparation::ASSET_LIMIT};
+use std::fs;
 
 fn load_app(root: &Path, diagnostics: &Diagnostics) -> App {
     let mut app = image_app(root);
-    app.init_resource::<PendingInput>()
+    app.init_resource::<crate::input::Controls>()
         .init_resource::<Preferences>()
         .add_message::<AppExit>()
         .insert_resource(crate::diagnostics::Diagnostics(diagnostics.clone()))
@@ -23,28 +24,24 @@ fn overlay(
     library: &Library,
     read: impl Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<MenuOverlay> {
-    let mut materials = Assets::<Surface>::default();
     let world = app.world();
-    let overlay = MenuOverlay::load_with(
+    MenuOverlay::load_with(
         read,
         library,
         world.resource::<AssetServer>(),
-        &mut materials,
         &world.resource::<crate::diagnostics::Diagnostics>().0,
         &default(),
-    )?;
-    app.insert_resource(materials);
-    Ok(overlay)
+    )
 }
 
 fn hold_accept(world: &mut World) {
-    let mut pending = world.resource_mut::<PendingInput>();
+    let pending = &mut world.resource_mut::<crate::input::Controls>().title;
     pending.held.accept = true;
     pending.pressed.accept = true;
 }
 
 fn verify_cancel(world: &World) {
-    let pending = world.resource::<PendingInput>();
+    let pending = &world.resource::<crate::input::Controls>().title;
     observe!(
         !world.contains_resource::<TitleMenu>(),
         pending.held.accept,
@@ -56,16 +53,15 @@ fn verify_cancel(world: &World) {
 #[ignore = "requires prepared menu artwork and title audio; no device"]
 fn stopped_audio_preserves_tolerant_load_menu_navigation_and_cancel() -> Result<()> {
     let root = asset_root();
-    let library = Library::open(&root, &[])?;
+    let library = crate::test_support::installed_library()?;
     let view = std::cell::RefCell::new(library.snapshot());
     for paranoid in [false, true] {
         let diagnostics = Diagnostics::new(paranoid);
         let (source, control) =
-            audio::PlaybackAssets::load(&root, diagnostics.clone())?.session(false);
+            audio::PlaybackAssets::load_in(&library, diagnostics.clone())?.session(false);
         drop(source);
         let mut app = load_app(&root, &diagnostics);
         app.init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<field_view::Controls>()
             .init_resource::<crate::display::Display>()
             .init_resource::<loading::Resident>()
             .insert_resource(audio::MenuSounds {
@@ -75,18 +71,10 @@ fn stopped_audio_preserves_tolerant_load_menu_navigation_and_cancel() -> Result<
             .insert_resource(selector_tests::revealed(1))
             .add_systems(
                 Update,
-                (
-                    field_view::gather_controls,
-                    advance,
-                    field_view::advance_live,
-                )
-                    .chain(),
+                (crate::input::gather, advance, field_view::advance_live).chain(),
             );
         let mut overlay = overlay(&mut app, &library, |path| {
-            ensure!(
-                !path.starts_with("game/"),
-                "Load must not admit gameplay definitions"
-            );
+            (!path.starts_with("game/")).require("Load must not admit gameplay definitions")?;
             let bytes = view.borrow_mut().read(path, ASSET_LIMIT)?.to_vec();
             if path == "ui/menu.jsonc" {
                 let mut document: serde_json::Value = serde_json::from_slice(&bytes)?;
@@ -140,12 +128,17 @@ fn stopped_audio_preserves_tolerant_load_menu_navigation_and_cancel() -> Result<
         hold_accept(app.world_mut());
         let mut keys = app.edit_resource::<ButtonInput<KeyCode>>();
         keys.reset_all();
+        // Keep the title's held confirm on the shared device without a new edge.
+        keys.press(KeyCode::Enter);
+        keys.clear();
         keys.press(KeyCode::Escape);
         // Cancel is pressed and released while the new page awaits its preview.
         app.read_resource::<MenuDraws>().set_complete(false);
         app.update();
         assert!(app.world().contains_resource::<TitleMenu>());
-        app.edit_resource::<ButtonInput<KeyCode>>().reset_all();
+        let mut keys = app.edit_resource::<ButtonInput<KeyCode>>();
+        keys.release(KeyCode::Escape);
+        keys.clear();
         app.read_resource::<MenuDraws>().complete();
         app.update();
         assert!(!app.world().contains_resource::<TitleMenu>());
@@ -211,7 +204,7 @@ fn stopped_audio_preserves_tolerant_load_menu_navigation_and_cancel() -> Result<
 #[ignore = "requires prepared menu artwork"]
 fn missing_and_corrupt_menu_images_retire_load_menu_and_honor_policy() -> Result<()> {
     let root = asset_root();
-    let library = Library::open(&root, &[])?;
+    let library = crate::test_support::installed_library()?;
     let view = std::cell::RefCell::new(library.snapshot());
     let (dialogue, font) = DialogueArt::select(&library, |_| Ok(()))?;
     let temp = Overlay::empty()?;
@@ -295,7 +288,7 @@ fn unavailable_load_menu_returns_to_its_caller_and_honors_error_policy() {
         let diagnostics = Diagnostics::new(paranoid);
         world.insert_resource(crate::diagnostics::Diagnostics(diagnostics.clone()));
         world.init_resource::<Messages<AppExit>>();
-        world.init_resource::<PendingInput>();
+        world.init_resource::<crate::input::Controls>();
         hold_accept(&mut world);
         world.insert_resource(TitleMenu::load(&Default::default()));
         unavailable(&mut world, anyhow::anyhow!("missing menu glyph"));

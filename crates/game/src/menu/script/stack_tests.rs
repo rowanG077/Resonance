@@ -109,7 +109,7 @@ fn challenger_picker_returns_pack_index_and_reserve_slot_after_filtering() -> Re
     let library = Library::from_sources(Source::directory(base.path())?, &layers)?;
     let catalog = Arc::new(prepare(&library)?);
     let key = Key::new("menus/challengers")?;
-    let sources = resonance_content::preparation::scripts(&mut library.snapshot(), &|| false)?;
+    let sources = resonance_content::preparation::scripts(&mut library.snapshot())?;
     let desk = crate::authored::compile_field("challengers::desk", &sources)?;
     catalog.check_event_links(&desk)?;
     let caller = desk.authored().unwrap();
@@ -123,7 +123,7 @@ fn challenger_picker_returns_pack_index_and_reserve_slot_after_filtering() -> Re
     for id in [1, 2] {
         let doll = items.get_mut(&item(id)).unwrap();
         doll.category = symphonia_constants::ItemCategory::Doll;
-        doll.properties.battle_form = Some(crate::menu_fixture::battle_form());
+        doll.properties.battle_form = Some(crate::menu_fixture::battle_form().into());
         doll.characters =
             resonance_content::items::Characters::Named(vec![character(2), character(7)]);
     }

@@ -2,14 +2,13 @@
 //! runtime receives, its source, and any checks beyond the Rust schema.
 use super::{NativeBindings, Registry, Resource, Selectors};
 use crate::characters::CharacterBound;
+use crate::prelude::*;
 use crate::skit::document::portraits;
 use crate::{
     arte, battle_effect, battle_enemy, battle_event, battle_model, battle_rules, battle_scene,
     battle_stage, battle_victory, characters, cooking, costumes, ex_skills, field, font, items,
     menu_data, overworld, physical_scene, skit, sound,
 };
-use anyhow::Result;
-use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use symphonia_script::schema::TypeId;
 
@@ -224,11 +223,7 @@ fn menus(registry: &mut Registry) -> Result<()> {
                 // A mod can replace an owner's learnable list independently of this recipe.
                 let skills = library.catalogue::<ex_skills::Skill>()?;
                 characters::validate_bindings(bindings, |owner, skill| {
-                    anyhow::ensure!(
-                        skills.get(skill)?.recipe_for(owner).is_some(),
-                        "compound {skill} requires one recipe for {owner}"
-                    );
-                    Ok(())
+                    skills.get(skill)?.recipe_for(owner).is_some().require_with(|| format!("compound {skill} requires one recipe for {owner}"))
                 })
             });
         party_rules: crate::session::PartyRules = document(crate::session::PARTY_RULES);

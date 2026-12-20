@@ -30,13 +30,13 @@ pub(super) fn contact<H>(
     })
 }
 
-impl super::ActionResources {
+impl super::EffectBanks {
     pub(super) fn native_hit(
         &mut self,
         source: &ActionHit,
         recoil: &resonance_content::battle_recoil::Table,
         sound: &mut dyn FnMut(Sound) -> Result<Option<Sound>>,
-        bank: Option<&super::EffectResource>,
+        bank: Option<resonance_battle::ResourceId>,
     ) -> Result<HitRule> {
         let mut hit = rules(source, recoil)?;
         if let Some(cue) = source.sound {

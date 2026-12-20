@@ -14,7 +14,10 @@ fn paint_samples_deals_translated_pages_and_reel_wins() -> Result<()> {
             format!("{{move}} First{{page}}Second {{card:{rank}}}"),
         );
     }
-    let render = |casino: &FieldService, ui: &UiState| -> Result<DrawBatches> {
+    let mut field = script_external::service(&fixture, resonance_events::menu::Target::Blackjack)?;
+    let casino = field.service.as_mut().unwrap();
+    let mut render = |game: &Casino, ui: &UiState| -> Result<DrawBatches> {
+        casino.activity.controller = FieldController::Casino(game.clone());
         let draw = fixture.stock(Owner::Service(casino, &fixture.party), ui, 10)?;
         assert!(draw.batches.keys().any(|key| key.1 == DrawRole::Content));
         assert!(
@@ -46,7 +49,7 @@ fn paint_samples_deals_translated_pages_and_reel_wins() -> Result<()> {
             t.limit = 60;
             t.remaining = 60 - age;
         }
-        FieldService::Casino(game)
+        game
     };
     // Focus tags from menu::casino_menu. Each overlay uses the same table.
     let mut ui = UiState::default();
@@ -98,7 +101,7 @@ fn paint_samples_deals_translated_pages_and_reel_wins() -> Result<()> {
         machine.age = 10;
         machine.winning_line = line;
         machine.wins = [10; 5];
-        FieldService::Casino(game)
+        game
     };
     for phase in [SlotPhase::Bet, SlotPhase::Spin] {
         render(&slots(phase, None), &ui)?;

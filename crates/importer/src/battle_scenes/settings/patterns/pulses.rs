@@ -1,5 +1,6 @@
 //! Spell scenes that reuse one origin for a sequence of projectile births.
 use super::*;
+use resonance_content::Required;
 
 pub(super) fn read(
     image: &PeImage,
@@ -27,7 +28,7 @@ fn contacts(image: &PeImage, update: u32, origin: PatternOrigin) -> Result<Vec<P
         // Eruption branches on the quotient only when the remainder is zero.
         0x410980 => {
             let period = word(0x36)? as usize;
-            ensure!(period > 0, "zero Eruption interval");
+            (period > 0).require("zero Eruption interval")?;
             let alternate = usize::from(image.byte(update + 0x52)?);
             read_rows(
                 (tick(0x1f)?..tick(0x29)?).step_by(period).enumerate(),
@@ -69,10 +70,9 @@ fn contacts(image: &PeImage, update: u32, origin: PatternOrigin) -> Result<Vec<P
         // Photon and Dark Sphere
         0x415ad0 => image.pulses(update, &[[0xd, 0x6e, 0], [0x9a, 0xe8, 0xfd]])?,
         _ => {
-            requirements!("unknown Steam spell pulse callback {update:#x}" =>
-                image.matches(update + 9, &[0x66, 0x83, 0x79, 0x36])?,
-                image.matches(update + 0x6c, &[0x8d, 0x86])?
-            );
+            (image.matches(update + 9, &[0x66, 0x83, 0x79, 0x36])?
+                && image.matches(update + 0x6c, &[0x8d, 0x86])?)
+            .require_with(|| format!("unknown Steam spell pulse callback {update:#x}"))?;
             vec![pulse(tick(0xd)?, 0x6e, 0)?]
         }
     })

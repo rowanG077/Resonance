@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    Activity,
-    tests::{check_steps, effect_frame, particle_definition},
-};
+use crate::tests::{check_steps, effect_frame, particle_definition};
 
 fn fixture() -> Result<(Effects, BattleFrame)> {
     let birds = (ResourceId(77), Arc::new(particle_definition(19)));
@@ -61,10 +58,7 @@ resonance_content::scenarios! {
     paralysis_does_not_spawn_stun_birds {
         frame.actors[0].activity = Activity::Hurt;
         frame.actors[0].stun_remaining = 0;
-        frame.actors[0].conditions = crate::conditions::Conditions::new(crate::conditions::Layers {
-            intrinsic: crate::conditions::Condition::Paralysis.into(),
-            ..Default::default()
-        });
+        frame.actors[0].conditions = crate::conditions::Conditions::from_intrinsic(crate::conditions::Condition::Paralysis.into());
         effects.draw(&mut frame, 0)?;
     }
 }

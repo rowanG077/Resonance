@@ -114,6 +114,14 @@ pub fn namespace(files: &Files) -> Result<&Library> {
     files.library().context("missing fixture namespace")
 }
 
+pub fn formation_index(party: &Party, slot: usize) -> Result<usize> {
+    let owner = party
+        .formation
+        .get(slot)
+        .with_context(|| format!("missing party slot {slot}"))?;
+    party.member_index(owner).map_err(anyhow::Error::msg)
+}
+
 pub fn formation_keys(session: &SessionData, ids: &[u8]) -> Result<Vec<CharacterKey>> {
     let library = &session.namespace;
     ids.iter()
@@ -132,12 +140,12 @@ pub fn fixture_party(session: &SessionData, formation: &[u8]) -> Result<Party> {
 /// may grant techniques, so clear them after any scripted progression.
 pub fn clear_skills(party: &mut Party) {
     for member in &mut party.members {
-        member.techniques.clear();
+        member.training.techniques.clear();
         member.disabled_techniques.clear();
-        member.arte_bindings.clear();
-        member.ex_skills = Default::default();
-        member.compound_ex_skills.clear();
-        member.recent_compound_ex_skills.clear();
+        member.training.arte_bindings.clear();
+        member.training.ex_skills = Default::default();
+        member.training.compound_ex_skills.clear();
+        member.training.recent_compound_ex_skills.clear();
     }
 }
 
@@ -161,29 +169,58 @@ pub fn capture_fixture(
     setup: Setup,
 ) -> Result<Assets> {
     Assets::capture(
-        &mut namespace(files)?.snapshot(),
+        &mut namespace(files)?.prepare(files.diagnostics().clone(), &|| false),
         session,
-        party,
+        party.clone(),
         setup,
-        files.diagnostics().clone(),
-        &|| false,
     )
 }
 
-/// Readiness is evaluated after a complete tick. Some scenarios additionally
-/// wait for a live control slot or check diagnostics between ticks.
-pub fn running(battle: &Battle, frame: &BattleFrame) -> bool {
-    battle.phase() == resonance_battle::BattlePhase::Combat && !frame.clock.paused()
-}
-
-pub fn enter_combat(battle: &mut Battle, limit: u16) -> Result<()> {
+/// Observe readiness after a complete tick. Model-driven attacks and detached
+/// scripted fights can advance the appropriate clocks while waiting for input.
+pub fn await_combat(
+    battle: &mut Battle,
+    limit: u16,
+    mut step: impl FnMut(&mut Battle) -> Result<BattleFrame>,
+    ready: impl Fn(&Battle, &BattleFrame) -> bool,
+) -> Result<()> {
     for _ in 0..limit {
-        let frame = battle.step(Default::default())?;
-        if running(battle, &frame) {
+        let frame = step(battle)?;
+        if battle.phase() == resonance_battle::BattlePhase::Combat
+            && !frame.clock.paused()
+            && ready(battle, &frame)
+        {
             return Ok(());
         }
     }
     anyhow::bail!("prepared encounter did not enter running combat in {limit} ticks")
+}
+
+pub fn enter_combat(battle: &mut Battle, limit: u16) -> Result<()> {
+    await_combat(
+        battle,
+        limit,
+        |battle| battle.step(Default::default()),
+        |_, _| true,
+    )
+}
+
+pub fn enter_battle(battle: &mut Battle) -> Result<()> {
+    await_combat(
+        battle,
+        600,
+        |battle| battle.step(Default::default()),
+        |battle, _| !battle.is_paused(),
+    )
+}
+
+pub fn enter_animated(battle: &mut Battle) -> Result<()> {
+    await_combat(
+        battle,
+        600,
+        |battle| step_and_animate(battle, Default::default(), true),
+        |battle, _| !battle.is_paused(),
+    )
 }
 
 pub fn step_and_animate(

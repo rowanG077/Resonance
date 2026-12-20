@@ -1,19 +1,12 @@
 use super::*;
-use crate::tests::scenario::Step::Wait;
+use crate::tests::prelude::*;
 #[path = "all_divide_tests.rs"]
 mod all_divide_tests;
-use crate::{
-    Activity, Actor, ActorAvailability, BattleFrame, BattleInput, Control, MotionBinding,
-    conditions::{Condition, ConditionSet, Conditions, Traits},
-    tests::{assert_cue, count_cues, cue_values},
-};
+use crate::{BattleFrame, BattleInput, MotionBinding};
 use crate::{RecoveryKind::Hp, conditions::ConditionLabel::Applied};
 
-use resonance_content::{diagnostics::Diagnostics, observe, scenarios};
-use std::{
-    collections::{BTreeMap, btree_map::Entry},
-    sync::{Arc, LazyLock},
-};
+use resonance_content::diagnostics::Diagnostics;
+use std::{collections::btree_map::Entry, sync::LazyLock};
 
 const USER: ActorId = ActorId(0);
 const PARTNER: ActorId = ActorId(1);
@@ -32,8 +25,7 @@ fn item_motion(clip: u16) -> MotionBinding {
     }
 }
 fn actor() -> Actor {
-    let mut actor = crate::tests::actor(Side::Party);
-    actor.control = Control::SemiAuto;
+    let mut actor = crate::tests::actor(Side::Party).controlled(Control::SemiAuto);
     actor.set_test_vitals((300, 328), (32, 36));
     actor
 }
@@ -65,36 +57,35 @@ fn enemy_item_benefits_reuse_recovery_without_party_inventory_or_accounting() ->
     let owner = PARTNER;
     let target = FOE;
     let ledger = battle.ledger().clone();
-    let mut cues = Vec::new();
-    battle.release_enemy_item(owner, target, 11, &mut cues)?;
+    battle.release_enemy_item(owner, target, 11)?;
     let revived = &battle.actors[2];
     assert_eq!(revived.vitals(), (98, 5));
     assert!(revived.available());
     assert_eq!(battle.activity(target), Activity::GettingUp);
-    assert_cue!(cues, Cue::Recovered { actor, kind: Hp, applied: 98, .. } if *actor == target);
-    let recovered = cues.len();
-    battle.release_enemy_item(owner, target, 11, &mut cues)?;
+    assert_cue!(battle.cues, Cue::Recovered { actor, kind: Hp, applied: 98, .. } if *actor == target);
+    let recovered = battle.cues.len();
+    battle.release_enemy_item(owner, target, 11)?;
     assert_eq!(
-        cues.len(),
+        battle.cues.len(),
         recovered,
         "living recipient must not receive revival twice"
     );
-    battle.release_enemy_item(owner, target, 0, &mut cues)?;
+    battle.release_enemy_item(owner, target, 0)?;
     assert_eq!(battle.actors[2].tp, 26);
-    battle.release_enemy_item(owner, target, 14, &mut cues)?;
+    battle.release_enemy_item(owner, target, 14)?;
     let buffs = battle.actors[2].conditions.effective();
     assert!(buffs.contains(Condition::Flare));
-    battle.release_enemy_item(owner, USER, 39, &mut cues)?;
+    battle.release_enemy_item(owner, USER, 39)?;
     let stopped = battle.actors.iter().map(|actor| actor.time_stop);
     assert!(stopped.eq([HOURGLASS_TICKS, 0, 0]));
     assert_eq!(battle.ledger(), &ledger);
     assert_eq!(battle.item_cooldown(), 0);
     assert!(battle.pending_item().is_none());
-    assert_cue!(not cues, Cue::ItemNotice { .. });
+    assert_cue!(not battle.cues, Cue::ItemNotice { .. });
     use crate::conditions::Buff;
     use Effect::{Grant, Hourglass, Revive};
     let releases = cue_values!(
-        cues, Cue::ItemReleased { user, target, effect, discovered }
+        battle.cues, Cue::ItemReleased { user, target, effect, discovered }
             => (*user, *target, *effect, *discovered)
     );
     let expected = [
@@ -200,7 +191,7 @@ impl Storage {
         assert!(battle.pending_item().is_none(), "item {item}");
         assert_eq!(self.acquisitions, 0, "item {item}");
         assert_eq!(self.inventory[&item], stock, "item {item}");
-        assert_eq!(battle.ledger.items[USER.index()], 0, "item {item}");
+        assert_eq!(battle.ledger.achievements[USER].items, 0, "item {item}");
     }
 
     #[track_caller]
@@ -298,7 +289,7 @@ fn ordinary(battle: &mut Battle, order: Release) -> BattleFrame {
     assert_eq!(storage.gel, matches!(order.item, 1..=6 | 600));
     assert_eq!(battle.random_state(), random);
     assert_eq!(battle.item_cooldown(), 120);
-    assert_eq!(battle.ledger.items[order.user.index()], 1);
+    assert_eq!(battle.ledger.achievements[order.user].items, 1);
     assert_eq!(battle.ledger.grade(), -5);
     frame
 }
@@ -328,10 +319,10 @@ scenarios! {
 }
 
 fn extend_duration(actor: &mut Actor, extended_duration: bool) {
-    actor.conditions = actor.conditions.clone().with_traits(Traits {
-        extended_duration,
-        ..Default::default()
-    });
+    actor
+        .equipment
+        .ex
+        .set(Ex::ExtendedConditions, extended_duration);
 }
 
 #[test]
@@ -345,7 +336,7 @@ fn recovery_modifiers_bind_single_target_or_group_user_and_tp_ignores_ex21() {
         for actor in &mut battle.actors[..2] {
             actor.hp = 1;
             actor.tp = 0;
-            actor.equipment.recovery.boost = true;
+            actor.equip_ex([Ex::Boost]);
         }
         let frame = ordinary(&mut battle, request(item, 1));
         if item != 5 {
@@ -384,8 +375,7 @@ scenarios! {
         @owned mut actors = party_and_foe()
     ) {
         {
-            actors[1].hp = 0;
-            actors[1].availability = ActorAvailability::Dead;
+            actors[1].mark_dead();
             let mut b = prepared(actors).finish()?;
             let diagnostics = Diagnostics::new(true);
             b.set_diagnostics(diagnostics.clone());
@@ -395,7 +385,7 @@ scenarios! {
             assert_cue!(cues, Cue::Recovered { kind: Hp, actor: PARTNER, applied: 98, .. });
         } => [
             b.actors[PARTNER].vitals() => (98, 36), b.actors[PARTNER].available(),
-            b.ledger.items[0] => 1, b.pending_item().is_none(), !diagnostics.has_errors(),
+            b.ledger.achievements[0].items => 1, b.pending_item().is_none(), !diagnostics.has_errors(),
         ];
         { storage.advance(&mut b, 15); } => [
             b.actor_command_ready(PARTNER), b.activity(PARTNER) => Activity::Idle,
@@ -435,7 +425,7 @@ fn repeated_lens_use_preserves_knowledge_and_reports_discovery_once() {
             assert!(battle.enemy_scanned(FOE).unwrap());
             let foe = &battle.actors[2];
             assert!(foe.weakness_known && foe.resistance_known);
-            assert!(battle.ledger.enemy_was_scanned);
+            assert!(frame.actors[FOE].scanned);
             let notice = Cue::EnemyScanned { actor: FOE };
             assert_eq!(frame.count_cues(|cue| *cue == notice), 1);
             assert_cue!(frame.cues, Cue::ItemReleased {
@@ -444,7 +434,7 @@ fn repeated_lens_use_preserves_knowledge_and_reports_discovery_once() {
         }
         assert!(storage.inventory.is_empty());
         assert_eq!(storage.acquisitions, 2);
-        assert_eq!(battle.ledger.items[request.user.index()], 2);
+        assert_eq!(battle.ledger.achievements[request.user].items, 2);
         assert_eq!(battle.ledger.grade(), -10);
     }
 }
@@ -485,7 +475,7 @@ scenarios! {
     hourglass_freezes_opponents_while_party_keeps_running(b = battle()) {
         {
             let mut storage = stage(b, request(39, 0), 1);
-            b.enter_stun(FOE, &mut vec![]);
+            b.enter_stun(FOE);
             let release = storage.tick(b);
         } => [
             release.hourglass_remaining => 300, !b.is_paused(), storage.inventory.is_empty(),
@@ -513,7 +503,7 @@ scenarios! {
             b.actors[2].availability = ActorAvailability::Absent;
             b.actors[3].time_stop = 30;
             b.actors[3].hp = 0;
-            b.enter_death(ActorId(3), &mut vec![]);
+            b.enter_death(ActorId(3));
         } => [b.actors[3].time_stop => 0, b.hourglass_remaining() => 2];
         { b.play(Wait(2))?; } => [b.hourglass_remaining() => 0];
         {
@@ -553,8 +543,8 @@ fn preflight_faults_cancel_once_without_effect_or_inventory_mutation() {
                 after.availability => target.availability;
                 after.elements.enchantment => target.elements.enchantment;
                 !battle.all_divide_active(); !storage.gel; !storage.scanned && !storage.location;
-                battle.ledger.grade() => 0; battle.ledger.items[0] => 0;
-                !battle.ledger.party_item_effect_used; battle.item_cooldown() => 0;
+                battle.ledger.grade() => 0; battle.ledger.items() => [0; 3];
+                battle.item_cooldown() => 0;
                 battle.activity(USER) => Activity::Idle; battle.is_diagnostic();
             );
             let assert_cancelled = |s: &Storage| {
@@ -589,18 +579,17 @@ scenarios! {
                 storage.acquisitions => 0; storage.inventory[&gel.item] => 1;
             );
         };
-        b.begin_hurt(USER, 10, &mut vec![]);
+        b.begin_hurt(USER, 10);
         storage.tick(&mut b);
         pending(&b, &storage, Activity::Hurt);
-        b.interrupt_actor(USER, &mut vec![]);
+        b.interrupt_actor(USER);
         b.enter_idle(USER);
         assert_eq!(b.pending_item(), Some(gel));
         storage.tick(&mut b);
         pending(&b, &storage, Activity::Item);
         let action = b.runtime[USER].task().item().unwrap().action;
-        let mut cues = vec![];
-        b.begin_hurt(USER, 10, &mut cues);
-        assert!(cues.contains(&Cue::Interrupted { action }));
+        b.begin_hurt(USER, 10);
+        assert!(b.cues.contains(&Cue::Interrupted { action }));
         let frame = storage.tick(&mut b);
         assert_eq!(b.action_age(action), None);
         assert!(!frame.actions.iter().any(|row| row.0 == action));
@@ -610,7 +599,7 @@ scenarios! {
         assert_ne!(b.runtime[USER].task().item().unwrap().action, action);
         assert_eq!(storage.acquisitions, 0);
         b.actors[0].hp = 0;
-        b.enter_death(USER, &mut vec![]);
+        b.enter_death(USER);
         assert!(b.pending_item().is_none());
         assert_eq!(storage.inventory[&1], 1);
 
@@ -792,7 +781,7 @@ fn buff_items_refresh_the_recipient_and_spend_once_per_release() {
                 battle.actors[request.target].conditions.base() => Condition::Flare.into(),
                 storage.acquisitions => usize::from(used),
                 storage.inventory.get(&14).copied().unwrap_or(0) => 2 - used,
-                battle.ledger.items[request.user.index()] => used,
+                battle.ledger.achievements[request.user].items => used,
                 battle.pending_item().is_none(),
             );
             assert_cue!(frame.cues, Cue::ConditionLabel { actor, kind: Applied, .. }
@@ -865,7 +854,7 @@ scenarios! {
             assert_cue!(not frame.cues, Cue::ConditionLabel { .. });
         } => [
             target.conditions.base().is_empty(), target.conditions.active_effects().is_empty(),
-            target.elements.enchantment => None, b.ledger.items => [0, 1, 0],
+            target.elements.enchantment => None, b.ledger.items() => [0, 1, 0],
         ];
     }
     potion_title_counts_the_recipient_only_after_release(
@@ -877,7 +866,7 @@ scenarios! {
             let counts = |b: &Battle| [USER, PARTNER, FOE].map(|id| b.ledger.achievements[id].potions);
         } => [counts(b)[1] => 0];
         { storage.tick(b); } => [
-            counts(b) => [u8::from(item == 602), expected, 0], b.ledger.items[0] => 1,
+            counts(b) => [u8::from(item == 602), expected, 0], b.ledger.achievements[0].items => 1,
         ];
         { storage.advance(b, 10); } => [counts(b)[1] => expected];
     }

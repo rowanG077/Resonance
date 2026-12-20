@@ -8,27 +8,26 @@ use resonance_content::{
 };
 use resonance_events::menu::{Request, Target};
 use resonance_game::{
-    field::{crafting::Crafting, shop::Shop},
+    field::{Service, shop::Shop},
     menu::script::UiState,
 };
 use symphonia_script::Width;
 
-fn resources() -> Arc<Resources> {
-    common::menu_resources(common::gameplay(&common::library(), true).unwrap()).unwrap()
+fn resources() -> Resources {
+    static IMPORTED: std::sync::LazyLock<Resources> = std::sync::LazyLock::new(|| {
+        Resources::prepare(common::gameplay(&common::library(), true).unwrap()).unwrap()
+    });
+    IMPORTED.clone()
 }
 
-fn rules_mut(resources: &mut Arc<Resources>) -> &mut resonance_content::menu_data::MenuData {
-    menu_fixture::rules_mut(&mut Arc::make_mut(resources).session)
-}
-
-fn buyer(resources: &Resources, gald: u32) -> Result<Party> {
-    let mut party = Party::new(&resources.session, Default::default())?;
+fn buyer(resources: &Resources, gald: u32) -> Party {
+    let mut party = Party::new(&resources.session, Default::default()).unwrap();
     party.gald = gald;
-    Ok(party)
+    party
 }
 
 /// All vendor tests begin with a real, still-pending event request.
-fn request(resources: &Arc<Resources>, selector: u16, party: Party) -> (EventRuntime, Request) {
+fn request(resources: &Resources, selector: u16, party: Party) -> (EventRuntime, Request) {
     let mut events = common::merchant_request(resources, selector, party).unwrap();
     for address in [0x24, 0x28] {
         assert_eq!(events.memory().read(address, Width::S32).unwrap(), 31);
@@ -47,36 +46,50 @@ fn assert_resumed(events: &mut EventRuntime) {
     }
 }
 
-fn start_shop(resources: &Arc<Resources>, id: u8, party: Party) -> (EventRuntime, Result<Shop>) {
-    let (mut events, request) = request(resources, id.into(), party);
-    let key = resources
-        .files
-        .library()
-        .unwrap()
-        .native_key(id.into())
-        .unwrap();
-    assert_eq!(request.target, Target::Shop(key.clone()));
+const CRAFTING: u16 = 10004;
+
+fn start(resources: &Resources, id: u16, party: Party) -> (EventRuntime, Result<Service>) {
+    let (mut events, request) = request(resources, id, party);
+    let library = resources.files.library().unwrap();
+    let expected = match id {
+        CRAFTING => Target::Crafting(library.native_key(5).unwrap()),
+        _ => Target::Shop(library.native_key(id.into()).unwrap()),
+    };
+    assert_eq!(request.target, expected);
     let party = events.world.party.as_mut().unwrap();
-    let shop = Shop::open(
-        key,
-        resources.clone(),
-        party,
-        request.operation,
-        UiState::default(),
-        false,
-    );
-    (events, shop)
+    let vendor = Service::vendor(request, resources.clone(), party, Default::default(), false);
+    (events, vendor)
 }
 
-fn open(resources: &Arc<Resources>, id: u8, party: Party) -> (EventRuntime, Shop) {
-    let (mut events, shop) = start_shop(resources, id, party);
-    let mut shop = shop.unwrap();
-    press(&mut shop, events.world.party.as_mut().unwrap(), [Idle; 3]);
-    (events, shop)
+fn open(resources: &Resources, id: u16, party: Party) -> (EventRuntime, Service) {
+    let (mut events, vendor) = start(resources, id, party);
+    let mut vendor = vendor.unwrap();
+    let party = events.world.party.as_mut().unwrap();
+    for _ in 0..if id == CRAFTING { 10 } else { 12 } {
+        vendor.step(Idle.input(), party).unwrap();
+    }
+    (events, vendor)
+}
+
+fn basket(vendor: &Service) -> &Shop {
+    vendor.activity.shop().unwrap()
+}
+
+fn total(vendor: &Service, party: &Party) -> u32 {
+    basket(vendor).total(&vendor.activity.resources, party)
+}
+
+fn recipe(vendor: &Service) -> &resonance_content::menu_data::crafting::Recipe {
+    let activity = &vendor.activity;
+    activity
+        .crafting()
+        .unwrap()
+        .recipe(&activity.resources, 0)
+        .unwrap()
 }
 
 // Let a held direction release before the next button.
-fn press<const N: usize>(shop: &mut Shop, party: &mut Party, actions: [Action; N]) {
+fn press<const N: usize>(shop: &mut Service, party: &mut Party, actions: [Action; N]) {
     for action in actions {
         for input in [action, Idle, Idle, Idle] {
             shop.step(input.into(), party).unwrap();
@@ -84,13 +97,13 @@ fn press<const N: usize>(shop: &mut Shop, party: &mut Party, actions: [Action; N
     }
 }
 
-fn fill_rows(shop: &mut Shop, party: &mut Party, action: Action) {
-    for row in 0..shop.rows.len() {
+fn fill_rows(shop: &mut Service, party: &mut Party, action: Action) {
+    for row in 0..basket(shop).rows.len() {
         if row > 0 {
             press(shop, party, [Down]);
         }
         press(shop, party, [action]);
-        assert_eq!(shop.rows[row].quantity, 1);
+        assert_eq!(basket(shop).rows[row].quantity, 1);
     }
 }
 
@@ -101,29 +114,30 @@ fn all_shop_stock_can_be_bought_and_sold_without_losing_native_continuation() {
     observe!(resources.session.rules.world_map.shops.len() => 52, check_stock(&resources) => 608);
 }
 
-fn check_stock(resources: &Arc<Resources>) -> usize {
+fn check_stock(resources: &Resources) -> usize {
     let mut stock_count = 0;
     let library = resources.files.library().unwrap();
     let bindings: &NativeBindings<ShopDefinition> =
         library.document("bindings/shops.jsonc").unwrap();
-    for (key, stock) in &resources.session.rules.world_map.shops {
+    for (key, stock) in resources.session.rules.world_map.shops.iter() {
         let id = bindings.original(key).unwrap();
         let stock_items = stock.items();
-        let party = buyer(resources, 99_999_999).unwrap();
-        let (mut events, mut shop) = open(resources, id as u8, party);
+        let party = buyer(resources, 99_999_999);
+        let (mut events, mut shop) = open(resources, id as u16, party);
         let party = events.world.party.as_mut().unwrap();
         assert!(party.travel.visited_shops.contains(key));
         press(&mut shop, party, [Accept]);
-        assert!(shop.rows.iter().map(|row| &row.id).eq(&stock_items));
+        let stock_rows = basket(&shop).rows.iter().map(|row| &row.id);
+        assert!(stock_rows.eq(&stock_items), "shop {id}: wrong stock");
         let sale_total: u32 = stock_items
             .iter()
             .map(|id| resources.session.rules.items[id].price)
             .sum();
         fill_rows(&mut shop, party, Right);
-        assert_eq!(shop.total(party), sale_total * 2);
+        assert_eq!(total(&shop, party), sale_total * 2);
         run_steps!(|key| press(&mut shop, party, [key]);
             [Accept, Cancel] party.items.is_empty();
-            [] shop.total(party) => sale_total * 2;
+            [] total(&shop, party) => sale_total * 2;
             [Accept, Accept] party.gald => 99_999_999 - sale_total * 2;
             [] party.spent_gald => sale_total * 2;
         );
@@ -138,7 +152,7 @@ fn check_stock(resources: &Arc<Resources>) -> usize {
             if category != 0 {
                 press(&mut shop, party, [Right]);
             }
-            if !shop.rows.is_empty() {
+            if !basket(&shop).rows.is_empty() {
                 press(&mut shop, party, [Accept]);
                 fill_rows(&mut shop, party, Alternate);
                 press(&mut shop, party, [Accept, Accept]);
@@ -157,17 +171,10 @@ fn check_stock(resources: &Arc<Resources>) -> usize {
 #[ignore = "requires current full cooked shops and session definitions; no devices"]
 fn shop_visit_groups_follow_content_preserve_saved_ids_and_reject_invalid_data() {
     let original = resources();
-    // Steam records each stock variant in Luin, Hima and Flanoir separately.
-    for id in [17, 50, 18, 40, 29, 45] {
-        let party = Party::new(&original.session, Default::default()).unwrap();
-        let (events, _) = open(&original, id, party);
-        let key = common::original::<ShopDefinition>(u32::from(id));
-        let travel = events.world.party.unwrap().travel;
-        assert_eq!(travel.visited_shops, [key].into());
-    }
     let mut changed = original.clone();
-    let data = rules_mut(&mut changed);
-    for shop in data.world_map.shops.values_mut() {
+    let data = changed.rules_mut();
+    for key in data.world_map.shops.keys().cloned().collect::<Vec<_>>() {
+        let shop = data.world_map.shops.get_mut(&key).unwrap();
         shop.visits.clear();
     }
     let group: std::collections::BTreeSet<_> =
@@ -175,30 +182,37 @@ fn shop_visit_groups_follow_content_preserve_saved_ids_and_reject_invalid_data()
     for key in &group {
         data.world_map.shops.get_mut(key).unwrap().visits = group.clone();
     }
-    for id in [1, 2, 3, 17] {
-        let party = Party::new(&changed.session, Default::default()).unwrap();
-        let (events, _) = open(&changed, id, party);
-        let party = events.world.party.unwrap();
-        let expected = if id == 17 {
-            [common::original::<ShopDefinition>(17)].into()
-        } else {
-            group.clone()
-        };
-        assert_eq!(party.travel.visited_shops, expected);
-        let saved = serde_json::to_vec(&party.travel).unwrap();
-        let restored: resonance_events::party::Travel = serde_json::from_slice(&saved).unwrap();
-        restored.validate().unwrap();
-        assert_eq!(restored.visited_shops, expected);
+    // Steam records variants in Luin, Hima and Flanoir separately.
+    for (rules, ids) in [
+        (&original, &[17, 50, 18, 40, 29, 45][..]),
+        (&changed, &[1, 2, 3, 17]),
+    ] {
+        for &id in ids {
+            let party = Party::new(&rules.session, Default::default()).unwrap();
+            let (events, _) = open(rules, id, party);
+            let travel = &events.world.story.party.unwrap().travel;
+            let expected = if id <= 3 {
+                group.clone()
+            } else {
+                [common::original::<ShopDefinition>(id.into())].into()
+            };
+            assert_eq!(*travel.visited_shops, expected);
+            let saved = serde_json::to_vec(&travel).unwrap();
+            let restored: resonance_events::party::Travel = serde_json::from_slice(&saved).unwrap();
+            restored.validate().unwrap();
+            assert_eq!(*restored.visited_shops, expected);
+        }
     }
     let mut invalid = changed;
-    let data = rules_mut(&mut invalid);
+    let data = invalid.rules_mut();
     let key = common::original::<ShopDefinition>(1);
     data.world_map.shops.get_mut(&key).unwrap().visits =
         [key.clone(), ShopKey::new("shops/missing").unwrap()].into();
     let party = Party::new(&invalid.session, Default::default()).unwrap();
-    let (events, result) = start_shop(&invalid, 1, party);
+    let (events, result) = start(&invalid, 1, party);
     assert!(result.is_err());
-    assert!(events.world.party.unwrap().travel.visited_shops.is_empty());
+    let travel = &events.world.story.party.unwrap().travel;
+    assert!(travel.visited_shops.is_empty());
 }
 
 #[test]
@@ -228,42 +242,45 @@ fn basket_limits_personal_discount_equipment_return_and_cancel_are_transactional
     let (mut events, mut shop) = open(&resources, 1, party);
     let party = events.world.party.as_mut().unwrap();
     press(&mut shop, party, [Accept]);
-    let item = shop.rows[0].id.clone();
+    let item = basket(&shop).rows[0].id.clone();
     let base = resources.session.rules.items[&item].price;
     let price = base * 2;
     party.gald = price - 1;
     press(&mut shop, party, [Accept]);
-    assert_eq!(shop.rows[0].quantity, 0);
+    assert_eq!(basket(&shop).rows[0].quantity, 0);
     party.gald = price * 3;
     run_steps!(|key| press(&mut shop, party, [key]);
-        [Alternate, Right] shop.rows[0].quantity => 3, "basket must respect total funds";
+        [Alternate, Right] basket(&shop).rows[0].quantity => 3, "basket must respect total funds";
         [Cancel, Accept] party.items.is_empty();
-        [] shop.total(party) => 0, "discard cancelled basket";
+        [] total(&shop, party) => 0, "discard cancelled basket";
     );
     party.gald = 99_999_999;
     let cap = resources.session.rules.items[&item].stack_limit();
     party.items.insert(item.clone(), cap - 1);
     run_steps!(|key| press(&mut shop, party, [key]);
-        [Alternate] shop.rows[0].quantity => 1, "owned items consume capacity";
+        [Alternate] basket(&shop).rows[0].quantity => 1, "owned items consume capacity";
         [Accept, Down, Accept] party.items[&item] => cap - 1, "No cancels the sale";
     );
     let regal = common::original::<resonance_content::characters::Entry>(8);
     party.formation.push(regal.clone());
     let index = party.member_index(&regal).unwrap();
-    party.members[index].ex_skills[0] =
+    party.members[index].training.ex_skills[0] =
         Some(common::original::<resonance_content::ex_skills::Skill>(50));
-    assert_eq!(shop.unit_price(&item, party), base * 180 / 100);
+    let unit_price = |shop: &Service, party: &Party| {
+        basket(shop).unit_price(&shop.activity.resources, &item, party)
+    };
+    assert_eq!(unit_price(&shop, party), base * 180 / 100);
     party.formation.pop();
-    assert_eq!(shop.unit_price(&item, party), price, "Regal left formation");
+    assert_eq!(unit_price(&shop, party), price, "Regal left formation");
     press(&mut shop, party, [Cancel, Right, Accept, Accept]);
     party.members.rotate_right(1);
     party.formation.push(regal);
     party.gald = 99_999_998;
-    assert_eq!(shop.unit_price(&item, party), base * 110 / 100);
-    let expensive = rules_mut(&mut shop.resources);
+    assert_eq!(unit_price(&shop, party), base * 110 / 100);
+    let expensive = shop.activity.resources.rules_mut();
     expensive.items.get_mut(&item).unwrap().price = u32::MAX;
     run_steps!(|key| press(&mut shop, party, [key]);
-        [Alternate] shop.total(party) => u32::MAX;
+        [Alternate] total(&shop, party) => u32::MAX;
         [Accept, Accept] party.gald => 99_999_999, "sale proceeds saturate";
         [] !party.items.contains_key(&item);
         [Cancel, Right, Accept, Idle, Idle, Idle] shop.take_equipment_request();
@@ -273,41 +290,19 @@ fn basket_limits_personal_discount_equipment_return_and_cancel_are_transactional
     child.retain("menu::item_state::statistics", 1);
     shop.return_from_equipment(&child);
     press(&mut shop, party, [Idle; 3]);
-    let ui = shop.scripts.as_ref().unwrap().ui();
+    let ui = &shop.scripts.ui;
     assert_eq!(ui.get("menu::item_state::statistics", 0), 1);
     events.cancel();
     assert!(events.world.menu_request.is_none());
-}
-
-fn open_crafting(resources: &Arc<Resources>) -> (EventRuntime, Crafting) {
-    let party = Party::new(&resources.session, Default::default()).unwrap();
-    let (mut events, Request { target, operation }) = request(resources, 10004, party);
-    let library = resources.files.library().unwrap();
-    let key = library.native_key(5).unwrap();
-    assert_eq!(target, Target::Crafting(key.clone()));
-    let party = events.world.party.as_mut().unwrap();
-    let mut crafting = Crafting::open(
-        key,
-        resources.clone(),
-        operation,
-        party,
-        Default::default(),
-        false,
-    )
-    .unwrap();
-    for _ in 0..10 {
-        crafting.step(Idle.input(), party).unwrap();
-    }
-    (events, crafting)
 }
 
 #[test]
 #[ignore = "requires locally cooked crafting and session definitions; no devices"]
 fn every_recipe_consumes_its_materials_without_charging_gald() {
     let resources = resources();
-    let mut party = buyer(&resources, 123).unwrap();
+    let mut party = buyer(&resources, 123);
     for recipe in resources.session.rules.crafting.recipes.values() {
-        party.items = materials(recipe);
+        *party.items = materials(recipe);
         party.craft(&resources.session, recipe).unwrap();
         assert_eq!(party.items, [(recipe.result.clone(), 1)].into());
         assert!(party.found_items.contains(&recipe.result));
@@ -332,11 +327,12 @@ fn materials(
         .collect()
 }
 
-fn check_crafting(resources: &Arc<Resources>) {
+fn check_crafting(resources: &Resources) {
     use ServiceCue::{Cancel as Declined, Confirm, Error};
-    let (mut events, mut vendor) = open_crafting(resources);
+    let party = Party::new(&resources.session, Default::default()).unwrap();
+    let (mut events, mut vendor) = open(resources, CRAFTING, party);
+    let recipe = recipe(&vendor).clone();
     let party = events.world.party.as_mut().unwrap();
-    let recipe = vendor.recipe(0).unwrap().clone();
     let material = recipe.ingredients.keys().next().unwrap();
     party.items.extend(materials(&recipe));
     let before = party.items.clone();
@@ -368,7 +364,7 @@ fn check_crafting(resources: &Arc<Resources>) {
     assert_resumed(&mut events);
 }
 
-fn vendor_resources(script: Option<&str>) -> Result<Arc<Resources>> {
+fn vendor_resources(script: Option<&str>) -> Result<Resources> {
     use serde_json::json;
 
     let (_root, library) = menu_fixture::library_with(|root| {
@@ -407,7 +403,7 @@ fn vendor_resources(script: Option<&str>) -> Result<Arc<Resources>> {
     if script.is_none() {
         return bundled_resources(&library);
     }
-    common::menu_resources(scripted_files(library.metadata_snapshot()?)?)
+    Resources::prepare(scripted_files(library.snapshot())?)
 }
 
 resonance_content::scenarios! {
@@ -418,11 +414,11 @@ resonance_content::scenarios! {
     }
 
     stale_basket_never_transfers_partial_inventory {
-        let party = buyer(&resources, 500)?;
+        let party = buyer(&resources, 500);
         let (mut events, mut shop) = open(&resources, 1, party);
         let party = events.world.party.as_mut().unwrap();
         press(&mut shop, party, [Accept, Right, Down, Right, Accept]);
-        assert_eq!(shop.total(party), 200);
+        assert_eq!(total(&shop, party), 200);
         party.items.insert(item(9), 20);
         let error = shop.step(Accept.input(), party).unwrap_err();
         assert!(error.to_string().contains("item capacity"));
@@ -457,13 +453,13 @@ fn shop_orders_span_child_push_and_return_but_never_cross_ticks() -> Result<()> 
         }
     "#;
     let resources = vendor_resources(Some(script))?;
-    let party = buyer(&resources, 500)?;
+    let party = buyer(&resources, 500);
     let (mut events, mut shop) = open(&resources, 1, party.clone());
     let customer = events.world.party.as_mut().unwrap();
     run_steps!(|key: Action| shop.step(key.input(), customer).unwrap();
-        [] shop.basket_empty(), "opening frame";
-        [Accept] shop.rows[0].quantity => 1, "parent pushes child";
-        [Idle] shop.rows[0].quantity => 2, "child returns";
+        [] basket(&shop).basket_empty(), "opening frame";
+        [Accept] basket(&shop).rows[0].quantity => 1, "parent pushes child";
+        [Idle] basket(&shop).rows[0].quantity => 2, "child returns";
         [Idle] shop.closed && customer.items.is_empty();
     );
     assert_resumed(&mut events);
@@ -472,7 +468,7 @@ fn shop_orders_span_child_push_and_return_but_never_cross_ticks() -> Result<()> 
     let (mut events, mut shop) = open(&resources, 1, party);
     let customer = events.world.party.as_mut().unwrap();
     rejects(shop.step(Cancel.input(), customer), "only one shop order");
-    assert!(shop.basket_empty());
+    assert!(basket(&shop).basket_empty());
     Ok(())
 }
 
@@ -528,35 +524,30 @@ fn vendor_scripts_validate_explicit_rows_and_commit_only_after_yield() -> Result
         }
     "#;
     let mut resources = vendor_resources(Some(script))?;
-    rules_mut(&mut resources).presentation.items = None;
-    for (action, expected) in [
-        (Accept, "multiple crafting requests"),
-        (Alternate, "unknown crafting recipe"),
+    resources.rules_mut().presentation.items = None;
+    for (id, action, expected) in [
+        (CRAFTING, Accept, "multiple crafting requests"),
+        (CRAFTING, Alternate, "unknown crafting recipe"),
+        (1, Accept, "only one shop order"),
+        (1, OpenMenu, "missing shop item"),
+        (1, Start, "quantity exceeds shop limit"),
+        (1, Cancel, "invalid shop category"),
     ] {
-        let (mut events, mut vendor) = open_crafting(&resources);
+        let (mut events, mut vendor) = open(&resources, id, buyer(&resources, 500));
         let party = events.world.party.as_mut().unwrap();
-        let recipe = vendor.recipe(0).unwrap();
-        party.items = recipe.ingredients.keys().map(|k| (k.clone(), 1)).collect();
+        if id == CRAFTING {
+            *party.items = materials(recipe(&vendor));
+        } else {
+            vendor.step(Alternate.input(), party)?;
+            let rows = &basket(&vendor).rows;
+            assert_eq!((rows[0].quantity, rows[1].quantity), (0, 1));
+            assert!(party.items.is_empty());
+        }
         let before = party.items.clone();
         rejects(vendor.step(action.input(), party), expected);
         assert_eq!(party.items, before);
         vendor.step(Idle.input(), party)?;
-        assert!(vendor.closed);
-    }
-    for (action, expected) in [
-        (Accept, "only one shop order"),
-        (OpenMenu, "missing shop item"),
-        (Start, "quantity exceeds shop limit"),
-        (Cancel, "invalid shop category"),
-    ] {
-        let party = buyer(&resources, 500)?;
-        let (mut events, mut shop) = open(&resources, 1, party);
-        let party = events.world.party.as_mut().unwrap();
-        shop.step(Alternate.input(), party)?;
-        assert_eq!((shop.rows[0].quantity, shop.rows[1].quantity), (0, 1));
-        rejects(shop.step(action.input(), party), expected);
-        shop.step(Idle.input(), party)?;
-        observe!(shop.closed && party.items.is_empty(), (party.gald, party.spent_gald) => (500, 0));
+        observe!(vendor.closed, party.items => before, (party.gald, party.spent_gald) => (500, 0));
     }
     Ok(())
 }

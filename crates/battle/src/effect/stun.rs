@@ -1,5 +1,6 @@
 //! Actor-owned birds use the ordinary particle renderer and the stun controller's clock.
 use super::*;
+use resonance_content::Required;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum StunPhase {
@@ -19,9 +20,8 @@ impl Effects {
     ) -> Result<Self> {
         if let Some((_, definition)) = &definition {
             definition.validate()?;
-            requirements!("stun birds require a controller-owned sprite particle" =>
-                definition.model.is_none(), definition.data.lifetime.is_none()
-            );
+            (definition.model.is_none() && definition.template().lifetime.is_none())
+                .require("stun birds require a controller-owned sprite particle")?;
         }
         self.stun_particle = definition;
         Ok(self)
@@ -86,7 +86,7 @@ impl Effects {
                 };
                 let request = appearance.at(owner, owner, origin, actor.heading);
                 let mut particle = self
-                    .prepare_particle(definition.clone(), &request, true)?
+                    .prepare_particle((*definition).clone(), &request, true)?
                     .context("missing stun particle")?;
                 crate::particle::apply_scale(&mut particle.frame.state, actor.effect_scale)?;
                 let id = particle.publish(self);
@@ -97,7 +97,7 @@ impl Effects {
             particle.frame.heading = actor.heading;
             let spin = if actor.stun_struggling { 3. } else { 1. };
             particle.frame.state.angular_velocity = definition
-                .data
+                .template()
                 .state
                 .angular_velocity
                 .map(|speed| speed * spin);

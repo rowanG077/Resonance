@@ -1,26 +1,22 @@
 use super::audio_output::Sink as AudioSink;
 use super::{PendingInput, RunOptions, materials::TitleText};
-use crate::audio_output::{PlaybackSettings, Player as AudioPlayer};
+use crate::audio_output::Player as AudioPlayer;
 use crate::native::MeshMaterial2d;
-use anyhow::{Context as ContextExt, Result, ensure};
+use crate::prelude::*;
+use anyhow::{Context as ContextExt, Result};
 use bevy::{
     image::ImageSampler,
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 use resonance_audio::playback::{Decodable, SOURCE_RATE};
-use resonance_content::requirements;
 use resonance_content::{
     HEIGHT, WIDTH,
     font::SubtitleCue,
     movie::{self, Key},
 };
-use resonance_media::{AudioChunk, Format, MovieDecoder, MovieStream, VideoFrame};
-use std::{
-    collections::VecDeque,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use resonance_media::{Format, MovieStream, VideoFrame};
+use std::collections::VecDeque;
 
 pub(super) mod pacing;
 #[cfg(test)]
@@ -28,7 +24,7 @@ pub(crate) mod tests;
 
 type AudioBuffer = resonance_audio::playback::Pcm;
 
-#[derive(Asset, TypePath, Clone)]
+#[derive(Clone)]
 pub(super) struct MovieAudio {
     buffer: Arc<AudioBuffer>,
     mono: bool,
@@ -37,7 +33,7 @@ pub(super) struct MovieAudio {
 
 impl Decodable for MovieAudio {
     type Decoder = resonance_audio::playback::PcmSource;
-    fn decoder(&self) -> Self::Decoder {
+    fn decoder(self) -> Self::Decoder {
         self.buffer.source(self.mono, self.gain)
     }
 }
@@ -55,10 +51,7 @@ pub(super) struct Playback {
     pub presented_timestamp: Option<Duration>,
     /// Ordered picture timestamps held for offline capture.
     capture_times: VecDeque<Duration>,
-    // A prepared decoder owns its lookahead until it is transferred to
-    // the stream. The stream is then the sole owner of the source clock.
-    decoder: Option<(MovieDecoder, VecDeque<AudioChunk>)>,
-    stream: Option<(MovieStream, Instant)>,
+    stream: Option<MovieStream>,
     pub dropped_frames: u64,
     frames: VecDeque<VideoFrame>,
     reported_underruns: u64,
@@ -75,73 +68,60 @@ pub(super) struct Playback {
 pub(super) struct Prepared {
     pub key: Key,
     subtitles: Vec<SubtitleCue>,
-    decoder: MovieDecoder,
-    audio: VecDeque<AudioChunk>,
+    stream: MovieStream,
     frames: VecDeque<VideoFrame>,
 }
 impl Prepared {
     pub(super) fn capture(
         snapshot: &mut resonance_content::library::Snapshot,
         key: &Key,
-        cancelled: impl Fn() -> bool,
     ) -> Result<Self> {
-        ensure!(!cancelled(), "movie preparation cancelled");
-        let (decoder, subtitles) = MovieDecoder::load_with_subtitles(snapshot, key)?;
+        snapshot.check()?;
+        let captured = movie::capture(snapshot, key)?;
+        let stream = MovieStream::from_source(captured.stream, captured.audio, Some(SOURCE_RATE))
+            .with_context(|| format!("movie {key}"))?;
+        let subtitles = captured.subtitles;
         if !subtitles.is_empty() {
             let namespace = snapshot.library().clone();
-            let mut resources = crate::new_game::ScriptResources::new(&namespace, None, |path| {
+            let mut resources = crate::new_game::ScriptResources::new(&namespace, |path| {
                 snapshot.read(path, resonance_content::preparation::ASSET_LIMIT)
             });
             for line in subtitles.iter().flat_map(|cue| &cue.lines) {
                 resonance_game::authored::Resources::message(&mut resources, &line.text)?;
             }
         }
-        Self::prepare(key.clone(), subtitles, decoder, cancelled)
+        Self::prepare(key.clone(), subtitles, stream, snapshot.cancelled())
     }
 
     fn prepare(
         key: Key,
         subtitles: Vec<SubtitleCue>,
-        decoder: MovieDecoder,
+        stream: MovieStream,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self> {
-        let format = decoder.format();
         let mut frames = VecDeque::new();
-        let mut audio = VecDeque::new();
-        let mut samples = 0;
-        let video_target = format.video_lookahead();
-        let audio_target = u64::from(format.sample_rate) as usize;
+        let buffer = stream.audio();
+        let video_target = stream.format.video_lookahead();
         let started = Instant::now();
         loop {
-            requirements! {
-                "movie preparation cancelled" => !cancelled();
-                "movie preparation timed out" => started.elapsed() < Duration::from_secs(30);
-            }
-            decoder
+            (!cancelled()).require("movie preparation cancelled")?;
+            (started.elapsed() < Duration::from_secs(30)).require("movie preparation timed out")?;
+            stream.check()?;
+            stream
                 .video
                 .advance_video(&mut frames, video_target, None)?;
-            // Bound PCM by half a second of stereo samples plus at most one
-            // decoder-validated block, even for very small FLAC packets.
-            if samples < audio_target
-                && let Some(chunk) = decoder.try_audio()?
+            if (frames.len() >= video_target || stream.video.video_complete())
+                && (!buffer.needs_data() || buffer.finished())
             {
-                samples += chunk.samples.len();
-                audio.push_back(chunk);
-            }
-            if (frames.len() >= video_target || decoder.video.video_complete())
-                && (samples >= audio_target || decoder.audio_complete())
-            {
-                break;
+                return Ok(Self {
+                    key,
+                    subtitles,
+                    stream,
+                    frames,
+                });
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        Ok(Self {
-            key,
-            subtitles,
-            decoder,
-            audio,
-            frames,
-        })
     }
 }
 
@@ -152,8 +132,8 @@ impl Playback {
             resource,
             key: Some(prepared.key),
             subtitles: prepared.subtitles,
-            asset: Some(prepared.decoder.format()),
-            decoder: Some((prepared.decoder, prepared.audio)),
+            asset: Some(prepared.stream.format),
+            stream: Some(prepared.stream),
             frames: prepared.frames,
             ..Default::default()
         }
@@ -179,7 +159,7 @@ impl Playback {
             && self
                 .stream
                 .as_ref()
-                .is_some_and(|(stream, _)| !stream.video.video_complete())
+                .is_some_and(|stream| !stream.video.video_complete())
         {
             return false;
         }
@@ -199,11 +179,10 @@ impl Playback {
     }
 
     pub(super) fn video_timestamps(&self) -> Result<Vec<Duration>> {
-        let (decoder, _) = self
-            .decoder
+        self.stream
             .as_ref()
-            .context("movie is no longer available for capture planning")?;
-        decoder.video_timestamps()
+            .context("movie is no longer available for capture planning")?
+            .video_timestamps()
     }
 
     /// Reuse the movie surface for a field-script request. The decoder and
@@ -215,8 +194,8 @@ impl Playback {
         completion: resonance_events::Operation,
         images: &mut Assets<Image>,
     ) -> Result<()> {
-        ensure!(!self.active, "another movie is still playing");
-        let asset = prepared.decoder.format();
+        (!self.active).require("another movie is still playing")?;
+        let asset = prepared.stream.format;
         // The preceding movie's final image must not flash while this one
         // prebuffers. Its surface remains black until the first decoded frame.
         // A resized Image gets a new GPU texture, but an existing material can
@@ -247,21 +226,23 @@ impl Playback {
         let mut snapshot = library.snapshot();
         let id = movie::alternate_opening(library)?.unwrap_or(0);
         let key = library.native_key::<movie::Definition>(id)?;
-        let prepared =
-            Prepared::capture(&mut snapshot, &key, || false).context("prepare opening movie")?;
+        let prepared = Prepared::capture(&mut snapshot, &key).context("prepare opening movie")?;
         Ok(Self::begin(prepared, Some(id)))
     }
 
+    /// Once the output is attached a replay can send controls, including
+    /// the release and second press needed to resume a paused movie.
+    pub(super) fn ready_for_input(&self) -> bool {
+        self.active && self.output.is_some()
+    }
+
     pub(super) fn is_presenting(&self) -> bool {
-        self.active && self.output.is_some() && !self.paused
+        self.ready_for_input() && !self.paused
     }
 
     fn finish(&mut self, commands: &mut Commands, pending: &mut PendingInput) {
         self.active = false;
-        if let Some((stream, _)) = self.stream.take() {
-            stream.audio().finish();
-        }
-        self.decoder.take();
+        self.stream.take();
         self.frames.clear();
         if let Some((entity, _)) = self.output.take() {
             commands.entity(entity).despawn();
@@ -275,10 +256,7 @@ impl Playback {
             }
         }
         // The skip press belongs to the movie, not the next menu update.
-        *pending = PendingInput {
-            held: pending.held,
-            ..default()
-        };
+        pending.reset_edges();
     }
 }
 
@@ -336,11 +314,10 @@ pub(super) fn controls(
     mut movie: ResMut<Playback>,
     input: Res<ButtonInput<KeyCode>>,
     gamepads: Query<&Gamepad>,
-    mut pending: ResMut<PendingInput>,
+    mut pending: ResMut<crate::input::Controls>,
     mut cameras: Query<&mut Camera, With<MovieCamera>>,
     ready: Res<super::timing::Ready>,
     boot: Res<super::boot::Playback>,
-    scenario: Option<ResMut<super::saves::ScenarioInput>>,
     session: Option<Res<crate::new_game::Session>>,
     preferences: Option<Res<crate::config::Preferences>>,
     mut previous_inputs: Local<std::collections::BTreeSet<resonance_content::input::PhysicalInput>>,
@@ -348,29 +325,24 @@ pub(super) fn controls(
     if !ready.0 || !movie.active || boot.active() {
         return;
     }
-    if let Some(mut scenario) = scenario {
-        scenario.acknowledge_input();
-    }
+    pending.accept();
     use resonance_content::input::StandardAction as A;
-    let settings = crate::input::settings(session.as_deref(), preferences.as_deref());
-    let mut physical = crate::input::PhysicalState::keyboard(&input);
-    for pad in &gamepads {
-        physical.merge(&crate::input::PhysicalState::gamepad(pad));
-    }
+    let map = crate::input::game_keymap(session.as_deref(), preferences.as_deref());
+    let mut physical = crate::input::PhysicalState::devices(&input, gamepads);
     physical.track_edges(&mut previous_inputs);
     let skip_pressed = [A::Confirm, A::Cancel, A::Start]
         .into_iter()
-        .any(|a| physical.edge(&settings.keymap, a));
+        .any(|a| physical.edge(&map, a));
     let ignore_skip = std::mem::take(&mut movie.ignore_initial_skip);
     if skip_pressed && !ignore_skip {
         info!("Movie skipped");
-        movie.finish(&mut commands, &mut pending);
+        movie.finish(&mut commands, &mut pending.title);
         for mut camera in &mut cameras {
             camera.is_active = false;
         }
         return;
     }
-    if physical.edge(&settings.keymap, A::Menu) {
+    if physical.edge(&map, A::Menu) {
         movie.paused = !movie.paused;
     }
 }
@@ -379,13 +351,12 @@ pub(super) fn controls(
 pub(super) fn update(
     mut commands: Commands,
     mut movie: ResMut<Playback>,
-    mut pending: ResMut<PendingInput>,
+    mut pending: ResMut<crate::input::Controls>,
     mut cameras: Query<&mut Camera, With<MovieCamera>>,
     display: Option<Res<crate::display::Display>>,
     mut surfaces: Query<(&mut Transform, &MeshMaterial2d<TitleText>), With<MovieSurface>>,
     mut materials: ResMut<Assets<TitleText>>,
     mut images: ResMut<Assets<Image>>,
-    mut audio_assets: ResMut<Assets<MovieAudio>>,
     sinks: Query<&AudioSink>,
     mut exit: crate::diagnostics::Fatal,
     ready: Res<super::timing::Ready>,
@@ -424,26 +395,19 @@ pub(super) fn update(
         .as_ref()
         .is_some_and(|operation| !operation.is_pending())
     {
-        movie.finish(&mut commands, &mut pending);
+        movie.finish(&mut commands, &mut pending.title);
         return;
     }
-    if let Err(error) = advance(
-        &mut movie,
-        &mut commands,
-        &mut images,
-        &mut audio_assets,
-        &sinks,
-        settings,
-    ) {
+    if let Err(error) = advance(&mut movie, &mut commands, &mut images, &sinks, settings) {
         if let Some(completion) = movie.completion.take() {
             completion.cancel();
         }
-        movie.finish(&mut commands, &mut pending);
+        movie.finish(&mut commands, &mut pending.title);
         exit.fail("movie playback", error);
     } else if movie.ended && movie.audio_sink(&sinks).is_some_and(|sink| sink.empty()) {
         info!("Movie playback complete");
         movie.completed_naturally = true;
-        movie.finish(&mut commands, &mut pending);
+        movie.finish(&mut commands, &mut pending.title);
         for mut camera in &mut cameras {
             camera.is_active = false;
         }
@@ -464,7 +428,6 @@ fn advance(
     movie: &mut Playback,
     commands: &mut Commands,
     images: &mut Assets<Image>,
-    audio_assets: &mut Assets<MovieAudio>,
     sinks: &Query<&AudioSink>,
     settings: Option<&resonance_content::menu_data::CustomizeSettings>,
 ) -> Result<()> {
@@ -472,11 +435,7 @@ fn advance(
         .asset
         .as_ref()
         .context("active movie has no prepared format")?;
-    if let Some((decoder, audio)) = movie.decoder.take() {
-        let loading = Instant::now();
-        movie.stream = Some((MovieStream::start(decoder, audio, SOURCE_RATE)?, loading));
-    }
-    let (stream, loading) = movie.stream.as_ref().context("movie decoder missing")?;
+    let stream = movie.stream.as_ref().context("movie decoder missing")?;
     stream.check()?;
     let buffer = stream.audio();
     let underruns = buffer.underruns();
@@ -508,12 +467,11 @@ fn advance(
             {
                 break Some(frame);
             }
-            requirements! {
-                "missing movie capture frame at {target:?}" =>
-                    movie.frames.is_empty(), !stream.video.video_complete();
-                "timed out waiting for movie capture frame at {target:?}" =>
-                    started.elapsed() < Duration::from_secs(30);
-            }
+            (movie.frames.is_empty() && !stream.video.video_complete())
+                .require_with(|| format!("missing movie capture frame at {target:?}"))?;
+            (started.elapsed() < Duration::from_secs(30)).require_with(|| {
+                format!("timed out waiting for movie capture frame at {target:?}")
+            })?;
             std::thread::sleep(Duration::from_millis(1));
         }
     } else {
@@ -539,33 +497,19 @@ fn advance(
                 sink.play();
             }
         } else {
-            ensure!(
-                started.elapsed() < Duration::from_secs(10),
-                "movie audio output did not start"
-            );
+            (started.elapsed() < Duration::from_secs(10))
+                .require("movie audio output did not start")?;
         }
     } else {
-        let buffered = buffer.buffered();
-        if (movie.frames.len() >= lookahead || stream.video.video_complete())
-            && (buffered >= u64::from(SOURCE_RATE) / 2 || buffer.finished())
-        {
-            let audio = MovieAudio {
-                buffer,
-                mono: settings.is_some_and(|settings| !settings.stereo),
-                // Movies have one premixed soundtrack, like the credits.
-                gain: settings.map_or(1., |settings| f32::from(settings.volumes.music) / 127.),
-            };
-            let player = AudioPlayer(audio_assets.add(audio));
-            let settings = PlaybackSettings {
-                paused: movie.paused,
-            };
-            movie.output = Some((commands.spawn((player, settings)).id(), Instant::now()));
-        } else {
-            ensure!(
-                loading.elapsed() < Duration::from_secs(30),
-                "movie prebuffer timed out"
-            );
-        }
+        let audio = MovieAudio {
+            buffer,
+            mono: settings.is_some_and(|settings| !settings.stereo),
+            // Movies have one premixed soundtrack, like the credits.
+            gain: settings.map_or(1., |settings| f32::from(settings.volumes.music) / 127.),
+        };
+        let mut player = AudioPlayer::new(audio);
+        player.paused = movie.paused;
+        movie.output = Some((commands.spawn(player).id(), Instant::now()));
     }
     if let Some(frame) = latest {
         let next = movie.presented_frame.map_or(0, |index| index + 1);
@@ -585,7 +529,7 @@ impl Playback {
         if self.is_presenting() {
             // The offline mixer pulls exactly these native stereo frames;
             // source attachment rejects other rates, so no resampler lookahead.
-            let (stream, _) = self
+            let stream = self
                 .stream
                 .as_ref()
                 .context("presenting movie has no decoder stream")?;

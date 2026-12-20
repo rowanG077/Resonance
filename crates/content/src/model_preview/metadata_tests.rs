@@ -137,7 +137,7 @@ fn geometry_visibility_handles_shared_meshes_and_rejects_invalid_hierarchies() -
     let mut part: ScenePart = serde_json::from_value(definition()["parts"][0].clone())?;
     let mut gltf = geometry();
     gltf["nodes"][4]["mesh"] = 0.into();
-    part.prepare_bones(&packed(&gltf)?)?;
+    part.prepare_bones(packed(&gltf)?.into())?;
     assert_eq!(part.material_nodes, [vec![1, 0], vec![], vec![]]);
     for (node, field, value) in [
         (0, "children", json!([99])),
@@ -146,11 +146,11 @@ fn geometry_visibility_handles_shared_meshes_and_rejects_invalid_hierarchies() -
     ] {
         let mut broken = geometry();
         broken["nodes"][node][field] = value;
-        assert!(part.prepare_bones(&packed(&broken)?).is_err());
+        assert!(part.prepare_bones(packed(&broken)?.into()).is_err());
     }
     let mut cycle = geometry();
     cycle["nodes"][1]["children"] = json!([]);
     cycle["nodes"][3]["children"] = json!([2]);
-    assert!(part.prepare_bones(&packed(&cycle)?).is_err());
+    assert!(part.prepare_bones(packed(&cycle)?.into()).is_err());
     Ok(())
 }

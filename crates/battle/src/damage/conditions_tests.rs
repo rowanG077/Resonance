@@ -1,9 +1,9 @@
 use super::cases::Combat;
 use super::*;
+use crate::tests::prelude::*;
 use crate::{
-    HitProtection, ProtectionMode, Side,
-    conditions::{ConditionLabel, Conditions, Layers},
-    tests::actor,
+    HitProtection, ProtectionMode,
+    conditions::{ConditionLabel, Layers},
 };
 use Condition::{
     AccuracyDown, AccuracyUp, AttackDown, AttackUp, Curse, DefenseDown, DefenseUp, EvasionDown,
@@ -12,7 +12,6 @@ use Condition::{
 };
 use DamageKind::{Magic, Slash, Thrust};
 use Power::{Fixed, Normal, Percent};
-use resonance_content::observe;
 
 fn encounter() -> Combat {
     let mut c = Combat::new(Slash, Normal);
@@ -24,7 +23,7 @@ fn encounter() -> Combat {
 
 #[track_caller]
 fn apply_stat(conditions: &mut Conditions, condition: Condition, value: i16) {
-    assert!(conditions.apply_stat_condition(condition, value, 900, false));
+    assert!(conditions.apply_stat_condition(condition, value, 900, false, Default::default()));
     assert!(conditions.effective().contains(condition));
 }
 
@@ -34,8 +33,6 @@ fn condition_hit(power: Power, condition: Condition) -> Combat {
     c.rule.condition = Some(certain_condition(condition));
     c
 }
-
-use resonance_content::scenarios;
 
 scenarios! {
     encounter_adjustments_compose_with_conditions_and_magic_resistance(
@@ -85,7 +82,7 @@ scenarios! {
 fn ink_skips_the_resistance_roll_and_combines_with_species_familiarity() {
     let mut owner = actor(Side::Party);
     owner.equipment.stats.accuracy = 100;
-    owner.equipment.damage.ailment_resistance = true;
+    owner.equip_ex([Ex::AilmentResistance]);
     let ink = HitCondition {
         condition: AccuracyDown,
         chance: 10,
@@ -104,7 +101,9 @@ fn ink_skips_the_resistance_roll_and_combines_with_species_familiarity() {
         target.species_encounters = count;
         assert_eq!(accuracy(&owner, &target), expected);
     }
-    owner.conditions.bless_stat(AccuracyUp, 10);
+    owner
+        .conditions
+        .bless_stat(AccuracyUp, 10, Default::default());
     // Both flags coexist and cancel, leaving the shared +10 magnitude and 4% familiarity.
     assert_eq!(accuracy(&owner, &target), 114);
 }
@@ -180,20 +179,20 @@ fn physical_buffs_and_protection_apply_their_damage_modifiers() {
             );
         }
         c.owner.conditions = Conditions::default();
-        c.owner.equipment.damage.physical_arte_boost = true;
+        c.owner.equip_ex([Ex::PhysicalArteBoost]);
         c.rule.arte = false;
         assert_eq!(c.probe().amount, baseline);
         c.rule.arte = true;
         assert_eq!(c.probe().amount > baseline, kind == Slash);
         c.rule.arte = false;
-        c.owner.equipment.damage.physical_arte_boost = false;
+        c.owner.equipment.ex.set(Ex::PhysicalArteBoost, false);
         c.owner.conditions = Conditions::from_base(Flare.into());
         assert_eq!(c.probe().amount > baseline, kind == Slash);
         c.owner.equipment.damage.physical_damage_boost = true;
         assert_eq!(c.probe().amount, ring);
         let layers = crate::conditions::PROTECTION.union(Flare.into());
         c.owner.conditions = Conditions::from_base(layers);
-        c.owner.equipment.damage.physical_arte_boost = true;
+        c.owner.equip_ex([Ex::PhysicalArteBoost]);
         c.target.conditions = Conditions::from_base(Guard.into());
         c.target.equipment.damage.physical_damage_reduction = true;
         c.rule.arte = true;
@@ -260,8 +259,7 @@ scenarios! {
         } => [i.hit.protection => HitProtection::Armored, armored.target.conditions.effective() => Weak.into(),
               i.label => Some(ConditionLabel::StatusDown)];
         {
-            c.target.hp = 1;
-            c.target.equipment.max_hp = 100;
+            c.target.set_test_hp(1, 100);
             let i = c.strike();
         } => [c.target.hp => 0, c.target.conditions.effective().is_empty(),
               i.label => None, i.hit.protection => HitProtection::None];
@@ -334,7 +332,7 @@ fn defense_halving_affects_physical_damage_but_not_magic() {
             apply_stat(&mut c.target.conditions, condition, modifier);
             let mut reference = c.clone();
             let target = &mut reference.target;
-            target.conditions.reload_layers(Layers {
+            target.reload_layers(Layers {
                 equipment_overlay: ConditionSet::EMPTY,
                 ..target.conditions.layers()
             });

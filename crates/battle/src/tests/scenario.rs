@@ -4,7 +4,8 @@
 use super::action_request;
 use crate::{ActionId, ActionKey, ActorFrame, ActorId, Battle, BattleFrame, BattleInput};
 use crate::{ApproachParameters, Control, Cue, HitResult, PreparedBattle, Side};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
+use resonance_content::Required;
 use std::fmt::Debug;
 
 /// Positions are specified in the horizontal XZ plane, before spawn and
@@ -15,8 +16,7 @@ pub(crate) fn formation(
     rows: impl IntoIterator<Item = (Side, Control, [f32; 2])>,
 ) -> PreparedBattle {
     let actors = rows.into_iter().map(|(side, control, [x, z])| {
-        let mut actor = super::actor(side).at([x, 0., z]);
-        actor.control = control;
+        let mut actor = super::actor(side).at([x, 0., z]).controlled(control);
         actor.body.collider = radius.map(crate::Collider::sphere);
         actor
     });
@@ -129,15 +129,25 @@ impl Step {
             Wait(n) => ticks = n,
             Hold(sample, n) => (input, ticks) = (sample, n),
         }
-        ensure!(ticks > 0, "a step must produce a frame");
+        (ticks > 0).require("a step must produce a frame")?;
         Ok(std::iter::repeat_n(input, ticks as usize))
     }
 }
 
 impl Battle {
+    /// Admit a preselected action without running the actor clock. Bind the
+    /// start to the requesting actor even when another participant also acts.
+    pub(crate) fn admit(&mut self, request: crate::ActionRequest) -> Result<ActionId> {
+        let start = self.cues.len();
+        self.start_admitted_action(request)?;
+        super::cue_values!(self.cues[start..], Cue::Started { actor, action, .. }
+            if *actor == request.actor => *action)
+        .next()
+        .context("admitted action did not start")
+    }
+
     pub(crate) fn has_sequence(&self, action: ActionKey) -> bool {
-        self.sequences()
-            .any(|(_, sequence)| sequence.action == action)
+        self.sequences().any(|sequence| sequence.action == action)
     }
 
     pub(crate) fn idle(&mut self) -> Result<BattleFrame> {
@@ -234,6 +244,29 @@ impl Battle {
         Ok(starts)
     }
 
+    /// One-based visits since the start of this input sequence. Retain every matching
+    /// cue in publication order, including duplicates on the same visit and events
+    /// during pauses. A short list of expected events also checks all the gaps.
+    pub(crate) fn timeline<T>(
+        &mut self,
+        steps: impl IntoIterator<Item = impl Into<Step>>,
+        mut select: impl FnMut(Cue) -> Option<T>,
+    ) -> Result<Vec<(u32, T)>> {
+        let mut tick = 0;
+        let mut events = vec![];
+        self.visit(steps, |_, frame| {
+            tick += 1;
+            events.extend(
+                frame
+                    .cues
+                    .into_iter()
+                    .filter_map(&mut select)
+                    .map(|event| (tick, event)),
+            );
+        })?;
+        Ok(events)
+    }
+
     pub(crate) fn record(
         &mut self,
         steps: impl IntoIterator<Item = impl Into<Step>>,
@@ -298,10 +331,35 @@ impl BattleFrame {
             .unwrap_or_else(|| panic!("no action start for {owner:?} in {:?}", self.cues))
     }
 
-    pub(crate) fn first_projectile(&self, source: ActionId) -> Option<crate::ProjectileId> {
-        super::cue_values!(self.cues, Cue::ProjectileStarted { projectile, action, .. }
-            if *action == source => *projectile)
-        .next()
+    /// Use the launch cue to distinguish a new projectile from an older
+    /// one that is still visible. These probes require a visible birth.
+    pub(crate) fn launches(
+        &self,
+        source: ActionId,
+    ) -> impl Iterator<Item = &crate::ProjectileFrame> {
+        self.cues
+            .iter()
+            .filter_map(move |cue| match cue {
+                Cue::ProjectileStarted {
+                    projectile, action, ..
+                } if *action == source => Some(*projectile),
+                _ => None,
+            })
+            .map(|id| {
+                self.projectiles
+                    .iter()
+                    .find(|p| p.id == id)
+                    .expect("missing launch frame")
+            })
+    }
+
+    pub(crate) fn release_count(&self) -> usize {
+        super::count_cues!(self.cues, Cue::Released { .. })
+    }
+
+    pub(crate) fn sounds(&self) -> Vec<u16> {
+        super::cue_values!(self.cues, Cue::Sound {sound: crate::Sound::Cue(id), ..} => *id)
+            .collect()
     }
 
     #[track_caller]

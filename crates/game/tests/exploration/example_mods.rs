@@ -1,10 +1,10 @@
 //! The installed examples use normal acquisition, preparation, playback and save identities.
 #![cfg(feature = "test-support")]
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use resonance_battle::{Activity, ActorId, Battle, BattlePhase, Cue, TechniqueId};
 use resonance_content::{
+    Required,
     arte::document as arte,
-    characters,
     diagnostics::Diagnostics,
     items,
     library::Library,
@@ -12,9 +12,9 @@ use resonance_content::{
     resources::{Key, NativeBindings},
 };
 use resonance_events::{
-    GameplayRandom,
+    GameplayRandom, ScriptResult,
     battle::{DefeatPolicy, Encounter, Setup},
-    input::Button,
+    input::Button::{Accept, Down},
 };
 use resonance_game::{
     battle::{
@@ -22,22 +22,15 @@ use resonance_game::{
         results::Candidate,
         rewards::{self, EnemyReward, RewardInput},
     },
-    field::shop::Shop,
+    field::Service,
+    menu::Resources,
 };
 use std::path::PathBuf;
 
-use super::{Arc, FieldInput, Party, common};
-use resonance_game::field::tap as press;
+use super::{Party, common};
+use common::field_menu::inputs;
 
-const MODS: [&str; 7] = [
-    "ghost-wolf",
-    "haste",
-    "martel-chamber",
-    "echo-charm",
-    "all-multiply",
-    "unison-force",
-    "unlock-limit",
-];
+// Purchase order is also the order in which the consumables must be tried.
 const SHOPS: [(&str, &str); 4] = [
     ("echo-charm", "snow-white"),
     ("all-multiply", "halo"),
@@ -46,63 +39,57 @@ const SHOPS: [(&str, &str); 4] = [
 ];
 
 fn purchase(
-    resources: Arc<resonance_game::menu::Resources>,
+    resources: &Resources,
     party: &mut Party,
-    item: &items::Key,
+    name: &str,
     shop: &str,
-) -> Result<()> {
-    // Enter the original merchant service, whose sole adapter resolves its shop key.
+) -> Result<items::Key> {
+    let item = items::Key::new(format!("items/{name}"))?;
+    (!party.items.contains_key(&item))
+        .require_with(|| format!("loading the mod granted {item}"))?;
     let key = Key::<ShopDefinition>::new(format!("shops/{shop}"))?;
-    let shops = resources
-        .files
-        .document::<NativeBindings<ShopDefinition>>("bindings/shops.jsonc")?;
+    let shops: &NativeBindings<ShopDefinition> =
+        resources.files.document("bindings/shops.jsonc")?;
     let selector = u16::try_from(shops.original(&key)?)?;
-    let mut events = common::merchant_request(&resources, selector, party.clone())?;
+    let mut events = common::merchant_request(resources, selector, party.clone())?;
     let request = events
         .world
         .menu_request
         .take()
-        .context("merchant did not request its menu")?;
-    ensure!(
-        request.target == resonance_events::menu::Target::Shop(key.clone()),
-        "merchant selected wrong shop"
-    );
+        .context("missing merchant menu")?;
+    assert_eq!(request.target, resonance_events::menu::Target::Shop(key));
     let staged = events.world.party.as_mut().unwrap();
-    let mut page = Shop::open(
-        key,
-        resources,
+    let mut page = Service::vendor(
+        request,
+        resources.clone(),
         staged,
-        request.operation,
         Default::default(),
         false,
     )?;
-    for _ in 0..16 {
-        page.step(FieldInput::default(), staged)?;
-    }
-    page.step(press(Button::Accept), staged)?;
-    let index = page
-        .rows
-        .iter()
-        .position(|row| &row.id == item)
-        .context("example absent from real shop rows")?;
-    for _ in 0..index {
-        page.step(press(Button::Down), staged)?;
-        // Let any one-row scroll finish before the next button tap.
-        for _ in 0..4 {
-            page.step(FieldInput::default(), staged)?;
+    let play = |page: &mut Service, party: &mut Party, buttons: &[_], ticks| -> Result<()> {
+        for input in inputs(buttons, ticks) {
+            page.step(input, party)?;
         }
+        Ok(())
+    };
+    play(&mut page, staged, &[], 16)?;
+    play(&mut page, staged, &[Accept], 0)?;
+    let rows = &page.activity.shop().unwrap().rows;
+    let index = rows
+        .iter()
+        .position(|row| row.id == item)
+        .context("missing shop row")?;
+    for _ in 0..index {
+        play(&mut page, staged, &[Down], 4)?;
     }
-    let price = page.unit_price(item, staged);
-    let before = staged.gald;
-    page.step(press(Button::Accept), staged)?;
-    page.step(press(Button::Accept), staged)?;
-    ensure!(
-        staged.items.get(item) == Some(&1) && staged.gald == before - price,
-        "shop did not commit its displayed price"
-    );
+    let shop = page.activity.shop().unwrap();
+    let expected = staged.gald - shop.unit_price(resources, &item, staged);
+    play(&mut page, staged, &[Accept, Accept], 0)?;
+    observe!(item; staged.items.get(&item) => Some(&1); staged.gald => expected;);
     *party = events.world.party.take().unwrap();
-    Ok(())
+    Ok(item)
 }
+
 fn actor_state(battle: &Battle, actor: ActorId) -> String {
     let frame = battle.snapshot();
     let owner = &battle.actors()[actor.index()];
@@ -164,20 +151,10 @@ fn action(
     let quote = battle
         .technique_tp_cost(actor, action)
         .context("missing TP quote")?;
-    ensure!(
-        battle.technique_tp_cost(actor, action) == Some(quote),
-        "display query changed the quote"
-    );
+    (battle.technique_tp_cost(actor, action) == Some(quote))
+        .require("display query changed the quote")?;
     let tp = battle.actors()[actor.index()].tp;
-    ensure!(
-        battle.queue_technique_target(actor, action, target)?,
-        "example command {arte} ({id}, action {action:?}, actor {actor:?}, target {target:?}) was rejected: current={:?}, enabled={}, admitted={}, target_eligible={}; {}",
-        battle.technique_is_current(actor, id),
-        battle.technique_enabled(actor, action),
-        battle.technique_queue_admitted(actor, action),
-        battle.technique_target_eligible(actor, action, target),
-        actor_state(battle, actor)
-    );
+    battle.queue_technique_target(actor, action, target)?.require_with(|| format!("example command {arte} ({id}, action {action:?}, actor {actor:?}, target {target:?}) was rejected: current={:?}, enabled={}, admitted={}, target_eligible={}; {}", battle.technique_is_current(actor, id), battle.technique_enabled(actor, action), battle.technique_queue_admitted(actor, action), battle.technique_target_eligible(actor, action, target), actor_state(battle, actor)))?;
     // Manual control retains a menu queue until an actual player/action callback.
     let mut cues =
         candidate.world_update(battle, common::battle::request(actor, action, target))?;
@@ -188,10 +165,8 @@ fn action(
             // Released spells keep their own clock after the caster recovers.
             && !battle.snapshot().actions.iter().any(|(_, owner, _)| *owner == actor)
         {
-            ensure!(
-                battle.actors()[actor.index()].tp == tp - u16::try_from(quote)?,
-                "displayed and settled TP differ"
-            );
+            (battle.actors()[actor.index()].tp == tp - u16::try_from(quote)?)
+                .require("displayed and settled TP differ")?;
             return Ok(cues);
         }
     }
@@ -209,8 +184,13 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
     let lloyd = ActorId::from_index(0)?;
     let raine = ActorId::from_index(1)?;
     let enemy = ActorId::from_index(2)?;
-    let unmodded = common::menu_resources(common::gameplay(&Library::open(&base, &[])?, true)?)?;
-    let selections = MODS.chunks(1).chain(std::iter::once(MODS.as_slice()));
+    let unmodded = Resources::prepare(common::gameplay(&Library::open(&base, &[])?, true)?)?;
+    let mods = ["ghost-wolf", "haste", "martel-chamber"]
+        .into_iter()
+        .chain(SHOPS.map(|(name, _)| name))
+        .collect::<Vec<_>>();
+    assert_eq!(mods.len(), 7);
+    let selections = mods.chunks(1).chain(std::iter::once(mods.as_slice()));
     for (context, selected) in selections.enumerate() {
         eprintln!("running example context {context}: {selected:?}");
         let story = if selected.contains(&"unison-force") {
@@ -221,26 +201,32 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
         let layers: Vec<_> = selected.iter().map(|name| source.join(name)).collect();
         let library =
             Library::open_paths(&base, &layers).with_context(|| format!("admit {selected:?}"))?;
-        let resources = common::menu_resources(common::captured(&library, &[])?)?;
+        let resources = Resources::prepare(common::captured(&library, &[])?)?;
         let files = &resources.files;
         let session = &resources.session;
         let menus = &session.rules;
+        let formation = [library.native_key(1)?, library.native_key(4)?];
         let mut party = Party::new(session, Default::default())?;
-        let lloyd_key = library.native_key::<characters::Entry>(1)?;
-        let raine_key = library.native_key::<characters::Entry>(4)?;
-        party.formation = vec![lloyd_key.clone(), raine_key.clone()];
-        party.field_leader = Some(lloyd_key.clone());
+        party.formation = formation.to_vec();
+        party.field_leader = Some(formation[0].clone());
         party.gald = 100_000;
         party.settings.battle_controls.fill(0);
+        let capture = |party: &Party, setup| {
+            Assets::capture(
+                &mut library
+                    .prepare(Diagnostics::new(true), &|| false)
+                    .with_common(files)?,
+                session,
+                party.clone(),
+                setup,
+            )
+        };
+        let mut equipment = Vec::new();
+        let mut consumables = Vec::new();
         if selected.contains(&"martel-chamber") {
             let ring = items::Key::new("items/momentum-ring")?;
-            ensure!(
-                !party.items.contains_key(&ring),
-                "loading the mod granted the ring"
-            );
-            let boss = Assets::capture(
-                &mut library.snapshot_with(files)?,
-                session,
+            (!party.items.contains_key(&ring)).require("loading the mod granted the ring")?;
+            let boss = capture(
                 &party,
                 Setup {
                     encounter: Encounter::Formation(Key::new(
@@ -251,8 +237,6 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
                     music: Some(Key::new("audio/music/the-struggle-to-survive")?),
                     route: [0; 5],
                 },
-                Diagnostics::new(true),
-                &|| false,
             )?;
             let [spawn] = boss.enemies.spawns.as_slice() else {
                 anyhow::bail!("the Glass Golem should fight alone");
@@ -276,110 +260,79 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
             )?
             .party;
             assert_eq!(party.items.get(&ring), Some(&1));
+            equipment.push(ring);
         }
         for (name, shop) in SHOPS {
-            if !selected.contains(&name) {
-                continue;
-            }
-            let item = items::Key::new(format!("items/{name}"))?;
-            ensure!(
-                !party.items.contains_key(&item),
-                "loading the mod granted an item"
-            );
-            purchase(resources.clone(), &mut party, &item, shop)?;
-        }
-        for (source, name) in [
-            ("martel-chamber", "momentum-ring"),
-            ("echo-charm", "echo-charm"),
-        ] {
-            if selected.contains(&source) {
-                let item = items::Key::new(format!("items/{name}"))?;
-                let member = party.member_index(&lloyd_key).map_err(anyhow::Error::msg)?;
-                let kind = session.rules.items[&item]
-                    .equipment_kind()
-                    .context("expected equippable gear")?;
-                let slot = party.members[member].preferred_equipment_slot(kind);
-                party.equip_slot(session, member, slot, Some(&item))?;
-                ensure!(
-                    party.members[member].equipped(slot) == Some(&item),
-                    "acquired gear was not equipped"
-                );
+            if selected.contains(&name) {
+                let item = purchase(&resources, &mut party, name, shop)?;
+                if name == "echo-charm" {
+                    equipment.push(item);
+                } else {
+                    consumables.push((name, item));
+                }
             }
         }
-        for (name, owner, level) in [("ghost-wolf", &lloyd_key, 6), ("haste", &raine_key, 12)] {
-            if !selected.contains(&name) {
-                continue;
-            }
-            let arte = arte::Key::new(format!("battle/artes/{name}"))?;
-            ensure!(
-                !party.member(owner).unwrap().techniques.contains(&arte),
-                "loading the mod granted an arte"
-            );
-            let index = party.member_index(owner).map_err(anyhow::Error::msg)?;
-            party
-                .raise_level(session, index, level, None, || 0)
-                .map_err(anyhow::Error::msg)?;
-            ensure!(
-                party.member(owner).unwrap().techniques.contains(&arte),
-                "normal level acquisition missed the arte"
-            );
+        for item in &equipment {
+            let index = party.member_index(&formation[0]).runtime()?;
+            let kind = menus.items[item]
+                .equipment_kind()
+                .context("expected equippable gear")?;
+            let slot = party.members[index].preferred_equipment_slot(kind);
+            party.equip_slot(session, index, slot, Some(item))?;
+            assert_eq!(party.members[index].equipped(slot), Some(item));
         }
         let basic_key = library.native_key::<arte::Entry>(1)?;
-        if selected.contains(&"martel-chamber") || selected.contains(&"echo-charm") {
-            let index = party.member_index(&lloyd_key).map_err(anyhow::Error::msg)?;
-            let level = u8::try_from(
-                library
-                    .catalogue::<arte::Entry>()?
-                    .get(&basic_key)?
-                    .rules
-                    .required_level,
-            )?;
+        let mut learn = |owner: usize, key: &arte::Key, level: Option<u8>| -> Result<()> {
+            let index = party.member_index(&formation[owner]).runtime()?;
+            let member = &party.members[index];
+            let level = match level {
+                Some(level) => {
+                    (!member.training.techniques.contains(key))
+                        .require_with(|| format!("loading granted {key}"))?;
+                    level
+                }
+                None => member
+                    .level
+                    .max(library.entry(key)?.rules.required_level.try_into()?),
+            };
             party
-                .raise_level(
-                    session,
-                    index,
-                    level.max(party.members[index].level),
-                    None,
-                    || 0,
-                )
-                .map_err(anyhow::Error::msg)?;
-            ensure!(
-                party.members[index].techniques.contains(&basic_key),
-                "normal level acquisition missed the native arte {basic_key} used to exercise equipment"
-            );
+                .raise_level(session, index, level, None, || 0)
+                .runtime()?;
+            party.members[index]
+                .training
+                .techniques
+                .contains(key)
+                .require_with(|| format!("failed to learn {key}"))
+        };
+        let named = |name| arte::Key::new(format!("battle/artes/{name}"));
+        for (name, owner, level) in [("ghost-wolf", 0, 6), ("haste", 1, 12)] {
+            if selected.contains(&name) {
+                learn(owner, &named(name)?, Some(level))?;
+            }
         }
-        let mut snapshot = library.snapshot_with(files)?;
-        let assets = Assets::capture(
-            &mut snapshot,
-            session,
+        if !equipment.is_empty() {
+            learn(0, &basic_key, None)?;
+        }
+        let assets = capture(
             &party,
             native_formation(&library, 2, 13, DefeatPolicy::ResumeEvent)?,
-            Diagnostics::new(true),
-            &|| false,
         )?;
-        let mut sounds = resonance_content::battle_audio::Selection::default();
+        let mut sounds = resonance_content::field_audio::Selection::default();
         let prepared = assets.prepare_fixture(
             PrepareOptions {
                 random_seed: 0x4153,
                 story,
                 ..Default::default()
             },
-            |sound| {
-                assets
-                    .audio
-                    .collect(&mut sounds, files.diagnostics(), sound)
-            },
+            |sound| assets.audio.collect(&mut sounds, sound),
             |rows| {
                 for (index, (actor, setup)) in rows.iter_mut().enumerate() {
-                    actor.position = [
-                        if index < 2 {
-                            0.
-                        } else {
-                            80. + (index - 2) as f32 * 500.
-                        },
-                        0.,
-                        0.,
-                    ];
+                    let x = if index < 2 {
+                        0.
+                    } else {
+                        80. + (index - 2) as f32 * 500.
+                    };
+                    actor.position = [x, 0., 0.];
                     actor.hp = 100_000;
                     actor.equipment.max_hp = 100_000;
                     actor.tp = 999;
@@ -401,64 +354,45 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
         )?;
         ready(&mut candidate, &mut core, lloyd)?;
         let basic_arte = common::battle::technique(&library, &basic_key)?;
-        let named = |name: &str| {
-            common::battle::technique(&library, &arte::Key::new(format!("battle/artes/{name}"))?)
-        };
+        let technique = |name| common::battle::technique(&library, &named(name)?);
         let mut cast = |core: &mut Battle, actor, target, arte| {
             action(&mut candidate, core, &library, actor, target, arte)
         };
         let contacts = |cues: &[Cue]| {
-            cues.iter()
-                .filter(|cue| matches!(cue, Cue::Hit {owner,..} if *owner==lloyd))
-                .count()
+            resonance_content::count_matches!(
+                cues, Cue::Hit {owner, ..} if *owner == lloyd
+            )
         };
         if selected.contains(&"ghost-wolf") {
-            let cues = cast(&mut core, lloyd, enemy, named("ghost-wolf")?)?;
-            ensure!(
-                contacts(&cues) >= 2,
-                "Ghost Wolf did not resolve both real contacts"
-            );
+            let cues = cast(&mut core, lloyd, enemy, technique("ghost-wolf")?)?;
+            assert!(contacts(&cues) >= 2, "Ghost Wolf lost a contact");
         }
         if selected.contains(&"haste") {
-            let cues = cast(&mut core, raine, lloyd, named("haste")?)?;
-            ensure!(
-                core.actors()[lloyd.index()].haste.remaining() > 0,
-                "Haste did not affect its selected ally"
-            );
-            let clock_sounds: Vec<_> = cues
-                .iter()
-                .filter_map(|cue| match cue {
-                    Cue::Sound { actor, sound, .. } => Some((actor, sound)),
-                    _ => None,
-                })
-                .collect();
+            let cues = cast(&mut core, raine, lloyd, technique("haste")?)?;
+            let clock_sounds: Vec<_> = resonance_content::matching_values!(
+                cues, Cue::Sound {actor, sound, ..} => (actor, sound)
+            )
+            .collect();
             eprintln!("Haste clock sound events: {clock_sounds:?}");
-            ensure!(
-                clock_sounds.len() >= 23,
-                "clock sound events were lost: {} events {clock_sounds:?}; {}",
-                clock_sounds.len(),
-                actor_state(&core, raine)
-            );
-            ensure!(
-                !sounds.streams.is_empty() || !sounds.voices.is_empty(),
-                "named voices were not selected"
+            (clock_sounds.len() >= 23).require_with(|| {
+                format!(
+                    "clock sound events were lost: {} events {clock_sounds:?}; {}",
+                    clock_sounds.len(),
+                    actor_state(&core, raine)
+                )
+            })?;
+            observe!("Haste";
+                core.actors()[lloyd.index()].haste.remaining() > 0;
+                !sounds.streams.is_empty() || !sounds.voices.is_empty(), "named voices missing";
             );
         }
         if selected.contains(&"martel-chamber") {
-            ensure!(
-                core.actors()[lloyd.index()]
-                    .equipment
-                    .combo_damage
-                    .iter()
-                    .any(|curve| curve.bonus_basis_points(1) == 30
-                        && curve.bonus_basis_points(51) == 1500),
-                "equipment combo policy did not reach the real actor"
+            let curves = &core.actors()[lloyd.index()].equipment.combo_damage;
+            resonance_content::assert_member!(
+                curves, curve if (curve.bonus_basis_points(1), curve.bonus_basis_points(51)) == (30, 1500)
             );
             let cues = cast(&mut core, lloyd, enemy, basic_arte)?;
-            ensure!(
-                contacts(&cues) > 0,
-                "equipped Momentum did not execute a real contact"
-            );
+            assert!(contacts(&cues) > 0, "Momentum did not execute a contact");
         }
         if selected.contains(&"echo-charm") {
             let mut free = false;
@@ -469,14 +403,10 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
                     break;
                 }
             }
-            ensure!(free, "Echo never prepared and settled a free successor");
+            free.require("Echo never prepared and settled a free successor")?;
         }
-        for (name, _) in SHOPS
-            .into_iter()
-            .filter(|(name, _)| selected.contains(name) && *name != "echo-charm")
-        {
+        for (name, key) in consumables {
             ready(&mut candidate, &mut core, lloyd)?;
-            let key = items::Key::new(format!("items/{name}"))?;
             let item = menus.item_ui_handle(&key)?;
             core.queue_item(resonance_battle::item::Release {
                 user: lloyd,
@@ -486,9 +416,8 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
             let mut released = false;
             for _ in 0..300 {
                 let cues = candidate.world_update(&mut core, Default::default())?;
-                if cues
-                    .iter()
-                    .any(|cue| matches!(cue, Cue::ItemReleased {user, ..} if *user == lloyd))
+                if resonance_content::matching_values!(cues, Cue::ItemReleased {user,..} => *user)
+                    .any(|user| user == lloyd)
                 {
                     eprintln!(
                         "released {key} (item {item}, user {lloyd:?}, target {raine:?}): gauge={}, saved={}, available={}, story={story}, cues={cues:?}; {}",
@@ -501,26 +430,18 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
                     break;
                 }
             }
-            ensure!(
-                released && !candidate.persistent_party().items.contains_key(&key),
-                "item release did not consume its actual keyed stack"
-            );
+            observe!(key; released; !candidate.persistent_party().items.contains_key(&key););
             match name {
-                "all-multiply" => {
-                    ensure!(core.all_multiply_active(), "All-Multiply did not activate")
-                }
-                "unison-force" => ensure!(
-                    core.unison_gauge() == resonance_battle::MAX_UNISON_GAUGE,
-                    "Unison Force {key} (item {item}) did not fill the gauge: raw={}, saved={}, available={}, story={story}; {}",
+                "all-multiply" => assert!(core.all_multiply_active()),
+                "unison-force" => assert_eq!(
                     core.unison_gauge(),
+                    resonance_battle::MAX_UNISON_GAUGE,
+                    "{key} saved={}, available={}, story={story}; {}",
                     core.saved_unison_gauge(),
                     core.snapshot().unison_available,
                     actor_state(&core, lloyd)
                 ),
-                "unlock-limit" => ensure!(
-                    core.actors()[raine.index()].overlimit.is_active(),
-                    "Unlock Limit did not activate"
-                ),
+                "unlock-limit" => assert!(core.actors()[raine.index()].overlimit.is_active()),
                 _ => unreachable!(),
             }
             for _ in 0..125 {
@@ -533,18 +454,14 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
         disabled.recover(&unmodded.session)?;
         let mut restored: Party = serde_json::from_slice(&serde_json::to_vec(&disabled)?)?;
         restored.recover(session)?;
-        ensure!(
-            serde_json::to_vec(&restored)? == bytes,
-            "mod toggle changed party progress for {selected:?}"
-        );
-        ensure!(
-            restored.formation == [lloyd_key.clone(), raine_key.clone()],
-            "save changed owner identity"
+        observe!(format_args!("mod toggle {selected:?}");
+            serde_json::to_vec(&restored)? => bytes, "mod toggle changed party progress";
+            restored.formation => formation, "save changed owner identity";
         );
         for &name in selected {
-            ensure!(
+            assert!(
                 String::from_utf8_lossy(&bytes).contains(name),
-                "save lost a learned, equipped or discovered mod resource key"
+                "save lost {name}"
             );
         }
         eprintln!("validated example context {context}");

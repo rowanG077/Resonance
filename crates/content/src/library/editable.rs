@@ -4,7 +4,6 @@ use super::*;
 use crate::{
     action::Effect,
     media::{self, Binding, export},
-    resources::Resource,
 };
 
 /// Physical patch scripts are layer operations. Only their targets are assets.
@@ -49,7 +48,8 @@ impl Kind {
             return Ok((Self::Media(entry.clone()), key.into()));
         }
         if key.contains('#') {
-            requirements!("unknown media {name}" => name == key, key.starts_with(Effect::ROOT));
+            (name == key && key.starts_with(Effect::ROOT))
+                .require_with(|| format!("unknown media {name}"))?;
             let bank = library.resource_entry(Effect::FAMILY, key)?;
             return Ok((Self::Program, bank));
         }
@@ -78,7 +78,7 @@ pub fn list(root: &Path, mods: &[PathBuf]) -> Result<BTreeSet<String>> {
     let library = inputs.select(Some((english, english)))?;
     for (name, file) in &library.index.files {
         if public(name) && (file.layer.is_some() || file.document.is_some()) {
-            names.insert(name.clone());
+            names.insert(name.to_string());
         }
     }
     for (bank, effect) in library.catalogue::<Effect>()?.iter() {
@@ -111,11 +111,12 @@ impl Asset {
             (Some(id), path) if !path.ends_with(".messages") => (Some(id), path),
             _ => (None, name),
         };
-        requirements!("{name} is a layer input. Choose a public asset from assets list" =>
-            public(key),
-            !(language.is_some()
-                && (key.ends_with(".sym") || key.starts_with("localization/")))
-        );
+        (public(key)
+            && (!(language.is_some()
+                && (key.ends_with(".sym") || key.starts_with("localization/")))))
+        .require_with(|| {
+            format!("{name} is a layer input. Choose a public asset from assets list")
+        })?;
         let english = Language::English.name();
         let audio = localization::audio_resource(key);
         let (text, dub) = match language {
@@ -143,7 +144,7 @@ impl Asset {
             } else {
                 library.language()
             };
-            ensure!(selected == id, "unknown language {id:?} for {key}");
+            (selected == id).require_with(|| format!("unknown language {id:?} for {key}"))?;
         }
         let (mut roles, consumers) = library.asset_usage(key);
         let file = match &kind {
@@ -183,7 +184,7 @@ impl Asset {
     }
 
     pub fn overrides(&self) -> &[Override] {
-        self.library.index.files[&self.owner]
+        self.library.index.files[self.owner.as_str()]
             .overrides
             .as_deref()
             .map_or(&[], Vec::as_slice)

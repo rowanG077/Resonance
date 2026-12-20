@@ -19,8 +19,10 @@ fn world(flags: u16) -> GameWorld {
     let mut party = roster(&data());
     party.battle_rules.modifiers = flags;
     GameWorld {
-        party: Some(party),
-        random_state: 0x12345678,
+        story: crate::Story {
+            random_state: 0x12345678,
+            ..crate::Story::new(party)
+        },
         ..Default::default()
     }
 }
@@ -100,7 +102,7 @@ fn battle_flags_survive_field_transfer_and_saved_progress() {
         edited["party"]["battle_rules"]["modifiers"] = flags.into();
         let progress: SavedProgress = serde_json::from_value(edited).unwrap();
         let (world, _) = progress.into_state(&data).unwrap().into_world();
-        let party = world.party.unwrap();
+        let party = world.story.party.unwrap();
         let supported = flags & crate::battle::Rules::SUPPORTED_MODIFIERS;
         assert_eq!(party.battle_rules.modifiers, supported, "{flags:#06x}");
         assert_eq!(

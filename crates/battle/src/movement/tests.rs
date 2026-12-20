@@ -1,11 +1,8 @@
 use super::*;
-use crate::conditions::{Condition, ConditionSet};
+use crate::tests::prelude::*;
 use crate::{
-    ActorId, AttackEvent, Battle, Cue, PreparedAttack, Side,
-    tests::{
-        actor, assert_close, prepared_action,
-        scenario::Step::{self, Pause, Start, Tick, Wait},
-    },
+    AttackEvent, PreparedAttack,
+    tests::{prepared_action, scenario::Step},
 };
 use resonance_content::battle_action::Command::{Braking, FaceTarget, Gravity, Move};
 
@@ -42,7 +39,7 @@ fn battle(attack: PreparedAttack) -> Battle {
     owner.movement.direction = [1., 0., 0.];
     let action = crate::ActionDefinition::attack(attack, 0);
     let mut prepared = prepared_action(vec![owner, actor(Side::Enemy)], action);
-    prepared.actors[0].equipment.combo_traits.aerial_arte = true;
+    prepared.actors[0].equip_ex([Ex::AerialArte]);
     prepared.resources.actor_setup[0].techniques[0]
         .capabilities
         .aerial = true;
@@ -210,8 +207,7 @@ crate::tests::scenario::commands! {
         })
     ) {
         {
-            b.actors[0].position[1] = 2.;
-            b.actors[0].movement.vertical = 2.;
+            b.actors[0].set_vertical_motion(2., 2.);
         } LAUNCH -> start[owner] => [owner.position[1] => 4.];
         {
             let action = start.actions[0].0;

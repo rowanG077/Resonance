@@ -1,8 +1,8 @@
+use super::Event;
 use super::{Observation, Oracle, Trace, compare};
-use anyhow::{Context as ContextExt, Result, ensure};
-use resonance_content::requirements;
-use serde_json::json;
-use std::{collections::BTreeSet, fs, path::PathBuf, process::Command};
+use crate::battle::prelude::*;
+use anyhow::{Context as ContextExt, Result};
+use std::{fs, process::Command};
 
 const CONTACT: &[&str] = &["owner", "target", "clock", "presentation_clock"];
 
@@ -11,7 +11,7 @@ pub(super) fn condition_branch(trace: &Trace, attempts: &[serde_json::Value]) ->
         .iter()
         .map(|attempt| {
             trace.events.iter().any(|event| {
-                event["kind"] == "condition_changed"
+                event["kind"] == Event::ConditionChanged
                     && event.agrees(attempt, CONTACT)
                     && event.condition_transition(&attempt["condition"]) == Some((false, true))
             })
@@ -20,17 +20,8 @@ pub(super) fn condition_branch(trace: &Trace, attempts: &[serde_json::Value]) ->
 }
 
 fn require_source_admission(source: &Trace) -> Result<()> {
-    ensure!(
-        !source.frames.is_empty(),
-        "source trace has no execution window"
-    );
-    ensure!(
-        source.setup["input"]["bound_admission_after_updates"].is_u64(),
-        "source capture has no witnessed requested action admission; gaps: {:?}; other selection: {}",
-        source.incomplete_observations,
-        source.assessment["other_selection"],
-    );
-    Ok(())
+    (!source.frames.is_empty()).require("source trace has no execution window")?;
+    source.setup["input"]["bound_admission_after_updates"].is_u64().require_with(|| format!("source capture has no witnessed requested action admission; gaps: {:?}; other selection: {}", source.incomplete_observations, source.assessment["other_selection"]))
 }
 
 #[test]
@@ -88,11 +79,8 @@ fn every_arte_matches_dolphin() -> Result<()> {
     }
     let assets = env("RESONANCE_TEST_ASSETS").unwrap_or_else(|| repo.join("local/steam-assets"));
     let output = env("RESONANCE_ARTE_OUTPUT").context("set RESONANCE_ARTE_OUTPUT")?;
-    ensure!(
-        !output.exists(),
-        "preserve existing output: {}",
-        output.display()
-    );
+    (!output.exists())
+        .require_with(|| format!("preserve existing output: {}", output.display()))?;
     fs::create_dir_all(&output)?;
     let mut oracle = Oracle::load(&assets)?;
     // Optional branch discovery is bounded and uses the same CPU-only oracle/cache.
@@ -105,9 +93,8 @@ fn every_arte_matches_dolphin() -> Result<()> {
                 .context("native seeds must be FIRST..LAST (inclusive)")?;
             let first: u64 = first.parse()?;
             let last: u64 = last.parse()?;
-            requirements!("native seed selection requires 1–64 candidates" =>
-                first <= last, last - first < 64
-            );
+            (first <= last && last - first < 64)
+                .require("native seed selection requires 1–64 candidates")?;
             Ok(first..=last)
         })
         .transpose()?;
@@ -121,19 +108,21 @@ fn every_arte_matches_dolphin() -> Result<()> {
     let filter = std::env::var("RESONANCE_ARTE_CASES").unwrap_or_default();
     let requested: BTreeSet<_> = filter.split(',').filter(|id| !id.is_empty()).collect();
     for id in &requested {
-        ensure!(all.iter().any(|case| case.id == *id), "unknown arte {id}");
+        all.iter()
+            .any(|case| case.id == *id)
+            .require_with(|| format!("unknown arte {id}"))?;
     }
     let shard = std::env::var("RESONANCE_ARTE_SHARD").unwrap_or_else(|_| "0/1".into());
     let (index, count) = shard.split_once('/').context("shard must be INDEX/COUNT")?;
     let (index, count): (usize, usize) = (index.parse()?, count.parse()?);
-    ensure!(count > 0 && index < count, "invalid shard {shard}");
+    (count > 0 && index < count).require_with(|| format!("invalid shard {shard}"))?;
     let cases: Vec<_> = all
         .iter()
         .filter(|case| requested.is_empty() || requested.contains(case.id.as_str()))
         .skip(index)
         .step_by(count)
         .collect();
-    ensure!(!cases.is_empty(), "empty catalogue selection");
+    (!cases.is_empty()).require("empty catalogue selection")?;
     report_to(
         output.join("inventory.json"),
         &json!({
@@ -195,34 +184,42 @@ fn every_arte_matches_dolphin() -> Result<()> {
                 let stun = source.setup["contact_stun"]
                     .as_array()
                     .is_some_and(|values| !values.is_empty());
-                requirements! {
-                    "observed random inputs cannot be combined with seed selection" =>
-                        source.setup.get("random_inputs").is_none();
-                    "seed selection requires independently witnessed chance branches" =>
-                        stun || !effects.is_empty() || !conditions.is_empty();
-                }
+                source
+                    .setup
+                    .get("random_inputs")
+                    .is_none()
+                    .require("observed random inputs cannot be combined with seed selection")?;
+                (stun || !effects.is_empty() || !conditions.is_empty())
+                    .require("seed selection requires independently witnessed chance branches")?;
                 for binding in &effects {
-                    requirements!("conditional effect lacks its witnessed callback attempts" =>
-                        binding["owner"].is_u64(), binding["bank"].is_string(), binding["program"].is_u64(),
-                        binding["attempts"].as_array().is_some_and(|attempts| !attempts.is_empty())
-                    );
+                    (binding["owner"].is_u64()
+                        && binding["bank"].is_string()
+                        && binding["program"].is_u64()
+                        && binding["attempts"]
+                            .as_array()
+                            .is_some_and(|attempts| !attempts.is_empty()))
+                    .require("conditional effect lacks its witnessed callback attempts")?;
                 }
                 for (attempt, applied) in conditions
                     .iter()
                     .zip(condition_branch(&source, &conditions))
                 {
-                    requirements!("conditional ailment lacks its witnessed contact outcome" =>
-                        attempt["condition"].is_string(), attempt["applied"]==applied,
-                        attempt["chance_percent"].as_u64().is_some_and(|p| (1..100).contains(&p)),
-                        CONTACT.iter().all(|&key|attempt[key].is_u64()),
-                        source.events_of("hit").any(|event|event.agrees(attempt,CONTACT)
-                            && event["hp_change"].as_i64().is_some_and(|loss|loss<0))
-                    );
+                    (attempt["condition"].is_string()
+                        && attempt["applied"] == applied
+                        && attempt["chance_percent"]
+                            .as_u64()
+                            .is_some_and(|p| (1..100).contains(&p))
+                        && CONTACT.iter().all(|&key| attempt[key].is_u64())
+                        && select!(source.events, kind = Event::Hit).any(|event| {
+                            event.agrees(attempt, CONTACT)
+                                && event["hp_change"].as_i64().is_some_and(|loss| loss < 0)
+                        }))
+                    .require("conditional ailment lacks its witnessed contact outcome")?;
                 }
                 let branch = |trace: &Trace| {
                     json!({
                         "contact_stun": if stun { trace.setup["contact_stun"].clone() } else { serde_json::Value::Null },
-                        "effects": select!(trace.events, kind = "program_started").filter(|event| effects.iter().any(|binding| event.agrees(binding, &["owner","bank","program"]))).collect::<Vec<_>>(),
+                        "effects": select!(trace.events, kind = Event::ProgramStarted).filter(|event| effects.iter().any(|binding| event.agrees(binding, &["owner","bank","program"]))).collect::<Vec<_>>(),
                         "conditions": condition_branch(trace, &conditions),
                     })
                 };
@@ -268,11 +265,12 @@ fn every_arte_matches_dolphin() -> Result<()> {
                 .arg(directory.join("native.json"))
                 .output()
                 .context("start independent native damage envelope")?;
-            ensure!(
-                damage.status.success(),
-                "native damage observation: {}",
-                String::from_utf8_lossy(&damage.stderr)
-            );
+            damage.status.success().require_with(|| {
+                format!(
+                    "native damage observation: {}",
+                    String::from_utf8_lossy(&damage.stderr)
+                )
+            })?;
             let native: Trace = serde_json::from_slice(&fs::read(directory.join("native.json"))?)?;
             native_observations_complete = Some(native.incomplete_observations.is_empty());
             stage = if source_observations_complete == Some(false)
@@ -283,11 +281,10 @@ fn every_arte_matches_dolphin() -> Result<()> {
                 "comparison"
             };
             if let Some(expected) = source.setup.get("contact_stun") {
-                requirements!("contact stun outcomes differ" =>
-                    native.setup.get("contact_stun") == Some(expected)
-                );
+                (native.setup.get("contact_stun") == Some(expected))
+                    .require("contact stun outcomes differ")?;
             }
-            compare::equivalent(&source, &native)?;
+            compare::compare([source, native])?;
             Ok(())
         })();
         let error = result.err().map(|error| format!("{error:#}"));
@@ -306,11 +303,11 @@ fn every_arte_matches_dolphin() -> Result<()> {
         .iter()
         .filter(|row| row["error"] != serde_json::Value::Null)
         .count();
-    ensure!(
-        failed == 0,
-        "{failed}/{} arte comparisons failed; {}",
-        report.len(),
-        output.display()
-    );
-    Ok(())
+    (failed == 0).require_with(|| {
+        format!(
+            "{failed}/{} arte comparisons failed; {}",
+            report.len(),
+            output.display()
+        )
+    })
 }

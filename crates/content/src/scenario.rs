@@ -1,11 +1,11 @@
 //! Compile the selected source and its standard definitions during preparation.
 //! A running VM owns the resulting program and never reads the source again.
-use anyhow::{Context, Result, ensure};
-use std::sync::Arc;
-use symphonia_script::compiler::{
-    SourceResolver,
-    scenario::{Definitions, Source},
+use crate::prelude::*;
+use crate::{
+    preparation::scripts,
+    prepared::{Files, ScriptSources},
 };
+use symphonia_script::compiler::scenario::Source;
 use symphonia_script::{Program, scenario::Analysis};
 
 /// Native code and the instruction graph used to discover its dependencies.
@@ -16,10 +16,10 @@ pub struct Prepared {
 
 impl Prepared {
     fn binary(self) -> Result<Arc<[u8]>> {
-        ensure!(
-            self.program.assets().is_empty(),
-            "named scenario assets have no original binary encoding"
-        );
+        self.program
+            .assets()
+            .is_empty()
+            .require("named scenario assets have no original binary encoding")?;
         Ok(self.analysis.data)
     }
 }
@@ -27,21 +27,11 @@ impl Prepared {
 fn compile(
     path: &str,
     source: Source,
-    sources: &impl SourceResolver,
+    sources: &ScriptSources,
     library: Option<&crate::library::Library>,
 ) -> Result<Prepared> {
-    ensure!(
-        path.ends_with(".sym"),
-        "scenario must be .sym source: {path}"
-    );
-    let mut definitions = Definitions::from_sources(sources)?;
-    for descriptor in &crate::resources::registry()?.0.descriptors {
-        if let crate::resources::Pattern::Resource { family, root, .. } = descriptor.pattern {
-            definitions.register_asset_root(family, root);
-        }
-    }
     let (program, analysis) = source
-        .compile_program(&definitions)
+        .compile_program(sources.definitions()?)
         .with_context(|| format!("compile scenario {path}"))?;
     for asset in program.assets() {
         library
@@ -52,96 +42,54 @@ fn compile(
     Ok(Prepared { program, analysis })
 }
 
-fn source_text<'a>(path: &str, bytes: &'a [u8]) -> Result<&'a str> {
-    std::str::from_utf8(bytes).with_context(|| format!("scenario is not UTF-8: {path}"))
+fn load(path: &str, mut read: impl FnMut(&str) -> Result<Arc<[u8]>>) -> Result<Source> {
+    path.ends_with(".sym")
+        .require_with(|| format!("scenario must be .sym source: {path}"))?;
+    let bytes = read(path)?;
+    let source =
+        std::str::from_utf8(&bytes).with_context(|| format!("scenario is not UTF-8: {path}"))?;
+    Ok(Source::load(path, source, read)?)
 }
 
-fn prepared(files: &crate::prepared::Files, path: &str) -> Result<Prepared> {
-    compile(
-        path,
-        Source::load(path, source_text(path, &files.read(path)?)?, |part| {
-            files.read(part)
-        })?,
-        &files.script_sources()?,
-        files.library(),
-    )
+fn prepared(files: &Files, path: &str) -> Result<Prepared> {
+    let source = load(path, |part| files.read(part))?;
+    compile(path, source, &files.script_sources()?, files.library())
 }
 
 /// Compiled bytes for explicit binary inspection and dependency analysis.
-pub fn read(files: &crate::prepared::Files, path: &str) -> Result<Arc<[u8]>> {
+pub fn read(files: &Files, path: &str) -> Result<Arc<[u8]>> {
     prepared(files, path)?.binary()
 }
 
-pub fn program(files: &crate::prepared::Files, path: &str) -> Result<Arc<Program>> {
+pub fn program(files: &Files, path: &str) -> Result<Arc<Program>> {
     Ok(Arc::new(prepared(files, path)?.program))
 }
 
 /// Capture inputs for consumers that compile from frozen files. Scene assembly
 /// must not also run the script worker's compiler.
-pub(crate) fn capture_inputs(
-    snapshot: &mut crate::library::Snapshot,
-    path: &str,
-    cancelled: &impl Fn() -> bool,
-) -> Result<()> {
-    let bytes = snapshot.read(path, crate::preparation::JSON_LIMIT)?;
-    let source = source_text(path, &bytes)?;
+pub(crate) fn capture_inputs(snapshot: &mut Snapshot, path: &str) -> Result<()> {
+    let bytes = snapshot.read(path, JSON_LIMIT)?;
+    let source =
+        std::str::from_utf8(&bytes).with_context(|| format!("scenario is not UTF-8: {path}"))?;
     // Most imported scenarios are a single file. Avoid lexing those again
     // while the script worker is compiling them.
     if source.contains("include") {
-        capture_source(snapshot, path, source, cancelled)?;
+        Source::load(path, source, |part| snapshot.read(part, JSON_LIMIT))?;
     }
-    for path in snapshot
-        .files_under("scripts/std")?
-        .into_iter()
-        .filter(|path| path.ends_with(".sym"))
-    {
-        ensure!(!cancelled(), "scenario preparation cancelled");
-        snapshot.read(&path, crate::preparation::JSON_LIMIT)?;
-    }
-    Ok(())
+    crate::preparation::capture_scripts(snapshot, "scripts/std")
 }
 
-pub fn capture(
-    snapshot: &mut crate::library::Snapshot,
-    path: &str,
-    cancelled: &impl Fn() -> bool,
-) -> Result<Arc<[u8]>> {
-    capture_prepared(snapshot, path, cancelled)?.binary()
+pub fn capture(snapshot: &mut Snapshot, path: &str) -> Result<Arc<[u8]>> {
+    capture_prepared(snapshot, path)?.binary()
 }
 
-pub fn capture_program(
-    snapshot: &mut crate::library::Snapshot,
-    path: &str,
-    cancelled: &impl Fn() -> bool,
-) -> Result<Arc<Program>> {
-    Ok(Arc::new(
-        capture_prepared(snapshot, path, cancelled)?.program,
-    ))
+pub fn capture_program(snapshot: &mut Snapshot, path: &str) -> Result<Arc<Program>> {
+    Ok(Arc::new(capture_prepared(snapshot, path)?.program))
 }
 
-fn capture_source(
-    snapshot: &mut crate::library::Snapshot,
-    path: &str,
-    source: &str,
-    cancelled: &impl Fn() -> bool,
-) -> Result<Source> {
-    Ok(Source::load(path, source, |part| {
-        ensure!(!cancelled(), "scenario preparation cancelled");
-        snapshot.read(part, crate::preparation::JSON_LIMIT)
-    })?)
-}
-
-pub fn capture_prepared(
-    snapshot: &mut crate::library::Snapshot,
-    path: &str,
-    cancelled: &impl Fn() -> bool,
-) -> Result<Prepared> {
-    ensure!(!cancelled(), "scenario preparation cancelled");
-    let bytes = snapshot.read(path, crate::preparation::JSON_LIMIT)?;
-    let source = source_text(path, &bytes)?;
-    let source = capture_source(snapshot, path, source, cancelled)?;
-    let sources = crate::preparation::scripts(snapshot, cancelled)?;
-    compile(path, source, &sources, Some(snapshot.library()))
+pub fn capture_prepared(snapshot: &mut Snapshot, path: &str) -> Result<Prepared> {
+    let source = load(path, |part| snapshot.read(part, JSON_LIMIT))?;
+    compile(path, source, &scripts(snapshot)?, Some(snapshot.library()))
 }
 #[cfg(test)]
 mod tests {
@@ -176,21 +124,24 @@ mod tests {
             |value| format!("script library; pub enum StoryFlag {{ Custom = {value} }}");
         fixture.put("base", definitions, definition(100));
         let library = fixture.open_packages(&mods)?;
-        let workers = library.snapshot().concurrent();
+        let workers = library
+            .prepare(crate::diagnostics::Diagnostics::new(true), &|| false)
+            .concurrent();
         let mut scene = workers.view();
-        capture_inputs(&mut scene, script, &|| false)?;
+        assert!(scene.diagnostics().paranoid());
+        capture_inputs(&mut scene, script)?;
         assert!(scene.contains_key(gate));
         drop(scene);
-        let bytes = capture(&mut workers.view(), script, &|| false)?;
+        let bytes = capture(&mut workers.view(), script)?;
         assert_eq!(&bytes[8..10], &[0, 100]);
         fixture.put("base", definitions, definition(101));
-        assert_eq!(capture(&mut workers.view(), script, &|| false)?, bytes);
-        let files = Arc::new(crate::library::tests::prepare(workers.finish()?, true)?);
+        assert_eq!(capture(&mut workers.view(), script)?, bytes);
+        let files = Arc::new(Files::from_snapshot(workers.finish()?)?);
         let original = program(&files, script)?;
         let reenter = || -> Result<_> {
-            let mut next = library.snapshot_with(&files)?;
+            let mut next = library.snapshot().with_common(&files)?;
             next.reuse(files.clone())?;
-            capture(&mut next, script, &|| false)
+            capture(&mut next, script)
         };
         assert_eq!(&reenter()?[8..10], &[0, 101]);
         edit_gate("102");

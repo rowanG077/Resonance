@@ -6,12 +6,16 @@
 //! also prevent quest-stage inference when an optional alias is omitted.
 //! It affects source annotations only; no original storage or encoding changes.
 use super::{Context, Definitions};
+use crate::{
+    scenario::{Encoding, Instruction},
+    semantics::NativeProcedure,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::OnceLock,
 };
-use symphonia_script::{scenario::Instruction, semantics::NativeProcedure};
+use symphonia_constants::StoryFlag;
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -41,9 +45,9 @@ impl OperandProfiles {
         calculate: &Instruction,
         definitions: &Definitions,
     ) -> Option<&'static str> {
-        if load.encoding.mnemonic != "load.s32"
-            || !literal.encoding.mnemonic.starts_with("push.")
-            || calculate.encoding.mnemonic != "calc"
+        if load.encoding != Encoding::Load32
+            || !matches!(literal.decoded(), Some(crate::Op::Push(_)))
+            || calculate.encoding != Encoding::Calc
             || calculate.operand != 0x10
             || load.end_pc() != literal.pc
             || literal.end_pc() != calculate.pc
@@ -54,7 +58,7 @@ impl OperandProfiles {
         self.entries.get(&load.pc)?.iter().find_map(|entry| {
             (entry.native == "memory::flag_constant32"
                 && entry.parameter == parameter
-                && entry.domain == "story::StoryFlag"
+                && entry.domain == StoryFlag::SCRIPT_DOMAIN
                 && literal.operand == entry.value
                 && definitions.name(entry.domain, entry.value).is_some())
             .then_some(entry.domain)
@@ -63,8 +67,8 @@ impl OperandProfiles {
 
     pub(super) fn global_role(&self, instruction: &Instruction) -> Option<&'static str> {
         let address = instruction.operand;
-        if instruction.encoding.mnemonic != "load.s32"
-            || symphonia_script::scenario::global_index(address).is_none()
+        if instruction.encoding != Encoding::Load32
+            || crate::scenario::global_index(address).is_none()
         {
             return None;
         }
@@ -105,12 +109,13 @@ impl OperandProfiles {
         value: Option<i32>,
         definitions: &Definitions,
     ) -> Option<&'static str> {
-        if native.argument_types.get(index).copied() != Some("story::StoryFlag") {
+        let operand = native.arguments.get(index)?;
+        if operand.ty != Some(StoryFlag::SCRIPT_DOMAIN) {
             return None;
         }
         self.entries.get(&pc)?.iter().find_map(|entry| {
             (entry.native == native.name
-                && native.arguments.get(index).copied() == Some(entry.parameter)
+                && operand.name == entry.parameter
                 && value == Some(entry.value)
                 && definitions.name(entry.domain, entry.value).is_some())
             .then_some(entry.domain)

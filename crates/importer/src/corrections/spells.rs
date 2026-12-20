@@ -1,5 +1,5 @@
 //! Recover empty additive sprites from the player's Steam battle sheets.
-use crate::{authoring::read_document, prelude::*, ui_images};
+use crate::{prelude::*, ui_images};
 use image::{GenericImage, RgbaImage, imageops::crop_imm};
 use resonance_content::battle_effect::{EffectImage, document::Definition};
 use resonance_formats::{ktx2, texture};
@@ -24,14 +24,15 @@ fn page<'a>(bank: &'a Definition, name: &str) -> Result<&'a EffectImage> {
     Ok(&atlas.images[image])
 }
 
-pub(super) fn cook(source: &Source, output: &Path) -> Result<()> {
-    native!(fairy = ui_images::read(source, "BTLmagic_079_pic000_pic000.totexb_d")? =>
+pub(super) fn cook(job: Import<'_>) -> Result<()> {
+    let output = job.output;
+    native!(fairy = ui_images::read(job.source, "BTLmagic_079_pic000_pic000.totexb_d")? =>
         fairy.dimensions() == (256, 256), "unexpected Fairy Circle sheet");
-    native!(crystals = ui_images::read(source, "BTLmagic_044_pic000_pic000.totexb_d")? =>
+    native!(crystals = ui_images::read(job.source, "BTLmagic_044_pic000_pic000.totexb_d")? =>
         crystals.dimensions() == (256, 288), "unexpected Anti-Magic sheet");
     // Include each sprite's one-pixel filtering border.
     let flash = crop_imm(&fairy, 0, 128, 128, 128).to_image();
-    let burst = starburst(source, flash.clone())?;
+    let burst = starburst(job.source, flash.clone())?;
     for (scene, name, sprite) in [
         // Both rings share a page. Their strip lies 32 pixels to the left.
         (
@@ -60,9 +61,9 @@ pub(super) fn cook(source: &Source, output: &Path) -> Result<()> {
         ("pow-devastation-0312", "additive-billboard-quad-4", &burst),
         ("pow-spear-0314", "additive-billboard-quad-4", &burst),
     ] {
-        let bank = read_json(output, &format!("battle/scenes/{scene}/effects.jsonc"))?;
+        let bank = output.load(&format!("battle/scenes/{scene}/effects.jsonc"))?;
         let image = crate::media::read(output, &page(&bank, name)?.path)?;
-        let mut levels = texture::ktx2(&read_document(output, image.source.as_str())?)?;
+        let mut levels = texture::ktx2(&output.bytes(image.source.as_str())?)?;
         let pixels = levels.remove(0);
         let region = image
             .region()

@@ -1,6 +1,6 @@
 //! Compile scene-local support schedules into the ordinary released spell clock.
-use super::{ActionResources, EffectResource, stored_spells};
-use anyhow::{Context, Result};
+use super::{EffectBanks, stored_spells};
+use crate::prelude::*;
 use resonance_battle::{
     PreparedSpell, RecoveryTargets, SpellEffect, SpellEffectPlacement, SpellRecovery, SpellStartup,
 };
@@ -37,13 +37,13 @@ pub(super) fn timeline(
         .collect()
 }
 
-impl ActionResources {
+impl EffectBanks {
     pub(super) fn recipient_effect(
         &mut self,
         effect: RecipientEffect,
-        techniques: &EffectResource,
-        common: &EffectResource,
-        scene: Option<&EffectResource>,
+        techniques: resonance_battle::ResourceId,
+        common: resonance_battle::ResourceId,
+        scene: Option<resonance_battle::ResourceId>,
     ) -> Result<resonance_battle::EffectAppearance> {
         match effect {
             RecipientEffect::Scene { member } => {
@@ -58,20 +58,18 @@ impl ActionResources {
 pub(super) fn attach(
     spell: &mut PreparedSpell,
     rules: &[Recovery],
-    bank: &EffectResource,
-    common: &EffectResource,
-    techniques: &EffectResource,
-    resources: &mut ActionResources,
+    bank: resonance_battle::ResourceId,
+    common: resonance_battle::ResourceId,
+    techniques: resonance_battle::ResourceId,
+    resources: &mut EffectBanks,
 ) -> Result<()> {
     spell.aid_response = rules.first().is_some_and(|rule| rule.aid_response);
     for rule in rules {
-        anyhow::ensure!(
-            !matches!(
-                rule.targets,
-                RecoveryTargets::Area { .. } | RecoveryTargets::OpponentArea { .. }
-            ) || spell.origin == rule.scene_origin(),
-            "area recovery and its attack pattern must share a scene origin"
-        );
+        (!matches!(
+            rule.targets,
+            RecoveryTargets::Area { .. } | RecoveryTargets::OpponentArea { .. }
+        ) || spell.origin == rule.scene_origin())
+        .require("area recovery and its attack pattern must share a scene origin")?;
         if let Some(member) = rule.startup_member {
             let appearance = resources.effect_member(bank, member)?;
             let placement = match rule.origin {
@@ -135,7 +133,7 @@ pub(super) fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle::pattern_spells::tests::{Cooked, Entry};
+    use crate::battle::pattern_spells::tests::Cooked;
     use resonance_content::battle_scene::RecoveryBenefit;
     const SCENE: u16 = 279;
 
@@ -184,14 +182,14 @@ mod tests {
             "benefits": [{ "kind": "stop", "duration": 300 }],
             "defeat_caster": true
         }]))?;
-        let bank = EffectResource::empty(1);
+        let bank = resonance_battle::ResourceId(1);
         let mut spell = PreparedSpell::new(schedules[0].scene_origin(), INITIALIZATION + 12);
-        let mut resources = ActionResources::default();
-        let emitter = resources.effect_member(&bank, 1)?;
+        let mut resources = EffectBanks::mock([1]);
+        let emitter = resources.effect_member(bank, 1)?;
         spell
             .startup
             .push((INITIALIZATION, SpellStartup::Effect(emitter)));
-        attach(&mut spell, &schedules, &bank, &bank, &bank, &mut resources)?;
+        attach(&mut spell, &schedules, bank, bank, bank, &mut resources)?;
         assert!(matches!(
             spell.startup.as_slice(),
             [
@@ -218,9 +216,9 @@ mod tests {
             origin: RecoveryOrigin::CasterRoot,
             ..schedules[0].clone()
         }];
-        assert!(attach(&mut spell, &area, &bank, &bank, &bank, &mut resources).is_err());
+        assert!(attach(&mut spell, &area, bank, bank, bank, &mut resources).is_err());
         spell.origin = area[0].scene_origin();
-        attach(&mut spell, &area, &bank, &bank, &bank, &mut resources)?;
+        attach(&mut spell, &area, bank, bank, bank, &mut resources)?;
         Ok(())
     }
 
@@ -228,7 +226,7 @@ mod tests {
     #[ignore = "requires cooked Fairy Circle at RESONANCE_TEST_ASSETS"]
     fn fairy_circle_prepares_healing_attack_and_four_moving_emitters() -> Result<()> {
         let mut fixture = Cooked::load(SCENE)?;
-        let spell = fixture.compile(Entry::Scene)?;
+        let spell = fixture.compile()?;
         observe!("recovery effect paths";
             spell.effect_paths.len() => 4;
             spell.effect_paths.iter().all(|path| path.at == 61 && path.positions.len() == 361);

@@ -1,19 +1,15 @@
 //! Enumerate live field interactions from independent exploration checkpoints.
 //! Run discovered choice branches through scripts, dialogue and the real silent mixer.
 use super::{field_audio::validation::Playback, new_game};
-use anyhow::{Context as ContextExt, Result, ensure};
+use crate::prelude::*;
+use anyhow::{Context as ContextExt, Result};
 use resonance_content::font::{BitmapFont, DialogueArt};
-use resonance_content::requirements;
 use resonance_events::input::{Button, Buttons};
 use resonance_game::{
     clock::{UPDATE_RATE_DENOMINATOR, UPDATE_RATE_NUMERATOR},
     field::{FieldCheckpoint, FieldEntry, FieldInput, FieldSession},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    fs,
-    path::Path,
-};
+use std::{collections::VecDeque, fs};
 use symphonia_constants::{PartyCharacterId, StoryStage};
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -34,7 +30,7 @@ pub fn check_field_events(
     output: &Path,
 ) -> Result<()> {
     let package = new_game::FieldPackage::prepare(root, key, &mut Default::default())?;
-    let files = &package.menu.files;
+    let files = &package.menu().files;
     let definition = files.resource(key)?;
     let library = files
         .library()
@@ -56,7 +52,7 @@ pub fn check_field_events(
         .document::<resonance_content::field::settings::Settings>(&package.assets.effects)?
         .effects
         .validate()?;
-    let data = &package.menu.session;
+    let data = &package.menu().session;
     let (_, font) = DialogueArt::select(library, |path| files.read(path))?;
     // Registry probes need a valid floor point even for rooms whose authored
     // entrances have not yet been captured by a navigation replay.
@@ -81,14 +77,12 @@ pub fn check_field_events(
             let party = persistent.party.as_mut().unwrap();
             party.formation.clone_from(&formation);
             party.restore_field_leader();
-            let mut field = package.enter(FieldEntry {
+            package.visit(FieldEntry {
                 persistent,
                 position,
                 available_fields: files.catalogue()?.clone(),
                 ..Default::default()
-            })?;
-            package.queue_entry(&mut field, resonance_game::field::EntryKind::Arrival);
-            field
+            })?
         };
         let mut audio = Playback::new(package.audio.clone(), &mut field);
         for _ in 0..1000 {
@@ -111,7 +105,7 @@ pub fn check_field_events(
             if !tried.insert(path.clone()) {
                 continue;
             }
-            requirements!("event choice search exceeds 128 branches" => tried.len() <= 128);
+            (tried.len() <= 128).require("event choice search exceeds 128 branches")?;
             let (mut field, mut audio) = new(if matches!(target, Target::Entry) {
                 None
             } else {
@@ -150,8 +144,7 @@ pub fn check_field_events(
         "scope":"All entry choices, then active actors/triggers from the default completed entry and their discovered choices. Real field initialization, native services, dialogue glyphs, emitted effect recipes/textures and PCM synthesis against the captured named content. Registry invocation; does not establish natural navigation, destination entry or image/audio equivalence."}),
         )?,
     )?;
-    requirements!("{failures} field event branches failed; see report" => failures == 0);
-    Ok(())
+    (failures == 0).require_with(|| format!("{failures} field event branches failed; see report"))
 }
 
 impl Target {
@@ -189,8 +182,7 @@ impl Target {
             Self::Actor(id) => field.events.interact(id)?,
             Self::Trigger { key, confirmed } => field.events.trigger(key, confirmed)?,
         };
-        ensure!(started, "registered field target did not start");
-        Ok(())
+        started.require("registered field target did not start")
     }
 }
 
@@ -238,13 +230,10 @@ impl Branch {
             // atlas. Only text glyphs need an entry in the bitmap font.
             for glyph in &current.glyphs {
                 let c = glyph.character;
-                ensure!(
-                    glyph.input_glyph.is_some()
-                        || matches!(c, '\n' | '\r' | '\u{c}')
-                        || font.glyphs.contains_key(&c),
-                    "uncooked glyph {c:?} in {:?}",
-                    current.text()
-                );
+                (glyph.input_glyph.is_some()
+                    || matches!(c, '\n' | '\r' | '\u{c}')
+                    || font.glyphs.contains_key(&c))
+                .require_with(|| format!("uncooked glyph {c:?} in {:?}", current.text()))?;
             }
             self.pages.insert(key, current.text());
         }
@@ -256,13 +245,12 @@ impl Branch {
                 continue;
             };
             let depth = self.chosen.len();
-            ensure!(depth < 32, "event choice path exceeds 32 decisions");
+            (depth < 32).require("event choice path exceeds 32 decisions")?;
             let options = lines.first_line..=lines.last_line;
             let selected = path.get(depth).copied().unwrap_or(lines.first_line);
-            ensure!(
-                options.contains(&selected),
-                "choice branch changed unexpectedly"
-            );
+            options
+                .contains(&selected)
+                .require("choice branch changed unexpectedly")?;
             if depth >= path.len() {
                 for alternative in options.filter(|&answer| answer != selected) {
                     let mut next = self.chosen.clone();
@@ -340,23 +328,23 @@ impl Branch {
                 last_progress = Some(progress);
                 progress_tick = self.ticks;
             }
-            ensure!(
-                self.ticks - progress_tick < STALL_LIMIT,
-                "event made no presentation progress for thirty seconds: {:?}",
-                field.events.pending_operations()
-            );
+            (self.ticks - progress_tick < STALL_LIMIT).require_with(|| {
+                format!(
+                    "event made no presentation progress for thirty seconds: {:?}",
+                    field.events.pending_operations()
+                )
+            })?;
             if let Some(camera) = &world.field_camera {
-                ensure!(
-                    camera
-                        .position
-                        .iter()
-                        .chain(&camera.target)
-                        .all(|v| v.is_finite())
-                        && (1. ..179.).contains(&camera.fov_degrees())
-                        && camera.position != camera.target,
-                    "invalid field camera at tick {}",
-                    field.events.tick()
-                );
+                (camera
+                    .position
+                    .iter()
+                    .chain(&camera.target)
+                    .all(|v| v.is_finite())
+                    && (1. ..179.).contains(&camera.fov_degrees())
+                    && camera.position != camera.target)
+                    .require_with(|| {
+                        format!("invalid field camera at tick {}", field.events.tick())
+                    })?;
             }
             if (field.player_has_control() && (!entry || field.checkpoint().is_ok()))
                 || world.field_transition.is_some()
@@ -372,17 +360,18 @@ impl Branch {
 }
 fn check_effects(field: &FieldSession, package: &new_game::FieldPackage) -> Result<()> {
     let effects = &package.effects;
-    let files = &package.menu.files;
+    let files = &package.menu().files;
     let world = &field.events.world;
     if !world.emotes.is_empty() {
         files.read(&effects.emote_texture)?;
     }
     for billboard in world.effects.billboards.values() {
         if let Some(index) = billboard.palette {
-            ensure!(
-                effects.palette.get(usize::from(index)).is_some(),
-                "uncooked effect palette {index}"
-            );
+            effects
+                .palette
+                .get(usize::from(index))
+                .is_some()
+                .require_with(|| format!("uncooked effect palette {index}"))?;
         }
         let texture = effects
             .sprites

@@ -7,9 +7,17 @@ pub trait ScriptVisitor: SceneFlagVisitor {
 }
 
 macro_rules! modules {
+    (@domain $module:ident, [$group:ident]) => {};
+    (@domain $module:ident, $ty:ident) => {
+        impl $ty {
+            /// Published qualifier used in native signatures and scenario operands.
+            pub const SCRIPT_DOMAIN: &'static str = concat!(stringify!($module), "::", stringify!($ty));
+        }
+    };
     (@visit $visitor:ident, [$group:ident]) => { $group($visitor) };
     (@visit $visitor:ident, $ty:ident) => { $visitor.declaration::<$ty>() };
     ($($module:ident { $($item:tt),+ $(,)? })+) => {
+        $($(modules!(@domain $module, $item);)+)+
         pub const SCRIPT_MODULES: &[&str] = &[$(stringify!($module)),+];
 
         pub fn visit_script_module(module: &str, visitor: &mut impl ScriptVisitor) {

@@ -1,67 +1,51 @@
 //! Independent preparation views over one transition's captured namespace.
 use super::*;
 
-pub struct Capture(Arc<Mutex<Snapshot>>);
+pub struct Capture<'job>(Arc<Mutex<Snapshot<'job>>>);
 
-impl Snapshot {
-    pub fn concurrent(self) -> Capture {
+impl<'job> Snapshot<'job> {
+    pub fn concurrent(self) -> Capture<'job> {
         Capture(Arc::new(Mutex::new(self)))
     }
 
-    fn branch(&self) -> Self {
-        let mut branch = self
-            .library
-            .snapshot_with_tables(self.message_tables.clone());
-        branch.captured.common = self.captured.common.clone();
-        branch
-    }
-
-    pub(super) fn with_shared_reader(
+    /// The worker itself owns the read, including slow storage access. Take a
+    /// path lock in each enclosing capture before consulting or publishing its
+    /// first selection. No other paths or names stay locked during I/O.
+    pub(super) fn select_path<T>(
         &mut self,
         path: &StorageKey,
-        request: Request,
-    ) -> Result<Option<Arc<[u8]>>> {
-        let source = self.source.as_ref().unwrap().clone();
-        let path_lock = source
+        parent: Option<Arc<Mutex<Self>>>,
+        limit: Option<usize>,
+        load: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let Some(source) = parent else {
+            return load(self);
+        };
+        let lock = source
             .lock()
             .unwrap()
             .read_locks
-            .entry(path.to_owned())
+            .entry(path.clone())
             .or_default()
             .clone();
-        let _reading = path_lock.lock().unwrap();
-        let mut reader = {
-            let source = source.lock().unwrap();
-            let mut reader = source.branch();
-            reader.source = source.source.clone();
-            reader.reused = source.reused.clone();
-            reader.merge_reader_path(path, &source, 0);
-            reader
+        let _reading = lock.lock().unwrap();
+        let outer = {
+            let parent = source.lock().unwrap();
+            if let Some(limit) = limit
+                && let Some(bytes) = parent.captured.get_key(path)
+            {
+                Self::bounded(path, bytes, limit)?;
+            }
+            self.merge_reader_path(path, &parent, 0);
+            parent.source.clone()
         };
-        // Slow storage and injected I/O delays must not hold
-        // the namespace mutex. One path lock still serializes its first capture.
-        // The immediate capture owns playback. A nested view still shares
-        // its original stream with ancestors without extending their pins.
-        let bytes = if matches!(request, Request::Pin) {
-            reader.acquire(path, Request::Stream)?;
-            reader.keep_stream(path);
-            None
-        } else {
-            reader.acquire(path, request)?
-        };
-        // A read of common startup bytes also publishes the dependency.
-        if let Some(selected) = &bytes
-            && !reader.captured.local.bytes.contains_key(path)
-        {
-            reader.captured.record(path, selected.clone());
-        }
-        let disk_bytes = reader.captured.disk_bytes;
+        let before = self.captured.disk_bytes;
+        let result = self.select_path(path, outer, limit, load)?;
         source
             .lock()
             .unwrap()
-            .merge_reader_path(path, &reader, disk_bytes);
-        self.merge_reader_path(path, &reader, disk_bytes);
-        Ok(bytes)
+            .merge_reader_path(path, self, self.captured.disk_bytes - before);
+        Ok(result)
     }
 
     fn merge_reader_path(&mut self, path: &StorageKey, reader: &Snapshot, disk_bytes: u64) {
@@ -72,9 +56,6 @@ impl Snapshot {
         if let Some(stream) = reader.streams.get(path) {
             self.streams.insert(path.to_owned(), stream.clone());
         }
-        if let Some(stream) = reader.captured.pinned.get(path) {
-            self.captured.pinned.insert(path.to_owned(), stream.clone());
-        }
         if reader.missing.contains(path) {
             self.missing.insert(path.to_owned());
         }
@@ -84,10 +65,15 @@ impl Snapshot {
     }
 }
 
-impl Capture {
-    pub fn view(&self) -> Snapshot {
+impl<'job> Capture<'job> {
+    pub fn view(&self) -> Snapshot<'job> {
         let source = self.0.lock().unwrap();
-        let mut snapshot = source.branch();
+        let mut snapshot = source
+            .library
+            .prepare(source.diagnostics.clone(), source.cancelled);
+        snapshot.message_tables = source.message_tables.clone();
+        snapshot.captured.common = source.captured.common.clone();
+        snapshot.reused = source.reused.clone();
         if let Some(common) = &snapshot.captured.common {
             snapshot
                 .captured
@@ -103,7 +89,7 @@ impl Capture {
 
     /// All preparation workers must have returned and dropped their views.
     /// The result owns their union, including missing paths and stream handles.
-    pub fn finish(self) -> Result<Snapshot> {
+    pub fn finish(self) -> Result<Snapshot<'job>> {
         let source = Arc::try_unwrap(self.0)
             .map_err(|_| anyhow::anyhow!("preparation views are still running"))?;
         let mut snapshot = source

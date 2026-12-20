@@ -1,4 +1,29 @@
 //! High-level title behavior. No rendering, original RAM, or disc dependencies.
+
+/// Shared session inputs. Each feature imports the rules and commands it owns.
+mod prelude {
+    pub(crate) use anyhow::{Context as _, Result};
+    pub(crate) use resonance_content::{
+        Required,
+        diagnostics::Diagnostics,
+        library::{Library, Snapshot},
+        menu_data::MenuData,
+        prepared::Files,
+        session::SessionData,
+    };
+    pub(crate) use resonance_events::{
+        EventRuntime, GameWorld,
+        party::{Member, Party},
+    };
+    pub(crate) use std::{
+        collections::{BTreeMap, BTreeSet},
+        sync::Arc,
+    };
+}
+
+#[cfg(test)]
+#[path = "../tests/common/battle_frame.rs"]
+mod battle_frame;
 #[cfg(test)]
 extern crate self as resonance_game;
 
@@ -11,6 +36,9 @@ pub use common::bytecode;
 #[cfg(test)]
 #[path = "../../resonance-events/tests/common/commands.rs"]
 pub mod commands;
+#[cfg(test)]
+#[path = "../../resonance-events/tests/common/launch.rs"]
+mod scene;
 #[cfg(test)]
 #[path = "../../resonance-events/tests/common/model.rs"]
 pub mod test_model;
@@ -36,6 +64,8 @@ pub mod screen_resources;
 pub mod simulation_memory;
 pub mod skit;
 pub mod title_events;
+mod validation;
+pub use validation::check_library;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MenuInput {
@@ -86,7 +116,7 @@ impl DirectionRepeat {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use menu::script::{Catalog, External};
+    use menu::{Menu, script::Catalog};
 
     #[test]
     fn confirm_requires_a_visible_menu_and_dispatches_supported_entries() -> anyhow::Result<()> {
@@ -96,7 +126,7 @@ mod tests {
             ..Default::default()
         };
         let mut title = TitleSession::default();
-        let mut controller = External::open_title(Catalog::stock()?, title, Default::default())?;
+        let mut controller = Menu::open_title(Catalog::stock()?, title, Default::default())?;
         let mut step = |session: &mut TitleSession, input| {
             controller.advance_title(session, input, Default::default(), None)
         };
@@ -123,7 +153,7 @@ mod tests {
     #[test]
     fn reveal_and_wrap_visible_entries() -> anyhow::Result<()> {
         let mut title = TitleSession::default();
-        let mut controller = External::open_title(Catalog::stock()?, title, Default::default())?;
+        let mut controller = Menu::open_title(Catalog::stock()?, title, Default::default())?;
         let up = MenuInput {
             reveal: true,
             up: true,
@@ -135,15 +165,15 @@ mod tests {
         };
         let row = "menu::title_state::selected";
         run_steps!(|input| controller.advance_title(&mut title, input, Default::default(), None).unwrap();
-            [up] controller.ui().get(row, -1) => 0;
+            [up] controller.ui.get(row, -1) => 0;
         );
         for _ in 0..32 {
             controller.advance_title(&mut title, MenuInput::default(), Default::default(), None)?;
         }
         run_steps!(|input| controller.advance_title(&mut title, input, Default::default(), None).unwrap();
-            [] controller.ui().get("menu::title_state::opacity", -1) => 255;
-            [up] controller.ui().get(row, -1) => 2;
-            [down] controller.ui().get(row, -1) => 0;
+            [] controller.ui.get("menu::title_state::opacity", -1) => 255;
+            [up] controller.ui.get(row, -1) => 2;
+            [down] controller.ui.get(row, -1) => 0;
         );
         Ok(())
     }

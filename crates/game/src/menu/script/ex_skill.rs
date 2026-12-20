@@ -1,8 +1,6 @@
 //! EX board queries and checked commits for the selected character.
 use super::*;
 use resonance_content::ex_skills::Key as Skill;
-use resonance_events::party::Member;
-use std::collections::BTreeMap;
 
 const SLOT: Type = record!("game::ex_skill::Slot", level, skill_index);
 const GEM: Type = record!("game::ex_skill::Gem", item, count, first, skills);
@@ -41,9 +39,9 @@ menu_reads! {
             ];
         }
         let slots = std::array::from_fn::<_, 4, _>(|slot| {
-            let skill = &member.active_skills()[slot];
+            let skill = &member.active_training().ex_skills[slot];
             let index = board.iter().position(|id| Some(id) == skill.as_ref());
-            [i32::from(member.active_gems()[slot]), index.map_or(-1, |i| i as i32)]
+            [i32::from(member.active_training().ex_gems[slot]), index.map_or(-1, |i| i as i32)]
         });
         let mut skills = [0; 16];
         for (slot, id) in skills.iter_mut().zip(board) {
@@ -56,8 +54,7 @@ menu_reads! {
     };
     ex_skill::name(skill) -> TEXT => |h, t| {
         let id = h.service(Service::ExSkills)?.ex_skill_key(skill).ok_or("invalid EX skill handle")?;
-        let captions = h.data()?.ex_skill_text().script()?;
-        let text = captions.skills.get(id).ok_or("EX skill caption was not prepared")?;
+        let text = h.data()?.ex_caption(id).script()?;
         t.insert(&text.name)?
     };
     ex_skill::stats(slot: usize, skill_row) -> gameplay::STATS => |h| {
@@ -75,7 +72,7 @@ menu_reads! {
     ex_skill::compound(slot: usize, skill_row, index) =>
         |(menu, cache) = cached_service(Service::ExSkills)| {
         let member = owner(menu)?;
-        member.active_gems().get(slot).ok_or("invalid EX slot")?;
+        member.active_training().ex_gems.get(slot).ok_or("invalid EX slot")?;
         let ex = &menu.data().ex_skills;
         // A skill row of -1 selects the current loadout. An index of -1 requests only the count.
         let choices = cached(&mut cache.ex, (menu.character, slot, skill_row), || {
@@ -91,7 +88,7 @@ menu_reads! {
         let id = choices.get(index as usize).ok_or("missing compound EX skill")?;
         let recipe = member.ex_board(ex).and_then(|b| b.compounds.get(id)).ok_or("missing EX recipe")?;
         let mut required = 0;
-        for (i, active) in member.active_skills().iter().enumerate() {
+        for (i, active) in member.active_training().ex_skills.iter().enumerate() {
             let skill = if i == slot && skill_row != -1 { menu.ex_skill(slot, skill_row as usize) } else { active.as_ref() };
             if skill.is_some_and(|skill| recipe.required.contains(skill)) {
                 required |= 1 << i;
@@ -100,7 +97,7 @@ menu_reads! {
     } -> Compound {
         count,
         id = menu.ex_skill_handle(id)?,
-        recent: Bool = member.recent_compounds().contains(id),
+        recent: Bool = member.active_training().recent_compound_ex_skills.contains(id),
         required_slots = required,
     };
 }
@@ -123,7 +120,7 @@ mod tests {
     use crate::menu_fixture::{character, fixture};
     use resonance_content::{
         ex_skills::Key as SkillKey,
-        menu_data::{CharacterExSkills, CompoundExSkill, ExActivation, ExSkill},
+        menu_data::{CharacterExSkills, CompoundExSkill, ExSkill},
     };
     use resonance_events::input::Button;
 
@@ -134,16 +131,9 @@ mod tests {
         let data = crate::menu_fixture::rules_mut(&mut session);
         let skill = |n: usize| SkillKey::new(format!("ex-skills/test-{n}")).unwrap();
         for index in 0..=16 {
-            data.ex_skills.skills.insert(
-                skill(index),
-                ExSkill {
-                    effects: Default::default(),
-                    stat_bonuses: vec![],
-                    save_point_tp_cost: None,
-                    tendency: None,
-                    activation: ExActivation::Constant,
-                },
-            );
+            data.ex_skills
+                .skills
+                .insert(skill(index), ExSkill::default());
         }
         let mut board = CharacterExSkills {
             levels: std::array::from_fn(|i| std::array::from_fn(|j| skill(i * 4 + j))),
@@ -160,9 +150,12 @@ mod tests {
         for id in &session.rules.ex_skills.gem_items {
             party.change_item(&session, id, 1).runtime()?;
         }
-        party.members[0].ex_gems[2] = 1;
-        party.members[0].ex_skills[2] = Some(skill(0));
-        party.members[0].compound_ex_skills.insert(skill(16));
+        party.members[0].training.ex_gems[2] = 1;
+        party.members[0].training.ex_skills[2] = Some(skill(0));
+        party.members[0]
+            .training
+            .compound_ex_skills
+            .insert(skill(16));
         let mut menu = field_menu(Page::ExSkills, (session, party), Some(Catalog::stock()?));
         menu.prime_page()?;
         Ok(menu)
@@ -200,7 +193,7 @@ mod tests {
         let first = menu.data().ex_skills.gem_items[0].clone();
         menu.party_mut().items.remove(&first);
         assert_eq!(tap(&mut menu, Accept), Some(2));
-        assert_eq!(menu.member().active_gems()[0], 2);
+        assert_eq!(menu.member().active_training().ex_gems[0], 2);
         let gems = &menu.data().ex_skills.gem_items;
         for (i, gem) in gems.iter().enumerate() {
             assert_eq!(menu.party().items.contains_key(gem), i >= 2);

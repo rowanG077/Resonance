@@ -35,8 +35,8 @@ fn named_initial_ex_bindings_and_defaults_are_explicit() -> Result<()> {
         compounds: [compound.clone()].into(),
     });
     f.replace(&owner, &character);
-    let files = f.files(Diagnostics::new(false))?;
-    let data = prepare(&files, &crate::items::load(&files)?.menu)?;
+    let files = f.open(&[])?;
+    let data = prepare(&files, files.catalogue()?)?;
     crate::observe!("skill ownership";
         data.skills.contains_key(&strong);
         data.characters[&owner].compounds.contains_key(&compound);

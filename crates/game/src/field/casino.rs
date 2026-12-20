@@ -1,9 +1,12 @@
 //! Altamira suspends its field script until the player leaves the table.
+use super::{Activity, Controller};
 use super::{FieldInput, FieldSession, Service, service::Request};
 use crate::casino::{Casino, Cue, Game, SlotPhase};
-use crate::menu::script::{External, ServiceView};
-use anyhow::{Context, Result, ensure};
-use resonance_events::{AudioCommand, menu::Target};
+use crate::prelude::*;
+use resonance_events::{
+    AudioCommand,
+    menu::{Request as MenuRequest, Target},
+};
 use symphonia_constants::{GlobalId, PartyCharacterId};
 use symphonia_script::{Width, scenario::known_global_address};
 
@@ -13,7 +16,7 @@ const REELS: u8 = 4;
 mod tests;
 
 impl FieldSession {
-    pub(super) fn open_casino(&self, target: Target) -> Result<Casino> {
+    pub(super) fn open_casino(&self, request: &MenuRequest) -> Result<Service> {
         let menu = self
             .menu_resources
             .as_ref()
@@ -40,7 +43,7 @@ impl FieldSession {
                 .read(known_global_address(key), Width::S32)
         };
         let chips = read(GlobalId::CasinoChips)?.max(0) as u32;
-        let mut casino = if target == Target::Blackjack {
+        let casino = if request.target == Target::Blackjack {
             Casino::blackjack(chips, leader)
         } else {
             let unit = match read(GlobalId::CasinoMachine)? {
@@ -51,13 +54,12 @@ impl FieldSession {
             };
             Casino::slots(chips, unit, leader)
         };
-        casino.scripts = Some(External::open_service(
-            menu,
-            "menus/casino",
-            ServiceView::Casino(&casino),
+        Service::open(
+            Activity::new(Controller::Casino(casino), menu.clone(), false),
+            party,
+            request.operation.clone(),
             self.live.memory.clone(),
-        )?);
-        Ok(casino)
+        )
     }
 
     pub(super) fn step_casino(&mut self, input: FieldInput) -> Result<()> {
@@ -65,57 +67,51 @@ impl FieldSession {
         // A broken script must not turn a committed wager into a refund, or
         // leave a field event waiting for a screen that can no longer run.
         if result.is_err()
-            && matches!(self.live.service, Some(Service::Casino(_)))
-            && let Some(caller) = &self.live.caller
+            && let Some(service) = &self.live.service
         {
-            caller.operation.cancel();
+            service.operation.cancel();
             self.close_casino()?;
         }
         result
     }
 
     fn advance_casino(&mut self, input: FieldInput) -> Result<()> {
-        let Some(Service::Casino(casino)) = &mut self.live.service else {
-            anyhow::bail!("no casino game")
-        };
-        let operation = &self
-            .live
-            .caller
-            .as_ref()
-            .context("missing casino caller")?
-            .operation;
-        if !operation.is_pending() {
+        let service = self.live.service.as_mut().context("no casino game")?;
+        if !service.operation.is_pending() {
             return self.close_casino();
         }
-        let mut scripts = casino.scripts.take().context("missing casino script")?;
-        let step = scripts.advance_service(input, ServiceView::Casino(casino))?;
+        let party = self
+            .live
+            .events
+            .world
+            .party
+            .as_ref()
+            .context("missing casino party")?;
+        let step = service
+            .scripts
+            .advance_service(input, &service.activity, party)?;
         let menu_cue = step.raw_cue();
-        self.live.memory = scripts.ui().retained();
+        self.live.memory = service.scripts.ui.retained();
+        let Controller::Casino(casino) = &mut service.activity.controller else {
+            unreachable!()
+        };
         if step.closed {
             if casino.settled_chips().is_some() {
                 self.close_casino()?;
             } else {
                 // A committed wager cannot be refunded by returning. Reopen
                 // the installed script with the same table and neutral input.
-                let menu = self
-                    .menu_resources
-                    .as_ref()
-                    .context("missing casino resources")?;
-                let next = External::open_service(
-                    menu,
+                service.scripts = crate::menu::Menu::open_service(
                     "menus/casino",
-                    ServiceView::Casino(casino),
+                    &service.activity,
+                    party,
                     self.live.memory.clone(),
                 )?;
-                ensure!(
-                    !next.closed(),
-                    "casino script returned with an unsettled wager"
-                );
-                casino.scripts = Some(next);
+                (!service.scripts.closed)
+                    .require("casino script returned with an unsettled wager")?;
             }
             return super::menu_sound(&mut self.live.events, menu_cue);
         }
-        casino.scripts = Some(scripts);
         let Request::Casino(order) = step.order else {
             return super::menu_sound(&mut self.live.events, menu_cue);
         };
@@ -139,14 +135,12 @@ impl FieldSession {
     }
 
     pub fn close_casino(&mut self) -> Result<()> {
-        let Some(Service::Casino(casino)) = &self.live.service else {
-            anyhow::bail!("no casino game")
-        };
+        let service = self.live.service.as_ref().context("no casino game")?;
+        let casino = service.activity.casino().context("no casino game")?;
         let chips = casino.settled_chips().unwrap_or(casino.chips);
         let spinning =
             matches!(&casino.game, Game::Slots(machine) if machine.phase == SlotPhase::Spin);
-        self.live.service = None;
-        let caller = self.live.caller.take().context("missing casino caller")?;
+        let operation = self.live.service.take().unwrap().operation;
         if spinning {
             self.live
                 .events
@@ -158,11 +152,8 @@ impl FieldSession {
             known_global_address(GlobalId::CasinoChips) / 4,
             chips as i32,
         )?;
-        if caller.operation.is_pending() {
-            caller
-                .operation
-                .complete(Some(0))
-                .map_err(anyhow::Error::msg)?;
+        if operation.is_pending() {
+            operation.complete(Some(0)).map_err(anyhow::Error::msg)?;
         }
         Ok(())
     }

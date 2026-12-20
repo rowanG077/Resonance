@@ -2,15 +2,11 @@ use super::{POISON, RegenerateHp, RegenerateTp};
 use crate::{ActorId, Battle, Cue};
 
 impl Battle {
-    pub(crate) fn advance_condition_callbacks(
-        &mut self,
-        index: usize,
-        combat: bool,
-        cues: &mut Vec<Cue>,
-    ) {
-        let id = ActorId(index as u8);
-        let actor = &mut self.actors[index];
+    pub(crate) fn advance_condition_callbacks(&mut self, id: ActorId, combat: bool) {
+        let actor = &mut self.actors[id];
+        let hp_before = actor.hp;
         let tick = actor.tick_conditions(combat);
+        let amount = hp_before - actor.hp;
         if tick.is_empty() {
             return;
         }
@@ -21,9 +17,9 @@ impl Battle {
         let tp = tick
             .contains(RegenerateTp)
             .then_some(i32::from(gear.tp_percent));
-        actor.recover_percentages(id, [hp, tp], false, cues);
+        actor.recover_percentages(id, [hp, tp], false, &mut self.cues);
         if tick.intersects(POISON) {
-            cues.push(Cue::PoisonPulse { actor: id });
+            self.cues.push(Cue::PoisonPulse { actor: id, amount });
         }
     }
 }

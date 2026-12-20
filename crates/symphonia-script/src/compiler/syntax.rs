@@ -1,6 +1,22 @@
 use crate::compiler::{Checked, Location, ScriptKind};
-use symphonia_script::semantics::CalculatorSpec;
-use symphonia_script::{authored::StateScope, message::TextEncoding};
+use crate::semantics::CalculatorSpec;
+use crate::{authored::StateScope, message::TextEncoding};
+use std::collections::BTreeSet;
+
+pub(super) fn parse_integer(text: &str) -> Option<i128> {
+    let (negative, digits) = text
+        .strip_prefix('-')
+        .map_or((false, text), |digits| (true, digits));
+    let magnitude = if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        i128::from_str_radix(hex, 16).ok()?
+    } else {
+        digits.parse::<i128>().ok()?
+    };
+    Some(if negative { -magnitude } else { magnitude })
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Kind {
@@ -302,7 +318,7 @@ macro_rules! declarations {
 
 declarations! {
     records: Record(fields: Parameters);
-    enums: Enumeration(variants: Vec<(String, Vec<TypeRef>, Option<String>)>);
+    enums: Enumeration(variants: Vec<(String, Vec<TypeRef>, i32)>);
     bindings: Binding(kind: BindingKind, ty: Option<TypeRef>, value: Expr);
     functions: Function(task: bool, parameters: Parameters, result: Option<TypeRef>, body: Vec<Statement>);
     messages: Message(parameters: Parameters, text: String);
@@ -615,13 +631,26 @@ impl<'a> Cursor<'a> {
             } else if self.take("enum") {
                 let name = self.name()?;
                 self.expect("{")?;
+                // Number every variant before a scenario selects its fieldless constants.
+                let mut next = Some(0i32);
+                let mut tags = BTreeSet::new();
                 let variants = self.list("}", |input| {
                     let name = input.name()?;
                     let payload = input.payload(Self::ty)?;
-                    let tag =
-                        input.optional("=", |p| p.integer("expected integer discriminant"))?;
+                    let tag = if input.take("=") {
+                        let literal = input.integer("expected integer discriminant")?;
+                        parse_integer(&literal.replace('_', ""))
+                            .and_then(|value| i32::try_from(value).ok())
+                            .ok_or_else(|| at.error("enum discriminant must be an i32"))?
+                    } else {
+                        next.ok_or_else(|| at.error("enum discriminant overflows i32"))?
+                    };
+                    at.require(tags.insert(tag), "duplicate enum discriminant")?;
+                    next = tag.checked_add(1);
                     Ok((name, payload, tag))
                 })?;
+                let names: BTreeSet<_> = variants.iter().map(|(name, _, _)| name).collect();
+                at.require(names.len() == variants.len(), "duplicate enum variant")?;
                 module
                     .enums
                     .push(Enumeration::new(name, public, at, variants));
