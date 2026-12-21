@@ -20,5 +20,10 @@ matroska-demuxer = "=0.8.1"
 hound = "3.5"
 libloading = "0.9.0"
 [dev-dependencies]
+glam = { workspace = true, features = ["f64"] }
+resonance-battle.workspace = true
+resonance-game = { workspace = true, features = ["test-support"] }
+resonance-importer.workspace = true
+symphonia-constants.workspace = true
 resonance-content = { workspace = true, features = ["test-support"] }
 tempfile = "3"

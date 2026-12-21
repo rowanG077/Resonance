@@ -162,7 +162,7 @@ jobs:
           # A stale --exact filter also exits successfully.
           grep -F 'test result: ok. 1 passed' target/save-archive.log
 
-      - name: Check arte, named content and effect observations
+      - name: Check combat recordings, arte, named content and effect observations
         if: matrix.platform == 'linux-x64'
         env:
           RESONANCE_ORACLE: ${{ github.workspace }}/target/release-fast/resonance-oracle
@@ -170,7 +170,7 @@ jobs:
           cargo build --locked --profile release-fast -p resonance-oracle
           python3 -m pip install --target target/oracle-tests numpy Pillow
           cd tools/oracle
-          PYTHONPATH="$GITHUB_WORKSPACE/target/oracle-tests" python3 -m unittest test_effect*.py test_arte_equivalence.py test_named_content.py
+          PYTHONPATH="$GITHUB_WORKSPACE/target/oracle-tests" python3 -m unittest test_combat_recordings.py test_effect*.py test_arte_equivalence.py test_named_content.py
 
       - name: Install crash analysis tools
         run: |

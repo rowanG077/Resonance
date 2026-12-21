@@ -1,5 +1,7 @@
 //! Repeatable Dolphin input fixtures and explicit image comparisons.
 mod audio;
+#[cfg(test)]
+mod battle;
 mod content;
 mod dialogue;
 mod inventory_fixture;

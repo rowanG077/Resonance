@@ -68,7 +68,7 @@ def enemy_events(execution):
     """Direct attacks and physical callbacks share the same timed track."""
     if not isinstance(execution, dict):
         return []
-    return execution.get("physical", execution).get("attack", {}).get("events", [])
+    return execution.get("attack", {}).get("events", [])
 
 
 class Snapshot:

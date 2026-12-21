@@ -106,7 +106,7 @@ source capture.
 ## Catalogue comparison in Rust
 
 `battle::oracle::tests::every_arte_matches_dolphin` is an explicit integration test
-in `resonance-presentation`. It enumerates learned player bindings and authored
+in `resonance-oracle`. It enumerates learned player bindings and authored
 enemy rows, removes the manifest's exclusions, obtains source observations through the shared Dolphin adapter, then
 prepares and executes native actions with the same participant setup. Worker reuse
 requires matching observers and boot input; a changed finalized input movie starts
@@ -124,7 +124,7 @@ RESONANCE_TEST_ASSETS="$PWD/local/all-assets" \
 RESONANCE_DOLPHIN_DISC=/path/to/Disc1.rvz \
 RESONANCE_ARTE_CASES=party:2:35 \
 RESONANCE_ARTE_OUTPUT="$PWD/local/battle-capture-work/arte-equivalence/attempt01" \
-cargo test --offline --locked -p resonance-presentation --lib \
+cargo test --offline --locked -p resonance-oracle --bin resonance-oracle \
   every_arte_matches_dolphin -- --ignored --nocapture
 ```
 

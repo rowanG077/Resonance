@@ -206,7 +206,7 @@ class NamedContentTests(unittest.TestCase):
             write(root, f"{party}/action.jsonc",
                   dict(execution=dict(kind="martial", duration=20, recovery=1, events=[])))
             write(root, f"{physical}/arte.jsonc", dict(action=party, rules={}))
-            strike = dict(physical=dict(callbacks=dict(arte=physical), attack=attack))
+            strike = dict(attack=dict(attack, physical=dict(arte=physical)))
             write(root, f"{physical}/action.jsonc", dict(execution=dict(kind="enemy", track=strike)))
             rain = dict(action=cast, rules=dict(capabilities=dict(spell=True)))
             cast_action = dict(execution=dict(kind="cast", release=dict(kind="scene", scene="battle/scenes/rain")))
@@ -223,9 +223,9 @@ class NamedContentTests(unittest.TestCase):
             first = snapshot.enemy_execution(0,0)
             with patch.object(resolved_content, "command", wraps=resolved_content.command) as query:
                 self.assertEqual(first, snapshot.enemy_execution(0,1))
-                selected = snapshot.enemy_execution(0,2)["physical"]
-                self.assertEqual(selected["callbacks"]["arte"], physical)
-                self.assertEqual(selected["attack"], first["attack"])
+                selected = snapshot.enemy_execution(0,2)["attack"]
+                self.assertEqual(selected["physical"]["arte"], physical)
+                self.assertEqual(dict(selected, physical=None), first["attack"])
                 # Only the independently observed package binds the cast to an original spell ID.
                 from enemy_catalogue import ACTION_BYTES, PACKAGE_HEADER_BYTES
                 raw = bytearray(PACKAGE_HEADER_BYTES + 4 * ACTION_BYTES)

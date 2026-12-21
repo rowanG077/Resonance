@@ -8,18 +8,6 @@ pub(crate) mod fixtures;
 pub(crate) mod input;
 mod interpolation;
 #[cfg(test)]
-mod oracle;
-#[cfg(test)]
-mod prelude {
-    pub(super) use resonance_content::{Required, diagnostics::Diagnostics, observe};
-    pub(super) use serde_json::json;
-    pub(super) use std::{
-        collections::{BTreeMap, BTreeSet},
-        path::{Path, PathBuf},
-        sync::Arc,
-    };
-}
-#[cfg(test)]
 pub(crate) mod menu_script;
 pub(crate) use interpolation::{continuous_camera, nearby};
 pub(crate) mod prediction;

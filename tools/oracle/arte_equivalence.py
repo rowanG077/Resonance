@@ -236,8 +236,8 @@ def resolve_cases(assets, descriptors, packages=None):
                 spell = definition["execution"]["spell"]
                 if content.techniques()["definitions"][spell]["capabilities"]["healing"]:
                     resolved["healing"] = True
-            elif physical := execution.get("physical"):
-                resolved["native"] = action_selector(physical["callbacks"]["arte"])
+            elif physical := execution.get("attack", {}).get("physical"):
+                resolved["native"] = action_selector(physical["arte"])
             events = enemy_events(execution)
             releases = set()
             for _, event in events:
@@ -4570,8 +4570,7 @@ def preparation_context(snapshot, entry):
     return dict(story=entry.read(globals_address + 0x40, "i"),
         colette_state=entry.read(globals_address + 0x4c, "i"),
         battle_rank=snapshot.read(session + 0x19f, "B"),
-        event_flags=event_flags, devils_arms_unlocked=0x3fa in event_flags,
-        victory_story_flags=[flag in event_flags for flag in (27, 28)],
+        event_flags=event_flags,
         map=snapshot.read(session + 0x10d0), world_music=entry.read(globals_address + 0x50, "i"),
         overlimit_boost=bool(snapshot.read(session + 0x1e3c, "H") & 4))
 

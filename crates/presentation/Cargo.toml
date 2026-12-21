@@ -43,7 +43,7 @@ toml = "1.1"
 libc = "0.2"
 
 [dev-dependencies]
-glam = { workspace = true, features = ["f64"] }
+glam.workspace = true
 sha2.workspace = true
 # Compare the direct model loader to Bevy’s stock glTF import.
 bevy = { workspace = true, features = ["bevy_gltf"] }
@@ -51,4 +51,3 @@ resonance-audio = { workspace = true, features = ["test-support"] }
 resonance-formats = { workspace = true, features = ["encode"] }
 resonance-game = { workspace = true, features = ["test-support"] }
 resonance-script-content.workspace = true
-resonance-importer.workspace = true
