@@ -10,7 +10,7 @@ remain available:
 ```sh
 nix develop --command python3 tools/with_virtual_display.py --size 1920x1080 -- \
   cargo run --release -p resonance-presentation --example window_probe -- \
-  local/performance/background 1920x1080 local/all-assets
+  local/performance/background 1920x1080 local/steam-assets
 ```
 
 The runner starts Xvfb on an automatically selected display, overrides the child
@@ -29,7 +29,7 @@ oracle capture. Cases contain `save`, a version-2 `replay`, and an optional
 ```sh
 nix develop --command env RESONANCE_PROBE_SMOOTHING=1 cargo run --profile release-fast \
   -p resonance-presentation --example scenario_benchmark -- \
-  local/all-assets local/performance/rheairds cases/rheairds-flight.json 1920x1080 90 profile
+  local/steam-assets local/performance/rheairds cases/rheairds-flight.json 1920x1080 90 profile
 ```
 
 This example explicitly selects MSAA 2× and isolates save/config writes under its
@@ -229,7 +229,7 @@ runs four predictions per real step, including a ring action, and reports CPU
 fork-plus-step timing and peak arena use:
 
 ```sh
-RESONANCE_TEST_ASSETS="$PWD/local/all-assets" cargo test -p resonance-presentation \
+RESONANCE_TEST_ASSETS="$PWD/local/steam-assets" cargo test -p resonance-presentation \
   speculative_ticks_match_real_field_steps_and_report_cpu_cost -- \
   --ignored --nocapture
 ```
@@ -240,7 +240,7 @@ and arena metrics. When the attack requests a weapon ribbon, it checks that the 
 sword tip moves between the committed and predicted poses at half a tick.
 
 ```sh
-RESONANCE_TEST_ASSETS="$PWD/local/all-assets" cargo test -p resonance-presentation \
+RESONANCE_TEST_ASSETS="$PWD/local/steam-assets" cargo test -p resonance-presentation \
   demon_fang_predicts_weapon_trails_without_changing_committed_battle -- \
   --ignored --nocapture
 ```
@@ -250,7 +250,7 @@ with smoothing enabled:
 
 ```sh
 RESONANCE_PROBE_SMOOTHING=1 cargo run -p resonance-presentation --example window_probe -- \
-  /tmp/resonance-smoothing-probe 1280x720 local/all-assets
+  /tmp/resonance-smoothing-probe 1280x720 local/steam-assets
 ```
 
 `RESONANCE_PROBE_TITLE=1` holds the title for a finite 20-second run.
