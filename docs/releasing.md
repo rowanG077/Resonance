@@ -34,8 +34,8 @@ Manual workflow runs only test by default; the explicit `publish_release` option
 can resume publication on a `release/vX.Y.Z` branch.
 
 Tests compile their test binaries and rendering example; distribution executables
-and archives are built only for release branches in this repository. Private disc
-images and cooked assets are not needed in CI.
+and archives are built only for release branches in this repository. CI runs
+without Steam files, disc images or cooked assets.
 
 Tests and rendering checks use `--profile release-fast`, which keeps level-3
 optimization and disables LTO to reduce build/link time on all platforms,
@@ -47,9 +47,9 @@ The installed-content residency regression checks field/world reentry, battle
 handoff and bounded resource ownership. Optional diagnostics run separately:
 
 ```sh
-python3 tools/residency_probe.py local/all-assets --trace
-python3 tools/residency_probe.py local/all-assets --captures /tmp/residency --msaa 4
-python3 tools/residency_probe.py local/all-assets --trace --resolution 1920x1080 \
+python3 tools/residency_probe.py local/steam-assets --trace
+python3 tools/residency_probe.py local/steam-assets --captures /tmp/residency --msaa 4
+python3 tools/residency_probe.py local/steam-assets --trace --resolution 1920x1080 \
   --benchmark-rounds 11 --jsonl /tmp/transitions.jsonl
 ```
 
@@ -71,7 +71,7 @@ regression through Mesa's software Vulkan driver (lavapipe):
 
 ```sh
 WGPU_FORCE_FALLBACK_ADAPTER=1 WGPU_SETTINGS_PRIO=webgpu \
-  RESONANCE_TEST_ASSETS="$PWD/local/all-assets" \
+  RESONANCE_TEST_ASSETS="$PWD/local/steam-assets" \
   cargo test -p resonance-presentation --lib \
   field_ui::resident::tests::boot_and_field_reentry_reuse_uploaded_ui \
   -- --exact --ignored --test-threads=1

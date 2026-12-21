@@ -6,14 +6,13 @@ Its goals are:
 - Faithful gameplay, visuals and audio on modern platforms.
 - Human-readable, editable assets for modding.
 - Support for creating new fields, events, skits and other content.
-- Support for the Steam version.
 
 ## Download and install
 
 Download executables for Windows, macOS (Apple Silicon) and Linux from
 [GitHub Releases](https://github.com/rowanG077/Resonance/releases).
 See the [installation and usage guide](docs/installation.md) to choose an archive,
-import your two GameCube disc images and start playing. Every download includes
+import your Steam installation and start playing. Every download includes
 the game, the asset importer and a README with these instructions.
 
 Maintainers can [publish a release](docs/releasing.md) by consolidating the
@@ -58,18 +57,33 @@ performance. The Nix development shell uses the parallel mold linker on Linux.
 
 ## Import assets and play
 
-You need both North American GameCube disc images (GQSEAF revision 0):
+Install Tales of Symphonia through Steam. From the repository root, run
 
 ```sh
-target/release/resonance-import /path/to/Disc1.rvz /path/to/Disc2.rvz
+target/release/resonance-import steam "/path/to/steamapps/common/Tales of Symphonia"
 target/release/resonance
 ```
 
-The importer writes to `local/all-assets`, replacing the documents of a previous import.
-The game loads that directory by default. Put layered overrides in
-`local/mods/NNNNNN-modname`; higher six-digit numbers take priority. See the
-[modding guide](docs/editable-content.md#checking-an-edit)
-for explicit mod options.
+The game loads `local/steam-assets` by default. The importer writes
+[corrections](crates/steam-importer/src/corrections/README.md) directly into
+that library, so they also apply when you run `resonance --no-default-mods`.
+If you imported with an older build, follow the [upgrade instructions](docs/cooking.md#updating-an-older-library).
+Choose text and audio languages independently in **Customize**.
+
+For optional GameCube visuals, add `--gamecube "/path/to/Disc1.rvz"` to the
+import command or run this after importing Steam assets.
+
+```sh
+target/release/resonance-import augment "/path/to/Disc1.rvz"
+```
+
+Either North American disc (GQSEAF revision 0, RVZ, ISO, GCM or GCZ) supplies
+the same enhancements. The importer installs them as a local mod in
+`local/mods/000001-gamecube-augmentation`. Keep the library and this mod
+private because they contain game assets. Put your edits in separate
+`local/mods/NNNNNN-modname` directories. Higher six-digit numbers take priority.
+See the [modding guide](docs/editable-content.md#checking-an-edit) for explicit
+mod options.
 
 Move with WASD or the arrow keys, confirm with Enter, and open the field menu
 with Tab. Gamepads are also supported. Movement runs by default; hold Walk
@@ -117,9 +131,6 @@ uses emergency storage only to finish safely, then discards its result and disab
 smoothing. Ordinary rendering and GPU uploads retain their allocation behavior.
 See [the smoothing notes](docs/performance.md#speculative-smoothing) for validation
 and profiling commands.
-
-The cooked library keeps the original H4M movies and uses lossless FLAC audio.
-[Recook existing assets](docs/cooking.md) before playing with this version.
 
 Customize → Display Mode selects Windowed, Borderless or Fullscreen. Resolution
 sets the render size and windowed size; borderless fills the desktop, and
@@ -183,6 +194,10 @@ release while preserving movement modifiers and unrelated controls. More specifi
 overlapping combos take priority, including across characters. Menus, target
 selection, and Unison confirmation retain their contextual controls. Existing
 singles that conflict after a keymap edit are marked and inactive until corrected.
+
+With Steam assets, hold Attack + Cancel + Guard to trigger Lloyd's or Kratos's
+finisher when eligible. If a matching arte combo consumes one of these inputs,
+assign that arte a different combo.
 
 Left and right share one horizontal arte slot for keyboard movement, the D-pad,
 and each stick. These input sources, up, and down keep separate bindings. Button-only artes require neutral

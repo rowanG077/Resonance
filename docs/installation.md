@@ -4,7 +4,8 @@ Resonance is a Rust reimplementation of Tales of Symphonia.
 Download a prebuilt archive from
 [GitHub Releases](https://github.com/rowanG077/Resonance/releases).
 Each archive includes the game, the asset importer, this README and the license.
-Rust, Nix and external media conversion tools are not required.
+Bring your installed Steam copy of Tales of Symphonia. The importer handles
+movies directly. Game files and disc images are excluded from the download.
 
 ## Choose a download
 
@@ -34,16 +35,20 @@ Extract the whole archive into a writable folder. Keep both executables together
 Open a terminal in the extracted `resonance-vX.X.X-PLATFORM` folder and run the
 commands below there. Relative paths use the current directory.
 
-You need your own images of **both North American GameCube discs, GQSEAF
-revision 0**. RVZ, ISO and GCM are supported. Game assets and disc images are
-not included in these downloads.
+## Import from Steam
+
+Close Resonance before importing. In Steam, open the game's **Manage → Browse
+local files** menu to locate the folder containing `TOS.exe` and `P12E`.
+Substitute that folder for the example path. If you also own a GameCube
+disc image, you can [add its visual enhancements](#optional-gamecube-visuals)
+during this import or at any time afterward.
 
 ### Windows (PowerShell)
 
 Use **Extract All** on the ZIP, open PowerShell in the extracted folder, then:
 
 ```powershell
-.\resonance-import.exe "C:\Games\Symphonia\Disc1.rvz" "C:\Games\Symphonia\Disc2.rvz"
+.\resonance-import.exe steam "C:\Program Files (x86)\Steam\steamapps\common\Tales of Symphonia"
 .\resonance.exe
 ```
 
@@ -54,22 +59,70 @@ Extract your downloaded archive, then enter its folder:
 ```sh
 tar -xzf resonance-vX.X.X-PLATFORM.tar.gz
 cd resonance-vX.X.X-PLATFORM
-./resonance-import "/path/to/Disc1.rvz" "/path/to/Disc2.rvz"
+./resonance-import steam "/path/to/steamapps/common/Tales of Symphonia"
 ./resonance
 ```
 
-Replace the example version, platform and disc paths with your actual filenames.
-The importer reads both discs and creates `local/all-assets`. Importing can take
-some time and requires free disk space for temporary extraction and cooked assets.
-The game reads `local/all-assets` by default. A full import clears its output
-directory, so keep your mods and original disc images elsewhere.
+The importer builds `local/steam-assets`, which the game loads by default.
+A new full import replaces the entire previous library after conversion.
+Allow enough space for both copies and keep mods outside the library.
+Keep the library private because it contains game assets.
 
-Libraries in format 143 or earlier need a full recook. The importer installs
-the current Ghost Wolf example in `local/mods/000100-ghost-wolf`. If it finds
-the earlier generated JSON version there, it moves the entire old directory
-to `local/mods/.before-ghost-wolf-*/000100-ghost-wolf` first. The game skips
-these hidden backups. You can copy your edits from the backup into the new
-format. The importer leaves other nonempty mod directories alone.
+The importer writes script, dialogue, sound and visual fixes directly
+into the library. They stay active with `--no-default-mods`. Keep personal
+edits in a separate mod.
+
+Run a full import to update an older library.
+
+Full imports install the Ghost Wolf example in `local/mods/000100-ghost-wolf`.
+The importer leaves existing copies untouched. If your copy predates
+format 149, move it outside `local/mods` before importing to get the updated
+sound events. Keep your edits and reapply them to the new copy.
+
+## Optional GameCube visuals
+
+Use your own image of **either** North American GameCube disc (GQSEAF
+revision 0, RVZ, ISO, GCM or GCZ). Either image supplies the same
+wing models, terrain artwork and effects. The Steam installation supplies
+the game, including its scripts, translations, voices and movies.
+
+To install the mod during the Steam import, add `--gamecube`.
+
+```sh
+./resonance-import steam "/path/to/steamapps/common/Tales of Symphonia" --gamecube "/path/to/Disc1.rvz"
+```
+
+If you already imported Steam, use `augment` to install or refresh just the
+visual mod. It leaves the base library, preferences and saves untouched.
+
+```sh
+./resonance-import augment "/path/to/Disc2.iso"
+```
+
+In PowerShell use `.\resonance-import.exe` in place of `./resonance-import`.
+Both commands generate `local/mods/000001-gamecube-augmentation` from your
+disc. The game loads it automatically. Move that folder outside `local/mods` and
+restart to disable just this mod. Keep edits in a separate, higher-numbered
+mod so refreshing the generated files preserves your changes. The generated
+folder contains game artwork. Keep it private.
+
+## Choose languages
+
+One full import includes all five text languages and both voice tracks.
+At the title screen or in the field, open **Customize** and use Left or
+Right on each setting.
+
+- **Text Language** selects English, French, Spanish, German or Italian for
+  dialogue, subtitles, menus and localized artwork.
+- **Audio Language** selects English or Japanese for voices and voiced movies.
+
+Close Customize to apply and save both choices. For an undub, choose your
+preferred text language and Japanese audio.
+
+The [Steam importer guide](https://github.com/rowanG077/Resonance/blob/main/crates/steam-importer/README.md) lists supported
+languages, known limitations and instructions for updating individual categories.
+
+## Launching downloaded builds
 
 These builds are unsigned. On macOS, if Gatekeeper blocks a binary you trust,
 allow it in **System Settings → Privacy & Security → Open Anyway**. You may need
@@ -78,10 +131,12 @@ to allow both executables separately.
 For assets in another directory:
 
 ```sh
-./resonance-import "/path/to/Disc1.rvz" "/path/to/Disc2.rvz" --output "/path/to/assets"
+./resonance-import steam "/path/to/steamapps/common/Tales of Symphonia" --output "/path/to/assets"
 ./resonance --assets "/path/to/assets"
 ```
 
+Pass the same `--assets` path to `augment`. To relocate
+mods, pass `--mods-directory "/path/to/mods"` to both executables.
 In PowerShell use `.\resonance-import.exe` and `.\resonance.exe` instead.
 Use `--help` with either executable to see all command-line options.
 
@@ -105,31 +160,8 @@ backend, anti-aliasing and controls. Saves and `config.toml` normally live in:
 - Linux: `$XDG_DATA_HOME/resonance`, or `~/.local/share/resonance` by default
 
 For a custom location, pass `--save-directory "/path/to/player-data"` to both
-executables. Choose the parent directory of `saves/`.
-
-Close the game before importing. Once the assets are ready, the importer
-upgrades version 10 and 30 saves to version 31. It keeps the original files
-under `backups/before-save-v31-*/` in your player data directory. It reports
-any saves it cannot convert and leaves those files in place. Use
-`--skip-save-migration` to import assets only.
-
-If you already imported the assets, run `resonance-import migrate-saves`
-from the game directory. See [save migration](cooking.md#saves-after-format-changes)
-for custom paths and old quicksaves.
-
-### Upgrade your preferences
-
-Full imports and `resonance-import migrate-saves` also upgrade older
-`config.toml` files containing `button_map`. This works even if you have no
-saves. The importer backs up the original under `backups/before-save-v31-*/`,
-applies the old button order to your physical key bindings and keeps your
-other preferences. For older builds it sets a missing experimental high FPS
-option to off and replaces the retired OpenGL backend with Automatic.
-
-If conversion fails, the importer leaves the original preferences in place.
-Check the reported setting, then run `resonance-import migrate-saves` again.
-To start with defaults, move `config.toml` out of the player data directory
-and restore your choices in **Customize**.
+executables. Choose the parent directory of `saves/`. The importer checks
+for overlapping paths and leaves player data untouched.
 
 **Learn Elemental Artes** and **Both T/S Arte Paths** apply to every save.
 If you used either option, enable it in **Customize** on the title screen
@@ -142,8 +174,6 @@ and artes stay in the save and return when you enable the same content.
 If a saved field is missing, the party returns to the last world-map
 position or, before the first world visit, outside Iselia. Keep the
 original slot to return to the exact spot in the modded room.
-
-An unsupported cooked layout requires a fresh import from the discs.
 
 For more details, see the
 [cooking guide](https://github.com/rowanG077/Resonance/blob/main/docs/cooking.md),
