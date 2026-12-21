@@ -233,7 +233,7 @@ Preview, full load, actual asynchronous worker and runtime resave share this pat
 Cover the whole editable library: items, character growth/titles/costumes,
 shops/cooking/crafting/foraging, formations/arenas/enemies, actions/effects,
 models/materials/motions, fields/world/skits, UI/fonts, sound/music and movies.
-Use KTX2, GLB, FLAC, H4M and MKV without duplicating information carried by those formats.
+Use KTX2, GLB, FLAC and MPEG-1 video without duplicating information carried by those formats.
 A fundamentally new simulation/rendering algorithm may require engine work;
 metadata loading alone is not evidence of executable support.
 
