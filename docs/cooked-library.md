@@ -1,9 +1,12 @@
 # Editing the asset library
 
-The current library format is **144**. Its root `content.jsonc` identifies
-`"game":"tales-of-symphonia"` and `"version":144`. Keep the generated base separate
-from your mods: a full cook replaces its output. Older layouts require a fresh
-cook; changing the descriptor number does not convert their files.
+The current library format is **152**. Its root `content.jsonc` identifies
+`"game":"tales-of-symphonia"` and `"version":152`. Keep the generated base separate
+from your mods because a full cook replaces its output. The importer writes
+[corrections](../crates/steam-importer/src/corrections/README.md) directly into
+the base. Run a full Steam import when [updating an older library](cooking.md#updating-an-older-library).
+The [optional GameCube
+mod](cooking.md#optional-gamecube-mod) uses ordinary mod paths and load order.
 
 Use an editor and the filesystem to find, copy and change resources. Entry documents
 are real JSONC files, not resolved views of hidden scalar files. Related media stay
@@ -80,10 +83,12 @@ Pass explicit mods in order:
 resonance --assets /path/to/library --mod /path/to/translation --mod /path/to/balance
 ```
 
-Automatic mods come from `local/mods`, or `--mods-directory PATH`. Their names
-must have the form `NNNNNN-name` with six priority digits, a hyphen
-and a nonempty name. They sort by full name; explicit `--mod` layers follow in
-command-line order. `--no-default-mods` disables automatic discovery.
+Automatic mods come from `local/mods` or `--mods-directory PATH`. Each visible
+directory must have the form `NNNNNN-name` with six priority digits, a hyphen
+and a nonempty name. Mods sort by full directory name, so
+`000001-gamecube-augmentation` loads before `000100-ghost-wolf`.
+Explicit `--mod` layers follow
+in command-line order. `--no-default-mods` disables automatic discovery.
 
 ### Editing a script with a unified diff
 
@@ -106,11 +111,17 @@ Use `item.patch.sym` for a typed patch to `item.jsonc`. Reserve `overlay.sym`
 for a library-wide transformation. These scripts run during metadata composition
 and cannot themselves be targets of a `.sym.patch` diff.
 
-For each layer, Resonance applies full documents/media, then adjacent document
-patches, then its optional root `overlay.sym`. A full document intentionally
-replaces that document; media use the last selected file. Distinct resource
-entries coexist. A patch transforms the inherited value and preserves fields it
-does not change. A layer cannot supply both a full document and its patch.
+Resonance completes these steps for each layer before loading the next.
+
+1. Loads full documents and media, including translations of those documents.
+2. Runs adjacent typed patches, then the optional root `overlay.sym`.
+3. Applies translations of inherited documents and entries the overlay added.
+4. Resolves available voice bindings for the selected dub.
+
+A full document replaces the earlier version. Media use the last selected file.
+Distinct resource entries coexist. A typed patch transforms the inherited value
+and preserves fields it does not change. A layer cannot supply both a full
+document and its typed patch.
 
 For example, `items/apple-gel/item.patch.sym` contains:
 
@@ -182,24 +193,51 @@ contribution does not grant an arte
 merely because a loaded party already exceeds its required level.
 
 Saves have their own explicit version. Current-format asset edits do not require
-a content fingerprint or whole-library compatibility scan. The importer
-[upgrades version 10 and 30 saves](cooking.md#saves-after-format-changes).
+a content fingerprint or whole-library compatibility scan. See [saves](cooking.md#saves).
 Preview, load and resave use the current keys and gameplay validation.
 
 ## Dialogue text and controls
 
-Fields, skits, battle events and world scenarios store their dialogue in
-[the script's named table](symphonia-script.md#editing-dialogue). Translations
-use the same [unified diffs](#editing-a-script-with-a-unified-diff) as gameplay
-edits. For example, put this change in
-`fields/iselia-0332/scenario.sym.patch` in your mod directory.
+Each scenario has one `scenario.sym` with its control flow and references to
+[the script's named table](symphonia-script.md#editing-dialogue). Steam cooks
+install a separate `scenario.messages` for each language when the script has
+dialogue. For example, these files supply the same Iselia scene in two languages.
+
+```text
+fields/iselia-0332/scenario.sym
+localization/english/fields/iselia-0332/scenario.messages
+localization/french/fields/iselia-0332/scenario.messages
+```
+
+Keep the script's final `// localized messages` line. The reader appends the
+selected table at that line before applying script patches and compiling.
+A table contains only the `messages32` block and any alignment padding.
+To translate dialogue, copy just the corresponding `.messages` file into
+your mod at its library-relative path. Preserve line names and controls.
+The other language directories are `spanish`, `german` and `italian`.
+
+The Steam importer fills gaps in field dialogue from the same language's
+companion scenario file. Three English travel prompts at the Tower of
+Salvation come from the English text preserved in another region's files.
+The importer uses English for `field-0238` line 593 in all four translations.
+The French table uses English for the missing last page of `mizuho-0327`
+line 129. French `iselia-0336` line 169 also uses English because
+the French companion repeats Phaidra's earlier refusal when Colette is
+ready. These passages keep the selected dub. You can translate them with
+a [message patch](#add-a-language-in-a-mod).
+
+To edit one line in English with a
+[unified diff](#editing-a-script-with-a-unified-diff), use this template for
+`localization/english/fields/iselia-0332/scenario.messages.patch` in your mod.
+Replace the placeholder after `-` with the full `line_0018` declaration
+from the imported English table, including its indentation and semicolon.
 
 ```diff
---- a/fields/iselia-0332/scenario.sym
-+++ b/fields/iselia-0332/scenario.sym
-@@ -2251 +2251 @@
--    line_0016 = j"It's locked.\0";
-+    line_0016 = j"The door is locked.\0";
+--- a/localization/english/fields/iselia-0332/scenario.messages
++++ b/localization/english/fields/iselia-0332/scenario.messages
+@@ -20 +20 @@
+-<original line_0018 declaration>
++    line_0018 = u"The door is locked.\0";
 ```
 
 Keep the line name, terminating `\0` and any embedded `message_control(...)`
@@ -209,15 +247,204 @@ changes. Edit only the lines you need so other translations and gameplay
 patches can change other parts of the same script. Re-enter the field or
 replay the skit to pick up edits to an existing patch.
 
+Steam scenarios use `u"..."` literals for UTF-8 text. Preserve the original
+literal prefix when translating. The `InputGlyph` control selects a controller
+glyph and uses the current input device's artwork.
+
 For new authored dialogue, use the checked message templates and typed
 substitutions in the [language guide](symphonia-script.md#message-templates).
 
+### Add a language in a mod
+
+Create a directory such as `localization/nl/` inside the mod. Its name is
+the stable preference ID. Start with a lowercase ASCII letter and use lowercase
+letters, digits, hyphens or underscores. Put the name players will recognize
+in `localization/nl/language.jsonc`.
+
+```json
+{"label":"Nederlands"}
+```
+
+Enable the mod and choose **Customize → Text Language → Nederlands**.
+Languages from enabled mods appear alongside the built-in choices. The
+preference stores the ID. If the menu font lacks glyphs for the label,
+the menu displays the ID. Supply font coverage for the translated dialogue.
+
+Translate as much or as little as you want. For example, use this template
+in `localization/nl/fields/iselia-0332/scenario.messages.patch` to change
+one line of the Steam door prompt. Fill in the `-` line with the complete
+declaration from the English table your mod inherits.
+
+```diff
+--- a/scenario.messages
++++ b/scenario.messages
+@@ -20 +20 @@
+-<original line_0018 declaration>
++    line_0018 = u"Op slot.\0";
+```
+
+A message patch edits the inherited table for the selected language. If a
+mod adds a language with no table for that script, its first patch starts from
+the English table as edited through that mod. Later English edits leave the
+patched translation unchanged. Without a patch or a replacement the whole
+table falls back to English. Use a complete `.messages` file when replacing
+a table. A single mod can supply either form for a given path. Higher-priority
+mods can patch the result. Diff headers are descriptive and the path of the
+patch selects the target. The game validates the translated declarations
+before applying `.sym.patch` changes to the combined source.
+
+[Authored modules](symphonia-script.md#message-templates) can also end with
+`// localized messages`. For `scripts/shop.sym`, put named messages and
+typed templates in `localization/english/scripts/shop.messages` and
+`localization/nl/scripts/shop.messages`. Keep all tasks, imports and asset
+references in the shared module.
+
+A script that refers to `items/apple-gel` uses that key in every language.
+For Dutch, add `localization/nl/items/apple-gel/item.jsonc` with just the
+property to translate.
+
+```json
+{"/text/name":"Appelgel"}
+```
+
+The item retains its price and other properties. Each JSON Pointer must
+resolve in the underlying item or in a parent value supplied by the same
+translation. To add a missing `details` field, replace `/text` with the
+complete text object. Include any description you want to keep.
+
+A later mod can edit the current file with a unified diff at
+`localization/nl/items/apple-gel/item.jsonc.patch`. For example, to correct
+the name in the translation above, use
+
+```diff
+--- a/item.jsonc
++++ b/item.jsonc
+@@ -1 +1 @@
+-{"/text/name":"Appelgel"}
++{"/text/name":"Appelgelei"}
+```
+
+**Patch the version supplied by the last mod that changed the item.**
+If A translates an item and B replaces the item, C patches B's version.
+Use B's Dutch translation file if it supplies one. Otherwise, make the
+diff against B's full item file. The patch still applies only in Dutch.
+A diff that still expects A's text will fail if the context no longer matches.
+
+A diff on a translation edits its JSON Pointer entries. Removing a pointer
+exposes the value underneath that translation. A second diff starts from the
+result of the first. Replacing the whole item discards all prior translations
+and diffs for it.
+
+If a typed patch, overlay or voice binding changed the value, the current
+file is the full JSON printed by [`--check-mods`](editable-content.md)
+for the localized path with the preceding mods active. To change one
+property without depending on the exact file text, supply a new sparse
+`item.jsonc` under the language directory.
+
+For an alternate image, place it at the same path under the language directory,
+for example `localization/nl/ui/sign.ktx2` for an existing `ui/sign.ktx2`.
+The script still requests `ui/sign.ktx2`. An image or property without a
+translation keeps its ordinary value. Higher-priority resource replacements
+and edits continue to apply.
+
+Use this same path convention for artwork in a running field. For example,
+`localization/nl/effects/field/textures/emotes.ktx2` replaces the emote atlas
+as soon as the player switches to Dutch. Keep the sprite layout intact.
+The field keeps the models, animation bindings and effect recipes it loaded
+on entry. Editing a recipe such as `/effects/emote_texture` in
+`fields/settings.jsonc` changes the path used when the field is built.
+
+You can also change an item's `/icon/image` and `/icon/rect` together if
+the translated artwork uses a different layout. When changing field
+overlays, keep the same number of texture slots and leave the same slots
+empty. The running field still refers to those slot numbers. If the slot
+layout changes, the game cancels the language switch and keeps the previous
+settings.
+
+### Add a dub in a mod
+
+The two language settings can use different IDs. **Text Language** supplies
+messages, artwork and subtitles. **Audio Language** supplies files under
+`audio/`, FLAC recordings, and the sound, music and voice binding documents.
+The loader uses the same relative paths and translation patch rules for both.
+
+For credits, put translated lines and picture references in
+`localization/nl/ui/credits/credits.jsonc`. To replace the recording for
+Dutch audio, supply `localization/nl/ui/credits/credits.flac`. Keeping
+`music.path` unchanged lets players combine the new recording with any
+translation of the credits.
+
+For example, define `localization/nl/language.jsonc` as above and replace a
+recording at `localization/nl/audio/sounds/my-mod/line/voice.flac`. The
+script still loads `audio/sounds/my-mod/line`. Selecting Dutch audio plays
+the replacement with any text language. The original recording supplies
+languages without an override. A partial dub can also translate `sound.jsonc`
+to point at a different recording or replace a silent line.
+
+To add a new voice selector with a Japanese dub, use a `VoiceBindings` patch
+in `bindings/voices.patch.sym` to assign an unused number to the English sound.
+Assign the same number to the Japanese sound in
+`audio/speech/japanese/bindings.patch.sym`. For selectors already in
+`audio/speech/english/bindings.jsonc`, the loader keeps
+using that catalogue's sound key to pair the recordings. The bindings
+and the two sounds can come from different mods in any order. The dub
+takes effect as soon as both recordings and their bindings are present.
+
+When a mod edits that sound key, the loader keeps track of which properties
+changed. For example, if you change only `/sample_rate` and a later mod
+removes the Japanese binding, the original recording plays at your new
+rate. To undo the rate override with a diff on that translation, apply it
+before removing the binding. An edit to the length of a silent line
+only applies to recordings that use a silence clock. Replacing the whole
+`sound.jsonc` file supplies a new original recording.
+
+On Ossa Trail, Lloyd, Genis and Raine speak at once. English ships their
+reply as a group recording. Steam supplies three separate Japanese takes
+under `line-0129`, `line-0130` and `line-0132`. The importer keeps those
+takes and mixes a group reply in the base library at
+`audio/sounds/speech/japanese/sce-021-030/ossa-trail-reply/voice.flac`.
+Replace that file to change the group reply.
+
+At Triet Ruins, two Japanese voice slots contain silence. The
+[importer](../crates/steam-importer/src/audio_streams.rs)
+uses Sheena's matching Thoda Geyser recordings for her reply and
+vow. Editing `sce-031-040/line-0192` or `sce-031-040/line-0200` under
+`audio/sounds/speech/japanese/` changes both scenes. To replace just the
+Triet Ruins takes, use a typed `VoiceBindings` patch in
+`audio/speech/japanese/bindings.patch.sym` to point selectors `1114748`
+and `1114749` to your own sounds.
+
+Sheena's first English introduction in Luin is silent in Steam. The importer
+changes only `/source` on line 480 to play the recording from line 481.
+The override lives in
+`localization/english/audio/sounds/speech/english/sce-031-040/line-0480/sound.jsonc`.
+Redirecting the shared cue in `bindings/voices.patch.sym` would also play
+481 for both Japanese lines. Keep the two English catalogue entries distinct
+so the loader can pair each with its own Japanese take.
+
+Some Japanese dialogue in Altamira has no matching recording in the
+Steam files. Those cues keep their original silence and timing.
+
+An audio-only mod appears in the audio selector. Include message tables,
+translated properties or artwork to offer the same ID in the text selector.
+For a dub that only adds [movie soundtracks](#movies), register the choice with
+`{"label":"Nederlands","audio":true}` in the same language file.
+
 ## Menu text and synopsis
+
+Steam stores English metadata at the ordinary owner path. Each translated
+JSONC file at `localization/<language>/<owner path>` maps JSON Pointers to
+the values that differ, including translated line wrapping and artwork sizes.
+An empty pointer addresses a whole string document. Translated images follow
+the same directory layout. Unchanged values and images come from the base.
+The reader applies these differences before evaluating the next mod layer.
 
 Menu passages are strings or lists of strings with color/button controls. Preserve
 format placeholders such as `%d` and intentional line breaks or trailing spaces.
-A passage starts white. Named colors select the editable menu palette; button
+A passage starts white. Named colors select the editable menu palette. Button
 controls such as `{"button":"a_pressed"}` select the current prompt glyph.
+See [item captions](#item-rules-captions-and-equipment-eligibility) for
+an example that works in the inventory and Collector's Book.
 
 `game/menu/synopsis.jsonc` keeps story entries, months and world labels. Each entry
 owns its heading, title and ordered `text` lines; `""` preserves a blank line.
@@ -248,18 +475,38 @@ number color can be one RGBA value or a top/bottom pair. Preserve role names and
 rectangle order where a consumer selects them. A missing optional portrait does
 not remove unrelated UI.
 
+The optional dialogue `layout` selects horizontal and vertical `scale`, the
+`speaker_width` multiplier for name lettering and the `head_clearance` between
+the pointer and the speaker. The defaults are unit scales and 12 units of
+clearance. In the menu atlas, `sprites.item_category_size` overrides category
+icons' drawn dimensions. The Steam menu draws 64×64 texels in a 24×24 slot.
+
 `ui/battle/battle.jsonc` names character/command roles and HP/TP colors.
 `ui/game-over/game-over.jsonc` owns the background size and load/title captions.
 `ui/credits/credits.jsonc` contains text blocks, pixel gaps and images with draw
-sizes; ordinary text is centered unless `align` says otherwise. `line_spacing`,
+sizes. Text is centered unless `align` says otherwise. `line_spacing`,
 `style.line_height`, image `offset_x`, scroll speed/height and final hold control
 the presentation. Image blocks do not advance the text cursor. Keep trailing
 spaces when preserving imported centering.
 
+The optional `background` path selects a video behind the scrolling credits.
+Steam supplies `ui/credits/background.m1v`. The montage occupies the left
+side. Set `style.movie_column_x` to center the roll at a horizontal pixel
+coordinate in the video. The roll uses the full height of the recording
+and measures glyphs with the dialogue font’s proportional widths. Steam
+uses 896 in a 1280 × 720 frame. Omit the setting for a 640 × 480 column
+fitted into the right half of the video.
+To replace it, use an [MPEG-1 video](#movies) and leave space on the right.
+Keep the text in the credits document so it stays editable. The `music.path`
+recording (`ui/credits/credits.flac` by default) controls playback time.
+The last frame stays visible during the final fade.
+Omit `background` for the centered, full-width layout on black
+used by GameCube credits.
+
 `ui/boot/sequence.jsonc` is an ordered logo sequence with explicit image sizes,
 fade timing and optional skip thresholds. `ui/title/title.jsonc` owns artwork,
-choice positions, selected images, title fields, music and menu cues. Follow these
-references rather than assuming a shared atlas entry or numeric screen slot.
+choice positions, selected images, title fields, music, menu cues and the
+optional [second opening](#movies).
 
 Logo clocks use presentation updates (60000/1001 per second). `fade_ticks`
 defaults to 64 and must be positive; fade_out_at follows fade-in, and natural
@@ -282,10 +529,21 @@ pixel coordinates and spacing. Each `glyphs` entry names its characters and atla
 
 Characters can share one bitmap; a character may occur only once. An array of
 character strings concatenates without inserting spaces. To separate one glyph,
-remove it from its shared entry and add its own. A fallback covers only explicitly
-listed characters. Added text still needs actual font coverage. Keep metrics and
-positions consistent when rearranging the atlas; higher-resolution pixels alone
-do not require changing its authored coordinate grid.
+remove it from its shared entry and add its own. Authored text requires glyphs
+for the characters it uses. In a dialogue font, the Unicode replacement character
+`U+FFFD` marks the fallback rectangle. If a language name uses a missing
+character or one mapped to that rectangle, both language selectors show
+the language ID. Give each missing letter a real glyph to display the name.
+Other characters, such as halfwidth and fullwidth kana, can still share a glyph.
+
+Player-entered character and strategy names keep their original spelling in
+saves. If the current font lacks a letter, the game displays the replacement
+glyph, `?` or a space, in that order of availability. Switching back to a
+font with the letter restores it on screen. Include a replacement glyph when
+you supply a font so players can see where a letter is missing.
+
+Keep metrics and positions consistent when rearranging the atlas. You can
+increase the resolution without changing its authored coordinate grid.
 
 ## Textures and palettes
 
@@ -293,11 +551,10 @@ KTX2 owns pixels, color space, compression and mip levels. Replace only that fil
 for a pure texture mod. The reader does not consult a lower layer's image to infer
 layout, and there is no per-image registration or JSON resolution patch.
 
-The importer stores each authored mip in BC7. Partial edge blocks keep the
-original image dimensions. On GPUs without BC support, or when the base dimensions
-prevent direct block upload, the renderer expands the stored pixels to RGBA8.
-Material sampling settings
-remain with the material. UI references and effect atlas pages keep authored
+KTX2 textures can contain RGBA8 pixels or BC7 blocks. Partial edge blocks
+keep the original image dimensions. On GPUs without BC support, or when the
+base dimensions prevent direct block upload, the renderer expands BC7 to RGBA8.
+Material sampling settings remain with the material. UI references and effect atlas pages keep authored
 `size` coordinates separately from physical KTX2 dimensions. A 4× image retains
 the same rectangles and draw size unless you deliberately edit that coordinate
 system. Model materials use normalized UVs for their two-dimensional textures.
@@ -352,6 +609,11 @@ animation uses bind pose; an absent attachment uses the root, and additive
 blending is off unless selected. Empty textures/materials and resource slot zero
 can be omitted according to the owning schema.
 
+On field scenery, `reset_pose: true` starts each sample at the mesh's rest pose.
+The base clip plays first. Higher slots replace only the transform channels
+and visibility they key. Clearing a slot reveals the active layers beneath it.
+Omit this setting to preserve the last pose of joints without a controller.
+
 The GLB owns hierarchy, rest transforms and joint names for both rendering and
 gameplay attachments. Preserve each gameplay node's `resonance_bone` custom
 property and enable custom-property export in Blender. Node-array order may
@@ -359,10 +621,12 @@ change. Ordinary grouping nodes retain their transforms. If a joint is renamed,
 update clips, attachment names and visibility references together. There is no
 parallel JSON skeleton or rest-pose file.
 
-Geometry visibility binds a mesh to its nearest ancestor with `resonance_bone`,
-or to itself if it has that property. Hiding that joint's geometry keeps its
-transform and skeletal descendants active. `hidden_geometry` names those GLB
-joints. Unparented meshes have no joint visibility binding.
+In field scenes, each mesh inherits visibility from its own `resonance_bone`
+and all ancestor joints. Hiding a joint through `hidden_geometry`, a script
+or an animation hides the geometry beneath it while keeping the skeleton and
+its transforms active. Showing the parent again preserves any child joints'
+own visibility settings. Meshes without a joint in their hierarchy remain
+unaffected.
 
 Display meshes/animation retain their published Z-up local basis. Collision and
 camera GLBs use their declared Y-up convention. Changing only a display root's
@@ -376,13 +640,26 @@ clock. Ordinary outlines follow the primary part. Equipment documents under
 category determines whether its optional `model` attaches as a weapon or shield.
 Omit `model` for equipment without a visual attachment.
 
+An outline draws the far side of an expanded shell. If its triangles have
+the same winding as the body, use `"cull": "front"`. Steam's separate
+equipment shells already face inward, so they use the default back-face
+culling. Reversing them again covers the blade with translucent black.
+
 A model part's `materials` groups GLB mesh indices. For example,
 `{"meshes":[0,2,3],"color":{"texture":1}}` assigns one recipe to three meshes.
 Every mesh needs exactly one assignment. Texture indices select that part's
 palette. Defaults are vertex color, opaque blending, depth writes, back-face
-culling and repeat/linear sampling. Existing `draw_order` values preserve draw
-priority; lower values draw first. `multiply` and captured-scene images retain
-their explicit meanings.
+culling and repeat/linear sampling. Lower `draw_order` values draw first.
+The Steam importer orders scenery by the model's draw groups and keeps the
+original mesh order within each group. This matters when a translucent
+foreground layer writes depth and would otherwise hide the layer behind it.
+Mesh indices used by scripts stay unchanged.
+
+Use `"blend": true` for standard alpha blending. Use `"additive": true`
+for a glow that adds the source colour weighted by its alpha and leaves
+the background contribution intact. Additive blending takes precedence
+when both flags are set. Steam imports preserve this distinction on
+models such as the Eternal Sword and its glow.
 
 Physical/dynamic geometry instead has grouped `draws`: each names `meshes`,
 ordered `recipe` color operations and texture-stage bindings. Operations include
@@ -404,6 +681,16 @@ Figurines and previews may intentionally reference an existing character's GLB
 and images, while retaining their own pose, scale and visibility. Copy a shared
 file and change that preview's reference for an independent edit.
 
+Scene materials can set `alpha_cutoff` from 0 to 255. The default value of 1
+discards fully transparent samples. A value of 129 keeps samples with alpha
+above 128. The cutoff applies independently of blending and depth writes.
+
+A party model's optional `weapon_prop` names an `equipment` key, a
+`minimum_game_clears` threshold and a nonzero `one_in` denominator. At encounter
+entry a qualifying costume has a one-in-N chance to use that equipment's
+appearance. The choice uses cosmetic randomness and leaves inventory and combat
+attributes unchanged.
+
 ## Animation and secondary motion
 
 Clips are standard glTF 2.0 animation in GLB: one performance, unique readable
@@ -418,8 +705,20 @@ A `SceneClip` row binds `motion` to explicit `slots`, optional native `banks` an
 by automatic playback and avoid duplicated requests within a part. Actor-targeted
 shared animation bindings live in `bindings/animation-targets.jsonc`; native bank
 selectors live in `bindings/animations.jsonc`. Field `local_animations` keep their
-own targets. Shared bank rows select actual model keys, parts, GLBs and optional
-joint maps, not a second curve format.
+own targets. Each binding applies to every listed part of every listed actor.
+For example, a Steam field can use one motion for the body and its outline
+with `"parts": [0, 1]`. To change just the outline, split the row into two
+bindings with `[0]` and `[1]` and edit the motion for part 1. Shared bank rows
+select model keys, parts, GLBs and optional joint maps.
+
+The character in a bank name identifies its default model. A script can
+play the same motion on a different character. In Iselia field 340, for
+example, Colette uses Lloyd's A009 motion. Check the target model's own
+binding when editing that performance.
+
+Within one GLB, several joints can share a sampler for a constant pose.
+If you edit the GLB directly, give a joint its own sampler and output
+accessor before changing the value for that joint alone.
 
 Party artwork under `battle/party/<character>/<costume>/party.jsonc` has animation
 groups selecting `parts` and shared clip lists; one part can belong to at most
@@ -537,6 +836,40 @@ to 5. Absent `reverbs` inherits the selected studio. Release controls stopping,
 not loop boundaries. Replacing a programmed cue with a recording replaces its
 whole audible result; keep synthesis when instrument evolution matters.
 
+Set `start_centered` to `true` to play the wave at center pan even when the
+caller requests a different starting position. This preserves both channels of
+a stereo recording. Distance still affects volume, and later pan commands still
+move the sound. The default is `false`. Steam sets this on linked bank entries
+of type 0 or 2, including mono recordings.
+
+The Steam importer writes the same loop range into the effect recipe and FLAC
+tags. Embedded ADX loop points take precedence. If the effect bank requests
+repetition and the recording has no loop points, the whole recording repeats.
+Linked stereo companions inherit their partner's flag without starting a second
+loop.
+
+An optional `alternatives` list lets a wave vary on each play. The mixer tests
+each entry in order with a fresh roll and plays the first success. If all tests
+fail, it plays `audio`. The choice lasts through all loops of that play. For
+example, this cue selects one of three recordings with roughly equal odds.
+
+```json
+{
+  "kind":"wave",
+  "audio":"audio/sounds/my-mod/chime/third.flac",
+  "alternatives":[
+    {"chance_percent":34,"audio":"audio/sounds/my-mod/chime/first.flac"},
+    {"chance_percent":51,"audio":"audio/sounds/my-mod/chime/second.flac"}
+  ]
+}
+```
+
+Use up to 255 alternatives with integer chances from 1 through 99. All files
+share the cue's starting pan, gain, sends, release, reverb and loop settings.
+Loop points must fit every file. The combined limit is 16 million decoded
+samples across all channels. The mixer uses its own random stream, independent
+of gameplay.
+
 Recorded speech uses mono/stereo PCM16 FLAC, with playback rates in 8–96 kHz.
 Wave headers supply actual channel count, length and source rate. Replacing a
 recording updates its duration at the next preparation. A silent voice is an
@@ -555,22 +888,45 @@ and `speech/world/` keep named source owners. Unidentified recordings stay
 explicitly numbered. Reused native selectors can target the same named owner;
 independent owners are not merged because their samples match.
 `bindings/sounds.jsonc` and `bindings/voices.jsonc` retain distinct native domains.
+The Steam importer also keeps both voice catalogues in
+`audio/speech/english/bindings.jsonc` and `audio/speech/japanese/bindings.jsonc`.
+The keys in `bindings/voices.jsonc` stay stable. For Japanese audio the
+loader pairs entries by selector and supplies the corresponding Japanese
+sound definition at each shared key. This also covers scripts that refer
+to a sound directly. Dialogue timing uses the selected recording or silence
+clock. Steam's English skits use silent clocks and its Japanese skits play
+the recorded lines.
+Steam battle actions and shared battle calls can use different selectors for the
+same recording. For example, shared selector 995 plays Kratos's Guardian line
+from Steam row 776. The importer assigns a separate selector to native row 995.
 Changing an existing binding redirects calls that use its numeric selector.
 Fields and the world load a replacement on first use, even when the original
 preload list names the previous sound. The battle transition plays its cue
 directly, so the scene prepares that replacement on entry. Calls that name a
 resource by path keep playing that resource.
 
-`audio/mix.jsonc` owns the 128-entry dialogue gain curve, named reverb presets and
-field/battle auxiliary-bus selections. Reverb coloration, mix and damping range
+`audio/mix.jsonc` owns the `voice_gains` and `music_gains` curves, named reverb
+presets and field/battle auxiliary-bus selections. Steam applies a different
+volume curve to speech in battle, stored in `battle_voice_gains`. Omit that
+curve to use `voice_gains` everywhere. Each curve requires 128 nondecreasing
+values from 0 to 1.
+Reverb coloration, mix and damping range
 0–1; decay is 0.01–10 seconds and predelay 0–0.1 seconds. `audio/menu.jsonc`
 selects named navigate/confirm/back/error Sound owners and optional acoustics.
 An edit to a shared sound affects all references; change the menu reference to
 make a menu-only variant. `audio/synthesis.jsonc` holds shared synthesis tables.
 
+The optional `scene_mix` in `battle/audio.jsonc` applies during martial and spell
+scene reservations. Steam sets `music_percent` to 75, `fade_ms` to 750 and
+`other_voice_percent` to 50. Music fades to that percentage of the current
+setting and back when the last reservation ends. Other actors' voices are
+capped at the specified percentage, preserving quieter conversation levels.
+Both percentages accept 0–100. Omitting `scene_mix` leaves all levels unchanged.
+
 Field dialogue completion uses the prepared recording/program clock and actual
-consumed audio frames. Skit `media.speed` scales recorded playback rates; imported
-skits use 1.000875. Synthesized voices keep their program clock and reject a
+consumed audio frames. Skit `media.speed` scales recorded playback rates.
+The default playback rate is 1.0.
+Synthesized voices keep their program clock and reject a
 recorded-rate override. Battle stream pause/replacement retains submitted PCM
 and release tails. Do not replace explicit silence, clocks or repeated events
 with estimated durations or trim audio without checking dialogue and battle use.
@@ -614,27 +970,47 @@ A missing wait duration is not an explicit zero.
 
 ## Movies
 
-`movies/<name>/movie.jsonc` selects `file` and optional frame-cued `subtitles`.
-A subtitle cue without lines clears text. Nonempty lines retain explicit pixel
-positions. The importer copies each original H4M once. To replace a movie, put
-an MKV in your mod and change the `file` reference to its library-relative path.
-Playback selects the first audio track in either format.
+The opening uses selector `0` in `bindings/movies.jsonc` by default.
+Set `alternate_opening` in `ui/title/title.jsonc` to a positive movie
+selector to play that movie at startup. Both selectors must be bound.
+Steam sets it to `13`. Requests for `0` through `play_movie_blocking` or
+`ReplayMovie` then alternate between `0` and the configured selector,
+starting with `0`. Playback resolves the current bindings on request. The
+`movies` list in `field.jsonc` records the choices discovered at import.
+Named requests and all other selectors play their own recording, including
+aliases of either opening. Omit the setting for a single opening.
 
-Use one Motion JPEG track with full-range 8-bit YCbCr frames up to 3840×2160
-and stereo FLAC audio at 8–96 kHz. Disable Matroska lacing so each video
-frame and audio packet has its own timestamp. Keep the first presentation at time zero,
-the default frame duration between 10 and 100 ms, and the audio and video
-lengths within 100 ms of each other. Movies can have up to 100,000 frames
-and last up to one hour. Playback speed at 4K depends on the CPU and storage.
+`movies/<name>/movie.jsonc` names the video in `file` and the soundtrack
+in `audio`. Both paths start at the library root. For example, the opening uses
 
-Keep a constant frame rate for the story introduction or retime its subtitle cues.
-
-This FFmpeg example keeps the first soundtrack and exports a replacement movie.
-
-```sh
-ffmpeg -i replacement.mp4 -map 0:v:0 -map 0:a:0 -c:v mjpeg -q:v 3 \
-  -pix_fmt yuvj420p -c:a flac -sample_fmt s16 -ac 2 replacement.mkv
+```json
+{
+  "file": "movies/opening/movie.m1v",
+  "audio": "movies/opening/audio.flac"
+}
 ```
+
+To change one recording, put a file at the same path in your mod. To
+change the Japanese dub of the story introduction, replace
+`localization/japanese/movies/story-introduction/audio.flac`.
+**Audio Language** selects the localized FLAC and falls back to the base
+file when a translation is missing. The story introduction and Great Seed
+awakening each share their recordings with their unsubtitled replays.
+
+**Text Language** selects the optional frame-cued `subtitles`.
+A cue without lines clears text. Nonempty lines retain explicit pixel positions.
+For a 1280 × 720 canvas, give each line a `widescreen_glyph_size` in
+pixels, such as `[30, 33]`. The renderer crops the glyphs with the dialogue
+font’s proportional widths. Omit this property for the original 640 × 480
+layout. Steam’s ending uses the timing table for the selected text language.
+
+Export the video as an MPEG-1 elementary stream (`.m1v`, 8-bit YCbCr
+4:2:0, up to 3840 × 2160) at a constant frame rate. The player reads
+the rate from the sequence header. Export each soundtrack as stereo
+16-bit FLAC at 8–96 kHz with the total sample count in the header.
+Start both files at time zero and match their durations. If you change
+the cut or frame rate, retime the subtitle cues and check each dub.
+Playback speed at 4K depends on the CPU and storage.
 
 ## Battle visual effects
 
@@ -667,6 +1043,12 @@ means no lifetime limit. Birth overrides distinguish absence from explicit zero:
 samples; range `draw` references them from zero. Negative draw indices reuse prior
 samples, and repeated references preserve correlation. `reverse` preserves the
 sample while reversing its range. Omitted draw varies independently.
+
+Use `brighten_primary_only` to brighten the primary color while keeping the
+secondary gradient endpoint fixed. A `square_band` builds four connected
+strips. Motion events can set individual XYZ `angles` in degrees, with `null`
+preserving the current axis, or add an `angles_add` vector once. Ongoing
+rotation uses `angular_velocity`.
 
 Artwork scopes include actor, actor-secondary, scene, arena and retained numbered
 banks whose exact role is unknown. Texture/palette selectors are local to the
@@ -706,6 +1088,35 @@ An Action has local `motions` and `execution`. Authored `martial` actions have
 origin, optional chant/release poses, keyed projectiles/effects/sounds and timed
 benefits. Ghost Wolf demonstrates martial traversal, contacts and local motion
 names.
+
+For Steam's built-in spells, `rules.casting.action` in the arte selects
+a shared release or stored scene. The library stores shared projectile
+and support parameters in `battle/projectiles.jsonc` (table version 2).
+`resident_spells` and `support_spells` use spell action numbers. For example,
+`support_spells.236` holds the First Aid timing, artwork and recovery shared by
+Raine, Kratos and Zelos. Fire Ball's velocities and release times are under
+`resident_spells.204.release`. Editing the shared release affects all its
+casters. Field healing uses the arte's separate `menu.field_use` entry.
+
+`battle/enemy-ai.jsonc` controls the distance for immediate engagement,
+attacker limits by party size and difficulty, and the back-row roll.
+Individual enemies keep their action weights, target choices, conditions
+and special behavior in their own `enemy.jsonc`.
+
+In `bindings/martial-attacks.jsonc`, a callback's `launches` are elapsed
+battle ticks including the pose blends. A directed shot can supply a local
+`offset` and a `heading` in degrees. For Grand Chariot, `secondary` selects
+the burst after the crossing rays. Translated notice text is stored in the
+language overlays, so changing the shared releases affects every language.
+A martial attack's optional `seal` describes its stat change, drain,
+recovery penalty or Cyclone capture. The attack timeline supplies the
+trigger and launch times.
+
+A martial `sound` event names a cue and its playback priority. For example,
+`[17, {"sound":{"cue":"audio/sounds/effects/btl/effect-058","priority":1}}]`
+plays an effect on tick 17. Ordinary attacks use priority 1. Steam's
+Guardian Field and Falcon's Crest callbacks use 2. A `heal_other_allies`
+event can set an RGB `tint` to flash on allies in range.
 
 The Haste example uses `{"kind":"haste","percent":20,"updates":1800}`.
 The percentage is a bonus. During an uninterrupted cast, 20 grants one extra
@@ -748,6 +1159,62 @@ Imported arte actions may instead select `native_recipe`; their recipes and
 owner bindings remain in `bindings/martial-attacks.jsonc`. These files expose
 native behavior at a declared adapter, not a registration space for new artes.
 Preserve actual native variant identities and explicit unsupported reasons.
+Each binding selects a member and variant for one arte and character.
+Several bindings can select the same track. Editing a shared track changes
+every use of it, including elemental versions that share their base motion.
+
+The character's `special_guard` in `battle/profiles/<character>/profile.jsonc`
+names the guard arte, sound and optional voice. Its `effect` selects a
+program from the shared technique effect bank. For example, Genis and Raine
+share the Force Field track but use different voices and effects.
+
+For native attacks, `shots` describes a volley, sweep or rain. The launch
+times stay in `launches`. A `contact_burst` needs a connected hit, and its
+impact effect is independent of the projectile's birth effect. A single
+hammer's `ice` and `toss` bindings point to separate tracks. The alternate
+track owns its poses, sounds and launch timing.
+
+On a native attack, `chain_at` is the earliest tick for a follow-up.
+Below `chain_delay.minimum_proficiency`, the battle adds `chain_delay.ticks`
+to that time. Proficiency increases by one every 50 uses up to level five.
+For example, Sword Rain Alpha opens at tick 57, with a 27-tick delay
+below level four (200 uses). Both times already include pose holds.
+
+The optional `landing` supplies the pose and settling time for an aerial
+attack. The dive's `airborne` and `elemental` bindings select existing tracks.
+Each selected track owns its hit elements. An attack that only waits for
+the floor before returning to idle can specify `finish_pose` directly.
+Gravity changes belong in `events` on both party and Unison tracks.
+The engine handles collision with the floor, rebound motion, chance rolls
+and transitions between attacks. A melee contact can use `body_joint` to
+resolve a named joint such as `shoulder-right` on the current costume.
+
+An optional martial `presentation` track schedules events on the action clock.
+For example, `[20,{"cutin":{"duration":44,"hold_ticks":50}}]` shows a portrait
+for 44 ticks and pauses combat for 50 ticks. Both begin at action tick 20.
+Omit `hold_ticks` to keep combat running. The optional `image` selects a
+zero-based entry in the stored skill's `cutin.images` list and defaults to zero.
+The optional `costume_images` map overrides that index by party costume key.
+Tall artwork moves up the side opposite the caster. Enemy physical actions use
+`skill_presentation` to schedule the same commands on their own action clock.
+An explicit notice such as `[14,{"notice":{"text":"Angel Transformation","duration":120}}]`
+replaces the usual opening arte name. A track can show several localized
+notices, each with its own start tick and lifetime.
+The other events include `skill_effect`, `stage_tint`, `camera`,
+`equip_skill_weapon`, `weapon_visibility` and `restore_weapons`. A skill effect
+can name a `bone` on the actor's model. Setting `skill_effects` to true uses the
+stored skill scene for startup and contact effects. A pose marked
+`after_previous` waits for its predecessor to finish, including rate changes.
+
+Native melee contacts start weapon ribbons by default. Set `manual_trails`
+to true to leave ribbon timing to explicit `trail` events. Editing
+`presentation` leaves this choice unchanged.
+
+An `action_scene` reserves new actions while existing combat work continues.
+`party_protection` sets protection in ticks. Recovery, defeat or interruption
+releases the reservation. `transition_protection` supplies protection on its own.
+The projectile origin `actor_floor` places the origin on the battle floor at
+the actor's horizontal position.
 
 Grounded up/down/side continuations select rising/thrust/low; aerial down selects
 aerial-thrust and other aerial input selects aerial-slash. Omitted continuation
@@ -773,10 +1240,45 @@ strategy, seven normal actions, chant sequence, casting voices, contact/Over Lim
 sounds and item-use offset. Capsule/offset values use world units. The standing
 capsules are maintained Resonance envelopes, distinct from posed reception geometry.
 
+The `profile.voices` object now selects Presea's `charge` and `charge_failed`,
+Colette's `stunned` and Raine's `item_discovery` lines. Omitting a selection
+silences that line. When updating a mod that replaces an entire profile, copy
+the relevant keys from the new import to retain these voices.
+
+Steam party profiles also bind `item_for_ally` and `aid_received`. Giving a
+restorative item to another character uses the first line and lets the recipient
+answer with the second. Party-wide recovery items let the other active allies
+answer. Profiles without `item_for_ally` keep the ordinary `item_use` line.
+Direct healing spells and party-wide heals request `aid_received` from each
+recipient except the caster. Recover and Dispel include the caster. Repeated
+healing circles do not request responses.
+
+The optional `healing_target_lost` line can play once during an automatic
+healing cast if the chosen ally falls or becomes petrified. The caster waits
+for an idle voice channel and gives a due incantation precedence.
+
+Optional `finishers` in a character profile are checked in list order. A rule
+names an `output` arte and a `trigger`. The `overlimit_cast` and
+`overlimit_attack` triggers replace a learned `input` after the specified
+number of prior `uses`. A `chance_cast` trigger rolls for a replacement
+after the caster meets all thresholds in `required_uses`. For example,
+Colette needs 50 uses each of Holy Song and Judgment. Her `one_in` value
+of 16 gives Holy Song a 1 in 16 chance of becoming Holy Judgment.
+The `buttons` trigger checks Attack, Technique and
+Guard held together with Delay Spell released. Rules can require `event_flag`
+or `minimum_story`. Each martial output is available once per battle and can
+grant a separate `learn_on_victory` arte. The hidden output stays unlearned.
+Rules with the same output must agree on the victory reward, including its
+omission. Both `maximum_hp_percent` and `hp_below_percent` take values from 1 to
+100. The maximum includes equality. The button threshold requires lower HP.
+
 `battle/party/rules.jsonc` contains genuinely shared technique/target strategies,
 companion positioning/normal selection, elemental contacts, entry settings,
 death-response pairs and rescue captions. It does not contain all character
 profiles. References to characters, artes and sounds are full typed keys.
+The optional `weapon_contact_sounds` map pairs weapon item keys with effect sound
+keys. On neutral, non-projectile hits the equipped weapon overrides the character's
+default contact sound. Explicit and elemental sounds take precedence.
 
 Default strategy has named target/techniques/position choices. Shared target
 handlers are nearest, farthest, leader, spread, flying, casting, lowest_hp and
@@ -812,8 +1314,15 @@ cast-opening/cast clips, opening/release start frames 0/1, rates 0.5 and blends
 four ticks. Explicit release start zero differs from omission. Optional ends use
 the clip endpoint; repeat, chant-once/loop starts and recovery gestures are explicit. Spell schedules
 still decide when those gestures execute. `casting_voices` uses full Sound keys
-and Arte-key overrides. Preserve chant/fallback ticks and explicit disabled
-choices; selecting another recording does not erase those clock semantics.
+and Arte-key overrides. The chant starts when the cast has `chant_ticks` plus
+20 battle ticks remaining. The clock runs at 60 Hz. Replacing a recording keeps
+the authored timing.
+
+An arte can enable `rules.casting.fallback_when_idle` (default `false`). When
+`fallback_ticks` is shorter than `chant_ticks`, the caster can speak the
+fallback line at `fallback_ticks` plus 20 ticks remaining. This lets a shortened
+cast use a line that still fits. The mixer skips it if that actor is speaking or
+has speech queued. A missing fallback disables this second request.
 
 Other ordinary profile defaults include idle_variation 30, stagger_threshold 100,
 stagger_ticks 60, guard_reduction 75, guard_pressure_limit 10 and armor zero.
@@ -881,6 +1390,19 @@ An EncounterPool's `pool.jsonc` contains ordered choices with full Formation key
 and positive weights. Repeated choices and order affect which draw selects an
 encounter; keep them. Native request tables point to these entries, but new keyed
 formations/pools do not need consecutive numbers or a global pool registration.
+The draw uses the sum of the weights. Steam imports store the effective number
+of draws per choice out of 100. The first choice includes draw zero and the
+last stops at draw 99, so native weights of 20, 25, 35, 30 become 21, 25, 35, 19.
+
+Only the initiating field symbol supplies the optional `hunting` rule for
+Presea's Hunter title. The default `"model"` tracks five consecutive victories
+against the same field model with Presea in slot one and under player control.
+Steam pool zero uses `"skip"`. Other Steam pools use `{"group":6}`, for example,
+so different field models can contribute to one group. With Presea in slot one,
+even on Auto, a win in a new group sets its repeat count to zero. Four more
+wins qualify. The initial group is zero, so it can qualify in four wins.
+Unrelated battles and escapes leave this group and its count intact. Presea
+must be under player control to receive the title.
 
 `battle/unison.jsonc` owns character-keyed `members`, Arte-keyed `placements`,
 ordered combinations and host settings. A member selects an Action opener,
@@ -897,9 +1419,105 @@ Recipes retain repeated ingredients and selection priority. Empty alternatives
 disable that combination. Native opener/matching inputs remain explicit adapters
 under `bindings/`; authored additions need no invented native identity.
 
+A combination's optional `execution` describes two participant roles. Each
+role maps character names to scene tracks in `phases`, specifies visibility
+and placement, and can schedule `events` on its own track clock. Preparation
+accounts for intervening pose blends. The optional `voices` list selects an
+ordered pair of characters, a `speaker` index (0 or 1) and a sound. Omitting
+`execution` keeps the family's usual choreography.
+
+A scene's `effect_paths` list contains a `member` and `positions` for each
+emitter. Each position is a finite XYZ anchor in scene space, sampled once
+per tick from initialization. Each path has at most `duration + 1` samples.
+
 Stored scenes keep duration, action tracks, projectiles, camera and spell settings
 in `scene.jsonc`, with their selected effects. Capture dependencies before use;
 changing a descriptor does not implement an unsupported native scene controller.
+
+A scene's optional `recovery` schedules a benefit independently of its
+attacks. Tick 0 in `recovery.ticks` is initialization, 61 ticks after
+release. Tick 1 is the first active update. For example, Healing Stream
+checks allies at ticks `[31,57,83,109,135]`. Each tick starts a window of
+`recovery.duration` updates. The `targets` entry selects the recipients
+and `benefit` contains the amounts, timers and any Lucky check. A
+`scene_target` stays bound to the ally selected at initialization.
+An `area` checks the current positions of allies on each update.
+`startup_member` selects the opening effect. The optional `recipient`,
+`placement` and `flash` control feedback on each affected actor.
+
+For a stored attack, set `spell_recipe.kind` to `fixed_pattern`. The scene's
+`duration` is the number of active updates. The opening transition takes 60
+ticks. Initialization follows on tick 61 and active tick zero on tick 62.
+The pattern's `origin` determines where and when to capture its anchor.
+`startup_member` selects the initial visual, with zero meaning none.
+`startup_deferred` defers its first update. The optional `policy` can track
+the target along the ground or capture a recipient inside a radius.
+
+Each entry in `contacts` selects a zero-based `projectile` row and an active
+`tick`. The first collision check is one update later. Omit `hit_variant` for
+the projectile's primary hit. The optional `effect_members` play on the
+creation tick at the same local `offset`, rotated by `heading_offset` in
+degrees and the scene heading. The `effects` list schedules independent
+visuals, such as the warning markers before Holy Lance lands.
+
+For example, the following contact pairs two local effects with one shot
+and aims at a fixed height.
+
+```json
+{"tick":36,"projectile":1,"hit_variant":0,"aim":{"at_height":80.0},"effect_members":[2,4]}
+```
+
+The optional `velocity`, `height_offset` and `departure_animation` apply
+only to that launch. A pattern's `contact_sound` is a sound key and priority
+played at the caster for each creation. `resident_banks` uses the common
+and technique effect banks in slots 0 and 1. `hide_primary_weapons` hides
+the equipped weapons during the cast release.
+
+A `prayer` recipe supplies a `gesture` in the same format as a battle action
+pose, the active `tick` to start it, and an optional `sacrifice` sequence.
+Ally benefits still come from the scene's independent `recovery` section.
+
+A `summon` recipe uses its own arrival clock after the entry animation.
+Tick zero initializes the summon. Tick one starts active updates.
+Its `effects` and `contacts` specify the point and heading of each emission.
+The point is `"world"` or an `arrival` offset in local coordinates. The
+heading is `"caster"` for the live direction or a `captured` angle relative
+to the initial heading. The inclusive `blessing_ticks` window and
+`blessing_radius` determine which allies receive the `blessing`. The
+`title`, `voices`, `sounds`, `entry_effect`, `entry_sound` and focus
+settings belong to that same scene.
+
+A fixed pattern can show the scene's `cutin` artwork using
+`spell_recipe.cutin`. The portrait runs independently of targeting. Its
+`tick`, optional `voices` list of `[tick, sound-key]` pairs and optional
+`reveal` triple of `[tick, title, duration]` use the
+active scene clock after the opening transition. Voice ticks must increase
+and stay within the active scene. Set `enemy_speaker` to an enemy key to allow
+that enemy to speak the lines. Independently, `"enemy_portrait":{"kind":"shared"}`
+enables the same portrait and hold for enemy casters. With
+`"enemy_portrait":{"kind":"alternate","except":"battle/enemies/zelos-wilder-0235"}`,
+the named enemy uses the party image and other enemies use the second entry in
+`cutin.images`. Omitting `enemy_portrait` limits the portrait and hold to party
+casters. Holy Judgment opens with its placeholder caption. Its `reveal` shows
+the localized title at tick 150 for 90 ticks. Divine Judgment uses
+`"deferred_notice":[82,150]` to skip the opening caption and show the localized
+arte name at active tick 82 for 150 ticks, for both party and enemy casters.
+Use at most one of `reveal` and `deferred_notice`.
+
+A stored spell can set `caster_protection` to `{"armor":60}` or
+`{"transition":300}`. The former resists interruptions. The latter uses
+the protection applied during transitions. Both start at initialization
+and leave party actions available. An independent `spell_reservation`
+clears queued party techniques and applies `party_protection` to eligible
+allies of a party caster. Until the
+active tick `release_at`, a party caster blocks other actors from starting
+actions and an enemy caster blocks other enemies. Ending the spell early
+releases the reservation. The protection timers continue independently.
+
+A fixed pattern's `opponent_stop_at` starts an opponent freeze on the active
+scene clock. Its `opponent_stop_ticks` count can continue after the scene ends.
+Time Stop starts at tick 282 and lasts 300 gameplay updates.
+
 The `event.jsonc` file for a battle event selects its actors and readable
 scenario. The game prepares sounds and music named in the compiled script,
 including edits from `.sym.patch` files. It also resolves constant numeric
@@ -913,9 +1531,15 @@ Each party character's `victory.jsonc` maps costumes and gameplay selectors
 healthy-party/injured-leader/ordinary/rare/flawless to motion paths and named local
 timelines. Rare remains the one-in-ten ordinary alternative; story-specific
 selection rules still apply. Timelines retain event order and explicit zero rates.
-`battle/victory/groups.jsonc` keeps group selection order, participant/leader keys,
-conditions and correlated random-bit gates: set/clear bits are not interchangeable
-with a nominal independent percentage.
+`battle/victory/groups.jsonc` keeps group selection order, participant and
+leader keys, and correlated random-bit gates. For an ordinary exchange, every
+entry in `requirements.conditions` must pass. Affection ranks start at zero.
+For example, the imported exchange 27 checks `rank_below` 1 for Colette and
+`rank_at_least` 3 for Genis. Colette must rank first and Genis fourth or lower.
+The other requirements control participant availability, story limits,
+previously heard exchanges, tie handling and when to draw a random number.
+A mod can change these by exchange ID without editing voice files.
+See the [eight corrected exchanges](../crates/steam-importer/src/battle_rules_extra/groups.rs).
 
 `battle/defense-system.jsonc` owns its named enemies, exact arm joints, deployment,
 repair/revival timings, messages and camera/settings. Joint order follows formation
@@ -938,8 +1562,24 @@ disable a particle set. Shared defaults alone do not enable an atmosphere compon
 
 Blink and mouth cycles use ordered `{frame,ticks}` entries, repeating after the
 last. Existing battle events use the shared blink sequence unless locally
-overridden. Save-point tutorial/unlock/no_gem strings accept named color controls
-and `\n`/`\f`; they do not evaluate scenario expressions.
+overridden.
+
+Steam imports set `effects.particle_only_actor_blend` to `true`. In these fields,
+`ActorProperty::Blend` controls emitted particles independently of the model.
+For example, wings keep their additive pass even when a script changes how
+their sparkles blend. Set the option to `false` or omit it to apply the actor
+override to meshes as well.
+
+When replacing a memory circle, keep the field's model binding for selector
+`536870912`. This binding selects the save-point notices even if the new
+model omits `native_resource`. The game applies the glow to the circle actor.
+Other actors can use the same model with ordinary lighting and culling.
+
+Translate `/save_point/tutorial`, `/save_point/unlock` and `/save_point/no_gem`
+in `localization/<language>/fields/settings.jsonc`. A scene's own `save_point`
+replaces all three notices. Translate that set in the scene's localization file.
+Each notice needs nonempty text or controls and can contain up to 128 spans.
+Use named colors, buttons, `\n` and `\f`. Scenario expressions are unavailable.
 
 Scene environment enables snow, drifting, fire, wind, heat_haze and lights by
 listing them. Local properties replace whole shared properties. Conditions include
@@ -1039,8 +1679,12 @@ or rebuilding a scalar cutout metadata file.
 
 `characters/<name>/character.jsonc` owns name, optional full_name formatting,
 initial playable state, growth and references to battle/world appearances.
-A player's saved rename takes precedence over the default name. Keep intentional
-font spellings such as the original LIoyd when preserving imported text.
+To localize a default name, translate `/name` in the character document.
+A player's saved rename takes precedence over the default name. The script
+command `native::set_character_name` also saves a name. It resolves the
+message when the command runs, so changing languages later keeps that
+spelling. Keep intentional font spellings such as the original LIoyd when
+preserving imported text.
 
 HP/TP stats use whole points; strength, defense, intelligence, evasion and accuracy
 support tenths. Growth uses inclusive ranges or a fixed number. Omitted gains
@@ -1074,13 +1718,42 @@ A Title entry owns its character, menu `order`, optional growth/costume, text an
 The menu sorts titles by ascending `order` (zero when omitted), then by title key.
 When several owned titles unlock the same costume, the first supplies its caption.
 Growth is whole HP/TP points and tenths for other stats. Omitted bonuses are zero.
-Awards carry `order` and a level/combo/equipment condition. All equipment
+Awards carry `order` and a level, combo, equipment or battle condition. All equipment
 requirements must match, while each requirement permits its listed items/slots.
+Equipment checks use the recipient's items by default. Setting `check_leader`
+to true checks the first non-Auto party member's items, falling back to the
+first battle slot. Steam uses this for Gilgamesh. Zelos remains the recipient.
 Each character receives level notices first, then combo notices. Equipment
-notices follow native achievements except for Zelos, who checks equipment
-between Casanova and Commander-in-Chief. Within each kind, notices sort by
-award `order`, then title key and award key. A title unlocks once even when
-several conditions match. Add awards with typed patches.
+and other battle notices share a single `order`. Several awards on a title
+give alternative ways to unlock it. The game grants the title once.
+
+For example, Zelos's Tetra Slash title has this entry in `awards`.
+
+```json
+{"battle":{"order":13,"kind":"battle","manual":true,"check":{"kind":"normal_chain","minimum":3}}}
+```
+
+A battle award's `check` selects the [condition and its parameters](../crates/content/src/titles/awards.rs).
+An optional `formation` restricts the encounter. `party_composition` counts
+the named characters in the active roster. `at_entry` requires the recipient
+to be available at entry and at victory. `manual` requires player control.
+Live conditions such as `normal_chain` check control when the event happens.
+Result conditions check it at victory.
+
+An optional integer `battle_priority` on a title makes it compete for one
+battle award per character. The lowest value among newly eligible titles wins.
+Titles without this setting still unlock independently. Steam imports use this
+setting for encounter overrides, battle entry checks, combat achievements,
+result checks and level awards, in that order. Equal priorities use the first
+qualifying combat event, then the award order above. A reserve member can earn
+one ranked level title. This setting has no effect on titles granted by scripts.
+
+Ranked entry and combat checks require the recipient to be available both at
+the check and at victory. A ranked combo counts hits on either side while the
+recipient is available. Unranked combos use the party's best combo. Ranked
+Boorish General counts successful shortcuts across the party. Ranked
+Commander-in-Chief credits the preferred leader when each strategy order takes
+effect. Both require player control at victory.
 
 A Costume entry owns its character and optional battle/field/world appearance
 keys. Omitted field and battle models use the character's `initial.costume`,
@@ -1098,6 +1771,11 @@ costume selector bindings remain owner-qualified under `bindings/`.
 rules, statistics, properties, price, optional model/icon and text. Changing a
 caption does not change the key. A texture-only icon edit changes its KTX2 file;
 changing layout uses the entry's image/size/rect.
+
+Keep `text.name` a plain string. Both `text.description` and `text.details`
+accept plain text or menu text with
+inline controls. For example, `["Press ", {"button":"x_pressed"}, "\nto activate it."]`
+shows the configured button icon and starts the next line below it.
 
 Category selects inventory/equipment semantics. Eligibility uses full Character
 keys or the explicit all choice; omission permits nobody to equip it. Eligibility
@@ -1193,12 +1871,45 @@ omitted field has no foraging food. Preserve those stages when editing probabili
 ## Options and strategy
 
 `game/options.jsonc` owns captions, editor labels, themes, Reset defaults and
-arte-forgetting confirmations. Option keys express engine meanings. Volumes use
-0–127; message speed is updates per character (zero immediate). Window styles
-plain/ornate/gold select named menu art and seven-color themes. Explicit reset
+confirmation prompts. Volumes range from 0 to 127. Message speed counts updates
+per character, with zero showing text immediately. The plain, ornate and gold
+window styles select named menu art and seven-color themes. Explicit reset
 colors override the theme. Changing window style resets its colors and selects
-window-fill. Existing saved/config preferences are not replaced when a mod is
-installed or when Customize opens; Reset deliberately uses the edited defaults.
+window-fill. Installing a mod or opening Customize preserves saved preferences.
+Reset uses the edited defaults.
+
+Without `config.toml`, interactive play starts with the gameplay, sound,
+control and window theme defaults from this document. The startup language
+and graphics settings stay in effect until you change them in Customize.
+A loaded save supplies its own arte learning choices while New Game uses
+the library defaults.
+
+To translate Customize, put overrides in
+`localization/<language>/game/options.jsonc`. For example, a Dutch mod can
+rename the controls row and editor heading together and translate the display
+preview countdown.
+
+```json
+{
+  "/options/controls/name": "Besturing",
+  "/labels/keymap_record": "Instellen",
+  "/labels/display_timeout": "Terug naar vorige instelling over %d s."
+}
+```
+
+Keep `%d` for the seconds remaining in `display_timeout` and `%s` for the
+active graphics backend in `backend_current`. The `action_*` labels describe
+the actions shown beside the player's bindings and in technique combo conflicts.
+Both editors use `keymap_back`. Higher-priority mods can
+[patch these translations](#add-a-language-in-a-mod) with `options.jsonc.patch`.
+
+Use `localization/<language>/ui/menu.jsonc` for pause, save slot, camera and
+area retry captions. In `/labels/pause_continue`, put `%s` where the current
+button icon belongs, for example `"Druk op %s om verder te gaan"`.
+Status, costume and technique captions live in
+`localization/<language>/game/menu/presentation.jsonc`. Keep one `%s` for the
+action in `tech_combo_host` and `tech_combo_combat`. In `tech_combo_replace`,
+keep `{arte}` and `{name}` once each, in whichever order the language needs.
 
 The `controls` defaults assign each of the seven disc button names to a unique
 action. Reset converts them to physical keyboard and controller bindings.
@@ -1216,12 +1927,20 @@ with the engine's fallback behavior. These are rendering preferences, not conten
 identity or a schema-compatibility mechanism. Confirmation strings can change
 without redefining the engine's forgetting conditions.
 
-`game/strategy.jsonc` owns named action/skill-magic/position choices, captions,
-lanes, presets and rename keyboard. Fixed strategy choices retain explicit saved
-selector meanings; these are simulation modes, not resource catalogue positions.
-Character eligibility uses full keys. A preset has defaults and per-character
-overrides. Saved personal orders/preset names remain; Reset uses current defaults.
-Its nine ten-cell ASCII keyboard rows retain spaces as selectable cells.
+`game/strategy.jsonc` defines the action, skill/magic and position choices,
+captions, lanes, presets and rename keyboard. Fixed strategy selectors
+identify simulation modes across saves. Character eligibility uses full keys.
+A preset has defaults and per-character overrides.
+
+Editing orders leaves the preset names in the current text language.
+Renaming a preset saves that name alone. The Strategy menu and battle quick
+orders display the same names. Reset restores the selected preset's current
+orders and lets its caption follow the text language again. Older saves
+stored all three names together. The game preserves each stored name until
+you rename or reset that preset.
+
+The keyboard has nine rows of ten non-control Unicode characters each.
+Spaces are selectable cells.
 
 ## World terrain, encounters and locations
 
@@ -1350,8 +2069,8 @@ using named resources in these scripts.
 The existing tools can inspect/export original binary data outside the library:
 
 ```sh
-cargo run -p symphonia-script-tools -- scenario decompile original.ssb work/scenario.sym --assets local/all-assets
-cargo run -p symphonia-script-tools -- scenario compile work/scenario.sym work/edited.ssb --assets local/all-assets
+cargo run -p symphonia-script-tools -- scenario decompile original.ssb work/scenario.sym --assets local/steam-assets
+cargo run -p symphonia-script-tools -- scenario compile work/scenario.sym work/edited.ssb --assets local/steam-assets
 ```
 
 Lossless disassemble/assemble commands remain useful for binary instruction

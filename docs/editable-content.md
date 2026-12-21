@@ -1,31 +1,42 @@
 # Editing named content
 
 Resonance loads an editable filesystem library and optional mod layers. The current
-library format is **144**, declared by the base library's `content.jsonc`:
+library format is **152**. The base library declares it in `content.jsonc`.
 
 ```json
-{"game":"tales-of-symphonia","version":144}
+{"game":"tales-of-symphonia","version":152}
 ```
+
+The [optional GameCube mod](cooking.md#optional-gamecube-mod) uses ordinary
+resource keys in the Steam library. A mod that refers to a specific resource
+needs that key in the selected library. Matching native
+numbers alone do not establish that two resources have the same identity.
 
 Use a fresh current-format import. Changing that number does not convert an older
 library. Ordinary modding needs no importer, registration command or numeric ID
 allocation. This guide is maintained in the repository; the cooker does not copy
 it or a README into the generated library.
 
+To ship one script with several translations, see
+[adding a language and patching dialogue](cooked-library.md#add-a-language-in-a-mod).
+An enabled language mod can add a choice to Customize and translate individual
+resources without copying their gameplay settings.
+
 ## Make one change
 
 1. Find the resource's entry document. For example,
    `items/apple-gel/item.jsonc` owns Apple Gel's rules, text and icon;
    `fields/iselia-0332/field.jsonc` selects its script and scenery.
-   For [dialogue edits](cooked-library.md#dialogue-text-and-controls), patch the
-   corresponding `scenario.sym`.
+   For [dialogue edits](cooked-library.md#dialogue-text-and-controls), edit the
+   selected language's `scenario.messages` file. Patch the shared
+   `scenario.sym` to change logic for every language.
 2. Create a regular mod directory outside the cook output. Preserve library-relative
    paths. Replace only the media you change, or supply a full entry document or its
    adjacent typed patch.
 3. Enable the mod:
 
    ```sh
-   cargo run --release -p resonance -- --assets local/all-assets --mod mods/my-mod
+   cargo run --release -p resonance -- --assets local/steam-assets --mod mods/my-mod
    ```
 
 4. For an existing gameplay `.sym` file in the selected directory, save the
@@ -186,8 +197,9 @@ Use full resource paths in the [battle form definition](../crates/content/src/me
   must be base artes.
 - For an elemental variant, set `menu.elemental` to true,
   `menu.elemental_base` to the base arte path and `rules.element` to the
-  triggering element. Include both artes in the form with matching TP costs
-  and target types.
+  triggering element. Set `menu.elemental_uses` to the required base use
+  count, including the current use. Steam uses 200. Omitting it allows the
+  first use. Include both artes with matching TP costs and target types.
 - Set `ex_skills.name`, `ex_skills.board` and `ex_skills.initial`. Choose one
   starting skill from each of the board's four gem levels in ascending order.
 - List eligible Unison artes in `unison_artes`. The first entry is the default
@@ -198,6 +210,62 @@ To grant the doll at the start of a new game, patch the starting inventory
 in `game/party.patch.sym`. Keep the item, arte and skill paths stable across
 versions. Learned variants, use counts, shortcuts, the Unison selection and
 EX skill progress follow the doll between wearers.
+
+## Change a stored spell or battle title
+
+To give Angel Feathers 75 ticks of armor and fire its first feather two ticks
+earlier, put this script in `battle/scenes/angel-feathers-0267/scene.patch.sym`.
+The other two feathers retain their original timing. The match keeps any
+different recipe supplied by an earlier mod.
+
+```rust
+script assets;
+use assets::Scene;
+
+pub fn patch(original: Scene) -> Scene {
+    let mut scene = original;
+    scene.caster_protection = Some(Scene::CasterProtection::Armor(75));
+    match original.spell_recipe {
+        Some(recipe) => {
+            match recipe {
+                Scene::SpellRecipe::FixedPattern(pattern) => {
+                    let mut changed = pattern;
+                    changed.contacts[0].tick = 18;
+                    scene.spell_recipe = Some(changed);
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    }
+    return scene;
+}
+```
+
+To require a four-hit normal chain for Zelos's Tetra Slash title, create
+`titles/zelos/tetra-slash/title.patch.sym`. The `battle` key replaces that
+award while preserving any other awards on the title.
+
+```rust
+script assets;
+use assets::Title;
+
+pub fn patch(original: Title) -> Title {
+    let mut title = original;
+    title.awards["battle"] = Title::Award::Battle {
+        order: 13,
+        manual: true,
+        at_entry: false,
+        formation: None,
+        check: Title::BattleCheck::NormalChain { minimum: 4 }
+    };
+    return title;
+}
+```
+
+Run `resonance --mod mods/my-mod --check-mods battle/scenes/angel-feathers-0267/scene.jsonc`
+to see the resolved scene. Pass `titles/zelos/tetra-slash/title.jsonc` to check
+the award. See the [asset guide](cooked-library.md) for the available settings.
 
 ## Start from a working example
 
@@ -216,7 +284,7 @@ arte mods individually and together in `example_mods`.
 
 ## Checking an edit
 
-Run the same load order without opening a window. Both commands honor automatic
+Run the same load order without opening a window. These commands honor automatic
 mods, `--mods-directory`, `--no-default-mods` and repeated `--mod` arguments.
 
 ```sh
@@ -229,6 +297,20 @@ The second also reports the selected layer, replacements and individual
 property writers on standard error. For a metadata path, standard output contains
 the merged JSON. For a media path, the report identifies the selected file without
 decoding it. A removed entry is attributed to the overlay that removed it.
+
+To check a translation or its `.jsonc.patch`, pass the localized resource
+path without `.patch`. For example, on a Steam import, this prints the
+complete Apple Gel definition with French text and reports who wrote each
+changed property.
+
+```sh
+resonance --mod mods/my-mod --check-mods localization/french/items/apple-gel/item.jsonc
+```
+
+The directory name selects the text language for most documents and the
+audio language for documents under `audio/` and the sound, music and voice
+bindings. The other setting stays English. Use any ID supplied by the library
+or an enabled mod. Checks without a language prefix use English for both.
 
 Then exercise the changed field, menu, skit or battle in the game to check
 the actual GLBs, textures, recordings and gameplay scripts it uses.
