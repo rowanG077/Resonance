@@ -123,7 +123,7 @@ Check the action again. The `benefits` list controls the speed bonus and
 of those. Keep these clocks aligned if you retime the cast.
 
 The analogous Ghost Wolf effects under `battle/effects/ghost-wolf/`
-share an imported atlas and use separate keys for launch and impact.
+reuse imported sprites and use separate keys for launch and impact.
 A hit's impact depends on contact. An effect scheduled directly on the
 action can play even if the attack misses. The
 [battle effects reference](https://github.com/rowanG077/Resonance/blob/main/docs/cooked-library.md#battle-visual-effects)

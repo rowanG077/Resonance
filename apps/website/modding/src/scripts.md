@@ -10,10 +10,12 @@ To write your own gameplay task from scratch, start with
 
 ## Locate the branch first
 
-Open `local/all-assets/fields/iselia-0332/field.jsonc` and follow `script`
-to `fields/iselia-0332/scenario.sym`. Search for `It's locked.`. The entry
-`line_0016` lives in a message table near the end. Search for `line_0016`
-again to find the caller, `spawned_1010`.
+Open `local/steam-assets/fields/iselia-0332/field.jsonc` and follow `script`
+to `fields/iselia-0332/scenario.sym`. Search for the caller, `spawned_1010`,
+and follow its `secondary_message` argument to the door message.
+
+Find `line_0018` in the English table at
+`localization/english/fields/iselia-0332/scenario.messages`.
 
 Trigger 1010 is at the mayor's door, near `(100, 1100)` in this field.
 Before `RaineTempleLaughHeard`, the task shows the message and waits
@@ -23,32 +25,75 @@ the circle in this part of Iselia before your first trip to Martel Temple.
 
 ## Change a single line
 
-Create `workshop/door/fields/iselia-0332/scenario.sym.patch`. Keep the
-prefix characters in column one and include a final newline.
+Create `workshop/door/localization/english/fields/iselia-0332/scenario.messages.patch`
+with the following diff. Keep the prefix characters in column one
+and include a final newline.
 
 ```diff
---- a/fields/iselia-0332/scenario.sym
-+++ b/fields/iselia-0332/scenario.sym
-@@ -2251 +2251 @@
--    line_0016 = j"It's locked.\0";
-+    line_0016 = j"The door is locked.\0";
+--- a/localization/english/fields/iselia-0332/scenario.messages
++++ b/localization/english/fields/iselia-0332/scenario.messages
+@@ -20 +20 @@
+-    line_0018 = u"It's locked.\0";
++    line_0018 = u"The door is locked.\0";
 ```
 
-The filename selects the script. The first two lines identify the before
-and after files for readers. The `@@` line identifies the range. In this
-one-line change, the loader looks for the line beginning after the minus
-sign and replaces it with the one after the plus sign. More on the string
-format in [story and dialogue](story.md).
+Test the door with English text selected. Switching
+to French uses the table under `localization/french/` and keeps the
+same `spawned_1010` logic.
+
+The loader appends the selected table at the final
+`// localized messages` line in the shared script before applying any
+`.sym.patch` edits. Use a script diff to change the door logic across
+all languages. A diff that expects English words can fail when the player
+selects another language.
+
+Check the English message table with the patch applied.
 
 ```sh
-./resonance --no-default-mods --mod workshop/door --check-mods fields/iselia-0332/scenario.sym
+./resonance --no-default-mods --mod workshop/door --check-mods localization/english/fields/iselia-0332/scenario.messages
+```
+
+With a path, `--check-mods` applies patches for that file. For a
+`.messages` file, it also checks that the result contains only message
+declarations. To check a translation, use its language directory in the
+path. Start the game to test the dialogue in the field.
+
+```sh
 ./resonance --no-default-mods --mod workshop/door --save-directory local/modding-player
 ```
 
-The first command reports the override. The real test comes when the game
-prepares the field. Load that early save and try the mayor's door in Iselia.
+Load that early save and try the mayor's door in Iselia.
 In the added line, replace `The door is locked.` with `Still locked.`.
 Save the diff, leave the field and return. You should now see the second wording.
+
+## Translate a task you wrote
+
+Open the [trail log example](symphonia-script.md). Move the two `message`
+declarations out of `scripts/trail_log/journal.sym` and into
+`localization/english/scripts/trail_log/journal.messages` inside your mod.
+Keep the asset for Lloyd, the visit counter and the task in `journal.sym`.
+Add `// localized messages` on its own line at the very end of that
+script and press Enter.
+
+For a Dutch translation, create `localization/dutch/language.jsonc` with
+`{"label":"Nederlands"}`. Save the following as
+`localization/dutch/scripts/trail_log/journal.messages`.
+
+```rust
+message first(who: text::Character) = "{who} begon een reisverslag.";
+message progress(n: i32, total: i32) = "Reisverslag: bezoek {n} van {total}.";
+```
+
+Lloyd's name still comes from the player's save. The declarations use
+the same names and types in each language, so the task can call them
+without checking the language. If a file is missing, the game uses its
+English translation.
+
+From a checkout, check the Dutch text against your shared task.
+
+```sh
+cargo run -p resonance-script -- check --messages-root workshop/trail-log/localization/dutch/scripts workshop/trail-log/scripts trail_log::journal
+```
 
 ## Make your own diff
 
@@ -57,28 +102,28 @@ following shell workflow on macOS and Linux. Run it in a fresh workspace.
 Keep both working files **outside** the mod.
 
 ```sh
-mkdir -p workshop/translation/fields/iselia-0332
-cp local/all-assets/fields/iselia-0332/scenario.sym workshop/before.sym
-cp workshop/before.sym workshop/after.sym
+mkdir -p workshop/translation/localization/english/fields/iselia-0332
+cp local/steam-assets/localization/english/fields/iselia-0332/scenario.messages workshop/before.messages
+cp workshop/before.messages workshop/after.messages
 ```
 
-Edit `workshop/after.sym`, then run this command.
+Edit `workshop/after.messages`, then run this command.
 
 ```sh
-diff -u workshop/before.sym workshop/after.sym > workshop/translation/fields/iselia-0332/scenario.sym.patch
+diff -u workshop/before.messages workshop/after.messages > workshop/translation/localization/english/fields/iselia-0332/scenario.messages.patch
 ```
 
 A status of 1 from `diff` means differences were found. Inspect the result.
 A leading space marks an unchanged context line. Include enough context to
-distinguish repeated calls. A change to line endings across the whole file
+distinguish repeated lines. A change to line endings across the whole file
 can make an otherwise tiny edit collide with dozens of others.
 
 Use one diff per target, with as many change blocks as needed. A shifted
 line number can still work if the expected text matches. If an earlier
 layer rewrites a context line, recreate the diff against the inherited
-version. To take ownership of an entire scenario, put the edited file at
-`fields/iselia-0332/scenario.sym` instead and leave out the diff. This
-discards earlier changes to that script.
+version. To replace the entire English table, put the edited file at
+`localization/english/fields/iselia-0332/scenario.messages` and leave out the diff.
+This discards earlier changes to that table.
 
 ## Try three edits to one file
 
@@ -123,7 +168,7 @@ as one program.
 From a checkout, check the example through its entry point.
 
 ```sh
-cargo run -p resonance-script -- check --assets local/all-assets mods/martel-chamber/fields/martel-chamber scenario
+cargo run -p resonance-script -- check --assets local/steam-assets mods/martel-chamber/fields/martel-chamber scenario
 ```
 
 For a mod that changes only the gate, make a diff against

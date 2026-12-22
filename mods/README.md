@@ -1,4 +1,11 @@
-# Example mods
+# Mods
+
+The Steam library includes the [import corrections](../crates/steam-importer/src/corrections/README.md).
+The CLI installs Ghost Wolf in `local/mods/000100-ghost-wolf` if missing.
+The [optional GameCube mod](../docs/cooking.md#optional-gamecube-mod) loads
+before it at priority `000001`.
+
+## Example mods
 
 Pass a directory with `--mod mods/<name>`, or copy it into a numbered regular
 folder under `local/mods`. Enable several by passing several `--mod` arguments.
@@ -23,7 +30,7 @@ The three Ossa Trail examples work independently. Their unified diffs edit
 different parts of the same installed script. Try them together with
 
 ```sh
-resonance --assets local/all-assets --mod mods/ossa-duel --mod mods/moonlit-pass --mod mods/traveller
+resonance --assets local/steam-assets --mod mods/ossa-duel --mod mods/moonlit-pass --mod mods/traveller
 ```
 
 You can disable a mod, play and save again. Items and learned artes return
@@ -39,7 +46,7 @@ together through acquisition, battle and saving, including the Glass
 Golem's victory reward.
 
 ```sh
-export RESONANCE_TEST_ASSETS="$PWD/local/all-assets"
+export RESONANCE_TEST_ASSETS="$PWD/local/steam-assets"
 cargo test -p resonance-presentation --lib scenario_path_mods -- --ignored
 cargo test -p resonance-game --features test-support --test example_mods -- --ignored
 ```

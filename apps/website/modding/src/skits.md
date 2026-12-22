@@ -55,30 +55,29 @@ movement.
 ## Change Lloyd's first subtitle
 
 Open the script named by `skits/an-assassin/skit.jsonc`. Search for
-`line_0000`. It appears in a `set_skit_subtitle` call, then in the
-`messages32` table. Create
-`workshop/stranger/skits/an-assassin/scenario.sym.patch`.
+`line_0000`. The `set_skit_subtitle` call uses this label to find the
+text in the selected language's `messages32` table. Create
+`workshop/stranger/localization/english/skits/an-assassin/scenario.messages.patch`.
 
 ```diff
---- a/skits/an-assassin/scenario.sym
-+++ b/skits/an-assassin/scenario.sym
-@@ -387 +387 @@
--    line_0000 = j"Who was that girl earlier?\0";
-+    line_0000 = j"Who was that stranger?\0";
+--- a/localization/english/skits/an-assassin/scenario.messages
++++ b/localization/english/skits/an-assassin/scenario.messages
+@@ -2 +2 @@
+-    line_0000 = u"Who was that girl earlier?\0";
++    line_0000 = u"Who was that stranger?\0";
 ```
 
 ```sh
 ./resonance --no-default-mods --mod workshop/stranger --save-directory local/modding-player
 ```
 
-Trigger or replay the skit. Watch the first subtitle and the time it
-stays on screen. Changing the words leaves the voice, talking animation
+Select English text and play the skit. Watch the first subtitle and the
+time it stays on screen. Changing the words leaves the voice, talking animation
 and media waits intact. To refine the wording, edit the existing diff
 and replay. Restart for edits to the title patch.
 
-The `media.speed` in this entry is 1.000875. It scales recorded playback.
-Preserve intentional silence, timing instructions and the data after
-the message table when editing dialogue. A new skit can have its own
+Keep the original timing instructions and voice cues in the shared script
+when editing dialogue. A new skit can have its own
 `skits/<name>/skit.jsonc` and scenario. Give it a way to run through a
 notification or script, and select the media it needs.
 

@@ -53,7 +53,7 @@ keys**. A shop would list the resulting **item key** directly.
 ## Give Lloyd a different sandwich
 
 The party already knows Sandwich at the start of a new game. Copy
-`local/all-assets/cooking/recipes/sandwich/recipe.jsonc` to
+`local/steam-assets/cooking/recipes/sandwich/recipe.jsonc` to
 `workshop/lunch/cooking/recipes/sandwich/recipe.jsonc`. Work in that copy.
 Under `cooks`, replace only the value of `"characters/lloyd"` with this
 object. Keep the surrounding comma if another cook follows.
