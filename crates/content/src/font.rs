@@ -72,6 +72,14 @@ pub struct BitmapFont {
     pub glyphs: BTreeMap<char, Glyph>,
 }
 
+#[derive(Clone, Copy)]
+pub enum Spacing {
+    /// Fixed half-cell spaces used by the menu artwork.
+    Menu,
+    /// Authored advances for every glyph, including spaces.
+    Font,
+}
+
 pub type Key = crate::resources::Key<BitmapFont>;
 
 impl Key {
@@ -268,6 +276,37 @@ impl DialogueArt {
     }
 }
 impl BitmapFont {
+    /// Measure the longest line in menu coordinates, rounding each advance
+    /// exactly as the renderer does before drawing the next glyph.
+    pub fn menu_width(&self, text: &str, width: f32) -> Result<f32> {
+        self.text_width(text, width, Spacing::Menu)
+    }
+
+    pub fn text_width(&self, text: &str, width: f32, spacing: Spacing) -> Result<f32> {
+        text.split('\n').try_fold(0_f32, |widest, line| {
+            let measured = line
+                .chars()
+                .map(|c| self.advance(c, width, spacing))
+                .sum::<Result<f32>>()?;
+            Ok(widest.max(measured))
+        })
+    }
+
+    pub fn advance(&self, character: char, width: f32, spacing: Spacing) -> Result<f32> {
+        if character == ' ' && matches!(spacing, Spacing::Menu) {
+            return Ok((width / 2.).trunc());
+        }
+        let glyph = self
+            .glyphs
+            .get(&character)
+            .with_context(|| format!("uncooked menu glyph {character:?}"))?;
+        Ok(if uses_proportional_advance(character) {
+            (glyph.advance as f32 * width / 24.).trunc()
+        } else {
+            width
+        })
+    }
+
     /// A shared atlas can map many unsupported characters to one missing glyph.
     pub fn covers(&self, character: char) -> bool {
         character == ' '
@@ -325,13 +364,8 @@ impl BitmapFont {
             "invalid font glyph count"
         );
         for glyph in self.glyphs.values() {
-            let [x, y, w, h] = glyph.rect;
             ensure!(
-                w > 0
-                    && h > 0
-                    && x.checked_add(w).is_some_and(|e| e <= self.width)
-                    && y.checked_add(h).is_some_and(|e| e <= self.height)
-                    && glyph.advance <= 64,
+                crate::contains_rect([self.width, self.height], glyph.rect) && glyph.advance <= 64,
                 "invalid font glyph rectangle"
             );
         }

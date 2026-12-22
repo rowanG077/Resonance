@@ -273,6 +273,7 @@ impl MenuArt {
         }
         Ok(Self {
             fill: source.fill,
+            font: None,
             popup_fill: source.popup_fill,
             shade: source.shade,
             palette,
@@ -291,46 +292,86 @@ impl MenuArt {
         library: &crate::library::Library,
     ) -> Result<()> {
         let images = self.sprites.prepare_catalogues(library)?;
-        self.bind_catalogue_images(images);
+        let screens = library.catalogue::<crate::menu_screen::Screen>()?;
+        let font = if library.contains_key(Self::FONT_PATH) {
+            Some(
+                library
+                    .catalogue::<crate::font::BitmapFont>()?
+                    .get(&crate::font::Key::from_entry_path(Self::FONT_PATH)?)?,
+            )
+        } else {
+            None
+        };
+        self.bind_catalogue_images(
+            images,
+            screens.values().flat_map(|screen| screen.images.values()),
+            font,
+        );
         self.prepare_images(&mut read);
+        if self
+            .font
+            .as_ref()
+            .is_some_and(|(slot, _)| self.texture(*slot).is_err())
+        {
+            self.font = None;
+        }
         Ok(())
     }
     /// Independent image verification requires no gameplay catalogue.
     pub fn prepare_images<B: AsRef<[u8]>>(&mut self, mut read: impl FnMut(&str) -> Result<B>) {
         self.validate_images(&mut read);
     }
-    fn bind_catalogue_images(&mut self, images: BTreeMap<(Sprite, usize), crate::font::UiTexture>) {
+    fn bind_catalogue_images<'a>(
+        &mut self,
+        images: BTreeMap<(Sprite, usize), crate::font::UiTexture>,
+        screen_images: impl Iterator<Item = &'a crate::items::Icon>,
+        font: Option<&crate::font::BitmapFont>,
+    ) {
+        let slots = &mut self.sprites.image_slots;
+        slots.clear();
+        for (&index, texture) in &self.textures {
+            if !texture.repeat && !texture.opaque {
+                slots
+                    .entry(texture.path.clone())
+                    .or_default()
+                    .entry([texture.width, texture.height])
+                    .or_insert(index);
+            }
+        }
         let mut next = self.textures.keys().next_back().copied().unwrap_or(0) + 1;
-        for (slot, image) in images {
-            // Reuse a prepared binding when several sprites share one image.
-            let index = self
-                .textures
-                .iter()
-                .find(|(_, texture)| {
-                    texture.path == image.path
-                        && texture.width == image.width
-                        && texture.height == image.height
-                        && !texture.repeat
-                        && !texture.opaque
+        let mut bind = |path: String, size: [u32; 2]| {
+            *slots
+                .entry(path.clone())
+                .or_default()
+                .entry(size)
+                .or_insert_with(|| {
+                    let index = next;
+                    next += 1;
+                    self.textures.insert(
+                        index,
+                        MenuTexture {
+                            path,
+                            width: size[0],
+                            height: size[1],
+                            repeat: false,
+                            opaque: false,
+                        },
+                    );
+                    index
                 })
-                .map(|(&index, _)| index);
-            let index = index.unwrap_or_else(|| {
-                let index = next;
-                next += 1;
-                self.textures.insert(
-                    index,
-                    MenuTexture {
-                        path: image.path.clone(),
-                        width: image.width,
-                        height: image.height,
-                        repeat: false,
-                        opaque: false,
-                    },
-                );
-                index
-            });
+        };
+        // Keep the stock bindings stable even when screens add new art.
+        for (slot, image) in images {
+            let index = bind(image.path, [image.width, image.height]);
             self.sprites.texture_slots.insert(slot, index);
         }
+        for image in screen_images {
+            bind(image.image.clone(), image.size);
+        }
+        self.font = font.map(|font| {
+            let slot = bind(font.texture.clone(), [font.width, font.height]);
+            (slot, std::sync::Arc::new(font.clone()))
+        });
     }
     fn validate_images<B: AsRef<[u8]>>(&mut self, read: &mut impl FnMut(&str) -> Result<B>) {
         for texture in self.textures.values_mut() {

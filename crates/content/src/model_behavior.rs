@@ -28,15 +28,9 @@ pub struct Node {
 
 impl ModelBehaviorBinding {
     pub fn validate(&self) -> Result<()> {
-        let identifier = |value: &str| {
-            let mut bytes = value.bytes();
-            bytes
-                .next()
-                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        };
         ensure!(
-            self.module.split("::").all(identifier) && identifier(&self.function),
+            self.module.split("::").all(crate::script_identifier)
+                && crate::script_identifier(&self.function),
             "invalid model behavior entry"
         );
         Ok(())

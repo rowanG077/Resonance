@@ -148,6 +148,97 @@ fn independent_item_images_prepare_once_and_do_not_replace_the_shared_atlas() ->
 }
 
 #[test]
+fn menu_font_is_optional_and_binds_only_valid_artwork() -> Result<()> {
+    let fixture = crate::library::tests::Fixture::new();
+    let mut art: MenuArt = serde_json::from_value(document())?;
+    let image = resonance_asset_writer::ktx2::encode_levels(4, 4, &[&[255; 64]])?;
+    let read = |_: &str| -> Result<&[u8]> { Ok(&image) };
+    art.prepare_resources(read, &fixture.open(&[])?)?;
+    assert!(art.font.is_none());
+    fixture.publish(
+        "mod",
+        MenuArt::FONT_PATH,
+        serde_json::json!({
+            "texture": "fonts/menu/atlas.ktx2", "width": 4, "height": 4,
+            "line_height": 4, "glyph_size": [4,4], "advance": 3,
+            "glyphs": [{"characters":"A", "position":[0,0]}]
+        }),
+    );
+    fixture.write("mod/fonts/menu/atlas.ktx2", &image);
+    let library = fixture.open(&["mod"])?;
+    let mut snapshot = library.snapshot();
+    crate::menu_screen::capture_images(&mut snapshot, &Diagnostics::new(true), &|| false)?;
+    assert!(snapshot.contains_key("fonts/menu/atlas.ktx2"));
+    art.prepare_resources(read, &library)?;
+    let (slot, atlas) = art.font.as_ref().unwrap();
+    assert_eq!(art.texture(*slot)?.path, atlas.texture);
+    assert!(atlas.covers('A') && !atlas.covers('界'));
+    art.prepare_resources(|_| Ok(b"bad"), &library)?;
+    assert!(art.font.is_none());
+    Ok(())
+}
+
+#[test]
+fn screen_images_reuse_compatible_atlases_and_preserve_sprite_slots() -> Result<()> {
+    let fixture = crate::library::tests::Fixture::new();
+    fixture.publish(
+        "base",
+        "items/gel/item.jsonc",
+        serde_json::json!({"category":"gel","icon":{"image":"mod/gel.ktx2","size":[32,16],"rect":[0,0,8,8]}}),
+    );
+    fixture.publish(
+        "mod",
+        "menus/example/screen.jsonc",
+        serde_json::json!({
+            "module": "example::journal",
+            "images": {
+                "badge": {"image":"mod/art.ktx2","size":[16,8],"rect":[0,0,8,8]},
+                "stamp": {"image":"mod/art.ktx2","size":[16,8],"rect":[8,0,8,8]},
+                "banner": {"image":"mod/art.ktx2","size":[32,16],"rect":[0,0,32,16]},
+                "gel": {"image":"mod/gel.ktx2","size":[32,16],"rect":[8,0,8,8]},
+                "icon": {"image":"ui/icons.ktx2","size":[32,16],"rect":[0,0,8,8]}
+            }
+        }),
+    );
+    let image = resonance_asset_writer::ktx2::encode_levels(32, 16, &[&vec![255; 32 * 16 * 4]])?;
+    let read = |_: &str| -> Result<&[u8]> { Ok(&image) };
+    let mut art: MenuArt = serde_json::from_value(document())?;
+    let mut stock = art.clone();
+    stock.prepare_resources(read, &fixture.open(&[])?)?;
+    let library = fixture.open(&["mod"])?;
+    let screens = library.catalogue::<crate::menu_screen::Screen>()?;
+    let images = &screens.values().next().unwrap().images;
+    art.prepare_resources(read, &library)?;
+    assert_eq!(stock.sprites.texture_slots, art.sprites.texture_slots);
+    assert_eq!(art.textures.len(), stock.textures.len() + 2);
+    assert_eq!(art.image_texture(&images["icon"])?, MenuArt::ATLAS_TEXTURE);
+    assert_eq!(
+        art.image_texture(&images["gel"])?,
+        stock.sprites.texture_slots[&(Sprite::ItemImages, 1)]
+    );
+    let badge = art.image_texture(&images["badge"])?;
+    assert_eq!(badge, art.image_texture(&images["stamp"])?);
+    assert_ne!(badge, art.image_texture(&images["banner"])?);
+    let mut invalid = images["badge"].clone();
+    invalid.rect = [u32::MAX, 0, 8, 8];
+    assert!(art.image_texture(&invalid).is_err());
+    art.prepare_resources(
+        |path| {
+            if path == "mod/art.ktx2" {
+                Ok(&b"bad"[..])
+            } else {
+                read(path)
+            }
+        },
+        &library,
+    )?;
+    assert_eq!(art.textures.len(), stock.textures.len() + 2);
+    assert!(art.image_texture(&images["badge"]).is_err());
+    assert_eq!(art.image_texture(&images["icon"])?, MenuArt::ATLAS_TEXTURE);
+    Ok(())
+}
+
+#[test]
 fn menu_patch_edits_typed_images_and_preserves_inherited_draw_slots() -> Result<()> {
     let f = crate::library::tests::Fixture::new();
     f.publish("base", "ui/menu.jsonc", document());

@@ -333,6 +333,26 @@ impl Files {
         Ok(())
     }
 
+    /// Script sources are recaptured on each entry, even for a shared namespace.
+    /// Compare the selected modules without decoding or copying their contents.
+    pub fn same_script_sources(&self, other: &Self) -> bool {
+        fn modules(files: &Files) -> impl Iterator<Item = (&StorageKey, &Arc<[u8]>)> {
+            // Script inputs are always local to a capture, never inherited.
+            files
+                .captured
+                .bytes
+                .range(StorageKey::from("scripts/")..)
+                .take_while(|(path, _)| {
+                    path.layer.is_none() && path.as_str().starts_with("scripts/")
+                })
+                .filter(|(path, _)| path.as_str().ends_with(".sym"))
+        }
+        self.library()
+            .zip(other.library())
+            .is_some_and(|(a, b)| a.same_namespace(b))
+            && modules(self).eq(modules(other))
+    }
+
     /// Authored code comes from the captured bytes, without a second disk read.
     pub fn script_sources(&self) -> Result<BTreeMap<String, String>> {
         self.iter()
@@ -530,6 +550,31 @@ impl Files {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_scripts_require_the_same_namespace_and_recaptured_modules() -> Result<()> {
+        let fixture = crate::library::tests::Fixture::new();
+        fixture.write("base/scripts/menu/load.sym", b"first");
+        let library = fixture.open(&[])?;
+        let capture = |mut snapshot: crate::library::Snapshot| {
+            crate::preparation::scripts(&mut snapshot, &|| false)?;
+            Files::from_snapshot(snapshot, || false, Diagnostics::default())
+        };
+        let common = capture(library.snapshot())?;
+        let mut scene = capture(library.snapshot_with(&common)?)?;
+        scene.insert(
+            "fields/map/scenario.sym".into(),
+            Arc::from(b"scene".as_slice()),
+        );
+        assert!(common.same_script_sources(&scene));
+        assert!(!common.same_script_sources(&capture(fixture.open(&[])?.snapshot())?));
+        fixture.write("base/scripts/menu/load.sym", b"second");
+        assert!(!common.same_script_sources(&capture(library.snapshot_with(&common)?)?));
+        scene.remove("scripts/menu/load.sym");
+        assert!(!common.same_script_sources(&scene));
+        Ok(())
+    }
+
     #[test]
     fn replacing_bytes_keeps_retained_snapshots() {
         let mut files = Files::default();

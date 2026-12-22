@@ -53,6 +53,7 @@ pub mod localization;
 pub mod media;
 pub mod menu;
 pub mod menu_data;
+pub mod menu_screen;
 pub mod model_behavior;
 pub(crate) mod model_parts;
 pub mod model_preview;
@@ -89,6 +90,23 @@ pub const SCENE_HEIGHT: u32 = 448;
 pub use startup::boot::Sequence as BootAssets;
 
 pub use resonance_formats::validate_asset_path;
+
+/// A non-empty region fully contained in the declared atlas.
+fn contains_rect([width, height]: [u32; 2], [x, y, w, h]: [u32; 4]) -> bool {
+    w > 0
+        && h > 0
+        && x.checked_add(w).is_some_and(|right| right <= width)
+        && y.checked_add(h).is_some_and(|bottom| bottom <= height)
+}
+
+/// One component of a SymphoniaScript module or entry name.
+fn script_identifier(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
 
 pub type TitleAssets = Vec<startup::Artwork>;
 

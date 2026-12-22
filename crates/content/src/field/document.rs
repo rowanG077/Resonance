@@ -92,18 +92,14 @@ pub enum EntryWhen {
 
 impl EntryTask {
     fn validate(&self) -> Result<()> {
-        let identifier = |name: &str| {
-            let mut bytes = name.bytes();
-            bytes
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
-                && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        };
         ensure!(
-            self.module.split("::").all(identifier),
+            self.module.split("::").all(crate::script_identifier),
             "invalid field entry module"
         );
-        ensure!(identifier(&self.task), "invalid field entry task");
+        ensure!(
+            crate::script_identifier(&self.task),
+            "invalid field entry task"
+        );
         Ok(())
     }
 }
