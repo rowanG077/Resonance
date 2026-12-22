@@ -113,10 +113,10 @@ should appear immediately instead of taking three updates per character.
 Press the back button (**Escape** by default) to close Customize and save
 the settings. Selecting **Cancel** on screen would discard the changes.
 
-Opening Customize alone preserves saved preferences. Similarly,
-`game/strategy.jsonc` defines strategy choices and
-presets. A player's saved personal orders and preset names can still take
-precedence.
+Opening Customize alone preserves saved preferences.
+`game/strategy.jsonc` defines strategy choices and presets. Editing orders
+leaves preset names in the selected language. A name already stored in a
+save takes precedence until the player resets that preset.
 
 ## Find text and glyphs
 

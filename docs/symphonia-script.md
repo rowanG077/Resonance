@@ -213,19 +213,24 @@ on each update.
 Templates declare their arguments and use named placeholders:
 
 ```rust
+use game::characters::Character;
 use game::field;
+use game::items::Item;
 use game::text;
+
+asset Lloyd: Character = "characters/lloyd";
+asset AppleGel: Item = "items/apple-gel";
 
 message found(who: text::Character, item: text::Item, count: i32) =
     "{who} found {count} × {item}.";
 
 pub task start() {
-    let line = found(text::character(1), text::item(10), 3);
+    let line = found(text::character(Lloyd), text::item(AppleGel), 3);
     await field::notice(line);
 }
 ```
 
-`text::character` and `text::item` validate the game identifier and return distinct
+`text::character` and `text::item` validate the asset references and return distinct
 reference types. Passing an item where a character is expected is a compile error.
 Rust dialogue services resolve character references using current party names and
 item references using the item database when the notice opens. Numbers are signed
@@ -293,6 +298,74 @@ asset portrait: scene::Texture = "characters/portrait.ktx2";
 
 Event implementations remain checked-in source. Editing them does not require
 recooking geometry, textures, parameters or other unchanged assets.
+
+### Translating authored scripts
+
+For a field module or a library it imports, keep the logic, asset keys and
+imports in one `.sym` file. For example, save this as `my-mod/scripts/field/find.sym`.
+End the marker line with a newline.
+
+```rust
+script field;
+use game::field;
+use game::items;
+use game::text;
+
+asset reward: items::Item = "items/apple-gel";
+
+pub task start() {
+    await field::notice(greeting);
+    await field::notice(found(text::item(reward), 3));
+}
+
+// localized messages
+```
+
+Mirror the module's path under each language and replace the extension.
+Save these declarations in `my-mod/localization/english/scripts/field/find.messages`.
+
+```rust
+message greeting = "Look here!";
+message found(item: text::Item, count: i32) = "Found {count} × {item}.";
+```
+
+In `my-mod/localization/french/scripts/field/find.messages`, the same
+item can come before its count. The item name comes from the selected
+item database when the notice opens.
+
+```rust
+message greeting = "Regarde !";
+message found(item: text::Item, count: i32) = "Objet trouvé : {item} × {count}.";
+```
+
+Keep names, visibility and parameter types in sync. The translation accepts
+literal `message` declarations and templates, including `pub message` for
+imports. The loader uses English when the selected file is absent.
+Use a sibling `.messages.patch` to change individual lines in an inherited
+translation. A mod can register another language with a file such as
+`my-mod/localization/dutch/language.jsonc` containing `{"label":"Nederlands"}`.
+
+The same script can play a [separately selected dub](cooked-library.md#add-a-dub-in-a-mod).
+Use one sound key in the script and put a translated recording at the same
+path under `localization/<audio-language>/audio/`. Text and images follow
+the player's text setting even when the audio setting differs.
+
+Check each translation against the shared script with the game host.
+
+```sh
+cargo run -p resonance-script -- check --messages-root my-mod/localization/english/scripts my-mod/scripts field::find
+cargo run -p resonance-script -- check --messages-root my-mod/localization/french/scripts my-mod/scripts field::find
+```
+
+The checker reads only the selected modules, their imports and included
+scenario parts. Each of those files that ends with `// localized messages`
+needs a complete table in the requested directory. Other translations can
+be unfinished. The checker reads the directory directly, so use the game
+to test mod layering, English fallback and resource availability.
+Pass a specific `.messages` path to the game's `--check-mods` option to
+apply the enabled patches and validate the resulting table.
+For a split scenario, pass the same `--messages-root DIR` option to `fmt`
+to resolve message labels. Formatting writes only the shared `.sym` files.
 
 ### Authoring tools
 
@@ -496,10 +569,10 @@ mode and variant. A position query writes X, Y and Z to slots 0 through 2.
 ## Editing original scenarios
 
 Installed original scenarios use readable `scenario.sym` source with
-`script scenario;`. The resource's selected `.sym` is authoritative. Preparation
-compiles it using the captured standard modules. Edit the selected file in
-a directory mod and replay the skit or re-enter the field. For a cutscene
-inside a field program, reload the field itself.
+`script scenario;`. Preparation compiles the selected script, its dialogue
+and the captured standard modules. Edit a directory mod and replay the skit
+or re-enter the field. For a cutscene inside a field program, reload the
+field itself.
 
 ### Split a scenario across files
 
@@ -541,6 +614,10 @@ task names, labels, VM memory and one message table. You can move the entire
 `auxiliary:` section into a final `include "dialogue.sym";`. To preserve
 the binary when splitting an imported scenario, keep the same declaration
 order and replace each moved block with its include at that exact position.
+If you move `// localized messages` into `dialogue.sym`, rename each
+language's table to `dialogue.messages` at the matching relative path.
+With `scenario compile`, the `--messages FILE` option supplies the table
+wherever the marker occurs.
 
 ### Reading calculations and branches
 
@@ -582,9 +659,22 @@ for (memory::i32[0x0808] = 4; memory::i32[0x0808] > 0; memory::i32[0x0808]--) {
 ### Editing dialogue
 
 The named table at the end of the scenario supplies the dialogue for
-fields, skits, battle events and world scripts. To translate a line, edit
-the script or [patch it with a unified diff](cooked-library.md#dialogue-text-and-controls).
-Each running program retains its own text until the next preparation.
+fields, skits, battle events and world scripts. Each running program retains
+its own text until the next preparation.
+
+Imported scenarios with dialogue share one `scenario.sym` across all five
+text languages. Its last line is `// localized messages`. The loader appends the selected
+`scenario.messages` file there before applying any
+[unified script diffs](cooked-library.md#dialogue-text-and-controls).
+For example, the German table for `fields/iselia-0332/scenario.sym` is
+`localization/german/fields/iselia-0332/scenario.messages`.
+
+To change one language, add a unified diff at the table's path with
+`.patch` appended, or provide a complete replacement table at the same
+path under your mod. Keep every line name and its position. The file
+contains one message table and optional zero padding. Put tasks, imports
+and event declarations in the shared script. A diff that changes a line
+of English dialogue requires that English text to be present when applied.
 
 For example, a call to `native::configure_dialogue` can use
 `primary_message: u16(speaker)` and `secondary_message: u16(greeting)` with
@@ -593,32 +683,40 @@ these definitions.
 ```rust
 auxiliary:
 messages32 {
-    speaker = j"Lloyd\0";
-    greeting = j"Hello!\nHow are you?\0";
+    speaker = u"Lloyd\0";
+    greeting = u"Hello!\nHow are you?\0";
 }
 ```
 
 Each name gets a zero-based slot in declaration order. Rename a generated
 name such as `line_0001` and its references together. Changing the text length
 automatically moves later byte offsets. Preserve the order when code indexes
-the table numerically. `first = second = j"Hello!\0";` reserves two slots
+the table numerically. `first = second = u"Hello!\0";` reserves two slots
 that point to one body. Keep the original table width (`messages16` or
 `messages32`) and any trailing padding such as `zeros(10)` for byte equivalence.
 Node and door names can also refer to entries in this table.
 
-`j"…"` encodes Shift-JIS. Keep the explicit `\0` terminator. Use `\n` for line
+Scripts can use `j"…"` to preserve Shift-JIS bytes. The Steam importer
+converts Shift-JIS and Windows-1252 text to UTF-8 and writes `u"…"`
+literals in a `messages32` table. It preserves aliases, message indices and
+executable addresses when the text expands. The compiler uses the literal prefix to decode identifiers
+and dialogue when it links the program. Use one prefix throughout a table.
+
+Keep the explicit `\0` terminator. Use `\n` for line
 breaks, `\f` for pages and `\xHH` for a literal byte. Join text and inline
-expressions with `+`, for example `j"Wait" + message_control(scenario::MessageControl::Delay, 5) + j"!\0"`.
+expressions with `+`, for example `u"Wait" + message_control(scenario::MessageControl::Delay, 5) + u"!\0"`.
 Use `hex("…")` in raw `data` blocks for binary payloads such as skit trailers.
 
 To verify an imported library and export its readable scenarios, choose a
 fresh output directory. This checks byte equivalence and refuses to overwrite
-existing files. Load the directory before any mods that patch these scripts.
+existing files. The export combines each Steam script with its English
+table, so a mod using that export always displays English dialogue. Load
+the directory before any mods that patch these scripts.
 
 ```sh
 cargo run -p symphonia-script-tools --example verify_cooked_sources -- \
-    local/all-assets --write-sources local/readable-scenarios
-resonance --assets local/all-assets --mod local/readable-scenarios --mod mods/ossa-duel
+    local/steam-assets --write-sources local/readable-scenarios
+resonance --assets local/steam-assets --mod local/readable-scenarios --mod mods/ossa-duel
 ```
 
 ### Resource arguments in scenarios
@@ -664,6 +762,13 @@ For `spawn_actor`, the `resource_id` argument controls the outfit. Pass
 `"models/field/characters/lloyd"` to show his original outfit even if he wears
 Traveller. An explicit model path also keeps that appearance on scene and
 interaction actors when the party changes costumes.
+
+For `native::set_effect_property`, `scenario::EffectProperty::Orientation`
+selects how a sprite turns. Use `1` to face the camera. For a sprite on the
+floor, use `0` with `RotationZ` or `SpinZ` in field coordinates. Steam
+imports use `2` for explicitly world-oriented sprites, so `RotationY` and
+`SpinY` turn them on the floor. All three modes use field coordinates
+for position.
 
 `native::change_item_count` takes a signed `i32` amount. Positive amounts add
 items and negative amounts remove them. The count stays between zero and
@@ -711,11 +816,25 @@ Each Rust `NativeCall` variant takes its name from the corresponding script func
 The existing native-data tools also support readable binary round trips:
 
 ```sh
-cargo run -p symphonia-script-tools -- scenario decompile scenario.ssb scenario.sym --assets local/all-assets
-cargo run -p symphonia-script-tools -- scenario compile scenario.sym edited.ssb --assets local/all-assets
+cargo run -p symphonia-script-tools -- scenario decompile scenario.ssb scenario.sym --assets local/steam-assets
+cargo run -p symphonia-script-tools -- scenario compile scenario.sym edited.ssb --assets local/steam-assets
 ```
 
 `--assets` selects the cooked `scripts/` definitions for named native operands.
+For a localized script inside that library, it also selects the English
+message table. Use `--messages` to compile another language or a standalone
+copy of the shared script.
+
+```sh
+cargo run -p symphonia-script-tools -- scenario compile \
+    local/steam-assets/fields/iselia-0332/scenario.sym iselia.ssb \
+    --assets local/steam-assets \
+    --messages local/steam-assets/localization/french/fields/iselia-0332/scenario.messages
+```
+
+The binary format carries no text encoding tag. When decompiling a binary
+exported from a `u"…"` table, pass `--utf8` to recover those literals.
+The default is Shift-JIS.
 An unchanged decompile/compile preserves the binary's widths, registry order and
 auxiliary data. Keep `.ssb` inputs/exports outside the installed library; current
 entry documents select source, not these working binaries.

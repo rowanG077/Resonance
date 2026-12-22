@@ -73,7 +73,7 @@ For a complete walkthrough with your own animation, try
 ## Choose how the arte is learned
 
 Compare Ghost Wolf with the imported `battle/artes/item-rover/arte.jsonc`.
-Item Rover requires level 28, the story unlock and 50 uses of its parent,
+Item Rover requires level 28, angel progress of at least 1 and 50 uses of its parent,
 `battle/artes/item-thief`. These conditions let the battle system attempt
 to teach the move when the character uses an arte. Reaching level 28 alone
 won't grant it.
@@ -85,7 +85,9 @@ won't grant it.
   `rules.learning` together. Each prerequisite group needs at least one
   learned arte from `any_of` with enough uses. Test the intended T/S path
   and the opposite path on separate saves.
-- `excludes` and `requires_story_unlock` apply to learning during combat.
+- `minimum_angel_progress` checks Colette's story progress. Ring Whirlwind
+  requires 1 and Grand Cross requires 2,000. Omit the field for no minimum.
+- `excludes` and `minimum_angel_progress` apply to learning during combat.
   Adding only those fields to Ghost Wolf leaves its level grant intact.
   Check reserve members and scripted level gains too. Both can grant a
   level reward without consulting `learn_on_level_up`.

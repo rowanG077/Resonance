@@ -15,7 +15,7 @@ before repainting it. Other items may use the same sheet.
 | Media path | Reference the image at `ui/menu/icons.ktx2` or replace it with a file at that path. |
 
 All begin at the library root. Use forward slashes even on Windows, match
-case exactly, and leave out `local/all-assets/` and the name of your mod
+case exactly, and leave out `local/steam-assets/` and the name of your mod
 folder. A file named `items/Apple-Gel/item.jsonc` can collide with the
 lowercase path even on a case-sensitive filesystem.
 
@@ -53,7 +53,7 @@ restore the old one.
 | Change a field on an existing item | `items/apple-gel/item.patch.sym` | A typed program taking and returning an `Item` |
 | Supply a new item | `items/orchard/pear-gel/item.jsonc` | A complete item definition |
 | Edit several resources together | `overlay.sym` at the root | A program taking and returning a `Library` |
-| Change a line of existing dialogue | `fields/iselia-0332/scenario.sym.patch` | A unified diff |
+| Change a line of English dialogue | `localization/english/fields/iselia-0332/scenario.messages.patch` | A unified diff |
 | Write a new scenario | `fields/moonlit-pass/scenario.sym` | A complete program with an entry point |
 | Replace every use of a recording or image | The referenced media path | The actual file in the expected format |
 

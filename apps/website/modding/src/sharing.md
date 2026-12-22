@@ -30,6 +30,15 @@ compile every future scene or detect an animation that looks wrong.
 Compare the same route with the mod disabled if you're unsure which
 issue belongs to it.
 
+To check a translated resource, pass its path including the language
+directory and omit any `.patch` suffix. For example, on Steam,
+`--check-mods localization/french/items/apple-gel/item.jsonc` prints
+the whole item with French text. To see which file supplies the French
+title button, run `--check-mods localization/french/ui/title/new-game.ktx2`.
+For files under `audio/`, FLAC recordings and the sound, music and voice
+bindings, the directory selects the audio language.
+You can also use a language ID added by an enabled mod.
+
 ## Read the first useful error
 
 | Symptom | What to check |
@@ -60,7 +69,7 @@ a problem.
 2. Add a short `README.md` with the tested Resonance version, content
    format, dependencies, order, known conflicts, acquisition steps and
    any save precautions. Get the game version from `./resonance --version`
-   and the format from `local/all-assets/content.jsonc`.
+   and the format from `local/steam-assets/content.jsonc`.
 3. ZIP the **contents** of the staging folder. Opening the ZIP for Pear Gel
    should show this layout.
 

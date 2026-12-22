@@ -14,7 +14,7 @@ use assets::BootSequence;
 
 pub fn patch(original: BootSequence) -> BootSequence {
     let mut logos = original;
-    logos[0].fade_out_at = 90;
+    logos[0].fade_out_at = 130;
     return logos;
 }
 ```
@@ -25,10 +25,13 @@ pub fn patch(original: BootSequence) -> BootSequence {
 ```
 
 Let the opening play without pressing a button. The first logo now starts
-fading out at update 90 instead of 180. With the default fade duration of
-64 updates, it finishes at 154. The clock runs at about 60 updates per
-second. Keep `fade_out_at` after fade-in. An optional `skip_after` lets
-the player trigger fade-out early.
+fading out at update 130 and finishes at 194. The original fade starts at
+update 240. The clock runs at about 60 updates
+per second and each fade lasts 64 updates by default.
+
+Keep `fade_out_at` after fade-in. If a logo has a `skip_after` value, it
+must fall after fade-in and no later than `fade_out_at`. Steam lets the
+player skip the first logo from update 120.
 
 To skip the logo list during testing, replace the patch with a complete
 `workshop/intro/ui/boot/sequence.jsonc` containing `[]`. Remove the
@@ -37,37 +40,37 @@ straight to the title, use the launch flag `--skip-intro`.
 
 ## Supply an opening movie
 
-Prepare an original short clip with an audio track. On a machine with
-FFmpeg, this command encodes the first video and audio tracks from a local
-source. Run it in the game directory with a fresh output filename.
+The game plays `movies/opening` at startup. Steam sets `"alternate_opening": 13` in
+`ui/title/title.jsonc`, so startup uses `13`. Repeated requests for `0`
+then alternate between `0` (`movies/opening-alternate`) and `13`.
+Keep that setting when replacing the Steam title layout if you want both
+openings. A script that names a movie directly always gets that recording.
 
-```sh
-ffmpeg -i replacement.mp4 -map 0:v:0 -map 0:a:0 -c:v mjpeg -q:v 3 -pix_fmt yuvj420p -c:a flac -sample_fmt s16 -ac 2 -ar 48000 replacement.mkv
-```
+Export an original short clip as two files in `workshop/intro/movies/opening/`.
+Use the same start time and duration for both.
 
-Check the resulting container against the requirements below. Export
-settings and input timing can matter even when the file plays in a
-desktop player.
-
-| Property | Required form |
+| File | Export settings |
 | --- | --- |
-| Video | One Motion JPEG track, full-range 8-bit YCbCr, up to 3840 × 2160 |
-| Audio | Stereo FLAC, 8–96 kHz |
-| Timing | Start at zero, default frame duration 10–100 ms, audio and video lengths within 100 ms |
-| Packet layout | Disable Matroska lacing so frames and audio packets have their own timestamps |
-| Length | At most 100,000 frames and one hour |
+| `replacement.m1v` | MPEG-1 video elementary stream, constant frame rate, 8-bit YCbCr 4:2:0, up to 3840 × 2160 |
+| `replacement.flac` | Stereo 16-bit FLAC, 8–96 kHz, with the total sample count in the header |
 
-Place the file at `workshop/intro/movies/opening/replacement.mkv`.
 Create `workshop/intro/movies/opening/movie.jsonc` with this content.
 
 ```json
-{ "file": "movies/opening/replacement.mkv" }
+{
+  "file": "movies/opening/replacement.m1v",
+  "audio": "movies/opening/replacement.flac"
+}
 ```
 
 Restart normally. Check the first frame, audio sync and transition to
-the title screen. The original owner referenced `movie.h4m`. Giving the
-new container its own filename and changing the entry lets the player
-disable the mod to restore the original.
+the title screen. Disable the mod to restore the original.
+
+For a Japanese dub, add
+`workshop/intro/localization/japanese/movies/opening/replacement.flac`.
+Keep the same `movie.jsonc`. Select Japanese under **Audio Language** to
+hear the dub. Other audio languages use the default recording unless you
+add their own FLAC files. Subtitles follow **Text Language** independently.
 
 ## Retime one subtitle
 
