@@ -26,7 +26,9 @@ use symphonia_script::{
     },
 };
 use symphonia_script_compiler::SourceResolver;
-use symphonia_script_vm::{Host, Memory, NativeBindings, NativeResult, NativeValue, RunEvent, Vm};
+use symphonia_script_vm::{
+    AuthoredBindings, Host, Memory, NativeResult, NativeValue, RunEvent, Vm,
+};
 
 const LOCATION: Type = Type::Asset("game::world::Location");
 const MODEL: Type = Type::Asset("game::world::Model");
@@ -34,7 +36,7 @@ const ITEM: Type = Type::Asset("game::items::Item");
 const MUSIC: Type = Type::Asset("game::audio::Music");
 
 const fn native(
-    opcode: u8,
+    opcode: u16,
     name: &'static str,
     parameters: &'static [Type],
     result: Option<Type>,
@@ -166,7 +168,7 @@ impl Host for RuleHost<'_> {
             .validate_asset_type(kind, reference)
             .map_err(|e| e.to_string())
     }
-    const AUTHORED_NATIVES: NativeBindings<Self> = NativeBindings::<Self>::new()
+    const AUTHORED_NATIVES: AuthoredBindings<Self> = AuthoredBindings::<Self>::new()
         .register_typed_values(
             native(64, "game::native::world::global", &[I32], Some(I32)),
             |h, a, _| {

@@ -2,12 +2,13 @@
 //! Word values retain their native 32-bit layout. Managed metadata and stable
 //! resource keys share the same locals/call frames without numeric handles.
 use crate::Op;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 pub const VALUE_SLOT_LIMIT: usize = 1024;
 pub const LOCAL_SLOT_LIMIT: usize = 4096;
 pub const CALL_FRAME_LIMIT: usize = 64;
 pub const MAX_MESSAGE_ARGUMENTS: usize = 8;
+pub const SCREEN_KIND: &str = "game::ui::Screen";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextReferenceKind {
@@ -59,9 +60,30 @@ pub enum Type {
     Collection {
         name: &'static str,
         element: &'static Type,
-        count: u8,
-        get: u8,
+        count: &'static str,
+        get: &'static str,
     },
+}
+
+/// A SymphoniaScript type reference. Named types never expand their layout here.
+impl std::fmt::Display for Type {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::I32 => "i32",
+            Self::F32 => "f32",
+            Self::Bool => "bool",
+            Self::Ticks => "Ticks",
+            Self::String => "string",
+            Self::Message => "Message",
+            Self::Array { element, len } => return write!(f, "[{element}; {len}]"),
+            Self::Handle(name)
+            | Self::Asset(name)
+            | Self::Record { name, .. }
+            | Self::Enum { name, .. }
+            | Self::TextReference { name, .. }
+            | Self::Collection { name, .. } => name,
+        })
+    }
 }
 
 impl Type {
@@ -207,12 +229,19 @@ impl ScriptValue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeDeclaration {
     pub name: &'static str,
-    pub opcode: u8,
+    /// Host-local ID, independent of the original scenario bytecode.
+    pub opcode: u16,
     pub parameters: &'static [Type],
     pub result: Option<Type>,
     pub suspends: bool,
 }
 impl NativeDeclaration {
+    pub fn is_screen_call(&self) -> bool {
+        matches!(self.name, "game::ui::push" | "game::ui::open")
+            && self.suspends
+            && self.parameters == [Type::Asset(SCREEN_KIND)]
+            && self.result == Some(Type::I32)
+    }
     pub const fn argument_slots(self) -> usize {
         tuple_slots::<true>(self.parameters).unwrap()
     }
@@ -222,8 +251,8 @@ impl NativeDeclaration {
 pub fn validate_natives(
     natives: &[NativeDeclaration],
 ) -> Result<BTreeMap<&'static str, Type>, String> {
-    let mut by_id = BTreeMap::new();
-    let mut names = std::collections::BTreeSet::new();
+    let mut by_name = BTreeMap::new();
+    let mut ids = std::collections::BTreeSet::new();
     let mut types = BTreeMap::new();
     for native in natives {
         for ty in native.parameters.iter().copied().chain(native.result) {
@@ -247,7 +276,7 @@ pub fn validate_natives(
                 native.name
             ));
         }
-        if by_id.insert(native.opcode, native).is_some() || !names.insert(native.name) {
+        if by_name.insert(native.name, native).is_some() || !ids.insert(native.opcode) {
             return Err(format!("duplicate native declaration '{}'", native.name));
         }
     }
@@ -268,10 +297,10 @@ pub fn validate_natives(
                     "collection '{name}' has an invalid element or accessor collision"
                 ));
             }
-            let valid_count = by_id.get(&count).is_some_and(|native| {
+            let valid_count = by_name.get(count).is_some_and(|native| {
                 !native.suspends && native.parameters == [ty] && native.result == Some(Type::I32)
             });
-            let valid_get = by_id.get(&get).is_some_and(|native| {
+            let valid_get = by_name.get(get).is_some_and(|native| {
                 !native.suspends
                     && native.parameters == [ty, Type::I32]
                     && native.result == Some(*element)
@@ -384,7 +413,7 @@ pub struct SourceLocation {
     pub column: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueLayout {
     Managed(crate::schema::TypeId),
     Scalar(Type),
@@ -463,9 +492,24 @@ impl ValueLayout {
     }
 }
 
-/// A stable, module-qualified save key with a typed default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StateScope {
+    /// Saved script state, independent of menu lifetimes.
+    Persistent,
+    /// State of a single host instance, shared with its read-only snapshots.
+    Instance,
+    /// Shared by screens in one menu visit.
+    Visit,
+    /// Retained across menu visits in the current session.
+    Session,
+    /// Retained across menu openings in the current battle.
+    Encounter,
+}
+
+/// One module-qualified storage slot with a typed default.
 #[derive(Debug, Clone)]
 pub struct State {
+    pub scope: StateScope,
     pub name: String,
     pub layout: ValueLayout,
     pub initial: i32,
@@ -477,7 +521,9 @@ impl State {
             ValueLayout::Scalar(Type::F32) => f32::from_bits(value as u32).is_finite(),
             ValueLayout::Scalar(Type::Bool) => matches!(value, 0 | 1),
             ValueLayout::Scalar(Type::Ticks) => value >= 0,
-            ValueLayout::Scalar(Type::Asset(_)) => value >= 0,
+            ValueLayout::Scalar(Type::Asset(_)) => {
+                self.scope == StateScope::Persistent && value >= 0
+            }
             ValueLayout::Variants(variants) => {
                 variants
                     .values()
@@ -513,8 +559,67 @@ pub struct Function {
     pub is_task: bool,
 }
 
+/// The name distinguishes public types with identical storage, while the
+/// layout allows the VM to validate each slot as it crosses program boundaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenType {
+    pub name: String,
+    pub layout: ValueLayout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenInterface {
+    pub request: ScreenType,
+    pub result: ScreenType,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenRequest {
+    pub interface: Arc<ScreenInterface>,
+    pub values: Vec<ScriptValue>,
+}
+
+impl ScreenInterface {
+    /// Program-local string IDs, task handles, messages and host views cannot
+    /// be interpreted by another program. Enum tags and padding are checked
+    /// against their own declared layout by the VM when a value is delivered.
+    pub fn validate(&self) -> Result<(), String> {
+        // A request and its screen key occupy at most 64 slots together.
+        for (ty, limit) in [(&self.request, 63), (&self.result, VALUE_SLOT_LIMIT)] {
+            let width = ty.layout.measure::<true, _>(0, &mut |layout, depth| {
+                if depth >= CALL_FRAME_LIMIT {
+                    return Err("excessively nested screen interface".to_owned());
+                }
+                match layout {
+                    ValueLayout::Scalar(Type::I32 | Type::F32 | Type::Bool | Type::Ticks)
+                    | ValueLayout::Sequence(_)
+                    | ValueLayout::Variants(_)
+                    | ValueLayout::Array { len: 1.., .. } => Ok(()),
+                    _ => Err(format!(
+                        "screen type {} contains a non-transferable value",
+                        ty.name
+                    )),
+                }
+            })?;
+            if ty.name.is_empty() || !width.is_some_and(|n| (1..=limit).contains(&n)) {
+                return Err(format!(
+                    "screen type {} must occupy 1..={limit} slots",
+                    ty.name
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Module {
+    /// Contract exported by the entry task, if it takes a typed screen request.
+    pub screen: Option<Arc<ScreenInterface>>,
+    /// Contracts imported by statically named screen assets.
+    pub screen_assets: BTreeMap<u32, Arc<ScreenInterface>>,
+    /// Contracts for suspended calls, including calls through function parameters.
+    pub screen_calls: Vec<Arc<ScreenInterface>>,
     pub managed: Option<crate::managed::Module>,
     pub assets: Vec<AssetDeclaration>,
     pub code: Vec<Op>,
@@ -551,6 +656,8 @@ pub enum BinaryOp {
     BitXor,
     Eq,
     Ne,
+    EqText,
+    NeText,
     LtI32,
     LeI32,
     GtI32,

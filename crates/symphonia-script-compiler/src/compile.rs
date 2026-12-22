@@ -1,5 +1,7 @@
 mod metadata;
 mod pattern;
+mod screen;
+mod state;
 use crate::{
     AssetReference, Compilation, Diagnostic, Location, ScriptKind, SourceResolver,
     syntax::{
@@ -7,13 +9,15 @@ use crate::{
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use symphonia_script::{
     Op, Program,
     authored::{
         self, BinaryOp as B, Conversion, MAX_MESSAGE_ARGUMENTS, MessageParameter, MessagePart,
-        MessageTemplate, NativeDeclaration, Type as Scalar, UnaryOp as U, ValueLayout,
+        MessageTemplate, NativeDeclaration, StateScope, Type as Scalar, UnaryOp as U, ValueLayout,
     },
     managed::Instruction as ManagedOp,
+    stdlib,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +30,7 @@ enum Ty {
     Enum(String),
     Option(Box<Ty>),
     Task(Box<Ty>),
+    Screen(Box<Ty>, Box<Ty>),
 }
 impl Ty {
     fn scalar(&self) -> Option<Scalar> {
@@ -127,16 +132,20 @@ struct Message {
 }
 
 struct Compiler<'source> {
+    /// Permissions belong to the entry host, including in imported libraries.
+    kind: ScriptKind,
+    painter: bool,
     managed: Option<std::cell::RefCell<symphonia_script::managed::Module>>,
     modules: &'source BTreeMap<String, syntax::Module>,
-    natives: Vec<NativeDeclaration>,
+    natives: BTreeMap<&'static str, &'source NativeDeclaration>,
     native_types: BTreeMap<&'static str, Scalar>,
     source_types: BTreeMap<String, (Ty, bool)>,
     records: BTreeMap<String, Vec<(String, Ty)>>,
     enums: BTreeMap<String, Vec<Variant>>,
     constants: BTreeMap<String, Constant>,
-    states: BTreeMap<String, (u16, Ty)>,
+    states: BTreeMap<String, Local>,
     state_declarations: Vec<authored::State>,
+    menu_state_slots: usize,
     resolving_constants: BTreeSet<String>,
     code: Vec<Op>,
     texts: Vec<String>,
@@ -144,8 +153,23 @@ struct Compiler<'source> {
     templates: BTreeMap<u32, MessageTemplate>,
     messages: BTreeMap<String, Message>,
     assets: Vec<AssetReference>,
+    screen_assets: BTreeMap<u32, Arc<authored::ScreenInterface>>,
+    screen_calls: Vec<Arc<authored::ScreenInterface>>,
     locations: BTreeMap<u32, authored::SourceLocation>,
     calls: BTreeMap<u16, BTreeSet<u16>>,
+}
+
+enum Profile<'a> {
+    Program,
+    Painter,
+    Library {
+        host: ScriptKind,
+        painter: bool,
+    },
+    Assets(
+        &'a symphonia_script::schema::Graph,
+        symphonia_script::schema::TypeId,
+    ),
 }
 
 pub(super) fn compile(
@@ -154,32 +178,66 @@ pub(super) fn compile(
     natives: &[NativeDeclaration],
     entry: Option<syntax::Module>,
 ) -> Result<Compilation, Diagnostic> {
-    compile_profile(root, sources, natives, entry, None)
+    compile_profile(root, sources, natives, entry, Profile::Program)
 }
+
+/// Compile a menu against a read-only menu snapshot without persistent state access.
+pub fn compile_menu_painter(
+    root: &str,
+    sources: &impl SourceResolver,
+    natives: &[NativeDeclaration],
+) -> Result<Compilation, Diagnostic> {
+    compile_profile(root, sources, natives, None, Profile::Painter)
+}
+
+/// Apply the importing host's permissions without requiring an entry task.
+pub fn check_library(
+    root: &str,
+    sources: &impl SourceResolver,
+    natives: &[NativeDeclaration],
+    host: ScriptKind,
+    painter: bool,
+) -> Result<(), Diagnostic> {
+    compile_profile(
+        root,
+        sources,
+        natives,
+        None,
+        Profile::Library { host, painter },
+    )
+    .map(drop)
+}
+
 pub(super) fn compile_assets(
     root: &str,
     sources: &impl SourceResolver,
     graph: &symphonia_script::schema::Graph,
     ty: symphonia_script::schema::TypeId,
 ) -> Result<Compilation, Diagnostic> {
-    compile_profile(root, sources, &[], None, Some((graph, ty)))
+    compile_profile(root, sources, &[], None, Profile::Assets(graph, ty))
 }
 fn compile_profile(
     root: &str,
     sources: &impl SourceResolver,
     natives: &[NativeDeclaration],
     entry: Option<syntax::Module>,
-    managed: Option<(
-        &symphonia_script::schema::Graph,
-        symphonia_script::schema::TypeId,
-    )>,
+    profile: Profile<'_>,
 ) -> Result<Compilation, Diagnostic> {
     let at = Location {
         file: root.into(),
         line: 1,
         column: 1,
     };
-    let native_types = authored::validate_natives(natives).map_err(|message| at.error(message))?;
+    let managed = match profile {
+        Profile::Assets(graph, ty) => Some((graph, ty)),
+        _ => None,
+    };
+    let mut natives = natives.to_vec();
+    if managed.is_none() {
+        natives.extend(stdlib::FUNCTIONS.iter().map(|f| f.declaration));
+    }
+    let native_types = authored::validate_natives(&natives).map_err(|message| at.error(message))?;
+    let natives_by_name = natives.iter().map(|native| (native.name, native)).collect();
     let module = match entry {
         Some(entry) => entry,
         None => {
@@ -192,20 +250,34 @@ fn compile_profile(
     let mut graph = ModuleGraph::default();
     graph.load(root, module, sources, &|import| {
         metadata::external(managed.map(|(graph, _)| graph), import)
-            || native_import(natives, &native_types, import)
+            || native_import(&natives_by_name, &native_types, import)
     })?;
     let modules = graph.modules;
     let kind = modules[root].kind;
-    if kind != ScriptKind::Library && modules[root].functions.is_empty() {
-        return Err(at.error("field and model scripts must declare an entry function or task"));
+    let (host, painter) = match profile {
+        Profile::Library { host, painter } if kind == ScriptKind::Library => (host, painter),
+        Profile::Library { .. } => return Err(at.error("expected `script library;`")),
+        Profile::Painter => (kind, true),
+        _ => (kind, false),
+    };
+    if painter && host != ScriptKind::Menu {
+        return Err(at.error("expected `script menu;` for a painter"));
+    }
+    if !matches!(kind, ScriptKind::Library | ScriptKind::Menu) && modules[root].functions.is_empty()
+    {
+        return Err(at.error(format!(
+            "{kind} scripts must declare an entry function or task"
+        )));
     }
     let managed = managed
         .map(|(graph, ty)| metadata::profile(graph, ty, &at))
         .transpose()?;
     let mut compiler = Compiler {
+        kind: host,
+        painter,
         managed,
         modules: &modules,
-        natives: natives.to_vec(),
+        natives: natives_by_name,
         native_types,
         source_types: BTreeMap::new(),
         records: BTreeMap::new(),
@@ -213,6 +285,7 @@ fn compile_profile(
         constants: BTreeMap::new(),
         states: BTreeMap::new(),
         state_declarations: Vec::new(),
+        menu_state_slots: 0,
         resolving_constants: BTreeSet::new(),
         code: Vec::new(),
         texts: Vec::new(),
@@ -220,6 +293,8 @@ fn compile_profile(
         templates: BTreeMap::new(),
         messages: BTreeMap::new(),
         assets: Vec::new(),
+        screen_assets: BTreeMap::new(),
+        screen_calls: Vec::new(),
         locations: BTreeMap::new(),
         calls: BTreeMap::new(),
     };
@@ -227,6 +302,28 @@ fn compile_profile(
     compiler.declare_source_types()?;
     let mut signatures = compiler.declarations(root)?;
     compiler.metadata_entry(root, &mut signatures, &at)?;
+    let mut screen = None;
+    if kind == ScriptKind::Menu {
+        let name = format!("{root}::run");
+        let expected = if painter {
+            "painter must export 'pub task run()' without arguments or a result"
+        } else {
+            "menu entry must export 'pub task run()' or 'pub task run(request: Request) -> Reply'"
+        };
+        let run = signatures.get(&name).ok_or_else(|| at.error(expected))?;
+        if !run.ast.public || !run.ast.task {
+            return Err(run.ast.at.error(expected));
+        }
+        match (run.parameters.as_slice(), &run.result) {
+            ([], Ty::Unit) => {}
+            ([_], Ty::Unit) => return Err(run.ast.at.error(expected)),
+            ([request], reply) if !painter => {
+                screen = Some(compiler.screen_interface(request, reply, &run.ast.at)?);
+            }
+            _ => return Err(run.ast.at.error(expected)),
+        }
+        select_entry(&mut signatures, &name);
+    }
     let mut ordered: Vec<_> = signatures.values().collect();
     ordered.sort_by_key(|f| f.index);
     let mut functions = Vec::new();
@@ -286,12 +383,32 @@ fn compile_profile(
             )));
         }
     }
+    // The VM checks these declarations on each resume. Keep only the calls
+    // emitted here and the accessors needed to validate collection layouts.
+    let mut required = BTreeSet::new();
+    for op in &compiler.code {
+        if let Op::AuthoredNative(opcode) | Op::CallScreen { opcode, .. } = op {
+            required.insert(*opcode);
+        }
+    }
+    for ty in compiler.native_types.values() {
+        if let Scalar::Collection { count, get, .. } = ty {
+            required.extend([compiler.natives[count].opcode, compiler.natives[get].opcode]);
+        }
+    }
     let program = Program::from_authored(authored::Module {
         managed: compiler.managed.map(std::cell::RefCell::into_inner),
         assets: compiler.assets.clone(),
+        screen,
+        screen_assets: compiler.screen_assets,
+        screen_calls: compiler.screen_calls,
         code: compiler.code,
         functions,
-        natives: compiler.natives,
+        natives: natives
+            .iter()
+            .filter(|native| required.contains(&native.opcode))
+            .copied()
+            .collect(),
         states: compiler.state_declarations,
         texts: compiler.texts,
         strings: compiler.strings,
@@ -305,6 +422,18 @@ fn compile_profile(
         assets: compiler.assets,
         scenario_bytes: None,
     })
+}
+
+/// Place the host's checked entry at instruction zero regardless of source order.
+fn select_entry(signatures: &mut BTreeMap<String, Function<'_>>, name: &str) {
+    signatures.get_mut(name).unwrap().index = 0;
+    for (index, (_, function)) in signatures
+        .iter_mut()
+        .filter(|(key, _)| key.as_str() != name)
+        .enumerate()
+    {
+        function.index = (index + 1) as u16;
+    }
 }
 
 #[derive(Default)]
@@ -399,15 +528,15 @@ fn check_import(
 }
 
 fn native_import(
-    natives: &[NativeDeclaration],
+    natives: &BTreeMap<&str, &NativeDeclaration>,
     types: &BTreeMap<&str, Scalar>,
     import: &str,
 ) -> bool {
     let prefix = format!("{import}::");
     natives
-        .iter()
-        .map(|native| native.name)
-        .chain(types.keys().copied())
+        .keys()
+        .chain(types.keys())
+        .copied()
         .any(|name| name == import || name.starts_with(&prefix))
 }
 
@@ -609,6 +738,15 @@ impl<'source> Compiler<'source> {
                     _ => unreachable!(),
                 }
             }
+            TypeRef::Screen(name, request, reply) => {
+                if self.named_type(module, name, at)? != Some(Ty::Scalar(screen::ASSET)) {
+                    return Err(at.error("expected game::ui::Screen<Request, Reply>"));
+                }
+                Ty::Screen(
+                    Box::new(self.value_ty(module, request, at)?),
+                    Box::new(self.value_ty(module, reply, at)?),
+                )
+            }
             TypeRef::Task(result) => {
                 if self.managed.is_some() {
                     return Err(at.error("asset transformations cannot schedule tasks"));
@@ -665,7 +803,7 @@ impl<'source> Compiler<'source> {
                 Ty::Unit => Some(0),
                 Ty::Managed(_) => Some(1),
                 Ty::Scalar(ty) => Some(ty.slots() as u16),
-                Ty::Task(_) => Some(1),
+                Ty::Task(_) | Ty::Screen(..) => Some(1),
                 Ty::Array(item, length) => width(compiler, item, visiting)?.checked_mul(*length),
                 Ty::Option(item) => width(compiler, item, visiting)?.checked_add(1),
                 Ty::Record(name) => {
@@ -733,7 +871,22 @@ impl<'source> Compiler<'source> {
                 (0, ValueLayout::Sequence(Vec::new())),
                 (1, self.layout(element)),
             ])),
+            Ty::Screen(..) => ValueLayout::Scalar(screen::ASSET),
             Ty::Task(_) => unreachable!("task handles cannot cross function parameters"),
+        }
+    }
+    fn contains_text(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Scalar(stdlib::TEXT) => true,
+            Ty::Record(name) => self.records[name]
+                .iter()
+                .any(|(_, ty)| self.contains_text(ty)),
+            Ty::Enum(name) => self.enums[name]
+                .iter()
+                .any(|variant| variant.payload.iter().any(|ty| self.contains_text(ty))),
+            Ty::Array(_, 0) => false,
+            Ty::Array(ty, _) | Ty::Option(ty) => self.contains_text(ty),
+            _ => false,
         }
     }
     fn declarations(
@@ -936,27 +1089,8 @@ impl<'source> Compiler<'source> {
                     }
                     continue;
                 }
-                if binding.kind == BindingKind::State {
-                    let at = &binding.value.at;
-                    let ty = self.ty(module, binding.ty.as_ref().unwrap(), at)?;
-                    let value = self.constant_expr(module, &binding.value, Some(&ty))?;
-                    let name = format!("{module}::{}", binding.name);
-                    let declaration = authored::State {
-                        name: name.clone(),
-                        layout: self.layout(&ty),
-                        initial: match value.words.first() {
-                            Some(ConstantWord::Bits(word)) => *word,
-                            Some(ConstantWord::Asset(index)) => *index as i32,
-                            None => return Err(at.error("state needs a scalar default")),
-                        },
-                    };
-                    if value.words.len() != 1 || !declaration.accepts(declaration.initial) {
-                        return Err(at.error("state requires a scalar, asset or fieldless enum"));
-                    }
-                    let index = u16::try_from(self.state_declarations.len())
-                        .map_err(|_| at.error("too many state declarations"))?;
-                    self.states.insert(name, (index, ty));
-                    self.state_declarations.push(declaration);
+                if let BindingKind::State(scope) = binding.kind {
+                    self.declare_state(module, binding, scope)?;
                 } else {
                     self.constant(&format!("{module}::{}", binding.name), &binding.value.at)?;
                 }
@@ -1003,8 +1137,13 @@ impl<'source> Compiler<'source> {
             .map(|ty| self.ty(module, ty, at))
             .transpose()?;
         let value = if binding.kind == BindingKind::Asset {
-            let Some(Ty::Scalar(Scalar::Asset(kind))) = declared else {
-                return Err(at.error("asset declaration needs a native asset type"));
+            let (kind, interface) = match &declared {
+                Some(Ty::Scalar(Scalar::Asset(kind))) => (*kind, None),
+                Some(Ty::Screen(request, reply)) => (
+                    screen::KIND,
+                    Some(self.screen_interface(request, reply, at)?),
+                ),
+                _ => return Err(at.error("asset declaration needs a native asset type")),
             };
             let E::Text(path) = &binding.value.kind else {
                 return Err(at.error("asset declaration needs a literal logical resource path"));
@@ -1015,22 +1154,30 @@ impl<'source> Compiler<'source> {
             {
                 return Err(at.error("asset path must be a nonempty logical resource path"));
             }
-            let index = self
+            let index = if let Some(asset) = self
                 .assets
                 .iter()
-                .position(|asset| asset.kind == kind && asset.path == *path)
-                .unwrap_or_else(|| {
-                    let index = self.assets.len();
-                    self.assets.push(AssetReference {
-                        index: index as u32,
-                        kind: kind.into(),
-                        path: path.clone(),
-                    });
-                    index
+                .find(|asset| asset.kind == kind && asset.path == *path)
+            {
+                if self.screen_assets.get(&asset.index) != interface.as_ref() {
+                    return Err(at.error(format!("conflicting screen interfaces for '{path}'")));
+                }
+                asset.index
+            } else {
+                let index = self.assets.len() as u32;
+                self.assets.push(AssetReference {
+                    index,
+                    kind: kind.into(),
+                    path: path.clone(),
                 });
+                if let Some(interface) = interface {
+                    self.screen_assets.insert(index, interface);
+                }
+                index
+            };
             Constant {
-                ty: Ty::Scalar(Scalar::Asset(kind)),
-                words: vec![ConstantWord::Asset(index as u32)],
+                ty: declared.unwrap(),
+                words: vec![ConstantWord::Asset(index)],
             }
         } else {
             self.constant_expr(module, &binding.value, declared.as_ref())?
@@ -1061,8 +1208,33 @@ impl<'source> Compiler<'source> {
                 vec![ConstantWord::Bits(self.string(value))],
             ),
             E::Name(name) => {
-                let value = self.named_constant(module, name, &expr.at)?;
+                let value = self.named_constant(module, name, None, &expr.at)?;
                 (value.ty, value.words)
+            }
+            E::Call(name, args) => {
+                let value = self.named_constant(module, name, Some(args), &expr.at)?;
+                (value.ty, value.words)
+            }
+            E::Record(name, fields) => {
+                let ty = self.ty(module, &TypeRef::Named(name.clone()), &expr.at)?;
+                let Ty::Record(record) = &ty else {
+                    return Err(expr.at.error("record literal requires a record type"));
+                };
+                let declared = self.records[record].clone();
+                if fields.len() != declared.len() {
+                    return Err(expr
+                        .at
+                        .error("record literal must provide every field exactly once"));
+                }
+                let mut words = Vec::new();
+                for (field, ty) in declared {
+                    let (_, value) = fields
+                        .iter()
+                        .find(|(name, _)| *name == field)
+                        .ok_or_else(|| expr.at.error(format!("missing field '{field}'")))?;
+                    words.extend(self.constant_expr(module, value, Some(&ty))?.words);
+                }
+                (ty, words)
             }
             E::Unary(op, value) if op == "-" => {
                 if let E::Number(number) = &value.kind {
@@ -1097,9 +1269,9 @@ impl<'source> Compiler<'source> {
                 )
             }
             _ => {
-                return Err(expr
-                    .at
-                    .error("constant requires a literal, array or another constant"));
+                return Err(expr.at.error(
+                    "constant requires a literal, record, enum variant, array or another constant",
+                ));
             }
         };
         if let Some(expected) = expected {
@@ -1107,16 +1279,14 @@ impl<'source> Compiler<'source> {
         }
         Ok(Constant { ty, words })
     }
-    fn state(
-        &self,
-        module: &str,
-        name: &str,
-        at: &Location,
-    ) -> Result<Option<(u16, Ty)>, Diagnostic> {
+    fn state(&self, module: &str, name: &str, at: &Location) -> Result<Option<Local>, Diagnostic> {
         for qualified in self.candidates(module, name) {
             if let Some(state) = self.states.get(&qualified) {
                 let (_, binding) = self.binding(&qualified).unwrap();
                 self.visible(module, &qualified, binding.public, at)?;
+                if self.painter && state.scope == Some(StateScope::Persistent) {
+                    return Err(at.error("painters cannot read persistent script state"));
+                }
                 return Ok(Some(state.clone()));
             }
         }
@@ -1126,13 +1296,16 @@ impl<'source> Compiler<'source> {
         &mut self,
         module: &str,
         name: &str,
+        args: Option<&[Expr]>,
         at: &Location,
     ) -> Result<Constant, Diagnostic> {
         for qualified in self.candidates(module, name) {
             if let Some((owner, short)) = qualified.rsplit_once("::") {
-                if let Some((_, binding)) = self.binding(&qualified) {
+                if args.is_none()
+                    && let Some((_, binding)) = self.binding(&qualified)
+                {
                     self.visible(module, &qualified, binding.public, at)?;
-                    if binding.kind == BindingKind::State {
+                    if matches!(binding.kind, BindingKind::State(_)) {
                         return Err(at.error("state is not a compile-time constant"));
                     }
                     return self.constant(&qualified, at);
@@ -1140,15 +1313,22 @@ impl<'source> Compiler<'source> {
                 if let Some(variants) = self.enums.get(owner)
                     && let Some(variant) = variants.iter().find(|variant| variant.name == short)
                 {
-                    if !variant.payload.is_empty() {
-                        return Err(at.error("enum variant requires payload arguments"));
+                    let args = args.unwrap_or_default();
+                    if args.len() != variant.payload.len() {
+                        return Err(at.error("enum variant has the wrong number of arguments"));
                     }
                     let ty = self.ty(module, &TypeRef::Named(owner.into()), at)?;
-                    let mut words = vec![ConstantWord::Bits(0); self.width(&ty, at)? as usize];
-                    words[0] = ConstantWord::Bits(variant.tag);
+                    let mut words = vec![ConstantWord::Bits(variant.tag)];
+                    for (arg, param) in args.iter().zip(variant.payload.clone()) {
+                        words.extend(self.constant_expr(module, arg, Some(&param))?.words);
+                    }
+                    words.resize(self.width(&ty, at)? as usize, ConstantWord::Bits(0));
                     return Ok(Constant { ty, words });
                 }
             }
+        }
+        if args.is_some() {
+            return Err(at.error("only enum constructors may be called in constants"));
         }
         Err(at.error(format!("unknown value '{name}'")))
     }
@@ -1159,6 +1339,8 @@ struct Local {
     base: u16,
     ty: Ty,
     mutable: bool,
+    scope: Option<StateScope>,
+    index: Option<(u16, u16)>,
 }
 struct Loop {
     continues: Vec<usize>,
@@ -1189,7 +1371,7 @@ enum Iteration {
     Host {
         handle: u16,
         item: Scalar,
-        get: u8,
+        get: u16,
     },
 }
 struct Body<'a, 'source> {
@@ -1247,6 +1429,8 @@ impl<'source> Body<'_, 'source> {
             base: self.reserve(&ty, at)?,
             ty,
             mutable,
+            scope: None,
+            index: None,
         };
         self.scopes
             .last_mut()
@@ -1375,51 +1559,44 @@ impl<'source> Body<'_, 'source> {
                 if self.compiler.managed.is_some() {
                     return self.metadata_assign(target, op, value, at);
                 }
-                if let E::Name(name) = &target.kind
-                    && self.find_local(name).is_none()
-                    && let Some((index, ty)) = self.compiler.state(self.source_module, name, at)?
-                {
-                    return self.assign_slot(
-                        &ty,
-                        op,
-                        value,
-                        Op::LoadState(index),
-                        Op::StoreState(index),
-                        at,
-                    );
+                let local = self.place(target)?;
+                match local.scope {
+                    None if !local.mutable => {
+                        return Err(at.error("assignment requires a mutable local"));
+                    }
+                    Some(StateScope::Persistent) if self.compiler.kind == ScriptKind::Menu => {
+                        return Err(at.error("menus can only read persistent state"));
+                    }
+                    Some(_) if self.compiler.painter => {
+                        return Err(at.error("menu state is read-only in a painter"));
+                    }
+                    _ => {}
                 }
-                let (local, index) = self.place(target)?;
-                if !local.mutable {
-                    return Err(at.error("assignment requires a mutable local"));
-                }
-                let temporary_index = if let Some(index) = index {
-                    let slot = self.reserve(&INT, at)?;
-                    self.emit(Op::StoreLocal(slot), at);
-                    Some((slot, index))
-                } else {
-                    None
-                };
                 if op != "=" {
                     if self.compiler.width(&local.ty, at)? != 1 {
                         return Err(at.error("compound assignment requires a scalar"));
                     }
-                    self.read_place(&local, temporary_index, at)?;
+                    self.read_place(&local, at)?;
                 }
                 let ty = local.ty;
                 self.assignment_value(&ty, op, value, at)?;
-                if let Some((index_slot, length)) = temporary_index {
+                if let Some((index_slot, len)) = local.index {
                     let temp = self.reserve(&ty, at)?;
                     self.store(temp, &ty, at)?;
                     for offset in 0..self.compiler.width(&ty, at)? {
                         self.emit(Op::LoadLocal(index_slot), at);
                         self.emit(Op::LoadLocal(temp + offset), at);
-                        self.emit(
-                            Op::StoreLocalIndexed {
-                                base: local.base + offset,
-                                len: length,
-                            },
-                            at,
-                        );
+                        let base = local.base + offset;
+                        let op = if local.scope.is_some() {
+                            Op::StoreStateIndexed { base, len }
+                        } else {
+                            Op::StoreLocalIndexed { base, len }
+                        };
+                        self.emit(op, at);
+                    }
+                } else if local.scope.is_some() {
+                    for offset in (0..self.compiler.width(&ty, at)?).rev() {
+                        self.emit(Op::StoreState(local.base + offset), at);
                     }
                 } else {
                     self.store(local.base, &ty, at)?;
@@ -1571,11 +1748,11 @@ impl<'source> Body<'_, 'source> {
                     }) => {
                         self.emit(Op::LoadLocal(base), at);
                         self.emit(Op::ArgumentValues(1), at);
-                        self.emit(Op::Native(count), at);
+                        self.emit(Op::AuthoredNative(self.compiler.natives[count].opcode), at);
                         Iteration::Host {
                             handle: base,
                             item: *element,
-                            get,
+                            get: self.compiler.natives[get].opcode,
                         }
                     }
                     _ => return Err(at.error(
@@ -1623,7 +1800,7 @@ impl<'source> Body<'_, 'source> {
                 self.emit(Op::ArgumentValues(1), at);
                 self.emit(Op::LoadLocal(index), at);
                 self.emit(Op::ArgumentValues(1), at);
-                self.emit(Op::Native(get), at);
+                self.emit(Op::AuthoredNative(get), at);
             }
             Iteration::Range => {
                 self.emit(Op::LoadLocal(index), at);
@@ -1646,25 +1823,28 @@ impl<'source> Body<'_, 'source> {
         self.scopes.pop();
         Ok(())
     }
-    /// For indexed places, leaves the scalar-buffer index on the value stack.
-    fn place(&mut self, expr: &Expr) -> Result<(Local, Option<u16>), Diagnostic> {
+    /// Keep a dynamic index in one local so compound assignments evaluate it once.
+    fn place(&mut self, expr: &Expr) -> Result<Local, Diagnostic> {
         match &expr.kind {
-            E::Name(name) if self.find_local(name).is_some() => {
-                Ok((self.find_local(name).unwrap(), None))
+            E::Name(name) if let Some(local) = self.find_local(name) => Ok(local),
+            E::Name(name)
+                if let Some(state) = self.compiler.state(self.source_module, name, &expr.at)? =>
+            {
+                Ok(state)
             }
             E::Field(value, field) => {
-                let (mut local, index) = self.place(value)?;
+                let mut local = self.place(value)?;
                 let Ty::Record(name) = &local.ty else {
                     return Err(expr.at.error("field access requires a record"));
                 };
                 let (offset, ty) = self.compiler.field_slot(name, field, &expr.at)?;
                 local.base += offset;
                 local.ty = ty;
-                Ok((local, index))
+                Ok(local)
             }
             E::Index(value, index) => {
-                let (mut local, prior) = self.place(value)?;
-                if prior.is_some() {
+                let mut local = self.place(value)?;
+                if local.index.is_some() {
                     return Err(expr
                         .at
                         .error("nested dynamic indexing requires an intermediate local"));
@@ -1678,43 +1858,45 @@ impl<'source> Body<'_, 'source> {
                 let stride = self.compiler.width(&item, &expr.at)?;
                 self.emit(Op::Push(i32::from(stride)), &expr.at);
                 self.emit(Op::Binary(B::MulI32), &expr.at);
+                let slot = self.reserve(&INT, &expr.at)?;
+                self.emit(Op::StoreLocal(slot), &expr.at);
                 local.ty = item;
-                Ok((local, Some(length * stride)))
+                // The base already includes the field's offset within its element.
+                let len = if stride == 0 || length == 0 {
+                    0
+                } else {
+                    (length - 1) * stride + 1
+                };
+                local.index = Some((slot, len));
+                Ok(local)
             }
             _ => {
                 let ty = self.expr(expr, None)?;
                 let base = self.reserve(&ty, &expr.at)?;
                 self.store(base, &ty, &expr.at)?;
-                Ok((
-                    Local {
-                        base,
-                        ty,
-                        mutable: false,
-                    },
-                    None,
-                ))
+                Ok(Local {
+                    base,
+                    ty,
+                    mutable: false,
+                    scope: None,
+                    index: None,
+                })
             }
         }
     }
-    fn read_place(
-        &mut self,
-        local: &Local,
-        index: Option<(u16, u16)>,
-        at: &Location,
-    ) -> Result<(), Diagnostic> {
-        if let Some((slot, length)) = index {
-            for offset in 0..self.compiler.width(&local.ty, at)? {
+    fn read_place(&mut self, local: &Local, at: &Location) -> Result<(), Diagnostic> {
+        for offset in 0..self.compiler.width(&local.ty, at)? {
+            let base = local.base + offset;
+            if let Some((slot, _)) = local.index {
                 self.emit(Op::LoadLocal(slot), at);
-                self.emit(
-                    Op::LoadLocalIndexed {
-                        base: local.base + offset,
-                        len: length,
-                    },
-                    at,
-                );
             }
-        } else {
-            self.load(local.base, &local.ty, at)?;
+            let op = match (local.scope, local.index) {
+                (Some(_), Some((_, len))) => Op::LoadStateIndexed { base, len },
+                (None, Some((_, len))) => Op::LoadLocalIndexed { base, len },
+                (Some(_), None) => Op::LoadState(base),
+                (None, None) => Op::LoadLocal(base),
+            };
+            self.emit(op, at);
         }
         Ok(())
     }
@@ -1773,13 +1955,13 @@ impl<'source> Body<'_, 'source> {
                     local.ty
                 } else if self.compiler.managed.is_some() {
                     self.metadata_constant(name, expected, at)?
-                } else if let Some((index, ty)) =
-                    self.compiler.state(self.source_module, name, at)?
-                {
-                    self.emit(Op::LoadState(index), at);
-                    ty
+                } else if let Some(state) = self.compiler.state(self.source_module, name, at)? {
+                    self.read_place(&state, at)?;
+                    state.ty
                 } else {
-                    let value = self.compiler.named_constant(self.source_module, name, at)?;
+                    let value = self
+                        .compiler
+                        .named_constant(self.source_module, name, None, at)?;
                     for word in value.words {
                         let op = match word {
                             ConstantWord::Bits(word) => Op::Push(word),
@@ -1791,15 +1973,8 @@ impl<'source> Body<'_, 'source> {
                 }
             }
             E::Field(_, _) | E::Index(_, _) => {
-                let (local, index) = self.place(expr)?;
-                let index = if let Some(length) = index {
-                    let slot = self.reserve(&INT, at)?;
-                    self.emit(Op::StoreLocal(slot), at);
-                    Some((slot, length))
-                } else {
-                    None
-                };
-                self.read_place(&local, index, at)?;
+                let local = self.place(expr)?;
+                self.read_place(&local, at)?;
                 local.ty
             }
             E::Unary(op, value)
@@ -1829,7 +2004,19 @@ impl<'source> Body<'_, 'source> {
             }
             E::Binary(op, left, right) => {
                 let ty = self.expr(left, None)?;
-                self.expr(right, Some(&ty))?;
+                // A dynamic link identifies the same asset as a typed screen.
+                // Comparing keys never grants the link a call signature.
+                if (op == "==" || op == "!=")
+                    && matches!(ty, Ty::Screen(..) | Ty::Scalar(screen::ASSET))
+                {
+                    match (&ty, self.expr(right, None)?) {
+                        (Ty::Screen(..), Ty::Scalar(screen::ASSET))
+                        | (Ty::Scalar(screen::ASSET), Ty::Screen(..)) => {}
+                        (_, other) => same(&ty, &other, at)?,
+                    }
+                } else {
+                    self.expr(right, Some(&ty))?;
+                }
                 self.binary(op, &ty, at)?
             }
             E::Call(name, arguments) => self.call(name, arguments, false, expected, at)?,
@@ -2006,7 +2193,16 @@ impl<'source> Body<'_, 'source> {
                 if (!numeric && !equality) || self.compiler.width(ty, at)? != 1 {
                     return Err(at.error("operator is not defined for this type"));
                 }
-                Op::Binary(operation.ok_or_else(|| at.error("invalid operation for this type"))?)
+                // A single-slot wrapper can also hold a VM-local text handle.
+                Op::Binary(if equality && self.compiler.contains_text(ty) {
+                    if operator == "==" {
+                        B::EqText
+                    } else {
+                        B::NeText
+                    }
+                } else {
+                    operation.ok_or_else(|| at.error("invalid operation for this type"))?
+                })
             }
         };
         self.emit(instruction, at);
@@ -2131,14 +2327,18 @@ impl<'source> Body<'_, 'source> {
                 }
                 return Ok(ty);
             }
-            if let Some(native) = self
-                .compiler
-                .natives
-                .iter()
-                .find(|native| native.name == qualified)
-                .copied()
-            {
+            if let Some(&&native) = self.compiler.natives.get(qualified.as_str()) {
                 self.check_await(awaited, native.suspends, at)?;
+                if native.is_screen_call() {
+                    return self.screen_call(native, arguments, at);
+                }
+                if self.compiler.modules[self.source_module].kind == ScriptKind::Menu
+                    && self.function.index == 0
+                    && self.function.result != Ty::Unit
+                    && matches!(native.name, "game::ui::set_result" | "game::page::leave")
+                {
+                    return Err(at.error("return a typed reply from this screen instead"));
+                }
                 if arguments.len() != native.parameters.len() {
                     return Err(at.error(format!(
                         "'{name}' expects {} arguments",
@@ -2148,7 +2348,7 @@ impl<'source> Body<'_, 'source> {
                 for (argument, parameter) in arguments.iter().zip(native.parameters) {
                     self.argument(argument, &native_ty(*parameter))?;
                 }
-                self.emit(Op::Native(native.opcode), at);
+                self.emit(Op::AuthoredNative(native.opcode), at);
                 return Ok(native.result.map(native_ty).unwrap_or(Ty::Unit));
             }
             if let Some(function) = self.signatures.get(&qualified) {
@@ -2194,6 +2394,9 @@ impl<'source> Body<'_, 'source> {
         Ok(())
     }
     fn spawn(&mut self, name: &str, arguments: &[Expr], at: &Location) -> Result<Ty, Diagnostic> {
+        if self.compiler.kind == ScriptKind::Menu {
+            return Err(at.error("menus cannot spawn tasks"));
+        }
         if self.in_cleanup {
             return Err(at.error("cleanup cannot spawn tasks"));
         }
@@ -2206,6 +2409,14 @@ impl<'source> Body<'_, 'source> {
                     .visible(self.source_module, &qualified, function.ast.public, at)?;
                 if !function.ast.task {
                     return Err(at.error("spawn requires a task, not a synchronous function"));
+                }
+                if function
+                    .parameters
+                    .iter()
+                    .chain([&function.result])
+                    .any(|ty| self.compiler.contains_text(ty))
+                {
+                    return Err(at.error("std::text::Text cannot cross a spawned task boundary"));
                 }
                 self.arguments(function, arguments, at)?;
                 self.emit(Op::SpawnFunction(function.index), at);
@@ -2337,9 +2548,22 @@ fn number_value(source: &str, at: &Location) -> Result<(Ty, i32), Diagnostic> {
         .ok_or_else(|| at.error("integer literal is outside i32"))?;
     Ok((INT, value))
 }
+// A menu often stays in a tick loop until one of several inputs returns a
+// reply. Only breaks belonging to this loop can reach the following code.
+fn breaks_loop(statements: &[Statement]) -> bool {
+    statements.iter().any(|statement| match &statement.kind {
+        S::Break => true,
+        S::If(_, yes, no) => breaks_loop(yes) || breaks_loop(no),
+        S::Match(_, arms) => arms.iter().any(|(_, body)| breaks_loop(body)),
+        S::Block(body) => breaks_loop(body),
+        _ => false,
+    })
+}
+
 fn returns(statements: &[Statement]) -> bool {
     statements.iter().any(|statement| match &statement.kind {
         S::Return(_) => true,
+        S::While(test, body) if matches!(test.kind, E::Bool(true)) => !breaks_loop(body),
         S::If(_, yes, no) => returns(yes) && returns(no),
         S::Match(_, arms) => !arms.is_empty() && arms.iter().all(|(_, body)| returns(body)),
         S::Block(body) => returns(body),

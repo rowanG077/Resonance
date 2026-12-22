@@ -44,8 +44,8 @@ fn coordinate(bits: i32) -> Result<f32, String> {
     }
 }
 pub(super) const fn register(
-    bindings: NativeBindings<NativeHost<'_>>,
-) -> NativeBindings<NativeHost<'_>> {
+    bindings: AuthoredBindings<NativeHost<'_>>,
+) -> AuthoredBindings<NativeHost<'_>> {
     bindings
         .function_values(
             "game::portraits::create",

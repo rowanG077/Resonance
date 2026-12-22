@@ -1,6 +1,9 @@
 use std::{collections::BTreeMap, sync::Arc};
 use symphonia_script::{Op, Program, Width, authored::*};
-use symphonia_script_vm::{Fault, Host, Memory, NativeBindings, NativeResult, RunEvent, Vm};
+use symphonia_script_vm::{AuthoredBindings, Fault, Host, Memory, NativeResult, RunEvent, Vm};
+
+#[path = "authored/screens.rs"]
+mod screens;
 
 const WAIT: NativeDeclaration = NativeDeclaration {
     name: "wait",
@@ -22,7 +25,7 @@ struct TestHost {
     calls: Vec<i32>,
 }
 impl Host for TestHost {
-    const AUTHORED_NATIVES: NativeBindings<Self> = NativeBindings::new()
+    const AUTHORED_NATIVES: AuthoredBindings<Self> = AuthoredBindings::new()
         .register_typed(WAIT, |host: &mut Self, args, _| {
             host.calls.push(args[0]);
             Ok(NativeResult::Suspend)
@@ -116,7 +119,7 @@ fn nested_call_frames_keep_private_locals_and_resume_the_existing_native_wait() 
     for _ in 0..Type::Message.slots() {
         code.extend([Op::Push(0), Op::ArgumentValues(1)]);
     }
-    code.extend([Op::Native(2), Op::LoadLocal(0), Op::ReturnValues(1)]);
+    code.extend([Op::AuthoredNative(2), Op::LoadLocal(0), Op::ReturnValues(1)]);
     let helper_entry = code.len() as u32;
     let wait_pc = helper_entry + 6;
     code.extend([
@@ -126,7 +129,7 @@ fn nested_call_frames_keep_private_locals_and_resume_the_existing_native_wait() 
         Op::StoreLocal(1),
         Op::LoadLocal(1),
         Op::ArgumentValues(1),
-        Op::Native(1),
+        Op::AuthoredNative(1),
         Op::StoreLocal(0),
         Op::LoadLocal(1),
         Op::LoadLocal(0),
@@ -315,15 +318,15 @@ fn native_declarations_reject_abi_mismatch_and_invalid_deferred_values() {
     };
     struct ChoiceHost;
     impl Host for ChoiceHost {
-        const AUTHORED_NATIVES: NativeBindings<Self> =
-            NativeBindings::new().register_typed(CHOICE, |_, _, _| Ok(NativeResult::Suspend));
+        const AUTHORED_NATIVES: AuthoredBindings<Self> =
+            AuthoredBindings::new().register_typed(CHOICE, |_, _, _| Ok(NativeResult::Suspend));
     }
     let shared = Arc::new(
         Program::from_authored(Module {
             code: vec![
                 Op::Push(1),
                 Op::ArgumentValues(1),
-                Op::Native(1),
+                Op::AuthoredNative(1),
                 Op::ReturnValues(1),
             ],
             functions: vec![function("main", 0, 0, 0, 1)],
@@ -359,7 +362,7 @@ fn cancelling_a_suspended_frame_invalidates_late_native_completion() {
             code: vec![
                 Op::Push(2),
                 Op::ArgumentValues(1),
-                Op::Native(1),
+                Op::AuthoredNative(1),
                 Op::ReturnValues(1),
             ],
             functions: vec![function("main", 0, 0, 0, 1)],
@@ -448,7 +451,7 @@ fn message_arguments_validate_resource_ids_typed_substitutions_and_padding() {
         for word in words {
             code.extend([Op::Push(word), Op::ArgumentValues(1)]);
         }
-        code.extend([Op::Native(MESSAGE.opcode), Op::ReturnValues(0)]);
+        code.extend([Op::AuthoredNative(MESSAGE.opcode), Op::ReturnValues(0)]);
         let program = Arc::new(
             Program::from_authored(Module {
                 code,
@@ -496,8 +499,8 @@ fn immutable_strings_validate_separately_from_messages_across_calls_and_native_r
         calls: usize,
     }
     impl Host for Echo {
-        const AUTHORED_NATIVES: NativeBindings<Self> =
-            NativeBindings::new().register_typed(ECHO, |host: &mut Self, args, _| {
+        const AUTHORED_NATIVES: AuthoredBindings<Self> =
+            AuthoredBindings::new().register_typed(ECHO, |host: &mut Self, args, _| {
                 host.calls += 1;
                 Ok(NativeResult::Continue(Some(host.result.unwrap_or(args[0]))))
             });
@@ -515,7 +518,7 @@ fn immutable_strings_validate_separately_from_messages_across_calls_and_native_r
                 Op::ReturnValues(1),
                 Op::LoadLocal(0),
                 Op::ArgumentValues(1),
-                Op::Native(ECHO.opcode),
+                Op::AuthoredNative(ECHO.opcode),
                 Op::ReturnValues(1),
             ],
             functions: vec![main, helper],
@@ -587,12 +590,12 @@ fn string_native_waits_reject_invalid_completion_without_consuming_the_wait() {
     };
     struct Reader;
     impl Host for Reader {
-        const AUTHORED_NATIVES: NativeBindings<Self> =
-            NativeBindings::new().register_typed(READ, |_, _, _| Ok(NativeResult::Suspend));
+        const AUTHORED_NATIVES: AuthoredBindings<Self> =
+            AuthoredBindings::new().register_typed(READ, |_, _, _| Ok(NativeResult::Suspend));
     }
     let program = Arc::new(
         Program::from_authored(Module {
-            code: vec![Op::Native(READ.opcode), Op::ReturnValues(1)],
+            code: vec![Op::AuthoredNative(READ.opcode), Op::ReturnValues(1)],
             functions: vec![function("main", 0, 0, 0, 1)],
             natives: vec![READ],
             strings: vec!["ready".into()],
@@ -616,23 +619,56 @@ fn string_native_waits_reject_invalid_completion_without_consuming_the_wait() {
 }
 
 #[test]
+fn authored_bindings_reject_scenario_calls_and_preserve_unregistered_wide_ids() {
+    let program = |call, opcode| {
+        Program::from_authored(Module {
+            code: vec![call, Op::ReturnValues(1)],
+            functions: vec![function("main", 0, 0, 0, 1)],
+            natives: vec![NativeDeclaration { opcode, ..WAIT }],
+            ..Module::default()
+        })
+    };
+    let error = program(Op::Native(1), WAIT.opcode).unwrap_err();
+    assert!(error.to_string().contains("scenario instruction"));
+    for opcode in [257, 1024, u16::MAX] {
+        let program = program(Op::AuthoredNative(opcode), opcode).unwrap();
+        let error = Vm::validate_bindings::<TestHost>(&program).unwrap_err();
+        assert_eq!(error.fault, Fault::NativeDeclaration(opcode));
+    }
+}
+
+#[test]
 fn named_bindings_allocate_free_opcodes_and_keep_their_handlers() {
     struct NamedHost;
     impl Host for NamedHost {
-        const AUTHORED_NATIVES: NativeBindings<Self> = NativeBindings::new()
+        const AUTHORED_NATIVES: AuthoredBindings<Self> = AuthoredBindings::new()
             .register_typed(WAIT, |_, _, _| Ok(NativeResult::Suspend))
-            .function(
+            .named_function(
                 "add",
+                &["left", "right"],
                 &[Type::I32, Type::I32],
                 Some(Type::I32),
                 false,
                 |_, a, _| Ok(NativeResult::Continue(Some(a[0] + a[1]))),
             )
-            .function("double", &[Type::I32], Some(Type::I32), false, |_, a, _| {
-                Ok(NativeResult::Continue(Some(a[0] * 2)))
-            });
+            .named_function_values(
+                "double",
+                &["value"],
+                &[Type::I32],
+                Some(Type::I32),
+                false,
+                |_, a, _| Ok(NativeResult::Continue(Some(a[0].as_scalar()? * 2))),
+            );
     }
     let natives: Vec<_> = NamedHost::AUTHORED_NATIVES.declarations().collect();
+    assert_eq!(natives[1], WAIT);
+    assert_eq!(
+        NamedHost::AUTHORED_NATIVES
+            .signatures()
+            .map(|(_, names)| names)
+            .collect::<Vec<_>>(),
+        [&["left", "right"][..], &[], &["value"]]
+    );
     assert_eq!(
         natives
             .iter()
@@ -647,9 +683,9 @@ fn named_bindings_allocate_free_opcodes_and_keep_their_handlers() {
                 Op::ArgumentValues(1),
                 Op::Push(4),
                 Op::ArgumentValues(1),
-                Op::Native(0),
+                Op::AuthoredNative(0),
                 Op::ArgumentValues(1),
-                Op::Native(2),
+                Op::AuthoredNative(2),
                 Op::ReturnValues(1),
             ],
             functions: vec![function("main", 0, 0, 0, 1)],
@@ -679,12 +715,12 @@ fn authored_native_signatures_reject_legacy_resultless_branches() {
     };
     struct NoResult;
     impl Host for NoResult {
-        const AUTHORED_NATIVES: NativeBindings<Self> =
-            NativeBindings::new().register_typed(MISSING, |_, _, _| Ok(NativeResult::NoStackValue));
+        const AUTHORED_NATIVES: AuthoredBindings<Self> = AuthoredBindings::new()
+            .register_typed(MISSING, |_, _, _| Ok(NativeResult::NoStackValue));
     }
     let shared = Arc::new(
         Program::from_authored(Module {
-            code: vec![Op::Native(3), Op::ReturnValues(1)],
+            code: vec![Op::AuthoredNative(3), Op::ReturnValues(1)],
             functions: vec![function("main", 0, 0, 0, 1)],
             natives: vec![MISSING],
             ..Module::default()

@@ -35,8 +35,8 @@ impl NativeHost<'_> {
 const ACTOR: Type = Type::Handle("game::actors::Actor");
 
 pub(super) const fn register(
-    bindings: NativeBindings<NativeHost<'_>>,
-) -> NativeBindings<NativeHost<'_>> {
+    bindings: AuthoredBindings<NativeHost<'_>>,
+) -> AuthoredBindings<NativeHost<'_>> {
     bindings
         .function(
             "game::actors::controlled",

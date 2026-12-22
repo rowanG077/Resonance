@@ -31,9 +31,13 @@ pub enum Op {
     Return,
     BranchFalse(u32),
     Native(u8),
+    AuthoredNative(u16),
+    CallScreen { opcode: u16, interface: u16 },
     End,
     LoadState(u16),
     StoreState(u16),
+    LoadStateIndexed { base: u16, len: u16 },
+    StoreStateIndexed { base: u16, len: u16 },
     LoadLocal(u16),
     StoreLocal(u16),
     LoadLocalIndexed { base: u16, len: u16 },
@@ -250,12 +254,19 @@ impl Program {
             ));
         }
         let mut state_names = std::collections::BTreeSet::new();
+        let mut menu_slots = 0;
         for state in &module.states {
+            if state.scope != crate::authored::StateScope::Persistent {
+                menu_slots += 1;
+                if menu_slots > crate::authored::VALUE_SLOT_LIMIT {
+                    return Err(invalid("too many menu state slots"));
+                }
+            }
             if state.name.is_empty()
                 || !state_names.insert(&state.name)
                 || !state.accepts(state.initial)
             {
-                return Err(invalid("invalid or duplicate persistent state declaration"));
+                return Err(invalid("invalid or duplicate state declaration"));
             }
             if let crate::authored::ValueLayout::Scalar(crate::authored::Type::Asset(kind)) =
                 state.layout
@@ -268,6 +279,31 @@ impl Program {
                     "persistent asset default is absent from the program bank",
                 ));
             }
+        }
+        if let Some(screen) = &module.screen {
+            screen.validate().map_err(ProgramError::Invalid)?;
+            if !module.functions.first().is_some_and(|entry| {
+                entry.is_task
+                    && matches!(&entry.parameter_layout,
+                    crate::authored::ValueLayout::Sequence(args)
+                        if args.as_slice() == std::slice::from_ref(&screen.request.layout))
+                    && screen.result.layout.slots() == Some(usize::from(entry.results))
+            }) {
+                return Err(invalid("screen contract does not match the entry task"));
+            }
+        }
+        for (&index, interface) in &module.screen_assets {
+            if !module
+                .assets
+                .get(index as usize)
+                .is_some_and(|asset| asset.kind == crate::authored::SCREEN_KIND)
+            {
+                return Err(invalid("screen contract requires a screen asset"));
+            }
+            interface.validate().map_err(ProgramError::Invalid)?;
+        }
+        for interface in &module.screen_calls {
+            interface.validate().map_err(ProgramError::Invalid)?;
         }
         let valid_pc = |pc: u32| (pc as usize) < module.code.len();
         let graph = module.managed.as_ref().map(|m| m.graph.as_ref());
@@ -363,14 +399,33 @@ impl Program {
                 Op::LoadState(index) | Op::StoreState(index)
                     if usize::from(index) >= module.states.len() =>
                 {
-                    return Err(invalid(
-                        "persistent state instruction targets missing declaration",
-                    ));
+                    return Err(invalid("state instruction targets missing declaration"));
                 }
-                Op::Native(opcode) if !natives.contains(&opcode) => {
+                Op::LoadStateIndexed { base, len } | Op::StoreStateIndexed { base, len }
+                    if len == 0 || usize::from(base) + usize::from(len) > module.states.len() =>
+                {
+                    return Err(invalid("invalid indexed state range"));
+                }
+                Op::End if module.screen.is_some() => {
+                    return Err(invalid("typed screens must return a reply"));
+                }
+                Op::CallScreen { opcode, interface } => {
+                    if usize::from(interface) >= module.screen_calls.len()
+                        || !module
+                            .natives
+                            .iter()
+                            .any(|d| d.opcode == opcode && d.is_screen_call())
+                    {
+                        return Err(invalid(
+                            "screen call requires a valid interface and suspending screen native",
+                        ));
+                    }
+                }
+                Op::AuthoredNative(opcode) if !natives.contains(&opcode) => {
                     return Err(invalid("authored native lacks declaration"));
                 }
-                Op::Load(..)
+                Op::Native(_)
+                | Op::Load(..)
                 | Op::Argument
                 | Op::Calculate(_)
                 | Op::Call(_)

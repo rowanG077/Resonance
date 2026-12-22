@@ -91,6 +91,7 @@ fn main() -> anyhow::Result<()> {
                 let kind = script_kind(module, source)?;
                 let selected = host.or(match kind {
                     ScriptKind::Field => Some(Host::Field),
+                    ScriptKind::Menu => anyhow::bail!("menu scripts require a menu host"),
                     ScriptKind::Model => Some(Host::Model),
                     ScriptKind::Library | ScriptKind::Scenario => None,
                     ScriptKind::Assets => anyhow::bail!(

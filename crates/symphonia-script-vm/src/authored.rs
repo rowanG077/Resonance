@@ -1,10 +1,14 @@
 use super::{
-    AUTHORED_CALL_LIMIT, AUTHORED_LOCAL_LIMIT, Fault, Frame, Host, NativeValue, Status, Value, Vm,
-    VmError,
+    AUTHORED_CALL_LIMIT, AUTHORED_LOCAL_LIMIT, Completion, Fault, Frame, Host, NativeValue,
+    Payload, Status, Value, Vm, VmError,
 };
+use std::sync::Arc;
 use symphonia_script::{
     Program,
-    authored::{BinaryOp, Conversion, Type, UnaryOp, ValueLayout},
+    authored::{
+        BinaryOp, Conversion, SCREEN_KIND, ScreenInterface, ScreenRequest, Type, UnaryOp,
+        ValueLayout,
+    },
 };
 
 fn check_type(program: &Program, value: i32, ty: Type) -> Result<(), Fault> {
@@ -36,10 +40,15 @@ fn check_argument(
     values: &mut [NativeValue],
     ty: Type,
     asset: &impl Fn(&mut NativeValue, &str) -> Result<(), Fault>,
+    base: usize,
+    text: &mut impl FnMut(usize),
 ) -> Result<(), Fault> {
     if values.len() != ty.slots() {
         return Err(Fault::Type(ty));
     }
+    let mut field = |slots: &mut [NativeValue], ty: Type, offset| {
+        check_argument(program, slots, ty, asset, base + offset, text)
+    };
     match ty {
         Type::Asset(kind) => return asset(&mut values[0], kind),
         Type::TextReference { name, .. } if values[0].asset_ref().is_some() => {
@@ -51,9 +60,9 @@ fn check_argument(
                 .find(|v| values[0].as_scalar().is_ok_and(|tag| v.tag == tag))
                 .ok_or(Fault::Type(ty))?;
             let mut offset = 1;
-            for field in variant.payload {
-                let end = offset + field.slots();
-                check_argument(program, &mut values[offset..end], *field, asset)?;
+            for ty in variant.payload {
+                let end = offset + ty.slots();
+                field(&mut values[offset..end], *ty, offset)?;
                 offset = end;
             }
             if values[offset..]
@@ -66,16 +75,20 @@ fn check_argument(
         }
         Type::Record { fields, .. } => {
             let mut offset = 0;
-            for field in fields {
-                let end = offset + field.ty.slots();
-                check_argument(program, &mut values[offset..end], field.ty, asset)?;
+            for member in fields {
+                let end = offset + member.ty.slots();
+                field(&mut values[offset..end], member.ty, offset)?;
                 offset = end;
             }
             return Ok(());
         }
         Type::Array { element, .. } => {
-            for value in values.chunks_exact_mut(element.slots()) {
-                check_argument(program, value, *element, asset)?;
+            let width = element.slots();
+            if width == 0 {
+                return Ok(());
+            }
+            for (i, value) in values.chunks_exact_mut(width).enumerate() {
+                field(value, *element, i * width)?;
             }
             return Ok(());
         }
@@ -83,15 +96,17 @@ fn check_argument(
     }
     let first = values[0].as_scalar().map_err(Fault::ResourceValue)?;
     check_type(program, first, ty)?;
-    if ty == Type::Message {
+    if ty == symphonia_script::stdlib::TEXT {
+        text(base);
+    } else if ty == Type::Message {
         let module = program.authored().ok_or(Fault::Type(ty))?;
         let parameters = module
             .templates
             .get(&(first as u32))
             .map(|template| template.parameters.as_slice())
             .unwrap_or(&[]);
-        for (parameter, value) in parameters.iter().zip(&mut values[1..]) {
-            check_argument(program, std::slice::from_mut(value), parameter.ty, asset)?;
+        for (i, (parameter, value)) in parameters.iter().zip(&mut values[1..]).enumerate() {
+            field(std::slice::from_mut(value), parameter.ty, i + 1)?;
         }
         if values[1 + parameters.len()..]
             .iter()
@@ -110,8 +125,12 @@ fn check_layout(
     asset: &impl Fn(&mut NativeValue, &str) -> Result<(), Fault>,
 ) -> Result<(), Fault> {
     match layout {
-        ValueLayout::Managed(_) => Err(Fault::CallShape),
-        ValueLayout::Scalar(ty) => check_argument(program, values, *ty, asset),
+        // Entry arguments and screen replies come from outside this VM.
+        // A numeric slot cannot identify a string in its local store.
+        ValueLayout::Managed(_) | ValueLayout::Scalar(symphonia_script::stdlib::TEXT) => {
+            Err(Fault::CallShape)
+        }
+        ValueLayout::Scalar(ty) => check_argument(program, values, *ty, asset, 0, &mut |_| {}),
         ValueLayout::Sequence(fields) => {
             let mut offset = 0;
             for field in fields {
@@ -123,13 +142,15 @@ fn check_layout(
         }
         ValueLayout::Array { element, len } => {
             let width = element.slots().ok_or(Fault::CallShape)?;
-            for index in 0..usize::from(*len) {
-                check_layout(
-                    program,
-                    &mut values[index * width..(index + 1) * width],
-                    element,
-                    asset,
-                )?;
+            if width.checked_mul(usize::from(*len)) != Some(values.len()) {
+                return Err(Fault::CallShape);
+            }
+            // Empty elements have no domains to validate, even in nested arrays.
+            if width == 0 {
+                return Ok(());
+            }
+            for value in values.chunks_exact_mut(width) {
+                check_layout(program, value, element, asset)?;
             }
             Ok(())
         }
@@ -223,14 +244,16 @@ impl Vm {
         values: &mut [NativeValue],
         ty: Type,
         check: super::AssetCheck<'_>,
+        mut text: impl FnMut(usize),
     ) -> Result<(), Fault> {
-        check_argument(&self.program, values, ty, &|value, kind| {
+        let asset = |value: &mut NativeValue, kind: &str| {
             let check = check.ok_or(Fault::Type(ty))?;
             let NativeValue::Asset(asset) = value else {
                 return Err(Fault::Type(Type::Asset("resource")));
             };
             check(asset, kind).map_err(Fault::Host)
-        })
+        };
+        check_argument(&self.program, values, ty, &asset, 0, &mut text)
     }
     pub(super) fn prepare_arguments(&mut self, host: &impl Host) -> Result<(), Fault> {
         if self.arguments_ready {
@@ -271,6 +294,72 @@ impl Vm {
         Ok(())
     }
 
+    fn screen_interface(&self, index: u16) -> Result<&Arc<ScreenInterface>, Fault> {
+        self.program
+            .authored()
+            .and_then(|module| module.screen_calls.get(usize::from(index)))
+            .ok_or(Fault::Pc)
+    }
+
+    fn screen_values(
+        &self,
+        layout: &ValueLayout,
+        slots: &[Value],
+    ) -> Result<Vec<NativeValue>, Fault> {
+        let mut values = slots
+            .iter()
+            .map(Value::native_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        check_layout(&self.program, &mut values, layout, &|_, _| {
+            Err(Fault::CallShape)
+        })?;
+        Ok(values)
+    }
+
+    pub(super) fn call_screen(&mut self, host: &mut impl Host, index: u16) -> Result<(), Fault> {
+        let interface = self.screen_interface(index)?;
+        let layout = &interface.request.layout;
+        let start = self.value_start(1 + layout.slots().ok_or(Fault::CallShape)?)?;
+        let Payload::Native(NativeValue::Asset(screen)) = &self.values[start].payload else {
+            return Err(Fault::Type(Type::Asset(SCREEN_KIND)));
+        };
+        host.validate_asset(screen, SCREEN_KIND)
+            .map_err(Fault::Host)?;
+        let values = self.screen_values(layout, &self.values[start + 1..])?;
+        host.call_screen(
+            screen,
+            ScreenRequest {
+                interface: Arc::clone(interface),
+                values,
+            },
+        )
+        .map_err(Fault::Host)?;
+        self.values.truncate(start);
+        Ok(())
+    }
+
+    /// Validate the complete reply before resuming the suspended caller.
+    pub fn complete_screen(&mut self, results: &[NativeValue]) -> Result<(), VmError> {
+        self.finish_pending(Fault::ScreenCompletion, |vm, completion| {
+            let Completion::Screen { interface } = completion else {
+                return None;
+            };
+            Some(vm.screen_results(interface, results))
+        })
+    }
+
+    fn screen_results(&mut self, index: u16, results: &[NativeValue]) -> Result<(), Fault> {
+        let layout = &self.screen_interface(index)?.result.layout;
+        if layout.slots() != Some(results.len()) {
+            return Err(Fault::CallShape);
+        }
+        let mut values = results.to_vec();
+        check_layout(&self.program, &mut values, layout, &|_, _| {
+            Err(Fault::CallShape)
+        })?;
+        self.push_results(values.into_iter())
+    }
+
     pub(super) fn local(&self, index: u16) -> Result<usize, Fault> {
         let frame = self.frames.last().ok_or(Fault::Local)?;
         let index = frame.local_base + usize::from(index);
@@ -281,12 +370,12 @@ impl Vm {
         }
     }
 
-    pub(super) fn indexed_local(&mut self, base: u16, len: u16) -> Result<usize, Fault> {
+    pub(super) fn indexed_slot(&mut self, base: u16, len: u16) -> Result<u16, Fault> {
         let index = self.pop()?.scalar_number()?;
         if index < 0 || index >= i32::from(len) {
             return Err(Fault::Bounds);
         }
-        self.local(base.checked_add(index as u16).ok_or(Fault::Local)?)
+        base.checked_add(index as u16).ok_or(Fault::Local)
     }
 
     pub(super) fn call_function(&mut self, index: u16, pc: u32, next: u32) -> Result<(), Fault> {
@@ -317,13 +406,19 @@ impl Vm {
 
     pub(super) fn return_values(&mut self, count: u16) -> Result<bool, Fault> {
         let frame = self.frames.last().ok_or(Fault::CallShape)?;
-        let function = &self.program.authored().ok_or(Fault::CallShape)?.functions
-            [usize::from(frame.function)];
+        let module = self.program.authored().ok_or(Fault::CallShape)?;
+        let function = &module.functions[usize::from(frame.function)];
         if function.results != count
             || self.values.len() != frame.value_base + usize::from(count)
             || self.arguments.len() != frame.argument_base
         {
             return Err(Fault::CallShape);
+        }
+        if frame.return_pc.is_none()
+            && function.entry == self.program.entry()
+            && let Some(screen) = &module.screen
+        {
+            self.screen_values(&screen.result.layout, &self.values[frame.value_base..])?;
         }
         let frame = self.frames.pop().unwrap();
         self.locals.truncate(frame.local_base);
@@ -350,7 +445,7 @@ impl Vm {
         self.push(Value::scalar(value))
     }
 
-    pub(super) fn binary(&mut self, op: BinaryOp) -> Result<(), Fault> {
+    pub(super) fn binary(&mut self, op: BinaryOp, host: &mut impl Host) -> Result<(), Fault> {
         use BinaryOp::*;
         let b = self.pop()?.native_value()?;
         let a = self.pop()?.native_value()?;
@@ -387,6 +482,16 @@ impl Vm {
             BitXor => a ^ b,
             Eq => i32::from(a == b),
             Ne => i32::from(a != b),
+            EqText | NeText => {
+                let store = host.text_store().unwrap_or(&mut self.texts);
+                let text = |id| {
+                    (id >= 0)
+                        .then(|| store.text(id))
+                        .transpose()
+                        .map_err(Fault::Host)
+                };
+                i32::from((text(a)? == text(b)?) == (op == EqText))
+            }
             LtI32 => i32::from(a < b),
             LeI32 => i32::from(a <= b),
             GtI32 => i32::from(a > b),

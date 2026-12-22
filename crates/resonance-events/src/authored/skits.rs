@@ -2,8 +2,8 @@
 use super::*;
 
 pub(super) const fn register(
-    bindings: NativeBindings<NativeHost<'_>>,
-) -> NativeBindings<NativeHost<'_>> {
+    bindings: AuthoredBindings<NativeHost<'_>>,
+) -> AuthoredBindings<NativeHost<'_>> {
     bindings
         .function_values(
             "game::skits::play",

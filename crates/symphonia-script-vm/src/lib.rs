@@ -7,16 +7,17 @@ pub mod message;
 mod native;
 pub use memory::{AssetCell, Memory};
 pub use native::{
-    Host, NativeAssetResolver, NativeBinding, NativeBindings, NativeHandler, NativeRegisters,
-    NativeResult, NativeSignature, NativeValue, NativeValueHandler,
+    AuthoredBindings, Host, NativeAssetResolver, NativeBinding, NativeBindings, NativeHandler,
+    NativeRegisters, NativeResult, NativeSignature, NativeValue, NativeValueHandler,
 };
 use std::{collections::VecDeque, sync::Arc};
 use symphonia_script::authored::{
     AssetReference, CALL_FRAME_LIMIT as AUTHORED_CALL_LIMIT,
-    LOCAL_SLOT_LIMIT as AUTHORED_LOCAL_LIMIT, SourceLocation, Type,
+    LOCAL_SLOT_LIMIT as AUTHORED_LOCAL_LIMIT, SourceLocation, StateScope, Type,
     VALUE_SLOT_LIMIT as AUTHORED_VALUE_LIMIT,
 };
-use symphonia_script::{Op, Program, Width};
+pub use symphonia_script::stdlib::TextStore;
+use symphonia_script::{Op, Program, Width, stdlib};
 use thiserror::Error;
 
 // Scalar-only native replies cannot supply resource identities.
@@ -56,7 +57,7 @@ pub enum Fault {
     NativeResult,
     #[error("native handler failed: {0}")]
     Host(String),
-    #[error("invalid persistent script state: {0}")]
+    #[error("invalid script state: {0}")]
     State(String),
     #[error("instruction budget exhausted ({0})")]
     Budget(u32),
@@ -85,11 +86,13 @@ pub enum Fault {
     #[error("authored value does not match {0:?}")]
     Type(Type),
     #[error("authored native {0:#04x} does not match its compiler declaration")]
-    NativeDeclaration(u8),
+    NativeDeclaration(u16),
     #[error("synchronous native {0:#04x} attempted to suspend")]
-    UnexpectedSuspend(u8),
+    UnexpectedSuspend(u16),
     #[error("pending completion is not a task join")]
     TaskCompletion,
+    #[error("pending completion is not a typed screen call")]
+    ScreenCompletion,
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -102,7 +105,7 @@ pub struct VmError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunEvent {
     Halted,
-    Suspended { opcode: u8 },
+    Suspended { opcode: u16 },
     SuspendedTask { handle: i32 },
 }
 #[derive(Debug, Clone, Copy)]
@@ -126,6 +129,7 @@ enum Payload {
 struct Value {
     payload: Payload,
     reference: Option<(u16, Width)>,
+    is_text: bool,
 }
 impl Value {
     fn scalar(number: i32) -> Self {
@@ -135,12 +139,14 @@ impl Value {
         Self {
             payload: Payload::Native(value),
             reference: None,
+            is_text: false,
         }
     }
     fn managed(value: symphonia_script::value::Value) -> Self {
         Self {
             payload: Payload::Managed(value),
             reference: None,
+            is_text: false,
         }
     }
     fn native_value(&self) -> Result<NativeValue, Fault> {
@@ -175,6 +181,9 @@ enum Completion {
     Task {
         results: u16,
     },
+    Screen {
+        interface: u16,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +211,7 @@ pub struct Vm {
     values: Vec<Value>,
     arguments: Vec<Value>,
     native_arguments: Vec<NativeValue>,
+    texts: TextStore,
     calls: Vec<u32>,
     locals: Vec<Value>,
     frames: Vec<Frame>,
@@ -289,6 +299,7 @@ impl Vm {
             values: Vec::with_capacity(64),
             arguments: Vec::with_capacity(ARGUMENT_STACK_LIMIT),
             native_arguments: Vec::new(),
+            texts: TextStore::default(),
             calls: Vec::with_capacity(16),
             locals,
             frames,
@@ -391,10 +402,12 @@ impl Vm {
     /// Check the authored ABI before activating a prepared program.
     pub fn validate_bindings<H: Host>(program: &Program) -> Result<(), VmError> {
         if let Some(module) = program.authored() {
+            let bindings = AuthoredBindings::<H>::for_host();
             for declaration in &module.natives {
-                if H::AUTHORED_NATIVES
+                if bindings
                     .get(declaration.opcode)
                     .and_then(|binding| binding.declaration)
+                    .or_else(|| stdlib::get(declaration.opcode).map(|f| f.declaration))
                     != Some(*declaration)
                 {
                     return Err(VmError {
@@ -450,6 +463,35 @@ impl Vm {
             self.status = Status::Failed;
             return Err(VmError { pc: self.pc, fault });
         }
+        if let Some(store) = host.text_store() {
+            self.texts.swap_session(store);
+        }
+        let result = self.run_steps(host, memory, budget);
+        if let Some(store) = host.text_store() {
+            self.texts.swap_session(store);
+        }
+        if matches!(self.status, Status::Pending { .. }) {
+            // Locals, partial expressions and outer calls survive suspension.
+            let slots = self
+                .locals
+                .iter()
+                .chain(&self.values)
+                .chain(&self.arguments);
+            self.texts
+                .retain_handles(slots.filter_map(|v| match v.payload {
+                    Payload::Native(NativeValue::Scalar(word)) if v.is_text => Some(word),
+                    _ => None,
+                }));
+        }
+        result
+    }
+
+    fn run_steps<H: Host>(
+        &mut self,
+        host: &mut H,
+        memory: &mut Memory,
+        budget: u32,
+    ) -> Result<RunOutcome, VmError> {
         for steps in 1..=budget {
             let pc = self.pc;
             match self.step(host, memory) {
@@ -546,6 +588,12 @@ impl Vm {
         if results.len() != usize::from(count) {
             return Err(Fault::CallShape);
         }
+        self.push_results(results)
+    }
+    fn push_results(
+        &mut self,
+        results: impl ExactSizeIterator<Item = NativeValue>,
+    ) -> Result<(), Fault> {
         if self.values.len() + results.len() > AUTHORED_VALUE_LIMIT {
             return Err(Fault::AuthoredLimit);
         }
@@ -564,13 +612,18 @@ impl Vm {
             return Err(Fault::NativeResult);
         }
         if let Some(mut value) = value {
+            let mut is_text = false;
             if let Some(ty) = result_type {
                 if ty.slots() != 1 {
                     return Err(Fault::NativeResult);
                 }
-                self.check_values(std::slice::from_mut(&mut value), ty, check)?;
+                self.check_values(std::slice::from_mut(&mut value), ty, check, |_| {
+                    is_text = true
+                })?;
             }
-            self.push(Value::native(value.clone()))?;
+            let mut slot = Value::native(value.clone());
+            slot.is_text = is_text;
+            self.push(slot)?;
             if self.program.authored().is_none() {
                 memory.write_value(0x20, Width::S32, &value)?;
             }
@@ -586,10 +639,15 @@ impl Vm {
         let ty = result_type
             .filter(|ty| self.program.authored().is_some() && ty.slots() == values.len())
             .ok_or(Fault::NativeResult)?;
-        let count = values.len() as u16;
         let mut values: Vec<_> = values.collect();
-        self.check_values(&mut values, ty, check)?;
-        self.task_values(values.into_iter(), count)
+        let mut texts = Vec::new();
+        self.check_values(&mut values, ty, check, |i| texts.push(i))?;
+        let start = self.values.len();
+        self.push_results(values.into_iter())?;
+        for i in texts {
+            self.values[start + i].is_text = true;
+        }
+        Ok(())
     }
     fn push(&mut self, value: Value) -> Result<(), Fault> {
         let authored = self.program.authored().is_some();
@@ -662,6 +720,121 @@ impl Vm {
         }
         false
     }
+    fn call_standard(
+        &mut self,
+        function: &stdlib::Function,
+        host: &mut impl Host,
+    ) -> Result<(), Fault> {
+        let declaration = function.declaration;
+        let start = self.argument_start(declaration.parameters.len())?;
+        let mut args = [0; ARGUMENT_STACK_LIMIT];
+        for (index, &ty) in declaration.parameters.iter().enumerate() {
+            args[index] = self.arguments[start + index].scalar_number()?;
+            self.check_type(args[index], ty)?;
+        }
+        self.arguments.truncate(start);
+        let module = self.program.authored().ok_or(Fault::CallShape)?;
+        let result = (function.invoke)(
+            host.text_store().unwrap_or(&mut self.texts),
+            &module.strings,
+            &args[..declaration.parameters.len()],
+        )
+        .map_err(|error| Fault::Host(format!("{}: {error}", declaration.name)))?;
+        self.check_type(result, declaration.result.unwrap())?;
+        let mut slot = Value::scalar(result);
+        slot.is_text = declaration.result == Some(stdlib::TEXT);
+        self.push(slot)
+    }
+
+    fn call_native<H: Host>(
+        &mut self,
+        pc: u32,
+        opcode: u16,
+        binding: &NativeBinding<H>,
+        host: &mut H,
+        memory: &mut Memory,
+    ) -> Result<Option<RunEvent>, Fault> {
+        let is_authored = binding.declaration.is_some();
+        let signature = binding.signature;
+        let start = self.argument_start(signature.arguments)?;
+        // Nested calls consume only their own tail, preserving outer args.
+        let mut arguments = std::mem::take(&mut self.native_arguments);
+        for argument in self.arguments.drain(start..) {
+            let Payload::Native(value) = argument.payload else {
+                return Err(Fault::Managed(
+                    "metadata value crossed the native ABI".into(),
+                ));
+            };
+            arguments.push(value);
+        }
+        if let Some(declaration) = binding.declaration {
+            let mut offset = 0;
+            for &ty in declaration.parameters {
+                let end = offset + ty.slots();
+                self.check_values(
+                    &mut arguments[offset..end],
+                    ty,
+                    Some(&|asset, kind| host.validate_asset(asset, kind)),
+                    |_| {},
+                )?;
+                offset = end;
+            }
+        }
+        let result = binding
+            .invoke(host, &arguments, memory)
+            .map_err(Fault::Host)?;
+        arguments.clear();
+        self.native_arguments = arguments;
+        let result_type = binding.declaration.and_then(|d| d.result);
+        let check_resource = |asset: &AssetReference, kind: &str| host.validate_asset(asset, kind);
+        match result {
+            NativeResult::Continue(value) => self.return_value(
+                value.map(NativeValue::from),
+                signature.returns_value,
+                result_type,
+                memory,
+                None,
+            )?,
+            NativeResult::Resource(value) => {
+                let ty = if is_authored {
+                    Some(result_type.ok_or(Fault::NativeResult)?)
+                } else {
+                    None
+                };
+                self.return_value(
+                    Some(value),
+                    signature.returns_value,
+                    ty,
+                    memory,
+                    Some(&check_resource),
+                )?;
+            }
+            NativeResult::NoStackValue if !is_authored => {
+                self.native_left_stack_unchanged = true;
+            }
+            NativeResult::NoStackValue => return Err(Fault::NativeResult),
+            NativeResult::Values(values) => {
+                self.return_aggregate(values.into_iter().map(NativeValue::from), result_type, None)?
+            }
+            NativeResult::TypedValues(values) => {
+                self.return_aggregate(values.into_iter(), result_type, Some(&check_resource))?
+            }
+            NativeResult::Suspend => {
+                if binding.declaration.is_some_and(|d| !d.suspends) {
+                    return Err(Fault::UnexpectedSuspend(opcode));
+                }
+                self.status = Status::Pending {
+                    pc,
+                    completion: Completion::Native {
+                        returns_value: signature.returns_value,
+                        result_type,
+                    },
+                };
+                return Ok(Some(RunEvent::Suspended { opcode }));
+            }
+        }
+        Ok(None)
+    }
     fn step<H: Host>(
         &mut self,
         host: &mut H,
@@ -733,102 +906,41 @@ impl Vm {
                 return Ok(Some(RunEvent::Halted));
             }
             Op::Native(opcode) => {
-                let is_authored = self.program.authored().is_some();
-                let bindings = if is_authored {
-                    &H::AUTHORED_NATIVES
-                } else {
-                    &H::NATIVES
-                };
-                let binding = bindings.get(opcode).ok_or(Fault::Native(opcode))?;
-                let signature = binding.signature;
-                let start = self.argument_start(signature.arguments)?;
-                // Nested calls consume only their own tail, preserving outer args.
-                let mut arguments = std::mem::take(&mut self.native_arguments);
-                for argument in self.arguments.drain(start..) {
-                    let Payload::Native(value) = argument.payload else {
-                        return Err(Fault::Managed(
-                            "metadata value crossed the native ABI".into(),
-                        ));
-                    };
-                    arguments.push(value);
-                }
-                if let Some(declaration) = binding.declaration {
-                    let mut offset = 0;
-                    for &ty in declaration.parameters {
-                        let end = offset + ty.slots();
-                        self.check_values(
-                            &mut arguments[offset..end],
-                            ty,
-                            Some(&|asset, kind| host.validate_asset(asset, kind)),
-                        )?;
-                        offset = end;
-                    }
-                }
-                let result = bindings
-                    .invoke_values(opcode, host, &arguments, memory)
-                    .map_err(Fault::Host)?;
-                arguments.clear();
-                self.native_arguments = arguments;
-                let result_type = binding.declaration.and_then(|d| d.result);
-                let check_resource =
-                    |asset: &AssetReference, kind: &str| host.validate_asset(asset, kind);
-                match result {
-                    NativeResult::Continue(value) => self.return_value(
-                        value.map(NativeValue::from),
-                        signature.returns_value,
-                        result_type,
-                        memory,
-                        None,
-                    )?,
-                    NativeResult::Resource(value) => {
-                        let ty = if is_authored {
-                            Some(result_type.ok_or(Fault::NativeResult)?)
-                        } else {
-                            None
-                        };
-                        self.return_value(
-                            Some(value),
-                            signature.returns_value,
-                            ty,
-                            memory,
-                            Some(&check_resource),
-                        )?;
-                    }
-                    NativeResult::NoStackValue if !is_authored => {
-                        self.native_left_stack_unchanged = true;
-                    }
-                    NativeResult::NoStackValue => return Err(Fault::NativeResult),
-                    NativeResult::Values(values) => self.return_aggregate(
-                        values.into_iter().map(NativeValue::from),
-                        result_type,
-                        None,
-                    )?,
-                    NativeResult::TypedValues(values) => self.return_aggregate(
-                        values.into_iter(),
-                        result_type,
-                        Some(&check_resource),
-                    )?,
-                    NativeResult::Suspend => {
-                        if binding.declaration.is_some_and(|d| !d.suspends) {
-                            return Err(Fault::UnexpectedSuspend(opcode));
-                        }
-                        self.status = Status::Pending {
-                            pc,
-                            completion: Completion::Native {
-                                returns_value: signature.returns_value,
-                                result_type,
-                            },
-                        };
-                        return Ok(Some(RunEvent::Suspended { opcode }));
-                    }
-                }
+                let binding = H::NATIVES.get(opcode).ok_or(Fault::Native(opcode))?;
+                return self.call_native(pc, u16::from(opcode), binding, host, memory);
             }
-            Op::LoadState(index) | Op::StoreState(index) => {
-                let storing = matches!(op, Op::StoreState(_));
+            Op::AuthoredNative(opcode) => match stdlib::get(opcode) {
+                Some(function) => self.call_standard(function, host)?,
+                None => {
+                    let binding = AuthoredBindings::<H>::for_host()
+                        .get(opcode)
+                        .ok_or(Fault::NativeDeclaration(opcode))?;
+                    return self.call_native(pc, opcode, binding, host, memory);
+                }
+            },
+            Op::CallScreen { opcode, interface } => {
+                self.call_screen(host, interface)?;
+                self.status = Status::Pending {
+                    pc,
+                    completion: Completion::Screen { interface },
+                };
+                return Ok(Some(RunEvent::Suspended { opcode }));
+            }
+            Op::LoadState(index)
+            | Op::StoreState(index)
+            | Op::LoadStateIndexed { base: index, .. }
+            | Op::StoreStateIndexed { base: index, .. } => {
+                let storing = matches!(op, Op::StoreState(_) | Op::StoreStateIndexed { .. });
                 let stored = if storing {
                     Some(self.pop()?.native_value()?)
                 } else {
                     None
+                };
+                let index = match op {
+                    Op::LoadStateIndexed { len, .. } | Op::StoreStateIndexed { len, .. } => {
+                        self.indexed_slot(index, len)?
+                    }
+                    _ => index,
                 };
                 let state = self
                     .program
@@ -837,6 +949,10 @@ impl Vm {
                     .ok_or(Fault::Pc)?;
                 let mut value = match stored {
                     Some(value) => value,
+                    None if state.scope != StateScope::Persistent => {
+                        let slot = host.load_menu_state(state);
+                        NativeValue::Scalar(slot.map_err(Fault::Host)?.unwrap_or(state.initial))
+                    }
                     None => match host.load_state(&state.name).map_err(Fault::Host)? {
                         Some(value) => value,
                         None => {
@@ -868,10 +984,15 @@ impl Vm {
                         std::slice::from_mut(&mut value),
                         Type::Asset(kind),
                         Some(&|asset, kind| host.validate_asset(asset, kind)),
+                        |_| {},
                     )?;
                 }
                 if storing {
-                    host.store_state(&state.name, value).map_err(Fault::Host)?;
+                    match state.scope {
+                        StateScope::Persistent => host.store_state(&state.name, value),
+                        _ => host.store_menu_state(state, value.as_scalar().map_err(Fault::Host)?),
+                    }
+                    .map_err(Fault::Host)?;
                 } else {
                     self.push(Value::native(value))?;
                 }
@@ -885,12 +1006,14 @@ impl Vm {
                 self.locals[index] = self.pop()?;
             }
             Op::LoadLocalIndexed { base, len } => {
-                let index = self.indexed_local(base, len)?;
+                let slot = self.indexed_slot(base, len)?;
+                let index = self.local(slot)?;
                 self.push(self.locals[index].clone())?;
             }
             Op::StoreLocalIndexed { base, len } => {
                 let value = self.pop()?;
-                let index = self.indexed_local(base, len)?;
+                let slot = self.indexed_slot(base, len)?;
+                let index = self.local(slot)?;
                 self.locals[index] = value;
             }
             Op::Pop => {
@@ -957,7 +1080,7 @@ impl Vm {
                 }
             }
             Op::Unary(op) => self.unary(op)?,
-            Op::Binary(op) => self.binary(op)?,
+            Op::Binary(op) => self.binary(op, host)?,
             Op::Convert(op) => self.convert(op)?,
         }
         Ok(None)

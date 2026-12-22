@@ -1,13 +1,17 @@
 use std::{collections::BTreeMap, sync::Arc};
-use symphonia_script::authored::{MessagePart, NativeDeclaration, TextReferenceKind, Type};
-use symphonia_script_compiler::{Compilation, ScriptKind, compile, format, script_kind};
+use symphonia_script::authored::{
+    MessagePart, NativeDeclaration, State, StateScope, TextReferenceKind, Type, VALUE_SLOT_LIMIT,
+};
+use symphonia_script_compiler::{
+    Compilation, ScriptKind, compile, compile_menu_painter, format, script_kind,
+};
 use symphonia_script_vm::{
-    Fault, Host, Memory, NativeBindings, NativeResult, NativeValue, RunEvent, Vm,
+    AuthoredBindings, Fault, Host, Memory, NativeResult, NativeValue, RunEvent, Vm,
 };
 
 const WAIT: NativeDeclaration = NativeDeclaration {
     name: "game::wait",
-    opcode: 1,
+    opcode: 1023,
     parameters: &[Type::Ticks],
     result: None,
     suspends: true,
@@ -39,8 +43,16 @@ struct TestHost {
     records: Vec<i32>,
     waits: Vec<i32>,
     state: symphonia_script::authored::ScriptState,
+    menu: BTreeMap<(StateScope, String), i32>,
 }
 impl Host for TestHost {
+    fn load_menu_state(&self, slot: &State) -> Result<Option<i32>, String> {
+        Ok(self.menu.get(&(slot.scope, slot.name.clone())).copied())
+    }
+    fn store_menu_state(&mut self, slot: &State, value: i32) -> Result<(), String> {
+        self.menu.insert((slot.scope, slot.name.clone()), value);
+        Ok(())
+    }
     fn load_state(&self, name: &str) -> Result<Option<NativeValue>, String> {
         Ok(self.state.get(name).cloned())
     }
@@ -48,7 +60,7 @@ impl Host for TestHost {
         self.state.insert(name.into(), value);
         Ok(())
     }
-    const AUTHORED_NATIVES: NativeBindings<Self> = NativeBindings::<Self>::new()
+    const AUTHORED_NATIVES: AuthoredBindings<Self> = AuthoredBindings::<Self>::new()
         .register_typed(WAIT, |host, args, _| {
             host.waits.push(args[0]);
             Ok(NativeResult::Suspend)
@@ -241,6 +253,19 @@ fn duration_conversion_and_arithmetic_fault_before_invalid_values_escape() {
     "#,
     );
     assert_eq!(result, [16]);
+}
+
+#[test]
+fn enum_constants_pad_short_variants_and_preserve_string_payloads() {
+    let (_, result) = execute(
+        r#"
+        script field;
+        enum Caption { Key(string), Artwork(string, string) }
+        const captions = [Caption::Key("hp"), Caption::Artwork("hp", "HP")];
+        pub fn main() -> [Caption; 2] { return captions; }
+    "#,
+    );
+    assert_eq!(result, [0, 0, 0, 1, 0, 1]);
 }
 
 #[test]
@@ -621,7 +646,7 @@ fn imported_templates_are_fixed_values_returned_from_functions_and_checked_at_na
     #[derive(Default)]
     struct Messages(Vec<Vec<i32>>);
     impl Host for Messages {
-        const AUTHORED_NATIVES: NativeBindings<Self> = NativeBindings::<Self>::new()
+        const AUTHORED_NATIVES: AuthoredBindings<Self> = AuthoredBindings::<Self>::new()
             .register_typed(CHARACTER, |_, args, _| {
                 Ok(NativeResult::Continue(Some(args[0])))
             })
@@ -756,8 +781,8 @@ fn template_placeholders_types_and_bounds_fail_before_activation() {
 const VIEW: Type = Type::Collection {
     name: "view::Values",
     element: &Type::I32,
-    count: 6,
-    get: 7,
+    count: "view::count",
+    get: "view::get",
 };
 const VIEW_ALL: NativeDeclaration = NativeDeclaration {
     name: "view::all",
@@ -768,14 +793,14 @@ const VIEW_ALL: NativeDeclaration = NativeDeclaration {
 };
 const VIEW_COUNT: NativeDeclaration = NativeDeclaration {
     name: "view::count",
-    opcode: 6,
+    opcode: 0x306,
     parameters: &[VIEW],
     result: Some(Type::I32),
     suspends: false,
 };
 const VIEW_GET: NativeDeclaration = NativeDeclaration {
     name: "view::get",
-    opcode: 7,
+    opcode: 0x307,
     parameters: &[VIEW, Type::I32],
     result: Some(Type::I32),
     suspends: false,
@@ -801,7 +826,7 @@ fn host_collection_iteration_retains_one_view_and_propagates_lifetime_and_bounds
         }
     }
     impl Host for ViewHost {
-        const AUTHORED_NATIVES: NativeBindings<Self> = NativeBindings::<Self>::new()
+        const AUTHORED_NATIVES: AuthoredBindings<Self> = AuthoredBindings::<Self>::new()
             .register_typed(VIEW_ALL, |host, _, _| {
                 host.created += 1;
                 Ok(NativeResult::Continue(Some(42)))
@@ -915,8 +940,8 @@ fn collection_descriptors_are_checked_before_lowering() {
                 result: Some(Type::Collection {
                     name: "view::Bad",
                     element: &Type::I32,
-                    count: 6,
-                    get: 6,
+                    count: "view::count",
+                    get: "view::count",
                 }),
                 ..VIEW_ALL
             },
@@ -928,8 +953,8 @@ fn collection_descriptors_are_checked_before_lowering() {
                 result: Some(Type::Collection {
                     name: "view::Bad",
                     element: &Type::Message,
-                    count: 6,
-                    get: 7,
+                    count: "view::count",
+                    get: "view::get",
                 }),
                 ..VIEW_ALL
             },
@@ -953,10 +978,17 @@ fn formatting_preserves_comments_and_utf8_and_is_idempotent() {
     build(&formatted);
 }
 
+const AUTHORED_KINDS: [ScriptKind; 4] = [
+    ScriptKind::Field,
+    ScriptKind::Menu,
+    ScriptKind::Model,
+    ScriptKind::Library,
+];
+
 #[test]
 fn script_headers_are_required_unambiguous_and_preserved_by_formatting() {
-    for kind in [ScriptKind::Field, ScriptKind::Model, ScriptKind::Library] {
-        let source = format!("// Host declaration\nscript {kind};pub fn main(){{}}");
+    for kind in AUTHORED_KINDS {
+        let source = format!("// Host declaration\nscript {kind};pub task run(){{}}");
         assert_eq!(script_kind("main", &source).unwrap(), kind);
         assert_eq!(
             compile(
@@ -1002,13 +1034,13 @@ fn script_headers_are_required_unambiguous_and_preserved_by_formatting() {
 
 #[test]
 fn imports_respect_script_kinds_and_libraries_use_the_entry_hosts_natives() {
-    for root in [ScriptKind::Field, ScriptKind::Model, ScriptKind::Library] {
-        for imported in [ScriptKind::Field, ScriptKind::Model, ScriptKind::Library] {
+    for root in AUTHORED_KINDS {
+        for imported in AUTHORED_KINDS {
             for import in ["helpers", "helpers::value"] {
                 let sources = BTreeMap::from([
                     (
                         "main".into(),
-                        format!("script {root}; use {import}; pub fn main() {{}}"),
+                        format!("script {root}; use {import}; pub task run() {{}}"),
                     ),
                     (
                         "helpers".into(),
@@ -1043,6 +1075,219 @@ fn imports_respect_script_kinds_and_libraries_use_the_entry_hosts_natives() {
     ]);
     assert!(compile("main", &sources, &[RECORD]).is_ok());
     assert!(compile("main", &sources, &[]).is_err());
+}
+
+#[test]
+fn menu_entry_requires_a_public_run_task_with_matching_request_and_reply() {
+    for entry in [
+        "pub task open() {}",
+        "task run() {}",
+        "pub fn run() {}",
+        "pub task run(n: i32) {}",
+        "pub task run() -> i32 { return 1; }",
+    ] {
+        let sources = BTreeMap::from([("screen".into(), format!("script menu; {entry}"))]);
+        let error = compile("screen", &sources, &[]).unwrap_err();
+        assert!(error.message.contains("pub task run()"), "{error}");
+    }
+}
+
+#[test]
+fn controller_and_painter_share_typed_slots_by_scope_and_qualified_name() {
+    let shared = r#"
+        script library;
+        pub enum Mode { Idle = 5, Open = 9 }
+        pub struct Row { count: i32 }
+        pub struct View { mode: Mode, rows: [Row; 2] }
+        pub instance view: View = View {
+            rows: [Row { count: 3 }, Row { count: 4 }], mode: Mode::Idle
+        };
+        pub visit index: i32 = 0;
+        pub session delta: i32 = 0;
+        pub encounter active: bool = false;
+    "#;
+    let control = r#"
+        script menu;
+        use shared;
+        use game;
+        state start: i32 = 1;
+        fn change_other_row() -> i32 {
+            shared::view.rows[0].count = 8;
+            return shared::delta;
+        }
+        pub task run() {
+            shared::index = start;
+            shared::delta = 2;
+            shared::active = true;
+            let mut next = shared::view;
+            next.mode = shared::Mode::Open;
+            shared::view = next;
+            shared::view.rows[shared::index].count += change_other_row();
+            await game::wait(1ticks);
+            shared::active = false;
+        }
+    "#;
+    let paint = r#"
+        script menu;
+        use shared;
+        use game;
+        pub task run() {
+            game::record(i32(shared::view.mode));
+            if shared::active {
+                for row in shared::view.rows { game::record(row.count); }
+            }
+        }
+    "#;
+    let sources = BTreeMap::from([
+        ("shared".into(), shared.into()),
+        ("control".into(), control.into()),
+        ("paint".into(), paint.into()),
+    ]);
+    let control = Arc::new(compile("control", &sources, &[WAIT]).unwrap().program);
+    let paint = compile_menu_painter("paint", &sources, &[RECORD]).unwrap();
+    let paint = Arc::new(paint.program);
+    let redraw = |host: &mut TestHost| {
+        let mut vm = Vm::new(paint.clone(), paint.entry()).unwrap();
+        vm.run(host, &mut Memory::default(), 1000)
+    };
+    let mut vm = Vm::new(control.clone(), control.entry()).unwrap();
+    let mut host = TestHost::default();
+    let mut memory = Memory::default();
+    redraw(&mut host).unwrap();
+    assert!(host.menu.is_empty());
+    assert_eq!(
+        vm.run(&mut host, &mut memory, 1000).unwrap().event,
+        RunEvent::Suspended {
+            opcode: WAIT.opcode
+        }
+    );
+    for (scope, key, value) in [
+        (StateScope::Instance, "view.rows[1].count", 6),
+        (StateScope::Visit, "index", 1),
+        (StateScope::Session, "delta", 2),
+        (StateScope::Encounter, "active", 1),
+    ] {
+        assert_eq!(host.menu[&(scope, format!("shared::{key}"))], value);
+    }
+    redraw(&mut host).unwrap();
+    vm.complete(None, &mut memory).unwrap();
+    vm.run(&mut host, &mut memory, 1000).unwrap();
+    redraw(&mut host).unwrap();
+    assert_eq!(host.records, [5, 9, 8, 6, 9]);
+    assert!(host.state.is_empty());
+
+    for (scope, name) in [
+        (StateScope::Instance, "shared::view.mode"),
+        (StateScope::Encounter, "shared::active"),
+    ] {
+        let key = (scope, name.to_owned());
+        let previous = host.menu.insert(key.clone(), 2).unwrap();
+        assert_eq!(
+            redraw(&mut host).unwrap_err().fault,
+            Fault::State(name.into())
+        );
+        host.menu.insert(key, previous);
+    }
+}
+
+#[test]
+fn indexed_menu_write_checks_the_whole_row_before_storing() {
+    let source = r#"
+        script menu;
+        struct Row { active: bool, value: i32 }
+        session rows: [Row; 2] = [Row { active: false, value: 1 }, Row { active: true, value: 2 }];
+        pub task run(index: i32) -> i32 {
+            rows[index] = Row { active: false, value: 9 };
+            return rows[index].value;
+        }
+    "#;
+    let program = Arc::new(build(source).program);
+    let mut host = TestHost::default();
+    let run = |index, host: &mut TestHost| {
+        let mut vm = Vm::with_arguments(program.clone(), 0, &[index]).unwrap();
+        vm.run(host, &mut Memory::default(), 1000)
+            .map(|_| vm.result().unwrap())
+    };
+    for index in [-1, 2] {
+        assert_eq!(run(index, &mut host).unwrap_err().fault, Fault::Bounds);
+        assert!(host.menu.is_empty());
+    }
+    assert_eq!(run(1, &mut host).unwrap(), [9]);
+    assert_eq!(host.menu.len(), 2);
+}
+
+#[test]
+fn menu_scopes_share_the_slot_limit_and_exclude_persistent_state() {
+    let values = vec!["0"; VALUE_SLOT_LIMIT - 3].join(",");
+    let source = format!(
+        "script menu; state saved: i32 = 1; instance index: i32 = 0;
+         visit rows: [i32; {}] = [{values}]; session x: i32 = 0; encounter y: i32 = 0;
+         pub task run() {{}}",
+        VALUE_SLOT_LIMIT - 3
+    );
+    build(&source);
+    let sources = BTreeMap::from([("main".into(), source + "visit extra: bool = false;")]);
+    let err = compile("main", &sources, &[]).unwrap_err();
+    assert!(err.message.contains("slots"), "{err}");
+}
+
+#[test]
+fn menu_restrictions_apply_in_imported_libraries() {
+    let sources = |declarations: &str, body: &str| {
+        let shared = format!(
+            "script library; state saved: i32 = 0; {declarations} pub task update() {{ {body} }}"
+        );
+        let entry = "use shared; pub task run() { await shared::update(); }";
+        BTreeMap::from([
+            ("shared".into(), shared),
+            ("screen".into(), format!("script menu; {entry}")),
+            ("field".into(), format!("script field; {entry}")),
+        ])
+    };
+    for keyword in ["instance", "visit", "session", "encounter"] {
+        let decl = format!("struct Row {{ n: i32 }} {keyword} rows: [Row; 1] = [Row {{ n: 1 }}];");
+        let scripts = sources(&decl, "rows[0].n += 1;");
+        compile("screen", &scripts, &[]).unwrap();
+        let err = compile_menu_painter("screen", &scripts, &[]).unwrap_err();
+        assert_eq!(err.location.file, "shared");
+        assert!(err.message.contains("read-only"), "{err}");
+        let err = compile("field", &scripts, &[]).unwrap_err();
+        assert_eq!(err.location.file, "shared");
+        assert!(err.message.contains("menu"), "{err}");
+    }
+    let read = sources("", "let n = saved;");
+    compile("screen", &read, &[]).unwrap();
+    let err = compile_menu_painter("screen", &read, &[]).unwrap_err();
+    assert!(err.message.contains("persistent script state"), "{err}");
+
+    for (body, expected) in [
+        ("saved += 1;", "only read persistent state"),
+        ("let child = spawn work(); await child;", "cannot spawn"),
+    ] {
+        let scripts = sources("task work() {}", body);
+        compile("field", &scripts, &[]).unwrap();
+        let error = compile("screen", &scripts, &[]).unwrap_err();
+        assert!(error.message.contains(expected), "{error}");
+        assert_eq!(error.location.file, "shared");
+    }
+}
+
+#[test]
+fn menu_state_requires_typed_constant_defaults_and_matching_writes() {
+    for source in [
+        "script model; visit n: i32 = 0; pub task run() {}",
+        "script library; visit view = 1;",
+        "script library; session text: string = \"program index\";",
+        "script library; encounter n: i32 = 0; session m: i32 = n;",
+        "script library; visit rows: [bool; 1] = [true]; fn set() { rows[0] = 1; }",
+        "script library; instance n: i32 = 0; const c: i32 = n;",
+        "script library; struct View { x: bool } instance v: View = View { x: 1 };",
+        "script library; struct View { x: i32, y: i32 } instance v: View = View { x: 1, x: 2 };",
+        "script library; struct View { x: bool } instance v: View = View { x: true }; fn set() { v.x = 1; }",
+    ] {
+        let sources = BTreeMap::from([("screen".into(), source.into())]);
+        assert!(compile("screen", &sources, &[]).is_err(), "{source}");
+    }
 }
 
 #[test]

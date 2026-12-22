@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use symphonia_script::Program;
 use symphonia_script::authored::{NativeDeclaration, Type};
 use symphonia_script_compiler::{ScriptKind, SourceResolver};
-use symphonia_script_vm::{Host, Memory, NativeBindings, NativeResult, RunEvent, Vm};
+use symphonia_script_vm::{AuthoredBindings, Host, Memory, NativeResult, RunEvent, Vm};
 
 const NODE: Type = Type::Handle("model::Node");
 const INSTRUCTION_BUDGET: u32 = 10_000;
@@ -40,7 +40,7 @@ impl Native {
         };
         NativeDeclaration {
             name,
-            opcode: self as u8,
+            opcode: self as u16,
             parameters,
             result,
             suspends: false,
@@ -68,7 +68,7 @@ fn vector(arguments: &[i32]) -> [f32; 3] {
 }
 
 impl Host for ModelHost<'_> {
-    const AUTHORED_NATIVES: NativeBindings<Self> = NativeBindings::<Self>::new()
+    const AUTHORED_NATIVES: AuthoredBindings<Self> = AuthoredBindings::<Self>::new()
         .register_typed(Native::Translation.declaration(), |host, args, _| {
             host.pose.translation = Some(vector(args));
             Ok(NativeResult::Continue(None))

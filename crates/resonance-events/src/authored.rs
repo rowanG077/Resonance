@@ -7,7 +7,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use symphonia_script::authored::{MessagePart, NativeDeclaration, TextReferenceKind, Type};
-use symphonia_script_vm::{Host, NativeBindings, NativeResult, NativeValue};
+use symphonia_script_vm::{AuthoredBindings, Host, NativeBindings, NativeResult, NativeValue};
 mod actors;
 mod exploration;
 mod media;
@@ -166,8 +166,8 @@ impl Host for NativeHost<'_> {
     fn native_asset_resolver(&self) -> Option<&dyn symphonia_script_vm::NativeAssetResolver> {
         Some(self.resources)
     }
-    const AUTHORED_NATIVES: NativeBindings<Self> = {
-        let bindings = NativeBindings::<Self>::new()
+    const AUTHORED_NATIVES: AuthoredBindings<Self> = {
+        let bindings = AuthoredBindings::<Self>::new()
             .function(
                 "game::field::release_control",
                 &[],
