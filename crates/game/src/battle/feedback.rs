@@ -1,6 +1,7 @@
 //! Optional scene resources. None of these participate in battle admission or gameplay.
 use resonance_battle::{
-    ActorId, Cue, EffectAppearance, MotionBinding, RescueKind, Sound, TechniqueId,
+    ActionId, Activity, ActorId, BattleFrame, CastPhase, Cue, EffectAppearance, EffectFollow,
+    EffectRequest, MotionBinding, RescueKind, Sound, TechniqueId, VoicePriority, VoiceTiming,
 };
 use std::{borrow::Cow, collections::BTreeMap};
 
@@ -55,7 +56,111 @@ pub struct CastingFeedback {
     pub tint: resonance_content::battle_effect::EffectTint,
 }
 
+/// Speech joins the actor's channel at the event. Effects and sounds can wait
+/// until the scene has processed the remaining gameplay events.
+pub struct CastCues {
+    pub voice: Option<Cue>,
+    pub effect: Option<Cue>,
+    pub sound: Option<Cue>,
+    pub announce: bool,
+}
+
 impl CastingFeedback {
+    pub fn resolve(
+        &self,
+        frame: &BattleFrame,
+        actor: ActorId,
+        source: Option<ActionId>,
+        phase: CastPhase,
+        healing_target_lost: Option<Sound>,
+    ) -> Option<CastCues> {
+        let owner = &frame.actors[actor.index()];
+        let casting = matches!(owner.activity, Activity::Casting { .. });
+        let mut appearance = None;
+        let mut sound = None;
+        let mut voice = None;
+        match phase {
+            CastPhase::Chanting => {
+                if !casting && owner.activity != Activity::Recovering {
+                    return None;
+                }
+                appearance = Some(self.chant_effect);
+            }
+            CastPhase::Charged => appearance = Some(self.charged_effect),
+            CastPhase::Stored => appearance = Some(self.stored_effect),
+            CastPhase::SceneOpening => appearance = Some(self.opening_effect?),
+            CastPhase::Released => appearance = Some(self.release_effect),
+            _ if !casting => return None,
+            CastPhase::Started => sound = self.start_sound,
+            CastPhase::Incantation => voice = self.chant_voice,
+            CastPhase::SelfIncantation => voice = self.self_chant_voice,
+            CastPhase::FallbackIncantation { .. } => voice = self.fallback_voice,
+            CastPhase::HealingTargetLost { .. } => voice = healing_target_lost,
+        }
+        let announce = phase == CastPhase::SceneOpening
+            || (phase == CastPhase::Released && self.opening_effect.is_none());
+        if announce {
+            sound = self.release_sound;
+            voice = self.release_voice;
+        }
+        // The summon's entrance supplies its own release effect and sound.
+        if phase == CastPhase::Released && frame.summon.and_then(|s| s.owner) == Some(actor) {
+            appearance = None;
+            sound = None;
+        }
+        let effect = appearance.map(|appearance| {
+            let (origin, follow) = if phase == CastPhase::Chanting {
+                (owner.position, EffectFollow::Actor(actor))
+            } else {
+                (owner.effect_origin(), EffectFollow::Center(actor))
+            };
+            let request = EffectRequest {
+                owner: actor,
+                target: actor,
+                appearance,
+                origin,
+                heading: owner.heading,
+                follow: Some(follow),
+                scale: owner.effect_scale,
+                tint: if phase == CastPhase::Stored {
+                    Default::default()
+                } else {
+                    self.tint
+                },
+            };
+            if phase == CastPhase::SceneOpening {
+                Cue::InitializedEffect(request)
+            } else {
+                Cue::Effect(request)
+            }
+        });
+        let position = owner.audio_position();
+        Some(CastCues {
+            effect,
+            announce,
+            sound: sound.map(|sound| Cue::Sound {
+                actor,
+                sound,
+                position,
+                priority: 1,
+            }),
+            voice: voice.map(|sound| Cue::Voice {
+                actor,
+                action: source,
+                sound,
+                position,
+                priority: VoicePriority::Action,
+                centered: false,
+                timing: match phase {
+                    CastPhase::FallbackIncantation { .. } | CastPhase::HealingTargetLost { .. } => {
+                        VoiceTiming::IfIdle
+                    }
+                    _ => VoiceTiming::Immediate,
+                },
+            }),
+        })
+    }
+
     pub fn notice_duration(&self) -> u16 {
         const RESIDENT_SPELL_TICKS: u16 = 90;
         const STORED_SPELL_TICKS: u16 = 315;

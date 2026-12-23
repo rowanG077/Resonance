@@ -1,7 +1,7 @@
 //! Prepare contact sound tables and actor voice choices from the encounter files.
 use super::{model::ModelSource, voice::Resolver};
 use anyhow::Result;
-use resonance_battle::Sound;
+use resonance_battle::{BattleFrame, ContactSource, Cue, Side, Sound};
 use resonance_content::{items, sound::Role};
 use std::collections::BTreeMap;
 use symphonia_constants::BattleCue;
@@ -39,6 +39,44 @@ pub struct ContactAudio {
     pub guard: Option<Sound>,
     pub guard_break: Option<Sound>,
     pub overlimit: Option<Sound>,
+}
+
+impl ContactAudio {
+    /// Ordinary impacts only. The live scene handles guards and Over Limit.
+    pub fn impact_sound(&self, frame: &BattleFrame, cue: &Cue) -> Option<Cue> {
+        let Cue::Hit {
+            source,
+            owner,
+            actor,
+            position,
+            element,
+            contact_sound,
+            ..
+        } = *cue
+        else {
+            return None;
+        };
+        let attacker = &frame.actors[owner.index()];
+        let sound = if let Some(sound) = contact_sound {
+            sound
+        } else if let Some(element) = element {
+            self.elements[element as usize]?
+        } else if attacker.side == Side::Party
+            && !matches!(source, ContactSource::Projectile(_))
+            && let Some(weapon) = &attacker.equipment.weapon
+            && let Some(&sound) = self.weapons.get(weapon)
+        {
+            sound
+        } else {
+            self.actors.get(owner.index())?.neutral?
+        };
+        Some(Cue::Sound {
+            actor,
+            sound,
+            position,
+            priority: 1,
+        })
+    }
 }
 
 pub fn prepare(
