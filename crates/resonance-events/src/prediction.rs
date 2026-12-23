@@ -189,6 +189,12 @@ impl crate::battle::Request {
     }
 }
 
+impl crate::menu::Request {
+    pub fn fork_for_prediction(&self, fork: &mut OperationFork) -> Self {
+        self.fork(fork)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
