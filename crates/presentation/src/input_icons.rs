@@ -279,6 +279,18 @@ pub(crate) fn short_label(input: &PhysicalInput) -> String {
 }
 pub(crate) fn name(input: &PhysicalInput) -> String {
     match input {
+        PhysicalInput::Action(action) => {
+            use resonance_content::input::ArteAction::*;
+            match action {
+                Tech => "pad_b",
+                MoveUp => "stick_l_up",
+                MoveDown => "stick_l_down",
+                MoveHorizontal => "stick_l_horizontal",
+                CameraUp => "stick_r_up",
+                CameraDown => "stick_r_down",
+            }
+            .into()
+        }
         PhysicalInput::Direction(direction) => {
             use resonance_content::input::{DirectionSlot::*, DirectionSource::*};
             match (direction.source, direction.slot) {
