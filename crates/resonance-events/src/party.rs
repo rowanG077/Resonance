@@ -770,6 +770,7 @@ pub(crate) mod tests {
             (
                 key(id as u16),
                 Technique {
+                    target: Default::default(),
                     tp,
                     tp_percent: false,
                     unison_usable: false,

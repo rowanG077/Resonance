@@ -115,6 +115,27 @@ impl Member {
         Ok(learned)
     }
 
+    pub fn can_forget_technique(&self, id: &ArteKey, tech: &Technique) -> bool {
+        self.doll_progress.is_none()
+            && self.techniques.contains(id)
+            && !tech.alternatives.is_empty()
+    }
+
+    pub fn field_cast(
+        &self,
+        data: &MenuData,
+        id: &ArteKey,
+        tech: &Technique,
+        at_save_point: bool,
+    ) -> Option<(TechniqueUse, u16)> {
+        let action = tech.field_use?;
+        if !self.can_lead_field() || self.ailments.curse || !self.techniques.contains(id) {
+            return None;
+        }
+        let cost = self.technique_cost_for(data, tech, at_save_point);
+        (self.tp >= cost).then_some((action, cost))
+    }
+
     pub fn technique_cost(&self, data: &MenuData, id: &ArteKey, at_save_point: bool) -> u16 {
         self.technique_cost_for(data, &data.techniques[id], at_save_point)
     }
@@ -274,8 +295,8 @@ impl Party {
         id: &ArteKey,
     ) -> Result<bool, String> {
         let tech = data.techniques.get(id).ok_or("unknown technique")?;
-        let target = self.members.get_mut(member).ok_or("unknown party member")?;
-        if !target.techniques.contains(id) || tech.alternatives.is_empty() {
+        let target = self.members.get(member).ok_or("unknown party member")?;
+        if !target.can_forget_technique(id, tech) {
             return Ok(false);
         }
         // Forgetting clears current membership and assignments while retaining
@@ -325,16 +346,9 @@ impl Party {
     ) -> Result<Option<ServiceCue>, String> {
         let tech = data.techniques.get(id).ok_or("unknown technique")?;
         let caster_data = self.members.get(caster).ok_or("unknown caster")?;
-        let Some(action) = tech.field_use else {
+        let Some((action, cost)) = caster_data.field_cast(data, id, tech, at_save_point) else {
             return Ok(None);
         };
-        let cost = caster_data.technique_cost_for(data, tech, at_save_point);
-        if !caster_data.can_lead_field()
-            || !caster_data.techniques.contains(id)
-            || caster_data.tp < cost
-        {
-            return Ok(None);
-        }
         if !self.contains_member(caster) || !self.contains_member(target) {
             return Ok(None);
         }

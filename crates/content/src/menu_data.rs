@@ -142,6 +142,7 @@ pub struct MenuData {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Technique {
+    pub target: crate::arte::TechniqueTarget,
     pub tp: u8,
     pub tp_percent: bool,
     pub unison_usable: bool,

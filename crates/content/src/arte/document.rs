@@ -80,6 +80,7 @@ pub fn load_namespace(library: &crate::library::Library) -> Result<Prepared> {
         menu.insert(
             key.clone(),
             Technique {
+                target: rule.capabilities.target,
                 tp: rule.tp_cost,
                 tp_percent: entry.menu.tp_percent,
                 unison_usable: unison.is_some_and(|u| u.eligible_ingredient(key, entry).is_some()),
