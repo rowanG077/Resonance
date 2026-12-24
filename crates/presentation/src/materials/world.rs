@@ -127,6 +127,7 @@ impl From<&WorldSurface> for SurfaceKey {
             depth_equal: surface.depth_equal,
             depth_write: surface.depth_write,
             blend: surface.blend,
+            preserve_alpha: false,
             multiply_alpha_only: surface.multiply_alpha_only,
             cull: surface.cull,
         }

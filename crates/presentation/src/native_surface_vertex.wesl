@@ -105,6 +105,10 @@ fn vertex(vertex: Vertex) -> VertexOutput {
 
     out.world_position = world_from_local * vec4<f32>(vertex.position, 1.0);
     out.position = position_world_to_clip(out.world_position.xyz);
+    // Particle groups clip against the floor in the owner's scene, before
+    // that scene is scaled, tilted and positioned inside a menu viewport.
+    @if(!WORLD_SURFACE)
+    out.world_position.w = vertex.position.y;
     @if(WORLD_SURFACE)
     {
         let depth = -position_world_to_view(out.world_position.xyz).z;

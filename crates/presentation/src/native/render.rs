@@ -363,13 +363,14 @@ impl Material {
                 textures.iter().flatten().any(|id| images.contains(id))
             }
             Self::Ui { textures, .. } => textures.iter().any(|id| images.contains(id)),
-            Self::Output { source, overlay } => {
-                images.contains(source) || overlay.is_some_and(|id| images.contains(&id))
+            Self::Output { source, overlay }
+            | Self::Composite {
+                source,
+                previous: overlay,
+            } => images.contains(source) || overlay.is_some_and(|id| images.contains(&id)),
+            Self::Text { source } | Self::Backdrop { source } | Self::Glow { source } => {
+                images.contains(source)
             }
-            Self::Text { source }
-            | Self::Backdrop { source }
-            | Self::Composite { source }
-            | Self::Glow { source } => images.contains(source),
             Self::Water { reflection } => images.contains(reflection),
             Self::SceneSample { mask, .. } => mask.is_some_and(|id| images.contains(&id)),
             Self::Refraction { atlas } => atlas.iter().any(|id| images.contains(id)),
@@ -975,7 +976,7 @@ impl Renderer {
                     _ => ("output", None),
                 };
                 descriptor.label = Some(format!("resonance/native-{entry}").into());
-                if key.material == MaterialKey::Output {
+                if matches!(key.material, MaterialKey::Output | MaterialKey::Composite) {
                     descriptor.layout[1] = self.layouts.output.clone();
                 }
                 descriptor.vertex.shader_defs = flat_defs(layout);
@@ -1119,7 +1120,11 @@ impl Renderer {
                     )
                 })
             }
-            Material::Output { source, overlay } => {
+            Material::Output { source, overlay }
+            | Material::Composite {
+                source,
+                previous: overlay,
+            } => {
                 let source = images.get(*source)?;
                 // Without an overlay the shader ignores the second texture.
                 let overlay = match overlay {
@@ -1157,7 +1162,6 @@ impl Renderer {
             }
             Material::Text { source }
             | Material::Backdrop { source }
-            | Material::Composite { source }
             | Material::Glow { source }
             | Material::Water { reflection: source } => {
                 let source = images.get(*source)?;

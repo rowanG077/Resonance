@@ -174,7 +174,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     @if(CLAMP_COLOR)
     color.a = floor(color.a * 255. + 0.5) / 255.;
     @if(!WORLD_SURFACE)
-    if (material.flags & 2u) != 0u && in.world_position.y < 0. { discard; }
+    if (material.flags & 2u) != 0u && in.world_position.w < 0. { discard; }
     if color.a < material.alpha_cutoff { discard; }
     // One-byte opacity covers geometry but contributes no blended color.
     @if(CLAMP_COLOR) {

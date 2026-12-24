@@ -373,7 +373,7 @@ fn setup(
         .id();
     let composite = composites.add(Composite {
         image: target,
-        opacity: 0.,
+        ..default()
     });
     let quad = commands
         .spawn((
