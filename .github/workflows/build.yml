@@ -161,6 +161,15 @@ jobs:
           # A stale --exact filter also exits successfully.
           grep -F 'test result: ok. 1 passed' target/save-archive.log
 
+      - name: Check effect comparison gates and generators
+        if: matrix.platform == 'linux-x64'
+        env:
+          RESONANCE_ORACLE: ${{ github.workspace }}/target/release-fast/resonance-oracle
+        run: |
+          cargo build --locked --profile release-fast -p resonance-oracle
+          python3 -m pip install --target target/oracle-tests numpy Pillow
+          PYTHONPATH=target/oracle-tests python3 -m unittest discover -s tools/oracle -p 'test_effect*.py'
+
       - name: Install crash analysis tools
         run: |
           cargo install --locked --version 2.3.9 dump_syms
@@ -169,13 +178,6 @@ jobs:
       - name: Resolve an application crash to its source
         if: needs.prepare.outputs.publish != 'true'
         run: python tools/ci/crash_symbols.py --verify target/smoke/crash-symbols
-
-      - name: Check effect comparison gates and generators
-        if: matrix.platform == 'linux-x64'
-        run: |
-          python3 -m venv target/oracle-tests
-          target/oracle-tests/bin/pip install numpy Pillow
-          target/oracle-tests/bin/python -m unittest discover -s tools/oracle -p 'test_effect*.py'
 
       - name: Install pinned Windows software renderer and shader compiler
         if: runner.os == 'Windows'
