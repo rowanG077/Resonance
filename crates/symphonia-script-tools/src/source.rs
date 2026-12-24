@@ -10,6 +10,9 @@ pub(crate) fn reject_symlinks(path: &Path) -> Result<(), Error> {
     let mut current = PathBuf::new();
     for part in path.components() {
         current.push(part);
+        if matches!(part, std::path::Component::Prefix(_)) {
+            continue;
+        }
         match fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(Error::SourcePath(current));

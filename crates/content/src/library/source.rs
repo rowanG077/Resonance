@@ -113,6 +113,10 @@ pub(super) fn reject_links(path: &Path) -> Result<()> {
     let mut current = PathBuf::new();
     for part in std::path::absolute(path)?.components() {
         current.push(part);
+        // A Windows drive prefix such as \\?\C: names a device until the root separator.
+        if matches!(part, std::path::Component::Prefix(_)) {
+            continue;
+        }
         match fs::symlink_metadata(&current) {
             Ok(metadata) => ensure!(
                 !metadata.file_type().is_symlink(),

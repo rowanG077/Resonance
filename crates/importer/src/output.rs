@@ -257,6 +257,9 @@ pub(crate) fn checked(path: &Path) -> Result<PathBuf> {
             }
             part => result.push(part.as_os_str()),
         }
+        if matches!(component, Component::Prefix(_)) {
+            continue;
+        }
         match fs::symlink_metadata(&result) {
             Ok(metadata) => ensure!(
                 !metadata.file_type().is_symlink(),
