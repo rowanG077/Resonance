@@ -543,10 +543,64 @@ impl View {
             .iter()
             .enumerate()
             .filter(|_| stage_valid)
-            .map(|(slot, layer)| Ok((u8::try_from(slot)?, Part::load(layer.model.clone(), server))))
+            .map(|(slot, layer)| {
+                Ok((
+                    u8::try_from(slot)?,
+                    Part::load(layer.model.clone(), server, None),
+                ))
+            })
             .collect::<Result<_>>()?;
-        let mut prepared = BTreeMap::new();
         let mut model_particles = model_particles::Pool::default();
+        let prepared = Model::load(models, server, &diagnostics, &mut model_particles, None)?;
+        let effects = effects::Effects::load(
+            effect_banks,
+            accessories
+                .iter()
+                .find(|wing| wing.sparkle_texture().is_some()),
+            server,
+            common,
+            diagnostics.clone(),
+        )?;
+        Ok(Self {
+            stage_color: stage_color::State::new(stage.color),
+            activation_feedback: Default::default(),
+            stage,
+            scenery,
+            scenery_models,
+            scenery_clock: SceneryClock::default(),
+            scenery_alpha: BTreeMap::new(),
+            models: prepared,
+            model_particles,
+            accessories: accessories
+                .into_iter()
+                .map(accessories::State::new)
+                .collect(),
+            effects,
+            trails: trails::Trails::load(trail_assets, files, server, common, diagnostics.clone())?,
+            diagnostics,
+            toon,
+            sampled,
+            camera: None,
+            warmup: None,
+            prepared: false,
+            active: false,
+            held_pose: Vec::new(),
+            sampling: Default::default(),
+        })
+    }
+}
+
+impl Model {
+    /// Playable actors use the same material, skeleton and instance checks in
+    /// menu portraits as they do in a live encounter.
+    fn load(
+        models: Vec<RenderModel>,
+        server: &AssetServer,
+        diagnostics: &Diagnostics,
+        model_particles: &mut model_particles::Pool,
+        loads: Option<&crate::loading::LoadTasks>,
+    ) -> Result<BTreeMap<resonance_battle::ResourceId, Self>> {
+        let mut prepared = BTreeMap::new();
         for model in models {
             let resource = model.resource;
             let result = (|| -> Result<()> {
@@ -594,7 +648,7 @@ impl View {
                                     .context("missing particle layer bone offset")?,
                             );
                         }
-                        parts.push(Part::load(part, server));
+                        parts.push(Part::load(part, server, loads));
                     }
                 }
                 let instances = match model.instances {
@@ -639,43 +693,11 @@ impl View {
                 diagnostics.report(&format!("battle render model {resource}"), error)?;
             }
         }
-        let effects = effects::Effects::load(
-            effect_banks,
-            accessories
-                .iter()
-                .find(|wing| wing.sparkle_texture().is_some()),
-            server,
-            common,
-            diagnostics.clone(),
-        )?;
-        Ok(Self {
-            stage_color: stage_color::State::new(stage.color),
-            activation_feedback: Default::default(),
-            stage,
-            scenery,
-            scenery_models,
-            scenery_clock: SceneryClock::default(),
-            scenery_alpha: BTreeMap::new(),
-            models: prepared,
-            model_particles,
-            accessories: accessories
-                .into_iter()
-                .map(accessories::State::new)
-                .collect(),
-            effects,
-            trails: trails::Trails::load(trail_assets, files, server, common, diagnostics.clone())?,
-            diagnostics,
-            toon,
-            sampled,
-            camera: None,
-            warmup: None,
-            prepared: false,
-            active: false,
-            held_pose: Vec::new(),
-            sampling: Default::default(),
-        })
+        Ok(prepared)
     }
+}
 
+impl View {
     pub fn images(&self) -> impl Iterator<Item = &Handle<Image>> {
         std::iter::once(&self.toon)
             .chain(self.scenery.iter().flat_map(|(_, p)| &p.textures))
@@ -772,6 +794,7 @@ impl View {
                 None,
                 &BTreeSet::new(),
                 false,
+                LAYER,
                 Some(&mut warmup.0.lock().unwrap().draws),
             );
             if let Err(error) = result {
@@ -800,6 +823,7 @@ impl View {
                         model.weapon_style,
                         &model.suppressed_nodes,
                         model.weapon_style.is_none(),
+                        LAYER,
                         (index == 0).then(|| &mut warm_report.draws),
                     );
                     if let Err(error) = result {
@@ -1048,115 +1072,48 @@ impl View {
                 part.visible(commands, false);
             }
         }
-        let wanted: BTreeSet<_> = frame
-            .models
-            .iter()
-            .map(|m| (m.resource, Key::Actor(m.actor)))
-            .chain(
-                frame
-                    .weapons
-                    .iter()
-                    .map(|m| (m.resource, Key::Weapon(m.owner, m.slot))),
-            )
-            .chain(
-                accessory_frames
-                    .iter()
-                    .map(|&(resource, key, _)| (resource, key)),
-            )
-            .collect();
-        for (&resource, model) in &mut self.models {
-            for instance in &mut model.instances {
-                if instance.key.is_none() {
-                    continue;
-                }
-                // Only claimed slots can need hiding; dormant pools stay hidden.
-                for part in &instance.parts {
-                    part.visible(commands, false);
-                }
-                if instance
-                    .key
-                    .is_some_and(|key| !wanted.contains(&(resource, key)))
-                {
-                    instance.key = None;
-                }
-            }
-        }
+        let mut draw = ModelDraw {
+            models: &mut self.models,
+            diagnostics: &self.diagnostics,
+            light: self.stage.light_position,
+            order: &order,
+            placement: None,
+            visible_draws: None,
+        };
+        draw.begin(&frame.models, &frame.weapons, accessory_frames, commands);
         for model in &frame.models {
-            self.model(
-                model.resource,
-                Key::Actor(model.actor),
-                model.visible && actor_visible(frame, model.actor),
-                model.tint,
-                Some(crate::battle::appearance::outline(
+            draw.body(
+                model,
+                actor_visible(frame, model.actor),
+                crate::battle::appearance::outline(
                     &frame.actors[model.actor.index()],
                     frame.recognized_result.is_none() && !frame.clock.paused(),
                     frame.update,
                     model.tint[3],
-                )),
-                model.material,
-                model.depth_write,
-                &model.world,
-                &model.bones,
-                Some(TextureFrame {
-                    layers: model.texture_layers,
-                    tick: model.texture_tick,
-                    next: sampling_input
-                        .next
-                        .and_then(|next| {
-                            next.models.iter().find(|next| {
-                                next.actor == model.actor && next.resource == model.resource
-                            })
+                ),
+                sampling_input
+                    .next
+                    .and_then(|next| {
+                        next.models.iter().find(|next| {
+                            next.actor == model.actor && next.resource == model.resource
                         })
-                        .map(|next| (next.texture_tick, sampling_input.alpha)),
-                }),
-                model.light,
-                None,
-                &order,
+                    })
+                    .map(|next| (next.texture_tick, sampling_input.alpha)),
                 commands,
                 globals,
                 surfaces,
             )?;
         }
         for model in &frame.weapons {
-            self.model(
-                model.resource,
-                Key::Weapon(model.owner, model.slot),
-                model.draw_visible() && actor_visible(frame, model.owner),
-                model.tint,
-                Some(default_outline(model.tint[3])),
-                model.material,
-                true,
-                &model.world,
-                &model.bones,
-                None,
-                None,
-                model.texture.as_ref().map(|t| (t.texture, t.offset)),
-                &order,
+            draw.weapon(
+                model,
+                actor_visible(frame, model.owner),
                 commands,
                 globals,
                 surfaces,
             )?;
         }
-        for &(resource, key, ref wing) in accessory_frames {
-            self.model(
-                resource,
-                key,
-                true,
-                wing.tint,
-                None,
-                wing.material,
-                wing.depth_write,
-                &wing.world,
-                &wing.bones,
-                None,
-                None,
-                wing.uv,
-                &order,
-                commands,
-                globals,
-                surfaces,
-            )?;
-        }
+        draw.accessories(accessory_frames, commands, globals, surfaces)?;
         self.effects.apply_models(
             &mut self.model_particles,
             particles,
@@ -1244,6 +1201,151 @@ impl View {
     pub fn restore_pose(&self, globals: &mut Query<&mut GlobalTransform>) -> Result<()> {
         restore_pose(&self.held_pose, globals)
     }
+}
+
+/// Draw only sampled model geometry. A menu viewport supplies its own
+/// placement, light and visibility fence without creating a battle stage.
+struct ModelDraw<'a> {
+    models: &'a mut BTreeMap<resonance_battle::ResourceId, Model>,
+    diagnostics: &'a Diagnostics,
+    light: [f32; 3],
+    order: &'a ActorOrder,
+    placement: Option<Mat4>,
+    visible_draws: Option<&'a mut Vec<Entity>>,
+}
+
+impl ModelDraw<'_> {
+    /// An action can temporarily substitute a weapon and then remove it.
+    /// Retire draws missing from this pose before reusing their slots.
+    fn begin(
+        &mut self,
+        bodies: &[resonance_battle::ModelFrame],
+        weapons: &[resonance_battle::WeaponFrame],
+        accessory_frames: &[(resonance_battle::ResourceId, Key, accessories::Frame)],
+        commands: &mut Commands,
+    ) {
+        let wanted: BTreeSet<_> = bodies
+            .iter()
+            .map(|m| (m.resource, Key::Actor(m.actor)))
+            .chain(
+                weapons
+                    .iter()
+                    .map(|m| (m.resource, Key::Weapon(m.owner, m.slot))),
+            )
+            .chain(
+                accessory_frames
+                    .iter()
+                    .map(|&(resource, key, _)| (resource, key)),
+            )
+            .collect();
+        for (&resource, model) in &mut *self.models {
+            for instance in &mut model.instances {
+                if instance.key.is_none() {
+                    continue;
+                }
+                // Only claimed slots can need hiding; dormant pools stay hidden.
+                for part in &instance.parts {
+                    part.visible(commands, false);
+                }
+                if instance
+                    .key
+                    .is_some_and(|key| !wanted.contains(&(resource, key)))
+                {
+                    instance.key = None;
+                }
+            }
+        }
+    }
+
+    fn accessories(
+        &mut self,
+        frames: &[(resonance_battle::ResourceId, Key, accessories::Frame)],
+        commands: &mut Commands,
+        globals: &mut Query<&mut GlobalTransform>,
+        surfaces: &mut Assets<TitleSurface>,
+    ) -> Result<()> {
+        for &(resource, key, ref wing) in frames {
+            self.model(
+                resource,
+                key,
+                true,
+                wing.tint,
+                None,
+                wing.material,
+                wing.depth_write,
+                &wing.world,
+                &wing.bones,
+                None,
+                None,
+                wing.uv,
+                commands,
+                globals,
+                surfaces,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn body(
+        &mut self,
+        model: &resonance_battle::ModelFrame,
+        visible: bool,
+        outline: [u8; 4],
+        next: Option<(u64, f32)>,
+        commands: &mut Commands,
+        globals: &mut Query<&mut GlobalTransform>,
+        surfaces: &mut Assets<TitleSurface>,
+    ) -> Result<()> {
+        self.model(
+            model.resource,
+            Key::Actor(model.actor),
+            model.visible && visible,
+            model.tint,
+            Some(outline),
+            model.material,
+            model.depth_write,
+            &model.world,
+            &model.bones,
+            Some(TextureFrame {
+                layers: model.texture_layers,
+                tick: model.texture_tick,
+                next,
+            }),
+            model.light,
+            None,
+            commands,
+            globals,
+            surfaces,
+        )
+    }
+
+    fn weapon(
+        &mut self,
+        model: &resonance_battle::WeaponFrame,
+        visible: bool,
+        commands: &mut Commands,
+        globals: &mut Query<&mut GlobalTransform>,
+        surfaces: &mut Assets<TitleSurface>,
+    ) -> Result<()> {
+        self.model(
+            model.resource,
+            Key::Weapon(model.owner, model.slot),
+            model.draw_visible() && visible,
+            model.tint,
+            Some(default_outline(model.tint[3])),
+            model.material,
+            true,
+            &model.world,
+            &model.bones,
+            None,
+            None,
+            model.texture.as_ref().map(|t| (t.texture, t.offset)),
+            commands,
+            globals,
+            surfaces,
+        )
+    }
 
     #[allow(clippy::too_many_arguments)] // One authoritative pose and the existing ECS render resources.
     fn model(
@@ -1260,12 +1362,11 @@ impl View {
         texture_layers: Option<TextureFrame>,
         light: Option<[f32; 3]>,
         texture_offset: Option<(usize, [f32; 2])>,
-        actor_order: &ActorOrder,
         commands: &mut Commands,
         globals: &mut Query<&mut GlobalTransform>,
         surfaces: &mut Assets<TitleSurface>,
     ) -> Result<()> {
-        let diagnostics = self.diagnostics.clone();
+        let diagnostics = self.diagnostics;
         let result = (|| -> Result<()> {
             let model = self
                 .models
@@ -1284,12 +1385,12 @@ impl View {
             let instance = &mut model.instances[index];
             instance.key = Some(key);
             let order = match key {
-                Key::Actor(actor) => Layer::Actor(actor_order.get(actor)?, ActorLayer::Body),
+                Key::Actor(actor) => Layer::Actor(self.order.get(actor)?, ActorLayer::Body),
                 Key::Weapon(actor, slot) => {
-                    weapon_layer(actor_order.get(actor)?, slot, model.weapon_style, false)
+                    weapon_layer(self.order.get(actor)?, slot, model.weapon_style, false)
                 }
                 Key::Accessory(actor, _, after_body) => Layer::Actor(
-                    actor_order.get(actor)?,
+                    self.order.get(actor)?,
                     if after_body {
                         ActorLayer::Front
                     } else {
@@ -1297,22 +1398,24 @@ impl View {
                     },
                 ),
                 Key::Independent(index) => {
-                    Layer::Actor(actor_order.independent(index)?, ActorLayer::Body)
+                    Layer::Actor(self.order.independent(index)?, ActorLayer::Body)
                 }
             };
+            let world = Mat4::from_cols_array_2d(world);
+            let world = self.placement.map_or(world, |root| root * world);
             for part in &mut instance.parts {
                 if part.disabled {
                     continue;
                 }
                 let result = (|| -> Result<()> {
                     part.visible(commands, visible);
-                    part.apply(Mat4::from_cols_array_2d(world), bones, globals)?;
+                    part.apply(world, bones, globals)?;
                     part.tint(
                         tint,
                         outline_tint,
                         material,
                         model.lit,
-                        light.unwrap_or(self.stage.light_position),
+                        light.unwrap_or(self.light),
                         depth_write,
                         surfaces,
                     )?;
@@ -1329,6 +1432,13 @@ impl View {
                             _ => 0,
                         };
                         let hidden = bone.is_some_and(|joint| bones.is_hidden(joint));
+                        if visible
+                            && !hidden
+                            && let Some(draws) = &mut self.visible_draws
+                            && !part.suppressed_draws.contains(&draw)
+                        {
+                            draws.push(draw);
+                        }
                         commands
                             .entity(draw)
                             .insert_if_neq(if hidden {
@@ -1369,7 +1479,9 @@ impl View {
         }
         Ok(())
     }
+}
 
+impl View {
     pub fn model_particle_stats(&self) -> ModelParticleStats {
         self.model_particles.stats()
     }
@@ -1527,8 +1639,15 @@ impl Part {
         self.disabled = true;
     }
 
-    fn load(spec: PreviewPart, server: &AssetServer) -> Self {
-        let gltf = server.load(spec.scene.mesh.clone());
+    fn load(
+        spec: PreviewPart,
+        server: &AssetServer,
+        loads: Option<&crate::loading::LoadTasks>,
+    ) -> Self {
+        let gltf = server
+            .load_builder()
+            .with_guard(loads.map(crate::loading::LoadTasks::ticket))
+            .load(spec.scene.mesh.clone());
         let textures = spec
             .scene
             .textures
@@ -1536,6 +1655,7 @@ impl Part {
             .map(|path| {
                 server
                     .load_builder()
+                    .with_guard(loads.map(crate::loading::LoadTasks::ticket))
                     .with_settings(|s: &mut ImageLoaderSettings| {
                         s.sampler = ImageSampler::linear();
                     })
@@ -1585,6 +1705,7 @@ impl Part {
         weapon_style: Option<WeaponStyle>,
         suppressed_nodes: &BTreeSet<usize>,
         body: bool,
+        render_layer: usize,
         warm: Option<&mut gpu::Report>,
     ) -> Result<()> {
         if self.bound {
@@ -1630,10 +1751,12 @@ impl Part {
             &template,
             bone_count,
             suppressed_nodes,
+            render_layer,
             warm,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn instantiate_template(
         &mut self,
         commands: &mut Commands,
@@ -1641,6 +1764,7 @@ impl Part {
         template: &crate::model_asset::Data,
         bone_count: usize,
         suppressed_nodes: &BTreeSet<usize>,
+        render_layer: usize,
         mut warm: Option<&mut gpu::Report>,
     ) -> Result<()> {
         profile_span!("battle model instantiation");
@@ -1648,7 +1772,7 @@ impl Part {
             .spawn((
                 Transform::default(),
                 Visibility::Hidden,
-                RenderLayers::layer(LAYER),
+                RenderLayers::layer(render_layer),
             ))
             .id();
         self.root = Some(root);
@@ -1660,7 +1784,7 @@ impl Part {
                     Transform::default(),
                     Visibility::Inherited,
                     ChildOf(root),
-                    RenderLayers::layer(LAYER),
+                    RenderLayers::layer(render_layer),
                     NoFrustumCulling,
                 ))
                 .id();

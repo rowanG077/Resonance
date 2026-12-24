@@ -5,7 +5,7 @@ use resonance_battle::{
 };
 
 #[derive(Default, Clone)]
-pub(super) struct Appearance {
+pub(crate) struct Appearance {
     colors: Vec<ActorColors>,
 }
 

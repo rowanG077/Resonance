@@ -26,6 +26,11 @@ impl PlaybackSettings {
 
 #[derive(Component)]
 pub(super) struct Sink(pub PlaybackHandle);
+
+/// Short-lived sources can play alongside the field or a suspended battle.
+/// The live device and offline renderer supply the same mixer interface.
+#[derive(Resource)]
+pub(super) struct OutputMixer(pub Control);
 impl Sink {
     pub fn pause(&self) {
         self.0.pause();
@@ -296,6 +301,7 @@ impl Device {
 }
 /// Live output and checkpoint replay both drive scenes from these playback clocks.
 pub(super) fn attach_players(world: &mut World, control: &Control) -> Result<()> {
+    world.get_resource_or_insert_with(|| OutputMixer(control.clone()));
     attach::<super::audio::GameAudio>(world, control)?;
     attach::<super::field_audio::FieldSource>(world, control)?;
     attach::<super::movie::MovieAudio>(world, control)?;

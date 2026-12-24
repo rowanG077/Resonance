@@ -87,7 +87,7 @@ impl Trails {
                                 sampler.validate()?;
                                 let handle = match wrapped_page(files, &mut image, &sampler)? {
                                     Some(page) => server.add(page),
-                                    None => effects::load_sprite(server, common, &image),
+                                    None => effects::load_sprite(server, common, &image, None),
                                 };
                                 Ok((handle, image, sampler))
                             })

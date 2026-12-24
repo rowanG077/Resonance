@@ -20,7 +20,7 @@ use bevy::{
     image::{ImageLoaderSettings, ImageSampler},
     prelude::*,
 };
-use resonance_battle::{BattleFrame, ParticleFrame, ResourceId};
+use resonance_battle::{BattleFrame, ModelFrame, ParticleFrame, ResourceId};
 use resonance_content::{
     TextureBinding, TextureWrap,
     battle_effect::{EffectImage, EffectTexture as Texture},
@@ -37,10 +37,12 @@ pub(super) fn load_sprite(
     server: &AssetServer,
     common: Option<&Common>,
     page: &EffectImage,
+    loads: Option<&crate::loading::LoadTasks>,
 ) -> Handle<Image> {
     let path = common.map_or(page.path.as_str(), |battle| battle.sprite_path(page));
     server
         .load_builder()
+        .with_guard(loads.map(crate::loading::LoadTasks::ticket))
         .with_settings(|settings: &mut ImageLoaderSettings| {
             settings.sampler = ImageSampler::linear();
         })
@@ -189,6 +191,19 @@ struct Draw {
     data: crate::materials::GeometryData,
 }
 
+/// Sprites are built in the same coordinates as their owner and its bones.
+/// A detached viewport places that entire space on its own render layer.
+#[derive(Clone, Copy)]
+pub(super) struct Placement {
+    pub layer: usize,
+    pub transform: Mat4,
+}
+
+pub(super) enum View {
+    Battle(Mat3),
+    Menu(Placement),
+}
+
 pub(super) struct Effects {
     diagnostics: Diagnostics,
     banks: BTreeMap<ResourceId, Bank>,
@@ -269,7 +284,7 @@ impl Effects {
         diagnostics: Diagnostics,
     ) -> Result<Self> {
         Self::load_with(banks, wings, diagnostics, |page| {
-            Ok(load_sprite(server, common, page))
+            Ok(load_sprite(server, common, page, None))
         })
     }
 
@@ -430,6 +445,52 @@ impl Effects {
         self.draws.iter().map(|d| d.entity)
     }
 
+    pub(super) fn hide(&self, commands: &mut Commands) {
+        for entity in self.entities() {
+            commands.entity(entity).insert(Visibility::Hidden);
+        }
+    }
+
+    fn wing_slots(&self) -> usize {
+        self.wing_resource
+            .map_or(0, |_| ModelAccessory::SPARKLE_PALETTES.len())
+    }
+
+    // Shadows and wing sparkles have fixed slots. Particles grow after them.
+    fn prepare_draws(
+        &mut self,
+        commands: &mut Commands,
+        mesh: &Handle<Mesh>,
+        layer: usize,
+        shadows: usize,
+    ) {
+        self.mesh = mesh.clone();
+        if let Some(surface) = self.materials.values().next() {
+            for _ in 0..shadows + self.wing_slots() {
+                self.draws
+                    .push(spawn(commands, mesh.clone(), surface.clone(), layer));
+            }
+        }
+    }
+
+    pub(super) fn prepare_menu(
+        &mut self,
+        commands: &mut Commands,
+        assets: &mut super::AssetsForView,
+        sampled: &mut SampledImages,
+        layer: usize,
+    ) -> Result<()> {
+        self.prepare_bindings(
+            &mut assets.surfaces,
+            &mut assets.images,
+            sampled,
+            assets.effect_bindings.as_deref(),
+            false,
+        )?;
+        self.prepare_draws(commands, &assets.geometry_mesh.0, layer, 0);
+        Ok(())
+    }
+
     /// Startup retains material bindings without allocating live draw slots.
     pub(super) fn prepare_startup(
         &mut self,
@@ -460,17 +521,7 @@ impl Effects {
         self.prepare_bindings(surfaces, images, sampled, resident, false)?;
         // Scene distortion samples its mask directly, outside the material list.
         report.images.extend(self.images().map(Handle::id));
-        self.mesh = mesh.clone();
-        if let Some((_, surface)) = self.materials.first_key_value() {
-            // Shadows and wing sparkles have fixed slots; particles grow after them.
-            let wing_draws = self
-                .wing_resource
-                .map_or(0, |_| ModelAccessory::SPARKLE_PALETTES.len());
-            for _ in 0..2 + wing_draws {
-                self.draws
-                    .push(spawn(commands, mesh.clone(), surface.clone()));
-            }
-        }
+        self.prepare_draws(commands, mesh, LAYER, 2);
         for material in self.materials.values() {
             report.prepare(
                 gpu::View::Battle,
@@ -579,27 +630,28 @@ impl Effects {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        clippy::type_complexity,
-        reason = "Keep sampled scene inputs separate from render resources and commands."
-    )]
-    pub fn apply(
+    pub(super) fn apply_particles(
         &mut self,
-        (frame, actor_shadows): (&BattleFrame, &[([f32; 3], f32, [u8; 4])]),
+        bodies: &[ModelFrame],
         models: &BTreeMap<ResourceId, super::Model>,
-        particles: &[ParticleFrame],
-        wing_sparkles: &[super::accessories::Sparkle],
-        camera: Mat3,
+        (particles, wing_sparkles): (&[ParticleFrame], &[super::accessories::Sparkle]),
+        view: View,
         commands: &mut Commands,
         actor_order: &ActorOrder,
     ) -> Result<()> {
-        for draw in &self.draws {
-            commands.entity(draw.entity).insert(Visibility::Hidden);
-        }
-        let mut count = 2 + self
-            .wing_resource
-            .map_or(0, |_| ModelAccessory::SPARKLE_PALETTES.len());
+        self.hide(commands);
+        let (camera, layer, placement, wing_start) = match view {
+            View::Battle(camera) => (camera, LAYER, None, 2),
+            View::Menu(Placement { layer, transform }) => {
+                // Billboards face the viewport camera in the actor's space.
+                // Undo only the rotation so their authored sizes still scale.
+                let (_, rotation, _) = transform.to_scale_rotation_translation();
+                let camera = Mat3::from_quat(rotation.inverse());
+                let global = GlobalTransform::from(bevy::math::Affine3A::from_mat4(transform));
+                (camera, layer, Some(global), 0)
+            }
+        };
+        let mut count = wing_start + self.wing_slots();
         for (order, particle) in particles.iter().enumerate() {
             let result = (|| -> Result<()> {
                 let bank = self
@@ -623,8 +675,7 @@ impl Effects {
                 let bone_world = particle
                     .owner_bone
                     .map(|index| -> Result<Mat4> {
-                        let model = frame
-                            .models
+                        let model = bodies
                             .iter()
                             .find(|model| model.actor == particle.owner)
                             .context("missing particle owner model")?;
@@ -644,13 +695,12 @@ impl Effects {
                     }
                     .context("particle selected an unprepared material")?;
                     self.draws
-                        .push(spawn(commands, self.mesh.clone(), surface.clone()));
+                        .push(spawn(commands, self.mesh.clone(), surface.clone(), layer));
                 }
                 self.vertices.clear();
                 let visible = (|vertices: &mut geometry::Vertices| -> Result<bool> {
                     if let Some(group) = particle.state.effect_group {
-                        let model = frame
-                            .models
+                        let model = bodies
                             .iter()
                             .find(|model| model.actor == particle.owner)
                             .context("missing particle group owner")?;
@@ -703,6 +753,9 @@ impl Effects {
                         .fill([f32::from(offset[0]), f32::from(offset[1]), 0.]);
                 }
                 self.draws[count].data.replace(self.vertices.packed());
+                if let Some(placement) = placement {
+                    commands.entity(self.draws[count].entity).insert(placement);
+                }
                 if scene_sample.is_some() {
                     let atlas = key.atlas.context("scene particle has no atlas")?;
                     let alpha = atlas
@@ -759,8 +812,11 @@ impl Effects {
                     continue;
                 }
                 geometry::wing_sparkles(&mut self.vertices, sparkles, camera);
-                self.draws[2 + index].data.replace(self.vertices.packed());
-                let draw = &self.draws[2 + index];
+                let draw = &self.draws[wing_start + index];
+                draw.data.replace(self.vertices.packed());
+                if let Some(placement) = placement {
+                    commands.entity(draw.entity).insert(placement);
+                }
                 let key = wing_key(resource, texture.palette_image(0, palette)?);
                 let material = self
                     .materials
@@ -773,6 +829,32 @@ impl Effects {
                 ));
             }
         }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::type_complexity,
+        reason = "Keep sampled scene inputs separate from render resources and commands."
+    )]
+    pub fn apply(
+        &mut self,
+        (frame, actor_shadows): (&BattleFrame, &[([f32; 3], f32, [u8; 4])]),
+        models: &BTreeMap<ResourceId, super::Model>,
+        particles: &[ParticleFrame],
+        wing_sparkles: &[super::accessories::Sparkle],
+        camera: Mat3,
+        commands: &mut Commands,
+        actor_order: &ActorOrder,
+    ) -> Result<()> {
+        self.apply_particles(
+            &frame.models,
+            models,
+            (particles, wing_sparkles),
+            View::Battle(camera),
+            commands,
+            actor_order,
+        )?;
         let shadows = actor_shadows
             .iter()
             .copied()
@@ -1004,7 +1086,12 @@ fn wing_key(resource: ResourceId, color: usize) -> MaterialKey {
     }
 }
 
-fn spawn(commands: &mut Commands, mesh: Handle<Mesh>, surface: Handle<TitleSurface>) -> Draw {
+fn spawn(
+    commands: &mut Commands,
+    mesh: Handle<Mesh>,
+    surface: Handle<TitleSurface>,
+    layer: usize,
+) -> Draw {
     let data = crate::materials::GeometryData::default();
     let entity = commands
         .spawn((
@@ -1014,7 +1101,7 @@ fn spawn(commands: &mut Commands, mesh: Handle<Mesh>, surface: Handle<TitleSurfa
             Transform::default(),
             Visibility::Hidden,
             NoFrustumCulling,
-            RenderLayers::layer(LAYER),
+            RenderLayers::layer(layer),
             DrawOrder(Layer::Effects, 0, 0),
         ))
         .id();
@@ -1095,6 +1182,75 @@ mod tests {
             palettes: BTreeMap::new(),
             blends: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn menu_billboards_face_the_camera_in_their_own_layer_and_retire() -> Result<()> {
+        let mut bank = mixed_bank();
+        bank.members = [2].into();
+        let declaration = &mut std::sync::Arc::make_mut(&mut bank.source).actors[2];
+        visual(declaration).geometry = ParticleShape::Quad;
+        let mut particle = super::super::model_particles::tests::particles(1)?.remove(0);
+        particle.resource = bank.resource;
+        particle.member = 2;
+        particle.origin = [0., 50., 220.];
+        if let resonance_battle::ParticleGeometry::Size { value, .. } = &mut particle.state.geometry
+        {
+            *value = [24., 48., 0.];
+        }
+        particle.draw_after = Some(resonance_battle::ActorId::from_index(1)?);
+        let mut effects = Effects::load_with(vec![bank], None, Diagnostics::new(true), |_| {
+            unreachable!("untextured fixture")
+        })?;
+        effects.prepare_bindings(&mut default(), &mut default(), &mut default(), None, false)?;
+        let mut world = World::new();
+        let transform = Mat4::from_scale_rotation_translation(
+            Vec3::splat(0.5),
+            Quat::from_rotation_x(0.15) * Quat::from_rotation_y(1.2),
+            Vec3::new(-65., -40., 0.),
+        );
+        let placement = Placement {
+            layer: LAYER + 1,
+            transform,
+        };
+        let center = transform.transform_point3(Vec3::from_array(particle.origin));
+        effects.apply_particles(
+            &[],
+            &default(),
+            (&[particle], &[]),
+            View::Menu(placement),
+            &mut world.commands(),
+            &ActorOrder {
+                actors: vec![3, 3],
+                independent: vec![],
+            },
+        )?;
+        world.flush();
+        let draw = effects.entities().next().unwrap();
+        assert_eq!(
+            world.get::<RenderLayers>(draw),
+            Some(&RenderLayers::layer(placement.layer))
+        );
+        assert_eq!(world.get::<Visibility>(draw), Some(&Visibility::Inherited));
+        assert_eq!(
+            world.get::<DrawOrder>(draw).unwrap().0,
+            Layer::Actor(3, super::super::ActorLayer::Behind)
+        );
+        let global = world.get::<GlobalTransform>(draw).unwrap();
+        assert_eq!(effects.vertices.positions.len(), 6);
+        for &position in &effects.vertices.positions {
+            let offset = global.transform_point(Vec3::from_array(position)) - center;
+            assert!(offset.z.abs() < 0.001);
+            assert!((offset.x.abs() - 12.).abs() < 0.001);
+            assert!((offset.y.abs() - 6.).abs() < 0.001);
+        }
+        effects.hide(&mut world.commands());
+        world.flush();
+        assert_eq!(world.get::<Visibility>(draw), Some(&Visibility::Hidden));
+        effects.despawn(&mut world.commands());
+        world.flush();
+        assert!(!world.entities().contains_spawned(draw));
+        Ok(())
     }
 
     #[test]
