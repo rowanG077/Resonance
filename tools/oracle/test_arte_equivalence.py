@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import arte_equivalence as bridge
-from named_content import CONTENT_VERSION
+from named_content import write_fixture_descriptor
 import enemy_artes
 import single_action_fixture
 
@@ -17,8 +17,7 @@ class ArteTraceTests(unittest.TestCase):
     def test_effect_banks_discovers_current_documents_and_skips_missing_banks(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve() / "library"
-            root.mkdir()
-            bridge.write(root / "content.jsonc", dict(version=CONTENT_VERSION, game="tales-of-symphonia"))
+            write_fixture_descriptor(root)
             entry = "battle/effects/common/effects.jsonc"
             raw = bytearray(b"ef1\0" + bytes(24))
             raw[4] = 1

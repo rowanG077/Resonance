@@ -30,6 +30,8 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Print the descriptor required by a synthetic content library.
+    ContentDescriptor,
     /// Inspect one admitted metadata document in its effective library generation.
     ObserveDocument {
         #[arg(long)]
@@ -444,6 +446,14 @@ fn compare_excluding(
 
 fn main() -> Result<()> {
     match Args::parse().command {
+        Command::ContentDescriptor => {
+            use resonance_content::library::{Descriptor, GAME, VERSION};
+            let descriptor = Descriptor {
+                version: VERSION,
+                game: GAME.into(),
+            };
+            println!("{}", serde_json::to_string(&descriptor)?);
+        }
         Command::ObserveDocument { assets, path } => {
             content::observe(&assets, |s| content::document(s, &path))?
         }
