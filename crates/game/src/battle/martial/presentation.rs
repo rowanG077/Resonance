@@ -66,9 +66,9 @@ impl Resources<'_> {
             } => {
                 let image = match &self.current_source {
                     Some(crate::battle::model::ModelSource::Party(owner)) => self
-                        .party
-                        .member(owner)
-                        .and_then(|member| costume_images.get(&member.costume))
+                        .costumes
+                        .get(owner)
+                        .and_then(|costume| costume_images.get(*costume))
                         .copied()
                         .unwrap_or(image),
                     _ => image,
