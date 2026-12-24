@@ -14,7 +14,11 @@ import subprocess
 import effect_sources
 import resolved_content
 
-CONTENT_VERSION = 146  # Synthetic fixture writer only; Rust validates real descriptors.
+
+def write_fixture_descriptor(root):
+    descriptor = resolved_content.command("content-descriptor")
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "content.jsonc").write_text(json.dumps(descriptor))
 
 
 def logical(path):
