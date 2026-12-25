@@ -1,0 +1,216 @@
+script menu;
+use std::math;
+use menu::editor::Request;
+use menu::editor::Result;
+use menu::tech_state;
+use menu::prompt;
+use game::ui;
+use game::ui::Action;
+use game::page;
+use game::tech;
+use menu::common;
+use menu::tech_editor;
+use menu::tech_focus::Focus;
+use menu::viewport::TechRows;
+const Active: i32 = 4;
+const Directions: i32 = 4;
+const Assists: i32 = 2;
+const Navigate: i32 = 1;
+const Confirm: i32 = 2;
+const Cancel: i32 = 3;
+const Error: i32 = 4;
+fn automatic() -> bool {
+    return !tech_state::directions_only && tech::roster(tech_editor::caster()).mode == 2;
+}
+fn main_list() {
+    if tech::roster(tech_editor::owner()).mode == 2 {
+        tech_editor::position(0, 0);
+        tech_editor::select(Focus::List);
+    } else {
+        tech_editor::select(Focus::Shortcuts);
+    }
+}
+fn cycle(action: Action) {
+    tech_editor::cycle(action, false);
+    main_list();
+    ui::cue(Navigate);
+}
+fn header(action: Action, owner: i32) {
+    if action == Action::Cancel {
+        tech_editor::leave();
+        ui::cue(Cancel);
+    } else if tech_editor::focus() == Focus::Control {
+        if action == Action::Confirm || action == Action::Down {
+            tech_editor::select(Focus::Character);
+            ui::cue(Navigate);
+        } else if action == Action::Left || action == Action::Right {
+            tech_editor::control(action);
+        }
+    } else if action == Action::Left || action == Action::Right || tech_editor::tab(action) {
+        tech_editor::cycle(action, true);
+        ui::cue(Navigate);
+    } else if action == Action::Up && owner < Active {
+        tech_editor::select(Focus::Control);
+        ui::cue(Navigate);
+    } else if action == Action::Details && owner < Active {
+        tech_editor::control(action);
+    } else if action == Action::Menu && tech::roster(owner).shortcut_count == Directions {
+        tech_state::directions_only = true;
+        tech_state::slot = 0;
+        tech_editor::position(0, 0);
+        tech_editor::select(Focus::Shortcuts);
+        ui::cue(Navigate);
+    } else if action == Action::Confirm || action == Action::Down {
+        tech_state::slot = 0;
+        main_list();
+        ui::cue(Navigate);
+    }
+}
+fn shortcuts(action: Action, owner: i32, slot: i32) {
+    if action == Action::Cancel {
+        if ui::context().battle && !tech_state::directions_only {
+            tech_editor::leave();
+        } else {
+            tech_editor::select(Focus::Character);
+        }
+        ui::cue(Cancel);
+    } else if tech_editor::tab(action) && !tech_state::directions_only && tech::roster(owner).members > 1 {
+        cycle(action);
+    } else if action == Action::Confirm {
+        if slot >= Directions {
+            tech_state::assist = owner;
+            tech_editor::select(Focus::AssistCharacter);
+        } else if tech::roster(owner).count == 0 {
+            ui::cue(Error);
+            return;
+        } else {
+            let row = math::max(0, tech::assignment(owner, slot).row);
+            let columns = tech_state::columns;
+            tech_editor::position(row, math::max(0, row / columns + 1 - TechRows) * columns);
+            tech_editor::select(Focus::List);
+        }
+        ui::cue(Confirm);
+    } else if action == Action::Alternate {
+        if tech::shortcut(owner, slot, owner, - 1) {
+            ui::cue(Navigate);
+        }
+    } else if common::delta(action) != 0 {
+        // The disconnected Auto player's directional choices wrap.
+        // On a player's own page the header is above and below the slots.
+        let next = slot + common::delta(action);
+        if tech_state::directions_only {
+            tech_state::slot = common::wrap(slot, Directions, common::delta(action));
+        } else if next < 0 || next >= Directions + Assists {
+            tech_editor::select(Focus::Character);
+        } else {
+            tech_state::slot = next;
+        }
+        ui::cue(Navigate);
+    }
+}
+fn assistant(action: Action, owner: i32) {
+    if action == Action::Cancel {
+        tech_editor::select(Focus::Shortcuts);
+        ui::cue(Cancel);
+        return;
+    }
+    let members = tech::roster(owner).members;
+    if action == Action::Confirm {
+        tech_editor::position(0, 0);
+        tech_editor::select(Focus::AssistList);
+        ui::cue(Confirm);
+    } else if members > 1 &&(action == Action::Left || action == Action::Right || tech_editor::tab(action)) {
+        let assist = common::wrap(tech_editor::caster(), math::min(members, Active), tech_editor::direction(action));
+        tech_state::assist = assist;
+        tech_editor::position(0, 0);
+        ui::cue(Navigate);
+    }
+}
+fn list(action: Action, owner: i32, slot: i32) {
+    let assist = tech_editor::focus() == Focus::AssistList;
+    let caster = tech_editor::caster();
+    let actor = tech::roster(caster);
+    let auto_mode = !tech_state::directions_only && actor.mode == 2;
+    let auto = auto_mode && !assist;
+    if action == Action::Cancel {
+        if assist {
+            tech_editor::select(Focus::AssistCharacter);
+        } else if auto && ui::context().battle {
+            tech_editor::leave();
+        } else if auto {
+            tech_editor::select(Focus::Character);
+        } else {
+            tech_editor::select(Focus::Shortcuts);
+        }
+        ui::cue(Cancel);
+    } else if tech_editor::tab(action) && auto && actor.members > 1 {
+        cycle(action);
+    } else if action == Action::Confirm {
+        if auto {
+            tech_editor::execute();
+        } else {
+            let arte = tech::arte(caster, tech_editor::row());
+            if tech::shortcut(owner, slot, caster, arte.id) {
+                tech_editor::select(Focus::Shortcuts);
+                ui::cue(Confirm);
+            } else {
+                ui::cue(Error);
+            }
+        }
+    } else if action == Action::Menu && !tech_state::directions_only {
+        if auto {
+            tech_editor::toggle_ai();
+        } else if !auto_mode && !ui::context().battle {
+            tech_editor::execute();
+        }
+    } else if action == Action::Alternate && !assist && !tech_state::directions_only && !ui::context().battle {
+        tech_editor::ask_forget();
+    } else {
+        tech_editor::scroll(action, actor.count, auto_mode);
+    }
+}
+fn update(action: Action) {
+    if tech_editor::recording() || action == Action::Idle {
+        return;
+    }
+    let focus = tech_editor::focus();
+    let owner = tech_editor::owner();
+    let slot = tech_state::slot;
+    if focus == Focus::Character || focus == Focus::Control {
+        header(action, owner);
+    } else if focus == Focus::Shortcuts {
+        shortcuts(action, owner, slot);
+    } else if focus == Focus::AssistCharacter {
+        assistant(action, owner);
+    } else if focus == Focus::List || focus == Focus::AssistList {
+        list(action, owner, slot);
+    } else if focus == Focus::Target {
+        tech_editor::target(action);
+    } else {
+        tech_editor::prompt(action, automatic());
+    }
+}
+pub task run(request: Request) -> Result {
+    let mut first = true;
+    while true {
+        if await prompt::begin() {
+            update(ui::action());
+            if tech_editor::focus() == Focus::Closed {
+                return Result::Closed(ui::context().character);
+            }
+        } else {
+            if first {
+                tech_editor::open(request);
+                main_list();
+                first = false;
+            }
+            let mut columns = 1;
+            if automatic() {
+                columns = 2;
+            }
+            tech_state::columns = columns;
+            page::paint();
+        }
+        await ui::next_tick();
+    }
+}

@@ -1,0 +1,240 @@
+script library;
+use game::party::Actor;
+use menu::widgets;
+use menu::popup_state;
+use menu::tech_state;
+use game::paint;
+use game::paint::Portrait;
+use menu::widgets::GaugeLayout;
+use game::paint::WindowStyle;
+use menu::layout;
+use menu::paint::typography;
+use game::paint::Caption;
+use menu::captions;
+use game::party;
+use game::tech;
+use game::view;
+use menu::skin;
+use menu::tech_focus;
+use menu::tech_focus::Focus;
+use std;
+use std::format;
+use std::text::Text;
+pub fn base() -> Focus {
+    return tech_focus::underlying(tech_state::focus, tech_state::return_to);
+}
+pub fn caster() -> i32 {
+    if tech_focus::assisting(base()) {
+        return tech_state::assist;
+    }
+    return tech_state::character;
+}
+// A shortcut may execute an arte on behalf of another party member.
+pub struct Selection {
+    id: i32,
+    member: i32,
+}
+pub fn selected(actor: tech::Roster) -> Selection {
+    let focus = base();
+    let slot = caster();
+    if focus == Focus::Shortcuts {
+        let shortcut = tech::assignment(slot, tech_state::slot);
+        return Selection {
+            id: shortcut.arte,
+            member: shortcut.member };
+    }
+    let row = tech_state::row;
+    let mut id = 0;
+    if focus != Focus::Character && focus != Focus::Control && focus != Focus::AssistCharacter && row >= 0 && row < actor.count {
+        id = tech::arte(slot, row).id;
+    }
+    return Selection {
+        id: id,
+        member: actor.member };
+}
+const White: i32 = 9;
+const Gold: i32 = 8;
+pub fn begin() {
+    paint::opacity(255);
+    if view::frame().battle {
+        widgets::backdrop();
+        paint::plane(1);
+    }
+    typography::heading(view::label(captions::Tech), 16, 16, 32);
+}
+pub fn mode(index: i32) -> Text {
+    if index == 0 {
+        return view::label(captions::TechManual);
+    }
+    if index == 1 {
+        return view::label(captions::TechSemiAuto);
+    }
+    return view::label(captions::TechAutoMode);
+}
+pub fn modal(focus: Focus) -> bool {
+    return focus == Focus::CannotForget || focus == Focus::Forget || popup_state::opacity != 0;
+}
+pub fn trail(x: i32, y: i32, focus: Focus) {
+    if menu::skin::cursor_visible() {
+        widgets::cursor(f32(x), f32(y), paint::Cursor::Trail(skin::pick(modal(focus), 127, 255)));
+    }
+}
+fn stat(index: i32, label: Caption, value: i32) {
+    let x = 104 + index % 4 * 128;
+    let y = 356 + index / 4 * 24;
+    let mut digits = format::decimal(value);
+    for pad in std::text::length(digits) .. 4 {
+        digits = std::text::concat(std::text::literal(" "), digits);
+    }
+    layout::text(view::label(label), x, y, 20, 20, Gold);
+    layout::text(digits, x + 48, y, 16, 20, White);
+}
+fn vitals(slot: i32) {
+    let position = tech::roster(slot).formation;
+    let actor = party::member(Actor::Formation(position));
+    let mut source = Actor::Formation(position);
+    if view::frame().battle {
+        source = Actor::BattleActor(slot);
+    }
+    let stats = party::stats(source);
+    paint::portrait(Portrait::Party(position), 32.0, 346.0);
+    layout::text(actor.name, 96, 332, 20, 20, White);
+    widgets::gauge(false, 224.0, 332.0, 16.0, 20.0, actor.hp, stats.max_hp, GaugeLayout::Full);
+    widgets::gauge(true, 408.0, 332.0, 16.0, 20.0, actor.tp, stats.max_tp, GaugeLayout::Full);
+    stat(0, captions::TechStrength, stats.strength);
+    if actor.dual {
+        stat(1, captions::TechSlash, stats.slash);
+        stat(2, captions::TechThrust, stats.thrust);
+    } else {
+        stat(1, captions::TechAttack, stats.slash);
+    }
+    stat(3, captions::TechDefense, stats.defense);
+    stat(4, captions::TechLuck, stats.luck);
+    stat(5, captions::TechAccuracy, stats.accuracy);
+    stat(6, captions::TechEvasion, stats.evasion);
+    stat(7, captions::TechIntelligence, stats.intelligence);
+}
+fn target_left(count: i32) -> i32 {
+    return skin::pick(count > 4, 236, 428);
+}
+fn cell_x(left: i32, slot: i32) -> i32 {
+    return left + slot / 4 * 188;
+}
+fn cell_y(slot: i32) -> i32 {
+    return 62 + slot % 4 * 65;
+}
+pub fn targets(count: i32) {
+    let slot = tech_state::target;
+    let all = tech_state::all;
+    vitals(slot);
+    let mut label = view::label(captions::TechTarget);
+    if all {
+        label = std::text::trim(view::label(captions::TechTargetAll));
+    }
+    let icon = skin::pick(all, 24, 0);
+    let width = layout::width(label, 20) + icon;
+    let x = 320 - width / 2;
+    let left = target_left(count);
+    paint::plane(6);
+    // Keep the half-pixel origin when the centered caption has odd width.
+    paint::offset(f32(-(width % 2)) / 2.0, 0.0);
+    paint::quad(paint::Area::Rect(f32(x - 4), 16.0, f32(width + 8), 36.0), paint::Brush::Shade(false), 0.0);
+    paint::offset(0.0, 0.0);
+    paint::quad(paint::Area::Rect(f32(left), 60.0, f32(620 - left), 264.0), paint::Brush::Shade(false), 0.0);
+    paint::plane(7);
+    paint::offset(f32(-(width % 2)) / 2.0, 0.0);
+    layout::frame(x - 4, 16, width + 8, 32);
+    if all {
+        paint::button(6, f32(x), 20.0);
+    }
+    layout::text(label, x + icon, 20, 20, 20, White);
+    paint::offset(0.0, 0.0);
+    layout::frame(left, 60, 620 - left, 264);
+    for index in 0 .. count {
+        let px = cell_x(left, index);
+        let py = cell_y(index);
+        if all || slot == index {
+            layout::highlight(px + 16, py, 160, 64, 255);
+        }
+        layout::text(format::decimal(index + 1), px, py + 20, 16, 24, White);
+        let position = tech::roster(index).formation;
+        let actor = party::member(Actor::Formation(position));
+        paint::portrait(Portrait::Party(position), f32(px + 16), f32(py));
+        widgets::gauge(false, f32(px + 80), f32(py + 7), 16.0, 18.0, actor.hp, actor.max_hp, GaugeLayout::Stacked);
+        widgets::gauge(true, f32(px + 80), f32(py + 39), 16.0, 18.0, actor.tp, actor.max_tp, GaugeLayout::Stacked);
+    }
+}
+pub fn target_cursor(count: i32) {
+    if !menu::skin::cursor_visible() {
+        return;
+    }
+    let left = target_left(count);
+    if !view::frame().battle && tech_state::all {
+        for slot in 0 .. count {
+            widgets::cursor(f32(cell_x(left, slot) + 16), f32(cell_y(slot) + 48), paint::Cursor::Animated);
+        }
+    } else {
+        let selected = tech_state::target;
+        trail(cell_x(left, selected) + 16, cell_y(selected) + 48, Focus::Target);
+    }
+}
+pub fn centered(width: i32) -> i32 {
+    return 320 -(width + 1) / 2;
+}
+fn caption(text: Text, y: i32, color: i32) {
+    layout::text(text, centered(layout::width(text, 24)), y, 24, 24, color);
+}
+fn answer(y: i32) {
+    let yes = tech_state::yes;
+    let accept = view::label(captions::Yes);
+    let cancel = view::label(captions::No);
+    let width = layout::width(accept, 24);
+    let other = layout::width(cancel, 24);
+    let x = centered(width + 24 + other);
+    let right = x + width + 24;
+    if yes {
+        layout::highlight(x, y, width, 24, 255);
+    }
+    layout::text(accept, x, y, 24, 24, White);
+    if !yes {
+        layout::highlight(right, y, other, 24, 255);
+    }
+    layout::text(cancel, right, y, 24, 24, White);
+    if !view::frame().busy {
+        widgets::cursor(f32(skin::pick(yes, x, right)), f32(y + 8), paint::Cursor::Trail(255));
+    }
+}
+pub fn prompt(focus: Focus, arte: i32) {
+    if popup_state::opacity != 0 ||(focus != Focus::CannotForget && focus != Focus::Forget) {
+        return;
+    }
+    paint::plane(6);
+    widgets::dim(128, false);
+    if focus == Focus::CannotForget {
+        let label = view::label(captions::TechCannotForget);
+        let width = layout::width(label, 32);
+        let x = centered(width);
+        paint::quad(paint::Area::Rect(f32(x - 12), 196.0, f32(width + 24), 56.0), paint::Brush::Shade(false), 0.0);
+        paint::plane(7);
+        widgets::frame(f32(x - 12), 196.0, f32(width + 24), 56.0, false, false, WindowStyle::Popup);
+        layout::text(label, x, 208, 32, 32, White);
+        return;
+    }
+    paint::quad(paint::Area::Rect(52.0, 99.0, 540.0, 254.0), paint::Brush::Shade(false), 0.0);
+    paint::plane(7);
+    widgets::frame(52.0, 99.0, 536.0, 250.0, false, false, WindowStyle::Popup);
+    caption(game::tech::arte_text(arte).name, 103, White);
+    let label = view::label(captions::TechRelated);
+    caption(label, 127, Gold);
+    let y = 127 + std::text::lines(label) * 26;
+    let mut index = 0;
+    let mut id = tech::related(caster(), arte, index);
+    while id != 0 {
+        layout::text(game::tech::arte_text(id).name, 56 + index % 2 * 264, y + index / 2 * 24, 20, 24, White);
+        index += 1;
+        id = tech::related(caster(), arte, index);
+    }
+    layout::text(view::label(captions::TechForgetWarning), 68, y + 72, 24, 24, 2);
+    caption(view::label(captions::TechForgetConfirm), y + 120, White);
+    answer(y + 144);
+}

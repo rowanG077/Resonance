@@ -1,0 +1,5 @@
+script library;
+pub instance first: i32 = 0;
+pub instance listing: bool = false;
+pub instance row: i32 = 0;
+pub session slot: i32 = 0;

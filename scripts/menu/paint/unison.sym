@@ -1,0 +1,123 @@
+script menu;
+use game::party::Actor;
+use std::math;
+use std::format;
+use menu::widgets;
+use menu::popup_state;
+use menu::unison_state;
+use menu::paint::popup;
+use game::paint;
+use game::paint::WindowStyle;
+use menu::layout;
+use menu::paint::typography;
+use menu::captions;
+use game::paint::Button;
+use game::unison;
+use game::view;
+use menu::skin;
+use menu::viewport::UnisonRows;
+use std::text;
+use std::text::Text;
+const White: i32 = 9;
+const Gold: i32 = 8;
+const MemberX: i32 = 28;
+const MemberY: i32 = 72;
+const MemberPitch: i32 = 54;
+const ListX: i32 = 260;
+const ListY: i32 = 64;
+const ListWidth: i32 = 352;
+const Line: i32 = 26;
+fn equipped_name(arte: i32) -> Text {
+    if arte == 0 {
+        return text::literal("-");
+    }
+    return game::tech::arte_text(arte).name;
+}
+fn loadout(slot: i32, listing: bool) {
+    widgets::frame(16.0, 60.0, 604.0, 242.0, true, false, WindowStyle::Normal);
+    for i in 0 .. game::party::summary().active {
+        let y = MemberY + i * MemberPitch;
+        if i == slot {
+            layout::highlight(MemberX, y, skin::pick(listing, 216, 580), MemberPitch - 10, skin::pick(listing, 127, 255));
+        }
+        layout::fitted(game::party::member(Actor::Formation(i)).name, MemberX + 12, y + 8, 20, 24, 204, Gold);
+        if !listing {
+            layout::fitted(equipped_name(unison::choices(i, 0).equipped), 272, y + 8, 20, 24, 328, White);
+        }
+    }
+}
+fn description(listing: bool, person: unison::Choices) -> Text {
+    let arte = skin::pick(listing, person.arte, person.equipped);
+    if arte != 0 {
+        return game::tech::arte_text(arte).description;
+    }
+    if person.editable {
+        return view::label(captions::TechUnisonHelp);
+    }
+    return view::label(captions::TechUnisonDoll);
+}
+fn help(listing: bool, person: unison::Choices) {
+    widgets::frame(16.0, 312.0, 604.0, 116.0, true, false, WindowStyle::Normal);
+    if person.editable {
+        if listing {
+            layout::hint(Button::Confirm, view::label(captions::TechBind), 28, 326, 222, false);
+        } else {
+            layout::hint(Button::Confirm, view::label(captions::TechSelectArte), 28, 326, 222, false);
+            layout::hint(Button::Alternate, view::label(captions::TechRemove), 254, 326, 420, false);
+        }
+    }
+    layout::hint(Button::Cancel, view::label(captions::KeymapBack), 474, 326, 608, false);
+    layout::wrap(description(listing, person), 28, 364, 16, 20, 576, 22, 2, White);
+}
+fn choices(slot: i32, row: i32, first: i32, count: i32) {
+    paint::plane(3);
+    let height = 30 + UnisonRows * Line;
+    paint::quad(paint::Area::Rect(f32(ListX), f32(ListY), f32(ListWidth), f32(height)), paint::Brush::Shade(false), 0.0);
+    layout::frame(ListX, ListY, ListWidth, height);
+    layout::text(format::ratio(row + 1, count), ListX + 16, ListY + 2, 12, 16, Gold);
+    for i in first .. math::min(first + UnisonRows, count) {
+        let y = ListY + 20 +(i - first) * Line;
+        if i == row {
+            layout::highlight(ListX + 12, y, 328, Line - 2, 255);
+        }
+        let arte = unison::choices(slot, i).arte;
+        layout::fitted(game::tech::arte_text(arte).name, ListX + 28, y, 18, 22, 312, White);
+    }
+    if first > 0 {
+        widgets::arrow(false, f32(ListX + ListWidth - 32), f32(ListY - 6));
+    }
+    if first + UnisonRows < count {
+        widgets::arrow(true, f32(ListX + ListWidth - 32), f32(ListY + height - 16));
+    }
+}
+pub task run() {
+    skin::background();
+    let battle = view::frame().battle;
+    paint::opacity(255);
+    if battle {
+        widgets::backdrop();
+        paint::plane(1);
+    }
+    let slot = unison_state::slot;
+    let listing = unison_state::listing;
+    let row = unison_state::row;
+    let first = unison_state::first;
+    typography::heading(view::label(captions::UnisonTitle), 16, 16, 32);
+    loadout(slot, listing);
+    let person = unison::choices(slot, row);
+    help(listing, person);
+    let mut x = MemberX + 4;
+    let mut y = MemberY + 16 + slot * MemberPitch;
+    if listing {
+        choices(slot, row, first, person.count);
+        x = ListX + 20;
+        y = ListY + 28 +(row - first) * Line;
+    }
+    if battle {
+        widgets::cursor(f32(x), f32(y), paint::Cursor::Fixed(255));
+    } else if menu::skin::cursor_visible() {
+        paint::plane(skin::pick(popup_state::opacity != 0, 1, skin::pick(listing, 3, 2)));
+        widgets::cursor(f32(x), f32(y), paint::Cursor::Trail(255));
+    }
+    popup::draw();
+}

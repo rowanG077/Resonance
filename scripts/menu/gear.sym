@@ -1,0 +1,40 @@
+script library;
+use menu::layout;
+use menu::captions;
+use game::party;
+use game::view;
+use menu::loadout;
+use std::text::Text;
+pub fn slot(row: i32) -> i32 {
+    return loadout::slot(row);
+}
+fn slot_label(id: i32) -> Text {
+    let keys = [captions::Weapon, captions::Body, captions::Head, captions::Accessory1, captions::Accessory2, captions::Arm, captions::NarikiriDoll,];
+    return view::label(keys[id]);
+}
+// Leave extra room for the longer doll caption without shifting other rows.
+pub fn caption(id: i32, x: i32, y: i32, w: i32, h: i32) -> i32 {
+    if id == 6 {
+        layout::fitted(slot_label(id), x, y, 16, h, 104, 8);
+        return x + 104;
+    }
+    layout::fitted(slot_label(id), x, y, w, h, 80, 8);
+    return x + 80;
+}
+// Show both attack values on either side of a form change.
+pub fn show_thrust(lloyd: bool, wears_doll: bool, preview: i32) -> bool {
+    return lloyd || wears_doll || preview == 6;
+}
+pub fn attributes(stats: party::Stats) ->[i32; 8] {
+    return [stats.slash, stats.thrust, stats.defense, stats.accuracy, stats.evasion, stats.intelligence, stats.luck, stats.strength];
+}
+pub fn resistances(e: game::party::ElementTraits) ->[i32; 8] {
+    return [e.water, e.wind, e.fire, e.earth, e.lightning, e.ice, e.light, e.darkness];
+}
+pub fn stat_label(index: i32, thrust: bool) -> Text {
+    if index == 0 && !thrust {
+        return view::label(captions::Attack);
+    }
+    let keys = [captions::Slash, captions::Thrust, captions::Defense, captions::Accuracy, captions::Evasion, captions::Intelligence, captions::Luck, captions::Strength,];
+    return view::label(keys[index]);
+}

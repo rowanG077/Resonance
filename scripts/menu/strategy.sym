@@ -1,0 +1,339 @@
+script menu;
+use std::math;
+use menu::editor;
+use menu::editor::Request;
+use menu::editor::Result;
+use menu::strategy_state::view;
+use menu::strategy_state::State;
+use menu::prompt;
+use game::page;
+use game::party;
+use game::strategy;
+use game::ui;
+use game::ui::Action;
+use menu::common;
+use menu::paint::strategy_layout;
+use menu::paint::strategy_layout::Focus;
+fn target(s: State) -> i32 {
+    if strategy_layout::named(s.focus) {
+        return s.preset;
+    }
+    return - 1;
+}
+fn keyboard(view: State, action: Action) -> State {
+    let mut e = view;
+    let mut step = 0;
+    let mut cue = 1;
+    if action == Action::Cancel {
+        // First cancel points at the keyboard's Cancel command.
+        e.column = strategy_layout::Columns;
+        e.row = 7;
+        cue = 3;
+    } else if action == Action::Confirm {
+        if e.column < strategy_layout::Columns {
+            let key = e.row * strategy_layout::Columns + e.column;
+            e.length = strategy::replace(e.position, key, strategy_layout::Cells);
+            e.position = math::min(e.position + 1, strategy_layout::Cells - 1);
+            ui::cue(2);
+            return e;
+        }
+        match e.row {
+            3 => {
+                step = 1;
+            },
+            4 => {
+                step = - 1;
+            },
+            5 => {
+                if e.position < e.length {
+                    e.length = strategy::replace(e.position, - 1, strategy_layout::Cells);
+                    ui::cue(1);
+                }
+                return e;
+            },
+            6 => {
+                if strategy::save_name(e.preset) {
+                    ui::cue(2);
+                    e.focus = Focus::Presets;
+                } else {
+                    ui::cue(4);
+                }
+                return e;
+            },
+            7 => {
+                ui::cue(3);
+                e.focus = Focus::Presets;
+                return e;
+            },
+            8 => {
+                e.length = strategy::load_name(e.preset);
+                e.position = math::min(e.position, math::max(0, e.length - 1));
+                ui::cue(2);
+                return e;
+            },
+            _ => {
+                return e;
+            },
+        }
+    } else if action == Action::Left {
+        e.column = common::wrap(e.column, strategy_layout::Columns + 1, - 1);
+    } else if action == Action::Right {
+        e.column = common::wrap(e.column, strategy_layout::Columns + 1, 1);
+    } else if action == Action::Up && e.column == strategy_layout::Columns && e.row <= strategy_layout::Modes {
+        e.row = strategy_layout::Rows - 1;
+    } else if action == Action::Up || action == Action::Down {
+        e.row = common::wrap(e.row, strategy_layout::Rows, common::delta(action));
+    } else if action == Action::NextPosition || action == Action::NextTab {
+        step = 1;
+        cue = 38;
+    } else if action == Action::PreviousPosition || action == Action::PreviousTab {
+        step = - 1;
+        cue = 38;
+    } else if action == Action::Details {
+        e.mode =(e.mode + 1) % strategy_layout::Modes;
+        if e.mode != 0 {
+            cue = - 1;
+        }
+    } else {
+        return e;
+    }
+    if step != 0 {
+        let next = e.position + step;
+        if next < 0 || next >= strategy_layout::Cells || next > e.length {
+            return e;
+        }
+        e.position = next;
+    }
+    if e.column == strategy_layout::Columns {
+        e.row = math::max(strategy_layout::Modes, e.row);
+    }
+    common::cue(cue);
+    return e;
+}
+fn cancel(view: State) -> State {
+    let mut s = view;
+    match s.focus {
+        Focus::Character => {
+            common::select_parent();
+            s.closing = true;
+        },
+        Focus::Setting => {
+            s.focus = Focus::Character;
+        },
+        Focus::Options => {
+            s.focus = Focus::Setting;
+        },
+        Focus::Presets => {
+            s.focus = Focus::Character;
+            s.preset_closing = true;
+        },
+        Focus::PresetCharacter => {
+            s.focus = Focus::Presets;
+        },
+        Focus::PresetSetting => {
+            s.focus = Focus::PresetCharacter;
+        },
+        Focus::PresetOptions => {
+            s.focus = Focus::PresetSetting;
+        },
+        Focus::Rename => {
+            s.focus = Focus::Presets;
+        },
+    }
+    ui::cue(3);
+    return s;
+}
+fn presets(view: State, action: Action) -> State {
+    let mut s = view;
+    if action == Action::Confirm {
+        s.focus = Focus::PresetCharacter;
+        ui::cue(2);
+    } else if action == Action::Alternate {
+        s.length = strategy::load_name(s.preset);
+        s.position = 0;
+        s.mode = 0;
+        s.row = 0;
+        s.column = 0;
+        s.focus = Focus::Rename;
+        ui::cue(1);
+    } else if action == Action::Menu {
+        strategy::reset(s.preset);
+        ui::cue(2);
+    } else if action == Action::Left && s.preset > 0 {
+        s.preset -= 1;
+        ui::cue(1);
+    } else if action == Action::Right && s.preset < 2 {
+        s.preset += 1;
+        ui::cue(1);
+    }
+    return s;
+}
+fn options(view: State, action: Action) -> State {
+    let mut s = view;
+    if action == Action::Confirm {
+        strategy::apply(s.character, s.group, target(s), s.option);
+        if s.focus == Focus::PresetOptions {
+            s.focus = Focus::PresetSetting;
+        } else {
+            s.focus = Focus::Setting;
+        }
+        ui::cue(2);
+    } else if action == Action::Up || action == Action::Down {
+        let choices = strategy::choices(s.character, s.group, target(s));
+        s.option = math::clamp(s.option + common::delta(action), 0, choices.count - 1);
+        if s.option != view.option {
+            ui::cue(1);
+        }
+    }
+    return s;
+}
+fn move_rows(view: State, action: Action, settings: bool) -> State {
+    let mut s = view;
+    let delta = common::delta(action);
+    if delta != 0 {
+        // The three settings form a single list across character boundaries.
+        let mut groups = 1;
+        let mut old = s.character;
+        if settings {
+            groups = 3;
+            old = s.character * groups + s.group;
+        }
+        let next = math::clamp(old + delta, 0, party::summary().members * groups - 1);
+        s.character = next / groups;
+        if settings {
+            s.group = next % groups;
+        }
+        s.first = math::clamp(s.first, s.character + 1 - strategy_layout::Visible, s.character);
+        s.scroll = s.first - view.first;
+        if old != next {
+            ui::cue(1);
+        }
+    } else if !settings {
+        let mut shift = 0;
+        if action == Action::PageUp || action == Action::PreviousTab {
+            shift = - math::min(strategy_layout::Visible, s.first);
+        } else if action == Action::PageDown || action == Action::NextTab {
+            shift = math::clamp(party::summary().members - s.first - strategy_layout::Visible, 0, strategy_layout::Visible);
+        }
+        if shift != 0 {
+            s.first += shift;
+            s.character += shift;
+            ui::cue(38);
+        }
+    }
+    return s;
+}
+fn navigate(view: State, action: Action) -> State {
+    let mut s = view;
+    let settings = strategy_layout::setting(s.focus);
+    if s.focus == Focus::Rename {
+        return keyboard(s, action);
+    } else if action == Action::Cancel ||(settings && action == Action::Left) {
+        return cancel(s);
+    } else if s.focus == Focus::Presets {
+        return presets(s, action);
+    } else if strategy_layout::options(s.focus) {
+        return options(s, action);
+    } else if settings && action == Action::Confirm {
+        let choices = strategy::choices(s.character, s.group, target(s));
+        s.option = choices.selected;
+        if s.focus == Focus::PresetSetting {
+            s.focus = Focus::PresetOptions;
+        } else {
+            s.focus = Focus::Options;
+        }
+        ui::cue(2);
+    } else if !settings &&(action == Action::Confirm || action == Action::Right) {
+        if s.focus == Focus::PresetCharacter {
+            s.focus = Focus::PresetSetting;
+        } else {
+            s.focus = Focus::Setting;
+        }
+        s.group = 0;
+        ui::cue(2);
+    } else if s.focus == Focus::Character && action == Action::Alternate {
+        s.focus = Focus::Presets;
+        s.preset_closing = false;
+        s.preset = 0;
+        ui::cue(2);
+    } else {
+        return move_rows(s, action, settings);
+    }
+    return s;
+}
+fn update(before: State, action: Action) -> State {
+    let mut s = before;
+    if s.preset_closing {
+        s.preset_opacity = math::max(0, s.preset_opacity - 32);
+        s.preset_closing = s.preset_opacity != 0;
+    } else if target(s) >= 0 {
+        s.preset_opacity = math::min(255, s.preset_opacity + 32);
+    }
+    s.fade = common::slide(s.fade, s.closing);
+    if !s.closing {
+        if s.scroll > 0 {
+            s.scroll =(s.scroll + 1) % strategy_layout::ScrollTicks;
+        } else if s.scroll < 0 {
+            s.scroll =(s.scroll - 1) % strategy_layout::ScrollTicks;
+        }
+        s = navigate(s, action);
+        if s.focus == Focus::Rename {
+            s.rename_opacity = math::min(255, s.rename_opacity + 32);
+        } else {
+            s.rename_opacity = math::max(0, s.rename_opacity - 32);
+        }
+    }
+    // A crossfade keeps its original source even through rapid row changes.
+    if s.description_fade == 0 {
+        s.previous = before.description;
+        s.previous_group = before.group;
+    }
+    if strategy_layout::options(s.focus) || strategy_layout::setting(s.focus) {
+        let choices = strategy::choices(s.character, s.group, target(s));
+        s.description = choices.current;
+        if strategy_layout::options(s.focus) {
+            s.description = choices.ids[s.option];
+        }
+    } else {
+        s.description = - 1;
+    }
+    if s.description >= 0 {
+        let changed = s.group != s.previous_group || s.description != s.previous;
+        s.description_fade = common::description(s.description_fade, changed);
+        s.description_opacity = 255 - s.description_fade;
+    }
+    return s;
+}
+fn settled(s: State) -> bool {
+    if s.closing || s.fade != 0 || s.scroll != 0 || s.preset_closing {
+        return false;
+    }
+    let presets = s.preset_opacity == 255 * common::flag(target(s) >= 0);
+    let rename = s.rename_opacity == 255 * common::flag(s.focus == Focus::Rename);
+    return presets && rename &&(s.description < 0 || s.description_opacity == 255);
+}
+pub task run(request: Request) -> Result {
+    if !editor::restore(request) {
+        view.character = ui::context().character;
+        view.first = math::max(0, view.character + 1 - strategy_layout::Visible);
+    }
+    // The presets and keyboard are nested views of the same running page.
+    if ui::context().battle || game::ui::route().entering {
+        view.fade = 255;
+    }
+    if game::ui::route().entering {
+        view = update(view, Action::Idle);
+    }
+    while true {
+        if await prompt::begin() {
+            view = update(view, ui::action());
+            if view.closing && view.fade == 255 {
+                return Result::Closed(view.character);
+            }
+        } else {
+            page::motion(view.fade, 0, settled(view));
+            page::paint();
+        }
+        await ui::next_tick();
+    }
+}

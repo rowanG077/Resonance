@@ -1,0 +1,15 @@
+script library;
+use menu::loadout::Focus;
+pub encounter battle_character: i32 = 0;
+pub instance blend: i32 = 255;
+pub instance caption: i32 = 0;
+pub instance closing: bool = false;
+pub instance fade: i32 = 0;
+pub instance first: i32 = 0;
+pub instance focus: Focus = Focus::Slots;
+pub visit parameter: bool = false;
+pub instance previous: i32 = 0;
+pub instance row: i32 = 0;
+pub instance scroll: i32 = 0;
+pub instance selected: i32 = 0;
+pub instance slot: i32 = 0;

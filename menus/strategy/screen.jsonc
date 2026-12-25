@@ -1,0 +1,11 @@
+{
+  "access": "strategy",
+  "module": "menu::strategy",
+  "paint": "menu::paint::strategy",
+  "entries": {
+    "menus/main": {
+      "label": "strategy",
+      "order": 30
+    }
+  }
+}

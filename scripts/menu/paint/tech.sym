@@ -1,0 +1,327 @@
+script menu;
+use game::party::Actor;
+use std::math;
+use menu::widgets;
+use menu::tech_state;
+use menu::paint::popup;
+use game::paint;
+use game::paint::Portrait;
+use menu::widgets::GaugeLayout;
+use game::paint::WindowStyle;
+use menu::layout;
+use menu::paint::typography;
+use game::paint::Caption;
+use menu::captions;
+use game::paint::Sprite;
+use game::party;
+use game::tech;
+use game::view;
+use menu::skin;
+use menu::tech_layout;
+use menu::tech_focus;
+use menu::tech_focus::Focus;
+use menu::viewport::TechRows;
+use menu::viewport::TechAutoRows;
+use std;
+use std::format;
+const White: i32 = 9;
+const Gold: i32 = 8;
+const Disabled: i32 = 7;
+struct Point {
+    x: i32,
+    y: i32,
+}
+struct Grid {
+    x: i32,
+    y: i32,
+    width: i32,
+    step: i32,
+    rows: i32,
+    columns: i32,
+}
+fn grid(automatic: bool) -> Grid {
+    if automatic {
+        return Grid {
+            x: 28,
+            y: 128,
+            width: 272,
+            step: 24,
+            rows: TechAutoRows,
+            columns: 2 };
+    }
+    return Grid {
+        x: 322,
+        y: 112,
+        width: 290,
+        step: 22,
+        rows: TechRows,
+        columns: 1 };
+}
+fn cell(g: Grid, index: i32) -> Point {
+    return Point {
+        x: g.x + index % g.columns * g.width,
+        y: g.y + index / g.columns * g.step };
+}
+fn header(focus: Focus) -> bool {
+    return focus == Focus::Character || focus == Focus::AssistCharacter;
+}
+// The selected caster owns the vitals, control modes, shortcuts and list.
+fn caster(formation: i32, actor: tech::Roster, focus: Focus, automatic: bool) -> Point {
+    layout::frame(16, 60, skin::pick(automatic, 604, 292), 250);
+    if !automatic {
+        layout::frame(318, 60, 302, 250);
+    }
+    widgets::frame(16.0, 320.0, 604.0, 108.0, true, false, WindowStyle::Normal);
+    layout::highlight(24, 60, 144, 24, skin::pick(header(focus), 255, 127));
+    paint::portrait(Portrait::Party(actor.formation), 176.0, 20.0);
+    let member = party::member(Actor::Formation(actor.formation));
+    layout::fitted(member.name, 32, 60, 24, 24, 136, White);
+    widgets::gauge(false, 24.0, 85.0, 16.0, 18.0, member.hp, member.max_hp, GaugeLayout::Compact);
+    widgets::gauge(true, 128.0, 85.0, 16.0, 18.0, member.tp, member.max_tp, GaugeLayout::Compact);
+    let mut anchor = Point {
+        x: 32,
+        y: 68 };
+    if formation < 4 {
+        layout::frame(328, 18, 292, 32);
+        let mode = actor.mode;
+        let mut x = 340;
+        for index in 0 .. 3 {
+            let label = tech_layout::mode(index);
+            let width = layout::width(label, 18);
+            if focus == Focus::Control && index == mode {
+                layout::highlight(x, 22, width, 20, 255);
+                anchor = Point {
+                    x: x,
+                    y: 30 };
+            }
+            layout::text(label, x, 22, 18, 20, skin::pick(index == mode, White, Disabled));
+            x += width + 12;
+        }
+    }
+    return anchor;
+}
+fn shortcut_y(slot: i32, directions_only: bool) -> i32 {
+    if directions_only {
+        return 120 + slot * 26;
+    }
+    // Leave room above each assist arte for its caster's name.
+    return 104 + slot * 22 + math::max(0, slot - 3) * 20;
+}
+fn direction(slot: i32, y: i32, active: bool) {
+    if slot == 3 {
+        paint::button(skin::pick(active, 35, 4), 16.0, f32(y));
+        paint::button(skin::pick(active, 36, 3), 40.0, f32(y));
+    } else {
+        let normal = [0, 1, 2, 32, 25, 26];
+        let pressed = [0, 33, 34, 32, 37, 38];
+        paint::button(skin::pick(active, pressed[slot], normal[slot]), 28.0, f32(y));
+    }
+}
+fn shortcuts(formation: i32, focus: Focus, base: Focus, selected: i32, directions_only: bool) {
+    let count = skin::pick(directions_only, 4, 6);
+    for slot in 0 .. count {
+        let y = shortcut_y(slot, directions_only);
+        let active = slot == selected &&(base == Focus::Shortcuts || base == Focus::List);
+        if active {
+            layout::highlight(24, y, 276, 20, skin::pick(focus == Focus::Shortcuts, 255, 127));
+        }
+        let shortcut = tech::assignment(formation, slot);
+        if shortcut.arte != 0 {
+            if slot >= 4 {
+                layout::fitted(game::party::member(Actor::Member(shortcut.member)).name, 64, y - skin::pick(slot == 4, 20, 22), 20, 20, 236, White);
+            }
+            layout::fitted(tech::arte_text(shortcut.arte).name, 64, y, 18, 20, 236, White);
+        }
+        direction(slot, y - skin::pick(slot >= 4, 10, 0), active);
+    }
+}
+fn color(arte: tech::Arte, automatic: bool, directions_only: bool) -> i32 {
+    if !arte.learned {
+        return 1;
+    }
+    if automatic && arte.disabled {
+        return Disabled;
+    }
+    if !directions_only && !arte.ready {
+        return 2;
+    }
+    return White;
+}
+fn choices(g: Grid, row: i32, first: i32, selected: bool, focus: Focus, directions_only: bool, count: i32) {
+    let automatic = g.columns == 2;
+    let formation = tech_layout::caster();
+    let mut counter = std::text::concat(std::text::literal("-/"), format::decimal(count));
+    if (automatic || selected) && row < count {
+        counter = format::ratio(row + 1, count);
+    }
+    layout::text(counter, skin::pick(automatic, 24, 326), skin::pick(automatic, 108, 64), 16, 16, White);
+    if selected && count > 0 {
+        let at = cell(g, math::max(0, row - first));
+        let dim = focus == Focus::Target || focus == Focus::Forget;
+        layout::highlight(at.x, at.y, g.width, 20, skin::pick(dim, 127, 255));
+    }
+    let end = first + g.rows * g.columns;
+    paint::scroll(f32(g.y), f32(g.y + g.rows * g.step), 0.0);
+    for index in first .. math::min(end, count) {
+        let at = cell(g, index - first);
+        let arte = tech::arte(formation, index);
+        layout::fitted(tech::arte_text(arte.id).name, at.x + 24, at.y, 18, 20, g.width - 24, color(arte, automatic, directions_only));
+        if arte.rank == 0 {
+            layout::text(std::text::literal("B"), at.x, at.y, 24, 24, 2);
+        } else {
+            layout::sprite(Sprite::TechRanks, arte.rank - 1, at.x, at.y);
+        }
+    }
+    paint::end_clip();
+    let x = skin::pick(automatic, 306, 457);
+    if first > 0 {
+        widgets::arrow(false, f32(x), f32(skin::pick(automatic, 108, 96)));
+    }
+    if end < count {
+        widgets::arrow(true, f32(x), f32(skin::pick(automatic, 266, 280)));
+    }
+}
+fn hint(key: Caption, button: i32, right: i32, y: i32) -> i32 {
+    let label = view::label(key);
+    let x = right - layout::width(label, 20) - 24;
+    paint::button(button, f32(x), f32(y));
+    layout::text(label, x + 24, y, 20, 20, White);
+    return x;
+}
+fn hints(focus: Focus, automatic: bool, directions_only: bool, formation: i32, can_edit_directions: bool, selected: i32) {
+    let right = skin::pick(automatic, 600, 612);
+    let y = skin::pick(automatic, 64, 80);
+    if focus == Focus::Shortcuts && selected != 0 {
+        hint(captions::TechRemove, 10, right, y);
+    } else if focus == Focus::List && automatic {
+        let left = hint(captions::TechAuto, 12, right, y);
+        hint(captions::TechExecute, 6, left - 8, y);
+        if !view::frame().battle {
+            hint(captions::TechForget, 10, right + 4, y + 28);
+        }
+    } else if focus == Focus::List && !directions_only {
+        let left = hint(captions::TechExecute, 12, right, y);
+        if !view::frame().battle {
+            hint(captions::TechForget, 10, left - 8, y);
+        }
+    } else if focus == Focus::Character && formation < 4 {
+        let mut top = y;
+        if can_edit_directions {
+            hint(captions::TechShortcut, 12, 600, top);
+            top += 28;
+        }
+        hint(captions::TechControl, 18, 600, top);
+    }
+}
+fn details(arte: i32, member: i32) {
+    let info = tech::details(member, arte);
+    let text = tech::arte_text(arte);
+    paint::plane(3);
+    typography::shadow(text.name, 40, 322, 28, 28, 2);
+    layout::text(text.description, 48, 358, 20, 24, White);
+    let label = view::label(captions::TechCost);
+    layout::text(label, 488, 336, 16, 24, Gold);
+    let mut value = std::text::literal("--");
+    if info.cost >= 0 {
+        value = format::decimal(info.cost);
+    }
+    layout::text(value, 488 + layout::width(label, 16), 336, 16, 24, White);
+    if info.element != 0 {
+        layout::sprite(Sprite::Elements, info.element - 1, 456, 336);
+    }
+    if info.uses != 0 {
+        paint::quad(paint::Area::Rect(548.0, 372.0, 72.0, 56.0), paint::Brush::Shade(false), 0.0);
+        paint::plane(4);
+        layout::frame(548, 372, 72, 56);
+        layout::text(view::label(captions::TechUsage), 552, 376, 16, 24, Gold);
+        layout::text(format::decimal(info.uses), 560, 400, 16, 24, White);
+    }
+}
+fn banner(directions_only: bool, slot: i32) {
+    let mut label = view::label(captions::TechSelect);
+    let mut suffix = label;
+    let mut extra = 0;
+    if directions_only {
+        label = view::label(captions::TechShortcut);
+    } else {
+        suffix = view::label(captions::TechShortcut);
+        extra = 24 + layout::width(suffix, 20);
+    }
+    let start = layout::width(label, 20);
+    let width = start + extra;
+    let x = tech_layout::centered(width);
+    paint::plane(6);
+    paint::quad(paint::Area::Rect(f32(x - 4), 16.0, f32(width + skin::pick(directions_only, 12, 8)), 36.0), paint::Brush::Shade(false), 0.0);
+    paint::plane(7);
+    layout::frame(x - 4, 16, width + 8, 32);
+    layout::text(label, x, 20, 20, 20, White);
+    if !directions_only {
+        paint::button(skin::pick(slot == 4, 37, 38), f32(x + start), 20.0);
+        layout::text(suffix, x + start + 24, 20, 20, 20, White);
+    }
+}
+pub task run() {
+    skin::background();
+    tech_layout::begin();
+    let focus = tech_state::focus;
+    let base = tech_layout::base();
+    let slot = tech_state::slot;
+    let row = tech_state::row;
+    let first = tech_state::first;
+    let automatic = tech_state::columns == 2;
+    let directions_only = tech_state::directions_only;
+    let formation = tech_layout::caster();
+    let actor = tech::roster(formation);
+    let mut anchor = caster(formation, actor, focus, automatic);
+    if !automatic {
+        shortcuts(formation, focus, base, slot, directions_only);
+        if focus == Focus::Shortcuts {
+            anchor = Point {
+                x: 32,
+                y: shortcut_y(slot, directions_only) + 8 };
+        }
+    }
+    let g = grid(automatic);
+    let at = cell(g, math::max(0, row - first));
+    let editing = base == Focus::List || base == Focus::AssistList;
+    choices(g, row, first, editing, focus, directions_only, actor.count);
+    if editing {
+        anchor = Point {
+            x: at.x,
+            y: at.y + 8 };
+    }
+    let selected = tech_layout::selected(actor);
+    hints(focus, automatic, directions_only, formation, actor.shortcut_count == 4, selected.id);
+    if focus != Focus::Target && selected.id != 0 {
+        details(selected.id, selected.member);
+    }
+    paint::plane(5);
+    let targeting = focus == Focus::Target;
+    let banner_visible = directions_only || tech_focus::assisting(focus);
+    if targeting {
+        tech_layout::targets(actor.members);
+    } else if banner_visible {
+        banner(directions_only, slot);
+    }
+    // Keep the inactive cursors below banners and confirmation windows.
+    paint::plane(5);
+    if targeting {
+        widgets::cursor(f32(at.x), f32(at.y + 8), paint::Cursor::Fixed(127));
+    }
+    if !header(focus) {
+        widgets::cursor(32.0, 68.0, paint::Cursor::Fixed(127));
+    }
+    if !automatic &&(focus == Focus::List || targeting || focus == Focus::CannotForget || focus == Focus::Forget) {
+        widgets::cursor(32.0, f32(shortcut_y(slot, directions_only) + 8), paint::Cursor::Fixed(127));
+    }
+    if (targeting || banner_visible) && !tech_layout::modal(focus) {
+        paint::plane(7);
+    }
+    if targeting {
+        tech_layout::target_cursor(actor.members);
+    } else {
+        tech_layout::trail(anchor.x, anchor.y, focus);
+    }
+    tech_layout::prompt(focus, selected.id);
+    popup::draw();
+}

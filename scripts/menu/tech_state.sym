@@ -1,0 +1,15 @@
+script library;
+use menu::tech_focus::Focus;
+pub instance all: bool = false;
+pub instance assist: i32 = 0;
+pub instance character: i32 = 0;
+pub instance columns: i32 = 1;
+pub instance first: i32 = 0;
+pub instance focus: Focus = Focus::Shortcuts;
+pub instance message: i32 = 0;
+pub instance return_to: Focus = Focus::Shortcuts;
+pub instance row: i32 = 0;
+pub instance slot: i32 = 0;
+pub instance target: i32 = 0;
+pub instance directions_only: bool = false;
+pub instance yes: bool = false;
