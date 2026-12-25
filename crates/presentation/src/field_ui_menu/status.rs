@@ -204,9 +204,8 @@ impl Drawing<'_> {
                     }
                     let x = 32. + column as f32 * 140.;
                     let y = 236. + row as f32 * 20.;
-                    self.text_size(data.label(label)?, [x, y], [20.; 2], GOLD)?;
                     let right = if column == 0 { 156. } else { 276. };
-                    self.number(u32::from(value), [right, y], [16., 20.], WHITE)?;
+                    self.stat_row(data.label(label)?, value.into(), [x, y], right, [20.; 2])?;
                 }
             }
             let slots = menu

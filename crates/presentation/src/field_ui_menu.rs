@@ -2418,6 +2418,32 @@ impl<'a> Drawing<'a> {
             color,
         )
     }
+    fn stat_caption(
+        &mut self,
+        label: &str,
+        [x, y]: [f32; 2],
+        [width, height]: [f32; 2],
+        value_left: f32,
+    ) -> Result<()> {
+        // Keep the number in its column. Measure at the native cell width
+        // before scaling so fractional advances are rounded down only once.
+        let available = (value_left - x - 2.).max(1.);
+        let natural = self.text_width(label, 24.)?.max(1.);
+        let width = width.min(24. * available / natural);
+        self.text_size(label, [x, y], [width, height], GOLD)
+    }
+    fn stat_row(
+        &mut self,
+        label: &str,
+        value: i32,
+        [x, y]: [f32; 2],
+        right: f32,
+        size: [f32; 2],
+    ) -> Result<()> {
+        let text = value.to_string();
+        self.stat_caption(label, [x, y], size, right - 16. * text.len() as f32)?;
+        self.number_text(&text, [right, y], [16., size[1]], WHITE)
+    }
     fn menu_text(&mut self, text: &MenuText, [x, y]: [f32; 2]) -> Result<()> {
         for (row, line) in text.lines.iter().enumerate() {
             self.menu_line(line, [x, y + row as f32 * 26.], 20.)?;
@@ -2647,11 +2673,19 @@ impl<'a> Drawing<'a> {
     fn number(
         &mut self,
         value: u32,
+        position: [f32; 2],
+        size: [f32; 2],
+        color: usize,
+    ) -> Result<()> {
+        self.number_text(&value.to_string(), position, size, color)
+    }
+    fn number_text(
+        &mut self,
+        text: &str,
         [right, y]: [f32; 2],
         size: [f32; 2],
         color: usize,
     ) -> Result<()> {
-        let text = value.to_string();
         for (i, c) in text.chars().rev().enumerate() {
             self.text_size(
                 &c.to_string(),
@@ -3406,17 +3440,12 @@ impl<'a> Drawing<'a> {
                                 continue;
                             }
                             let y = y + 2. + row as f32 * 24.;
-                            self.text(
+                            self.stat_row(
                                 data.label(label)?,
+                                value.into(),
                                 [x + 236. + col as f32 * 96., y],
-                                16.,
-                                GOLD,
-                            )?;
-                            self.number(
-                                u32::from(value),
-                                [x + 324. + col as f32 * 104., y],
+                                x + 324. + col as f32 * 104.,
                                 [16., 24.],
-                                WHITE,
                             )?;
                         }
                     }

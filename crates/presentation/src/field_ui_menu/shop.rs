@@ -476,8 +476,14 @@ impl Drawing<'_> {
                     continue;
                 }
                 let y = 140. + row as f32 * 26.;
-                self.text(menu_label(&self.spec.labels, key)?, [436., y], 16., GOLD)?;
                 let value = format!("{old:4}");
+                let spaces = value.len() - value.trim_start().len();
+                self.stat_caption(
+                    menu_label(&self.spec.labels, key)?,
+                    [436., y],
+                    [16., 24.],
+                    470. + spaces as f32 * 8.,
+                )?;
                 self.text(&value, [470., y], 16., WHITE)?;
                 self.text(
                     "→",
@@ -616,16 +622,12 @@ impl Drawing<'_> {
             if key == "shop_thrust" && !split_attack {
                 continue;
             }
-            self.text(menu_label(&self.spec.labels, key)?, [x, y], 16., GOLD)?;
+            let label = menu_label(&self.spec.labels, key)?;
             if let Some(value) = value {
-                for (column, digit) in value.to_string().chars().rev().enumerate() {
-                    self.text(
-                        &digit.to_string(),
-                        [x + 72. - column as f32 * 16., y],
-                        16.,
-                        WHITE,
-                    )?;
-                }
+                self.stat_row(label, value, [x, y], x + 88., [16., 24.])?;
+            } else {
+                let icon_x = if key == "shop_defense" { 426. } else { 532. };
+                self.stat_caption(label, [x, y], [16., 24.], icon_x)?;
             }
         }
         if let Some(element) = item.properties.attack_element {
