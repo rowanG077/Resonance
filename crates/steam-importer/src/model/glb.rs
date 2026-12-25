@@ -7,7 +7,7 @@ impl Model {
     pub(crate) fn outline_geometry(&self, include: impl Fn(usize) -> bool) -> Result<Vec<u8>> {
         self.encode_glb(
             &vec![[1.; 4]; self.materials.records.len()],
-            Some(&super::outline::positions(&self.meshes)),
+            Some(&super::outline::positions(self)),
             include,
         )
     }
