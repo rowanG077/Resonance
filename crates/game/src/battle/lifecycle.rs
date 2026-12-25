@@ -511,7 +511,7 @@ impl Lifecycle {
                     Phase::Results { age: 0 }
                 }
                 Phase::Results { age } => {
-                    if age == RESULT_PERFORMANCE_AGE && candidate.result_style().celebrate {
+                    if age == RESULT_PERFORMANCE_AGE {
                         candidate.start_victory_performance(battle)?;
                     }
                     cues.extend(candidate.result_advancement(battle, age));

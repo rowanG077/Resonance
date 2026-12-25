@@ -12,6 +12,11 @@ pub struct WeightedFormation<F = u16> {
 pub struct Settings {
     pub play_music: bool,
     pub celebrate: bool,
+    #[serde(
+        default = "crate::defaults::enabled",
+        skip_serializing_if = "crate::defaults::is_enabled"
+    )]
+    pub victory_performance: bool,
     pub entry_voice: bool,
     pub escape_restricted: bool,
 }

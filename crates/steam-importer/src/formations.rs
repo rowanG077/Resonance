@@ -231,6 +231,7 @@ impl Tables<'_> {
                 .collect::<Result<_>>()?,
             play_music: row[6] & 0x10 == 0,
             celebrate: row[6] & 0x20 == 0,
+            victory_performance: row[6] & 0x80 == 0,
             entry_voice: row[6] & 0x40 == 0,
             escape_restricted: row[6] & 1 != 0,
         })

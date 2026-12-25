@@ -78,6 +78,7 @@ mod unison_tests;
 pub struct ResultStyle {
     pub play_music: bool,
     pub celebrate: bool,
+    pub victory_performance: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1184,6 +1185,9 @@ impl Candidate {
     }
 
     pub(super) fn start_victory_performance(&mut self, battle: &mut Battle) -> Result<()> {
+        if !self.setup.style.celebrate || !self.setup.style.victory_performance {
+            return Ok(());
+        }
         let selection = self
             .selection
             .as_ref()

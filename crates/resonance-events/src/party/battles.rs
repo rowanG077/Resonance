@@ -122,6 +122,7 @@ impl BattleStatistics {
         self.escaped = self.escaped.min(MAX_ESCAPES);
         self.combat_ticks = self.combat_ticks.min(MAX_COMBAT_TICKS);
         self.grade = self.grade.min(MAX_GRADE);
+        self.hunting_streak = self.hunting_streak.min(self.hunting_limit());
         for count in self.participation.values_mut() {
             *count = (*count).min(MAX_BATTLES);
         }
@@ -183,6 +184,7 @@ impl BattleStatistics {
                 && self.escaped <= MAX_ESCAPES
                 && self.combat_ticks <= MAX_COMBAT_TICKS
                 && self.grade <= MAX_GRADE
+                && self.hunting_streak <= self.hunting_limit()
                 && self.participation.values().all(|&n| n <= MAX_BATTLES)
                 && self.kills.values().all(|&n| n <= MAX_KILLS)
                 && self.deaths.values().all(|&n| n <= MAX_DEATHS_AND_ITEMS)
@@ -200,13 +202,23 @@ impl BattleStatistics {
         }
     }
 
+    fn hunting_limit(&self) -> u8 {
+        match self.hunting_symbol {
+            Some(HuntingSymbol::Group(_)) => 5,
+            _ => u8::MAX,
+        }
+    }
+
     pub fn record_hunt(&mut self, symbol: Option<HuntingSymbol>) {
         // Grouped hunts count repeats, with group zero selected at new game.
         // Unrelated battles and escapes leave the group and repeat count intact.
         self.hunting_streak = match (&symbol, &self.hunting_symbol) {
             (None, Some(HuntingSymbol::Group(_))) => return,
             (None, _) => 0,
-            _ if symbol == self.hunting_symbol => self.hunting_streak.saturating_add(1),
+            _ if symbol == self.hunting_symbol => self
+                .hunting_streak
+                .saturating_add(1)
+                .min(self.hunting_limit()),
             (Some(HuntingSymbol::Group(0)), None) => 1,
             (Some(HuntingSymbol::Group(_)), _) => 0,
             (Some(HuntingSymbol::Model(_)), _) => 1,
@@ -462,6 +474,10 @@ mod tests {
             assert_eq!(history.hunting_repeats(), 3);
             history.record_hunt(Some(HuntingSymbol::Group(group)));
             assert_eq!(history.hunting_repeats(), 4);
+            for _ in 0..2 {
+                history.record_hunt(Some(HuntingSymbol::Group(group)));
+                assert_eq!(history.hunting_repeats(), 5);
+            }
         }
         Ok(())
     }

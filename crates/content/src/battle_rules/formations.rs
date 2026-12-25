@@ -107,6 +107,12 @@ pub struct Formation {
         skip_serializing_if = "crate::defaults::is_enabled"
     )]
     pub celebrate: bool,
+    /// Play the pose and speech after staging the victory lineup.
+    #[serde(
+        default = "crate::defaults::enabled",
+        skip_serializing_if = "crate::defaults::is_enabled"
+    )]
+    pub victory_performance: bool,
     #[serde(
         default = "crate::defaults::enabled",
         skip_serializing_if = "crate::defaults::is_enabled"
@@ -161,6 +167,7 @@ impl Formation {
         runtime::Settings {
             play_music: self.play_music,
             celebrate: self.celebrate,
+            victory_performance: self.victory_performance,
             entry_voice: self.entry_voice,
             escape_restricted: self.escape_restricted,
         }
