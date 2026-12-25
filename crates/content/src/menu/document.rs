@@ -75,6 +75,9 @@ pub struct Window {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<Image>,
     pub cursor_motion: [f32; 2],
+    /// Opacity at the cursor end of the trail, before fading over eight steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_trail_alpha: Option<u8>,
     pub outset: u8,
     /// Distance from the upper-left corner to the ornament's origin.
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
@@ -249,6 +252,7 @@ impl MenuArt {
                         heading,
                         cursor,
                         cursor_motion: window.cursor_motion,
+                        cursor_trail_alpha: window.cursor_trail_alpha.unwrap_or(128),
                         outset: window.outset,
                         flourish_outset: window.flourish_outset,
                         right_flourish_inset: window.right_flourish_inset,

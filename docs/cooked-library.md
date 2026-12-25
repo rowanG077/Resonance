@@ -475,7 +475,9 @@ number color can be one RGBA value or a top/bottom pair. Preserve role names and
 rectangle order where a consumer selects them. A missing optional portrait does
 not remove unrelated UI.
 
-Each window can supply its own `cursor`. The horizontal and vertical offsets in `flourish_outset`
+Each window can supply its own `cursor` and `cursor_trail_alpha`. The latter
+defaults to 128 and controls the seven fading copies in menus and dialogue
+choices. Steam uses 255. The horizontal and vertical offsets in `flourish_outset`
 place the upper-left ornament outward from its corner. The offsets in
 `right_flourish_inset` place the lower-right ornament inward from its corner.
 

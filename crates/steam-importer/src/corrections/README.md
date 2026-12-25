@@ -41,6 +41,8 @@ Keep the library private. The importer builds it from your own Steam files.
   its own purple palette.
 * World cinematics restore cape movement, flashes and sound cues. Camera
   paths and dialogue come from Steam.
+* [Menus](../menu_art.rs) use GameCube window dimensions and number colors
+  with Steam artwork.
 
 The [optional GameCube mod](../../../../docs/cooking.md#optional-gamecube-mod)
 can replace approximations with original disc artwork, including wing layers
