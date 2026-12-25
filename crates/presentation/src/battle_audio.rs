@@ -58,6 +58,23 @@ impl Assets {
         }))
     }
 
+    /// The two dubs share an authored hold table. Use the same prepared
+    /// recording that the defeated actor's contact cue will play.
+    pub(crate) fn install_defeat_voice_clocks(
+        &self,
+        prepared: &mut resonance_game::battle::encounter::Prepared,
+    ) {
+        let Some(audio) = &prepared.feedback.contact_audio else {
+            return;
+        };
+        prepared.core.extend_enemy_defeat_holds(|actor| {
+            let line = audio.actors.get(actor.index())?.voices.defeat?;
+            let source = self.sound(line).ok()?;
+            let clip = source.clip().filter(|clip| !clip.pcm.is_empty())?;
+            Some(clip.duration_ticks())
+        });
+    }
+
     pub(crate) fn recording(
         &self,
         key: &resonance_content::music::Key,

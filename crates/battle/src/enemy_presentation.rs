@@ -411,6 +411,18 @@ impl crate::PreparedBattle {
 }
 
 impl Battle {
+    /// A longer dub can extend an authored defeat hold, but never create one.
+    pub fn extend_enemy_defeat_holds(&mut self, duration: impl Fn(ActorId) -> Option<u32>) {
+        for enemy in &mut self.enemy_presentation.enemies {
+            if enemy.voice_ticks != 0
+                && let Some(ticks) = duration(enemy.actor)
+            {
+                let ticks = ticks.min(u32::from(u16::MAX - DEFEAT_FEEDBACK_TAIL));
+                enemy.voice_ticks = enemy.voice_ticks.max(ticks as u16);
+            }
+        }
+    }
+
     fn restore_combat_camera(&mut self) -> Result<()> {
         if let Some(camera) = &mut self.camera {
             *camera = crate::camera::Camera::new(
