@@ -4,14 +4,27 @@ The importer reads `TOS.exe` and the installed TOFHDB/TLDAT archives. It
 writes an editable library with [corrections](src/corrections/README.md)
 to `local/steam-assets`. The renderer targets the GameCube presentation.
 
-Start with the [installation guide](../../docs/installation.md) for a full
-import and optional GameCube visuals. See [asset cooking](../../docs/cooking.md)
-for library updates and [remaining work](#remaining-work-and-limits) for
-known differences.
+Use the [installation guide](../../docs/installation.md) for a release build
+or the [Cargo commands](../../README.md#build-and-run) for a source checkout.
+See [remaining work](#remaining-work-and-limits) for known differences.
+
+## Rebuild the library
+
+Run the importer from your play directory, outside the Steam installation.
+Use regular files and directories throughout. The importer rejects symbolic
+links. A full import builds a second library and opens it with the game’s
+reader before replacing `local/steam-assets`. Keep your edits in `local/mods`.
+
+- **Changing library formats** requires a full import. A category update
+  assumes the rest of the library already uses the current format.
+- **Ghost Wolf** installs only if `000100-ghost-wolf` is absent. Move an old
+  copy aside before importing to refresh it and preserve your edits.
+- **[GameCube augmentation](../../docs/installation.md#optional-gamecube-visuals)**
+  stays in place during a Steam-only import. Use `augment` to rebuild it
+  after its inputs change. Keep the hidden `.resonance-gamecube` marker
+  so the importer recognizes the generated directory.
 
 ## Update individual categories
-
-Run a full import to [upgrade an older library](../../docs/cooking.md#updating-an-older-library).
 
 A category update stages only the selected outputs. It requires a complete
 Steam library with separate bindings for native and shared battle voices.
@@ -21,10 +34,12 @@ The `martial-attacks` category leaves the profile rules unchanged.
 
 Category updates apply the same corrections as a full import to the
 selected owners and refresh all five translations.
-For example, these commands update enemy effects or the martial attacks,
-including translated arte names and notices.
+The examples below refresh Iselia's script, the effects for two enemies
+and all martial attacks.
 
 ```sh
+resonance-import steam "/path/to/Tales of Symphonia" \
+  --category field-scripts --id 332
 resonance-import steam "/path/to/Tales of Symphonia" \
   --category enemy-effects --id 23 --id 245
 resonance-import steam "/path/to/Tales of Symphonia" \
@@ -44,12 +59,10 @@ The `captions.voice_subtitles` map in `ui/battle/battle.jsonc` pairs each
 recording with the text for the entire exchange. The sound keys stay the
 same when switching audio languages.
 
-If your library predates casino support, run a full import so Altamira also
-prepares the card and reel sounds. Subsequent `--category menu-art` updates
-refresh `ui/menu.jsonc`, the dialogue artwork and glyph widths in `ui/dialogue.jsonc`,
-and the five sets of captions and instructions. The dealer and party portraits, cards,
-reels and payout signs are shared. Each language supplies a separate
-`ui/menu/casino-labels.ktx2` with result lettering and machine buttons.
+Use `--category menu-art` to refresh menu and dialogue art, glyph widths,
+casino labels and [input prompts](../../resources/input-prompts/README.md).
+The importer bundles the prompt atlas, layout and license. Regenerate the
+atlas only when editing its sources.
 
 Scenery, actor bindings and audio require a full cook. Their final documents
 combine several passes, including shared model aliases, event motions, service
@@ -75,7 +88,7 @@ Recook `enemy-rules` to update the corresponding boss schedules.
   rendering while Steam scripts and tracks control timing.
 - Scripts normalize input, sound and native identifiers while preserving branch,
   event and message references. Each scenario has one editable `scenario.sym`.
-  Its [text tables](../../docs/cooked-library.md#dialogue-text-and-controls)
+  Its [text tables](../../apps/website/modding/src/localization.md#translate-dialogue)
   live under `localization/<language>/`, including English. Fields 380 and 477
   use the English control flow in every language. The latter keeps the extra
   initial debug line so the translated message indices match the script.
@@ -90,12 +103,8 @@ Recook `enemy-rules` to update the corresponding boss schedules.
 - The shared readers, VM, battle engine and renderer consume the result. Cooked
   documents carry semantic game identities, without runtime edition flags.
 
-See [editable content](../../docs/editable-content.md) and the
-[cooked library guide](../../docs/cooked-library.md) for the authoring contracts.
-Actual gameplay differences still determine cross-library mod/save compatibility.
-The [GC-to-PS2 Changes Guide](https://gamefaqs.gamespot.com/ps2/920235-tales-of-symphonia/faqs/32765)
-is a useful overview of user-visible edition differences. Installed executable
-and archive data remain authoritative for Steam identities and behavior.
+For editable paths and patch examples, see the
+[modding guide](../../apps/website/modding/src/SUMMARY.md).
 
 ## Implemented owners
 
