@@ -716,28 +716,8 @@ impl Feedback {
                         }
                     }
                 }
-                Cue::EnemyDefeatedReaction { actor } => {
-                    if let Some(sound) = self
-                        .resources
-                        .contact_audio
-                        .as_ref()
-                        .and_then(|audio| audio.actors[actor.index()].voices.enemy_defeated)
-                    {
-                        voices.push(Cue::Voice {
-                            action: None,
-                            actor,
-                            sound,
-                            priority: VoicePriority::AfterSpeech,
-                            position: frame.actors[actor.index()].audio_position(),
-                            centered: false,
-                            timing: Default::default(),
-                        });
-                    }
-                }
-                Cue::Hit {
-                    defeated: false, ..
-                } => {
-                    voices.extend(self.contact_voice(cue, frame));
+                Cue::EnemyDefeatedReaction { .. } | Cue::Hit { .. } => {
+                    self.contact_voices(cue, frame, &mut voices);
                 }
                 Cue::Defeated { actor } => {
                     let target = &frame.actors[actor.index()];
@@ -1019,53 +999,96 @@ impl Feedback {
         frame.cues.extend(cues);
     }
 
-    fn contact_voice(&mut self, cue: &Cue, frame: &BattleFrame) -> Option<Cue> {
+    fn contact_voices(&mut self, cue: &Cue, frame: &BattleFrame, voices: &mut Vec<Cue>) {
+        use resonance_battle::{DefenderVoice, ElementalVoice};
+
+        let Some(audio) = self.resources.contact_audio.as_ref() else {
+            return;
+        };
+        let mut emit = |actor: ActorId, line: Option<resonance_battle::Sound>, priority| {
+            if let Some(sound) = line {
+                voices.push(Cue::Voice {
+                    action: None,
+                    actor,
+                    sound,
+                    priority,
+                    position: frame.actors[actor.index()].audio_position(),
+                    centered: false,
+                    timing: Default::default(),
+                });
+            }
+        };
+        if let Cue::EnemyDefeatedReaction { actor } = *cue {
+            let profile = &audio.actors[actor.index()].voices;
+            let line = if let Some([first, second]) = profile.alternate_enemy_defeated
+                && self.random.next_u16() & 1 != 0
+            {
+                Some(if self.random.next_u16() & 1 != 0 {
+                    first
+                } else {
+                    second
+                })
+            } else {
+                profile.enemy_defeated
+            };
+            emit(actor, line, VoicePriority::AfterSpeech);
+            return;
+        }
         let Cue::Hit {
+            owner,
             actor,
-            was_casting,
+            attacker_voice,
+            defender_voice,
             stunned,
-            result,
             ..
         } = *cue
         else {
-            return None;
+            return;
         };
-        let audio = self.resources.contact_audio.as_ref()?;
-        let voices = &audio.actors[actor.index()].voices;
-        let (voice, priority) = if result.guard == GuardResult::Broken {
-            (voices.critical, VoicePriority::Action)
-        } else if let GuardResult::Blocked { first, .. } = result.guard {
-            (voices.guard.filter(|_| first), VoicePriority::Reaction)
-        } else if result.suppresses_reaction() {
-            (None, VoicePriority::Reaction)
-        } else {
-            let reaction = if stunned {
-                voices.stunned
-            } else if was_casting {
-                voices.interrupted_cast
-            } else if result.critical {
-                voices.critical
-            } else {
-                None
+        if let Some(role) = attacker_voice {
+            let profile = &audio.actors[owner.index()].voices;
+            let line = match role {
+                ElementalVoice::AttackNullified => profile.attack_nullified,
+                ElementalVoice::WeaknessExploited => profile.weakness_exploited,
             };
-            if reaction.is_some() {
-                (reaction, VoicePriority::Action)
-            } else {
-                let hurt = voices.hurt[usize::from(self.random.next_u16() & 1)]
-                    .or(voices.hurt[0])
-                    .or(voices.hurt[1]);
-                (hurt, VoicePriority::Reaction)
-            }
+            emit(owner, line, VoicePriority::AfterSpeech);
+        }
+        let Some(role) = defender_voice else {
+            return;
         };
-        Some(Cue::Voice {
-            action: None,
-            actor,
-            sound: voice?,
-            priority,
-            position: frame.actors[actor.index()].audio_position(),
-            centered: false,
-            timing: Default::default(),
-        })
+        let profile = &audio.actors[actor.index()].voices;
+        let line = match role {
+            DefenderVoice::Guard => return emit(actor, profile.guard, VoicePriority::Reaction),
+            DefenderVoice::RepeatGuard => {
+                if profile.guard.is_some() {
+                    voices.push(Cue::StopVoice {
+                        actor,
+                        max_priority: VoicePriority::Action,
+                    });
+                }
+                return;
+            }
+            DefenderVoice::ArteGuardBreak => profile.arte_guard_break,
+            DefenderVoice::Critical => profile.critical,
+            DefenderVoice::FifthHit => profile.fifth_hit,
+            DefenderVoice::HalfHp => {
+                return emit(actor, profile.half_hp, VoicePriority::Announcement);
+            }
+            DefenderVoice::InterruptedCast => {
+                if let Some(alternate) = profile.alternate_interrupted_cast
+                    && self.random.next_u16() & 1 != 0
+                {
+                    Some(alternate)
+                } else {
+                    profile.interrupted_cast
+                }
+            }
+            DefenderVoice::Hurt if stunned && profile.stunned.is_some() => profile.stunned,
+            DefenderVoice::Hurt => profile.hurt[usize::from(self.random.next_u16() & 1)]
+                .or(profile.hurt[0])
+                .or(profile.hurt[1]),
+        };
+        emit(actor, line, VoicePriority::Action);
     }
 
     /// Called once with the completed simulation snapshot, never while drawing.
@@ -1178,7 +1201,7 @@ fn attached_effect(
 mod tests {
     use super::*;
     use resonance_battle::{
-        ActorId, BattleResult, CameraDefinition, PreparedBattle, Sound, VoiceTiming,
+        ActorId, BattleResult, CameraDefinition, DefenderVoice, PreparedBattle, Sound, VoiceTiming,
     };
 
     #[test]
@@ -1648,7 +1671,7 @@ mod tests {
         owner: ActorId,
         actor: ActorId,
         guard: GuardResult,
-        was_casting: bool,
+        defender_voice: Option<DefenderVoice>,
         critical: bool,
         defeated: bool,
     ) -> Cue {
@@ -1665,7 +1688,8 @@ mod tests {
             element: Some(Element::Fire),
             contact_sound: None,
             suppress_guard_sound: false,
-            was_casting,
+            defender_voice,
+            attacker_voice: None,
             overlimit: false,
             stunned: false,
             defeated,
@@ -1721,15 +1745,7 @@ mod tests {
             (false, melee, None, None, 10),
         ] {
             frame.actors[owner.index()].state.equipment.weapon = equipped.then(|| fan.clone());
-            let mut hit = contact_hit(
-                action,
-                owner,
-                target,
-                GuardResult::None,
-                false,
-                false,
-                false,
-            );
+            let mut hit = contact_hit(action, owner, target, GuardResult::None, None, false, false);
             if let Cue::Hit {
                 source: kind,
                 element: tint,
@@ -1763,7 +1779,15 @@ mod tests {
             },
             1,
         );
-        let block = contact_hit(action, enemy, speaker, FIRST_BLOCK, false, false, false);
+        let block = contact_hit(
+            action,
+            enemy,
+            speaker,
+            FIRST_BLOCK,
+            Some(DefenderVoice::Guard),
+            false,
+            false,
+        );
         let kill = Cue::EnemyDefeatedReaction { actor: speaker };
         let stop = Cue::StopVoice {
             actor: speaker,
@@ -1822,7 +1846,7 @@ mod tests {
                     enemy,
                     caster,
                     GuardResult::None,
-                    false,
+                    Some(DefenderVoice::Hurt),
                     false,
                     false,
                 ),
@@ -1847,6 +1871,38 @@ mod tests {
                 battle.ledger().achievements[caster.index()].voices,
                 before + 2
             );
+        }
+
+        let profile = &mut feedback.resources.contact_audio.as_mut().unwrap().actors[0].voices;
+        profile.alternate_enemy_defeated = Some([Sound::Stream(10), Sound::Stream(11)]);
+        profile.alternate_interrupted_cast = Some(Sound::Stream(12));
+        profile.stunned = Some(Sound::Stream(13));
+        // Cover all pairs of consecutive coin flips. Only the alternate KO needs both.
+        for (seed, ko, interruption) in [(0, 8, 4), (1, 8, 4), (3, 11, 12), (5, 10, 12)] {
+            let mut interruption_hit = contact_hit(
+                action,
+                enemy,
+                speaker,
+                GuardResult::None,
+                Some(DefenderVoice::InterruptedCast),
+                false,
+                false,
+            );
+            if let Cue::Hit { stunned, .. } = &mut interruption_hit {
+                *stunned = true;
+            }
+            for (event, expected) in [
+                (Cue::EnemyDefeatedReaction { actor: speaker }, ko),
+                (interruption_hit, interruption),
+            ] {
+                feedback.random = Random::new(seed);
+                let mut frame = battle.publish(vec![event]);
+                feedback.resolve(&mut frame, |_| {});
+                assert_eq!(
+                    actor_lines(&frame.cues, speaker),
+                    [(Sound::Stream(expected), VoiceTiming::Immediate)]
+                );
+            }
         }
         Ok(())
     }
@@ -1906,31 +1962,32 @@ mod tests {
                 priority: 1
             }
         )));
-        for (guard, was_casting, hp, critical, impacts, sound, voice) in [
+        use DefenderVoice::*;
+        for (guard, role, hp, critical, impacts, sound, voice) in [
             (
                 GuardResult::None,
-                true,
+                InterruptedCast,
                 100,
                 false,
                 &[7, 6][..],
                 11,
                 Some(4),
             ),
-            (FIRST_BLOCK, false, 100, false, &[2][..], 12, Some(3)),
+            (FIRST_BLOCK, Guard, 100, false, &[2][..], 12, Some(3)),
             (
                 GuardResult::Broken,
-                false,
+                Critical,
                 100,
                 false,
                 &[2, 4][..],
                 13,
                 Some(6),
             ),
-            (GuardResult::None, false, 0, false, &[7, 6][..], 11, None),
-            (GuardResult::None, false, 100, false, &[7, 6][..], 11, None),
+            (GuardResult::None, Hurt, 0, false, &[7, 6][..], 11, None),
+            (GuardResult::None, Hurt, 100, false, &[7, 6][..], 11, None),
             (
                 GuardResult::None,
-                false,
+                Critical,
                 100,
                 true,
                 &[7, 6, 3][..],
@@ -1945,7 +2002,7 @@ mod tests {
                 ids[0],
                 ids[1],
                 guard,
-                was_casting,
+                Some(role),
                 critical,
                 false,
             )];
@@ -2016,7 +2073,7 @@ mod tests {
             if hp == 0 {
                 frame.actors[1].availability = resonance_battle::ActorAvailability::Dead;
                 frame.cues = vec![
-                    contact_hit(action, ids[0], ids[1], guard, was_casting, critical, true),
+                    contact_hit(action, ids[0], ids[1], guard, None, critical, true),
                     Cue::Defeated { actor: ids[1] },
                 ];
                 feedback.resolve(&mut frame, |_| {});

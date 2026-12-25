@@ -142,6 +142,10 @@ pub fn voices_from_lines(lines: &[Sound]) -> Voices {
             .step_by(2)
             .filter_map(|i| line(i).zip(line(i + 1)).map(|(a, b)| [a, b]))
             .collect(),
+        arte_guard_break: line(39),
+        fifth_hit: line(40),
+        attack_nullified: line(46),
+        weakness_exploited: line(47),
         interrupted_cast: line(49),
         enemy_defeated: line(50),
         escape_request: line(51),

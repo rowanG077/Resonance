@@ -112,14 +112,14 @@ fn unison_gain_counts_each_victim_and_ignores_missed_contacts() {
             owner,
             position,
             element,
-            was_casting,
+            defender_voice,
             ..
         } = cue
         {
             assert_eq!(*owner, ActorId(0));
             assert!(position.iter().all(|value| value.is_finite()));
             assert_eq!(*element, None);
-            assert!(!was_casting);
+            assert_ne!(*defender_voice, Some(crate::DefenderVoice::InterruptedCast));
         }
     }
     assert_eq!(battle.unison_gauge(), 3200);

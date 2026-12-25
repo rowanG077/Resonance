@@ -832,6 +832,14 @@ impl Contact {
                 || (!battle.restore_event_boss_hp(actor)
                     && !battle.try_lethal_rescue(actor, rescue_conditions, cues)?))
             && !battle.defer_unison_defeat(actor, self.rule.finisher_grade);
+        let (attacker_voice, defender_voice) = battle.contact_voices(
+            self.owner,
+            actor,
+            result,
+            self.rule.arte,
+            was_casting,
+            defeated,
+        );
         let hit = Cue::Hit {
             source: self.source,
             owner: self.owner,
@@ -845,7 +853,8 @@ impl Contact {
                         || matches!(result.guard, crate::GuardResult::Blocked { .. })
                 })),
             suppress_guard_sound: self.rule.guard.suppress_sound,
-            was_casting,
+            defender_voice,
+            attacker_voice,
             overlimit: battle.actors[actor_index].overlimit.is_active(),
             stunned: battle.activity(actor) == crate::Activity::Stunned,
             defeated,
@@ -862,11 +871,12 @@ impl Contact {
             }
             if battle.actors[self.owner.index()].side == Side::Party {
                 battle.ledger.kill(self.owner);
-                let cooldown =
-                    &mut battle.runtime[self.owner.index()].enemy_defeated_voice_cooldown;
                 // The pre-contact count includes the victim. Two enemies must survive.
-                if available_counts[Side::Enemy as usize] >= 3 && *cooldown == 0 {
-                    *cooldown = 360;
+                if available_counts[Side::Enemy as usize] >= 3
+                    && battle.runtime[self.owner.index()]
+                        .contact_voices
+                        .enemy_defeated()
+                {
                     cues.push(Cue::EnemyDefeatedReaction { actor: self.owner });
                 }
             }

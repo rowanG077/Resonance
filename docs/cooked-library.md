@@ -1251,6 +1251,18 @@ Colette's `stunned` and Raine's `item_discovery` lines. Omitting a selection
 silences that line. When updating a mod that replaces an entire profile, copy
 the relevant keys from the new import to retain these voices.
 
+The defender uses `arte_guard_break` when an arte breaks guard and `fifth_hit`
+on the fifth ordinary hit received in a combo. The first ordinary hit at 50%
+HP or less uses `half_hp` once per battle. Party profiles omit that line, so
+the actor stays silent on that hit. The attacker's `attack_nullified` and
+`weakness_exploited` reactions share one opportunity per battle. An enemy
+can consume it even though only party members say these lines.
+
+Colette's `alternate_interrupted_cast` has the same chance as `interrupted_cast`.
+The pair in `alternate_enemy_defeated` splits half the requests equally, leaving
+the other half for `enemy_defeated`. Omitting either alternate field keeps
+the corresponding ordinary line for every request.
+
 Steam party profiles also bind `item_for_ally` and `aid_received`. Giving a
 restorative item to another character uses the first line and lets the recipient
 answer with the second. Party-wide recovery items let the other active allies

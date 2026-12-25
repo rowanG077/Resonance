@@ -400,6 +400,25 @@ pub enum MartialNotice {
     Stole(crate::item::Stolen),
 }
 
+/// Speech decisions sampled during contact, before later hits or healing change the actor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefenderVoice {
+    Guard,
+    RepeatGuard,
+    ArteGuardBreak,
+    Critical,
+    FifthHit,
+    HalfHp,
+    InterruptedCast,
+    Hurt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElementalVoice {
+    AttackNullified,
+    WeaknessExploited,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cue {
     TechnicalSmash {
@@ -647,7 +666,8 @@ pub enum Cue {
         element: Option<crate::Element>,
         contact_sound: Option<crate::Sound>,
         suppress_guard_sound: bool,
-        was_casting: bool,
+        defender_voice: Option<DefenderVoice>,
+        attacker_voice: Option<ElementalVoice>,
         overlimit: bool,
         stunned: bool,
         /// This contact confirmed the victim’s defeat after rescue and encounter rules.
@@ -1027,7 +1047,7 @@ pub(crate) struct ActorRuntime {
     pub(crate) control: Option<crate::control::Controller>,
     pub(crate) target: ActorId,
     pub(crate) target_settle_remaining: u16,
-    pub(crate) enemy_defeated_voice_cooldown: u16,
+    pub(crate) contact_voices: crate::voice::ContactState,
     pub(crate) enemy_choice: Option<EnemyChoiceId>,
     pub(crate) last_executed_enemy_row: Option<EnemyChoiceId>,
     pub(crate) enemy_effective_hit: bool,
@@ -1114,6 +1134,7 @@ pub struct Battle {
     pub(crate) random: Random,
     /// Voice variation follows speculative clones without consuming combat rolls.
     pub(crate) voice_random: Random,
+    pub(crate) elemental_voice_used: bool,
     pub(crate) model_requests: Vec<crate::ModelRequest>,
     pub(crate) models: Option<crate::Models>,
     pub(crate) projectiles: BTreeMap<ProjectileId, Projectile>,
@@ -1348,7 +1369,7 @@ impl Battle {
                         ),
                         target,
                         target_settle_remaining: TARGET_SETTLE_UPDATES,
-                        enemy_defeated_voice_cooldown: 0,
+                        contact_voices: Default::default(),
                         enemy_choice: None,
                         last_executed_enemy_row: None,
                         enemy_effective_hit: false,
@@ -1410,6 +1431,7 @@ impl Battle {
             actors,
             random: Random::new(prepared.random_seed),
             voice_random: Random::new(!prepared.random_seed),
+            elemental_voice_used: false,
             model_requests: Vec::new(),
             models: None,
             camera: prepared.camera,

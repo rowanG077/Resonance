@@ -1,4 +1,6 @@
-use crate::{ActorId, Cue, Sound};
+use crate::{
+    ActorId, Affinity, Cue, DefenderVoice, ElementalVoice, GuardResult, HitResult, Side, Sound,
+};
 use anyhow::{Result, ensure};
 
 /// When the recording should become audible after the actor reserves its channel.
@@ -28,7 +30,90 @@ pub enum VoicePriority {
     Conversation,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct ContactState {
+    guard_cooldown: u8,
+    defeat_cooldown: u8,
+    half_hp_consumed: bool,
+}
+
+impl ContactState {
+    pub(crate) fn advance(&mut self) {
+        self.guard_cooldown = self.guard_cooldown.saturating_sub(1);
+        self.defeat_cooldown = self.defeat_cooldown.saturating_sub(1);
+    }
+
+    pub(crate) fn enemy_defeated(&mut self) -> bool {
+        if self.defeat_cooldown != 0 {
+            return false;
+        }
+        self.defeat_cooldown = 180;
+        true
+    }
+}
+
 impl crate::Battle {
+    pub(crate) fn contact_voices(
+        &mut self,
+        owner: ActorId,
+        actor: ActorId,
+        hit: HitResult,
+        arte: bool,
+        was_casting: bool,
+        defeated: bool,
+    ) -> (Option<ElementalVoice>, Option<DefenderVoice>) {
+        use DefenderVoice::*;
+
+        let party_attack = self.actors[owner.index()].side == Side::Party;
+        let elemental = match hit.affinity {
+            Affinity::Immune | Affinity::Absorb => Some(ElementalVoice::AttackNullified),
+            Affinity::Weak if hit.guard == GuardResult::None => {
+                Some(ElementalVoice::WeaknessExploited)
+            }
+            _ => None,
+        };
+        // A fresh KO takes precedence over the shared elemental announcement.
+        let kill_priority =
+            defeated && self.runtime[owner.index()].contact_voices.defeat_cooldown == 0;
+        let attacker = elemental.filter(|_| {
+            if kill_priority || self.elemental_voice_used {
+                return false;
+            }
+            // Steam skips the shared timer countdown while a party is present.
+            // Enemies can consume the one opportunity even though only party members speak.
+            self.elemental_voice_used = true;
+            party_attack
+        });
+        if defeated {
+            return (attacker, None);
+        }
+
+        let target = &self.actors[actor.index()];
+        let party = target.side == Side::Party;
+        let state = &mut self.runtime[actor.index()].contact_voices;
+        let defender = match hit.guard {
+            GuardResult::Broken if arte => party.then_some(ArteGuardBreak),
+            GuardResult::Broken => Some(Critical),
+            GuardResult::Blocked { first: true, .. } => {
+                let ready = state.guard_cooldown == 0;
+                state.guard_cooldown = 240;
+                Some(if ready { Guard } else { RepeatGuard })
+            }
+            GuardResult::Blocked { .. } => None,
+            GuardResult::None if hit.suppresses_reaction() => None,
+            GuardResult::None if party_attack && hit.affinity == Affinity::Weak => None,
+            GuardResult::None if hit.critical => Some(Critical),
+            GuardResult::None if target.reaction.combo_hits == 5 => party.then_some(FifthHit),
+            GuardResult::None if !state.half_hp_consumed && target.hp_percent() <= 50 => {
+                state.half_hp_consumed = true;
+                Some(HalfHp)
+            }
+            GuardResult::None if was_casting => party.then_some(InterruptedCast),
+            GuardResult::None => Some(Hurt),
+        };
+        (attacker, defender)
+    }
+
     pub(crate) fn request_voice(&mut self, actor: ActorId, sound: Sound, priority: VoicePriority) {
         let cue = self.voice_cue(actor, sound, priority, None);
         self.pending_cues.push(cue);
@@ -143,6 +228,88 @@ impl crate::Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contact_priority_and_cooldowns_are_sampled_at_each_hit() -> Result<()> {
+        use DefenderVoice::*;
+        use ElementalVoice::*;
+
+        let mut battle = crate::tests::prepare_actors(
+            [Side::Party, Side::Party, Side::Enemy]
+                .map(crate::tests::actor)
+                .into(),
+            1,
+        )
+        .finish()?;
+        let (first, second, enemy) = (ActorId(0), ActorId(1), ActorId(2));
+        let defend = |battle: &mut crate::Battle, hit, arte, casting| {
+            battle
+                .contact_voices(enemy, first, hit, arte, casting, false)
+                .1
+        };
+        let mut hit = HitResult {
+            amount: 10,
+            hp_change: -10,
+            critical: false,
+            boosted: false,
+            affinity: Affinity::Normal,
+            guard: GuardResult::Blocked {
+                first: true,
+                special: false,
+            },
+            protection: crate::HitProtection::None,
+            reaction_suppressed: false,
+            reaction_forced: false,
+        };
+        // Even a silenced block restarts the actor's wait.
+        for (elapsed, expected) in [
+            (0, Guard),
+            (239, RepeatGuard),
+            (1, RepeatGuard),
+            (240, Guard),
+        ] {
+            for _ in 0..elapsed {
+                battle.advance_actor_common(first.index(), &mut vec![])?;
+            }
+            assert_eq!(defend(&mut battle, hit, true, false), Some(expected));
+        }
+        hit.guard = GuardResult::Broken;
+        for (arte, expected) in [(false, Critical), (true, ArteGuardBreak)] {
+            assert_eq!(defend(&mut battle, hit, arte, false), Some(expected));
+        }
+        hit.guard = GuardResult::None;
+        battle.actors[0].equipment.max_hp = 1000;
+        battle.actors[0].hp = 509;
+        for (combo, critical, casting, expected) in [
+            (4, true, true, Critical),
+            (5, false, false, FifthHit),
+            (6, false, false, HalfHp),
+            (7, false, true, InterruptedCast),
+            (8, false, false, Hurt),
+        ] {
+            battle.actors[0].reaction.combo_hits = combo;
+            hit.critical = critical;
+            assert_eq!(defend(&mut battle, hit, false, casting), Some(expected));
+        }
+        for (affinity, expected) in [
+            (Affinity::Immune, AttackNullified),
+            (Affinity::Absorb, AttackNullified),
+            (Affinity::Weak, WeaknessExploited),
+        ] {
+            battle.elemental_voice_used = false;
+            hit.affinity = affinity;
+            assert_eq!(
+                battle.contact_voices(first, enemy, hit, false, false, false),
+                (Some(expected), None)
+            );
+            battle.update += 480;
+            assert_eq!(
+                battle.contact_voices(second, enemy, hit, false, false, false),
+                (None, None)
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn core_requests_count_once_and_result_voices_do_not_count() {
