@@ -3609,15 +3609,46 @@ mod tests {
             .resources()
             .namespace()
             .map_err(anyhow::Error::msg)?
-            .native_key::<resonance_content::music::Definition>(106)?;
+            .native_key::<resonance_content::music::Definition>(
+                symphonia_constants::MusicId::Kratos.raw().into(),
+            )?;
+        let introduction =
+            symphonia_constants::VoiceArchiveReference::EventScenes041Through050.raw() + 245;
         let mut heard_introduction = false;
         let battles = field.replay(|field| {
-            if field.events.world.dialogue.values().any(|d| d.body.tokens.iter().any(|token| {
-                matches!(token, resonance_events::dialogue::TextToken::Text { text } if text.contains("I am of Cruxis"))
-            })) {
+            let introducing = field.events.world.dialogue.values().any(|d| {
+                d.body.tokens.iter().any(|token| {
+                    matches!(token, resonance_events::dialogue::TextToken::Control { opcode, value }
+                        if *opcode == symphonia_constants::MessageControl::Voice.raw()
+                            && *value as u32 == introduction)
+                })
+            });
+            if introducing && !heard_introduction {
+                assert_eq!(
+                    field.audio.frames.music.as_ref().map(|music| &music.key),
+                    Some(&theme)
+                );
+                // The introduction opens on the same tick as a 300-tick fade.
+                // Leave the window open until the music has reached its target.
+                field.ticks(300, Default::default())?;
+                let frames = &field.audio.frames;
+                let music = frames
+                    .music
+                    .as_ref()
+                    .context("Kratos theme stopped during its fade")?;
+                assert_eq!(music.key, theme);
+                assert!(
+                    music.fade.value() > 0.5,
+                    "Kratos theme was muted after the battle"
+                );
+                assert!(
+                    frames
+                        .music_block
+                        .iter()
+                        .flatten()
+                        .any(|sample| sample.abs() > 0.001)
+                );
                 heard_introduction = true;
-                assert_eq!(field.audio.frames.music.as_ref().map(|music| &music.key), Some(&theme));
-                assert!(field.audio.frames.music.as_ref().unwrap().fade.value() > 0.5, "Kratos theme was muted after the battle");
             }
             Ok(field.events.world.field_transition.is_some())
         })?;
@@ -3767,40 +3798,34 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires cooked outdoor music 77; no window or audio device"]
-    fn one_shot_music_finishes_and_can_be_requested_again() {
-        let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/cooked"),
-            Into::into,
-        );
-        let library = resonance_content::library::Library::open(&root, &[]).unwrap();
-        let assets = Assets::for_native_field(&library, 332).unwrap();
-        let outdoor = assets.bindings.music.target(77).unwrap().clone();
-        assert!(assets.named_recordings.contains_key(&outdoor));
+    #[ignore = "requires imported Steam inn music; no window or audio device"]
+    fn one_shot_music_finishes_and_can_be_requested_again() -> Result<()> {
+        let root = std::env::var_os("RESONANCE_TEST_ASSETS").context("assets required")?;
+        let library = resonance_content::library::Library::open(Path::new(&root), &[])?;
+        let assets = Assets::for_native_field(&library, 96)?;
+        let id = symphonia_constants::MusicId::HaveASweatDream.raw();
+        let inn = assets.bindings.music.target(id.into())?.clone();
+        let mut snapshot = library.snapshot();
+        let music = snapshot.capture_resource(&inn)?;
+        let song = resonance_content::music::capture(&mut snapshot, &music.file, &|| false)?;
+        let recording = resonance_audio::recording::Prepared::from_source(song)?;
+        assert!(recording.repeat().is_none());
+        let duration = (u64::from(recording.frames()) * u64::from(RATE))
+            .div_ceil(u64::from(recording.sample_rate()));
         let (source, _control) = assets.session();
         let mut frames = source.decoder();
-        frames
-            .command(AudioCommand::Music(MusicCommand::Play(77)))
-            .unwrap();
+        frames.command(AudioCommand::Music(MusicCommand::PlayJingle(id)))?;
         let mut audible = false;
-        let mut count = 0;
-        while frames.music.is_some() {
-            assert!(count < RATE * 120, "one-shot music did not finish");
-            let frame = frames.frame().unwrap().expect("mixer stopped");
+        for _ in 0..duration {
+            let frame = frames.frame()?.context("mixer stopped")?;
             audible |= frame.iter().any(|sample| sample.abs() > 0.001);
-            count += 1;
+            assert!(frames.music.is_some(), "one-shot music ended early");
         }
         assert!(audible);
-        assert_eq!(frames.music.as_ref().map(|music| &music.key), None);
-        assert!(frames.frame().unwrap().is_some());
-        frames
-            .command(AudioCommand::Music(MusicCommand::Play(77)))
-            .unwrap();
-        assert!(frames.music.is_some());
-        assert_eq!(
-            frames.music.as_ref().map(|music| &music.key),
-            Some(&outdoor)
-        );
+        assert!(frames.frame()?.is_some());
+        assert!(frames.music.is_none(), "one-shot music did not finish");
+        frames.command(AudioCommand::Music(MusicCommand::PlayJingle(id)))?;
+        assert_eq!(frames.music.as_ref().map(|music| &music.key), Some(&inn));
         assert!((0..RATE * 2).any(|_| {
             frames
                 .frame()
@@ -3809,7 +3834,7 @@ mod tests {
                 .iter()
                 .any(|sample| sample.abs() > 0.001)
         }));
-        eprintln!("Music 77 completed after {count} source frames; field mixer remains live");
+        Ok(())
     }
 
     #[test]

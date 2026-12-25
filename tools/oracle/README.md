@@ -372,9 +372,9 @@ reproducer when a new regression is found.
 target/debug/resonance --silent --record-playthrough local/native/playthrough
 target/debug/resonance --silent --skip-intro --record-music local/native/title.wav \
   --audio-frames 1280000
-RESONANCE_TEST_ASSETS=local/all-assets cargo test -p resonance-presentation \
-  title_music_preserves_playback_across_the_first_score_loop -- --ignored
-RESONANCE_TEST_ASSETS=local/all-assets cargo test -p resonance-presentation \
+RESONANCE_TEST_ASSETS=local/steam-assets cargo test -p resonance-presentation \
+  title_music_plays_to_the_end_of_the_recording -- --ignored
+RESONANCE_TEST_ASSETS=local/steam-assets cargo test -p resonance-presentation \
   menu_programs_preserve_authored_gain_stereo_and_output_completion -- --ignored
 ```
 

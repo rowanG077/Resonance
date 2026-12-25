@@ -775,18 +775,13 @@ mod tests {
         let recipe_path = selected
             .sounds
             .iter()
-            .find_map(|key| common.audio.sounds.get(key).ok()?.effect_file())
-            .context("common battle sound missing")?;
-        let resonance_audio::effect::Definition::Synthesized(recipe) =
-            library.document(recipe_path)?
+            .filter_map(|key| common.audio.sounds.get(key).ok()?.effect_file())
+            .find(|path| path.ends_with(".jsonc"))
+            .context("common battle effect recipe missing")?;
+        let resonance_audio::effect::Definition::Wave(recipe) = library.document(recipe_path)?
         else {
-            anyhow::bail!("expected a synthesized battle sound at {recipe_path}");
+            anyhow::bail!("expected a recorded battle sound at {recipe_path}");
         };
-        let sample = recipe
-            .samples
-            .values()
-            .find(|sample| !sample.path.is_empty())
-            .context("common battle sound has no recorded sample")?;
         let voice = selected
             .streams
             .iter()
@@ -794,7 +789,7 @@ mod tests {
             .find_map(|(source, _)| source.path())
             .context("common battle speech missing")?;
         let overlay = tempfile::tempdir()?;
-        for path in [recipe_path, &sample.path, voice] {
+        for path in [recipe_path, &recipe.audio, voice] {
             let path = overlay.path().join(path);
             std::fs::create_dir_all(path.parent().unwrap())?;
             std::fs::write(path, b"invalid audio preload")?;
