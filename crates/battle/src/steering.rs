@@ -22,7 +22,7 @@ const MAX_DETOUR_VISITS: usize = 11;
 pub enum ArenaContact {
     #[default]
     None,
-    /// Moved radially back to the boundary.
+    /// Moved radially toward the arena center.
     Slid,
     /// Rejected the planar step and kept the previous position.
     Blocked,
@@ -147,8 +147,8 @@ impl Battle {
         Ok(destination)
     }
 
-    /// Keep the body on the floor and inside the arena. A placement without a
-    /// previous position slides to the edge instead of rejecting the step.
+    /// Apply floor and arena constraints. Placements without a previous
+    /// position always slide when outside the arena.
     pub(crate) fn constrain_actor(&mut self, index: usize, previous: Option<[f32; 3]>) {
         crate::movement::floor(&mut self.actors[index]);
         self.actors[index].movement.steering.contact = ArenaContact::None;
@@ -177,9 +177,13 @@ impl Battle {
             actor.position[2] = previous[2];
             actor.movement.steering.contact = ArenaContact::Blocked;
         } else {
-            let scale = radius / length;
-            actor.position[0] *= scale;
-            actor.position[2] *= scale;
+            // The excess is planar, but the correction follows the full
+            // direction back to the origin, including height on forced releases.
+            let excess = length - radius;
+            let direction = distance::normalize(actor.position);
+            for (coordinate, component) in actor.position.iter_mut().zip(direction) {
+                *coordinate -= excess * component;
+            }
             actor.movement.steering.contact = ArenaContact::Slid;
         }
     }
