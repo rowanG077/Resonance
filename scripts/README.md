@@ -24,7 +24,7 @@ a cooked copy through a mod to try a change without cooking again.
 ```sh
 cargo run -p resonance-script -- check --host world scripts world::rules
 cargo run -p resonance-script -- check scripts field::treasure field::station field::memory preview::sword_dancer
-cargo run -p resonance-script -- fmt --check scripts field::treasure field::station field::memory preview::sword_dancer world::rules
+cargo run -p resonance-script -- fmt --check scripts
 ```
 
 By default the checker generates standard definitions from Rust. Add
