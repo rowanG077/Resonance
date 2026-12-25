@@ -2063,6 +2063,7 @@ def contact_damage_range(row, previous, contact, setup, owner, target, previous_
     applied = contact_condition(row, previous, contact, setup, owner, target)
     magic = (contact["contact_kind"] >> 16) & 255 == 2
     stat_adjustments, magic_modifiers = [0, 0, 0, 0], []
+    accuracy_modifiers = ()
     physical_stats = {"attack_up", "attack_down", "defense_up", "defense_down",
                       "accuracy_up", "accuracy_down", "evasion_down"}
     for actor in (owner, target):
@@ -2077,7 +2078,7 @@ def contact_damage_range(row, previous, contact, setup, owner, target, previous_
         # Conditions are role-sensitive: a caster's barrier cannot change its
         # outgoing hit, and physical stat buffs do not scale magical damage.
         admitted = {"poison_mild", "poison_severe", "paralysis", "movement_boost", "heavy",
-                    "reduce_item_effect"}
+                    "reduce_item_effect", "acuity"}
         if actor == owner:
             admitted.update(("physical_barrier", "magical_barrier", "defense_up", "defense_down",
                              "magic_defense_up", "magic_defense_down", "evasion_down"))
@@ -2095,6 +2096,9 @@ def contact_damage_range(row, previous, contact, setup, owner, target, previous_
             admitted.update(modifiers)
         else:
             admitted.update(("magic_attack_up", "magic_attack_down", "magic_defense_up", "magic_defense_down"))
+            if actor == owner:
+                accuracy_modifiers = tuple(name for bit, name in support_outcomes.CONDITION_BITS.items()
+                    if name in ("accuracy_up", "accuracy_down", "acuity") and flags & (1 << bit))
             bindings = ((0, ("attack_up", "attack_down"), 0, 16),
                         (2, ("accuracy_up", "accuracy_down"), 1, 16)) if actor == owner else (
                         (1, ("defense_up", "defense_down"), 0, 0),
@@ -2179,7 +2183,7 @@ def contact_damage_range(row, previous, contact, setup, owner, target, previous_
         weapon_species_match=species_match, guard=guarded,
         guard_reduction=contexts[target]["guard_reduction"] if guarded == "normal" else None,
         protection_shift=protection_shift, stat_adjustments=tuple(stat_adjustments),
-        magic_modifiers=tuple(magic_modifiers))
+        magic_modifiers=tuple(magic_modifiers), accuracy_modifiers=accuracy_modifiers)
     bounds = damage_envelope.envelope(dict(kind=kind, power=power), setup["actors"][owner], setup["actors"][target], context)
     bounds = damage_envelope.hp_loss_bounds(bounds, previous_hp, prevents_defeat=False)
     return [bounds["minimum"], bounds["maximum"]]
@@ -2235,8 +2239,8 @@ def contact_damage_branches(row, previous, contact, setup, owner, target, previo
     ordinary_matches = ordinary[0] <= loss <= ordinary[1]
     critical_matches = critical is not None and critical[0] <= loss <= critical[1]
     outcome = critical_matches if ordinary_matches != critical_matches else None
-    if contact_guard(row, previous, setup, target) in ("normal", "special"):
-        outcome = False  # Guarded contacts suppress critical feedback after damage calculation.
+    if contact_guard(row, previous, setup, target) in ("normal", "special", "broken"):
+        outcome = False  # Blocks and breaks suppress critical feedback after damage calculation.
     return dict(critical=outcome, damage_branches=dict(ordinary=ordinary, critical=critical))
 
 

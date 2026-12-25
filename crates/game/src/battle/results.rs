@@ -107,6 +107,7 @@ pub struct Setup {
     /// The Devil's Arms unlock state stays fixed while the field is suspended.
     pub devils_arms_unlocked: bool,
     pub enemies: Vec<PreparedEnemy>,
+    pub species_history: resonance_events::party::SpeciesHistory,
     pub level_difference: i8,
     pub actors: Vec<(ActorId, CharacterKey)>,
     /// Prepared capacity is shared by menus and live control; saved membership gates use.
@@ -750,6 +751,7 @@ impl Candidate {
                 .context("missing resource namespace")?,
         )?;
         party.battles.previous_formation = Some(setup.formation.clone());
+        party.battles.species_history = setup.species_history;
         // Discover active compound skills at battle entry and retain their result notices.
         let mut new_ex_skills = BTreeSet::new();
         for (_, character) in &setup.actors {

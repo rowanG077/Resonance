@@ -92,7 +92,7 @@ fn encounter_adjustments_compose_with_conditions_and_magic_resistance() {
 }
 
 #[test]
-fn floor_bonuses_change_attack_defense_and_accuracy_in_the_advertised_direction() {
+fn floor_modifiers_reduce_accuracy_once_per_flag() {
     let mut owner = actor(Side::Party);
     owner.equipment.stats.slash = 400;
     owner.equipment.stats.accuracy = 40;
@@ -107,9 +107,9 @@ fn floor_bonuses_change_attack_defense_and_accuracy_in_the_advertised_direction(
         (-1, 0, 0, 60),
         (0, 1, 0, 95),
         (0, -1, 0, 113),
-        (0, 0, 1, 110),
-        (0, 0, -1, 98),
-        (1, 1, 1, 147),
+        (0, 0, 1, 98),
+        (0, 0, 2, 96),
+        (1, 1, 1, 131),
     ] {
         owner.combat_adjustments.attack_quarters = attack;
         target.combat_adjustments.defense_eighths = defense;
@@ -125,6 +125,37 @@ fn floor_bonuses_change_attack_defense_and_accuracy_in_the_advertised_direction(
         );
         assert_eq!(result.amount, expected);
     }
+}
+
+#[test]
+fn ink_skips_the_resistance_roll_and_combines_with_species_familiarity() {
+    let mut owner = actor(Side::Party);
+    owner.equipment.stats.accuracy = 100;
+    owner.equipment.damage.ailment_resistance = true;
+    let ink = HitCondition {
+        condition: Condition::AccuracyDown,
+        chance: 10,
+        value: 0,
+    };
+    let label = apply_contact_condition(&mut owner, ink, &mut |draw| {
+        assert!(matches!(draw, Draw::Ailment));
+        0
+    });
+    assert_eq!(label, Some(ConditionLabel::StatusDown));
+    let mut target = actor(Side::Enemy);
+    for (count, expected) in [(3, 80), (4, 81), (12, 82), (16, 84)] {
+        target.species_encounters = count;
+        assert_eq!(
+            physical_accuracy(&owner, &target, owner.conditions.effective()),
+            expected
+        );
+    }
+    owner.conditions.bless_stat(Condition::AccuracyUp, 10);
+    // Both flags coexist and cancel, leaving the shared +10 magnitude and 4% familiarity.
+    assert_eq!(
+        physical_accuracy(&owner, &target, owner.conditions.effective()),
+        114
+    );
 }
 
 #[test]

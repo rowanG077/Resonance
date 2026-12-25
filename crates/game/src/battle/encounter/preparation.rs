@@ -1865,6 +1865,7 @@ impl Assets {
         let mut enemy_resources = BTreeMap::new();
         let mut enemy_weapon_groups = BTreeMap::new();
         let mut result_enemies = Vec::new();
+        let mut species_history = party.battles.species_history;
         let mut enemy_entry_rows = Vec::new();
         for (spawn_index, spawn) in self.enemies.spawns.iter().enumerate() {
             let enemy_slot = u8::try_from(spawn.resource)?;
@@ -1900,6 +1901,7 @@ impl Assets {
             render_trails.extend(prepared.render_trails);
             enemy_weapon_groups.insert(rows.len(), prepared.weapon_groups);
             let mut actor = prepared.actor;
+            species_history.record(actor.species);
             for rule in &source.actions.policy.normalize_affinities {
                 if rule
                     .flags
@@ -1992,6 +1994,10 @@ impl Assets {
                     ..Default::default()
                 },
             });
+        }
+        // All targets use the same history, including every spawn in this encounter.
+        for row in &mut rows {
+            row.actor.species_encounters = species_history.count(row.actor.species);
         }
         let enemy_positions =
             super::placement::enemy_positions(&self.enemies.spawns, &enemy_entry_rows, || {
@@ -2956,6 +2962,7 @@ impl Assets {
         }
         let results = battle::results::Setup {
             enemies: result_enemies,
+            species_history,
             formation_drops: self.enemies.formation_drops.clone(),
             level_difference,
             actors: party_roster,

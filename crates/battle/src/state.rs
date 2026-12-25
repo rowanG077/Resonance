@@ -92,6 +92,8 @@ pub struct RecoveryTraits {
 pub struct Actor {
     pub side: Side,
     pub species: Species,
+    /// Matches for this target's species among the last 32 enemy spawns.
+    pub species_encounters: u8,
     pub one_damage_per_hit: bool,
     /// Enemy information learned before entry, from contact, or through a scan.
     pub weakness_known: bool,
@@ -171,6 +173,7 @@ impl Actor {
             movement: Default::default(),
             reaction: Default::default(),
             species: Species::default(),
+            species_encounters: 0,
             control_slot: crate::ControllerPort::One,
             stored_spell: None,
             attack_power: 100,
