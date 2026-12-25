@@ -67,16 +67,17 @@ above and **R** to reload edited models.
 ```
 
 The mod includes the generated models. To rebuild them, use Python 3.10+
-from the repository root. The field generator reads the teleporter sockets
-from the temple hall in your imported library. The arena generator also
-writes the crystal clusters and loose shards used by the boss.
+from the repository root. The field generator builds both teleporter sockets
+along with the room. The arena generator also writes the crystal clusters
+and loose shards used by the boss. Neither generator needs an imported library.
 
 ```sh
-python3 tools/martel_chamber.py --assets local/steam-assets
+python3 tools/martel_chamber.py
 python3 tools/martel_chamber_arena.py
 ```
 
 The field and its [battle arena](battle/arenas/martel-chamber/arena.jsonc)
-read temple textures from the installed library. The spring uses jets
+read temple textures from the installed library. The field also loads
+the hall's animated sigil above each socket. The spring uses jets
 and spray from Thoda Geyser. The pools use Palmacosta's animated water
 over an inlaid basin and submerged stonework.
