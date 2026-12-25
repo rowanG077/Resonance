@@ -19,6 +19,13 @@ enum ChoiceMode {
     Followup { hit: bool },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChoiceEligibility {
+    Unavailable,
+    OutOfRange,
+    Eligible,
+}
+
 impl std::fmt::Display for EnemyChoiceId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
@@ -54,6 +61,7 @@ pub struct EnemyChoice {
     /// Selected-row contact guard chance, including approach and idle visits.
     pub guard_chance: i8,
     pub range: [i16; 2],
+    /// Minimum TP for selection. The action can charge a smaller amount.
     pub tp: u16,
     pub approach_minimum: f32,
     pub approach_range: f32,
@@ -263,26 +271,47 @@ impl Battle {
             .count()
     }
 
-    fn enemy_choice_eligible(
-        &self,
+    fn enemy_choice_eligibility(
+        &mut self,
         owner: ActorId,
         index: EnemyChoiceId,
-        row: &EnemyChoice,
         mode: ChoiceMode,
-    ) -> bool {
-        let Some(target) = self.target(owner) else {
-            return false;
+        roster: &[crate::TargetActor],
+    ) -> Result<ChoiceEligibility> {
+        let definition = self.prepared.actor_setup[owner.index()]
+            .enemy_decision
+            .as_ref()
+            .context("missing enemy choice table")?;
+        let row = &definition.choices[index.0];
+        // Every probe selects a candidate before testing range or requirements.
+        // The winning row selects its recipient separately.
+        let Some(candidate) = crate::target::select_target_pool(
+            roster,
+            owner,
+            row.target_policy.unwrap_or(definition.strategy),
+            row.target_allies,
+            &mut || self.random.next_u16(),
+        )?
+        else {
+            return Ok(ChoiceEligibility::Unavailable);
         };
-        // Steam converts the posed body gap to an integer before testing both bounds.
-        let gap = self.body_gap(owner, target).trunc();
+        if !self.enemy_choice_available(owner, index, row, mode, candidate) {
+            return Ok(ChoiceEligibility::Unavailable);
+        }
+        // Range uses the truncated body gap to the retained opponent.
+        let gap = self
+            .body_gap(owner, self.runtime[owner.index()].target)
+            .trunc();
         let maximum = if row.range[1] == 0 {
             f32::INFINITY
         } else {
             f32::from(row.range[1])
         };
-        gap >= f32::from(row.range[0])
-            && gap <= maximum
-            && self.enemy_choice_available(owner, index, row, mode)
+        Ok(if gap >= f32::from(row.range[0]) && gap <= maximum {
+            ChoiceEligibility::Eligible
+        } else {
+            ChoiceEligibility::OutOfRange
+        })
     }
 
     fn enemy_choice_available(
@@ -291,6 +320,7 @@ impl Battle {
         index: EnemyChoiceId,
         row: &EnemyChoice,
         mode: ChoiceMode,
+        target: ActorId,
     ) -> bool {
         let actor = &self.actors[owner.index()];
         let definition = self.prepared.actor_setup[owner.index()]
@@ -301,18 +331,6 @@ impl Battle {
             return false;
         }
         let difficulty = definition.difficulty as u8;
-        if row.target_policy.unwrap_or(definition.strategy) == TargetPolicy::NearestIncapacitated
-            && !self.actors.iter().any(|candidate| {
-                (candidate.side == actor.side) == row.target_allies
-                    && candidate.hp <= 0
-                    && candidate.availability == crate::ActorAvailability::Dead
-            })
-        {
-            return false;
-        }
-        let Some(target) = self.target(owner) else {
-            return false;
-        };
         // Steam checks the rear list's ordinal against the history of executed
         // choices, even when that slot points at a different action row.
         let history = match mode {
@@ -462,6 +480,7 @@ impl Battle {
             usize::from(engagement.normal_capacity)
         };
         let cap = capacity.saturating_mul(self.prepared.formation_count);
+        let roster = self.target_roster();
         if self.enemy_waiting_rank(owner, engagement.nearby) >= cap {
             if definition.back_row.is_empty() {
                 return Ok(None);
@@ -469,18 +488,19 @@ impl Battle {
             // Rear actions have fixed cumulative thresholds. If a selected
             // action is unavailable, the next eligible one inherits its roll.
             let range = engagement.back_row_roll.get();
+            let count = definition.back_row.len();
             let draw = u64::from(self.random.next_u16() % range);
-            let definition = self.enemy_decision(owner)?;
             let mut end = 0;
-            for (slot, &(index, weight)) in definition.back_row.iter().enumerate() {
+            for slot in 0..count {
+                let (index, weight) = self.enemy_decision(owner)?.back_row[slot];
                 end += u64::from(weight);
                 if draw < end
-                    && self.enemy_choice_eligible(
+                    && self.enemy_choice_eligibility(
                         owner,
                         index,
-                        &definition.choices[index.0],
                         ChoiceMode::BackRow(slot),
-                    )
+                        &roster,
+                    )? == ChoiceEligibility::Eligible
                 {
                     return Ok(Some(index));
                 }
@@ -488,25 +508,41 @@ impl Battle {
             return Ok(None);
         }
 
-        let mut candidates = Vec::new();
-        let mut total = 0;
-        for (index, row) in definition.choices.iter().enumerate() {
+        // Priority has its own pass. If it fails, the weighted scan probes
+        // every row again, including failed priority rows.
+        let count = definition.choices.len();
+        for index in 0..count {
             let index = EnemyChoiceId(index);
-            if !self.enemy_choice_eligible(owner, index, row, ChoiceMode::Opening) {
-                continue;
-            }
-            if row.requirements.priority {
+            if self.enemy_decision(owner)?.choices[index.0]
+                .requirements
+                .priority
+                && self.enemy_choice_eligibility(owner, index, ChoiceMode::Opening, &roster)?
+                    == ChoiceEligibility::Eligible
+            {
                 return Ok(Some(index));
             }
+        }
+
+        let mut candidates = Vec::new();
+        let mut total = 0;
+        let mut fallback = None;
+        for index in 0..count {
+            let index = EnemyChoiceId(index);
+            let eligibility =
+                self.enemy_choice_eligibility(owner, index, ChoiceMode::Opening, &roster)?;
+            // The basic approach may close a gap outside the selection range.
+            if index.0 == 0 && eligibility != ChoiceEligibility::Unavailable {
+                fallback = Some(index);
+            }
+            if eligibility != ChoiceEligibility::Eligible {
+                continue;
+            }
+            let row = &self.enemy_decision(owner)?.choices[index.0];
             total += u64::from(row.weight);
-            candidates.push((index, total));
+            candidates.push((index, total, row.requirements.priority));
         }
         if total == 0 {
-            // The basic approach may close a gap outside the selection range.
-            let basic = EnemyChoiceId(0);
-            return Ok(self
-                .enemy_choice_available(owner, basic, &definition.choices[0], ChoiceMode::Opening)
-                .then_some(basic));
+            return Ok(fallback);
         }
         // Keep one draw per decision even for expanded mod tables.
         let draw = if total <= 1 << 16 {
@@ -516,7 +552,7 @@ impl Battle {
         } % total;
         Ok(candidates
             .into_iter()
-            .find_map(|(index, end)| (draw < end).then_some(index)))
+            .find_map(|(index, end, priority)| (draw < end || priority).then_some(index)))
     }
 
     pub(crate) fn record_enemy_action(&mut self, actor: ActorId, action: crate::ActionKey) {
@@ -681,22 +717,20 @@ impl Battle {
         } else {
             ChoiceMode::Opening
         };
-        let candidates: Vec<_> = self
-            .enemy_decision(actor)?
-            .choices
-            .iter()
-            .enumerate()
-            .filter(|(index, row)| {
-                (!followup || row.chain_group == group)
-                    && self.enemy_choice_eligible(actor, EnemyChoiceId(*index), row, mode)
-            })
-            .map(|(index, row)| {
-                (
-                    EnemyChoiceId(index),
-                    if followup { 1 } else { u64::from(row.weight) },
-                )
-            })
-            .collect();
+        let roster = self.target_roster();
+        let mut candidates = Vec::new();
+        for index in 0..self.enemy_decision(actor)?.choices.len() {
+            let index = EnemyChoiceId(index);
+            if self.enemy_choice_eligibility(actor, index, mode, &roster)?
+                != ChoiceEligibility::Eligible
+            {
+                continue;
+            }
+            let row = &self.enemy_decision(actor)?.choices[index.0];
+            if !followup || row.chain_group == group {
+                candidates.push((index, if followup { 1 } else { u64::from(row.weight) }));
+            }
+        }
         let total: u64 = candidates.iter().map(|(_, weight)| weight).sum();
         if total == 0 {
             ensure!(
@@ -908,6 +942,17 @@ mod tests {
         prepared(choices, 1)?.finish()
     }
 
+    fn two_opponents(choices: Vec<EnemyChoice>) -> Result<Battle> {
+        let source = prepared(choices, 1)?;
+        let mut actors: Vec<_> = source
+            .actors
+            .into_iter()
+            .zip(source.resources.actor_setup)
+            .collect();
+        actors.push((crate::tests::actor(Side::Party), Default::default()));
+        PreparedBattle::new(actors, source.resources.actions, 7)?.finish()
+    }
+
     #[test]
     fn allied_recipient_is_distinct_from_the_opponent_used_for_approach() -> Result<()> {
         for (policy, target_allies, recipient, benefit) in [
@@ -1024,9 +1069,15 @@ mod tests {
             let mut row = choice(crate::ActionKey(0), 1);
             row.approach_minimum = minimum;
             row.approach_range = maximum;
-            row.tp = 7;
-            let mut battle = battle(vec![row])?;
+            // Lightning Blade requires 22 TP but Kratos only pays 8.
+            row.tp = 22;
+            let mut prepared = prepared(vec![row], 1)?;
+            std::sync::Arc::make_mut(&mut prepared.resources.actions.entries[0]).tp_cost = 8;
+            let mut battle = prepared.finish()?;
             let owner = ActorId(1);
+            battle.actors[1].tp = 21;
+            assert_eq!(battle.choose_enemy_action(owner)?, None);
+            battle.actors[1].tp = 22;
             battle.actors[1].movement.turning_disabled = true;
             battle.actors[1].heading = 30.;
             let position = battle.actors[1].position;
@@ -1046,7 +1097,7 @@ mod tests {
             assert_eq!(battle.activity(owner), crate::Activity::Action);
             assert_eq!(battle.actors[1].position, position);
             assert_eq!(battle.actors[1].heading, 30.);
-            assert_eq!(battle.actors[1].tp, tp - 7);
+            assert_eq!(battle.actors[1].tp, tp - 8);
             assert_eq!(
                 frame
                     .cues
@@ -1332,7 +1383,7 @@ mod tests {
         let mut followup = choice(crate::ActionKey(1), 255);
         followup.requirements.priority = true;
         followup.requirements.followup_only = true;
-        let mut battle = battle(vec![counter, followup, choice(crate::ActionKey(2), 1)])?;
+        let mut battle = two_opponents(vec![counter, followup, choice(crate::ActionKey(2), 1)])?;
         assert_eq!(
             battle.choose_enemy_action(ActorId(1))?,
             Some(EnemyChoiceId(2))
@@ -1342,11 +1393,38 @@ mod tests {
             battle.choose_enemy_action(ActorId(1))?,
             Some(EnemyChoiceId(0))
         );
-        battle.actors[0].guard.active = false;
+        // The former target still guards, but the new nearest opponent is idle.
+        battle.actors[2].position[0] = 400.;
         assert_eq!(
             battle.choose_enemy_action(ActorId(1))?,
             Some(EnemyChoiceId(2))
         );
+        assert_eq!(battle.target(ActorId(1)), Some(ActorId(2)));
+        Ok(())
+    }
+
+    #[test]
+    fn spread_probes_each_row_before_weighting_and_retargets_after_selection() -> Result<()> {
+        let owner = ActorId(1);
+        let mut rows: Vec<_> = (0..4).map(|i| choice(crate::ActionKey(i), 1)).collect();
+        for row in &mut rows {
+            row.target_policy = Some(TargetPolicy::Spread);
+        }
+        rows[0].range = [0, 100];
+        rows[2].requirements.target_guarding = true;
+        let mut battle = two_opponents(rows)?;
+        battle.actors[0].guard.active = true;
+        battle.set_decision_target(owner, ActorId(0))?;
+        // Row 0 is out of range and row 2 probes the idle opponent. Draw
+        // five selects the second eligible row, then draw six selects its target.
+        battle.random = crate::Random::new(40);
+        let mut expected = battle.random;
+        for _ in 0..6 {
+            expected.next_u16();
+        }
+        assert_eq!(battle.choose_enemy_action(owner)?, Some(EnemyChoiceId(3)));
+        assert_eq!(battle.target(owner), Some(ActorId(2)));
+        assert_eq!(battle.random, expected);
         Ok(())
     }
 
@@ -1356,7 +1434,7 @@ mod tests {
         let mut next = choice(crate::ActionKey(1), 1);
         next.requirements.followup_only = true;
         next.requirements.followup_requires_hit = true;
-        let mut battle = battle(vec![choice(crate::ActionKey(0), 1), next.clone()])?;
+        let mut battle = battle(vec![choice(crate::ActionKey(0), 1), next])?;
         for (guard, protection, hp_change, defeated, eligible) in [
             (G::None, P::None, -1, false, true),
             (
@@ -1389,23 +1467,26 @@ mod tests {
                 },
                 defeated,
             );
+            let roster = battle.target_roster();
             assert_eq!(
-                battle.enemy_choice_eligible(
+                battle.enemy_choice_eligibility(
                     ActorId(1),
                     EnemyChoiceId(1),
-                    &next,
                     ChoiceMode::Followup {
                         hit: battle.runtime[1].enemy_effective_hit
                     },
-                ),
+                    &roster,
+                )? == ChoiceEligibility::Eligible,
                 eligible
             );
-            assert!(!battle.enemy_choice_eligible(
-                ActorId(1),
-                EnemyChoiceId(1),
-                &next,
-                ChoiceMode::Opening
-            ));
+            assert!(
+                battle.enemy_choice_eligibility(
+                    ActorId(1),
+                    EnemyChoiceId(1),
+                    ChoiceMode::Opening,
+                    &roster,
+                )? == ChoiceEligibility::Unavailable
+            );
             battle.record_enemy_action(ActorId(1), crate::ActionKey(1));
             assert!(!battle.runtime[1].enemy_effective_hit);
         }
