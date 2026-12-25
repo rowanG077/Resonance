@@ -1,5 +1,5 @@
-//! Authored behaviors and definitions generated for cooking and development tools.
-//! Runtime reads the user's cooked scripts; this crate is not a runtime fallback.
+//! Authored behaviors and definitions for cooking and development tools.
+//! The game also uses the menu pack for screens omitted from cooked content.
 use std::{collections::BTreeMap, fmt::Write};
 use symphonia_constants::*;
 
@@ -245,6 +245,14 @@ pub fn files() -> BTreeMap<String, String> {
     files_with_enums(&BTreeMap::new())
 }
 
+/// The complete menu layer, with paths relative to a library or mod root.
+pub fn menu_files() -> impl Iterator<Item = (String, &'static str)> {
+    MENU_SCREENS
+        .iter()
+        .chain(MENU_SCRIPTS)
+        .map(|&(path, source)| (path.to_owned(), source))
+}
+
 pub fn files_with_enums(overrides: &BTreeMap<&str, EnumMembers>) -> BTreeMap<String, String> {
     let mut files = definitions_with(overrides);
     for &(path, source) in AUTHORED_FILES {
@@ -313,6 +321,29 @@ pub fn node_definitions(names: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_menu_pack_includes_controller_and_painter_imports() {
+        use symphonia_script_compiler::{ScriptKind, script_kind, selected_sources};
+
+        let sources = modules();
+        let mut entries = Vec::new();
+        for (name, source) in &sources {
+            if name.starts_with("menu::") && script_kind(name, source).unwrap() == ScriptKind::Menu
+            {
+                entries.push(name.clone());
+            }
+        }
+        let pack = menu_files().collect::<BTreeMap<_, _>>();
+        for name in selected_sources(&entries, &sources).unwrap() {
+            let path = format!("scripts/{}.sym", name.replace("::", "/"));
+            assert_eq!(
+                pack.get(&path).copied(),
+                Some(sources[&name].as_str()),
+                "{path}"
+            );
+        }
+    }
 
     #[test]
     fn generated_story_notes_keep_provenance_and_unidentified_bits_visible() {

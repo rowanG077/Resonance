@@ -28,8 +28,8 @@ reader before replacing `local/steam-assets`. Keep your edits in `local/mods`.
 
 A category update stages only the selected outputs. It requires a complete
 Steam library with separate bindings for native and shared battle voices.
-The `tables` and `field-scripts` categories also require matching Steam script
-definitions so existing scenarios keep their native selectors.
+The `tables`, `menu-scripts` and `field-scripts` categories also require
+matching Steam script definitions so existing scenarios keep their native selectors.
 The `martial-attacks` category leaves the profile rules unchanged.
 
 Category updates apply the same corrections as a full import to the
@@ -46,7 +46,8 @@ resonance-import steam "/path/to/Tales of Symphonia" \
   --category martial-attacks
 ```
 
-Categories are `tables`, `menu-art`, `battle-ui`, `field-scripts`, `field-settings`, `party-models`, `martial-attacks`,
+Categories are `tables`, `menu-art`, `menu-scripts`, `battle-ui`, `field-scripts`,
+`field-settings`, `party-models`, `martial-attacks`,
 `enemy-models`, `enemy-effects`, `enemy-rules` and `resident-effects`. Dependencies
 must already be cooked in the current library format. Enemy categories accept
 repeated `--id`. The `field-scripts` category accepts one `--id`.
@@ -63,6 +64,17 @@ Use `--category menu-art` to refresh menu and dialogue art, glyph widths,
 casino labels and [input prompts](../../resources/input-prompts/README.md).
 The importer bundles the prompt atlas, layout and license. Regenerate the
 atlas only when editing its sources.
+
+Use `--category menu-scripts` to refresh the stock
+[screen documents](../../menus) and [scripts](../../scripts/menu)
+in a complete library of the current format. This leaves artwork and
+gameplay tables in place. If your library predates the menu scripts,
+run a [full import](#rebuild-the-library). The game resolves every menu
+program from the library and its mods. Missing programs are errors.
+
+```sh
+resonance-import steam "/path/to/Tales of Symphonia" --category menu-scripts
+```
 
 Scenery, actor bindings and audio require a full cook. Their final documents
 combine several passes, including shared model aliases, event motions, service
@@ -116,7 +128,7 @@ can still contain explicitly unavailable actions or source resources.
 | Core rules | Descriptor, common scripts, formations and encounter pools, recoil, items, techniques, EX skills, progression, recipes and titles |
 | Fields | Directory, scripts/messages, collision, scenery, cameras, actors, shared and retained animation resources, overlays, service models and audio selections |
 | Party media | Field and battle models, seven native costume slots, named selections, skeletal clips, attachment targets, outlines and wing bindings |
-| Menus | Dialogue font/windows, item icons, menu artwork/captions, manual, name editor, options, strategy, Grade Shop, crafting, journal and world-map menu |
+| Menus | Screen documents and scripts, dialogue font/windows, item icons, menu artwork/captions, manual, name editor, options, strategy, Grade Shop, crafting, journal and world-map menu |
 | Altamira casino | Blackjack, 1-, 10- and 100-chip slots, sound cues, dealer and party portraits, localized artwork and instructions |
 | Collections | Monster Book and figurine records with shared model previews |
 | Startup and ending | Boot/title/defeat artwork, subtitles, movies, ending artwork, credits and ending audio |

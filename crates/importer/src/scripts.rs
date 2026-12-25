@@ -28,6 +28,11 @@ impl Scripts {
             .files
             .iter()
             .map(|(relative, source)| (format!("scripts/{relative}"), source.as_bytes()))
+            .chain(
+                resonance_script_content::MENU_SCREENS
+                    .iter()
+                    .map(|&(path, source)| (path.to_owned(), source.as_bytes())),
+            )
             .collect::<Vec<_>>();
         for (path, _) in &files {
             resonance_content::validate_asset_path(path)?;
@@ -101,4 +106,78 @@ fn source_file(
 
 pub fn cook(library: &Path) -> Result<()> {
     scripts()?.cook(library)
+}
+
+/// Stage just the stock menu as a mod over an existing import. Keep the
+/// installed language tables and platform-specific script definitions.
+pub fn cook_menu(layer: &Path) -> Result<()> {
+    let destination = crate::Destination::new(layer, &[])?;
+    for (path, source) in resonance_script_content::menu_files() {
+        resonance_content::validate_asset_path(&path)?;
+        crate::output::write(&destination.path().join(path), source.as_bytes())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use resonance_content::{
+        library::Library,
+        menu_screen::{Key, Screen},
+    };
+    use symphonia_script_compiler::{ScriptKind, script_kind};
+
+    #[test]
+    fn menu_layer_matches_cooked_screens_and_modules() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let layer = tempfile::tempdir()?;
+        crate::descriptor::cook(base.path())?;
+        cook_menu(layer.path())?;
+        resonance_content::library::init_mod(layer.path())?;
+        assert!(!layer.path().join("scripts/std").exists());
+        let installed = Library::open_paths(base.path(), &[layer.path().to_owned()])?;
+        let screens = installed.catalogue::<Screen>()?;
+        let main = Key::new("menus/main")?;
+        assert_eq!(screens.get(&main)?.module, "menu::main");
+        assert_eq!(
+            screens.get(&main)?.paint.as_deref(),
+            Some("menu::paint::main")
+        );
+        let modules =
+            resonance_content::preparation::scripts(&mut installed.snapshot(), &|| false)?;
+        let mut menus = BTreeSet::new();
+        for (name, source) in &modules {
+            if script_kind(name, source)? == ScriptKind::Menu {
+                menus.insert(name.as_str());
+            }
+        }
+        let mut linked = BTreeSet::new();
+        let mut commands = Vec::new();
+        for screen in screens.values() {
+            linked.insert(screen.module.as_str());
+            linked.extend(screen.paint.as_deref());
+            if let Some(entry) = screen.entries.get(&main) {
+                commands.push((entry.order, entry.label.as_str()));
+            }
+        }
+        assert_eq!(linked, menus);
+        commands.sort_unstable();
+        let labels = [
+            "tech", "unison", "strategy", "status", "synopsis", "items", "ex_skill", "equip",
+            "cooking", "system",
+        ];
+        let expected = (10..).step_by(10).zip(labels).collect::<Vec<_>>();
+        assert_eq!(commands, expected);
+        let cooked = tempfile::tempdir()?;
+        cook(cooked.path())?;
+        for (path, source) in resonance_script_content::menu_files() {
+            assert_eq!(
+                crate::output::read(&cooked.path().join(&path))?,
+                source.as_bytes(),
+                "{path}"
+            );
+        }
+        Ok(())
+    }
 }

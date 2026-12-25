@@ -159,6 +159,7 @@
               ./rust-toolchain.toml
               ./apps
               ./crates
+              ./menus
               ./scripts
               ./mods
               ./resources
