@@ -177,98 +177,70 @@ mod tests {
         assert!(Sweep::new(1000, 0).is_none());
     }
 
-    fn current_cue(id: i16) -> crate::package::Loaded {
-        use resonance_content::{battle_audio::document::Catalogue, library::Library};
-        let root = std::env::var_os("RESONANCE_TEST_ASSETS")
-            .map(std::path::PathBuf::from)
-            .expect("set RESONANCE_TEST_ASSETS to a library with sequenced battle cues");
-        let mut snapshot = Library::open(&root, &[]).unwrap().snapshot();
-        let catalogue = Catalogue::capture(&mut snapshot, &|| false).unwrap();
-        let key = catalogue.bindings.sounds.target(id as u32).unwrap();
-        let program = snapshot
-            .json::<crate::effect::Definition>(
-                catalogue.sounds.get(key).unwrap().effect_file().unwrap(),
-                16 * 1024 * 1024,
-            )
-            .unwrap()
-            .into_program(&mut |path, limit| snapshot.read(path, limit))
-            .unwrap();
-        program
-            .prepare_in(
-                Some(catalogue.audio.reverbs),
-                &mut |path, limit| snapshot.read(path, limit),
-                &mut Default::default(),
-            )
-            .unwrap()
-    }
-
     #[test]
-    #[ignore = "requires current named battle audio; no audio device"]
-    fn authored_battle_cues_finish_samples_and_release_loops() {
-        use crate::sequence::{LiveControls, shared::Synthesizer, stream::Stream};
-        // These authored cues cover staggered envelopes and a looping sample
-        // whose program ends after fading its volume to silence.
-        for cue in [73, 80] {
-            let loaded = std::sync::Arc::new(current_cue(cue));
-            let synth = Synthesizer::default();
-            let stream = Stream::in_synthesizer(loaded, false, &synth).unwrap();
-            let mut audible = false;
-            let mut completed = false;
-            for frame in 0..5 * 32000 {
-                // Cue 80 also has sustained layers awaiting a caller key-off.
-                if cue == 80 && frame == 2 * 32000 {
-                    stream
-                        .set_shared_controls(
-                            [LiveControls {
-                                release: true,
-                                ..Default::default()
-                            }; crate::CONTROLS_PER_BLOCK],
-                        )
-                        .unwrap();
-                }
-                synth.advance().unwrap();
-                let Some(frame) = stream.shared_frame() else {
-                    completed = true;
-                    break;
-                };
-                audible |= frame.iter().flatten().any(|sample| sample.abs() > 100);
-            }
-            assert!(audible, "cue {cue} must contain audible samples");
-            assert!(
-                completed,
-                "cue {cue} must complete after its authored lifetime and caller release"
-            );
-            assert_eq!(synth.unread_frame(), [[0; 2]; 3]);
-        }
-    }
-
-    #[test]
-    #[ignore = "requires current named recovery cue; no audio device"]
-    fn recovery_cue_fades_from_silence_to_its_scaled_velocity_in_400_ms() {
-        let package = current_cue(132);
-        let crate::data::EventKind::Notes { voices, .. } = &package.score().first_events[0].kind
-        else {
-            panic!("missing recovery notes")
+    fn looping_cue_fades_to_scaled_velocity_in_400_ms_then_releases() -> Result<()> {
+        use crate::data::Command;
+        let (mut resources, _, tables) = crate::package::tests::playback_data();
+        resources.programs.insert(
+            1,
+            vec![
+                Command::Interpolation {
+                    mode: Interpolation::Direct,
+                    coefficients: 0,
+                },
+                Command::StartSample { sample: 2 },
+                Command::FadeVolume {
+                    factor: 127,
+                    offset: 0,
+                    curve: None,
+                    milliseconds: 400,
+                    from_silence: true,
+                },
+                Command::Wait {
+                    milliseconds: None,
+                    from_start: false,
+                    key_off: false,
+                    sample_end: false,
+                },
+                Command::End,
+            ],
+        );
+        let note = Note {
+            macro_id: 1,
+            key: 60,
+            velocity: 100,
+            pan: 64,
+            priority: 1,
+            max_voices: 1,
         };
-        for &note in voices {
-            let mut voice = Voice::new(package.resources(), package.tables(), note).unwrap();
-            voice
-                .commands(&mut Controls::default(), &mut { INSTRUCTION_BUDGET })
-                .unwrap();
-            assert_eq!(voice.volume, 0);
-            let duration = crate::volume::frames_from_millis(400).unwrap();
-            for frame in 0..=duration {
-                crate::music_voice::test_frame(&mut voice, Controls::default()).unwrap();
-                if frame % BLOCK_FRAMES as u64 == BLOCK_FRAMES as u64 - 1 {
-                    voice.mix_block(&mut [[[0; 2]; 3]; BLOCK_FRAMES]);
-                }
-                if frame == duration / 2 {
-                    assert_eq!(voice.volume, 3_251_200);
-                }
+        let mut voice = Voice::new(&resources, &tables, note)?;
+        voice.commands(&mut Controls::default(), &mut { INSTRUCTION_BUDGET })?;
+        assert_eq!(voice.volume, 0);
+        // Instrument commands count one millisecond per control quantum.
+        let duration = 400 * CONTROL_FRAMES;
+        for frame in 0..duration + BLOCK_FRAMES {
+            test_frame(&mut voice, Controls::default())?;
+            if frame % BLOCK_FRAMES == BLOCK_FRAMES - 1 {
+                voice.mix_block(&mut [[[0; 2]; 3]; BLOCK_FRAMES]);
             }
-            assert_eq!(voice.volume, 6_502_400);
-            assert!(voice.volume_ramp.is_none());
+            if frame == duration / 2 {
+                assert_eq!(voice.volume, 3_251_200);
+            }
+            if frame == duration {
+                assert_eq!(voice.volume, 6_502_400);
+                assert!(voice.volume_ramp.is_none());
+            }
         }
+        assert!(!voice.is_done());
+        voice.release_effect()?;
+        for _ in 0..crate::SOURCE_RATE {
+            test_frame(&mut voice, Controls::default())?;
+            if voice.is_done() {
+                break;
+            }
+        }
+        assert!(voice.is_done(), "released loop must finish");
+        Ok(())
     }
 }
 
