@@ -90,6 +90,7 @@ pub(super) fn scroll(
     scene: &Scene,
     instance: &Instance,
     part: &Part,
+    stage: usize,
     texture: Option<usize>,
 ) -> bool {
     let Some(texture) = texture else { return false };
@@ -110,7 +111,8 @@ pub(super) fn scroll(
             scene.marker_policy(&instance.model) == super::MarkerPresentation::FieldPoint
         }
         Model::Actor(effects::PORTAL_MODEL) => matches!(texture, 1 | 2),
-        Model::Actor(effects::BARRIER_MODEL) => texture == 0,
+        // The impact moves the primary UVs regardless of which texture they sample.
+        Model::Actor(effects::BARRIER_MODEL) => stage == 0,
         Model::Actor(super::RHEAIRD_EXHAUST | super::SHIP_TRAVEL_EFFECT) => texture == 0,
         _ => instance.wake.is_some() && texture == 0,
     }

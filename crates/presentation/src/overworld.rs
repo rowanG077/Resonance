@@ -1971,7 +1971,7 @@ fn model_pose(
                     let texture = [&binding.color, &binding.multiply][stage]
                         .as_ref()
                         .map(|b| b.texture);
-                    interpolation::scroll(scene, instance, part, texture)
+                    interpolation::scroll(scene, instance, part, stage, texture)
                 }),
             });
         }
