@@ -90,6 +90,13 @@ fn western_with_shift_jis_symbols(bytes: &[u8]) -> Option<Cow<'_, str>> {
             return Some(original);
         }
         let run = TextEncoding::Windows1252.decode(western)?;
+        // Steam's Western dialogue uses the caret as an alternate encoding of é.
+        // Decode it here so literal carets in player names keep their own glyph.
+        let run = if western.contains(&b'^') {
+            Cow::Owned(run.replace('^', "é"))
+        } else {
+            run
+        };
         if symbol.is_empty() && text.is_empty() {
             return Some(run);
         }

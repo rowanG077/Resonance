@@ -268,6 +268,11 @@ mod tests {
                 "あ",
             ),
             (
+                b"clich^d".to_vec(),
+                TextEncoding::WesternWithShiftJisSymbols,
+                "clichéd",
+            ),
+            (
                 b"\xb5\xcc\xde\xbc\xde\xaa\xb8\xc404".to_vec(),
                 TextEncoding::WesternWithShiftJisSymbols,
                 "ｵﾌﾞｼﾞｪｸﾄ04",
