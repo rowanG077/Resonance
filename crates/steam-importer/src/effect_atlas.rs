@@ -35,6 +35,18 @@ fn shared_strip(sheet: &str, uv: frames::Rect) -> Option<&'static str> {
             "beast07_pic001_pic000.totexb_d"
         }
         ("bb07_pic004", [0 | 128, 0, 64, 160]) => "BTLmagic_014_pic000_pic000.totexb_d",
+        // Both enemy casts share Genis's complete effect program. Their
+        // packed sheets omit different strips, including all six lightning
+        // panels. Keep each cast's populated rings and flashes in place.
+        (
+            "btlmagic_097_pic000" | "btlmagic_098_pic000",
+            [128, 64, 64, 64] | [1, 129, 62, 62] | [257 | 281, 97, 6, 30],
+        )
+        | ("btlmagic_097_pic000", [1, 65, 62, 62])
+        | (
+            "btlmagic_098_pic000",
+            [65, 255, 62, -62] | [256, 128, 128, 64] | [321 | 385, 65, 62, 62] | [384, 192, 8, 64],
+        ) => "BTLmagic_080_pic000_pic000.totexb_d",
         ("btlmagic_112_pic000", [33, 1, 62, 62])
         | ("btlmagic_101_pic000" | "btlmagic_112_pic000", [65, 65, 190, 30] | [1, 65, 62, 62]) => {
             "BTLmagic_114_pic000_pic000.totexb_d"
