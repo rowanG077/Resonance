@@ -1298,7 +1298,10 @@ impl Battle {
         let technique = self
             .learned_technique(actor, action)
             .ok_or(Rejection::Unavailable)?;
-        if !owner.conditions.arte_queue_allowed() || !technique.meets_activation_requirements(owner)
+        if !owner.conditions.arte_queue_allowed()
+            || !self
+                .prepared
+                .meets_activation_requirements(owner, technique)
         {
             return Err(Rejection::Unavailable);
         }
