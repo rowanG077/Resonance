@@ -11,8 +11,8 @@ mod stats;
 
 const ITEM_ENTRANCE: u32 = 61;
 const HEADING_OFFSET: f32 = 10.;
-// Nine two-column rows leave room for the reward stats and item heading.
-const ITEMS_PER_PAGE: usize = 18;
+// Six two-column rows leave 126 pixels for up to five lines of victory dialogue.
+const ITEMS_PER_PAGE: usize = 12;
 const ITEM_HOLD_TICKS: u32 = 92;
 const PAGE_SLIDE_TICKS: u32 = 20;
 const BONUS_TRANSFER_DELAY: u32 = 150;
@@ -815,7 +815,9 @@ mod tests {
     fn large_haul_keeps_item_order_and_holds_the_last_page_before_the_notice() {
         let mut state = results_with_meal(37);
         state.advance(200);
-        for (page, ids) in [1..=18, 19..=36, 37..=37].into_iter().enumerate() {
+        let (top, bottom) = state.subtitle_space().unwrap();
+        assert!(bottom - top >= 126.);
+        for (page, ids) in [1..=12, 13..=24, 25..=36, 37..=37].into_iter().enumerate() {
             assert_eq!(state.page, page);
             let (rows, items) = state.page_rows(page);
             assert!(items);
@@ -827,16 +829,16 @@ mod tests {
             let [_, y, _, height] = state.panel(page, 0.);
             assert!(y - 10. > 122. && y + height <= 480.);
             state.next_page();
-            if page < 2 {
+            if page < 3 {
                 state.advance(PAGE_SLIDE_TICKS + 1);
             }
         }
         // Clearing the last slide consumed the first tick of its reading time.
         state.advance(ITEM_HOLD_TICKS - 2);
-        assert_eq!(state.page, 2);
+        assert_eq!(state.page, 3);
         state.advance(1);
         assert_eq!(state.slide_age, Some(0));
-        assert_eq!(state.page, 3);
+        assert_eq!(state.page, 4);
         assert!(!state.ready());
         state.advance(PAGE_SLIDE_TICKS + 1);
         assert!(state.ready());
@@ -1056,7 +1058,7 @@ mod tests {
         assert!(!hud.results_on_last_page());
         hud.advance_results(ITEM_HOLD_TICKS + PAGE_SLIDE_TICKS + 1);
         assert!(hud.results_on_last_page());
-        assert_eq!(hud.results.as_ref().unwrap().page, 3);
+        assert_eq!(hud.results.as_ref().unwrap().page, 4);
         hud.results = None;
         let mut world = World::new();
         world.insert_resource(materials);
