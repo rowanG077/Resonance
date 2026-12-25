@@ -749,7 +749,7 @@ mod tests {
         use crate::saves::title::TitleMenu;
         use resonance_game::menu::{Page, input_capture::Capture};
         for page in [Page::Customize, Page::Tech] {
-            let mut menu = TitleMenu::load();
+            let mut menu = TitleMenu::load(&Default::default());
             menu.0.page = page;
             if page == Page::Customize {
                 menu.0.customize.capture = Some(Capture::after_opening([]));

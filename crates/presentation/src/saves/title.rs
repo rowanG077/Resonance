@@ -12,8 +12,10 @@ use resonance_game::menu::{Menu, Mode, Page};
 #[derive(Resource)]
 pub(crate) struct TitleMenu(pub Menu);
 impl TitleMenu {
-    pub fn load() -> Self {
-        Self(Menu::new(Page::Slots(Mode::Load), None, false))
+    pub fn load(preferences: &CustomizeSettings) -> Self {
+        let mut menu = Menu::new(Page::Slots(Mode::Load), None, false);
+        menu.customize.draft = preferences.clone();
+        Self(menu)
     }
 
     pub fn customize(preferences: &CustomizeSettings, library: &Library) -> Result<Self> {
@@ -272,7 +274,7 @@ mod tests {
                 control: Some(control),
             })
             .insert_resource(crate::TitleActive)
-            .insert_resource(TitleMenu::load())
+            .insert_resource(TitleMenu::load(&Default::default()))
             .add_systems(Update, (field_view::gather_controls, advance).chain());
             let mut materials = Assets::<Surface>::default();
             let mut overlay = MenuOverlay::load_with(
@@ -469,7 +471,7 @@ mod tests {
                 .add_message::<AppExit>()
                 .insert_resource(crate::diagnostics::Diagnostics(diagnostics.clone()))
                 .insert_resource(crate::TitleActive)
-                .insert_resource(TitleMenu::load())
+                .insert_resource(TitleMenu::load(&Default::default()))
                 .add_systems(Update, render);
                 let server = app.world().resource::<AssetServer>().clone();
                 let mut materials = Assets::<Surface>::default();
@@ -557,7 +559,7 @@ mod tests {
             world.init_resource::<PendingInput>();
             world.resource_mut::<PendingInput>().held.accept = true;
             world.resource_mut::<PendingInput>().pressed.accept = true;
-            world.insert_resource(TitleMenu::load());
+            world.insert_resource(TitleMenu::load(&Default::default()));
             unavailable(&mut world, anyhow::anyhow!("missing menu glyph"));
             assert!(!world.contains_resource::<TitleMenu>());
             assert!(world.resource::<PendingInput>().held.accept);
@@ -647,6 +649,10 @@ mod options_tests {
         fs::write(&config, toml::to_string_pretty(&preferences)?)?;
         let loaded = Preferences::load(config)?;
         assert_eq!(loaded.settings, preferences);
+        assert_eq!(
+            TitleMenu::load(&loaded.settings).0.preferences(),
+            Some(&preferences)
+        );
         assert_eq!(
             TitleMenu::customize(&loaded.settings, &library)?
                 .0

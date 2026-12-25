@@ -312,7 +312,9 @@ mod tests {
         world.insert_resource(new_game::Request(None));
         assert_eq!(phase(&world).unwrap(), Phase::Loading);
         world.remove_resource::<new_game::Request>();
-        world.insert_resource(super::super::super::title::TitleMenu::load());
+        world.insert_resource(super::super::super::title::TitleMenu::load(
+            &Default::default(),
+        ));
         assert_eq!(phase(&world).unwrap(), Phase::Load);
         let metadata = diagnostic(&world).unwrap();
         assert_eq!(metadata["phase"], "load");

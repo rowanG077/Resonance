@@ -150,7 +150,9 @@ fn advance(world: &mut World) {
                 discard_field(world);
                 active.art.hide(&mut world.commands());
                 world.insert_resource(menu);
-                world.insert_resource(saves::title::TitleMenu::load());
+                world.insert_resource(saves::title::TitleMenu::load(
+                    &world.resource::<crate::config::Preferences>().settings,
+                ));
                 active.loading = true;
                 clear_title_input(world);
             }
