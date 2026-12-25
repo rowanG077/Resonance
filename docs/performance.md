@@ -62,9 +62,6 @@ These counters exclude worker execution and GPU work; a wall/CPU difference can
 include worker waits as well as descheduling. They diagnose stalls and do not
 replace wall-clock frame-time percentiles.
 
-Historical benchmarks and retired approaches are recorded in
-[the performance experiment history](performance-experiments.md).
-
 ## Native renderer
 
 With the native frame drawing everything, Bevy's core pipeline, sprite and PBR
