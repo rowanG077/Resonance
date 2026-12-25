@@ -16,6 +16,10 @@ pub struct Probe {
     pub state: resonance_content::overworld::TravelState,
     pub story: i32,
     #[serde(default)]
+    pub resolution: crate::Resolution,
+    #[serde(default)]
+    pub mods: Vec<std::path::PathBuf>,
+    #[serde(default)]
     pub angel_progress: i32,
     #[serde(default)]
     pub event_flags: std::collections::BTreeSet<u16>,
@@ -120,7 +124,7 @@ struct Capture {
 pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()> {
     let mut clock = resonance_game::clock::PresentationClock::new(probe.presentation_start);
     let root = root.canonicalize()?;
-    let library = resonance_content::library::Library::open(&root, &[])?;
+    let library = resonance_content::library::Library::open_paths(&root, &probe.mods)?;
     let cinematic = probe
         .cinematic
         .map(|id| {
@@ -313,7 +317,7 @@ pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()
         crate::materials::install_surface_material,
         crate::materials::install_output_materials,
     ))
-    .init_resource::<crate::display::Display>()
+    .insert_resource(crate::display::Display(probe.resolution))
     .init_resource::<crate::scene::SampledImages>()
     .insert_resource(Scene(scene))
     .insert_resource(crate::Clock(clock))
@@ -364,6 +368,7 @@ pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()
 }
 fn setup(
     mut commands: Commands,
+    display: Res<crate::display::Display>,
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut outputs: ResMut<Assets<TitleOutput>>,
@@ -373,7 +378,7 @@ fn setup(
         &mut images,
         &mut meshes,
         &mut outputs,
-        crate::Resolution::default(),
+        display.0,
     );
     commands.spawn((
         Camera3d::default(),
