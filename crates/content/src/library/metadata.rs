@@ -4,11 +4,13 @@ use crate::resources::{Admitted, Catalogue, Descriptor, Erased, Pattern, Registr
 use crate::sound;
 use serde_json::{Map, Value};
 use std::any::TypeId;
-use std::cell::{LazyCell, OnceCell};
+use std::cell::OnceCell;
 use symphonia_script::{
     schema::{Graph, ResourceReference},
     value::Value as Managed,
 };
+
+type Modules = BTreeMap<String, OnceCell<std::result::Result<String, String>>>;
 
 /// The compiler borrows module text for the duration of a layer. A later
 /// layer can change the text by editing just the message table.
@@ -16,7 +18,7 @@ struct Sources<'a> {
     index: &'a Index,
     layers: &'a [Layer],
     tables: MessageTables,
-    modules: BTreeMap<&'a str, OnceCell<std::result::Result<String, String>>>,
+    modules: &'a Modules,
 }
 
 impl symphonia_script_compiler::SourceResolver for Sources<'_> {
@@ -31,20 +33,6 @@ impl symphonia_script_compiler::SourceResolver for Sources<'_> {
 }
 
 impl<'a> Sources<'a> {
-    fn new(index: &'a Index, layers: &'a [Layer]) -> Self {
-        Self {
-            index,
-            layers,
-            tables: MessageTables::default(),
-            modules: index
-                .files
-                .keys()
-                .filter(|path| path.ends_with(".sym"))
-                .map(|path| (path.as_str(), OnceCell::new()))
-                .collect(),
-        }
-    }
-
     fn read(&self, path: &str) -> Result<String> {
         let limit = crate::preparation::JSON_LIMIT;
         let (file, _) = self
@@ -566,6 +554,7 @@ pub(super) fn compose(
     };
     let mut state = Arc::unwrap_or_clone(fields);
     let mut spellings = HashMap::new();
+    let mut modules = Modules::new();
     let mut writers = BTreeMap::<String, Writes>::new();
     let mut localized = Localized {
         documents: translations::Documents::new(layers),
@@ -573,7 +562,20 @@ pub(super) fn compose(
     };
     for (ordinal, (layer, entries)) in layers.iter().zip(inventories).enumerate() {
         let paths = index.select_layer(ordinal, layers, entries, &mut spellings)?;
-        let sources = LazyCell::new(|| Sources::new(index, layers));
+        // Only scripts can be imported. Keep their names across layers but
+        // discard compiled inputs because later mods can patch their text.
+        for cell in modules.values_mut() {
+            cell.take();
+        }
+        for path in paths.iter().filter(|path| path.ends_with(".sym")) {
+            modules.entry(path.clone()).or_default();
+        }
+        let sources = Sources {
+            index,
+            layers,
+            tables: MessageTables::default(),
+            modules: &modules,
+        };
         let translations = &mut localized.documents;
         let read = |path: &str| -> Result<Arc<[u8]>> {
             layer
