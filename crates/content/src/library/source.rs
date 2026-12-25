@@ -1,5 +1,41 @@
 //! Storage only: every backend enters the same library index and snapshot.
 use super::*;
+
+/// Read independent paths concurrently. Keep results and errors in input
+/// order so that scheduling cannot affect the assembled library.
+pub(super) fn read_paths<P: Send + Default, T: Send>(
+    paths: impl Iterator<Item = P>,
+    read: impl Fn(P) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let mut jobs: Vec<_> = paths.map(|path| (path, None)).collect();
+    if jobs.len() < 128 {
+        return jobs.into_iter().map(|(path, _)| read(path)).collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8)
+        .min(jobs.len().div_ceil(32));
+    // Work back from the larger catalogues before the many small audio files.
+    let batches = Mutex::new(jobs.rchunks_mut(32));
+    let worker = || loop {
+        let Some(batch) = batches.lock().unwrap().next() else {
+            break;
+        };
+        for (path, result) in batch {
+            *result = Some(read(std::mem::take(path)));
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            scope.spawn(worker);
+        }
+        worker();
+    });
+    jobs.into_iter()
+        .map(|(_, result)| result.unwrap())
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SourceOrigin {
     Directory(PathBuf),
@@ -69,9 +105,10 @@ impl Source {
     ) -> Result<()> {
         match &*self.0 {
             Storage::Directory(root) => {
-                let mut pending = vec![String::new()];
-                while let Some(parent) = pending.pop() {
-                    for entry in fs::read_dir(root.join(&parent))? {
+                let label = root.display().to_string();
+                let children = |parent: &str| {
+                    let mut children = Vec::new();
+                    for entry in fs::read_dir(root.join(parent))? {
                         let entry = entry?;
                         let name = entry
                             .file_name()
@@ -86,11 +123,20 @@ impl Source {
                             format!("{parent}/{name}")
                         };
                         let kind = entry.file_type()?;
-                        ensure_regular(kind, true, &root.display().to_string(), &path)?;
-                        if kind.is_dir() {
-                            pending.push(path.clone());
+                        ensure_regular(kind, true, &label, &path)?;
+                        children.push((path, kind.is_dir()));
+                    }
+                    Ok(children)
+                };
+                let mut pending = vec![String::new()];
+                while !pending.is_empty() {
+                    let level = read_paths(pending.iter().map(String::as_str), children)?;
+                    pending.clear();
+                    for (path, directory) in level.into_iter().flatten() {
+                        visit(&path, directory)?;
+                        if directory {
+                            pending.push(path);
                         }
-                        visit(&path, kind.is_dir())?;
                     }
                 }
                 Ok(())
