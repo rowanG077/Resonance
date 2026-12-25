@@ -644,7 +644,6 @@ fn attack(
     for row in &mut events {
         row.0 = ribbon_age(row);
     }
-    // The success tail ends before the unused idle pose at the end of its stream.
     let duration = if steal_success {
         half(source.image.slice(0x408ddb, 2)?, 0)?
     } else {
@@ -671,7 +670,9 @@ fn attack(
     } else {
         None
     };
-    if steal_success {
+    // Both steal tracks can schedule idle after control has returned.
+    // Recovery already blends to idle at the end of the active track.
+    if matches!(id, Some(ItemThief | ItemRover)) {
         events.retain(|(at, _)| *at <= duration);
     }
     Ok(Attack {
