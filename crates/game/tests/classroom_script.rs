@@ -1064,8 +1064,9 @@ fn cooking_menu_commits_party_and_rng_and_preserves_them_in_saves() {
 }
 
 #[test]
-#[ignore = "requires locally cooked GQSEAF synopsis/classroom; no devices"]
+#[ignore = "requires locally cooked Steam synopsis/classroom; no devices"]
 fn synopsis_script_records_variants_paging_and_saved_metadata() {
+    use resonance_content::menu_data::SYNOPSIS_TEXT_ROWS;
     use resonance_events::{EventRuntime, GameWorld, ResourceLibrary};
     use resonance_game::menu::Page;
     use symphonia_script::{NativeCall, Width};
@@ -1172,11 +1173,18 @@ fn synopsis_script_records_variants_paging_and_saved_metadata() {
     for key in [Previous, Previous, Down, Down, Down, Accept] {
         press(&mut session, key);
     }
-    let (entry, record) = session.menu.as_ref().unwrap().synopsis_entry().unwrap();
-    assert_eq!(entry.title, "Iselia Forest");
+    let menu = session.menu.as_ref().unwrap();
+    assert_eq!(menu.synopsis_records()[menu.synopsis.row], 4);
+    let (entry, record) = menu.synopsis_entry().unwrap();
     assert_eq!(record.value, 2);
-    assert_eq!(entry.lines(record.value).len(), 30);
-    assert_eq!(entry.lines(1).len(), 14);
+    assert_eq!(entry.lines(record.value), entry.updates[&2].as_slice());
+    assert!((1..=SYNOPSIS_TEXT_ROWS).contains(&entry.lines(1).len()));
+    assert!(entry.lines(record.value).len() > SYNOPSIS_TEXT_ROWS);
+    press(&mut session, Next);
+    assert_eq!(
+        session.menu.as_ref().unwrap().synopsis.line,
+        SYNOPSIS_TEXT_ROWS
+    );
     assert_eq!(
         session.events.tick(),
         tick,
