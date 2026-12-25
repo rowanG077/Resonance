@@ -542,9 +542,38 @@ fn retained_particle_angular_velocity_addition_changes_only_future_rotation() ->
 
 #[test]
 fn ambient_births_match_recorded_arena_clock_and_world_origin() -> Result<()> {
-    let ambient = || effects(births([0, 5]), false).with_ambient(Some((request().appearance, 30)));
-    let mut effects = ambient()?;
+    let ambient = || {
+        effects(births([0, 5]), false).with_ambient(Some(AmbientEffect {
+            appearance: request().appearance,
+            interval: 30,
+            translation: [0.; 3],
+            yaw_degrees: 0.,
+        }))
+    };
+    // Triet Ruins 2 rotates the arena translation and the particle's local
+    // offset in the same direction. Only the latter waits for the first visit.
+    let birth = ParticleBirth {
+        offset: [2800., 200., 0.].map(|v| Some(ValueRange::fixed(v))),
+        ..Default::default()
+    };
+    let mut ruins = effects(vec![emit(0, birth)], false).with_ambient(Some(AmbientEffect {
+        appearance: request().appearance,
+        interval: 120,
+        translation: [-400., 0., 0.],
+        yaw_degrees: 90.,
+    }))?;
     let frame = frame();
+    ruins.advance(&frame, false)?;
+    let particle = &ruins.particles.values().next().unwrap().frame;
+    assert!(particle.origin[0].abs() < 0.001);
+    assert_eq!(particle.origin[2], 400.);
+    assert_eq!(particle.state.offset, [2800., 200., 0.]);
+    ruins.advance(&frame, false)?;
+    let particle = &ruins.frames()[0];
+    assert!(particle.state.offset[0].abs() < 0.001);
+    assert_eq!(particle.state.offset[2], -2800.);
+
+    let mut effects = ambient()?;
     let mut births = Vec::new();
     for tick in 1..=150 {
         let before = effects.next_particle;

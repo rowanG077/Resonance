@@ -1569,12 +1569,11 @@ impl Oracle {
             .collect();
         let ambient_effect = prepared.ambient_effect;
         if let Some(observed) = &ambient_clock {
-            let (appearance, interval) =
-                ambient_effect.context("source ambient effect is not prepared")?;
+            let effect = ambient_effect.context("source ambient effect is not prepared")?;
             ensure!(
-                banks.get(&appearance.resource) == Some(&observed.bank)
-                    && appearance.member == observed.program
-                    && interval == observed.interval,
+                banks.get(&effect.appearance.resource) == Some(&observed.bank)
+                    && effect.appearance.member == observed.program
+                    && effect.interval == observed.interval,
                 "source ambient identity differs from the prepared stage"
             );
         }
@@ -2461,10 +2460,8 @@ impl Oracle {
                 let update = frame.update;
                 let cues = std::mem::take(&mut frame.cues);
                 if let Some(observed) = &ambient_clock {
-                    let (appearance, interval) = ambient_effect.unwrap();
                     effects.restore_fixture_ambient_phase(
-                        appearance,
-                        interval,
+                        ambient_effect.unwrap(),
                         observed.elapsed_updates,
                         &frame,
                     )?;

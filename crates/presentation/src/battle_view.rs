@@ -425,6 +425,24 @@ struct TextureFrame {
     next: Option<(u64, f32)>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct SceneryClock {
+    pose: u64,
+    uv: u64,
+}
+
+impl SceneryClock {
+    fn advance(&mut self, frame: &BattleFrame) {
+        if !frame.clock.paused() {
+            self.pose += 1;
+            // Hourglass stops arena texture motion independently of clips and fades.
+            if frame.hourglass_remaining == 0 {
+                self.uv += 1;
+            }
+        }
+    }
+}
+
 pub(super) struct View {
     diagnostics: Diagnostics,
     stage: Stage,
@@ -432,8 +450,7 @@ pub(super) struct View {
     activation_feedback: crate::field_dissolve::ActivationFeedback,
     scenery: Vec<(u8, Part)>,
     scenery_models: BTreeMap<u8, resonance_game::battle::stage::Model>,
-    scenery_tick: u64,
-    scenery_update: Option<u64>,
+    scenery_clock: SceneryClock,
     scenery_alpha: BTreeMap<u8, u8>,
     models: BTreeMap<resonance_battle::ResourceId, Model>,
     model_particles: model_particles::Pool,
@@ -634,8 +651,7 @@ impl View {
             stage,
             scenery,
             scenery_models,
-            scenery_tick: 0,
-            scenery_update: None,
+            scenery_clock: SceneryClock::default(),
             scenery_alpha: BTreeMap::new(),
             models: prepared,
             model_particles,
@@ -854,26 +870,6 @@ impl View {
             battle_projection(),
             -4,
         );
-        let mut foreground_order = 0;
-        for (slot, part) in &self.scenery {
-            part.visible(commands, true);
-
-            let layer = if self.stage.layers[usize::from(*slot)].foreground {
-                let order = foreground_order;
-                foreground_order += 1;
-                Layer::Foreground(order)
-            } else {
-                Layer::Scene(0)
-            };
-            for &(draw, index, _) in &part.draws {
-                commands.entity(draw).insert(DrawOrder(
-                    layer,
-                    0,
-                    part.spec.scene.materials[index].draw_order,
-                ));
-            }
-        }
-
         let warmup = self
             .warmup
             .as_ref()
@@ -925,6 +921,7 @@ impl View {
     /// Advance scene-owned feedback once per published battle update.
     pub fn advance_feedback(&mut self, frame: &BattleFrame, paused: bool) -> Result<()> {
         self.activation_feedback.advance(frame);
+        self.scenery_clock.advance(frame);
         self.stage_color.advance(frame.clock, &frame.cues);
         self.stage_color
             .advance_unison(frame.clock, frame.unison.as_ref());
@@ -999,7 +996,7 @@ impl View {
                 let world = stage_world
                     * attachment
                     * Mat4::from_translation(Vec3::from_array(part.spec.scene.translation));
-                let color = sampling.color(*slot, sampling_input.alpha);
+                let (phase, color) = sampling.appearance(*slot, sampling_input.alpha);
                 part.visible(commands, stage_color::scenery_visible(color));
                 part.apply(world, &scenery_poses[slot], globals)?;
                 let material = if frame.hourglass_remaining != 0 {
@@ -1019,8 +1016,8 @@ impl View {
                 part.stage_materials(
                     &layer.texture_animations,
                     (
-                        self.scenery_tick,
-                        (sampling.next_tick, sampling_input.alpha),
+                        self.scenery_clock.uv,
+                        (sampling.next_uv_tick, sampling_input.alpha),
                     ),
                     self.stage.fog.as_ref(),
                     fog_distance,
@@ -1031,6 +1028,11 @@ impl View {
                 for &(draw, index, _) in &part.draws {
                     commands
                         .entity(draw)
+                        .insert_if_neq(DrawOrder(
+                            phase,
+                            usize::from(*slot),
+                            part.spec.scene.materials[index].draw_order,
+                        ))
                         .insert_if_neq(MeshMaterial3d(materials[index].clone()));
                 }
                 Ok(())

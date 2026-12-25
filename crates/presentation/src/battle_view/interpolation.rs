@@ -21,16 +21,23 @@ struct SparklePair {
     alpha: [f32; 2],
 }
 
+struct SceneryAppearance {
+    phase: Layer,
+    from: [u8; 4],
+    to: [u8; 4],
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
     key: Option<((u32, u64), bool)>,
     scenery: BTreeMap<u8, Matrices>,
     attachments: Vec<Accessory>,
-    colors: BTreeMap<u8, ([u8; 4], [u8; 4])>,
+    appearances: BTreeMap<u8, SceneryAppearance>,
     pub scenery_poses: BTreeMap<u8, Vec<Matrix>>,
     pub accessories: Vec<(resonance_battle::ResourceId, Key, accessories::Frame)>,
     pub independent: Vec<[f32; 3]>,
-    pub next_tick: u64,
+    pose_tick: u64,
+    pub next_uv_tick: u64,
     sparkles_pairs: Vec<SparklePair>,
     pub sparkles: Vec<accessories::Sparkle>,
 }
@@ -81,40 +88,36 @@ impl Cache {
         }
         Ok(())
     }
-    pub fn color(&self, slot: u8, alpha: f32) -> [u8; 4] {
-        let (a, b) = self.colors[&slot];
-        color(a, b, alpha)
+    pub fn appearance(&self, slot: u8, alpha: f32) -> (Layer, [u8; 4]) {
+        let appearance = &self.appearances[&slot];
+        (
+            appearance.phase,
+            color(appearance.from, appearance.to, alpha),
+        )
     }
     fn prepare(&mut self, view: &mut View, input: &Input<'_>) -> Result<()> {
         let source = input.source;
         let next = input.next.unwrap_or(source);
-        let elapsed = if view.scenery_update != Some(source.update) && !source.clock.paused() {
-            view.scenery_update
-                .map_or(0, |last| source.update.saturating_sub(last))
-        } else {
-            0
-        };
-        view.scenery_tick += elapsed;
-        view.scenery_update = Some(source.update);
-        self.next_tick = view.scenery_tick
-            + if !next.clock.paused() {
-                next.update.saturating_sub(source.update)
-            } else {
-                0
-            };
+        let elapsed = view.scenery_clock.pose - self.pose_tick;
+        self.pose_tick = view.scenery_clock.pose;
+        let mut next_clock = view.scenery_clock;
+        if input.next.is_some() {
+            next_clock.advance(next);
+        }
+        self.next_uv_tick = next_clock.uv;
         self.scenery.clear();
         self.scenery_poses.clear();
         self.attachments.clear();
         self.accessories.clear();
-        self.colors.clear();
+        self.appearances.clear();
         self.sparkles_pairs.clear();
         self.sparkles.clear();
         for (&slot, model) in &view.scenery_models {
-            let from = model.pose(view.scenery_tick)?;
-            let to = if self.next_tick == view.scenery_tick {
+            let from = model.pose(self.pose_tick)?;
+            let to = if next_clock.pose == self.pose_tick {
                 from.clone()
             } else {
-                model.pose(self.next_tick)?
+                model.pose(next_clock.pose)?
             };
             self.scenery.insert(slot, Matrices::new(&from, &to));
             self.scenery_poses.insert(slot, from.global);
@@ -128,6 +131,11 @@ impl Cache {
             let mut from = view.stage_color.color();
             let mut to = next_color.color();
             let layer = &view.stage.layers[usize::from(*slot)];
+            let mut phase = if layer.foreground {
+                Layer::Foreground
+            } else {
+                Layer::Scene(0)
+            };
             if let Some(minimum) = layer.minimum_alpha {
                 let alpha = view.scenery_alpha.entry(*slot).or_insert(u8::MAX);
                 let point = |future: bool| {
@@ -150,26 +158,24 @@ impl Cache {
                             }),
                     )
                 };
-                *alpha = fade_alpha(
-                    *alpha,
-                    minimum,
-                    view.stage.fade_step,
-                    elapsed,
-                    source,
-                    point(false),
-                )?;
+                // Interpolate the fade while keeping the committed camera's draw pass.
+                let near = camera_side(source, point(false))?;
+                if near {
+                    phase = Layer::CameraSideScenery;
+                }
+                *alpha = fade_alpha(*alpha, minimum, view.stage.fade_step, elapsed, near);
                 let future = fade_alpha(
                     *alpha,
                     minimum,
                     view.stage.fade_step,
-                    self.next_tick - view.scenery_tick,
-                    next,
-                    point(true),
-                )?;
+                    next_clock.pose - self.pose_tick,
+                    camera_side(next, point(true))?,
+                );
                 from[3] = (u16::from(from[3]) * u16::from(*alpha) / 255) as u8;
                 to[3] = (u16::from(to[3]) * u16::from(future) / 255) as u8;
             }
-            self.colors.insert(*slot, (from, to));
+            self.appearances
+                .insert(*slot, SceneryAppearance { phase, from, to });
         }
         let mut independent = 0;
         for state in &mut view.accessories {
@@ -240,30 +246,22 @@ impl Cache {
 fn color(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
     std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8)
 }
-fn fade_alpha(
-    alpha: u8,
-    minimum: u8,
-    step: u8,
-    elapsed: u64,
-    frame: &BattleFrame,
-    point: Vec3,
-) -> Result<u8> {
+fn camera_side(frame: &BattleFrame, point: Vec3) -> Result<bool> {
     let camera = frame.camera.context("battle scenery has no camera")?;
-    let target = if scenery_in_foreground(
+    Ok(scenery_in_foreground(
         Vec2::new(camera.eye[0], camera.eye[2]),
         Vec2::new(camera.focus[0], camera.focus[2]),
         Vec2::new(point.x, point.z),
-    ) {
-        minimum
-    } else {
-        u8::MAX
-    };
+    ))
+}
+fn fade_alpha(alpha: u8, minimum: u8, step: u8, elapsed: u64, near: bool) -> u8 {
+    let target = if near { minimum } else { u8::MAX };
     let step = (u64::from(step) * elapsed).min(255) as u8;
-    Ok(if alpha > target {
+    if alpha > target {
         alpha.saturating_sub(step).max(target)
     } else {
         alpha.saturating_add(step).min(target)
-    })
+    }
 }
 
 /// Attached swords can travel farther than the actor's root during a swing.

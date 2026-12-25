@@ -340,11 +340,22 @@ struct OverLimitAura {
     anchors: Vec<Option<(u8, f32)>>,
 }
 
+#[derive(Clone, Copy)]
+pub struct AmbientEffect {
+    pub appearance: EffectAppearance,
+    pub interval: u16,
+    /// Arena translation before yaw, in battle coordinates.
+    pub translation: [f32; 3],
+    pub yaw_degrees: f32,
+}
+
 #[derive(Clone)]
 struct Ambient {
     appearance: EffectAppearance,
     interval: u16,
     remaining: u16,
+    origin: [f32; 3],
+    heading: f32,
 }
 
 impl EffectFollow {
@@ -534,9 +545,15 @@ impl Effects {
         })
     }
 
-    pub fn with_ambient(mut self, effect: Option<(EffectAppearance, u16)>) -> Result<Self> {
-        if let Some((appearance, interval)) = effect {
-            ensure!(interval > 0, "zero ambient effect interval");
+    pub fn with_ambient(mut self, effect: Option<AmbientEffect>) -> Result<Self> {
+        if let Some(effect) = effect {
+            let appearance = effect.appearance;
+            ensure!(effect.interval > 0, "zero ambient effect interval");
+            let origin = crate::geometry::rotate(effect.translation, effect.yaw_degrees);
+            ensure!(
+                origin.into_iter().all(f32::is_finite),
+                "invalid ambient effect transform"
+            );
             ensure!(
                 self.banks
                     .get(&appearance.resource)
@@ -546,8 +563,10 @@ impl Effects {
             );
             self.ambient = Some(Ambient {
                 appearance,
-                interval,
+                interval: effect.interval,
                 remaining: 0,
+                origin,
+                heading: effect.yaw_degrees,
             });
         }
         Ok(self)
@@ -557,14 +576,13 @@ impl Effects {
     #[cfg(feature = "test-support")]
     pub fn restore_fixture_ambient_phase(
         &mut self,
-        appearance: EffectAppearance,
-        interval: u16,
+        effect: AmbientEffect,
         elapsed_updates: u16,
         frame: &BattleFrame,
     ) -> Result<()> {
         ensure!(
             self.ambient.is_none()
-                && interval > 0
+                && effect.interval > 0
                 && frame.clock == crate::BattleClock::Running
                 && frame.unison.is_none()
                 && frame.cues.is_empty(),
@@ -572,7 +590,7 @@ impl Effects {
         );
         let bank = EffectBank::clone(
             self.banks
-                .get(&appearance.resource)
+                .get(&effect.appearance.resource)
                 .context("observed ambient bank is not prepared")?,
         );
         let mut restored = Self::new(
@@ -581,7 +599,7 @@ impl Effects {
             self.random.state(),
             self.diagnostics.clone(),
         )?
-        .with_ambient(Some((appearance, interval)))?;
+        .with_ambient(Some(effect))?;
         restored.next_particle = self.next_particle;
         for _ in 0..elapsed_updates {
             ensure!(
@@ -943,8 +961,8 @@ impl Effects {
                 owner: ActorId::from_index(0)?,
                 target: ActorId::from_index(0)?,
                 appearance: ambient.appearance,
-                origin: [0.; 3],
-                heading: 0.,
+                origin: ambient.origin,
+                heading: ambient.heading,
                 follow: None,
                 scale: 1.,
                 tint: Default::default(),
