@@ -458,7 +458,7 @@ fn overlay(
         };
         let after = result.get(field).unwrap_or(&empty);
         let mut edit = |path: String, old: Option<&Managed>, new: Option<&Managed>| {
-            if new.is_none() {
+            if old.is_none() || new.is_none() {
                 translations.replace(&path, None);
             }
             let admitted = writers
@@ -726,7 +726,7 @@ pub(super) fn compose(
                     .with_context(|| format!("{}: {translation}", layer.name))
             })?;
         }
-        localized.select_speech(index, layers, ordinal, &paths, &mut state, &mut writers)?;
+        localized.select_speech(index, layers, ordinal, &mut state, &mut writers)?;
     }
     index.files.retain(|path, _| {
         if path != DESCRIPTOR && path.ends_with(".jsonc") {
@@ -857,7 +857,6 @@ impl Localized {
         index: &Index,
         layers: &[Layer],
         ordinal: usize,
-        paths: &[String],
         state: &mut Fields,
         writers: &mut BTreeMap<String, Writes>,
     ) -> Result<()> {
@@ -873,14 +872,10 @@ impl Localized {
         let catalogue =
             |path: &str| document(path)?.downcast_ref::<NativeBindings<sound::Definition>>();
         let selected = catalogue(&path);
-        if !edited(&path)
+        if !std::mem::take(&mut self.documents.speech_changed)
+            && !edited(&path)
             && !edited(ENGLISH)
             && !edited(SPEECH)
-            && (selected.is_none()
-                || !paths
-                    .iter()
-                    .chain(layer.translations.documents().map(|(p, _)| p))
-                    .any(|p| p == "overlay.sym" || p.starts_with("audio/sounds/")))
         {
             return Ok(());
         }
@@ -895,16 +890,20 @@ impl Localized {
         // Only a pair with both owners can be active. A forward reference
         // becomes a new pair when the missing owner arrives. A full replacement
         // of an existing target keeps the pair unchanged and wins as usual.
+        self.documents.speech_paths.clear();
         let previous = std::mem::take(&mut self.aliases);
         if let Some(selected) = selected {
             // Existing English keys stay stable across selector redirects.
             // Mods can add new selectors directly to the shared bindings.
             let owners = [catalogue(ENGLISH), catalogue(SPEECH)];
             for (selector, replacement) in selected.iter() {
-                if let Some(key) = owners.iter().flatten().find_map(|base| base.find(selector))
-                    && sounds.contains_key(key.as_str())
-                    && sounds.contains_key(replacement.as_str())
-                {
+                let Some(key) = owners.iter().flatten().find_map(|base| base.find(selector)) else {
+                    continue;
+                };
+                // Watch both ends, including missing owners supplied by later mods.
+                self.documents.speech_paths.insert(key.entry_path());
+                self.documents.speech_paths.insert(replacement.entry_path());
+                if sounds.contains_key(key.as_str()) && sounds.contains_key(replacement.as_str()) {
                     ensure!(
                         self.aliases
                             .insert(key.clone(), (selector, replacement.clone()))

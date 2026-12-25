@@ -65,6 +65,9 @@ pub(super) struct Documents {
     // value (from a script or a voice binding) has no physical source file.
     files: BTreeMap<String, Option<File>>,
     recordings: BTreeMap<String, Recording>,
+    // A mod changing an unrelated sound effect need not remap every voice.
+    pub(super) speech_paths: HashSet<String>,
+    pub(super) speech_changed: bool,
 }
 
 impl Documents {
@@ -77,6 +80,8 @@ impl Documents {
                 .map(|(path, _)| (path.clone(), None))
                 .collect(),
             recordings: BTreeMap::new(),
+            speech_paths: HashSet::new(),
+            speech_changed: false,
         }
     }
 
@@ -85,6 +90,7 @@ impl Documents {
     }
 
     pub(super) fn replace(&mut self, path: &str, bytes: Option<Arc<[u8]>>) {
+        self.speech_changed |= self.speech_paths.contains(path);
         self.recordings.remove(path);
         if let Some(file) = self.files.get_mut(path) {
             *file = bytes.map(|bytes| File { bytes, base: None });
@@ -130,6 +136,7 @@ impl Documents {
         if before == after {
             return;
         }
+        self.speech_changed |= self.speech_paths.contains(path);
         self.computed(path);
         if let Some(recording) = self.recordings.get_mut(path) {
             let value = edit_original(before, after, &recording.owner);
@@ -145,6 +152,7 @@ impl Documents {
         live: &Managed,
         admit: impl FnOnce(Value) -> Result<Managed>,
     ) -> Result<Managed> {
+        self.speech_changed |= self.speech_paths.contains(path);
         let mut current = self.files.get_mut(path);
         let recording = self.recordings.get_mut(path);
         let file = if let Some(target) = physical.strip_suffix(".patch") {
