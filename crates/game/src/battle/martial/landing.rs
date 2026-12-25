@@ -59,10 +59,11 @@ impl Technique {
                 .max()
                 .context("missing Rising Falcon dive contact")?;
             let landing_at = dive_at.max(contact_at) + 1;
-            // Landing changes the pose; the strike and collision bypass keep their own lifetimes.
-            action.events.retain(|(at, event)| {
-                *at < landing_at || matches!(event, AttackEvent::PassThrough { enabled: false, .. })
-            });
+            // The landing callback replaces the pose. Authored sounds and collision
+            // cleanup still run on the dive's original clock.
+            action
+                .events
+                .retain(|(at, event)| *at < landing_at || event.runs_during_landing());
             for (at, event) in &mut action.events {
                 if matches!(event, AttackEvent::PassThrough { enabled: false, .. }) {
                     // The closing command's tick is the last bypassed update.

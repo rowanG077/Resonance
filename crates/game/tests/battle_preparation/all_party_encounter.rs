@@ -803,6 +803,10 @@ fn elemental_variants_execute_from_equipment_and_permanent_learning() -> Result<
                 .snapshot(),
             &|| false,
         )?;
+        let swing = audio.bind(
+            audio.bindings.sounds.target(60)?,
+            resonance_content::sound::Role::Effect,
+        )?;
         let landing = audio.bind(
             audio.bindings.sounds.target(138)?,
             resonance_content::sound::Role::Effect,
@@ -811,11 +815,12 @@ fn elemental_variants_execute_from_equipment_and_permanent_learning() -> Result<
         let mut completed = false;
         let mut projectile = false;
         let mut phoenix_effect = false;
-        let mut landing_sound = false;
+        let mut dive_sounds = Vec::new();
         for tick in 0..240 {
             let mut control = ControlInput::neutral(owner);
             control.technique.pressed = tick == 0;
             control.technique.held = tick == 0;
+            let age = handle.and_then(|id| battle.action_age(id)).unwrap_or(0);
             let mut frame = battle.step(BattleInput::from(control))?;
             let clock = frame.clock;
             battle.advance_models(&mut frame, clock, false)?;
@@ -839,9 +844,19 @@ fn elemental_variants_execute_from_equipment_and_permanent_learning() -> Result<
                         phoenix_effect |=
                             request.appearance.member == if airborne { 138 } else { 137 };
                     }
-                    Cue::Sound { actor, sound, .. } if actor == owner && sound == landing => {
-                        assert!(battle.actors()[owner.index()].position[1] <= 0.1);
-                        landing_sound = true;
+                    Cue::Sound {
+                        actor,
+                        sound,
+                        position,
+                        ..
+                    } if phoenix && actor == owner && (sound == swing || sound == landing) => {
+                        if sound == swing {
+                            assert_eq!(age, if airborne { 0 } else { 50 });
+                            assert!(position[1] > 0.1);
+                        } else {
+                            assert!(position[1] <= 0.1);
+                        }
+                        dive_sounds.push(sound);
                     }
                     _ => {}
                 }
@@ -859,7 +874,7 @@ fn elemental_variants_execute_from_equipment_and_permanent_learning() -> Result<
         );
         if phoenix {
             assert!(phoenix_effect, "missing Rising Phoenix effect");
-            assert!(landing_sound, "missing Rising Phoenix landing sound");
+            assert_eq!(dive_sounds, [swing, landing]);
             assert!(battle.actors()[enemy.index()].hp < 20000);
         }
         if matches!(
