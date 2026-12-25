@@ -244,6 +244,7 @@ fn capture_cutins(
 
 #[derive(Resource)]
 enum Startup {
+    Opening(Task<Opening>),
     Cpu(Task<(Arc<Common>, crate::field_audio::Cache)>),
     Gpu(Box<GpuStartup>),
     Ready,
@@ -273,14 +274,128 @@ impl Status<'_> {
     }
 }
 
-pub(crate) fn install(app: &mut App) -> Result<()> {
-    let resident = app.world().resource::<Resident>();
-    let library = resident.library(&app.world().resource::<crate::RunOptions>().assets)?;
-    let diagnostics = resident.diagnostics.clone();
-    app.insert_resource(Startup::Cpu(Task::spawn(
-        "common startup resources",
-        move |stop| Common::capture(library, diagnostics, stop),
-    )?));
+/// The desktop can render before the content library exists. Captures and
+/// replays need their title and movie metadata before the first app update.
+struct Opening {
+    library: Library,
+    title: crate::title_field::Prepared,
+    movie: crate::movie::Playback,
+    common: Task<(Arc<Common>, crate::field_audio::Cache)>,
+}
+
+pub(crate) fn begin(
+    app: &mut App,
+    assets: &Path,
+    options: &crate::RunOptions,
+    interactive: bool,
+) -> Result<()> {
+    let diagnostics = crate::diagnostics::policy(app.world());
+    let settings = &app
+        .world()
+        .resource::<crate::config::Preferences>()
+        .settings;
+    let text = settings.text_language.clone();
+    let audio = settings.audio_language.clone();
+    let assets = assets.to_owned();
+    let options = options.clone();
+    let open = move |stop: Arc<AtomicBool>| {
+        info!(
+            "Opening content library: {}; mods={:?}; text={text}; audio={audio}",
+            assets.display(),
+            options.mods,
+        );
+        let library = Library::open_paths_with_languages(&assets, &options.mods, &text, &audio)
+            .with_context(|| format!("opening content library {}", assets.display()))?;
+        anyhow::ensure!(!stop.load(Ordering::Relaxed), "startup cancelled");
+        let common = {
+            let library = library.clone();
+            let diagnostics = diagnostics.clone();
+            Task::spawn("common startup resources", move |stop| {
+                Common::capture(library, diagnostics, stop)
+            })?
+        };
+        info!("Preparing title and startup media");
+        let title = crate::title_field::prepare(
+            &library,
+            !options.skip_intro
+                && !matches!(options.capture_at, Some(crate::CaptureAt::MovieFrame(_))),
+            diagnostics,
+        )
+        .context("preparing title, scripts, audio and startup media")?;
+        let movie = crate::movie::Playback::load(&library, &options)?;
+        Ok(Opening {
+            library,
+            title,
+            movie,
+            common,
+        })
+    };
+    let startup = if interactive {
+        Startup::Opening(Task::spawn("opening game assets", open)?)
+    } else {
+        open(default())?.publish(app.world_mut())?
+    };
+    app.insert_resource(startup);
+    Ok(())
+}
+
+impl Opening {
+    fn publish(self, world: &mut World) -> Result<Startup> {
+        let mut preferences = world.resource_mut::<crate::config::Preferences>();
+        crate::language::restore_choices(&mut preferences.settings, &self.library);
+        preferences.use_library_defaults(&self.library)?;
+        let crate::title_field::Prepared {
+            scene,
+            events,
+            art,
+            audio,
+            boot,
+            files,
+        } = self.title;
+        let music = Some(audio).filter(|audio| !audio.is_empty());
+        let boot = crate::boot::Playback::from_assets(boot)?;
+        world.insert_resource(crate::session_screen::Title {
+            events: Some(events.fresh()?),
+            audio: music.clone(),
+            files: Some(files.clone()),
+        });
+        let mut resident = world.resource_mut::<Resident>();
+        resident.library = Some(self.library);
+        *resident.files.write().unwrap() = Some(files);
+        world.insert_resource(crate::Events(events));
+        world.insert_resource(crate::TitleActive);
+        let loading_save = world.contains_resource::<crate::new_game::Request>();
+        world.insert_resource(crate::PendingAudio(if loading_save { None } else { music }));
+        world.insert_resource(self.movie);
+        world.insert_resource(boot);
+        world.insert_resource(crate::Art {
+            manifest: art,
+            images: Vec::new(),
+        });
+        world.insert_resource(scene);
+        Ok(Startup::Cpu(self.common))
+    }
+}
+
+pub(crate) fn receive(world: &mut World) {
+    let Startup::Opening(task) = world.resource::<Startup>() else {
+        return;
+    };
+    let opening = match task.poll() {
+        Ok(None) => return,
+        Ok(Some(result)) => result,
+        Err(error) => Err(error),
+    };
+    match opening.and_then(|data| data.publish(world)) {
+        Ok(startup) => world.insert_resource(startup),
+        Err(error) => {
+            world.insert_resource(Startup::Failed);
+            crate::diagnostics::fatal(world, "opening game assets", error);
+        }
+    }
+}
+
+pub(crate) fn install(app: &mut App) {
     super::party::install(app);
     crate::battle_view::startup::install(app);
     app.add_systems(
@@ -289,7 +404,6 @@ pub(crate) fn install(app: &mut App) -> Result<()> {
             .before(crate::new_game::enter)
             .before(crate::timing::prepare),
     );
-    Ok(())
 }
 
 pub(crate) fn ready(world: &World) -> bool {

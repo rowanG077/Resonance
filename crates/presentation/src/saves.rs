@@ -33,7 +33,7 @@ pub use title_probe::run_title_load_probe;
 
 pub(super) use resonance_game::Checkpoint as SceneCheckpoint;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct SaveOptions {
     pub directory: Option<PathBuf>,
     pub load: Option<PathBuf>,
