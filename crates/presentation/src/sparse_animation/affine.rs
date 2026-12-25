@@ -1338,7 +1338,7 @@ mod tests {
         let (_, field) = document::capture_scene(&mut library.snapshot(), &key, || false)?;
         let skeleton = Skeleton::from_glb(&std::fs::read(root.join(&field.parts[0].mesh))?)?;
         // The platform and both teleporters must rise together.
-        let targets = ["aqu_d03_base00", "aqu_d03_po00", "aqu_d03_po01"]
+        let targets = ["AQU_D03_BASE00", "AQU_D03_PO00", "AQU_D03_PO01"]
             .map(|name| skeleton.bone(name).unwrap());
         assert_eq!(skeleton.bones[targets[1] as usize].parent, Some(targets[0]));
         assert_eq!(skeleton.bones[targets[2] as usize].parent, Some(targets[0]));

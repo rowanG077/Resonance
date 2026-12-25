@@ -133,7 +133,7 @@ fn mana_flames_stand_at_the_lamps_and_follow_camera_changes() -> anyhow::Result<
                 .id(),
         );
     }
-    let flame_bone = skeleton.bone("fire_12").unwrap();
+    let flame_bone = skeleton.bone("FIRE_12").unwrap();
     let expected = Vec3::from_array(skeleton.sample_point(&motion, 0., flame_bone, [0.; 3])?);
     let count = skeleton.bones.len();
     let rig = app
