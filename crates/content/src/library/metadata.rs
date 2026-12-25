@@ -565,7 +565,7 @@ pub(super) fn compose(
         anyhow::bail!("invalid Library schema")
     };
     let mut state = Arc::unwrap_or_clone(fields);
-    let mut spellings = BTreeMap::new();
+    let mut spellings = HashMap::new();
     let mut writers = BTreeMap::<String, Writes>::new();
     let mut localized = Localized {
         documents: translations::Documents::new(layers),

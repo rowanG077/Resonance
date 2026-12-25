@@ -4,7 +4,7 @@ use crate::localization::{self, Language, TextLanguage};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     fs::{self, File},
     io::{ErrorKind, Read},
@@ -136,6 +136,20 @@ impl Mappings {
     }
 }
 
+// Windows also reserves these names when followed by an extension.
+fn reserved_name(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap();
+    match stem.as_bytes() {
+        [_, _, _] => ["CON", "PRN", "AUX", "NUL"]
+            .iter()
+            .any(|name| stem.eq_ignore_ascii_case(name)),
+        [prefix @ .., b'1'..=b'9'] if prefix.len() == 3 => {
+            prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT")
+        }
+        _ => false,
+    }
+}
+
 /// Logical resource paths have one spelling and never leave their content root.
 pub fn validate_path(path: &str) -> Result<()> {
     crate::validate_asset_path(path)?;
@@ -146,35 +160,7 @@ pub fn validate_path(path: &str) -> Result<()> {
                 && part != "."
                 && part != ".."
                 && !part.ends_with([' ', '.'])
-                && !matches!(
-                    part.split('.')
-                        .next()
-                        .unwrap()
-                        .to_ascii_uppercase()
-                        .as_str(),
-                    "CON"
-                        | "PRN"
-                        | "AUX"
-                        | "NUL"
-                        | "COM1"
-                        | "COM2"
-                        | "COM3"
-                        | "COM4"
-                        | "COM5"
-                        | "COM6"
-                        | "COM7"
-                        | "COM8"
-                        | "COM9"
-                        | "LPT1"
-                        | "LPT2"
-                        | "LPT3"
-                        | "LPT4"
-                        | "LPT5"
-                        | "LPT6"
-                        | "LPT7"
-                        | "LPT8"
-                        | "LPT9"
-                )),
+                && !reserved_name(part)),
         "invalid content path {path:?}"
     );
     Ok(())
@@ -294,7 +280,7 @@ struct Index {
     audio_languages: Vec<TextLanguage>,
     layers: Vec<Layer>,
     files: BTreeMap<String, IndexedFile>,
-    directories: BTreeSet<String>,
+    directories: HashSet<String>,
     script_patches: BTreeMap<String, TextEdits>,
     metadata: metadata::Metadata,
 }
@@ -395,7 +381,7 @@ impl Index {
         ordinal: usize,
         layers: &[Layer],
         entries: Vec<(String, selection::Kind)>,
-        spelling: &mut BTreeMap<String, String>,
+        spelling: &mut HashMap<String, String>,
     ) -> Result<Vec<String>> {
         use selection::Kind;
         let mut paths = Vec::new();
@@ -442,34 +428,35 @@ impl Index {
     /// Physical entries and documents introduced by overlays occupy the same namespace.
     fn declare_path(
         &mut self,
-        spellings: &mut BTreeMap<String, String>,
+        spellings: &mut HashMap<String, String>,
         path: &str,
         directory: bool,
     ) -> Result<()> {
-        for component in path
-            .match_indices('/')
-            .map(|(end, _)| &path[..end])
-            .chain([path])
+        // A declared parent already covers every ancestor. In-memory sources
+        // and overlays may introduce a nested path without listing its parents.
+        if let Some((parent, _)) = path.rsplit_once('/')
+            && !self.directories.contains(parent)
         {
-            let spelling = spellings
-                .entry(component.to_lowercase())
-                .or_insert_with(|| component.to_owned());
+            self.declare_path(spellings, parent, true)?;
+        }
+        let spelling = spellings
+            .entry(path.to_lowercase())
+            .or_insert_with(|| path.to_owned());
+        ensure!(
+            spelling == path,
+            "case-conflicting content paths: {spelling} and {path}"
+        );
+        if directory {
             ensure!(
-                spelling == component,
-                "case-conflicting content paths: {spelling} and {component}"
+                !self.files.contains_key(path),
+                "content path is both file and directory: {path}"
             );
-            if directory || component != path {
-                ensure!(
-                    !self.files.contains_key(component),
-                    "content path is both file and directory: {component}"
-                );
-                self.directories.insert(component.to_owned());
-            } else {
-                ensure!(
-                    !self.directories.contains(path),
-                    "content path is both file and directory: {path}"
-                );
-            }
+            self.directories.insert(path.to_owned());
+        } else {
+            ensure!(
+                !self.directories.contains(path),
+                "content path is both file and directory: {path}"
+            );
         }
         Ok(())
     }
@@ -505,7 +492,7 @@ impl Library {
             audio_languages: Vec::new(),
             layers: Vec::new(),
             files: BTreeMap::new(),
-            directories: BTreeSet::new(),
+            directories: HashSet::new(),
             script_patches: BTreeMap::new(),
             metadata: metadata::Metadata::new(registry),
         };
