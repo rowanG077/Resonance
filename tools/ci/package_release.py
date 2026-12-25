@@ -10,10 +10,19 @@ import tempfile
 import shutil
 import zipfile
 
+from release_notices import TARGETS, license_files
 
-PLATFORMS = ("windows-x64", "macos-arm64", "linux-x64", "linux-arm64")
+
+PLATFORMS = tuple(TARGETS)
 ROOT = Path(__file__).resolve().parents[2]
 EXECUTABLES = ("resonance", "resonance-import")
+
+
+def write_licenses(directory, platform, root):
+    for filename, contents in license_files(root, platform).items():
+        destination = directory / filename
+        destination.write_bytes(contents)
+        destination.chmod(0o644)
 
 
 def strip_executable(path, platform):
@@ -45,9 +54,6 @@ def package(version, platform, binaries, output, root=ROOT):
         f"resonance{suffix}": binaries / f"resonance{suffix}",
         f"resonance-import{suffix}": binaries / f"resonance-import{suffix}",
         "README.md": root / "docs/installation.md",
-        "LICENSE": root / "LICENSE",
-        "LICENSE-plmpeg": root / "crates/media/plmpeg/LICENSE",
-        "LICENSE-PL_MPEG": root / "crates/media/plmpeg/LICENSE-PL_MPEG",
     }
     # Check every input before creating an archive, including both executables.
     for source in files.values():
@@ -58,6 +64,7 @@ def package(version, platform, binaries, output, root=ROOT):
     with tempfile.TemporaryDirectory() as temporary:
         directory = Path(temporary) / name
         directory.mkdir()
+        write_licenses(directory, platform, root)
         for filename, source in files.items():
             destination = directory / filename
             shutil.copyfile(source, destination)
@@ -74,7 +81,7 @@ def package(version, platform, binaries, output, root=ROOT):
     return archive
 
 
-def package_symbols(version, platform, binaries, output):
+def package_symbols(version, platform, binaries, output, root=ROOT):
     """Keep the exact linked executable and platform debug data together."""
     validate(version, platform)
     name = f"resonance-{version}-{platform}-symbols"
@@ -97,6 +104,7 @@ def package_symbols(version, platform, binaries, output):
     with tempfile.TemporaryDirectory() as temporary:
         directory = Path(temporary) / name
         directory.mkdir()
+        write_licenses(directory, platform, root)
         for source in sources:
             if source.is_dir():
                 shutil.copytree(source, directory / source.name)
