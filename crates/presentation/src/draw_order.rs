@@ -9,9 +9,10 @@ pub(super) enum Layer {
     FieldOverlay(u32),
     Shadows,
     Actor(usize, ActorLayer),
-    Foreground(u8),
+    Foreground,
     Effects,
     ModelEffects(u32),
+    CameraSideScenery,
     EffectOverlay,
     Overlay,
 }

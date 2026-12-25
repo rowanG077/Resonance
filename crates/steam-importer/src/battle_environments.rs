@@ -223,6 +223,7 @@ fn scenery_materials(
     scene: &mut resonance_content::ScenePart,
     model: &crate::model::Model,
 ) -> Result<()> {
+    model.order_by_group(scene);
     for (mesh, material) in model
         .meshes
         .iter()

@@ -2436,13 +2436,15 @@ impl Assets {
                 members: vec![1],
                 models: BTreeMap::new(),
             })?;
-            Some((
-                resonance_battle::EffectAppearance {
+            Some(resonance_battle::AmbientEffect {
+                appearance: resonance_battle::EffectAppearance {
                     resource,
                     member: 1,
                 },
                 interval,
-            ))
+                translation: self.stage.translation,
+                yaw_degrees: self.stage.yaw_degrees,
+            })
         } else {
             None
         };
