@@ -1,12 +1,15 @@
 //! Travel actors reuse the character owner and ordinary model/motion writers.
 use super::*;
 use crate::{animation::Animation, model};
-use resonance_content::{animation::Skeleton, field::document::Model as FieldModel};
+use resonance_content::{
+    AppearanceTextures, animation::Skeleton, field::document::Model as FieldModel,
+};
 use resonance_importer::{
     authoring,
     output::{clip, resource},
     world_actors::{OWNERS, source_key},
 };
+use symphonia_constants::WorldActorId;
 
 pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result<()> {
     let bytes = source.require(image.text(0x86ff64)?)?;
@@ -99,7 +102,8 @@ pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result
         let package = Package::parse(&bytes)?;
         let motions = motions(&package, &indices)?;
         let body = package.reference(0)?.context("world actor has no body")?;
-        let mut parts = if matches!(slot, 0 | 1 | 3) {
+        // The Rheaird's second member is its expanded, untextured outline.
+        let mut parts = if slot <= 3 {
             preview_model::cook(
                 source,
                 library,
@@ -113,7 +117,31 @@ pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result
             .map(|part| part.scene)
             .collect::<Vec<_>>()
         } else {
-            vec![preview_model::part(source, library, body, owner, "body", &motions)?.0]
+            let (mut part, native) =
+                preview_model::part(source, library, body, owner, "body", &motions)?;
+            // These seated bodies have no atlas tags. The crystal strips have
+            // a transparent fourth frame, unlike Presea's opaque weapon strip.
+            if matches!(
+                actor,
+                WorldActorId::RheairdRiderLloyd
+                    | WorldActorId::RheairdRiderColette
+                    | WorldActorId::RheairdRiderGenis
+                    | WorldActorId::RheairdRiderKratos
+            ) {
+                let costume = native
+                    .materials
+                    .textures
+                    .iter()
+                    .position(|texture| texture.size == [32, 128] && texture.alpha[0])
+                    .with_context(|| format!("{owner} missing crystal atlas"))?;
+                part.appearance = Some(AppearanceTextures {
+                    eyes: None,
+                    mouth: None,
+                    variant: None,
+                    costume: Some(costume),
+                });
+            }
+            vec![part]
         };
         for part in &mut parts {
             part.autoplay = !part.clips.is_empty();
