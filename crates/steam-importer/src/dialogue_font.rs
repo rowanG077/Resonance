@@ -57,10 +57,7 @@ fn western_slots(executable: &pe::Image) -> Result<BTreeMap<char, u32>> {
 /// Menu text continues to use the shared bitmap font's 24-unit advances.
 pub(crate) fn glyph_widths(executable: &pe::Image) -> Result<BTreeMap<char, u16>> {
     let widths = executable.slice(0x8ad970, 416)?;
-    let mut slots = western_slots(executable)?;
-    // The caret takes precedence over the ASCII lookup.
-    slots.insert('^', 0x81a7 - 0x8140);
-    slots
+    western_slots(executable)?
         .into_iter()
         .map(|(character, slot)| {
             let &width = widths
