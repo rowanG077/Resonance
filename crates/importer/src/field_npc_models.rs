@@ -11,6 +11,23 @@ pub fn uses_standalone_model(id: u32) -> bool {
 }
 
 pub fn convert(library: &Path, id: u32, owner: &ModelKey, package: &[u8]) -> Result<()> {
+    convert_with_textures(library, id, owner, package, |palette, index| {
+        let path = format!("{owner}/textures/body-texture-{index}.ktx2");
+        let (bytes, transparent) = world_texture::tpl_texture(palette, index)?;
+        output::write(&library.join(&path), &bytes)?;
+        Ok((path, transparent))
+    })
+}
+
+/// Keep the mesh, texture selectors and motions together even when a texture
+/// already exists in the base library.
+pub(crate) fn convert_with_textures(
+    library: &Path,
+    id: u32,
+    owner: &ModelKey,
+    package: &[u8],
+    texture: impl Fn(&[u8], usize) -> Result<(String, bool)>,
+) -> Result<()> {
     let base = owner.as_str();
     let body = field_core::optional_section(package, 0)?.context("missing actor body")?;
     ensure!(world_gpl::is_model(body), "invalid actor model {owner}");
@@ -18,9 +35,7 @@ pub fn convert(library: &Path, id: u32, owner: &ModelKey, package: &[u8]) -> Res
     let mut textures = Vec::new();
     let mut alpha = Vec::new();
     for index in 0..dol::u32(palette, 4)? as usize {
-        let path = format!("{base}/textures/body-texture-{index}.ktx2");
-        let (bytes, transparent) = world_texture::tpl_texture(palette, index)?;
-        output::write(&library.join(&path), &bytes)?;
+        let (path, transparent) = texture(palette, index)?;
         textures.push(path);
         alpha.push(transparent);
     }
