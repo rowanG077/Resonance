@@ -2,6 +2,11 @@
 //! middle, then move left as the second column fades into place.
 use super::*;
 
+const TOP: f32 = 20.;
+const ROW_STEP: f32 = 36.;
+// The third row's glow extends 32 units below its origin.
+pub(super) const BOTTOM: f32 = TOP + 2. * ROW_STEP + 32.;
+
 pub(super) fn draw(
     state: &Results,
     age: f32,
@@ -62,7 +67,7 @@ pub(super) fn draw(
     let viewport = [320. - state.slide_width / 2., 320. + state.slide_width / 2.];
     for (row, ((show_left, lhs), (show_right, rhs))) in left.into_iter().zip(right).enumerate() {
         let row = row as f32;
-        let y = 20. + 36. * row;
+        let y = TOP + ROW_STEP * row;
         let opening = (age - 20. - 15. * row).max(0.);
         let width = 16. * opening;
         if width > 0. {
