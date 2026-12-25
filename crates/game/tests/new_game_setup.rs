@@ -128,8 +128,11 @@ fn field_entry_binds_only_the_implicit_camera_to_the_restored_player() {
 }
 
 #[test]
-#[ignore = "requires locally cooked GQSEAF setup scenario/session data; no devices"]
+#[ignore = "requires locally imported Steam setup scenario/session data; no devices"]
 fn original_setup_initializes_party_and_both_settings_routes_reach_classroom() {
+    use resonance_content::options;
+    use resonance_events::party::Settings;
+
     let library = common::library();
     let field = common::original(5);
     let classroom = common::original(340);
@@ -149,6 +152,13 @@ fn original_setup_initializes_party_and_both_settings_routes_reach_classroom() {
     let character = common::original::<resonance_content::characters::Entry>;
     let item = common::original::<resonance_content::items::Entry>;
     let arte = common::original::<resonance_content::arte::document::Entry>;
+    let mut preferences = library
+        .document::<options::Document>(options::PATH)
+        .unwrap()
+        .validated_defaults()
+        .unwrap();
+    // Steam setup leaves the player's audio output setting alone.
+    preferences.stereo = false;
     for change_settings in [false, true] {
         let mut world = GameWorld::default();
         world.controlled_actor = 1;
@@ -157,12 +167,17 @@ fn original_setup_initializes_party_and_both_settings_routes_reach_classroom() {
         actor.party_member = true;
         world.actors.insert(1, actor);
         world.field_camera = Some(CameraRig::default());
-        world.party = Some(Party::new(&data, Default::default()).unwrap());
+        let settings = Settings {
+            preferences: preferences.clone(),
+            ..Default::default()
+        };
+        world.party = Some(Party::new(&data, settings).unwrap());
         let mut events =
             EventRuntime::with_state(program.clone(), resources.clone(), world, Memory::default())
                 .unwrap();
         let selections = if change_settings {
-            &[0, 1, 2, 0, 0][..]
+            // Yes, hide skit titles, manual battle controls, rumble off.
+            &[0, 0, 2, 0][..]
         } else {
             &[1][..]
         };
@@ -222,8 +237,12 @@ fn original_setup_initializes_party_and_both_settings_routes_reach_classroom() {
                 .techniques
                 .contains(&arte(34))
         );
-        assert_eq!(party.settings.preferences.rumble, !change_settings);
-        assert_eq!(party.settings.preferences.stereo, !change_settings);
+        let mut expected = preferences.clone();
+        if change_settings {
+            expected.skit_notifications = false;
+            expected.rumble = false;
+        }
+        assert_eq!(party.settings.preferences, expected);
         assert_eq!(
             party.settings.battle_controls[0],
             u8::from(!change_settings)
