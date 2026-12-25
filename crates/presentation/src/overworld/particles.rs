@@ -502,7 +502,7 @@ pub(super) fn render(
                     color,
                     blend: Some(Blend::Alpha),
                     world_fog: true,
-                    fog_color: super::FOG_COLOR,
+                    fog_color: scene.fog_color(),
                     depth_test: true,
                     depth_write: false,
                     cull: resonance_content::CullFace::None,

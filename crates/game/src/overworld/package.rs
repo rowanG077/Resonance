@@ -238,6 +238,7 @@ pub(super) fn test_prepared(assets: &Assets) -> Result<Prepared> {
                 models: Default::default(),
                 native_actors: Default::default(),
                 skies: [sky.clone(), sky],
+                sky_fog_colors: Default::default(),
                 cinematics: Default::default(),
             },
             rheairds_item: assets.rheairds_item.clone(),

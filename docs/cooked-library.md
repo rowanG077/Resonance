@@ -1,7 +1,7 @@
 # Editing the asset library
 
-The current library format is **152**. Its root `content.jsonc` identifies
-`"game":"tales-of-symphonia"` and `"version":152`. Keep the generated base separate
+The current library format is **153**. Its root `content.jsonc` identifies
+`"game":"tales-of-symphonia"` and `"version":153`. Keep the generated base separate
 from your mods because a full cook replaces its output. The importer writes
 [corrections](../crates/steam-importer/src/corrections/README.md) directly into
 the base. Run a full Steam import when [updating an older library](cooking.md#updating-an-older-library).
@@ -1955,6 +1955,11 @@ scenario, audio and shared models. Each continent selects terrain cells by expli
 coordinates. A cell's `terrain.jsonc` owns parts/collision; its optional story
 variant uses separate `alternate.jsonc` and media. Base and alternate remain
 independently editable, even if some initial geometry matches.
+
+The two `sky_fog_colors` RGB triples in `world/world.jsonc` follow the normal
+and late-story models in `skies`. A world cinematic can set
+`presentation.fog_color` to override the horizon color for its duration.
+Each channel ranges from 0 to 255. Hiding the sky leaves terrain fog active.
 
 World collision GLBs use standard Y-up, custom surface/order properties and static
 triangles. Surfaces include barrier, grassland, road, wasteland, snowfield, desert,

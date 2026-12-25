@@ -40,8 +40,6 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-const FOG_COLOR: Vec4 = Vec4::new(208. / 255., 208. / 255., 224. / 255., 1.);
-
 #[derive(bevy::ecs::system::SystemParam)]
 struct State<'w> {
     live: Option<Res<'w, super::new_game::Session>>,
@@ -374,6 +372,16 @@ impl Scene {
         }
         Ok(())
     }
+    fn fog_color(&self) -> Vec4 {
+        let rgb = self
+            .session
+            .cinematic
+            .as_ref()
+            .and_then(|scene| scene.definition.presentation.fog_color)
+            .unwrap_or(self.package.definition.visuals.sky_fog_colors[self.sky]);
+        Vec3::from_array(rgb.map(|channel| f32::from(channel) / 255.)).extend(1.)
+    }
+
     fn leader(&self) -> &CharacterKey {
         self.session
             .events
@@ -1426,6 +1434,7 @@ fn pose(
         .world()
         .filter(|next| interpolation::continuous(scene, next));
     let sleep_hidden = warming.is_none();
+    let fog_color = scene.fog_color();
     let key = interpolation::Key {
         source,
         prediction: future.map(|_| prediction.counts()[0]),
@@ -1520,6 +1529,7 @@ fn pose(
                         || surface.uv_motion != motion
                         || surface.tint != from.tint
                         || surface.tint_motion != tint_motion
+                        || surface.fog_color != fog_color
                         || surface.fog_range != fog_range
                         || surface.world_fog != view_fog
                         || from.blend.is_some_and(|blend| surface.blend != blend)
@@ -1529,7 +1539,7 @@ fn pose(
                     surface.uv_motion = motion;
                     surface.tint = from.tint;
                     surface.tint_motion = tint_motion;
-                    surface.fog_color = FOG_COLOR;
+                    surface.fog_color = fog_color;
                     surface.fog_range = fog_range;
                     surface.world_fog = view_fog;
                     if let Some(blend) = from.blend {
@@ -2334,9 +2344,10 @@ fn camera(
         }
     }
     terrain_order(scene, center, direction, &mut terrain);
+    let fog_color = scene.fog_color();
     for (mut transform, mut projection, mut fog) in &mut cameras {
         *fog = DistanceFog {
-            color: Color::linear_rgb(FOG_COLOR.x, FOG_COLOR.y, FOG_COLOR.z),
+            color: Color::linear_rgb(fog_color.x, fog_color.y, fog_color.z),
             start: fog_range.x,
             end: fog_range.y,
         };

@@ -1,10 +1,10 @@
 # Editing named content
 
 Resonance loads an editable filesystem library and optional mod layers. The current
-library format is **152**. The base library declares it in `content.jsonc`.
+library format is **153**. The base library declares it in `content.jsonc`.
 
 ```json
-{"game":"tales-of-symphonia","version":152}
+{"game":"tales-of-symphonia","version":153}
 ```
 
 The [optional GameCube mod](cooking.md#optional-gamecube-mod) uses ordinary

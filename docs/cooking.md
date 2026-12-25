@@ -100,7 +100,7 @@ with `augment` if its inputs have changed.
 
 The [asset guide](cooked-library.md) describes the editable contract:
 
-- `content.jsonc` carries format **152** and the semantic game name.
+- `content.jsonc` carries format **153** and the semantic game name.
 - Typed resources are real directories with conventional entry files, such as
   `items/apple-gel/item.jsonc` and `fields/iselia-0332/field.jsonc`.
 - `bindings/*.jsonc` adapts original numeric requests to full typed resource keys;
