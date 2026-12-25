@@ -328,12 +328,6 @@ impl Battle {
             .technique(actor, action)
             .map(|row| row.capabilities);
         let normal = definition.normal;
-        if matches!(&definition.execution, crate::ActionExecution::Casting(cast)
-            if cast.release.summon.is_some())
-            && !owner.overlimit.is_active()
-        {
-            return Err(Rejection::Unavailable);
-        }
         if let Some(capabilities) = technique {
             if (!jump_before_attack && !self.aerial_arte_available(actor, capabilities))
                 || !self.action_family_available(actor, action)
@@ -343,8 +337,9 @@ impl Battle {
             {
                 return Err(Rejection::Unavailable);
             }
-        } else if normal == Some(crate::NormalAttack::Rising)
-            && owner.conditions.effective().contains(Condition::Heavy)
+        } else if (normal == Some(crate::NormalAttack::Rising)
+            && owner.conditions.effective().contains(Condition::Heavy))
+            || (!owner.overlimit.is_active() && self.prepared.is_spirit_summon(action))
         {
             return Err(Rejection::Unavailable);
         }

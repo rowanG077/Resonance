@@ -32,19 +32,29 @@ pub struct PreparedTechnique {
     pub element: Option<crate::Element>,
 }
 
-impl PreparedTechnique {
-    pub(crate) fn meets_activation_requirements(&self, owner: &crate::Actor) -> bool {
-        (!self.capabilities.requires_overlimit || owner.overlimit.is_active())
-            && self
+pub type AssistShortcuts = [Option<(ActorId, crate::ActionKey)>; 2];
+
+impl crate::prepare::BattleResources {
+    pub(crate) fn is_spirit_summon(&self, action: crate::ActionKey) -> bool {
+        self.casting(action)
+            .is_some_and(|cast| cast.release.summon.is_some())
+    }
+
+    pub(crate) fn meets_activation_requirements(
+        &self,
+        owner: &crate::Actor,
+        technique: PreparedTechnique,
+    ) -> bool {
+        // Spirit summons spend Over Limit on release, finishers spend it on admission.
+        let requires_overlimit =
+            technique.capabilities.requires_overlimit || self.is_spirit_summon(technique.action);
+        (!requires_overlimit || owner.overlimit.is_active())
+            && technique
                 .capabilities
                 .hp_below_percent
                 .is_none_or(|limit| owner.hp_percent() < i16::from(limit))
     }
-}
 
-pub type AssistShortcuts = [Option<(ActorId, crate::ActionKey)>; 2];
-
-impl crate::prepare::BattleResources {
     pub(crate) fn elemental_base(&self, variant: TechniqueId) -> Option<TechniqueId> {
         self.elemental_variants
             .iter()
@@ -398,8 +408,11 @@ impl Battle {
         let Some(binding) = self.learned_technique(actor, action) else {
             return Ok(false);
         };
-        // A finisher can expire while waiting. Keep ordinary TP and status retries.
-        if !binding.meets_activation_requirements(&self.actors[index]) {
+        // Activation requirements can expire while waiting. Keep ordinary TP and status retries.
+        if !self
+            .prepared
+            .meets_activation_requirements(&self.actors[index], binding)
+        {
             self.clear_technique_command(actor);
             return Ok(false);
         }

@@ -263,6 +263,7 @@ fn summon_keeps_arrival_and_heading_and_visits_each_ally_once() {
         .unwrap(),
     );
     casting.prepared.actions.entries[0] = casting_action(8, 7, Arc::clone(&volley.definition));
+    assert!(!casting.technique_queue_admitted(ActorId(0), crate::ActionKey(0)));
     assert_eq!(
         casting.action_candidate(ActorId(0), crate::ActionKey(0), [0., 1000.]),
         Err(crate::Rejection::Unavailable)
@@ -286,6 +287,7 @@ fn summon_keeps_arrival_and_heading_and_visits_each_ally_once() {
             ..Default::default()
         });
     casting.actors[0].overlimit = crate::OverLimit::active(1000).unwrap();
+    assert!(casting.technique_queue_admitted(ActorId(0), crate::ActionKey(0)));
     casting.step(request()).unwrap();
     assert_eq!(casting.casting_remaining(ActorId(0)), Some(8));
     casting.actors[0].overlimit = Default::default();
