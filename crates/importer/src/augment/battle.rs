@@ -5,6 +5,7 @@ mod sprites;
 
 use crate::{
     authoring::read_json,
+    battle_effect_media,
     battle_effect_recipes::{self, NativeBank},
     battle_scene_package::{self as scene, member},
     compression, dol, native_archive, output,
@@ -12,6 +13,7 @@ use crate::{
     world_texture,
 };
 use anyhow::{Context, Result, ensure};
+use resonance_asset_writer::texture;
 use resonance_content::battle_effect::{
     EffectOperation, ScheduledEvent, declaration::Declaration, document::Definition,
     visual::ParticleTexture,
@@ -155,9 +157,8 @@ fn spell(assets: &Path, output: &Path, id: BattleSequenceId, package: &[u8]) -> 
     Ok(usize::from(changed) + textures)
 }
 
-/// In the matching battle models, Steam stores some pages at half the disc
-/// dimensions. Material and texture ordering agree on those pages. Leave
-/// repacked art and differently sized placeholders alone.
+/// Matching model slots share texture order. Keep Steam's smaller mip levels
+/// and skip repacked art and differently sized placeholders.
 fn model_textures(assets: &Path, output: &Path, body: &[u8], model: &Model) -> Result<usize> {
     let tpl = world_texture::model_palette(body)?;
     let textures = &model
@@ -174,15 +175,49 @@ fn model_textures(assets: &Path, output: &Path, body: &[u8], model: &Model) -> R
     for (index, path) in textures.iter().enumerate() {
         let header = dol::u32(tpl, table + index * 8)? as usize;
         let bytes = crate::authoring::read_document(assets, path)?;
-        let [width, height] = resonance_asset_writer::texture::dimensions(&bytes)?;
-        if u32::from(dol::u16(tpl, header + 2)?) == width * 2
-            && u32::from(dol::u16(tpl, header)?) == height * 2
-        {
-            super::terrain::upgrade_texture(assets, output, path, tpl, index)?;
-            count += 1;
+        let [width, height] = texture::dimensions(&bytes)?;
+        let size = [
+            u32::from(dol::u16(tpl, header + 2)?),
+            u32::from(dol::u16(tpl, header)?),
+        ];
+        let larger = size == [width * 2, height * 2];
+        let check_coverage = size == [width, height] && dol::u32(tpl, header + 4)? == 5;
+        if !larger && !check_coverage {
+            continue;
         }
+        let top = world_texture::tpl_base_image(tpl, index)?;
+        let mut levels = texture::ktx2(&bytes)?;
+        if larger {
+            levels.insert(0, top);
+        } else if truncated_coverage(&top, &levels[0]) {
+            levels[0] = top;
+        } else {
+            continue;
+        }
+        output::write(&output.join(path), &battle_effect_media::texture(&levels)?)?;
+        count += 1;
     }
     Ok(count)
+}
+
+// On some translucent models (e.g. Aqua Laser) Steam stores the three
+// RGB5A3 alpha bits shifted left without expanding them to the full range.
+// Compare both readings across the page to tolerate DDS block compression.
+fn truncated_coverage(disc: &texture::Pixels, steam: &texture::Pixels) -> bool {
+    let mut expanded = 0u64;
+    let mut shifted = 0u64;
+    let mut varying = false;
+    let (original, _) = disc.rgba.as_chunks::<4>();
+    let (cooked, _) = steam.rgba.as_chunks::<4>();
+    for (native, imported) in original.iter().zip(cooked) {
+        let alpha = native[3];
+        varying |= alpha != disc.rgba[3];
+        if alpha != 255 {
+            expanded += u64::from(imported[3].abs_diff(alpha));
+            shifted += u64::from(imported[3].abs_diff(alpha & 0xe0));
+        }
+    }
+    varying && shifted < expanded
 }
 
 fn spawns(events: &[ScheduledEvent]) -> usize {

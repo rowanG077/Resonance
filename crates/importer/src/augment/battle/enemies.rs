@@ -1,5 +1,5 @@
 //! Restore the wings' second UV set and multiply stage. Where only texture
-//! resolution changed, retain the Steam rig and replace individual pages.
+//! resolution or coverage changed, keep the Steam rig and replace individual pages.
 use super::sprites;
 use crate::{
     authoring::read_json, battle_effect_media, compression, dol, native_archive, output, world_gpl,
@@ -7,10 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    battle_effect::document::Definition,
-    battle_enemy::document as enemy,
-    localization::{self, Language},
-    resources::NativeBindings,
+    battle_effect::document::Definition, battle_enemy::document as enemy, resources::NativeBindings,
 };
 use std::{
     io::{Read, Seek, SeekFrom},
@@ -28,10 +25,21 @@ const WINGS: &[MonsterId] = &[
 ];
 
 const TEXTURES: &[MonsterId] = &[
+    MonsterId::InsectPlant,
+    MonsterId::CarnivorousPlant,
     MonsterId::PhantomKnight,
     MonsterId::HellKnight,
+    MonsterId::IceWarrior,
+    MonsterId::HammerKnuckle,
+    MonsterId::Iubaris,
+    MonsterId::Kilia,
+    MonsterId::Fenrir,
     MonsterId::Undine,
     MonsterId::Volt,
+    MonsterId::Luna,
+    MonsterId::Aska,
+    MonsterId::EnergyStone,
+    MonsterId::Plantix,
 ];
 
 pub(super) fn install(
@@ -52,8 +60,8 @@ pub(super) fn install(
         .collect::<std::collections::BTreeSet<_>>();
     for id in ids {
         let key = enemies.target(id.raw().into())?;
-        let entry: enemy::Entry = read_json(assets, &key.entry_path())?;
-        let effects = entry.effects.context("missing enemy effects")?;
+        let mut entry: enemy::Entry = read_json(assets, &key.entry_path())?;
+        let effects = entry.effects.as_ref().context("missing enemy effects")?;
         let path = effects.entry_path();
         let mut bank: Definition = read_json(assets, &path)?;
         let slot = usize::from(id.raw()) * 4;
@@ -79,12 +87,39 @@ pub(super) fn install(
             .context("missing enemy effect artwork")?;
         if TEXTURES.contains(id) {
             for (&slot, model) in &art.models {
-                let body = member(&package, 0x180 + 4 * usize::from(slot))?;
+                let field = 0x180 + 4 * usize::from(slot);
+                // Luna has an additional model on Steam.
+                if dol::u32(&package, field)? == 0 {
+                    continue;
+                }
+                let body = member(&package, field)?;
                 count += super::model_textures(assets, output, body, model)?;
             }
         }
         if !WINGS.contains(id) {
             continue;
+        }
+        if matches!(
+            id,
+            MonsterId::Yggdrasill236 | MonsterId::Yggdrasill237 | MonsterId::Yggdrasill238
+        ) {
+            // The smaller wings loop on kk01 and kk02 independently of the
+            // large fading effect. Only the weapon in slot 0 has UV motion.
+            let enemy_art = entry.artwork.as_mut().context("missing enemy artwork")?;
+            for slot in [1, 2] {
+                let carried = member(&package, 0x160 + 4 * usize::from(slot))?;
+                let body =
+                    native_archive::member(carried, 1, 5)?.context("missing carried wing")?;
+                let layer = enemy_art
+                    .attachments
+                    .get_mut(&slot)
+                    .and_then(|model| model.layers.first_mut())
+                    .context("missing carried wing layer")?;
+                let stem = format!("{key}/models/wing-{slot}");
+                crate::augment::wings::accessory(output, &stem, body, &mut layer.scene)?;
+                count += 1;
+            }
+            output::resource(output, key, &entry)?;
         }
         let wing = art.models.get_mut(&0).context("missing enemy wing model")?;
         let body = member(&package, 0x180)?;
@@ -111,14 +146,7 @@ pub(super) fn install(
         }
         *wing = battle_effect_media::effect_model([scene]);
         output::json(&output.join(&path), &bank)?;
-        // A full bank replacement also replaces its translated attack notices.
-        for language in Language::ALL {
-            let localized = localization::path(language, &path);
-            let source = output::checked(&assets.join(&localized))?;
-            if source.try_exists()? {
-                output::write(&output.join(localized), &std::fs::read(source)?)?;
-            }
-        }
+        output::copy_localizations(assets, output, &path)?;
         count += 1;
     }
     Ok(count)
