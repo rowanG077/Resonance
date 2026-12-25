@@ -423,7 +423,7 @@ fn party_order_and_field_leader_survive_menu_close_and_field_restart() {
 }
 
 #[test]
-#[ignore = "requires locally cooked GQSEAF menus/classroom; no devices"]
+#[ignore = "requires locally imported Steam menus/classroom; no devices"]
 fn customization_drafts_commit_and_confirm_destructive_changes() {
     use resonance_content::{
         arte::elemental,
@@ -444,7 +444,10 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
         }
     }
     let data = session_data();
-    let party = Party::new(&data, Default::default()).unwrap();
+    let options = cooked::<resonance_content::options::Document>(CUSTOMIZE_PATH);
+    let defaults = options.validated_defaults().unwrap();
+    let mut party = Party::new(&data, Default::default()).unwrap();
+    party.settings.preferences.message_speed = 5;
     let original = party.settings.preferences.clone();
     let mut session = classroom(classroom_entry(&data, party, 2000));
     advance_to(&mut session, |s| s.checkpoint().is_ok(), |_, _| false);
@@ -454,10 +457,8 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
     }
     let menu = session.menu.as_ref().unwrap();
     assert_eq!(menu.page, Page::Customize);
-    assert_eq!(
-        menu.customize.draft,
-        menu.customize_data().unwrap().defaults
-    );
+    assert_eq!(menu.customize.draft, original);
+    assert_eq!(menu.customize_data().unwrap().defaults, defaults);
     for key in [Right, Up, Accept] {
         press(&mut session, key);
     }
@@ -509,10 +510,10 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
     assert!(expected.learn_elemental_artes);
     assert!(expected.learn_both_arte_paths);
     expected.validate().unwrap();
-    assert_eq!(expected.message_speed, 4);
+    assert_eq!(expected.message_speed, 6);
     assert_eq!(expected.battle_rank, 1);
     assert_eq!((expected.window, expected.background), (2, 4));
-    assert_eq!(expected.colors.menu, [88, 72, 64, 216]);
+    assert_eq!(expected.colors.menu, [144, 96, 72, 224]);
     assert_eq!(expected.volumes.channels(), [120, 120, 120, 127, 127]);
     assert_eq!(expected.keymap, original.keymap);
     assert!(
@@ -597,7 +598,7 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
     for key in [Accept, Down, Down, Accept, Up, Right, Accept] {
         press(&mut session, key);
     }
-    assert_eq!(session.menu.as_ref().unwrap().customize.draft, original);
+    assert_eq!(session.menu.as_ref().unwrap().customize.draft, defaults);
     press(&mut session, Cancel);
     assert_eq!(
         session.menu.as_ref().unwrap().customize.focus,
@@ -700,11 +701,7 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
     );
 
     // Title preferences also affect existing saves when they are loaded later.
-    let mut title = Menu::title_customize(
-        expected,
-        cooked::<resonance_content::options::Document>(CUSTOMIZE_PATH),
-    )
-    .unwrap();
+    let mut title = Menu::title_customize(expected, options).unwrap();
     press_menu(&mut title, Default::default());
     title.customize.draft.learn_both_arte_paths = false;
     press_menu(&mut title, Cancel.input());
@@ -2254,14 +2251,14 @@ fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
     for key in [Accept, Right, Accept] {
         press(&mut menu, key);
     }
-    assert_eq!(menu.rename.value, "MIoyd");
+    assert_eq!(menu.rename.value, "Mloyd");
     for key in [Cancel, Up, Accept] {
         press(&mut menu, key);
     }
     settle(&mut menu);
     assert_eq!(menu.page, Page::Status);
-    assert_eq!(menu.character_name(0), "MIoyd");
-    assert_eq!(menu.full_name(0).unwrap(), "MIoyd Irving");
+    assert_eq!(menu.character_name(0), "Mloyd");
+    assert_eq!(menu.full_name(0).unwrap(), "Mloyd Irving");
     let saved = serde_json::to_value(menu.checkpoint.as_ref().unwrap()).unwrap();
     press(&mut menu, Accept);
     settle(&mut menu);
@@ -2330,7 +2327,7 @@ fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
         EventRuntime::with_state(program, Arc::new(library), world, Default::default()).unwrap();
     let dialogue = &events.world.dialogue[&0];
     for message in [&dialogue.speaker, &dialogue.body] {
-        assert!(matches!(&message.tokens[..], [TextToken::Text { text }] if text == "MIoyd"));
+        assert!(matches!(&message.tokens[..], [TextToken::Text { text }] if text == "Mloyd"));
     }
     let mut invalid = restored.progress.party;
     invalid.members[0].name = Some("Bad\nName".into());
