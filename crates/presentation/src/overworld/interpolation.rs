@@ -39,6 +39,7 @@ pub(super) struct Key {
 
 #[derive(Default)]
 pub(super) struct Cache {
+    pub motion_source: Option<Entity>,
     pub key: Option<Key>,
     pub from: ModelPose,
     pub to: ModelPose,

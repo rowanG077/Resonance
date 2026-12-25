@@ -102,23 +102,10 @@ impl Rig {
         scale: Vec3,
         carrier: Option<GlobalTransform>,
         pose_chains: &[String],
-        mut authored_pose: impl FnMut(Entity) -> Option<(GlobalTransform, bool)>,
+        authored_pose: impl FnMut(Entity) -> Option<(GlobalTransform, bool)>,
     ) -> Option<PredictedPose> {
         self.tick?;
-        let authored = self
-            .authored_nodes
-            .iter()
-            .map(|&node| {
-                let (pose, affine) = authored_pose(self.bones[&node].entity)?;
-                Some((
-                    node,
-                    Authored {
-                        world: pose,
-                        affine,
-                    },
-                ))
-            })
-            .collect::<Option<BTreeMap<_, _>>>()?;
+        let authored = self.authored(authored_pose)?;
         let mut branch = self.clone();
         branch.controls(actor, world);
         let forces = branch.forces(world.tick, false);
@@ -220,7 +207,12 @@ impl Rig {
         let Pose::Trs(actor) = helper.local(self.root).ok()? else {
             panic!("secondary-motion actor root must expose its scale")
         };
-        let authored = self.authored(helper)?;
+        let authored = self.authored(|entity| {
+            Some((
+                helper.compute_global_transform(entity).ok()?,
+                helper.has_affine(entity),
+            ))
+        })?;
         let forces = self.forces(tick, settle);
         self.pose = self.evaluate(
             authored,
@@ -232,6 +224,59 @@ impl Rig {
         );
         self.tick = Some(tick);
         Some(())
+    }
+
+    /// Sample a complete animation endpoint without publishing it to the live hierarchy.
+    pub(super) fn advance_sample(
+        &mut self,
+        helper: &TransformHelper,
+        root: Transform,
+        tick: u32,
+        pose_chains: &[String],
+        mut locals: BTreeMap<Entity, Pose>,
+    ) -> Option<()> {
+        locals.insert(self.root, root.into());
+        let mut cache = bevy::ecs::entity::EntityHashMap::default();
+        let authored = self.authored(|entity| {
+            Some((
+                helper.global_with(entity, &locals, Some(&mut cache)).ok()?,
+                helper.predicted_has_affine(entity, &locals),
+            ))
+        })?;
+        let forces = self.forces(tick, true);
+        self.pose = self.evaluate(
+            authored,
+            root.scale,
+            root.rotation,
+            None,
+            pose_chains,
+            &forces,
+        );
+        self.tick = Some(tick);
+        Some(())
+    }
+
+    /// A change of render origin moves all stored points equally, never velocity.
+    /// A newly visible model has no continuous history to carry across.
+    pub(super) fn rebase(&mut self, offset: Option<Vec3>) {
+        if offset.is_none() {
+            self.tick = None;
+        }
+        for driven in &mut self.chains {
+            let simulation = &mut driven.simulation;
+            let Some(delta) = offset else {
+                *simulation = Simulation::default();
+                continue;
+            };
+            for point in simulation
+                .positions
+                .iter_mut()
+                .chain(&mut simulation.previous)
+                .chain(&mut simulation.targets)
+            {
+                *point += delta;
+            }
+        }
     }
 
     fn forces(&self, tick: u32, settle: bool) -> Vec<Vec3> {
@@ -253,9 +298,9 @@ impl Rig {
             .collect()
     }
 
-    /// The same world-space overlay can be bound to an equipment outline.
+    /// The same world-space overlay can be bound to a matching outline.
     /// Pins and terminal guides on both layers use the primary authored skeleton.
-    pub(super) fn equipment_endpoints(
+    pub(super) fn overlay_endpoints(
         &self,
         future: &Self,
     ) -> Vec<(u16, crate::sparse_animation::affine::PoseEndpoint)> {
@@ -301,7 +346,7 @@ impl Rig {
         endpoints.into_iter().collect()
     }
 
-    pub(super) fn bind_equipment(
+    pub(super) fn bind_overlay(
         &self,
         endpoints: &[(u16, crate::sparse_animation::affine::PoseEndpoint)],
     ) -> Vec<crate::sparse_animation::affine::PoseEndpoint> {
@@ -319,18 +364,15 @@ impl Rig {
             .collect()
     }
 
-    fn authored(&self, helper: &TransformHelper) -> Option<BTreeMap<u16, Authored>> {
+    fn authored(
+        &self,
+        mut sample: impl FnMut(Entity) -> Option<(GlobalTransform, bool)>,
+    ) -> Option<BTreeMap<u16, Authored>> {
         self.authored_nodes
             .iter()
             .map(|&node| {
-                let bone = &self.bones[&node];
-                Some((
-                    node,
-                    Authored {
-                        world: helper.compute_global_transform(bone.entity).ok()?,
-                        affine: helper.has_affine(bone.entity),
-                    },
-                ))
+                let (world, affine) = sample(self.bones[&node].entity)?;
+                Some((node, Authored { world, affine }))
             })
             .collect()
     }

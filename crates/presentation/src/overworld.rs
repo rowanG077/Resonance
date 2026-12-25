@@ -2,7 +2,7 @@
 use super::{
     field_view::Part,
     materials::{TitleOutput, TitleSurface, WorldRecords, WorldSurface},
-    sparse_animation,
+    sparse_animation::{self, affine},
 };
 use crate::native::{DistanceFog, MeshMaterial3d};
 use resonance_events::effect::Blend;
@@ -14,6 +14,7 @@ mod capture;
 mod cinematic;
 mod effects;
 mod interpolation;
+mod motion;
 mod particles;
 mod preparation;
 mod residency;
@@ -864,6 +865,9 @@ fn retire(world: &mut World) {
             let mut root = world.entity_mut(entity);
             let mut instance = root.take::<Instance>().unwrap();
             instance.clip = None;
+            if let Some(mut layer) = root.get_mut::<motion::Layer>() {
+                layer.hide();
+            }
             root.insert(Visibility::Hidden);
             art.retired.push((entity, instance));
         }
@@ -1060,6 +1064,7 @@ fn instances(
         let Some(parts) = art.models.get(&model) else {
             return;
         };
+        let mut body = None;
         for (index, part) in parts.iter().enumerate() {
             let surfaces = part
                 .surfaces()
@@ -1126,12 +1131,19 @@ fn instances(
                         motion_draws: Vec::new(),
                         binding: Default::default(),
                         clip: None,
-                        render: Default::default(),
+                        render: interpolation::Cache {
+                            motion_source: body
+                                .filter(|_| motion::shares_motion(&parts[0].spec, &part.spec)),
+                            ..default()
+                        },
                     },
                 ))
                 .id();
-            if index == 0 && shadows::is_anchor(model.clone(), flight) {
-                commands.entity(root).insert(shadows::Anchor);
+            if index == 0 {
+                body = Some(root);
+                if shadows::is_anchor(model.clone(), flight) {
+                    commands.entity(root).insert(shadows::Anchor);
+                }
             }
             crate::model_asset::instantiate(&mut commands, root, part.scene.clone());
         }
@@ -1232,7 +1244,7 @@ fn bind(
             return;
         }
     };
-    for (_root, mut instance, model) in &mut roots {
+    for (root, mut instance, model) in &mut roots {
         if model.is_none() {
             // Cosmetic impacts may grow their draw pool while travel continues.
             if instance.barrier.is_none() {
@@ -1247,6 +1259,14 @@ fn bind(
             let part = &art.models[&instance.model][instance.part];
             let model = model.context("world model instance missing")?;
             instance.binding = model.binding(part.spec.bone_names.len())?;
+            if part.spec.secondary_motion.has_active_chains() {
+                commands.entity(root).insert(motion::Layer::bind(
+                    root,
+                    &part.spec,
+                    model,
+                    instance.render.motion_source,
+                )?);
+            }
             instance.draws.clear();
             for (entity, draw) in model.draws() {
                 {
@@ -2116,14 +2136,19 @@ fn animation_sample<'a>(
     };
     Some((clip, seconds))
 }
-#[allow(clippy::too_many_arguments)] // Independent Bevy resources and queries for visual publication.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn animate(
     owner: State,
     art: Option<Res<Art>>,
     prediction: Res<crate::field_view::Prediction>,
-    mut roots: Query<&mut Instance>,
-    mut nodes: Query<&mut Transform>,
-    mut affine: ResMut<sparse_animation::affine::Locals>,
+    mut roots: Query<(Entity, &mut Instance)>,
+    mut layers: Query<&mut motion::Layer, With<Instance>>,
+    mut transforms: ParamSet<(
+        affine::Helper,
+        (Query<&mut Transform>, ResMut<affine::Locals>),
+    )>,
+    mut overlays: Local<Vec<affine::PoseEndpoint>>,
+    mut workspace: Local<affine::PoseWorkspace>,
     mut exit: Failures,
 ) {
     let Some(scene) = owner.get() else { return };
@@ -2134,20 +2159,23 @@ fn animate(
     let future = prediction
         .world()
         .filter(|next| interpolation::continuous(scene, next));
-    for mut instance in &mut roots {
+    for (root, mut instance) in &mut roots {
         if !instance.prepared {
             continue;
         }
         // Native animation sampling is absolute in time. Hidden models can
         // sample the current endpoints immediately on becoming visible again.
-        if !instance.render.from.visible {
-            continue;
-        }
-        let Some((slot, start)) = instance.clip else {
-            continue;
-        };
-        let part = &art.models[&instance.model][instance.part];
-        let Some(current) = animation_sample(scene, &instance, part, slot, start) else {
+        let current = instance
+            .clip
+            .filter(|_| instance.render.from.visible)
+            .and_then(|(slot, start)| {
+                let part = &art.models[&instance.model][instance.part];
+                Some((part, animation_sample(scene, &instance, part, slot, start)?))
+            });
+        let Some((part, current)) = current else {
+            if let Ok(mut layer) = layers.get_mut(root) {
+                layer.hide();
+            }
             continue;
         };
         let next = future
@@ -2162,10 +2190,10 @@ fn animate(
             });
         if instance.render.bones_key != instance.render.key {
             let mut poses = std::mem::take(&mut instance.render.bones);
-            let next = next.unwrap_or(current);
+            let target = next.unwrap_or(current);
             let result = instance.binding.sample_endpoints(
                 (current.0.as_ref(), current.1),
-                (next.0.as_ref(), next.1),
+                (target.0.as_ref(), target.1),
                 &mut poses,
             );
             instance.render.bones = poses;
@@ -2173,9 +2201,22 @@ fn animate(
                 exit.fail("World animation failed", error);
                 return;
             }
+            if let Ok(mut layer) = layers.get_mut(root)
+                && let Err(error) = layer.sample(
+                    &transforms.p0(),
+                    scene,
+                    future.filter(|_| next.is_some()),
+                    &part.spec,
+                    &instance.render,
+                )
+            {
+                exit.fail("World secondary motion failed", error);
+                return;
+            }
             instance.render.bones_key = instance.render.key;
         }
         let alpha = if next.is_some() { prediction.alpha } else { 0. };
+        let (mut nodes, mut affine) = transforms.p1();
         for pose in &instance.render.bones {
             if let Ok(mut transform) = nodes.get_mut(pose.entity) {
                 let sampled = pose.poses.sample(alpha);
@@ -2184,6 +2225,10 @@ fn animate(
                 }
             }
         }
+    }
+    motion::collect(&layers, &mut overlays);
+    if !overlays.is_empty() {
+        affine::apply_poses(&overlays, prediction.alpha, &mut transforms, &mut workspace);
     }
 }
 

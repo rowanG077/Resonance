@@ -790,7 +790,7 @@ fn dynamics<const VISIT: u8>(
                 poses.insert(key.clone(), entity);
             }
             if let Some(branch) = branch {
-                future.insert(key, live.equipment_endpoints(&branch));
+                future.insert(key, live.overlay_endpoints(&branch));
             }
         }
         if VISIT == FUTURE {
@@ -798,7 +798,7 @@ fn dynamics<const VISIT: u8>(
                 if let Some(rig) = &root.dynamics
                     && let Some(pose) = future.get(&root.rig_key(&cache))
                 {
-                    root.future = Some((prediction.counts()[0], rig.bind_equipment(pose)));
+                    root.future = Some((prediction.counts()[0], rig.bind_overlay(pose)));
                 }
             }
         }
