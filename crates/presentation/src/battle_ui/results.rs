@@ -10,6 +10,7 @@ use symphonia_constants::{BattleCue, EffectId};
 mod stats;
 
 const ITEM_ENTRANCE: u32 = 61;
+const HEADING_OFFSET: f32 = 10.;
 // Nine two-column rows leave room for the reward stats and item heading.
 const ITEMS_PER_PAGE: usize = 18;
 const ITEM_HOLD_TICKS: u32 = 92;
@@ -124,6 +125,15 @@ impl Results {
             width,
             36. + extra_height,
         ]
+    }
+    // Reserve the tallest page before it slides in so the exchange stays still.
+    // Subtitle positions use the 720-line canvas, while results use HUD units.
+    fn subtitle_space(&self) -> Option<(f32, f32)> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let heading = self.panel(0, 0.)[1] - HEADING_OFFSET;
+        Some(((stats::BOTTOM + 2.) * 1.5, (heading - 2.) * 1.5))
     }
     /// Start tick, duration and horizontal distance of the first panel.
     fn first_entrance(&self) -> (u32, f32, f32) {
@@ -298,6 +308,18 @@ impl Artwork {
             return Ok(());
         };
         let caption = &self.art.captions.voice_subtitles[&line.key];
+        // The bar measures 38 pixels per row with eight pixels of padding.
+        // Only large combined-battle hauls need a smaller font.
+        let height = 38. * caption.lines().count() as f32 + 16.;
+        let (start, end) = self
+            .results
+            .as_ref()
+            .and_then(Results::subtitle_space)
+            .unwrap_or((0., 720.));
+        let scale = ((end - start) / height).min(1.);
+        let height = height * scale;
+        let top = (450. - height / 2.).min(end - height);
+        let font_height = 36. * scale;
         let mut printer = bitmap_text::WidescreenText {
             font: &self.font,
             widths: (!self.dialogue.glyph_widths.is_empty()).then_some(&self.dialogue.glyph_widths),
@@ -305,28 +327,21 @@ impl Artwork {
         };
         let widest = caption
             .lines()
-            .map(|row| printer.width(row, 36.))
+            .map(|row| printer.width(row, font_height))
             .fold(0., f32::max);
         let available = self.resolution.ui_size().x * 1.5 - 48.;
         printer.scale_x = (available / widest).min(1.);
-        // The bar measures 38 pixels per row. The printer advances by 39 and
-        // restarts each row at the integer left edge of the entire block.
-        let height = 38. * caption.lines().count() as f32;
-        let top = 450. - height / 2.;
         let half = (widest * printer.scale_x / 2. + 24.) / 1.5;
         background.quad(
-            [
-                320. - half,
-                (top - 8.) / 1.5,
-                320. + half,
-                (top + height + 8.) / 1.5,
-            ],
+            [320. - half, top / 1.5, 320. + half, (top + height) / 1.5],
             [0.5; 4],
             [40., 40., 40., 100.].map(|channel| channel / 128.),
         );
+        // The printer restarts each row at the integer left edge of the block.
         let x = (640. - widest / 2.).trunc();
         for (row, line) in caption.lines().enumerate() {
-            printer.draw(lettering, line, [x, top + row as f32 * 39.], 36., 1.)?;
+            let y = top + (8. + row as f32 * 39.) * scale;
+            printer.draw(lettering, line, [x, y], font_height, 1.)?;
         }
         Ok(())
     }
@@ -561,7 +576,7 @@ impl Artwork {
                     &mut batches[2],
                     &self.art.font,
                     &first.heading.label(&self.art.captions),
-                    [x + 8. + shift, y - 10. + shift],
+                    [x + 8. + shift, y - HEADING_OFFSET + shift],
                     [16., 16.],
                     advance,
                     0.,
