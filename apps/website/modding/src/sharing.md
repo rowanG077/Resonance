@@ -62,6 +62,12 @@ a problem.
 
 ## Package the files
 
+**Keep your import local.** Exclude `local/steam-assets` and the optional
+`local/mods/000001-gamecube-augmentation` from downloads and sample packs.
+They contain game artwork, models, recordings or dialogue.
+If your mod needs the GameCube enhancements, say so in the README.
+Check diffs for game text in removed lines and unchanged context, too.
+
 1. Start a clean staging folder. Copy only your changes, your own artwork
    and any other files you can distribute. Reference installed assets by
    path. Leave out original game assets, disc images, saves, editor backups

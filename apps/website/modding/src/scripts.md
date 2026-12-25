@@ -26,16 +26,21 @@ the circle in this part of Iselia before your first trip to Martel Temple.
 ## Change a single line
 
 Create `workshop/door/localization/english/fields/iselia-0332/scenario.messages.patch`
-with the following diff. Keep the prefix characters in column one
-and include a final newline.
+from this template. Replace the entire placeholder after `-` with the
+`line_0018` declaration from your English table. Include its indentation
+and semicolon. Keep both signs in column one and end the file with a newline.
 
 ```diff
 --- a/localization/english/fields/iselia-0332/scenario.messages
 +++ b/localization/english/fields/iselia-0332/scenario.messages
 @@ -20 +20 @@
--    line_0018 = u"It's locked.\0";
+-<original line_0018 declaration>
 +    line_0018 = u"The door is locked.\0";
 ```
+
+The minus line tells the loader what to find. The plus line supplies
+your replacement. Keep this exercise local because the diff contains
+the original dialogue.
 
 Test the door with English text selected. Switching
 to French uses the table under `localization/french/` and keeps the

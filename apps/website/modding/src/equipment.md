@@ -47,9 +47,8 @@ copy of a save from before the boss.
 ./resonance --no-default-mods --mod workshop/quick-ring --save-directory local/modding-player
 ```
 
-![The battle results show the Momentum Ring under Items Found.](images/momentum-ring.png)
-
-Defeat the Glass Golem, check the results screen and equip the ring.
+Defeat the Glass Golem and look for **Momentum Ring** under **Items
+Found** on the results screen. Equip it and start another battle.
 On a fresh combo, the first hit gets 0%, the second gets 0.3% and
 hit 51 reaches 15%. The bonus is applied to the damage of each hit,
 so a small bonus can round down to zero damage gained. The engine

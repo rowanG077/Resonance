@@ -6,8 +6,6 @@ a spring and build a puzzle with four bands of light. We'll use the same
 field for a treasure chest, two roaming enemies, an optional inscription
 and a glass block that turns into the Glass Golem.
 
-![Four bands of light surround the west pillar. An engraved block stands beyond the pillars.](images/glass-choir.png)
-
 ## Play the finished room
 
 Get [the complete mod](https://github.com/rowanG077/Resonance/tree/main/mods/martel-chamber)
@@ -41,31 +39,39 @@ a time. The first version only has the floor, architecture, camera and
 a way back. This gives you a place to try changes before introducing
 the battle and story.
 
-The field and the [battle arena](#build-a-round-arena) have separate
-generators. You can finish this walkable version with just the field
-generator. Leave the arena for the full mod.
+Use this floor plan to check the route. In the first version you can
+walk from the south pad to the north pad by either stairway. The seals,
+grille, chest and puzzle come later.
+
+```text
+                 North pad           z = 480
+          Tablet    Block
+          West    Middle    East     Three pillars
+                    |
+                  Bridge
+                    |
+          +-------Grille-------+     z = 240
+      West seal            East seal --- Chest
+          |                    |
+       Stairs     Spring    Stairs
+          +---------+----------+     z = 0
+                 South pad
+```
 
 ### Make the geometry
 
-The [Python source](https://github.com/rowanG077/Resonance/blob/main/tools/martel_chamber.py)
-builds the meshes from points, colors and triangles. Run this from the
-repository root with Python 3.10 or later. If you're using a game download,
-save the linked source as `tools/martel_chamber.py` under the game
-directory and run the same command there. The generator reads the
-temple floor from your imported library. If yours lives elsewhere,
-change the path after `--assets`.
+Copy `choir.glb` and `ground.glb` from the example's `fields/martel-chamber/`
+into the same relative directory under `workshop/choir`. These files
+contain the visible room and the ground you can walk on. The game loads
+the temple textures from the player's library when the field opens.
+
+To edit the geometry, use the [field generator](https://github.com/rowanG077/Resonance/blob/main/tools/martel_chamber.py)
+in a source checkout. Run this from the repository root with Python 3.10
+or later. It builds the room, ground, grille and orb without a game import.
 
 ```sh
-python3 tools/martel_chamber.py --assets local/steam-assets --output workshop/choir
+python3 tools/martel_chamber.py --output workshop/choir
 ```
-
-It writes four GLBs, including the grille and orb. If you
-prefer to start with the supplied models, copy `choir.glb` and
-`ground.glb` from the example's `fields/martel-chamber/` into the same
-relative directory under `workshop/choir`.
-
-The field borrows its stone, carving and arches from the player's
-installed temple. You don't need to copy texture files into the mod.
 
 Open `walk` in the generator. Each cross section of a path is a tuple
 `(north, height, west edge, east edge)`. Look at two rows in `EAST`.
@@ -98,8 +104,6 @@ texture coordinates from the resulting X and Y positions. Mapping a
 whole rectangular texture onto the four corners of a wedge would make
 the paving fan out.
 
-![The spring separates the two flights of stairs.](images/choir-stairs.png)
-
 The script uses X east, Y north and Z up. The generator stores the visible
 part in the field rig's coordinates on bone 0. For the collision reader
 it writes glTF Y-up coordinates `(x, z, -y)`. The north pad at
@@ -122,9 +126,10 @@ the content root.
 }
 ```
 
-Write `scene.jsonc`. Its first part is the room. Its other two parts
-are the original teleporter from the temple hall, used twice. Each part
-has its own texture slots, numbered from zero.
+Write `scene.jsonc`. The first part loads the room, including both
+teleporter sockets. The other two parts each reference the animated
+light from the installed temple hall. Each part has its own texture
+slots, numbered from zero.
 
 ```json
 {{#include ../../../../mods/martel-chamber/fields/martel-chamber/scene.jsonc}}
@@ -172,15 +177,13 @@ transparent surface, then draw the jets and foam. Stand still to see
 the ripples move, then walk along the edge to see the stonework shift
 against the bed.
 
-![Submerged stone footings beneath the water on either side of the entrance.](images/choir-water.png)
-
-The hall's teleporter spans two meshes. The carved socket is part of
-the floor in `part-0.glb`. The generator's `teleporter_bases` cuts out
-the recess, fits it into each landing and carries the surrounding
-paving up to its rim. The joint named `warp01` in `part-1.glb` carries
-the animated sigil above it. Give both copies the original materials,
-texture and autoplay clip. Sections 10 and 2 have different scenery
-actors so you can position the two copies independently.
+In the generator, `teleporter_bases` fills each square opening in the
+paving with a stone disk and a bronze rim set with twelve stars.
+Its outer radius of 100 matches the interaction area. The joint
+`warp01` in the hall's `part-1.glb` carries the animated sigil above
+the disk. Keep the texture and autoplay clip paths in both parts of
+`scene.jsonc`. Resources 10 and 2 have separate scenery actors so
+you can center the lights on their sockets independently.
 
 The glow uses `blend` so you can see through its edges.
 `depth_write: false` keeps those transparent edges from hiding the next
@@ -343,8 +346,6 @@ radius and opacity, at three times normal height. `materialize` plays
 counts from 0 through 30 to restore the proportions and collision radius.
 The second takes 50 ticks to finish bringing the character into view.
 
-![Lloyd appears on the sigil before his companions.](images/choir-incoming.png)
-
 Keep the Tower of Mana's timing. Lloyd appears first, Colette and
 Genis together 100 ticks later, then Kratos after another 100 ticks.
 Each group spends 81 ticks materializing. That leaves 19 ticks to walk
@@ -360,10 +361,6 @@ native::yield_command(scenario::WaitCondition::Ticks, 19);
 `move_actor` starts the walk and the script continues immediately.
 `face_actor_after_movement` waits for that actor to finish.
 Once everyone is clear of the pad, Colette turns to Lloyd.
-
-![The party steps off the teleporter in groups.](images/choir-arrival.png)
-
-![Colette looks back at Lloyd and wonders where the teleporter has taken them.](images/arrival.png)
 
 ```text
 native::set_actor_heading(2, 61);
@@ -409,8 +406,6 @@ again once you've watched the skit.
 
 ### Put a chest in the east gallery
 
-![The party receives a Life Bottle in the east treasury.](images/choir-chest.png)
-
 Prepare `models/field/props/treasure-chest/interactive` in
 [actors.jsonc](https://github.com/rowanG077/Resonance/blob/main/mods/martel-chamber/fields/martel-chamber/actors.jsonc).
 Keep the `native_models` entry too. Selector `2147418368` is the
@@ -444,8 +439,6 @@ chest. Changing the reward leaves the saved flag in place.
 The spring splits the approach in two. Each landing has a floor seal
 that lights one eye at the gate. Try stepping on the same seal twice,
 then step on the other one.
-
-![An illuminated seal on the east landing faces the matching light at the gate.](images/choir-seal.png)
 
 Read `gate` and `east_seal` together. The game calls `Region(623)` when
 the leader steps on the turquoise center of the east seal. A polygon
@@ -500,15 +493,11 @@ camera first frames the letters, then shows the pillars while the
 remaining lines play. To change the rules, edit `summon`, `transfer`
 and `unite` alongside the code in `operate`.
 
-![A close view of the ancient inscription explains how to select a band.](images/choir-inscription.png)
-
 The four bands are moving trails of light. Watch a single color for
 a few seconds. Two bright points sweep around opposite sides of its
 pillar. Old particles fade behind them. Call a band and the light
 streams out of the pillar, then curls around the party leader while
 you walk.
-
-![The current follows Lloyd towards the next pillar.](images/chime-echo.png)
 
 Look at `currents` and `operate` side by side. The first is a background
 event, started once by `spawn_event(630)`. The second runs only when a
@@ -548,8 +537,6 @@ Glass Orb above the golden pillar. This is where the original temple
 puzzle cue plays. Leave during an unfinished puzzle and the transfers
 reset. Once the orb forms, the solved state survives a reload.
 
-![Four streams meet above the golden pillar and form the Glass Orb.](images/choir-orb.png)
-
 ### Animate a current
 
 `currents` advances the angle five degrees per tick. The two
@@ -579,8 +566,6 @@ Follow actor 82 in `condense`. Its horizontal position changes by the
 same amount each tick. Its height drops with the square of the elapsed
 time. The orb bounces once and rests between the middle and east
 pillars. `offer_orb` places the **Grab** prompt on that spot.
-
-![The small Glass Orb waits on the floor between the pillars.](images/choir-pickup.png)
 
 The chamber inherits the stone door sound from the hall. Add the
 switch click, the arrival sound and the puzzle jingle to the effects
@@ -612,8 +597,6 @@ result = native::change_item_count(Orb, 1);
 Open **Items → Key Items** and select **Glass Orb**. Save and reload.
 The puzzle should be complete, the engraved block ready for the orb
 and both teleporters still dormant.
-
-![The orb in the inventory has a bright star inside a blue sphere.](images/orb-inventory.png)
 
 The [source drawing](https://github.com/rowanG077/Resonance/blob/main/mods/martel-chamber/source/glass-orb.svg)
 uses a 512 × 512 canvas. Export it with transparency and
@@ -678,16 +661,14 @@ Restore both choices before sharing the mod.
 
 ### Build a round arena
 
-The field and battle use different models. You can climb a flight of
-stairs in the field. The combatants need a level surface. We can make
-the two places feel connected by carrying over a few recognizable details.
+The combatants need a level surface. To make the arena feel like part
+of the same room, repeat the arches and lamps from the upper gallery
+around a flat stone platform.
 
-![The guardian and the party fight on an inlaid stone platform. A ring of lamps lights the same arches as the north end of the field.](images/rotunda.png)
-
-Open the [arena generator](https://github.com/rowanG077/Resonance/blob/main/tools/martel_chamber_arena.py).
-Save it next to `martel_chamber.py` if you're following along outside
-the repository. It imports the field's `Mesh`, `gallery` and `shaft`
-helpers. The following command rebuilds the two arena models,
+The mod includes the finished arena. To edit it, open the
+[arena generator](https://github.com/rowanG077/Resonance/blob/main/tools/martel_chamber_arena.py)
+in a source checkout. It imports the field's `Mesh`, `gallery` and `shaft`
+helpers. From the repository root, this command rebuilds the two arena models,
 [arena.jsonc](https://github.com/rowanG077/Resonance/blob/main/mods/martel-chamber/battle/arenas/martel-chamber/arena.jsonc)
 and the [crystal models](shatter-chime.md#grow-a-crystal-from-the-floor)
 for the Golem's attacks.
@@ -725,8 +706,6 @@ cube. Prepare `models/field/props/seal-door` in `actors.jsonc` and
 reuse it as actor 80. Enable its model collision, tint the stone blue
 and lower its opacity so the orb can shine through the glass.
 
-![The guardian starts as the temple's engraved block.](images/hollow-bell.png)
-
 `enable_block` adds the Examine prompt after the puzzle. On a
 reload, the presence of the Glass Orb enables it again. In
 `challenge`, consume the orb once, animate the sphere into the
@@ -746,10 +725,9 @@ result = native::set_actor_property(80, scenario::ActorProperty::Opacity, 105 - 
 result = native::set_actor_property(81, scenario::ActorProperty::Opacity, 5 * memory::i32[0x0808]);
 ```
 
-![Halfway through the change, the guardian's shoulders and arms are visible through the glass.](images/choir-awakening.png)
-
-Despawn the block and orb and leave time for the player to see what
-emerged. Keep that shot visible for the battle transition. The shatter
+Halfway through the loop you should see the Golem's arms through the
+block. Despawn the block and orb and hold the shot for the player
+to see what emerged. Keep it visible for the battle transition. The shatter
 uses the last field image for its fragments. A white fade here would
 turn every fragment white. Use `NextSceneClearShade` to start the
 return from battle in white, as the Tower of Mana does before Iubaris.
@@ -759,8 +737,6 @@ native::set_transition_mode(scenario::TransitionMode::NextSceneClearShade, 255);
 result = native::start_battle(Warden, Temple, battle::BattleDefeatPolicy::GameOver,
     "audio/music/the-struggle-to-survive", 0, 0, 0, 0, 0, 0, 0, 0);
 ```
-
-![Fragments of the golem and the chamber reveal the battle arena.](images/choir-shatter.png)
 
 Follow `Warden` from the typed asset declaration at the top to
 [`battle/formations/martel-chamber/warden/formation.jsonc`](https://github.com/rowanG077/Resonance/blob/main/mods/martel-chamber/battle/formations/martel-chamber/warden/formation.jsonc).
@@ -810,8 +786,6 @@ should change.
 Victory sets the saved flag `Energized` and removes the block's
 interaction. `power_pads` then creates the two Warp prompts. The
 camera follows the north pad as the light rises.
-
-![The hall's animated sigil and column light up after the Golem falls.](images/choir-powered.png)
 
 Read `sub_0000` and `spawned_10003` in the original hall script.
 The teleporter has an animated floor model, two spinning rings and

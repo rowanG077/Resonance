@@ -66,22 +66,10 @@ You should hear **Quickstep**. Inspect the example's two points of contact.
 }
 ```
 
-`mods/ossa-duel/fields/ossa-trail-0350/scenario.sym.patch` selects the track.
-This is the entire diff.
-
-```diff
---- a/fields/ossa-trail-0350/scenario.sym
-+++ b/fields/ossa-trail-0350/scenario.sym
-@@ -1018,4 +1018,4 @@
-             formation_id: battle::FormationId::ClumsyAssassinAndGuardianWind,
-             arena_id: battle::ArenaId::OssaTrail1,
-             defeat_flags: battle::BattleDefeatPolicy::GameOver,
--            music_id: music::MusicId::Fatalize,
-+            music_id: "audio/music/ossa-duel/quickstep",
-```
-
-The three context lines identify the right encounter. The script names the
-**music key**, while the entry names the **recording file**. Other battles
+The diff in `mods/ossa-duel/fields/ossa-trail-0350/scenario.sym.patch`
+sets `music_id` for the first Sheena battle to
+`"audio/music/ossa-duel/quickstep"`. The script names the **music key**,
+while the entry names the **recording file**. Other battles
 and the music player can still use Fatalize. To replace the recording for
 every use of Fatalize instead, supply your own file at
 `audio/music/fatalize/music.flac` under a new mod root.
