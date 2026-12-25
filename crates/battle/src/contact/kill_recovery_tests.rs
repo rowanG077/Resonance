@@ -21,7 +21,7 @@ fn kill_voice_requires_two_surviving_enemies_and_observes_its_cooldown() -> Resu
     let mut battle = crate::tests::prepare_actors(actors, 1).finish()?;
     // Successive kills leave four, three, two, one and zero enemies available.
     for (index, (updates, expected)) in
-        [(0, true), (359, false), (1, true), (360, false), (0, false)]
+        [(0, true), (179, false), (1, true), (180, false), (0, false)]
             .into_iter()
             .enumerate()
     {

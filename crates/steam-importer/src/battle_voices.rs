@@ -472,7 +472,11 @@ pub(crate) fn actor(
         .iter()
         .map(|&selector| role(selector, row))
         .collect::<Result<Vec<_>>>()?;
-    Ok(Some(resonance_importer::decode_actor_voice_roles(&lines)))
+    let mut voices = resonance_importer::decode_actor_voice_roles(&lines);
+    if pe::word(row, 0x5c)? & 0x10 != 0 {
+        voices.half_hp = lines.get(5).copied();
+    }
+    Ok(Some(voices))
 }
 
 pub(crate) fn party_extras(
@@ -505,11 +509,21 @@ pub(crate) fn party_extras(
             && image.slice(0x465f51, 7)? == [0x80, 0xbf, 0xb0, 1, 0, 0, 0x11],
         "Colette stun consumer changed"
     );
-    profiles[1]
+    let colette = profiles[1]
         .voices
         .as_mut()
-        .context("missing Colette voices")?
-        .stunned = Some(selector(0x465f5d)?);
+        .context("missing Colette voices")?;
+    colette.stunned = Some(selector(0x465f5d)?);
+    colette.alternate_interrupted_cast = Some(selector(0x465fb2)?);
+    let queued = |address| -> Result<Sound> {
+        let code = image.slice(address, 10)?;
+        ensure!(
+            code[..6] == [0xc7, 0x86, 0x98, 0x3a, 1, 0],
+            "queued character voice selector changed"
+        );
+        sound(pe::word(code, 6)?)?.context("queued character voice is silent")
+    };
+    colette.alternate_enemy_defeated = Some([queued(0x465ab6)?, queued(0x465ad7)?]);
     // Role 15 also supplies Raine's discovery line.
     let raine = profiles[3]
         .voices

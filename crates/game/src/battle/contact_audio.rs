@@ -12,9 +12,16 @@ pub struct ContactVoices {
     pub defeat: Option<Sound>,
     pub alternate_defeat: Option<Sound>,
     pub enemy_defeated: Option<Sound>,
+    pub alternate_enemy_defeated: Option<[Sound; 2]>,
     pub critical: Option<Sound>,
     pub guard: Option<Sound>,
+    pub arte_guard_break: Option<Sound>,
+    pub fifth_hit: Option<Sound>,
+    pub half_hp: Option<Sound>,
+    pub attack_nullified: Option<Sound>,
+    pub weakness_exploited: Option<Sound>,
     pub interrupted_cast: Option<Sound>,
+    pub alternate_interrupted_cast: Option<Sound>,
     pub stunned: Option<Sound>,
 }
 
@@ -62,9 +69,22 @@ pub fn prepare(
             defeat: select(|v| v.defeat.clone())?,
             alternate_defeat: select(|v| v.alternate_defeat.clone())?,
             enemy_defeated: select(|v| v.enemy_defeated.clone())?,
+            alternate_enemy_defeated: select(|v| {
+                Some(v.alternate_enemy_defeated.as_ref()?[0].clone())
+            })?
+            .zip(select(|v| {
+                Some(v.alternate_enemy_defeated.as_ref()?[1].clone())
+            })?)
+            .map(|(a, b)| [a, b]),
             critical: select(|v| v.critical.clone())?,
             guard: select(|v| v.guard.clone())?,
+            arte_guard_break: select(|v| v.arte_guard_break.clone())?,
+            fifth_hit: select(|v| v.fifth_hit.clone())?,
+            half_hp: select(|v| v.half_hp.clone())?,
+            attack_nullified: select(|v| v.attack_nullified.clone())?,
+            weakness_exploited: select(|v| v.weakness_exploited.clone())?,
             interrupted_cast: select(|v| v.interrupted_cast.clone())?,
+            alternate_interrupted_cast: select(|v| v.alternate_interrupted_cast.clone())?,
             stunned: resolver.select_original(
                 actor.clone(),
                 |v| v.stunned.clone(),

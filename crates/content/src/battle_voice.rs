@@ -97,6 +97,16 @@ pub struct Voices<A = Sound> {
     pub enemy_victory: Option<A>,
     pub critical: Option<A>,
     pub guard: Option<A>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arte_guard_break: Option<A>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fifth_hit: Option<A>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub half_hp: Option<A>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attack_nullified: Option<A>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weakness_exploited: Option<A>,
     pub ally_defeated: [Option<A>; 2],
     pub unison_start: Option<A>,
     pub technique_command: Option<A>,
@@ -127,7 +137,12 @@ pub struct Voices<A = Sound> {
     pub victory: Vec<[A; 2]>,
     pub interrupted_cast: Option<A>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_interrupted_cast: Option<A>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enemy_defeated: Option<A>,
+    /// Half the time, choose equally between these two takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_enemy_defeated: Option<[A; 2]>,
     pub escape_request: Option<A>,
     pub escape_success: Option<A>,
     pub escape_cancel: Option<A>,
@@ -143,8 +158,14 @@ impl<A> Default for Voices<A> {
             alternate_defeat: None,
             enemy_victory: None,
             enemy_defeated: None,
+            alternate_enemy_defeated: None,
             critical: None,
             guard: None,
+            arte_guard_break: None,
+            fifth_hit: None,
+            half_hp: None,
+            attack_nullified: None,
+            weakness_exploited: None,
             ally_defeated: [None, None],
             unison_start: None,
             technique_command: None,
@@ -165,6 +186,7 @@ impl<A> Default for Voices<A> {
             repeated_encounter: None,
             victory: Vec::new(),
             interrupted_cast: None,
+            alternate_interrupted_cast: None,
             escape_request: None,
             escape_success: None,
             escape_cancel: None,
@@ -184,6 +206,11 @@ impl<A> Voices<A> {
             enemy_victory,
             critical,
             guard,
+            arte_guard_break,
+            fifth_hit,
+            half_hp,
+            attack_nullified,
+            weakness_exploited,
             ally_defeated,
             unison_start,
             technique_command,
@@ -204,7 +231,9 @@ impl<A> Voices<A> {
             repeated_encounter,
             victory,
             interrupted_cast,
+            alternate_interrupted_cast,
             enemy_defeated,
+            alternate_enemy_defeated,
             escape_request,
             escape_success,
             escape_cancel,
@@ -217,6 +246,11 @@ impl<A> Voices<A> {
             enemy_victory,
             critical,
             guard,
+            arte_guard_break,
+            fifth_hit,
+            half_hp,
+            attack_nullified,
+            weakness_exploited,
             unison_start,
             technique_command,
             item_use,
@@ -234,6 +268,7 @@ impl<A> Voices<A> {
             stronger_enemies,
             repeated_encounter,
             interrupted_cast,
+            alternate_interrupted_cast,
             enemy_defeated,
             escape_request,
             escape_success,
@@ -244,6 +279,7 @@ impl<A> Voices<A> {
         .into_iter()
         .flatten()
         .chain(hurt.iter().chain(ally_defeated).chain(entry).flatten())
+        .chain(alternate_enemy_defeated.iter().flatten())
         .chain(victory.iter().flatten())
     }
 
@@ -268,6 +304,7 @@ mod tests {
             charge_failed: Some(Sound::Stream(8)),
             stunned: Some(Sound::Cue(9)),
             item_discovery: Some(Sound::Stream(10)),
+            alternate_enemy_defeated: Some([Sound::Stream(11), Sound::Stream(12)]),
             entry: [None, Some(Sound::Stream(3)), Some(Sound::Cue(4))],
             victory: vec![[Sound::Cue(5), Sound::Stream(6)]],
             ..Default::default()
@@ -286,7 +323,9 @@ mod tests {
                 Sound::Stream(3),
                 Sound::Stream(6),
                 Sound::Stream(8),
-                Sound::Stream(10)
+                Sound::Stream(10),
+                Sound::Stream(11),
+                Sound::Stream(12)
             ]
             .into_iter()
             .collect()
