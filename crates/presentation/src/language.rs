@@ -84,6 +84,16 @@ pub(super) fn update(world: &mut World) {
         };
         current = library.clone();
         world.remove_resource::<Pending>();
+        // Live devices keep sampling while the field and world clocks are
+        // stopped. Discard taps from the loading screen, preserving holds.
+        if !world.contains_resource::<saves::ScenarioInput>() {
+            if let Some(mut controls) = world.get_resource_mut::<crate::field_view::Controls>() {
+                controls.clear_actions();
+            }
+            if let Some(mut controls) = world.get_resource_mut::<crate::overworld::Controls>() {
+                controls.consume();
+            }
+        }
         result.and_then(|data| apply(world, data))
     } else {
         let Some((text, audio)) = requested_change(library, &preferences.settings) else {
@@ -538,7 +548,9 @@ fn apply(world: &mut World, prepared: Prepared) -> Result<()> {
 #[test]
 #[ignore = "requires multilingual Steam content in RESONANCE_TEST_ASSETS"]
 fn switch_language_preserves_active_field_and_menu() -> Result<()> {
-    use crate::{field_ui, new_game::Session};
+    use crate::{field_ui, field_view, new_game::Session, overworld};
+    use bevy::ecs::system::RunSystemOnce;
+    use resonance_events::input::Button;
     use resonance_game::menu::{Menu, Page};
     let root = crate::test_support::installed_assets()?;
     let custom = tempfile::tempdir()?;
@@ -756,10 +768,47 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
         .events_mut()
         .cancel_authored(owner)?;
     update(world);
-    let task = world
-        .remove_resource::<Pending>()
-        .context("language change did not start")?;
-    apply(world, crate::test_support::await_preparation(&task)?)?;
+    assert!(world.contains_resource::<Pending>());
+    // Both live samplers run on render frames while simulation is suspended.
+    world.init_resource::<ButtonInput<KeyCode>>();
+    world.init_resource::<field_view::Controls>();
+    world.init_resource::<overworld::Controls>();
+    let sample = |world: &mut World| {
+        world.run_system_once(field_view::gather_controls).unwrap();
+        world.run_system_once(overworld::controls).unwrap();
+        world.resource_mut::<ButtonInput<KeyCode>>().clear();
+    };
+    let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
+    keys.press(KeyCode::ArrowRight);
+    keys.press(KeyCode::Space);
+    sample(world);
+    world
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .release(KeyCode::Space);
+    sample(world);
+    let buffered = world.resource::<field_view::Controls>().current();
+    assert!(buffered.pressed(Button::Accept));
+    while let Some(task) = world.get_resource::<Pending>() {
+        ensure!(
+            task.started.elapsed().as_secs() < 180,
+            "language change timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        update(world);
+    }
+    let confirm = |world: &mut World| {
+        let field = world.resource_mut::<field_view::Controls>().consume();
+        let map = world.resource_mut::<overworld::Controls>().consume();
+        assert_eq!(field.direction, [1., 0.]);
+        assert_eq!(map.travel.stick, field.direction);
+        (field.pressed(Button::Accept), map.confirm)
+    };
+    assert_eq!(confirm(world), (false, false));
+    world
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Space);
+    sample(world);
+    assert_eq!(confirm(world), (true, true));
     let button = |app: &mut App| {
         app.update();
         let world = app.world_mut();
