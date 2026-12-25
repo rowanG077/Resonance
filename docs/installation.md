@@ -76,7 +76,9 @@ The importer writes script, dialogue, sound and visual fixes directly
 into the library. They stay active with `--no-default-mods`. Keep personal
 edits in a separate mod.
 
-Run a full import to update an older library.
+Run a full import to update an older library. If you have the former
+`local/mods/000000-patches` folder, move it outside `local/mods` first
+to avoid applying the same fixes twice.
 
 Full imports install the Ghost Wolf example in `local/mods/000100-ghost-wolf`.
 The importer leaves existing copies untouched. If your copy predates

@@ -35,7 +35,10 @@ to separate FLAC files. The credits use the same formats.
 
 ## Updating an older library
 
-Run a full Steam import to upgrade the library. Keep personal edits in your own mod.
+If you have the former `local/mods/000000-patches` folder, move it outside
+`local/mods` so its changes won't run twice. Run a full Steam import to get
+the corrected base, even if the previous library already used format 153.
+Keep personal edits in your own mod.
 
 If your mod replaces base assets, check its [martial events](cooked-library.md#normal-attacks-and-native-martial-recipes),
 [movies](cooked-library.md#movies),
