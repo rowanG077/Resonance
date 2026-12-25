@@ -25,8 +25,8 @@ fn equipment_luck_is_nonnegative_and_matches_menu_stats() {
     let (menus, mut member, library) = fixture(8);
     let cursed = library.native_key::<Item>(263).unwrap();
     let foot = library.native_key::<Item>(420).unwrap();
-    assert_eq!(menus.items[&cursed].equipment_stats[6], -10);
-    assert_eq!(menus.items[&foot].equipment_stats[6], 30);
+    assert_eq!(menus.items[&cursed].stats.luck, -10);
+    assert_eq!(menus.items[&foot].stats.luck, 30);
     member.luck = 1;
     for (equipment, expected) in [
         ([263, 0, 0, 0, 0, 0], 0),
@@ -103,7 +103,7 @@ resonance_content::scenarios! {
 
     equipment_luck_is_monotonic_and_caps_without_narrowing {
         let lucky = library.native_key::<Skill>(19).unwrap();
-        menus.items.get_mut(&cursed).unwrap().equipment_stats[6] = 200;
+        menus.items.get_mut(&cursed).unwrap().stats.luck = 200;
         member.luck = 255;
         let mut previous = member.stats(&menus).luck;
         for slot in 0..6 {
@@ -116,12 +116,12 @@ resonance_content::scenarios! {
         member.training.ex_skills = [Some(lucky.clone()), None, None, None];
         assert_eq!(member.stats(&menus).luck, 999);
         member.training.ex_skills = Default::default();
-        menus.items.get_mut(&cursed).unwrap().equipment_stats[6] = i16::MAX;
+        menus.items.get_mut(&cursed).unwrap().stats.luck = i16::MAX;
         assert_eq!(member.stats(&menus).luck, 999);
-        menus.items.get_mut(&cursed).unwrap().equipment_stats[6] = i16::MIN;
+        menus.items.get_mut(&cursed).unwrap().stats.luck = i16::MIN;
         assert_eq!(member.stats(&menus).luck, 0);
         member.equipment = Default::default();
-        menus.items.get_mut(&cursed).unwrap().equipment_stats[6] = i16::MAX;
+        menus.items.get_mut(&cursed).unwrap().stats.luck = i16::MAX;
     } => [member.stats(&menus).luck => u16::from(member.luck)];
 
     high_base_stats_and_signed_bonuses_stay_capped_without_changing_the_save {
@@ -151,7 +151,15 @@ resonance_content::scenarios! {
             (263, i16::MIN, [3000, 0, 0, 0, 0, 0, 0, 0]),
         ] {
             member.equipment[0] = (equipment != 0).then(|| cursed.clone());
-            menus.items.get_mut(&cursed).unwrap().equipment_stats = [bonus; 7];
+            menus.items.get_mut(&cursed).unwrap().stats = resonance_content::items::EquipmentStats {
+                slash: bonus,
+                thrust: bonus,
+                defense: bonus,
+                intelligence: bonus,
+                accuracy: bonus,
+                evasion: bonus,
+                luck: bonus,
+            };
             assert_eq!(derived(&member, &menus), expected);
         }
         let bonus = &mut menus.ex_skills.skills.get_mut(&lucky).unwrap().stat_bonuses[0];

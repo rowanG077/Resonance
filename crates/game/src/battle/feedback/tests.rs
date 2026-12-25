@@ -46,11 +46,9 @@ impl Feedback {
 }
 
 fn tints() -> resonance_content::battle_effect::Tints {
-    let mut tints = resonance_content::battle_effect::Tints {
-        contact_effects: [7; 10],
-        contact_colors: [[64, 96, 128, 255]; 10],
-        ..Default::default()
-    };
+    let mut tints = resonance_content::battle_effect::Tints::default();
+    tints.elements.fire.contact_effect = 7;
+    tints.elements.fire.contact_color = [64, 96, 128, 255];
     tints.actors.scan = [20, 40, 60, 255];
     tints.actors.recovery = [40, 112, 40, 255];
     tints

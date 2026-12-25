@@ -874,7 +874,7 @@ resonance_content::scenarios! {
             panel(&fixture, &weapon, true)? == statistics,
             "omit zero resistance"
         );
-        fixture.rules_mut().items[&weapon].equipment_stats[4] += 1;
+        fixture.rules_mut().items[&weapon].stats.accuracy += 1;
         assert!(
             panel(&fixture, &weapon, true)? != statistics,
             "draw the item's numeric value"
@@ -917,6 +917,7 @@ fn doll_pixels() -> Result<(Vec<u8>, Vec<u8>)> {
 fn menu_redirects_share_pixels_but_validate_required_bindings() -> Result<()> {
     let doll = ItemKey::new("items/test-doll")?;
     let item = serde_json::from_value(doll_definition(&[["ex-skills/test"; 4]; 4]))?;
+    let items = Catalogue::new([(doll.clone(), item)])?;
     let (pixels, broken) = doll_pixels()?;
     let map = MenuArt::WORLD_MAP_TEXTURES.start;
     let portrait = MenuArt::PORTRAIT_TEXTURES.start;
@@ -949,7 +950,7 @@ fn menu_redirects_share_pixels_but_validate_required_bindings() -> Result<()> {
         }
         let images = PreparedMenu::prepare(
             menu,
-            std::iter::once((&doll, &item)),
+            &items,
             &default(),
             bevy::image::CompressedImageFormats::NONE,
             Some(retained),

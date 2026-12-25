@@ -74,14 +74,15 @@ crate::scenarios! {
             .clone();
         let mut monster = namespace.entry(&monster_key)?.clone();
         let added_item = crate::items::Key::new("items/book-added-owner")?;
-        monster.drops[0] = Some(added_item.clone());
+        let drop = crate::monster::ItemDrop { item: added_item.clone(), chance: 100 };
+        monster.drops[0] = Some(drop.clone());
         let layer = Fixture::new();
         let mods = layer.packages(["book"])?;
         layer.publish("book", &monster_key.entry_path(), &monster);
         assert!(installed(&mods).is_err());
         layer.publish("book", &added_item.entry_path(), json!({"category":"gel"}));
         let admitted = installed(&mods)?;
-        assert_eq!(admitted.entry(&monster_key)?.drops[0], Some(added_item));
+        assert_eq!(admitted.entry(&monster_key)?.drops[0], Some(drop));
 
         let mut view = namespace.snapshot();
         let mut art = crate::menu::MenuArt::decode(

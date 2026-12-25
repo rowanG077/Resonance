@@ -643,6 +643,23 @@ fn bank_scopes_are_independent_and_missing_targets_name_the_mapping() -> Result<
         let sound = library.native_binding::<crate::sound::Definition>(domain, 12)?;
         assert_eq!(sound.unwrap().as_str(), name);
     }
+    fixture.base(
+        "localization/japanese/bindings/voices.patch.jsonc",
+        json!({"13":bird}),
+    );
+    let dub = fixture.localized(&[], "english", "japanese")?;
+    assert_eq!(
+        dub.native_binding::<crate::sound::Definition>("voice", 13)?
+            .unwrap()
+            .as_str(),
+        bird
+    );
+    assert!(
+        fixture
+            .localized(&[], "japanese", "english")?
+            .native_binding::<crate::sound::Definition>("voice", 13)?
+            .is_none()
+    );
     let missing = "audio/sounds/forest/missing";
     fixture.publish("mod", voices, json!({"12":missing}));
     fixture.rejects(&["mod"], &[voices, missing]);

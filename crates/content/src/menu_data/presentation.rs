@@ -3,13 +3,12 @@ use super::*;
 use crate::Required;
 use crate::strategy::Caption as StrategyCaption;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[symphonia_script::asset(strict)]
 pub struct NamedText {
     pub name: String,
     pub description: String,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct ItemText {
     pub name: String,
     #[serde(default, skip_serializing_if = "MenuText::is_empty")]
@@ -120,7 +119,7 @@ condition_text! {
 pub struct WorldMapText {
     pub names: [String; 2],
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[symphonia_script::asset(strict)]
 pub struct ExCaption {
     pub name: String,
     pub description: MenuText,

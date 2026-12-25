@@ -11,24 +11,34 @@ mod pcm;
 use resonance_battle::{
     ActionId, ActorId, ActorSet, Cue, Sound, VoiceActivity, VoicePriority, VoiceTiming,
 };
-use resonance_content::battle_audio::document::SceneMix;
+use resonance_content::battle_audio::{SpatialControls, document::SceneMix};
 use resonance_game::battle::Recordings;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VoiceId(u64);
 
 #[cfg(test)]
-const DEFAULT_EFFECT_SPATIAL: [f32; 5] = [320., 5., 64., 0., 127.];
+const DEFAULT_EFFECT_SPATIAL: SpatialControls = SpatialControls {
+    origin_x: 320.,
+    pixels_per_pan_step: 5.,
+    center_pan: 64.,
+    min_pan: 0.,
+    max_pan: 127.,
+};
 #[cfg(test)]
-const DEFAULT_VOICE_SPATIAL: [f32; 5] = [320., 5., 64., 24., 104.];
+const DEFAULT_VOICE_SPATIAL: SpatialControls = SpatialControls {
+    min_pan: 24.,
+    max_pan: 104.,
+    ..DEFAULT_EFFECT_SPATIAL
+};
 
 #[derive(Clone)]
 pub(crate) struct Assets {
     diagnostics: Diagnostics,
     mixer: Arc<super::Assets>,
     sounds: resonance_content::resources::Catalogue<resonance_content::sound::Definition>,
-    effect_spatial: [f32; 5],
-    voice_spatial: [f32; 5],
+    effect_spatial: SpatialControls,
+    voice_spatial: SpatialControls,
     scene_mix: Option<SceneMix>,
 }
 
@@ -706,7 +716,7 @@ impl<T> Positioned<T> {
         }
     }
 
-    fn new(binding: Sound, source: T, x: Option<f32>, params: [f32; 5]) -> Result<Self> {
+    fn new(binding: Sound, source: T, x: Option<f32>, params: SpatialControls) -> Result<Self> {
         let (pan, percent) = spatial(x, params)?;
         Ok(Self {
             binding,
@@ -1222,7 +1232,7 @@ impl State {
     }
 }
 
-fn spatial(x: Option<f32>, [origin, divisor, center, low, high]: [f32; 5]) -> Result<(u8, u8)> {
+fn spatial(x: Option<f32>, controls: SpatialControls) -> Result<(u8, u8)> {
     let Some(x) = x else {
         // Sounds without a position use center pan; the configurable center applies only to
         // positioned sounds.
@@ -1230,11 +1240,12 @@ fn spatial(x: Option<f32>, [origin, divisor, center, low, high]: [f32; 5]) -> Re
     };
     x.is_finite()
         .require("invalid battle audio screen position")?;
-    let percent = (100 - (divisor * ((x - origin).abs() / origin)) as i32).max(90) as u8;
-    Ok((
-        ((x - origin) / divisor + center).clamp(low, high) as u8,
-        percent,
-    ))
+    let offset = x - controls.origin_x;
+    let pan = offset / controls.pixels_per_pan_step + controls.center_pan;
+    // The port also uses the pan step size for attenuation at the screen edge.
+    let loss = controls.pixels_per_pan_step * (offset.abs() / controls.origin_x);
+    let percent = (100 - loss as i32).max(90) as u8;
+    Ok((pan.clamp(controls.min_pan, controls.max_pan) as u8, percent))
 }
 #[cfg(test)]
 #[path = "battle_audio/tests.rs"]

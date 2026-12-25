@@ -3,7 +3,11 @@
 The importer groups files to reduce the cost of opening them, especially on
 Windows. Mods still replace one definition, clip, sprite or recording at a
 time. For examples, see the [modding guide](../apps/website/modding/src/resources.md).
-Format 164 requires a [fresh Steam import](installation.md#import-from-steam).
+Format 165 requires a [fresh Steam import](installation.md#import-from-steam).
+Equipment uses [named stat bonuses](../apps/website/modding/src/items.md#equipment-and-field-actions).
+Monsters store [affinities and loot](../apps/website/modding/src/enemies.md)
+with their names and chances. A [JSONC patch](../apps/website/modding/src/layers.md#change-only-the-fields-you-need)
+can change one property without copying its neighbours.
 [Field entries](../apps/website/modding/src/language-reference.md#running-authored-field-entries),
 actor interactions, world landmarks and [model previews](../apps/website/modding/src/language-reference.md#model-behavior)
 use a single qualified script name. For example, an entry that previously

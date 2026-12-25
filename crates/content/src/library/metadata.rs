@@ -69,7 +69,8 @@ impl Sources<'_> {
 #[derive(Clone, Default)]
 pub(super) struct Documents {
     rows: HashMap<Arc<str>, Arc<Packed>>,
-    pub patches: BTreeMap<Arc<str>, String>,
+    pub patches: BTreeMap<String, Arc<str>>,
+    pub translations: BTreeMap<String, Arc<str>>,
     pub overlay: bool,
 }
 
@@ -114,7 +115,7 @@ struct Selected {
 impl Selected {
     fn shared(&self) -> Managed {
         let Normalized::Editable(value) = &self.value else {
-            unreachable!("all script and translation targets are declared before composition")
+            unreachable!("all patch and translation targets are declared before composition")
         };
         value.clone()
     }
@@ -144,8 +145,6 @@ struct Row {
     file: IndexedFile,
     last: Option<usize>,
     writers: Writers,
-    // Source text exists only if a later language diff needs this row.
-    original: Option<Box<translations::Original>>,
 }
 
 impl Row {
@@ -187,26 +186,70 @@ impl Row {
         }
     }
 
-    fn script_edit(
+    fn edit(
         &mut self,
         pass: &Sources<'_>,
         owner: &Descriptor,
         path: &str,
-        value: Option<Managed>,
+        value: Option<Value>,
         source: &Arc<Contribution>,
     ) -> Result<()> {
         let selected = value
-            .map(|v| Selected::new(&pass.index.registry.graph, owner, v.into(), true))
+            .map(|v| Selected::new(&pass.index.registry.graph, owner, v, true))
             .transpose()?;
-        // Modifying the value invalidates the source text for subsequent line diffs.
-        if self.original.is_some()
-            && self.value() != Some(selected.as_ref().map_or(Managed::Null, Selected::shared))
-        {
-            self.original = None;
-        }
         self.write(pass, path, selected, Some(source));
         Ok(())
     }
+}
+
+/// Objects merge by key, arrays and scalars replace. Remove a key before
+/// admission so the ordinary schema supplies its default or reports it missing.
+fn patch_json(inherited: Managed, patch: Value, source: &str) -> Result<Value> {
+    type Object = serde_json::Map<String, Value>;
+    fn merge(fields: &mut Object, changes: Object) -> Result<()> {
+        for (key, change) in changes {
+            match change {
+                Value::Null => {
+                    fields
+                        .remove(&key)
+                        .with_context(|| format!("cannot remove missing field {key:?}"))?;
+                }
+                Value::Object(nested) => {
+                    let mut children = match fields.remove(&key) {
+                        Some(Value::Object(object)) => object,
+                        _ => Object::new(),
+                    };
+                    merge(&mut children, nested).with_context(|| format!("[{key:?}]"))?;
+                    fields.insert(key, Value::Object(children));
+                }
+                value => {
+                    fields.insert(key, value);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let Value::Object(changes) = patch else {
+        anyhow::bail!("expected a JSON object of properties to change")
+    };
+    let mut value = Value::from(inherited);
+    if source.ends_with(".patch.jsonc") {
+        let fields = value.as_object_mut().context(
+            "only object documents accept .patch.jsonc. Use .jsonc for replacements or translated array entries",
+        )?;
+        merge(fields, changes)?;
+    } else {
+        // Localized .jsonc files target exact properties, including array entries.
+        // Process a parent pointer before any of its nested overrides.
+        for (pointer, replacement) in changes {
+            let slot = value
+                .pointer_mut(&pointer)
+                .with_context(|| format!("unknown property {pointer:?}"))?;
+            *slot = replacement;
+        }
+    }
+    Ok(value)
 }
 
 /// Keep only the real rows between layers. Materialize a VM collection on
@@ -635,8 +678,7 @@ fn same(a: &Managed, b: &Managed) -> bool {
 /// tombstones. Whole documents, typed patches and translations all write it.
 struct Composition {
     columns: Vec<Column>,
-    // A true entry needs the original line layout for a translation diff.
-    edits: HashMap<String, bool>,
+    edits: HashSet<String>,
     edit_all: bool,
 }
 
@@ -678,7 +720,7 @@ impl Composition {
             let mut edit = |key: &str, value: Option<&Managed>| {
                 let path = owner.pattern.path(key)?;
                 self.row(owner, key)
-                    .script_edit(pass, owner, &path, value.cloned(), &author)
+                    .edit(pass, owner, &path, value.cloned().map(Value::from), &author)
                     .with_context(|| path)
             };
             if let Pattern::Single(path) = &owner.pattern {
@@ -699,6 +741,27 @@ impl Composition {
         Ok(())
     }
 
+    fn patch(
+        &mut self,
+        pass: &Sources<'_>,
+        path: &str,
+        patch: &str,
+        packed: Option<Arc<Packed>>,
+    ) -> Result<()> {
+        let (owner, key) = pass.index.registry.owner(path)?;
+        let row = self.row(owner, key);
+        let current = row.live().context("patch requires an inherited document")?;
+        let layer = pass.layer();
+        let value = if let Some(module) = patch.strip_suffix(".sym") {
+            Value::from(pass.patch(&module.replace('/', "::"), owner.schema, &current)?)
+        } else {
+            let changes = layer.read_document(patch, packed.map(Packed::source))?;
+            patch_json(current, changes, patch)?
+        };
+        let author = Arc::new(layer.contribution(patch));
+        row.edit(pass, owner, path, Some(value), &author)
+    }
+
     fn apply(
         &mut self,
         pass: &Sources<'_>,
@@ -709,7 +772,7 @@ impl Composition {
         let registry = pass.index.registry;
         let layer = pass.layer();
         // Contributions are independent until patches run. Read in parallel
-        // and commit in path order, retaining the text only for line diffs.
+        // and commit in path order.
         let documents = paths
             .iter()
             .map(Arc::as_ref)
@@ -718,75 +781,51 @@ impl Composition {
         let inputs = source::read_paths(documents, |(path, row)| {
             let context = || layer.describe(path);
             let (owner, key) = registry.owner(path).with_context(context)?;
-            let edit = self.edits.get(path);
-            let editing = self.edit_all || edit.is_some();
+            let editing = self.edit_all || self.edits.contains(path);
             let admit =
                 |value| Selected::new(&registry.graph, owner, value, editing).with_context(context);
             if let Some(packed) = &row
                 && !editing
             {
                 if let Some(selected) = packed.unedited.get() {
-                    return Ok((path, owner, key, None, selected.clone()));
+                    return Ok((path, owner, key, selected.clone()));
                 }
                 // A normal open consumes the input. Only a second language
                 // selection can benefit from keeping a checked copy.
                 if Arc::strong_count(packed) > 1 {
                     let selected = admit(packed.source.clone())?;
                     let _ = packed.unedited.set(selected.clone());
-                    return Ok((path, owner, key, None, selected));
+                    return Ok((path, owner, key, selected));
                 }
             }
-            let (value, bytes) =
-                layer.read_document(path, row.map(Packed::source), edit == Some(&true))?;
-            let selected = admit(value)?;
-            Ok((path, owner, key, bytes, selected))
+            let value = layer.read_document(path, row.map(Packed::source))?;
+            Ok((path, owner, key, admit(value)?))
         })?;
-        for (path, owner, key, bytes, selected) in inputs {
-            let row = self.row(owner, key);
-            row.original = bytes.map(translations::Original::new);
-            row.write(pass, path, Some(selected), None);
+        for (path, owner, key, selected) in inputs {
+            self.row(owner, key).write(pass, path, Some(selected), None);
         }
-        for (patch, path) in &batch.patches {
-            let (owner, key) = registry.owner(path)?;
-            let row = self.row(owner, key);
-            let current = row
-                .live()
-                .with_context(|| format!("patch requires an inherited document: {path}"))?;
-            let module = patch.strip_suffix(".sym").unwrap().replace('/', "::");
-            let author = Arc::new(layer.contribution(patch));
-            pass.patch(&module, owner.schema, &current)
-                .and_then(|v| row.script_edit(pass, owner, path, Some(v), &author))
-                .with_context(|| format!("{}: {patch}", layer.name))?;
-        }
+        let mut apply =
+            |composition: &mut Self, edits: &BTreeMap<String, Arc<str>>| -> Result<()> {
+                for (path, patch) in edits {
+                    composition
+                        .patch(pass, path, patch, batch.rows.remove(patch))
+                        .with_context(|| {
+                            format!(
+                                "{} in {} edits {path}",
+                                layer.describe(patch),
+                                layer.source.origin()
+                            )
+                        })?;
+                }
+                Ok(())
+            };
+        apply(self, &batch.patches)?;
         if batch.overlay {
             self.overlay(pass, root)
                 .with_context(|| format!("{}: overlay.sym", layer.name))?;
         }
         // Translations follow all edits, even when the owner was added by this overlay.
-        for (path, translation) in &layer.translations {
-            let (owner, key) = registry.owner(path)?;
-            let keep = self.edits.get(path) == Some(&true);
-            let row = self.row(owner, key);
-            let current = row
-                .live()
-                .with_context(|| format!("translation requires an owner: {translation}"))?;
-            let selected = translations::apply(
-                layer,
-                translation,
-                batch.rows.remove(translation).map(Packed::source),
-                &current,
-                keep,
-                &mut row.original,
-            )
-            .and_then(|value| {
-                Selected::new(&registry.graph, owner, value, true)
-                    .with_context(|| format!("{}: {translation}", layer.name))
-            })
-            .with_context(|| layer.describe(translation))?;
-            let author = Arc::new(layer.contribution(translation));
-            row.write(pass, path, Some(selected), Some(&author));
-        }
-        Ok(())
+        apply(self, &batch.translations)
     }
 }
 
@@ -821,19 +860,19 @@ impl Index {
                 .iter()
                 .map(|_| Column::default())
                 .collect(),
-            edits: HashMap::new(),
+            edits: HashSet::new(),
             edit_all: false,
         };
         // Plan every use of a document as a script value. Unedited rows can
         // discard their normalized trees as soon as the worker admits them.
         for inventory in &inventories {
             composition.edit_all |= inventory.documents.overlay;
-            for target in inventory.documents.patches.values() {
-                composition.edits.entry(target.clone()).or_default();
-            }
-            for (target, file) in &inventory.layer.translations {
-                *composition.edits.entry(target.clone()).or_default() |= file.ends_with(".patch");
-            }
+            composition
+                .edits
+                .extend(inventory.documents.patches.keys().cloned());
+            composition
+                .edits
+                .extend(inventory.documents.translations.keys().cloned());
         }
         // Overlay directly onto the base package's checked directory index.
         let mut namespace = std::mem::take(&mut inventories[0].package);

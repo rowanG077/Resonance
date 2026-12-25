@@ -10,24 +10,64 @@ library to decide how widely a change should apply.
 | `battle/formations/wolf-x2-and-hawk/formation.jsonc` | Which actors start together and how many of each? |
 | `battle/encounter-pools/pool-0501/pool.jsonc` | How often is this formation drawn relative to the others? |
 
+## Give the Wolf a weakness
+
+The monster's `affinities` set incoming damage and the Monster Book icons
+together. To change one element in a patch that imports `assets::Monster`,
+write `wolf.affinities.fire = Monster::Affinity::Weak;`. This keeps the
+Wolf's other affinities intact. In a full monster definition, the same
+field can describe several elements at once.
+
+```json
+{
+  "affinities": { "fire": "weak", "ice": "resistant", "water": "absorb" }
+}
+```
+
+In this example fire deals 1.5 times the usual damage, ice deals half,
+and ordinary water hits heal the Wolf. Unison Attacks treat `absorb` as
+`normal`. Use `immune` to prevent damage without healing. Omitted elements
+default to `normal`.
+
+The book lists `water`, `wind`, `fire`, `earth`, `lightning`, `ice`, `light`
+and `darkness` in that order. It groups `resistant`, `absorb` and `immune`
+under Strong. Use `neutral` for non-elemental damage, which has no book
+icon. The separate `attack_element` sets the monster's outgoing element.
+
+## Set ordinary drops and steals
+
+Each of the two `drops` slots has its own roll and discovery flag. Use
+`null` to clear one slot without moving the other. Omit `drops` to leave
+both empty in a full definition.
+
+```json
+{
+  "drops": [{ "item": "items/apple-gel", "chance": 25 }, null],
+  "steal": { "item": "items/apple-gel", "chance": 10 }
+}
+```
+
+Use percentages from 0 to 100. Here the Wolf has a 25% base chance to
+drop an Apple Gel and a separate 10% base chance for a successful steal.
+Stealing leaves the victory roll intact. To allow Rover to steal only
+Gald, leave `item` out of `steal`. For an extra reward that leaves both
+book slots intact, add a bonus drop.
+
 ## Guarantee a test reward
 
 Run `./resonance mod init workshop/wolf-drops`, then create
-`workshop/wolf-drops/monsters/wolf-0017/monster.patch.sym`.
+`workshop/wolf-drops/monsters/wolf-0017/monster.patch.jsonc`.
 
-```text
-script assets;
-use assets::Monster;
-use std;
-
-pub fn patch(original: Monster) -> Monster {
-    let mut wolf = original;
-    wolf.bonus_drops = std::map::insert(
-        wolf.bonus_drops, "items/apple-gel",
-        Monster::BonusDrop { chance: 100, count: 2, modifiers: false });
-    return wolf;
+```json
+{
+  "bonus_drops": {
+    "items/apple-gel": { "chance": 100, "count": 2, "modifiers": false }
+  }
 }
 ```
+
+Use a percentage from 0 to 100 for `chance` and a quantity from 1 to 255
+for `count`.
 
 ```sh
 ./resonance --no-default-mods --mod workshop/wolf-drops --check-mods monsters/wolf-0017/monster.jsonc
@@ -57,12 +97,10 @@ the same owner again replaces its bonus rule.
 
 ## Reward the encounter instead
 
-Restore `chance: 100` and `modifiers: false` for the next test.
-To grant two gels once for the whole fight, move the patch to
-`battle/formations/wolf-x2-and-hawk/formation.patch.sym` inside your mod.
-Change every `Monster` in the program to `Formation`, including the import,
-return type and `Formation::BonusDrop` constructor. The local name `wolf`
-can be changed to `group` throughout for clarity.
+Restore `"chance": 100` and `"modifiers": false`. To grant two gels once for
+the whole fight, move the same file to
+`battle/formations/wolf-x2-and-hawk/formation.patch.jsonc` inside your mod.
+The contents stay the same.
 
 ```sh
 ./resonance --no-default-mods --mod workshop/wolf-drops --check-mods battle/formations/wolf-x2-and-hawk/formation.jsonc

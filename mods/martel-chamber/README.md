@@ -48,7 +48,9 @@ and [skit](skits/martel-chamber-impressions/). The [overlay](overlay.sym)
 gives the guardian its own glass material and chooses between
 [six attacks](battle/artes/enemies/martel-chamber/) by distance and HP.
 The Golem rig and clips come from the player's library. The
-[Glass Orb drawing](source/glass-orb.svg) is editable in a vector editor.
+[Momentum Ring](items/momentum-ring/item.jsonc) reuses the Attack Ring
+icon by key. The [Glass Orb](items/martel-chamber/glass-orb/item.jsonc)
+uses its own image, drawn from an [editable SVG](source/glass-orb.svg).
 
 The field's [scenario.sym](fields/martel-chamber/scenario.sym) owns the event
 table and entry task. Follow its includes to the [gate](fields/martel-chamber/puzzles/gate.sym),

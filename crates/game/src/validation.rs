@@ -30,7 +30,18 @@ pub fn check_library(library: &Library) -> Result<()> {
     let catalog = Catalog::from_sources(library, &sources)?;
     let capture = snapshot.concurrent();
     check_events(&catalog, &sources, &capture)?;
-    catalog.check_installation(&mut capture.view())
+    let mut view = capture.view();
+    catalog.check_installation(&mut view)?;
+
+    // Link scripts first so a broken entry reports its own path even in a
+    // partial installation. Then check the same data needed for a new game.
+    library.check_menu()?;
+    let session = SessionData::prepare(library, view.diagnostics())?;
+    Party::new(&session, Default::default())
+        .and_then(|party| party.validate(&session))
+        .with_context(|| {
+            library.property_context(resonance_content::session::PARTY_RULES, r#"$["initial"]"#)
+        })
 }
 
 pub(crate) fn check_events(

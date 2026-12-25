@@ -13,6 +13,7 @@ use resonance_content::{
     items::{Entry as Item, Key as ItemKey},
     menu::{MenuArt, MenuTexture, Sprite, WindowArt},
     menu_data::MenuSpan,
+    resources::Catalogue,
 };
 use resonance_game::field::{Controller as FieldController, Service as FieldService};
 use resonance_game::menu::script::paint::{art as paint_art, menu_label};
@@ -656,12 +657,12 @@ impl PreparedMenu {
         spec.prepare_resources(&read, library)?;
         spec.validate_structure()?;
         let items = library.catalogue::<Item>()?;
-        Self::prepare(spec, items.iter(), diagnostics, formats, retained, read)
+        Self::prepare(spec, items, diagnostics, formats, retained, read)
     }
 
-    fn prepare<'a, B: AsRef<[u8]>>(
+    fn prepare<B: AsRef<[u8]>>(
         mut art: MenuArt,
-        items: impl Iterator<Item = (&'a ItemKey, &'a Item)>,
+        items: &Catalogue<Item>,
         diagnostics: &Diagnostics,
         formats: bevy::image::CompressedImageFormats,
         retained: Option<RetainedImages<'_>>,

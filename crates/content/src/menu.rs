@@ -79,6 +79,16 @@ pub enum Caption<T> {
     Unavailable(serde_json::Value),
 }
 
+impl<T: symphonia_script::schema::AssetSchema> symphonia_script::schema::AssetSchema
+    for Caption<T>
+{
+    fn register(graph: &mut symphonia_script::schema::Graph) -> symphonia_script::schema::TypeId {
+        graph.declare::<Self>(|graph| {
+            symphonia_script::schema::Shape::Json(Some(graph.register::<Option<T>>()))
+        })
+    }
+}
+
 impl<T> Default for Caption<T> {
     fn default() -> Self {
         Self::Unavailable(serde_json::Value::Null)
@@ -138,6 +148,19 @@ captioned! {
     crate::ex_skills::Skill => crate::menu_data::ExCaption, "EX skill";
 }
 
+impl crate::library::Library {
+    // Only re-decode rejected text. A caption may combine fields from several mods.
+    pub(crate) fn check_caption<T: Captioned>(
+        &self,
+        key: &crate::resources::Key<T>,
+        raw: &serde_json::Value,
+    ) -> Result<()> {
+        T::Text::deserialize(raw)
+            .map(drop)
+            .with_context(|| self.property_context(&key.entry_path(), r#"$["text"]"#))
+    }
+}
+
 impl<T: Captioned> crate::resources::Catalogue<T> {
     pub(super) fn caption(&self, key: &crate::resources::Key<T>) -> Result<&T::Text> {
         self.get(key)?
@@ -161,14 +184,14 @@ impl<T: Captioned> crate::resources::Catalogue<T> {
 
     pub(crate) fn validate_captions(
         &self,
+        library: &crate::library::Library,
         diagnostics: &crate::diagnostics::Diagnostics,
     ) -> Result<()> {
         for (key, raw) in self.unavailable() {
             if !raw.is_null() {
-                // Reproduce the decoder's precise failure only for rejected text.
                 diagnostics.attempt(
                     &format!("{} caption {key}", T::FAMILY),
-                    T::Text::deserialize(raw).map_err(Into::into),
+                    library.check_caption(key, raw),
                 )?;
             }
         }

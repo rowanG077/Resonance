@@ -1452,6 +1452,10 @@ fn tolerant_audio_skips_missing_playback_requests() -> Result<()> {
 #[test]
 fn unprepared_sounds_and_invalid_spatial_controls_are_rejected() {
     let assets = assets();
+    let shifted = SpatialControls {
+        center_pan: 17.,
+        ..assets.effect_spatial
+    };
     observe!(
         assets.sound(Sound::Cue(60)).is_err(),
         assets.sound(Sound::Stream(1)).is_err(),
@@ -1459,7 +1463,7 @@ fn unprepared_sounds_and_invalid_spatial_controls_are_rejected() {
         spatial(Some(0.), assets.effect_spatial).unwrap() => (0, 95),
         spatial(Some(640.), assets.voice_spatial).unwrap() => (104, 95),
         spatial(None, assets.voice_spatial).unwrap() => (64, 100),
-        spatial(None, [320., 5., 17., 0., 127.]).unwrap() => (64, 100),
+        spatial(None, shifted).unwrap() => (64, 100),
     );
 }
 

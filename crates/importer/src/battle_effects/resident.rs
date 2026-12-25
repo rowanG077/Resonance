@@ -3,7 +3,7 @@ use super::*;
 use crate::battle_effect_media::effect_model;
 use resonance_content::Required;
 use resonance_content::battle_effect::{
-    self, ActorColors, AdmissionColors, Tints,
+    self, ActorColors, AdmissionColors, ElementTint, Tints,
     document::{COMMON, TECHNIQUES},
 };
 
@@ -86,9 +86,10 @@ pub(crate) fn cook(job: Import<'_>) -> Result<()> {
     let tints = feedback_tints(image)?;
     let common = package.data(2, "missing common effect bank")?;
     tints
-        .contact_effects
+        .elements
+        .all()
         .iter()
-        .all(|&member| member < common[4])
+        .all(|tint| tint.contact_effect < common[4])
         .require("contact feedback selects an absent common program")?;
     job.output.save(battle_effect::TINTS_PATH, &tints)?;
     Ok(())
@@ -122,6 +123,8 @@ fn feedback_tints(image: &PeImage) -> Result<Tints> {
     (effects == code.word(0x465748, &[0x8a, 0x80])?)
         .require("contact feedback callbacks select different tables")?;
     let flashes = code.word(0x4657ff, &[0x8b, 0x04, 0x95])?;
+    let contact_effects = image.bytes::<10>(effects)?;
+    let contact_colors = image.rows::<4>(flashes, 10)?;
     // Technique admission writes only RGB to the actor. Keep the unused
     // alpha channel opaque in the editable document.
     let admission = |at| -> Result<_> {
@@ -130,16 +133,19 @@ fn feedback_tints(image: &PeImage) -> Result<Tints> {
         Ok([r, g, b, 255])
     };
     Ok(Tints {
-        palettes,
-        colors,
+        elements: std::array::from_fn(|i| ElementTint {
+            palette: palettes[i],
+            color: colors[i],
+            contact_effect: contact_effects[i],
+            contact_color: contact_colors[i],
+        })
+        .into(),
         actors: ActorColors {
             recovery: stack_word(0x413b96, 0x14)?, // First Aid
             buff: stack_word(0x414c7e, 0x40)?,     // Sharpness
             scan: stack_word(0x466ba0, 0x48)?,     // Magic Lens
             debuff: stack_word(0x40998e, 0x4c)?,   // Power Seal
         },
-        contact_effects: *image.bytes::<10>(effects)?,
-        contact_colors: image.rows::<4>(flashes, 10)?.try_into()?,
         admission_colors: AdmissionColors {
             basic: admission(0x43f873)?,
             advanced: admission(0x43f8c3)?,

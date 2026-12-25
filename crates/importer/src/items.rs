@@ -65,13 +65,6 @@ pub(crate) fn cook(job: Import<'_>, atlas: &Atlas) -> Result<()> {
             mask &= !0x20;
         }
         let properties = properties(image, index as u32, row, &mut used_descriptions)?;
-        let equipment_stats = std::array::from_fn(|index| {
-            if index < 3 {
-                i16::from_le_bytes([row[8 + index * 2], row[9 + index * 2]])
-            } else {
-                i16::from(row[11 + index] as i8)
-            }
-        });
         let transform = half(row, 0x18)?;
         let price = u32::try_from(word(row, 4)? as i32).context("negative item price")?;
         let entry = Entry {
@@ -81,7 +74,15 @@ pub(crate) fn cook(job: Import<'_>, atlas: &Atlas) -> Result<()> {
             field_usable: row[0x17] & 1 != 0,
             battle_usable: row[0x17] & 2 != 0,
             view: views.get(&index).copied(),
-            equipment_stats,
+            stats: items::EquipmentStats {
+                slash: half(row, 8)? as i16,
+                thrust: half(row, 10)? as i16,
+                defense: half(row, 12)? as i16,
+                intelligence: i16::from(row[14] as i8),
+                accuracy: i16::from(row[15] as i8),
+                evasion: i16::from(row[16] as i8),
+                luck: i16::from(row[17] as i8),
+            },
             native_order: None,
             properties,
             price,
@@ -92,7 +93,9 @@ pub(crate) fn cook(job: Import<'_>, atlas: &Atlas) -> Result<()> {
             attention: attention.get(&index).copied(),
             meal_recovery_excluded: item_check(image, 0x4f4ad6, 4, index)?,
             battle_use: battle_use(image, index)?,
-            icon: Some(atlas.icon(Sprite::ItemImages, index)?),
+            icon: Some(items::ItemIcon::Image(
+                atlas.icon(Sprite::ItemImages, index)?,
+            )),
             model: models.get(&(index as u32)).cloned().flatten(),
             text: Caption::Ready(ItemText {
                 name: caption(row, 0)?,

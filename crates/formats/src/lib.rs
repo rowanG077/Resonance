@@ -18,8 +18,8 @@ pub mod save;
 #[cfg(feature = "media")]
 pub mod texture;
 pub use paths::{
-    PackageEntry, PackageInventory, loose_path, split_language, validate_asset_path,
-    validate_media_name, validate_path,
+    PackageEntry, PackageInventory, document_patch_target, loose_path, split_language,
+    validate_asset_path, validate_media_name, validate_path,
 };
 
 pub const MANIFEST: &str = "mod.jsonc";

@@ -389,7 +389,7 @@ resonance_content::scenarios! {
     actor_projection_keeps_saved_overlimit_and_clamps_negative_luck((menus, member) = fixture()?) {
         {
             member.equipment[0] = Some(item(1));
-            menus.items[&item(1)].equipment_stats[6] = -10;
+            menus.items[&item(1)].stats.luck = -10;
             for value in [0, 99, 100] {
                 member.overlimit = value;
                 let projected = projected_actor(menus, member)?;
@@ -432,7 +432,11 @@ resonance_content::scenarios! {
     setup {
         let (mut menus, member) = fixture()?;
         properties(&mut menus, 1).kills_damage = true;
-        menus.items[&item(2)].equipment_stats = [400, 350, 0, 0, 0, 0, 0];
+        menus.items[&item(2)].stats = resonance_content::items::EquipmentStats {
+            slash: 400,
+            thrust: 350,
+            ..Default::default()
+        };
         let weapons = (menus, member);
     }
     devils_arms_display_matches_combat_without_changing_the_saved_base {
@@ -466,7 +470,14 @@ resonance_content::scenarios! {
 
     devils_arms_previews_and_item_values_share_the_character_bonus {
         let (mut menus, mut member) = weapons;
-        menus.items[&item(1)].equipment_stats = [0, 0, -40, 10, -20, 60, -30];
+        menus.items[&item(1)].stats = resonance_content::items::EquipmentStats {
+            defense: -40,
+            intelligence: 10,
+            accuracy: -20,
+            evasion: 60,
+            luck: -30,
+            ..Default::default()
+        };
         let scores = (1..=9).map(|id| (character(id), u16::from(id) * 101)).collect();
         let stats = Projection::new(true, &scores);
         for (owner, kills) in [(6, 606), (9, 909)] {

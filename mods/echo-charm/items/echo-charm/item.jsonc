@@ -1,5 +1,6 @@
 {
   "category": "charm",
+  "icon": "items/drain-charm",
   "price": 4000,
   "text": {
     "name": "Echo Charm",

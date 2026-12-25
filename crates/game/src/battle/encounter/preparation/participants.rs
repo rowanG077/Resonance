@@ -408,7 +408,6 @@ impl Assets {
                 level: actor.equipment.stats.level,
                 grade: monster.grade,
                 steal: monster.steal.clone(),
-                steal_chance: monster.steal_chance,
                 reward: battle::rewards::EnemyReward::from_monster(
                     &enemy.monster_key,
                     monster,

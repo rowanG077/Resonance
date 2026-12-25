@@ -330,8 +330,7 @@ impl Fixture {
                 "number":1,"name":name,"location":"test","category":"unknown","unseen_count_group":0,
                 "statistics":[{"hp":1,"tp":0,"initial_hp":0,"initial_tp":0,"attack":1,"thrust":0,
                     "defense":0,"intelligence":0,"accuracy":0,"evasion":0,"luck":0,"level":1,"experience":0,"gald":0}],
-                "drops":[null,null],"drop_chances":[0,0],"grade":0,"steal":null,"steal_chance":0,
-                "attack_element":null,"preview":preview
+                "grade":0,"attack_element":null,"preview":preview
             };
             format!("{action}/action.jsonc") => json {
                 "execution":{"kind":"martial","duration":20,"recovery":1,"events":[]}

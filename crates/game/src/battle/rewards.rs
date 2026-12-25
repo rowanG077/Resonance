@@ -6,7 +6,7 @@ use resonance_battle::ActorAvailability;
 use resonance_content::{characters::Key as CharacterKey, items::Key as ItemKey};
 use resonance_content::{
     grade::Benefit,
-    monster::{BonusDrop, BonusDrops, Monster},
+    monster::{BonusDrop, BonusDrops, ItemDrop, Monster},
     session::{MAX_EXPERIENCE, MAX_GALD},
 };
 use resonance_events::GameplayRandom;
@@ -20,8 +20,7 @@ pub struct EnemyReward {
     pub monster: resonance_content::monster::Key,
     pub experience: u32,
     pub gald: u32,
-    pub drops: [Option<ItemKey>; 2],
-    pub drop_chances: [u8; 2],
+    pub drops: [Option<ItemDrop>; 2],
     pub bonus_drops: BonusDrops,
 }
 
@@ -40,7 +39,6 @@ impl EnemyReward {
             experience: stats.experience,
             gald: stats.gald,
             drops: monster.drops.clone(),
-            drop_chances: monster.drop_chances,
             bonus_drops: monster.bonus_drops.clone(),
         })
     }
@@ -285,27 +283,21 @@ impl Rewards {
         let modifiers = &input.modifiers;
         let level_difference = input.level_difference;
         let multiplier_halves = combined_multiplier_halves(input.formation_count)?;
-        let valid = |enemy: &EnemyReward| {
-            enemy
-                .drops
-                .iter()
-                .zip(enemy.drop_chances)
-                .all(|(item, chance)| item.is_none() || chance <= 100)
-        };
+        let valid = |enemy: &EnemyReward| enemy.drops.iter().flatten().all(|d| d.chance <= 100);
         ((-8..=8).contains(&level_difference)
             && input.technical_smash_bonus <= 100
             && input.enemies.iter().copied().all(valid))
         .require("invalid victory reward inputs")?;
         let mut reward = Self::default();
         for &enemy in &input.enemies {
-            let drops = enemy.drops.iter().enumerate().filter_map(|(slot, item)| {
-                let chance = enemy.drop_chances[slot];
+            let drops = enemy.drops.iter().enumerate().filter_map(|(slot, drop)| {
+                let drop = drop.as_ref()?;
                 let row = BonusDrop {
-                    chance,
+                    chance: drop.chance,
                     count: 1,
                     modifiers: true,
                 };
-                Some((item.as_ref()?, row, Some(slot)))
+                Some((&drop.item, row, Some(slot)))
             });
             reward.roll_drops(drops, Some(enemy), input, random)?;
             reward.experience = reward
@@ -635,7 +627,6 @@ pub(super) mod tests {
             experience,
             gald,
             drops: [None, None],
-            drop_chances: [0; 2],
             bonus_drops: Default::default(),
         }
     }
@@ -690,8 +681,13 @@ pub(super) mod tests {
 
     fn with_drop(experience: u32, gald: u32, chance: u8) -> EnemyReward {
         EnemyReward {
-            drops: [Some(key(1)), None],
-            drop_chances: [chance, 0],
+            drops: [
+                Some(ItemDrop {
+                    item: key(1),
+                    chance,
+                }),
+                None,
+            ],
             ..enemy(experience, gald)
         }
     }
@@ -871,16 +867,16 @@ pub(super) mod tests {
         }
         unavailable_members_and_reserve(&mut party);
         party.items.insert(key(1), 20);
+        let guaranteed = |item| Some(ItemDrop { item, chance: 100 });
         let enemies = [EnemyReward {
-            drops: [Some(key(1)), Some(key(50))],
-            drop_chances: [100; 2],
+            drops: [key(1), key(50)].map(guaranteed),
             ..enemy(8, 12)
         }];
         // Both slots drop the same item, but only one unit fits.
         let mut near_limit = party.clone();
         near_limit.items.insert(key(1), 19);
         let doubled = [EnemyReward {
-            drops: [Some(key(1)), Some(key(1))],
+            drops: [key(1), key(1)].map(guaranteed),
             ..enemies[0].clone()
         }];
         let partial = f.award(near_limit, RewardInput::new(&doubled), 1);

@@ -13,19 +13,45 @@ pub use visual::ParticleBlend;
 
 pub const TINTS_PATH: &str = "battle/effects/tints.jsonc";
 
-/// Effect palettes, element colors and actor tint requests. Effect
-/// emission uses RGB; actor requests copy all four color bytes.
-#[symphonia_script::asset(Default)]
+/// Shared battle effects, hit flashes and actor tint requests.
+#[symphonia_script::asset(strict, Default)]
 pub struct Tints {
-    pub palettes: [u8; 10],
-    pub colors: [[u8; 4]; 10],
+    pub elements: ElementTints,
     /// Actor colors selected by shared combat feedback.
     pub actors: ActorColors,
-    /// Common hit feedback selected by neutral or elemental impact.
-    pub contact_effects: [u8; 10],
-    pub contact_colors: [[u8; 4]; 10],
     /// Flash colors for enabled action families.
     pub admission_colors: AdmissionColors,
+}
+
+/// Native order is neutral, Element::ALL, then one reserved palette.
+#[symphonia_script::asset(strict, array, Copy, Default)]
+pub struct ElementTints {
+    pub neutral: ElementTint,
+    pub water: ElementTint,
+    pub wind: ElementTint,
+    pub fire: ElementTint,
+    pub earth: ElementTint,
+    pub lightning: ElementTint,
+    pub ice: ElementTint,
+    pub light: ElementTint,
+    pub darkness: ElementTint,
+    pub reserved: ElementTint,
+}
+
+impl ElementTints {
+    pub fn all(self) -> [ElementTint; 10] {
+        self.into()
+    }
+}
+
+/// Elemental particles and hit flashes use the RGB channels of each color.
+#[symphonia_script::asset(strict, Copy, Default)]
+pub struct ElementTint {
+    pub palette: u8,
+    pub color: [u8; 4],
+    /// Common program added to an elemental hit. Zero disables it.
+    pub contact_effect: u8,
+    pub contact_color: [u8; 4],
 }
 
 #[symphonia_script::asset(Default)]
@@ -52,10 +78,11 @@ pub struct EffectTint {
 
 impl Tints {
     pub fn effect(&self, element: usize) -> Option<EffectTint> {
-        let [r, g, b, _] = *self.colors.get(element)?;
+        let tint = *self.elements.all().get(element)?;
+        let [r, g, b, _] = tint.color;
         Some(EffectTint {
             enabled: element != 0,
-            palette: self.palettes[element],
+            palette: tint.palette,
             rgb: [r, g, b],
         })
     }

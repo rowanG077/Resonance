@@ -209,22 +209,16 @@ only the old override reset made both doll cases fail.
 
 ### What a new item bonus costs
 
-Changing the Dark Seal's experience bonus took **one assignment and no
-engine changes**. The game generated a patch template with
-`resonance assets patch items/dark-seal/item.jsonc`. In a temporary
-mod's `items/dark-seal/item.patch.sym`, the complete patch was
+To set the Dark Seal's experience bonus to 75%, put one property in
+`items/dark-seal/item.patch.jsonc`.
 
-```text
-script assets;
-use assets::Item;
-
-pub fn patch(original: Item) -> Item {
-    let mut edited = original;
-    edited.properties.experience_percent = 75;
-    return edited;
-}
+```json
+{ "properties": { "experience_percent": 75 } }
 ```
 
+The [modding guide](../apps/website/modding/src/items.md#equipment-and-field-actions)
+shows how to calculate a relative change in a script. Both forms use the
+same item definition. In the original check, a script set the bonus to 75%.
 The same game executable reported the mod as the source of the new
 percentage. A separate check used the loaded item's properties on the
 equipped accessory in the [victory fixture](../crates/game/src/battle/results/reward_tests.rs).
@@ -296,7 +290,7 @@ preparation. This change to enemy behavior needed no engine code.
 ## Reading the counts
 
 Since the [format 161 checkpoint](architecture.md#consolidation-results)
-the tree has lost 6,794 production and 4,120 testing lines. This includes
+the tree has lost 6,374 production and 3,950 testing lines. This includes
 the website, tools and fixtures written in Rust. Moving battle comparisons
 to the oracle tool accounts for most of the change in test ownership.
 The battle entry, preload and accessory work added 290 production lines
@@ -305,8 +299,9 @@ reserve loading and refreshing media across language changes added
 another 385 production and 94 test lines. Actor ownership, presentation
 scheduling and independent recording checks added 290 production and
 457 test lines. The [changes after the audit](architecture.md#ownership-across-transitions)
-added 1,139 production and 1,002 test lines. The offline archive verifier
-and the numeric observations are outside the Rust count.
+added 1,139 production and 1,002 test lines. The modding changes added
+420 production and 170 test lines. The offline archive verifier and the
+numeric observations are outside the Rust count.
 
 ### What a 290,000-line game used to include
 
@@ -319,15 +314,15 @@ directly. The game compiles the selected source at runtime.
 
 | Production Rust | Historical budget revision | Before this refactor | Current |
 |---|---:|---:|---:|
-| Script language, tools and stock script packaging | 9,337 | 21,917 | 19,607 |
-| Importers, writer and import commands | 38,668 | 53,359 | 45,834 |
-| Content, formats, model behavior, schema and persistence | 38,278 | 49,258 | 43,124 |
-| Game, battle, events and simulation memory | 105,978 | 129,895 | 112,577 |
-| Presentation and oracle | 75,661 | 91,520 | 78,357 |
-| Remaining packages | 19,289 | 34,956 | 20,393 |
-| Total | 287,211 | 380,905 | 319,892 |
+| Script language, tools and stock script packaging | 9,337 | 21,917 | 19,611 |
+| Importers, writer and import commands | 38,668 | 53,359 | 45,853 |
+| Content, formats, model behavior, schema and persistence | 38,278 | 49,258 | 43,530 |
+| Game, battle, events and simulation memory | 105,978 | 129,895 | 112,557 |
+| Presentation and oracle | 75,661 | 91,520 | 78,359 |
+| Remaining packages | 19,289 | 34,956 | 20,402 |
+| Total | 287,211 | 380,905 | 320,312 |
 
-The first three rows account for 22,282 of the 32,681 production lines
+The first three rows account for 22,711 of the 33,101 production lines
 above that earlier tree. The modding merge (`7f71bd857`) added 10,646
 production lines to the script group. The Steam importer merge
 (`f22746ded`) added 12,385 to the import group. Each comparison uses
@@ -343,7 +338,7 @@ the shared scenario macros. Shared setup outside those cases counts in the
 remaining rows. This scan works on source text before macro expansion.
 It can miss generated tests and misclassify helpers with several jobs.
 
-| Test Rust | Start | Format 161 | Current |
+| Test Rust | Start | Format 161 | At `8265fac59` |
 |---|---:|---:|---:|
 | Individual cases | 203,875 | 143,443 | 139,831 |
 | Comparison code outside the cases | 16,035 | 14,354 | 14,169 |
@@ -1125,19 +1120,19 @@ the member itself. These dependency sets overlap.
 
 | Package | Production Rust | Test Rust | Production change | Test change | Normal dependencies |
 |---|---:|---:|---:|---:|---:|
-| resonance-presentation | 74,118 | 49,352 | −3,840 | −17,545 | 364 |
-| resonance-importer | 45,834 | 5,921 | −1,079 | +101 | 159 |
-| resonance-game | 45,106 | 46,789 | −145 | +711 | 92 |
-| resonance-content | 39,715 | 14,996 | −691 | +82 | 83 |
-| resonance-battle | 37,851 | 44,587 | −859 | −1,345 | 84 |
-| resonance-events | 29,620 | 12,946 | +101 | −1,132 | 84 |
-| symphonia-script | 18,537 | 4,603 | +22 | −175 | 22 |
+| resonance-presentation | 74,120 | 49,367 | −3,838 | −17,530 | 364 |
+| resonance-importer | 45,853 | 5,923 | −1,060 | +103 | 159 |
+| resonance-game | 45,100 | 46,821 | −151 | +743 | 92 |
+| resonance-content | 40,112 | 15,109 | −294 | +195 | 83 |
+| resonance-battle | 37,842 | 44,587 | −868 | −1,345 | 84 |
+| resonance-events | 29,615 | 12,954 | +96 | −1,124 | 84 |
+| symphonia-script | 18,541 | 4,603 | +26 | −175 | 22 |
 | resonance-audio | 9,206 | 6,929 | −180 | +22 | 38 |
 | symphonia-constants | 3,847 | 156 | −204 | 0 | 8 |
 | resonance-oracle | 4,239 | 17,576 | +232 | +15,991 | 117 |
 | resonance-website | 2,914 | 2,086 | 0 | −342 | 157 |
-| resonance | 2,284 | 931 | +25 | 0 | 405 |
-| resonance-formats | 2,216 | 427 | +226 | 0 | 13 |
+| resonance | 2,293 | 931 | +34 | 0 | 405 |
+| resonance-formats | 2,225 | 427 | +235 | 0 | 13 |
 | asset-schema-derive | 1,193 | 0 | −299 | −27 | 4 |
 | plmpeg | 1,256 | 0 | 0 | 0 | 0 |
 | resonance-media | 886 | 585 | −103 | +18 | 50 |

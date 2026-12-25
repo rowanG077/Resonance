@@ -30,8 +30,8 @@ def enemy(root, key, rows=()):
     stats = dict(hp=1, tp=0, initial_hp=0, initial_tp=0, attack=1, thrust=0, defense=0,
                  intelligence=0, accuracy=0, evasion=0, luck=0, level=1, experience=0, gald=0)
     write(root, f"{monster}/monster.jsonc", dict(name="Test", number=1, location="test",
-        category="beast", unseen_count_group=0, statistics=[stats], drops=[None,None],
-        drop_chances=[0,0], grade=0, steal=None, steal_chance=0, attack_element=None, preview=preview))
+        category="beast", unseen_count_group=0, statistics=[stats], grade=0,
+        attack_element=None, preview=preview))
     casting = dict(base_ticks=1, opening=dict(clip="walk", rate=1, blend=0),
                    release=dict(clip="walk", rate=1, blend=0, start=0))
     profile = dict(walk_speed=1, run_speed=2, turn_ticks=1, idle_ticks=1, idle_variation=0,

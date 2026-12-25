@@ -102,6 +102,7 @@ fn independent_item_images_prepare_once_and_do_not_replace_the_shared_atlas() ->
         "items/berry/item.jsonc" => json {"category":"gel","icon":{
                 "image":"ui/icons.ktx2","size":[32,16],"rect":[0,0,8,8]
             }};
+        "items/mint/item.jsonc" => json {"category":"gel","icon":"items/gel"};
         "items/plain/item.jsonc" => json {"category":"gel"};
         "characters/00-lloyd/character.jsonc" => json {"name":"Lloyd"};
         "cooking/recipes/plain/recipe.jsonc" => value(crate::cooking::tests::recipe(
@@ -124,6 +125,10 @@ fn independent_item_images_prepare_once_and_do_not_replace_the_shared_atlas() ->
         art.sprite_with_texture(Sprite::Recipes, 0)? => None;
     );
     let (rect, texture) = art.sprite_with_texture(Sprite::ItemImages, gel)?.unwrap();
+    assert_eq!(
+        art.sprite_with_texture(Sprite::ItemImages, handle("items/mint")?)?,
+        Some((rect, texture))
+    );
     assert_eq!(rect, [0, 0, 64, 32]);
     assert_ne!(texture, MenuArt::ATLAS_TEXTURE);
     assert_eq!(art.texture(texture)?.path, "mod/gel.ktx2");
@@ -214,7 +219,7 @@ crate::scenarios! {
         let skills = ["ex-skills/test"; 4];
         let item: crate::items::Entry = serde_json::from_value(json!({
             "category": "doll", "stack_limit": 1,
-            "icon": {"image":"ui/item.ktx2","size":[32,16],"rect":[0,0,8,8]},
+            "icon": "items/shared",
             "properties": {"battle_form": {
                 "portrait": {"image":"ui/face.ktx2","size":[64,256]},
                 "model":"battle/party/test", "profile":"battle/profiles/test",
@@ -226,11 +231,15 @@ crate::scenarios! {
         }))?;
         // The fallback belongs to the item catalogue even when the face wins.
         crate::check::install! { fixture, "base";
-            "items/shared/item.jsonc" => json {"category":"gel","icon":item.icon};
+            "items/shared/item.jsonc" => json {"category":"gel","icon":{
+                "image":"ui/item.ktx2","size":[32,16],"rect":[0,0,8,8]
+            }};
             MenuArt::FONT_PATH => value(font("ui/item.ktx2", 32, 16));
         }
         let sheet = resonance_formats::ktx2::encode_rgba8(32, 16, &[255; 32 * 16 * 4])?;
         let library = fixture.open(&[])?;
+        let mut items = library.catalogue::<crate::items::Entry>()?.clone();
+        items.insert(key.clone(), item);
         let strict = Diagnostics::new(true);
         let mut source = document();
         source["images"]["lloyd_portrait"] = image("ui/item.ktx2");
@@ -238,7 +247,7 @@ crate::scenarios! {
         let prepare = |diagnostics: &Diagnostics, available: &str| -> Result<MenuArt> {
             let mut menu = MenuArt::decode(&serde_json::to_vec(&source)?, &strict)?;
             menu.prepare_resources(|_| Ok(&sheet), &library)?;
-            menu.prepare_doll_portraits(std::iter::once((&key, &item)), diagnostics, |path| {
+            menu.prepare_doll_portraits(&items, diagnostics, |path| {
                 (path == available).require_with(|| format!("bad image {path}"))
             })?;
             Ok(menu)

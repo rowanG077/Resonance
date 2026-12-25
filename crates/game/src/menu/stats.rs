@@ -97,11 +97,18 @@ impl<'a> Projection<'a> {
 
     /// With no selected wielder, report the static item values.
     pub fn equipment(&self, item: &Item, character: Option<&CharacterKey>) -> [i32; 7] {
-        let mut stats = item.equipment_stats.map(i32::from);
+        let stats = item.stats;
         let bonus = i32::from(character.map_or(0, |character| self.weapon_bonus(item, character)));
-        stats[0] += bonus;
-        stats[1] += bonus;
-        stats
+        // The equipment screen consumes its rows in display order.
+        [
+            i32::from(stats.slash) + bonus,
+            i32::from(stats.thrust) + bonus,
+            stats.defense.into(),
+            stats.intelligence.into(),
+            stats.accuracy.into(),
+            stats.evasion.into(),
+            stats.luck.into(),
+        ]
     }
 }
 

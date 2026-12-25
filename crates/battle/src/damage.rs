@@ -118,17 +118,8 @@ pub struct DamageTraits {
     pub magic_damage_boost: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Affinity {
-    #[default]
-    Normal,
-    Weak,
-    Resistant,
-    Absorb,
-    Immune,
-}
-
 pub use resonance_content::battle_projectile::DamageKind;
+pub use resonance_content::monster::Affinity;
 
 /// The same contact requested by content with resolved artwork, sound, and impulse.
 pub type HitRule = resonance_content::battle_action::ActionHit<

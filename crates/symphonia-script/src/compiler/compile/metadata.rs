@@ -259,7 +259,7 @@ impl Body<'_, '_> {
         {
             return Ok(value);
         }
-        if matches!(graph.shape(id), Shape::Json) {
+        if matches!(graph.shape(id), Shape::Json(_)) {
             return Ok(id);
         }
         at.reject(format!("unknown field {name:?}"))
@@ -279,7 +279,7 @@ impl Body<'_, '_> {
         }
         let payload = graph.payload(id).unwrap_or(id);
         Ok(match graph.shape(payload) {
-            Shape::Json => (id, id),
+            Shape::Json(_) => (id, id),
             Shape::List { element, .. } => (integer, *element),
             Shape::Tuple(elements) => {
                 let E::Number(number) = &index.kind else {
@@ -445,7 +445,7 @@ impl Body<'_, '_> {
             | Shape::Bool
             | Shape::String
             | Shape::Reference { .. }
-            | Shape::Json => {
+            | Shape::Json(_) => {
                 at.require(args.len() == 1, "scalar conversion requires one argument")?;
                 self.expr(&args[0], None)?;
                 self.emit(M::Check(id), at);

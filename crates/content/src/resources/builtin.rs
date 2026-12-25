@@ -226,7 +226,8 @@ fn menus(registry: &mut Registry) -> Result<()> {
                     skills.get(skill)?.recipe_for(owner).is_some().require_with(|| format!("compound {skill} requires one recipe for {owner}"))
                 })
             });
-        party_rules: crate::session::PartyRules = document(crate::session::PARTY_RULES);
+        party_rules: crate::session::PartyRules = document(crate::session::PARTY_RULES)
+            .validate(crate::session::PartyRules::validate);
         ex_skill_configuration: ex_skills::Configuration = document(ex_skills::PATH);
         cooking: cooking::Configuration = document(cooking::PATH);
         foraging: menu_data::FieldForaging = document(crate::foraging::PATH);

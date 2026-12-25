@@ -1,7 +1,7 @@
 //! Shared battle cues select the native recordings through named sound bindings.
 use crate::{audio_effects, audio_streams::SoundBindings, prelude::*};
 use resonance_content::{
-    battle_audio::{document, spatial_controls},
+    battle_audio::{SpatialControls, document},
     battle_voice::Sound,
     sound,
 };
@@ -54,7 +54,8 @@ pub(crate) fn bind_cues(image: &PeImage, mappings: &mut SoundBindings) -> Result
 pub(crate) fn cook(job: Import<'_>) -> Result<()> {
     let image = job.source.image();
     let double = |at| image.finite_double(at, "non-finite battle audio constant");
-    let origin = double(0x883270)?;
+    let origin_x = double(0x883270)?;
+    let center_pan = double(0x882db8)?;
     let source_voice_origin = double(0x882d48)?;
     let source_voice_scale = double(0x882950)?;
     (source_voice_origin > 0. && source_voice_scale > 0.).require("invalid voice projection")?;
@@ -62,22 +63,25 @@ pub(crate) fn cook(job: Import<'_>) -> Result<()> {
         speech_rates: Default::default(),
         reverbs: None,
         scene_mix: Some(scene_mix(image)?),
-        effect_spatial: spatial_controls([
-            origin,
-            double(0x882fb0)?,
-            double(0x882db8)?,
-            0.,
-            double(0x8829c0)?,
-        ])?,
+        effect_spatial: SpatialControls {
+            origin_x,
+            pixels_per_pan_step: double(0x882fb0)?,
+            center_pan,
+            min_pan: 0.,
+            max_pan: double(0x8829c0)?,
+        },
         // Normalize the port's voice projection to the shared 640-wide space.
-        voice_spatial: spatial_controls([
-            origin,
-            double(0x882dc0)? * origin / source_voice_origin / source_voice_scale,
-            double(0x882db8)?,
-            image.float(0x882db0)?,
-            image.float(0x882da4)?,
-        ])?,
+        voice_spatial: SpatialControls {
+            origin_x,
+            pixels_per_pan_step: double(0x882dc0)? * origin_x
+                / source_voice_origin
+                / source_voice_scale,
+            center_pan,
+            min_pan: image.float(0x882db0)?,
+            max_pan: image.float(0x882da4)?,
+        },
     };
+    definition.validate()?;
     job.output
         .save(document::PATH, &definition)
         .context("battle audio settings")

@@ -265,15 +265,10 @@ impl Party {
         let mut next = self.clone();
         let mut changed = false;
         use EquipmentSlot::*;
-        for (selected, stat) in [
-            (Weapon, usize::from(thrust)),
-            (Body, 2),
-            (Head, 2),
-            (Arm, 2),
-        ] {
+        for selected in [Weapon, Body, Head, Arm] {
             let slot = selected.index();
             let wearer = &next.members[member];
-            let value = |key: &ItemKey| menus.items[key].equipment_stats[stat];
+            let value = |key: &ItemKey| menus.items[key].stats.rating(slot, thrust);
             let equipped = wearer.equipment[slot].as_ref().map_or(0, value);
             let upgrade = next
                 .items

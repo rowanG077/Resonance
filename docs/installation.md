@@ -66,7 +66,7 @@ file cannot convert it. To keep installations separate, use a different
 [`--save-directory`](#play) for each one.
 
 If you imported an earlier asset format, run a full Steam import for
-format 164. A focused import leaves old definitions in place.
+format 165. A focused import leaves old definitions in place.
 The importer preserves an existing `local/mods/000100-ghost-wolf` folder.
 Move it outside `local/mods` before importing to get the current example
 and keep any edits. If you use the optional GameCube enhancements, include

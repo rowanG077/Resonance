@@ -28,7 +28,7 @@ workshop/prism-cross/
 │   └── effects/prism-cross/
 │       ├── flare/effect.jsonc
 │       └── spark/effect.jsonc
-├── characters/lloyd/learning.patch.sym
+├── characters/lloyd/learning.patch.jsonc
 └── source/prism-cross.blend
 ```
 
@@ -244,10 +244,10 @@ Create [`battle/artes/prism-cross/arte.jsonc`](https://github.com/rowanG077/Reso
 {{#include ../../../../mods/prism-cross/battle/artes/prism-cross/arte.jsonc}}
 ```
 
-Finally, save [`characters/lloyd/learning.patch.sym`](https://github.com/rowanG077/Resonance/blob/main/mods/prism-cross/characters/lloyd/learning.patch.sym).
+Finally, save [`characters/lloyd/learning.patch.jsonc`](https://github.com/rowanG077/Resonance/blob/main/mods/prism-cross/characters/lloyd/learning.patch.jsonc).
 
-```text
-{{#include ../../../../mods/prism-cross/characters/lloyd/learning.patch.sym}}
+```json
+{{#include ../../../../mods/prism-cross/characters/lloyd/learning.patch.jsonc}}
 ```
 
 The number 261000 controls list order. The arte's key is

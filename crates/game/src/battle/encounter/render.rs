@@ -497,7 +497,7 @@ pub(in crate::battle) fn effects<'a>(
             {
                 variants
                     .palettes
-                    .extend(tints.palettes.iter().map(|&p| [p, alpha]));
+                    .extend(tints.elements.all().map(|tint| [tint.palette, alpha]));
             }
             variants.blends.extend(blend);
         }

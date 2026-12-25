@@ -1,7 +1,7 @@
 //! Discover installed languages and resolve each layer's physical overrides.
 use super::*;
 use crate::{Required, localization::audio_resource, media};
-use resonance_formats::{PackageEntry, README};
+use resonance_formats::{PackageEntry, README, document_patch_target};
 
 #[derive(Default, Clone)]
 pub(super) struct Choices(BTreeMap<String, Choice>);
@@ -72,6 +72,7 @@ pub(super) enum Kind {
     Directory,
     Collection,
     Resource,
+    JsonPatch,
     ScriptPatch,
     Language,
     Text,
@@ -89,12 +90,15 @@ pub(super) struct Inventory {
 }
 
 impl Inventory {
-    fn record(&mut self, path: Arc<str>, kind: Kind) {
+    fn record(&mut self, path: Arc<str>, mut kind: Kind) {
         if matches!(kind, Kind::Resource) {
-            if let Some(stem) = path.strip_suffix(".patch.sym") {
-                self.documents
-                    .patches
-                    .insert(path.clone(), format!("{stem}.jsonc"));
+            if let Some(target) = document_patch_target(&path) {
+                self.documents.patches.insert(target, path.clone());
+                // The compiler needs to resolve .sym modules as files. JSONC
+                // patches are inputs to composition only.
+                if path.ends_with(".jsonc") {
+                    kind = Kind::JsonPatch;
+                }
             }
             self.documents.overlay |= path.as_ref() == "overlay.sym";
         }
@@ -113,19 +117,23 @@ impl Inventory {
             if id != Some(language) {
                 continue;
             }
-            let target = path.strip_suffix(".patch").unwrap_or(path);
+            let target = localized_target(path);
             let files = if target.ends_with(".jsonc") {
-                &mut self.layer.translations
+                &mut self.documents.translations
             } else {
                 &mut self.layer.media
             };
             files
-                .insert(target.into(), physical.clone())
+                .insert(target, physical.clone())
                 .is_none()
-                .require_with(|| format!("both a replacement and a patch for {target}"))?;
+                .require_with(|| format!("conflicting localization input {physical}"))?;
         }
         Ok(())
     }
+}
+
+pub(super) fn localized_target(path: &str) -> String {
+    document_patch_target(path).unwrap_or_else(|| path.to_owned())
 }
 
 impl Choices {
@@ -298,9 +306,9 @@ impl Choices {
                 Kind::ScriptPatch
             });
         }
-        (logical == target || target.ends_with(".jsonc") && target != DESCRIPTOR)
-            .require_with(|| format!("invalid localization patch {path}"))?;
-        Ok(language.supply(audio_resource(target)))
+        (logical == target).require_with(|| format!("invalid localization patch {path}"))?;
+        let document = document_patch_target(target);
+        Ok(language.supply(audio_resource(document.as_deref().unwrap_or(target))))
     }
 
     /// A removed mod may leave either saved preference unavailable. Resolve

@@ -83,29 +83,24 @@ Use a different path for every decision you want the save to remember.
 
 ## Attach each task to a field
 
-Save this file as `workshop/cache/fields/ossa-trail-0350/field.patch.sym`.
+Save this file as `workshop/cache/fields/ossa-trail-0350/field.patch.jsonc`.
 
-```text
-script assets;
-use assets::Field;
-
-pub fn patch(original: Field) -> Field {
-    let mut field = original;
-    field.entry = Some(Field::EntryTask {
-        task: "orchard::delivery::start",
-        arguments: [],
-        on: Field::EntryWhen::Arrival,
-    });
-    return field;
+```json
+{
+  "entry": {
+    "task": "orchard::delivery::start",
+    "arguments": [],
+    "on": "arrival"
+  }
 }
 ```
 
-Copy it to `workshop/cache/fields/ossa-trail-0351/field.patch.sym`. In
+Copy it to `workshop/cache/fields/ossa-trail-0351/field.patch.jsonc`. In
 that copy change `orchard::delivery::start` to `orchard::delivery::finish`. Notice how
 `scripts/orchard/delivery.sym` becomes `orchard::delivery` relative to the
 script root. Both bindings point at the same module.
 
-`Arrival` runs on entry from another field. `Entry` also runs after
+`"arrival"` runs on entry from another field. `"entry"` also runs after
 restoring a save. The task waits for the first player-controlled update
 once the field is ready. Saving is unavailable while it is queued or
 active. A field has one optional `entry` binding. If a second mod sets

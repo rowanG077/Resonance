@@ -9,7 +9,6 @@ use crate::{
     menu_data::{NamedText, TechniqueUse},
     resources::property,
 };
-use serde_json::Value;
 pub const BINDINGS: &str = "bindings/artes.jsonc";
 pub type Key = crate::resources::Key<Entry>;
 impl crate::resources::Resource for Entry {
@@ -235,7 +234,6 @@ pub struct Entry {
     pub rules: Definition,
     pub menu: Menu,
     #[serde(default, skip_serializing_if = "crate::menu::Caption::missing")]
-    #[asset_schema(as = "Value")]
     pub text: crate::menu::Caption<NamedText>,
 }
 #[symphonia_script::asset(omit_none, Default, PartialEq, Eq)]

@@ -7,6 +7,7 @@ pub type PoolKey = Key<Pool>;
 impl Resource for Formation {
     resource_paths!("formation", "battle/formations");
     fn validate(&self) -> Result<()> {
+        crate::monster::validate_bonus_drops(&self.bonus_drops)?;
         self.actors
             .iter()
             .all(|actor| actor.count > 0)

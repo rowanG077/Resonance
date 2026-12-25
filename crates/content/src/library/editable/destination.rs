@@ -26,7 +26,6 @@ pub(super) fn preflight(asset: &Asset, root: &Path) -> Result<PathBuf> {
         &asset.packages[position]
     } else {
         disabled = selection::Choices::default().scan(None, Layer::package(root)?)?;
-        check_translation(asset, &disabled.layer, &disabled.package)?;
         &disabled.package
     };
     if let Some(source) = package.supplier(&asset.name)? {
@@ -88,28 +87,6 @@ pub(super) fn preflight(asset: &Asset, root: &Path) -> Result<PathBuf> {
     Ok(output)
 }
 
-// A localization diff needs the original lines even if a later edit
-// has replaced all its properties in the final document.
-fn check_translation(asset: &Asset, layer: &Layer, package: &PackageInventory) -> Result<()> {
-    let conflict = if matches!(asset.kind, Kind::Document) && asset.name == asset.owner {
-        package.translation_diff(&asset.owner)
-    } else {
-        layer
-            .translations
-            .get(&asset.owner)
-            .map(Arc::as_ref)
-            .filter(|path| path.ends_with(".patch") || *path == asset.name)
-    };
-    if let Some(path) = conflict {
-        anyhow::bail!(
-            "{} would change the input to {}. Export to a mod that loads after that layer",
-            asset.name,
-            layer.contribution(path)
-        );
-    }
-    Ok(())
-}
-
 fn check_order(asset: &Asset, start: usize) -> Result<()> {
     let remaining = asset
         .library
@@ -117,10 +94,6 @@ fn check_order(asset: &Asset, start: usize) -> Result<()> {
         .layers
         .get(start..)
         .context("invalid mod position")?;
-    for (layer, package) in remaining.iter().zip(&asset.packages[start..]) {
-        check_translation(asset, layer, package)?;
-    }
-
     // A full document contains every resolved property, including English
     // translations. Moving any of them earlier can change what overlays
     // read, even when those overlays only write to other documents.

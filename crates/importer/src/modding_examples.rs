@@ -21,8 +21,8 @@ pub(crate) fn ghost_wolf(stage: &Path) -> Result<()> {
         bundled!("battle/effects/ghost-wolf/launch/effect.jsonc"),
         bundled!("battle/effects/ghost-wolf/release/effect.jsonc"),
         bundled!("battle/effects/ghost-wolf/vapor/effect.jsonc"),
-        bundled!("battle/unison.patch.sym"),
-        bundled!("characters/lloyd/learning.patch.sym"),
+        bundled!("battle/unison.patch.jsonc"),
+        bundled!("characters/lloyd/learning.patch.jsonc"),
     ] {
         stage.save_bytes(path, bytes)?;
     }

@@ -57,27 +57,15 @@ pub(super) fn read(
 }
 
 impl Layer {
-    /// Only line patches need source text. Preserve comments and formatting
-    /// on loose inputs and reconstruct the standalone writer's text for rows.
-    pub(super) fn read_document(
-        &self,
-        path: &str,
-        row: Option<Value>,
-        keep_text: bool,
-    ) -> Result<(Value, Option<Arc<[u8]>>)> {
+    pub(super) fn read_document(&self, path: &str, row: Option<Value>) -> Result<Value> {
         if let Some(value) = row {
-            let bytes = keep_text
-                .then(|| resonance_formats::json::to_vec(&value))
-                .transpose()?
-                .map(Arc::from);
-            return Ok((value, bytes));
+            return Ok(value);
         }
         let bytes = self
             .open(path)?
             .with_context(|| format!("missing selected input {path}"))?
             .read(crate::preparation::JSON_LIMIT)?;
-        let value = decode_value(&bytes)
-            .with_context(|| format!("{} ({}): {path}", self.name, self.source.origin()))?;
-        Ok((value, keep_text.then_some(bytes)))
+        decode_value(&bytes)
+            .with_context(|| format!("{} ({}): {path}", self.name, self.source.origin()))
     }
 }

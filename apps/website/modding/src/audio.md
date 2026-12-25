@@ -343,3 +343,22 @@ voices at 50%, preserving quieter lines. Adjust `music_percent` and
 `other_voice_percent` from 0 to 100 and set `fade_ms` in milliseconds.
 Omit `scene_mix` to leave levels unchanged. Test overlapping attacks
 and listen to the transition back to normal play.
+
+### Keep battle voices closer to center
+
+Put this in `battle/audio.patch.jsonc` in your mod to narrow the stereo
+range of positioned voices. Use `effect_spatial` for battle effects.
+
+```json
+{ "voice_spatial": { "min_pan": 48, "max_pan": 80 } }
+```
+
+Pan runs from 0 (left) through 64 (center) to 127 (right). A sound at
+`origin_x` uses `center_pan`, which must lie between the two limits.
+Steam places the origin at 320 on a 640-pixel screen. Sounds without
+a position stay centered.
+
+`pixels_per_pan_step` sets how far a sound moves across the screen
+for one step of pan. It also sets the volume drop at the edges, capped
+at 10%. Steam uses 10 for voices and 5 for effects, so at either edge
+voices play at 90% volume and effects at 95%.

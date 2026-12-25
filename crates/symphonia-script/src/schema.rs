@@ -24,8 +24,9 @@ pub enum Shape {
     },
     Float(u8),
     String,
-    /// Deliberately dynamic Serde JSON values; typed documents never use this implicitly.
-    Json,
+    /// Optional content can retain malformed JSON until the consumer decides
+    /// how to recover. When known, keep its intended type for authoring tools.
+    Json(Option<TypeId>),
     Option(TypeId),
     List {
         element: TypeId,
@@ -60,7 +61,10 @@ pub enum Shape {
 impl Shape {
     fn children(&self) -> Vec<TypeId> {
         match self {
-            Shape::Option(id) | Shape::Alias(id) | Shape::StringReference { string: id, .. } => {
+            Shape::Json(Some(id))
+            | Shape::Option(id)
+            | Shape::Alias(id)
+            | Shape::StringReference { string: id, .. } => {
                 vec![*id]
             }
             Shape::List { element, .. } => vec![*element],
@@ -217,7 +221,7 @@ impl<'a, const COLLECT: bool, const COMPACT: bool> Traversal<'a, COLLECT, COMPAC
         let id = graph.resolve_type::<COLLECT>(id);
         let fail = || format!("expected {}", graph.get(id).name);
         Ok(match &graph.get(id).shape {
-            Shape::Json => value,
+            Shape::Json(_) => value,
             Shape::Unit if value.is_null() => value,
             Shape::Bool if value.is_boolean() => value,
             Shape::String if value.is_string() => value,
@@ -950,7 +954,7 @@ impl Graph {
 
     fn nominal(&self, target: TypeId, mut source: TypeId) -> bool {
         let target = self.resolve_alias(target);
-        if matches!(self.get(target).shape, Shape::Json) {
+        if matches!(self.get(target).shape, Shape::Json(_)) {
             return true;
         }
         for _ in 0..self.nodes.len() {
@@ -1172,7 +1176,7 @@ schema!((), |_| Shape::Unit);
 schema!(bool, |_| Shape::Bool);
 schema!(String, |_| Shape::String);
 schema!(str, |_| Shape::String);
-schema!(Value, |_| Shape::Json);
+schema!(Value, |_| Shape::Json(None));
 schema!(f32, |_| Shape::Float(32));
 schema!(f64, |_| Shape::Float(64));
 

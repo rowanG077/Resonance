@@ -659,8 +659,9 @@ between prediction and drawing.
 
 For an existing mechanic, start with [Echo Charm](../mods/echo-charm).
 Its [item](../mods/echo-charm/items/echo-charm/item.jsonc) sets
-`properties.free_arte_chance`. Its [overlay](../mods/echo-charm/overlay.sym)
-selects a shop and reuses an icon. Another charm using this rule needs
+`properties.free_arte_chance` and names another item as its icon source.
+The [shop patch](../mods/echo-charm/shops/snow-white/shop.patch.jsonc)
+sets its display order on one shelf. Another charm using this rule needs
 content only. Check the [other examples](../mods/README.md) and
 [script APIs](../scripts/README.md) before adding a host function.
 
@@ -884,6 +885,7 @@ separate when the limits were set.
 | Preserve edited resources during partial imports and language changes | 318,463 | 210,381 | 528,844 | 17 | 595 |
 | Bind equipment to actions, order scene updates and verify recorded combat | 318,753 | 210,838 | 529,591 | 17 | 595 |
 | Settle combat once, validate scene entry and protect published data | 319,892 | 211,840 | 531,732 | 17 | 595 |
+| Named equipment and monster data, JSONC patches and field discovery, format 165 | 320,312 | 212,010 | 532,322 | 17 | 595 |
 
 The table groups related packages, including the former device, cooking
 and playback packages under Audio. The battle comparisons count toward
@@ -892,18 +894,18 @@ Their move changes the package totals and leaves the overall count intact.
 
 | Area | Production start | 161 | Current | Testing start | 161 | Current |
 |---|---:|---:|---:|---:|---:|---:|
-| Presentation | 87,018 | 77,958 | 74,118 | 80,895 | 66,897 | 49,352 |
-| Battle | 44,472 | 38,710 | 37,851 | 60,114 | 45,932 | 44,587 |
-| Game and simulation memory | 50,635 | 45,251 | 45,106 | 55,253 | 46,078 | 46,789 |
-| Events | 34,788 | 29,519 | 29,620 | 18,353 | 14,078 | 12,946 |
-| Content, schema and model behavior | 48,520 | 41,898 | 40,908 | 17,875 | 14,941 | 14,996 |
+| Presentation | 87,018 | 77,958 | 74,120 | 80,895 | 66,897 | 49,367 |
+| Battle | 44,472 | 38,710 | 37,842 | 60,114 | 45,932 | 44,587 |
+| Game and simulation memory | 50,635 | 45,251 | 45,100 | 55,253 | 46,078 | 46,821 |
+| Events | 34,788 | 29,519 | 29,615 | 18,353 | 14,078 | 12,954 |
+| Content, schema and model behavior | 48,520 | 41,898 | 41,305 | 17,875 | 14,941 | 15,109 |
 | Audio | 10,922 | 9,386 | 9,206 | 9,772 | 6,907 | 6,929 |
-| Scripting and script commands | 21,917 | 19,585 | 19,607 | 11,126 | 9,213 | 8,559 |
-| Importers and texture command | 52,254 | 46,913 | 45,834 | 6,781 | 5,820 | 5,921 |
-| Media, file formats and saves | 5,384 | 4,235 | 4,358 | 1,168 | 994 | 1,012 |
+| Scripting and script commands | 21,917 | 19,585 | 19,611 | 11,126 | 9,213 | 8,559 |
+| Importers and texture command | 52,254 | 46,913 | 45,853 | 6,781 | 5,820 | 5,923 |
+| Media, file formats and saves | 5,384 | 4,235 | 4,367 | 1,168 | 994 | 1,012 |
 | Oracle | 4,502 | 4,007 | 4,239 | 1,707 | 1,585 | 17,576 |
-| Constants, game command and website | 20,493 | 9,224 | 9,045 | 4,015 | 3,515 | 3,173 |
-| **Total** | **380,905** | **326,686** | **319,892** | **267,059** | **215,960** | **211,840** |
+| Constants, game command and website | 20,493 | 9,224 | 9,054 | 4,015 | 3,515 | 3,173 |
+| **Total** | **380,905** | **326,686** | **320,312** | **267,059** | **215,960** | **212,010** |
 
 The first pass combined packages and shared test setups and observations.
 Outside Rust, it added 70 lines of tabular test cases and a 241-line

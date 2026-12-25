@@ -200,7 +200,7 @@ impl MenuSprites {
         ];
         let mut recipe_rects = vec![[0; 4]; recipes.len()];
         for (index, (_, item)) in items.iter().enumerate() {
-            if let Some(icon) = &item.icon {
+            if let Some(icon) = item.resolved_icon(items)? {
                 let slot = usize::from(crate::menu_data::ui_handle(index)?);
                 item_rects[slot] = icon.rect;
                 images.insert(

@@ -1,5 +1,6 @@
 {
   "category": "ring",
+  "icon": "items/attack-ring",
   "price": 3000,
   "text": {
     "name": "Momentum Ring",

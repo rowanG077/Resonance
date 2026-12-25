@@ -255,8 +255,10 @@ fn invalid_reward_resources_do_not_publish_party_randomness_or_results() -> Resu
         if invalid_drop {
             let reward =
                 &mut Arc::make_mut(&mut fixture.lifecycle.live_mut().setup).enemies[0].reward;
-            reward.drops[0] = Some(ItemKey::new("items/missing")?);
-            reward.drop_chances[0] = 100;
+            reward.drops[0] = Some(resonance_content::monster::ItemDrop {
+                item: ItemKey::new("items/missing")?,
+                chance: 100,
+            });
         } else {
             let title = fixture.live().party.members[0].title.clone();
             rules(&mut fixture.lifecycle.live_mut().session)

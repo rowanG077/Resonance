@@ -22,7 +22,7 @@ pub struct EquipmentTraits {
 // totals, while a weapon's slash and thrust additions remain independent.
 macro_rules! party_stats {
     ($member:ident; $($field:ident: $stat:ident($base:expr, $units:literal, $cap:expr)
-        $(+ equipment[$slot:literal])?;)+) => {
+        $(+ equipment.$bonus:ident)?;)+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
         pub struct Stats {
             $(pub $field: u16,)+
@@ -31,8 +31,8 @@ macro_rules! party_stats {
             fn base($member: &Member) -> Self {
                 Self { $($field: ($base / $units).min($cap),)+ }
             }
-            fn equip(&mut self, flat: [i16; 7]) {
-                $($(add(&mut self.$field, flat[$slot].into(), $cap);)?)+
+            fn equip(&mut self, flat: resonance_content::items::EquipmentStats) {
+                $($(add(&mut self.$field, flat.$bonus.into(), $cap);)?)+
             }
             fn bonus(&mut self, $member: &Member, bonus: &ExStatBonus) {
                 $(if bonus.stat == ExStat::$stat {
@@ -54,13 +54,13 @@ party_stats! {
     hp: MaxHp(m.base_stats[0], 1, BASE_STAT_LIMITS[0]);
     tp: MaxTp(m.base_stats[1], 1, BASE_STAT_LIMITS[1]);
     strength: Strength(m.base_stats[2], 10, 3000);
-    slash: Strength(m.base_stats[2], 10, 3000) + equipment[0];
-    thrust: Strength(m.base_stats[2], 10, 3000) + equipment[1];
-    defense: Defense(m.base_stats[3], 10, 3000) + equipment[2];
-    intelligence: Intelligence(m.base_stats[4], 10, 999) + equipment[3];
-    accuracy: Accuracy(m.base_stats[6], 10, 999) + equipment[4];
-    evasion: Evasion(m.base_stats[5], 10, 999) + equipment[5];
-    luck: Luck(u16::from(m.luck) * 10, 10, 999) + equipment[6];
+    slash: Strength(m.base_stats[2], 10, 3000) + equipment.slash;
+    thrust: Strength(m.base_stats[2], 10, 3000) + equipment.thrust;
+    defense: Defense(m.base_stats[3], 10, 3000) + equipment.defense;
+    intelligence: Intelligence(m.base_stats[4], 10, 999) + equipment.intelligence;
+    accuracy: Accuracy(m.base_stats[6], 10, 999) + equipment.accuracy;
+    evasion: Evasion(m.base_stats[5], 10, 999) + equipment.evasion;
+    luck: Luck(u16::from(m.luck) * 10, 10, 999) + equipment.luck;
 }
 
 impl Member {
@@ -185,7 +185,7 @@ impl Member {
         };
         for item in self.gear(data) {
             if COMBAT {
-                stats.equip(item.equipment_stats);
+                stats.equip(item.stats);
             }
             for b in &item.properties.stat_bonuses {
                 bonus(&mut stats, b);

@@ -153,11 +153,9 @@ fn prepare(formation: u16, solo_regal: bool) -> Result<Fixture> {
         // Enemy-only Fire Ball must prepare its contact particles and cast palette
         // even when the party has no Fire Ball resource dependency.
         let tints: battle_effect::Tints = assets.files.json(battle_effect::TINTS_PATH)?;
-        let fire = 3;
-        let common = super::stored_spell_art(&prepared.effects, tints.palettes[fire])?;
-        let contact = common
-            .source
-            .program(usize::from(tints.contact_effects[fire]))?;
+        let fire = tints.elements.fire;
+        let common = super::stored_spell_art(&prepared.effects, fire.palette)?;
+        let contact = common.source.program(usize::from(fire.contact_effect))?;
         for member in contact.iter().filter_map(|event| match event.operation {
             battle_effect::EffectOperation::Spawn { particle, .. } => Some(particle),
             _ => None,

@@ -6,7 +6,6 @@ use resonance_content::menu_data;
 use resonance_content::session::NARIKIRI_SLOT;
 use resonance_events::ScriptResult;
 use resonance_events::party::Stats;
-use symphonia_constants::EquipmentSlot;
 
 pub fn has_battle_forms(session: &SessionData) -> bool {
     session
@@ -17,8 +16,7 @@ pub fn has_battle_forms(session: &SessionData) -> bool {
 }
 
 pub fn has_distinct_thrust(item: &menu_data::Item) -> bool {
-    let [slash, thrust, ..] = item.equipment_stats;
-    thrust != 0 && thrust != slash
+    item.stats.thrust != 0 && item.stats.thrust != item.stats.slash
 }
 
 /// The two optimization choices only apply to the dual-sword role. A mod
@@ -152,13 +150,8 @@ pub fn equipment_items_for(
                 .then(|| data.item_ui_handle(key).ok())?
         })
         .collect();
-    let stat = if slot == EquipmentSlot::Weapon.index() {
-        0
-    } else {
-        2
-    };
     super::items::sort(data, &mut items, "listed equipment", |item| {
-        let bonus = std::cmp::Reverse(item.equipment_stats[stat]);
+        let bonus = std::cmp::Reverse(item.stats.rating(slot, false));
         (
             by_parameter.then_some(bonus),
             (!by_parameter).then_some(item.category),

@@ -127,8 +127,8 @@ resonance_content::scenarios! {
     battle_equip_uses_the_script_for_optimization_and_remembers_item_details {
         native.party.members[8].equipment[0] = Some(item(1));
         native.party.items = [(item(1), 1), (item(2), 1)].into();
-        native.menus.items[&item(1)].equipment_stats[0] = 10;
-        native.menus.items[&item(2)].equipment_stats[0] = 20;
+        native.menus.items[&item(1)].stats.slash = 10;
+        native.menus.items[&item(2)].stats.slash = 20;
         let mut f = native.start()?;
         let menus = Arc::make_mut(&mut Arc::make_mut(&mut f.lifecycle.live_mut().session).rules);
         for id in [1, 2] {
@@ -182,8 +182,12 @@ resonance_content::scenarios! {
         let character = member.character.clone();
         native.party.battles.kills.insert(character, 123);
         native.party.items = [(item(2), 1), (item(3), 1)].into();
-        native.menus.items[&item(1)].equipment_stats = [10, 20, 0, 0, 0, 0, 0];
-        native.menus.items[&item(2)].equipment_stats[6] = 30;
+        native.menus.items[&item(1)].stats = resonance_content::items::EquipmentStats {
+            slash: 10,
+            thrust: 20,
+            ..Default::default()
+        };
+        native.menus.items[&item(2)].stats.luck = 30;
         native.menus.items[&item(2)].properties.stat_bonuses = vec![
             ExStatBonus {
                 stat: ExStat::Strength,
@@ -195,7 +199,7 @@ resonance_content::scenarios! {
             },
         ];
         native.menus.items[&item(3)].properties.kills_damage = true;
-        native.menus.items[&item(3)].equipment_stats[6] = -5;
+        native.menus.items[&item(3)].stats.luck = -5;
         let mut f = native.stage(|_, setup| setup.devils_arms_unlocked = true)?;
         // Give the in-memory items the same slot rules as a weapon and an accessory.
         let items = &mut Arc::make_mut(&mut Arc::make_mut(&mut f.lifecycle.live_mut().session).rules).items;

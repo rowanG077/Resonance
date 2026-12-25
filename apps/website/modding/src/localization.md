@@ -18,18 +18,23 @@ Create `workshop/dutch/localization/nl/language.jsonc`.
 {"label":"Nederlands"}
 ```
 
-Translate Apple Gel in `workshop/dutch/localization/nl/items/apple-gel/item.jsonc`.
+Translate Apple Gel in
+`workshop/dutch/localization/nl/items/apple-gel/item.patch.jsonc`.
 
 ```json
-{
-  "/text/name": "Appelgel"
-}
+{"text": {"name": "Appelgel"}}
 ```
 
-The key is a JSON Pointer. It selects `name` inside `text`. The item keeps
-its description, price and effects, including edits from earlier layers.
-To add a property that doesn't exist, supply the containing object instead.
-Include the other properties you want to keep in that object.
+This changes one property when Dutch text is selected. The description,
+price and effects keep their values from earlier layers. Use the same
+[nested fields](layers.md#change-only-the-fields-you-need) as an ordinary
+item patch.
+
+The importer can also store a translation in `item.jsonc` with a
+JSON Pointer for each change.
+For example, `{"/text/name":"Appelgel"}` selects the same name. Pointers
+can target individual entries in lists and require an existing target.
+Choose one of these two forms per document and language in your mod.
 
 To edit an existing translation, export it into your mod. This command
 writes only the fields that French changes, as JSON Pointers. The comparison
@@ -66,19 +71,11 @@ document path. Keep `language.jsonc` separate.
 
 ## Patch a translation
 
-A diff targets one document. For a collection entry, use the standalone
-format shown in the first Apple Gel example. Run
-`./resonance mod init workshop/spelling`, then save this diff with a final newline at
-`workshop/spelling/localization/nl/items/apple-gel/item.jsonc.patch`.
+Run `./resonance mod init workshop/spelling` and save a second edit in
+`workshop/spelling/localization/nl/items/apple-gel/item.patch.jsonc`.
 
-```diff
---- a/item.jsonc
-+++ b/item.jsonc
-@@ -1,3 +1,3 @@
- {
--  "/text/name": "Appelgel"
-+  "/text/name": "Appelgelei"
- }
+```json
+{"text": {"name": "Appelgelei"}}
 ```
 
 ```sh
@@ -86,18 +83,8 @@ format shown in the first Apple Gel example. Run
 ```
 
 The Dutch name should now read **Appelgelei**. Omit the `localization/nl/`
-prefix from the check to inspect the English item.
-
-**Patch the current version.** If A translates an item, B replaces the
-whole item and C patches it, C edits B's version. Use B's Dutch file if it
-includes one. Otherwise, make the diff against B's full item. The change
-still applies only in Dutch.
-
-Removing a pointer from a translation reveals the inherited value. After
-a typed patch or overlay changes the document, get the full
-JSON for your diff with `--check-mods` and the preceding layers enabled.
-To set a name regardless of the previous spelling, use a small translation
-file like the one in [the first mod](#add-a-language).
+prefix from the check to inspect the English item. Remove the spelling mod
+to get **Appelgel** again.
 
 ## Translate dialogue
 

@@ -23,12 +23,15 @@ pub type Key = crate::resources::Key<Entry>;
 impl crate::resources::Resource for Entry {
     resource_paths!("item", "items");
     fn validate(&self) -> Result<()> {
-        if let Some(icon) = &self.icon {
+        if let Some(ItemIcon::Image(icon)) = &self.icon {
             crate::library::validate_path(&icon.image)?;
         }
         Ok(())
     }
     fn validate_links(&self, _: &Key, library: &crate::library::Library) -> Result<()> {
+        if matches!(self.icon, Some(ItemIcon::Shared(_))) {
+            crate::resources::property(r#"$["icon"]"#, self.resolved_icon(library.catalogue()?))?;
+        }
         if let Some(form) = &self.properties.battle_form {
             crate::arte::document::validate_profile_skills(library, &form.profile, &form.artes)?;
         }
@@ -46,8 +49,7 @@ pub struct Entry {
     pub field_usable: bool,
     pub battle_usable: bool,
     pub view: Option<menu_data::ItemView>,
-    /// Slash, thrust, defense, intelligence, accuracy, evasion and luck.
-    pub equipment_stats: [i16; 7],
+    pub stats: EquipmentStats,
     /// Break inventory sort ties. Defaults to the first matching native binding.
     pub native_order: Option<u32>,
     pub properties: EquipmentProperties,
@@ -58,10 +60,68 @@ pub struct Entry {
     pub attention: Option<menu_data::ItemAttention>,
     pub meal_recovery_excluded: bool,
     pub model: Option<crate::battle_model::document::EquipmentKey>,
-    pub icon: Option<Icon>,
+    pub icon: Option<ItemIcon>,
     #[serde(default, skip_serializing_if = "crate::menu::Caption::missing")]
-    #[asset_schema(as = "Value")]
     pub text: crate::menu::Caption<ItemText>,
+}
+
+/// Flat bonuses in displayed points. An omitted statistic contributes zero.
+#[symphonia_script::asset(sparse, strict, Copy, Default, PartialEq, Eq)]
+pub struct EquipmentStats {
+    pub slash: i16,
+    pub thrust: i16,
+    pub defense: i16,
+    pub intelligence: i16,
+    pub accuracy: i16,
+    pub evasion: i16,
+    pub luck: i16,
+}
+
+impl EquipmentStats {
+    /// Equip's parameter sort and automatic equipment use the same comparison.
+    pub fn rating(self, slot: usize, thrust: bool) -> i16 {
+        if slot != symphonia_constants::EquipmentSlot::Weapon.index() {
+            self.defense
+        } else if thrust {
+            self.thrust
+        } else {
+            self.slash
+        }
+    }
+}
+
+/// A shared icon follows the referenced item's final image and crop across mods.
+#[symphonia_script::asset]
+#[serde(untagged)]
+pub enum ItemIcon {
+    Shared(Key),
+    Image(Icon),
+}
+
+impl Entry {
+    pub(crate) fn resolved_icon<'a>(
+        &'a self,
+        items: &'a Catalogue<Self>,
+    ) -> Result<Option<&'a Icon>> {
+        let Some(mut icon) = self.icon.as_ref() else {
+            return Ok(None);
+        };
+        let mut seen = BTreeSet::new();
+        loop {
+            match icon {
+                ItemIcon::Image(image) => return Ok(Some(image)),
+                ItemIcon::Shared(key) => {
+                    seen.insert(key)
+                        .require_with(|| format!("cyclic item icon reference at {key}"))?;
+                    icon = items
+                        .get(key)?
+                        .icon
+                        .as_ref()
+                        .with_context(|| format!("{key} has no icon"))?;
+                }
+            }
+        }
+    }
 }
 
 #[symphonia_script::asset(strict)]

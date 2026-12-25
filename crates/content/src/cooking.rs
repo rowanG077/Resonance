@@ -44,7 +44,6 @@ pub struct Recipe {
     pub order: i32,
     pub icon: Option<crate::items::Icon>,
     #[serde(default)]
-    #[asset_schema(as = "Value")]
     pub text: crate::menu::Caption<runtime::NamedText>,
     pub effects: Vec<runtime::MealEffect>,
     pub required: Vec<Ingredient>,
@@ -126,7 +125,10 @@ pub fn captions(
 ) -> Result<Option<runtime::CookingText>> {
     let configuration = library.document::<Configuration>(PATH)?;
     for (key, raw) in library.catalogue::<Recipe>()?.unavailable() {
-        diagnostics.decode::<runtime::NamedText>(&format!("recipe caption {key}"), raw.clone())?;
+        diagnostics.attempt(
+            &format!("recipe caption {key}"),
+            library.check_caption(key, raw),
+        )?;
     }
     diagnostics.attempt(
         "cooking captions",

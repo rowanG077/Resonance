@@ -38,7 +38,6 @@ pub use mods::{check_mod_root, discover_mods, init_mod, select_mods, starter_man
 pub use resonance_formats::{MANIFEST, Manifest};
 mod metadata;
 mod selection;
-mod translations;
 pub(crate) use resonance_formats::json::decode as decode_value;
 
 /// The same strict JSONC codec is used by importers and selected runtime input.
@@ -84,7 +83,7 @@ pub(crate) fn decode_selected<T: de::DeserializeOwned + Send + Sync + 'static>(
     decode(bytes).map(Arc::new)
 }
 
-pub const VERSION: u32 = 164;
+pub const VERSION: u32 = 165;
 const ENGLISH: (&str, &str) = ("english", "english");
 /// The game contract, independent of the release used to import its content.
 pub const GAME: &str = "tales-of-symphonia";
@@ -179,7 +178,6 @@ struct Layer {
     manifest: Option<Manifest>,
     members: Arc<HashMap<Arc<str>, Member>>,
     media: BTreeMap<String, Arc<str>>,
-    translations: BTreeMap<String, Arc<str>>,
     name: String,
     source: Source,
 }
@@ -191,7 +189,6 @@ impl Layer {
             manifest: None,
             members: Default::default(),
             media: Default::default(),
-            translations: Default::default(),
         }
     }
 
@@ -750,14 +747,29 @@ impl Library {
         self.index.provenance(path, property)
     }
 
+    /// A semantic check can combine fields contributed by different mods.
+    /// Attribute it to the changed descendants or the enclosing definition.
+    pub fn property_context(&self, document: &str, property: &str) -> String {
+        let mut sources = String::new();
+        for (field, writer) in self
+            .property_sources(document)
+            .filter(|(field, _)| field.starts_with(property))
+        {
+            sources.push_str(&format!("\n  {field} written by {writer}"));
+        }
+        if sources.is_empty()
+            && let Some(source) = self.provenance(document, property)
+        {
+            sources = format!(" written by {source}");
+        }
+        format!("{document}{property}{sources}")
+    }
+
     pub(crate) fn attribute(&self, document: &str, error: anyhow::Error) -> anyhow::Error {
         let property = error
             .downcast_ref::<crate::resources::PropertyError>()
             .map_or("$", |error| error.path.as_str());
-        let context = match self.provenance(document, property) {
-            Some(source) => format!("{document}{property}, written by {source}"),
-            None => format!("{document}{property}"),
-        };
+        let context = self.property_context(document, property);
         error.context(context)
     }
 

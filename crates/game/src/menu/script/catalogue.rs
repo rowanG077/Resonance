@@ -88,7 +88,7 @@ menu_reads! {
         };
         let stats = record.statistics.get(variant).ok_or("invalid monster variant")?;
         let checked = |v| i32::try_from(v).map_err(|_| "monster stat exceeds i32");
-        let item = |id: &Option<resonance_content::items::Key>| items::optional_id(data, id.as_ref());
+        let drop = |slot: usize| items::optional_id(data, record.drops[slot].as_ref().map(|d| &d.item));
     } -> Monster {
         category: TEXT = t.insert(&record.category)?,
         location: TEXT = t.insert(&record.location)?,
@@ -98,20 +98,19 @@ menu_reads! {
             checked(stats.experience)?, checked(stats.gald)?,
         ],
         location_known: Bool = known.location,
-        steal = item(&record.steal)?,
+        steal = items::optional_id(data, record.steal.item.as_ref())?,
         steal_known: Bool = known.steal,
         attack_element = record.attack_element.map_or(-1, |e| e as i32),
-        weaknesses = record.weaknesses.len() as i32,
-        resistances = record.resistances.len() as i32,
-        drops: [I32; 2] = [item(&record.drops[0])?, item(&record.drops[1])?],
+        weaknesses = record.affinities.book_elements(true).count() as i32,
+        resistances = record.affinities.book_elements(false).count() as i32,
+        drops: [I32; 2] = [drop(0)?, drop(1)?],
         drops_known: [Bool; 2] = [known.drops[0], known.drops[1]],
     };
     catalogue::element(row, index: usize, weakness: Bool) -> I32 => |h| {
         let (_, Record::Monster(_, record, _)) = entry(h, row)? else {
             return Err("not a monster record".into());
         };
-        let elements = if weakness { &record.weaknesses } else { &record.resistances };
-        *elements.get(index).ok_or("invalid element index")? as i32
+        record.affinities.book_elements(weakness).nth(index).ok_or("invalid element index")? as i32
     };
 }
 

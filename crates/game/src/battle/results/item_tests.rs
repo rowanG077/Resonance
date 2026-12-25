@@ -465,8 +465,8 @@ fn stealing_consumes_each_enemy_once_even_when_inventory_is_full() -> Result<()>
     let mut candidate = native
         .stage(|_, setup| {
             for enemy in &mut setup.enemies {
-                enemy.steal = Some(item.clone());
-                enemy.steal_chance = 21;
+                enemy.steal.item = Some(item.clone());
+                enemy.steal.chance = 21;
             }
         })?
         .lifecycle
@@ -506,7 +506,9 @@ fn stealing_consumes_each_enemy_once_even_when_inventory_is_full() -> Result<()>
     observe!(candidate.steal(other)?.is_none(), candidate.setup.enemies[0].reward.drops => drops);
     // A guaranteed attempt cannot create an absent steal item.
     candidate.stolen_enemies = Default::default();
-    Arc::get_mut(&mut candidate.setup).unwrap().enemies[0].steal = None;
+    Arc::get_mut(&mut candidate.setup).unwrap().enemies[0]
+        .steal
+        .item = None;
     assert!(candidate.steal(guaranteed)?.is_none());
     // Rover can take Gald without an item; capacity still consumes the attempt.
     Arc::get_mut(&mut candidate.setup).unwrap().enemies[0]

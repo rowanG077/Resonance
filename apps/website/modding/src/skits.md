@@ -39,17 +39,10 @@ the notification appears and what happens after the skit ends.
 ## Change the notification title
 
 Run `./resonance mod init workshop/stranger`, then save this as
-`workshop/stranger/skits/an-assassin/skit.patch.sym`.
+`workshop/stranger/skits/an-assassin/skit.patch.jsonc`.
 
-```text
-script assets;
-use assets::Skit;
-
-pub fn patch(original: Skit) -> Skit {
-    let mut skit = original;
-    skit.title = "A Mysterious Stranger";
-    return skit;
-}
+```json
+{ "title": "A Mysterious Stranger" }
 ```
 
 ```sh
@@ -281,8 +274,13 @@ named track replaces the current named track. Placing a cutout with
 ### Try the blink
 
 Put the portrait and its three KTX2 files in `workshop/stranger`.
-In your title patch, add `skit.script = "skits/an-assassin/blink.sym";`
-before `return skit;`. Save this short test as
+Add a `script` field to the title patch in `skits/an-assassin/skit.patch.jsonc`.
+
+```json
+{ "title": "A Mysterious Stranger", "script": "skits/an-assassin/blink.sym" }
+```
+
+Save this short test as
 `workshop/stranger/skits/an-assassin/blink.sym`. A `script field;` task
 can play a named track directly inside a skit.
 
@@ -308,5 +306,5 @@ operations in the entry task and its helpers. Preview and gameplay run
 the same check before playback.
 
 Reload `skits/an-assassin` in the preview. Look for two blinks
-in 400 ticks. Remove the `skit.script` assignment to restore
+in 400 ticks. Remove the `script` field from your patch to restore
 the dialogue and the original numbered timelines.

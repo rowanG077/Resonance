@@ -649,7 +649,7 @@ impl Responses<'_> {
         };
         let target = &frame.actors[actor];
         if let (Some(tints), Some(bank)) = (&self.resources.tints, self.resources.common) {
-            let index = element.map_or(0, |element| element as usize + 1);
+            let tint = tints.elements.all()[element.map_or(0, |element| element as usize + 1)];
             let mut emit = |effect_owner, member| {
                 cues.push(Cue::DeferredEffect(bank.effect(member).at(
                     effect_owner,
@@ -674,9 +674,8 @@ impl Responses<'_> {
                     }
                 }
                 GuardResult::None => {
-                    let elemental = tints.contact_effects[index];
-                    if element.is_some() && elemental != 0 {
-                        emit(actor, u16::from(elemental));
+                    if element.is_some() && tint.contact_effect != 0 {
+                        emit(actor, u16::from(tint.contact_effect));
                     }
                     let impact = if element.is_some() || repeated {
                         Art::CompactImpact
@@ -690,7 +689,7 @@ impl Responses<'_> {
                 }
             }
             if result.is_unblocked_damage() && !overlimit && !self.rescued.contains(&actor) {
-                let [r, g, b, _] = tints.contact_colors[index];
+                let [r, g, b, _] = tint.contact_color;
                 cues.push(Cue::ActorPulse {
                     actor,
                     color: [r, g, b],

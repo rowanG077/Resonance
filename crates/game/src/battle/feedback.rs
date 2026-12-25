@@ -7,7 +7,7 @@ mod tests;
 use super::{model::ModelSource, voice::Resolver};
 use resonance_battle::{
     ActionKey, Activity, ActorId, BattleFrame, CastPhase, Cue, EffectAppearance, EffectFollow,
-    MotionBinding, RescueKind, Sound, TechniqueId, VoicePriority, VoiceTiming,
+    Element, MotionBinding, RescueKind, Sound, TechniqueId, VoicePriority, VoiceTiming,
 };
 use resonance_content::battle_effect::Tints;
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
@@ -316,9 +316,9 @@ impl Feedback {
                 .map(CommonEffect::raw),
             );
             members.extend(
-                tints.contact_effects[..9]
+                tints.elements.all()[..=Element::ALL.len()]
                     .iter()
-                    .copied()
+                    .map(|tint| tint.contact_effect)
                     .filter(|&key| key != 0)
                     .map(u16::from),
             );

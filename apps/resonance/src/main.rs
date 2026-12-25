@@ -144,12 +144,6 @@ impl Player {
 }
 
 fn main() -> anyhow::Result<()> {
-    // SAFETY: This is the first operation in main, before starting any threads
-    // or installing plugins. Respect an explicit opt-out, but capture the
-    // originating anyhow stack for ordinary user launches by default.
-    if std::env::var_os("RUST_LIB_BACKTRACE").is_none() {
-        unsafe { std::env::set_var("RUST_LIB_BACKTRACE", "1") };
-    }
     #[cfg(feature = "player")]
     if crash_dumps::command()? {
         return Ok(());
@@ -166,6 +160,11 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(feature = "player")]
 fn launch(args: Args) -> anyhow::Result<()> {
+    // SAFETY: the player has not started worker threads or installed plugins yet.
+    // Authoring commands keep Rust's opt-in backtraces.
+    if std::env::var_os("RUST_LIB_BACKTRACE").is_none() {
+        unsafe { std::env::set_var("RUST_LIB_BACKTRACE", "1") };
+    }
     let reports = logging::init();
     let _dumps = if args.player.no_crash_dumps {
         None

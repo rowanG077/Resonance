@@ -14,17 +14,10 @@ a martial action with a spell.
 
 Run `./resonance mod init workshop/wolf-cost`. This patch depends
 on Ghost Wolf. Save it as
-`workshop/wolf-cost/battle/artes/ghost-wolf/arte.patch.sym`.
+`workshop/wolf-cost/battle/artes/ghost-wolf/arte.patch.jsonc`.
 
-```text
-script assets;
-use assets::Arte;
-
-pub fn patch(original: Arte) -> Arte {
-    let mut arte = original;
-    arte.rules.tp_cost = 8;
-    return arte;
-}
+```json
+{ "rules": { "tp_cost": 8 } }
 ```
 
 ```sh
@@ -60,16 +53,10 @@ uses the learned spell directly.
 
 ## Give the player access
 
-Open `mods/ghost-wolf/characters/lloyd/learning.patch.sym`.
+Open `mods/ghost-wolf/characters/lloyd/learning.patch.jsonc`.
 
-```text
-script assets;
-use assets::Learning;
-use std;
-
-pub fn patch(original: Learning) -> Learning {
-    return std::map::insert(original, "battle/artes/ghost-wolf", 260000);
-}
+```json
+{{#include ../../../../mods/ghost-wolf/characters/lloyd/learning.patch.jsonc}}
 ```
 
 This puts the arte on Lloyd's learning list. **260000 is a display order.**
@@ -245,18 +232,11 @@ alternate tracks, in `voice_choice` and `weighted_voice`, and for the
 success and failure lines of a steal. The cue must point to an effect.
 To play a sound only on impact, give the hit an effect cue number.
 For example, define an [effect sound](audio.md) at
-`audio/sounds/my-mod/impact` and add a cue in `bindings/sounds.patch.sym`.
+`audio/sounds/my-mod/impact` and add a cue in `bindings/sounds.patch.jsonc`.
 Cue numbers are shared across mods, so check that the number is free.
 
-```text
-script assets;
-use assets::SoundBindings;
-
-pub fn patch(original: SoundBindings) -> SoundBindings {
-    let mut cues = original;
-    cues[65000] = "audio/sounds/my-mod/impact";
-    return cues;
-}
+```json
+{ "65000": "audio/sounds/my-mod/impact" }
 ```
 
 On a copy of Item Thief, set `contact.hit.sound` to `65000` in
@@ -502,7 +482,7 @@ You can also assign a `normal` or `martial` action. A battle form uses
 its neutral attack for this strike. The opener's weapon visibility
 changes end with the action, even on a miss.
 
-Read `mods/ghost-wolf/battle/unison.patch.sym`. It inserts the arte key
+Read `mods/ghost-wolf/battle/unison.patch.jsonc`. It inserts the arte key
 into `placements` with `distance: 80` and `duration: 62`. A learned
 offensive arte targeting an enemy needs a placement to appear as a Unison
 choice. Try assigning it after the story unlocks Unison Attacks.

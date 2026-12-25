@@ -127,7 +127,7 @@ mod tests {
         let (mut session, mut party) = fixture();
         let data = crate::menu_fixture::rules_mut(&mut session);
         // Sort by attack reverses the alphabetical list and changes the preview.
-        data.items.get_mut(&item(2)).unwrap().equipment_stats[0] = 77;
+        data.items.get_mut(&item(2)).unwrap().stats.slash = 77;
         party.members[1].hp = 0;
         party.items = [(item(1), 1), (item(2), 1)].into();
         let mut menu = field_menu(Page::Equip, (session, party), Some(Arc::new(catalog)));

@@ -12,7 +12,6 @@ impl crate::characters::CharacterBound for Skill {
 #[symphonia_script::asset(sparse, strict, defaults)]
 pub struct Skill {
     #[serde(default)]
-    #[asset_schema(as = "Value")]
     pub text: crate::menu::Caption<runtime::ExCaption>,
     pub effects: BTreeSet<runtime::ExEffect>,
     pub stat_bonuses: Vec<runtime::ExStatBonus>,
@@ -115,8 +114,8 @@ pub fn captions(
     diagnostics.attempt(
         "EX skill captions",
         (|| {
-            if let Some((_, raw)) = library.catalogue::<Skill>()?.unavailable().next() {
-                serde_json::from_value::<runtime::ExCaption>(raw.clone())?;
+            if let Some((key, raw)) = library.catalogue::<Skill>()?.unavailable().next() {
+                library.check_caption(key, raw)?;
             }
             Ok(runtime::ExSkillText {
                 labels: serde_json::from_value(configuration.labels.clone())?,

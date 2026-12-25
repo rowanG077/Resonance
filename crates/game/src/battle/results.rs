@@ -79,8 +79,7 @@ pub struct PreparedEnemy {
     pub actor: ActorId,
     pub level: u8,
     pub grade: i16,
-    pub steal: Option<ItemKey>,
-    pub steal_chance: u8,
+    pub steal: resonance_content::monster::Steal,
     pub reward: EnemyReward,
 }
 
@@ -1051,17 +1050,18 @@ impl resonance_battle::item::Provider for Candidate {
             .setup
             .enemy(request.target)
             .context("steal target has no prepared monster")?;
-        (enemy.steal_chance <= 100).require("invalid enemy steal chance")?;
-        if enemy.steal.is_none() && !request.gald {
+        let steal = &enemy.steal;
+        (steal.chance <= 100).require("invalid enemy steal chance")?;
+        if steal.item.is_none() && !request.gald {
             return Ok(None);
         }
         if self.stolen_enemies.contains(request.target)
-            || (!request.guaranteed && request.adjusted_roll >= u16::from(enemy.steal_chance))
+            || (!request.guaranteed && request.adjusted_roll >= u16::from(steal.chance))
         {
             return Ok(None);
         }
-        let name = enemy
-            .steal
+        let name = steal
+            .item
             .as_ref()
             .map(|item| {
                 self.session
@@ -1078,7 +1078,7 @@ impl resonance_battle::item::Provider for Candidate {
             (None, None) => unreachable!(),
         };
         // Capacity affects acquisition, not the successful attempt or depletion.
-        if let Some(item) = &enemy.steal {
+        if let Some(item) = &steal.item {
             self.party
                 .change_item(&self.session, item, 1)
                 .map_err(anyhow::Error::msg)?;

@@ -98,6 +98,14 @@ pub fn split_language(path: &str) -> (Option<&str>, &str) {
     }
 }
 
+/// Both forms of a document patch reserve the same public asset name.
+pub fn document_patch_target(path: &str) -> Option<String> {
+    let stem = path
+        .strip_suffix(".patch.jsonc")
+        .or_else(|| path.strip_suffix(".patch.sym"))?;
+    Some(format!("{stem}.jsonc"))
+}
+
 /// The ZIP checker and the game agree on which paths are assets, private
 /// media storage (possibly supplying one named member), or documentation.
 pub enum PackageEntry {
@@ -154,12 +162,15 @@ fn validate_package_path(path: &str, directory: bool) -> Result<PackageEntry> {
         "metadata must use .jsonc: {path}"
     );
     if !directory
-        && language.is_none()
-        && let Some(stem) = path.strip_suffix(".jsonc.patch")
+        && let Some(target) = path.strip_suffix(".txt")
+        && (target.ends_with(".jsonc") || target.ends_with(".patch.sym"))
     {
         anyhow::bail!(
-            "unexpected {path}. Use {stem}.patch.sym for a typed patch or localization/<language>/{path} for a translation diff"
+            "unexpected {path}. Show file name extensions and remove the final .txt to save it as {target}"
         );
+    }
+    if !directory && let Some(stem) = path.strip_suffix(".jsonc.patch") {
+        anyhow::bail!("unexpected {path}. Use {stem}.patch.jsonc to change individual properties");
     }
     Ok(Content)
 }
@@ -201,12 +212,13 @@ impl PackageInventory {
         match &kind {
             PackageEntry::Storage(Some(key)) => self.member(key.clone(), file)?,
             PackageEntry::Content if !directory => {
-                if let Some(stem) = path.strip_suffix(".patch.sym") {
-                    self.member(format!("{stem}.jsonc").into(), file)?;
-                } else if let Some(target) = path.strip_suffix(".patch")
-                    && (target.ends_with(".sym") || target.starts_with("localization/"))
+                if let Some(target) = path.strip_suffix(".patch")
+                    && (target.ends_with(".sym")
+                        || target.ends_with(".messages") && target.starts_with("localization/"))
                 {
-                    self.member(target.into(), file)?;
+                    self.record(target.into(), false, Some(file), false)?;
+                } else {
+                    self.reserve_patch(path, &file)?;
                 }
             }
             _ => {}
@@ -215,7 +227,15 @@ impl PackageInventory {
     }
 
     pub fn member(&mut self, name: Arc<str>, source: Arc<str>) -> Result<()> {
+        self.reserve_patch(&name, &source)?;
         self.record(name, false, Some(source), false)
+    }
+
+    fn reserve_patch(&mut self, path: &str, source: &Arc<str>) -> Result<()> {
+        if let Some(target) = document_patch_target(path) {
+            self.record(target.into(), false, Some(source.clone()), false)?;
+        }
+        Ok(())
     }
 
     /// The merged namespace permits a later layer to replace the exact same file.
@@ -267,17 +287,6 @@ impl PackageInventory {
             }
         }
         Ok(None)
-    }
-
-    /// A full document replaces its translations too. A line diff in any
-    /// language needs the input it had before the export.
-    pub fn translation_diff(&self, owner: &str) -> Option<&str> {
-        self.names.values().find_map(|entry| {
-            let path = entry.via.as_deref()?;
-            (path.ends_with(".patch")
-                && matches!(split_language(&entry.path), (Some(_), target) if target == owner))
-            .then_some(path)
-        })
     }
 
     pub fn remove(&mut self, name: &str) {

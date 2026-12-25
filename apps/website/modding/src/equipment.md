@@ -14,29 +14,29 @@ Run the following command and read the merged item.
 ./resonance --no-default-mods --mod mods/martel-chamber --check-mods items/momentum-ring/item.jsonc
 ```
 
-Open `mods/martel-chamber/items/momentum-ring/item.jsonc`. Four parts of
+Open `mods/martel-chamber/items/momentum-ring/item.jsonc`. Five parts of
 the definition matter here.
 
 | Property | Meaning |
 | --- | --- |
 | `"category": "ring"` | Treat this as a ring in the inventory and equipment system. |
+| `"icon": "items/attack-ring"` | Reuse the Attack Ring icon. |
 | `"characters": "all"` | Allow all characters. For a restricted item, use a list such as `["characters/lloyd"]`. Omitting eligibility allows nobody to equip it. |
 | `"combo_damage": {"per_hit": 0.3, "limit": 15}` inside `properties` | Add 0.3% for each prior hit in the target's current combo, up to 15%. |
 | `properties.descriptions` | Look up Status captions in separate description entries. |
 
 ## Award the ring after a battle
 
-Open `mods/martel-chamber/overlay.sym`. The first few lines borrow the
-Attack Ring icon. Further down, the mod copies a Golem and changes the
-first item in its drop table.
+Open `mods/martel-chamber/overlay.sym`. The mod copies a Golem and changes the
+first item in its drop table. The `use assets::Monster;` line at the top
+of the overlay brings the drop type into scope.
 
 ```text
-golem.drops[0] = Some("items/momentum-ring");
-golem.drop_chances[0] = 100;
+golem.drops[0] = Some(Monster::ItemDrop { item: "items/momentum-ring", chance: 100 });
 ```
 
-The two zeroes select the same slot. A chance of 100 gives the party
-the ring every time this boss falls. Keep the two assignments above
+Slot zero is the first Monster Book drop. A chance of 100 gives the party
+the ring every time this boss falls. Keep the assignment above
 the line that inserts the Glass Golem into the library.
 
 Copy `mods/martel-chamber` to `workshop/quick-ring` and play
@@ -147,7 +147,7 @@ using full resource keys.
 | `artes`, `guard`, `shortcuts` | List each arte once. Include the guard and each starting shortcut as base artes. Provide four shortcut slots with `null` for empty slots. |
 | `overlimit_links` | Optional hidden finishers. Each link names a `finisher` and one list of source artes, either `after` or `replace`. |
 | `ex_skills` | Set a display `name`, a `board` and four `initial` skill keys, one from each gem level in ascending order. |
-| `unison_artes` | List eligible [Unison](artes.md#put-ghost-wolf-in-unison) choices in menu order. The first is the default and must be a base arte. Use `unison` for this form's events by scene and `battle/unison.patch.sym` for new combinations. |
+| `unison_artes` | List eligible [Unison](artes.md#put-ghost-wolf-in-unison) choices in menu order. The first is the default and must be a base arte. Use `unison` for this form's events by scene and `battle/unison.patch.jsonc` for new combinations. |
 
 To enable a hidden command from the form’s [battle profile](characters.md#adjust-a-battle-profile),
 include its output in `artes` along with its trigger, training requirements
@@ -201,11 +201,11 @@ cost. A replacement charges only the finisher's cost.
 
 To start a new game with one doll, adapt the
 [party patch](characters.md#give-a-new-party-spending-money) in
-`game/party.patch.sym`. Add `use std;` after the import and replace the
-Gald assignment with this line, substituting your item key.
+`game/party.patch.jsonc`. Put your item's key under `initial.items`.
+This example grants one doll and leaves the rest of the inventory alone.
 
-```text
-party.initial.items = std::map::insert(party.initial.items, "items/orchard/doll", 1);
+```json
+{ "initial": { "items": { "items/orchard/doll": 1 } } }
 ```
 
 Test a battle, then unequip the doll, save, reload and give it to a second

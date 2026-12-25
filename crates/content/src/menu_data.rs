@@ -140,8 +140,9 @@ impl Library {
             CUSTOMIZE_PATH,
             RENAME_PATH,
         ] {
-            self.contains_key(path)
-                .require_with(|| format!("missing content resource {path}"))?;
+            if !self.contains_key(path) {
+                return Err(self.attribute(path, anyhow::anyhow!("missing required menu data")));
+            }
         }
         Ok(())
     }
@@ -244,11 +245,11 @@ impl MenuData {
             status.validate_descriptions(diagnostics)?;
         }
         if presentation.items.is_some() {
-            items.validate_captions(diagnostics)?;
+            items.validate_captions(library, diagnostics)?;
         }
         let titles = library.catalogue::<crate::titles::Entry>()?;
-        titles.validate_captions(diagnostics)?;
-        techniques.entries.validate_captions(diagnostics)?;
+        titles.validate_captions(library, diagnostics)?;
+        techniques.entries.validate_captions(library, diagnostics)?;
         Ok(Self {
             grade_shop,
             group_item_gate,

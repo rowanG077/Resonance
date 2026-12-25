@@ -8,7 +8,8 @@ use crate::{
 use resonance_content::{
     battle_enemy::document as enemy,
     menu_data::{Element, MONSTER_BOOK_PATH},
-    model_preview, monster,
+    model_preview,
+    monster::{self, Affinity},
     resources::Key,
 };
 use symphonia_constants::MonsterId;
@@ -219,19 +220,25 @@ pub(crate) fn catalogue(job: Import<'_>) -> Result<()> {
         let family = half(metadata, 0x2a)?;
         (family < 13 && row[9] < 54).require("invalid enemy family/location")?;
         native!(attack = metadata[0] => attack <= 8, "invalid attack element");
-        let affinities: [i8; 9] = std::array::from_fn(|i| metadata[1 + i] as i8);
-        let elements = |test: fn(i8) -> bool| {
-            Element::ALL
-                .into_iter()
-                .enumerate()
-                .filter_map(|(i, e)| test(affinities[i + 1]).then_some(e))
-                .collect::<Vec<_>>()
-        };
+        let affinities: [Affinity; 9] = read_array(|i| {
+            Ok(match metadata[1 + i] {
+                0 => Affinity::Normal,
+                1 => Affinity::Weak,
+                2 => Affinity::Resistant,
+                3 => Affinity::Absorb,
+                4 => Affinity::Immune,
+                code => bail!("unknown affinity {code} at slot {i} for {key}"),
+            })
+        })?;
         let item = |at| {
             let id = half(metadata, at)?;
             (id != 0)
                 .then(|| crate::items::source_key(u32::from(id)))
                 .transpose()
+        };
+        // Empty native slots can still carry a percentage, but never roll.
+        let drop = |at, chance| -> Result<_> {
+            Ok(item(at)?.map(|item| monster::ItemDrop { item, chance }))
         };
         let record = monster::Monster {
             data: monster::Data {
@@ -241,16 +248,15 @@ pub(crate) fn catalogue(job: Import<'_>) -> Result<()> {
                 category: menu.caption(categories, u32::from(family))?,
                 unseen_count_group: row[8],
                 statistics,
-                drops: [item(0x48)?, item(0x4a)?],
-                drop_chances: [metadata[0x4e], metadata[0x4f]],
+                drops: [drop(0x48, metadata[0x4e])?, drop(0x4a, metadata[0x4f])?],
                 bonus_drops: Default::default(),
                 grade: half(metadata, 0x1f6)? as i16,
-                steal: item(0x4c)?,
-                steal_chance: metadata[0x50],
+                steal: monster::Steal {
+                    item: item(0x4c)?,
+                    chance: metadata[0x50],
+                },
                 attack_element: attack.checked_sub(1).map(|i| Element::ALL[usize::from(i)]),
-                affinities,
-                weaknesses: elements(|v| v == 1),
-                resistances: elements(|v| v > 1),
+                affinities: affinities.into(),
             },
             preview: preview_key(id)?,
         };

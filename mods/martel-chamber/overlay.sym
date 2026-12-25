@@ -1,14 +1,11 @@
 script assets;
 use assets::Library;
 use assets::Enemy;
+use assets::Monster;
 use std;
 
 pub fn patch(original: Library) -> Library {
     let mut library = original;
-    let mut ring = library.items["items/momentum-ring"];
-    ring.icon = library.items["items/attack-ring"].icon;
-    library.items["items/momentum-ring"] = ring;
-
     let mut field = library.fields["fields/martel-chamber"];
     // Keep the hall's stone door, interaction, ring and teleport sounds.
     for cue in library.fields["fields/martel-temple-0307"].audio.effects {
@@ -36,8 +33,7 @@ pub fn patch(original: Library) -> Library {
     }
     golem.number = highest + 1;
     golem.name = "Glass Golem";
-    golem.drops[0] = Some("items/momentum-ring");
-    golem.drop_chances[0] = 100;
+    golem.drops[0] = Some(Monster::ItemDrop { item: "items/momentum-ring", chance: 100 });
     golem.preview = "models/previews/martel-chamber/hollow-bell";
     golem.location = "Glass Choir";
     golem.statistics[0].hp = 4200;

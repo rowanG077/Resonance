@@ -68,7 +68,7 @@ pub(super) fn spawn<P>(
     fixed_hp: Option<u32>,
     recoil: &resonance_content::battle_recoil::Table,
 ) -> Result<resonance_battle::Actor> {
-    use resonance_battle::{Affinity::*, Collider, OverLimit};
+    use resonance_battle::{Collider, OverLimit};
     let row = monster
         .statistics
         .get(variant)
@@ -78,13 +78,7 @@ pub(super) fn spawn<P>(
     let collider = rules.body_collider;
     let gear = &mut actor.equipment;
     gear.base_element = monster.attack_element;
-    gear.affinities = monster.affinities.map(|code| match code {
-        1 => Weak,
-        2 => Resistant,
-        3 => Absorb,
-        4 => Immune,
-        _ => Normal,
-    });
+    gear.affinities = monster.affinities.into();
 
     actor.body.collider = Some(Collider::standing(collider.radius, collider.height));
     actor.overlimit = OverLimit::new(

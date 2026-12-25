@@ -573,10 +573,12 @@ resolution on each axis. Paint the 128 × 128 region starting at 1638, 2.
 Keep the metadata unchanged if you increase the resolution again.
 
 For one completely independent icon, use a small KTX2 with its own path.
-In the item definition set the image to that path, the size to `[32,32]`
-and the rectangle to `[0,0,32,32]`. If you adapt [Pear Gel](items.md),
-also remove the icon-copying block in its overlay. That later step would
-otherwise replace your new reference with the Pear icon again.
+For [Pear Gel](items.md), replace the value `"items/pear"` in the `icon`
+field with this object. Use the actual path and dimensions of your image.
+
+```json
+{ "image": "ui/orchard/pear.ktx2", "size": [32,32], "rect": [0,0,32,32] }
+```
 
 ## Textures and palettes
 
@@ -613,17 +615,10 @@ also use mipmaps. Keep `lod` settings such as `bias`, `min`, `max` and
 Steam's default speed is 0, which shows text immediately. Try making
 the preview reveal one character every three updates. Run
 `./resonance mod init workshop/slow-text`, then create
-`workshop/slow-text/game/options.patch.sym`.
+`workshop/slow-text/game/options.patch.jsonc`.
 
-```text
-script assets;
-use assets::Options;
-
-pub fn patch(original: Options) -> Options {
-    let mut options = original;
-    options.defaults.message_speed = 3;
-    return options;
-}
+```json
+{ "defaults": { "message_speed": 3 } }
 ```
 
 Test with a separate player data directory.

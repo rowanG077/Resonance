@@ -1,5 +1,5 @@
 //! Metadata-only battle selection uses the same catalogue and playback bank as fields.
-use super::spatial_controls;
+use super::SpatialControls;
 use crate::prelude::*;
 use crate::{
     battle_voice::Sound,
@@ -27,8 +27,8 @@ pub struct Definition {
     #[asset_schema(as = "std::collections::BTreeMap<sound::RecordedKey, u32>")]
     pub speech_rates: SpeechRates,
     pub reverbs: Option<crate::field_audio::reverb::Presets>,
-    pub effect_spatial: [f32; 5],
-    pub voice_spatial: [f32; 5],
+    pub effect_spatial: SpatialControls,
+    pub voice_spatial: SpatialControls,
     pub scene_mix: Option<SceneMix>,
 }
 pub struct Catalogue {
@@ -130,8 +130,8 @@ impl Selection {
 }
 impl Definition {
     pub fn validate(&self) -> Result<()> {
-        spatial_controls(self.effect_spatial)?;
-        spatial_controls(self.voice_spatial)?;
+        self.effect_spatial.validate().context("effect_spatial")?;
+        self.voice_spatial.validate().context("voice_spatial")?;
         if let Some(mix) = self.scene_mix {
             (mix.music_percent <= 100 && mix.other_voice_percent <= 100)
                 .require("battle scene mix percentages must be in 0..=100")?;

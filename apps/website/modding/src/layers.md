@@ -42,7 +42,7 @@ What value does `original.price` have? Run both commands and find
 
 In the first run, `original` in `gel-fee` already contains 200. In the
 second, the fixed-price edit discards the fee. Neither run raises an error.
-Both programs are valid. Only the player can decide which result makes sense.
+Both patches are valid. Only the player can decide which result makes sense.
 
 Read the report above the JSON. The line saying the base supplied the
 document identifies the physical file. The arrows show the layers that
@@ -147,27 +147,55 @@ this command produces 210 again.
    A later collection replaces only the entries it supplies, even if the
    collection filenames match. Select recordings by
    [audio language](localization.md#add-a-dub).
-2. **Run adjacent metadata patches.** Pass each inherited document to its
-   typed patch. For example, `items/apple-gel/item.patch.sym` changes
-   just the price.
+2. **Apply adjacent patches.** Use `item.patch.jsonc` to set specific
+   fields, or `item.patch.sym` for a calculation such as adding 10 to the
+   current price. Choose one per document in a given layer.
+
 3. **Run the root `overlay.sym`.** One program receives the current
-   library. It can borrow an icon for Unison Force and add it to Marble's
-   stock in the same pass.
+   library. For example, [Martel Chamber](martel-chamber.md) copies a
+   Golem, changes its drops and adds the new monster to the library.
 4. **Apply document translations.** The same rule covers inherited entries,
    files in this mod and entries created by its overlay. A
    [localized patch](localization.md#patch-a-translation) works on the
    current version of its target. The next mod sees the translated values.
 
 Resonance repeats those steps for the next layer. An overlay sees the full
-documents **and** adjacent edits in its own layer. This makes the
-[shop example](items.md) work. An overlay can't fetch a value from a
-future layer. Typed links are checked against the final library, so a
+documents **and** adjacent edits in its own layer. It can't fetch a value from a future layer. Typed links are checked against the final library, so a
 document can still *reference* a key supplied later.
 
 Gameplay script edits follow the same directory order. A `.sym.patch` is a
 text diff against the script selected so far. A later complete `.sym` replaces
 the source, including earlier diffs. The [script lesson](scripts.md) shows
 how to make edits that can share a file.
+
+## Change only the fields you need
+
+A JSONC patch follows the same structure as the document it edits. For
+example, save this in `items/apple-gel/item.patch.jsonc` to restore 40% of
+maximum HP both in the field and during battle.
+
+```json
+{
+  "field_use": { "hp": 40 },
+  "battle_use": { "hp": 40 },
+  "text": { "description": "Restores 40% of Max HP." }
+}
+```
+
+The two actions keep their targeting, TP recovery and usage flags. Another
+mod can still change the name or price in either order. If both mods set
+the same number, the later mod wins.
+
+| Value in a patch | Effect |
+| --- | --- |
+| Object | Update only the keys you supply, including nested keys. |
+| Number, string or boolean | Set that value. Zero and `false` are ordinary values. |
+| Array | Replace the whole list. Use a [script](#predict-a-price) to calculate an edit based on the earlier list. |
+| `null` | Remove an existing key. Optional fields regain their default. Removing a required or missing key fails. |
+
+Use an adjacent patch for an inherited object. A new item needs a complete
+`item.jsonc`. To inspect the patch, ask `--check-mods` for the resulting
+`item.jsonc` and look for the path of each changed field in the report.
 
 ## Decide how to handle a collision
 

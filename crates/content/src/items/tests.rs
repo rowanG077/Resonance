@@ -22,7 +22,7 @@ fn document() -> Fixture {
         };
         key("blade").entry_path() => json {
             "category":"dual_blades","characters":["characters/lloyd","characters/kratos"],
-            "equipment_stats":[12,0,0,0,-3,0,0],"properties":{"attack_element":"fire"}
+            "stats":{"slash":12,"accuracy":-3},"properties":{"attack_element":"fire"}
         };
         key("key").entry_path() => json {"category":"key_item","battle_usable":true,"characters":"all"};
     }
@@ -38,11 +38,12 @@ crate::scenarios! {
             let gel = key("apple-gel");
             let sword = key("blade");
             let strict = Diagnostics::new(true);
-            let stock = prepared(f)?;
+            let library = f.open(&[])?;
+            let stock = library.catalogue::<Entry>()?;
             let weapon = &stock[&sword];
             let lloyd = crate::characters::Key::new("characters/lloyd")?;
             let kratos = crate::characters::Key::new("characters/kratos")?;
-            stock.validate_captions(&strict)?;
+            stock.validate_captions(&library, &strict)?;
         } => [
             stock[&gel].stack_limit() => 20,
             stock[&item].stack_limit() => 1,
@@ -50,7 +51,10 @@ crate::scenarios! {
             weapon.characters.contains(&lloyd),
             weapon.characters.contains(&kratos),
             matches!(stock[&item].characters, Characters::Group(CharacterGroup::All)),
-            stock[&sword].equipment_stats => [12, 0, 0, 0, -3, 0, 0],
+            weapon.stats.slash => 12,
+            weapon.stats.accuracy => -3,
+            weapon.stats.thrust => 0,
+            serde_json::to_value(weapon.stats)? => json!({"slash":12,"accuracy":-3}),
             stock[&gel].field_usable,
             !stock[&gel].battle_usable,
             stock[&item].battle_usable,
@@ -122,14 +126,34 @@ fn named_item_actions_use_stat_points_and_named_encounter_auras() -> Result<()> 
 crate::scenarios! {
     setup { let f = document(); }
 
+    shared_icons_must_reach_an_image {
+        f.base("items/pear/item.jsonc", json!({"category":"gel","icon":"items/apple-gel"}));
+        f.rejects(&[], &["items/apple-gel has no icon"]);
+        for target in ["items/apple-gel", "items/pear"] {
+            f.base("items/apple-gel/item.jsonc", json!({"category":"gel","icon":target}));
+            f.rejects(&[], &["cyclic item icon reference"]);
+        }
+        f.base("items/apple-gel/item.jsonc", json!({
+            "category":"gel","icon":{"image":"ui/gel.ktx2","size":[8,8],"rect":[0,0,8,8]}
+        }));
+        f.overlay("copy", r#"
+            let mut item = library.items["items/blade"];
+            item.icon = library.items["items/pear"].icon;
+            library.items["items/blade"] = item;
+        "#);
+        let library = f.open(&["copy"])?;
+        let items = library.catalogue::<Entry>()?;
+    } => [items[&key("blade")].resolved_icon(items)?.unwrap().image.as_str() => "ui/gel.ktx2"];
+
     invalid_item_rules_fail_without_discarding_other_optional_captions {
         let mut apple = f.row(&key("apple-gel"))?;
         apple.text = serde_json::from_value(json!({"name":"Apple Gel","description":false}))?;
         f.replace(&key("apple-gel"), &apple);
-        let prepared = prepared(&f)?;
-        assert!(prepared.validate_captions(&Diagnostics::new(true)).is_err());
+        let library = f.open(&[])?;
+        let prepared = library.catalogue::<Entry>()?;
+        assert!(prepared.validate_captions(&library, &Diagnostics::new(true)).is_err());
         let diagnostics = Diagnostics::new(false);
-        prepared.validate_captions(&diagnostics)?;
+        prepared.validate_captions(&library, &diagnostics)?;
         crate::observe!("apple gel menu entry";
             diagnostics.has_errors();
             prepared[&key("apple-gel")].text.as_ref().is_none();

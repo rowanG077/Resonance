@@ -128,6 +128,26 @@ reuse imported sprites and use separate keys for launch and impact.
 A hit's impact depends on contact. An effect scheduled directly on the
 action can play even if the attack misses.
 
+## Change the flash on a fire hit
+
+Put this in `battle/effects/tints.patch.jsonc` in your mod. Land an
+unblocked Fire Ball to see the target flash orange.
+
+```json
+{
+  "elements": {
+    "fire": { "contact_color": [192, 96, 32, 255] }
+  }
+}
+```
+
+In `battle/effects/tints.jsonc`, each element has a `contact_color` for
+the target and a `contact_effect` for the extra hit particles. Set
+`contact_effect` to a common bank program number or `0` to skip it.
+`palette` and `color` affect particles that use `element_tint`. Both colors
+use the first three bytes of an RGBA array. Use `neutral` for the flash
+on hits without an element and leave `reserved` unchanged.
+
 ## Name several programs in one bank
 
 An authored bank's `programs` map gives each schedule a name. All programs

@@ -2,8 +2,9 @@
 
 Start with something you can identify in the game. Suppose you want to
 change Apple Gel's icon. Search for `Apple Gel` in the imported library's
-`.jsonc` files, then open the item that owns the name. Follow its `icon.image`
-field to the artwork. Run `./resonance --check-mods ui/menu/icons.ktx2`
+`.jsonc` files, then open the item that owns the name. If `icon` names another item,
+follow that key. The `icon.image` field on a direct icon points to the
+artwork. Run `./resonance --check-mods ui/menu/icons.ktx2`
 to see which other definitions use that sheet before repainting it.
 
 ## Three names for an item
@@ -69,13 +70,11 @@ twice. A full export includes English translations too. Moving those
 values earlier can change what an overlay reads when it edits another
 item. When the destination is already enabled, export checks its position
 and rejects an order that would change those inputs, repeat an edit or let
-a later replacement hide your work. Export also checks for later translation diffs in any
-language. Replacing the whole item can remove the lines that a French
-patch needs, even when you export in English. The error names the
-layer that needs to load first.
+a later replacement hide your work. The error names the layer that needs
+to load first.
 
 A full replacement can hide translations from earlier layers. To change
-just the price and keep other mods' text, [patch the item](layers.md#predict-a-price).
+just the price and keep other mods' text, [patch the item](first-mod.md).
 To edit one translation, export its language path, such as
 `localization/french/items/apple-gel/item.jsonc`. This writes only the
 differences for that language. A translation that changes just the name
@@ -167,11 +166,12 @@ restore the old one.
 
 | Goal | File to put in the mod | What to write |
 | --- | --- | --- |
-| Change a field on an existing item | `items/apple-gel/item.patch.sym` | A typed program taking and returning an `Item` |
+| Set a price or change a few fields | `items/apple-gel/item.patch.jsonc` | [Only the fields to change](first-mod.md) |
+| Calculate a price from the inherited value | `items/apple-gel/item.patch.sym` | A typed program taking and returning an `Item` |
 | Supply a new item | `items/orchard/pear-gel/item.jsonc` | A complete item definition |
 | Group related definitions | [`smith.collection.jsonc`](#group-definitions-in-a-collection) | A complete definition for each entry |
 | Edit several resources together | `overlay.sym` at the root | A program taking and returning a `Library` |
-| Translate an item name | `localization/french/items/apple-gel/item.jsonc` | [Only the translated properties](localization.md#add-a-language) |
+| Translate an item name | `localization/french/items/apple-gel/item.patch.jsonc` | [Only the translated properties](localization.md#add-a-language) |
 | Change a line of English dialogue | `localization/english/fields/iselia-0332/scenario.messages.patch` | A unified diff |
 | Write a new scenario | `fields/moonlit-pass/scenario.sym` | A complete program with an entry point |
 | Replace named media | [`media/<bank>/<member>.<extension>`](#replace-one-media-member) | One GLB clip, KTX2 or FLAC |
@@ -182,6 +182,46 @@ Watch the last two extensions. **`.patch.sym` runs code to change JSONC.
 the library opens. They can read typed values and build new ones. They have
 no player, frame clock or filesystem access. To give a reward during play,
 use a [gameplay event](story.md).
+
+## Discover fields and choices
+
+Use `assets describe` to see which fields you can write, including the ones
+left out of an export. It works before you import the game or create the
+file. Give it the document path, even if you're writing a patch.
+
+```sh
+./resonance assets describe items/apple-gel/item.jsonc
+./resonance assets describe items/apple-gel/item.jsonc category
+./resonance assets describe items/apple-gel/item.jsonc stats
+./resonance assets describe items/apple-gel/item.jsonc field_use
+./resonance assets describe items/apple-gel/item.jsonc field_use.hp
+```
+
+The first command lists the item's fields and marks required ones.
+Number ranges describe storage. The rules can be stricter. For example,
+a percentage that fits in a byte can still exceed the maximum drop chance
+of 100. Use `--check-mods` to validate your values.
+Add a field name to see its choices or its own fields. For example,
+`category` accepts `"gel"`, and `stats` lists the equipment bonuses.
+In `field_use`, the value of `kind` determines which other fields apply.
+The last command shows that `hp` belongs to `"recover"` and defaults to
+zero. The dot is for looking up a field. In a JSONC patch, keep the
+nesting. For example, to change Apple Gel's field recovery, put this
+in `items/apple-gel/item.patch.jsonc` inside your mod.
+
+```json
+{ "field_use": { "hp": 40 } }
+```
+
+Apple Gel already uses `"recover"`. [Read the resolved definition](#read-a-definition)
+to check the healing amount or see examples of fields marked `JSON value`.
+You can also look up a caption field or list the allowed keys for elemental
+resistance.
+
+```sh
+./resonance assets describe items/apple-gel/item.jsonc text.name
+./resonance assets describe items/apple-gel/item.jsonc properties.resistance
+```
 
 ## Read a definition
 
@@ -194,7 +234,7 @@ Use the document path even when several definitions share a file.
 The report names the source file and prints the resolved item. For a full
 replacement, copy just the JSON value into your mod at the document path.
 This includes defaults and any edits from enabled layers. To change only
-the price, use a [typed patch](first-mod.md) instead.
+the price, use a [JSONC patch](first-mod.md).
 
 JSONC allows comments and trailing commas. The document path determines
 the expected fields. Duplicated object keys, unknown typed fields
@@ -202,7 +242,10 @@ and metadata saved as `.json` can prevent loading. A complete replacement
 gets the schema's defaults for omitted optional fields. It doesn't inherit
 missing fields from the earlier document.
 
-To start a typed patch, ask Resonance for a template.
+## Calculate a change in a script
+
+To adjust a value set by another mod, ask Resonance for a typed patch
+template.
 
 ```sh
 ./resonance --no-default-mods assets patch items/apple-gel/item.jsonc
@@ -212,10 +255,9 @@ The command prints the script to standard output and the suggested path
 `items/apple-gel/item.patch.sym` to standard error. It leaves your files
 untouched. Copy the script into your mod at that path. It already imports
 the type shown by `--check-mods`, in this case `assets::Item`. Add
-`edited.price = 200;` before `return edited;` to change just the price.
-Use the original document path even for a member of a collection.
-The `.jsonc.patch` suffix is reserved for [translation diffs](localization.md)
-inside `localization/<language>/`.
+`edited.price = edited.price + 10;` before `return edited;` to add 10 Gald.
+Use the original document path even for a member of a collection. Pick
+one patch format for each document in your mod.
 
 ## Group definitions in a collection
 
@@ -309,15 +351,16 @@ an animation timeline depends on position and order. Preserve repeated
 entries in a sequence. They might represent two ingredients, two chances
 in a weighted choice or two hits.
 
-In a `script assets;` patch, add `use std;` and assign the result of each
-edit. For example, inside the [Pear Gel overlay](items.md), put the edited
-shop back into the library before returning it.
+For a fixed offer such as [Pear Gel](items.md), a patch only needs the
+new key and its display order. Save this under `shops/marble-s/shop.patch.jsonc`.
 
-```text
-let mut shop = library.shops["shops/marble-s"];
-shop.stock = std::map::insert(shop.stock, "items/orchard/pear-gel", 5000);
-library.shops["shops/marble-s"] = shop;
+```json
+{ "stock": { "items/orchard/pear-gel": 5000 } }
 ```
+
+For changes that depend on the current contents of a map or list, use a
+`script assets;` patch. Add `use std;` and assign the value returned by
+each edit back to the field you want to change.
 
 | Goal | Operation |
 | --- | --- |

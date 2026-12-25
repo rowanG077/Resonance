@@ -70,7 +70,11 @@ pub fn ui(snapshot: &mut Snapshot) -> Result<()> {
                 .as_ref()
                 .and_then(|form| form.portrait.as_ref());
             [
-                item.icon.as_ref().map(|icon| &icon.image),
+                // Every shared icon's owner is already in this catalogue.
+                match &item.icon {
+                    Some(crate::items::ItemIcon::Image(icon)) => Some(&icon.image),
+                    _ => None,
+                },
                 portrait.map(|image| &image.path),
             ]
         })

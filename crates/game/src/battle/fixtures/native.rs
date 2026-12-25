@@ -309,8 +309,7 @@ fn write_native(root: &std::path::Path) -> Result<()> {
                     "hp":1,"tp":0,"initial_hp":0,"initial_tp":0,"attack":0,"thrust":0,"defense":0,
                     "intelligence":0,"accuracy":0,"evasion":0,"luck":0,"level":1,"experience":0,"gald":0
                 }],
-                "drops":[null,null],"drop_chances":[0,0],"grade":0,"steal":null,"steal_chance":0,
-                "attack_element":null,"preview":"models/previews/test"
+                "grade":0,"attack_element":null,"preview":"models/previews/test"
             }
         }),
     )
@@ -413,14 +412,12 @@ impl Native {
                 actor: ActorId::from_index(actors.len())?,
                 level: 1,
                 grade: 0,
-                steal: None,
-                steal_chance: 0,
+                steal: Default::default(),
                 reward: rewards::EnemyReward {
                     monster: native_key(&session, 0)?,
                     experience: 0,
                     gald: 0,
                     drops: [None, None],
-                    drop_chances: [0; 2],
                     bonus_drops: Default::default(),
                 },
             });

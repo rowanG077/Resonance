@@ -216,6 +216,89 @@ crate::scenarios! {
         fs::remove_dir_all(f.path("base"))?;
     } => [library.snapshot().capture_resource(&key)?.text.as_ref().unwrap().name => "Appelgel"];
 
+    jsonc_patches_merge_in_layer_order_and_track_each_property {
+        let key = items::Key::new("items/wooden-blade")?;
+        let path = key.entry_path();
+        let patch = "items/wooden-blade/item.patch.jsonc";
+        let french = format!("localization/french/{patch}");
+        let script = "items/wooden-blade/item.patch.sym";
+        crate::check::install! { f;
+            "base" {
+                path => json {
+                    "category":"sword", "price":80, "text":{"name":"Blade","description":"Wood"},
+                    "stats":{"slash":12,"thrust":7,"accuracy":-3},
+                    "properties":{"stat_bonuses":[{"stat":"luck","percent":3}]}
+                };
+            }
+            "balance" {
+                patch => bytes(br#"{
+                    // Improve slash and remove the accuracy penalty.
+                    "price":120, "stats":{"slash":15,"accuracy":null},
+                    "properties":{"stat_bonuses":[]},
+                }"#);
+                french => json {"text":{"name":"Lame"}};
+            }
+            "markup" { script => change("Item", "value.price = original.price * 2;"); }
+        }
+        let mods = f.packages(["balance", "markup"])?;
+        let library = f.localized(&mods, "french", "english")?;
+        let blade = library.entry(&key)?;
+        let selected = library.snapshot().json::<Value>(&path, 4096)?;
+        crate::observe!("French blade";
+            library.document_paths().eq([path.as_str()]);
+            !library.contains_key(patch);
+            blade.price => 240;
+            blade.stats.slash => 15;
+            blade.stats.thrust => 7;
+            blade.stats.accuracy => 0;
+            blade.properties.stat_bonuses.is_empty();
+            selected["text"] => json!({"name":"Lame","description":"Wood"});
+        );
+        for (property, source) in [
+            (r#"$["stats"]["accuracy"]"#, patch),
+            (r#"$["stats"]["thrust"]"#, path.as_str()),
+            (r#"$["text"]["name"]"#, french.as_str()),
+            (r#"$["price"]"#, script),
+        ] {
+            assert_eq!(library.provenance(&path, property).unwrap().path, source, "{property}");
+        }
+        let reversed = f.open(&["markup", "balance"])?;
+        let blade = reversed.entry(&key)?;
+    } => [
+        blade.price => 120,
+        blade.text.as_ref().unwrap().name => "Blade",
+    ];
+
+    jsonc_patches_require_one_writer_and_a_valid_inherited_document {
+        let path = "items/gel/item.jsonc";
+        let patch = "items/gel/item.patch.jsonc";
+        let collection = "prices.collection.jsonc";
+        f.publish("prices", collection, json!({(patch):{"price":20}}));
+        f.rejects(&["prices"], &["inherited document", path]);
+        item(&f, "base", "gel", 10, Value::Null);
+        let library = f.open(&["prices"])?;
+        assert_eq!(library.provenance(path, r#"$["price"]"#).unwrap().path, collection);
+        crate::check::cases! { |row| f.admit("edit", patch, row);
+            json!({}) => ok;
+            json!([]) => [patch, "object"];
+            json!({"price":false}) => [patch, "price"];
+            json!({"stats":{"slahs":12}}) => ["edit", patch, path, "stats", "slahs"];
+            json!({"category":null}) => [patch, "category"];
+            json!({"prcie":null}) => [patch, "prcie"];
+            json!({"transforms_to":"items/missing"}) => [patch, "transforms_to", "items/missing"];
+        }
+        f.change("prices", "items/gel/item.patch.sym", "Item", "value.price = 30;");
+        f.rejects(&["prices"], &["supplies both", collection, "item.patch.sym"]);
+        item(&f, "whole", "gel", 30, Value::Null);
+        f.publish("whole", patch, json!({}));
+        f.rejects(&["whole"], &["supplies both", path, patch]);
+        f.publish("localized", &format!("localization/french/{patch}"), json!({}));
+        f.publish("localized", &format!("localization/french/{path}"), json!({}));
+        f.rejects(&["localized"], &["supplies both", "item.jsonc", "item.patch.jsonc"]);
+        f.put("stale", &format!("localization/french/{path}.patch"), b"");
+        f.rejects(&["stale"], &["item.jsonc.patch", "item.patch.jsonc"]);
+    }
+
     learning_registrations_compose_with_explicit_order_and_removal {
         let learning = "characters/hero/learning.patch.sym";
         crate::check::install! { f, "base";
@@ -441,18 +524,9 @@ crate::scenarios! {
         f.diff("dutch", table, &message("Sold!"), &message("Verkocht!"));
         f.put("edit", english, message("Sold out!"));
 
-        let original = r#"{"/text/name":"Appel","/text/description":"Vrucht"}"#;
-        let corrected = r#"{"/text/name":"Appelgel","/text/description":"Vrucht"}"#;
-        let edit = |layer: &str, before: &str, after: &str| {
-            f.diff(
-                layer,
-                translation,
-                &format!("{before}\n"),
-                &format!("{after}\n"),
-            );
-        };
-        f.put("dutch", translation, format!("{original}\n"));
-        edit("edit", original, corrected);
+        let edit = "localization/nl/items/apple-gel/item.patch.jsonc";
+        f.publish("dutch", translation, json!({"/text/name":"Appel","/text/description":"Vrucht"}));
+        f.publish("edit", edit, json!({"text":{"name":"Appelgel"}}));
         let mods = f.packages(["dutch", "edit", "swap"])?;
         for (id, caption, sign, gel, copy) in [
             ("nl", "Verkocht!", "Winkel", "Berry", "Appelgel"),
@@ -476,29 +550,27 @@ crate::scenarios! {
             );
         }
 
-        // A replacement discards the old translation. The next localized diff
-        // targets the replacement itself, or its translation when one is present.
-        let replacement = r#"{"category":"gel","price":80,"text":{"name":"Pear"}}"#;
-        let [replace, pear, rename, remove] = f.packages(["replace", "pear", "rename", "remove"])?;
-        f.put("replace", path, format!("{replacement}\n"));
-        edit("pear", replacement, &replacement.replace("Pear", "Peer"));
-        let check = |last: PathBuf, name: &str| -> Result<()> {
-            let stack = [mods[0].clone(), replace.clone(), last];
+        // A replacement discards the old translation. The next localized
+        // change sees either that replacement or its new translated name.
+        let [replace, rename] = f.packages(["replace", "rename"])?;
+        item(&f, "replace", "apple-gel", 80, json!({"name":"Pear"}));
+        f.publish("rename", edit, json!({"text":{"name":"Stoofpeer"}}));
+        let stack = [mods[0].clone(), replace, rename];
+        let check = |name: &str| -> Result<()> {
+            let replaced = f.localized(&stack[..2], "nl", "english")?;
+            let value: Value = replaced.snapshot().json(path, 4096)?;
+            assert_eq!(value["text"], json!({"name":name}));
             let library = f.localized(&stack, "nl", "english")?;
-            let item: Value = library.snapshot().json(path, 4096)?;
-            assert_eq!(item["text"], json!({"name":name}));
-            assert_eq!(item["price"], 80);
+            let value: Value = library.snapshot().json(path, 4096)?;
+            assert_eq!(value["text"], json!({"name":"Stoofpeer"}));
+            assert_eq!(value["price"], 80);
             let source = library.provenance(path, r#"$["text"]["name"]"#).unwrap();
-            assert_eq!(source.path, format!("{translation}.patch"));
+            assert_eq!(source.path, edit);
             Ok(())
         };
-        check(pear, "Peer")?;
-        let translated = r#"{"/text/name":"Peer"}"#;
-        f.put("replace", translation, format!("{translated}\n"));
-        edit("rename", translated, r#"{"/text/name":"Stoofpeer"}"#);
-        check(rename, "Stoofpeer")?;
-        edit("remove", translated, "{}");
-        check(remove, "Pear")?;
+        check("Pear")?;
+        f.publish("replace", translation, json!({"/text/name":"Peer"}));
+        check("Peer")?;
         #[cfg(feature = "media-export")]
         {
             expect_failure(f.check_packages(&mods, false), &["nl", "ui/berry.ktx2"]);
@@ -582,11 +654,8 @@ crate::scenarios! {
             }
         }
 
-        // Line-based translation edits still see the standalone importer's text.
-        let before = resonance_formats::json::to_vec(&pomme)?;
-        let before = std::str::from_utf8(&before)?;
-        let after = before.replace("Pomme", "Fruit");
-        f.diff("edit", &french, before, &after);
+        let edit = "localization/french/items/apple/item.patch.jsonc";
+        f.publish("edit", edit, json!({"text":{"name":"Fruit"}}));
         f.publish(
             "mod",
             &format!("localization/english/{voice}"),
@@ -604,22 +673,14 @@ crate::scenarios! {
             let names = editable::list(&f.path("base"), &mods)?;
             assert!(names.contains(&french));
             assert!(!names.contains(price_patch));
-            // A full English export must preserve the input to an inactive French diff.
-            let [early] = f.packages(["early"])?;
-            let stack = [early.clone(), mods[0].clone()];
+            assert!(!names.contains(edit));
             use Destination::*;
-            let diff = format!("{french}.patch");
-            f.destinations(
-                &stack,
-                apple,
-                &[Conflict(&early, &diff), Conflict(&mods[0], &diff)],
-            )?;
-            f.destinations(&[], apple, &[Conflict(&mods[0], &diff)])?;
+            f.destinations(&[], &french, &[Conflict(&mods[0], edit)])?;
             f.destinations(&mods, apple, &[Conflict(&mods[1], "item.patch.sym")])?;
             f.destinations(
                 &mods,
                 &french,
-                &[Reject(&mods[0]), Write(&mods[1], &french)],
+                &[Conflict(&mods[0], edit), Write(&mods[1], &french)],
             )?;
             // The French patch changes only the name. The English description
             // and the shared price patch must not pin those fields in French.
@@ -627,7 +688,7 @@ crate::scenarios! {
                 |library: &Library, path: &str| decode::<Value>(&translation(library, path)?.bytes);
             let english = f.open(&["edit", "mod"])?;
             crate::observe!("collection export";
-                translation(&library,apple)?.bytes.as_ref()=>after.as_bytes();
+                translated(&library,apple)?=>json!({"/text/name":"Fruit"});
                 translated(&library,voice)?=>json!({"/source":"audio/english.flac"});
                 translated(&english,apple)?=>json!({"/text/description":"Fresh fruit"});
             );

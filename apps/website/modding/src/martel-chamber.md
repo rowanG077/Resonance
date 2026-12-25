@@ -772,11 +772,11 @@ to see how the two [battle records](enemies.md) work together.
 
 The Glass Golem awards the [Momentum Ring](equipment.md) through
 the ordinary battle results screen. Replace the first drop on the
-copy before inserting it into `library.monsters`.
+copy before inserting it into `library.monsters`. Import `assets::Monster`
+at the top of the overlay.
 
 ```text
-golem.drops[0] = Some("items/momentum-ring");
-golem.drop_chances[0] = 100;
+golem.drops[0] = Some(Monster::ItemDrop { item: "items/momentum-ring", chance: 100 });
 ```
 
 The second drop still has its own roll. The boss only fights once,

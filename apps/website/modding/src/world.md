@@ -7,17 +7,10 @@ gives you a way to test this system without playing through to the airship.
 ## Slow down the Rheairds
 
 Run `./resonance mod init workshop/scenic`, then create
-`workshop/scenic/world/movement.patch.sym`.
+`workshop/scenic/world/movement.patch.jsonc`.
 
-```text
-script assets;
-use assets::WorldMovement;
-
-pub fn patch(original: WorldMovement) -> WorldMovement {
-    let mut settings = original;
-    settings.flight_speed_multiplier = 2.0;
-    return settings;
-}
+```json
+{ "flight_speed_multiplier": 2.0 }
 ```
 
 ```sh

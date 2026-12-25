@@ -246,8 +246,11 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
             let reward =
                 EnemyReward::from_monster(&enemy.monster_key, &enemy.monster, spawn.variant)?;
             assert_eq!(
-                (&reward.drops[0], reward.drop_chances[0]),
-                (&Some(ring.clone()), 100)
+                reward.drops[0],
+                Some(resonance_content::monster::ItemDrop {
+                    item: ring.clone(),
+                    chance: 100
+                })
             );
             party = rewards::award(
                 party,

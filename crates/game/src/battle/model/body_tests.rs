@@ -145,9 +145,9 @@ fn capture_opponent() -> Result<Opponent> {
                 (model.entry_path()): preview,
                 (monster.entry_path()): {
                     "number":49, "name":"enemy", "location":"", "category":"", "unseen_count_group":0,
-                    "statistics":[stats,wounded], "drops":[null,null], "drop_chances":[0,0],
-                    "grade":0, "steal":null, "steal_chance":0, "attack_element":resonance_battle::Element::Fire,
-                    "affinities":[0,1,2,3,4,-1,8,0,0], "preview":model,
+                    "statistics":[stats,wounded], "grade":0, "attack_element":resonance_battle::Element::Fire,
+                    "affinities":{"neutral":"immune","water":"weak","wind":"resistant",
+                        "fire":"absorb","earth":"immune","darkness":"weak"}, "preview":model,
                 },
                 (enemy_key().entry_path()): {
                     "monster":monster, "artwork":{"model":model},
@@ -460,11 +460,16 @@ fn low_health_enemy_entry_never_selects_the_party_weak_pose() -> Result<()> {
 #[test]
 fn enemy_actor_preparation_is_independent_of_body_art() -> Result<()> {
     use Affinity::*;
+    use resonance_battle::Element::*;
     let mut fixture = snapshot();
     fixture.rules.profile.initial_overlimit = 999;
     fixture.rules.guard_recovery_bonus = 25;
     fixture.art.preview.parts.clear();
     let profile = &fixture.rules.profile;
+    let affinities = fixture.monster.affinities;
+    let book = |weak| affinities.book_elements(weak).collect::<Vec<_>>();
+    assert_eq!(book(true), [Water, Darkness]);
+    assert_eq!(book(false), [Wind, Fire, Earth]);
     for (variant, expected) in [(0, (500, 90)), (1, (120, 20))] {
         let actor = fixture.actor(variant)?;
         observe!(format_args!("enemy variant {variant}");
@@ -473,7 +478,7 @@ fn enemy_actor_preparation_is_independent_of_body_art() -> Result<()> {
             actor.guard.recovery_bonus => 25;
             actor.overlimit.charge() => 999;
             actor.equipment.base_element => fixture.monster.attack_element;
-            actor.equipment.affinities[..5] => [Normal, Weak, Resistant, Absorb, Immune];
+            actor.equipment.affinities => [Immune, Weak, Resistant, Absorb, Immune, Normal, Normal, Normal, Weak];
             actor.body.scale => profile.model_scale;
             actor.body.collider => Some(Collider::standing(35.,160.));
         );

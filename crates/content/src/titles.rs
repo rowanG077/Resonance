@@ -4,7 +4,6 @@ use crate::{
     characters::{self, CharacterBound},
     menu_data,
 };
-use serde_json::Value;
 
 pub type Key = crate::resources::Key<Entry>;
 
@@ -81,7 +80,6 @@ pub struct Entry {
     pub costume: Option<crate::costumes::Key>,
     pub awards: BTreeMap<String, Award>,
     #[serde(default, skip_serializing_if = "crate::menu::Caption::missing")]
-    #[asset_schema(as = "Value")]
     pub text: crate::menu::Caption<menu_data::NamedText>,
 }
 

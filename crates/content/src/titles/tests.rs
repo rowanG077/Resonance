@@ -34,13 +34,14 @@ crate::scenarios! {
     setup { let f = fixture(); }
 
     shared_titles_use_stat_points_without_changing_character_ids {
-        let prepared = prepared(&f)?;
+        let library = f.open(&[])?;
+        let prepared = library.catalogue::<Entry>()?;
         assert!(
             prepared
                 .values()
                 .all(|r| r.growth == [2, 0, 2, 0, 0, 0, 0])
         );
-        prepared.validate_captions(&Diagnostics::new(true))?;
+        prepared.validate_captions(&library, &Diagnostics::new(true))?;
         assert_eq!(prepared.len(), 9);
         assert_eq!(prepared[&title(9)].text.as_ref().unwrap().name, "Shared");
         assert_eq!(prepared[&title(9)].character, character(9));
@@ -128,13 +129,14 @@ crate::scenarios! {
             entry.text = serde_json::from_value(json!({"name":"Shared","description":false}))?;
             f.replace(&title(id), &entry);
         }
-        let prepared = prepared(&f)?;
+        let library = f.open(&[])?;
+        let prepared = library.catalogue::<Entry>()?;
         let diagnostics = Diagnostics::new(false);
-        prepared.validate_captions(&diagnostics)?;
+        prepared.validate_captions(&library, &diagnostics)?;
         crate::observe!("admitted title names and captions";
             prepared.values().all(|title| title.text.as_ref().is_none());
             diagnostics.has_errors();
-            prepared.validate_captions(&Diagnostics::new(true)).is_err();
+            prepared.validate_captions(&library, &Diagnostics::new(true)).is_err();
             prepared.get(&title(1))?.display_name() => Some("Shared");
         );
         let mut entry = f.row(&title(1))?;

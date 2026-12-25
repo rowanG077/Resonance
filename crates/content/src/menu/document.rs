@@ -354,14 +354,14 @@ impl MenuArt {
     /// Prepare both menu uses of a doll. The inventory always draws its icon,
     /// even when the neutral face wins the badge. Share each decoded sheet
     /// across these uses, including after a language change.
-    pub fn prepare_doll_portraits<'a>(
+    pub fn prepare_doll_portraits(
         &mut self,
-        items: impl Iterator<Item = (&'a crate::items::Key, &'a crate::items::Entry)>,
+        items: &Catalogue<crate::items::Entry>,
         diagnostics: &Diagnostics,
         mut prepare: impl FnMut(&str) -> Result<()>,
     ) -> Result<()> {
         let mut sheets = BTreeMap::new();
-        for (key, item) in items {
+        for (key, item) in items.iter() {
             let Some(form) = &item.properties.battle_form else {
                 continue;
             };
@@ -376,8 +376,7 @@ impl MenuArt {
                 None
             };
             let icon = item
-                .icon
-                .as_ref()
+                .resolved_icon(items)?
                 .map(|icon| (&icon.image, icon.size, icon.rect));
             let mut selected = None;
             for (path, size, rect) in portrait.into_iter().chain(icon) {

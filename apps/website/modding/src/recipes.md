@@ -26,19 +26,10 @@ Run `./resonance mod init workshop/smith`, then create
 Each number in `ingredients` is a positive quantity. The number in a
 vendor's `recipes` map has a different purpose. It sets where the offer
 appears. Save this patch as
-`workshop/smith/crafting/vendors/altessa-s-shop/vendor.patch.sym`.
+`workshop/smith/crafting/vendors/altessa-s-shop/vendor.patch.jsonc`.
 
-```text
-script assets;
-use assets::CraftingVendor;
-use std;
-
-pub fn patch(original: CraftingVendor) -> CraftingVendor {
-    let mut vendor = original;
-    vendor.recipes = std::map::insert(
-        vendor.recipes, "crafting/recipes/smith/brass-ring", 5000);
-    return vendor;
-}
+```json
+{ "recipes": { "crafting/recipes/smith/brass-ring": 5000 } }
 ```
 
 ```sh

@@ -176,7 +176,9 @@ fn installed_ui_preserves_menu_and_font_texels_at_authored_size() -> Result<()> 
     matches(empty_slot.rect, &read(0)?, "empty inventory slot")?;
     for (index, key) in items.iter() {
         let item = root.entry(key)?;
-        let icon = item.icon.context("missing item icon")?;
+        let Some(resonance_content::items::ItemIcon::Image(icon)) = item.icon else {
+            anyhow::bail!("missing imported item image for {key}");
+        };
         assert_eq!(icon.image, texture.path);
         let mut source_image = read(index)?;
         if let Some(overlay) = match index {

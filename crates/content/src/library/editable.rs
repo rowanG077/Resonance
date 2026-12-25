@@ -6,19 +6,43 @@ use crate::{
     media::{self, Binding, export},
 };
 
-/// Physical patch scripts are layer operations. Only their targets are assets.
+/// Physical patches are layer operations. Only their targets are assets.
 fn public(name: &str) -> bool {
     !matches!(name, DESCRIPTOR | MANIFEST | "overlay.sym")
         && !name.ends_with(COLLECTION_SUFFIX)
         && !name.ends_with(".patch.sym")
+        && !name.ends_with(".patch.jsonc")
         && !name.ends_with(".patch")
 }
 
 mod check;
+mod describe;
 mod destination;
 
 pub use crate::media::links::Role;
 pub use check::check_mods;
+pub use describe::describe;
+
+fn document_hint(registry: &Registry, key: &str) -> String {
+    if let Some(target) = resonance_formats::document_patch_target(key) {
+        return format!("Use the target document {target}");
+    }
+    if !key.ends_with(".jsonc") {
+        let path = format!("{key}.jsonc");
+        if registry.owner(&path).is_ok() {
+            return format!("Try {path}");
+        }
+        let paths = registry
+            .descriptors
+            .iter()
+            .filter_map(|owner| owner.pattern.path(key).ok())
+            .collect::<Vec<_>>();
+        if !paths.is_empty() {
+            return format!("Use a document path such as {}", paths.join(" or "));
+        }
+    }
+    "Choose a public path from assets list".into()
+}
 
 pub enum Kind {
     File,
@@ -70,7 +94,7 @@ pub fn list(root: &Path, mods: &[PathBuf]) -> Result<BTreeSet<String>> {
     for inventory in &inputs.inventories {
         for (path, kind) in &inventory.entries {
             if matches!(kind, selection::Kind::Text | selection::Kind::Audio) {
-                names.insert(path.strip_suffix(".patch").unwrap_or(path).to_owned());
+                names.insert(selection::localized_target(path));
             }
         }
     }
@@ -157,9 +181,12 @@ impl Asset {
             }
             _ => owner.clone(),
         };
-        let source = library
-            .provenance(&owner, "$")
-            .with_context(|| format!("unknown asset {name}"))?;
+        let source = library.provenance(&owner, "$").with_context(|| {
+            format!(
+                "unknown asset {name}. {}",
+                document_hint(library.index.registry, key)
+            )
+        })?;
         let replacement = match language {
             Some(id) => format!("localization/{id}/{file}"),
             None => file,

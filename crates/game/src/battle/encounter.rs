@@ -203,8 +203,11 @@ mod tests {
     use super::*;
     use crate::menu_fixture as source;
     use resonance_content::{
-        battle_enemy::document as enemy, battle_rules::Formation, library::Library,
-        monster::MonsterStats, resources::Key,
+        battle_enemy::document as enemy,
+        battle_rules::Formation,
+        library::Library,
+        monster::{ItemDrop, MonsterStats},
+        resources::Key,
     };
     use serde_json::json;
 
@@ -264,8 +267,7 @@ mod tests {
                 source::write(root,&monster(name).entry_path(),&json!({
                     "number":1,"name":name,"location":"field","category":"beast",
                     "unseen_count_group":0,"statistics":[statistics,MonsterStats{hp:700,..statistics.clone()}],
-                    "drops":[null,null],"drop_chances":[0,0],"grade":0,"steal":null,
-                    "steal_chance":0,"attack_element":null,"preview":"models/previews/enemy"}))?;
+                    "grade":0,"attack_element":null,"preview":"models/previews/enemy"}))?;
                 source::write(root,&enemy(name).entry_path(),&json!({
                     "monster":monster(name),"rules":{"body_collider":{"radius":35,"height":160},
                     "entry_row":"random","actions":{"rows":[]},"profile":{
@@ -332,8 +334,7 @@ mod tests {
 
         let inputs = inputs();
         let mut original = inputs.library.entry(&monster("enemy"))?.clone();
-        original.drops = [Some(item(1)), Some(item(2))];
-        original.drop_chances = [100; 2];
+        original.drops = [item(1), item(2)].map(|item| Some(ItemDrop { item, chance: 100 }));
         source::write(
             inputs.root.path(),
             &monster("enemy").entry_path(),
@@ -355,6 +356,7 @@ mod tests {
                 pub fn patch(original: Library) -> Library {{
                     let mut library = original;
                     let mut enemy = library.monsters["monsters/enemy"];
+                    enemy.affinities.fire = Monster::Affinity::Weak;
                     enemy.bonus_drops = std::map::insert(enemy.bonus_drops, "{key}",
                         Monster::BonusDrop {{ chance: 50, count: {count}, modifiers: true }});
                     library.monsters["monsters/enemy"] = enemy;
@@ -371,6 +373,10 @@ mod tests {
         let files = source::files(&Library::open_paths(inputs.root.path(), &layers)?)?;
         let session = resonance_content::session::SessionData::load(&files)?;
         let selected = enemies(&files, &[formation("encounter")])?;
+        assert_eq!(
+            selected.resources[0].monster.affinities.fire,
+            resonance_battle::Affinity::Weak
+        );
         let roster = selected
             .spawns
             .iter()
@@ -447,24 +453,26 @@ mod tests {
             320
         );
         // A drop or steal slot accepts any published item and rejects missing keys.
-        type Slot = fn(&mut Monster) -> &mut Option<resonance_content::items::Key>;
-        let slots: [(&str, &str, Slot); 2] = [
-            ("enemy", "drops", |row| &mut row.drops[0]),
-            ("reserve", "steal", |row| &mut row.steal),
+        type Assign = fn(&mut Monster, resonance_content::items::Key);
+        let slots: [(&str, &str, Assign); 2] = [
+            ("enemy", "drops", |row, item| {
+                row.drops[0] = Some(ItemDrop { item, chance: 100 })
+            }),
+            ("reserve", "steal", |row, item| row.steal.item = Some(item)),
         ];
-        for (name, property, slot) in slots {
+        for (name, property, assign) in slots {
             let fixture = self::inputs();
             let key = monster(name);
             let path = key.entry_path();
             let mut row = fixture.library.entry(&key)?.clone();
-            let item = source::item(7);
-            *slot(&mut row) = Some(item.clone());
+            assign(&mut row, source::item(7));
             source::write(fixture.root.path(), &path, &row)?;
             let valid = Library::open(fixture.root.path(), &[])?;
-            let mut admitted = valid.catalogue()?.get(&key)?.clone();
-            assert_eq!(slot(&mut admitted).as_ref(), Some(&item));
+            let admitted = valid.entry(&key)?;
+            assert_eq!(admitted.drops, row.drops);
+            assert_eq!(admitted.steal, row.steal);
 
-            *slot(&mut row) = Some(Key::new("items/missing")?);
+            assign(&mut row, Key::new("items/missing")?);
             source::write(fixture.root.path(), &path, &row)?;
             let error =
                 Library::open(fixture.root.path(), &[]).expect_err("missing item was admitted");

@@ -21,6 +21,21 @@ pub struct PartyRules {
     pub group_item_gate: Option<characters::Key>,
 }
 
+impl PartyRules {
+    pub(crate) fn validate(&self) -> Result<()> {
+        (self.experience.len() >= 2).require("experience needs a threshold for level 1")?;
+        for (level, [previous, next]) in self.experience.array_windows::<2>().enumerate() {
+            (next >= previous).require_with(|| {
+                format!(
+                    "experience decreases from {previous} at level {level} to {next} at level {}",
+                    level + 1
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
 #[symphonia_script::asset(omit_none, strict)]
 pub struct NewGameDefaults {
     pub start_field: crate::field::document::Key,
