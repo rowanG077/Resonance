@@ -1,0 +1,302 @@
+script menu;
+use game::items::Wearer;
+use game::party::Actor;
+use std::math;
+use menu::widgets;
+use menu::item_state;
+use menu::shop_state;
+use game::paint;
+use game::paint::Portrait;
+use menu::widgets::GaugeLayout;
+use game::paint::WindowStyle;
+use menu::layout;
+use menu::captions;
+use game::view;
+use game::service;
+use game::shop;
+use game::equip;
+use game::cooking;
+use menu::paint::iteminfo;
+use menu::paint::items;
+use menu::paint::vendor;
+use menu::shop_list;
+use menu::skin;
+use menu::gear;
+use menu::shop_list::Focus;
+use std;
+use std::format;
+use std::text::Text;
+const White: i32 = 9;
+const Gold: i32 = 8;
+const Disabled: i32 = 7;
+struct Cursor {
+    x: i32,
+    y: i32,
+}
+fn cursor(x: i32, y: i32) -> Cursor {
+    return Cursor {
+        x: x,
+        y: y };
+}
+fn money(basket: shop::Basket, show_total: bool) {
+    // Convert the original 720p digit width and spacing into menu coordinates.
+    let width =(31.0 / 1.5) *(24.0 / 26.0);
+    let advance = 14.0 / 1.5;
+    layout::frame(16, 296, 402, 30);
+    layout::text(view::label(captions::ShopGald), 24, 298, 14, 24, Gold);
+    skin::currency(format::decimal(basket.gald), 150, 298, width, advance);
+    if show_total {
+        layout::text(view::label(captions::ShopTotal), 214, 298, 14, 24, Gold);
+        skin::currency(format::unsigned_decimal(basket.total), 354, 298, width, advance);
+    }
+}
+fn help() {
+    let buttons = [33, 36, 35, 6, 12, 18];
+    let labels = [view::label(captions::ShopSelect), view::label(captions::ShopAdd), view::label(captions::ShopReduce), view::label(captions::ShopOk), view::label(captions::ShopStatus), view::label(captions::ShopInfo),];
+    for row in 0 .. 6 {
+        let y = 100 + row * 30;
+        paint::button(buttons[row], 48.0, f32(y));
+        if row == 0 {
+            paint::button(34, 72.0, f32(y));
+        }
+        layout::text(labels[row], 168, y, 24, 24, White);
+    }
+}
+fn commands(choice: i32, left: i32) -> Cursor {
+    let labels = [view::label(captions::ShopBuy), view::label(captions::ShopSell), view::label(captions::ShopEquip), view::label(captions::ShopExit),];
+    let mut total = 0;
+    for index in 0 .. 4 {
+        total += layout::width(labels[index], 24);
+    }
+    // Tighten gaps before narrowing letters in longer translations.
+    let gap = math::clamp((346 - total) / 3, 8, 20);
+    let scale = math::max(1, total);
+    let available = math::min(346 - gap * 3, scale);
+    let cell = 24.0 *(f32(available) / f32(scale));
+    let mut x = 48;
+    let mut selected = x;
+    for index in 0 .. 4 {
+        let label = labels[index];
+        let width = i32(paint::measure(label, cell));
+        if choice == index {
+            layout::highlight(x, 64, width, 24, 255);
+            selected = x;
+        }
+        paint::text(label, f32(x), 64.0, cell, 24.0, White);
+        x += width + gap;
+    }
+    help();
+    return cursor(selected + left, 72);
+}
+fn price(digits: Text) -> Text {
+    let count = std::text::length(digits);
+    if count <= 3 {
+        return digits;
+    }
+    let mut text = std::text::char_at(digits, 0);
+    for index in 1 .. count {
+        if (count - index) % 3 == 0 {
+            text = std::text::concat(text, std::text::literal(","));
+        }
+        text = std::text::concat(text, std::text::char_at(digits, index));
+    }
+    return text;
+}
+const ListX: i32 = 32;
+const Top: i32 = 88;
+const Pitch: i32 = 28;
+fn line(index: i32, left: i32, y: i32) {
+    let row = shop::line(index);
+    let item = game::items::info(row.item);
+    items::icon(item.icon, ListX, y, false);
+    layout::text(item.name, ListX + 24, y, 14, 24, White);
+    let amount = price(format::unsigned_decimal(row.price));
+    layout::text(amount, 310 + left - layout::width(amount, 14), y, 14, 24, White);
+    let quantity = vendor::quantity(row.quantity);
+    layout::text(std::text::concat(std::text::literal("×"), quantity), 312, y, 14, 24, White);
+    layout::text(vendor::quantity(game::items::owned(row.item)), 368, y, 14, 24, 5);
+}
+fn list(first: i32, count: i32, left: i32) {
+    let visible = shop_list::Visible;
+    let bottom = Top + visible * Pitch;
+    let time = paint::prediction(true);
+    let other = skin::sample(time, shop_state::view.first, shop_state::view.scroll);
+    paint::prediction(false);
+    let visible_rows = skin::scroll(first, shop_state::view.scroll, other, visible, 1, Pitch, shop_list::ScrollTicks);
+    let start = visible_rows.first;
+    let end = math::min(count, start + visible_rows.count);
+    paint::scroll(f32(Top), f32(bottom), visible_rows.shift);
+    for index in start .. end {
+        line(index, left, Top +(index - start) * Pitch - visible_rows.offset);
+    }
+    paint::end_clip();
+    if first > 0 {
+        widgets::arrow(false, f32(ListX + 128), f32(Top - 16));
+    }
+    if first + visible < count {
+        widgets::arrow(true, f32(ListX + 128), f32(bottom - 8));
+    }
+}
+fn rows(focus: Focus, selling: bool, left: i32, count: i32) -> Cursor {
+    let category = focus == Focus::Categories || focus == Focus::Empty;
+    let row = shop_state::view.row;
+    let first = shop_state::view.first;
+    let selected = Top +(row - first) * Pitch;
+    let mut anchor = cursor(ListX, selected + 8);
+    if !category && count > 0 {
+        layout::highlight(ListX, selected, 364, 24, skin::pick(focus == Focus::Items, 255, 127));
+        if focus != Focus::Items {
+            widgets::cursor(f32(anchor.x), f32(anchor.y), paint::Cursor::Fixed(127));
+        }
+    }
+    list(first, count, left);
+    layout::frame(564, 18, 56, 32);
+    let trade = skin::pick_text(selling, view::label(captions::ShopSell), view::label(captions::ShopBuy));
+    layout::text(trade, 568, 22, 20, 24, White);
+    let mut counter = format::ratio(row + 1, count);
+    if category {
+        counter = std::text::concat(std::text::literal("-/"), format::decimal(count));
+    }
+    layout::text(counter, ListX, Top - 28, 16, 16, White);
+    if focus == Focus::Items {
+        let status = view::label(captions::ShopStatus);
+        let x = 548 - layout::width(status, 16);
+        layout::text(status, x, 24, 16, 24, White);
+        paint::button(12, f32(x - 24), 24.0);
+    }
+    if selling {
+        let current = shop_state::view.category;
+        for tab in 0 .. shop_list::Categories {
+            let x = 190 + tab * 32;
+            let y = skin::pick(tab == current, 52, 56);
+            items::tab(tab + 1, x, y, tab == current);
+            if category && tab == current {
+                anchor = cursor(x, y + 16);
+            }
+        }
+    }
+    return anchor;
+}
+fn comparison(old: i32, next: i32, index: i32, split: bool) {
+    let y = 140 + index * 26;
+    let value = format::padded(old, 4);
+    let spaces = math::max(0, 4 - std::text::length(format::decimal(old)));
+    skin::stat_caption(iteminfo::stat_label(index, split), 436, y, 16, 24, 470 + spaces * 8);
+    layout::text(value, 470, y, 16, 24, White);
+    layout::text(std::text::literal("→"), 470 + layout::width(value, 16), y, 16, 24, Disabled);
+    let color = skin::pick(next > old, 4, skin::pick(next < old, 2, White));
+    layout::text(format::padded(next, 4), 550, y, 16, 24, color);
+}
+fn equipment(slot: i32, id: i32) {
+    paint::portrait(Portrait::Party(slot), 428.0, 60.0);
+    let fit = game::items::fit(id, Wearer::Formation(slot));
+    let allowed = items::marker_for_fit(id, Wearer::Formation(slot), fit, 468, 100);
+    let member = game::party::member(Actor::Formation(slot));
+    let stats = game::party::stats(Actor::Formation(slot));
+    layout::text(member.name, 500, 60, 16, 24, White);
+    widgets::gauge(false, 500.0, 87.0, 16.0, 18.0, member.hp, stats.max_hp, GaugeLayout::Compact);
+    widgets::gauge(true, 500.0, 107.0, 16.0, 18.0, member.tp, stats.max_tp, GaugeLayout::Compact);
+    if !allowed {
+        layout::centered(view::label(captions::ShopCannotEquip), 524, 212, 16, 24, 192, 26, Disabled);
+        return;
+    }
+    let current = gear::attributes(stats);
+    let change = equip::Projection::Preview(fit.slot, equip::Operation::Wear(id));
+    let preview = gear::attributes(equip::stats(slot, change));
+    let split = member.battle_form || game::items::info(id).dual_blades;
+    for index in 0 .. 7 {
+        if index != 1 || split {
+            comparison(current[index], preview[index], index, split);
+        }
+    }
+}
+fn recipes(id: i32) {
+    for row in 0 .. 10 {
+        let recipe = cooking::ingredient_recipe(id, row);
+        if !std::text::is_present(recipe.name) {
+            return;
+        }
+        let color = skin::pick(recipe.required, White, 1);
+        layout::text(recipe.name, 436, 62 + row * 26, 16, 24, color);
+    }
+}
+fn members(focus: Focus, right: i32, current: i32, previous: Cursor, count: i32) -> Cursor {
+    paint::offset(f32(right), 0.0);
+    layout::frame(428, 60, 192, 266);
+    let mut id = 0;
+    if focus == Focus::Items || focus == Focus::Characters || focus == Focus::Confirm || focus == Focus::Equipment {
+        id = shop_state::view.item;
+    }
+    if focus == Focus::Equipment {
+        equipment(current, id);
+        return cursor(500 + right, 68);
+    }
+    if focus == Focus::Items && id > 0 && game::items::info(id).food {
+        recipes(id);
+        return previous;
+    }
+    let mut anchor = previous;
+    for slot in 0 .. count {
+        let x = 428 + slot / 4 * 96;
+        let y = 62 + slot % 4 * 65;
+        if focus == Focus::Characters && slot == current {
+            layout::highlight(x + 16, y, 64, 64, 255);
+            anchor = cursor(x + 8 + right, y + 48);
+        }
+        layout::text(format::decimal(slot + 1), x, y + 20, 16, 24, White);
+        paint::portrait(Portrait::Party(slot), f32(x + 16), f32(y));
+        if id > 0 {
+            items::marker(id, Wearer::Formation(slot), x + 56, y + 40);
+        }
+    }
+    return anchor;
+}
+fn message(focus: Focus, bottom: i32, opacity: i32, slot: i32, previous: Cursor) -> Cursor {
+    paint::offset(0.0, f32(bottom));
+    widgets::frame(16.0, 336.0, 604.0, 92.0, true, true, WindowStyle::Normal);
+    if focus == Focus::Confirm {
+        let y = vendor::confirmation(view::label(captions::ShopConfirm), view::label(captions::ShopYes), view::label(captions::ShopNo), shop_state::view.yes);
+        return cursor(vendor::cursor_x(), y + bottom);
+    }
+    if focus == Focus::Empty {
+        let label = view::label(captions::ShopEmpty);
+        layout::text(label, 318 -(layout::width(label, 24) + 1) / 2, 370, 24, 24, White);
+    } else if focus != Focus::Root {
+        items::description(shop_state::view.previous, shop_state::view.description, 255 - shop_state::view.description_fade, opacity, item_state::statistics, Wearer::Formation(slot));
+    }
+    return previous;
+}
+pub task run() {
+    let fade = shop_state::view.fade;
+    let opacity = 255 - fade;
+    let left = -(fade * 426 / 256);
+    let right = fade * 220 / 256;
+    let bottom = fade * 120 / 256;
+    let focus = shop_state::view.focus;
+    let choice = shop_state::view.choice;
+    let slot = shop_state::view.character;
+    paint::plane(0);
+    paint::opacity(opacity);
+    widgets::backdrop();
+    paint::plane(1);
+    let basket = shop::basket();
+    let vendor_info = service::summary();
+    vendor::heading(vendor_info.name, fade);
+    paint::offset(f32(left), 0.0);
+    layout::frame(16, 60, 402, 226);
+    money(basket, focus != Focus::Root);
+    let mut anchor = cursor(0, 0);
+    if focus == Focus::Root {
+        anchor = commands(choice, left);
+    } else {
+        // Only prices travel with the panel while the item list is open.
+        paint::offset(0.0, 0.0);
+        anchor = rows(focus, basket.selling, left, vendor_info.count);
+    }
+    anchor = members(focus, right, slot, anchor, basket.members);
+    anchor = message(focus, bottom, opacity, slot, anchor);
+    paint::offset(0.0, 0.0);
+    paint::opacity(255);
+    paint::plane(4);
+    widgets::cursor(f32(anchor.x), f32(anchor.y), paint::Cursor::Trail(opacity));
+}

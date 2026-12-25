@@ -1,0 +1,5 @@
+{
+  "access": "scene",
+  "module": "menu::casino",
+  "paint": "menu::paint::casino"
+}

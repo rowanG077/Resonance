@@ -1,0 +1,14 @@
+script library;
+use game::casino::Phase;
+// Navigation overlays are independent of the wager, hand or spin.
+pub enum Focus {
+    Table,
+    Main,
+    Rules,
+    Help,
+    Broke,
+    Quit,
+}
+pub fn choosing(phase: Phase) -> bool {
+    return phase == Phase::Insurance || phase == Phase::Hit || phase == Phase::Split || phase == Phase::Again;
+}

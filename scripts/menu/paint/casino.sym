@@ -1,0 +1,21 @@
+script menu;
+use menu::widgets;
+use game::paint;
+use game::casino;
+use game::service;
+use game::service::Kind;
+use menu::paint::blackjack;
+use menu::paint::casino_slots;
+pub task run() {
+    paint::plane(1);
+    let table = casino::view();
+    if service::summary().kind == Kind::Blackjack {
+        blackjack::draw(table);
+    } else {
+        casino_slots::draw(table);
+    }
+    // Fit the 800 × 448 board to 16:9, with black bars on narrower displays.
+    paint::fit(800.0, 448.0, 16, 9);
+    paint::plane(0);
+    widgets::dim(255, true);
+}

@@ -1,0 +1,14 @@
+script library;
+// Both the controller and the painter use the same page sizes.
+pub const Recipes: i32 = 9;
+pub const Ingredients: i32 = 5;
+pub const ScrollTicks: i32 = 5;
+pub fn pages(count: i32) -> i32 {
+    return(count + Ingredients - 1) / Ingredients;
+}
+pub enum Focus {
+    Recipes,
+    Confirm,
+    MissingMaterials,
+    InventoryFull,
+}

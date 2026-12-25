@@ -1,0 +1,18 @@
+script library;
+// Keep page navigation, scrolling and the sell tabs in step with the painter.
+pub const Visible: i32 = 7;
+pub const Categories: i32 = 7;
+pub const ScrollTicks: i32 = 5;
+pub const Buy: i32 = 0;
+pub const Sell: i32 = 1;
+pub const Equip: i32 = 2;
+pub const Leave: i32 = 3;
+pub enum Focus {
+    Root,
+    Categories,
+    Items,
+    Characters,
+    Equipment,
+    Confirm,
+    Empty,
+}

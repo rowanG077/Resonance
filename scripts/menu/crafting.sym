@@ -1,0 +1,154 @@
+script menu;
+use std::math;
+use menu::item_state;
+use game::crafting;
+use game::crafting::Result;
+use game::page;
+use game::service;
+use game::service::Directions;
+use game::ui;
+use game::ui::Action;
+use menu::common;
+use menu::crafting_list;
+use menu::crafting_list::Focus;
+use menu::crafting_state::Cursor;
+use menu::crafting_state::view;
+const Navigate: i32 = 1;
+const Confirm: i32 = 2;
+const Cancel: i32 = 3;
+const Error: i32 = 4;
+const TurnPage: i32 = 38;
+fn prompt(before: Cursor, result: Result) -> Cursor {
+    let mut c = before;
+    if result == Result::Ready {
+        if c.focus == Focus::Recipes {
+            c.focus = Focus::Confirm;
+            c.yes = true;
+        } else {
+            c.focus = Focus::Recipes;
+        }
+        ui::cue(Confirm);
+    } else {
+        if result == Result::MissingMaterials {
+            c.focus = Focus::MissingMaterials;
+        } else {
+            c.focus = Focus::InventoryFull;
+        }
+        ui::cue(Error);
+    }
+    return c;
+}
+fn browse(before: Cursor, keys: Directions) -> Cursor {
+    let mut c = before;
+    let visible = crafting_list::Recipes;
+    let count = service::summary().count;
+    let mut delta = 0;
+    if keys.up {
+        delta = - 1;
+    } else if keys.down {
+        delta = 1;
+    } else if keys.page_up {
+        delta = - visible;
+    } else if keys.page_down {
+        delta = visible;
+    }
+    if count > 0 && delta != 0 {
+        c.row = math::clamp(c.row + delta, 0, count - 1);
+        if count > visible &&(delta == visible || delta == - visible) {
+            c.first = math::clamp(c.first + delta, 0, count - visible);
+        }
+        c.first = math::clamp(c.first, c.row - visible + 1, c.row);
+        if !keys.page_up && !keys.page_down {
+            c.scroll = math::clamp(c.first - before.first, - 1, 1);
+        }
+        if c.row != before.row {
+            c.current = crafting::recipe(c.row).result;
+            c.ingredient_page = 0;
+            if keys.page_up || keys.page_down {
+                ui::cue(TurnPage);
+            } else {
+                ui::cue(Navigate);
+            }
+            return c;
+        }
+    } else if count > 0 && keys.left != keys.right {
+        let pages = crafting_list::pages(crafting::recipe(c.row).ingredients);
+        if pages > 1 {
+            let step = common::flag(keys.right) - common::flag(keys.left);
+            c.ingredient_page = common::wrap(c.ingredient_page, pages, step);
+            ui::cue(TurnPage);
+            return c;
+        }
+    }
+    if ui::button(Action::Details).pressed {
+        ui::cue(Navigate);
+    }
+    return c;
+}
+fn update(before: Cursor, keys: Directions) -> Cursor {
+    let mut c = before;
+    let details = ui::button(Action::Details).pressed;
+    if details {
+        item_state::statistics = !item_state::statistics;
+    }
+    // Details stays available while a row slides. The last tick admits input.
+    c.scroll =(c.scroll + math::clamp(c.scroll, - 1, 1)) % crafting_list::ScrollTicks;
+    if c.scroll != 0 {
+        if details {
+            ui::cue(Navigate);
+        }
+        return c;
+    }
+    if ui::button(Action::Cancel).pressed {
+        if c.focus == Focus::Recipes {
+            c.closing = true;
+        } else {
+            c.focus = Focus::Recipes;
+        }
+        ui::cue(Cancel);
+    } else if ui::button(Action::Confirm).pressed {
+        if c.focus == Focus::Recipes {
+            if service::summary().count == 0 {
+                ui::cue(Error);
+            } else {
+                return prompt(c, crafting::recipe(c.row).status);
+            }
+        } else if c.focus == Focus::Confirm && c.yes {
+            // Inventory can change while the confirmation is visible.
+            return prompt(c, crafting::craft(c.row));
+        } else {
+            c.focus = Focus::Recipes;
+            ui::cue(Cancel);
+        }
+    } else if c.focus == Focus::Recipes {
+        return browse(c, keys);
+    } else if c.focus == Focus::Confirm &&(keys.up || keys.down) {
+        c.yes = !c.yes;
+        ui::cue(Navigate);
+    } else if details {
+        ui::cue(Navigate);
+    }
+    return c;
+}
+pub task run() {
+    if service::summary().count > 0 {
+        view.current = crafting::recipe(view.row).result;
+    }
+    while true {
+        page::paint();
+        await ui::next_tick();
+        view.fade = common::slide(view.fade, view.closing);
+        if view.closing && view.fade == 255 {
+            return;
+        }
+        if view.fade == 0 {
+            if view.description_fade == 0 {
+                view.previous = view.current;
+            }
+            view = update(view, service::directions());
+            if view.focus == Focus::Recipes {
+                view.description_fade = common::description(view.description_fade, view.previous != view.current);
+            }
+        }
+    }
+}
