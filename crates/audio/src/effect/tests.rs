@@ -177,6 +177,41 @@ fn tick(synth: &Synthesizer, stream: &Stream, controls: LiveControls) -> Result<
 }
 
 #[test]
+#[ignore = "requires imported Steam battle cues; no audio device"]
+fn named_battle_recordings_play_and_finish() -> Result<()> {
+    use resonance_content::{battle_audio::document::Catalogue, library::Library};
+    let root = std::env::var_os("RESONANCE_TEST_ASSETS").context("assets required")?;
+    let mut snapshot = Library::open(std::path::Path::new(&root), &[])?.snapshot();
+    let catalogue = Catalogue::capture(&mut snapshot, &|| false)?;
+    for id in [73, 80, 132] {
+        let key = catalogue.bindings.sounds.target(id)?;
+        let file = catalogue
+            .sounds
+            .get(key)?
+            .effect_file()
+            .context("expected effect")?;
+        let mut read = |path: &str, limit| snapshot.read(path, limit);
+        let effect = Definition::read(file, &mut read)?.prepare_in(
+            Some(catalogue.audio.reverbs),
+            &mut read,
+            &mut SampleCache::default(),
+        )?;
+        let synth = Synthesizer::default();
+        let stream = Stream::in_synthesizer(effect, &synth)?;
+        let mut audible = false;
+        let mut frames = 0;
+        while let Some(frame) = tick(&synth, &stream, LiveControls::default())? {
+            audible |= frame.iter().flatten().any(|sample| sample.abs() > 100);
+            frames += 1;
+            assert!(frames < 5 * SOURCE_RATE, "cue {id} did not finish");
+        }
+        assert!(audible, "cue {id} must contain audible samples");
+        assert_eq!(synth.unread_frame(), [[0; 2]; 3]);
+    }
+    Ok(())
+}
+
+#[test]
 fn silent_effect_has_the_same_voice_lifetime_as_its_flac_without_a_file() -> Result<()> {
     let recorded = prepared(flac(2, SOURCE_RATE, &[0; 640])?, json!({}))?;
     let definition: Definition = serde_json::from_value(json!({
