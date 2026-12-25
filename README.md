@@ -66,8 +66,6 @@ git clone https://github.com/rowanG077/Resonance.git
 cd Resonance
 ```
 
-If `crates/steam-importer` is missing, run `git switch steam-importer`.
-
 On **macOS** and **Linux with Nix**, run this from the repository root in
 each new terminal. The shell provides Rust, Cargo and the build dependencies.
 
