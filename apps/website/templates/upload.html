@@ -31,9 +31,10 @@
       <div><label for="content_version">Content format</label><input id="content_version" name="content_version" type="number" min="1" max="99999999" required aria-describedby="version-help"></div>
     </div>
     <small id="version-help">Versions use major.minor.patch. Find the content format in your imported library’s content.jsonc.</small>
+    <p class="notice" id="archive-rights">Do not upload auto-generated game layers such as <code>000001-gamecube-augmentation</code> or other proprietary material. Reference installed game assets by path.</p>
     <label for="archive">ZIP archive</label>
     <div class="file-field">
-      <input id="archive" type="file" name="archive" accept=".zip,application/zip" required aria-describedby="archive-help">
+      <input id="archive" type="file" name="archive" accept=".zip,application/zip" required aria-describedby="archive-rights archive-help">
       <small id="archive-help">Maximum {{ upload_limits.zip_mib }} MiB per ZIP and {{ upload_limits.expanded_mib }} MiB expanded.</small>
     </div>
     <label class="checkbox-label"><input type="checkbox" name="rights" value="yes" required><span>I have the right to share these files. The archive contains my mod’s changes and excludes disc images and original game assets.</span></label>

@@ -395,6 +395,7 @@ async fn complete_mod_lifecycle_with_persistence_and_owner_isolation() {
         "/account/login",
         "/account/register",
         "/static/style.css",
+        "/static/kalam-OFL.txt",
         "/static/resonance.svg",
         "/static/menu-pattern.svg",
         "/static/window-frame.svg",
