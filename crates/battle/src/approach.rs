@@ -763,7 +763,8 @@ impl Battle {
                 self.advance_hover(index, false);
                 return Ok(true);
             }
-            if self.pending_aerial_jump(actor, self.pending_technique(actor)) {
+            // An order received mid-run needs its own target and approach range.
+            if self.pending_aerial_jump(actor, command.map(|pending| pending.action)) {
                 self.begin_queued_jump(actor);
                 return self.update_mobility(actor, cues);
             }
