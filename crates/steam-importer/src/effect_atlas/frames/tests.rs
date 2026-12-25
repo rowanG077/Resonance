@@ -391,6 +391,23 @@ fn overlapping_source_frames_get_distinct_pixels_and_filter_borders() -> Result<
             }
         }
     }
+    // Both translations retain their new color. Only the first lacks a
+    // mask entirely, so it inherits the source coverage including the border.
+    let mut source = source;
+    for (i, pixel) in source.rgba.chunks_exact_mut(4).enumerate() {
+        pixel[3] = if i % 16 < 4 { i as u8 } else { 0 };
+    }
+    source.rgba[(16 + 9) * 4 + 3] = 1;
+    let image = plan.image(&source, Some(&table), 2)?;
+    for y in 0..4 {
+        for x in 0..8 {
+            let offset = (y * 8 + x) * 4;
+            let mapped = (y * 16 + x + 4) * 4;
+            assert_eq!(image.rgba[offset], source.rgba[mapped]);
+            let mask = if x < 4 { mapped - 16 } else { mapped };
+            assert_eq!(image.rgba[offset + 3], source.rgba[mask + 3]);
+        }
+    }
     Ok(())
 }
 

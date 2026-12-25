@@ -18,6 +18,7 @@ pub(crate) struct Plan {
     pub rectangles: BTreeSet<Rect>,
     pub size: [u32; 2],
     shape: ParticleShape,
+    separate_mask: bool,
     counts: BTreeSet<u8>,
     origins: [BTreeMap<i16, i16>; 2],
 }
@@ -29,7 +30,8 @@ impl Plan {
             .get(member)
             .context("missing sprite declaration")?;
         let mut template = actor.template()?.clone();
-        let shape = actor.particle_visual()?.geometry.clone();
+        let visual = actor.particle_visual()?;
+        let shape = visual.geometry.clone();
         let scroll_expanded = expand_scroll(&mut template)?;
         let mut rectangles = BTreeSet::from([template.state.uv]);
         if let Some(UvAnimation::Frames { frames, .. }) = &template.uv_animation {
@@ -140,6 +142,7 @@ impl Plan {
             template,
             rectangles,
             shape,
+            separate_mask: visual.texture.dual() && visual.scene_sample.is_none(),
             counts,
             origins,
             size,
