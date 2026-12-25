@@ -3034,7 +3034,7 @@ fn advance_to(
 }
 
 #[test]
-#[ignore = "requires locally cooked GQSEAF classroom assets; no devices"]
+#[ignore = "requires locally imported Steam classroom assets; no devices"]
 fn skit_playback_suspends_field_and_persists_viewed_state() {
     let skits = Arc::new(common::skits());
     let data: Arc<SessionData> = session_data();
@@ -3151,7 +3151,7 @@ fn skit_playback_suspends_field_and_persists_viewed_state() {
         &files,
         restored.events.resources(),
         &key,
-        program,
+        program.clone(),
     )
     .unwrap();
     restored
@@ -3193,16 +3193,16 @@ fn skit_playback_suspends_field_and_persists_viewed_state() {
         }
     }
     assert!(restored.active_skit.is_none(), "skit never completed");
-    assert_eq!(
-        subtitles,
-        [
-            "I wonder if Raine is going to be mad at us.",
-            "Don't worry. All we have to do is\nget back to class before she does.",
-            "But wasn't Professor Raine\ngoing to the temple, too?",
-            "What if we run into her?",
-            "Ah, haha...we'll be fine...probably.",
-        ]
-    );
+    // Skit 600 shows all five localized lines once, in message-table order.
+    assert_eq!(subtitles.len(), 5);
+    for (index, subtitle) in subtitles.iter().enumerate() {
+        let [symphonia_script::message::Token::Text { text }] =
+            program.messages()[index].tokens.as_slice()
+        else {
+            panic!("expected plain text in skit 600 message {index}");
+        };
+        assert_eq!(subtitle, text, "skit 600 message {index}");
+    }
     let saved = restored.checkpoint().unwrap();
     assert!(
         saved
@@ -3407,18 +3407,21 @@ fn classroom_examination_and_rewards_survive_repeated_interaction_and_reload() {
 }
 
 #[test]
-#[ignore = "requires the original GQSEAF skits; scenario/resource coverage, no devices"]
+#[ignore = "requires locally imported Steam skits; scenario/resource coverage, no devices"]
 fn cooked_skit_scenarios_have_complete_native_and_portrait_resources() {
     use resonance_events::{EventRuntime, GameWorld, ResourceLibrary};
     let library = common::library();
     let catalog = Arc::new(common::skits());
-    // The discs contain 475 bound scenarios and 12 additional skit packages.
-    assert_eq!(catalog.bindings.iter().count(), 475);
-    assert_eq!(catalog.definitions.len(), 487);
+    // Steam supplies 471 scenarios with native bindings.
+    assert_eq!(catalog.bindings.iter().count(), 471);
+    assert_eq!(catalog.definitions.len(), 471);
     let traitors_key = catalog
         .native_skit(symphonia_constants::SkitId::Traitors as u32)
         .unwrap();
     assert_eq!(traitors_key.as_str(), "skits/traitors");
+    let debugger_key = catalog
+        .native_skit(symphonia_constants::SkitId::EmptyId5 as u32)
+        .unwrap();
     let text: Arc<resonance_content::session::GameText> = Arc::new(common::game_text());
     let mut failures = Vec::new();
     let data: Arc<SessionData> = session_data();
@@ -3464,8 +3467,11 @@ fn cooked_skit_scenarios_have_complete_native_and_portrait_resources() {
                 EventRuntime::with_state(idle.clone(), resources, world, Default::default())?;
             let mut playback =
                 resonance_game::skit::Playback::start(&prepared, &mut parent, true, false, None)?;
-            // Traitors uses Zelos's fifth native file handle as the X target.
-            // Observe both his travel and his arrival so a skipped MoveActor fails.
+            if key == debugger_key {
+                // The interactive portrait debugger polls held Right to exit.
+                playback.events.world.input.held = [Button::Right].into();
+            }
+            // Steam's Traitors moves Zelos 620 pixels to the right in 30 ticks.
             let traitors = key == traitors_key;
             let mut zelos_departed = None;
             let mut zelos_arrived = None;
@@ -3482,7 +3488,7 @@ fn cooked_skit_scenarios_have_complete_native_and_portrait_resources() {
                             || zelos_departed
                                 .zip(zelos_arrived)
                                 .is_some_and(|(first, last)| last - first + 1 == 30),
-                        "Zelos must reach the fifth native portrait handle over 30 updates, observed {zelos_departed:?} to {zelos_arrived:?}"
+                        "Zelos must reach (1040, 200) over 30 updates, observed {zelos_departed:?} to {zelos_arrived:?}"
                     );
                     return Ok(());
                 }
@@ -3498,10 +3504,10 @@ fn cooked_skit_scenarios_have_complete_native_and_portrait_resources() {
                 {
                     if traitors && portrait.id == symphonia_constants::CharacterId::Zelos as i32 {
                         let [x, y, _] = portrait.position;
-                        if x < 0. {
+                        if x > 420. {
                             zelos_departed.get_or_insert(tick);
                         }
-                        if (x + 131_068.).abs() < 1. && (y + 100.).abs() < 1. {
+                        if (x - 1040.).abs() < 1. && (y - 200.).abs() < 1. {
                             zelos_arrived.get_or_insert(tick);
                         }
                     }
