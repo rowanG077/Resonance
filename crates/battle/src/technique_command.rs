@@ -404,6 +404,10 @@ impl Battle {
             return Ok(false);
         }
         let Some(target) = self.resolve_queued_target(actor, pending)? else {
+            // Another party member may have revived the last fallen ally while we waited.
+            if binding.capabilities.revives {
+                self.clear_technique_command(actor);
+            }
             return Ok(false);
         };
         if !self.technique_target_eligible(actor, action, target) {
