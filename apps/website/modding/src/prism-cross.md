@@ -5,8 +5,6 @@ apart, two shafts of light cross, and a gold spark flies off the target
 if he connects. You'll make the particles first, build a motion on
 Lloyd's rig, then decide when the game should check for a hit.
 
-![The two rays and the center flash at tick seven in Resonance](images/prism-cross.png)
-
 The [finished project](https://github.com/rowanG077/Resonance/tree/main/mods/prism-cross)
 is in `mods/prism-cross`. You can play it immediately. For the tutorial
 start with an empty `workshop/prism-cross` directory. Load only one
@@ -63,9 +61,10 @@ No arte or character patch is necessary yet.
    opposite angle. Save, press **R** and step with Right. The second
    ray should appear at tick 3. Change the second `at` to 0 and reload
    to see both appear together. Restore 3 and the original thickness of 10.
-3. **Mark the beat.** Add the halo at tick 6 and reload. At tick 7 you
-   should see the picture above. Keep stepping and watch the rays narrow
-   and fade. `lifetime` ends each particle even if it's still bright.
+3. **Mark the beat.** Add the halo at tick 6 and reload. At tick 7 look
+   for two turquoise rays forming an X with a gold flash at the crossing.
+   The first ray should be longer and thinner. Keep stepping and watch
+   both rays fade. `lifetime` ends each particle even if it's still bright.
 
 `bank-0` is local to this effect. Its first image supplies the ray in a
 130 × 50 grid. The halo selects the second image with `"palettes": [1, 0]`
@@ -182,10 +181,6 @@ idle poses and animate everything in between.
 | 64 | 32 | Open the arms again. |
 | 78 | 39 | Ease back toward the idle pose. |
 | 96 | 48 | Finish on the reference. |
-
-| Frame 30 | Frame 36 |
-| --- | --- |
-| ![Open pose in Blender](images/gather.png) | ![Crossing pose in Blender](images/cross.png) |
 
 **Three clocks matter.** Blender samples at 120 frames per second, the
 battle advances at about 60 updates per second and the motion player

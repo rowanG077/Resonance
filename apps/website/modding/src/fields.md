@@ -56,16 +56,10 @@ the new scenario. An edit to the shared scene will also affect `0351`.
 ## Route the player into the pass
 
 The diff at `mods/moonlit-pass/fields/ossa-trail-0350/scenario.sym.patch`
-changes the destination on one call. Compare these two lines from the diff.
-
-```diff
--    native::change_field(field_id: fields::FieldId::OssaTrail0351, x: 11, y: 494, z: 543, yaw: 180);
-+    native::change_field(field_id: "fields/moonlit-pass", x: 11, y: 494, z: 543, yaw: 180);
-```
-
-The named field path works in this argument because it expects a Field.
-The coordinates and yaw remain numeric. Reusing the destination's geometry
-means the old arrival coordinates still make sense.
+edits the `change_field` call that sent the party to `0351`. Its
+`field_id` argument accepts a Field, so the mod can use the path
+`"fields/moonlit-pass"` here. It keeps the arrival position
+`(11, 494, 543)` and yaw of 180° because both fields use the same geometry.
 
 Look just above `change_field` in the original `0350` script. It selects
 `NextFieldEntry` and fixes the camera and its target at the entrance.

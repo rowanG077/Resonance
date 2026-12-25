@@ -56,14 +56,17 @@ movement.
 
 Open the script named by `skits/an-assassin/skit.jsonc`. Search for
 `line_0000`. The `set_skit_subtitle` call uses this label to find the
-text in the selected language's `messages32` table. Create
-`workshop/stranger/localization/english/skits/an-assassin/scenario.messages.patch`.
+text in the selected language's `messages32` table. Follow the
+[door exercise](scripts.md#change-a-single-line) to make a local diff
+in `workshop/stranger/localization/english/skits/an-assassin/scenario.messages.patch`.
+Replace the placeholder after `-` with the complete `line_0000` declaration
+from `localization/english/skits/an-assassin/scenario.messages` in your library.
 
 ```diff
 --- a/localization/english/skits/an-assassin/scenario.messages
 +++ b/localization/english/skits/an-assassin/scenario.messages
 @@ -2 +2 @@
--    line_0000 = u"Who was that girl earlier?\0";
+-<original line_0000 declaration>
 +    line_0000 = u"Who was that stranger?\0";
 ```
 

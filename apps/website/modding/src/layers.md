@@ -109,6 +109,11 @@ are part of the base library in either case. A full import can install
 `local/mods/000100-ghost-wolf`. When editing a separate source copy of Ghost
 Wolf, skip automatic mods to avoid loading two copies.
 
+Keep `local/steam-assets` and `local/mods/000001-gamecube-augmentation`
+private. They contain files built from your game. When
+[packaging a mod](sharing.md#package-the-files), list any required
+layers so each player can install them.
+
 For a separate play set, copy your two complete folders to
 `play-set/000100-gel-price` and `play-set/000200-gel-fee`. Verify that
 this command produces 210 again.
