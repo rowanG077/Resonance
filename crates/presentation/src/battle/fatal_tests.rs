@@ -1175,7 +1175,11 @@ fn failed_item_selector_hides_previous_actor_and_recovers_input_by_policy() -> R
                 .iter_mut()
                 .find(|member| member.character == second)
                 .unwrap()
-                .name = Some("B\u{10ffff}".into());
+                .name = None;
+            // Unsupported saved names get a fallback glyph. Authored names stay strict.
+            Arc::make_mut(&mut package.menus)
+                .initial_names
+                .insert(second, "B\u{10ffff}".into());
             let item = package
                 .assets
                 .files
