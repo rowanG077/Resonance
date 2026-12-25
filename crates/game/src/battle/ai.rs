@@ -15,10 +15,11 @@ pub fn disabled_by_flags<E, A, I>(
         .collect()
 }
 
+/// Each prepared action is paired with its minimum TP for AI selection.
 pub fn definition(
     enemy: &battle_enemy::document::Key,
     source: &battle_enemy::rules::Rules,
-    action_ids: &[resonance_battle::ActionKey],
+    actions: &[(resonance_battle::ActionKey, u16)],
     difficulty: Difficulty,
     model: Option<&resonance_battle::ModelDefinition>,
     files: &resonance_content::prepared::Files,
@@ -29,7 +30,7 @@ pub fn definition(
         anyhow::bail!("{reason}");
     }
     ensure!(
-        action_ids.len() == source.actions.rows.len(),
+        actions.len() == source.actions.rows.len(),
         "enemy action/decision row count differs"
     );
     if let (Some(walk), Some(model)) = (policy.walk_override, model) {
@@ -43,7 +44,7 @@ pub fn definition(
         .actions
         .rows
         .iter()
-        .zip(action_ids)
+        .zip(actions)
         .map(|(row, &action)| {
             use resonance_content::battle_action::EnemyApproach;
             let approach = match row.approach {
@@ -276,7 +277,7 @@ fn choice(
         resonance_content::sound::Key,
         battle_enemy::document::Key,
     >,
-    action: resonance_battle::ActionKey,
+    (action, minimum_tp): (resonance_battle::ActionKey, u16),
     approach: Option<resonance_battle::ApproachParameters>,
     returning: Option<resonance_battle::MotionBinding>,
     return_speed: Option<f32>,
@@ -302,7 +303,7 @@ fn choice(
         return_speed,
         guard_chance: row.guard_chance,
         range: row.range,
-        tp: u16::from(row.tp),
+        tp: minimum_tp,
         approach_minimum: f32::from(row.approach_minimum),
         approach_range: f32::from(row.approach_range),
         approach,

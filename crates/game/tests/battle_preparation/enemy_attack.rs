@@ -29,10 +29,30 @@ fn steam_enemy_casts_prepare_their_native_scenes() -> Result<()> {
             .iter()
             .find(|enemy| enemy.reward.monster == monster)
             .with_context(|| format!("{monster} missing from formation {formation}"))?;
-        let cast = prepared
+        let choices = prepared
             .core
             .enemy_choices(owner.actor)
-            .and_then(|choices| choices.get(row))
+            .context("missing enemy choices")?;
+        if enemy == 234 {
+            // Abyssion uses both physical and spell overrides. Time Stop's
+            // override is higher than its catalogue cost.
+            for (slot, minimum, payment) in [
+                (1, 100, 0),  // Falcon's Crest
+                (4, 16, 8),   // Double Demon Fang
+                (20, 100, 8), // Indignation Judgment
+                (23, 8, 8),   // Time Stop
+            ] {
+                let choice = &choices[slot];
+                assert_eq!(choice.tp, minimum, "Abyssion row {slot}");
+                assert_eq!(
+                    prepared.core.technique_tp_cost(owner.actor, choice.action),
+                    Some(payment),
+                    "Abyssion row {slot}"
+                );
+            }
+        }
+        let cast = choices
+            .get(row)
             .and_then(|choice| prepared.feedback.casting.get(&choice.action))
             .with_context(|| format!("{monster} row {row} has no prepared cast"))?;
         let (_, entry) = fixture

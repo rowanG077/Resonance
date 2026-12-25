@@ -186,7 +186,7 @@ impl super::encounter::resources::Resources<'_> {
         source: &battle_enemy::rules::Rules,
         weapon_groups: &[Vec<std::sync::Arc<resonance_battle::WeaponDefinition>>],
         bindings: &mut resonance_battle::ActionDefinitions,
-    ) -> Result<Vec<resonance_battle::ActionKey>> {
+    ) -> Result<Vec<(resonance_battle::ActionKey, u16)>> {
         use resonance_content::action::Execution;
         self.current_source = Some(super::model::ModelSource::Enemy(enemy));
         let mut actions = Vec::new();
@@ -255,7 +255,13 @@ impl super::encounter::resources::Resources<'_> {
                     bindings.insert(action)
                 }
             };
-            actions.push(action);
+            // Selection checks the enemy row and the shared arte independently.
+            // The action's TP cost still determines payment at execution.
+            let minimum_tp = match &self.current_arte {
+                Some(arte) => metadata.tp.max(self.catalogue.definition(arte)?.tp_cost),
+                None => metadata.tp,
+            };
+            actions.push((action, u16::from(minimum_tp)));
         }
         if let Some(resource) = self
             .enemy_effects
