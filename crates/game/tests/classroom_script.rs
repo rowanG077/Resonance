@@ -3909,9 +3909,9 @@ fn conversations_wait_for_facing_then_return_smoothly_for_colette_and_a_classmat
 }
 
 #[test]
-#[ignore = "requires locally cooked GQSEAF classroom assets; no devices"]
+#[ignore = "requires locally imported Steam classroom assets; no devices"]
 fn walking_to_the_door_runs_both_choices_and_joins_the_party_once() {
-    let fanfare: resonance_content::sound::Key = common::original(80);
+    let fanfare: resonance_content::sound::Key = common::original(2318);
     let assets: FieldAssets = common::field(340);
     let data: Arc<SessionData> = session_data();
     for stay in [false, true] {
@@ -4190,7 +4190,7 @@ fn original_chosen_answer_waits_for_its_complete_spoken_audio() {
 }
 
 #[test]
-#[ignore = "requires locally cooked GQSEAF classroom assets"]
+#[ignore = "requires locally imported Steam classroom assets"]
 fn original_classroom_reaches_control_walks_and_runs_every_child_conversation() {
     let mut session = classroom(Default::default());
     advance_to(
@@ -4212,13 +4212,11 @@ fn original_classroom_reaches_control_walks_and_runs_every_child_conversation() 
     );
     assert_eq!(session.events.world.actors[&1].position, [92., -679., 0.]);
     let camera = session.events.world.field_camera.as_ref().unwrap();
-    // Independent classroom-lesson-four-silent Dolphin checkpoint.
-    for (actual, expected) in camera.position.into_iter().zip([75.44142, -1278., 186.]) {
-        assert!((actual - expected).abs() < 0.002);
-    }
-    assert_eq!(camera.target, [92., -329., 87.]);
+    // At Lloyd's starting position the Steam classroom clamps both X coordinates.
+    assert_eq!(camera.position, [66., -1278., 186.]);
+    assert_eq!(camera.target, [83., -329., 87.]);
     // The window-side attribute regions select a different script light.
-    // These are the current colors in the same independent Dolphin state.
+    // The colors match the classroom-lesson-four-silent Dolphin checkpoint.
     for id in [1, 2, 301, 303, 304, 305] {
         let light = session.character_light(id);
         assert_eq!(light.shade, [45; 3], "actor {id}");
@@ -4321,7 +4319,7 @@ fn original_classroom_reaches_control_walks_and_runs_every_child_conversation() 
     // above. This covers dialogue/glyph behavior, not their navigation paths.
     let art: resonance_content::font::DialogueArt = cooked("ui/dialogue.jsonc");
     let font: resonance_content::font::BitmapFont = cooked(art.font);
-    let mut saw_curly_quote = false;
+    let mut saw_quote = false;
     for actor in 301..=306 {
         assert!(session.events.interact(actor).unwrap(), "child {actor}");
         let mut saw_dialogue = false;
@@ -4334,9 +4332,10 @@ fn original_classroom_reaches_control_walks_and_runs_every_child_conversation() 
                 .unwrap();
             for player in session.dialogue.values().filter(|p| !p.closed) {
                 saw_dialogue = true;
+                // The English Steam script uses two apostrophes for a quotation mark.
+                saw_quote |= player.current().text().contains("''");
                 for glyph in &player.current().glyphs {
                     let ch = glyph.character;
-                    saw_curly_quote |= ch == '“';
                     assert!(
                         ch == '\n' || font.glyphs.contains_key(&ch),
                         "child {actor} requested uncooked glyph {ch:?}"
@@ -4354,10 +4353,7 @@ fn original_classroom_reaches_control_walks_and_runs_every_child_conversation() 
             "child {actor} did not finish"
         );
     }
-    assert!(
-        saw_curly_quote,
-        "reported curly-quote conversation was not exercised"
-    );
+    assert!(saw_quote, "quoted conversation was not exercised");
 }
 
 #[test]
