@@ -38,7 +38,8 @@ Keep the library private. The importer builds it from your own Steam files.
   Colette's shoulder guards. [Wings](wings.rs) reuse two-layer Steam models
   for Yggdrasill and Zelos and a scrolling sparkle mask for Lloyd.
 * Lightning Spear uses Kvar's forked lightning texture. Living Armor uses
-  its own purple palette.
+  its own purple palette. [Spell artwork](spells.rs) recovers missing
+  rings, stars, flashes and shards from other Steam textures.
 * World cinematics restore cape movement, flashes and sound cues. Camera
   paths and dialogue come from Steam.
 * [Menus](../menu_art.rs) use GameCube window dimensions and number colors
