@@ -630,20 +630,28 @@ impl<T: Send + 'static> Drop for Task<T> {
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct Transitions<'w> {
     startup: startup::Status<'w>,
+    title: Option<Res<'w, super::timing::Ready>>,
+    context: super::TitleContext<'w>,
+    request: Option<Res<'w, super::new_game::Request>>,
     language: Option<Res<'w, super::language::Pending>>,
     pending: Option<Res<'w, Pending>>,
     field: Option<Res<'w, FieldPending>>,
     title_return: Option<Res<'w, super::game_over::Returning>>,
 }
 
+impl Transitions<'_> {
+    // The title can run while gameplay warms. Ordinary scene changes keep
+    // their own fades, retained frames and portal effects.
+    pub(super) fn loading_assets(&self) -> bool {
+        self.language.is_some()
+            || self.title.as_ref().is_some_and(|ready| !ready.0)
+            || !self.startup.ready() && (self.request.is_some() || self.title.is_none())
+            || self.context.waiting_for_language()
+    }
+}
+
 pub(super) fn black_hold(
-    Transitions {
-        startup,
-        language,
-        pending,
-        field,
-        title_return,
-    }: Transitions,
+    transitions: Transitions,
     session: Option<Res<super::new_game::Session>>,
     resident: Res<Resident>,
     mut outputs: ResMut<Assets<super::materials::TitleOutput>>,
@@ -651,11 +659,11 @@ pub(super) fn black_hold(
     art: Option<Res<super::field_view::Art>>,
     mut overlays: Query<&mut Camera, With<super::FieldOverlayCamera>>,
 ) {
-    let transition = !startup.ready()
-        || language.is_some()
-        || title_return.is_some()
-        || pending.is_some()
-        || field.is_some();
+    let transition = transitions.loading_assets()
+        || transitions.request.is_some()
+        || transitions.title_return.is_some()
+        || transitions.pending.is_some()
+        || transitions.field.is_some();
     let field_loading =
         !resident.active.load(Ordering::Acquire) && session.is_some() && battle.is_none();
     // The overlay camera writes the composited field into the output material’s
@@ -675,8 +683,8 @@ pub(super) fn black_hold(
         }
     }
     let held = transition || field_loading && !retain;
-    let portal = startup.ready()
-        && title_return.is_none()
+    let portal = transitions.startup.ready()
+        && transitions.title_return.is_none()
         && session
             .as_ref()
             .and_then(|s| s.overworld())

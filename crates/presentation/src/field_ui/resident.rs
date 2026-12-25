@@ -282,12 +282,8 @@ impl Warm {
                     return Ok(false);
                 }
             }
+            // The title may already be using canvases while the GPU prepares them.
             resident.check(world)?;
-            // These canvases were drawn under the startup black hold. Retain
-            // their bindings, but retire the representative geometry before play.
-            for layer in resident.0.lock().unwrap().menus.values() {
-                world.entity_mut(layer.entity).insert(Visibility::Hidden);
-            }
             return Ok(true);
         }
         let field = self.field.as_mut().unwrap();

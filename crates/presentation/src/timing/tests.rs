@@ -51,7 +51,12 @@ fn fixture() -> App {
         })
         .add_systems(
             FixedUpdate,
-            (advance_clock, boot::advance, crate::advance).chain(),
+            (
+                advance_clock,
+                boot::advance,
+                crate::advance.run_if(not(resource_exists::<new_game::Request>)),
+            )
+                .chain(),
         )
         .add_systems(Update, (prepare, start_audio).chain());
     app
@@ -115,6 +120,9 @@ fn loading_duration_does_not_change_replay_or_presentation_clock() {
         assert_eq!(changes, [912, 943, 947]);
         let state = &app.world().resource::<Menu>().0;
         assert_eq!((state.selected, state.pulse_tick), (0, 111));
+        // An interactive title can request New Game before loading can start.
+        app.insert_resource(new_game::Request(None));
+        assert_frozen(&mut app, delay);
     }
 }
 
