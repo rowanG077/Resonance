@@ -140,6 +140,12 @@ fn main() -> Result<()> {
                 let example = mods.join("000100-ghost-wolf");
                 if resonance_importer::install_ghost_wolf(assets, &example)? {
                     println!("Installed Ghost Wolf: {}", example.display());
+                } else {
+                    println!(
+                        "Kept existing Ghost Wolf files in {}. To refresh after an upgrade, move this folder outside {} and rerun the full Steam import.",
+                        example.display(),
+                        mods.display()
+                    );
                 }
             }
             println!("Cooked Steam assets: {}", assets.display());
