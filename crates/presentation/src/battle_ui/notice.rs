@@ -14,6 +14,9 @@ const OUTCOME_NOTICE: usize = ENEMY_NOTICE + FACES;
 const ENEMY_ICONS: usize = OUTCOME_NOTICE + ENEMIES;
 const TILE_WIDTH: u32 = 24;
 const GLYPH_WIDTH: u32 = 22;
+const OUTCOME_TOP: f32 = 27.;
+// The frame and face fill span 56 HUD units. Leave four units between rows.
+const ROW_SPACING: f32 = 60.;
 
 pub(super) fn face_layers(layers: &[HudLayer]) -> &[HudLayer] {
     &layers[FACES..ENEMIES]
@@ -146,18 +149,20 @@ fn draw_frame(left: f32, top: f32, tiles: u32, tint: [u8; 4], alpha: u8, batches
     let color = hud_color([128, 128, 128, alpha]);
     let fill = hud_color([tint[0] / 2, tint[1] / 2, tint[2] / 2, subdued(alpha)]);
     let emblem_left = left + 56. + (tiles * TILE_WIDTH) as f32;
-    // Whole patterned tiles and one half tile join the curl to the diamond.
+    // The border ends on a half tile. Join the two fills slightly farther
+    // inside the diamond, past its transparent left padding.
+    const FILL_JOIN: f32 = 14.;
     for tile in 0..=tiles {
         let x = left + 56. + (tile * TILE_WIDTH) as f32;
-        let span = if tile == tiles {
-            12.
+        let [span, fill_span] = if tile == tiles {
+            [12., FILL_JOIN]
         } else {
-            TILE_WIDTH as f32
+            [TILE_WIDTH as f32; 2]
         };
-        let rect = [x, top + 19., x + span, top + 51.];
-        batches[FILL].quad(rect, [448., 464., 448. + span, 496.], fill);
+        let rect = |width| [x, top + 19., x + width, top + 51.];
+        batches[FILL].quad(rect(fill_span), [448., 464., 448. + fill_span, 496.], fill);
         let u = 416. + ((tile % 4) * TILE_WIDTH) as f32;
-        batches[FRAME].quad(rect, [u, 376., u + span, 408.], color);
+        batches[FRAME].quad(rect(span), [u, 376., u + span, 408.], color);
     }
     batches[FILL].quad(
         [left + 16., top + 8., left + 56., top + 56.],
@@ -165,8 +170,13 @@ fn draw_frame(left: f32, top: f32, tiles: u32, tint: [u8; 4], alpha: u8, batches
         fill,
     );
     batches[FILL].quad(
-        [emblem_left + 8., top + 13., emblem_left + 40., top + 53.],
-        [480., 456., 512., 496.],
+        [
+            emblem_left + FILL_JOIN,
+            top + 13.,
+            emblem_left + 40.,
+            top + 53.,
+        ],
+        [512. - (40. - FILL_JOIN), 456., 512., 496.],
         fill,
     );
     batches[FRAME].quad(
@@ -417,6 +427,11 @@ impl Artwork {
             frame.recognized_result,
             None | Some(resonance_battle::BattleResult::Escaped)
         ) {
+            let first_top = if self.notices.outcome.is_some() {
+                OUTCOME_TOP + ROW_SPACING
+            } else {
+                15.
+            };
             for (side, message) in self.notices.messages.iter().enumerate() {
                 let Some(message) = message else { continue };
                 let newest = side == self.notices.newest;
@@ -427,7 +442,7 @@ impl Artwork {
                 } else {
                     fading
                 };
-                let top = if newest { 15. } else { 3. };
+                let top = first_top + if newest { 0. } else { ROW_SPACING };
                 let start = if side == Side::Party as usize {
                     0
                 } else {
@@ -472,7 +487,7 @@ impl Artwork {
         }
         if let Some((result, age)) = self.notices.outcome {
             let batches = &mut batches[OUTCOME_NOTICE..ENEMY_ICONS];
-            let top = 27.;
+            let top = OUTCOME_TOP;
             let alpha = ((age as f32 + fraction) * 256. / FADE_IN_TICKS as f32) as u8;
             let text = if result == resonance_battle::BattleResult::Escaped {
                 &self.art.notices.escaped
@@ -751,21 +766,36 @@ mod tests {
         .remove(0);
         let mut batches = (0..FACES).map(|_| Batch::default()).collect::<Vec<_>>();
         draw_frame(180., 15., 1, [128; 4], 255, &mut batches);
-        batches[FRAME].translate_uv(art.notices.frame.offset);
-        batches[FILL].translate_uv(art.notices.fill.offset);
+        // The HUD addresses logical atlas units. Check each decoded texel,
+        // including higher-resolution pages and independently packed fills.
+        let mut texels =
+            |index: usize, region: &resonance_content::battle_ui::HudImage, image: &Pixels| {
+                let scale = Vec2::new(
+                    image.width as f32 / region.texture.width as f32,
+                    image.height as f32 / region.texture.height as f32,
+                );
+                batches[index].translate_uv(region.offset);
+                for uv in &mut batches[index].uv {
+                    *uv = (Vec2::from_array(*uv) * scale).to_array();
+                }
+                scale
+            };
+        let scale = texels(FRAME, &art.notices.frame, &frame);
+        texels(FILL, &art.notices.fill, &fill);
         let border = &batches[FRAME];
         let first = border.positions.len() - 4;
         let origin = Vec2::new(border.positions[first][0], border.positions[first][1]);
         let [u, v] = border.uv[first].map(|value| value as u32);
+        let [end_u, end_v] = border.uv[first + 2].map(|value| value as u32);
         let mut visible_fill = false;
-        for y in 0..40 {
+        for y in 0..end_v - v {
             let alpha = |x: u32| frame.rgba[(((v + y) * frame.width + u + x) * 4 + 3) as usize];
-            let Some(left) = (0..40).find(|&x| alpha(x) != 0) else {
+            let Some(left) = (0..end_u - u).find(|&x| alpha(x) != 0) else {
                 continue;
             };
-            let right = (0..40).rfind(|&x| alpha(x) != 0).unwrap();
+            let right = (0..end_u - u).rfind(|&x| alpha(x) != 0).unwrap();
             for x in left..=right {
-                let point = origin + Vec2::new(x as f32 + 0.5, -(y as f32 + 0.5));
+                let point = origin + Vec2::new(x as f32 + 0.5, -(y as f32 + 0.5)) / scale;
                 let fills = covered(&batches[FILL], &fill, point);
                 ensure!(fills <= 1, "overlapping emblem fill at {x},{y}");
                 if covered(border, &frame, point) == 0 {
@@ -792,7 +822,7 @@ mod tests {
             names: &[None],
         };
         hud.settings.colors.dialogue = [60, 140, 180, 232];
-        for (name, emblem_left, text_left) in [("Fire Ball", 380., 260.), ("Aqua Edge", 417., 255.)]
+        for (name, emblem_left, text_left) in [("Fire Ball", 391., 281.), ("Aqua Edge", 380., 262.)]
         {
             hud.notice_request(ActorId::from_index(0)?, name, 90, &frame)?;
             hud.notices.advance(&frame, 8);
@@ -815,6 +845,14 @@ mod tests {
         hud.notice_request(ActorId::from_index(1)?, "Poisonous Pollen", 12, &frame)?;
         hud.notices.advance(&frame, 8);
         let paired = hud.draw_notices(&frame, party, 0.)?;
+        // Batch Y increases upwards. Even the bottom of the newer fill must
+        // clear the decorative curl at the top of the older frame.
+        let newer_bottom = paired[ENEMY_NOTICE + FILL]
+            .positions
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::INFINITY, f32::min);
+        assert!(paired[FRAME].positions.iter().all(|p| p[1] < newer_bottom));
         assert_eq!(paired[FRAME].colors[0][3], 190. / 255.);
         assert_eq!(paired[ENEMY_NOTICE + FRAME].colors[0][3], 1.);
         assert!(layer_depth(ICONS, 1, false) < layer_depth(ENEMY_NOTICE + FILL, 1, false));
