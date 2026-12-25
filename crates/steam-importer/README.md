@@ -1,54 +1,17 @@
 # Steam importer
 
-This importer reads an installed Steam copy and writes an editable asset
-library. The renderer targets the GameCube presentation. See
-[remaining work and limits](#remaining-work-and-limits) for differences
-that still need playtesting.
+The importer reads `TOS.exe` and the installed TOFHDB/TLDAT archives. It
+writes an editable library with [corrections](src/corrections/README.md)
+to `local/steam-assets`. The renderer targets the GameCube presentation.
 
-## Cook an installation
+Start with the [installation guide](../../docs/installation.md) for a full
+import and optional GameCube visuals. See [asset cooking](../../docs/cooking.md)
+for library updates and [remaining work](#remaining-work-and-limits) for
+known differences.
 
-```sh
-cargo run -p resonance-import-cli -- steam "/path/to/steamapps/common/Tales of Symphonia"
-```
-
-The input is `TOS.exe` and the installed TOFHDB/TLDAT archives. The CLI
-always uses `local/steam-assets` for the library and `local/mods` for mods,
-relative to the current directory. The importer writes
-[corrections](src/corrections/README.md) directly into the library and
-leaves player preferences and saves untouched. A full import also installs
-the Ghost Wolf example if missing.
-
-To add selected GameCube visuals, pass `--gamecube "/path/to/Disc1.rvz"`
-on a full import or run `resonance-import augment "/path/to/Disc1.rvz"`
-afterward from the same directory. Both commands generate the
-[GameCube mod](../../docs/cooking.md#optional-gamecube-mod) in
-`local/mods/000001-gamecube-augmentation`.
-
-One import installs English, French, Spanish, German and Italian text and
-artwork, plus English and Japanese audio.
-Open **Customize** at the title screen or in the field. Use Left or Right
-on **Text Language** and **Audio Language** independently. Closing the menu
-saves both choices in `config.toml`. Each defaults to English. For example,
-choose French text and Japanese audio for French subtitles, signs and menus
-with Japanese dialogue, skits, battle voices and voiced movies.
-
-The importer copies each USM movie’s MPEG-1 video into a `.m1v` file
-without re-encoding it. It decodes ADX soundtracks to separate 48 kHz
-FLAC files. The Rust player uses `plmpeg` with support for the extra
-precision in Steam’s video. The editable credits use the same video
-and audio formats. See the [movie reference](../../docs/cooked-library.md#movies).
-
-Run the importer outside the Steam installation. If `local/steam-assets`
-already exists, it must be empty or contain a cooked library.
-Use regular files and directories for the Steam installation, optional disc
-image and output paths. The importer rejects symbolic links.
-Full imports need space for a second library on the same filesystem. The importer
-writes named resources to a sibling directory and opens the result with the
-runtime reader before replacing the old library. Keep authored modifications
-in separate mod directories.
+## Update individual categories
 
 Run a full import to [upgrade an older library](../../docs/cooking.md#updating-an-older-library).
-A category update cannot upgrade a library.
 
 A category update stages only the selected outputs. It requires a complete
 Steam library with separate bindings for native and shared battle voices.

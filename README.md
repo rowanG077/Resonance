@@ -11,8 +11,9 @@ You need your own **Steam copy of Tales of Symphonia** and about **15 GiB**
 of free space for the imported files. In Steam, choose **Manage → Browse local
 files** to find the folder containing `TOS.exe` and `P12E`.
 
-For [optional visual enhancements](docs/installation.md#optional-gamecube-visuals),
-you can also import an image of either North American GameCube disc.
+The [optional GameCube augmentation](#optional-gamecube-augmentation) adds
+the original angel wing models, sharper Sylvarant terrain, heat haze,
+refraction and selected battle effects. Steam supplies gameplay, dialogue and audio.
 
 | Platform | Graphics |
 | --- | --- |
@@ -88,3 +89,19 @@ cargo run --locked --profile release-fast --bin resonance
 
 The importer writes to `local/steam-assets` and `local/mods`. For subsequent
 launches, run only the last command.
+
+### Optional GameCube augmentation
+
+Use an image of **either** North American disc (`GQSEAF` revision 0, RVZ,
+ISO, GCM or GCZ). Both provide the same visuals.
+
+For a first import, append `--gamecube "/path/to/Disc1.rvz"` to the Steam
+import command. If you've already imported Steam, close the game and run
+this from the same directory to add or refresh just the mod.
+
+```sh
+cargo run --locked --profile release-fast --bin resonance-import -- augment "/path/to/Disc1.rvz"
+```
+
+Resonance loads `local/mods/000001-gamecube-augmentation` automatically.
+To disable it, move that folder outside `local/mods` and restart the game.

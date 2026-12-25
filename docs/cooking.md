@@ -2,18 +2,11 @@
 
 ## Steam source
 
-Run the importer from the directory where you want to play. Supply the
-installation folder containing `TOS.exe` and `P12E`.
-
-```sh
-resonance-import steam "/path/to/steamapps/common/Tales of Symphonia"
-resonance
-```
-
-The importer always uses `local/steam-assets` for the library and `local/mods`
-for mods, relative to the current directory. The game loads both by default.
-Run the importer outside the Steam installation. If `local/steam-assets`
-already exists, it must be empty or contain a cooked library.
+Follow the [installation guide](installation.md#import-from-steam) or the
+[Cargo instructions](../README.md#build-and-run). The importer rejects
+symbolic links. Use regular files and directories for inputs and outputs.
+If `local/steam-assets` already exists, it must be empty or contain a cooked
+library.
 
 A full import builds the new library beside the old one and checks it with
 the runtime reader before replacing the entire old directory. Allow enough
@@ -29,9 +22,10 @@ Keep the library private because it contains game assets.
 Each scenario uses one shared script with
 [separate message tables](cooked-library.md#dialogue-text-and-controls)
 for all five text languages. In **Customize**, choose text and artwork
-independently of English or Japanese audio. The importer extracts the
-original MPEG-1 video from each Steam movie and converts its ADX audio
-to separate FLAC files. The credits use the same formats.
+independently of English or Japanese audio. The importer copies each USM
+movie's original MPEG-1 video into a `.m1v` file and converts its ADX audio
+to separate 48 kHz FLAC files. The credits use the same
+[movie formats](cooked-library.md#movies).
 
 ## Updating an older library
 
@@ -53,35 +47,15 @@ If your mod replaces base assets, check its [martial events](cooked-library.md#n
 
 ## Optional GameCube mod
 
-The same visual enhancements are on both North American discs (GQSEAF
-revision 0). Supply one RVZ, ISO, GCM or GCZ image. To install the base and
-the mod together, run
+[Install the augmentation](installation.md#optional-gamecube-visuals) during
+a Steam import or add it later with `augment`. Both paths write to
+`local/mods/000001-gamecube-augmentation`. A Steam import without
+`--gamecube` leaves an existing augmentation in place.
 
-```sh
-resonance-import steam "/path/to/steamapps/common/Tales of Symphonia" --gamecube "/path/to/Disc1.rvz"
-```
-
-To add or refresh the mod, run this from the same directory as the Steam import.
-
-```sh
-resonance-import augment "/path/to/Disc2.iso"
-```
-
-Both commands generate a mod in `local/mods/000001-gamecube-augmentation`.
-It adds the original scripted wings, sharper Sylvarant terrain, selected
-world models and textures, missing scenery masks, heat haze, refraction
-and selected battle particles and artwork. The Steam library supplies the
-scripts, translations, gameplay and audio.
-
-The game loads the mod automatically. To compare the base alone,
-run `resonance --no-default-mods`. To disable just this mod, move the generated
-directory outside the mods directory and restart the game.
-
-Keep personal changes in a higher-numbered mod. Running `augment` again
-replaces the generated mod and leaves the Steam library and player data
-untouched. Leave the hidden `.resonance-gamecube` file in place so the
-importer recognizes the generated directory. Keep the files private because
-they contain original game assets.
+Refreshing the mod replaces its contents. Keep your edits in a higher-numbered
+mod and leave the hidden `.resonance-gamecube` file in place so the importer
+recognizes its output. To compare against the Steam library with all default
+mods disabled, run `resonance --no-default-mods`.
 
 ## Bundled example
 
