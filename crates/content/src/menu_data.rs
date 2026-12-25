@@ -411,7 +411,7 @@ impl MenuData {
     pub fn validate(&self) -> Result<()> {
         self.grade_shop.validate()?;
         self.validate_gameplay()?;
-        self.presentation.validate(self)?;
+        self.validate_presentation()?;
         for text in self.texts() {
             ensure!(
                 text.len() <= 4096 && text.chars().all(|c| !c.is_control() || c == '\n'),

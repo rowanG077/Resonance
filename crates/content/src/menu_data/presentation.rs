@@ -251,26 +251,6 @@ impl MenuPresentation {
         })
     }
 
-    pub(super) fn validate(&self, data: &MenuData) -> Result<()> {
-        for page in MenuPage::ALL {
-            data.validate_page(page)?;
-        }
-        data.item_group_prompt()?;
-        data.item_bottle_count()?;
-        ensure!(
-            self.shops
-                .as_ref()
-                .context("shop captions are unavailable")?
-                .len()
-                == data.world_map.shops.len(),
-            "invalid shop caption bindings"
-        );
-        for caption in data.ex_skill_text()?.skills.values() {
-            caption.description.validate()?;
-            ensure!(!caption.name.is_empty(), "missing EX skill name");
-        }
-        Ok(())
-    }
     pub(super) fn texts(&self) -> impl Iterator<Item = &str> {
         let mut texts: Vec<&str> = self.labels.values().map(String::as_str).collect();
         if let Some(data) = &self.items {
@@ -382,377 +362,190 @@ pub(super) fn required_label<'a>(
     Ok(text)
 }
 
-/// Complete caption groups required when publishing menu data.
-#[derive(Debug, Clone, Copy)]
-enum MenuPage {
-    Items,
-    Equipment,
-    Techniques,
-    Titles,
-    Status,
-    Cooking,
-    ExSkills,
-    Strategy,
-    WorldMap,
-    Monsters,
-    Collection,
-    Unison,
-    Party,
-}
-impl MenuPage {
-    const ALL: [Self; 13] = [
-        Self::Items,
-        Self::Equipment,
-        Self::Techniques,
-        Self::Titles,
-        Self::Status,
-        Self::Cooking,
-        Self::ExSkills,
-        Self::Strategy,
-        Self::WorldMap,
-        Self::Monsters,
-        Self::Collection,
-        Self::Unison,
-        Self::Party,
-    ];
-
-    fn required_labels(self) -> &'static [&'static str] {
-        match self {
-            Self::Items => &[
-                "item_slash",
-                "item_thrust",
-                "item_defense",
-                "item_accuracy",
-                "item_evasion",
-                "item_intelligence",
-                "item_luck",
-                "item_attack",
-                "strength",
-                "defense",
-                "luck",
-                "accuracy",
-                "evasion",
-                "intelligence",
-                "discard",
-                "transformed",
-                "discarded",
-                "confirm_discard",
-                "select_item",
-                "select_target",
-                "equip_target",
-                "transform_full",
-                "transform_empty",
-                "holy_aura",
-                "dark_aura",
-            ],
-            Self::Equipment => &[
-                "weapon",
-                "body",
-                "head",
-                "arm",
-                "accessory_1",
-                "accessory_2",
-                "slash",
-                "attack",
-                "thrust",
-                "defense",
-                "accuracy",
-                "evasion",
-                "intelligence",
-                "luck",
-                "stat_arrow",
-                "optimal",
-                "remove",
-                "change_order",
-                "optimal_selection",
-                "optimal_slash",
-                "optimal_thrust",
-                "alphabetical",
-                "parameter",
-            ],
-            Self::Techniques => &[
-                "tech_usage",
-                "tech_remove",
-                "tech_auto",
-                "tech_execute",
-                "tech_forget",
-                "tech_unison",
-                "tech_control",
-                "tech_manual",
-                "tech_semi_auto",
-                "tech_auto_mode",
-                "tech_select",
-                "tech_shortcut",
-                "tech_unison_title",
-                "tech_strength",
-                "tech_slash",
-                "tech_thrust",
-                "tech_defense",
-                "tech_luck",
-                "tech_accuracy",
-                "tech_evasion",
-                "tech_intelligence",
-                "tech_attack",
-                "tech_target",
-                "tech_target_all",
-                "tech_cannot_forget",
-                "tech_related",
-                "tech_forget_warning",
-                "tech_forget_confirm",
-            ],
-            Self::Titles => &[
-                "growth",
-                "growth_hp",
-                "growth_tp",
-                "growth_strength",
-                "growth_defense",
-                "growth_intelligence",
-                "growth_evasion",
-                "growth_accuracy",
-            ],
-            Self::Status => &[
-                "status",
-                "next",
-                "strength",
-                "defense",
-                "slash",
-                "accuracy",
-                "attack",
-                "thrust",
-                "evasion",
-                "intelligence",
-                "luck",
-                "weapon",
-                "body",
-                "head",
-                "arm",
-                "accessory_1",
-                "accessory_2",
-                "element_attack",
-                "element_defense",
-                "weak",
-                "absorb",
-                "invalid",
-                "reduce",
-            ],
-            Self::Strategy => &[
-                "strategy_title",
-                "strategy_orders",
-                "strategy_rename",
-                "strategy_default",
-            ],
-            Self::Unison => &["unison_title", "unison_player", "tech_usage"],
-            Self::Party => &[
-                "party_slash",
-                "party_thrust",
-                "party_attack",
-                "party_defense",
-                "party_luck",
-                "party_accuracy",
-                "party_evasion",
-                "party_swap_target",
-                "party_leader",
-                "party_swap",
-            ],
-            Self::Collection => &["collectors_book"],
-            Self::Monsters => &["preview_loading"],
-            Self::ExSkills => &["stat_arrow"],
-            Self::Cooking | Self::WorldMap => &[],
-        }
-    }
-}
-
 impl MenuData {
-    /// Publishing requires complete presentation catalogues; runtime reads selected entries.
-    fn validate_page(&self, page: MenuPage) -> Result<()> {
-        match page {
-            MenuPage::Items | MenuPage::Equipment | MenuPage::Collection => {
-                let text = self.items_text()?;
-                ensure!(
-                    text.items.len() == self.items.len()
-                        && text.items.values().all(Option::is_some)
-                        && text.item_categories.len() == 48
-                        && text.inventory_categories.len() == 9,
-                    "invalid item caption bindings"
-                );
-            }
-            MenuPage::Techniques | MenuPage::Unison => {
-                let text = self.technique_texts()?;
-                ensure!(
-                    text.len() == self.techniques.len() && text.values().all(Option::is_some),
-                    "invalid technique caption bindings"
-                );
-            }
-            MenuPage::Titles => {
-                self.validate_page(MenuPage::Status)?;
-            }
-            MenuPage::Status => {
-                self.items_text()?;
-                let text = self.title_texts()?;
-                ensure!(
-                    text.len() == self.titles.len()
-                        && self
-                            .titles
-                            .keys()
-                            .all(|key| text.get(key).is_some_and(Option::is_some)),
-                    "invalid title caption bindings"
-                );
-                let text = self.full_names()?;
-                ensure!(
-                    text.len() == self.initial_names.len(),
-                    "invalid character name caption bindings"
-                );
-                self.status.validate(&self.items)?;
-                let text = self.status_text()?;
-                ensure!(text.conditions.is_some(), "missing Status conditions");
-                ensure!(
-                    self.status
-                        .equipment_effects
-                        .keys()
-                        .all(|key| text.equipment_effects.contains_key(key)),
-                    "invalid Status caption bindings"
-                );
-            }
-            MenuPage::Cooking => {
-                self.items_text()?;
-                let text = self.cooking_text()?;
-                ensure!(
-                    text.recipes.len() == self.cooking.recipes.len()
-                        && text.recipes.values().all(Option::is_some)
-                        && text.effects.is_some()
-                        && text.groups.len() == self.cooking.groups.len(),
-                    "invalid Cooking caption bindings"
-                );
-                for key in [
-                    "cook",
-                    "required",
-                    "additional",
-                    "success",
-                    "failure",
-                    "no_effect",
-                    "missing",
-                    "full",
-                    "unknown",
-                    "result_join",
-                    "locked",
-                ] {
-                    required_label(&text.labels, key).context("Cooking captions")?;
-                }
-            }
-            MenuPage::ExSkills => {
-                let text = self.ex_skill_text()?;
-                ensure!(
-                    self.ex_skills
-                        .skills
-                        .keys()
-                        .all(|key| text.skills.contains_key(key)),
-                    "invalid EX caption bindings"
-                );
-                for key in [
-                    "title",
-                    "set_gem",
-                    "replace_gem",
-                    "yes",
-                    "no",
-                    "hp",
-                    "tp",
-                    "slash",
-                    "thrust",
-                    "defense",
-                    "accuracy",
-                    "evasion",
-                    "intelligence",
-                    "luck",
-                    "attack",
-                    "gem_max",
-                    "gem_level",
-                    "gem_empty",
-                ] {
-                    required_label(&text.labels, key).context("EX captions")?;
-                }
-                for skill in self.ex_skills.skills.values() {
-                    ensure!(
-                        text.activation_labels
-                            .get(&skill.activation)
-                            .is_some_and(|text| !text.is_empty()),
-                        "missing EX activation caption"
-                    );
-                }
-            }
-            MenuPage::Strategy => {
-                self.strategy.validate_rules()?;
-                let text = self.strategy_text()?;
-                ensure!(
-                    text.groups.iter().flatten().all(Option::is_some),
-                    "missing Strategy option captions"
-                );
-                ensure!(
-                    text.groups
-                        .iter()
-                        .zip(STRATEGY_COUNTS)
-                        .all(|(group, count)| group.len() == count)
-                        && text.keyboard()?.chars().count() == 90
-                        && !text.keyboard()?.chars().any(char::is_control),
-                    "invalid Strategy captions"
-                );
-                text.keys()?;
-                text.labels
-                    .as_ref()
-                    .context("Strategy group labels were not prepared")?;
-                self.strategy_presets()?;
-            }
-            MenuPage::WorldMap => {
-                self.world_map.validate(&self.items)?;
-                let text = self.world_map_text()?;
-                ensure!(
-                    text.names.iter().all(|name| !name.is_empty()),
-                    "invalid world map names"
-                );
-            }
-            MenuPage::Monsters => {
-                self.monsters()?.validate(self.items.len())?;
-            }
-            MenuPage::Party => {}
+    /// Publishing requires complete catalogues. Check each group once, regardless
+    /// of how many screens use it. Gameplay rules have already been validated.
+    pub(super) fn validate_presentation(&self) -> Result<()> {
+        let text = self.items_text()?;
+        ensure!(
+            text.items.len() == self.items.len()
+                && text.items.values().all(Option::is_some)
+                && text.item_categories.len() == 48
+                && text.inventory_categories.len() == 9,
+            "invalid item caption bindings"
+        );
+        self.item_group_prompt()?;
+        self.item_bottle_count()?;
+
+        let text = self.technique_texts()?;
+        ensure!(
+            text.len() == self.techniques.len() && text.values().all(Option::is_some),
+            "invalid technique caption bindings"
+        );
+
+        let text = self.title_texts()?;
+        ensure!(
+            text.len() == self.titles.len()
+                && self
+                    .titles
+                    .keys()
+                    .all(|key| text.get(key).is_some_and(Option::is_some)),
+            "invalid title caption bindings"
+        );
+        let text = self.full_names()?;
+        ensure!(
+            text.len() == self.initial_names.len(),
+            "invalid character name caption bindings"
+        );
+        self.status.validate(&self.items)?;
+        let text = self.status_text()?;
+        ensure!(text.conditions.is_some(), "missing Status conditions");
+        ensure!(
+            self.status
+                .equipment_effects
+                .keys()
+                .all(|key| text.equipment_effects.contains_key(key)),
+            "invalid Status caption bindings"
+        );
+
+        let text = self.cooking_text()?;
+        ensure!(
+            text.recipes.len() == self.cooking.recipes.len()
+                && text.recipes.values().all(Option::is_some)
+                && text.effects.is_some()
+                && text.groups.len() == self.cooking.groups.len(),
+            "invalid Cooking caption bindings"
+        );
+        for key in [
+            "cook",
+            "required",
+            "additional",
+            "success",
+            "failure",
+            "no_effect",
+            "missing",
+            "full",
+            "unknown",
+            "result_join",
+            "locked",
+        ] {
+            required_label(&text.labels, key).context("Cooking captions")?;
         }
-        for &key in page.required_labels() {
+
+        let text = self.ex_skill_text()?;
+        ensure!(
+            self.ex_skills
+                .skills
+                .keys()
+                .all(|key| text.skills.contains_key(key)),
+            "invalid EX caption bindings"
+        );
+        for key in [
+            "title",
+            "set_gem",
+            "replace_gem",
+            "yes",
+            "no",
+            "hp",
+            "tp",
+            "slash",
+            "thrust",
+            "defense",
+            "accuracy",
+            "evasion",
+            "intelligence",
+            "luck",
+            "attack",
+            "gem_max",
+            "gem_level",
+            "gem_empty",
+        ] {
+            required_label(&text.labels, key).context("EX captions")?;
+        }
+        for skill in self.ex_skills.skills.values() {
+            ensure!(
+                text.activation_labels
+                    .get(&skill.activation)
+                    .is_some_and(|text| !text.is_empty()),
+                "missing EX activation caption"
+            );
+        }
+        for caption in text.skills.values() {
+            caption.description.validate()?;
+            ensure!(!caption.name.is_empty(), "missing EX skill name");
+        }
+
+        let text = self.strategy_text()?;
+        ensure!(
+            text.groups.iter().flatten().all(Option::is_some),
+            "missing Strategy option captions"
+        );
+        let keyboard = text.keyboard()?;
+        ensure!(
+            text.groups
+                .iter()
+                .zip(STRATEGY_COUNTS)
+                .all(|(group, count)| group.len() == count)
+                && keyboard.chars().count() == 90
+                && !keyboard.chars().any(char::is_control),
+            "invalid Strategy captions"
+        );
+        text.keys()?;
+        text.labels
+            .as_ref()
+            .context("Strategy group labels were not prepared")?;
+        self.strategy_presets()?;
+
+        self.world_map.validate(&self.items)?;
+        let text = self.world_map_text()?;
+        ensure!(
+            text.names.iter().all(|name| !name.is_empty()),
+            "invalid world map names"
+        );
+        ensure!(
+            self.presentation
+                .shops
+                .as_ref()
+                .context("shop captions are unavailable")?
+                .len()
+                == self.world_map.shops.len(),
+            "invalid shop caption bindings"
+        );
+
+        self.monsters()?.validate(self.items.len())?;
+
+        // Publication requires these catalogue entries even when artwork takes precedence.
+        for key in include_str!("../menu/required-labels.txt").split_ascii_whitespace() {
             self.label(key)?;
         }
         Ok(())
     }
 
     pub fn items_text(&self) -> Result<&ItemCaptions> {
-        let text = self
-            .presentation
+        self.presentation
             .items
             .as_ref()
-            .context("item captions are unavailable")?;
-        Ok(text)
+            .context("item captions are unavailable")
     }
     pub fn title_texts(&self) -> Result<&BTreeMap<crate::titles::Key, Option<NamedText>>> {
-        let text = self
-            .presentation
+        self.presentation
             .titles
             .as_ref()
-            .context("title captions are unavailable")?;
-        Ok(text)
+            .context("title captions are unavailable")
     }
     pub fn technique_texts(
         &self,
     ) -> Result<&BTreeMap<crate::arte::document::Key, Option<NamedText>>> {
-        let text = self
-            .presentation
+        self.presentation
             .techniques
             .as_ref()
-            .context("technique captions are unavailable")?;
-        Ok(text)
+            .context("technique captions are unavailable")
     }
     pub fn full_names(&self) -> Result<&BTreeMap<crate::characters::Key, String>> {
-        let text = self
-            .presentation
+        self.presentation
             .names
             .as_ref()
-            .context("character name captions are unavailable")?;
-        Ok(text)
+            .context("character name captions are unavailable")
     }
     pub fn item_text(&self, key: &crate::items::Key) -> Result<&ItemText> {
         self.items_text()?
@@ -805,12 +598,10 @@ impl MenuData {
         Ok(spans)
     }
     pub fn strategy_text(&self) -> Result<&StrategyText> {
-        let text = self
-            .presentation
+        self.presentation
             .strategy
             .as_ref()
-            .context("Strategy captions are unavailable")?;
-        Ok(text)
+            .context("Strategy captions are unavailable")
     }
     pub fn strategy_option(&self, group: usize, option: usize) -> Result<&StrategyCaption> {
         self.strategy_text()?
@@ -836,36 +627,28 @@ impl MenuData {
         Ok(presets)
     }
     pub fn cooking_text(&self) -> Result<&CookingText> {
-        let text = self
-            .presentation
+        self.presentation
             .cooking
             .as_ref()
-            .context("Cooking captions are unavailable")?;
-        Ok(text)
+            .context("Cooking captions are unavailable")
     }
     pub fn status_text(&self) -> Result<&StatusText> {
-        let text = self
-            .presentation
+        self.presentation
             .status
             .as_ref()
-            .context("Status captions are unavailable")?;
-        Ok(text)
+            .context("Status captions are unavailable")
     }
     pub fn world_map_text(&self) -> Result<&WorldMapText> {
-        let text = self
-            .presentation
+        self.presentation
             .world_map
             .as_ref()
-            .context("world map captions are unavailable")?;
-        Ok(text)
+            .context("world map captions are unavailable")
     }
     pub fn ex_skill_text(&self) -> Result<&ExSkillText> {
-        let text = self
-            .presentation
+        self.presentation
             .ex_skills
             .as_ref()
-            .context("EX captions are unavailable")?;
-        Ok(text)
+            .context("EX captions are unavailable")
     }
     pub fn monsters(&self) -> Result<&crate::monster::MonsterBook> {
         self.presentation

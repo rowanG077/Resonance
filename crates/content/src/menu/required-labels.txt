@@ -1,0 +1,25 @@
+collectors_book preview_loading
+
+weapon body head arm accessory_1 accessory_2 slash attack thrust defense accuracy evasion
+intelligence luck strength stat_arrow optimal remove change_order optimal_selection
+optimal_slash optimal_thrust alphabetical parameter
+
+item_slash item_attack item_thrust item_defense item_accuracy item_evasion
+item_intelligence item_luck discard transformed discarded confirm_discard select_item
+select_target equip_target transform_full transform_empty holy_aura dark_aura
+
+party_slash party_thrust party_attack party_defense party_luck party_accuracy
+party_evasion party_swap_target party_leader party_swap
+
+status next element_attack element_defense weak absorb invalid reduce growth_hp growth_tp
+growth_strength growth_defense growth_intelligence growth_evasion growth_accuracy
+
+strategy_title strategy_default strategy_rename strategy_orders
+
+tech_usage tech_remove tech_auto tech_execute tech_forget tech_unison tech_control
+tech_manual tech_semi_auto tech_auto_mode tech_select tech_shortcut tech_unison_title
+tech_strength tech_slash tech_thrust tech_defense tech_luck tech_accuracy tech_evasion
+tech_intelligence tech_attack tech_target tech_cannot_forget tech_related
+tech_forget_warning tech_forget_confirm unison_title
+
+growth tech_target_all unison_player
