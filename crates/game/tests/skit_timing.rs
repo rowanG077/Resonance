@@ -7,7 +7,7 @@ use resonance_game::skit::{Input, Playback, Prepared};
 use std::sync::Arc;
 
 #[test]
-#[ignore = "requires original cooked skits; source observations from the GQSEAF oracle fixtures"]
+#[ignore = "requires imported Steam skits; source observations from the GQSEAF oracle fixtures"]
 fn original_skit_media_requests_match_resident_playback_timing() -> Result<()> {
     let library = common::library();
     let mut snapshot = library.snapshot();
@@ -22,8 +22,11 @@ fn original_skit_media_requests_match_resident_playback_timing() -> Result<()> {
         .collect();
     let program = Arc::new(symphonia_script::Program::decode(&end)?);
     // Observed (request, ready) scene ticks from PlaySkit(id, 1, 1) captures.
-    // Resident preparation takes ten updates. Exclude only measured extra
-    // loading time from subsequent requests; retain playback timing errors.
+    // Resident preparation takes ten updates. Exclude measured extra loading
+    // time and the difference in output buffer duration between recordings.
+    // The same 4096 mono samples drain faster at Steam's 48 kHz than on the
+    // GameCube's 32,028 Hz DAC. Round only after accumulating full lines.
+    const DRAIN_DIFFERENCE: f64 = 4096. * 60. * (1. / 32_028. - 1. / 48_000.);
     // Align the first request to exclude the preceding field->skit transition.
     for (id, source) in [
         (
@@ -91,6 +94,7 @@ fn original_skit_media_requests_match_resident_playback_timing() -> Result<()> {
                     media.started,
                 );
                 if previous != Some(current) {
+                    assert_eq!(media.sample_rate, 48_000, "skit {id} voice clock");
                     requests.push(media.started);
                     previous = Some(current);
                 }
@@ -104,8 +108,9 @@ fn original_skit_media_requests_match_resident_playback_timing() -> Result<()> {
         assert_eq!(requests.len(), source.len(), "skit {id} request count");
         let mut loading_delay = 0;
         let mut errors = Vec::new();
-        for (&native, &(original, ready)) in requests.iter().zip(source) {
-            let source_elapsed = (original - source[0].0) as i32 - loading_delay;
+        for (index, (&native, &(original, ready))) in requests.iter().zip(source).enumerate() {
+            let drain = (index as f64 * DRAIN_DIFFERENCE).round() as i32;
+            let source_elapsed = (original - source[0].0) as i32 - loading_delay - drain;
             errors.push((native - requests[0]) as i32 - source_elapsed);
             loading_delay += (ready - original) as i32 - 10;
         }
