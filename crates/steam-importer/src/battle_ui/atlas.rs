@@ -85,16 +85,25 @@ impl<'a> Atlas<'a> {
         Ok(image)
     }
 
-    pub(super) fn sequence(
+    pub(super) fn sequence<const N: usize>(
         &mut self,
         library: &Path,
-        images: &mut [HudImage],
         first: u16,
-    ) -> Result<()> {
-        for (image, palette) in images.iter_mut().zip(first..) {
-            *image = self.publish(library, palette)?;
-        }
-        Ok(())
+    ) -> Result<[HudImage; N]> {
+        self.palettes(library, std::array::from_fn(|i| first + i as u16))
+    }
+
+    pub(super) fn palettes<const N: usize>(
+        &mut self,
+        library: &Path,
+        palettes: [u16; N],
+    ) -> Result<[HudImage; N]> {
+        Ok(palettes
+            .into_iter()
+            .map(|palette| self.publish(library, palette))
+            .collect::<Result<Vec<_>>>()?
+            .try_into()
+            .expect("one HUD image per palette"))
     }
 
     pub(super) fn publish(&mut self, library: &Path, palette: u16) -> Result<HudImage> {
@@ -186,12 +195,7 @@ impl<'a> Atlas<'a> {
         for (index, rect) in art.faces.iter_mut().enumerate() {
             copy(32 + index as u16, rect)?;
         }
-        art.texture = ui_images::write_sized(
-            library,
-            "ui/battle/commands/atlas.ktx2",
-            &pixels,
-            (512, 1024),
-        )?;
+        ui_images::write(library, &art.texture.path, &pixels)?;
         Ok(())
     }
 }
