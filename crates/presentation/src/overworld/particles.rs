@@ -677,6 +677,28 @@ fn world_movement_emits_footsteps_and_stops_when_idle() -> Result<()> {
                     if resonance_content::field_audio::FOOTSTEP_EFFECTS.contains(&(*id as u32)))));
         }
     }
+    // On the slope south of Triet the footprint must follow the ground at the foot.
+    scene.session.travel = game::travel::Travel::new(
+        TravelState {
+            position: Position::from_map([7000., 43500., 54.])?,
+            altitude: 54.,
+            ..initial
+        },
+        Arc::new(scene.package.definition.movement.clone()),
+    )?;
+    let mut input = game::Input::default();
+    input.travel.stick = [1., 0.];
+    scene.step(input)?;
+    let footprint = scene
+        .effects
+        .particles
+        .live
+        .iter()
+        .find(|p| matches!(p.kind, Kind::Footprint(_)))
+        .context("missing desert footprint")?;
+    let ground = scene.session.ground_surface(footprint.position)?.unwrap();
+    assert_eq!(ground.kind, TerrainSurface::Desert);
+    assert_eq!(footprint.position.map()[2], ground.height + 1.);
     Ok(())
 }
 
