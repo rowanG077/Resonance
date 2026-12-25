@@ -3,9 +3,13 @@
 Resonance is a Rust reimplementation of Tales of Symphonia.
 Download a prebuilt archive from
 [GitHub Releases](https://github.com/rowanG077/Resonance/releases).
-Each archive includes the game, the asset importer, this README and the license.
+Each game archive includes the game, the asset importer and this README.
+Game and debugging archives both include `LICENSE`, `LICENSE-plmpeg`,
+`LICENSE-PL_MPEG` and `THIRD-PARTY-NOTICES.txt`. The notices include
+source download instructions for components covered by the MPL.
 Bring your installed Steam copy of Tales of Symphonia. The importer handles
 movies directly. Game files and disc images are excluded from the download.
+Importing and playing require no Python installation.
 
 ## Choose a download
 
