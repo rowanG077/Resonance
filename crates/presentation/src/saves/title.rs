@@ -44,9 +44,6 @@ pub(super) fn install(app: &mut App) {
         );
 }
 fn prepare(world: &mut World) {
-    if !crate::loading::startup::ready(world) {
-        return;
-    }
     let ui_resident = world
         .get_resource::<crate::field_ui::Resident>()
         .cloned()

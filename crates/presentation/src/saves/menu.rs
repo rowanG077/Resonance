@@ -61,9 +61,6 @@ pub(super) fn update(world: &mut World) {
         }
     }
     if let Some(pending) = world.get_resource::<Loading>() {
-        if !loading::startup::ready(world) {
-            return;
-        }
         let result = match pending.0.poll() {
             Ok(None) => return,
             Ok(Some(result)) => result,
@@ -77,10 +74,17 @@ pub(super) fn update(world: &mut World) {
             Err(error) => failed(world, error),
         }
     }
+    let ready = loading::startup::ready(world);
     let Some(mut menu) = current(world).filter(|menu| matches!(menu.page, Page::Slots(_))) else {
         return;
     };
-    let command = menu.has_command().then(|| menu.take_command()).flatten();
+    // Slot previews can run immediately. Leave a confirmed load on the menu
+    // until startup has finished installing the cache the worker will lock.
+    let command = match menu.command() {
+        Some(Command::Load(_)) if !ready => return,
+        Some(_) => menu.take_command(),
+        None => None,
+    };
     if command != Some(Command::ReadSlots) {
         let selection = Selection {
             bank: menu.bank,

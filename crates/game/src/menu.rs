@@ -616,8 +616,8 @@ impl Menu {
             checkpoint.set_played_ticks(time.total());
         }
     }
-    pub fn has_command(&self) -> bool {
-        self.command.is_some()
+    pub fn command(&self) -> Option<Command> {
+        self.command
     }
     pub fn take_command(&mut self) -> Option<Command> {
         self.command.take()

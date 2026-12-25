@@ -48,6 +48,23 @@ pub(super) fn restore_choices(settings: &mut CustomizeSettings, library: &Librar
     }
 }
 
+pub(super) fn requested_change<'a>(
+    library: &'a Library,
+    settings: &'a CustomizeSettings,
+) -> Option<(&'a str, &'a str)> {
+    let text = if library.languages().len() > 1 {
+        settings.text_language.as_str()
+    } else {
+        library.language()
+    };
+    let audio = if library.audio_languages().len() > 1 {
+        settings.audio_language.as_str()
+    } else {
+        library.audio_language()
+    };
+    (library.language() != text || library.audio_language() != audio).then_some((text, audio))
+}
+
 pub(super) fn update(world: &mut World) {
     let Some(library) = world
         .get_resource::<loading::Resident>()
@@ -58,32 +75,24 @@ pub(super) fn update(world: &mut World) {
     let Some(preferences) = world.get_resource::<Preferences>() else {
         return;
     };
-    let text = if library.languages().len() > 1 {
-        preferences.settings.text_language.as_str()
-    } else {
-        library.language()
-    };
-    let audio = if library.audio_languages().len() > 1 {
-        preferences.settings.audio_language.as_str()
-    } else {
-        library.audio_language()
-    };
-    let pending = world.get_resource::<Pending>();
-    if pending.is_none()
-        && ((library.language() == text && library.audio_language() == audio) || busy(world))
-    {
-        return;
-    }
-    let current = library.clone();
-    let result = if let Some(pending) = pending {
+    let current;
+    let result = if let Some(pending) = world.get_resource::<Pending>() {
         let result = match pending.poll() {
             Ok(None) => return,
             Ok(Some(ready)) => ready,
             Err(error) => Err(error),
         };
+        current = library.clone();
         world.remove_resource::<Pending>();
         result.and_then(|data| apply(world, data))
     } else {
+        let Some((text, audio)) = requested_change(library, &preferences.settings) else {
+            return;
+        };
+        if busy(world) {
+            return;
+        }
+        current = library.clone();
         prepare(world, library.clone(), text.to_owned(), audio.to_owned())
             .map(|task| world.insert_resource(task))
     };

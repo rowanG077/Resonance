@@ -554,7 +554,9 @@ fn build_app(
         .add_systems(
             PreUpdate,
             (
-                gather_input.run_if(not(resource_exists::<saves::ScenarioInput>)),
+                gather_input
+                    .run_if(|state: loading::Transitions| !state.loading_assets())
+                    .run_if(not(resource_exists::<saves::ScenarioInput>)),
                 field_audio::acknowledge,
             )
                 .after(bevy::input::InputSystems),
@@ -582,10 +584,11 @@ fn build_app(
             (
                 timing::advance_clock,
                 boot::advance,
-                advance,
+                advance.run_if(not(resource_exists::<new_game::Request>)),
                 new_game::advance.run_if(battle::field_running),
             )
                 .chain()
+                .run_if(resource_exists::<title_field::Scene>)
                 .run_if(not(resource_exists::<language::Pending>)),
         )
         .add_systems(
@@ -948,6 +951,32 @@ fn gather_input(
     };
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+struct TitleContext<'w> {
+    session: Option<Res<'w, new_game::Session>>,
+    menu: Option<Res<'w, saves::title::TitleMenu>>,
+    resident: Option<Res<'w, loading::Resident>>,
+    preferences: Option<Res<'w, config::Preferences>>,
+}
+
+impl TitleContext<'_> {
+    fn at_title(&self) -> bool {
+        self.session.is_none() && self.menu.is_none()
+    }
+
+    // Customize can close while gameplay is warming. The title waits for
+    // the selected languages even before the worker is allowed to start.
+    fn waiting_for_language(&self) -> bool {
+        let Some(library) = self.resident.as_ref().and_then(|r| r.library.as_ref()) else {
+            return false;
+        };
+        self.at_title()
+            && self.preferences.as_ref().is_some_and(|preferences| {
+                language::requested_change(library, &preferences.settings).is_some()
+            })
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // Input, clock, readiness, and cue playback resources.
 fn advance(
     mut commands: Commands,
@@ -961,20 +990,28 @@ fn advance(
     sounds: Res<audio::MenuSounds>,
     movie: Res<movie::Playback>,
     boot: Res<boot::Playback>,
-    new_game: Option<Res<new_game::Session>>,
+    title: TitleContext,
     loading: Option<Res<loading::Pending>>,
-    title_menu: Option<Res<saves::title::TitleMenu>>,
     game_over: Option<Res<game_over::Active>>,
     scenario: Option<ResMut<saves::ScenarioInput>>,
 ) {
     if game_over.is_some()
-        || new_game.is_some()
-        || title_menu.is_some()
+        || !title.at_title()
         || loading.is_some()
         || movie.active
         || boot.active()
         || !ready.0
     {
+        return;
+    }
+    if let Some(events) = &mut events
+        && let Err(error) = events.0.step()
+    {
+        exit.fail("title script", error);
+        return;
+    }
+    // Authored tasks must finish before the language worker can start.
+    if title.waiting_for_language() {
         return;
     }
     if let Some(replay) = replay.as_ref().and_then(|replay| replay.0.as_ref()) {
@@ -984,12 +1021,6 @@ fn advance(
     let input = pending.consume(clock.0);
     if let Some(mut scenario) = scenario {
         scenario.acknowledge_input();
-    }
-    if let Some(events) = &mut events
-        && let Err(error) = events.0.step()
-    {
-        exit.fail("title script", error);
-        return;
     }
     match menu.0.step(input) {
         Some(resonance_game::TitleAction::NewGame) => {

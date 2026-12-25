@@ -483,7 +483,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn startup_holds_black_and_playback_until_all_caches_are_ready() -> Result<()> {
+    fn interactive_title_can_start_while_gameplay_loads() -> Result<()> {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default()))
             .init_resource::<Resident>()
@@ -540,6 +540,35 @@ mod tests {
                 f32::from(!ready)
             );
         }
+        // A live title can appear as soon as its own assets are ready.
+        // Confirming New Game still covers it until gameplay can take over.
+        app.init_resource::<crate::display::InteractiveDisplay>();
+        app.insert_resource(Startup::Gpu(Box::new(GpuStartup {
+            ui: None,
+            field: None,
+            battle: None,
+            worlds: None,
+        })));
+        app.world_mut().resource_mut::<crate::timing::Ready>().0 = false;
+        app.world_mut().resource_mut::<crate::FieldAssets>().ready = false;
+        let covered = |app: &App| {
+            app.world()
+                .resource::<Assets<crate::materials::TitleOutput>>()
+                .get(&output)
+                .unwrap()
+                .brightness
+                .z
+                != 0.
+        };
+        app.update();
+        assert!(covered(&app));
+        app.world_mut().resource_mut::<crate::FieldAssets>().ready = true;
+        app.update();
+        assert!(app.world().resource::<crate::timing::Ready>().0);
+        assert!(!covered(&app));
+        app.insert_resource(crate::new_game::Request(None));
+        app.update();
+        assert!(covered(&app));
         Ok(())
     }
 
