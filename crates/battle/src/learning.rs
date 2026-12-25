@@ -80,19 +80,11 @@ impl LearningCatalogue {
                 })
             })
             .collect::<Result<_>>()?;
+        // Steam rolls for base artes in the character's learning slot order.
         let learning = catalogue
             .learning()
-            .keys()
-            .map(|owner| {
-                Ok((
-                    owner.clone(),
-                    catalogue
-                        .battle_candidates(owner)?
-                        .into_iter()
-                        .map(id)
-                        .collect::<Result<_>>()?,
-                ))
-            })
+            .iter()
+            .map(|(owner, keys)| Ok((owner.clone(), keys.iter().map(id).collect::<Result<_>>()?)))
             .collect::<Result<_>>()?;
         Ok(Self {
             data: Arc::new(LearningData {
@@ -249,7 +241,7 @@ impl LearningMember {
                 == attempt.airborne
     }
 
-    /// Visit candidates in battle priority order, consuming a roll for each eligible rule.
+    /// Visit base artes in learning slot order, consuming a roll for each eligible rule.
     pub fn select_after_count(
         &self,
         attempt: LearningAttempt,

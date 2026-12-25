@@ -357,7 +357,7 @@ impl Catalogue {
             .map(Vec::as_slice)
             .with_context(|| format!("missing learning list for {owner}"))
     }
-    /// Retail learning rolls and AI selections scan by original arte number.
+    /// AI selections scan by original arte number.
     /// Additional artes follow in the order declared on the character's sheet.
     pub fn battle_candidates(&self, owner: &crate::characters::Key) -> Result<Vec<&document::Key>> {
         let mut keys: Vec<_> = self.learned_by(owner)?.iter().collect();
