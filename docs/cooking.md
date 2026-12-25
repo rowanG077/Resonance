@@ -35,6 +35,12 @@ to separate FLAC files. The credits use the same formats.
 
 ## Updating an older library
 
+The GameCube importer (format 144) installed a version of Ghost Wolf that
+prevents the Steam library from loading. If you're upgrading from that
+importer, move `local/mods/000100-ghost-wolf` outside `local/mods` before
+running a full Steam import. This preserves your edits and lets the importer
+install the updated example.
+
 If you have the former `local/mods/000000-patches` folder, move it outside
 `local/mods` so its changes won't run twice. Run a full Steam import to get
 the corrected base, even if the previous library already used format 153.
