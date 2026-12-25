@@ -1,6 +1,6 @@
 """Build the field and the two moving props for the Glass Choir.
 
-The hall teleporter and the block room cube come from the installed library.
+The game supplies the textures and animated teleporter lights at runtime.
 Run from the repository root with Python 3.10+.
 """
 
@@ -512,7 +512,7 @@ def walk(ground, stone, trim, glow):
 
 
 def clip(points, axis, edge, sign):
-    """Clip a convex polygon, interpolating any UVs along with the position."""
+    """Clip a convex polygon against one edge of a floor tile."""
     result = []
     for i, p in enumerate(points):
         q = points[i - 1]
@@ -560,44 +560,35 @@ def tile_floor(stone, outline, *, recesses=True):
             stone.face(0xF2EADA, *poly, uv=uv)
 
 
-def teleporter_bases(stone, assets):
-    """The rotating light is a separate part. The socket is cut into the hall floor."""
-    data = (assets / "fields/martel-temple-0307/meshes/part-0.glb").read_bytes()
-    end = 20 + struct.unpack_from("<I", data, 12)[0]
-    doc = json.loads(data[20:end])
-    mesh = doc["meshes"][0]["primitives"][0]
+def teleporter_bases(stone, bronze):
+    """Set a dark stone eye and a ring of twelve stars under each animated sigil."""
+    radius = 100  # Match the circular triggers in teleporters.sym.
+    sides = 48  # Match round_tile on the inner edge of the bevel.
+    for y, z in PADS:
+        # Fan the paving out to the corners of the square opening. Split at
+        # the axes so the four quadrants follow the surrounding tile joints.
+        for sx, sy in itertools.product((-1, 1), repeat=2):
+            corner = (sx * INSET, y + sy * INSET, z)
+            arc = [(sx * INSET, y, z), (sx * radius, y, z)]
+            for i in range(1, sides // 4):
+                a = i * tau / sides
+                arc.append((sx * radius * cos(a), y + sy * radius * sin(a), z))
+            arc.extend([(0, y + sy * radius, z), (0, y + sy * INSET, z)])
+            if sx == sy:
+                arc.reverse()
+            for p, q in itertools.pairwise(arc):
+                tile_floor(stone, [corner, p, q], recesses=False)
 
-    def channel(index):
-        acc = doc["accessors"][index]
-        view = doc["bufferViews"][acc["bufferView"]]
-        start = end + 8 + view.get("byteOffset", 0) + acc.get("byteOffset", 0)
-        fmt = {5123: "H", 5125: "I", 5126: "f"}[acc["componentType"]]
-        count = {"VEC3": 3, "VEC2": 2, "SCALAR": 1}[acc["type"]]
-        values = struct.Struct("<" + fmt * count)
-        return list(
-            values.iter_unpack(data[start : start + acc["count"] * values.size])
-        )
-
-    positions = channel(mesh["attributes"]["POSITION"])
-    uv = channel(mesh["attributes"]["TEXCOORD_0"])
-    indices = channel(mesh["indices"])
-    # The room's origin is at (0, 892.5, -200), the pad center at (0, 2775.5, 0).
-    verts = [(x, y - 1883, z - 200, *tex) for (x, y, z), tex in zip(positions, uv)]
-    for i in range(0, len(indices), 3):
-        points = [verts[k] for (k,) in indices[i : i + 3]]
-        if any(abs(p[2]) > 45 for p in points):
-            continue
-        paving = any(max(abs(x), abs(y)) > INSET for x, y, *_ in points)
-        for axis in (0, 1):
-            points = clip(clip(points, axis, -INSET, 1), axis, INSET, -1)
-        if len(points) >= 3:
-            for y, z in PADS:
-                placed = [(a, b + y, c + z) for a, b, c, *_ in points]
-                if paving:
-                    # Carry the surrounding joints all the way up to the carved rim.
-                    tile_floor(stone, placed, recesses=False)
-                else:
-                    stone.face(WHITE, *placed, uv=[p[3:] for p in points])
+        # Keep the center flush with the walk mesh and the bevel below warp01.
+        round_tile(stone, 0, y, z, 70, (631, 227, 104), 0x647D99)
+        for r, s, lo, hi, outer, inner in [
+            (radius, 94, 0, 4, 0x493620, GOLD),
+            (94, 76, 4, 4, 0x304566, 0x87ABB8),
+            (76, 70, 4, 0, 0xF5D487, 0x282E48),
+        ]:
+            bronze.band(0, y, z + lo, z + hi, r, s, (outer, inner), sides)
+        for i in range(12):
+            bronze.star(*polar(0, y, z + 4.5, 85, i * tau / 12), 7, 4, 0x9CFFEE)
 
 
 def walkway_segment(ground, stone, near, far, holes):
@@ -860,7 +851,7 @@ def fountain(stone, sacred, core, glow, streams, foam, glints, water):
     glow.halo(0, y - 54, z + 341, 355, 408, 0x78F5FF, 100)
 
 
-def chapel(root, assets):
+def chapel(root):
     field = root / "fields/martel-chamber"
     ground, stone, trim, arches, bronze, glow, seals, streams, foam, glints, water = [
         Mesh(n)
@@ -879,11 +870,11 @@ def chapel(root, assets):
         )
     ]
     walk(ground, stone, trim, glow)
-    teleporter_bases(stone, assets)
+    teleporter_bases(stone, bronze)
     # Layered arches descend below the walkways so the spring is never
     # suspended in a featureless black void.
     gallery(stone, arches, -2570, 2570, 7010, 480)
-    # A shallow apse frames the unmodified altar-side teleporter.
+    # A shallow apse frames the altar-side teleporter.
     gallery(stone, arches, -413, 413, 6660, 439)
     for y, z in [(2540, -695), (3780, -539), (5650, -540)]:
         for s in (-1, 1):
@@ -1199,12 +1190,6 @@ if __name__ == "__main__":
         default=DEFAULT_OUTPUT,
         help="mod directory to write (defaults to mods/martel-chamber)",
     )
-    args.add_argument(
-        "--assets",
-        type=Path,
-        default=Path("local/steam-assets"),
-        help="imported game library",
-    )
     options = args.parse_args()
-    chapel(options.output, options.assets)
+    chapel(options.output)
     props(options.output)
