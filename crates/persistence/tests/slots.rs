@@ -55,6 +55,12 @@ fn unsupported_save_versions_are_rejected() {
         document["header"]["version"] = schema.into();
         let obsolete = serde_json::to_vec(&document).unwrap();
         assert!(decode::<Vec<u32>>(&obsolete).is_err());
+        // The version error should also explain saves with an incompatible state shape.
+        let error = decode::<u32>(&obsolete).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!("unsupported save version {schema}; expected {VERSION}")
+        );
         let directory = tempfile::tempdir().unwrap();
         let store = Store::new(directory.path());
         let slot = SlotId::new("unchanged").unwrap();

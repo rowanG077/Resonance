@@ -60,7 +60,16 @@ pub fn encode<T: Serialize>(header: &Header, state: &T) -> Result<Vec<u8>> {
 
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<Save<T>> {
     ensure!(bytes.len() <= MAX_FILE_BYTES, "save exceeds 1 MiB");
-    let save: Save<T> = serde_json::from_slice(bytes)?;
+    let save: Save<T> = match serde_json::from_slice(bytes) {
+        Ok(save) => save,
+        Err(error) => {
+            // An older state may fail to decode before we can report its version.
+            if let Ok(save) = serde_json::from_slice::<Save<serde::de::IgnoredAny>>(bytes) {
+                save.header.validate()?;
+            }
+            return Err(error.into());
+        }
+    };
     save.header.validate()?;
     Ok(save)
 }
