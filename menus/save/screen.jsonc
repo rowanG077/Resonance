@@ -1,0 +1,5 @@
+{
+  "access": "scene",
+  "module": "menu::save",
+  "paint": "menu::paint::file_browser"
+}

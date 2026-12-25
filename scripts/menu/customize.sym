@@ -1,0 +1,456 @@
+script menu;
+use std::math;
+use menu::customize_state;
+use menu::customize_state::Options;
+use menu::customize_state::Forget;
+use menu::customize_state::Colors;
+use menu::customize_state::Volume;
+use menu::customize_state::Controls;
+use menu::customize_state::Resolution;
+use menu::customize_state::Antialiasing;
+use menu::customize_state::Speed;
+use menu::customize_state::Difficulty;
+use menu::customize_state::Window;
+use menu::customize_state::Background;
+use menu::customize_state::Display;
+use menu::customize_state::TextLanguage;
+use menu::customize_state::AudioLanguage;
+use menu::customize_state::Channels;
+use menu::prompt;
+use game::ui;
+use game::ui::Action;
+use game::page;
+use game::customize;
+use game::customize::Binding;
+use game::customize::Finish;
+use menu::common;
+use menu::viewport::CustomizeRows;
+const Navigate: i32 = 1;
+const Confirm: i32 = 2;
+const Cancel: i32 = 3;
+const Error: i32 = 4;
+const Page: i32 = 38;
+const PreviewHold: i32 = 60;
+const PreviewFade: i32 = 15;
+fn phase(value: i32, steps: i32) -> i32 {
+    return(value + math::clamp(value, - 1, 1)) % steps;
+}
+fn horizontal(a: Action) -> bool {
+    return a == Action::Left || a == Action::Right;
+}
+fn commit(command: Finish) {
+    customize::finish(command);
+    customize_state::panel = Options;
+    customize_state::closing = true;
+    common::select_parent();
+}
+fn back(panel: i32, forget: bool) {
+    if panel != Options {
+        if panel == Forget {
+            customize::finish(Finish::RestoreArtes);
+        }
+        customize_state::panel = Options;
+    } else if forget {
+        customize_state::panel = Forget;
+        customize_state::yes = false;
+        ui::cue(Confirm);
+        return;
+    } else {
+        commit(Finish::Commit);
+    }
+    ui::cue(Cancel);
+}
+// Sliders stop at their endpoints. Choices wrap. On/Off rows select a
+// side directly, so pressing the already selected side still plays a cue.
+fn adjust(a: Action, row: i32) {
+    let draft = customize::draft();
+    let id = customize_state::option(row, draft.text_languages);
+    let mut s = draft.settings;
+    let on = a == Action::Left;
+    let step = 1 - 2 * common::flag(on);
+    if id == Speed {
+        let speed = math::clamp(s.message_speed + step, 0, 9);
+        if speed == s.message_speed {
+            return;
+        }
+        s.message_speed = speed;
+    } else if id == Difficulty {
+        s.battle_rank = common::wrap(s.battle_rank, 2, step);
+    } else if id == Window {
+        s.window = common::wrap(s.window, 3, step);
+        s.background = 5;
+        s.colors = customize::theme(s.window);
+    } else if id == Background {
+        s.background = common::wrap(s.background, 6, step);
+    } else if id == Display && !draft.display_blocked {
+        s.display_mode = common::wrap(s.display_mode, 3, step);
+    } else if id == TextLanguage {
+        s.text_language = common::wrap(math::max(0, s.text_language), draft.text_languages, step);
+    } else if id == AudioLanguage {
+        s.audio_language = common::wrap(math::max(0, s.audio_language), draft.audio_languages, step);
+    } else {
+        match id {
+            7 => {
+                s.switches.battle_voiceover = on;
+            },
+            8 => {
+                s.switches.event_voiceover = on;
+            },
+            9 => {
+                s.switches.skit_notifications = on;
+            },
+            10 => {
+                s.switches.movie_subtitles = on;
+            },
+            11 => {
+                s.switches.battle_auto_zoom = on;
+            },
+            12 => {
+                s.switches.rumble = on;
+            },
+            17 => {
+                s.switches.vsync = on;
+            },
+            18 => {
+                s.switches.experimental_high_fps = on;
+            },
+            19 => {
+                s.switches.flexible_battle_party = on;
+            },
+            20 => {
+                s.switches.combined_battles = on;
+            },
+            21 => {
+                s.switches.learn_elemental_artes = on;
+            },
+            22 => {
+                s.switches.learn_both_arte_paths = on;
+            },
+            _ => {
+                return;
+            },
+        }
+    }
+    customize::edit(s);
+    ui::cue(Navigate);
+}
+// Store the actual value so a change of monitor between ticks can move
+// the highlighted size to a different index without selecting a new one.
+fn highlight(choice: customize::Choice) {
+    customize_state::choice = choice.value;
+    customize_state::height = choice.height;
+}
+fn open(row: i32, count: i32) {
+    if row == count {
+        customize::reset(customize_state::defaults != 0);
+        ui::cue(Confirm);
+        return;
+    }
+    if row == Colors {
+        customize_state::component = 0;
+    } else if row == Controls {
+        customize_state::button = 0;
+        customize_state::button_first = 0;
+    } else if customize_state::dropdown(row) {
+        highlight(customize::begin_choice(row));
+    } else if row != Volume {
+        return;
+    }
+    customize_state::panel = row;
+    ui::cue(Confirm);
+}
+fn options(a: Action, count: i32) {
+    let delta = common::delta(a);
+    let current = customize_state::row;
+    let before = customize_state::first;
+    let mut row = current;
+    let mut first = before;
+    if delta != 0 {
+        row = common::wrap(current, count + 1, delta);
+        if current == count {
+            first = 0;
+            if delta < 0 {
+                first = math::max(0, count - CustomizeRows);
+            }
+        } else if row < count {
+            first = math::clamp(first, row - CustomizeRows + 1, row);
+            customize_state::scroll = math::clamp(first - before, - 1, 1);
+        }
+        ui::cue(Navigate);
+    } else if a == Action::PageUp || a == Action::PageDown {
+        if a == Action::PageUp {
+            first = 0;
+            if row > CustomizeRows && row != count {
+                row = CustomizeRows - 1;
+            }
+        } else {
+            first = math::max(0, count - CustomizeRows);
+            row = math::max(row, first);
+        }
+        if first == before {
+            return;
+        }
+        ui::cue(Page);
+    } else if horizontal(a) {
+        if row == count {
+            customize_state::defaults = 1 - customize_state::defaults;
+            ui::cue(Navigate);
+        } else {
+            adjust(a, row);
+        }
+    } else if a == Action::Confirm {
+        open(row, count);
+    }
+    customize_state::row = row;
+    customize_state::first = first;
+}
+fn display(a: Action) {
+    let keep = customize_state::keep;
+    if (a == Action::Up && keep == 0) ||(a == Action::Down && keep == 1) {
+        customize_state::keep = 1 - keep;
+        ui::cue(Navigate);
+    } else if a == Action::Confirm && keep == 1 {
+        customize::finish(Finish::KeepDisplay);
+        ui::cue(Confirm);
+    } else if a == Action::Confirm || a == Action::Cancel {
+        customize::finish(Finish::RevertDisplay);
+        ui::cue(Cancel);
+    }
+}
+fn forget_artes(a: Action) {
+    let yes = customize_state::yes;
+    if horizontal(a) || common::delta(a) != 0 {
+        customize_state::yes = !yes;
+        ui::cue(Navigate);
+    } else if a == Action::Confirm {
+        if yes {
+            commit(Finish::ForgetAndCommit);
+        } else {
+            customize::finish(Finish::RestoreArtes);
+            customize_state::panel = Options;
+        }
+        ui::cue(Confirm);
+    }
+}
+fn colors(a: Action, settings: customize::Settings) {
+    let group = customize_state::group;
+    let component = customize_state::component;
+    let mut step = 1;
+    if a == Action::Left || a == Action::PreviousTab {
+        step = - 1;
+    }
+    if common::delta(a) != 0 {
+        customize_state::component = common::wrap(component, 5, common::delta(a));
+        ui::cue(Navigate);
+    } else if a == Action::Confirm {
+        customize_state::component = common::flag(component == 0);
+        ui::cue(Confirm);
+    } else if a == Action::PreviousTab || a == Action::NextTab ||(horizontal(a) && component == 0) {
+        customize_state::group = common::wrap(group, customize_state::Groups, step);
+        customize_state::color_scroll = step;
+        ui::cue(Navigate);
+    } else if horizontal(a) {
+        let mut s = settings;
+        let mut color = s.colors[group];
+        let before = color[component - 1];
+        let value = math::clamp(((before + 7) / 8 + step) * 8, 0, 255);
+        if value != before {
+            color[component - 1] = value;
+            s.colors[group] = color;
+            customize::edit(s);
+            ui::cue(Navigate);
+        }
+    }
+}
+fn volume(a: Action, settings: customize::Settings) {
+    let channel = customize_state::channel;
+    if common::delta(a) != 0 {
+        customize_state::channel = common::wrap(channel, Channels + 1, common::delta(a));
+        ui::cue(Navigate);
+        return;
+    }
+    if !horizontal(a) {
+        return;
+    }
+    let mut audio = settings;
+    if channel == Channels {
+        audio.stereo = !audio.stereo;
+        ui::cue(Navigate);
+    } else {
+        let before = audio.volumes[channel];
+        if a == Action::Right {
+            audio.volumes[channel] = math::min(before + 8, 127);
+        } else if before == 127 {
+            audio.volumes[channel] = 120;
+        } else {
+            audio.volumes[channel] = math::max(before - 8, 0);
+        }
+    }
+    customize::edit(audio);
+}
+fn controls(a: Action, actions: i32) {
+    let button = customize_state::button;
+    if common::delta(a) != 0 {
+        let next = common::wrap(button, actions, common::delta(a));
+        let first = customize_state::button_first;
+        customize_state::button = next;
+        customize_state::button_first = math::clamp(first, next - CustomizeRows + 1, next);
+        customize::binding(Binding::Dismiss, next);
+        ui::cue(Navigate);
+    } else if a == Action::Confirm {
+        customize::binding(Binding::Record, button);
+        ui::cue(Confirm);
+    } else if a == Action::Alternate {
+        if customize::binding(Binding::Clear, button) {
+            ui::cue(Navigate);
+        } else {
+            ui::cue(Error);
+        }
+    } else if a == Action::Menu {
+        customize::binding(Binding::Reset, button);
+        ui::cue(Confirm);
+    }
+}
+fn dropdown(a: Action, panel: i32, settings: customize::Settings) {
+    let choices = customize::graphics(panel, customize_state::choice, customize_state::height);
+    if a == Action::Confirm {
+        let choice = customize::choice(panel, choices.index);
+        let mut s = settings;
+        if panel == Resolution {
+            s.width = choice.value;
+            s.height = choice.height;
+        } else if panel == Antialiasing {
+            s.anti_aliasing = choice.value;
+        } else {
+            s.graphics_backend = choice.value;
+        }
+        customize::edit(s);
+        customize_state::panel = Options;
+        ui::cue(Confirm);
+    } else {
+        let delta = common::delta(a);
+        highlight(customize::choice(panel, common::wrap(choices.index, choices.count, delta)));
+        if delta != 0 {
+            ui::cue(Navigate);
+        }
+    }
+}
+fn update(a: Action) {
+    let scroll = phase(customize_state::scroll, 5);
+    let palette = phase(customize_state::color_scroll, 20);
+    customize_state::scroll = scroll;
+    customize_state::color_scroll = palette;
+    if scroll != 0 || palette != 0 {
+        return;
+    }
+    let panel = customize_state::panel;
+    // Open lists reconcile a monitor change even without a button press.
+    if a == Action::Idle && !customize_state::dropdown(panel) {
+        return;
+    }
+    let draft = customize::draft();
+    if draft.recording {
+        return;
+    }
+    if draft.preview_seconds > 0 {
+        display(a);
+        return;
+    }
+    customize_state::keep = 1;
+    if a == Action::Cancel {
+        back(panel, draft.forget);
+    } else if panel == Options {
+        options(a, customize_state::count(draft.text_languages, draft.audio_languages));
+    } else if panel == Forget {
+        forget_artes(a);
+    } else if panel == Colors {
+        colors(a, draft.settings);
+    } else if panel == Volume {
+        volume(a, draft.settings);
+    } else if panel == Controls {
+        controls(a, draft.actions);
+    } else {
+        dropdown(a, panel, draft.settings);
+    }
+}
+fn preview(length: i32, fade: i32) {
+    if customize_state::row != customize_state::Speed {
+        return;
+    }
+    let speed = customize::draft().settings.message_speed;
+    let mut shown = customize_state::preview_shown;
+    let mut elapsed = customize_state::preview_wait;
+    let mut opacity = 255 - fade;
+    // Instant text follows the page fade and pauses the reveal clock.
+    if speed != 0 {
+        if shown >= length {
+            let end = PreviewHold + PreviewFade;
+            if elapsed >= PreviewHold {
+                opacity = opacity *(end - elapsed) / PreviewFade;
+            }
+            elapsed += 1;
+            if elapsed >= end {
+                elapsed = 0;
+                shown = 0;
+            }
+        } else {
+            elapsed += 1;
+            if elapsed >= speed {
+                elapsed = 0;
+                shown += 1;
+            }
+        }
+    }
+    customize_state::preview_shown = shown;
+    customize_state::preview_wait = elapsed;
+    customize_state::preview_opacity = opacity;
+}
+// Publish fresh cursor and animation values when returning to this editor.
+fn enter() {
+    customize_state::fade = 255;
+    customize_state::closing = false;
+    customize_state::panel = Options;
+    customize_state::row = 0;
+    customize_state::first = 0;
+    customize_state::defaults = 0;
+    customize_state::scroll = 0;
+    customize_state::group = 0;
+    customize_state::color_scroll = 0;
+    customize_state::component = 0;
+    customize_state::channel = 0;
+    customize_state::button = 0;
+    customize_state::button_first = 0;
+    customize_state::preview_shown = 1;
+    customize_state::preview_wait = 0;
+}
+pub task run() {
+    let length = customize::option(Speed).length;
+    while true {
+        if await prompt::begin() {
+            let closing = customize_state::closing;
+            let fade = common::slide(customize_state::fade, closing);
+            customize_state::fade = fade;
+            if closing && fade == 255 {
+                page::leave();
+            } else {
+                if fade == 0 {
+                    update(ui::action());
+                }
+                preview(length, fade);
+            }
+        } else {
+            if game::ui::route().entering {
+                enter();
+                preview(length, customize_state::fade);
+            }
+            let scroll = customize_state::scroll;
+            let palette = customize_state::color_scroll;
+            let fade = customize_state::fade;
+            customize_state::fade = fade;
+            page::motion(0, 0, fade == 0 && !customize_state::closing && scroll == 0 && palette == 0);
+            page::default_keymap(customize_state::panel == Controls);
+            page::paint();
+        }
+        await ui::next_tick();
+    }
+}

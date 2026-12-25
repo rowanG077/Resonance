@@ -1,0 +1,59 @@
+script library;
+// An open editor uses its option ID as the panel number.
+pub const Options: i32 = 0;
+pub const Forget: i32 = - 1;
+pub const Speed: i32 = 0;
+pub const Difficulty: i32 = 1;
+pub const Window: i32 = 2;
+pub const Background: i32 = 3;
+pub const Display: i32 = 13;
+pub const TextLanguage: i32 = 23;
+pub const AudioLanguage: i32 = 24;
+pub const Colors: i32 = 4;
+pub const Volume: i32 = 5;
+pub const Controls: i32 = 6;
+pub const Resolution: i32 = 14;
+pub const Antialiasing: i32 = 15;
+pub const Backend: i32 = 16;
+pub const Groups: i32 = 7;
+pub const Channels: i32 = 5;
+pub fn count(text_languages: i32, audio_languages: i32) -> i32 {
+    let mut total = TextLanguage;
+    if text_languages > 1 {
+        total += 1;
+    }
+    if audio_languages > 1 {
+        total += 1;
+    }
+    return total;
+}
+// Move the audio selector up when it is the only language choice.
+pub fn option(index: i32, languages: i32) -> i32 {
+    if index == TextLanguage && languages <= 1 {
+        return AudioLanguage;
+    }
+    return index;
+}
+pub fn dropdown(panel: i32) -> bool {
+    return panel == Resolution || panel == Antialiasing || panel == Backend;
+}
+pub instance button: i32 = 0;
+pub instance button_first: i32 = 0;
+pub instance channel: i32 = 0;
+pub instance choice: i32 = 0;
+pub instance closing: bool = false;
+pub instance color_scroll: i32 = 0;
+pub instance component: i32 = 0;
+pub instance defaults: i32 = 0;
+pub instance fade: i32 = 255;
+pub instance first: i32 = 0;
+pub instance group: i32 = 0;
+pub instance height: i32 = 0;
+pub instance keep: i32 = 1;
+pub instance panel: i32 = 0;
+pub instance preview_opacity: i32 = 0;
+pub instance preview_shown: i32 = 1;
+pub instance preview_wait: i32 = 0;
+pub instance row: i32 = 0;
+pub instance scroll: i32 = 0;
+pub instance yes: bool = false;

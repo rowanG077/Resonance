@@ -1,0 +1,91 @@
+script menu;
+use menu::widgets;
+use menu::grade_shop_state;
+use menu::popup_state;
+use menu::paint::popup;
+use game::grade_shop;
+use game::paint;
+use menu::captions;
+use menu::layout;
+use menu::paint::typography;
+use game::view;
+use menu::skin;
+use menu::viewport::GradeRows;
+use std;
+use std::format;
+use std::text::Text;
+const Top: i32 = 68;
+const Pitch: i32 = 28;
+const Gold: i32 = 8;
+const White: i32 = 9;
+fn amount(label: Text, value: i32) -> Text {
+    let caption = std::text::concat(label, std::text::literal(": "));
+    return std::text::concat(caption, format::decimal(value));
+}
+fn balance(quote: grade_shop::Quote) {
+    let available = amount(view::label(captions::GradeShopGrade), quote.available);
+    let cost = amount(view::label(captions::GradeShopTotalCost), quote.cost);
+    let summary = std::text::concat(std::text::concat(available, std::text::literal("     ")), cost);
+    layout::text(summary, 36, 304, 20, 24, Gold);
+}
+fn benefits(first: i32, count: i32, basket: i32) {
+    let mut row = first;
+    while row < first + GradeRows && row <= count {
+        let y = Top +(row - first) * Pitch;
+        if row == count {
+            layout::text(view::label(captions::GradeShopFinish), 60, y, 20, 24, White);
+        } else {
+            let selected =(basket &(1 << row)) != 0;
+            if selected {
+                layout::text(std::text::literal("+"), 36, y, 20, 24, Gold);
+            }
+            let benefit = grade_shop::option(row);
+            layout::text(benefit.name, 60, y, 20, 24, skin::pick(selected, Gold, White));
+            layout::text(format::decimal(benefit.price), 520, y, 20, 24, White);
+        }
+        row += 1;
+    }
+    if first > 0 {
+        widgets::arrow(false, 600.0, f32(Top));
+    }
+    if first + GradeRows <= count {
+        widgets::arrow(true, 600.0, f32(Top + GradeRows * Pitch - 16));
+    }
+}
+fn description(text: Text) {
+    layout::wrap(text, 36, 338, 20, 24, 568, 24, 0, White);
+}
+pub task run() {
+    skin::background();
+    let first = grade_shop_state::first;
+    let row = grade_shop_state::row;
+    let basket = grade_shop_state::basket;
+    let quote = grade_shop::quote(basket);
+    let count = quote.count;
+    let y = Top +(row - first) * Pitch;
+    typography::heading(view::label(captions::GradeShopHeading), 16, 16, 32);
+    layout::frame(16, Top - 4, 604, GradeRows * Pitch + 8);
+    layout::frame(16, 302, 604, 122);
+    balance(quote);
+    layout::highlight(32, y, 568, 26, 255);
+    benefits(first, count, basket);
+    let choice = grade_shop_state::choice;
+    let mut cursor_x = 32;
+    let mut cursor_y = y + 8;
+    if choice >= 0 {
+        description(std::text::replace(view::label(captions::GradeShopConfirmation), "\n", std::text::literal(" ")));
+        cursor_x = skin::pick(choice == 1, 200, 360);
+        cursor_y = 402;
+        layout::highlight(cursor_x - 8, 394, 120, 26, 255);
+        layout::text(view::label(captions::GradeShopYes), 200, 394, 20, 24, White);
+        layout::text(view::label(captions::GradeShopNo), 360, 394, 20, 24, White);
+    } else if row < count {
+        description(grade_shop::option(row).description);
+    }
+    let modal = popup_state::opacity != 0;
+    paint::plane(skin::pick(modal, 1, 2));
+    if menu::skin::cursor_visible() {
+        widgets::cursor(f32(cursor_x), f32(cursor_y), paint::Cursor::Trail(skin::pick(modal, 127, 255)));
+    }
+    popup::draw();
+}

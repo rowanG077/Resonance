@@ -1,0 +1,547 @@
+script menu;
+use std::math;
+use menu::widgets;
+use menu::customize_state;
+use menu::customize_state::Speed;
+use menu::customize_state::Difficulty;
+use menu::customize_state::Window;
+use menu::customize_state::Background;
+use menu::customize_state::Display;
+use menu::customize_state::TextLanguage;
+use menu::customize_state::AudioLanguage;
+use menu::customize_state::Colors;
+use menu::customize_state::Volume;
+use menu::customize_state::Controls;
+use menu::customize_state::Resolution;
+use menu::customize_state::Antialiasing;
+use menu::customize_state::Backend;
+use menu::customize_state::Groups;
+use menu::customize_state::Channels;
+use menu::popup_state;
+use menu::paint::popup;
+use game::customize;
+use game::paint;
+use game::paint::WindowStyle;
+use menu::layout;
+use menu::paint::typography;
+use menu::captions;
+use game::paint::Button;
+use game::paint::BindingSource;
+use game::view;
+use menu::skin;
+use menu::viewport::CustomizeRows;
+use std;
+use std::format;
+use std::text::Text;
+const White: i32 = 9;
+const Gold: i32 = 8;
+const Disabled: i32 = 7;
+struct Cursor {
+    x: f32,
+    y: i32,
+}
+fn anchor(x: i32, y: i32) -> Cursor {
+    return Cursor {
+        x: f32(x),
+        y: y,
+    };
+}
+fn active(selected: bool) -> i32 {
+    return skin::pick(selected, White, Disabled);
+}
+fn suffix(text: Text, extra: Text) -> Text {
+    let open = std::text::concat(text, std::text::literal(" ("));
+    return std::text::concat(open, std::text::concat(extra, std::text::literal(")")));
+}
+fn resolution(width: i32, height: i32, native: bool) -> Text {
+    let size = std::text::concat(format::decimal(width), std::text::concat(std::text::literal(" x "), format::decimal(height)));
+    if native {
+        return suffix(size, view::label(captions::OptionsDisplayNative));
+    }
+    return size;
+}
+fn inline_choices(id: i32, selected: i32, y: i32, difficulties: [Text; 3]) {
+    let count = [10, 2, 3, 6];
+    let mut x = 320;
+    let letters = std::text::literal("ABCDEF");
+    for value in 0 .. count[id] {
+        let mut text = letters;
+        let mut advance = 30;
+        if id == Speed {
+            text = format::decimal(value);
+        } else if id == Difficulty {
+            text = difficulties[value];
+            advance = layout::width(text, 20) + 20;
+        } else {
+            text = std::text::char_at(letters, value);
+        }
+        layout::text(text, x, y, 20, 24, active(value == selected));
+        x += advance;
+    }
+}
+fn editor_label(id: i32) -> Text {
+    if id == Colors {
+        return view::label(captions::OptionsColor);
+    }
+    return view::label(captions::OptionsVolume);
+}
+fn enabled(id: i32, s: customize::Switches) -> bool {
+    if id < Display {
+        let flags = [s.battle_voiceover, s.event_voiceover, s.skit_notifications, s.movie_subtitles, s.battle_auto_zoom, s.rumble];
+        return flags[id - 7];
+    }
+    let flags = [s.vsync, s.experimental_high_fps, s.flexible_battle_party, s.combined_battles, s.learn_elemental_artes, s.learn_both_arte_paths];
+    return flags[id - 17];
+}
+fn option(id: i32, setting: customize::Option, list: Options, switches: [Text; 2], y: i32, opacity: i32) {
+    let display = list.display;
+    layout::fitted(setting.name, 32, y, 20, 24, 276, Gold);
+    if id <= Background {
+        inline_choices(id, list.values[id], y, list.difficulties);
+    } else if id == Colors || id == Volume {
+        let phase = view::frame().tick % 60;
+        let mut pulse = 255;
+        if phase < 20 {
+            let fade = phase * 512 / 20;
+            pulse -= math::min(fade, 511 - fade);
+        }
+        paint::opacity(opacity * pulse / 255);
+        layout::text(editor_label(id), 320, y, 24, 24, 6);
+        paint::opacity(opacity);
+    } else if id == Controls {
+        paint::button(6, 320.0, f32(y));
+    } else if id == Backend {
+        let mut text = display.backend;
+        if !display.available {
+            text = suffix(text, view::label(captions::OptionsBackendUnavailable));
+        }
+        layout::fitted(text, 320, y, 20, 24, 292, White);
+    } else if id == Antialiasing {
+        layout::fitted(display.antialiasing, 320, y, 20, 24, 292, White);
+    } else if id == Display || id == TextLanguage || id == AudioLanguage {
+        let text = skin::pick_text(id == Display, display.mode, setting.language);
+        let wrapped = std::text::concat(std::text::literal("< "), std::text::concat(text, std::text::literal(" >")));
+        layout::fitted(wrapped, 320, y, 20, 24, 292, White);
+    } else if id == Resolution {
+        layout::fitted(resolution(list.width, list.height, display.native), 320, y, 20, 24, 292, White);
+    } else {
+        let on = enabled(id, list.flags);
+        layout::text(switches[1], 320, y, 20, 24, active(on));
+        layout::text(switches[0], 380, y, 20, 24, active(!on));
+    }
+}
+struct Options {
+    row: i32,
+    count: i32,
+    defaults: bool,
+    selected_row: i32,
+    languages: i32,
+    values: [i32; 4],
+    flags: customize::Switches,
+    width: i32,
+    height: i32,
+    volumes: [i32; 5],
+    stereo: bool,
+    selected: customize::Option,
+    display: customize::Display,
+    difficulties: [Text; 3],
+    channels: [Text; 6],
+}
+fn options(list: Options, fade: i32) -> Cursor {
+    let row = list.row;
+    let count = list.count;
+    let defaults = list.defaults;
+    typography::heading(view::label(captions::Customize), 16, 16 - fade * 76 / 256, 32);
+    let right = fade * 236 / 256;
+    paint::offset(f32(right), 0.0);
+    layout::frame(396, 16, 224, 32);
+    if row == count && !defaults {
+        layout::highlight(408, 20, 80, 24, 255);
+    }
+    layout::fitted(view::label(captions::OptionsCancel), 408, 20, 20, 24, 98, White);
+    if row == count && defaults {
+        layout::highlight(508, 20, 100, 24, 255);
+    }
+    layout::fitted(view::label(captions::OptionsDefault), 508, 20, 20, 24, 98, White);
+    let left = -(fade * 612 / 256);
+    paint::offset(f32(left), 0.0);
+    widgets::frame(16.0, 60.0, 604.0, 238.0, true, false, WindowStyle::Normal);
+    let first = customize_state::first;
+    let y = 62 +(row - first) * 26;
+    if row != count {
+        layout::highlight(32, y, math::min(276, layout::width(list.selected.name, 20)), 24, 255);
+    }
+    let time = paint::prediction(true);
+    let other = skin::sample(time, customize_state::first, customize_state::scroll);
+    paint::prediction(false);
+    let visible_rows = skin::scroll(first, customize_state::scroll, other, CustomizeRows, 1, 26, 5);
+    let start = visible_rows.first;
+    let end = math::min(count, start + visible_rows.count);
+    paint::scroll(60.0, 294.0, visible_rows.shift);
+    let switches = [view::label(captions::OptionsOff), view::label(captions::OptionsOn)];
+    for index in start .. end {
+        let top = 62 +(index - start) * 26 - visible_rows.offset;
+        let id = customize_state::option(index, list.languages);
+        let mut item = list.selected;
+        if index != list.selected_row {
+            item = customize::option(id);
+        }
+        option(id, item, list, switches, top, 255 - fade);
+    }
+    paint::end_clip();
+    if first > 0 {
+        widgets::arrow(false, 296.0, 52.0);
+    }
+    if first + CustomizeRows < count {
+        widgets::arrow(true, 296.0, 282.0);
+    }
+    if row == count {
+        return anchor(408 + right + skin::flag(defaults) * 100, 28);
+    }
+    return anchor(32 + left, y + 8);
+}
+// Preserve the transparent glyphs in the batch while a new line appears.
+fn message(text: Text, speed: i32, opacity: i32) {
+    let shown = customize_state::preview_shown;
+    let wait = customize_state::preview_wait;
+    let alpha = customize_state::preview_opacity;
+    let mut x = 32;
+    let mut y = 316;
+    let mut index = 0;
+    paint::opacity(alpha);
+    for i in 0 .. std::text::length(text) {
+        let code = std::text::codepoint(text, i);
+        if code == 10 {
+            x = 32;
+            y += 28;
+        } else if code == 32 {
+            x += 12;
+        } else {
+            if speed != 0 && index == shown + 4 {
+                paint::opacity(0);
+            } else if speed != 0 && index >= shown && index < shown + 4 {
+                let elapsed = speed *(3 -(index - shown)) + wait;
+                paint::opacity(elapsed * alpha /(speed * 4));
+            }
+            let glyph = std::text::char_at(text, i);
+            layout::text(glyph, x, y, 24, 24, White);
+            x += layout::width(glyph, 24);
+            index += 1;
+        }
+    }
+    paint::opacity(opacity);
+}
+fn level(value: i32) -> Text {
+    let digits = format::decimal(value);
+    if value < 10 {
+        return std::text::concat(std::text::literal("  "), digits);
+    }
+    if value < 100 {
+        return std::text::concat(std::text::literal(" "), digits);
+    }
+    return digits;
+}
+fn volume(audio: Options, cursor: Cursor, channel: i32, bottom: i32) -> Cursor {
+    let mut at = cursor;
+    for i in 0 .. Channels {
+        let name = audio.channels[i];
+        let value = audio.volumes[i];
+        let y = 310 + i * 20;
+        if channel == i {
+            layout::highlight(48, y + 2, layout::width(name, 16), 18, 255);
+            at = anchor(48, y + 2 + bottom);
+        }
+        layout::text(name, 48, y, 16, 18, Gold);
+        paint::quad(paint::Area::Rect(367.0, f32(y) + 4.5, 129.0, 9.0), paint::Brush::Solid(0.0, 0.0, 0.0, 1.0), 0.0);
+        paint::quad(paint::Area::Rect(368.0, f32(y) + 5.5, f32(value), 7.0), paint::Brush::Solid(0.5, 0.5, 0.5, 1.0), 0.0);
+        layout::text(level(value), 500, y, 16, 18, White);
+    }
+    let y = 310 + Channels * 20;
+    let stereo = view::label(captions::OptionsStereo);
+    let mono = view::label(captions::OptionsMono);
+    if channel == Channels {
+        let x = skin::pick(audio.stereo, 368, 480);
+        let label = skin::pick_text(audio.stereo, stereo, mono);
+        layout::highlight(x, y, layout::width(label, 16), 18, 255);
+        at = anchor(x - 48, y + 2 + bottom);
+    }
+    layout::text(audio.channels[Channels], 48, y, 16, 18, Gold);
+    layout::text(stereo, 368, y, 16, 18, active(audio.stereo));
+    layout::text(mono, 480, y, 16, 18, active(!audio.stereo));
+    return at;
+}
+fn frame(color: [i32; 4], x: i32, y: i32, w: i32, h: i32) {
+    let style = WindowStyle::Rgba(color[0], color[1], color[2], color[3]);
+    widgets::frame(f32(x), f32(y), f32(w), f32(h), false, false, style);
+}
+const Pitch: i32 = 320;
+const Step: i32 = 16;
+fn center(group: i32, phase: i32) -> i32 {
+    let last = group - math::clamp(phase, - 1, 1);
+    return last * Pitch + phase * Step;
+}
+fn palette_center() -> f32 {
+    let group = customize_state::group;
+    let phase = customize_state::color_scroll;
+    let current = center(group, phase);
+    let time = paint::prediction(true);
+    let other = center(customize_state::group, customize_state::color_scroll);
+    paint::prediction(false);
+    let start = skin::pick(time.reverse, other, current);
+    let end = skin::pick(time.reverse, current, other);
+    let cycle = Groups * Pitch;
+    let mut travel =(end - start + cycle + cycle / 2) % cycle - cycle / 2;
+    if travel != Step && travel != - Step {
+        travel = 0;
+    }
+    return f32(start) + f32(travel) * time.alpha;
+}
+fn palette_card(group: i32, colors: [[i32; 4]; 7], title: Text, left: f32, bottom: i32, cursor: Cursor) -> Cursor {
+    paint::offset(left, f32(bottom));
+    let mut at = cursor;
+    if group == 4 || group == 5 {
+        paint::quad(paint::Area::Rect(4.0, 308.0, 308.0, 124.0), paint::Brush::Shade(false), 0.0);
+    }
+    frame(colors[skin::pick(group < 4, group, 0)], 8, 308, 304, 124);
+    let components = colors[group];
+    let width = layout::width(title, 16);
+    let title_x = 8 +(304 - width) / 2;
+    let component = skin::pick(customize_state::panel == Colors && group == customize_state::group, customize_state::component, - 1);
+    if component == 0 {
+        layout::highlight(title_x, 309, width, 20, 255);
+        at = anchor(title_x, 316 + bottom);
+        at.x += left;
+    }
+    layout::text(title, title_x, 308, 16, 20, Gold);
+    let labels = std::text::literal("RGBA");
+    let red = [1.0, 0.0, 0.0, 0.5];
+    let green = [0.0, 1.0, 0.0, 0.5];
+    let blue = [0.0, 0.0, 1.0, 0.5];
+    for i in 0 .. 4 {
+        let y = 332 + i * 24;
+        if component == i + 1 {
+            layout::highlight(26, y, 278, 24, 255);
+            at = anchor(26, y + 8 + bottom);
+            at.x += left;
+        }
+        let value = components[i];
+        paint::quad(paint::Area::Rect(48.0, f32(y) + 8.5, f32(value), 7.0), paint::Brush::Solid(red[i], green[i], blue[i], 1.0), 0.0);
+        layout::text(std::text::char_at(labels, i), 26, y, 16, 24, White);
+        layout::text(level(value), 152, y, 16, 24, White);
+    }
+    return at;
+}
+// Cull at the interpolated position so entering and departing cards never
+// share a batch slot. The drawing offset retains the fractional pixel.
+fn palette(colors: [[i32; 4]; 7], names: [Text; 7], cursor: Cursor, bottom: i32) -> Cursor {
+    let mut at = cursor;
+    let sampled = palette_center();
+    let cycle = f32(Groups * Pitch);
+    let bounds = view::frame();
+    for group in 0 .. Groups {
+        let mut x = f32(160 + group * Pitch) - sampled;
+        if x <= - cycle / 2.0 {
+            x += cycle;
+        } else if x >= cycle / 2.0 {
+            x -= cycle;
+        }
+        if x + 312.0 >= bounds.left && x <= bounds.right {
+            at = palette_card(group, colors, names[group], x, bottom, at);
+        }
+    }
+    return at;
+}
+fn backend_help(info: customize::Display, description: Text) -> Text {
+    let mut backend = info.active;
+    if !std::text::is_present(backend) {
+        backend = view::label(captions::OptionsBackendUnknown);
+    }
+    let status = std::text::replace(view::label(captions::OptionsBackendCurrent), "%s", backend);
+    let help = skin::pick_text(info.overridden, view::label(captions::OptionsBackendOverride), view::label(captions::OptionsBackendSaved));
+    let newline = std::text::literal("\n");
+    return std::text::concat(std::text::concat(status, newline), std::text::concat(description, std::text::concat(newline, help)));
+}
+fn preview(list: Options, bottom: i32, cursor: Cursor, opacity: i32, color: [i32; 4]) -> Cursor {
+    let row = list.row;
+    let setting = list.selected;
+    paint::offset(0.0, f32(bottom));
+    frame(color, 16, 308, 604, 124);
+    if row == Speed {
+        message(setting.description, list.values[Speed], opacity);
+    } else if row == Volume {
+        return volume(list, cursor, skin::pick(customize_state::panel == Volume, customize_state::channel, - 1), bottom);
+    } else if row == Controls {
+        layout::fitted(setting.name, 32, 316, 24, 24, 576, Gold);
+        layout::fitted(setting.description, 32, 350, 18, 24, 576, White);
+    } else if row == Backend {
+        layout::fitted(backend_help(list.display, setting.description), 32, 316, 18, 24, 576, White);
+    } else if row == list.count {
+        let help = skin::pick_text(list.defaults, view::label(captions::OptionsDefaultHelp), view::label(captions::OptionsCancelHelp));
+        layout::fitted(help, 32, 316, 20, 24, 576, White);
+    } else {
+        layout::fitted(setting.description, 32, 316, 20, 24, 576, White);
+    }
+    return cursor;
+}
+fn choice_label(panel: i32, index: i32) -> Text {
+    let mode = customize::choice(panel, index);
+    if panel == Resolution {
+        return resolution(mode.value, mode.height, mode.native);
+    }
+    return mode.label;
+}
+fn choices(panel: i32) -> Cursor {
+    let list = customize::graphics(panel, customize_state::choice, customize_state::height);
+    let count = list.count;
+    let visible = math::min(count, CustomizeRows);
+    let selected = list.index;
+    let first = math::clamp(selected - visible / 2, 0, count - visible);
+    let height = math::max(238, 12 + visible * 26);
+    // Keep the underlying list hidden even with a fully transparent theme.
+    paint::plane(2);
+    widgets::frame(320.0, 60.0, 280.0, f32(height), false, false, WindowStyle::Backing(255));
+    paint::plane(3);
+    layout::frame(320, 60, 280, height);
+    for i in first .. first + visible {
+        let y = 66 +(i - first) * 26;
+        if i == selected {
+            layout::highlight(328, y, 264, 24, 255);
+        }
+        let label = choice_label(panel, i);
+        layout::fitted(label, 344, y, 20, 24, 244, skin::pick(i == list.applied, White, Gold));
+    }
+    if first > 0 {
+        widgets::arrow(false, 580.0, 54.0);
+    }
+    if first + visible < count {
+        widgets::arrow(true, 580.0, f32(56 + height));
+    }
+    return anchor(330, 74 +(selected - first) * 26);
+}
+fn display_question(list: Options, keep: i32, seconds: i32) {
+    let newline = std::text::literal("\n");
+    let question = std::text::concat(view::label(captions::OptionsConfirmationsDisplay), newline);
+    let mode = std::text::concat(list.display.mode, std::text::literal("  "));
+    let second = std::text::concat(mode, resolution(list.width, list.height, false));
+    let timeout = std::text::replace(view::label(captions::OptionsDisplayTimeout), "%d", format::decimal(seconds));
+    let text = std::text::concat(std::text::concat(question, second), std::text::concat(newline, timeout));
+    let yes = view::label(captions::OptionsDisplayKeep);
+    let no = view::label(captions::OptionsDisplayRevert);
+    popup::choices(paint::wrapped(text, 24.0, 600.0), keep == 1, 255, yes, no, 0, 0, 24);
+}
+fn keymap(button: i32, count: i32, recording: bool) -> Cursor {
+    paint::opacity(255);
+    typography::heading(customize::option(Controls).name, 16, 16, 32);
+    widgets::frame(16.0, 60.0, 604.0, 278.0, true, false, WindowStyle::Normal);
+    let first = math::clamp(customize_state::button_first, button - CustomizeRows + 1, button);
+    let end = math::min(count, first + CustomizeRows);
+    let controls = customize::controls();
+    let slash = std::text::literal("/");
+    for i in first .. end {
+        let y = 68 +(i - first) * 28;
+        if i == button {
+            layout::highlight(24, y, 588, 26, 255);
+        }
+        layout::fitted(controls.actions[i], 40, y + 3, 14, 20, 280, Gold);
+        paint::binding_icons(BindingSource::Action(i), slash, 336.0, f32(y), 264.0, 28.0);
+    }
+    if first > 0 {
+        widgets::arrow(false, 300.0, 54.0);
+    }
+    if first + CustomizeRows < count {
+        widgets::arrow(true, 300.0, 326.0);
+    }
+    widgets::frame(16.0, 344.0, 604.0, 84.0, true, false, WindowStyle::Normal);
+    if recording {
+        layout::fitted(view::label(captions::OptionsKeymapCapture), 28, 352, 16, 20, 580, Gold);
+        paint::binding_icons(BindingSource::KeyCapture, std::text::literal("+"), 28.0, 386.0, 572.0, 28.0);
+    } else {
+        layout::hint(Button::Confirm, view::label(captions::OptionsKeymapRecord), 28, 352, 160, true);
+        layout::hint(Button::Alternate, view::label(captions::OptionsKeymapClear), 176, 352, 302, true);
+        layout::hint(Button::Menu, view::label(captions::OptionsKeymapDefaults), 320, 352, 464, true);
+        layout::hint(Button::Cancel, view::label(captions::OptionsKeymapBack), 484, 352, 608, true);
+        let mut status = controls.message;
+        if !std::text::is_present(status) {
+            status = view::label(captions::OptionsKeymapSelect);
+        }
+        layout::wrap(status, 28, 384, 14, 20, 576, 20, 2, White);
+    }
+    return anchor(32, 76 +(button - first) * 28);
+}
+fn cursor_plane(plane: i32) {
+    paint::plane(skin::pick(popup_state::opacity != 0, 1, plane));
+}
+fn content() {
+    let fade = customize_state::fade;
+    let opacity = 255 - fade;
+    let busy = view::frame().busy;
+    let panel = customize_state::panel;
+    let draft = customize::draft();
+    if panel == Controls {
+        let at = keymap(customize_state::button, draft.actions, draft.recording);
+        cursor_plane(2);
+        if !busy {
+            widgets::cursor(at.x, f32(at.y), paint::Cursor::Trail(opacity));
+        }
+        return;
+    }
+    let row = customize_state::row;
+    // Cancel and Default sit outside the list. Reuse its first row then.
+    let count = customize_state::count(draft.text_languages, draft.audio_languages);
+    let selected = skin::pick(row == count, customize_state::first, row);
+    let s = draft.settings;
+    let labels = customize::labels();
+    let settings = Options {
+        row: row,
+        count: count,
+        languages: draft.text_languages,
+        values: [s.message_speed, s.battle_rank, s.window, s.background],
+        flags: s.switches,
+        width: s.width,
+        height: s.height,
+        volumes: s.volumes,
+        stereo: s.stereo,
+        defaults: customize_state::defaults != 0,
+        selected_row: selected,
+        selected: customize::option(customize_state::option(selected, draft.text_languages)),
+        display: labels.display,
+        difficulties: labels.difficulties,
+        channels: labels.channels,
+    };
+    paint::opacity(opacity);
+    let list = options(settings, fade);
+    let bottom = fade * 140 / 256;
+    let mut at = list;
+    if row >= Window && row <= Colors {
+        at = palette(s.colors, labels.colors, list, bottom);
+    } else {
+        at = preview(settings, bottom, list, opacity, s.colors[skin::flag(row == Speed)]);
+    }
+    paint::offset(0.0, 0.0);
+    paint::opacity(255);
+    if draft.preview_seconds > 0 {
+        display_question(settings, customize_state::keep, draft.preview_seconds);
+        return;
+    }
+    if panel == customize_state::Forget {
+        popup::confirm(labels.confirmation, customize_state::yes, 255);
+        return;
+    }
+    if customize_state::dropdown(panel) {
+        at = choices(panel);
+        cursor_plane(3);
+    } else {
+        cursor_plane(2);
+    }
+    if panel == Colors || panel == Volume {
+        widgets::cursor(list.x, f32(list.y), paint::Cursor::Fixed(opacity / 2));
+    }
+    if !busy {
+        widgets::cursor(at.x, f32(at.y), paint::Cursor::Trail(opacity));
+    }
+}
+pub task run() {
+    skin::background();
+    content();
+    popup::draw();
+}

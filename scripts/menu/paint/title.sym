@@ -1,0 +1,52 @@
+script menu;
+use game::paint;
+use game::paint::Texture;
+use game::view;
+use menu::title_state;
+use std::math;
+// The next sample falls back to the completed tick when prediction is off.
+fn blend(a: i32, b: i32, alpha: f32) -> f32 {
+    return f32(a) + f32(b - a) * alpha;
+}
+fn pulse(tick: i32, opacity: i32) -> i32 {
+    let radians = f32(tick) * 3.14159265 / 180.0;
+    let mut intensity = i32(128.0 * math::sin(radians));
+    if intensity < 0 {
+        intensity = - intensity;
+    }
+    return intensity * opacity / 255;
+}
+fn expansion(row: i32, alpha: f32, next: [i32; 4]) -> f32 {
+    if row < 0 {
+        return 0.0;
+    }
+    // Each fixed update snaps growth to whole pixels before interpolation.
+    let a = title_state::growth[row] / 10;
+    let b = next[row] / 10;
+    return blend(a, b, alpha);
+}
+pub task run() {
+    let a = title_state::opacity;
+    let alpha = paint::prediction(true).alpha;
+    let b = title_state::opacity;
+    let next = title_state::growth;
+    let next_pulse = title_state::pulse;
+    paint::prediction(false);
+    let opacity = blend(a, b, alpha) / 255.0;
+    let highlight = blend(pulse(title_state::pulse, a), pulse(next_pulse, b), alpha) / 255.0;
+    let selected = title_state::selected;
+    // Slots follow ui/title/title.jsonc. A logo has no associated choice.
+    for slot in 0 .. view::title_slot(0).count {
+        let art = view::title_slot(slot);
+        let mut variant = 0;
+        let mut glow = 0.0;
+        if art.row == selected {
+            variant = 1;
+            glow = highlight;
+        }
+        let size = art.sizes[variant];
+        let y = art.top + size[1] / 2.0;
+        let grow = 2.0 * expansion(art.row, alpha, next);
+        paint::texture(Texture::Layer(slot, art.images[variant], opacity, glow), 320.0, y, size[0] + grow, size[1] + grow);
+    }
+}

@@ -1,0 +1,5 @@
+script library;
+pub instance basket: i32 = 0;
+pub instance choice: i32 = - 1;
+pub instance first: i32 = 0;
+pub instance row: i32 = 0;

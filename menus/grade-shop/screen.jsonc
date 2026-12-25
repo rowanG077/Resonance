@@ -1,0 +1,5 @@
+{
+  "access": "scene",
+  "module": "menu::grade_shop",
+  "paint": "menu::paint::grade_shop"
+}
