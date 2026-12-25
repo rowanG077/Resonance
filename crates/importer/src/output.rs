@@ -1,6 +1,9 @@
 //! Checked writes into a staged asset library.
 use anyhow::{Context, Result, ensure};
-use resonance_content::resources::{Key, Resource};
+use resonance_content::{
+    localization::{self, Language},
+    resources::{Key, Resource},
+};
 use std::{
     collections::BTreeMap,
     fs,
@@ -67,6 +70,20 @@ pub fn resource_file<T: Resource>(key: &Key<T>, value: &T) -> Result<(String, Ve
 pub fn resource<T: Resource>(library: &Path, key: &Key<T>, value: &T) -> Result<()> {
     let (path, bytes) = resource_file(key, value)?;
     write(&library.join(path), &bytes)
+}
+
+/// A full document replacement in a mod also replaces its translations.
+/// Keep them when changing artwork without touching any translated text.
+pub fn copy_localizations(assets: &Path, stage: &Path, path: &str) -> Result<()> {
+    resonance_content::library::validate_path(path)?;
+    for language in Language::ALL {
+        let localized = localization::path(language, path);
+        let source = checked(&assets.join(&localized))?;
+        if source.try_exists()? {
+            write(&stage.join(localized), &fs::read(source)?)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn clip(
