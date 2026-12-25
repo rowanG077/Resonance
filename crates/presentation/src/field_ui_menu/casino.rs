@@ -49,7 +49,14 @@ impl<'a> Drawing<'a> {
         tick: u32,
         [x, y]: [f32; 2],
     ) -> Result<()> {
-        let frame = if (tick + 60) % 128 < 4 { 1 } else { 0 };
+        // Only neutral and surprised faces blink. The dealer and player
+        // use different periods, and both keep the expression's resting mouth.
+        let phase = if character == 0 {
+            tick.wrapping_add(60) % 128
+        } else {
+            tick % 256
+        };
+        let frame = usize::from(matches!(expression, 0 | 2) && phase < 4);
         self.catalogue_sprite(
             Sprite::CasinoPortraits,
             art::portrait(character, expression, frame),

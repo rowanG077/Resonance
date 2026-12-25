@@ -17,12 +17,7 @@ impl Drawing<'_> {
             _ => (0, 0),
         };
         self.casino_portrait(0, dealer, casino.tick, [719., 106.])?;
-        self.casino_portrait(
-            casino.leader.index() + 1,
-            player,
-            casino.tick + 60,
-            [81., 341.],
-        )?;
+        self.casino_portrait(casino.leader.index() + 1, player, casino.tick, [81., 341.])?;
         self.plane = 2;
         if table.phase == Rules {
             return self.blackjack_menu(table);
