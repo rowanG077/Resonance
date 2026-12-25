@@ -4,40 +4,29 @@ use anyhow::{Context, Result, ensure};
 use image::{RgbaImage, imageops};
 use resonance_content::{
     battle_ui::{Art, Captions, document},
+    characters::NATIVE_PARTY_NAMES,
     font::{BitmapFont, Glyph, Key},
 };
 use std::{collections::BTreeMap, path::Path};
 
 mod atlas;
+mod layout;
 
 /// All media is authored by this owner; no source-edition UI branches reach runtime.
 pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
-    let mut art: Art<String> = serde_json::from_str(include_str!("battle_ui/layout.json"))?;
     let directory = effect_atlas::Directory::read(&source.executable)?;
     let (mut atlas, portraits) = hud(source, &directory)?;
     let font = font(source, library, &atlas.page(0)?)?;
     resonance_importer::output::resource(library, &Key::from_entry_path(document::FONT)?, &font)?;
-    atlas.sequence(library, &mut art.targets, 16)?;
-    art.stun = atlas.publish(library, 62)?;
-    art.notices.frame = atlas.notice_border(library)?;
-    art.notices.fill = art.notices.frame.clone();
-    atlas.sequence(library, &mut art.notices.icons, 82)?;
-    atlas.sequence(library, &mut art.notices.faces, 32)?;
-    for (image, palette) in art
-        .stat_icons
-        .iter_mut()
-        .zip([94, 93, 91, 87, 89, 90, 42, 43, 88, 92])
-    {
-        *image = atlas.publish(library, palette)?;
-    }
-    atlas.sequence(library, &mut art.feedback.scan_icons, 48)?;
-    art.feedback.unison_frame = atlas.publish(library, 27)?;
-    atlas.sequence(library, &mut art.feedback.escape, 29)?;
+    let mut art = layout::read(&source.executable, &mut atlas, library)?;
     atlas.commands(library, &mut art.commands)?;
     let bytes = source.require(&portraits)?;
     let portraits = Package::parse(&bytes)?;
-    ensure!(portraits.len() == 9, "battle portrait count changed");
-    for (index, portrait) in art.portraits.iter_mut().enumerate() {
+    ensure!(
+        portraits.len() == art.portraits.len(),
+        "battle portrait count changed"
+    );
+    for (index, name) in NATIVE_PARTY_NAMES.iter().enumerate() {
         let pixels = ui_images::read(
             source,
             portraits
@@ -45,10 +34,8 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                 .context("missing battle portrait")?,
         )?;
         let pixels = portrait_expressions(&pixels)?;
-        let binding = portrait
-            .as_mut()
-            .context("missing portrait output binding")?;
-        *binding = ui_images::write_sized(library, &binding.path, &pixels, (64, 256))?;
+        let path = format!("ui/battle/portraits/{name}.ktx2");
+        art.portraits[index] = Some(ui_images::write_sized(library, &path, &pixels, (64, 256))?);
     }
     labels(source, library, art, font)?;
     eprintln!("  Battle UI: shared HUD, battle font and nine portraits");
@@ -327,18 +314,6 @@ mod tests {
                 assert_eq!(&portrait.get_pixel(x, row as u32 * 128 + 64).0, color);
             }
         }
-        Ok(())
-    }
-
-    #[test]
-    fn gc_layout_uses_the_current_named_art_schema() -> Result<()> {
-        let art: Art<String> = serde_json::from_str(include_str!("battle_ui/layout.json"))?;
-        assert_eq!(art.portraits.iter().flatten().count(), 9);
-        assert_eq!(
-            art.commands.icons.iter().map(Vec::len).collect::<Vec<_>>(),
-            [3, 5, 4, 2, 3, 1]
-        );
-        assert_eq!(art.font, document::FONT);
         Ok(())
     }
 }
