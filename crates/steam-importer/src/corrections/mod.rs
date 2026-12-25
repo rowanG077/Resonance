@@ -10,9 +10,11 @@ pub(crate) mod messages;
 pub(crate) mod motion;
 pub(crate) mod scenarios;
 pub(crate) mod scenery;
+mod spells;
 pub(crate) mod wings;
 
 pub(super) fn finish(source: &Source, output: &Path) -> Result<()> {
+    spells::cook(source, output).context("spell artwork")?;
     wings::field(source, output).context("angel wings")?;
     filters::actors(output).context("field actor texture filtering")?;
     motion::apply(output).context("model motion and materials")
