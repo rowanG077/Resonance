@@ -158,6 +158,7 @@ pub struct WindowArt {
     pub slices: Option<[usize; 12]>,
     pub outset: u8,
     pub flourish_outset: [u8; 2],
+    pub right_flourish_inset: [u8; 2],
     pub foot_outset: u8,
     pub left_joins: [u8; 2],
     pub left_strip: [u8; 2],

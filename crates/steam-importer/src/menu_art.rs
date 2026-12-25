@@ -259,8 +259,8 @@ fn windows(source: &Source, output: &Path, white: Image) -> Result<BTreeMap<Stri
             half(&ornate[0]),
         )?
     };
-    let frame = |style: &str, cells: &[RgbaImage], offsets: [u32; 8]| -> Result<Window> {
-        let [outset, x, y, foot, upper, lower, top, total] = offsets;
+    let frame = |style: &str, cells: &[RgbaImage], offsets: [u32; 10]| -> Result<Window> {
+        let [outset, x, y, foot, upper, lower, top, total, dx, dy] = offsets;
         // The draw adds a negative displacement to the window height to
         // leave room for both end pieces of the left strip.
         let strip = distance(top)?;
@@ -291,6 +291,7 @@ fn windows(source: &Source, output: &Path, white: Image) -> Result<BTreeMap<Stri
             cursor_motion,
             outset: distance(outset)?,
             flourish_outset: [distance(x)?, distance(y)?],
+            right_flourish_inset: [distance(dx)?, distance(dy)?],
             foot_outset: distance(foot)?,
             left_joins: [distance(upper)?, distance(lower)?],
             left_strip: [strip, bottom],
@@ -312,17 +313,27 @@ fn windows(source: &Source, output: &Path, white: Image) -> Result<BTreeMap<Stri
             cursor_motion,
             outset: distance(0x53514b)?,
             flourish_outset: [0; 2],
+            right_flourish_inset: [0; 2],
             foot_outset: 0,
             left_joins: [0; 2],
             left_strip: [0; 2],
         },
-        frame(
-            "ornate",
-            &ornate,
-            [
-                0x534ad9, 0x534bb1, 0x534bad, 0x534bdb, 0x534aaf, 0x534afa, 0x534b81, 0x534b78,
-            ],
-        )?,
+        Window {
+            cursor: Some(write_image(
+                output,
+                "ui/cursors/ornate-blade",
+                &ornate[13],
+                half(&ornate[13]),
+            )?),
+            ..frame(
+                "ornate",
+                &ornate,
+                [
+                    0x534ad9, 0x534bb1, 0x534bad, 0x534bdb, 0x534aaf, 0x534afa, 0x534b81, 0x534b78,
+                    0x534d06, 0x534cfe,
+                ],
+            )?
+        },
         Window {
             cursor: Some(Image {
                 image: "ui/cursors/gold-blade.ktx2".into(),
@@ -335,6 +346,7 @@ fn windows(source: &Source, output: &Path, white: Image) -> Result<BTreeMap<Stri
                 &gold,
                 [
                     0x534e57, 0x534f2f, 0x534f2b, 0x534f59, 0x534e2d, 0x534e78, 0x534eff, 0x534ef0,
+                    0x535040, 0x535038,
                 ],
             )?
         },

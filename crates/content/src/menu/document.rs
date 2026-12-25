@@ -76,8 +76,12 @@ pub struct Window {
     pub cursor: Option<Image>,
     pub cursor_motion: [f32; 2],
     pub outset: u8,
+    /// Distance from the upper-left corner to the ornament's origin.
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub flourish_outset: [u8; 2],
+    /// Distance inward from the lower-right corner to the ornament's origin.
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub right_flourish_inset: [u8; 2],
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub foot_outset: u8,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
@@ -247,6 +251,7 @@ impl MenuArt {
                         cursor_motion: window.cursor_motion,
                         outset: window.outset,
                         flourish_outset: window.flourish_outset,
+                        right_flourish_inset: window.right_flourish_inset,
                         foot_outset: window.foot_outset,
                         left_joins: window.left_joins,
                         left_strip: window.left_strip,
