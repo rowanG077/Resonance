@@ -46,17 +46,11 @@ fn every_character_can_play_a_prepared_celebration() -> Result<()> {
         &|| false,
     )?;
     let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
-    for character in characters {
-        let owner = native_key::<resonance_content::characters::Entry>(&files, character as u32)?;
-        let costume = owned_key::<resonance_content::costumes::Entry>(
-            &files,
-            "bindings/costumes.jsonc",
-            &owner,
-            0,
-        )?;
+    for (character, (owner, costume, _)) in characters.into_iter().zip(owners) {
         let member = single_party_fixture(
             &files,
-            character as u8,
+            &owner,
+            costume.clone(),
             0,
             battle::party::Setup {
                 position: [0.; 3],
@@ -99,7 +93,7 @@ fn every_character_can_play_a_prepared_celebration() -> Result<()> {
                 Default::default(),
                 1,
             )?;
-            let owner = prepared.actor_ids().next().unwrap();
+            let actor = prepared.actor_ids().next().unwrap();
             let mut live = prepared.finish()?;
             let mut models = resonance_battle::Models::new(
                 live.actors(),
@@ -111,15 +105,12 @@ fn every_character_can_play_a_prepared_celebration() -> Result<()> {
             live.retire_combat()?;
             battle::victory::construct_result_actors(
                 &mut live,
-                owner,
-                &[(
-                    owner,
-                    native_key::<resonance_content::characters::Entry>(&files, character as u32)?,
-                )],
+                actor,
+                &[(actor, owner.clone())],
                 std::slice::from_ref(&posture),
                 battle::lifecycle::victory_selection::ColetteState::Normal,
             )?;
-            let mut playing = battle::victory::Playing::start(&mut live, owner, selected)?;
+            let mut playing = battle::victory::Playing::start(&mut live, actor, selected)?;
             let mut opening = live.publish(Vec::new());
             models.advance(&mut opening, resonance_battle::BattleClock::Running, false)?;
             let elapsed = timeline.last().context("empty victory timeline")?.0 + 30;
@@ -129,7 +120,7 @@ fn every_character_can_play_a_prepared_celebration() -> Result<()> {
                 models.advance(&mut frame, resonance_battle::BattleClock::Running, false)?;
             }
             let pose = models
-                .main_motion_observation(owner)
+                .main_motion_observation(actor)
                 .context("missing celebration pose")?;
             let idle = matches!(
                 timeline.last().unwrap().1,

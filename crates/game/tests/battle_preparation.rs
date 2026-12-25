@@ -303,21 +303,23 @@ fn prepare_party_fixture(
 
 fn single_party_fixture(
     files: &Files,
-    character: u8,
+    owner: &resonance_content::characters::Key,
+    costume: resonance_content::costumes::Key,
     weapon: u16,
     setup: battle::party::Setup,
 ) -> Result<battle::encounter::PreparedPartyMember> {
     let menus = resonance_content::menu_data::MenuData::load(files)?;
     let data = resonance_content::session::SessionData::load(files)?;
     let mut party = resonance_events::party::Party::new(&data, Default::default())?;
-    let owner = native_key::<resonance_content::characters::Entry>(files, u32::from(character))?;
     party.formation = vec![owner.clone()];
     party.field_leader = Some(owner.clone());
-    let index = party.member_index(&owner).map_err(anyhow::Error::msg)?;
+    let index = party.member_index(owner).map_err(anyhow::Error::msg)?;
     let member = party
         .members
         .get_mut(index)
         .context("missing fixture character")?;
+    // The story can start a member in a different outfit from the captured model.
+    member.costume = costume;
     member.equipment = Default::default();
     member.equipment[0] = (weapon != 0)
         .then(|| native_key::<resonance_content::items::Entry>(files, u32::from(weapon)))
