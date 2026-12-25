@@ -239,7 +239,6 @@ pub(super) fn selection(exe: &pe::Image) -> Result<SelectionArt> {
 fn windows(source: &Source, output: &Path, white: Image) -> Result<BTreeMap<String, Window>> {
     let exe = &source.executable;
     let distance = |addr| -> Result<u8> { Ok(scale((exe.byte(addr)? as i8).unsigned_abs())) };
-    let cursor_motion = cursor_motion(exe)?;
     let ornate = image_bank(source, "MENUSTYLE1TEX.PAC")?;
     let gold = image_bank(source, "MENUSTYLE2TEX.PAC")?;
     ensure!(
@@ -259,15 +258,7 @@ fn windows(source: &Source, output: &Path, white: Image) -> Result<BTreeMap<Stri
             half(&ornate[0]),
         )?
     };
-    let frame = |style: &str, cells: &[RgbaImage], offsets: [u32; 10]| -> Result<Window> {
-        let [outset, x, y, foot, upper, lower, top, total, dx, dy] = offsets;
-        // The draw adds a negative displacement to the window height to
-        // leave room for both end pieces of the left strip.
-        let strip = distance(top)?;
-        let ends = u8::try_from(pe::word(exe.slice(total, 4)?, 0)?.wrapping_neg())?;
-        let bottom = scale(ends)
-            .checked_sub(strip)
-            .context("invalid menu strip height")?;
+    let frame = |style: &str, cells: &[RgbaImage]| -> Result<_> {
         let mut edges = BTreeMap::new();
         for (i, role) in EDGES.into_iter().enumerate() {
             let name = format!("ui/windows/{style}-{}", role.replace('_', "-"));
@@ -282,21 +273,14 @@ fn windows(source: &Source, output: &Path, white: Image) -> Result<BTreeMap<Stri
             &cells[12],
             half(&cells[12]),
         )?;
-        Ok(Window {
-            fill: fill.clone(),
-            patterns: None,
-            frame: Some(edges),
-            heading: Some(heading),
-            cursor: None,
-            cursor_motion,
-            outset: distance(outset)?,
-            flourish_outset: [distance(x)?, distance(y)?],
-            right_flourish_inset: [distance(dx)?, distance(dy)?],
-            foot_outset: distance(foot)?,
-            left_joins: [distance(upper)?, distance(lower)?],
-            left_strip: [strip, bottom],
-        })
+        Ok((edges, heading))
     };
+    let (ornate_frame, ornate_heading) = frame("ornate", &ornate)?;
+    let (gold_frame, gold_heading) = frame("gold", &gold)?;
+    // The hand bobs twice as fast as the blades and travels half as far.
+    // The GameCube trail fades seven copies from 112 to 16.
+    let blade_motion = [4.0, std::f32::consts::TAU / 48.0];
+    let cursor_trail_alpha = Some(128);
     let (width, height) = half(&gold[13]);
     let windows = [
         Window {
@@ -310,7 +294,8 @@ fn windows(source: &Source, output: &Path, white: Image) -> Result<BTreeMap<Stri
                 &hand,
                 hand.dimensions(),
             )?),
-            cursor_motion,
+            cursor_motion: [2.0, std::f32::consts::TAU / 24.0],
+            cursor_trail_alpha,
             outset: distance(0x53514b)?,
             flourish_outset: [0; 2],
             right_flourish_inset: [0; 2],
@@ -319,36 +304,46 @@ fn windows(source: &Source, output: &Path, white: Image) -> Result<BTreeMap<Stri
             left_strip: [0; 2],
         },
         Window {
+            fill: fill.clone(),
+            patterns: None,
+            frame: Some(ornate_frame),
+            heading: Some(ornate_heading),
             cursor: Some(write_image(
                 output,
                 "ui/cursors/ornate-blade",
                 &ornate[13],
                 half(&ornate[13]),
             )?),
-            ..frame(
-                "ornate",
-                &ornate,
-                [
-                    0x534ad9, 0x534bb1, 0x534bad, 0x534bdb, 0x534aaf, 0x534afa, 0x534b81, 0x534b78,
-                    0x534d06, 0x534cfe,
-                ],
-            )?
+            cursor_motion: blade_motion,
+            cursor_trail_alpha,
+            // Fit the left strip between both ornaments on the 480-line grid.
+            outset: 3,
+            flourish_outset: [7, 17],
+            right_flourish_inset: [25, 37],
+            foot_outset: 3,
+            left_joins: [49, 37],
+            left_strip: [55, 37],
         },
         Window {
+            fill,
+            patterns: None,
+            frame: Some(gold_frame),
+            heading: Some(gold_heading),
             cursor: Some(Image {
                 image: "ui/cursors/gold-blade.ktx2".into(),
                 size: [width, height],
                 repeat: false,
                 opaque: false,
             }),
-            ..frame(
-                "gold",
-                &gold,
-                [
-                    0x534e57, 0x534f2f, 0x534f2b, 0x534f59, 0x534e2d, 0x534e78, 0x534eff, 0x534ef0,
-                    0x535040, 0x535038,
-                ],
-            )?
+            cursor_motion: blade_motion,
+            cursor_trail_alpha,
+            outset: distance(0x534e57)?,
+            flourish_outset: [8, 4],
+            // Five transparent columns beside the ornament meet the gold border.
+            right_flourish_inset: [23, 36],
+            foot_outset: distance(0x534f59)?,
+            left_joins: [distance(0x534e2d)?, distance(0x534e78)?],
+            left_strip: [68, 24],
         },
     ];
     Ok(STYLES.map(String::from).into_iter().zip(windows).collect())
@@ -454,38 +449,41 @@ pub(crate) fn cook(source: &Source, output: &Path, atlas: Atlas) -> Result<()> {
     ui_images::write(output, ICONS, &atlas.pixels)?;
     images.insert("icons".into(), atlas.image());
     let exe = &source.executable;
-    // The text renderer (0x532021) indexes half-range RGBA entries.
+    // The text renderer indexes half-range RGBA entries.
     let palette = COLORS
         .iter()
         .zip(exe.slice(0x919a48, 4 * COLORS.len())?.as_chunks::<4>().0)
         .map(|(&name, color)| (name.to_owned(), rgba(*color)))
         .collect();
-    // Digits have independent top and bottom colors, including the first
-    // eleven entries that share names with the text palette.
+    // Let ordinary digits inherit the text palette. Use Steam's top color
+    // across each digit for the separate HP and TP highlights.
     let mut digits = stack_colors(exe, 0x5330a0);
+    let mut number_colors = BTreeMap::new();
+    for &name in NUMBER_COLORS {
+        let [top, _bottom] = [digits()?, digits()?];
+        if !COLORS.contains(&name) {
+            number_colors.insert(name.to_owned(), Gradient::Solid(top));
+        }
+    }
     let mut bars = stack_colors(exe, 0x532d70);
     let sprites = SpriteDocument {
         rects: atlas.rects,
         item_category_size: Some([24, 24]),
-        number_colors: NUMBER_COLORS
-            .iter()
-            .map(|&name| Ok((name.to_owned(), Gradient::from([digits()?, digits()?]))))
-            .collect::<Result<_>>()?,
+        number_colors,
         bar_colors: BARS
             .iter()
             .map(|&name| Ok((name.to_owned(), [bars()?, bars()?, bars()?, bars()?])))
             .collect::<Result<_>>()?,
         ..Default::default()
     };
-    let (themes, window) = menu_settings::window_themes(exe)?;
-    let colors = &themes[usize::from(window)];
     let mut art = Definition {
         images,
         windows,
         patterns,
-        fill: colors.menu,
-        popup_fill: colors.popup,
-        shade: [colors.shade_top, colors.shade_bottom],
+        // Default to the GameCube window colors until the player selects a theme.
+        fill: [48, 104, 120, 216],
+        popup_fill: [24, 88, 80, 232],
+        shade: [[24, 48, 48, 216], [32, 80, 88, 216]],
         palette,
         labels,
         sprites,

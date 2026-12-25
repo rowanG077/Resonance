@@ -847,7 +847,7 @@ fn battle_menu_cursors_stay_visible_and_repeatable() -> Result<()> {
     let mut queue = bevy::ecs::world::CommandQueue::default();
     artwork.prepare_windows(crate::Resolution::default());
     queue.apply(&mut world);
-    artwork.animation.trail.slots(0, [0, 0]);
+    artwork.animation.trail.slots(0, [0, 0], 128);
     let mut cursor = |page: BattlePage<'_>, fraction: Option<f32>, tick| -> Result<Batch> {
         artwork.render_battle_page(
             page.clone(),

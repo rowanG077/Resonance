@@ -154,6 +154,7 @@ pub struct WindowArt {
     pub heading: Option<usize>,
     pub cursor: Option<usize>,
     pub cursor_motion: [f32; 2],
+    pub cursor_trail_alpha: u8,
     /// A plain beveled window has no decorative slices.
     pub slices: Option<[usize; 12]>,
     pub outset: u8,

@@ -751,8 +751,8 @@ impl MenuArtwork {
         let material = self.materials.get(&MaterialKey::Texture(index))?;
         Some((&material.image, material.size))
     }
-    pub(super) fn cursor_motion(&self, window: u8) -> [f32; 2] {
-        self.spec.windows[&usize::from(window)].cursor_motion
+    pub(super) fn cursor_style(&self, window: u8) -> &resonance_content::menu::WindowArt {
+        &self.spec.windows[&usize::from(window)]
     }
 
     pub(super) fn label(&self, key: &str) -> Result<&str> {
@@ -1613,13 +1613,15 @@ impl MenuArtwork {
                     _ => false,
                 };
                 if group_target {
+                    // Simultaneous party targets have no shared movement path.
+                    draw.trail = Default::default();
                     for slot in 0..menu.party().formation.len() {
                         let at = if menu.page == Page::Items {
                             items::target_cursor(menu, slot, item_visual.unwrap())
                         } else {
                             techniques::target_cursor(menu, slot)
                         };
-                        draw.cursor_trail(at, 255);
+                        draw.cursor(draw.cursor_position(at, 255), 255);
                     }
                 } else {
                     draw.cursor_trail(anchor, alpha);
@@ -1936,17 +1938,24 @@ impl<'a> Drawing<'a> {
             },
         )
     }
-    fn cursor_trail(&mut self, anchor: [f32; 2], alpha: u8) {
+    fn cursor_position(&self, anchor: [f32; 2], alpha: u8) -> [f32; 2] {
         let bob = if u16::from(alpha) * u16::from(self.opacity) / 255 >= 254 {
             let [amplitude, step] = self.window().cursor_motion;
             (amplitude * (step * 24. * (self.tick % 24) as f32 / 24.).sin()).trunc()
         } else {
             0.
         };
-        let position = [anchor[0] + bob, anchor[1] - bob];
+        [anchor[0] + bob, anchor[1] - bob]
+    }
+    fn cursor_trail(&mut self, anchor: [f32; 2], alpha: u8) {
+        let position = self.cursor_position(anchor, alpha);
         if alpha == 255 && self.opacity == 255 {
-            for ([x, y], alpha) in self.trail.slots(self.tick, position.map(|v| v as i32)) {
-                if self.interpolating || alpha != 0 {
+            let strength = self.window().cursor_trail_alpha;
+            let slots = self
+                .trail
+                .slots(self.tick, position.map(|v| v as i32), strength);
+            for ([x, y], alpha) in slots {
+                if self.interpolating || alpha != 0. {
                     self.cursor_image([x as f32, y as f32], alpha);
                 }
             }
@@ -1962,16 +1971,16 @@ impl<'a> Drawing<'a> {
             [0., 0., w, h],
             [0., 0., 0., f32::from(alpha >> 1) / 255.],
         );
-        self.cursor_image([x, y], alpha);
+        self.cursor_image([x, y], f32::from(alpha) / 255.);
     }
-    fn cursor_image(&mut self, [x, y]: [f32; 2], alpha: u8) {
+    fn cursor_image(&mut self, [x, y]: [f32; 2], alpha: f32) {
         let (layer, [w, h]) = self.cursor_texture();
         self.quad_role(
             DrawRole::Cursor,
             layer,
             [x + 4. - w, y + 8., x + 4., y + 8. + h],
             [0., 0., w, h],
-            [1., 1., 1., f32::from(alpha) / 255.],
+            [1., 1., 1., alpha],
         );
     }
     fn alpha(&self, mut color: [f32; 4]) -> [f32; 4] {

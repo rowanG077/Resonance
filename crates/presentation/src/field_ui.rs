@@ -1543,7 +1543,8 @@ impl DialogueDraw<'_> {
                 let overlay = super::choice_cursor::overlay_rect;
                 let mut style = self.spec.selection.clone();
                 style.mode = window;
-                [style.bob_amplitude, style.bob_step] = self.menu.cursor_motion(window);
+                let cursor = self.menu.cursor_style(window);
+                [style.bob_amplitude, style.bob_step] = cursor.cursor_motion;
                 style.color = preferences.map_or(style.color, |p| p.colors.selection);
                 let mut color = style.color.map(|v| f32::from(v) / 255.);
                 color[3] = f32::from(u16::from(style.color[3]) * 128 / 255) / 255.;
@@ -1574,13 +1575,17 @@ impl DialogueDraw<'_> {
                 let next = position(next_rect, next_tick);
                 let fraction = future.as_ref().map_or(0., |endpoint| endpoint.alpha);
                 let [x, y] = current.lerp(next, fraction).to_array();
-                let slots = self
-                    .choice_trail
-                    .slots(presentation_tick, current.as_ivec2().to_array());
+                let strength = cursor.cursor_trail_alpha;
+                let slots = self.choice_trail.slots(
+                    presentation_tick,
+                    current.as_ivec2().to_array(),
+                    strength,
+                );
                 let mut predicted_trail = *self.choice_trail;
-                let next_slots = predicted_trail.slots(next_tick, next.as_ivec2().to_array());
+                let next_slots =
+                    predicted_trail.slots(next_tick, next.as_ivec2().to_array(), strength);
                 for ((from, a), (to, b)) in slots.into_iter().zip(next_slots) {
-                    let alpha = f32::from(a).lerp(f32::from(b), fraction);
+                    let alpha = a.lerp(b, fraction);
                     if alpha == 0. {
                         continue;
                     }
@@ -1589,7 +1594,7 @@ impl DialogueDraw<'_> {
                     batches[layer::CURSOR].quad(
                         overlay([tx + 4. - w, ty + 8., tx + 4., ty + 8. + h]),
                         [0., 0., w, h],
-                        [1., 1., 1., alpha / 255.],
+                        [1., 1., 1., alpha],
                     );
                 }
                 batches[layer::CURSOR].quad(
