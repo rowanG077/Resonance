@@ -522,7 +522,7 @@ fn thoda_rocks_stay_paused_and_entrance_ambience_is_prepared() -> Result<()> {
     field.events.world.actors.get_mut(&id).unwrap().position = [433., 2420., 333.];
     let first = field.audio.commands.len();
     field.ticks(10, Default::default())?;
-    let entrance = field.native_sound(286)?;
+    let entrance = field.native_sound(9000)?;
     ensure!(
         field.audio.commands[first..]
             .iter()
@@ -547,9 +547,8 @@ fn thoda_balance_keeps_scripted_movement_and_puzzle_audio() -> Result<()> {
     use resonance_events::{
         AudioCommand::Named, NamedAudioCommand::Sound, input::Buttons, ring::SorcerersRing,
     };
-    use symphonia_constants::EffectId;
-    fn played(field: &Scene, first: usize, effect: EffectId) -> Result<bool> {
-        let expected = field.native_sound(effect.raw().into())?;
+    fn played(field: &Scene, first: usize, selector: u32) -> Result<bool> {
+        let expected = field.native_sound(selector)?;
         Ok(field.audio.commands[first..].iter().any(
             |(_, _, command)| matches!(command, Named(Sound {sound, ..}) if sound == &expected),
         ))
@@ -591,11 +590,8 @@ fn thoda_balance_keeps_scripted_movement_and_puzzle_audio() -> Result<()> {
     field.replay(|scene| {
         Ok(scene.player_has_control() && scene.events.world.event_flags.contains(&155))
     })?;
-    for expected in [EffectId::MechanismSignal, EffectId::FireAmbience] {
-        ensure!(
-            played(&field, first, expected)?,
-            "missing torch or puzzle sound {expected:?}"
-        );
+    for (name, selector) in [("mechanism signal", 8999), ("fire ambience", 8967)] {
+        ensure!(played(&field, first, selector)?, "missing {name}");
     }
     // Use the Water Ring in front of the central balance.
     field.party_mut().travel.sorcerers_ring = SorcerersRing::Water;
@@ -604,7 +600,7 @@ fn thoda_balance_keeps_scripted_movement_and_puzzle_audio() -> Result<()> {
     actor.position = [-1108., -600., 0.];
     actor.face(180.);
     let first = cast(&mut field)?;
-    let rumble = field.native_sound(EffectId::LowRumble.raw().into())?;
+    let rumble = field.native_sound(9006)?;
     field.replay(|scene| {
         Ok(scene.player_has_control()
             && scene.audio.commands[first..].iter().any(|(_, _, command)| {
@@ -629,7 +625,7 @@ fn thoda_balance_keeps_scripted_movement_and_puzzle_audio() -> Result<()> {
     field.actor_mut(controlled).position = [-2480., -605., -550.];
     field.ticks(80, Default::default())?;
     ensure!(
-        played(&field, first, EffectId::TeleportPadActivation)?,
+        played(&field, first, 8978)?,
         "missing west door opening sound"
     );
     let first = field.audio.commands.len();
@@ -639,7 +635,7 @@ fn thoda_balance_keeps_scripted_movement_and_puzzle_audio() -> Result<()> {
     );
     field.replay(|scene| Ok(scene.events.world.field_transition.is_some()))?;
     ensure!(
-        played(&field, first, EffectId::TeleportDissolve)?,
+        played(&field, first, 8979)?,
         "missing west door passage sound"
     );
     Ok(())

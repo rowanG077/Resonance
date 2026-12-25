@@ -3616,10 +3616,10 @@ fn steady_keyboard_walking_keeps_the_walk_clip_across_loops() {
 }
 
 #[test]
-#[ignore = "requires locally cooked GQSEAF classroom assets; no devices"]
+#[ignore = "requires locally imported Steam classroom assets; no devices"]
 fn eraser_impact_plays_sound_and_dust_grows_fades_and_expires() {
     use resonance_events::{AudioCommand, NamedAudioCommand};
-    let impact_sound: resonance_content::sound::Key = common::original(236);
+    let impact_sound: resonance_content::sound::Key = common::original(2317);
     let is_impact = |command: &AudioCommand| matches!(command, AudioCommand::Named(NamedAudioCommand::Sound { sound, .. }) if sound == &impact_sound);
     let mut session = classroom(Default::default());
     for _ in 0..20_000 {
