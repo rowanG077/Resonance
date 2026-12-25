@@ -36,6 +36,8 @@ library.fields = std::map::insert(library.fields, "fields/moonlit-pass", pass);
 
 This gives the pass a new key and its own script. Its scene, actors,
 collision and audio choices still point at resources from `0351`.
+When copying another field, also check its optional `battle_music`
+and `movies` list.
 The field's optional `entry` task runs independently of the scenario's
 `entry` event. Clearing the copied task keeps the [supply quest](story.md)
 reward in `0351` even if you load that mod before Moonlit Pass.
@@ -48,10 +50,11 @@ Ask Resonance for the document, even though there is no physical
 ```
 
 Now open `fields/ossa-trail-0351/scene.jsonc` in your base. It links
-meshes, materials, texture files and animation clips. The corresponding
-`actors.jsonc` identifies available models. The field's collision GLB
-determines walkable ground. Sharing those files lets you concentrate on
-the new scenario. An edit to the shared scene will also affect `0351`.
+meshes, materials, texture files and [animation clips](animation.md).
+The adjacent `actors.jsonc` identifies available models. The field's
+collision GLB determines walkable ground. Sharing those files lets you
+concentrate on the new scenario. An edit to the shared scene will also
+affect `0351`.
 
 ## Route the player into the pass
 
@@ -67,6 +70,9 @@ In `0351`, crossing a second line releases the camera. Moonlit Pass has
 its own triggers, so its `entry` task calls `native::reset_camera_bounds();`
 right away. This keeps the original orbit and lets the camera follow the
 party all the way to the far exit.
+
+For a scripted camera path, follow the scene's `camera_tracks` and
+use the [camera GLB export steps](world.md#export-a-cinematic-camera).
 
 ## Read the scenario as a set of events
 
@@ -120,18 +126,109 @@ the two fields.
 ## When you move the terrain
 
 A visible mesh and a walkable surface are separate. To change the latter,
-supply a collision GLB and update the field's `collision` path. Preserve
-triangle winding and export object custom properties. Field collision
-uses `role` values `ground` and `lighting`. Actor collision uses `floor`
-and `solid`. GLBs use glTF Y-up, while field particle coordinates use
-Z-up. Check spawn points and both ends of each trigger in game.
+give the pass its own collision GLB. Set
+`pass.collision = Some("fields/moonlit-pass/collision.glb");` before
+inserting the field. For stairs above a smooth collision slope, see
+[the Glass Choir](martel-chamber.md#make-the-geometry).
 
-`fields/settings.jsonc` holds shared settings such as blink cycles,
-contact shadows and atmospheric defaults. A scene chooses which effects
-to enable. To scope an atmosphere change to a single field, follow its
-`scene` reference and edit its environment. See the
-[field reference](https://github.com/rowanG077/Resonance/blob/main/docs/cooked-library.md#fields-settings-and-atmosphere)
-for local overrides and conditions.
+In Blender, put a `role` custom property on each collision mesh object.
+Export **Custom Properties**, static triangles and the original face
+winding. Use glTF Y-up, so field coordinates `[x, y, height]` become
+`[x, height, -y]`. Object transforms apply. Keep actor collision local to
+the model so it moves with the actor.
 
-For a project with new meshes, collision, a puzzle, roaming enemies and
-two scenes around a boss battle, [build the Glass Choir](martel-chamber.md).
+| GLB | `role` | What it controls |
+| --- | --- | --- |
+| Field | `ground` | Walkable terrain |
+| Field | `lighting` | Character lighting in the region. Set `light` from 0 to 31. |
+| Actor | `floor` | A surface to stand on |
+| Actor | `solid` | A blocking surface |
+
+On `ground`, `floor` and `solid`, use the Boolean properties
+`ignore_characters`, `ignore_enemies`, `ignore_blocks`, `no_block_support`
+and `sliding`. Preserve the remaining script flags in the integer
+`attributes`. Lighting reserves its low five bits for `light`.
+
+If two surfaces overlap, keep their integer `order` properties. Objects
+without an order come last. You can rename objects freely. Walk the new
+route in both directions and check every spawn and both ends of each trigger.
+
+## Move a door
+
+Find the hinge node in the primary scenery GLB. Keep its `resonance_bone`
+and export these three custom properties together.
+
+- `door_action` selects `push` or `pull`.
+- `door_approach` places the character in the hinge's local coordinates.
+- `door_angle_degrees` turns the door about local Z. Use a magnitude of
+  1–180° and change the sign to reverse the swing.
+
+Moving a parent or the scenery moves the interaction too. If the character
+walks through the door, check the approach point after those transforms.
+To remove the interaction, remove all three door properties.
+
+## Change the atmosphere
+
+Try a light snowfall in the pass. In your copy of `scene.jsonc`, keep
+`"settings": "fields/settings.jsonc"` and add this top-level property
+just before `parts`.
+
+```text
+"environment": {
+  "particles": [{"kind": "snow", "count": 256}]
+},
+```
+
+Compare with `fields/flanoir-0311/scene.jsonc`. Both scenes inherit the
+snow sprite, fall speeds and fog from the shared settings. Only the pass
+overrides the count. The scene must list each effect it uses. A local
+property replaces the whole shared value, so a custom `sprite` needs
+its own texture and UV rectangle.
+
+| In `environment` | What to adjust |
+| --- | --- |
+| `particles` with `kind: "snow"` | Up to 4,096 flakes. Height follows the player. Horizontal offsets and fall speeds include both endpoints. |
+| `particles` with `kind: "drifting"` | Set interval, lifetime, velocity, size and color. Each axis starts at `spawn_position` plus `spawn_step` times a sample from `spawn_counts`. |
+| `particles` with `kind: "fire"` | Set position, size and sprite for the two flame layers. |
+| `wind` | Each axis samples independently from `first` in increments of `step`. When its condition turns false, the last force persists. |
+| `heat_haze` | Set the sprite, scroll per tick, rotation, scale and alpha. Triet uses `"heat_haze": {}` to enable the defaults. |
+| `lights` | Choose a target, ambient light, color and attenuation. Up to two lights can follow actors. Each clears when its actor disappears. |
+
+Use field coordinates with Z up, world distances, field ticks and color
+components from 0 to 255. In `fields/sylvarant-base-0281/scene.jsonc`,
+wind, haze and dust all use `"when": {"setting_nonzero": 7}`. Other
+choices include `"always"`, `"rendering_enabled"` and
+`{"actor_exists": "scenery"}`. Here `scenery` is the primary scenery
+actor. A live actor reference like `{"setting": 7, "offset": 1}` adds
+one to the current value of render setting 7. Slots run from 0 to 7.
+
+### Check the shared settings
+
+- The scene's **top-level** `"particles": {}` clears the shared fluttering
+  particles. Snow and dust use `environment.particles`.
+- `fields/settings.jsonc` also supplies the contact shadow, toon ramp,
+  sprites, palette and flashback mask. `blink` and `effects.mouth_cycle`
+  repeat ordered `frame` and `ticks` pairs. Battle events share the blink
+  cycle unless overridden.
+- Steam sets `effects.particle_only_actor_blend` to `true`. A script
+  changing `ActorProperty::Blend` can change the sparkles while the wings
+  stay additive. Set it to `false` or omit it to affect meshes too.
+
+## Replace a memory circle
+
+Open `fields/ossa-trail-0349/actors.jsonc`. Change the save-point model
+in both `models` and `native_models`. Keep selector `536870912` in the
+latter. It selects the notices even if your model omits `native_resource`.
+The glow belongs to the circle actor, so other actors can reuse the model
+with ordinary lighting and culling.
+
+The shared `save_point` contains `tutorial`, `unlock` and `no_gem`. A scene
+override replaces all three. Give each notice 1–128 spans of text or
+controls. Named colors, buttons, `\n` and `\f` work here. Keep scenario
+expressions in scripts.
+
+[Translate](localization.md#patch-a-translation) the shared notices in
+`localization/<language>/fields/settings.jsonc`. Look at the French file
+for examples of `/save_point/unlock` and numbered spans such as
+`/save_point/tutorial/0`. Translate a scene override in the matching
+scene localization file.

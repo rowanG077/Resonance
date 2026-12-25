@@ -19,7 +19,7 @@ the operations that program can call.
 | First line | What the program does |
 | --- | --- |
 | `script assets;` | In a file like `item.patch.sym` or `overlay.sym`, a `patch` function takes the inherited value and returns an edited one. |
-| `script field;` | A field starts a public task from a module under `scripts/`. Overworld rules also use this header with the [world host](world.md#know-which-surface-youre-editing). |
+| `script field;` | A field starts a public task from a module under `scripts/`. Overworld rules also use this header with the [world host](world.md#change-travel-music). |
 | `script library;` | Other modules import its public names. A helper that calls game operations needs a host that supplies them. |
 | `script model;` | A model's behavior script can look up a node by name and change its appearance. |
 | `script scenario;` | In imported scenes, an `events` table connects events to tasks that call `native::` operations. |
@@ -341,6 +341,6 @@ operations explicitly.
 cargo run -p resonance-script -- check --host world --assets local/steam-assets local/steam-assets/scripts world::rules
 ```
 
-The [language reference](https://github.com/rowanG077/Resonance/blob/main/docs/symphonia-script.md)
+The [language reference](language-reference.md)
 covers child tasks, cleanup with `defer`, persistent enums, model behavior
 and the native operations in original scenarios.

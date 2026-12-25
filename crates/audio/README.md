@@ -49,5 +49,5 @@ Idle effects skip filter work. Completion is a countdown, without scanning filte
 buffers or deriving a mathematical silence bound.
 
 See [audio compilation](../audio-cook/README.md),
-[playback ownership](../../docs/audio-video-architecture.md), and
+[modding audio](../../apps/website/modding/src/audio.md) and
 [offline comparisons](../../tools/oracle/README.md).

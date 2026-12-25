@@ -165,3 +165,6 @@ The same approach applies to imported battle events, world scenarios and
 [skits](skits.md). Follow each entry's script reference. A field cutscene
 reloads with its field. A synopsis in `game/menu/synopsis.jsonc` is a
 separate menu text and won't change event progression.
+
+To share the same quest across languages, [translate the task's messages](scripts.md#translate-a-task-you-wrote).
+You can also [add a language](localization.md) for dialogue, artwork and menus.

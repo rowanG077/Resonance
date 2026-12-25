@@ -125,6 +125,64 @@ of those. Keep these clocks aligned if you retime the cast.
 The analogous Ghost Wolf effects under `battle/effects/ghost-wolf/`
 reuse imported sprites and use separate keys for launch and impact.
 A hit's impact depends on contact. An effect scheduled directly on the
-action can play even if the attack misses. The
-[battle effects reference](https://github.com/rowanG077/Resonance/blob/main/docs/cooked-library.md#battle-visual-effects)
-covers nested schedules, random ranges and artwork banks.
+action can play even if the attack misses.
+
+## Repeat an emitter
+
+For a preview experiment, replace the entire value of `programs` in your
+clock copy with this array. Keep the existing templates and artwork.
+
+```json
+[[
+  {
+    "at": 2, "repeat": 3, "every": 12,
+    "events": [
+      { "kind": "spawn", "particle": "counter-digit", "birth": {
+        "lifetime": 10, "random_draws": 1,
+        "offset": [{ "min": -25, "max": -15, "step": 5, "draw": 0 }, null, null]
+      }},
+      { "kind": "spawn", "particle": "counter-digit", "birth": {
+        "lifetime": 10,
+        "offset": [{ "min": 15, "max": 25, "step": 5, "draw": -1, "reverse": true }, null, null]
+      }}
+    ]
+  }
+]]
+```
+
+Press **R** in the preview. Two digits appear together at ticks 2, 14 and
+26. Add `"at": 2` inside the second spawn to delay just that digit by two
+ticks in each pair. A group needs a positive `repeat` and at least one
+event. Omit `every` for a same-tick burst. The whole program can contain
+up to 65,536 events after expansion. A bank can hold 256 distinct
+templates. When renaming one, update every spawn that uses it. Keep
+`stun-bird` in the common bank because gameplay requests it by name.
+
+## Share random values
+
+The first birth reserves one sample with `random_draws`. Its `draw: 0`
+uses that sample to pick −25, −20 or −15. The next birth looks back one
+sample with `draw: -1`. Reversing the second range puts the two digits
+equally far from the center. Omit `draw` for an independent choice.
+Use **Home** to replay the same sequence.
+
+To move an existing particle, use `set_motion` with `previous_spawn: 1`.
+That selects the last birth in playback order. Sounds and notices don't
+count. Set individual `angles` in degrees, add `angles_add` once or set
+`angular_velocity` for a continuing spin. A missing lifetime leaves the
+particle without a time limit.
+
+## Reuse imported artwork
+
+Shared banks such as `battle/effects/techniques/effects.jsonc` use numbered
+programs. Preserve empty programs so later requests keep their positions.
+Texture and palette choices are local to the bank. Keep the atlas coordinate
+size when replacing pixels at a higher resolution. Preserve repeated images,
+`null` slots and the order of `palette_sets`.
+
+Check `visual.blend` for alpha, additive or subtractive blending. Depth
+testing defaults to on. For a gradient, `brighten_primary_only` keeps the
+second color fixed. For an emitter moving through a stored
+[battle scene](artes.md#retime-angel-feathers), each `effect_paths` entry
+needs a positive `member` and one to `duration + 1` XYZ `positions` in scene
+space. The game samples one position per tick starting at initialization.

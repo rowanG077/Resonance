@@ -125,13 +125,19 @@ this command produces 210 again.
 ## Inside one layer
 
 1. **Select files.** Add new files such as `items/unison-force/item.jsonc`
-   and replace entire files at matching paths.
+   and replace entire files at matching paths. Apply translations supplied
+   alongside those new or replacement documents.
 2. **Run adjacent metadata patches.** Pass each inherited document to its
    typed patch. For example, `items/apple-gel/item.patch.sym` changes
    just the price.
 3. **Run the root `overlay.sym`.** One program receives the current
    library. It can borrow an icon for Unison Force and add it to Marble's
    stock in the same pass.
+4. **Translate inherited and newly created entries.** This includes entries
+   the overlay added. A [localized patch](localization.md#patch-a-translation)
+   works on the current version of its target.
+5. **Resolve voices.** Pair the available recordings for the
+   [selected dub](localization.md#add-a-dub).
 
 Resonance repeats those steps for the next layer. An overlay sees the full
 documents **and** adjacent edits in its own layer. This makes the

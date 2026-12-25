@@ -44,10 +44,10 @@ create `sound.jsonc`.
 In the patch replace `original.cues.confirm` with
 `"audio/sounds/chime/cursor"`. Restart to pick up the new files.
 
-An effect can also point at a `recipe.jsonc`. For instance, the original
-navigate recipe plays a sample through a sequence of instructions, waits
-and fades. Changing a sample preserves that program. Directing `file` to
-a FLAC replaces the sound produced by the whole program.
+An effect can also point at a [wave recipe](#wave-recipes) to control
+gain, looping and variations. If the original uses a [programmed effect](#programmed-effects),
+changing its sample keeps the instructions, waits and fades. Directing
+`file` to a FLAC replaces the sound produced by the whole program.
 
 ## Score the first Sheena battle
 
@@ -57,7 +57,7 @@ Run the Ossa Duel example and start the first Sheena fight on Ossa Trail.
 ./resonance --no-default-mods --mod mods/ossa-duel --save-directory local/modding-player
 ```
 
-You should hear **Quickstep**. Inspect the example's two points of contact.
+You should hear **Quickstep**.
 `mods/ossa-duel/audio/music/ossa-duel/quickstep/music.jsonc` defines the track.
 
 ```json
@@ -72,7 +72,12 @@ sets `music_id` for the first Sheena battle to
 while the entry names the **recording file**. Other battles
 and the music player can still use Fatalize. To replace the recording for
 every use of Fatalize instead, supply your own file at
-`audio/music/fatalize/music.flac` under a new mod root.
+`audio/music/fatalize/music.flac` under a new mod root. Restart playback
+to hear the new file. A track already playing keeps its original file open.
+
+Give a new track both a `music.jsonc` and a place that requests its key.
+`bindings/music.jsonc` redirects existing numbered song requests. Calls
+that name a music key directly keep using that key.
 
 ## Loop your own music
 
@@ -90,36 +95,210 @@ LOOPSTART=96000
 LOOPEND=480000
 ```
 
-The end is exclusive. One stereo frame contains both channels, so the
-calculation is still 48,000 frames per second. The introduction plays once.
-There is no automatic crossfade. Listen across at least two loop boundaries.
-Omit both tags to play the track once. A `reverb` preset on a music entry
-changes the live effects bus. It won't remove reverb already in a recording.
+Frame numbers start at zero and the end is exclusive. One stereo frame
+contains both channels, so the calculation is still 48,000 frames per
+second. The introduction plays once. There is no automatic crossfade.
+Listen across at least two loop boundaries. Omit both tags to play the
+track once.
 
 ## Replace one voice
 
-Open `audio/sounds/speech/events/sheena-on-ossa-trail/lloyd-029/sound.jsonc`
-in your library. It declares `kind` as `voice` and names `voice.flac` in
-`source`. Voices accept mono or stereo 16-bit FLAC at 8–96 kHz.
-
-Find `lloyd-029` under `audio.speech` in `fields/ossa-trail-0350/field.jsonc`.
-This group overrides the playback rate for every line it lists. Resample
-your recording to **32,028 Hz** before exporting it so it plays at the
-intended pitch and speed. Put `voice.flac` at the same library-relative
-path under your mod. Replay the event and listen for the dialogue
-advancing to the next line.
-
-Voice duration can determine when dialogue finishes. The group's
-`sample_rate` also applies to silence, so two seconds here require
-64,056 frames. To try that pause, put this `sound.jsonc` next to
-`voice.flac` in your mod.
+On Steam, open
+`localization/english/fields/ossa-trail-0350/scenario.messages`.
+Sheena's voice cue in `line_0019` requests recording 152 from
+`EventScenes021Through030`. Find `line-0152` under `audio.speech` in
+`fields/ossa-trail-0350/field.jsonc` and follow its key to
+`audio/sounds/speech/english/sce-021-030/line-0152/sound.jsonc`.
 
 ```json
 {
   "kind": "voice",
-  "source": { "silence": { "frames": 64056, "sample_rate": 32028, "channels": 1 } }
+  "source": "audio/sounds/speech/english/sce-021-030/line-0152/voice.flac"
 }
 ```
 
-The [audio reference](https://github.com/rowanG077/Resonance/blob/main/docs/cooked-library.md#music-effects-and-spoken-sources)
-covers playback roles, recipes, synthesis and shared mixing.
+Put your recording at the `source` path under your mod. Export mono or
+stereo 16-bit FLAC at 8–96 kHz with a declared length of 1–32,000,000
+frames. Select English for **Audio Language** and replay the encounter.
+Listen for the next line to start. Dialogue can wait until the game has
+played the recorded frames, so trimming even a silent tail can change
+the timing.
+
+To try a two-second pause, put this `sound.jsonc` next to `voice.flac`
+in your mod. The silent source keeps the timing without reading a file.
+
+```json
+{
+  "kind": "voice",
+  "source": { "silence": { "frames": 96000, "sample_rate": 48000, "channels": 1 } }
+}
+```
+
+For other lines, check the **playback rate** before exporting. A
+`sample_rate` on the voice overrides the FLAC or silence rate. A rate
+in the field's `audio.speech` group or in `battle/audio.jsonc` under
+`speech_rates` takes precedence for that use. Resample to that rate to
+preserve pitch and speed. For example, two seconds at 32,028 Hz take
+64,056 frames. In [skits](skits.md), `media.speed` scales the playback
+rate and defaults to 1.
+
+### Choose the right sound
+
+| Request | What to supply |
+| --- | --- |
+| Menu cue, field effect or `bindings/sounds.jsonc` entry | A sound with `kind` set to `effect`. |
+| Battle action voice | A `voice` or an `effect`, including a synthesized one. A program keeps its own timing. |
+| Recorded stream, `bindings/voices.jsonc` entry or speech with a rate override | A `voice` with a FLAC or silent source. |
+
+Effects and voices have separate numbered bindings. Follow the selector
+to its key before editing. Several selectors can share a recording, and
+redirecting one leaves direct requests for the old key intact. Steam pairs
+English and Japanese recordings by selector so the same key can play a
+different take with another audio language. English skits use timed
+silence where Japanese skits play recordings. See [Add a dub](localization.md#add-a-dub)
+to supply another voice track.
+
+## Wave recipes
+
+To vary the cursor sound, change `file` in the chime's `sound.jsonc` to
+`"audio/sounds/chime/cursor/recipe.jsonc"`. Put this recipe next to
+`tap.flac` and add two more takes, `soft.flac` and `bright.flac`.
+
+```json
+{
+  "kind": "wave",
+  "audio": "audio/sounds/chime/cursor/tap.flac",
+  "alternatives": [
+    { "chance_percent": 34, "audio": "audio/sounds/chime/cursor/soft.flac" },
+    { "chance_percent": 51, "audio": "audio/sounds/chime/cursor/bright.flac" }
+  ],
+  "gain": 0.8,
+  "sends": [0.2, 0],
+  "release_ms": 5
+}
+```
+
+Move the cursor repeatedly. Each play has a 34% chance of selecting
+`soft`. If that fails, a fresh roll selects `bright` 51% of the time.
+The rest play `tap`, giving the three takes roughly equal odds. The
+mixer rolls independently of gameplay and keeps its choice through all
+loops. Omit `alternatives` for one recording. Use up to 255 alternatives
+with integer chances from 1 to 99. All takes together can contain at most
+16 million decoded samples, counting both channels of a stereo file.
+
+| Setting | How it affects every take |
+| --- | --- |
+| `gain` | Multiplies the level by 0–4. The default is 1. The caller still controls volume. |
+| `sends` | Amount sent to reverb buses A and B, each 0–1. Defaults to `[0, 0]`. Leave `reverbs` out so shared effects inherit the scene's presets. |
+| `release_ms` | Fade when stopped, 0–5,000 ms. Defaults to 5 ms. Loop boundaries remain unchanged. |
+| `start_centered` | Set to `true` to start at center pan, preserving both stereo channels. Distance still affects volume and later pan commands still work. Defaults to `false`. |
+
+For a sustained effect, choose a caller that stops the sound. Add
+`"loop": {"start_frame": 12000, "end_frame": 48000}` to play the first
+12,000 frames once, then repeat frames 12,000 through 47,999. The range
+must fit every take. Effects read the loop from the recipe, even when
+the FLAC also has loop tags. Omit `loop` for one play.
+
+To mute an effect while preserving its duration, use a silence recipe.
+For example, `{"kind":"silence","frames":320,"sample_rate":32000}`
+lasts 10 ms. Silent effects accept 1–8,000,000 frames at 8–192 kHz.
+
+## Programmed effects
+
+A `synthesized` recipe needs the shared tables in `audio/synthesis.jsonc`.
+The base Steam import uses recordings and omits those tables. Use a
+[wave recipe](#wave-recipes) if your library lacks them.
+
+To edit an existing program, start with the recipe's `voices`. In this
+example, group 1 starts program 88.
+
+```json
+{
+  "kind": "synthesized",
+  "voices": [{ "group": 1, "notes": [{ "program": 88 }] }],
+  "programs": {
+    "88": [
+      { "operation": "start_sample", "sample": 2 },
+      { "operation": "wait", "sample_end": true },
+      { "operation": "end" }
+    ]
+  },
+  "samples": { "2": { "path": "audio/sounds/chime/cursor/tap.flac" } }
+}
+```
+
+Use a **mono** 16-bit FLAC at 8,000–65,535 Hz for this instrument. The
+sample's `key` sets its root note and defaults to 60. For a loop, preserve
+`loop_start`, `loop_length` and the extra audio at the end of the file.
+The last `loop_length` frames supply the repeats after the first pass.
+A silent instrument uses `silence` with `frames` and `sample_rate` in
+place of `path`. Include the repeat frames in its count.
+
+The group shares voice limits across plays. The default channel is 0.
+Each note defaults to `key` 60, `velocity` 127, `pan` 64, `priority` 10
+and `max_voices` 255. Try changing the note's `key` to 72 to hear it
+an octave higher without changing the sample.
+
+A program number can also point to
+`audio/effects/programs/<name>/program.jsonc` in place of its instruction
+array. That file supplies `instructions` and its own `samples`. It cannot
+include another shared program. Program and sample numbers are local to
+the cue. Give a copied sample a fresh number and update its instructions
+if you need different pitch, loops or audio. Conflicting definitions of
+one sample number are rejected. Replacing a shared program or sample
+file changes every cue that uses it.
+
+### Instruction units
+
+Preserve instruction order, jump targets, repeated events, random tests
+and release behavior when editing a program. In the example, `wait` has
+no time limit and ends when the sample finishes. Setting `milliseconds`
+to zero would skip the wait.
+
+| Setting | Unit or calculation |
+| --- | --- |
+| `milliseconds`, `wait_ms`, `period_ms`, ordinary envelope attack, decay and release | Milliseconds. |
+| `beat_wait.ticks`, `duration_ticks` | 384 ticks per quarter note. Effects start at 120 BPM. Each beat wait uses the tempo when issued. |
+| `set_volume.factor`, `fade_volume.factor` | Divide by 127 for set and 128 for fade. Offsets use levels 0–127. |
+| `scale_volume.factor` | Integer `((volume >> 5) * factor) >> 7`. A factor of 4096 preserves the level apart from rounding. |
+| `select_control.scale` | Signed 16.16 gain. Shift the product right 16, clamp to −8192…8191 and add 8192. |
+| Vibrato and pitch envelope `depth_8` | 256 units per semitone. |
+| `pitch_sweep.period` | Steps of 16 ms. Total change is `step_hz * period`. Zero disables the sweep. |
+| Envelope sustain | Linear 0–32,767 for ordinary envelopes. DLS uses logarithmic attenuation levels 0–193. |
+| DLS timecents and scales | Signed 16.16. Seconds equal `2^((timecents / 65536) / 1200)`. −2147483648 means immediate time or no scaling, depending on the field. |
+| `set_age`, `add_age` | Voice allocation preference from 0 to 65,535 or a signed change. Starts at 60,000 with a 7,500 ms period. |
+| `random_branch.minimum` | Branch when a random byte reaches or exceeds this value. Probability is `(256 - minimum) / 256`. |
+
+## Mixing and reverb
+
+To change the live effects bus when a track starts, add a `reverb`
+preset to its `music.jsonc`. For example, try this on Quickstep.
+
+```json
+{
+  "file": "audio/music/ossa-duel/quickstep/music.flac",
+  "reverb": {
+    "coloration": 0.8, "mix": 0.7, "decay_seconds": 3.6,
+    "damping": 0.6, "predelay_seconds": 0.08
+  }
+}
+```
+
+Omitting `reverb` leaves the current preset in place. Any reverb already
+in the recording remains audible. Use 0–1 for coloration, mix and damping,
+0.01–10 seconds for decay and 0–0.1 seconds for predelay.
+
+In `audio/mix.jsonc`, `field_reverbs` and `battle_reverbs` select named
+presets from `reverbs` for `auxiliary_a` and `auxiliary_b`. The same
+file sets `voice_gains` and `music_gains`. Each curve needs 128 values
+starting at 0 and ending at 1. Consecutive values may stay equal or rise.
+Steam supplies a separate `battle_voice_gains` curve. Omit it to use
+`voice_gains` everywhere.
+
+The optional `scene_mix` in `battle/audio.jsonc` lowers levels during
+martial and spell scenes. Steam fades music to 75% of the current level
+over 750 ms and back when the last scene ends. It caps other actors'
+voices at 50%, preserving quieter lines. Adjust `music_percent` and
+`other_voice_percent` from 0 to 100 and set `fade_ms` in milliseconds.
+Omit `scene_mix` to leave levels unchanged. Test overlapping attacks
+and listen to the transition back to normal play.

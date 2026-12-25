@@ -49,6 +49,8 @@ Find both `crafting/recipes/attack-ring` and
 with the materials and check both entries' requirements before confirming.
 A single result can have several recipes because the vendor lists **recipe
 keys**. A shop would list the resulting **item key** directly.
+Equal display orders sort by recipe path. Shared crafting labels live
+in `game/menu/crafting.jsonc`.
 
 ## Give Lloyd a different sandwich
 
@@ -84,6 +86,9 @@ ingredients. Preserve the order, including repeated entries.
 Extras cover whole mastery grades. Use 0, 3 or 6 for `from_mastery` and
 2, 5 or 8 for `through_mastery`. Both endpoints count. Stars and recovery
 are separate settings. Other characters keep their own tables.
+Omitted endpoints default to 0 and 8. To swap cheese for pear at mastery
+3, replace `"items/cheese"` in the example with
+`{ "item": "items/cheese", "through_mastery": 2 }`.
 
 ```sh
 ./resonance --no-default-mods --mod workshop/lunch --check-mods cooking/recipes/sandwich/recipe.jsonc
@@ -94,6 +99,11 @@ available ingredients as his mastery rises. Existing saves preserve mastery,
 chef and fullness. Starting mastery belongs to the character's initial state.
 This exercise uses a full replacement, so put it before another mod's
 targeted sandwich patch if you want to keep both.
+
+For changes shared across meals, open `game/cooking.jsonc`. It sets the
+labels, effect names, likes and dislikes, bonus EX skill and whose
+affinity changes. A group's `group.jsonc` sets its own name, icon and
+ordered item choices.
 
 ## Change where food comes from
 
@@ -113,3 +123,5 @@ it skips the first draw. Duplicating a pool increases its weight relative
 to the other pools. Duplicating a food within one pool only changes the
 second draw. This distinction matters if you want more fruit in general
 or specifically more pears.
+Keep each field in at most one foraging area. Omitting a field leaves
+it without foraging food.

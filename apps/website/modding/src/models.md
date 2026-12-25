@@ -53,7 +53,8 @@ Inspect the resulting document directly.
 For a repaint that only applies to this costume, point the new model at
 a new KTX2 path in your mod. Replacing a shared image at its original path
 repaints every consumer. Check each part's own settings as well as
-`shared`. A part can replace the whole shared texture or motion list.
+`shared`. A part can replace the whole shared list of `textures`, `clips`
+or `secondary_motion`. An explicit `[]` clears an inherited list.
 Preserve slot and part order where an attachment or animation addresses
 a numbered part.
 
@@ -90,7 +91,7 @@ follow the party member's wardrobe. Choose an explicit **model key** when
 the scene needs a particular costume even after an outfit change. For
 example, a flashback can use `"models/field/characters/lloyd"` to show his
 original outfit while the player continues to wear Traveller outside the
-scene. See the [resource arguments](https://github.com/rowanG077/Resonance/blob/main/docs/symphonia-script.md#resource-arguments-in-scenarios)
+scene. See the [resource arguments](language-reference.md#resource-arguments-in-scenarios)
 for the supported key types.
 
 ## Substitute a clip
@@ -106,22 +107,135 @@ for the supported key types.
    A frozen limb can indicate a joint-name mismatch. A looping clip can
    keep a wait from completing.
 
-Export one glTF 2.0 animation per GLB. Keep unique joint names and the
-source rig's transform helpers. Unanimated components use rest values.
-A `joints` map can handle exceptions. The
-[animation guide](https://github.com/rowanG077/Resonance/blob/main/docs/motion-format.md)
-covers Blender settings and joint mapping. A model export has additional
-rig requirements beyond an animation-only file.
-
-Battle actions can also use **reference-relative** motion. Ghost Wolf
-sets a specific idle clip and frame as its reference. Its GLB supplies
-offsets relative to that pose, while movement across the arena comes
-from the [action timeline](artes.md). Use its own
-[Blender workflow](https://github.com/rowanG077/Resonance/tree/main/mods/ghost-wolf#animation-source)
-for the 120 FPS source file. Ordinary absolute clips omit `reference`.
+To make your own wave, [edit the greeting in Blender](animation.md#edit-in-blender).
+The same chapter covers [joint names and model exports](animation.md#rig-and-channel-rules),
+relative attack poses and hair or cloth simulation.
 
 ## Before removing Traveller
 
 Saves can retain the costume key. Choose **Default** under
 **Status → Lloyd → Costume**, confirm and save again before disabling
 Traveller, or keep the dedicated save and mod together.
+
+## Parts and visibility
+
+A field's `actors.jsonc` lists individual model keys, reusable groups and
+local entries in `models`. Check `native_models` and `local_resources`
+when a field overrides a shared selector. A local entry like this one
+starts with all geometry visible.
+
+```json
+{"model":"models/field/characters/lloyd/nobleman","hidden_geometry":[]}
+```
+
+Omit `hidden_geometry` to inherit the model's list. Nobleman normally
+hides `kk01` and `kk00`. In a field, hiding an indexed joint also hides
+meshes below it. The skeleton still moves. Showing the joint again
+preserves each child's own visibility. Meshes with no indexed ancestor
+or joint of their own stay visible.
+
+For scenery, `"autoplay":true` starts the base clip on entry.
+`"reset_pose":true` starts each sample at rest. Higher slots overwrite
+only the transform channels and visibility they key. Clear a slot to
+reveal the layers below it. Omit `reset_pose` to keep the last pose on
+joints that no controller updates.
+
+Keep the local Z-up basis of display meshes and clips. Collision and
+camera GLBs use Y-up. Rotating a display root alone can move gameplay
+attachments. Figurines and previews can reuse a body with independent
+pose, scale and visibility. Copy the mesh and redirect just the preview
+if it needs different geometry.
+
+## Materials and draw order
+
+Open the Nobleman model and find this entry in the first part's
+`materials`. It applies texture 0 from `shared.textures` to four meshes.
+
+```json
+{"blend":true,"color":{"texture":0},"draw_order":[7,8,9,10],"meshes":[3,4,5,6]}
+```
+
+Assign every GLB mesh index exactly once. Each `draw_order` value pairs
+with a mesh in the same position and defaults to that mesh's index.
+Lower numbers draw first. Preserve Steam's draw groups when changing
+materials. A translucent foreground that writes depth can hide a layer
+drawn later. If an editor rearranges meshes, update the assignments and
+check scripted mesh selections too.
+
+| Setting | Effect |
+| --- | --- |
+| `color`, `multiply` | Select texture slots. Use two UV sets for [crossing water highlights](martel-chamber.md#tell-the-game-what-to-load). Vertex color contributes by default. |
+| `blend`, `additive` | Both default to false. Enable `blend` for standard transparency. `additive` takes precedence and adds alpha-weighted color while preserving the background. |
+| `alpha_cutoff` | Discard samples below this byte value. The default 1 discards transparent pixels. Use 129 to keep alpha above 128. |
+| `depth_write` | Defaults to true, independently of blending and the cutoff. |
+| `cull` | Defaults to `"back"`. Use `"front"` on an expanded outline shell with the body's winding. Steam's inward-facing equipment shells already use the correct winding for back-face culling. |
+
+Model texture bindings use normalized UVs. `wrap_u` and `wrap_v` accept
+`repeat` (default), `mirror` or `clamp`. Filtering defaults to linear.
+Check `nearest_min`, `nearest_mag` and `mipmapped` before changing it.
+Some imported repeating textures have expanded edges. Keep their per-axis
+`scale` fractions when [repainting](interface.md#textures-and-palettes).
+The mesh already includes the adjustment and animated offsets follow it.
+
+Physical geometry uses grouped `draws`. A `node` names a joint. Each
+`recipe` runs in order from vertex color and can multiply, replace,
+decal, blend, add or subtract textures, apply a default-view texture or
+multiply by vertex color again. Omit the recipe for vertex color alone.
+`"recipe":"inherit"` requests the caller's material state and
+`"textures":"caller"` requests its images. Preserve empty draws and
+the order of operations when changing a single stage.
+
+## Equipment and trails
+
+Follow `items/ancient-rod/item.jsonc` through its `model` key to
+`meshes/equipment/ancient-rod/equipment.jsonc`. An item's category
+determines whether its model attaches as a weapon or shield. Omit
+`model` for equipment with no visible attachment.
+
+- A battle body's `attachment_nodes` maps slots to exact GLB joint names.
+  Lloyd's default body uses `kk00` and `kk01`. Equipment has numbered
+  `parts` with ordered `layers`. Outlines normally follow the primary
+  layer. Resources in `independent_layers` use their own rig and clock.
+  Enemy definitions include their bodies and attachments directly.
+- The rod's `trails` entry for part 0 connects `KI00_BONE01` and
+  `KI01_BONE02` with `red-tapered` from `battle/trails.jsonc`. Give two
+  or three primary joints in ribbon order. Repeats are valid. Remove
+  that entry to disable the trail.
+- You can supply an inline `material` with linear RGB `color`. Trails
+  default to additive blending. For a textured trail, select a `texture`
+  source (`common` or `enemy`), slot, palette and pixel `rectangle`.
+- A costume's optional `weapon_prop` changes appearance for an encounter.
+  In `battle/party/zelos/narcissist/party.jsonc`, `minimum_game_clears`
+  is 1 and `one_in` is 16. After one clear the selected `equipment` has
+  a 1 in 16 chance to appear. Inventory and combat stats stay the same.
+
+## Texture-coordinate motion
+
+One UV unit spans the image. A scene part or preview's
+`texture_animations` can pair a `texture` with a `sequence` of offsets.
+Use one segment or a list of segments. The selected clock supplies ticks.
+
+| Segment | Result |
+| --- | --- |
+| `{"kind":"scroll","ticks":1000,"step":[0.001,0.001]}` | Start at the optional `origin` and add the step each tick. |
+| `{"kind":"cycle","ticks":500,"turns":[2,-5]}` | Wrap twice horizontally and five times in reverse vertically. |
+| `{"kind":"atlas","grid":[1,8],"interval":20}` | Show eight rows for 20 ticks each. Cells run left to right, then down. Defaults are `first` 0, `interval` 1 and `frames` equal to the full grid. |
+| `{"kind":"hold","ticks":20,"offset":[0,0.5]}` | Stay at the given offset for 20 ticks. The default offset is zero. |
+| `[0,0.5]` | Use this offset for one tick. |
+
+`delay_ticks` holds the first value. `loop_from` selects the tick to
+return to, so setting it to the last tick freezes the ending. Both
+default to zero. The expanded sequence must fit in 36,000 ticks.
+
+Field bindings put `actor`, `texture` and `clock` outside
+`motion`. For a sequence, use `"kind":"timeline"` inside `motion`.
+For continuous scroll, use `"kind":"scroll"` with `velocity`, as in the
+[Glass Choir fountain](martel-chamber.md#tell-the-game-what-to-load).
+
+Equipment uses `uv_animation` by part, with separate `primary` and
+`independent` controls. The Ancient Rod's independent layer scrolls
+texture 0 (the default) by `"step_milli_uv":[0,20]`, one vertical
+repeat every 50 simulation ticks. Steps range from −1000 to 1000 and
+optional `offset_milli_uv` from −999 to 999. For `atlas`, give `rows`,
+`ticks_per_frame` and optionally a list of row indices in `frames`.
+`effect_every_ticks` controls periodic effects separately.
