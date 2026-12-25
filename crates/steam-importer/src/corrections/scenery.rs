@@ -1,4 +1,4 @@
-//! Rebuild reflections and animated surfaces from Steam scenery.
+//! Rebuild reflections, animated surfaces and the world portal from Steam scenery.
 use crate::{model, package::Package, source::Source};
 use anyhow::{Context, Result};
 use glam::Mat4;
@@ -61,6 +61,18 @@ pub(crate) fn apply(
     }
     super::filters::scene(id, scene);
     Ok(())
+}
+
+pub(super) fn portal(library: &Path) -> Result<()> {
+    // The travel ring is fully transparent. The escape cutscene retains
+    // the opaque version of the same pattern, including its smaller levels.
+    let ring = library.join(
+        "world/models/cinematics/escape-from-sylvarant-base/portal/textures/body-texture-0.ktx2",
+    );
+    output::write(
+        &library.join("world/models/actors/world-portal/textures/body-texture-0.ktx2"),
+        &output::read(&ring)?,
+    )
 }
 
 /// Steam kept Ymir's reflection rig but shipped a zero-byte geometry payload.
