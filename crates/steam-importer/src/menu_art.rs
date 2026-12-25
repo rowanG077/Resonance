@@ -8,6 +8,7 @@ use image::{
     imageops::{self, FilterType},
 };
 use resonance_content::{
+    font::SelectionArt,
     items::Icon,
     menu::{
         Sprite,
@@ -203,19 +204,42 @@ fn write_image(
     })
 }
 
-fn windows(source: &Source, output: &Path, white: Image) -> Result<BTreeMap<String, Window>> {
-    let exe = &source.executable;
-    // The menu draws on a 720-line canvas. Convert the edge offsets to
-    // Resonance's 480-line coordinates, rounding to the nearest pixel.
-    let scale = |pixels: u8| ((2 * u16::from(pixels) + 1) / 3) as u8;
-    let distance = |addr| -> Result<u8> { Ok(scale((exe.byte(addr)? as i8).unsigned_abs())) };
-    // All three cursor styles use the same sine motion.
-    let cursor_motion = [
+/// Round Steam's 720-line menu offsets to the nearest pixel on the 480-line canvas.
+fn scale(pixels: u8) -> u8 {
+    ((2 * u16::from(pixels) + 1) / 3) as u8
+}
+
+fn cursor_motion(exe: &pe::Image) -> Result<[f32; 2]> {
+    Ok([
         exe.double_as_float(0x882e18)? * 2. / 3.,
         pe::word(exe.slice(0x535a72, 4)?, 0)? as f32
             * exe.double_as_float(0x882d00)?
             * exe.double_as_float(0x883140)?,
-    ];
+    ])
+}
+
+pub(super) fn selection(exe: &pe::Image) -> Result<SelectionArt> {
+    // The highlight expands at both ends of each row. Steam initializes
+    // the nine offsets with two four-byte writes and one final byte.
+    let mut rows = [0; 9];
+    rows[..4].copy_from_slice(exe.slice(0x5356bd, 4)?);
+    rows[4..8].copy_from_slice(exe.slice(0x5356c4, 4)?);
+    rows[8] = exe.byte(0x5356cb)?;
+    let (themes, mode) = menu_settings::window_themes(exe)?;
+    let [bob_amplitude, bob_step] = cursor_motion(exe)?;
+    Ok(SelectionArt {
+        mode,
+        color: themes[usize::from(mode)].selection,
+        row_offsets: rows.map(|pixels| scale(pixels) as i8),
+        bob_amplitude,
+        bob_step,
+    })
+}
+
+fn windows(source: &Source, output: &Path, white: Image) -> Result<BTreeMap<String, Window>> {
+    let exe = &source.executable;
+    let distance = |addr| -> Result<u8> { Ok(scale((exe.byte(addr)? as i8).unsigned_abs())) };
+    let cursor_motion = cursor_motion(exe)?;
     let ornate = image_bank(source, "MENUSTYLE1TEX.PAC")?;
     let gold = image_bank(source, "MENUSTYLE2TEX.PAC")?;
     ensure!(
