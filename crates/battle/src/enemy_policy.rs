@@ -549,6 +549,19 @@ mod tests {
             stations,
             change_at: 3,
         });
+        let prepared = crate::PreparedBattle::new(
+            prepared
+                .actors
+                .into_iter()
+                .zip(prepared.resources.actor_setup)
+                .collect(),
+            prepared.resources.actions,
+            1,
+        )?;
+        assert_eq!(
+            prepared.actors[owner.index()].position,
+            stations[0].position
+        );
         let mut battle = prepared.finish()?;
         battle.step(BattleInput::default())?;
         battle.start_admitted_action(

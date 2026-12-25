@@ -141,6 +141,7 @@ impl ActorSetup {
             crate::EnemyBehavior::HealthStage {
                 initial_station, ..
             } => Some(initial_station),
+            crate::EnemyBehavior::ThreeStations { stations, .. } => Some(&stations[0]),
             _ => None,
         }
     }
