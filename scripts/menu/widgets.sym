@@ -1,0 +1,123 @@
+script library;
+use game::paint;
+use game::paint::Area;
+use game::paint::Brush;
+use game::view;
+use menu::captions;
+// Keep the window and focus treatment swappable independently of the pages.
+pub fn frame(x: f32, y: f32, w: f32, h: f32, ornament: bool, decorated_left: bool, style: paint::WindowStyle) {
+    paint::frame(x, y, w, h, ornament, decorated_left, style);
+}
+pub fn cursor(x: f32, y: f32, style: paint::Cursor) {
+    paint::cursor(x, y, style);
+}
+pub fn arrow(down: bool, x: f32, y: f32) {
+    let mut slot = 17;
+    if down {
+        slot = 16;
+    }
+    paint::quad(Area::Edges(x, y, x, y), Brush::Texture(slot, 40, 15), 0.0);
+}
+// The active window artwork selects either an underline or nine shaped rows.
+pub fn highlight(x: f32, y: f32, w: f32, h: f32, alpha: i32) {
+    paint::quad(Area::Edges(x, y + h - 1.0, x + w, y + h + 1.0), Brush::Selection(- 1, alpha), 0.0);
+    if h <= 32.0 {
+        let start = y + f32(i32((h - 9.0) / 2.0)) + 2.0;
+        for row in 0 .. 9 {
+            let top = start + f32(row) - 0.5;
+            paint::quad(Area::Edges(x + 8.0, top, x + w - 8.0, top + 1.0), Brush::Selection(row, alpha), 0.0);
+        }
+    }
+}
+pub enum GaugeLayout {
+    Full,
+    Compact,
+    Stacked,
+    Unlabelled,
+}
+fn digit(tile: i32, x: f32, y: f32, w: f32, h: f32, color: i32) {
+    paint::quad(Area::Edges(x, y + 1.0, x + w, y + h - 1.0), Brush::Number(color, tile), 8.0);
+}
+fn number(value: i32, right: f32, y: f32, w: f32, h: f32, color: i32) {
+    let mut rest = value;
+    let mut column = 1;
+    while true {
+        digit(rest % 10, right - f32(column) * w, y, w, h, color);
+        rest = rest / 10;
+        if rest == 0 {
+            return;
+        }
+        column += 1;
+    }
+}
+fn counter(value: i32, right: f32, y: f32, w: f32, h: f32, color: i32) {
+    number(value, right + 1.0, y, w, h, 17);
+    number(value, right, y, w, h, color);
+}
+pub fn gauge(tp: bool, x: f32, y: f32, w: f32, h: f32, value: i32, maximum: i32, layout: GaugeLayout) {
+    let mut left = x + w * 2.0;
+    let mut width = w * 4.0;
+    let mut shift = 0.0;
+    if layout == GaugeLayout::Unlabelled {
+        left = x;
+    } else if layout == GaugeLayout::Full {
+        width = w * 9.0;
+    } else if layout == GaugeLayout::Stacked {
+        shift = f32(i32(h / 2.0));
+    }
+    let mut kind = 0;
+    if tp {
+        kind = 1;
+    }
+    let mut scale = maximum;
+    if scale < 1 {
+        scale = 1;
+    }
+    let end = left + width * f32(value) / f32(scale);
+    let bottom = y + h - shift;
+    paint::quad(Area::Edges(left + 1.0, bottom - 7.0, left + width + 1.0, bottom + 1.0), Brush::Bar(2, 127), 8.0);
+    paint::quad(Area::Edges(left, bottom - 8.0, end, bottom), Brush::Bar(kind, 255), 8.0);
+    if layout == GaugeLayout::Stacked {
+        let middle = y + shift;
+        let right = x + w * 6.0;
+        paint::quad(Area::Edges(left - 1.0, middle - 0.5, right + 9.0, middle + 2.5), Brush::Solid(0.0, 0.0, 0.0, 1.0), 0.0);
+        paint::quad(Area::Edges(left, middle + 0.5, right + 8.0, middle + 1.5), Brush::Solid(1.0, 1.0, 1.0, 1.0), 0.0);
+    }
+    // Keep the font layer together before emitting the atlas digits.
+    if layout != GaugeLayout::Unlabelled {
+        if tp {
+            paint::text(view::label(captions::Tp), x, y, w, h, 8);
+        } else {
+            paint::text(view::label(captions::Hp), x, y, w, h, 8);
+        }
+    }
+    let mut color = 12;
+    if value == 0 {
+        color = 15;
+    } else if value * 4 <= maximum {
+        color = 14;
+    }
+    let height = f32(i32(h * 22.0 / 24.0));
+    let top = y + h - height - shift;
+    counter(value, left + w * 4.0, top, w, height, color);
+    if layout == GaugeLayout::Full {
+        digit(11, x + w * 6.0, top, w, height, 11);
+        counter(maximum, x + w * 11.0, top, w, height, 12);
+    } else if layout == GaugeLayout::Stacked {
+        counter(maximum, left + w * 4.0, top + shift * 2.0 + f32(kind + 1), w, height, 12);
+    }
+}
+pub fn backdrop() {
+    paint::quad(Area::Screen, Brush::Shade(false), 0.0);
+}
+pub fn dim(alpha: i32, foreground: bool) {
+    let mut a = f32(alpha) / 255.0;
+    if alpha == 128 {
+        a = 0.5;
+    }
+    let mut tint = Brush::Overlay(0.0, 0.0, 0.0, a);
+    if foreground {
+        tint = Brush::Solid(0.0, 0.0, 0.0, a);
+    }
+    paint::quad(Area::Screen, tint, 0.0);
+}

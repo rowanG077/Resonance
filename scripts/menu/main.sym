@@ -1,0 +1,84 @@
+script menu;
+use std::math;
+use menu::main_state;
+use menu::prompt;
+use game::navigation;
+use game::ui;
+use game::ui::Action;
+use menu::common;
+use menu::main_layout;
+use menu::roster;
+asset Character: ui::Screen = "menus/character";
+asset Formation: ui::Screen = "menus/party";
+fn update(action: Action) {
+    if roster::details(action) {
+        return;
+    }
+    if action == Action::Cancel || action == Action::Menu {
+        main_state::closing = true;
+        ui::cue(3);
+        return;
+    }
+    let view = ui::context();
+    let count = view.root_links;
+    let current = main_state::selected;
+    if count <= 0 {
+        return;
+    }
+    if action == Action::Confirm {
+        let link = ui::link(current);
+        if link.pick_character {
+            if link.enabled && navigation::show(Character) {
+                ui::cue(2);
+            } else {
+                ui::cue(4);
+            }
+        } else if navigation::request(current) {
+            if ui::route().pending && link.overlay {
+                navigation::enter();
+            }
+            ui::cue(2);
+        } else {
+            ui::cue(4);
+        }
+        return;
+    }
+    let columns = main_layout::Columns;
+    let rows =(count + columns - 1) / columns;
+    let row = current / columns;
+    if action == Action::Down && row + 1 == rows && view.has_party {
+        if navigation::show(Formation) {
+            main_state::swap = - 1;
+            ui::cue(1);
+        } else {
+            ui::cue(4);
+        }
+        return;
+    }
+    if action == Action::Left {
+        main_state::selected = common::wrap(current, count, - 1);
+    } else if action == Action::Right {
+        main_state::selected = common::wrap(current, count, 1);
+    } else if action == Action::Up || action == Action::Down {
+        let next = common::wrap(row, rows, common::delta(action));
+        main_state::selected = math::min(next * columns + current % columns, count - 1);
+    } else {
+        roster::scroll(action);
+        return;
+    }
+    ui::cue(1);
+}
+pub task run() {
+    while true {
+        if await prompt::begin() {
+            if roster::ready() {
+                update(ui::action());
+            }
+        } else {
+            let last = ui::context().root_links - 1;
+            main_state::selected = math::clamp(main_state::selected, 0, last);
+            roster::present(main_state::Mode::Commands, true);
+        }
+        await ui::next_tick();
+    }
+}

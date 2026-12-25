@@ -1,0 +1,10 @@
+script library;
+use game::ui::Action;
+// A panel mod can remap the character and party controls and publish a
+// display list using paint::begin_panel / paint::end_panel. With no replacement,
+// menu::paint::roster draws the standard rows and summary.
+pub fn navigation(action: Action) -> Action {
+    return action;
+}
+pub fn draw() {
+}

@@ -1,0 +1,203 @@
+script menu;
+use game::party::Actor;
+use std::math;
+use menu::widgets;
+use menu::main_state;
+use menu::popup_state;
+use menu::slots_state;
+use menu::system_state;
+use menu::paint::popup;
+use game::paint;
+use game::paint::Portrait;
+use menu::layout;
+use menu::captions;
+use game::view;
+use menu::main_layout;
+use menu::paint::roster;
+use menu::skin;
+use std::text::Text;
+const White: i32 = 9;
+const Disabled: i32 = 7;
+struct Cursor {
+    x: i32,
+    y: i32,
+}
+fn anchor(x: i32, y: i32) -> Cursor {
+    return Cursor {
+        x: x,
+        y: y };
+}
+fn commands(header: game::ui::Context, system: bool) -> Cursor {
+    let count = header.root_links;
+    let mut selected = main_state::selected;
+    // The popup has its own selection. Keep the command that opened it visible.
+    if system {
+        selected = math::max(0, header.parent);
+    }
+    let columns = main_layout::Columns;
+    let rows = 2;
+    let pitch = 600 / columns;
+    let first = math::max(0, selected / columns + 1 - rows) * columns;
+    let limit = first + columns * rows;
+    if first > 0 {
+        widgets::arrow(false, 304.0, 4.0);
+    }
+    if count > limit {
+        widgets::arrow(true, 304.0, 64.0);
+    }
+    let mut cursor = anchor(0, 0);
+    for index in first .. limit {
+        if index >= count {
+            break;
+        }
+        let cell = index - first;
+        let center = 16 + pitch / 2 +(cell % columns) * pitch;
+        let y = 20 +(cell / columns) * 28;
+        let command = game::ui::root_link(index);
+        let label = command.label;
+        let color = skin::pick(command.enabled, White, Disabled);
+        // Keep imported widths. Links with their own captions fit the cell.
+        let fit = !command.translated;
+        let natural = layout::width(label, 23);
+        let mut measured = natural;
+        if fit {
+            measured = layout::fitted_length(label, 23, pitch - 4);
+        }
+        let x = center - measured / 2;
+        if index == selected && !system {
+            layout::highlight(x, y, measured, 24, 255);
+            let mut cursor_width = layout::width(label, 22);
+            // The cursor measures the smaller of a 22-pixel cell and the fitted width.
+            if fit && 23 *(pitch - 4) < 22 *(natural + 23) {
+                cursor_width = measured;
+            }
+            cursor = anchor(center - cursor_width / 2, y + 8);
+        }
+        if fit {
+            layout::fitted(label, x, y, 23, 24, pitch - 4, color);
+        } else {
+            layout::text(label, x, y, 23, 24, color);
+        }
+    }
+    return cursor;
+}
+fn controls() {
+    let origin = main_state::swap;
+    if origin >= 0 {
+        let leader = game::party::member(Actor::Formation(origin)).leader;
+        layout::number(origin + 1, 32, 34, 16, 24, roster::number_color(origin, leader));
+        paint::portrait(Portrait::Party(origin), 32.0, 14.0);
+        layout::text(view::label(captions::PartySwapTarget), 112, 34, 24, 24, White);
+        return;
+    }
+    let leader = view::label(captions::PartyLeader);
+    let swap = view::label(captions::PartySwap);
+    let x = 588 - math::max(layout::width(leader, 24), layout::width(swap, 24));
+    let locked = game::party::summary().locked;
+    paint::button(skin::pick(locked, 5, 6), f32(x), 20.0);
+    layout::text(leader, x + 24, 20, 24, 24, skin::pick(locked, Disabled, White));
+    paint::button(12, f32(x), 48.0);
+    layout::text(swap, x + 24, 48, 24, 24, White);
+}
+fn system_label(id: i32) -> Text {
+    if id == main_layout::Save {
+        return view::label(captions::Save);
+    }
+    if id == main_layout::Load {
+        return view::label(captions::Load);
+    }
+    return view::label(captions::Customize);
+}
+fn system_enabled(header: game::ui::Context, id: i32) -> bool {
+    if id == main_layout::Save {
+        return header.at_save_point;
+    }
+    if id == main_layout::Load {
+        return true;
+    }
+    return header.has_data && header.has_party;
+}
+fn system_popup(header: game::ui::Context, selected: i32, opacity: i32, fade: i32) -> Cursor {
+    // The popup has its own slide, then leaves with the rest of Main.
+    let x = 444 +(255 - opacity) * 196 / 256;
+    let left = x +(640 - x) * fade / 256;
+    paint::offset(f32(left), 48.0);
+    if system_state::closing || opacity != 255 {
+        paint::opacity(opacity);
+    } else {
+        paint::opacity(255 - fade);
+    }
+    paint::plane(2);
+    paint::quad(paint::Area::Rect(0.0, 0.0, 176.0, 88.0), paint::Brush::Shade(false), 0.0);
+    paint::plane(3);
+    layout::frame(0, 0, 176, 88);
+    let mut cursor = anchor(0, 0);
+    for row in 0 .. 3 {
+        let id = main_layout::system_choice(row);
+        let label = system_label(id);
+        let y = 4 + row * 28;
+        if id == selected {
+            layout::highlight(16, y, layout::width(label, 24), 24, 255);
+            cursor = anchor(left + 8, 48 + y);
+        }
+        layout::text(label, 16, y, 24, 24, skin::pick(system_enabled(header, id), White, Disabled));
+    }
+    paint::offset(0.0, 0.0);
+    paint::opacity(255);
+    return cursor;
+}
+pub task run() {
+    skin::background();
+    let fade = main_state::fade;
+    let top = 0 - fade * 84 / 256;
+    let header = game::ui::context();
+    let arranging = main_state::mode == main_state::Mode::Formation;
+    let picking = main_state::mode == main_state::Mode::Character;
+    let layer = view::frame();
+    let system = layer.system;
+    paint::offset(0.0, f32(top));
+    layout::frame(16, 16, 604, 60);
+    let mut cursor = anchor(0, 0);
+    if arranging {
+        controls();
+    } else {
+        cursor = commands(header, system);
+    }
+    let panel = layer.panel;
+    if !panel && header.has_party {
+        roster::draw(header, fade);
+    }
+    paint::offset(0.0, f32(top));
+    let modal = popup_state::opacity > 0;
+    let pending = header.notice || slots_state::answer >= 0;
+    let mut alpha = skin::pick(modal || pending, 127, 255);
+    let mut plane = 2;
+    if system {
+        plane = 3;
+        alpha = system_state::opacity;
+        let mut choice = system_state::last;
+        if choice < 0 {
+            choice = main_state::selected;
+        }
+        cursor = system_popup(header, choice, alpha, fade);
+    } else if arranging || picking {
+        if picking {
+            widgets::cursor(f32(cursor.x), f32(cursor.y), paint::Cursor::Fixed(127));
+        }
+        // A custom scene can rearrange actors and supply its own cursor.
+        cursor = anchor(32, roster::cursor_y(header.character));
+        if panel {
+            let actor = view::scene_actor(header.character);
+            if actor.present {
+                paint::offset(0.0, 0.0);
+                cursor = anchor(actor.x, actor.y);
+            }
+        }
+    }
+    paint::plane(skin::pick(modal, 1, plane));
+    let has_cursor =(arranging || picking) && layer.panel_cursor;
+    if !view::frame().busy && !has_cursor {
+        widgets::cursor(f32(cursor.x), f32(cursor.y), paint::Cursor::Trail(alpha));
+    }
+    popup::draw();
+}

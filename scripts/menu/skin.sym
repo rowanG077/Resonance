@@ -1,0 +1,129 @@
+script library;
+use std::math;
+use menu::widgets;
+use game::paint;
+use menu::layout;
+use game::paint::Sprite;
+use game::view;
+use std::format;
+use std::text;
+use std::text::Text;
+const White: i32 = 9;
+const Gold: i32 = 8;
+pub fn pick(condition: bool, yes: i32, no: i32) -> i32 {
+    if condition {
+        return yes;
+    }
+    return no;
+}
+pub fn pick_text(condition: bool, yes: Text, no: Text) -> Text {
+    if condition {
+        return yes;
+    }
+    return no;
+}
+pub fn flag(condition: bool) -> i32 {
+    return pick(condition, 1, 0);
+}
+pub fn stat_caption(label: Text, x: i32, y: i32, w: i32, h: i32, value_left: i32) {
+    // Measure at the native cell size so advances only round down once.
+    let natural = math::max(1, layout::width(label, 24));
+    let fit = 24.0 * f32(math::max(1, value_left - x - 2)) / f32(natural);
+    if fit < f32(w) {
+        paint::text(label, f32(x), f32(y), fit, f32(h), Gold);
+    } else {
+        layout::text(label, x, y, w, h, Gold);
+    }
+}
+pub fn stat_row(label: Text, value: i32, x: i32, y: i32, right: i32, w: i32, h: i32) {
+    let digits = format::decimal(value);
+    stat_caption(label, x, y, w, h, right - 16 * text::length(digits));
+    layout::digits(digits, right, y, 16, h, White);
+}
+pub fn currency(digits: Text, right: i32, y: i32, width: f32, advance: f32) {
+    let count = text::length(digits);
+    for i in 0 .. count {
+        let x = f32(right) - f32(i + 1) * advance - f32(i / 3) * advance / 2.0;
+        paint::text(text::char_at(digits, count - i - 1), x, f32(y), width, 24.0, White);
+        if i > 0 && i % 3 == 0 {
+            paint::text(text::literal(","), x + advance, f32(y), width, 24.0, White);
+        }
+    }
+}
+// The T/S gauge lights one segment per ten points, starting at its center.
+pub fn balance(x: i32, y: i32, value: i32) {
+    let technical = value <= 0;
+    layout::sprite(Sprite::Technique, 0, x + 52, y);
+    layout::sprite(Sprite::Technique, pick(technical, 4, 2), x - 6, y);
+    layout::sprite(Sprite::Technique, pick(technical, 3, 1), x + 114, y);
+    let level = math::max(value, - value) / 10;
+    for i in 0 .. 10 {
+        let color = pick(i > level, 3, math::min(i / 3, 2));
+        layout::sprite(Sprite::Technique, pick(technical, 9 + color, 12), x + 50 - i * 5, y);
+        layout::sprite(Sprite::Technique, pick(technical, 8, 5 + color), x + 62 + i * 5, y);
+    }
+}
+// Draw the stock field backdrop only when requested by the screen.
+// In battle each editor decides which layers of the scene to cover.
+pub fn background() {
+    let fade = view::frame();
+    if fade.battle {
+        return;
+    }
+    paint::plane(0);
+    paint::opacity(255 - fade.background);
+    if fade.opaque {
+        widgets::dim(255, false);
+    }
+    widgets::backdrop();
+    paint::plane(1);
+    paint::opacity(255 - fade.foreground);
+}
+// Interpolate adjacent ticks. Page jumps and list resets snap to the new row.
+pub struct Rows {
+    first: i32,
+    count: i32,
+    offset: i32,
+    shift: f32,
+}
+fn pixels(first: i32, phase: i32, columns: i32, pitch: i32, ticks: i32) -> i32 {
+    let line = math::max(0, first / columns - flag(phase > 0)) + flag(phase < 0);
+    return line * pitch + phase * pitch / ticks;
+}
+pub struct Sample {
+    time: paint::Interpolation,
+    first: i32,
+    phase: i32,
+}
+pub fn sample(time: paint::Interpolation, first: i32, phase: i32) -> Sample {
+    return Sample {
+        time: time,
+        first: first,
+        phase: phase };
+}
+pub fn scroll(first: i32, phase: i32, other: Sample, visible: i32, columns: i32, pitch: i32, ticks: i32) -> Rows {
+    let current = pixels(first, phase, columns, pitch, ticks);
+    let mut top = f32(current);
+    if phase != 0 || other.phase != 0 {
+        let adjacent = pixels(other.first, other.phase, columns, pitch, ticks);
+        let step =(pitch + ticks - 1) / ticks;
+        let delta = adjacent - current;
+        if delta >= - step && delta <= step {
+            let start = pick(other.time.reverse, adjacent, current);
+            let travel = pick(other.time.reverse, - delta, delta);
+            top = f32(start) + f32(travel) * other.time.alpha;
+        }
+    }
+    let row = i32(top / f32(pitch));
+    let offset = top - f32(row * pitch);
+    return Rows {
+        first: row * columns,
+        count: visible + flag(offset > 0.0) * columns,
+        offset: i32(offset),
+        shift: f32(i32(offset)) - offset,
+    };
+}
+pub fn cursor_visible() -> bool {
+    let frame = view::frame();
+    return !frame.busy && !frame.panel_cursor;
+}

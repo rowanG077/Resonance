@@ -1,0 +1,21 @@
+script library;
+// Navigation and drawing share the grid, roster window and System order.
+pub const Columns: i32 = 5;
+pub const PartyRows: i32 = 4;
+pub const Save: i32 = 0;
+pub const Load: i32 = 1;
+pub const Customize: i32 = 2;
+// Keep the same top row until the selection would leave the window.
+pub fn first_member(start: i32, selected: i32) -> i32 {
+    if selected < start {
+        return selected;
+    }
+    if selected >= start + PartyRows {
+        return selected + 1 - PartyRows;
+    }
+    return start;
+}
+pub fn system_choice(row: i32) -> i32 {
+    let order = [Save, Load, Customize];
+    return order[row];
+}

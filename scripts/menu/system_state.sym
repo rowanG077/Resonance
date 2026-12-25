@@ -1,0 +1,4 @@
+script library;
+pub visit closing: bool = false;
+pub visit last: i32 = - 1;
+pub visit opacity: i32 = 255;

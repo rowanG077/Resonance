@@ -1,0 +1,54 @@
+script library;
+use std::math;
+use menu::battle_state;
+use menu::main_state;
+use game::ui;
+use game::ui::Action;
+pub fn cue(value: i32) {
+    if value >= 0 {
+        ui::cue(value);
+    }
+}
+pub fn wrap(row: i32, count: i32, change: i32) -> i32 {
+    if count <= 0 {
+        return 0;
+    }
+    return((row + change) % count + count) % count;
+}
+pub fn delta(action: Action) -> i32 {
+    if action == Action::Up {
+        return - 1;
+    }
+    if action == Action::Down {
+        return 1;
+    }
+    return 0;
+}
+pub fn flag(value: bool) -> i32 {
+    if value {
+        return 1;
+    }
+    return 0;
+}
+// Tech in the next encounter starts on the last chosen party member.
+pub fn select_character(slot: i32) {
+    ui::select_character(slot);
+    battle_state::character = slot;
+}
+// Resolve against the installed commands so mods can reorder Main.
+pub fn select_parent() {
+    main_state::selected = math::max(0, ui::context().parent);
+}
+pub fn slide(fade: i32, closing: bool) -> i32 {
+    if closing {
+        return math::min(255, fade + 25);
+    }
+    return math::max(0, fade - 25);
+}
+pub fn description(before: i32, changed: bool) -> i32 {
+    let mut fade = before;
+    if fade == 0 && changed {
+        fade = 240;
+    }
+    return math::max(0, fade - 16);
+}

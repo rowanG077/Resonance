@@ -1,0 +1,15 @@
+script library;
+pub visit closing: bool = false;
+pub visit fade: i32 = 0;
+pub visit first: i32 = 0;
+pub visit returning: bool = false;
+pub visit selected: i32 = 0;
+pub visit statistics: bool = false;
+pub visit swap: i32 = - 1;
+pub enum Mode {
+    Commands,
+    Formation,
+    Character,
+    System,
+}
+pub instance mode: Mode = Mode::Commands;

@@ -1,0 +1,52 @@
+script library;
+use std::math;
+use menu::main_state;
+use menu::popup_state;
+use menu::slots_state;
+use game::ui;
+use game::ui::Action;
+use game::page;
+const Step: i32 = 32;
+// A save operation may deliver a notice after the controller's tick.
+// Handle that change immediately without advancing on an unrelated redraw.
+fn animate() {
+    let opacity = popup_state::opacity;
+    let notice = ui::context().notice;
+    let active = notice || slots_state::answer >= 0;
+    if !active && opacity == 0 {
+        return;
+    }
+    if main_state::fade > 0 {
+        return;
+    }
+    if popup_state::tick == ui::context().tick && popup_state::notice == notice {
+        return;
+    }
+    popup_state::tick = ui::context().tick;
+    popup_state::notice = notice;
+    if notice {
+        popup_state::kind = 0;
+    }
+    if active {
+        popup_state::opacity = math::min(255, opacity + Step);
+    } else {
+        popup_state::opacity = math::max(0, opacity - Step);
+    }
+}
+// Consume a modal's input before resuming the interrupted controller.
+pub task begin() -> bool {
+    let mut updating = page::begin();
+    if updating && ui::context().notice {
+        let action = ui::action();
+        if action == Action::Confirm || action == Action::Cancel {
+            ui::dismiss();
+            ui::cue(3);
+        }
+        await ui::next_tick();
+        updating = page::begin();
+    }
+    if !updating {
+        animate();
+    }
+    return updating;
+}
