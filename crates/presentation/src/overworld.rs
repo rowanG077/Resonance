@@ -437,7 +437,8 @@ impl Scene {
                         >>(
                             resonance_content::overworld::document::MARKERS
                         )?;
-                    Some(Model::Marker(bindings.target(17)?.clone()))
+                    let world = u32::from(self.session.travel.state().world.raw());
+                    Some(Model::Marker(bindings.target(world * 256 + 17)?.clone()))
                 }
                 _ => None,
             },
