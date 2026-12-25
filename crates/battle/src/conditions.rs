@@ -79,7 +79,7 @@ pub struct ActiveEffect {
     pub magnitude: i16,
 }
 
-/// A periodic effect exists only while its condition is active.
+/// Persistent poison keeps its clock while cured, but only pulses when active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeriodicEffect {
     pub condition: Condition,
@@ -372,7 +372,9 @@ impl Conditions {
 
     /// Keep retained mutable effects intact; equipment never becomes mutable state.
     pub(crate) fn reload(&mut self, layers: Layers) {
-        self.remove(self.base().without(layers.base));
+        let removed = self.base().without(layers.base);
+        self.persistent_poison = self.persistent_poison.without(removed);
+        self.remove(removed);
         for condition in layers.base.without(self.base()).iter() {
             self.set_effect(self.initial_effect(condition));
         }
@@ -413,7 +415,6 @@ impl Conditions {
     }
     fn remove(&mut self, removed_conditions: ConditionSet) -> bool {
         let removed = self.base().intersection(removed_conditions);
-        self.persistent_poison = self.persistent_poison.without(removed);
         self.effects
             .retain(|effect| !removed_conditions.contains(effect.condition));
         if removed.intersects(ACCURACY_CONDITIONS) {
@@ -433,9 +434,11 @@ impl Conditions {
         self.remove(STAT_CONDITIONS);
     }
     pub(crate) fn clear_base(&mut self) -> bool {
+        self.persistent_poison = ConditionSet::EMPTY;
         self.remove(self.base())
     }
     pub(crate) fn retain_petrified(&mut self) -> bool {
+        self.persistent_poison = ConditionSet::EMPTY;
         self.remove(self.base().without(Petrified.into()))
     }
     pub(crate) fn consume_revive(&mut self) {
@@ -691,16 +694,16 @@ impl Conditions {
     }
 
     fn sync_periodic(&mut self) {
-        let active = self.effective();
+        let ticking = self.effective().union(self.persistent_poison);
         self.periodic
-            .retain(|effect| active.contains(effect.condition));
+            .retain(|effect| ticking.contains(effect.condition));
         for (condition, period) in [
             (PoisonMild, POISON_INTERVAL),
             (PoisonSevere, POISON_INTERVAL),
             (RegenerateHp, REGENERATION_INTERVAL),
             (RegenerateTp, REGENERATION_INTERVAL),
         ] {
-            if active.contains(condition)
+            if ticking.contains(condition)
                 && !self
                     .periodic
                     .iter()
@@ -755,7 +758,9 @@ impl Conditions {
                     continue;
                 }
                 effect.remaining -= 1;
-                if !effect.remaining.is_multiple_of(effect.period) {
+                if !effect.remaining.is_multiple_of(effect.period)
+                    || !active.contains(effect.condition)
+                {
                     continue;
                 }
             } else {

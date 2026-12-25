@@ -120,6 +120,10 @@ impl Battle {
         }
         let window = (60 - actor.reaction.combo_hits.max(0) / 2).clamp(1, 60) as u8;
         actor.reaction.stagger.window = window;
+        // Follow-up extends the wearer's own down window after the minimum applies.
+        if actor.equipment.reaction_ex.follow_up {
+            actor.reaction.stagger.window += 5;
+        }
         actor.reaction.stagger.initialized = true;
         if actor.equipment.reaction_ex.down_tp
             && self.random.next_u16() % 100 < actor.equipment.luck / 10 + 10

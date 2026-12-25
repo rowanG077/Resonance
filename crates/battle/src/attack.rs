@@ -2780,13 +2780,19 @@ mod tests {
         // The target's first poison visit follows the attacker's turn.
         assert_eq!(target.conditions.periodic_effects()[0].remaining, 360);
         target.conditions.cure(Cure::Physical);
+        assert!(!target.conditions.needs_cure(Cure::Physical));
+        // The hidden clock counts down, rearms, and approaches the next pulse.
+        for _ in 0..360 + 1 + 29 {
+            assert!(!target.advance_conditions(true));
+        }
+        assert_eq!(target.conditions.periodic_effects()[0].remaining, 331);
         target.conditions.apply_hit(crate::HitCondition {
             condition: Condition::PoisonSevere,
             chance: 100,
             value: 0,
         });
-        target.advance_conditions(true);
-        assert_eq!(target.conditions.periodic_effects()[0].remaining, 300);
+        assert!(target.advance_conditions(true));
+        assert_eq!(target.conditions.periodic_effects()[0].remaining, 330);
         battle.step(BattleInput::default())?;
         let target = &mut battle.actors[2];
         for _ in 0..=1800 {
