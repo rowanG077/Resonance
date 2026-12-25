@@ -260,8 +260,8 @@ impl Drawing<'_> {
                     continue;
                 }
                 let y = 80. + row as f32 * 26.;
-                self.text(menu_label(&captions.labels, key)?, [428., y], 16., GOLD)?;
-                self.number(a.into(), [526., y], [16., 24.], WHITE)?;
+                let label = menu_label(&captions.labels, key)?;
+                self.stat_row(label, a.into(), [428., y], 526., [16., 24.])?;
                 self.text(data.label("stat_arrow")?, [526., y], 16., 5)?;
                 self.number(
                     b.into(),

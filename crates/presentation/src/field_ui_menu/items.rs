@@ -576,12 +576,15 @@ impl Drawing<'_> {
             let cell = index + usize::from(equipment);
             let x = 104. + (cell % 4) as f32 * 128.;
             let y = 364. + (cell / 4) as f32 * 28.;
+            let right = x + 112.;
+            // Consumable target labels fade independently of their values.
+            let text = value.to_string();
             self.opacity = opacity;
-            self.text(
+            self.stat_caption(
                 data.label(key)?,
                 [x, y],
-                if equipment { 16. } else { 24. },
-                GOLD,
+                [if equipment { 16. } else { 24. }, 24.],
+                right - 16. * text.len() as f32,
             )?;
             let color = match value.cmp(&current) {
                 std::cmp::Ordering::Greater => 4,
@@ -589,7 +592,7 @@ impl Drawing<'_> {
                 _ => WHITE,
             };
             self.opacity = if equipment { opacity } else { base_opacity };
-            self.number(u32::from(value), [x + 112., y], [16., 24.], color)?;
+            self.number_text(&text, [right, y], [16., 24.], color)?;
         }
         if equipment && preview.is_none() {
             // Empty slots retain their category icon in the equipment summary.
