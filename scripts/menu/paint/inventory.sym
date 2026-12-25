@@ -1,0 +1,5 @@
+script menu;
+use menu::paint::inventory_layout;
+pub task run() {
+    inventory_layout::draw();
+}

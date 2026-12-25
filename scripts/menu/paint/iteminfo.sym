@@ -1,0 +1,131 @@
+script library;
+use game::items;
+use game::items::Kind;
+use game::items::Wearer;
+use game::paint;
+use menu::layout;
+use menu::captions;
+use game::paint::RichText;
+use game::paint::Sprite;
+use game::view;
+use menu::skin;
+use menu::gear;
+use std;
+use std::text::Text;
+pub fn blink(period: i32, duration: i32) -> i32 {
+    let phase = view::frame().tick % period;
+    if phase >= duration {
+        return 255;
+    }
+    let mut fade = phase * 512 / duration;
+    if fade >= 256 {
+        fade = 511 - fade;
+    }
+    return 255 - fade;
+}
+pub fn image(id: i32, x: i32, y: i32) {
+    layout::scaled_sprite(Sprite::ItemImages, id, x, y, 64, 64);
+}
+fn prose(text: RichText, count: i32, start: i32, caption_x: i32) {
+    for line in 0 .. count {
+        let row = start + line;
+        let right = skin::pick(row == 0, caption_x - 4, 612);
+        // Include the final cell in the fit. Controller icons stay 24 pixels wide.
+        let mut width = 20;
+        while width > 1 && i32(paint::rich_width(text, line, f32(width))) + width > right - 120 {
+            width -= 1;
+        }
+        paint::rich_line(text, line, 120.0, f32(344 + row * 26), f32(width));
+    }
+}
+pub fn description(id: i32) {
+    image(id, 36, 348);
+    let text = view::item_text(id);
+    let x = 612 - layout::width(text.caption, 20);
+    let mut count = paint::rich_lines(text.description);
+    // A trailing blank line is also the first line of the separate details.
+    if count > 1 && text.trailing_blank {
+        count -= 1;
+    }
+    prose(text.description, count, 0, x);
+    prose(text.details, paint::rich_lines(text.details), count, x);
+    layout::text(text.caption, x, 344, 20, 24, 5);
+}
+pub fn stat_label(index: i32, split: bool) -> Text {
+    if index == 0 {
+        if split {
+            return view::label(captions::ShopSlash);
+        }
+        return view::label(captions::ShopAttack);
+    } else if index == 1 {
+        return view::label(captions::ShopThrust);
+    } else if index == 2 {
+        return view::label(captions::ShopDefense);
+    } else if index == 3 {
+        return view::label(captions::ShopAccuracy);
+    } else if index == 4 {
+        return view::label(captions::ShopEvasion);
+    } else if index == 5 {
+        return view::label(captions::ShopIntelligence);
+    }
+    return view::label(captions::ShopLuck);
+}
+fn stat(label: Text, value: i32, x: i32, y: i32) {
+    skin::stat_row(label, value, x, y, x + 88, 16, 24);
+}
+fn elements(traits: game::party::ElementTraits) {
+    let attack = traits.attack;
+    if attack >= 0 {
+        layout::sprite(Sprite::Elements, attack, 532, 398);
+    }
+    let opacity = view::frame().opacity;
+    let alpha = opacity * blink(40, 15) / 255;
+    let resistance = gear::resistances(traits);
+    let mut x = 426;
+    for element in 0 .. 8 {
+        let amount = resistance[element];
+        if amount != 0 {
+            layout::sprite(Sprite::Elements, element, x, 372);
+            paint::opacity(alpha);
+            let sign = skin::pick_text(amount > 0, std::text::literal("+"), std::text::literal("-"));
+            layout::text(sign, x + 10, 382, 16, 16, 9);
+            paint::opacity(opacity);
+            x += 23;
+        }
+    }
+}
+fn statistics(id: i32, wearer: Wearer, split: bool) {
+    let stats = items::stats(id, wearer);
+    image(id, 36, 348);
+    stat(stat_label(0, split), stats.slash, 104, 372);
+    stat(stat_label(2, split), stats.defense, 200, 372);
+    stat(stat_label(3, split), stats.accuracy, 296, 372);
+    skin::stat_caption(view::label(captions::ShopDefense), 392, 372, 16, 24, 426);
+    if split {
+        stat(stat_label(1, split), stats.thrust, 104, 398);
+    }
+    stat(stat_label(5, split), stats.intelligence, 200, 398);
+    stat(stat_label(4, split), stats.evasion, 296, 398);
+    stat(stat_label(6, split), stats.luck, 392, 398);
+    skin::stat_caption(view::label(captions::ShopAttack), 488, 398, 16, 24, 532);
+    elements(stats.elements);
+    let caption = view::item_text(id).caption;
+    layout::text(caption, 612 - layout::width(caption, 20), 344, 20, 24, 5);
+}
+pub fn for_member(id: i32, show_stats: bool, wearer: Wearer) {
+    if show_stats {
+        let fit = items::fit(id, wearer);
+        if fit.kind != Kind::None {
+            let mut owner = Wearer::Base;
+            if fit.allowed {
+                owner = wearer;
+            }
+            statistics(id, owner, fit.split_attack);
+            return;
+        }
+    }
+    description(id);
+}
+pub fn information(id: i32, show_stats: bool) {
+    for_member(id, show_stats, Wearer::Base);
+}

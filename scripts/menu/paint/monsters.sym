@@ -1,0 +1,155 @@
+script menu;
+use std::math;
+use menu::book_state;
+use menu::paint::popup;
+use game::catalogue;
+use game::paint;
+use menu::widgets;
+use menu::captions;
+use game::paint::WindowStyle;
+use menu::layout;
+use game::paint::Sprite;
+use game::view;
+use menu::paint::book;
+use menu::paint::items;
+use menu::skin;
+use std;
+use std::format;
+use std::text::Text;
+const White: i32 = 9;
+const Gold: i32 = 8;
+fn difficulty(rank: i32) -> Text {
+    if rank == 0 {
+        return view::label(captions::MonsterNormal);
+    }
+    if rank == 1 {
+        return view::label(captions::MonsterHard);
+    }
+    return view::label(captions::MonsterMania);
+}
+// The rank and completion count remain above the model, even at full zoom.
+fn controls(info: catalogue::Directory, fade: i32) {
+    paint::plane(2);
+    let y = 20 - fade * 48 / 256;
+    layout::frame(380, y, 236, 32);
+    layout::text(view::label(captions::MonsterBattleRank), 388, y + 4, 18, 24, Gold);
+    layout::text(difficulty(info.rank), 536, y + 4, 18, 24, White);
+    let total = format::decimal(info.total);
+    let found = std::text::concat(format::padded(info.count, 3), std::text::concat(std::text::literal("/"), total));
+    let rate = std::text::concat(format::padded(book::completion(info.count, info.total), 3), std::text::literal("%"));
+    let text = std::text::concat(found, std::text::concat(std::text::literal(" "), rate));
+    layout::text(text, 408 + fade * 288 / 256, 60, 16, 16, White);
+    paint::plane(1);
+}
+fn pair(y: i32, left: Text, right: Text, a: i32, b: i32, scanned: bool) {
+    paint::opacity(255 - book_state::view.slide.fade);
+    layout::text(left, 40, y, 16, 24, Gold);
+    layout::text(right, 184, y, 16, 24, Gold);
+    paint::opacity(book_state::view.opacity);
+    if scanned {
+        layout::number(a, 168, y, 16, 24, White);
+        layout::number(b, 328, y, 16, 24, White);
+    } else {
+        let unknown = view::label(captions::MonsterUnknownStat);
+        layout::text(unknown, 88, y, 16, 24, White);
+        layout::text(unknown, 232, y, 16, 24, White);
+    }
+}
+fn statistics(stats: catalogue::Stats, rank: i32, scanned: bool) {
+    let hp = stats.hp *(2 + rank) / 2;
+    let tp = stats.tp *(2 + rank) / 2;
+    let attack = stats.attack *(4 + rank) / 4;
+    pair(118, view::label(captions::MonsterHp), view::label(captions::MonsterExperience), hp, stats.experience, scanned);
+    pair(142, view::label(captions::MonsterTp), view::label(captions::MonsterGald), tp, stats.gald, scanned);
+    pair(166, view::label(captions::MonsterAttack), view::label(captions::MonsterDefense), attack, stats.defense, scanned);
+}
+fn loot(id: i32, known: bool, y: i32, unknown: Text) {
+    if id == 0 {
+        return;
+    }
+    if !known {
+        layout::text(unknown, 64, y, 16, 24, White);
+        return;
+    }
+    let item = game::items::info(id);
+    items::category_icon(item.icon, 40, y);
+    layout::text(item.name, 64, y, 16, 24, White);
+}
+fn discoveries(row: i32, monster: catalogue::Monster) {
+    let unknown = view::label(captions::MonsterUnknownItem);
+    paint::opacity(255 - book_state::view.slide.fade);
+    layout::text(view::label(captions::MonsterDrops), 32, 190, 20, 24, Gold);
+    layout::text(view::label(captions::MonsterSteal), 32, 262, 20, 24, Gold);
+    layout::text(view::label(captions::MonsterLocation), 32, 318, 20, 24, Gold);
+    layout::text(view::label(captions::MonsterAttackElement), 32, 344, 20, 24, Gold);
+    layout::text(view::label(captions::MonsterWeak), 32, 370, 20, 24, Gold);
+    layout::text(view::label(captions::MonsterStrong), 32, 396, 20, 24, Gold);
+    paint::opacity(book_state::view.opacity);
+    for i in 0 .. 2 {
+        loot(monster.drops[i], monster.drops_known[i], 214 + i * 24, unknown);
+    }
+    loot(monster.steal, monster.steal_known, 288, unknown);
+    layout::text(skin::pick_text(monster.location_known, monster.location, unknown), 92, 318, 16, 24, White);
+    if monster.scanned {
+        for i in 0 .. monster.weaknesses {
+            layout::sprite(Sprite::Elements, catalogue::element(row, i, true), 112 + i * 24, 370);
+        }
+        for i in 0 .. monster.resistances {
+            layout::sprite(Sprite::Elements, catalogue::element(row, i, false), 112 + i * 24, 396);
+        }
+        let element = monster.attack_element;
+        if element >= 0 {
+            layout::sprite(Sprite::Elements, element, 112, 344);
+        }
+    }
+}
+fn details(rank: i32, count: i32) {
+    layout::highlight(32, 64, 120, 24, 255);
+    let selected = book_state::view.row;
+    if selected >= count {
+        return;
+    }
+    let mut entry = catalogue::entry(selected);
+    layout::text(view::label(captions::MonsterNumber), 32, 64, 20, 24, Gold);
+    layout::text(format::padded(entry.number, 3), 92, 64, 20, 24, White);
+    layout::text(entry.name, 32, 90, 24, 24, White);
+    // The title changes immediately. Everything below fades with the old model.
+    let row = book_state::view.model_row;
+    if row >= count {
+        return;
+    }
+    if row != selected {
+        entry = catalogue::entry(row);
+    }
+    let variant = book_state::view.variant;
+    let monster = catalogue::monster(row, math::min(variant, entry.variants - 1));
+    paint::opacity(book_state::view.opacity);
+    let category = monster.category;
+    layout::text(category, 320 - layout::width(category, 20), 64, 20, 24, White);
+    if monster.scanned && entry.maximum > 0 {
+        let number = format::ratio(variant + 1, entry.maximum + 1);
+        let text = std::text::concat(std::text::literal("("), std::text::concat(number, std::text::literal(")")));
+        layout::text(text, 336 - layout::width(text, 16), 102, 16, 16, White);
+    }
+    statistics(monster.stats, rank, monster.scanned);
+    discoveries(row, monster);
+}
+pub task run() {
+    skin::background();
+    let fade = book_state::view.slide.fade;
+    let info = catalogue::directory();
+    book::heading(view::label(captions::MonsterTitle), fade);
+    controls(info, fade);
+    let slide = fade * 344 / 256;
+    paint::offset(f32(- slide), 0.0);
+    widgets::frame(16.0, 60.0, 320.0, 368.0, true, false, WindowStyle::Normal);
+    let mut y = 72;
+    if book_state::view.listing {
+        y = book::list(32, book_state::view.cursor, book_state::view.first, book_state::view.scroll, info.count);
+    } else {
+        details(info.rank, info.count);
+    }
+    paint::offset(0.0, 0.0);
+    book::preview(32 - slide, y, fade);
+    popup::draw();
+}

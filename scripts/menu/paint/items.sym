@@ -1,0 +1,103 @@
+script library;
+use game::items::Kind;
+use game::items::Wearer;
+use game::paint;
+use game::paint::Caption;
+use menu::layout;
+use game::paint::Sprite;
+use game::view;
+use menu::paint::iteminfo;
+use menu::skin;
+pub fn category(index: i32) {
+    let label = view::label(Caption::InventoryTab(index));
+    layout::text(label,(612 - layout::width(label, 24)) / 2, 368, 24, 24, 9);
+}
+// A retained caption can be empty (-1), a tab (-2 - index) or an item handle.
+pub fn caption(id: i32, statistics: bool, wearer: Wearer) {
+    if id > 0 {
+        iteminfo::for_member(id, statistics, wearer);
+    } else if id < - 1 {
+        category(- 2 - id);
+    }
+}
+pub fn description(previous: i32, current: i32, blend: i32, opacity: i32, statistics: bool, wearer: Wearer) {
+    paint::opacity(255 - blend);
+    caption(previous, statistics, wearer);
+    paint::opacity(skin::pick(blend == 255, opacity, blend));
+    caption(current, statistics, wearer);
+    paint::opacity(opacity);
+}
+pub fn tab(index: i32, x: i32, y: i32, selected: bool) {
+    let tint = f32(skin::pick(selected, 255, 192)) / 255.0;
+    paint::sprite(Sprite::ItemTabs, index,[f32(x), f32(y), f32(x + 32), f32(y + 32)], paint::SpriteStyle::Whole([tint, tint, tint, 1.0]));
+}
+pub fn category_sprite(sprite: i32, x: i32, y: i32, size: i32) {
+    if sprite >= 0 {
+        layout::scaled_sprite(Sprite::Items, sprite, x, y, size, size);
+    }
+}
+// Equipment names use the size specified by the active menu artwork.
+pub fn category_icon(sprite: i32, x: i32, y: i32) {
+    if sprite >= 0 {
+        layout::sprite(Sprite::Items, sprite, x, y);
+    }
+}
+pub fn icon(sprite: i32, x: i32, y: i32, urgent: bool) {
+    if urgent {
+        let alpha = view::frame().opacity;
+        paint::opacity(alpha * iteminfo::blink(60, 15) / 255);
+        category_sprite(sprite, x, y, 24);
+        paint::opacity(alpha);
+    } else {
+        category_sprite(sprite, x, y, 24);
+    }
+}
+fn rating(id: i32, wearer: Wearer, weapon: bool) -> i32 {
+    if id <= 0 {
+        return 0;
+    }
+    let stats = game::items::stats(id, wearer);
+    return skin::pick(weapon, stats.slash, stats.defense);
+}
+fn blinking_marker(kind: Sprite, index: i32, x: i32, y: i32, color: i32, duration: i32) {
+    let size = view::sprite_size(kind, index);
+    let tint = view::palette(color);
+    let alpha = tint.a *(f32(iteminfo::blink(60, duration)) / 255.0);
+    paint::sprite(kind, index,[f32(x), f32(y), f32(x + size.width), f32(y + size.height)], paint::SpriteStyle::Whole([tint.r, tint.g, tint.b, alpha]));
+}
+pub fn marker(id: i32, wearer: Wearer, x: i32, y: i32) -> bool {
+    return marker_for_fit(id, wearer, game::items::fit(id, wearer), x, y);
+}
+pub fn marker_for_fit(id: i32, wearer: Wearer, fit: game::items::Fit, x: i32, y: i32) -> bool {
+    if fit.kind == Kind::None {
+        return false;
+    }
+    if !fit.allowed {
+        blinking_marker(Sprite::TechRanks, 1, x, y, 9, 20);
+        return false;
+    }
+    if fit.wearing {
+        blinking_marker(Sprite::EquipmentMarkers, 7, x, y, 4, 20);
+        return true;
+    }
+    if fit.kind == Kind::Accessory {
+        return true;
+    }
+    let weapon = fit.kind == Kind::Weapon;
+    let change = rating(id, wearer, weapon) - rating(fit.replaced, wearer, weapon);
+    let mut sprite = 6;
+    let mut duration = 20;
+    if change != 0 {
+        duration = 18;
+        let phase = view::frame().tick % 60;
+        sprite = 2;
+        if phase >= 9 && phase < 21 {
+            sprite =(phase - 9) / 6;
+        }
+        if change < 0 {
+            sprite += 3;
+        }
+    }
+    blinking_marker(Sprite::EquipmentMarkers, sprite, x, y, 9, duration);
+    return true;
+}

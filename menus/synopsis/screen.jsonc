@@ -1,0 +1,11 @@
+{
+  "access": "synopsis",
+  "module": "menu::synopsis",
+  "paint": "menu::paint::synopsis",
+  "entries": {
+    "menus/main": {
+      "label": "synopsis",
+      "order": 50
+    }
+  }
+}

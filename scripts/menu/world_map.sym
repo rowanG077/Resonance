@@ -1,0 +1,151 @@
+script menu;
+use std::math;
+use menu::item_state;
+use menu::world_map_state;
+use menu::world_map_state::List;
+use menu::world_map_state::Start;
+use menu::world_map_state::View;
+use menu::prompt;
+use game::ui;
+use game::ui::Action;
+use game::page;
+use game::world_map;
+use game::world_map::Directory;
+use game::world_map::Source;
+use menu::book;
+use menu::book_window::ScrollTicks;
+use menu::common;
+use menu::inventory_controls;
+use menu::map_rows;
+use menu::map_rows::Focus;
+const FadeStep: i32 = 32;
+fn fade(value: i32, target: i32) -> i32 {
+    if value < target {
+        return math::min(value + FadeStep, target);
+    }
+    return math::max(value - FadeStep, target);
+}
+fn navigate(before: List, action: Action, count: i32, rows: i32) -> List {
+    let cursor = inventory_controls::navigate(action, count, before.row, before.first, 1, rows);
+    return List {
+        row: cursor.row,
+        first: cursor.first,
+        scroll: cursor.scroll,
+    };
+}
+fn input(before: View, action: Action, data: Directory) -> View {
+    let mut view = before;
+    if action == Action::Details {
+        item_state::statistics = !item_state::statistics;
+        ui::cue(1);
+    } else if action == Action::Cancel {
+        ui::cue(3);
+        if view.focus == Focus::Locations {
+            view.slide.closing = true;
+        } else if view.focus == Focus::Shops {
+            view.focus = Focus::Locations;
+        } else {
+            view.focus = Focus::Shops;
+        }
+    } else if action == Action::Confirm {
+        if view.focus == Focus::Locations {
+            if data.shops == 0 {
+                ui::cue(4);
+                return view;
+            }
+            ui::cue(2);
+            view.focus = Focus::Shops;
+            view.shops = Start;
+        } else if view.focus == Focus::Shops {
+            if data.items == 0 {
+                ui::cue(4);
+                return view;
+            }
+            ui::cue(2);
+            view.focus = Focus::Items;
+            view.items = Start;
+        }
+    } else if view.focus == Focus::Locations {
+        view.locations = navigate(view.locations, action, data.locations, map_rows::LocationRows);
+    } else if view.focus == Focus::Shops {
+        view.shops = navigate(view.shops, action, data.shops, map_rows::ShopRows);
+        view.shops.scroll = 0;
+    } else {
+        view.items = navigate(view.items, action, data.items, map_rows::ItemRows);
+    }
+    return view;
+}
+fn settled(view: View) -> bool {
+    let ready = view.slide.fade == 0 && !view.slide.closing && view.locations.scroll == 0 && view.items.scroll == 0;
+    let shops_ready = view.shops_opacity == 255 * common::flag(view.focus != Focus::Locations);
+    let items_ready = view.items_opacity == 255 * common::flag(view.focus == Focus::Items);
+    return ready && shops_ready && items_ready;
+}
+// Finish a row scroll before either panel fades. Admit input on the final
+// tick of each animation, keeping the previous selection as its panel fades.
+fn advance(before: View) -> View {
+    let mut view = before;
+    view.slide = book::advance_slide(before.slide);
+    if view.slide.fade != 0 {
+        return view;
+    }
+    view.locations.scroll = inventory_controls::scroll_tick(view.locations.scroll, ScrollTicks);
+    view.items.scroll = inventory_controls::scroll_tick(view.items.scroll, ScrollTicks);
+    if view.locations.scroll == 0 && view.items.scroll == 0 {
+        let shop_target = 255 * common::flag(view.focus != Focus::Locations);
+        view.shops_opacity = fade(view.shops_opacity, shop_target);
+        if view.shops_opacity == shop_target {
+            view.items_opacity = fade(view.items_opacity, 255 * common::flag(view.focus == Focus::Items));
+        }
+    }
+    return view;
+}
+fn selection(source: Source, view: View) -> Directory {
+    return world_map::directory(source, view.locations.row, view.shops.row, view.items.row);
+}
+pub task run() {
+    let mut view = world_map_state::view;
+    let mut world = world_map_state::world;
+    if world < 0 {
+        world = selection(Source::Current, view).world;
+    }
+    let source = Source::Map(world);
+    view.slide = book::open_slide();
+    if view.slide.fade != 0 {
+        view.description_fade = common::description(240, false);
+    }
+    let mut first = true;
+    while true {
+        if await prompt::begin() {
+            if view.description_fade == 0 {
+                view.description_previous = view.description;
+            }
+            if book::active(view.slide) {
+                view = advance(view);
+                let mut data = selection(source, view);
+                if settled(view) {
+                    let before = view.items.row;
+                    view = input(view, ui::action(), data);
+                    if view.focus == Focus::Items && view.items.row != before {
+                        data = selection(source, view);
+                    }
+                }
+                view.description = 0;
+                if view.focus == Focus::Items {
+                    view.description = data.item;
+                }
+                view.description_fade = common::description(view.description_fade, view.description != view.description_previous);
+            }
+        } else {
+            if !first || view.slide.fade != 0 {
+                view.description_opacity = 255 - view.description_fade;
+            }
+            first = false;
+            world_map_state::world = world;
+            world_map_state::view = view;
+            page::motion(0, 0, settled(view));
+            page::paint();
+        }
+        await ui::next_tick();
+    }
+}

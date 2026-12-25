@@ -1,0 +1,37 @@
+script library;
+use game::items;
+use game::items::Entry;
+use menu::inventory_window::Focus;
+use menu::inventory_window::Notice;
+pub instance bottle: i32 = - 1;
+pub instance description_fade: i32 = 0;
+pub instance description_opacity: i32 = 255;
+pub instance description_previous: i32 = - 1;
+pub instance destination: i32 = - 1;
+pub instance notice: Notice = Notice::None;
+pub instance notice_item: i32 = - 1;
+pub instance original_first: i32 = 0;
+pub instance original_row: i32 = 0;
+pub instance page_closing: bool = false;
+pub instance page_fade: i32 = 0;
+pub instance result: i32 = - 1;
+pub instance scroll: i32 = 0;
+pub instance selected: i32 = 0;
+pub instance target: i32 = 0;
+pub instance target_all: bool = false;
+pub instance target_closing: bool = false;
+pub instance target_equipment: bool = false;
+pub instance target_opacity: i32 = 0;
+pub instance target_preview: i32 = 0;
+pub instance target_ticks: i32 = 0;
+pub visit category: i32 = 1;
+pub visit first: i32 = 0;
+pub visit focus: Focus = Focus::List;
+pub visit row: i32 = 0;
+// Combat remembers its own cursor between encounters.
+pub session battle_row: i32 = 0;
+pub session battle_first: i32 = 0;
+// Closing the transformation panel restores the ordinary list immediately.
+pub fn entry(index: i32) -> Entry {
+    return items::entry(category, focus == Focus::Transform && !target_closing, index);
+}

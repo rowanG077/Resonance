@@ -1,0 +1,151 @@
+script menu;
+use menu::collection_state;
+use menu::item_state;
+use menu::prompt;
+use game::collection;
+use game::page;
+use game::ui;
+use game::ui::Action;
+use menu::book;
+use menu::book_window::Columns;
+use menu::book_window::Rows;
+use menu::book_window::ScrollTicks;
+use menu::collection_state::Cursor;
+use menu::collection_state::view;
+use menu::common;
+use menu::inventory_controls;
+use menu::inventory_window;
+const Navigate: i32 = 1;
+const Confirm: i32 = 2;
+const Cancel: i32 = 3;
+fn caption(c: Cursor, count: i32) -> i32 {
+    if c.categories {
+        return inventory_window::category_id(c.category + 1);
+    }
+    if c.row < count {
+        return collection::item(c.category, c.row).id;
+    }
+    return - 1;
+}
+// Empty tabs pause the crossfade and retain the last visible opacity.
+fn blend(before: Cursor) -> Cursor {
+    let mut c = before;
+    c.description_fade = common::description(c.description_fade, c.description_previous != c.current);
+    c.description_opacity = 255 - c.description_fade;
+    return c;
+}
+fn update(before: Cursor, action: Action, count: i32) -> Cursor {
+    let mut c = before;
+    // Signed phases keep the list moving for four ticks in either direction.
+    if c.scroll != 0 {
+        c.scroll = inventory_controls::scroll_tick(c.scroll, ScrollTicks);
+        if c.scroll != 0 {
+            return c;
+        }
+    }
+    if action == Action::Details {
+        item_state::statistics = !item_state::statistics;
+        ui::cue(Navigate);
+        return c;
+    }
+    if action == Action::Cancel {
+        if c.categories {
+            c.slide.closing = true;
+        } else {
+            c.categories = true;
+        }
+        ui::cue(Cancel);
+        return c;
+    }
+    let previous = c.categories && action == Action::Left || !c.categories && action == Action::PreviousTab;
+    let next = c.categories && action == Action::Right || !c.categories && action == Action::NextTab;
+    if previous || next {
+        let mut delta = 1;
+        if previous {
+            delta = - 1;
+        }
+        c.category = common::wrap(c.category, inventory_window::TabCount - 1, delta);
+        c.row = 0;
+        c.first = 0;
+        ui::cue(Navigate);
+        return c;
+    }
+    if c.categories {
+        if action == Action::Down || action == Action::Confirm {
+            c.categories = false;
+            c.row = 0;
+            c.first = 0;
+            ui::cue(Confirm);
+        }
+        return c;
+    }
+    if action == Action::Up && c.row < Columns {
+        c.categories = true;
+        ui::cue(Navigate);
+    } else {
+        let list = inventory_controls::navigate(action, count, c.row, c.first, Columns, Columns * Rows);
+        c.row = list.row;
+        c.first = list.first;
+        c.scroll = list.scroll;
+    }
+    return c;
+}
+// The bookmark outlives this book instance within the same menu visit.
+fn remember(c: Cursor) {
+    collection_state::category = c.category;
+    collection_state::row = c.row;
+    collection_state::first = c.first;
+}
+pub task run() {
+    // Reopen on the remembered item, unless its tab has become shorter.
+    let mut cursor = view;
+    cursor.category = collection_state::category;
+    cursor.row = collection_state::row;
+    cursor.first = collection_state::first;
+    cursor.slide = book::open_slide();
+    let mut count = collection::category(cursor.category).count;
+    if cursor.row >= count {
+        cursor.row = 0;
+        cursor.first = 0;
+    }
+    cursor.current = caption(cursor, count);
+    if game::ui::route().entering {
+        cursor.description_fade = 240;
+        if count > 0 {
+            cursor = blend(cursor);
+        }
+    } else {
+        cursor.scroll = collection_state::scroll;
+        cursor.description_opacity = collection_state::description_opacity;
+    }
+    while true {
+        if await prompt::begin() {
+            if cursor.description_fade == 0 {
+                cursor.description_previous = cursor.current;
+            }
+            if book::active(cursor.slide) {
+                cursor.slide = book::advance_slide(cursor.slide);
+                let action = ui::action();
+                if cursor.slide.fade == 0 &&(action != Action::Idle || cursor.scroll != 0) {
+                    cursor = update(cursor, action, count);
+                }
+                // Refresh discoveries without sorting an unchanged tab on idle ticks.
+                let length = collection::category(cursor.category).count;
+                if length != count || action != Action::Idle {
+                    count = length;
+                    cursor.current = caption(cursor, count);
+                }
+                if count > 0 {
+                    cursor = blend(cursor);
+                }
+            } else {
+                remember(cursor);
+            }
+        } else {
+            view = cursor;
+            page::motion(0, 0, !cursor.slide.closing && cursor.slide.fade == 0 && cursor.scroll == 0);
+            page::paint();
+        }
+        await ui::next_tick();
+    }
+}

@@ -1,0 +1,39 @@
+script library;
+use menu::book_window::Slide;
+pub const DefaultYaw: f32 = 330.0;
+// Figurines and Monsters each own a separate instance of the same view.
+pub struct Book {
+    slide: Slide,
+    count: i32,
+    row: i32,
+    cursor: i32,
+    first: i32,
+    scroll: i32,
+    listing: bool,
+    variant: i32,
+    model_row: i32,
+    opacity: i32,
+    started: bool,
+    tick: i32,
+    yaw: f32,
+    distance: f32,
+}
+pub instance view: Book = Book {
+    slide: Slide {
+        fade: 0,
+        closing: false,
+    },
+    count: 0,
+    row: 0,
+    cursor: 0,
+    first: 0,
+    scroll: 0,
+    listing: false,
+    variant: 0,
+    model_row: 0,
+    opacity: 0,
+    started: false,
+    tick: 0,
+    yaw: DefaultYaw,
+    distance: 0.0,
+};

@@ -1,0 +1,10 @@
+script library;
+// Navigation and drawing share the same lists and visible rows.
+pub enum Focus {
+    Locations,
+    Shops,
+    Items,
+}
+pub const LocationRows: i32 = 9;
+pub const ShopRows: i32 = 8;
+pub const ItemRows: i32 = 8;

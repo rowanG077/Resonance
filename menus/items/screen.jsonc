@@ -1,0 +1,11 @@
+{
+  "access": "items",
+  "module": "menu::items",
+  "paint": "menu::paint::inventory",
+  "entries": {
+    "menus/main": {
+      "label": "items",
+      "order": 60
+    }
+  }
+}

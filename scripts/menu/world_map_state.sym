@@ -1,0 +1,44 @@
+script library;
+use menu::book_window::Slide;
+use menu::map_rows::Focus;
+pub struct List {
+    row: i32,
+    first: i32,
+    scroll: i32,
+}
+pub const Start: List = List {
+    row: 0,
+    first: 0,
+    scroll: 0,
+};
+pub struct View {
+    slide: Slide,
+    focus: Focus,
+    locations: List,
+    shops: List,
+    items: List,
+    shops_opacity: i32,
+    items_opacity: i32,
+    description: i32,
+    description_previous: i32,
+    description_fade: i32,
+    description_opacity: i32,
+}
+pub instance view: View = View {
+    slide: Slide {
+        fade: 0,
+        closing: false,
+    },
+    focus: Focus::Locations,
+    locations: Start,
+    shops: Start,
+    items: Start,
+    shops_opacity: 0,
+    items_opacity: 0,
+    description: 0,
+    description_previous: 0,
+    description_fade: 0,
+    description_opacity: 0,
+};
+// Items chooses which map to open before this screen starts.
+pub visit world: i32 = - 1;
