@@ -42,6 +42,10 @@ For a directional combo, hold the recorded direction as you press the
 buttons. Check TP before and after use without any TP modifiers. If you
 put `wolf-cost` first, the loader has no inherited Ghost Wolf entry to patch.
 
+Check which version of an arte you edited. Several imported moves share
+a display name. Automatic elemental substitutions charge the base arte's
+TP cost. Selecting a learned elemental variant directly charges its own.
+
 ## Give the player access
 
 Open `mods/ghost-wolf/characters/lloyd/learning.patch.sym`.
@@ -121,13 +125,39 @@ gap of 120, the old action could travel 190 to clear the target. The new
 budget permits only 140. Check both hits and final facing before touching
 the power values.
 
-Keep events at the same update in their original order. Animation samples
-and gameplay updates use different units. Stretching a GLB won't move the
-contacts. An authored martial timeline also differs from the imported
-`native_normal` action selected by `battle/profiles/lloyd/profile.jsonc`
-under `normal_attacks.neutral`. Follow that action to
-`battle/artes/normals/lloyd/neutral/action.jsonc` to see where the native
-character and role are selected.
+Keep events at the same update in order. They run before any
+`pose_sequence` poses due then. Earlier blend holds shift the sequence's
+pose times. An `after_previous` pose waits for the previous clip to finish.
+The contacts, `duration` and `chain_at` stay on the absolute action clock.
+If you stretch a GLB, check the [pose and hit timing](prism-cross.md).
+
+## Change a normal attack
+
+Follow `normal_attacks.neutral` in `battle/profiles/lloyd/profile.jsonc`
+to `battle/artes/normals/lloyd/neutral/action.jsonc`. Its `native_normal`
+execution selects a character and role from `bindings/normal-attacks.jsonc`.
+To give Lloyd an original neutral attack, point that role at your own
+martial action. Check three settings on the profile.
+
+- `reach` is **[maximum, minimum]** in world units.
+- `continuation` controls the next normal. Grounded up, down and side
+  request rising, thrust and low. In the air, down requests aerial-thrust
+  and other directions request aerial-slash. Omitting the continuation
+  ends the normal combo.
+- Put any `chain_retry_at` between the action's `chain_at` and its end.
+  Omitting `chain_at` leaves no opening for a follow-up.
+
+For imported artes with `native_recipe`, inspect
+`bindings/martial-attacks.jsonc`. Several variants can use one track.
+Launch ticks already include pose blends. A `contact_burst` needs a hit.
+If chaining seems late, check `chain_delay`. Sword Rain Alpha opens at
+tick 57 with a 27-tick penalty below proficiency 4 (200 uses).
+
+To retime a portrait on a martial `presentation` track, compare
+`[20, {"cutin": {"duration": 44, "hold_ticks": 50}}]` with the same
+event without `hold_ticks`. Both show the portrait for 44 ticks starting
+at tick 20. Only the first pauses combat. Enemies use `skill_presentation`
+for these commands.
 
 ## Put Ghost Wolf in Unison
 
@@ -140,6 +170,17 @@ A placement sets where and for how long the arte acts. Combination recipes
 are separate ordered lists in `battle/unison.jsonc`. By default the arte
 counts as its own ingredient. A placement's `matches` can make it count
 as another ingredient while retaining its timing.
+
+Elemental variants use their base placement. Summons are excluded.
+Preserve recipe order and repeated ingredients. For example, Cross Thrust
+accepts two copies of Sonic Thrust. Emptying a combination's `recipes`
+disables it. Each combination selects a scene, participant count and
+duration. Optional `execution` sets the two roles' phases, events and voices.
+
+To adjust pauses, look under `host`. An arte that ends after the current
+deadline extends it by `entry_recovery` past that arte's end. An earlier
+finish leaves the deadline alone. `prelude.duration` times the joint pose
+and `combination_recovery` adds time after the combination.
 
 ## Compare Haste
 
@@ -163,3 +204,68 @@ arte description. The clock [visual](effects.md) and its ticking sounds
 are scheduled separately. Raine's chant comes from
 `battle/profiles/raine/profile.patch.sym`. Haste targets an ally, so it
 doesn't appear in Unison.
+
+For voice timing, check the profile's `casting_voices`. The chant starts
+with `chant_ticks` plus 20 battle ticks remaining at 60 ticks per second.
+Replacing audio leaves this timing intact. If a cast can finish too soon,
+enable `rules.casting.fallback_when_idle` on the arte and supply a shorter
+fallback. The game tries it with `fallback_ticks` plus 20 ticks left if
+the actor's voice channel is free.
+
+## Retime Angel Feathers
+
+For Steam spells, look up `rules.casting.action` in the arte. Some numbers
+lead to shared releases in `battle/projectiles.jsonc`. Editing
+`support_spells.236` changes First Aid for Raine, Kratos and Zelos in battle.
+Field healing still uses each arte's `menu.field_use`. For Fire Ball's
+velocity and timing, open `resident_spells.204.release`.
+
+Angel Feathers uses action 267, a stored scene. In a Steam import the
+caster gets 60 ticks of armor and the three feathers launch at active ticks
+20, 28 and 36. To extend protection and advance the first launch, save
+`workshop/feathers/battle/scenes/angel-feathers-0267/scene.patch.sym`.
+
+```text
+script assets;
+use assets::Scene;
+
+pub fn patch(original: Scene) -> Scene {
+    let mut scene = original;
+    scene.caster_protection = Some(Scene::CasterProtection::Armor(75));
+    match original.spell_recipe {
+        Some(recipe) => {
+            match recipe {
+                Scene::SpellRecipe::FixedPattern(pattern) => {
+                    let mut changed = pattern;
+                    changed.contacts[0].tick = 18;
+                    scene.spell_recipe = Some(changed);
+                },
+                _ => {}
+            }
+        },
+        None => {}
+    }
+    return scene;
+}
+```
+
+```sh
+./resonance --no-default-mods --mod workshop/feathers --check-mods battle/scenes/angel-feathers-0267/scene.jsonc
+```
+
+Look for armor 75 and launch ticks **18, 28, 36**. The match leaves other
+recipe kinds intact. This edit assumes a fixed pattern still has at least
+one contact. In this scene all three contacts use projectile row 1,
+the second row. Changing that projectile would affect all three feathers.
+
+Count 60 opening ticks from release. The scene initializes on tick 61,
+when protection starts. Active tick 0 follows on tick 62. Each contact's
+`effect_members` play on its launch tick and collision checks start one
+update later. Use `effects` for independent visuals such as early warnings.
+For a moving emitter, see [scene paths](effects.md#reuse-imported-artwork).
+
+Other scene clocks have different starting points. For a healing spell,
+`recovery.ticks` counts initialization as 0. Each listed tick opens a
+window lasting `recovery.duration` updates. A `scene_target` stays bound
+to the original ally while an `area` checks current positions each update.
+A summon starts its own clock after its entry animation.

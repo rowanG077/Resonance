@@ -20,7 +20,7 @@ its original digit 3; no substitute font or replacement button geometry is used.
 `sources.json` records the upstream variants and label adaptations.
 
 Each tile is 256 × 256. `atlas.json` maps normal and pressed rectangles. The
-4096 × 3840 KTX2 atlas, layout and complete `atlas.svg` are stored in the repo.
+4096 × 4096 KTX2 atlas, layout and complete `atlas.svg` are stored in the repo.
 `atlas.svg` is under 10 MB and uses normal Git storage. Its nested SVGs have
 unique IDs so each tile retains its own gradients. Normal builds and cooking
 use the stored KTX2 and layout; no SVG tools or rasterizer are required.

@@ -17,6 +17,7 @@
 - [Equipment and battle effects](equipment.md)
 - [Characters, growth and skills](characters.md)
 - [Costumes, models and animation](models.md)
+- [Edit a clip in Blender](animation.md)
 
 # Battle
 
@@ -39,7 +40,12 @@
 
 - [Music, voices and sound effects](audio.md)
 - [Menus, fonts and textures](interface.md)
+- [Add a language or dub](localization.md)
 - [Movies and the opening sequence](movies.md)
+
+# Reference
+
+- [SymphoniaScript reference](language-reference.md)
 
 # Release
 

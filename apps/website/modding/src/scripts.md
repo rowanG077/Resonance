@@ -80,25 +80,34 @@ Keep the asset for Lloyd, the visit counter and the task in `journal.sym`.
 Add `// localized messages` on its own line at the very end of that
 script and press Enter.
 
-For a Dutch translation, create `localization/dutch/language.jsonc` with
+To [add Dutch](localization.md#add-a-language), create `localization/nl/language.jsonc` with
 `{"label":"Nederlands"}`. Save the following as
-`localization/dutch/scripts/trail_log/journal.messages`.
+`localization/nl/scripts/trail_log/journal.messages`.
 
-```rust
+```text
 message first(who: text::Character) = "{who} begon een reisverslag.";
 message progress(n: i32, total: i32) = "Reisverslag: bezoek {n} van {total}.";
 ```
 
-Lloyd's name still comes from the player's save. The declarations use
-the same names and types in each language, so the task can call them
-without checking the language. If a file is missing, the game uses its
-English translation.
+Lloyd's name still comes from the player's save. Keep names, visibility
+(`pub` for exports), parameter order and types the same in every file.
+Inside a [message template](language-reference.md#message-templates)
+you can move `{who}` to suit the translation. A library the task imports
+can have a translation of its own. If a file is missing, the game uses
+its English translation. Voice recordings follow the
+[dub setting](localization.md#add-a-dub) independently.
 
 From a checkout, check the Dutch text against your shared task.
 
 ```sh
-cargo run -p resonance-script -- check --messages-root workshop/trail-log/localization/dutch/scripts workshop/trail-log/scripts trail_log::journal
+cargo run -p resonance-script -- check --messages-root workshop/trail-log/localization/nl/scripts workshop/trail-log/scripts trail_log::journal
 ```
+
+The checker needs a complete table for every selected module, import
+or included part that ends with the marker. It reads only the language
+directory you give it. Test fallback and layer order in the game.
+For a split scenario, pass the same `--messages-root` to `fmt` to
+resolve labels. Formatting writes only the shared `.sym` files.
 
 ## Make your own diff
 
@@ -151,7 +160,7 @@ Open `mods/martel-chamber/fields/martel-chamber/scenario.sym`. The
 declares shared assets, maps events to tasks and sets up the room. Near
 the bottom you'll find lines like these.
 
-```rust
+```text
 include "puzzles/gate.sym";
 include "puzzles/towers.sym";
 include "cutscenes/inscription.sym";
@@ -166,9 +175,15 @@ refer to messages in `dialogue.sym`.
 To split your own field, move whole tasks into a new file and put an
 `include` where they used to be. Keep the header, imports and shared
 asset declarations in the entry file. Each include is relative to the
-file that contains it. You can nest includes. Give tasks unique names
-across the field and coordinate writes to `memory` because all parts run
-as one program.
+file that contains it. Use forward slashes and names such as
+`gate_switches.sym` in the same directory or a subdirectory. You can
+nest includes. Include each file once. All parts share task names,
+labels, `memory` and one message table.
+
+To keep the original layout, replace a moved block with its include in
+the same place. You can move the whole `auxiliary:` section into a final
+`include "dialogue.sym";`. If that moves the `// localized messages` marker,
+move each language's table to the matching `dialogue.messages` path too.
 
 From a checkout, check the example through its entry point.
 
@@ -187,7 +202,7 @@ supplied by your mod. Add the event or call that runs the new task.
 
 | What you edited | How to see it |
 | --- | --- |
-| An existing selected gameplay `.sym`, an import it uses, or an existing scenario diff | Re-enter the field or replay the skit. For a field cutscene, reload the field itself. |
+| An existing gameplay `.sym`, import, message table or script diff | Re-enter the field, replay the skit or reopen the model preview. A field cutscene reloads with its field. |
 | A `.jsonc`, a `.patch.sym`, a library used by an asset patch, or `overlay.sym` | Restart the game to rebuild the library. |
 | A new, removed or renamed file, or the order of mods | Restart so the loader discovers the new set. |
 | A texture, recording or model | Restart and visit the place that uses it to check the selected media. |
@@ -198,19 +213,19 @@ change a conversation already in progress. You cannot apply a
 
 ## Choose a script tool
 
-Use `--check-mods` for asset patches, overlays and links. The
-[story chapter](story.md) shows how to compile a new `script field;` module
-with the repository's `resonance-script` tool. It can also list operations
-available on each host. From a source checkout, try these commands.
+Use `--check-mods` for asset patches, overlays and links. To check a
+scenario with a complete translation from a source checkout, give
+`resonance-script` the two matching directories. This checks the
+installed French version of the Iselia scenario without mod patches.
 
 ```sh
-cargo run -p resonance-script -- api field
-cargo run -p resonance-script -- api world
-cargo run -p resonance-script -- api model
+cargo run -p resonance-script -- check --assets local/steam-assets \
+    --messages-root local/steam-assets/localization/french/fields/iselia-0332 \
+    local/steam-assets/fields/iselia-0332 scenario
 ```
 
-An imported `script scenario;` calls `native::` operations. A new
-`script field;` task uses modules such as `game::party`. Keep calls in the
-language and host used by the surrounding program. See the
-[SymphoniaScript guide](https://github.com/rowanG077/Resonance/blob/main/docs/symphonia-script.md)
-for the syntax and the original scenario operations.
+An imported `script scenario;` calls
+[`native::` operations](language-reference.md#original-native-operations).
+A [new field task](story.md) uses modules such as `game::party`.
+Use the [host API listing](symphonia-script.md#find-the-next-operation)
+to find the calls available to a task.

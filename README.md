@@ -2,8 +2,8 @@
 
 Resonance is an open-source reimplementation of *Tales of Symphonia* built
 with Rust and Bevy. It runs natively on Windows, Linux and macOS. The importer
-turns game data into editable files so you can change dialogue, build new
-areas or add battle moves.
+turns game data into editable files. The [modding guide](apps/website/modding/src/SUMMARY.md)
+shows how to change dialogue, build new areas and add battle moves.
 
 ## What you need to play
 
