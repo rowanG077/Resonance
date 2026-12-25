@@ -2891,8 +2891,9 @@ fn capture_field_cached(
         .resource::<super::loading::Resident>()
         .active
         .store(true, std::sync::atomic::Ordering::Release);
+    let render_plugin = super::renderer::plugin(&mut app, false);
     app.add_plugins(
-        super::renderer::default_plugins()
+        super::renderer::render_plugins(render_plugin)
             .set(AssetPlugin {
                 file_path: renderer.root.to_string_lossy().into_owned(),
                 ..default()

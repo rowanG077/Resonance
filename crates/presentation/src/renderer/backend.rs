@@ -60,11 +60,17 @@ fn resolve(
 }
 
 fn default_settings() -> WgpuSettings {
-    WgpuSettings {
+    let mut settings = WgpuSettings {
         #[cfg(target_os = "windows")]
         backends: Some(wgpu::Backends::DX12.with_env()),
         ..default()
-    }
+    };
+    // Let Vulkan drivers reporting a zero conformance version (e.g. Borealis)
+    // reach the same feature and limit checks as other drivers.
+    settings
+        .instance_flags
+        .insert(wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER);
+    settings
 }
 
 fn filter_adapters(adapters: &mut Vec<wgpu::AdapterInfo>, name: Option<&str>, fallback: bool) {
