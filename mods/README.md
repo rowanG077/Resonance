@@ -2,7 +2,7 @@
 
 The Steam library includes the [import corrections](../crates/steam-importer/src/corrections/README.md).
 The CLI installs Ghost Wolf in `local/mods/000100-ghost-wolf` if missing.
-The [optional GameCube mod](../docs/cooking.md#optional-gamecube-mod) loads
+The [optional GameCube mod](../docs/installation.md#optional-gamecube-visuals) loads
 before it at priority `000001`.
 
 ## Example mods

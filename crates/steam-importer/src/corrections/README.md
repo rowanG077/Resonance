@@ -5,7 +5,7 @@ metadata and media into `local/steam-assets` before publishing the library.
 Focused imports apply the same corrections to the resources they rebuild.
 Run `resonance --no-default-mods` to see the corrected base on its own.
 
-Use the imported files as the starting point for [mod edits](../../../../docs/editable-content.md).
+Use the imported files as the starting point for [mod edits](../../../../apps/website/modding/src/first-mod.md).
 Keep the library private. The importer builds it from your own Steam files.
 
 ## Scripts and audio
@@ -46,6 +46,6 @@ Keep the library private. The importer builds it from your own Steam files.
 * [Menus](../menu_art.rs) use GameCube window dimensions and number colors
   with Steam artwork.
 
-The [optional GameCube mod](../../../../docs/cooking.md#optional-gamecube-mod)
+The [optional GameCube mod](../../../../docs/installation.md#optional-gamecube-visuals)
 can replace approximations with original disc artwork, including wing layers
 and selected battle effects.
