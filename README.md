@@ -26,13 +26,18 @@ follow its bundled README. Older versions require both GameCube discs.
 
 ## Development setup
 
-Install Git and [rustup](https://rustup.rs/) on the system where you'll build.
-Rustup selects the [pinned Rust version](rust-toolchain.toml) automatically.
+Install Git and follow the steps for your platform.
+
+### macOS
+
+Run `xcode-select --install` for Git and the Xcode Command Line Tools.
+Install [Nix](https://nixos.org/download/). If flakes are disabled, add
+`extra-experimental-features = nix-command flakes` to `~/.config/nix/nix.conf`.
 
 ### Windows
 
 For a native build, install [Visual Studio Build Tools](https://rust-lang.github.io/rustup/installation/windows-msvc.html)
-with **Desktop development with C++** and the Windows SDK.
+with **Desktop development with C++** and the Windows SDK, then install [rustup](https://rustup.rs/).
 
 For [WSL](https://learn.microsoft.com/en-us/windows/wsl/install), run
 `wsl --install -d Ubuntu-24.04` in PowerShell as administrator. Follow the
@@ -41,7 +46,9 @@ session with Vulkan to run the game.
 
 ### Linux
 
-On Ubuntu 24.04, install your GPU's Vulkan driver and these packages.
+Install your GPU's Vulkan driver. If you use Nix with flakes enabled, skip
+to [Build and run](#build-and-run). Otherwise, install [rustup](https://rustup.rs/)
+and the build dependencies. On Ubuntu 24.04, run
 
 ```sh
 sudo apt update
@@ -49,13 +56,6 @@ sudo apt install git curl build-essential pkg-config libasound2-dev libdbus-1-de
   libudev-dev libvulkan-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
   libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev
 ```
-
-If you use Nix with flakes enabled, `nix develop` in the repository root
-provides Rust and the build dependencies.
-
-### macOS
-
-Run `xcode-select --install` in Terminal to install the Xcode Command Line Tools.
 
 ### Build and run
 
@@ -67,6 +67,14 @@ cd Resonance
 ```
 
 If `crates/steam-importer` is missing, run `git switch steam-importer`.
+
+On **macOS** and **Linux with Nix**, run this from the repository root in
+each new terminal. The shell provides Rust, Cargo and the build dependencies.
+
+```sh
+nix develop
+```
+
 You can check both executables without game files.
 
 ```sh
