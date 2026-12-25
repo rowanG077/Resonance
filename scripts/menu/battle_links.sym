@@ -1,0 +1,28 @@
+script library;
+use std::math;
+use game::paint;
+use game::ui;
+use menu::widgets;
+use menu::pixels;
+const Visible: i32 = 4;
+pub fn draw(row: i32, count: i32) {
+    let first = math::max(0, row - Visible + 1);
+    let rows = math::min(Visible, count);
+    pixels::frame(152, 224, 328, 32 + 28 * rows);
+    paint::clip(f32(164), f32(232), f32(300), f32(16 + 28 * rows));
+    for line in 0 .. rows {
+        let index = first + line;
+        let y = 240 + 28 * line;
+        if index == row {
+            pixels::highlight(172, y, 288, 26);
+            widgets::cursor(172.0, f32(y), paint::Cursor::Animated);
+        }
+        let link = ui::link(index);
+        let mut color = 9;
+        if !link.enabled {
+            color = 8;
+        }
+        pixels::label(link.label, 196, y, 22, color);
+    }
+    paint::end_clip();
+}

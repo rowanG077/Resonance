@@ -1,0 +1,240 @@
+script library;
+use std::math;
+use menu::battle_state;
+use menu::items_state;
+use game::battle;
+use game::battle::Command;
+use game::ui;
+use game::battle::MenuPage;
+use game::battle::Request;
+use game::battle::Sample;
+use game::ui::Action;
+use menu::common;
+use menu::inventory_window::Columns;
+use menu::inventory_controls;
+use menu::inventory_controls::Cursor;
+const Navigate: i32 = 1;
+const Confirm: i32 = 2;
+const Cancel: i32 = 3;
+const Error: i32 = 4;
+const Page: i32 = 38;
+const Browse: i32 = - 2;
+const Back: i32 = - 1;
+fn reset_inventory() {
+    items_state::page_fade = 255;
+    items_state::description_previous = - 1;
+    items_state::description_opacity = 15;
+    items_state::scroll = 0;
+    battle_state::pending = Browse;
+}
+pub fn open() {
+    battle_state::selection_age = 0;
+    battle_state::anchor = - 1;
+    battle_state::previous = - 1;
+    battle_state::trail_age = 28;
+    reset_inventory();
+}
+pub fn command() -> Command {
+    let order = [Command::Tech, Command::Unison, Command::Strategy, Command::Equipment, Command::Items, Command::Escape];
+    return order[battle_state::selected];
+}
+// Remember the anchor shown before this tick. The battle may accept or
+// reject an action after yielding, so paint resolves the new anchor.
+fn remember_cursor(active: MenuPage) {
+    if active == MenuPage::Enemy || active == MenuPage::TechTarget {
+        battle_state::anchor = - 1;
+        battle_state::selection_age = 0;
+        return;
+    }
+    let mut anchor = battle_state::selected;
+    if active == MenuPage::User || active == MenuPage::Ally {
+        anchor = 6 + battle_state::actor;
+    }
+    let last = battle_state::anchor;
+    if last != anchor {
+        battle_state::previous = last;
+        battle_state::anchor = anchor;
+        battle_state::trail_age = 1;
+    } else {
+        battle_state::trail_age = math::min(28, battle_state::trail_age + 1);
+    }
+    battle_state::selection_age =(battle_state::selection_age + 1) % 360;
+}
+// Start with Inventory to choose the item before its user. Once both
+// choices are in, combat determines whether the item needs a target.
+fn first_picker() -> Request {
+    return Request::User;
+}
+fn after_picker(picker: Request) -> Request {
+    if picker != first_picker() {
+        return Request::Target;
+    }
+    if picker == Request::User {
+        return Request::Inventory;
+    }
+    return Request::User;
+}
+fn strip(input: Sample) {
+    // Movement precedes activation. Changing characters consumes both the
+    // confirm and cancel edges, but still allows the cursor to move.
+    if input.step != 0 {
+        battle_state::selected = common::wrap(battle_state::selected, 6, input.step);
+        battle_state::selection_age = 0;
+        ui::cue(Navigate);
+    }
+    let confirm = !input.change_character && input.confirm;
+    let cancel = !input.change_character &&(input.cancel || input.open);
+    let selected = command();
+    let mut request = Request::Stay;
+    if confirm {
+        request = Request::Open;
+        if selected == Command::Items {
+            reset_inventory();
+            request = first_picker();
+        }
+    }
+    battle::submit(battle::Order::Strip(selected, request, cancel, input.change_character, input.control_mode, input.formation));
+}
+fn enemy(input: Sample, scan: bool) -> i32 {
+    if input.count == 0 {
+        return - 1;
+    }
+    let mut row = 0;
+    let mut successor = 0;
+    while row < input.count {
+        let actor = battle::enemy(row);
+        if actor == input.target {
+            // Lens confirms the current actor. Tech moves before confirming.
+            if scan && input.confirm {
+                return actor;
+            }
+            return battle::enemy(common::wrap(row, input.count, input.step));
+        }
+        if scan && actor < input.target {
+            successor = row + 1;
+        }
+        row += 1;
+    }
+    // If the previous target disappeared, Tech starts at screen left.
+    // Lens resumes in actor order, respecting a simultaneous left press.
+    if scan && input.step < 0 {
+        successor -= 1;
+    }
+    return battle::enemy(common::wrap(successor, input.count, 0));
+}
+fn target(active: MenuPage, input: Sample) {
+    let back = input.cancel || input.cancel_y;
+    if active == MenuPage::TechTarget {
+        battle::submit(battle::Order::Target(enemy(input, false), input.confirm, back));
+        return;
+    }
+    if back {
+        if active == MenuPage::Ally {
+            battle::submit(battle::Order::Items(Request::Inventory, Back));
+        } else {
+            battle::submit(battle::Order::Items(Request::Strip, Back));
+        }
+        return;
+    }
+    let mut request = Request::Stay;
+    if input.confirm {
+        request = Request::Commit;
+    }
+    if active == MenuPage::Enemy {
+        battle::submit(battle::Order::Items(request, enemy(input, true)));
+        return;
+    }
+    let mut slot = math::min(battle_state::actor, input.count - 1);
+    if !input.confirm &&(input.left || input.right) {
+        let mut step = 1;
+        if input.left {
+            step = - 1;
+        }
+        slot = common::wrap(slot, input.count, step);
+        ui::cue(Navigate);
+    }
+    battle_state::actor = slot;
+    if active == MenuPage::User && input.confirm {
+        reset_inventory();
+        request = after_picker(Request::User);
+    }
+    battle::submit(battle::Order::Items(request, slot));
+}
+fn inventory(count: i32, action: Action) {
+    let mut list = Cursor {
+        row: items_state::battle_row,
+        first: items_state::battle_first,
+        scroll: items_state::scroll,
+    };
+    // A previous visit may have consumed the last copy of an item.
+    if list.row >= count {
+        list.row = 0;
+        list.first = 0;
+    }
+    let pending = battle_state::pending;
+    let fade = common::slide(items_state::page_fade, pending != Browse);
+    items_state::page_fade = fade;
+    if pending != Browse && fade == 255 {
+        if pending == Back {
+            battle::submit(battle::Order::Items(Request::Strip, Back));
+        } else {
+            battle::submit(battle::Order::Items(after_picker(Request::Inventory), pending));
+        }
+        // Combat may immediately reopen the list if a target was lost.
+        reset_inventory();
+        return;
+    }
+    let before = list.row;
+    list.scroll = inventory_controls::advance(list.scroll);
+    // Accept a new action on the tick the slide or scroll settles.
+    if fade == 0 && list.scroll == 0 {
+        if action == Action::Cancel {
+            battle_state::pending = Back;
+            ui::cue(Cancel);
+        } else if action == Action::Confirm && count > 0 {
+            let item = items_state::entry(list.row);
+            if item.supported {
+                battle_state::pending = item.id;
+                ui::cue(Confirm);
+            } else {
+                ui::cue(Error);
+            }
+        } else if action == Action::Details {
+            ui::cue(Navigate);
+        } else if action != Action::Up || list.row >= Columns {
+            list = inventory_controls::browse(action, count, list.row, list.first);
+            if before != list.row {
+                if action == Action::PageUp || action == Action::PageDown {
+                    ui::cue(Page);
+                } else {
+                    ui::cue(Navigate);
+                }
+            }
+        }
+    }
+    if count > 0 {
+        let blend = 255 - items_state::description_opacity;
+        if blend == 0 {
+            items_state::description_previous = items_state::entry(before).id;
+        }
+        items_state::description_opacity = 255 - common::description(blend, before != list.row);
+    }
+    items_state::battle_row = list.row;
+    items_state::battle_first = list.first;
+    items_state::scroll = list.scroll;
+}
+pub fn update(action: Action) {
+    let input = battle::sample();
+    let active = input.page;
+    remember_cursor(active);
+    if active == MenuPage::Strip {
+        strip(input);
+    } else if active == MenuPage::Inventory {
+        inventory(input.count, action);
+    } else if active == MenuPage::User || active == MenuPage::Ally || active == MenuPage::Enemy || active == MenuPage::TechTarget {
+        target(active, input);
+    } else {
+        // Tech, Unison, Strategy and Equipment own their shared page focus.
+        battle::submit(battle::Order::Submenu(action));
+    }
+}

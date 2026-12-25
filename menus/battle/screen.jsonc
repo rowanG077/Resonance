@@ -1,0 +1,5 @@
+{
+  "access": "scene",
+  "module": "menu::battle",
+  "paint": "menu::paint::battle"
+}
