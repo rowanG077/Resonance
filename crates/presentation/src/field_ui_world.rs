@@ -273,43 +273,28 @@ fn widescreen_subtitle(
         [0., 0., 0., alpha * 0.5],
     );
 
-    let texels = |c| art.spec.glyph_widths.get(&c).copied().unwrap_or(48).min(48);
-    let width = |s: &str, height: f32| {
-        s.chars()
-            .map(|c| (f32::from(texels(c)) * height / 48.).trunc())
-            .sum::<f32>()
-    };
-    let mut draw = |s: &str, mut x: f32, y: f32, height: f32| -> Result<()> {
-        for c in s.chars() {
-            let glyph = art.font.glyphs.get(&c).context("missing cinematic glyph")?;
-            let source_width = texels(c);
-            let w = f32::from(source_width) * height / 48.;
-            let left = 320. + (x - 640.) / 1.5;
-            // The printer samples one texel down and two beyond the advance.
-            let mut uv = dialogue_uv(glyph.rect, Some(source_width + 2));
-            let offset = glyph.rect[3] as f32 / 48.;
-            uv[1] += offset;
-            uv[3] += offset;
-            batch.quad(
-                [left, y / 1.5, left + w / 1.5, (y + height) / 1.5],
-                uv,
-                [1., 1., 1., alpha],
-            );
-            x += w.trunc();
-        }
-        Ok(())
+    let printer = bitmap_text::WidescreenText {
+        font: &art.font,
+        widths: Some(&art.spec.glyph_widths),
+        scale_x: 1.,
     };
     let widest = lines
         .clone()
-        .map(|line| width(line, 28.))
+        .map(|line| printer.width(line, 28.))
         .fold(0., f32::max);
     let x = ((1280. - widest) / 2.).trunc();
     let y = top + 9.;
     for (index, line) in lines.enumerate() {
-        draw(line, x, y + index as f32 * 31., 28.)?;
+        printer.draw(batch, line, [x, y + index as f32 * 31.], 28., alpha)?;
     }
     if let Some(name) = name {
-        draw(name, x - width(name, 22.), y - 22., 22.)?;
+        printer.draw(
+            batch,
+            name,
+            [x - printer.width(name, 22.), y - 22.],
+            22.,
+            alpha,
+        )?;
     }
     Ok(())
 }
