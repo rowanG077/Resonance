@@ -160,7 +160,7 @@ impl Resident {
             .unwrap()
             .iter()
             .filter_map(std::sync::Weak::upgrade)
-            .find_map(|scope| scope.files.as_ref()?.read(path).ok())
+            .find_map(|scope| scope.files.as_ref()?.read_optional(path))
     }
     /// Slot previews and selected saves use the same definitions, including
     /// command-line loads that start before common preparation completes.
@@ -290,12 +290,12 @@ impl AssetReader for Resident {
             .read()
             .unwrap()
             .as_ref()
-            .and_then(|files| files.read(&key).ok());
+            .and_then(|files| files.read_optional(&key));
         if let Some(bytes) = bytes
             .or_else(|| {
                 self.common
                     .get()
-                    .and_then(|common| common.files.read(&key).ok())
+                    .and_then(|common| common.files.read_optional(&key))
             })
             .or_else(|| self.scoped_bytes(&key))
         {

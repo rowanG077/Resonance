@@ -269,10 +269,11 @@ impl Files {
             })
             .collect()
     }
+    pub fn read_optional(&self, path: &str) -> Option<Arc<[u8]>> {
+        self.captured.get(path).cloned()
+    }
     pub fn read(&self, path: &str) -> Result<Arc<[u8]>> {
-        self.captured
-            .get(path)
-            .cloned()
+        self.read_optional(path)
             .with_context(|| format!("unprepared cooked resource {path}"))
     }
     pub fn stream(&self, path: &str) -> Result<crate::library::StreamReader> {
