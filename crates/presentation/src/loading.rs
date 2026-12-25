@@ -3,6 +3,7 @@ mod field;
 pub(crate) mod graphics;
 pub(crate) mod party;
 mod prefetch;
+pub(crate) mod screen;
 pub(crate) mod startup;
 use anyhow::{Context as ContextExt, Result};
 use bevy::{

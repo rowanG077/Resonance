@@ -565,6 +565,7 @@ fn build_app(
         );
     let title = (setup_title, glow::setup, display::initialize).chain();
     if interactive_display {
+        loading::screen::install(&mut app);
         app.add_systems(Startup, (setup, display::initialize).chain());
         app.add_systems(
             First,
