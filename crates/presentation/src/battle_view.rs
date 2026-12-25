@@ -1482,7 +1482,9 @@ fn surface_recipes_from_views(
             blend: if additive {
                 Some(Blend::Additive)
             } else {
-                crate::materials::scene_blend(material, lit)
+                // Lit actors can fade, but ordinary cutouts keep the authored
+                // blend state until the faded body pass is selected.
+                crate::materials::scene_blend(material, lit && material.alpha_cutoff <= 1)
             },
             depth_write: material.depth_write,
             cull: material.cull,
@@ -1500,6 +1502,7 @@ fn model_surface_variants(
     body: bool,
 ) -> (TitleSurface, Option<TitleSurface>) {
     let faded = body.then(|| TitleSurface {
+        blend: normal.blend.or(Some(Blend::Alpha)),
         depth_write: false,
         depth_equal: true,
         ..normal.clone()

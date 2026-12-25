@@ -289,6 +289,11 @@ pub(crate) fn style_body(part: &mut ScenePart, model: &model::Model) -> Result<(
         // discard zero-alpha fragments before writing depth.
         if material.color.is_some() && matches!(native.technique, Some(0x544f_5340 | 0x544f_5342)) {
             material.alpha_cutoff = native.alpha_cutoff()?.max(1);
+            // Transparent texels in a cutout are holes. Only blend the
+            // surviving edge pixels when the surface requests blending.
+            if material.alpha_cutoff > 1 {
+                material.blend = native.blended;
+            }
         }
     }
     Ok(())

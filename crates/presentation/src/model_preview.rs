@@ -735,12 +735,6 @@ impl Part {
                 .flatten();
             base.field_light = preview_light(Vec3::new(0., 0., record.preview.elevation));
             base.shade_colors = [49., 66.].map(|v| Vec3::splat(v / 255.).extend(1.));
-            // Fade each surface so overlapping triangles remain visible.
-            base.blend = Some(if self.spec.additive {
-                Blend::Additive
-            } else {
-                Blend::Alpha
-            });
             self.materials.push(assets.surfaces.add(base));
         }
         if let Some((index, _)) = self.spec.selected_clip()? {
@@ -889,12 +883,22 @@ fn animate(
                     .get_mut(handle)
                     .context("prepared preview material is missing")?;
                 surface.field_light = preview_light(translation);
+                let material = &part.spec.scene.materials[index];
                 surface.tint.w = f32::from(preview.opacity) / 255.
                     * part
                         .spec
                         .scene
-                        .outline_color_for(&part.spec.scene.materials[index])
+                        .outline_color_for(material)
                         .map_or(1., |c| f32::from(c[3]) / 255.);
+                // Keep cutouts sharp once the preview has finished fading in.
+                surface.blend = if part.spec.additive {
+                    Some(Blend::Additive)
+                } else {
+                    crate::materials::scene_blend(
+                        material,
+                        surface.tint.w < 1. || material.alpha_cutoff <= 1,
+                    )
+                };
             }
             let root_pose = part.sample_pose(
                 &preview,

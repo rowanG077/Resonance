@@ -20,7 +20,7 @@ pub struct Material {
     /// Native MXD UV channel for each sampler. Zero is a valid channel.
     pub uv_channels: Option<[u8; 2]>,
     pub alpha_test: [u32; 2],
-    pub(super) blended: bool,
+    pub(crate) blended: bool,
     pub(super) additive: bool,
     pub(super) texture_pass: texture_stages::Pass,
     /// ModelSymphonia samples alpha from the first stage and RGB from the second.
