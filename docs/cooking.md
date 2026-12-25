@@ -10,15 +10,16 @@ resonance-import steam "/path/to/steamapps/common/Tales of Symphonia"
 resonance
 ```
 
-The importer and game both default to `local/steam-assets`. For another
-destination, add `--output DIRECTORY` to the Steam import and pass
-`--assets DIRECTORY` to the game.
-Choose a new directory, an empty directory or an existing library outside
-the Steam installation. A full import builds the new library beside the old
-one and checks it with the runtime reader before replacing the entire old
-directory. Allow enough space for both copies and keep mods outside the
-library. An interruption during installation can leave the previous
-directory inside the adjacent temporary directory.
+The importer always uses `local/steam-assets` for the library and `local/mods`
+for mods, relative to the current directory. The game loads both by default.
+Run the importer outside the Steam installation. If `local/steam-assets`
+already exists, it must be empty or contain a cooked library.
+
+A full import builds the new library beside the old one and checks it with
+the runtime reader before replacing the entire old directory. Allow enough
+space for both copies and keep mods outside the library. An interruption
+during installation can leave the previous directory inside the adjacent
+temporary directory.
 
 The importer writes [script, dialogue, sound and visual corrections](../crates/steam-importer/src/corrections/README.md)
 directly into the Steam library. For a blank or placeholder message it uses
@@ -51,10 +52,10 @@ the mod together, run
 resonance-import steam "/path/to/steamapps/common/Tales of Symphonia" --gamecube "/path/to/Disc1.rvz"
 ```
 
-To add or refresh the mod against an existing Steam library, run
+To add or refresh the mod, run this from the same directory as the Steam import.
 
 ```sh
-resonance-import augment "/path/to/Disc2.iso" --assets local/steam-assets
+resonance-import augment "/path/to/Disc2.iso"
 ```
 
 Both commands generate a mod in `local/mods/000001-gamecube-augmentation`.
@@ -76,8 +77,7 @@ they contain original game assets.
 ## Bundled example
 
 Full imports also install the bundled [Ghost Wolf mod](../mods/ghost-wolf/README.md)
-in `local/mods/000100-ghost-wolf`, which the game loads automatically. Use
-`--mods-directory DIRECTORY` on both executables to choose another mods directory.
+in `local/mods/000100-ghost-wolf`, which the game loads automatically.
 An existing installation stays in place. To refresh the example, move
 the previous copy outside the mods directory before importing again.
 

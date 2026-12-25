@@ -11,16 +11,18 @@ that still need playtesting.
 cargo run -p resonance-import-cli -- steam "/path/to/steamapps/common/Tales of Symphonia"
 ```
 
-The input is `TOS.exe` and the installed TOFHDB/TLDAT archives. The output
-defaults to `local/steam-assets`. The importer writes
+The input is `TOS.exe` and the installed TOFHDB/TLDAT archives. The CLI
+always uses `local/steam-assets` for the library and `local/mods` for mods,
+relative to the current directory. The importer writes
 [corrections](src/corrections/README.md) directly into the library and
 leaves player preferences and saves untouched. A full import also installs
 the Ghost Wolf example if missing.
 
 To add selected GameCube visuals, pass `--gamecube "/path/to/Disc1.rvz"`
 on a full import or run `resonance-import augment "/path/to/Disc1.rvz"`
-afterward. The [GameCube mod](../../docs/cooking.md#optional-gamecube-mod)
-is generated separately in `local/mods/000001-gamecube-augmentation`.
+afterward from the same directory. Both commands generate the
+[GameCube mod](../../docs/cooking.md#optional-gamecube-mod) in
+`local/mods/000001-gamecube-augmentation`.
 
 One import installs English, French, Spanish, German and Italian text and
 artwork, plus English and Japanese audio.
@@ -36,7 +38,8 @@ FLAC files. The Rust player uses `plmpeg` with support for the extra
 precision in Steam’s video. The editable credits use the same video
 and audio formats. See the [movie reference](../../docs/cooked-library.md#movies).
 
-Use an empty directory or an existing cooked library outside the installation.
+Run the importer outside the Steam installation. If `local/steam-assets`
+already exists, it must be empty or contain a cooked library.
 Use regular files and directories for the Steam installation, optional disc
 image and output paths. The importer rejects symbolic links.
 Full imports need space for a second library on the same filesystem. The importer
