@@ -30,6 +30,7 @@ pub struct Definition {
     pub continents: BTreeMap<World, String>,
     pub dust: [String; 4],
     pub skies: [ModelKey; 2],
+    pub sky_fog_colors: [[u8; 3]; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rheairds_item: Option<crate::items::Key>,
 }
@@ -241,6 +242,7 @@ pub fn capture(
             models,
             native_actors,
             skies: definition.skies.clone(),
+            sky_fog_colors: definition.sky_fog_colors,
             cinematics: BTreeMap::new(),
         },
         rheairds_item: definition.rheairds_item.clone(),

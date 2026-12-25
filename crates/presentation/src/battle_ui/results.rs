@@ -1,6 +1,8 @@
 //! Final rewards and paged notices. Gameplay owns result timing and commits.
 use super::*;
+use resonance_content::battle_ui::Captions;
 use resonance_content::characters::Key as CharacterKey;
+use resonance_game::battle::command::InputKind;
 use resonance_game::battle::results::{ResultNotice, Results as Model};
 use symphonia_constants::{BattleCue, EffectId};
 
@@ -8,8 +10,9 @@ use symphonia_constants::{BattleCue, EffectId};
 mod stats;
 
 const ITEM_ENTRANCE: u32 = 61;
-// Nine two-column rows leave room for the reward stats and item heading.
-const ITEMS_PER_PAGE: usize = 18;
+const HEADING_OFFSET: f32 = 10.;
+// Six two-column rows leave 126 pixels for up to five lines of victory dialogue.
+const ITEMS_PER_PAGE: usize = 12;
 const ITEM_HOLD_TICKS: u32 = 92;
 const PAGE_SLIDE_TICKS: u32 = 20;
 const BONUS_TRANSFER_DELAY: u32 = 150;
@@ -24,12 +27,12 @@ enum Heading {
     Cook { success: bool },
 }
 impl Heading {
-    fn label(self) -> &'static str {
+    fn label(self, captions: &Captions) -> std::borrow::Cow<'_, str> {
         match self {
-            Self::Items => "ITEM(S) FOUND",
-            Self::Info => "INFO",
-            Self::ExSkill => "EX SKILL EFFECT",
-            Self::Cook { .. } => "COOK",
+            Self::Items => captions.items_found.as_str().into(),
+            Self::Info => captions.info.as_str().into(),
+            Self::ExSkill => captions.ex_skill.join(" ").into(),
+            Self::Cook { .. } => captions.cooking.as_str().into(),
         }
     }
 
@@ -122,6 +125,15 @@ impl Results {
             width,
             36. + extra_height,
         ]
+    }
+    // Reserve the tallest page before it slides in so the exchange stays still.
+    // Subtitle positions use the 720-line canvas, while results use HUD units.
+    fn subtitle_space(&self) -> Option<(f32, f32)> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let heading = self.panel(0, 0.)[1] - HEADING_OFFSET;
+        Some(((stats::BOTTOM + 2.) * 1.5, (heading - 2.) * 1.5))
     }
     /// Start tick, duration and horizontal distance of the first panel.
     fn first_entrance(&self) -> (u32, f32, f32) {
@@ -250,7 +262,90 @@ impl Results {
     }
 }
 
+pub(super) struct SpokenLine {
+    key: resonance_content::sound::Key,
+    voice: crate::battle_audio::VoiceId,
+    hold: u8,
+    hidden: bool,
+}
+
 impl Artwork {
+    pub(crate) fn update_spoken_line(
+        &mut self,
+        playback: &mut crate::battle_audio::Playback,
+        input: InputKind,
+    ) {
+        let captions = &self.art.captions.voice_subtitles;
+        if let Some((voice, key)) = playback
+            .take_started_lines()
+            .find(|(_, key)| captions.get(*key).is_some_and(|text| !text.is_empty()))
+        {
+            self.spoken_line = Some(SpokenLine {
+                key: key.clone(),
+                voice,
+                // Two seconds at the fixed battle cadence, independent of render rate.
+                hold: 120,
+                hidden: false,
+            });
+        }
+        let Some(line) = &mut self.spoken_line else {
+            return;
+        };
+        // The quick strip and targeting pause speech but still visit the caption.
+        line.hidden = input == InputKind::SharedMenu;
+        if line.hidden {
+            return;
+        }
+        if line.hold > 0 {
+            line.hold -= 1;
+        } else if !playback.line_playing(line.voice) {
+            self.spoken_line = None;
+        }
+    }
+
+    fn draw_spoken_line(&self, background: &mut Batch, lettering: &mut Batch) -> Result<()> {
+        let Some(line) = self.spoken_line.as_ref().filter(|line| !line.hidden) else {
+            return Ok(());
+        };
+        let caption = &self.art.captions.voice_subtitles[&line.key];
+        // The bar measures 38 pixels per row with eight pixels of padding.
+        // Only large combined-battle hauls need a smaller font.
+        let height = 38. * caption.lines().count() as f32 + 16.;
+        let (start, end) = self
+            .results
+            .as_ref()
+            .and_then(Results::subtitle_space)
+            .unwrap_or((0., 720.));
+        let scale = ((end - start) / height).min(1.);
+        let height = height * scale;
+        let top = (450. - height / 2.).min(end - height);
+        let font_height = 36. * scale;
+        let mut printer = bitmap_text::WidescreenText {
+            font: &self.font,
+            widths: (!self.dialogue.glyph_widths.is_empty()).then_some(&self.dialogue.glyph_widths),
+            scale_x: 1.,
+        };
+        let widest = caption
+            .lines()
+            .map(|row| printer.width(row, font_height))
+            .fold(0., f32::max);
+        let available = self.resolution.ui_size().x * 1.5 - 48.;
+        printer.scale_x = (available / widest).min(1.);
+        let half = (widest * printer.scale_x / 2. + 24.) / 1.5;
+        background.quad(
+            [320. - half, top / 1.5, 320. + half, (top + height) / 1.5],
+            [0.5; 4],
+            [40., 40., 40., 100.].map(|channel| channel / 128.),
+        );
+        // The printer restarts each row at the integer left edge of the block.
+        let x = (640. - widest / 2.).trunc();
+        for (row, line) in caption.lines().enumerate() {
+            let y = top + (8. + row as f32 * 39.) * scale;
+            printer.draw(lettering, line, [x, y], font_height, 1.)?;
+        }
+        Ok(())
+    }
+
     pub fn take_result_sounds(&mut self) -> Vec<u16> {
         self.results
             .as_mut()
@@ -288,6 +383,17 @@ impl Artwork {
         Ok(())
     }
     fn prepare_results(&mut self, model: &Model) -> Result<()> {
+        let captions = &self.art.captions;
+        let recipient = |pattern: &str, character: &CharacterKey| -> Result<String> {
+            if !pattern.contains("%s") {
+                return Ok(pattern.to_owned());
+            }
+            let name = model
+                .names
+                .get(character)
+                .context("missing reward recipient name")?;
+            Ok(pattern.replace("%s", name))
+        };
         let mut rows = Vec::new();
         for award in &model.rewards.items {
             let name = &self.menu_data.item_text(&award.item)?.name;
@@ -313,56 +419,64 @@ impl Artwork {
                     amount,
                 } => {
                     use resonance_game::battle::rewards::MaximumVital;
+                    let pattern = match vital {
+                        MaximumVital::Hp => &captions.max_hp,
+                        MaximumVital::Tp => &captions.max_tp,
+                    };
                     (
                         character,
-                        format!(
-                            "Max {} +{amount}",
-                            match vital {
-                                MaximumVital::Hp => "HP",
-                                MaximumVital::Tp => "TP",
-                            }
-                        ),
+                        format!("{} +{amount}", recipient(pattern, character)?),
                     )
                 }
-                ResultNotice::HappinessExperience { character, amount } => {
-                    (character, format!("Bonus EXP +{amount}"))
-                }
-                ResultNotice::HappinessGald { character, amount } => {
-                    (character, format!("Bonus Gald +{amount}"))
-                }
+                ResultNotice::HappinessExperience { character, amount } => (
+                    character,
+                    format!(
+                        "{} +{amount}",
+                        recipient(&captions.bonus_experience, character)?
+                    ),
+                ),
+                ResultNotice::HappinessGald { character, amount } => (
+                    character,
+                    format!("{} +{amount}", recipient(&captions.bonus_gald, character)?),
+                ),
                 ResultNotice::Technique {
                     character,
                     name,
                     technique,
-                } => (
-                    character,
-                    format!(
-                        "{name} acquired \"{}\"",
-                        self.menu_data.technique_text(technique)?.name
-                    ),
-                ),
+                } => {
+                    // Insert literal player names only after resolving the second placeholder.
+                    let (before, after) = captions
+                        .learned_technique
+                        .split_once("%s")
+                        .context("missing technique recipient placeholder")?;
+                    let technique = &self.menu_data.technique_text(technique)?.name;
+                    (
+                        character,
+                        format!("{before}{name}{}", after.replace("%s", technique)),
+                    )
+                }
                 ResultNotice::Title { character, title } => (
                     character,
-                    format!(
-                        "Earned the title, \"{}\"",
-                        self.menu_data.title_text(title)?.name
-                    ),
+                    captions
+                        .earned_title
+                        .replace("%s", &self.menu_data.title_text(title)?.name),
                 ),
                 ResultNotice::CompoundEx { character } => {
-                    (character, "Discovered a compound EX skill".into())
+                    (character, recipient(&captions.compound_ex, character)?)
                 }
                 ResultNotice::Cooking {
                     character,
                     recipe,
                     success,
-                } => (
-                    character,
-                    format!(
-                        "{} {}",
-                        if *success { "Cooked" } else { "Failed to cook" },
-                        self.menu_data.cooking_text()?.recipe(recipe)?.name
-                    ),
-                ),
+                } => {
+                    let pattern = if *success {
+                        &captions.cooked
+                    } else {
+                        &captions.cooking_failed
+                    };
+                    let recipe = &self.menu_data.cooking_text()?.recipe(recipe)?.name;
+                    (character, pattern.replace("%s", recipe))
+                }
             };
             rows.push(Row {
                 text: message,
@@ -384,10 +498,8 @@ impl Artwork {
         {
             self.font.validate_text(text)?;
         }
-        self.font.validate_text("Cook")?;
-        self.art.font.validate_text(
-            "EXP BONUS MAX HIT GALD TIME GRADE ITEM(S) FOUND INFO COOK EX SKILL EFFECT +-.\"'0123456789",
-        )?;
+        self.font.validate_text(&captions.cook_prompt)?;
+        self.art.font.validate_text("+-.\"'0123456789")?;
         let previous_notices = self
             .results
             .as_ref()
@@ -441,15 +553,15 @@ impl Artwork {
     }
     fn draw_results(&self, fraction: f32) -> Result<[Batch; 5]> {
         let mut batches: [Batch; 5] = Default::default();
+        let [bars, dialogue, lettering, _, shine] = &mut batches;
+        self.draw_spoken_line(bars, dialogue)?;
         let Some(state) = &self.results else {
             return Ok(batches);
         };
-        let [bars, _, lettering, _, shine] = &mut batches;
         stats::draw(
             state,
             (state.tick() as f32 - 1. + fraction).max(0.),
-            &self.art.font,
-            self.art.result_colors,
+            &self.art,
             bars,
             lettering,
             shine,
@@ -463,8 +575,8 @@ impl Artwork {
                 text::italic(
                     &mut batches[2],
                     &self.art.font,
-                    first.heading.label(),
-                    [x + 8. + shift, y - 10. + shift],
+                    &first.heading.label(&self.art.captions),
+                    [x + 8. + shift, y - HEADING_OFFSET + shift],
                     [16., 16.],
                     advance,
                     0.,
@@ -511,7 +623,7 @@ impl Artwork {
             text::fit(
                 &mut batches[1],
                 &self.font,
-                "Cook",
+                &self.art.captions.cook_prompt,
                 [536., 420., 84., 32.],
                 [128, 128, 128, 255],
             )?;
@@ -566,6 +678,7 @@ mod tests {
 
     fn results_with_meal(item_count: u16) -> Results {
         let model = Model {
+            names: Default::default(),
             rewards: Rewards {
                 experience: 100,
                 combo_experience: 123,
@@ -702,7 +815,9 @@ mod tests {
     fn large_haul_keeps_item_order_and_holds_the_last_page_before_the_notice() {
         let mut state = results_with_meal(37);
         state.advance(200);
-        for (page, ids) in [1..=18, 19..=36, 37..=37].into_iter().enumerate() {
+        let (top, bottom) = state.subtitle_space().unwrap();
+        assert!(bottom - top >= 126.);
+        for (page, ids) in [1..=12, 13..=24, 25..=36, 37..=37].into_iter().enumerate() {
             assert_eq!(state.page, page);
             let (rows, items) = state.page_rows(page);
             assert!(items);
@@ -714,16 +829,16 @@ mod tests {
             let [_, y, _, height] = state.panel(page, 0.);
             assert!(y - 10. > 122. && y + height <= 480.);
             state.next_page();
-            if page < 2 {
+            if page < 3 {
                 state.advance(PAGE_SLIDE_TICKS + 1);
             }
         }
         // Clearing the last slide consumed the first tick of its reading time.
         state.advance(ITEM_HOLD_TICKS - 2);
-        assert_eq!(state.page, 2);
+        assert_eq!(state.page, 3);
         state.advance(1);
         assert_eq!(state.slide_age, Some(0));
-        assert_eq!(state.page, 3);
+        assert_eq!(state.page, 4);
         assert!(!state.ready());
         state.advance(PAGE_SLIDE_TICKS + 1);
         assert!(state.ready());
@@ -759,6 +874,7 @@ mod tests {
         let (lloyd, regal, genis, raine, kratos) = (lloyd?, regal?, genis?, raine?, kratos?);
         let recipe = namespace.native_key::<resonance_content::cooking::Recipe>(0)?;
         let mut model = Model {
+            names: Default::default(),
             rewards: Rewards {
                 experience: 100,
                 combo_experience: 30,
@@ -942,7 +1058,7 @@ mod tests {
         assert!(!hud.results_on_last_page());
         hud.advance_results(ITEM_HOLD_TICKS + PAGE_SLIDE_TICKS + 1);
         assert!(hud.results_on_last_page());
-        assert_eq!(hud.results.as_ref().unwrap().page, 3);
+        assert_eq!(hud.results.as_ref().unwrap().page, 4);
         hud.results = None;
         let mut world = World::new();
         world.insert_resource(materials);

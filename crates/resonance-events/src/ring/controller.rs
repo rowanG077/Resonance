@@ -509,7 +509,7 @@ impl Cast {
             }
             if advancing || pause == Pause::Animate {
                 self.update_position(&mut events.world, &events.resources)?;
-                self.update_appearance(&mut events.world)?;
+                self.update_appearance(&mut events.world, &events.resources)?;
             }
         } else if self.callbacks.iter().any(Operation::is_pending) {
             // A hit callback owns its remaining work after replacing its caster.
@@ -671,7 +671,6 @@ impl Cast {
                     self.recovery = BOMB_STAGGER_TICKS;
                 }
                 sound(&mut events.world, ServiceCue::RingBombBlast, 127);
-                sound(&mut events.world, ServiceCue::RingBombDebris, 127);
                 events.world.rumble = Some(
                     crate::rumble::Rumble::new(0, 8, true, events.world.tick)
                         .map_err(anyhow::Error::msg)?,
@@ -829,7 +828,11 @@ impl Cast {
         match self.ability {
             Ability::ElectricOrb(kind) => {
                 self.phase = Phase::OrbFlying(kind);
-                sound(world, ServiceCue::RingElectric, 127);
+                let cue = match kind {
+                    ElectricOrbKind::Sylvarant => ServiceCue::RingElectric,
+                    ElectricOrbKind::Tethealla => ServiceCue::RingElectricTethealla,
+                };
+                sound(world, cue, 127);
             }
             Ability::Bomb => {
                 let resource = events
@@ -945,7 +948,11 @@ impl Cast {
         }
         Ok(())
     }
-    fn update_appearance(&mut self, world: &mut GameWorld) -> Result<()> {
+    fn update_appearance(
+        &mut self,
+        world: &mut GameWorld,
+        resources: &ResourceLibrary,
+    ) -> Result<()> {
         if matches!(self.phase, Phase::Windup | Phase::Done) {
             return Ok(());
         }
@@ -1003,7 +1010,7 @@ impl Cast {
                 for (layer, width, length, twist, alpha, blue) in
                     [(0, 1., 1., -1., 180, 64), (1, 1.2, 1.1, 1., 108, 16)]
                 {
-                    let model = self.model(world, layer)?;
+                    let model = self.model(world, resources, layer)?;
                     model.position = position;
                     model.rotation = [-90., twist * rotation_tick as f32, heading];
                     model.scale = [width * radius, width * radius, length * reach];
@@ -1014,7 +1021,7 @@ impl Cast {
             Phase::BubbleRising | Phase::BubbleFloating | Phase::BubbleFalling => {
                 let angle = (world.effect_tick as f32 * BUBBLE_TURN_PER_TICK).to_radians();
                 let position = self.shot.position;
-                let model = self.model(world, 0)?;
+                let model = self.model(world, resources, 0)?;
                 model.position = position;
                 model.scale = [1.1 + angle.sin() * 0.2, 1., 1.1 + angle.cos() * 0.2];
                 let opacity = match self.phase {
@@ -1161,13 +1168,18 @@ impl Cast {
     fn model<'a>(
         &mut self,
         world: &'a mut GameWorld,
+        resources: &ResourceLibrary,
         layer: usize,
     ) -> Result<&'a mut crate::model_particle::ModelParticle> {
         if self.models.len() <= layer {
-            let particle = crate::model_particle::ModelParticle::scoped(
-                resonance_content::field::RING_BEAM_RESOURCE,
-                self.operation.clone(),
-            );
+            let resource = resources
+                .resolve(
+                    resonance_content::field::RING_BEAM_RESOURCE as i32,
+                    crate::ResourceKind::Model,
+                )
+                .map_err(anyhow::Error::msg)?;
+            let particle =
+                crate::model_particle::ModelParticle::scoped(resource, self.operation.clone());
             let handle = world
                 .emit_model_particle(particle, world.tick + 1)
                 .map_err(anyhow::Error::msg)?;

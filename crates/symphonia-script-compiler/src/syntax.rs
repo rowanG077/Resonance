@@ -1,11 +1,12 @@
 use crate::{Diagnostic, Location, ScriptKind};
+use symphonia_script::message::TextEncoding;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Kind {
     Word(String),
     Number(String),
     Text(String),
-    Jis(Vec<u8>),
+    Bytes(Vec<u8>, TextEncoding),
     Symbol(String),
     Comment(String),
     End,
@@ -63,11 +64,17 @@ pub(crate) fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                 }
             }
             (Kind::Comment(rest[..length].into()), length)
-        } else if ch == '"' || rest.starts_with("j\"") {
-            let jis = ch == 'j';
+        } else if ch == '"' || rest.starts_with("j\"") || rest.starts_with("u\"") {
+            let encoding = match ch {
+                'j' => Some(TextEncoding::ShiftJis),
+                'u' => Some(TextEncoding::Utf8),
+                _ => None,
+            };
             let mut bytes = Vec::new();
             let mut text = String::new();
-            let mut chars = rest.char_indices().skip(if jis { 2 } else { 1 });
+            let mut chars = rest
+                .char_indices()
+                .skip(if encoding.is_some() { 2 } else { 1 });
             let length = loop {
                 let Some((position, c)) = chars.next() else {
                     return Err(at.error("unterminated text literal"));
@@ -81,12 +88,12 @@ pub(crate) fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                         Some('t') => text.push('\t'),
                         Some('"') => text.push('"'),
                         Some('\\') => text.push('\\'),
-                        Some('0') if jis => text.push('\0'),
-                        Some('f') if jis => text.push('\x0c'),
-                        Some('x') if jis => {
+                        Some('0') if encoding.is_some() => text.push('\0'),
+                        Some('f') if encoding.is_some() => text.push('\x0c'),
+                        Some('x') if encoding.is_some() => {
                             // A byte escape bypasses the encoder, even for an
                             // invalid lead byte or a noncanonical encoding.
-                            encode_jis(&at, &text, &mut bytes)?;
+                            encode_text(&at, &text, &mut bytes, encoding.unwrap())?;
                             text.clear();
                             let mut digit = || {
                                 chars
@@ -101,9 +108,9 @@ pub(crate) fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                     other => text.push(other),
                 }
             };
-            if jis {
-                encode_jis(&at, &text, &mut bytes)?;
-                (Kind::Jis(bytes), length)
+            if let Some(encoding) = encoding {
+                encode_text(&at, &text, &mut bytes, encoding)?;
+                (Kind::Bytes(bytes, encoding), length)
             } else {
                 (Kind::Text(text), length)
             }
@@ -160,7 +167,16 @@ pub(crate) fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
     Ok(result)
 }
 
-fn encode_jis(at: &Location, text: &str, bytes: &mut Vec<u8>) -> Result<(), Diagnostic> {
+fn encode_text(
+    at: &Location,
+    text: &str,
+    bytes: &mut Vec<u8>,
+    encoding: TextEncoding,
+) -> Result<(), Diagnostic> {
+    if encoding == TextEncoding::Utf8 {
+        bytes.extend_from_slice(text.as_bytes());
+        return Ok(());
+    }
     let (encoded, _, errors) = encoding_rs::SHIFT_JIS.encode(text);
     if errors {
         return Err(at.error("text cannot be represented in Shift-JIS"));
@@ -326,7 +342,7 @@ pub(crate) fn parse(file: &str, source: &str) -> Result<Module, Diagnostic> {
     let tokens = lex(file, source)?;
     let mut input = Cursor::new(&tokens);
     let kind = input.header()?;
-    input.module(kind)
+    input.module(kind, false)
 }
 
 /// Both grammars consume significant tokens from the original lexer output.
@@ -447,7 +463,7 @@ impl<'a> Cursor<'a> {
         if kind == ScriptKind::Scenario {
             Ok(None)
         } else {
-            self.module(kind).map(Some)
+            self.module(kind, false).map(Some)
         }
     }
     fn ty(&mut self) -> Result<TypeRef, Diagnostic> {
@@ -491,7 +507,10 @@ impl<'a> Cursor<'a> {
             Ok(TypeRef::Named(name))
         }
     }
-    fn module(&mut self, kind: ScriptKind) -> Result<Module, Diagnostic> {
+    pub(crate) fn message_declarations(&mut self) -> Result<(), Diagnostic> {
+        self.module(ScriptKind::Library, true).map(drop)
+    }
+    fn module(&mut self, kind: ScriptKind, messages_only: bool) -> Result<Module, Diagnostic> {
         let mut module = Module {
             kind,
             imports: Vec::new(),
@@ -509,6 +528,9 @@ impl<'a> Cursor<'a> {
                 );
             }
             let public = self.take("pub");
+            if messages_only && !self.token().is("message") {
+                return Err(at.error("only message declarations are allowed in a translation"));
+            }
             if self.take("use") {
                 if public {
                     return Err(at.error("imports cannot be public"));
@@ -565,6 +587,14 @@ impl<'a> Cursor<'a> {
                 }
                 self.expect("=")?;
                 let value = self.expr(0)?;
+                if messages_only
+                    && (!matches!(value.kind, Expression::Text(_))
+                        || !matches!(&ty, Some(TypeRef::Named(name)) if name == "Message"))
+                {
+                    return Err(
+                        at.error("translated message requires a text literal of type Message")
+                    );
+                }
                 self.expect(";")?;
                 module.bindings.push(Binding {
                     name,

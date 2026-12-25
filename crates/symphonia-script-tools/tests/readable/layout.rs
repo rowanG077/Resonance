@@ -305,6 +305,10 @@ fn auxiliary_data_diagnoses_unrepresentable_text_and_invalid_relative_references
     for (suffix, expected) in [
         (r#"data { j"😀"; }"#, "cannot be represented in Shift-JIS"),
         (r#"data { j"\x0"; }"#, "expected two hex digits"),
+        (
+            r#"messages32 { first = j"A\0"; second = u"B\0"; }"#,
+            "cannot mix UTF-8 and Shift-JIS",
+        ),
         ("data { zeros(4194304); }", "invalid zero padding size"),
         (
             r#"messages32 { line = j"A\0"; line = j"B\0"; }"#,
@@ -435,6 +439,9 @@ fn edits_relocate_branch_registry_default_and_auxiliary_offsets() {
 #[test]
 fn literal_widths_overlay_headers_and_stack_edges_match() {
     let blobs = [
+        // Sylvarant Base saves native arguments before pushing other operands.
+        // Folding them into a nested call would change the instruction order.
+        ".code_base 4\n.word 4\n.word 0\n.word 0\n.word 0\npush.s8 104\ncalc 0\narg\npush.s8 35\ncalc 0\narg\npush.s8 -1\nproc 0x1c\ncalc 0x33\ncalc 0\nend\n",
         ".code_base 4\n.word 4\n.word 0\n.word 0\n.word 0\npush.s32 1\npush.s16 2\ncalc 0x31\ncalc 0\nend\n.byte 171\n",
         ".code_base 0\n.word 0\n.word 4\n.word 0\n.word 1\npush.s8 0\nend\n.word 0\n.word 0\n.word 0\n.word 4\n",
         ".code_base 4\n.word 4\n.word 0\n.word 0\n.word 0\npush.s8 1\njump target\ntarget:\ncalc 0\narg\npush.s8 2\ncalc 0\nend\n",

@@ -318,7 +318,7 @@ fn forced_reaction_preserves_mitigation_rng_and_earlier_condition_decisions() {
 
 #[test]
 fn low_health_special_guard_avoids_damage_without_building_gauges() {
-    for (hp, avoided) in [(100, true), (101, false)] {
+    for (hp, avoided) in [(100, true), (101, true), (109, true), (110, false)] {
         let mut target = defender();
         target.hp = hp;
         target.equipment.damage.low_hp_special_guard = true;
@@ -398,14 +398,14 @@ fn guard_modifiers_compose_with_bounded_reduction_and_overlimit() {
 }
 
 #[test]
-fn rear_guard_bypasses_direction_only_and_charge_break_requires_attacker_skill() {
+fn rear_guard_blocks_direction_and_direct_g_breaker_blocks_charge() {
     let mut owner = actor(Side::Enemy);
     for (rear, charge, charge_guard, pressure, unbreakable, forced, blocked) in [
         (false, false, false, 0, false, false, false),
         (true, false, false, 0, false, false, true),
         (true, false, false, 10, false, false, false),
-        (true, true, false, 0, false, false, true),
-        (true, true, true, 0, false, false, false),
+        (true, true, false, 0, false, false, false),
+        (true, true, true, 0, false, false, true),
         (true, false, true, 0, false, false, true),
         (false, true, false, 10, true, false, true),
         (true, true, true, 0, true, true, false),
@@ -414,7 +414,7 @@ fn rear_guard_bypasses_direction_only_and_charge_break_requires_attacker_skill()
         target.guard.active = true;
         target.guard.reduction = 75;
         target.equipment.damage.rear_guard = rear;
-        owner.equipment.damage.charge_guard_break = charge_guard;
+        target.equipment.damage.charge_guard_break = charge_guard;
         owner.control_ex_state.charge = if charge {
             ChargeLevel::Normal
         } else {

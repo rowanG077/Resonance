@@ -23,6 +23,7 @@ pub(crate) struct Column {
     pub lifetime: u32,
     pub growth: f32,
     pub expands: bool,
+    pub single_tick_stack: bool,
     pub phase: Phase,
 }
 
@@ -52,6 +53,8 @@ impl Column {
             let releasing = released.is_some() && (self.expands || layer == remaining);
             let lifetime = if releasing {
                 if self.expands { self.lifetime + 1 } else { 301 }
+            } else if self.single_tick_stack {
+                1
             } else {
                 2
             };

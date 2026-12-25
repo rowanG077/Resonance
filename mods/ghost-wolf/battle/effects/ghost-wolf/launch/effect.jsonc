@@ -46,12 +46,7 @@
               ]
             }
           },
-          "uv": [
-            1,
-            101,
-            125,
-            39
-          ],
+          "uv": [2, 6, 125, 39],
           "velocity": [
             0,
             0,
@@ -112,12 +107,7 @@
               ]
             }
           },
-          "uv": [
-            1,
-            101,
-            125,
-            39
-          ],
+          "uv": [2, 6, 125, 39],
           "velocity": [
             0,
             0.2,
@@ -173,12 +163,8 @@
               ]
             }
           },
-          "uv": [
-            292,
-            118,
-            120,
-            39
-          ],
+          "uv": [5, 7, 120, 39],
+          "palettes": [1, 0],
           "velocity": [
             0,
             0.3,
@@ -190,7 +176,8 @@
         "blend": "additive",
         "texture": {
           "kind": "atlas",
-          "slot": "bank-0"
+          "slot": "bank-0",
+          "dual": true
         }
       }
     },
@@ -239,12 +226,8 @@
               ]
             }
           },
-          "uv": [
-            281,
-            97,
-            61,
-            15
-          ],
+          "uv": [11, 2, 55, 15],
+          "palettes": [2, 0],
           "angles": [
             0,
             0,
@@ -309,12 +292,7 @@
               ]
             }
           },
-          "uv": [
-            1,
-            101,
-            125,
-            39
-          ],
+          "uv": [2, 6, 125, 39],
           "velocity": [
             0,
             -0.35,
@@ -503,20 +481,18 @@
       "bank-0": [
         {
           "images": [
-            {
-              "image": "battle/effects/common/textures/atlas-0-0-palette-0.ktx2",
-              "size": [
-                512,
-                512
-              ]
-            }
+            {"image": "battle/arenas/tethealla-base-2/effects/color/textures/atlas-9-0.ktx2", "size": [130, 50]},
+            {"image": "battle/effects/techniques/textures/atlas-0-91.ktx2", "size": [130, 66]},
+            {"image": "battle/effects/common/textures/atlas-0-37.ktx2", "size": [66, 18]}
           ],
-          "sampler": {
-            "wrap": [
-              "clamp",
-              "clamp"
-            ]
-          }
+          "sampler": {"wrap": ["clamp", "clamp"]}
+        },
+        // Sample opaque alpha at each sprite size. Brightness is already in its RGB.
+        {
+          "images": [
+            {"image": "battle/effects/common/textures/atlas-0-19.ktx2", "size": [130, 66]}
+          ],
+          "sampler": {"wrap": ["clamp", "clamp"]}
         }
       ]
     }

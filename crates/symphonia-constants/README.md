@@ -20,8 +20,9 @@ party characters and caravan stops reference the original enum's discriminants.
 Use Rust documentation comments (`///`) on enums and members for reviewed notes
 that modders should see. `KnownId` retains them and the cooker publishes them as
 ordinary comments beside the corresponding `.sym` declarations. Describe when
-a value changes, what it affects and where a bit has multiple meanings. Keep
-addresses and research notes out of the published definitions.
+a value changes, what it affects and where a bit has multiple meanings. Use
+event triggers and IDs to identify dialogue and puzzle choices without quoting
+game text. Keep addresses and research notes out of the published definitions.
 
 Technique, recipe, EX skill, packed title, skit, portrait and shared model/motion
 catalogs also supply the importer's publication names. `FieldModelId` and

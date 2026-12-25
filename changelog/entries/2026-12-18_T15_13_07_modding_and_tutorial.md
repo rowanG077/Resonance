@@ -27,8 +27,7 @@ to existing scripts by re-entering the field.
 **You can keep playing after disabling a mod.** Saves remember items and
 learned artes from missing mods so they can return when you enable them
 again. If you saved in a room that disappears, the party returns to the
-world map. When upgrading, reimport your discs with the new importer.
-It backs up and converts saves in versions 10 and 30.
+world map.
 
 The new [modding tutorial](https://resonance-project.net/modding/) starts
 with changing the price of Apple Gel. Try the interactive load order

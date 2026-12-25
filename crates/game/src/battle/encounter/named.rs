@@ -189,7 +189,7 @@ impl Assets {
                             snapshot,
                             symphonia_constants::ArenaId::MartelTemple1.into()
                         )?
-                    && setup.route == [2, 3, 600, 0, 3]
+                    && matches!(setup.route, [2, 3, _, 0, 3])
                     && setup.defeat == resonance_events::battle::DefeatPolicy::GameOver,
                 "unsupported battle route overrides"
             );
@@ -203,9 +203,10 @@ impl Assets {
                     && party.formation.get(3) == required.get(3),
                 "Vidarr event requires its initialized party"
             );
-            for original in [2, 3] {
+            for &original in &setup.route[..2] {
                 let key = native::<resonance_content::battle_event::document::Definition>(
-                    snapshot, original,
+                    snapshot,
+                    original.try_into()?,
                 )?;
                 event_scenes.push(Arc::new(
                     resonance_content::battle_event::document::capture(
@@ -304,6 +305,8 @@ impl Assets {
         let mut combat_party = party.clone();
         let mut party_actors = Vec::new();
         let mut victory_owners = Vec::new();
+        let mut party_spells = BTreeSet::new();
+        let mut party_skills = BTreeSet::new();
         for (owner, position) in party.formation.iter().zip(positions) {
             let member = party.member(owner).context("missing battle member")?;
             let mut equipment: BTreeMap<_, _> = available_equipment
@@ -392,25 +395,32 @@ impl Assets {
             if enemies.settings.celebrate {
                 victory_owners.push((owner.clone(), member.costume.clone(), selection));
             }
-            let actions = learned_actions(snapshot.library(), &rules.techniques, [owner])?;
-            let definitions = snapshot.catalogue::<resonance_content::action::Definition>()?;
-            let mut native_skills = BTreeSet::new();
-            for key in &actions {
-                if let resonance_content::action::Execution::NativeRecipe { original_arte } =
-                    definitions.get(key)?.execution
-                    && crate::battle::skill_scene::contains(original_arte)
-                {
-                    native_skills.insert(original_arte);
-                }
-            }
+            let costume_weapon = source
+                .weapon_prop
+                .as_ref()
+                .filter(|prop| form.is_none() && party.game_clears >= prop.minimum_game_clears)
+                .map(|prop| {
+                    battle_model::document::capture_equipment(
+                        snapshot,
+                        &prop.equipment,
+                        &diagnostics,
+                        cancelled,
+                    )
+                })
+                .transpose()?;
+            let learned =
+                learned_actions(snapshot.library(), &rules.techniques, &rules.party, [owner])?;
+            party_spells.extend(learned.spells);
+            party_skills.extend(&learned.skills);
             party_actors.push(PartyInput {
-                actions,
-                native_skills,
+                actions: learned.actions,
+                native_skills: learned.skills,
                 character: owner.clone(),
                 position,
                 source,
                 equipment,
                 form_weapon,
+                costume_weapon,
                 form_unison,
                 event_body,
                 motions: body
@@ -474,11 +484,11 @@ impl Assets {
                 }
             }
         }
+        let needs_event = enemy_definitions
+            .values()
+            .any(|enemy| enemy.actions.policy.event_hp_hold.is_some());
         ensure!(
-            isolated_fixture
-                || enemy_definitions
-                    .values()
-                    .all(|enemy| !enemy.actions.policy.event_hp_hold || !event_scenes.is_empty()),
+            isolated_fixture || !needs_event || !event_scenes.is_empty(),
             "enemy requires a prepared battle event route"
         );
         let stage = resonance_content::battle_stage::document::capture(
@@ -570,7 +580,8 @@ impl Assets {
             .flat_map(|input| input.actions.iter().cloned())
             .collect();
         action_keys.extend(captured_actions.keys().cloned());
-        let [spell_keys, skill_keys] = choreography_keys(snapshot, action_keys.clone())?;
+        let [spell_keys, skill_keys] =
+            choreography_keys(snapshot, party_spells, party_skills, &captured_actions)?;
         for input in &mut party_actors {
             let profile = rules.party.member(&input.character)?;
             input.actions.extend(
@@ -733,6 +744,7 @@ impl Assets {
             Some(crate::battle::event::Plan::vidarr(
                 crate::battle::event::Prepared::load(&files, event_scenes[0].clone())?,
                 crate::battle::event::Prepared::load(&files, event_scenes[1].clone())?,
+                setup.route[2].try_into()?,
             ))
         };
         let game_over = if setup.defeat == resonance_events::battle::DefeatPolicy::GameOver {

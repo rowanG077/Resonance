@@ -19,7 +19,7 @@ pub use actors::{
 pub use common::Common;
 
 /// Capture the declared scene, including artwork only reached through effects
-/// and overlay banks. Media preparation consumes `audio` and `movies` separately.
+/// and overlay banks. Audio is prepared separately and movies load on request.
 /// Every lookup uses the same effective content view and captured input bytes.
 pub fn capture_scene(
     snapshot: &mut crate::library::Snapshot,
@@ -47,7 +47,7 @@ pub struct Definition {
         skip_serializing_if = "crate::field_audio::document::Definition::is_empty"
     )]
     pub audio: crate::field_audio::document::Definition,
-    /// All declared movie choices, independent of the current story branch.
+    /// Movie inventory for tools. Playback follows the active script and bindings.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub movies: BTreeSet<crate::movie::Key>,
     #[serde(default, skip_serializing_if = "RingScenery::is_none")]
@@ -335,16 +335,7 @@ impl Definition {
         read(&scene.effects)?;
         let shared = namespace.document::<settings::Settings>(&scene.effects)?;
         let particles = shared.resolve_particles(scene.particles);
-        let save_point = scene.save_point.unwrap_or_else(|| {
-            if actors
-                .iter()
-                .any(|actor| actor.native_resource == Some(SAVE_POINT_RESOURCE))
-            {
-                shared.save_point.clone()
-            } else {
-                settings::SavePointText::default()
-            }
-        });
+        let save_point = shared.resolve_save_point(scene.save_point, &model_bindings)?;
         let field = FieldAssets {
             joint_mappings: {
                 read(JOINT_MAPPINGS)?;

@@ -360,7 +360,8 @@ struct Part {
     textures: Vec<Handle<Image>>,
     root: Option<Entity>,
     nodes: Vec<Node>,
-    draws: Vec<(Entity, usize)>,
+    /// Each draw has its own nearest bone even when it shares a material slot.
+    draws: Vec<(Entity, usize, Option<u16>)>,
     suppressed_draws: Vec<Entity>,
     materials: Vec<Handle<TitleSurface>>,
     resident_materials: Vec<resident_models::Lease>,
@@ -424,6 +425,24 @@ struct TextureFrame {
     next: Option<(u64, f32)>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct SceneryClock {
+    pose: u64,
+    uv: u64,
+}
+
+impl SceneryClock {
+    fn advance(&mut self, frame: &BattleFrame) {
+        if !frame.clock.paused() {
+            self.pose += 1;
+            // Hourglass stops arena texture motion independently of clips and fades.
+            if frame.hourglass_remaining == 0 {
+                self.uv += 1;
+            }
+        }
+    }
+}
+
 pub(super) struct View {
     diagnostics: Diagnostics,
     stage: Stage,
@@ -431,8 +450,7 @@ pub(super) struct View {
     activation_feedback: crate::field_dissolve::ActivationFeedback,
     scenery: Vec<(u8, Part)>,
     scenery_models: BTreeMap<u8, resonance_game::battle::stage::Model>,
-    scenery_tick: u64,
-    scenery_update: Option<u64>,
+    scenery_clock: SceneryClock,
     scenery_alpha: BTreeMap<u8, u8>,
     models: BTreeMap<resonance_battle::ResourceId, Model>,
     model_particles: model_particles::Pool,
@@ -633,8 +651,7 @@ impl View {
             stage,
             scenery,
             scenery_models,
-            scenery_tick: 0,
-            scenery_update: None,
+            scenery_clock: SceneryClock::default(),
             scenery_alpha: BTreeMap::new(),
             models: prepared,
             model_particles,
@@ -853,26 +870,6 @@ impl View {
             battle_projection(),
             -4,
         );
-        let mut foreground_order = 0;
-        for (slot, part) in &self.scenery {
-            part.visible(commands, true);
-
-            let layer = if self.stage.layers[usize::from(*slot)].foreground {
-                let order = foreground_order;
-                foreground_order += 1;
-                Layer::Foreground(order)
-            } else {
-                Layer::Scene(0)
-            };
-            for &(draw, index) in &part.draws {
-                commands.entity(draw).insert(DrawOrder(
-                    layer,
-                    0,
-                    part.spec.scene.materials[index].draw_order,
-                ));
-            }
-        }
-
         let warmup = self
             .warmup
             .as_ref()
@@ -924,6 +921,7 @@ impl View {
     /// Advance scene-owned feedback once per published battle update.
     pub fn advance_feedback(&mut self, frame: &BattleFrame, paused: bool) -> Result<()> {
         self.activation_feedback.advance(frame);
+        self.scenery_clock.advance(frame);
         self.stage_color.advance(frame.clock, &frame.cues);
         self.stage_color
             .advance_unison(frame.clock, frame.unison.as_ref());
@@ -977,7 +975,7 @@ impl View {
             .get_mut::<BattleProjection>()
             .context("battle projection type mismatch")?;
         projection.0.0.fov = lens.to_radians();
-        let stage_world = stage_world(&self.stage);
+        let stage_world = stage_world(&self.stage, frame);
         let fog_distance = Vec2::new(
             camera.eye[0] - camera.focus[0],
             camera.eye[2] - camera.focus[2],
@@ -998,8 +996,8 @@ impl View {
                 let world = stage_world
                     * attachment
                     * Mat4::from_translation(Vec3::from_array(part.spec.scene.translation));
-                let color = sampling.color(*slot, sampling_input.alpha);
-                part.visible(commands, color[3] != 0);
+                let (phase, color) = sampling.appearance(*slot, sampling_input.alpha);
+                part.visible(commands, stage_color::scenery_visible(color));
                 part.apply(world, &scenery_poses[slot], globals)?;
                 let material = if frame.hourglass_remaining != 0 {
                     ModelMaterial::RedChannel
@@ -1018,17 +1016,23 @@ impl View {
                 part.stage_materials(
                     &layer.texture_animations,
                     (
-                        self.scenery_tick,
-                        (sampling.next_tick, sampling_input.alpha),
+                        self.scenery_clock.uv,
+                        (sampling.next_uv_tick, sampling_input.alpha),
                     ),
                     self.stage.fog.as_ref(),
                     fog_distance,
+                    color,
                     surfaces,
                 )?;
                 let materials = part.appearance_materials(true)?;
-                for &(draw, index) in &part.draws {
+                for &(draw, index, _) in &part.draws {
                     commands
                         .entity(draw)
+                        .insert_if_neq(DrawOrder(
+                            phase,
+                            usize::from(*slot),
+                            part.spec.scene.materials[index].draw_order,
+                        ))
                         .insert_if_neq(MeshMaterial3d(materials[index].clone()));
                 }
                 Ok(())
@@ -1249,7 +1253,7 @@ impl View {
         material: ModelMaterial,
         depth_write: bool,
         world: &Matrix,
-        bones: &[Matrix],
+        bones: &resonance_content::animation::pose::Palette,
         texture_layers: Option<TextureFrame>,
         light: Option<[f32; 3]>,
         texture_offset: Option<(usize, [f32; 2])>,
@@ -1315,14 +1319,20 @@ impl View {
                     if let Some(texture) = texture_layers {
                         part.expression(&model.texture_channels, texture, depth_write, surfaces)?;
                     }
-                    for &(draw, index) in &part.draws {
+                    for &(draw, index, bone) in &part.draws {
                         let material = part.appearance_materials(depth_write)?[index].clone();
                         let instance = match key {
                             Key::Accessory(_, pass, _) => usize::from(pass),
                             _ => 0,
                         };
+                        let hidden = bone.is_some_and(|joint| bones.is_hidden(joint));
                         commands
                             .entity(draw)
+                            .insert_if_neq(if hidden {
+                                Visibility::Hidden
+                            } else {
+                                Visibility::Inherited
+                            })
                             .insert_if_neq(MeshMaterial3d(material))
                             .insert_if_neq(DrawOrder(
                                 order,
@@ -1458,6 +1468,8 @@ fn surface_recipes_from_views(
     for (index, (material, [color, multiply])) in scene.materials.iter().zip(views).enumerate() {
         let mut surface = TitleSurface {
             vertex_color: material.vertex_color,
+            additive_light: material.additive_light,
+            alpha_cutoff: material.alpha_cutoff,
             multiply,
             uv_offsets: Vec4::from_array(uv_offsets.get(index).copied().unwrap_or([0.; 4])),
             constant_color: scene.outline_color_for(material).is_some(),
@@ -1472,7 +1484,9 @@ fn surface_recipes_from_views(
             blend: if additive {
                 Some(Blend::Additive)
             } else {
-                (material.blend || lit).then_some(Blend::Alpha)
+                // Lit actors can fade, but ordinary cutouts keep the authored
+                // blend state until the faded body pass is selected.
+                crate::materials::scene_blend(material, lit && material.alpha_cutoff <= 1)
             },
             depth_write: material.depth_write,
             cull: material.cull,
@@ -1490,6 +1504,7 @@ fn model_surface_variants(
     body: bool,
 ) -> (TitleSurface, Option<TitleSurface>) {
     let faded = body.then(|| TitleSurface {
+        blend: normal.blend.or(Some(Blend::Alpha)),
         depth_write: false,
         depth_equal: true,
         ..normal.clone()
@@ -1741,7 +1756,8 @@ impl Part {
                 0,
             ),
         ));
-        self.draws.push((entity, index));
+        self.draws
+            .push((entity, index, bone.map(u16::try_from).transpose()?));
         if bone.is_some_and(|bone| suppressed_nodes.contains(&bone)) {
             // Hide the object while retaining anchors and skinning transforms for
             // its children.
@@ -1918,13 +1934,20 @@ impl Part {
         (tick, next): (u64, (u64, f32)),
         fog: Option<&resonance_content::battle_stage::Fog>,
         fog_distance: f32,
+        stage_color: [u8; 4],
         surfaces: &mut Assets<TitleSurface>,
     ) -> Result<()> {
         let fog_range = fog.map_or(Vec4::ZERO, |fog| {
             Vec4::new(fog_distance + fog.start, fog_distance + fog.end, 2., 0.)
         });
         let fog_color = fog.map_or(Vec4::ZERO, |fog| {
-            Vec4::from_array(fog.color.map(|v| f32::from(v) / 255.))
+            let mut color = fog.color;
+            // Truncate each light channel to a whole percentage before tinting fog.
+            for (channel, light) in color[..3].iter_mut().zip(stage_color) {
+                let percent = (u16::from(light) * 100 / 64) as u8;
+                *channel = (u16::from(*channel) * u16::from(percent) / 100) as u8;
+            }
+            Vec4::from_array(color.map(|v| f32::from(v) / 255.))
         });
         for (material, handle) in self
             .spec
@@ -2167,8 +2190,14 @@ fn check_load(server: &AssetServer, id: bevy::asset::UntypedAssetId) -> Result<(
     }
     Ok(())
 }
-fn stage_world(stage: &Stage) -> Mat4 {
-    let yaw = Quat::from_rotation_y(stage.yaw_degrees.to_radians());
+fn stage_world(stage: &Stage, frame: &BattleFrame) -> Mat4 {
+    // Scripted shots place their cast in the arena's authored coordinate system.
+    // The ordinary combat camera uses the arena's configured rotation.
+    let yaw = if frame.event_fade.is_some() {
+        Quat::IDENTITY
+    } else {
+        Quat::from_rotation_y(stage.yaw_degrees.to_radians())
+    };
     Mat4::from_rotation_translation(
         yaw * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
         yaw * Vec3::from_array(stage.translation),
@@ -2428,7 +2457,7 @@ mod tests {
                     suffix: Mat4::IDENTITY,
                 })
                 .collect(),
-            draws: vec![(object, 0), (child, 1)],
+            draws: vec![(object, 0, None), (child, 1, None)],
             suppressed_draws: vec![object],
             materials: vec![],
             resident_materials: Vec::new(),
@@ -2459,7 +2488,7 @@ mod tests {
                 world.get::<Visibility>(object).unwrap(),
                 &Visibility::Inherited
             );
-            assert_eq!(part.draws, [(object, 0), (child, 1)]);
+            assert_eq!(part.draws, [(object, 0, None), (child, 1, None)]);
         }
     }
 

@@ -2,6 +2,8 @@
 use crate::font::{BitmapFont, UiTexture};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+mod captions;
+pub use captions::Captions;
 pub mod document;
 mod regions;
 pub use regions::HudRegions;
@@ -11,6 +13,8 @@ pub use regions::HudRegions;
 pub struct Art<Font = BitmapFont> {
     /// Atlas sampling is linear with clamped edges.
     pub font: Font,
+    #[serde(default)]
+    pub captions: Captions,
     /// Character IDs 1–9; four vertically stacked 64×64 expressions each.
     /// Portrait sampling is linear with repeated edges.
     /// Decoded separately so one bad optional portrait cannot hide the others.
@@ -238,7 +242,10 @@ impl Art {
         document::read(&mut |path| files.read(path), files.diagnostics())
     }
 
+    /// Check captions against their respective fonts when both are available.
     pub fn validate_required_dialogue(&self, font: &BitmapFont) -> Result<()> {
+        self.captions.validate_hud(&self.font)?;
+        self.captions.validate_dialogue(font)?;
         font.validate_text(
             "0123456789 HP TP / CASTING Unknown PARTY ENEMY HITS DAMAGE STUN DEFEATED ESCAPED:",
         )?;
@@ -329,6 +336,7 @@ impl<Font> Art<Font> {
     pub fn with_font<Other>(self, font: Other) -> Art<Other> {
         Art {
             font,
+            captions: self.captions,
             portraits: self.portraits,
             meters: self.meters,
             damage: self.damage,

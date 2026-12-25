@@ -134,6 +134,10 @@ fn field_registry(ability: Ability, registry: &[(u32, u32, &str)]) -> EventRunti
         resonance_content::field::RING_BOMB_RESOURCE as i32,
         (crate::ResourceKind::Model, bomb),
     );
+    resources.bindings.insert(
+        resonance_content::field::RING_BEAM_RESOURCE as i32,
+        (crate::ResourceKind::Model, leader),
+    );
     resources.animations.insert(77, [(9, clip())].into());
     let mut events = EventRuntime::new(
         Arc::new(Program::decode(&source).unwrap()),
@@ -533,6 +537,14 @@ fn sunlight_callbacks_fire_once_per_cast() {
         assert!(events.world.menu_blocked());
         steps(&mut events, 30);
         assert!(!events.player_has_control());
+        assert_eq!(events.world.model_particles.len(), 2);
+        assert!(
+            events
+                .world
+                .model_particles
+                .values()
+                .all(|p| p.resource == 1)
+        );
         let mut target = Actor::new(1, [0., -200., 100.]);
         target.role = crate::ActorRole::Interaction;
         events.world.insert_actor(16, target);

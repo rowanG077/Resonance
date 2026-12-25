@@ -60,9 +60,12 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
     };
     let colette = wing(FieldModelId::ColetteWingsId131428)?;
     let blue = wing(FieldModelId::BlueSparkleWings)?;
-    for (id, resource) in [(1, colette), (2, blue), (3, colette)] {
+    // The mirrored caster and the circle share a model but have different culling.
+    for (id, resource) in [(1, colette), (2, blue), (3, colette), (5, colette)] {
         let mut actor = Actor::new(resource, [0.; 3]);
-        if id != 3 {
+        if id == 5 {
+            actor.casts_shadow = false;
+        } else if id != 3 {
             actor.set_wings(WingStyle::Layered);
         }
         actor.light = Some(CharacterLight {
@@ -105,9 +108,9 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
     field.events.world.tick = 127;
     next_world.tick = 128;
     let point = SavePoint {
-        actor: 3,
+        actor: 5,
         position: [0.; 3],
-        resource: 0,
+        resource: colette,
         born: 0,
         active: true,
         unlock_flag: None,
@@ -157,6 +160,16 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
             .clone();
         spec.appearance = None;
         spec.materials[0].cull = resonance_content::CullFace::Back;
+        // Steam's wings have a single texture. Supply the synthetic circle's
+        // glow stage explicitly so both editions exercise the same interpolation.
+        if resource == colette && spec.materials[0].multiply.is_none() {
+            let mut glow = spec.materials[0]
+                .color
+                .clone()
+                .context("missing wing texture")?;
+            glow.texture = 1;
+            spec.materials[0].multiply = Some(glow);
+        }
         art.models.insert(
             resource,
             vec![Part {
@@ -171,6 +184,13 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
             }],
         );
     }
+    let blue_material = &art.models[&blue][0].spec.materials[0];
+    let blue_scroll = if blue_material.color.as_ref().is_some_and(|b| b.texture == 0) {
+        Vec4::X
+    } else {
+        assert_eq!(blue_material.multiply.as_ref().map(|b| b.texture), Some(0));
+        Vec4::Z
+    };
     let mut meshes = Assets::<Mesh>::default();
     let mut surfaces = Assets::<TitleSurface>::default();
     let effects = crate::field_effects::Artwork::load(
@@ -193,7 +213,8 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
             .map(|_| surfaces.add(TitleSurface::default()))
             .collect();
         bindings.push((id, handles.clone()));
-        let mut part = ActorPart::new(id, actor, 0, 2, handles);
+        let pass = if id == 5 { 1 } else { 2 };
+        let mut part = ActorPart::new(id, actor, 0, pass, handles);
         part.prepared = true;
         let entity = app
             .world_mut()
@@ -287,8 +308,12 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
                 assert!((surface.shade_colors[0].x - (41. + 8. * alpha) / 255.).abs() < 0.00001);
                 match id {
                     1 => assert_eq!(surface.uv_offsets.x, (127. + alpha) / 128.),
-                    2 => assert_eq!(surface.uv_offsets.z, (127. + alpha) / 128.),
-                    3 => assert!((surface.uv_scales.w - (0.2 + 0.2 * alpha)).abs() < 0.00001),
+                    2 => assert_eq!(surface.uv_offsets, blue_scroll * ((127. + alpha) / 128.)),
+                    3 => assert_eq!(surface.uv_scales, Vec4::ONE),
+                    5 => {
+                        assert_eq!(surface.cull, CullFace::None);
+                        assert!((surface.uv_scales.w - (0.2 + 0.2 * alpha)).abs() < 0.00001);
+                    }
                     _ => unreachable!(),
                 }
             }

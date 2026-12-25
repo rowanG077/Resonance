@@ -81,6 +81,9 @@ pub struct Entry {
     pub character: crate::characters::Key,
     #[serde(default)]
     pub order: i32,
+    /// Ranked battle awards compete for one slot per character. Lower values win.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battle_priority: Option<i32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub growth: BTreeMap<Statistic, f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -184,6 +187,11 @@ pub fn load(files: &crate::prepared::Files) -> Result<Prepared> {
         awards: Default::default(),
         entries: catalogue.clone(),
     };
+    for (title, entry) in catalogue.iter() {
+        if let Some(priority) = entry.battle_priority {
+            result.awards.priorities.insert(title.clone(), priority);
+        }
+    }
     let mut awards: Vec<_> = catalogue
         .iter()
         .flat_map(|(title, entry)| {
@@ -207,16 +215,33 @@ pub fn load(files: &crate::prepared::Files) -> Result<Prepared> {
                 title: key.clone(),
                 minimum: *minimum,
             }),
-            Condition::Equipment { requirements } => {
-                result
-                    .awards
-                    .equipment
-                    .push(menu_data::EquipmentTitleAward {
-                        character: owner,
-                        title: key.clone(),
-                        requirements: requirements.clone(),
-                    })
-            }
+            Condition::Battle {
+                manual,
+                at_entry,
+                formation,
+                check,
+            } => result.awards.battle.push(menu_data::BattleTitleAward {
+                character: owner,
+                title: key.clone(),
+                order: award.order,
+                manual: *manual,
+                at_entry: *at_entry,
+                formation: formation.clone(),
+                check: check.clone(),
+            }),
+            Condition::Equipment {
+                check_leader,
+                requirements,
+            } => result
+                .awards
+                .equipment
+                .push(menu_data::EquipmentTitleAward {
+                    character: owner,
+                    title: key.clone(),
+                    order: award.order,
+                    check_leader: *check_leader,
+                    requirements: requirements.clone(),
+                }),
         }
     }
     Ok(result)

@@ -1,5 +1,5 @@
 //! Native argument adaptation for persistent party services.
-use super::{NativeHost, NativeResult, require};
+use super::{NativeHost, NativeResult, Wait, require};
 use resonance_content::{
     arte::document as artes, characters, cooking, ex_skills, session::MAX_FORMATION_SIZE, titles,
 };
@@ -203,41 +203,35 @@ impl NativeHost<'_> {
                 }
             }
             NativeCall::ConfigureFigurine => {
-                if matches!(a[1],NativeValue::Scalar(id) if id>=328) {
-                    value = Some(0);
-                } else {
-                    fn update<T: Ord>(
-                        flags: &mut std::collections::BTreeSet<T>,
-                        key: T,
-                        mode: i32,
-                    ) -> i32 {
-                        let previous = i32::from(flags.contains(&key));
-                        match FigurineOperation::try_from(mode) {
-                            Ok(FigurineOperation::SetOwned) => {
-                                flags.insert(key);
-                            }
-                            Ok(FigurineOperation::ClearOwned) => {
-                                flags.remove(&key);
-                            }
-                            _ => {}
+                fn update<T: Ord>(
+                    flags: &mut std::collections::BTreeSet<T>,
+                    key: T,
+                    mode: i32,
+                ) -> i32 {
+                    let previous = i32::from(flags.contains(&key));
+                    match FigurineOperation::try_from(mode) {
+                        Ok(FigurineOperation::SetOwned) => {
+                            flags.insert(key);
                         }
-                        previous
+                        Ok(FigurineOperation::ClearOwned) => {
+                            flags.remove(&key);
+                        }
+                        _ => {}
                     }
-                    value = Some(
-                        if matches!(a[1],NativeValue::Scalar(id) if (288..328).contains(&id)) {
-                            update(
-                                &mut party.figurine_reserved_flags,
-                                u16::try_from(scalar(1)?)
-                                    .map_err(|_| "invalid native figurine flag")?,
-                                scalar(0)?,
-                            )
-                        } else {
-                            let key =
-                                resources.key::<resonance_content::figurine::Figurine>(&a[1])?;
-                            update(&mut party.figurines, key, scalar(0)?)
-                        },
-                    );
+                    previous
                 }
+                // Steam assigns figurines to some of the GameCube bank's spare bits.
+                let key = resources.key_if_bound::<resonance_content::figurine::Figurine>(&a[1])?;
+                value = Some(match key {
+                    Some(key) => update(&mut party.figurines, key, scalar(0)?),
+                    None => match scalar(1)? {
+                        id @ 288..328 => {
+                            update(&mut party.figurine_reserved_flags, id as u16, scalar(0)?)
+                        }
+                        328.. => 0,
+                        id => return Err(format!("unbound figurine resource {id}")),
+                    },
+                });
             }
             NativeCall::RecipeProficiency => {
                 let index = member()?;
@@ -661,6 +655,24 @@ impl NativeHost<'_> {
             NativeCall::ConfigureSession => {
                 let command = SessionCommand::try_from(scalar(0)?)
                     .map_err(|_| "unsupported session setting")?;
+                if command == SessionCommand::ReplayMovie {
+                    *self.wait = Some(Wait::ReturnZero(self.play_movie(&a[1])?));
+                    return Ok(NativeResult::Suspend);
+                }
+                if command == SessionCommand::Casino {
+                    use crate::menu::{Request, Target};
+                    let target = match scalar(1)? {
+                        0 => Target::Blackjack,
+                        1 => Target::Slots,
+                        _ => return Err("unknown casino game".into()),
+                    };
+                    require(self.world.menu_request.is_none(), "nested menu request")?;
+                    let operation = self.world.operations.begin()?;
+                    // ConfigureSession returns zero without clearing the choice registers.
+                    *self.wait = Some(Wait::ReturnZero(operation.clone()));
+                    self.world.menu_request = Some(Request { target, operation });
+                    return Ok(NativeResult::Suspend);
+                }
                 if matches!(
                     command,
                     SessionCommand::ReturnToTitle
@@ -685,9 +697,9 @@ impl NativeHost<'_> {
                         self.world
                             .audio_commands
                             .push(crate::AudioCommand::Music(crate::MusicCommand::Stop));
-                        crate::operation::Wait::Result(operation)
+                        Wait::Result(operation)
                     } else {
-                        crate::operation::Wait::Complete(operation)
+                        Wait::Complete(operation)
                     });
                     return Ok(NativeResult::Suspend);
                 }
@@ -716,6 +728,16 @@ impl NativeHost<'_> {
                     let previous = self.world.menu_blocked();
                     if scalar(1)? != SessionToggle::Query.raw() {
                         self.world.menu_disabled = scalar(1)? & 1 != 0;
+                    }
+                    return Ok(NativeResult::Continue(Some(i32::from(previous))));
+                }
+                if command == SessionCommand::EventVoiceover {
+                    let previous = party.event_voiceover();
+                    let value = scalar(1)?;
+                    if value != SessionToggle::Query.raw() {
+                        let enabled = value & 1 != 0;
+                        let preference = party.settings.preferences.event_voiceover;
+                        party.event_voiceover_override = (enabled != preference).then_some(enabled);
                     }
                     return Ok(NativeResult::Continue(Some(i32::from(previous))));
                 }

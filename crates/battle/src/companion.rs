@@ -1,7 +1,6 @@
 //! Companion policy using prepared character defaults and skill limits.
 use crate::{ActorId, Battle, Side};
 use anyhow::{Context, Result, ensure};
-use resonance_content::battle_recoil::strategy_guard_recovery;
 
 mod selection;
 use selection::{OpeningAction, OpeningDecision};
@@ -142,8 +141,8 @@ impl Battle {
         }
         for (actor, policy) in policies {
             self.runtime[actor.index()].companion_policy = Some(policy);
-            self.actors[actor.index()].guard.recovery_bonus =
-                strategy_guard_recovery(policy.position as u8);
+            let guard = &mut self.actors[actor.index()].guard;
+            guard.recovery_bonus = guard.recovery_rule.bonus(policy.position as u8);
         }
         Ok(())
     }

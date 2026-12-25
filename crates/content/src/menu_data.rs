@@ -24,7 +24,9 @@ pub use manual::*;
 pub use presentation::*;
 pub use rename::*;
 pub use status::*;
-pub use strategy::{STRATEGY_COUNTS, StrategyData, StrategyOption, StrategyPreset};
+pub use strategy::{
+    STRATEGY_COUNTS, STRATEGY_NAME_CHARACTERS, StrategyData, StrategyOption, StrategyPreset,
+};
 pub use synopsis::*;
 pub use text::*;
 pub use title_awards::*;
@@ -163,7 +165,7 @@ pub struct Technique {
 pub enum TechniqueUse {
     Recover { hp: u8, party: bool },
     Cure { party: bool },
-    Revive,
+    Revive { hp: u8 },
 }
 
 impl TechniqueUse {
@@ -300,6 +302,17 @@ impl MenuData {
             crate::monster::MonsterBook::from_labels(&monster_labels, files),
             files.diagnostics(),
         )?;
+        // A combo conflict should name the same action as the keymap editor.
+        let options = files
+            .document::<crate::options::Document>(CUSTOMIZE_PATH)
+            .ok();
+        let actions = crate::input::StandardAction::ALL.map(|action| action.label_key());
+        for key in actions.into_iter().chain(["keymap_back"]) {
+            let label = options
+                .and_then(|doc| doc.labels.get(key))
+                .unwrap_or_else(|| &crate::options::engine().labels[key]);
+            presentation.labels.insert(key.into(), label.clone());
+        }
         let group_item_gate = files
             .document::<crate::session::PartyRules>(crate::session::PARTY_RULES)?
             .group_item_gate

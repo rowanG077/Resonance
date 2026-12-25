@@ -199,6 +199,12 @@ pub(crate) struct SoundControl {
 }
 
 impl SoundControl {
+    /// Future requests use the new cues. The decoder keeps the playing music
+    /// and any cue programs already queued or sounding.
+    pub(crate) fn select_cues(&mut self, assets: &PlaybackAssets) {
+        self.cues.clone_from(&assets.cues);
+    }
+
     pub fn settings(&self, music: u8, effects: u8, stereo: bool) {
         self.settings.store(
             u32::from(music.min(127))
@@ -497,6 +503,19 @@ mod tests {
             reverbs: Some([[0., 0., 1., 0., 0.]; 2]),
         };
         fs::create_dir_all(root.path().join("audio")).unwrap();
+        let mix = resonance_content::field_audio::mix::Mix::from_native(
+            (0..128).map(|level| level as f32 / 127.).collect(),
+            program.tables.mix.volume[..128].to_vec(),
+            None,
+            program.reverbs.unwrap(),
+            program.reverbs.unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            root.path().join(resonance_content::field_audio::mix::PATH),
+            serde_json::to_vec(&mix).unwrap(),
+        )
+        .unwrap();
         fs::write(
             root.path().join(resonance_audio::effect::recipe::TABLES),
             serde_json::to_vec(&program.tables).unwrap(),
@@ -567,8 +586,11 @@ mod tests {
         use resonance_content::field_audio::mix::{Mix, PATH};
         let root = disk_assets();
         let reverbs = [[0.5, 0.5, 3., 0.5, 0.]; 2];
+        let linear: Vec<_> = (0..128).map(|v| v as f32 / 127.).collect();
         let mix = Mix::from_native(
-            (0..128).map(|v| v as f32 / 127.).collect(),
+            linear.clone(),
+            linear,
+            None,
             reverbs,
             [[0.5, 0.5, 2., 0.5, 0.]; 2],
         )?;

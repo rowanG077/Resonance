@@ -56,6 +56,7 @@ pub(crate) fn prepared() -> Result<PreparedBattle> {
             [900., 0., 0.],
         ][index];
         actor.body.collider = Some(crate::Collider::sphere(10.));
+        actor.guard.recovery_rule.position_bonuses[6] = 13;
         actor.guard.auto_chance = 67;
         actor.guard.pressure = 9;
         actor.guard.recent_hurt_ticks = 11;
@@ -241,10 +242,7 @@ fn strategy_changes_only_policy_and_applies_atomically() -> Result<()> {
         battle.companion_policy(ActorId(2)).unwrap().position,
         PositionStrategy::SkillsAndMagic
     );
-    assert_eq!(
-        battle.actors[2].guard.recovery_bonus,
-        strategy_guard_recovery(6)
-    );
+    assert_eq!(battle.actors[2].guard.recovery_bonus, 13);
     assert_eq!(
         (battle.actors[2].hp, battle.runtime[2].idle_timer),
         (42, 17)
@@ -385,23 +383,30 @@ fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result
     use crate::Character::{Colette, Raine, Sheena};
     use crate::Element::{Fire, Water};
     use crate::SpellBenefit::{Buff, Haste};
-    use crate::conditions::Buff::{HolySong, Quartz};
+    use crate::conditions::Buff::{Enchant, HolySong};
     use resonance_content::arte::AiTargetScope::{Group, Single};
 
     let haste = Haste {
         percent: 20,
         updates: 1800,
     };
+    let water = Buff(Enchant {
+        element: Water,
+        duration: resonance_content::battle_conditions::Duration {
+            ticks: 1200,
+            prolonged: 1800,
+        },
+    });
     for (benefit, party_level, known_water, hasted, should_cast) in [
-        (Buff(Quartz(Water)), 20, false, false, false),
-        (Buff(Quartz(Water)), 20, true, false, true),
-        (Buff(HolySong), 20, false, false, true),
-        (Buff(HolySong), 21, false, false, false),
+        (water, 20, false, false, false),
+        (water, 20, true, false, true),
+        (Buff(HolySong { duration: 1800 }), 20, false, false, true),
+        (Buff(HolySong { duration: 1800 }), 21, false, false, false),
         (haste, 20, false, false, true),
         (haste, 20, false, true, false),
     ] {
         let (caster, scope, targets, cost) = match benefit {
-            Buff(HolySong) => (Colette, Group, crate::RecoveryTargets::LivingAllies, 35),
+            Buff(HolySong { .. }) => (Colette, Group, crate::RecoveryTargets::LivingAllies, 35),
             Haste { .. } => (Raine, Single, crate::RecoveryTargets::Target, 14),
             _ => (Sheena, Single, crate::RecoveryTargets::Target, 14),
         };
@@ -676,7 +681,7 @@ fn ranged_companion_with_a_melee_only_form_falls_back_to_normals() -> Result<()>
 }
 
 #[test]
-fn grounded_companion_falls_back_to_normals_with_only_an_aerial_arte_enabled() -> Result<()> {
+fn grounded_companion_uses_normals_unless_ordered_to_jump_for_an_aerial_arte() -> Result<()> {
     let owner = ActorId(2);
     let mut prepared = prepared_combo_arte(true)?;
     let setup = &mut prepared.resources.actor_setup[owner.index()];
@@ -684,13 +689,48 @@ fn grounded_companion_falls_back_to_normals_with_only_an_aerial_arte_enabled() -
     companion.character = Some(crate::Character::Regal);
     companion.initial_policy = [1, 1, 6];
     setup.techniques[0].capabilities.regal_family = Some(crate::RegalArteFamily::Aerial);
-    let battle = prepared.finish()?;
-    let mut random = battle.random;
-    let opening = selector(&battle, owner, &mut random, None).opening()?;
-    let OpeningAction::Action { request, .. } = opening.action else {
-        panic!("Regal should approach for a normal attack");
-    };
-    assert!(battle.prepared.actions[request.action].normal.is_some());
+    setup.techniques[0].player_range = [0., 50.];
+    let action = setup.techniques[0].action;
+    prepared.actors[4].position = [0., 0., 300.];
+    let idle = prepared.finish()?;
+    let tp = idle.actors[owner.index()].tp;
+    for during_normal in [false, true] {
+        let mut battle = idle.clone();
+        let target = if during_normal {
+            battle.step(crate::BattleInput::default())?;
+            assert!(battle.approach_normal(owner).is_some());
+            assert_eq!(battle.target(owner), Some(ActorId(3)));
+            let target = ActorId(4);
+            assert!(battle.queue_technique_target_from(owner, action, target, ActorId(0))?);
+            target
+        } else {
+            let input = command_tests::assist_input(&mut battle, owner, action)?;
+            battle.step(input.into())?;
+            ActorId(3)
+        };
+        assert_eq!(battle.activity(owner), crate::Activity::Approaching);
+        let mut attacked = false;
+        for _ in 0..180 {
+            battle.step(crate::BattleInput::default())?;
+            let Some((_, sequence)) = battle.sequences().find(|(_, row)| row.actor == owner) else {
+                continue;
+            };
+            if sequence.normal.is_some() {
+                assert_eq!(sequence.target, ActorId(3));
+                assert_eq!(battle.pending_technique_target(owner), Some(target));
+                attacked = true;
+                continue;
+            }
+            assert_eq!((sequence.action, sequence.target), (action, target));
+            assert!(battle.approach_body_gap(owner, target) <= 50.);
+            assert!(battle.actors[owner.index()].position[1] > 175.);
+            assert!(battle.actors[owner.index()].movement.vertical <= 0.);
+            break;
+        }
+        assert_eq!(attacked, during_normal);
+        assert_eq!(battle.pending_technique(owner), None);
+        assert_eq!(battle.actors[owner.index()].tp, tp - 5);
+    }
     Ok(())
 }
 

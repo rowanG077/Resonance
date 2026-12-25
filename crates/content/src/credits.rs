@@ -9,6 +9,7 @@ pub struct Manifest {
     pub program: Credits,
     pub pictures: Vec<crate::font::UiTexture>,
     pub music: crate::field_audio::Voice,
+    pub background: Option<String>,
     pub final_hold_ticks: u32,
 }
 
@@ -58,6 +59,9 @@ pub struct Credits {
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Style {
+    /// Center the column at this X in background pixels and use the full movie height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub movie_column_x: Option<u16>,
     pub glyph_size: [u16; 2],
     pub color: [u8; 4],
     pub line_height: u16,

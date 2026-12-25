@@ -64,6 +64,7 @@ impl Battle {
             hp_percent,
             initial_station,
             motion_aliases,
+            release,
             ..
         }) = &decision.behavior
         {
@@ -81,9 +82,15 @@ impl Battle {
                         aliases: motion_aliases.iter().copied().collect(),
                     });
                 }
-                self.actors[index].movement.turning_disabled = false;
-                self.actors[index].movement.steering.push_immovable = false;
-                self.unison.release_immunity(ActorId(index as u8));
+                if release.turning {
+                    self.actors[index].movement.turning_disabled = false;
+                }
+                if release.pushing {
+                    self.actors[index].movement.steering.push_immovable = false;
+                }
+                if release.unison {
+                    self.unison.release_immunity(ActorId(index as u8));
+                }
                 // Future choices change; a committed approach or action keeps its recipe.
             }
             return Ok(());
@@ -157,6 +164,13 @@ mod tests {
     use super::*;
     use crate::{ActionKey, ActionRequest, Activity, Side};
 
+    const RELEASE: resonance_content::battle_action::StageRelease =
+        resonance_content::battle_action::StageRelease {
+            turning: true,
+            pushing: true,
+            unison: true,
+        };
+
     #[test]
     fn anchored_health_stage_starts_at_its_station_before_entry() -> Result<()> {
         let mut enemy = crate::tests::actor(Side::Enemy);
@@ -177,6 +191,7 @@ mod tests {
             .unwrap()
             .behavior = Some(EnemyBehavior::HealthStage {
             motion_aliases: vec![],
+            release: RELEASE,
             hp_percent: 25,
             initial_station: station,
             initial_actions: EnemyChoiceId(0)..EnemyChoiceId(1),
@@ -233,6 +248,7 @@ mod tests {
                 .unwrap()
                 .behavior = Some(EnemyBehavior::HealthStage {
                 motion_aliases: vec![(0, Some(30)), (1, None)],
+                release: RELEASE,
                 hp_percent: 50,
                 initial_station: resonance_content::battle_action::EnemyStation {
                     position: [850., 0., 0.],

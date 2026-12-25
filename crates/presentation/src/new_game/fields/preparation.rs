@@ -4,10 +4,9 @@ use resonance_content::{diagnostics::Diagnostics, field::document, library::Snap
 
 pub(super) struct Captured {
     pub snapshot: Snapshot,
-    pub definition: document::Definition,
     pub assets: FieldAssets,
     pub audio: Arc<crate::field_audio::Assets>,
-    pub program: symphonia_script::Program,
+    pub program: resonance_game::field::PreparedProgram,
     pub scripts: Scripts,
 }
 
@@ -24,16 +23,24 @@ fn prepare_scripts(
     cancelled: &impl Fn() -> bool,
 ) -> Result<Scripts> {
     use resonance_content::preparation;
-    use resonance_game::authored::{FieldEvent, FieldServices};
     let sources = preparation::scripts(&mut snapshot, cancelled)?;
     let library = snapshot.library().clone();
-    let mut resources = ScriptResources::new(&library, Some(text), |path| {
+    let resources = ScriptResources::new(&library, Some(text), |path| {
         ensure!(!cancelled(), "field script preparation cancelled");
         snapshot.read(path, preparation::ASSET_LIMIT)
     });
-    let services = Arc::new(FieldServices::prepare(&sources, &mut resources)?);
+    compile_scripts(&sources, entry, resources)
+}
+
+pub(super) fn compile_scripts(
+    sources: &std::collections::BTreeMap<String, String>,
+    entry: Option<&document::EntryTask>,
+    mut resources: ScriptResources<'_, impl FnMut(&str) -> Result<Arc<[u8]>>>,
+) -> Result<Scripts> {
+    use resonance_game::authored::{FieldEvent, FieldServices};
+    let services = Arc::new(FieldServices::prepare(sources, &mut resources)?);
     let authored = entry
-        .map(|entry| FieldEvent::prepare(entry, &sources, &mut resources))
+        .map(|entry| FieldEvent::prepare(entry, sources, &mut resources))
         .transpose()?;
     Ok(Scripts {
         assets: resources.assets,
@@ -51,7 +58,8 @@ pub(super) fn capture(
     cancelled: &(impl Fn() -> bool + Sync),
     captured: &mut dyn FnMut(&mut Snapshot, &mut FieldAssets) -> Result<()>,
 ) -> Result<Captured> {
-    let common = cache.common.get().and_then(|common| common.field.as_ref());
+    let startup = cache.common.get();
+    let common = startup.as_ref().and_then(|common| common.field.as_ref());
     let audio_cache = &mut cache.audio;
     let capture = snapshot.concurrent();
     let mut scene_view = capture.view();
@@ -101,6 +109,7 @@ pub(super) fn capture(
                     .asset_reference(&asset.kind, &asset.path)?,
             );
         }
+        let program = resonance_game::field::PreparedProgram::new(program);
         Ok((scene, audio??, program, scripts))
     })?;
     drop(scene_view);
@@ -108,7 +117,6 @@ pub(super) fn capture(
     ensure!(!cancelled(), "field preparation cancelled");
     Ok(Captured {
         snapshot,
-        definition,
         assets: scene,
         audio,
         program,

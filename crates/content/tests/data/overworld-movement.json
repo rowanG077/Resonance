@@ -10,7 +10,9 @@
       "mounted": 3400.0
     }
   },
-  "camera_turn_degrees": 0.015,
+  "camera_input_maximum": 63.0,
+  "camera_recenter_step": 0.02617994,
+  "camera_turn_degrees": 0.0112499995,
   "camera_yaw_quantization": 32.0,
   "descent_easing_height": 150.0,
   "direct_vehicle_stick_divisor": 1.5,

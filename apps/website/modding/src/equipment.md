@@ -47,12 +47,12 @@ copy of a save from before the boss.
 ./resonance --no-default-mods --mod workshop/quick-ring --save-directory local/modding-player
 ```
 
-![The battle results show the Momentum Ring under Items Found.](images/momentum-ring.png)
-
-Defeat the Glass Golem, check the results screen and equip the ring.
+Defeat the Glass Golem and look for **Momentum Ring** under **Items
+Found** on the results screen. Equip it and start another battle.
 On a fresh combo, the first hit gets 0%, the second gets 0.3% and
 hit 51 reaches 15%. The bonus is applied to the damage of each hit,
-so a small bonus can round down to zero damage gained. The engine
+so a small bonus can round down to zero damage gained. The rate itself
+rounds to the nearest hundredth of a percent. The engine
 takes the strongest eligible bonus among equipped items. Unison
 Attacks get no combo bonus.
 
@@ -96,8 +96,51 @@ copy the example to a separate directory and temporarily set the chance
 to 100 there. Use two ordinary TP-consuming artes and compare the TP bar
 after each. Restore your intended percentage before sharing.
 
-Other supported properties include regeneration, resistances, immunities
-and stat bonuses. Inspect a similar item and the
-[item reference](https://github.com/rowanG077/Resonance/blob/main/docs/cooked-library.md#item-rules-captions-and-equipment-eligibility)
-before combining effects. A new description key can explain an effect,
-but only implemented properties participate in combat.
+For flat bonuses, put signed values such as `slash`, `defense` and `luck`
+under `stats`. Use `properties` for regeneration, resistances, immunities
+and other [equipment effects](https://github.com/rowanG077/Resonance/blob/main/crates/content/src/menu_data/status.rs).
+If two effects make a Status caption redundant, a description's
+`suppresses` list can hide that caption. Both effects still apply.
+
+## Narikiri Dolls and battle forms
+
+A Narikiri Doll adds a separate slot to the field **Equip** menu. The
+wearer keeps their field appearance, gear and stats. Each encounter uses
+the form equipped at the start of the fight.
+
+Create `items/<name>/item.jsonc` with `"category": "doll"`, `"stack_limit": 1`
+and `characters` listing the allowed wearers. Build `properties.battle_form`
+using full resource keys.
+
+| Setting | What to provide |
+| --- | --- |
+| `model`, `profile` | A battle party model and a matching [combat profile](characters.md#adjust-a-battle-profile). Optional `weapon` selects the displayed equipment model. |
+| `normal_combo_limit` | A positive number of normal attacks. |
+| `artes`, `guard`, `shortcuts` | List each arte once. Include the guard and each starting shortcut as base artes. Provide four shortcut slots with `null` for empty slots. |
+| `ex_skills` | Set a display `name`, a `board` and four `initial` skill keys, one from each gem level in ascending order. |
+| `unison_artes` | List eligible [Unison](artes.md#put-ghost-wolf-in-unison) choices in menu order. The first is the default and must be a base arte. Use `unison` for this form's events by scene and `battle/unison.patch.sym` for new combinations. |
+
+For the board, take the four rows of choices from a character's `ex.levels`
+and put them in `board.levels` as an array of four arrays. Use 16 distinct
+skills. Start with `"compounds": {}` inside the board. To add a compound,
+map its skill key to an object whose `required` list uses skills on the board.
+
+For elemental substitutions, include both artes with matching TP costs
+and target types. On the variant set `menu.elemental` to true,
+`menu.elemental_base` to the base key and `rules.element` to the triggering
+element. `menu.elemental_uses` counts the current use toward the threshold.
+Use 200 to match Steam or omit it to allow the first use. Neither variants
+nor Unison choices can require Over Limit or low HP.
+
+To start a new game with one doll, adapt the
+[party patch](characters.md#give-a-new-party-spending-money) in
+`game/party.patch.sym`. Add `use std;` after the import and replace the
+Gald assignment with this line, substituting your item key.
+
+```text
+party.initial.items = std::map::insert(party.initial.items, "items/orchard/doll", 1);
+```
+
+Test a battle, then unequip the doll, save, reload and give it to a second
+wearer. Learned variants, use counts, shortcuts, Unison selection and EX
+progress follow the doll. Keep the item, arte and skill keys stable.

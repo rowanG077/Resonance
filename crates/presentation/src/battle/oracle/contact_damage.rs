@@ -70,6 +70,7 @@ pub(super) fn observe(input: &ContactObservation, result: HitResult) -> Result<V
         "unsupported live equipment damage modifier"
     );
     let mut adjustments = [0i16; 4];
+    let mut accuracy_modifiers = Vec::new();
     let mut magic_modifiers = Vec::new();
     for (attacking, actor) in [(true, owner), (false, target)] {
         for condition in actor.conditions.effective().iter() {
@@ -77,7 +78,9 @@ pub(super) fn observe(input: &ContactObservation, result: HitResult) -> Result<V
                 PoisonMild | PoisonSevere | Paralysis | MovementBoost | Heavy
                 | ReduceItemEffect => true,
                 PhysicalBarrier | MagicalBarrier => attacking,
-                AttackUp | AttackDown | AccuracyUp | AccuracyDown => !physical || !attacking,
+                AttackUp | AttackDown | AccuracyUp | AccuracyDown | Acuity => {
+                    !physical || !attacking
+                }
                 DefenseUp | DefenseDown | EvasionDown => !physical || attacking,
                 MagicAttackUp | MagicAttackDown => physical || !attacking,
                 MagicDefenseUp | MagicDefenseDown => physical || attacking,
@@ -91,7 +94,14 @@ pub(super) fn observe(input: &ContactObservation, result: HitResult) -> Result<V
                 let index = match (attacking, condition) {
                     (true, AttackUp | AttackDown) => 0,
                     (false, DefenseUp | DefenseDown) => 1,
-                    (true, AccuracyUp | AccuracyDown) => 2,
+                    (true, AccuracyUp | AccuracyDown | Acuity) => {
+                        accuracy_modifiers.push(condition);
+                        // The two accuracy flags share one signed stat adjustment.
+                        if condition != Acuity && actor.conditions.base().contains(condition) {
+                            adjustments[2] = actor.conditions.magnitude(condition);
+                        }
+                        continue;
+                    }
                     (false, EvasionDown) => 3,
                     _ => anyhow::bail!("unsupported live physical condition {condition:?}"),
                 };
@@ -191,7 +201,10 @@ pub(super) fn observe(input: &ContactObservation, result: HitResult) -> Result<V
         "attacker":stats_json(stats), "defender":stats_json(defending),
         "context":{
             "strength_percent":if physical { input.attack_power } else { u16::from(owner.casting_state.power_percent) },
-            "proficiency":[owner.proficiency,owner.proficiency,owner.proficiency], "familiarity_percent":100,
+            "proficiency":[owner.proficiency,owner.proficiency,owner.proficiency],
+            "familiarity_percent":target.familiarity_percent(),
+            "accuracy_modifiers":accuracy_modifiers,
+            "accuracy_quarters":if physical { owner.combat_adjustments.accuracy_quarters } else { 0 },
             "critical":null, "target_accuracy_override":input.activity == Activity::Stunned,
             "affinity":affinity, "modifiers":[], "modifiers_verified":true,
             "weapon_species_match":physical && attack.weapon_species == Some(target.species),

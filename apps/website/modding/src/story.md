@@ -118,7 +118,7 @@ First verify that `entry` points to `finish`. If you have the source
 checkout, you can also compile the gameplay module from the repository root.
 
 ```sh
-cargo run -p resonance-script -- check --assets local/all-assets workshop/cache/scripts orchard::delivery
+cargo run -p resonance-script -- check --assets local/steam-assets workshop/cache/scripts orchard::delivery
 ```
 
 This command checks the module's types and imports. The game checks the
@@ -148,12 +148,13 @@ the code. It won't erase saved state.
 
 ## Translate an existing scene
 
-Imported scenarios keep text in `messages16` or `messages32` tables.
+Imported scenarios keep text in a `messages32` table in each language’s
+`scenario.messages` file.
 The [door exercise](scripts.md) changes one body. Keep its label and
 `\0` terminator. Leave table order alone when calls use numeric slots.
 If two names share one body, find every caller before changing the line.
 
-`j"..."` encodes Shift-JIS. Use `\n` for a line break and `\f` for a page.
+`u"..."` encodes UTF-8. Use `\n` for a line break and `\f` for a page.
 Keep expressions such as `message_control(...)` in place when translating
 the surrounding words. They can supply a player's renamed character,
 a pause, color, a voice cue or input behavior. The compiler adjusts later
@@ -164,3 +165,6 @@ The same approach applies to imported battle events, world scenarios and
 [skits](skits.md). Follow each entry's script reference. A field cutscene
 reloads with its field. A synopsis in `game/menu/synopsis.jsonc` is a
 separate menu text and won't change event progression.
+
+To share the same quest across languages, [translate the task's messages](scripts.md#translate-a-task-you-wrote).
+You can also [add a language](localization.md) for dialogue, artwork and menus.

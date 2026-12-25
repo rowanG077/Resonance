@@ -134,7 +134,7 @@ ids! {
         ElevatorDepartureBeep = 306 => "cue-0306",
         // Shared by ring mode changes and returns to normal.
         RingModeChange = 320 => "cue-0320",
-        RingBombDebris = 330 => "ring-bomb-debris",
+        RingElectricTethealla = 330 => "ring-electric-tethealla",
         SilentPlaceholder0340 = 340 => "silent-placeholder-0340",
         SilentPlaceholder0341 = 341 => "silent-placeholder-0341",
         SilentPlaceholder0342 = 342 => "silent-placeholder-0342",
@@ -241,6 +241,7 @@ ids! {
         RingPrepare = EffectId::RingPrepare as i16,
         RingFire = EffectId::RingFire as i16,
         RingElectric = EffectId::RingElectric as i16,
+        RingElectricTethealla = EffectId::RingElectricTethealla as i16,
         RingLightning = EffectId::RingLightning as i16,
         RingIce = EffectId::RingIce as i16,
         RingShatter = EffectId::RingShatter as i16,
@@ -252,7 +253,6 @@ ids! {
         RingWater = EffectId::RingWater as i16,
         RingBombPlace = EffectId::RingBombPlace as i16,
         RingBombBlast = EffectId::RingBombBlast as i16,
-        RingBombDebris = EffectId::RingBombDebris as i16,
         RingShrink = EffectId::RingShrink as i16,
         RingMana = EffectId::RingMana as i16,
         RingRadar = EffectId::RingRadar as i16,
@@ -262,5 +262,35 @@ ids! {
         Recovery = EffectId::Recovery as i16,
         Remedy = EffectId::Remedy as i16,
         BattleEntry = EffectId::BattleEntry as i16,
+    }
+}
+
+ids! {
+    /// Casino feedback uses the common menu controls and the cooked C01 sound bank.
+    pub enum CasinoCue: i16 {
+        Exit = -1,
+        Move = ServiceCue::Navigate as i16,
+        Confirm = ServiceCue::Confirm as i16,
+        Cancel = ServiceCue::Cancel as i16,
+        Error = ServiceCue::Error as i16,
+        Bet = 0x4400,
+        Collect = 0x4401,
+        Shuffle = 0x4402,
+        Deal = 0x4403,
+        Win = 0x4404,
+        Lose = 0x4406,
+        Draw = 0x4408,
+        PlayerBonus = 0x440a,
+        DealerBonus = 0x440c,
+        SlotBet = 0x440d,
+        Refund = 0x440e,
+        Spin = 0x440f,
+        Roll = 0x4411,
+        Reel = 0x4413,
+        SlotWin = 0x4415,
+        WinMedium = 0x4417,
+        WinBig = 0x4419,
+        BonusSpin = 0x441b,
+        Special = 0x441d,
     }
 }

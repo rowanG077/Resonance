@@ -40,6 +40,7 @@ pub(super) fn write_startup(root: &Path) -> Result<startup::Definition> {
         artwork: Vec::new(),
         music: resonance_content::music::Key::new("audio/music/test/title")?,
         cues: "audio/menu.jsonc".into(),
+        alternate_opening: None,
     };
     fs::create_dir_all(root.join("ui/title"))?;
     fs::write(
@@ -53,6 +54,27 @@ fn definition(root: &Path) -> Result<startup::Definition> {
     Ok(serde_json::from_slice(&fs::read(
         root.join(startup::PATH),
     )?)?)
+}
+
+#[test]
+fn recorded_music_uses_the_shared_mix_without_synthesis_tables() -> Result<()> {
+    let root = disk_assets();
+    fs::remove_file(root.path().join(resonance_audio::effect::recipe::TABLES))?;
+    let library = Library::open(root.path(), &[])?;
+    let original =
+        crate::audio::Recording::capture(&mut library.snapshot(), "music.flac", &|| false)?;
+    let modification = tempfile::tempdir()?;
+    let path = resonance_content::field_audio::mix::PATH;
+    let mut mix: serde_json::Value = serde_json::from_slice(&fs::read(root.path().join(path))?)?;
+    mix["music_gains"] = serde_json::to_value(original.gains.map(|gain| gain * gain).as_slice())?;
+    fs::create_dir_all(modification.path().join("audio"))?;
+    fs::write(modification.path().join(path), serde_json::to_vec(&mix)?)?;
+    let changed = Library::open_paths(root.path(), &[modification.path().to_owned()])?;
+    let changed =
+        crate::audio::Recording::capture(&mut changed.snapshot(), "music.flac", &|| false)?;
+    assert_eq!(changed.gains[64], original.gains[64] * original.gains[64]);
+    assert_ne!(changed.gains[64], original.gains[64]);
+    Ok(())
 }
 
 fn write_music(path: &Path, frames: usize, rate: u32, pcm: [i16; 2]) -> Result<()> {

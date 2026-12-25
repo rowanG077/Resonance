@@ -15,6 +15,7 @@ fn entry_voice_gets_a_deadline_when_its_recording_is_ready() {
         world.tick = 10;
         world.voice = Some(resonance_events::VoicePlayback {
             resource,
+            completion: None,
             end_tick: None,
         });
         Assets::silent(Diagnostics::new(true)).install_voice_clocks(&mut world);

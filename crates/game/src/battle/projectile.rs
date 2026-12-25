@@ -1,7 +1,9 @@
 //! Resolve a projectile and its effect banks in one preparation step.
 use super::{ActionResources, EffectResource};
 use anyhow::{Context, Result};
-use resonance_battle::{EffectAppearance, ProjectileDefinition, ProjectileEffects};
+use resonance_battle::{
+    EffectAppearance, HitShape, ProjectileContact, ProjectileDefinition, ProjectileEffects,
+};
 use resonance_content::{battle_projectile, prepared::Files};
 use std::sync::Arc;
 use symphonia_constants::CommonEffect;
@@ -74,4 +76,31 @@ impl ActionResources {
         definition.validate()?;
         Ok(Arc::new(definition))
     }
+}
+
+/// A stationary hit volume; each callback supplies its placement and visuals.
+pub(super) fn stationary_contact(
+    hit: &resonance_content::battle_action::ActionHit,
+    recoil: &crate::battle::recoil::Parameters,
+    lifetime: u32,
+    shape: HitShape,
+    [radius, height]: [f32; 2],
+) -> anyhow::Result<ProjectileDefinition> {
+    Ok(ProjectileDefinition {
+        lifetime: Some(lifetime),
+        contact: Some(ProjectileContact {
+            hit: crate::battle::hit::authored(hit, recoil)?,
+            cooldown: hit.cooldown,
+            repeat_limit: 0,
+            radius,
+            height,
+            shape,
+            offset: [0.; 3],
+            radius_growth: 0.,
+            height_growth: 0.,
+            survives_contact: true,
+            clashes: false,
+        }),
+        ..Default::default()
+    })
 }

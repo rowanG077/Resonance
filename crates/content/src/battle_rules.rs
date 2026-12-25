@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub const PARTY: &str = "battle/party/rules.jsonc";
+pub const ENEMY_AI: &str = "battle/enemy-ai.jsonc";
 pub const NORMAL_ATTACKS: &str = "bindings/normal-attacks.jsonc";
 pub const MARTIAL_ATTACKS: &str = "bindings/martial-attacks.jsonc";
 
@@ -17,12 +18,15 @@ type Reader<'a> = dyn FnMut(&str) -> Result<Arc<[u8]>> + 'a;
 
 mod formations;
 pub use formations::{
-    Actor as FormationActor, Formation, FormationKey, Pool as FormationPool, PoolKey,
+    Actor as FormationActor, Formation, FormationKey, Hunting, Pool as FormationPool, PoolKey,
     Reserve as FormationReserve,
 };
 
 mod party;
-pub use party::{AffinityVoice, Character, Normal, Party, ProfileKey, Strategy};
+pub use party::{
+    AffinityVoice, Character, Finisher, FinisherCondition, FinisherTrigger, Normal, Party,
+    ProfileKey, SpecialGuard, Strategy,
+};
 
 pub type NativeNormals =
     BTreeMap<crate::overworld::PartyCharacter, crate::battle_normal::document::NativeAttacks>;
@@ -140,6 +144,7 @@ pub fn capture(
         snapshot.read(path, JSON_LIMIT)
     };
     let techniques = crate::arte::Catalogue::from_library(&namespace)?;
+    read(ENEMY_AI)?;
     let result = Captured {
         party: read_party(&namespace, &mut read)?,
         defense: read_defense(&namespace, &mut read)?,

@@ -316,6 +316,7 @@ fn model_edits_supply_combat_rigs_and_named_attachments_without_sidecars() -> Re
         tracks: vec![Track {
             bone: 0,
             nodes: vec![std::sync::Arc::new(NodeTrack {
+                visibility: None,
                 translation: Some(Channel {
                     interpolation: Interpolation::Linear,
                     times: vec![0., 1.],

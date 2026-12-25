@@ -22,7 +22,7 @@ fn current_scene_evidence_verifies_documents_and_original_byte_ranges() -> Resul
             json!({"effects":"battle/scenes/rain/effects/effects.json", "cutin":null, "weapon":null,
             "projectiles":[], "actions":{},
             "actions_error":null, "duration":120, "stage_color":null, "camera":null,
-            "strike_points":[], "recovery_radius":null, "spell_recipe":null}),
+            "recovery":null, "spell_recipe":null}),
         ),
         (
             "battle/scenes/rain/effects/effects.json",

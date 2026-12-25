@@ -15,10 +15,11 @@ pub fn disabled_by_flags<E, A, I>(
         .collect()
 }
 
+/// Each prepared action is paired with its minimum TP for AI selection.
 pub fn definition(
     enemy: &battle_enemy::document::Key,
     source: &battle_enemy::rules::Rules,
-    action_ids: &[resonance_battle::ActionKey],
+    actions: &[(resonance_battle::ActionKey, u16)],
     difficulty: Difficulty,
     model: Option<&resonance_battle::ModelDefinition>,
     files: &resonance_content::prepared::Files,
@@ -29,7 +30,7 @@ pub fn definition(
         anyhow::bail!("{reason}");
     }
     ensure!(
-        action_ids.len() == source.actions.rows.len(),
+        actions.len() == source.actions.rows.len(),
         "enemy action/decision row count differs"
     );
     if let (Some(walk), Some(model)) = (policy.walk_override, model) {
@@ -43,7 +44,7 @@ pub fn definition(
         .actions
         .rows
         .iter()
-        .zip(action_ids)
+        .zip(actions)
         .map(|(row, &action)| {
             use resonance_content::battle_action::EnemyApproach;
             let approach = match row.approach {
@@ -85,6 +86,7 @@ pub fn definition(
         .collect::<Result<_>>()?;
     Ok(EnemyDecisionDefinition {
         enemy_id: EnemyId(u32::try_from(enemies.resolve(enemy)?)?),
+        engagement: *files.document(resonance_content::battle_rules::ENEMY_AI)?,
         disabled_choices: Vec::new(),
         strategy: source
             .target_strategy
@@ -98,6 +100,7 @@ pub fn definition(
             .collect(),
         walk_speed: source.profile.walk_speed,
         walk_override: policy.walk_override,
+        cast_override: policy.cast_override,
         behavior: policy
             .behavior
             .as_ref()
@@ -119,6 +122,21 @@ fn behavior(
 ) -> Result<Option<resonance_battle::EnemyBehavior>> {
     use resonance_battle::EnemyBehavior;
     use resonance_content::battle_action::EnemyBehavior as Source;
+    let motions = |aliases: &[(u16, u16)]| {
+        aliases
+            .iter()
+            .map(|&(clip, target)| {
+                let target = (!null_motions.contains(&target)).then_some(target);
+                ensure!(
+                    target.is_none_or(
+                        |clip| model.is_some_and(|model| model.motions.contains_key(&clip))
+                    ),
+                    "missing transformed enemy motion"
+                );
+                Ok((clip, target))
+            })
+            .collect::<Result<Vec<_>>>()
+    };
     Ok(Some(match source {
         Source::HealthRecoil {
             hp_percent,
@@ -139,30 +157,15 @@ fn behavior(
         },
         Source::HealthStage {
             hp_percent,
-            common_motion_offset,
+            motion_aliases,
+            release,
             initial_station,
             initial_actions,
             final_actions,
         } => EnemyBehavior::HealthStage {
             hp_percent: *hp_percent,
-            motion_aliases: if *common_motion_offset == 0 {
-                Vec::new()
-            } else {
-                let model = model.context("enemy health stage requires a prepared body")?;
-                (0_u16..30)
-                    .map(|clip| {
-                        let target = clip
-                            .checked_add(*common_motion_offset)
-                            .context("health-stage motion overflow")?;
-                        let target = (!null_motions.contains(&target)).then_some(target);
-                        ensure!(
-                            target.is_none_or(|target| model.motions.contains_key(&target)),
-                            "missing health-stage motion"
-                        );
-                        Ok((clip, target))
-                    })
-                    .collect::<Result<_>>()?
-            },
+            motion_aliases: motions(motion_aliases)?,
+            release: *release,
             initial_station: *initial_station,
             initial_actions: EnemyChoiceId(usize::from(initial_actions.start))
                 ..EnemyChoiceId(usize::from(initial_actions.end)),
@@ -174,9 +177,13 @@ fn behavior(
             rate: *rate,
         },
         Source::ThreeStations {
+            action,
+            rearm_ticks,
             stations,
             change_at,
         } => EnemyBehavior::ThreeStations {
+            action: EnemyChoiceId(usize::from(*action)),
+            rearm_ticks: u64::from(*rearm_ticks),
             stations: *stations,
             change_at: u32::from(*change_at),
         },
@@ -236,18 +243,7 @@ fn behavior(
                     .collect::<Result<_>>()?,
                 airborne_hp_percent: *airborne_hp_percent,
                 airborne_walk_speed: *airborne_walk_speed,
-                airborne_motions: airborne_motions
-                    .iter()
-                    .map(|&(clip, replacement)| {
-                        let replacement =
-                            (!null_motions.contains(&replacement)).then_some(replacement);
-                        ensure!(
-                            replacement.is_none_or(|clip| model.motions.contains_key(&clip)),
-                            "missing transformed enemy motion"
-                        );
-                        Ok((clip, replacement))
-                    })
-                    .collect::<Result<_>>()?,
+                airborne_motions: motions(airborne_motions)?,
                 hover_height: *hover_height,
                 initial_actions: EnemyChoiceId(usize::from(initial_actions.start))
                     ..EnemyChoiceId(usize::from(initial_actions.end)),
@@ -281,7 +277,7 @@ fn choice(
         resonance_content::sound::Key,
         battle_enemy::document::Key,
     >,
-    action: resonance_battle::ActionKey,
+    (action, minimum_tp): (resonance_battle::ActionKey, u16),
     approach: Option<resonance_battle::ApproachParameters>,
     returning: Option<resonance_battle::MotionBinding>,
     return_speed: Option<f32>,
@@ -307,7 +303,7 @@ fn choice(
         return_speed,
         guard_chance: row.guard_chance,
         range: row.range,
-        tp: u16::from(row.tp),
+        tp: minimum_tp,
         approach_minimum: f32::from(row.approach_minimum),
         approach_range: f32::from(row.approach_range),
         approach,

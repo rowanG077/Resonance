@@ -201,7 +201,7 @@ pub(crate) fn wait(wait: &Wait, world: &GameWorld) -> WaitObservation {
             previous: previous.clone(),
             selected: selected.clone(),
         },
-        Wait::Complete(op) | Wait::Result(op) => O::Complete {
+        Wait::Complete(op) | Wait::ReturnZero(op) | Wait::Result(op) => O::Complete {
             operation: operation(op, world),
         },
         Wait::Choice { result, window } => O::Choice {

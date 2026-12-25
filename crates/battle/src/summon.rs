@@ -6,32 +6,8 @@ use crate::{
 use anyhow::{Result, ensure};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy)]
-pub enum SummonOrigin {
-    World,
-    TargetGround {
-        height: f32,
-        nudge: f32,
-        direction_threshold: f32,
-    },
-    TargetDirection {
-        height: f32,
-        distance: f32,
-    },
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum SummonPoint {
-    World,
-    /// Offset in the arrival frame, rotated by its captured heading.
-    Arrival([f32; 3]),
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum SummonHeading {
-    Captured(f32),
-    Caster,
-}
+pub use resonance_content::battle_scene::{SummonHeading, SummonOrigin, SummonPoint};
+pub type SummonBlessing = resonance_content::battle_scene::SummonBlessing<EffectAppearance>;
 
 #[derive(Debug, Clone)]
 pub struct SummonEffect {
@@ -49,22 +25,6 @@ pub struct SummonContact {
     pub heading: SummonHeading,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum SummonBlessing {
-    Attack(u8),
-    Defense(u8),
-    Accuracy(u8),
-    Magic(u8),
-    AttackDefense(u8),
-    Speed,
-    PhysicalProtection,
-    MagicalProtection,
-    Heal {
-        percent: u8,
-        effect: EffectAppearance,
-    },
-}
-
 #[derive(Debug, Clone)]
 pub struct PreparedSummon {
     pub entry: SummonEntryDefinition,
@@ -80,13 +40,17 @@ pub struct PreparedSummon {
     pub focus_ticks: u16,
     pub focus_world: bool,
     pub blessing: SummonBlessing,
+    pub blessing_ticks: [u16; 2],
     pub blessing_radius: f32,
+    pub blessing_flash: [u8; 3],
 }
 
 impl PreparedSummon {
     pub(crate) fn validate(&self, duration: u16) -> Result<()> {
         ensure!(
-            duration > 81 && !self.contacts.is_empty(),
+            self.blessing_ticks[0] <= self.blessing_ticks[1]
+                && self.blessing_ticks[1] < duration
+                && !self.contacts.is_empty(),
             "empty summon schedule"
         );
         ensure!(
@@ -309,8 +273,8 @@ impl ActiveSummon {
                 priority: 2,
             });
         }
-        // Active callback age zero follows the initialization update.
-        if (31..=81).contains(&age) {
+        let [first, last] = definition.blessing_ticks.map(u32::from);
+        if (first..=last).contains(&age) {
             self.bless(definition, battle, owner, cues)?;
         }
         Ok(())
@@ -323,7 +287,7 @@ impl ActiveSummon {
         owner: ActorId,
         cues: &mut Vec<Cue>,
     ) -> Result<()> {
-        use crate::conditions::{Buff, Condition};
+        use crate::conditions::{Buff, Condition, ConditionLabel, Cure};
         let side = battle.actors[owner.index()].side;
         for index in 0..battle.actors.len() {
             let actor = &battle.actors[index];
@@ -349,67 +313,71 @@ impl ActiveSummon {
                     tint: Default::default(),
                 }));
                 battle.recover(target, i16::from(percent), cues)?;
+                cues.push(Cue::DeferredFlash {
+                    actor: target,
+                    color: definition.blessing_flash,
+                    fade_first: false,
+                });
                 continue;
+            }
+            match definition.blessing {
+                SummonBlessing::PhysicalProtection => {
+                    battle.apply_cure(target, Cure::Physical, cues)
+                }
+                SummonBlessing::MagicalProtection => {
+                    battle.apply_cure(target, Cure::AntiMagic, cues)
+                }
+                _ => {}
             }
             let actor = &mut battle.actors[index];
             let label = match definition.blessing {
                 SummonBlessing::Attack(amount) => {
                     actor.conditions.bless_stat(Condition::AttackUp, amount);
-                    "ATTACK"
+                    ConditionLabel::StatUp(Condition::AttackUp)
                 }
                 SummonBlessing::Defense(amount) => {
                     actor.conditions.bless_stat(Condition::DefenseUp, amount);
-                    "DEFENSE"
+                    ConditionLabel::StatUp(Condition::DefenseUp)
                 }
                 SummonBlessing::Accuracy(amount) => {
                     actor.conditions.bless_stat(Condition::AccuracyUp, amount);
-                    "ACC"
+                    ConditionLabel::SummonAccuracyUp
                 }
                 SummonBlessing::Magic(amount) => {
                     actor
                         .conditions
                         .bless_stat(Condition::MagicAttackUp, amount);
-                    "MAGIC"
+                    ConditionLabel::SummonMagicUp
                 }
-                SummonBlessing::AttackDefense(amount) => {
-                    actor.conditions.bless_stat(Condition::AttackUp, amount);
-                    actor.conditions.bless_stat(Condition::DefenseUp, amount);
-                    "STATUS"
+                SummonBlessing::AttackDefense { attack, defense } => {
+                    actor.conditions.bless_stat(Condition::AttackUp, attack);
+                    actor.conditions.bless_stat(Condition::DefenseUp, defense);
+                    ConditionLabel::StatusUp
                 }
                 SummonBlessing::Speed => {
                     actor.conditions.bless_speed();
-                    "SPEED"
+                    ConditionLabel::SpeedUp
                 }
                 SummonBlessing::PhysicalProtection | SummonBlessing::MagicalProtection => {
                     let buff = if matches!(definition.blessing, SummonBlessing::PhysicalProtection)
                     {
-                        Buff::PhysicalBarrier { persistent: true }
+                        Buff::PhysicalBarrier { duration: None }
                     } else {
-                        Buff::MagicalBarrier { persistent: true }
+                        Buff::MagicalBarrier { duration: None }
                     };
                     actor.conditions.prepare_buff(buff, false).commit(actor);
-                    "STATUS"
+                    ConditionLabel::StatusSet
                 }
                 SummonBlessing::Heal { .. } => unreachable!(),
             };
             cues.push(Cue::ActorFlash {
                 actor: target,
-                color: [112, 40, 40],
+                color: definition.blessing_flash,
             });
-            cues.push(Cue::CustomLabel {
+            cues.push(Cue::ConditionLabel {
                 actor: target,
                 position: actor.condition_label_origin(),
-                left: label.into(),
-                right: if matches!(
-                    definition.blessing,
-                    SummonBlessing::PhysicalProtection | SummonBlessing::MagicalProtection
-                ) {
-                    "SET!"
-                } else {
-                    "UP"
-                }
-                .into(),
-                duration: 45,
+                kind: label,
             });
         }
         Ok(())

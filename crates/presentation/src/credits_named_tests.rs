@@ -188,7 +188,7 @@ fn named_screens_capture_mod_text_art_and_current_recording_clocks() -> Result<(
             .any(|op| matches!(op, Operation::Text { text } if text=="Mod author"))
     );
     let font: BitmapFont = second.json("fonts/dialogue/font.jsonc")?;
-    let batches = layout(&changed, &font)?;
+    let batches = layout(&changed, &font, &Default::default())?;
     assert_eq!(batches[2].positions[0][1], 240. - 56.);
     assert!(
         second
@@ -349,7 +349,7 @@ fn original_ending_route_captures_credits_and_game_over_content() -> Result<()> 
     assert_eq!(credits.final_hold_ticks, 180);
     assert!(credits.music.frames > 0);
     let font: BitmapFont = files.json("fonts/dialogue/font.jsonc")?;
-    let meshes = layout(&credits, &font)?;
+    let meshes = layout(&credits, &font, &Default::default())?;
     assert!(!meshes.is_empty());
     for mesh in &meshes {
         assert!(

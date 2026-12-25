@@ -1,8 +1,9 @@
 //! Real-resource encounter coverage for mixed Ghoul, Pumpkin and Phantom groups.
-use super::{opening_options, opening_setup};
+use super::{enter_battle, opening_options, opening_setup};
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{
     ActionRequest, Activity, ActorId, BattleInput, ButtonInput, ContactSource, ControlInput, Cue,
+    GuardResult,
 };
 use resonance_content::{battle_effect, diagnostics::Diagnostics};
 use resonance_events::{battle::DefeatPolicy, libc_random, party::Party};
@@ -13,11 +14,96 @@ const SEED: u64 = 0x2345;
 const ENCOUNTER_COMPLETION_BUDGET: u32 = 600;
 const SPELL_COMPLETION_BUDGET: u32 = 1000;
 
+#[test]
+#[ignore = "requires current Steam encounters and stored scenes at RESONANCE_TEST_ASSETS"]
+fn steam_enemy_casts_prepare_their_native_scenes() -> Result<()> {
+    use resonance_content::{action, arte::document::Entry, monster::Monster};
+
+    // Mithos's Tetraspell and Abyssion's Indignation Judgment.
+    for (formation, enemy, row, arte, scene) in [(79, 239, 22, 97, 298), (86, 234, 20, 96, 297)] {
+        let fixture = prepare(formation, false)?;
+        let monster = fixture.library.native_key::<Monster>(enemy)?;
+        let prepared = &fixture.prepared;
+        let owner = prepared
+            .results
+            .enemies
+            .iter()
+            .find(|enemy| enemy.reward.monster == monster)
+            .with_context(|| format!("{monster} missing from formation {formation}"))?;
+        let choices = prepared
+            .core
+            .enemy_choices(owner.actor)
+            .context("missing enemy choices")?;
+        if enemy == 234 {
+            // Abyssion uses both physical and spell overrides. Time Stop's
+            // override is higher than its catalogue cost.
+            for (slot, minimum, payment) in [
+                (1, 100, 0),  // Falcon's Crest
+                (4, 16, 8),   // Double Demon Fang
+                (20, 100, 8), // Indignation Judgment
+                (23, 8, 8),   // Time Stop
+            ] {
+                let choice = &choices[slot];
+                assert_eq!(choice.tp, minimum, "Abyssion row {slot}");
+                assert_eq!(
+                    prepared.core.technique_tp_cost(owner.actor, choice.action),
+                    Some(payment),
+                    "Abyssion row {slot}"
+                );
+            }
+        }
+        let cast = choices
+            .get(row)
+            .and_then(|choice| prepared.feedback.casting.get(&choice.action))
+            .with_context(|| format!("{monster} row {row} has no prepared cast"))?;
+        let (_, entry) = fixture
+            .library
+            .catalogue::<Entry>()?
+            .entry(usize::from(cast.catalogue.0))?;
+        let action = fixture
+            .library
+            .catalogue::<action::Definition>()?
+            .get(&entry.action)?;
+        let action::Execution::NativeRecipe { original_arte } = action.execution else {
+            anyhow::bail!("{monster} row {row} has no native recipe");
+        };
+        assert_eq!(original_arte, arte, "{monster} row {row}");
+        assert_eq!(entry.rules.casting.action, Some(scene));
+        ensure!(
+            fixture.has_scene_artwork(u32::from(scene))?,
+            "{monster} lacks scene {scene} artwork"
+        );
+    }
+    Ok(())
+}
+
 struct Fixture {
     prepared: Prepared,
     party: Vec<ActorId>,
     library: resonance_content::library::Library,
     phantom_cast: Option<(ActorId, resonance_battle::ActionKey)>,
+}
+
+impl Fixture {
+    fn has_scene_artwork(&self, scene: u32) -> Result<bool> {
+        use resonance_content::{battle_scene::document, resources::NativeBindings};
+        let key = self
+            .library
+            .document::<NativeBindings<document::Definition>>(document::TECHNIQUES)?
+            .target(scene)?;
+        let expected = self
+            .library
+            .catalogue::<document::Definition>()?
+            .get(key)?
+            .effects
+            .as_deref()
+            .context("native scene has no effects")?;
+        Ok(self
+            .prepared
+            .effects
+            .iter()
+            .any(|effect| effect.source.document.as_deref() == Some(expected)))
+    }
 }
 
 fn prepare(formation: u16, solo_regal: bool) -> Result<Fixture> {
@@ -222,16 +308,26 @@ fn enemy_formations_select_attacks_and_damage_a_guarding_party() -> Result<()> {
     for formation in [0, 2, 251, 266] {
         let fixture = prepare(formation, false)?;
         let mut battle = fixture.prepared.core;
+        // The Ghost can walk all the way to the back row. Count only combat
+        // updates toward its approach and attack, excluding the entrance.
+        enter_battle(&mut battle)?;
         let mut hit = false;
         for update in 0..ENCOUNTER_COMPLETION_BUDGET {
             let frame = battle.step(guard_input(&fixture.party, update))?;
-            hit |= frame.cues.iter().any(|cue| matches!(cue,
-                Cue::Hit { actor, result, .. } if fixture.party.contains(actor) && result.hp_change < 0));
+            hit = frame.cues.iter().any(|cue| {
+                matches!(cue, Cue::Hit { actor, result, .. }
+                    if fixture.party.contains(actor)
+                        && result.hp_change < 0
+                        && matches!(result.guard, GuardResult::Blocked { .. }))
+            });
             if hit {
                 break;
             }
         }
-        assert!(hit, "formation {formation} never damaged the party");
+        assert!(
+            hit,
+            "formation {formation} never damaged a guarding party member"
+        );
         assert!(!battle.is_diagnostic());
     }
     Ok(())

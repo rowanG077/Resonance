@@ -64,8 +64,8 @@ impl FieldAction {
 }
 
 impl super::FieldSession {
-    /// Scripted perches can lie outside the walking floor and use an explicit
-    /// climb/jump interaction to leave. They are valid navigation destinations.
+    /// Off-mesh destinations can have a climb/jump prompt or a touch event
+    /// that will run on the first update with player control.
     pub(super) fn has_traversal_exit(&self) -> bool {
         let world = &self.events.world;
         let traversal = |label| {
@@ -80,10 +80,11 @@ impl super::FieldSession {
                 .get(&world.controlled_actor)
                 .is_some_and(|player| {
                     world.triggers.iter().any(|trigger| {
-                        trigger
-                            .transition
-                            .is_some_and(|[label, _, _]| traversal(label))
-                            && trigger.touches(player.position, player.radius)
+                        let exit = match trigger.transition {
+                            Some([label, _, _]) => traversal(label),
+                            None => trigger.activation_context().is_some(),
+                        };
+                        exit && trigger.touches(player.position, player.radius)
                     })
                 })
     }

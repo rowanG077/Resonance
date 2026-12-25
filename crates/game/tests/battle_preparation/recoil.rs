@@ -24,11 +24,15 @@ pub(super) fn source() -> resonance_content::battle_rules::Recoil {
         guard_speed: 3.,
         light_vertical_scale: 1.15,
         heavy_vertical_scale: 0.75,
+        guard_recovery: resonance_content::battle_recoil::GuardRecovery {
+            base_chance: 75,
+            variation: 4,
+            position_bonuses: [0, 0, 5, 25, 10, 10, 10],
+        },
         default_guard_recovery_bonuses: [(1, 0), (2, 5), (3, 25), (4, 10)]
             .into_iter()
             .map(|(id, bonus)| (native_source::character(id), bonus))
             .collect(),
-        default_guard_recovery_bonus: 0,
     }
 }
 
@@ -54,7 +58,7 @@ fn preparation_requires_assets_and_resolves_weight_and_guard_preferences() -> Re
     }
     assert_eq!(
         parameters.guard_recovery_bonus(0, &native_source::character(5))?,
-        source().default_guard_recovery_bonus
+        source().guard_recovery.bonus(0)
     );
     assert_eq!(
         parameters.guard_recovery_bonus(3, &native_source::character(5))?,

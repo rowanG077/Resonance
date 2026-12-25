@@ -75,7 +75,9 @@ pub(super) fn prepare_actor(
         intelligence: party.battle_rules.intelligence_adjustment,
         attack_quarters: floor_bonus(Rules::ATTACK_UP, Rules::ATTACK_DOWN),
         defense_eighths: floor_bonus(Rules::DEFENSE_UP, Rules::DEFENSE_DOWN),
-        accuracy_quarters: floor_bonus(Rules::ACCURACY_UP, Rules::ACCURACY_DOWN),
+        // Both floor flags reduce accuracy, even the one labelled as an increase.
+        accuracy_quarters: u8::from(party.battle_rules.modifiers & Rules::ACCURACY_UP != 0)
+            + u8::from(party.battle_rules.modifiers & Rules::ACCURACY_DOWN != 0),
     };
     collider.validate()?;
     actor.body.collider = Some(resonance_battle::Collider::standing(
@@ -176,14 +178,16 @@ pub fn loadout(
     for (target, value) in affinities[1..].iter_mut().zip(traits.resistance) {
         *target = affinity(value);
     }
+    // S. Guard protects against both physical and magical ailments.
+    let s_guard = compound(ex::PHYSICAL_AILMENT_GUARD_COMPOUND);
     Ok(Loadout {
         conditions: resonance_battle::conditions::Traits {
-            physical_ailment_guard: compound(ex::PHYSICAL_AILMENT_GUARD)
-                || compound(ex::PHYSICAL_AILMENT_GUARD_COMPOUND),
-            magical_ailment_guard: compound(ex::MAGICAL_AILMENT_GUARD),
+            physical_ailment_guard: s_guard || compound(ex::PHYSICAL_AILMENT_GUARD),
+            magical_ailment_guard: s_guard || compound(ex::MAGICAL_AILMENT_GUARD),
             extended_duration: compound(ex::EXTENDED_CONDITIONS),
         },
         attributes: resonance_battle::EquipmentAttributes {
+            weapon: member.equipment[0].clone(),
             max_hp: i32::from(stats.hp),
             max_tp: stats.tp,
             luck: stats.luck,
@@ -227,7 +231,12 @@ pub fn loadout(
                 weapon_species,
                 alone: member.has_ex_effect(ex::ALONE),
                 rear_guard: member.has_ex_effect(ex::REAR_GUARD),
-                charge_guard_break: compound(ex::CHARGE_GUARD_BREAK),
+                // The guard check looks only at the defender's four EX slots.
+                charge_guard_break: member.active_skills().iter().flatten().any(|key| {
+                    menus.ex_skills.skills[key]
+                        .effects
+                        .contains(&ex::CHARGE_GUARD_BREAK)
+                }),
                 guard_damage_boost: compound(ex::GUARD_DAMAGE_BOOST),
                 special_guard_reduction: compound(ex::SPECIAL_GUARD_REDUCTION),
                 low_hp_special_guard: compound(ex::LOW_HP_SPECIAL_GUARD),

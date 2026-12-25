@@ -4,6 +4,8 @@
 pub enum Target {
     Shop(resonance_content::menu_data::world_map::ShopKey),
     Crafting(resonance_content::menu_data::crafting::VendorKey),
+    Blackjack,
+    Slots,
     Main,
     GradeShop,
     ClearSave,

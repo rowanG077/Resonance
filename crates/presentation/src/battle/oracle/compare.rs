@@ -943,7 +943,10 @@ fn contact_events_with_projectiles(
                 "guard contact lacks its input fixture"
             );
         }
-        let guarded = matches!(source["guard"].as_str(), Some("normal" | "special"));
+        let guarded = matches!(
+            source["guard"].as_str(),
+            Some("normal" | "special" | "broken")
+        );
         let range = bounds(required(source, "damage_range")?)?;
         let branches = required(source, "damage_branches")?;
         let ordinary = bounds(required(branches, "ordinary")?)?;
@@ -4525,10 +4528,14 @@ fn incomplete_empty_and_wrong_effect_observations_cannot_pass() {
     native_critical.events[3]["hp_change"] = json!(-10);
     assert!(equivalent(&ambiguous, &make()).is_ok());
     assert!(equivalent(&ambiguous, &native_critical).is_err());
-    for mode in ["normal", "special"] {
+    for (mode, outcome) in [
+        ("normal", "normal"),
+        ("special", "special"),
+        ("normal", "broken"),
+    ] {
         let mut guarded = make();
         guarded.setup["recipient_input"] = json!({"actor":1,"mode":mode});
-        guarded.events[3]["guard"] = json!(mode);
+        guarded.events[3]["guard"] = json!(outcome);
         let mut guarded_critical = guarded.clone();
         guarded_critical.events[3]["hp_change"] = json!(-16);
         assert!(equivalent(&guarded, &guarded_critical).is_ok());

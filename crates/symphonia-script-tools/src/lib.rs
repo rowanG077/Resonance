@@ -4,6 +4,7 @@ mod scenario;
 mod source;
 
 pub use cli::run;
+pub use scenario::read_scenario;
 pub use source::{SourceTree, StandardSources};
 
 use std::{io, path::PathBuf};

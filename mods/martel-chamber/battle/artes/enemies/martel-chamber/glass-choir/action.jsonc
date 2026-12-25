@@ -1,7 +1,7 @@
 {
   "motions": {
-    "rest": { "file": "meshes/monsters/golem-0058/animations/motion-0.glb" },
-    "strike": { "file": "meshes/monsters/golem-0058/animations/motion-30.glb" }
+    "rest": { "file": "meshes/monsters/golem-0058/animations/body-0.glb" },
+    "strike": { "file": "meshes/monsters/golem-0058/animations/body-30.glb" }
   },
   "execution": {
     "kind": "martial",
@@ -13,28 +13,28 @@
       [0, {"effect": "battle/effects/martel-chamber/glass-choir"}],
       [0, {"pose": {"clip": "strike", "rate": 0.1, "blend": 6}}],
       [33, {"pose": {"clip": "strike", "rate": 0.65, "blend": 0, "start": 3.0}}],
-      [40, {"sound": "audio/sounds/martel-chamber/fracture"}],
+      [40, {"sound": { "cue": "audio/sounds/martel-chamber/fracture", "priority": 1 }}],
       [42, {"contact": {
         "body_center": {}, "shape": {"kind": "ring", "width": 250}, "radius": 235, "height": 205, "duration": 5,
         "hit": {"kind": "slash", "power": {"percent": 98}, "arte": true, "hitstun": 13, "recoil": 1, "effect": "battle/effects/martel-chamber/glass-hit"}
       }}],
       [46, {"pose": {"clip": "strike", "rate": 0.1, "blend": 6}}],
       [79, {"pose": {"clip": "strike", "rate": 0.65, "blend": 0, "start": 3.0}}],
-      [86, {"sound": "audio/sounds/martel-chamber/fracture"}],
+      [86, {"sound": { "cue": "audio/sounds/martel-chamber/fracture", "priority": 1 }}],
       [88, {"contact": {
         "body_center": {}, "shape": {"kind": "cylinder"}, "radius": 187, "height": 205, "duration": 5,
         "hit": {"kind": "slash", "power": {"percent": 106}, "arte": true, "hitstun": 13, "recoil": 1, "effect": "battle/effects/martel-chamber/glass-hit"}
       }}],
       [92, {"pose": {"clip": "strike", "rate": 0.1, "blend": 6}}],
       [125, {"pose": {"clip": "strike", "rate": 0.65, "blend": 0, "start": 3.0}}],
-      [132, {"sound": "audio/sounds/martel-chamber/fracture"}],
+      [132, {"sound": { "cue": "audio/sounds/martel-chamber/fracture", "priority": 1 }}],
       [134, {"contact": {
         "body_center": {}, "shape": {"kind": "ring", "width": 250}, "radius": 235, "height": 205, "duration": 5,
         "hit": {"kind": "slash", "power": {"percent": 98}, "arte": true, "hitstun": 13, "recoil": 1, "effect": "battle/effects/martel-chamber/glass-hit"}
       }}],
       [138, {"pose": {"clip": "strike", "rate": 0.1, "blend": 6}}],
       [171, {"pose": {"clip": "strike", "rate": 0.65, "blend": 0, "start": 3.0}}],
-      [178, {"sound": "audio/sounds/martel-chamber/fracture"}],
+      [178, {"sound": { "cue": "audio/sounds/martel-chamber/fracture", "priority": 1 }}],
       [180, {"contact": {
         "body_center": {}, "shape": {"kind": "cylinder"}, "radius": 187, "height": 205, "duration": 5,
         "hit": {"kind": "slash", "power": {"percent": 106}, "arte": true, "hitstun": 13, "recoil": 1, "effect": "battle/effects/martel-chamber/glass-hit"}

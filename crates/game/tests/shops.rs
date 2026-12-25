@@ -173,22 +173,15 @@ fn all_shop_stock_can_be_bought_and_sold_without_losing_native_continuation() {
 #[ignore = "requires current full cooked shops and session definitions; no devices"]
 fn shop_visit_groups_follow_content_preserve_saved_ids_and_reject_invalid_data() {
     let original = resources();
-    for group in [&[17, 50][..], &[18, 40], &[29, 45]] {
-        for &id in group {
-            let party = Party::new(&original.session, Default::default()).unwrap();
-            let (events, _) = open(&original, id, party);
-            assert_eq!(
-                events.world.party.unwrap().travel.visited_shops,
-                group
-                    .iter()
-                    .map(
-                        |&id| common::original::<resonance_content::menu_data::world_map::Shop>(
-                            u32::from(id)
-                        )
-                    )
-                    .collect()
-            );
-        }
+    // Steam records each stock variant in Luin, Hima and Flanoir separately.
+    for id in [17, 50, 18, 40, 29, 45] {
+        let party = Party::new(&original.session, Default::default()).unwrap();
+        let (events, _) = open(&original, id, party);
+        let key = common::original::<resonance_content::menu_data::world_map::Shop>(u32::from(id));
+        assert_eq!(
+            events.world.party.unwrap().travel.visited_shops,
+            [key].into()
+        );
     }
     let mut changed = Resources {
         session: original.session.clone(),

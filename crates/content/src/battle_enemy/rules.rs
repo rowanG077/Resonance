@@ -10,8 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Rules {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub sword_dancer: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variant_changes: Vec<VariantChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periodic_spell: Option<PeriodicSpell>,
     pub body_collider: crate::battle_profile::StandingCollider,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub null_motions: BTreeSet<u16>,
@@ -28,6 +30,30 @@ pub struct Rules {
     pub presentation:
         Option<Presentation<crate::characters::Key, crate::sound::Key, super::document::Effect>>,
 }
+
+/// Cumulative adjustments for earlier statistics variants of the same enemy.
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+pub struct VariantChange {
+    /// Apply only to variants below this zero-based index.
+    pub before_variant: u8,
+    #[serde(default)]
+    pub scale_delta: f32,
+    #[serde(default)]
+    pub hidden_bones: Vec<String>,
+    /// Set these choice rows' weight and combo group to zero.
+    #[serde(default)]
+    pub inactive_actions: Vec<u8>,
+}
+
+/// Starting with this statistics variant, release a random support spell
+/// through the secondary slot at each interval on the battle clock.
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+pub struct PeriodicSpell {
+    pub from_variant: u8,
+    pub interval_ticks: u32,
+    pub choices: Vec<crate::arte::document::Key>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shot {

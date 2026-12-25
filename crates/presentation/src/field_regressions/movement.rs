@@ -140,15 +140,29 @@ fn triet_two_blocks_fill_the_gap_and_allow_crossing() -> Result<()> {
             );
         }
         let player = field.events.world.controlled_actor;
-        field.actor_mut(player).position = [-1000., lane, 0.];
-        field.ticks(70, field.walking([-1., 0.]))?;
+        // Back off the first block and cross both from the original floor.
+        // Recompute input as the camera turns on the bridge and up the ramp.
+        for _ in 0..38 {
+            field.step(field.walking([1., 0.]))?;
+        }
+        assert!(field.actor(player).position[0] > -1050.);
+        for _ in 0..70 {
+            field.step(field.walking([-1., 0.]))?;
+        }
         assert!(
             field.actor(player).position[0] < -1250.,
             "cannot cross the filled gap: {:?}",
             field.actor(player).position
         );
         assert!(field.actor(player).position[2].abs() < 1.);
-        field.ticks(210, field.walking([0., -1.]))?;
+        for _ in 0..210 {
+            field.step(field.walking([0., -1.]))?;
+            // The enemy on the upper landing can intercept the player on the ramp.
+            if field.events.world.battle_request.is_some() {
+                assert!(skip_battle(&mut field)?);
+                field.advance_until(FieldSession::player_has_control)?;
+            }
+        }
         assert!(
             field.actor(player).position[1] < -700. && field.actor(player).position[2] > 300.,
             "cannot leave filled gap for the ramp: {:?}",
@@ -211,10 +225,14 @@ fn forest_cliff_jumps_reach_each_ledge() -> Result<()> {
             .persistent
             .memory
             .write(0x40, symphonia_script::Width::S32, 303_000)?;
-        entry.position = [-980., 1350., 0.];
+        entry.position = [-480., 1250., 0.];
         Ok(())
     })?;
     field.advance_until(FieldSession::player_has_control)?;
+    // The climbing tutorial registers the first jump when the player approaches.
+    field.until(field.walking([-1., 0.]), |f| Ok(!f.player_has_control()))?;
+    field.advance_until(FieldSession::player_has_control)?;
+    assert_eq!(field.story_progress()?, 304_000);
     for (jump, height) in [
         (2000, 250.),
         (2002, 0.),

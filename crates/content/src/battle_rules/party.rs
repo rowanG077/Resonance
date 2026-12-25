@@ -22,6 +22,9 @@ pub struct Party {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affinity_voice: Option<AffinityVoice>,
     pub elemental_contact_sounds: ContactSounds<sound::Key>,
+    /// Equipped weapon overrides for neutral, non-projectile hits.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub weapon_contact_sounds: BTreeMap<crate::items::Key, sound::Key>,
     pub lethal_rescue_names: RescueNames,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -38,14 +41,83 @@ pub struct Character {
     pub body_collider: profile::StandingCollider,
     pub default_strategy: Strategy,
     pub normal_attacks: BTreeMap<crate::battle_normal::document::Role, Normal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub special_guard: Option<SpecialGuard>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chant_sequence: Vec<(u16, ActionPose)>,
+    /// Hidden commands in selection order. The output need not be learned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finishers: Vec<Finisher>,
     pub casting_voices: profile::VoicePolicy<sound::Key, crate::arte::document::Key>,
     pub contact_sound: sound::Key,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlimit_voice: Option<sound::Key>,
     pub item_use_offset: [f32; 3],
 }
+
+/// The character's defensive arte and its startup feedback.
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpecialGuard {
+    pub arte: crate::arte::document::Key,
+    /// Program in the shared technique effect bank.
+    pub effect: u16,
+    pub sound: sound::Key,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<sound::Key>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Finisher {
+    pub output: crate::arte::document::Key,
+    pub trigger: FinisherTrigger,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_flag: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_story: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learn_on_victory: Option<crate::arte::document::Key>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FinisherTrigger {
+    ChanceCast {
+        input: crate::arte::document::Key,
+        required_uses: BTreeMap<crate::arte::document::Key, u16>,
+        one_in: u16,
+    },
+    OverlimitCast {
+        input: crate::arte::document::Key,
+        uses: u16,
+    },
+    OverlimitAttack {
+        input: crate::arte::document::Key,
+        uses: u16,
+        condition: FinisherCondition,
+    },
+    /// Hold Attack, Technique and Guard together.
+    Buttons {
+        hp_below_percent: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weapon: Option<crate::items::Key>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<crate::items::Key>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unless_equipped: Option<(crate::characters::Key, crate::items::Key)>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FinisherCondition {
+    Charged,
+    LastSurvivorStrongCharge { maximum_hp_percent: u8 },
+    LowHp { maximum_hp_percent: u8 },
+    GroundAntiAirAerialCombo,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Normal {
@@ -79,6 +151,12 @@ impl Resource for Character {
             "$[\"contact_sound\"]",
             sound::require_role(library, &self.contact_sound, sound::Role::Effect),
         )?;
+        if let Some(guard) = &self.special_guard {
+            crate::resources::property(
+                "$[\"special_guard\"][\"sound\"]",
+                sound::require_role(library, &guard.sound, sound::Role::Effect),
+            )?;
+        }
         for (role, normal) in &self.normal_attacks {
             let action = library
                 .catalogue::<crate::action::Definition>()?
@@ -91,6 +169,101 @@ impl Resource for Character {
                 ),
                 "profile {owner} normal {role:?} requires a martial action"
             );
+        }
+        let mut rewards = BTreeMap::new();
+        for (index, rule) in self.finishers.iter().enumerate() {
+            let artes = library.catalogue::<crate::arte::document::Entry>()?;
+            let output = artes.get(&rule.output)?;
+            if let Some((previous, reward)) =
+                rewards.insert(&rule.output, (index, &rule.learn_on_victory))
+            {
+                ensure!(
+                    reward == &rule.learn_on_victory,
+                    "profile {owner} finishers[{previous}] and finishers[{index}] disagree on learn_on_victory for {}",
+                    rule.output
+                );
+            }
+            ensure!(
+                output.rules.capabilities.family == Some(crate::arte::ArteFamily::Finisher)
+                    && output.rules.capabilities.spell
+                        == matches!(
+                            rule.trigger,
+                            FinisherTrigger::OverlimitCast { .. }
+                                | FinisherTrigger::ChanceCast { .. }
+                        ),
+                "profile {owner} has incompatible finisher {}",
+                rule.output
+            );
+            if let Some(learned) = &rule.learn_on_victory {
+                artes.get(learned)?;
+                ensure!(
+                    !output.rules.capabilities.spell,
+                    "only martial finishers grant an arte on victory"
+                );
+            }
+            if let FinisherTrigger::OverlimitAttack {
+                condition:
+                    FinisherCondition::LastSurvivorStrongCharge { maximum_hp_percent }
+                    | FinisherCondition::LowHp { maximum_hp_percent },
+                ..
+            } = rule.trigger
+            {
+                ensure!(
+                    (1..=100).contains(&maximum_hp_percent),
+                    "profile {owner} finishers[{index}] for {} requires maximum_hp_percent in 1..=100",
+                    rule.output
+                );
+            }
+            match &rule.trigger {
+                FinisherTrigger::ChanceCast {
+                    input,
+                    required_uses,
+                    one_in,
+                } => {
+                    ensure!(
+                        *one_in > 0
+                            && input != &rule.output
+                            && artes.get(input)?.rules.capabilities.spell,
+                        "invalid cast replacement for {}",
+                        rule.output
+                    );
+                    for key in required_uses.keys() {
+                        artes.get(key)?;
+                    }
+                }
+                FinisherTrigger::OverlimitCast { input, uses }
+                | FinisherTrigger::OverlimitAttack { input, uses, .. } => {
+                    ensure!(
+                        (1..=crate::arte::MAX_USES).contains(uses)
+                            && input != &rule.output
+                            && artes.get(input)?.rules.capabilities.spell
+                                == output.rules.capabilities.spell,
+                        "invalid finisher prerequisite for {}",
+                        rule.output
+                    );
+                }
+                FinisherTrigger::Buttons {
+                    hp_below_percent,
+                    weapon,
+                    item,
+                    unless_equipped,
+                } => {
+                    ensure!(
+                        (1..=100).contains(hp_below_percent),
+                        "invalid finisher HP threshold"
+                    );
+                    let items = library.catalogue::<crate::items::Entry>()?;
+                    for key in weapon.iter().chain(item) {
+                        items.get(key)?;
+                    }
+                    if let Some((character, key)) = unless_equipped {
+                        library
+                            .catalogue::<crate::characters::Entry>()?
+                            .get(character)?;
+                        items.get(key)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -258,6 +431,20 @@ impl Party {
                     crate::sound::require_role(library, &key, sound::Role::Effect),
                 )?;
             }
+        }
+        for (weapon, key) in &self.weapon_contact_sounds {
+            let item = library.catalogue::<crate::items::Entry>()?.get(weapon)?;
+            ensure!(
+                item.category.equipment_kind() == Some(symphonia_constants::EquipmentClass::Weapon),
+                "contact sound requires a weapon, found {weapon}"
+            );
+            sound::require_role_at(
+                library,
+                path,
+                "$[\"weapon_contact_sounds\"]",
+                key,
+                sound::Role::Effect,
+            )?;
         }
         if let Some(policy) = &self.affinity_voice {
             ensure!(

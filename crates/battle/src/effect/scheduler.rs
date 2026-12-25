@@ -51,7 +51,10 @@ impl EffectDefinition {
                         velocity,
                         velocity_add,
                         acceleration,
+                        angles,
+                        angles_add,
                         angular_velocity,
+                        angular_velocity_add,
                         forward_motion,
                         velocity_scale,
                         size_velocity,
@@ -88,12 +91,15 @@ impl EffectDefinition {
                             .chain(size)
                             .chain(velocity)
                             .chain(acceleration)
+                            .chain(angles)
                             .chain(angular_velocity)
                             .chain(size_velocity)
                             .chain(size_acceleration)
                             .flatten()
                             .chain(velocity_scale.iter().flatten())
                             .chain(velocity_add.iter().flatten())
+                            .chain(angles_add.iter().flatten())
+                            .chain(angular_velocity_add.iter().flatten())
                             .chain(
                                 forward_motion
                                     .iter()
@@ -203,6 +209,11 @@ impl EffectDefinition {
                             .chain(&birth.vertex_velocity)
                             .flatten()
                             .all(Option::is_none)
+                            && birth.sums.iter().all(|sum| !matches!(
+                                sum.field,
+                                BirthField::QuadVertex { .. }
+                                    | BirthField::QuadVertexVelocity { .. }
+                            ))
                             || matches!(geometry, ParticleGeometry::Quad { .. }),
                         "vertex edits require a quad"
                     );
@@ -212,8 +223,12 @@ impl EffectDefinition {
                     );
                     ensure!(
                         birth.segment_offset.iter().all(Option::is_none)
-                            || matches!(geometry, ParticleGeometry::Spiral { .. }),
-                        "particle has no spiral segment offset"
+                            || matches!(
+                                geometry,
+                                ParticleGeometry::Spiral { .. }
+                                    | ParticleGeometry::BillboardTrail { .. }
+                            ),
+                        "particle has no segmented displacement"
                     );
                     ensure!(
                         birth.size.iter().all(Option::is_none)
@@ -390,7 +405,10 @@ impl Active {
                     velocity,
                     velocity_add,
                     acceleration,
+                    angles,
+                    angles_add,
                     angular_velocity,
+                    angular_velocity_add,
                     forward_motion,
                     velocity_scale,
                     size_velocity,
@@ -408,7 +426,20 @@ impl Active {
                             .play(*animation)?;
                     }
                     assign(&mut particle.frame.state.acceleration, acceleration);
+                    assign(&mut particle.frame.state.angles, angles);
+                    if let Some(add) = angles_add {
+                        for (current, add) in particle.frame.state.angles.iter_mut().zip(add) {
+                            *current += add;
+                        }
+                    }
                     assign(&mut particle.frame.state.angular_velocity, angular_velocity);
+                    if let Some(add) = angular_velocity_add {
+                        for (current, add) in
+                            particle.frame.state.angular_velocity.iter_mut().zip(add)
+                        {
+                            *current += add;
+                        }
+                    }
                     if let Some(motion) = forward_motion {
                         if let Some(value) = motion.velocity {
                             particle.frame.state.velocity =
@@ -808,6 +839,18 @@ fn apply_birth(
             BirthField::Offset(axis) => state.offset[usize::from(axis)] = value,
             BirthField::Velocity(axis) => state.velocity[usize::from(axis)] = value,
             BirthField::Uv(axis) => state.uv[usize::from(axis)] = value.round() as i16,
+            BirthField::QuadVertex { corner, axis } => match &mut state.geometry {
+                ParticleGeometry::Quad { vertices, .. } => {
+                    vertices[usize::from(corner)][usize::from(axis)] = value
+                }
+                _ => unreachable!("validated quad sum geometry"),
+            },
+            BirthField::QuadVertexVelocity { corner, axis } => match &mut state.geometry {
+                ParticleGeometry::Quad { velocity, .. } => {
+                    velocity[usize::from(corner)][usize::from(axis)] = value
+                }
+                _ => unreachable!("validated quad sum geometry"),
+            },
             BirthField::Size(axis) => match &mut state.geometry {
                 ParticleGeometry::Size { value: size, .. }
                 | ParticleGeometry::Spiral { value: size, .. } => size[usize::from(axis)] = value,

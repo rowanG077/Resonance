@@ -8,7 +8,7 @@ mod logging;
 #[command(version, about = "Resonance — Tales of Symphonia reimplementation")]
 #[command(group(clap::ArgGroup::new("checkpoint").args(["tick", "movie_frame", "boot_frame", "load", "test_overworld"]).multiple(false)))]
 struct Args {
-    #[arg(long, default_value = "local/all-assets")]
+    #[arg(long, default_value = "local/steam-assets")]
     assets: PathBuf,
     /// Automatic numbered mods, loaded before explicit --mod directories.
     #[arg(long, default_value = "local/mods")]
@@ -169,11 +169,40 @@ impl Args {
     }
 
     fn check_mods(&self, path: Option<&str>) -> anyhow::Result<()> {
-        use resonance_content::library::Library;
+        use resonance_content::library::{DESCRIPTOR, Library};
+        use resonance_content::localization::{self, Language};
         for (index, root) in self.mods.iter().enumerate() {
             eprintln!("Mod {}  {}", index + 1, root.display());
         }
-        let library = Library::open_paths(&self.assets, &self.mods)?;
+        // Metadata and media use the owner's key. Message tables have their own paths.
+        let localized = path
+            .and_then(|path| path.strip_prefix("localization/"))
+            .and_then(|relative| relative.split_once('/'))
+            .filter(|(_, owner)| {
+                !matches!(*owner, DESCRIPTOR | "language.jsonc")
+                    && !owner.ends_with(".messages")
+                    && !owner.ends_with(".sym")
+                    && !owner.ends_with(".patch")
+                    && !owner.starts_with("localization/")
+            });
+        let (library, path) = if let Some((id, owner)) = localized {
+            let english = Language::English.name();
+            let (text, audio, kind) = if localization::audio_resource(owner) {
+                (english, id, "audio")
+            } else {
+                (id, english, "text")
+            };
+            let library =
+                Library::open_paths_with_languages(&self.assets, &self.mods, text, audio)?;
+            anyhow::ensure!(
+                library.language() == text && library.audio_language() == audio,
+                "unknown {kind} language {id:?}"
+            );
+            eprintln!("Checking {owner} with {kind} language {id:?}");
+            (library, Some(owner))
+        } else {
+            (Library::open_paths(&self.assets, &self.mods)?, path)
+        };
         eprintln!(
             "Checked {} documents, {} layer overrides",
             library.resolved_documents().count(),
@@ -186,6 +215,12 @@ impl Args {
         if !library.contains_key(path) {
             eprintln!("{path} was removed by {source}");
             return Ok(());
+        }
+        // Script and message diffs are applied lazily during preparation.
+        if path.ends_with(".sym") || path.ends_with(".messages") {
+            library
+                .snapshot()
+                .read(path, resonance_content::preparation::JSON_LIMIT)?;
         }
         eprintln!("{path} supplied by {source}");
         for entry in library.overrides().filter(|entry| entry.path == path) {

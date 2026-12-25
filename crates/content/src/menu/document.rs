@@ -75,9 +75,16 @@ pub struct Window {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<Image>,
     pub cursor_motion: [f32; 2],
+    /// Opacity at the cursor end of the trail, before fading over eight steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_trail_alpha: Option<u8>,
     pub outset: u8,
+    /// Distance from the upper-left corner to the ornament's origin.
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub flourish_outset: [u8; 2],
+    /// Distance inward from the lower-right corner to the ornament's origin.
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub right_flourish_inset: [u8; 2],
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub foot_outset: u8,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
@@ -176,6 +183,10 @@ impl MenuArt {
         let sprites = source.sprites.prepare(&palette, diagnostics)?;
         let mut textures = BTreeMap::new();
         for (name, image) in source.images {
+            if let Some(index) = casino::SHEETS.iter().position(|(role, _)| *role == name) {
+                textures.insert(casino::FIRST_TEXTURE + index, image.into());
+                continue;
+            }
             if let Some(index) = diagnostics.attempt(
                 &format!("menu image {name}"),
                 IMAGES
@@ -241,8 +252,10 @@ impl MenuArt {
                         heading,
                         cursor,
                         cursor_motion: window.cursor_motion,
+                        cursor_trail_alpha: window.cursor_trail_alpha.unwrap_or(128),
                         outset: window.outset,
                         flourish_outset: window.flourish_outset,
+                        right_flourish_inset: window.right_flourish_inset,
                         foot_outset: window.foot_outset,
                         left_joins: window.left_joins,
                         left_strip: window.left_strip,
@@ -264,7 +277,7 @@ impl MenuArt {
             palette,
             textures,
             windows,
-            labels: source.labels,
+            labels: prepare_labels(source.labels, &engine().ui, diagnostics)?,
             sprites,
         })
     }

@@ -41,13 +41,14 @@ pub(super) fn draw(
                 12.,
             ),
         ] {
+            let scale = text::fit_columns(&caption, 13);
             text::italic(
                 &mut batches[1],
                 &art.font,
                 &caption,
                 position,
-                [14., 16.],
-                advance,
+                [14. * scale, 16.],
+                advance * scale,
                 8.,
                 art.feedback.item_text,
             )?;

@@ -6,26 +6,16 @@ use std::f32::consts::{FRAC_PI_2, PI};
 #[derive(Clone)]
 pub(super) struct Artwork {
     maps: [Layer; 2],
-    map_sizes: [[u32; 2]; 2],
     decorations: Layer,
-    atlas_size: [u32; 2],
-    sprites: Vec<[u32; 4]>,
 }
 impl Artwork {
     pub fn prepare(menu: &menu::MenuArtwork, commands: &mut Commands) -> Result<Self> {
         // Validate the complete recipe before allocating any optional canvases.
         let art = [menu.world_map_art(0)?, menu.world_map_art(1)?];
-        let (material, atlas_size, sprites) = menu.world_hud_art()?;
-        anyhow::ensure!(sprites.len() == 7, "world HUD artwork is incomplete");
-        let map_sizes = art.clone().map(|(_, size)| size);
-        let mut layer = |material, depth| Layer::new(material, depth, commands);
-        let maps = art.map(|(material, _)| layer(material, 2.));
+        let (material, _, _) = menu.world_hud_art()?;
         Ok(Self {
-            maps,
-            map_sizes,
-            decorations: layer(material, 3.1),
-            atlas_size,
-            sprites,
+            maps: art.map(|(material, _)| Layer::new(material.clone(), 2., commands)),
+            decorations: Layer::new(material.clone(), 3.1, commands),
         })
     }
     pub(super) fn layers(&self) -> impl Iterator<Item = &Layer> {
@@ -38,6 +28,7 @@ impl Artwork {
     }
     pub fn render(
         &mut self,
+        menu: &menu::MenuArtwork,
         session: &resonance_game::overworld::Session,
         future: Option<(&resonance_game::overworld::Session, f32)>,
         overlay: &mut Batch,
@@ -45,6 +36,9 @@ impl Artwork {
     ) -> Result<()> {
         let state = session.travel.state();
         let world = state.world.index();
+        // A language switch keeps the canvases but can change the atlas layout.
+        let (_, map_size) = menu.world_map_art(world)?;
+        let (_, atlas_size, sprites) = menu.world_hud_art()?;
         let future = future.filter(|(next, _)| {
             next.travel.state().world == state.world
                 && next.cinematic.is_none() == session.cinematic.is_none()
@@ -54,14 +48,11 @@ impl Artwork {
             crate::overworld::travel_center(state.position, next.travel.state().position, alpha)
         });
 
-        let visible = session.cinematic.is_none()
-            && session.active_skit.is_none()
-            && session.menu.is_none()
-            && session.prompt().is_none();
         let overlay_start = overlay.positions.len();
         let mut map = Batch::default();
         let mut decoration = Batch::default();
-        if visible {
+        // Skits, menus and location prompts draw over the existing world HUD.
+        if session.cinematic.is_none() {
             let compass = |session: &resonance_game::overworld::Session| {
                 Compass::at(
                     session.travel.state().camera_yaw,
@@ -72,7 +63,7 @@ impl Artwork {
             if let Some((next, alpha)) = future {
                 heading = heading.interpolate(compass(next), alpha);
             }
-            self.compass(&mut decoration, &heading);
+            heading.draw(&mut decoration, sprites);
             let [x, y, _] = position.map();
             for (index, opacity) in session.travel.map_opacity().into_iter().enumerate() {
                 let opacity = future.map_or(f32::from(opacity), |(next, _)| {
@@ -87,7 +78,7 @@ impl Artwork {
                 let alpha = opacity / 255.;
                 let slide = (255. - opacity) / 2.;
                 let layout = Layout::new(index == 0, [x, y], slide);
-                layout.map(&mut map, self.map_sizes[world], alpha);
+                layout.map(&mut map, map_size, alpha);
                 if let Some(party) = &session.events.world.party {
                     for (landmark, _) in session.locations.visible(state.world) {
                         let point = layout.point(landmark.position);
@@ -113,12 +104,7 @@ impl Artwork {
                 }
                 draw_direction(overlay, layout.point([x, y]), heading.yaw, alpha);
                 if index == 0 {
-                    sprite(
-                        &mut decoration,
-                        self.sprites[0],
-                        [460. + slide, 281.],
-                        alpha,
-                    );
+                    sprite(&mut decoration, sprites[0], [460. + slide, 281.], alpha);
                 }
             }
         }
@@ -131,28 +117,37 @@ impl Artwork {
         {
             p[1] = 240. - (240. - p[1]) * 480. / 448.;
         }
+        let show_map = !map.indices.is_empty();
+        if show_map {
+            self.maps[world].update(map, map_size);
+        }
         for (index, layer) in self.maps.iter_mut().enumerate() {
-            let shown = index == world && !map.indices.is_empty();
-            if shown {
-                layer.update(map.clone(), self.map_sizes[world]);
-            }
-            layer.show(shown, commands);
+            layer.show(index == world && show_map, commands);
         }
         let shown = !decoration.indices.is_empty();
         if shown {
-            self.decorations.update(decoration, self.atlas_size);
+            self.decorations.update(decoration, atlas_size);
         }
         self.decorations.show(shown, commands);
         Ok(())
     }
-    fn compass(&self, batch: &mut Batch, heading: &Compass) {
+}
+
+struct Compass {
+    yaw: f32,
+    tilt: f32,
+    labels: [Vec2; 4],
+}
+
+impl Compass {
+    fn draw(&self, batch: &mut Batch, sprites: &[[u32; 4]; 7]) {
         let center = [80., 64.];
         // The centre tilts with steering; the directional layer follows yaw.
-        for (index, angle) in [(1, heading.tilt), (2, heading.yaw)] {
+        for (index, angle) in [(1, self.tilt), (2, self.yaw)] {
             let start = batch.positions.len();
             sprite(
                 batch,
-                self.sprites[index],
+                sprites[index],
                 [center[0] - 28., center[1] - 28.],
                 1.,
             );
@@ -166,20 +161,12 @@ impl Artwork {
                 ];
             }
         }
-        for (index, offset) in heading.labels.iter().enumerate() {
+        for (index, offset) in self.labels.iter().enumerate() {
             let position = Vec2::new(68., 52.) + offset;
-            sprite(batch, self.sprites[index + 3], position.to_array(), 1.);
+            sprite(batch, sprites[index + 3], position.to_array(), 1.);
         }
     }
-}
 
-struct Compass {
-    yaw: f32,
-    tilt: f32,
-    labels: [Vec2; 4],
-}
-
-impl Compass {
     fn at(yaw: f32, steering: f32) -> Self {
         Self {
             yaw,

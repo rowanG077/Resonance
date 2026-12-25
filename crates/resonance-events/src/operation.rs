@@ -233,6 +233,8 @@ pub(crate) enum Wait {
     ActorAnimation(i32),
     ActorAnimationFrame(i32, i32),
     Complete(Operation),
+    /// Session commands push zero after a void service finishes.
+    ReturnZero(Operation),
     Signal {
         operation: Operation,
         signal: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -283,6 +285,7 @@ impl Wait {
                 selected: selected.clone(),
             },
             Self::Complete(op) => Self::Complete(fork.fork(op)),
+            Self::ReturnZero(op) => Self::ReturnZero(fork.fork(op)),
             Self::Result(op) => Self::Result(fork.fork(op)),
             Self::Menu(op) => Self::Menu(fork.fork(op)),
             Self::Battle(op) => Self::Battle(fork.fork(op)),
@@ -313,6 +316,7 @@ impl Wait {
             }
             Self::Signal { operation: op, .. }
             | Self::Complete(op)
+            | Self::ReturnZero(op)
             | Self::Result(op)
             | Self::Battle(op)
             | Self::Menu(op)
@@ -358,10 +362,13 @@ impl Wait {
                 });
             }
             Self::Voice => {
-                return Ok(world
-                    .voice
-                    .as_ref()
-                    .is_none_or(|v| v.end_tick.is_some_and(|end| world.tick >= end)));
+                return Ok(world.voice.as_ref().is_none_or(|voice| {
+                    if let Some(done) = &voice.completion {
+                        done.load(Ordering::Acquire)
+                    } else {
+                        voice.end_tick.is_some_and(|end| world.tick >= end)
+                    }
+                }));
             }
             Self::ActorAnimation(id) => {
                 return Ok(world
@@ -451,6 +458,7 @@ impl Wait {
             Self::Choice { result, .. } => result,
             Self::CostumeChange { operation: op, .. }
             | Self::Complete(op)
+            | Self::ReturnZero(op)
             | Self::Result(op)
             | Self::Battle(op)
             | Self::Menu(op)
@@ -468,6 +476,7 @@ impl Wait {
                 Self::Signal { .. }
                 | Self::CostumeChange { .. }
                 | Self::Complete(_)
+                | Self::ReturnZero(_)
                 | Self::Result(_)
                 | Self::Choice { .. }
                 | Self::Menu(_)
@@ -600,6 +609,7 @@ mod tests {
         // That must not re-block an already completed service command.
         world.voice = Some(crate::VoicePlayback {
             resource: symphonia_script_vm::NativeValue::Scalar(7),
+            completion: None,
             end_tick: Some(100),
         });
         assert!(!wait.poll(&mut world).unwrap());

@@ -6,10 +6,10 @@ off. The same technique works for other items, enemies and shop inventories.
 
 ## Start with a working installation
 
-You need Resonance, a text editor and a library imported from your own two
-discs. If you haven't imported yet, follow the
+You need Resonance, a text editor and a library imported from your
+Steam installation. If you haven't imported yet, follow the
 [installation guide](https://github.com/rowanG077/Resonance/blob/main/docs/installation.md).
-Use the importer that came with your game build. Check `local/all-assets/content.jsonc`
+Use the importer that came with your game build. Check `local/steam-assets/content.jsonc`
 for the version. An older library needs a fresh import. Changing the version
 number by hand leaves the old layout in place.
 
@@ -17,12 +17,12 @@ Run commands from the folder containing the game executable. This book uses
 `./resonance` on macOS and Linux. In Windows PowerShell use
 `.\resonance.exe` in its place. If you built from source, run from the
 repository root and substitute `cargo run --release -p resonance --`.
-The default library is `local/all-assets`. For another location, add
+The default library is `local/steam-assets`. For another location, add
 `--assets "/path/to/library"` to each invocation.
 
 ## Read the original
 
-Open `local/all-assets/items/apple-gel/item.jsonc`. Look for `"price": 50`,
+Open `local/steam-assets/items/apple-gel/item.jsonc`. Look for `"price": 50`,
 the name under `text`, and the two uses in the field and in battle. Close it
 without saving. A full import replaces this directory, so keep your work
 alongside it.

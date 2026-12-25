@@ -79,6 +79,12 @@ struct Coverage {
     quads: array<CoverageQuad, 64>,
 };
 @group(constants::MATERIAL_BIND_GROUP) @binding(6) var<uniform> coverage: Coverage;
+fn cell_uv(uv: vec2<f32>, bounds: vec4<f32>, size: vec2<u32>) -> vec2<f32> {
+    let lower = min(bounds.xy, bounds.zw);
+    let upper = max(bounds.xy, bounds.zw);
+    let inset = min(0.5 / vec2<f32>(size), (upper - lower) * 0.5);
+    return clamp(uv, lower + inset, upper - inset);
+}
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let point = vec2(in.world_position.x + 320.0, 240.0 - in.world_position.y);
@@ -97,9 +103,11 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             if quad.properties.x > 1.5 {
                 alpha = 1.0;
             } else if quad.properties.x < 0.5 {
-                alpha = textureSampleLevel(frame_mask, frame_sampler, uv, 0.0).a;
+                let at = cell_uv(uv, quad.uv, textureDimensions(frame_mask));
+                alpha = textureSampleLevel(frame_mask, frame_sampler, at, 0.0).a;
             } else {
-                alpha = textureSampleLevel(color_mask, color_sampler, uv, 0.0).a;
+                let at = cell_uv(uv, quad.uv, textureDimensions(color_mask));
+                alpha = textureSampleLevel(color_mask, color_sampler, at, 0.0).a;
             }
             if alpha * quad.properties.y >= 0.5 / 255.0 {
                 discard;
@@ -109,9 +117,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     var raster = in.color;
     var uv = in.uv;
     @if(CLAMP_UI_ATLAS) {
-        let inset = min(0.5 / vec2<f32>(textureDimensions(source)),
-            (in.atlas_bounds.zw - in.atlas_bounds.xy) * 0.5);
-        uv = clamp(uv, in.atlas_bounds.xy + inset, in.atlas_bounds.zw - inset);
+        uv = cell_uv(uv, in.atlas_bounds, textureDimensions(source));
     }
     var sampled = textureSample(source, source_sampler, uv);
     // Apply the channel swap to texture and raster inputs.

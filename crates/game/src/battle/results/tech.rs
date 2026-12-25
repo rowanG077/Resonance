@@ -281,6 +281,7 @@ impl Candidate {
             Step::BindingDecision(yes) => {
                 let visit = page.state.finish_binding_replacement(
                     self.menu_party.as_mut().context("Tech page has no party")?,
+                    &self.menus,
                     yes,
                 );
                 if visit.changed {
@@ -373,7 +374,7 @@ impl Candidate {
         let Some(party) = &mut self.menu_party else {
             return false;
         };
-        let (captured, changed) = page.state.capture_physical(party, held);
+        let (captured, changed) = page.state.capture_physical(party, &self.menus, held);
         if changed {
             self.publish_menu_edits();
         }

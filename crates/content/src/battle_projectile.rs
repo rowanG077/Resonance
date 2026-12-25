@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const PATH: &str = "battle/projectiles.jsonc";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
@@ -12,20 +12,25 @@ pub struct Table {
     pub version: u32,
     pub records: Vec<Projectile>,
     pub resident_spells: BTreeMap<u16, ResidentSpell>,
-    pub support_durations: BTreeMap<u16, u16>,
-    pub fire_ball: Option<FireBall>,
+    pub support_spells: BTreeMap<u16, SupportSpell>,
 }
 
 impl Table {
     pub fn resident(&self, id: symphonia_constants::ResidentProjectile) -> Result<&Projectile> {
+        self.member(id.raw())
+    }
+
+    pub fn member(&self, member: u16) -> Result<&Projectile> {
         self.records
-            .get(usize::from(id.raw()))
-            .ok_or_else(|| anyhow::anyhow!("missing resident projectile {id}"))
+            .get(usize::from(member))
+            .ok_or_else(|| anyhow::anyhow!("missing resident projectile {member}"))
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct FireBall {
+    pub effect: u16,
+    pub launches: [u16; 3],
     pub velocities: [[f32; 3]; 3],
     pub center_height_scale: f32,
     pub height_offset: f32,
@@ -33,10 +38,97 @@ pub struct FireBall {
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct ResidentSpell {
+    /// Occupied spell-slot ticks, including release.
     pub duration: u16,
+    pub release: ResidentRelease,
     pub hit: crate::battle_action::ActionHit,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub followup_hit: Option<crate::battle_action::ActionHit>,
+}
+
+/// Callback parameters in release ticks, including the first projectile visit.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ResidentRelease {
+    AquaEdge {
+        blades: u8,
+        lifetime: u16,
+    },
+    FireBall(FireBall),
+    WindBlade {
+        effect: u16,
+        startup_at: u16,
+        launches: [u16; 3],
+        size: f32,
+    },
+    StoneBlast {
+        effect: u16,
+        launches: [u16; 3],
+        radius: f32,
+        height: f32,
+    },
+    Lightning {
+        at: u16,
+    },
+    Icicle {
+        effect: u16,
+        launches: [u16; 2],
+        radius: f32,
+        height: f32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+pub struct SupportSpell {
+    /// Occupied spell-slot ticks, including release.
+    pub duration: u16,
+    pub effect: u16,
+    pub at: u16,
+    pub benefit: SupportBenefit,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub placement: crate::battle_scene::RecoveryEffectPlacement,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flash: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub aid_response: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SupportBenefit {
+    Inspect {
+        scan_effect: u16,
+    },
+    Cure {
+        magical: bool,
+    },
+    Stat {
+        condition: crate::battle_conditions::Condition,
+        percent: u8,
+        /// Omit for a boost that lasts until removed or battle ends.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration: Option<u16>,
+    },
+    Charge {
+        amount: u16,
+        apex: f32,
+        speed: f32,
+    },
+    Resurrect {
+        percent: u8,
+    },
+    Enchant {
+        duration: crate::battle_conditions::Duration,
+    },
+    Hp {
+        percent: u8,
+    },
+    HpByDistance {
+        percent: u8,
+        distance_step: u16,
+        penalty_per_step: u8,
+        maximum_penalty: u8,
+    },
 }
 
 #[derive(
@@ -132,6 +224,8 @@ pub enum ProjectileOrigin {
     Actor,
     ActorFloor,
     TargetFloor,
+    /// A martial follow-up at the last melee victim's feet. A miss cancels the launch.
+    ContactFloor,
     Bone(u8),
 }
 

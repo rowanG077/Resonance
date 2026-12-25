@@ -1,24 +1,28 @@
 //! Enemy-local 400-byte shots and authored emission edits.
-use crate::{battle_enemy_rules, battle_projectiles, dol, world_gpl, world_motion};
+use crate::{
+    battle_enemy_media,
+    battle_party_native::{damage_kind, hit_rule},
+    battle_projectiles,
+    le::{half, word},
+    world_gpl, world_motion,
+};
 use anyhow::{Context, Result, ensure};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use resonance_content::{
-    animation::Skeleton,
+    animation::{Motion, NamedMotion, Skeleton},
     battle_effect::{
         EffectOperation, ParticleBirth, ParticleGeometry, declaration::Declaration,
         document::Definition,
     },
     battle_enemy::rules::Shot,
     battle_martial::ProjectileFeedback,
-    battle_model::document::Model,
-    battle_projectile::{
-        DamageKind, Projectile, ProjectileBoneDirection, ProjectileMotion, ProjectileOrigin,
-    },
+    battle_projectile::{Projectile, ProjectileBoneDirection, ProjectileMotion, ProjectileOrigin},
 };
-use std::{fs, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 type Reader<'a> = dyn FnMut(&str) -> Result<Arc<[u8]>> + 'a;
 
-/// Observe original rows with the same decoder and required artwork as cooking.
+/// GameCube observations use curves from the package. Steam reads the
+/// motion already bound to the contact model when importing its artwork.
 pub fn inspect_enemy_projectiles(
     data: &[u8],
     original: u8,
@@ -27,49 +31,63 @@ pub fn inspect_enemy_projectiles(
     let name = symphonia_constants::MonsterId::try_from(original)?
         .resource_name()
         .context("enemy has no source name")?;
-    let rows = member(data, 0x1c8)?;
+    let rows =
+        battle_enemy_media::member(data, 0x1c8)?.context("missing enemy projectile table")?;
     ensure!(rows.len() % 400 == 0, "truncated enemy projectile table");
     rows.as_chunks::<400>()
         .0
         .iter()
-        .map(|row| record(row, model_missile(row)?, data, &mut read, name))
+        .copied()
+        .map(|mut row| {
+            // Diagnostics may still inspect original big-endian disc fixtures.
+            for at in [0xc, 0x84, 0x86, 0x90] {
+                row[at..at + 2].reverse();
+            }
+            for at in [8, 0x94]
+                .into_iter()
+                .chain((0x24..0x58).step_by(4))
+                .chain((0x60..0x84).step_by(4))
+            {
+                row[at..at + 4].reverse();
+            }
+            record(&row, model_missile(&row)?, Some(data), &mut read, name)
+        })
         .collect()
 }
 
-fn member(data: &[u8], field: usize) -> Result<&[u8]> {
-    let start = dol::u32(data, field)? as usize;
-    ensure!(
-        start >= 0x1e8 && start < data.len(),
-        "invalid enemy member {field:#x}"
-    );
-    let mut end = data.len();
-    for at in (0x18..0x1e8).step_by(4) {
-        let other = dol::u32(data, at)? as usize;
-        if other > start {
-            end = end.min(other);
-        }
-    }
-    data.get(start..end).context("enemy member exceeds package")
-}
-
 fn finite(row: &[u8], at: usize) -> Result<f32> {
-    let value = f32::from_bits(dol::u32(row, at)?);
+    let value = f32::from_bits(word(row, at)?);
     ensure!(value.is_finite(), "non-finite enemy projectile at {at:#x}");
     Ok(value)
 }
 
-fn damage_kind(value: u8) -> Result<DamageKind> {
-    Ok(match value {
-        0 => DamageKind::Slash,
-        1 => DamageKind::Thrust,
-        2 => DamageKind::Magic,
-        _ => anyhow::bail!("unknown enemy projectile damage kind {value}"),
-    })
+/// Bake the same bound animation that the shared model player will draw.
+fn contact_points(
+    skeleton: &Skeleton,
+    motion: &Motion,
+    bones: &[u16],
+    lifetime: u32,
+) -> Result<Vec<Vec<[f32; 3]>>> {
+    let end = lifetime.min((motion.duration_frames * 2.).ceil() as u32);
+    (0..=end)
+        .map(|age| {
+            bones
+                .iter()
+                .map(|&bone| {
+                    skeleton.sample_point(
+                        motion,
+                        (age as f32 * 0.5).min(motion.duration_frames),
+                        bone,
+                        [0.; 3],
+                    )
+                })
+                .collect()
+        })
+        .collect()
 }
 
-fn model_missile(row: &[u8; 400]) -> Result<bool> {
-    let flags = dol::u32(row, 8)? & !0x10;
-    Ok([
+fn plain_layout(row: &[u8; 400]) -> bool {
+    [
         0..8,
         0x10..0x11,
         0x18..0x24,
@@ -79,6 +97,11 @@ fn model_missile(row: &[u8; 400]) -> Result<bool> {
     ]
     .into_iter()
     .all(|range| row[range].iter().all(|&byte| byte == 0))
+}
+
+fn model_missile(row: &[u8; 400]) -> Result<bool> {
+    let flags = word(row, 8)? & !0x10;
+    Ok(plain_layout(row)
         && row[0x4c..0x5c] == [0; 16]
         && row[0x6c..0x88] == [0; 28]
         && row[0x90..0x94] == [0; 4]
@@ -94,7 +117,11 @@ fn model_missile(row: &[u8; 400]) -> Result<bool> {
 
 /// The emission's modifier stream changes a private copy of its template. No
 /// authored template or another shot is rewritten in the cooked library.
-fn modified(data: &[u8], contact: &[u8]) -> Result<([u8; 400], u8, bool)> {
+fn modified(
+    table: &[u8],
+    modifiers: Option<&[u8]>,
+    contact: &[u8],
+) -> Result<([u8; 400], u8, bool)> {
     ensure!(
         contact.len() >= 32
             && contact[2] == 254
@@ -104,7 +131,6 @@ fn modified(data: &[u8], contact: &[u8]) -> Result<([u8; 400], u8, bool)> {
             && contact[24..32].iter().all(|&v| v == 0),
         "unsupported enemy projectile emission"
     );
-    let table = member(data, 0x1c8)?;
     let at = usize::from(contact[4]) * 400;
     let mut row: [u8; 400] = table
         .get(at..at + 400)
@@ -112,18 +138,18 @@ fn modified(data: &[u8], contact: &[u8]) -> Result<([u8; 400], u8, bool)> {
         .try_into()?;
     let missile = model_missile(&row)?;
     let mut recoil = row[0x13];
-    let offset = usize::from(dol::u16(contact, 22)?);
+    let offset = usize::from(half(contact, 22)?);
     if offset == 0 {
         return Ok((row, recoil, missile));
     }
-    let source = member(data, 0x1dc)?;
+    let source = modifiers.context("missing enemy projectile modifiers")?;
     let mut cursor = offset;
     for _ in 0..64 {
-        let operation = dol::u16(source, cursor)?;
+        let operation = half(source, cursor)?;
         if operation == 0 {
             return Ok((row, recoil, missile));
         }
-        let target = usize::from(dol::u16(source, cursor + 2)?);
+        let target = usize::from(half(source, cursor + 2)?);
         match (operation, target) {
             (1, 0x24 | 0x30 | 0x60 | 0x6c) => {
                 let bytes = source
@@ -136,7 +162,7 @@ fn modified(data: &[u8], contact: &[u8]) -> Result<([u8; 400], u8, bool)> {
                 cursor += 16;
             }
             (2, 0x13) => {
-                recoil = u8::try_from(dol::u32(source, cursor + 4)?)
+                recoil = u8::try_from(word(source, cursor + 4)?)
                     .context("projectile recoil exceeds byte")?;
                 cursor += 8;
             }
@@ -150,7 +176,7 @@ fn modified(data: &[u8], contact: &[u8]) -> Result<([u8; 400], u8, bool)> {
                 cursor += 8;
             }
             (5, 0x5d) => {
-                row[0x5d] = u8::try_from(dol::u32(source, cursor + 4)?)
+                row[0x5d] = u8::try_from(word(source, cursor + 4)?)
                     .context("projectile effect member exceeds byte")?;
                 cursor += 8;
             }
@@ -163,24 +189,15 @@ fn modified(data: &[u8], contact: &[u8]) -> Result<([u8; 400], u8, bool)> {
 fn record(
     row: &[u8; 400],
     missile: bool,
-    data: &[u8],
+    package: Option<&[u8]>,
     read: &mut Reader<'_>,
     name: &str,
 ) -> Result<Projectile> {
-    let flags = dol::u32(row, 8)? & !0x10;
+    let flags = word(row, 8)? & !0x10;
     let model_contact = flags & 0x800 != 0;
     let point_history = flags & 0x4000 != 0;
     let bone_launch = flags & 0x20000 != 0 && row[0x9a] != row[0x9b];
-    let plain_layout = [
-        0..8,
-        0x10..0x11,
-        0x18..0x24,
-        0x58..0x5c,
-        0x93..0x94,
-        0x9d..400,
-    ]
-    .into_iter()
-    .all(|range| row[range].iter().all(|&byte| byte == 0));
+    let plain_layout = plain_layout(row);
     let ballistic_weapon =
         flags == 0x7209 && row[0x9c] == 4 && row[0x9a] != 0 && row[0x9b] != 0 && plain_layout;
     let target_floor = flags == 0x489
@@ -236,7 +253,7 @@ fn record(
             | if bone_launch { 0x20000 } else { 0 }
             | if target_floor { 0x80 } else { 0 }
             | if ground_ricochet { 0x8000 } else { 0 });
-    plain[8..12].copy_from_slice(&normalized.to_be_bytes());
+    plain[8..12].copy_from_slice(&normalized.to_le_bytes());
     if bone_launch || ballistic_weapon {
         plain[0x9a..0x9c].fill(0);
     }
@@ -261,7 +278,7 @@ fn record(
             .ground_ricochet = true;
     }
     if model_contact {
-        shot.motion.contact_path = model_contact_path(row, &shot, data, read, name)?;
+        shot.motion.contact_path = model_contact_path(row, &shot, package, read, name)?;
     }
     Ok(shot)
 }
@@ -269,11 +286,11 @@ fn record(
 fn model_contact_path(
     row: &[u8; 400],
     shot: &Projectile,
-    data: &[u8],
+    package: Option<&[u8]>,
     read: &mut Reader<'_>,
     name: &str,
 ) -> Result<Vec<Vec<[f32; 3]>>> {
-    let flags = dol::u32(row, 8)?;
+    let flags = word(row, 8)?;
     let grounded = flags == 0x849 && row[0x16] == 1 && shot.clamp_ground;
     let early = grounded && shot.active == Some([0, 50]);
     let tentacle = grounded && shot.active == Some([10, 24]) && shot.lifetime == Some(46);
@@ -359,14 +376,13 @@ fn model_contact_path(
             .all(|v| v == [0.; 3]),
         "animated particle transforms in model contact"
     );
-    let model: Model = effect
+    let model = effect
         .artwork
         .as_ref()
         .context("effect bank has no artwork")?
         .models
         .get(&binding.slot)
-        .context("missing contact model slot")?
-        .clone();
+        .context("missing contact model slot")?;
     let scene = &model
         .layers
         .first()
@@ -415,12 +431,24 @@ fn model_contact_path(
         "ambiguous model-contact animation"
     );
     resonance_content::validate_asset_path(&clip.motion)?;
-    read(&clip.motion)?;
-    let source_model = member(data, 0x180 + usize::from(binding.slot) * 4)?;
-    let source_motion = member(data, 0x1b0 + usize::from(binding.slot) * 4)?;
-    let bindings = world_gpl::animation_bindings(source_model)?;
-    let positions =
-        world_motion::sample_bound_points(source_motion, &skeleton, &bindings, &bones, lifetime)?;
+    let bytes = read(&clip.motion)?;
+    let positions = if let Some(data) = package {
+        let source_model = battle_enemy_media::member(data, 0x180 + usize::from(binding.slot) * 4)?
+            .context("missing fixture contact model")?;
+        let source_motion =
+            battle_enemy_media::member(data, 0x1b0 + usize::from(binding.slot) * 4)?
+                .context("missing fixture contact motion")?;
+        let bindings = world_gpl::animation_bindings(source_model)?;
+        world_motion::sample_bound_points(source_motion, &skeleton, &bindings, &bones, lifetime)?
+    } else {
+        let names = skeleton
+            .bones
+            .iter()
+            .map(|bone| bone.name.clone())
+            .collect::<Vec<_>>();
+        let motion = NamedMotion::decode(&bytes)?.bind(&names, &clip.joints)?;
+        contact_points(&skeleton, &motion, &bones, lifetime)?
+    };
     let [x, y, z] = template.state.angles.map(f32::to_radians);
     let transform = Mat4::from_scale_rotation_translation(
         Vec3::from_array(*value),
@@ -444,47 +472,42 @@ fn model_contact_path(
 
 /// A policy may select a second local effect program for the same stationary
 /// model contact (Plantix's paired ground eruptions).
-pub(crate) fn with_model_effect(
-    data: &[u8],
-    index: u8,
+pub fn with_model_effect(
+    template: &[u8; 400],
     member_id: u8,
     library: &Path,
     name: &str,
 ) -> Result<Projectile> {
-    let table = member(data, 0x1c8)?;
-    let at = usize::from(index) * 400;
-    let mut row: [u8; 400] = table
-        .get(at..at + 400)
-        .context("missing enemy model-contact template")?
-        .try_into()?;
+    let mut row = *template;
     ensure!(
-        dol::u32(&row, 8)? & 0x800 != 0,
+        word(&row, 8)? & 0x800 != 0,
         "model effect variant needs a model contact"
     );
     row[0x5d] = member_id;
     record(
         &row,
         model_missile(&row)?,
-        data,
-        &mut |path| Ok(fs::read(library.join(path))?.into()),
+        None,
+        &mut |path| Ok(crate::authoring::read_document(library, path)?.into()),
         name,
     )
 }
 
-/// Convert one emitted shot. The action owner interns equal returned recipes.
-pub(crate) fn projectile(
-    data: &[u8],
+/// Convert one emitted shot for the owning action.
+pub fn projectile(
+    table: &[u8],
+    modifiers: Option<&[u8]>,
     contact: &[u8],
     hits: &[u8],
     library: &Path,
     name: &str,
 ) -> Result<Shot> {
-    let (row, recoil, missile) = modified(data, contact)?;
+    let (row, recoil, missile) = modified(table, modifiers, contact)?;
     let mut definition = record(
         &row,
         missile,
-        data,
-        &mut |path| Ok(fs::read(library.join(path))?.into()),
+        None,
+        &mut |path| Ok(crate::authoring::read_document(library, path)?.into()),
         name,
     )?;
     if definition.motion.origin != ProjectileOrigin::TargetFloor {
@@ -505,13 +528,9 @@ pub(crate) fn projectile(
     if hit[22] != 0 && hit[24] == 2 {
         hit[24] = 0;
     }
-    let flags = dol::u16(&hit, 0)?;
-    let sound = dol::u16(&hit, 16)?;
+    let flags = half(&hit, 0)?;
+    let sound = half(&hit, 16)?;
     let feedback = if hit[24] == 1 {
-        ensure!(
-            hit[22] == 0 || hit[24] <= 1,
-            "unsupported martial projectile effect bank"
-        );
         ensure!(
             hit[22] != 0 || sound == 0 || flags & 0x800 == 0,
             "martial projectile guard sound without effect"
@@ -521,7 +540,7 @@ pub(crate) fn projectile(
             sound,
             on_guard: flags & 0x800 != 0,
         });
-        hit[..2].copy_from_slice(&(flags & !0x800).to_be_bytes());
+        hit[..2].copy_from_slice(&(flags & !0x800).to_le_bytes());
         hit[16..18].fill(0);
         hit[22] = 0;
         hit[24] = 0;
@@ -529,7 +548,7 @@ pub(crate) fn projectile(
     } else {
         None
     };
-    let mut hit = battle_enemy_rules::hit_rule(&hit, 0, recoil, kind)?;
+    let mut hit = hit_rule(&hit, 0, kind, recoil)?;
     ensure!(!hit.capture, "projectile cannot capture a melee body");
     if feedback.is_none() && sound != 0 {
         hit.sound = Some(sound);

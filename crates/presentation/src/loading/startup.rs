@@ -31,7 +31,7 @@ impl Common {
             )
             .collect()
     }
-    fn capture(
+    pub(crate) fn capture(
         library: Library,
         diagnostics: resonance_content::diagnostics::Diagnostics,
         stop: Arc<AtomicBool>,
@@ -201,7 +201,7 @@ fn capture_cutins(
     cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<resonance_content::font::UiTexture>> {
     use resonance_content::battle_scene::document::{Definition, Kind};
-    let mut cutins = Vec::new();
+    let mut cutins = std::collections::BTreeMap::new();
     for kind in [Kind::Technique, Kind::Skill] {
         let keys = diagnostics.preload(kind.mapping(), cancelled, || {
             Ok(snapshot
@@ -216,33 +216,35 @@ fn capture_cutins(
             continue;
         };
         for key in keys {
-            let image = diagnostics.preload(
+            let images = diagnostics.preload(
                 &format!("common battle cut-in {key}"),
                 cancelled,
                 || -> Result<_> {
                     let scene: Definition = snapshot.capture_resource(&key)?;
-                    let Some(cutin) = scene.cutin else {
-                        return Ok(None);
+                    let Some(mut cutin) = scene.cutin else {
+                        return Ok(Vec::new());
                     };
-                    anyhow::ensure!(cutin.images.len() == 1, "skill cut-in requires one image");
-                    let mut image = cutin.images.into_iter().next().unwrap();
-                    [image.width, image.height] = resonance_asset_writer::texture::dimensions(
-                        &snapshot.read(&image.path, preparation::ASSET_LIMIT)?,
-                    )?;
-                    image.validate()?;
-                    Ok(Some(image))
+                    anyhow::ensure!(!cutin.images.is_empty(), "empty skill cut-in");
+                    for image in &mut cutin.images {
+                        [image.width, image.height] = resonance_asset_writer::texture::dimensions(
+                            &snapshot.read(&image.path, preparation::ASSET_LIMIT)?,
+                        )?;
+                        image.validate()?;
+                    }
+                    Ok(cutin.images)
                 },
             )?;
-            if let Some(image) = image.flatten() {
-                cutins.push(image);
+            for image in images.into_iter().flatten() {
+                cutins.insert(image.path.clone(), image);
             }
         }
     }
-    Ok(cutins)
+    Ok(cutins.into_values().collect())
 }
 
 #[derive(Resource)]
 enum Startup {
+    Opening(Task<Opening>),
     Cpu(Task<(Arc<Common>, crate::field_audio::Cache)>),
     Gpu(Box<GpuStartup>),
     Ready,
@@ -272,14 +274,128 @@ impl Status<'_> {
     }
 }
 
-pub(crate) fn install(app: &mut App) -> Result<()> {
-    let resident = app.world().resource::<Resident>();
-    let library = resident.library(&app.world().resource::<crate::RunOptions>().assets)?;
-    let diagnostics = resident.diagnostics.clone();
-    app.insert_resource(Startup::Cpu(Task::spawn(
-        "common startup resources",
-        move |stop| Common::capture(library, diagnostics, stop),
-    )?));
+/// The desktop can render before the content library exists. Captures and
+/// replays need their title and movie metadata before the first app update.
+struct Opening {
+    library: Library,
+    title: crate::title_field::Prepared,
+    movie: crate::movie::Playback,
+    common: Task<(Arc<Common>, crate::field_audio::Cache)>,
+}
+
+pub(crate) fn begin(
+    app: &mut App,
+    assets: &Path,
+    options: &crate::RunOptions,
+    interactive: bool,
+) -> Result<()> {
+    let diagnostics = crate::diagnostics::policy(app.world());
+    let settings = &app
+        .world()
+        .resource::<crate::config::Preferences>()
+        .settings;
+    let text = settings.text_language.clone();
+    let audio = settings.audio_language.clone();
+    let assets = assets.to_owned();
+    let options = options.clone();
+    let open = move |stop: Arc<AtomicBool>| {
+        info!(
+            "Opening content library: {}; mods={:?}; text={text}; audio={audio}",
+            assets.display(),
+            options.mods,
+        );
+        let library = Library::open_paths_with_languages(&assets, &options.mods, &text, &audio)
+            .with_context(|| format!("opening content library {}", assets.display()))?;
+        anyhow::ensure!(!stop.load(Ordering::Relaxed), "startup cancelled");
+        let common = {
+            let library = library.clone();
+            let diagnostics = diagnostics.clone();
+            Task::spawn("common startup resources", move |stop| {
+                Common::capture(library, diagnostics, stop)
+            })?
+        };
+        info!("Preparing title and startup media");
+        let title = crate::title_field::prepare(
+            &library,
+            !options.skip_intro
+                && !matches!(options.capture_at, Some(crate::CaptureAt::MovieFrame(_))),
+            diagnostics,
+        )
+        .context("preparing title, scripts, audio and startup media")?;
+        let movie = crate::movie::Playback::load(&library, &options)?;
+        Ok(Opening {
+            library,
+            title,
+            movie,
+            common,
+        })
+    };
+    let startup = if interactive {
+        Startup::Opening(Task::spawn("opening game assets", open)?)
+    } else {
+        open(default())?.publish(app.world_mut())?
+    };
+    app.insert_resource(startup);
+    Ok(())
+}
+
+impl Opening {
+    fn publish(self, world: &mut World) -> Result<Startup> {
+        let mut preferences = world.resource_mut::<crate::config::Preferences>();
+        crate::language::restore_choices(&mut preferences.settings, &self.library);
+        preferences.use_library_defaults(&self.library)?;
+        let crate::title_field::Prepared {
+            scene,
+            events,
+            art,
+            audio,
+            boot,
+            files,
+        } = self.title;
+        let music = Some(audio).filter(|audio| !audio.is_empty());
+        let boot = crate::boot::Playback::from_assets(boot)?;
+        world.insert_resource(crate::session_screen::Title {
+            events: Some(events.fresh()?),
+            audio: music.clone(),
+            files: Some(files.clone()),
+        });
+        let mut resident = world.resource_mut::<Resident>();
+        resident.library = Some(self.library);
+        *resident.files.write().unwrap() = Some(files);
+        world.insert_resource(crate::Events(events));
+        world.insert_resource(crate::TitleActive);
+        let loading_save = world.contains_resource::<crate::new_game::Request>();
+        world.insert_resource(crate::PendingAudio(if loading_save { None } else { music }));
+        world.insert_resource(self.movie);
+        world.insert_resource(boot);
+        world.insert_resource(crate::Art {
+            manifest: art,
+            images: Vec::new(),
+        });
+        world.insert_resource(scene);
+        Ok(Startup::Cpu(self.common))
+    }
+}
+
+pub(crate) fn receive(world: &mut World) {
+    let Startup::Opening(task) = world.resource::<Startup>() else {
+        return;
+    };
+    let opening = match task.poll() {
+        Ok(None) => return,
+        Ok(Some(result)) => result,
+        Err(error) => Err(error),
+    };
+    match opening.and_then(|data| data.publish(world)) {
+        Ok(startup) => world.insert_resource(startup),
+        Err(error) => {
+            world.insert_resource(Startup::Failed);
+            crate::diagnostics::fatal(world, "opening game assets", error);
+        }
+    }
+}
+
+pub(crate) fn install(app: &mut App) {
     super::party::install(app);
     crate::battle_view::startup::install(app);
     app.add_systems(
@@ -288,7 +404,6 @@ pub(crate) fn install(app: &mut App) -> Result<()> {
             .before(crate::new_game::enter)
             .before(crate::timing::prepare),
     );
-    Ok(())
 }
 
 pub(crate) fn ready(world: &World) -> bool {
@@ -337,11 +452,7 @@ fn update(world: &mut World) {
                         .unwrap()
                         .audio
                         .adopt_prepared(audio);
-                    world
-                        .resource::<Resident>()
-                        .common
-                        .set(common.clone())
-                        .map_err(|_| anyhow::anyhow!("common resources already installed"))?;
+                    world.resource::<Resident>().common.install(common.clone());
                     super::graphics::begin(world, &common)?;
                     let ui = Some(crate::field_ui::resident::Warm::new(world, &common)?);
                     let battle = crate::diagnostics::policy(world)
@@ -486,7 +597,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn startup_holds_black_and_playback_until_all_caches_are_ready() -> Result<()> {
+    fn interactive_title_can_start_while_gameplay_loads() -> Result<()> {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default()))
             .init_resource::<Resident>()
@@ -543,6 +654,35 @@ mod tests {
                 f32::from(!ready)
             );
         }
+        // A live title can appear as soon as its own assets are ready.
+        // Confirming New Game still covers it until gameplay can take over.
+        app.init_resource::<crate::display::InteractiveDisplay>();
+        app.insert_resource(Startup::Gpu(Box::new(GpuStartup {
+            ui: None,
+            field: None,
+            battle: None,
+            worlds: None,
+        })));
+        app.world_mut().resource_mut::<crate::timing::Ready>().0 = false;
+        app.world_mut().resource_mut::<crate::FieldAssets>().ready = false;
+        let covered = |app: &App| {
+            app.world()
+                .resource::<Assets<crate::materials::TitleOutput>>()
+                .get(&output)
+                .unwrap()
+                .brightness
+                .z
+                != 0.
+        };
+        app.update();
+        assert!(covered(&app));
+        app.world_mut().resource_mut::<crate::FieldAssets>().ready = true;
+        app.update();
+        assert!(app.world().resource::<crate::timing::Ready>().0);
+        assert!(!covered(&app));
+        app.insert_resource(crate::new_game::Request(None));
+        app.update();
+        assert!(covered(&app));
         Ok(())
     }
 
@@ -599,7 +739,7 @@ mod tests {
                 )
             );
             let mut cache = Cache::default();
-            cache.common.set(common).ok().unwrap();
+            cache.common.install(common);
             let healthy = library.native_key::<resonance_content::field::document::Definition>(
                 if field_bindings { 5 } else { 332 },
             )?;
@@ -635,18 +775,13 @@ mod tests {
         let recipe_path = selected
             .sounds
             .iter()
-            .find_map(|key| common.audio.sounds.get(key).ok()?.effect_file())
-            .context("common battle sound missing")?;
-        let resonance_audio::effect::Definition::Synthesized(recipe) =
-            library.document(recipe_path)?
+            .filter_map(|key| common.audio.sounds.get(key).ok()?.effect_file())
+            .find(|path| path.ends_with(".jsonc"))
+            .context("common battle effect recipe missing")?;
+        let resonance_audio::effect::Definition::Wave(recipe) = library.document(recipe_path)?
         else {
-            anyhow::bail!("expected a synthesized battle sound at {recipe_path}");
+            anyhow::bail!("expected a recorded battle sound at {recipe_path}");
         };
-        let sample = recipe
-            .samples
-            .values()
-            .find(|sample| !sample.path.is_empty())
-            .context("common battle sound has no recorded sample")?;
         let voice = selected
             .streams
             .iter()
@@ -654,7 +789,7 @@ mod tests {
             .find_map(|(source, _)| source.path())
             .context("common battle speech missing")?;
         let overlay = tempfile::tempdir()?;
-        for path in [recipe_path, &sample.path, voice] {
+        for path in [recipe_path, &recipe.audio, voice] {
             let path = overlay.path().join(path);
             std::fs::create_dir_all(path.parent().unwrap())?;
             std::fs::write(path, b"invalid audio preload")?;

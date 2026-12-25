@@ -4,7 +4,7 @@ use resonance_battle::conditions::{Conditions, Layers};
 
 pub(super) fn asset_root() -> std::path::PathBuf {
     std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-        || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
+        || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
         Into::into,
     )
 }

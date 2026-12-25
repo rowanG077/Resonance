@@ -1,8 +1,8 @@
 {
   "motions": {
-    "rest": { "file": "meshes/monsters/golem-0058/animations/motion-0.glb" },
-    "strike": { "file": "meshes/monsters/golem-0058/animations/motion-30.glb" },
-    "wind": { "file": "meshes/monsters/golem-0058/animations/motion-31.glb" }
+    "rest": { "file": "meshes/monsters/golem-0058/animations/body-0.glb" },
+    "strike": { "file": "meshes/monsters/golem-0058/animations/body-30.glb" },
+    "wind": { "file": "meshes/monsters/golem-0058/animations/body-31.glb" }
   },
   "execution": {
     "kind": "martial",

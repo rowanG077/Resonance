@@ -1,5 +1,6 @@
 //! Encounter-owned scenario playback. The field caller stays suspended throughout.
 use anyhow::{Context, Result, ensure};
+use resonance_content::battle_action::EventHpHold;
 use resonance_events::{EventRuntime, GameWorld, ResourceLibrary, party::Party};
 use std::{collections::BTreeMap, sync::Arc};
 use symphonia_script::Program;
@@ -58,10 +59,15 @@ impl Prepared {
 pub struct Plan {
     opening: Prepared,
     rescue: Prepared,
+    rescue_ticks: u32,
 }
 impl Plan {
-    pub fn vidarr(opening: Prepared, rescue: Prepared) -> Self {
-        Self { opening, rescue }
+    pub fn vidarr(opening: Prepared, rescue: Prepared, rescue_ticks: u32) -> Self {
+        Self {
+            opening,
+            rescue,
+            rescue_ticks,
+        }
     }
 }
 
@@ -156,8 +162,10 @@ pub(super) struct Sequence {
     phase: Phase,
     pub(super) playback: Option<Playback>,
     rescue: Option<Prepared>,
+    rescue_ticks: u32,
     party: Party,
-    pub(super) boss: resonance_battle::ActorId,
+    boss: resonance_battle::ActorId,
+    hold: EventHpHold,
     pub(super) scenes: Vec<Arc<resonance_content::battle_event::Scene>>,
     pub(super) formation: Vec<[f32; 3]>,
     reserve: Option<resonance_battle::ActorId>,
@@ -177,8 +185,10 @@ impl Sequence {
                 .as_ref()
                 .map(|playback| playback.fork_for_prediction(fork)),
             rescue: self.rescue.clone(),
+            rescue_ticks: self.rescue_ticks,
             party: self.party.clone(),
             boss: self.boss,
+            hold: self.hold,
             scenes: self.scenes.clone(),
             formation: self.formation.clone(),
             reserve: self.reserve,
@@ -189,7 +199,7 @@ impl Sequence {
     pub(super) fn new(
         plan: Plan,
         party: Party,
-        boss: resonance_battle::ActorId,
+        (boss, hold): (resonance_battle::ActorId, EventHpHold),
         battle: &resonance_battle::Battle,
     ) -> Result<Self> {
         let scenes = [&plan.opening.scene, &plan.rescue.scene]
@@ -225,8 +235,10 @@ impl Sequence {
             phase: Phase::Opening,
             playback: Some(plan.opening.enter(&party)?),
             rescue: Some(plan.rescue),
+            rescue_ticks: plan.rescue_ticks,
             party,
             boss,
+            hold,
             scenes,
             reserve,
             formation: battle.actors().iter().map(|actor| actor.position).collect(),
@@ -255,8 +267,12 @@ impl Sequence {
         matches!(self.phase, Phase::Finished)
     }
 
-    pub(super) fn holds_hp(&self) -> bool {
-        matches!(self.phase, Phase::Opening | Phase::Combat)
+    // The enemy callback and the field script each specify their own deadline.
+    pub(super) fn boss_hold(
+        &self,
+        combat_ticks: u32,
+    ) -> Option<(resonance_battle::ActorId, EventHpHold)> {
+        (combat_ticks < self.hold.hold_ticks).then_some((self.boss, self.hold))
     }
 
     pub(super) fn take_reserve_activation(&mut self) -> Result<Option<resonance_battle::ActorId>> {
@@ -289,8 +305,7 @@ impl Sequence {
         confirm: bool,
         accelerate: bool,
     ) -> Result<Visit> {
-        const RESCUE_COMBAT_TICK: u32 = 600;
-        if matches!(self.phase, Phase::Combat) && combat_ticks >= RESCUE_COMBAT_TICK {
+        if matches!(self.phase, Phase::Combat) && combat_ticks >= self.rescue_ticks {
             self.phase = Phase::RescueTransition;
             return Ok(Visit::Transition);
         }
@@ -346,11 +361,13 @@ fn apply_view(events: &EventRuntime, frame: &mut resonance_battle::BattleFrame) 
         return Ok(());
     }
     let view = stage.camera.frame();
-    let direction: [f32; 3] = std::array::from_fn(|axis| view.eye[axis] - view.target[axis]);
+    let eye = resonance_events::battle_event::battle_position(view.eye);
+    let focus = resonance_events::battle_event::battle_position(view.target);
+    let direction: [f32; 3] = std::array::from_fn(|axis| eye[axis] - focus[axis]);
     let horizontal = direction[0].hypot(direction[2]);
     frame.camera = Some(resonance_battle::CameraPose {
-        eye: view.eye,
-        focus: view.target,
+        eye,
+        focus,
         pitch: direction[1].atan2(horizontal).to_degrees(),
         yaw: direction[2].atan2(direction[0]).to_degrees(),
         radius: horizontal.hypot(direction[1]),

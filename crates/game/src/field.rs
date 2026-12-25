@@ -14,6 +14,7 @@ use symphonia_script::Program;
 use symphonia_script::scenario::known_global_address;
 pub mod attachments;
 mod blocks;
+mod casino;
 mod checkpoint;
 mod conditions;
 pub mod crafting;
@@ -76,8 +77,6 @@ pub struct FieldEntry {
     pub skits: Option<Arc<resonance_content::skit::SkitCatalog>>,
     pub text: Arc<resonance_content::session::GameText>,
     pub available_fields: resonance_content::field::document::Catalogue,
-    /// Movie IDs from this field's verified preparation inventory.
-    pub available_movies: std::collections::BTreeSet<resonance_content::movie::Key>,
     pub position: [f32; 3],
     pub heading: f32,
     pub idle_animation: Option<resonance_content::field::ServiceMotionBinding>,
@@ -145,6 +144,7 @@ pub struct FieldSession {
     pub menu: Option<crate::menu::Menu>,
     pub shop: Option<shop::Shop>,
     pub crafting: Option<crafting::Crafting>,
+    pub casino: Option<crate::casino::Casino>,
     menu_operation: Option<resonance_events::Operation>,
     /// The Unison selection survives each temporary menu.
     unison_character: usize,
@@ -169,6 +169,46 @@ pub struct FieldSession {
     pub talking: BTreeMap<i32, u32>,
 }
 impl FieldSession {
+    pub fn authored_event_pending(&self) -> bool {
+        self.authored_entry.is_some() || self.events.authored_task_active()
+    }
+
+    pub fn change_language(
+        &mut self,
+        program: &PreparedProgram,
+        services: Arc<crate::authored::FieldServices>,
+        menu: Arc<crate::menu::Resources>,
+        text: Arc<resonance_content::session::GameText>,
+        skits: Arc<resonance_content::skit::SkitCatalog>,
+        notices: resonance_events::MemoryCircleText,
+    ) -> Result<()> {
+        ensure!(
+            self.authored_entry.is_none(),
+            "field entry is waiting to start"
+        );
+        let resources = ResourceLibrary {
+            library: menu.files.library().cloned(),
+            fields: menu.files.catalogue()?.clone(),
+            session_data: Some(menu.session.clone()),
+            menu_data: Some(menu.data.clone()),
+            text,
+            skits: Some(skits.clone()),
+            memory_circle_text: notices,
+            station_script: Some(services.station.program().clone()),
+            ..self.events.resources().clone()
+        };
+        self.events
+            .change_language(program.0.clone(), Arc::new(resources))?;
+        self.treasures.event = Some(services.treasure.clone());
+        self.save_points = save_point::SavePoints::new(Some(services));
+        self.skits.change_language(Some(skits));
+        self.menu_resources = Some(menu.clone());
+        if let Some(active) = &mut self.menu {
+            active.change_language(menu);
+        }
+        Ok(())
+    }
+
     pub fn menu_data(&self) -> Option<&Arc<resonance_content::menu_data::MenuData>> {
         self.menu_resources
             .as_ref()
@@ -225,7 +265,10 @@ impl FieldSession {
         Ok(false)
     }
     pub fn menu_is_open(&self) -> bool {
-        self.menu.is_some() || self.shop.is_some() || self.crafting.is_some()
+        self.menu.is_some()
+            || self.shop.is_some()
+            || self.crafting.is_some()
+            || self.casino.is_some()
     }
     fn field_control_available(&self) -> bool {
         !self.menu_is_open()
@@ -351,6 +394,7 @@ impl FieldSession {
             menu: None,
             shop: None,
             crafting: None,
+            casino: None,
             menu_operation: None,
             unison_character: 0,
             item_statistics: false,
@@ -441,6 +485,7 @@ impl FieldSession {
         self.menu = None;
         self.shop = None;
         self.crafting = None;
+        self.casino = None;
         self.menu_operation = None;
         self.dialogue.clear();
         self.choices = Default::default();
@@ -462,7 +507,7 @@ impl FieldSession {
             self.events.restore_field_leader()?;
         }
         let id = self.events.world.controlled_actor;
-        let floor = self.walkmesh.with_actors(self.events.world.actors.values());
+        let floor = self.walkmesh.with_world_actors(&self.events.world);
         let actor = self.events.world.actors.get_mut(&id).unwrap();
         actor.position = floor
             .exploration_start(actor.position)
@@ -520,6 +565,12 @@ impl FieldSession {
         if let Some(request) = self.events.world.menu_request.take() {
             ensure!(!self.menu_is_open(), "nested field menu");
             match request.target {
+                resonance_events::menu::Target::Blackjack
+                | resonance_events::menu::Target::Slots => {
+                    self.casino = Some(self.open_casino(request.target)?);
+                    self.menu_operation = Some(request.operation);
+                    return Ok(());
+                }
                 resonance_events::menu::Target::GradeShop
                 | resonance_events::menu::Target::ClearSave => {
                     let saving = request.target == resonance_events::menu::Target::ClearSave;
@@ -562,6 +613,9 @@ impl FieldSession {
                 }
             }
         }
+        if self.casino.is_some() {
+            return self.step_casino(input);
+        }
         if let Some(menu) = &mut self.menu {
             menu.set_play_time(self.play_time);
             let cue = menu.step(input);
@@ -587,6 +641,7 @@ impl FieldSession {
             } else if menu.closed {
                 let leader_changed = menu.field_leader_changed();
                 self.menu = None;
+                self.events.finish_script_scene()?;
                 if leader_changed {
                     self.events.restore_field_leader()?;
                 }
@@ -708,7 +763,7 @@ impl FieldSession {
             .pressed(Button::Accept)
             .then(|| self.interaction_target())
             .flatten();
-        let walkmesh = self.walkmesh.with_actors(self.events.world.actors.values());
+        let walkmesh = self.walkmesh.with_world_actors(&self.events.world);
         let obstacles = movement::obstacles(&self.events.world);
         let base_walkmesh = &self.walkmesh;
         let conversation_facing = &mut self.conversation_facing;
@@ -958,7 +1013,7 @@ impl FieldSession {
             // Restore the previous target only if the script left ours alone.
             actor.target_heading = heading;
         }
-        let walkmesh = self.walkmesh.with_actors(self.events.world.actors.values());
+        let walkmesh = self.walkmesh.with_world_actors(&self.events.world);
         for (id, actor) in &mut self.events.world.actors {
             if actor.grounded
                 && actor.attachment.is_none()
@@ -993,8 +1048,7 @@ impl FieldSession {
         {
             // Scripted displacement can finish beyond a walkway. Recover only
             // when control returns and there is neither support nor a floor
-            // to fall onto or authored climb/jump exit. Such exits make perches
-            // outside the walking floor usable without relocating the player.
+            // to fall onto or a scripted way out.
             let mut fall = navigation::PlayerFall::default();
             if walkmesh
                 .resolve_player(actor.position, actor.position, &mut fall, false)
@@ -1300,7 +1354,7 @@ impl FieldSession {
     }
     /// Snapshot current actor geometry once for a batch of collision queries.
     pub fn collision(&self) -> navigation::WalkMesh {
-        self.walkmesh.with_actors(self.events.world.actors.values())
+        self.walkmesh.with_world_actors(&self.events.world)
     }
     pub fn character_light(&self, id: i32) -> resonance_events::effect::CharacterLight {
         let world = &self.events.world;
@@ -1431,6 +1485,9 @@ pub(crate) fn resources(
     assets: &FieldAssets,
     library: &resonance_content::library::Library,
 ) -> Result<ResourceLibrary> {
+    let effects = &library
+        .document::<resonance_content::field::settings::Settings>(&assets.effects)?
+        .effects;
     let mut resources = ResourceLibrary {
         library: Some(library.clone()),
         dynamic_resources: assets.dynamic_resources,
@@ -1442,6 +1499,9 @@ pub(crate) fn resources(
             no_gem: assets.save_point_no_gem.clone(),
         },
         blink: Some(assets.blink.clone()),
+        single_tick_column_stacks: effects.single_tick_column_stacks,
+        halve_actor_tint_writes: effects.halve_actor_tint_writes,
+        particle_only_actor_blend: effects.particle_only_actor_blend,
         texture_animations: assets.texture_animations.clone(),
         field_wind: assets.environment.wind.clone(),
         doors: assets.doors.clone(),
@@ -1505,6 +1565,7 @@ pub(crate) fn resources(
             ModelResource {
                 key: Some(key.clone()),
                 service_motions,
+                reset_pose: model.reset_pose,
                 character: character.character.clone(),
                 native_resource: character.native_resource,
                 has_eyes: model.appearance.as_ref().is_some_and(|a| a.eyes.is_some()),
@@ -1531,6 +1592,7 @@ pub(crate) fn resources(
             resource,
             ModelResource {
                 names: part.bone_names.clone(),
+                reset_pose: part.reset_pose,
                 ..Default::default()
             },
         );
@@ -1616,7 +1678,6 @@ fn start_with_entry(
         skits: entry.skits.clone(),
         session_data: entry.data,
         fields: entry.available_fields,
-        movies: entry.available_movies,
         ..resources(
             assets,
             entry
@@ -2138,6 +2199,37 @@ mod tests {
     }
 
     #[test]
+    fn automatic_menu_close_retires_compiler_context() {
+        let byte = symphonia_script::COMPILER_TRANSIENT_BYTE;
+        let events = runtime(
+            vec![4, 0, 0, 0, 0x1000, byte, 5, 0x3010, 0x3000, 0x20ff],
+            ResourceLibrary::default(),
+        );
+        let mut field = session(events);
+        let mut menu = crate::menu::Menu::new(crate::menu::Page::Main, None, false);
+        menu.closed = true;
+        field.menu = Some(menu);
+        assert_eq!(
+            field
+                .events
+                .memory()
+                .read(byte, symphonia_script::Width::S8)
+                .unwrap(),
+            5
+        );
+        field.step(Default::default()).unwrap();
+        assert!(field.menu.is_none());
+        assert_eq!(
+            field
+                .events
+                .memory()
+                .read(byte, symphonia_script::Width::S8)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
     fn non_modal_notice_allows_menu_without_bypassing_restrictions() {
         use resonance_events::dialogue::flags;
         let mut field = empty_session();
@@ -2539,7 +2631,7 @@ mod tests {
             ),
             (
                 key.entry_path(),
-                serde_json::json!({"file":"movies/test/movie.mkv"}),
+                serde_json::json!({"file":"movies/test/movie.m1v","audio":"movies/test/audio.flac"}),
             ),
             (
                 resonance_content::movie::BINDINGS.to_owned(),
@@ -2557,7 +2649,6 @@ mod tests {
         let mut field = session(runtime(
             code,
             ResourceLibrary {
-                movies: [key].into(),
                 library: Some(library),
                 ..Default::default()
             },
@@ -2607,6 +2698,7 @@ mod tests {
             menu: None,
             shop: None,
             crafting: None,
+            casino: None,
             menu_operation: None,
             conversation_facing: None,
             save_points: Default::default(),

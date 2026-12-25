@@ -17,6 +17,9 @@ pub struct Definition {
     pub artwork: Vec<Artwork>,
     pub music: crate::music::Key,
     pub cues: String,
+    /// Play this selector at startup and alternate it with zero on replays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_opening: Option<u32>,
 }
 
 /// One centered title image, positioned from the top of the 640 × 480 canvas.
@@ -66,6 +69,12 @@ impl Artwork {
 impl Definition {
     pub fn validate(&self) -> Result<()> {
         crate::library::validate_path(&self.cues)?;
+        if let Some(id) = self.alternate_opening {
+            ensure!(
+                id > 0 && i32::try_from(id).is_ok(),
+                "invalid alternate opening selector {id}"
+            );
+        }
         for artwork in &self.artwork {
             ensure!(artwork.top.is_finite(), "invalid title image position");
             ensure!(
@@ -79,6 +88,18 @@ impl Definition {
             for path in artwork.images() {
                 crate::library::validate_path(path)?;
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_links(&self, _: &str, library: &crate::library::Library) -> Result<()> {
+        if let Some(alternate) = self.alternate_opening {
+            let bindings = library
+                .document::<crate::resources::NativeBindings<crate::movie::Definition>>(
+                    crate::movie::BINDINGS,
+                )?;
+            bindings.target(0)?;
+            bindings.target(alternate)?;
         }
         Ok(())
     }

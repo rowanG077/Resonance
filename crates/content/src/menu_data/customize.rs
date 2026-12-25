@@ -11,6 +11,9 @@ pub const GRAPHICS_BACKEND_OPTION: usize = 16;
 pub const VSYNC_OPTION: usize = 17;
 pub const EXPERIMENTAL_HIGH_FPS_OPTION: usize = 18;
 pub const CUSTOMIZE_OPTIONS: usize = 23;
+/// The editor adds each language row with multiple choices after the common options.
+pub const TEXT_LANGUAGE_OPTION: usize = CUSTOMIZE_OPTIONS;
+pub const AUDIO_LANGUAGE_OPTION: usize = CUSTOMIZE_OPTIONS + 1;
 
 /// Portable saved preference; Automatic follows the host platform's default.
 #[derive(
@@ -34,12 +37,12 @@ pub enum GraphicsBackend {
     Metal,
 }
 impl GraphicsBackend {
-    pub fn label(self) -> &'static str {
+    pub fn label_key(self) -> &'static str {
         match self {
-            Self::Automatic => "Automatic",
-            Self::Dx12 => "DirectX 12",
-            Self::Vulkan => "Vulkan",
-            Self::Metal => "Metal",
+            Self::Automatic => "backend_automatic",
+            Self::Dx12 => "backend_dx12",
+            Self::Vulkan => "backend_vulkan",
+            Self::Metal => "backend_metal",
         }
     }
 }
@@ -82,17 +85,17 @@ impl AntiAliasing {
         Self::Msaa8,
         Self::SmaaS2x,
     ];
-    pub fn label(self) -> &'static str {
+    pub fn label_key(self) -> &'static str {
         match self {
-            Self::Off => "Off",
-            Self::SmaaLow => "SMAA Low",
-            Self::SmaaMedium => "SMAA Medium",
-            Self::SmaaHigh => "SMAA High",
-            Self::SmaaUltra => "SMAA Ultra",
-            Self::Msaa2 => "2x MSAA",
-            Self::Msaa4 => "4x MSAA",
-            Self::Msaa8 => "8x MSAA",
-            Self::SmaaS2x => "SMAA S2x",
+            Self::Off => "aa_off",
+            Self::SmaaLow => "aa_smaa_low",
+            Self::SmaaMedium => "aa_smaa_medium",
+            Self::SmaaHigh => "aa_smaa_high",
+            Self::SmaaUltra => "aa_smaa_ultra",
+            Self::Msaa2 => "aa_msaa2",
+            Self::Msaa4 => "aa_msaa4",
+            Self::Msaa8 => "aa_msaa8",
+            Self::SmaaS2x => "aa_smaa_s2x",
         }
     }
     /// Preserve the selected technique when available, otherwise use a
@@ -140,11 +143,11 @@ pub enum DisplayMode {
 }
 impl DisplayMode {
     pub const ALL: [Self; 3] = [Self::Windowed, Self::Borderless, Self::Fullscreen];
-    pub fn label(self) -> &'static str {
+    pub fn label_key(self) -> &'static str {
         match self {
-            Self::Windowed => "Windowed",
-            Self::Borderless => "Borderless",
-            Self::Fullscreen => "Fullscreen",
+            Self::Windowed => "display_windowed",
+            Self::Borderless => "display_borderless",
+            Self::Fullscreen => "display_fullscreen",
         }
     }
 }
@@ -250,6 +253,16 @@ impl Volumes {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CustomizeSettings {
+    #[serde(
+        default = "crate::localization::english",
+        skip_serializing_if = "crate::localization::is_english"
+    )]
+    pub text_language: String,
+    #[serde(
+        default = "crate::localization::english",
+        skip_serializing_if = "crate::localization::is_english"
+    )]
+    pub audio_language: String,
     /// Updates between characters; zero reveals the text immediately.
     pub message_speed: u8,
     pub battle_rank: u8,
@@ -279,6 +292,8 @@ pub struct CustomizeSettings {
 impl Default for CustomizeSettings {
     fn default() -> Self {
         Self {
+            text_language: crate::localization::english(),
+            audio_language: crate::localization::english(),
             message_speed: 3,
             battle_rank: 0,
             window: 1,
@@ -323,6 +338,16 @@ impl Default for CustomizeSettings {
 impl CustomizeSettings {
     pub fn validate(&self) -> Result<()> {
         self.keymap.validate()?;
+        ensure!(
+            crate::localization::valid_id(&self.text_language),
+            "invalid text language ID {:?}",
+            self.text_language
+        );
+        ensure!(
+            crate::localization::valid_id(&self.audio_language),
+            "invalid audio language ID {:?}",
+            self.audio_language
+        );
         ensure!(
             self.message_speed <= 9
                 && self.battle_rank <= 2

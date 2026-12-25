@@ -49,7 +49,8 @@ identical rewards and reports overflow if you cannot carry them all.
 When the test works, lower `chance` to 25 for a one-in-four chance per
 Wolf. Set `modifiers` to `true` if Technical Smash, item bonuses and the
 combined-battle multiplier should influence the chance. Eligible entries
-on one owner can share a Happiness check. A zero chance disables a rule.
+on one monster or formation share one Happiness check when it could improve
+their chances. A zero chance disables a rule.
 Adding another item key preserves this one. Inserting the same item on
 the same owner again replaces its bonus rule.
 
@@ -70,7 +71,16 @@ Restart and fight the same group. Expect two bonus gels for the formation.
 With both patches in place and room for six gels, you'd receive six.
 Combined battles roll each participating formation in encounter order,
 including repeated ones. Bonus rolls happen after ordinary drops, first
-for monsters in roster order, then for formations.
+for monsters in roster order, then for formations. Within each monster
+or formation the game rolls bonus entries in item-path order.
+
+Presea's Hunter title follows a different rule. Only the initiating field
+symbol's pool supplies `hunting`. The default `"model"` counts five wins
+in a row against the same field model with Presea player-controlled in
+slot one. Use `"skip"` to ignore the symbol, or `{"group": 6}` to share
+progress across different models. With Presea in slot one, a new group
+needs a win and four repeats. Group zero starts selected. Auto can advance
+the group count, but the award requires player control at victory.
 
 ## Build a distinct enemy from an existing one
 
@@ -103,10 +113,64 @@ To face two sentries, copy that file into the same path under
 
 Follow the [detour](fields.md) and cross the blue beacon. Check that the
 roster contains two Moon Wolves. Omitted positions use normal placement.
-A reserve entry prepares an enemy for later use without spawning it.
+For individual positions, split the pair into two actor entries and give
+each a `position` of `[x, z]`. A reserve entry prepares an enemy for later
+use without spawning it. Each actor selects its `statistics_variant`,
+`texture_variant` and `weapon_variant` independently, defaulting to zero.
 
 To change only Moon Wolf's durability, edit `wolf.statistics[0].hp` in a
 working copy of the overlay before inserting the monster. To change its
 approach, inspect the base enemy's `rules.actions.rows`, which point to
 executable actions. Changing a shared action affects all enemies using
 it. Give the variant its own action key for an independent attack.
+
+## Change how the enemy fights
+
+Follow a row's `execution` key to its action. A native enemy action selects
+an original attack from `battle/native-enemy-actions/<name>/actions.jsonc`.
+You can also give the row an authored [martial or spell action](artes.md).
+Check for shared projectile keys under `battle/projectiles/` before editing
+a shot. For an example with several attacks, see how the
+[Glass Golem chooses](shatter-chime.md#let-the-boss-choose).
+
+Keep the weights, conditions and target choices on this enemy for a local
+change. To adjust how many enemies can attack at once, open
+`battle/enemy-ai.jsonc`. Test with different party sizes and difficulties.
+That file also controls the distance for immediate engagement and the
+back-row roll.
+
+If a new variant fights but has no visible body, check `artwork`. Omitting
+it makes the enemy invisible. Once you select a body, the game requires
+its mesh, rig and attachments even outside strict mode.
+
+For a scripted entrance, open `battle/events/vidarr-opening/event.jsonc`
+and follow `script` to the [scenario](scripts.md). The game prepares sound
+and music keys named directly in the script, including changes from
+`.sym.patch` files. If the script calculates which cue to use during
+play, list the possible keys in the event's `audio` section.
+
+## Choose an arena
+
+The [world mapping](world.md#make-an-encounter-predictable) or the script
+that starts a fight can choose the arena independently of the formation.
+In `battle/arenas/<name>/arena.jsonc`, the first layer supplies the skeleton.
+Later layers can attach to a `joint` on it. Layers with `foreground: true`
+draw after combatants in list order.
+
+Try the [round arena](martel-chamber.md#build-a-round-arena) to see how
+the camera fades a wall. The wall's `minimum_alpha` sets its lowest opacity.
+The arena's `fade_step` sets how fast it changes, normally 24 opacity units
+per battle update. For a neutral tint use RGB values of 64 and alpha 255.
+
+## Change the victory performance
+
+Set `victory_performance` to false on a formation to skip poses and speech
+while keeping the results lineup. To change one character's performance,
+open `battle/party/<name>/victory.jsonc` and follow the costume and result
+to the motion and timeline. The rare alternative replaces one in ten
+ordinary performances.
+
+For group exchanges, check `battle/victory/groups.jsonc`. Every entry in
+`requirements.conditions` must pass. Affection ranks start at zero.
+Exchange 27 uses `rank_below` 1 for Colette and `rank_at_least` 3 for Genis,
+so she must be first and he must be fourth or lower.

@@ -1,4 +1,4 @@
-//! Parameters for the native fixed-pattern spell strategy, not an instruction stream.
+//! Stored spell parameters and portrait schedules.
 use super::Scene;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -7,58 +7,360 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SpellRecipe {
     FixedPattern(PatternSpell),
+    Prayer {
+        tick: u16,
+        gesture: crate::battle_action::ActionPose,
+        startup_member: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sacrifice: Option<SacrificeAttack>,
+    },
+    Summon(super::SummonSpell),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SacrificeAttack {
+    pub caster_member: u16,
+    pub burst_tick: u16,
+    pub burst_member: u16,
+    pub enemy_member: u16,
+    pub fall_tick: u16,
+    pub contacts: [u16; 2],
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PatternSpell {
-    /// Active callback ticks; transition, initialization and retirement stay native.
-    pub lifetime: u16,
     pub origin: PatternOrigin,
     pub heading_offset: f32,
     pub startup_member: u16,
     pub startup_deferred: bool,
     pub contacts: Vec<PatternContact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<PatternEffect>,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub policy: PatternPolicy,
+    /// Use the shared battle and technique banks for slots 0 and 1.
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub resident_banks: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_sound: Option<(crate::sound::Key, u8)>,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub hide_primary_weapons: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutin: Option<PatternCutin>,
+    /// A timed utility scene can stop opponents without creating a contact.
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub opponent_stop_ticks: u16,
+    /// Active scene tick when the timed effect starts. It may outlive the scene.
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub opponent_stop_at: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PatternCutin {
+    pub tick: u16,
+    pub duration: u16,
+    pub hold_ticks: u16,
+    /// Lines use the same active-scene clock as the portrait and contacts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voices: Vec<(u16, crate::sound::Key)>,
+    /// Replace the concealed initial caption with (active tick, text, duration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reveal: Option<(u16, String, u16)>,
+    /// Delay the ordinary localized action name until (active tick, duration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_notice: Option<(u16, u16)>,
+    /// An enemy can trigger the portrait and cinematic hold without speaking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enemy_portrait: Option<EnemyPortrait>,
+    /// By default only a party caster can speak these lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enemy_speaker: Option<crate::battle_enemy::document::Key>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EnemyPortrait {
+    Shared,
+    /// Use the second cut-in image except for the named enemy, who uses the first.
+    Alternate {
+        except: crate::battle_enemy::document::Key,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", deny_unknown_fields, rename_all = "snake_case")]
 pub enum PatternOrigin {
-    SceneGround { toward_caster: f32 },
-    SceneFixed { position: [f32; 3] },
+    Caster,
+    CasterRoot,
+    /// Available on tick zero, independent of stored scene initialization.
+    FixedAtRelease {
+        position: [f32; 3],
+    },
+    /// Capture the ground point immediately, offset toward the caster.
+    GroundAtRelease {
+        toward_caster: f32,
+    },
+    /// Capture after the opening transition, before the scene's startup effect.
+    SceneGround {
+        toward_caster: f32,
+    },
+    SceneTargetRoot,
+    SceneCasterRoot,
+    SceneCasterCenter,
+    SceneTarget {
+        minimum_height: f32,
+    },
+    /// Target root X/Z, with twice its world-space center height added to root Y.
+    SceneAboveTarget,
+    SceneCasterAhead {
+        distance: f32,
+        height: f32,
+    },
+    SceneCasterRing {
+        distance: f32,
+        minimum_height: f32,
+    },
+    SceneFixed {
+        position: [f32; 3],
+    },
+    SceneTargetPlane {
+        height: f32,
+        toward_caster: f32,
+        body_center: bool,
+    },
+    /// Bind the scene to its target; each contact samples the current body center.
+    FollowingTarget,
+    /// Body center selected on the update after release, then retained.
+    Target,
+    /// Ground point selected on the update after release, then retained.
+    TargetGround,
+}
+
+impl PatternOrigin {
+    pub fn waits_for_target(self) -> bool {
+        matches!(self, Self::Target | Self::TargetGround)
+    }
+
+    pub fn waits_for_scene(self) -> bool {
+        matches!(
+            self,
+            Self::SceneGround { .. }
+                | Self::SceneCasterCenter
+                | Self::SceneCasterRoot
+                | Self::SceneTargetRoot
+                | Self::SceneTarget { .. }
+                | Self::SceneAboveTarget
+                | Self::SceneCasterAhead { .. }
+                | Self::SceneCasterRing { .. }
+                | Self::SceneFixed { .. }
+                | Self::SceneTargetPlane { .. }
+                | Self::FollowingTarget
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PatternPlacement {
+    /// Offset rotated by the retained scene heading.
+    Scene([f32; 3]),
+    /// Capture the caster's ground position and heading when the effect begins.
+    CasterGround,
+    /// Snapshot the caster's feet or recipient's center with the actor's scale.
+    CasterRoot,
+    RecipientCenter,
+    CasterCenter,
+    TargetCenter,
+    EnemyCenters,
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PatternPolicy {
+    #[default]
+    Static,
+    TrackGround {
+        start: u16,
+        end: u16,
+        speed: f32,
+    },
+    CaptureRecipient {
+        at: u16,
+        radius: f32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PatternEffect {
+    pub tick: u16,
+    pub member: u16,
+    pub placement: PatternPlacement,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading_offset: Option<f32>,
+    pub deferred: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PatternContact {
-    /// Effect age at creation, before contact begins.
+    /// Active callback tick. The projectile visits collision one tick later.
     pub tick: u16,
     pub projectile: u8,
-    pub hit_variant: u8,
-    pub effect_member: u16,
-    /// Authored point before rotation by the captured heading.
+    /// Omit to use the projectile's primary hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit_variant: Option<u8>,
+    #[serde(default)]
+    pub aim: PatternAim,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effect_members: Vec<u16>,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub offset: [f32; 3],
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub height_offset: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub velocity: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub departure_animation: Option<crate::battle_effect::ModelAnimation>,
+}
+
+impl PatternContact {
+    pub fn new(tick: u16, projectile: u8, hit_variant: Option<u8>) -> Self {
+        Self {
+            tick,
+            projectile,
+            hit_variant,
+            aim: PatternAim::Live,
+            effect_members: Vec::new(),
+            offset: [0.; 3],
+            height_offset: 0.,
+            velocity: None,
+            departure_animation: None,
+        }
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PatternAim {
+    Captured,
+    #[default]
+    Live,
+    AtHeight(f32),
+    CasterAbove {
+        center_height_scale: f32,
+        height_offset: f32,
+    },
+    ForwardCone {
+        minimum_dot: f32,
+        vertical_limit: f32,
+    },
 }
 
 impl SpellRecipe {
-    pub fn validate(&self, scene: &Scene) -> Result<()> {
-        let Self::FixedPattern(pattern) = self;
-        pattern.validate()?;
-        for contact in &pattern.contacts {
-            scene
-                .projectiles
-                .get(usize::from(contact.projectile))
-                .context("spell recipe projectile is missing")?
-                .hit_variant(usize::from(contact.hit_variant))?;
+    pub fn cutin(&self) -> Option<&PatternCutin> {
+        match self {
+            Self::FixedPattern(pattern) => pattern.cutin.as_ref(),
+            Self::Prayer { .. } => None,
+            Self::Summon(_) => None,
         }
+    }
+
+    pub fn validate(&self, scene: &Scene) -> Result<()> {
+        if let Some(cutin) = self.cutin() {
+            let portrait = scene
+                .cutin
+                .as_ref()
+                .context("spell recipe portrait is missing")?;
+            let alternate = matches!(cutin.enemy_portrait, Some(EnemyPortrait::Alternate { .. }));
+            ensure!(
+                portrait.images.len() == 1 + usize::from(alternate),
+                "spell recipe requires one image per portrait"
+            );
+        }
+        match self {
+            Self::FixedPattern(pattern) => pattern.validate_scene(scene),
+            Self::Prayer { .. } => Ok(()),
+            Self::Summon(_) => Ok(()),
+        }
+    }
+}
+
+impl PatternCutin {
+    fn validate(&self, lifetime: u16) -> Result<()> {
+        ensure!(
+            lifetime <= 3600 && self.tick < lifetime && self.duration > 0 && self.hold_ticks > 0,
+            "invalid spell portrait schedule"
+        );
+        ensure!(
+            self.voices.iter().all(|(tick, _)| *tick < lifetime)
+                && self.voices.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "invalid spell voice schedule"
+        );
+        ensure!(
+            self.reveal.as_ref().is_none_or(|(tick, title, duration)| {
+                *duration > 0
+                    && *tick < lifetime
+                    && !title.is_empty()
+                    && !title.chars().any(char::is_control)
+            }),
+            "invalid spell title reveal"
+        );
+        ensure!(
+            self.deferred_notice.is_none_or(|(tick, duration)| {
+                self.reveal.is_none() && tick < lifetime && duration > 0
+            }),
+            "invalid deferred spell notice"
+        );
         Ok(())
     }
 }
 
 impl PatternSpell {
-    pub fn validate(&self) -> Result<()> {
+    pub fn new(origin: PatternOrigin) -> Self {
+        Self {
+            origin,
+            heading_offset: 0.,
+            startup_member: 1,
+            startup_deferred: true,
+            contacts: Vec::new(),
+            effects: Vec::new(),
+            policy: PatternPolicy::Static,
+            resident_banks: false,
+            contact_sound: None,
+            hide_primary_weapons: false,
+            cutin: None,
+            opponent_stop_at: 0,
+            opponent_stop_ticks: 0,
+        }
+    }
+
+    pub fn validate_scene(&self, scene: &Scene) -> Result<()> {
+        self.validate(scene.duration)?;
+        for contact in &self.contacts {
+            let projectile = scene
+                .projectiles
+                .get(usize::from(contact.projectile))
+                .context("spell recipe projectile is missing")?;
+            if let Some(variant) = contact.hit_variant {
+                projectile.hit_variant(usize::from(variant))?;
+            } else {
+                projectile.hit()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate(&self, lifetime: u16) -> Result<()> {
         ensure!(
-            (46..=3600).contains(&self.lifetime),
+            (46..=3600).contains(&lifetime),
             "invalid pattern spell lifetime"
         );
         ensure!(
@@ -71,14 +373,21 @@ impl PatternSpell {
                 "invalid pattern spell ground offset"
             ),
             PatternOrigin::SceneFixed { position } => validate_point(position)?,
+            _ => {}
+        }
+        if let Some(cutin) = &self.cutin {
+            cutin.validate(lifetime)?;
         }
         ensure!(
-            self.startup_member > 0,
-            "pattern spell startup effect is disabled"
+            self.contacts.len() <= 64
+                && (!self.contacts.is_empty() || self.opponent_stop_ticks > 0),
+            "invalid pattern spell contact count"
         );
         ensure!(
-            (1..=64).contains(&self.contacts.len()),
-            "invalid pattern spell contact count"
+            self.opponent_stop_ticks <= lifetime
+                && self.opponent_stop_at < lifetime
+                && (self.opponent_stop_at == 0 || self.opponent_stop_ticks > 0),
+            "invalid opponent stop schedule"
         );
         ensure!(
             self.contacts
@@ -88,12 +397,8 @@ impl PatternSpell {
         );
         for contact in &self.contacts {
             ensure!(
-                contact.tick < self.lifetime,
+                contact.tick < lifetime,
                 "pattern spell contact exceeds lifetime"
-            );
-            ensure!(
-                contact.effect_member > 0,
-                "pattern spell contact effect is disabled"
             );
             validate_point(contact.offset)?;
         }
@@ -116,43 +421,37 @@ mod tests {
     use super::*;
 
     fn pattern() -> PatternSpell {
-        PatternSpell {
-            lifetime: 100,
-            origin: PatternOrigin::SceneGround { toward_caster: 1. },
-            heading_offset: 20.,
-            startup_member: 1,
-            startup_deferred: true,
-            contacts: vec![PatternContact {
-                tick: 15,
-                projectile: 1,
-                hit_variant: 0,
-                effect_member: 2,
-                offset: [0.; 3],
-            }],
-        }
+        let mut pattern = PatternSpell::new(PatternOrigin::SceneGround { toward_caster: 1. });
+        pattern.heading_offset = 20.;
+        pattern.contacts.push(PatternContact {
+            aim: PatternAim::Captured,
+            effect_members: vec![2],
+            ..PatternContact::new(15, 1, Some(0))
+        });
+        pattern
     }
 
     #[test]
     fn fixed_pattern_rejects_invalid_timing_and_nonfinite_geometry() {
         let mut recipe = pattern();
-        assert!(recipe.validate().is_ok());
+        assert!(recipe.validate(100).is_ok());
         recipe.contacts.push(recipe.contacts[0].clone());
-        assert!(recipe.validate().is_err());
-        recipe.contacts[1].tick = recipe.lifetime;
-        assert!(recipe.validate().is_err());
+        assert!(recipe.validate(100).is_err());
+        recipe.contacts[1].tick = 100;
+        assert!(recipe.validate(100).is_err());
         recipe.contacts[1].tick -= 1;
-        assert!(recipe.validate().is_ok());
+        assert!(recipe.validate(100).is_ok());
         recipe.contacts[0].offset[2] = f32::NAN;
-        assert!(recipe.validate().is_err());
+        assert!(recipe.validate(100).is_err());
         recipe.contacts[0].offset[2] = 0.;
         recipe.heading_offset = f32::INFINITY;
-        assert!(recipe.validate().is_err());
+        assert!(recipe.validate(100).is_err());
     }
 
     #[test]
     fn scene_reader_validates_projectile_bindings_and_effect_dependencies() {
         let mut entry = serde_json::json!({
-            "effects": "effects.json", "duration": 0,
+            "effects": "effects.json", "duration": 100,
         });
         let read = |entry: &serde_json::Value| {
             super::super::document::read(

@@ -6,22 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) fn read_named(directory: &Path, filename: &str) -> Result<Vec<u8>> {
-    ensure!(
-        !filename.contains(['/', '\\']),
-        "invalid native resource name {filename}"
-    );
-    let file = path(directory, filename)?.ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("missing native resource {filename}"),
-        )
-    })?;
-    fs::read(file).with_context(|| format!("read native resource {filename}"))
-}
-
 pub(crate) fn path(files: &Path, name: &str) -> Result<Option<PathBuf>> {
-    let mut path = files.to_path_buf();
+    let mut path = crate::output::checked(files)?;
     for component in name.split('/') {
         ensure!(
             !component.is_empty()
@@ -35,7 +21,7 @@ pub(crate) fn path(files: &Path, name: &str) -> Result<Option<PathBuf>> {
             let entry = entry?;
             if component.eq_ignore_ascii_case(&entry.file_name().to_string_lossy()) {
                 ensure!(found.is_none(), "ambiguous native resource path {name}");
-                found = Some(entry.path());
+                found = Some(crate::output::checked(&entry.path())?);
             }
         }
         let Some(next) = found else {

@@ -100,7 +100,7 @@ fn cast_learning_replaces_only_available_commit_selected_spells() -> anyhow::Res
         character: crate::tests::learning_owner(),
         level: 1,
         balance: 0,
-        story_unlocked: true,
+        angel_progress: 1,
         current: [TechniqueId(2)].into(),
         counts: [(TechniqueId(2), 49)].into(),
     })?;
@@ -278,25 +278,46 @@ fn cast_learning_replaces_only_available_commit_selected_spells() -> anyhow::Res
     Ok(())
 }
 
+fn incantation(cue: &Cue) -> Option<CastPhase> {
+    use CastPhase::{FallbackIncantation, Incantation, SelfIncantation};
+    match *cue {
+        Cue::Casting {
+            phase: phase @ (Incantation | SelfIncantation | FallbackIncantation { .. }),
+            ..
+        } => Some(phase),
+        _ => None,
+    }
+}
+
 #[test]
 fn incantations_follow_the_remaining_cast_clock_and_skip_short_casts() {
-    for (duration, accelerated, expected) in [
-        (40, false, Some(31)),
-        (40, true, Some(11)),
-        (5, false, None),
+    use CastPhase::{FallbackIncantation, Incantation};
+    for (duration, accelerated, fallback, expected) in [
+        (40, false, None, &[(31, Incantation)][..]),
+        (40, true, None, &[(11, Incantation)]),
+        (5, false, None, &[]),
+        (
+            10,
+            false,
+            Some(4),
+            &[(1, Incantation), (7, FallbackIncantation { retry: true })],
+        ),
+        (
+            5,
+            false,
+            Some(4),
+            &[(2, FallbackIncantation { retry: false })],
+        ),
+        (3, false, Some(4), &[]),
     ] {
         let mut prepared = prepared_cast(Control::Auto, duration, CASTER_TP);
-        casting_definition(&mut prepared).incantation_lead = Some(10);
+        let cast = casting_definition(&mut prepared);
+        cast.incantation_lead = Some(10);
+        cast.fallback_incantation_lead = fallback;
         prepared.actors[0].equipment.casting.angel_song = accelerated;
         let mut battle = prepared.finish().unwrap();
         let started = battle.step(request()).unwrap();
-        assert!(!started.cues.iter().any(|cue| matches!(
-            cue,
-            Cue::Casting {
-                phase: CastPhase::Incantation,
-                ..
-            }
-        )));
+        assert!(started.cues.iter().find_map(incantation).is_none());
         let mut spoken = Vec::new();
         for update in 1..=50 {
             let paused = battle
@@ -305,27 +326,17 @@ fn incantations_follow_the_remaining_cast_clock_and_skip_short_casts() {
                     ..Default::default()
                 })
                 .unwrap();
-            assert!(!paused.cues.iter().any(|cue| matches!(
-                cue,
-                Cue::Casting {
-                    phase: CastPhase::Incantation,
-                    ..
-                }
-            )));
+            assert!(paused.cues.iter().find_map(incantation).is_none());
             let frame = battle.step(BattleInput::default()).unwrap();
-            if frame.cues.iter().any(|cue| {
-                matches!(
-                    cue,
-                    Cue::Casting {
-                        phase: CastPhase::Incantation,
-                        ..
-                    }
-                )
-            }) {
-                spoken.push(update);
-            }
+            spoken.extend(
+                frame
+                    .cues
+                    .iter()
+                    .filter_map(incantation)
+                    .map(|phase| (update, phase)),
+            );
         }
-        assert_eq!(spoken, expected.into_iter().collect::<Vec<_>>());
+        assert_eq!(spoken, expected);
     }
 }
 
@@ -785,6 +796,49 @@ fn zero_hp_revival_waits_for_cast_pose_completion() -> anyhow::Result<()> {
 }
 
 #[test]
+fn simultaneous_casts_pay_in_turn_as_scene_reservations_end() -> Result<()> {
+    let mut prepared = prepared_cast(Control::Manual, 1, CASTER_TP);
+    crate::tests::assign_action(&mut prepared, 1, CAST);
+    let spell = Arc::make_mut(&mut casting_definition(&mut prepared).release);
+    spell.projectiles.remove(0);
+    spell.transition_ticks = 2;
+    spell.caster_protection =
+        Some(resonance_content::battle_scene::CasterProtection::Transition(3));
+    spell.reservation = Some(resonance_content::battle_scene::SpellReservation {
+        party_protection: 2,
+        release_at: 1,
+    });
+    let mut battle = prepared.finish()?;
+    let mut input = request();
+    input.actions.push(ActionRequest {
+        actor: ActorId(1),
+        action: CAST,
+        target: ActorId(0),
+    });
+    let tp = battle.actors[1].tp;
+    battle.step(input)?;
+    battle.step(BattleInput::default())?;
+    // First release, two transition ticks, initialization, then active ticks 0 and 1.
+    for _ in 0..6 {
+        let frame = battle.step(BattleInput::default())?;
+        assert_eq!(frame.actors[0].tp, CASTER_TP - 7);
+        assert_eq!(frame.actors[1].tp, tp);
+        assert_eq!(battle.casting_remaining(ActorId(1)), Some(0));
+    }
+    let frame = battle.step(BattleInput::default())?;
+    assert_eq!(frame.actors[1].tp, tp - 7);
+    assert!(frame.cues.iter().any(|cue| matches!(
+        cue,
+        Cue::Casting {
+            actor: ActorId(1),
+            phase: CastPhase::SceneOpening,
+            ..
+        }
+    )));
+    Ok(())
+}
+
+#[test]
 fn release_opening_keeps_scene_timing_and_respects_interruption() -> anyhow::Result<()> {
     use resonance_content::animation::{Channel, Interpolation, Track};
 
@@ -866,6 +920,7 @@ fn release_opening_keeps_scene_timing_and_respects_interruption() -> anyhow::Res
                 bone: 0,
                 nodes: vec![std::sync::Arc::new(
                     resonance_content::animation::NodeTrack {
+                        visibility: None,
                         bind: resonance_content::animation::Transform::default(),
                         translation: Some(Channel {
                             times: (vec![0., 15.])
@@ -1128,9 +1183,12 @@ fn resident_cast_pays_once_then_waits_for_its_release_pose_endpoint() -> anyhow:
         assert!(!chanting.actors[0].cast_releasing);
         let chanting = battle.step(BattleInput::default())?;
         assert!(!chanting.actors[0].cast_releasing);
+        assert!(!battle.ledger.achievements[0].attacked_or_hit);
         let paid = battle.step(BattleInput::default())?;
         assert_eq!(paid.actors[0].tp, CASTER_TP - 7);
         assert!(paid.actors[0].cast_releasing);
+        assert!(battle.ledger.achievements[0].attacked_or_hit);
+        assert_eq!(battle.ledger.achievements[0].released_elements, 0);
         assert_eq!(
             paid.actors[0].activity,
             crate::Activity::Casting { held: false }
@@ -1167,6 +1225,7 @@ fn resident_cast_pays_once_then_waits_for_its_release_pose_endpoint() -> anyhow:
         assert!(!caster_motion(&battle).finished);
         let release = battle.step(BattleInput::default())?;
         assert!(released(&release));
+        assert_ne!(battle.ledger.achievements[0].released_elements, 0);
         assert!(release.cues.contains(&announcement));
         assert!(release.actors[0].cast_releasing);
         assert!(battle.spell_active(ActorId(0), crate::SpellSlot::Primary));
@@ -1361,12 +1420,13 @@ fn trained_cast_replacement_releases_once_and_pays_for_the_selected_spell() -> a
     const SONG: u16 = 57;
     const JUDGMENT: u16 = 58;
     const REPLACEMENT: u16 = 251;
-    for (uses, tp, seed, replaces) in [
-        ([50, 50], 100, 0, true),
-        ([49, 50], 100, 0, false),
-        ([50, 49], 100, 0, false),
-        ([50, 50], 99, 0, false),
-        ([50, 50], 100, 1, false),
+    for (uses, tp, seed, ready_at, replaces) in [
+        ([50, 50], 100, 0, 0, true),
+        ([49, 50], 100, 0, 0, false),
+        ([50, 49], 100, 0, 0, false),
+        ([50, 50], 99, 0, 0, false),
+        ([50, 50], 100, 1, 0, false),
+        ([50, 50], 100, 0, 2, false),
     ] {
         let mut prepared = prepared_cast(Control::Manual, 1, tp);
         prepared.random_seed = seed;
@@ -1381,7 +1441,7 @@ fn trained_cast_replacement_releases_once_and_pays_for_the_selected_spell() -> a
             casting_technique(NORMAL, JUDGMENT),
         ];
         setup.techniques[0].capabilities.target = crate::TechniqueTarget::SelfTarget;
-        setup.cast_replacement = Some(crate::CastReplacement {
+        setup.cast_replacements.push(crate::CastReplacement {
             input: CAST,
             output: ALTERNATE,
             required_uses: vec![(TechniqueId(SONG), 50), (TechniqueId(JUDGMENT), 50)],
@@ -1394,6 +1454,7 @@ fn trained_cast_replacement_releases_once_and_pays_for_the_selected_spell() -> a
                 &[(SONG, uses[0]), (JUDGMENT, uses[1]), (REPLACEMENT, 0)],
             )])?
             .finish()?;
+        battle.finisher_ready_at = ready_at;
         let mut input = request();
         input.actions[0].target = ActorId(0);
         let mut frame = battle.step(input)?;
@@ -1446,21 +1507,23 @@ fn overlimit_cast_replacement_requires_training_tp_and_active_overlimit() -> any
         (50, 99, true, false),
         (50, 100, false, false),
     ] {
-        let mut prepared = prepared_cast(Control::Manual, 1, tp);
-        let mut replacement = prepared.resources.actions[CAST].as_ref().clone();
-        replacement.tp_cost = 100;
-        assert_eq!(prepared.resources.actions.insert(replacement), ALTERNATE);
+        let mut prepared = delay::controlled_prepared(Control::Auto, 1, tp);
+        Arc::make_mut(&mut prepared.resources.actions.entries[ALTERNATE.0]).tp_cost = 100;
         let setup = &mut prepared.resources.actor_setup[0];
         setup.techniques = vec![
             casting_technique(CAST, INDIGNATION),
             casting_technique(ALTERNATE, REPLACEMENT),
         ];
-        setup.cast_replacement = Some(crate::CastReplacement {
-            input: CAST,
-            output: ALTERNATE,
-            required_uses: vec![(TechniqueId(INDIGNATION), 50)],
-            trigger: crate::CastReplacementTrigger::Overlimit,
-        });
+        setup.techniques[1].capabilities.family = Some(crate::ArteFamily::Finisher);
+        // A higher training threshold must leave later rules for this input eligible.
+        for minimum in [100, 50] {
+            setup.cast_replacements.push(crate::CastReplacement {
+                input: CAST,
+                output: ALTERNATE,
+                required_uses: vec![(TechniqueId(INDIGNATION), minimum)],
+                trigger: crate::CastReplacementTrigger::SpendOverlimit,
+            });
+        }
         if active {
             prepared.actors[0].overlimit = crate::OverLimit::active(1000)?;
         }
@@ -1471,7 +1534,11 @@ fn overlimit_cast_replacement_requires_training_tp_and_active_overlimit() -> any
                 &[(INDIGNATION, uses), (REPLACEMENT, 0)],
             )])?
             .finish()?;
+        assert!(battle.queue_technique_target(ActorId(0), CAST, ActorId(1))?);
         let mut frame = battle.step(request())?;
+        assert_eq!(battle.runtime[0].combo.history.finisher, replaces);
+        // An interruption here must leave the learned command available to retry.
+        assert_eq!(battle.pending_technique(ActorId(0)), Some(CAST));
         let mut selected = Vec::new();
         for _ in 0..140 {
             selected.extend(frame.cues.iter().filter_map(|cue| match cue {
@@ -1485,6 +1552,7 @@ fn overlimit_cast_replacement_requires_training_tp_and_active_overlimit() -> any
             frame = battle.step(BattleInput::default())?;
         }
         assert_eq!(selected, [if replaces { ALTERNATE } else { CAST }]);
+        assert_eq!(battle.pending_technique(ActorId(0)), None);
         assert_eq!(battle.actors()[0].tp, tp - if replaces { 100 } else { 7 });
     }
     Ok(())

@@ -5,15 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ahx-rs = "=0.1.0"
 anyhow.workspace = true
 cab = "0.6"
 encoding_rs = "0.8"
 glam.workspace = true
-h4m = "=0.4.0"
-resonance-audio.workspace = true
-resonance-audio-cook.workspace = true
+nod = "=2.0.0-alpha.9"
 resonance-asset-writer = { workspace = true, features = ["encode"] }
+resonance-audio.workspace = true
 resonance-content.workspace = true
 resonance-script-content.workspace = true
 same-file = "1"
@@ -23,4 +21,3 @@ symphonia-constants.workspace = true
 symphonia-script.workspace = true
 symphonia-script-compiler.workspace = true
 tempfile = "3"
-sha2.workspace = true

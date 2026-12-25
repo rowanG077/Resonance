@@ -315,7 +315,7 @@ fn selection(
     Ok(ActorSelection {
         actor: *actor,
         slot: memory.slot as u8,
-        name: inventory.name(character)?.to_owned(),
+        name: inventory.name(character)?,
         eligible: match item {
             Some(item) => battle.item_target_eligible(item, *actor)?,
             None => live.available(),
@@ -662,6 +662,7 @@ mod tests {
         let inventory = Inventory {
             party: &party,
             menus: &menus,
+            font: None,
             roster: &roster,
         };
         let mut list = ready(32);
@@ -846,6 +847,7 @@ mod tests {
         let inventory = Inventory {
             party: &party,
             menus: session.rules.as_ref().unwrap(),
+            font: None,
             roster: &roster,
         };
         for (base, intrinsic, petrified, expected) in [

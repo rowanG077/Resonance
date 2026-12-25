@@ -38,6 +38,9 @@ enum Command {
         /// Resolve std modules from this cooked asset directory.
         #[arg(long)]
         assets: Option<PathBuf>,
+        /// Read .messages under this directory, mirroring the paths below ROOT.
+        #[arg(long)]
+        messages_root: Option<PathBuf>,
         root: String,
         #[arg(required = true)]
         modules: Vec<String>,
@@ -46,6 +49,9 @@ enum Command {
     Fmt {
         #[arg(long)]
         check: bool,
+        /// Resolve scenario dialogue labels while keeping translations separate.
+        #[arg(long)]
+        messages_root: Option<String>,
         root: String,
         modules: Vec<String>,
     },
@@ -61,10 +67,12 @@ fn main() -> anyhow::Result<()> {
         Command::Check {
             host,
             assets,
+            messages_root,
             root,
             modules,
         } => {
-            let project = SourceTree::load_project(root)?;
+            let project = SourceTree::load_project(root)?
+                .with_messages(messages_root.as_deref(), &modules)?;
             let generated = resonance_script_content::modules();
             let standard = assets
                 .map(|assets| SourceTree::load(assets.join("scripts")))
@@ -112,12 +120,16 @@ fn main() -> anyhow::Result<()> {
         }
         Command::Fmt {
             check,
+            messages_root,
             root,
             modules,
         } => {
             let mut command = vec!["fmt".into()];
             if check {
                 command.push("--check".into());
+            }
+            if let Some(messages_root) = messages_root {
+                command.extend(["--messages-root".into(), messages_root]);
             }
             command.push(root);
             command.extend(modules);

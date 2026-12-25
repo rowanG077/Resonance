@@ -4,28 +4,23 @@ use resonance_game::game_over::{Assets as Prepared, Screen};
 
 #[derive(Clone)]
 pub(crate) struct Artwork {
-    data: Prepared,
+    pub(super) data: Prepared,
     images: Vec<Handle<Image>>,
     surfaces: Vec<Handle<Surface>>,
     pub(super) layers: Vec<Layer>,
 }
 impl Artwork {
-    pub fn load(
-        data: &Prepared,
-        materials: &mut Assets<Surface>,
-        image_assets: &mut Assets<Image>,
-        formats: bevy::image::CompressedImageFormats,
-    ) -> Result<Self> {
+    pub(super) fn background_image(&self) -> &Handle<Image> {
+        &self.images[0]
+    }
+
+    pub(super) fn font_image(&self) -> &Handle<Image> {
+        &self.images[1]
+    }
+
+    fn black() -> Image {
         use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-        let read = |path: &str| Ok(data.files.read(path)?.to_vec());
-        let font = image_assets.add(ui_image(
-            &data.font.texture,
-            [data.font.width, data.font.height],
-            false,
-            formats,
-            &read,
-        )?);
-        let black = image_assets.add(Image::new_fill(
+        Image::new_fill(
             Extent3d {
                 width: 1,
                 height: 1,
@@ -35,9 +30,15 @@ impl Artwork {
             &[0, 0, 0, 255],
             TextureFormat::Rgba8Unorm,
             RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
-        ));
+        )
+    }
+
+    pub(super) fn background(
+        data: &Prepared,
+        formats: bevy::image::CompressedImageFormats,
+    ) -> Result<Image> {
         let background = &data.art.background;
-        let background = data
+        Ok(data
             .files
             .diagnostics()
             .attempt(
@@ -47,11 +48,29 @@ impl Artwork {
                     [background.width, background.height],
                     false,
                     formats,
-                    &read,
+                    &|path| Ok(data.files.read(path)?.to_vec()),
                 ),
             )?
-            .map(|image| image_assets.add(image))
-            .unwrap_or_else(|| black.clone());
+            .unwrap_or_else(Self::black))
+    }
+
+    pub fn load(
+        data: &Prepared,
+        materials: &mut Assets<Surface>,
+        image_assets: &mut Assets<Image>,
+        formats: bevy::image::CompressedImageFormats,
+    ) -> Result<Self> {
+        let font = image_assets.add(ui_image(
+            &data.font.texture,
+            [data.font.width, data.font.height],
+            false,
+            formats,
+            &|path| Ok(data.files.read(path)?.to_vec()),
+        )?);
+        // The backdrop can change with the language, even after a black fallback.
+        // Always give the fade layer its own image.
+        let black = image_assets.add(Self::black());
+        let background = image_assets.add(Self::background(data, formats)?);
         let images = vec![background, font, black];
         let surfaces = images
             .iter()

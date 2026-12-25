@@ -71,7 +71,7 @@ fn radar_updates_camera_fog_and_restores_the_room_without_material_changes() -> 
 
 #[test]
 #[ignore = "requires locally cooked Mana seal; no devices"]
-fn mana_seal_finishes_and_clears_its_fog() -> Result<()> {
+fn mana_seal_finishes_and_pushes_its_fog_into_the_distance() -> Result<()> {
     let mut field = configured(MANA_START, 369, |entry| {
         entry
             .persistent
@@ -81,18 +81,20 @@ fn mana_seal_finishes_and_clears_its_fog() -> Result<()> {
         entry.heading = 180.;
         Ok(())
     })?;
-    let mut saw_fog = false;
+    let mut saw_near_fog = false;
     let battles = field.replay(|f| {
-        saw_fog |= f.events.world.fog().is_some_and(|fog| fog.end > fog.start);
+        saw_near_fog |= f.events.world.fog().is_some_and(|fog| fog.end == 25_200.);
         Ok(f.player_has_control() && mission(f, 0xcc) == 21_000)
     })?;
-    assert!(saw_fog && battles > 0);
-    assert!(
-        field
-            .events
-            .world
-            .fog()
-            .is_none_or(|fog| fog.end == fog.start)
+    assert!(saw_near_fog && battles > 0);
+    // Steam keeps fog enabled after the 30-step fade before Iubaris.
+    assert_eq!(
+        field.events.world.fog(),
+        Some(&resonance_events::camera::Fog {
+            start: 0.,
+            end: 60_000.,
+            color: [0; 3],
+        })
     );
     assert!(field.events.world.event_flags.contains(&203));
     Ok(())

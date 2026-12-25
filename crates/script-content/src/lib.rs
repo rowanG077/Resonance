@@ -6,12 +6,21 @@ use symphonia_constants::*;
 include!(concat!(env!("OUT_DIR"), "/sources.rs"));
 pub const PREVIEW_BINDINGS: &str = include_str!("../../../scripts/preview/bindings.json");
 
-fn enumeration<T: KnownId>(source: &mut String) {
+/// An importer can supply the complete member list for a differently numbered enum.
+pub type EnumMembers = BTreeMap<i64, String>;
+
+fn enumeration<T: KnownId>(source: &mut String, members: Option<&EnumMembers>) {
     documentation(source, "", T::DOCUMENTATION);
     writeln!(source, "pub enum {} {{", T::TYPE_NAME).unwrap();
-    for &id in T::ALL {
-        documentation(source, "    ", id.documentation());
-        writeln!(source, "    {} = {},", id.name(), id.script_value()).unwrap();
+    if let Some(members) = members {
+        for (value, name) in members {
+            writeln!(source, "    {name} = {value},").unwrap();
+        }
+    } else {
+        for &id in T::ALL {
+            documentation(source, "    ", id.documentation());
+            writeln!(source, "    {} = {},", id.name(), id.script_value()).unwrap();
+        }
     }
     source.push_str("}\n");
 }
@@ -20,7 +29,7 @@ struct SceneDefinitions<'a>(&'a mut String);
 
 impl SceneFlagVisitor for SceneDefinitions<'_> {
     fn visit<T: KnownId>(&mut self) {
-        enumeration::<T>(self.0);
+        enumeration::<T>(self.0, None);
     }
 }
 
@@ -37,10 +46,16 @@ fn documentation(source: &mut String, indent: &str, notes: &str) {
 
 /// Definitions are generated from the same declarations used by Rust consumers.
 pub fn definitions() -> BTreeMap<String, String> {
+    definitions_with(&BTreeMap::new())
+}
+
+fn definitions_with(overrides: &BTreeMap<&str, EnumMembers>) -> BTreeMap<String, String> {
     let mut files = BTreeMap::new();
     macro_rules! module {
         (@emit $source:ident, [$group:ident]) => { $group(&mut SceneDefinitions(&mut $source)) };
-        (@emit $source:ident, $id:ident) => { enumeration::<$id>(&mut $source) };
+        (@emit $source:ident, $id:ident) => {
+            enumeration::<$id>(&mut $source, overrides.get($id::TYPE_NAME))
+        };
         ($path:literal, $($id:tt),+ $(,)?) => {{
             let mut source = String::from("script library;\n");
             $(module!(@emit source, $id);)+
@@ -227,7 +242,11 @@ pub fn definitions() -> BTreeMap<String, String> {
 
 /// Paths relative to the cooked `scripts/` directory.
 pub fn files() -> BTreeMap<String, String> {
-    let mut files = definitions();
+    files_with_enums(&BTreeMap::new())
+}
+
+pub fn files_with_enums(overrides: &BTreeMap<&str, EnumMembers>) -> BTreeMap<String, String> {
+    let mut files = definitions_with(overrides);
     for &(path, source) in AUTHORED_FILES {
         assert!(
             files.insert(path.into(), source.into()).is_none(),
@@ -238,7 +257,11 @@ pub fn files() -> BTreeMap<String, String> {
 }
 
 pub fn modules() -> BTreeMap<String, String> {
-    files()
+    modules_from(files())
+}
+
+pub fn modules_from(files: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    files
         .into_iter()
         .filter_map(|(path, source)| {
             path.strip_suffix(".sym")

@@ -17,6 +17,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const PATH: &str = "battle/audio.jsonc";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SceneMix {
+    pub music_percent: u8,
+    pub fade_ms: u16,
+    pub other_voice_percent: u8,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
@@ -33,6 +42,8 @@ pub struct Definition {
     pub reverbs: Option<[[f32; 5]; 2]>,
     pub effect_spatial: [f32; 5],
     pub voice_spatial: [f32; 5],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_mix: Option<SceneMix>,
 }
 pub struct Catalogue {
     pub definition: Definition,
@@ -61,7 +72,7 @@ impl Catalogue {
         let reverbs = definition.reverbs.unwrap_or(mix.battle_reverbs());
         Ok(Self {
             definition,
-            audio: mix.environment(reverbs)?,
+            audio: mix.battle_environment(reverbs)?,
             sounds,
             music: snapshot.catalogue::<music::Definition>()?.clone(),
             bindings: Bindings::capture(snapshot)?,
@@ -168,6 +179,12 @@ impl Definition {
     pub fn validate(&self) -> Result<()> {
         spatial_controls(self.effect_spatial)?;
         spatial_controls(self.voice_spatial)?;
+        if let Some(mix) = self.scene_mix {
+            ensure!(
+                mix.music_percent <= 100 && mix.other_voice_percent <= 100,
+                "battle scene mix percentages must be in 0..=100"
+            );
+        }
         let mut overridden = BTreeSet::new();
         for group in &self.speech_rates {
             group.validate()?;

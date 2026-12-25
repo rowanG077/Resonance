@@ -11,7 +11,8 @@ pub struct NamedGroup {
     pub participants: Vec<crate::characters::Key>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_leader: Option<crate::characters::Key>,
-    pub condition: Condition,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub requirements: Requirements,
     pub selection: NamedSelection,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -76,7 +77,7 @@ impl NamedGroup {
             voice: self.voice,
             participants: self.participants,
             required_leader: self.required_leader,
-            condition: self.condition,
+            requirements: self.requirements,
             selection: match self.selection {
                 NamedSelection::Encounter {
                     priority,

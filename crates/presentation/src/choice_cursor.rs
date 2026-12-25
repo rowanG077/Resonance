@@ -36,7 +36,12 @@ pub(super) struct Trail {
 
 impl Trail {
     /// Stable copy indices let a fading copy reach zero opacity between two draws.
-    pub(super) fn slots(&mut self, tick: u32, position: [i32; 2]) -> [([i32; 2], u8); 7] {
+    pub(super) fn slots(
+        &mut self,
+        tick: u32,
+        position: [i32; 2],
+        strength: u8,
+    ) -> [([i32; 2], f32); 7] {
         let anchor = *self.anchor.get_or_insert(position);
         if self.tick != Some(tick) {
             if anchor != position {
@@ -57,7 +62,12 @@ impl Trail {
             let point = std::array::from_fn(|axis| {
                 position[axis] + i32::from(i) * (anchor[axis] - position[axis]) / 8
             });
-            (point, if i <= self.remaining { 128 - i * 16 } else { 0 })
+            let alpha = if i <= self.remaining {
+                f32::from(strength) * f32::from(8 - i) / (8. * 255.)
+            } else {
+                0.
+            };
+            (point, alpha)
         })
     }
 }
@@ -95,16 +105,16 @@ mod tests {
         let mut trail = Trail::default();
         let mut visible = |tick, position| {
             trail
-                .slots(tick, position)
+                .slots(tick, position, 128)
                 .into_iter()
-                .filter(|(_, alpha)| *alpha != 0)
+                .filter(|(_, alpha)| *alpha != 0.)
                 .collect::<Vec<_>>()
         };
         assert!(visible(10, [0, 0]).is_empty());
         let first = visible(11, [16, 8]);
         assert_eq!(first.len(), 7);
-        assert_eq!(first[0], ([14, 7], 112));
-        assert_eq!(first[6], ([2, 1], 16));
+        assert_eq!(first[0], ([14, 7], 112. / 255.));
+        assert_eq!(first[6], ([2, 1], 16. / 255.));
         for _ in 0..20 {
             assert_eq!(visible(11, [16, 8]), first);
         }
@@ -113,5 +123,7 @@ mod tests {
         }
         assert!(visible(19, [16, 8]).is_empty());
         assert!(visible(20, [16, 8]).is_empty());
+        let strong = trail.slots(21, [32, 16], 255);
+        assert_eq!([strong[0].1, strong[6].1], [7. / 8., 1. / 8.]);
     }
 }

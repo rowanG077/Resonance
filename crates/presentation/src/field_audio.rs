@@ -601,6 +601,24 @@ pub(crate) fn observe_source<T: std::any::Any + Send + Sync>(
     Arc::downgrade(&source)
 }
 impl Assets {
+    /// A language change must retain lazy and script-selected owners as well
+    /// as the scene's initial bank. Resolve all of them in the new library.
+    pub(super) fn references(
+        &self,
+    ) -> impl Iterator<Item = symphonia_script::authored::AssetReference> {
+        use symphonia_script::authored::AssetReference;
+        self.named_recordings
+            .keys()
+            .map(|key| AssetReference {
+                family: "music".into(),
+                key: key.as_str().into(),
+            })
+            .chain(self.named_sounds.keys().map(|key| AssetReference {
+                family: "sound".into(),
+                key: key.as_str().into(),
+            }))
+    }
+
     fn music_source(&self, key: music_resource::Key) -> Result<MusicSource> {
         let recording = self
             .named_recordings
@@ -818,7 +836,8 @@ enum Message {
     Levels([u8; 3]),
 }
 
-/// Optional development evidence; the normal player retains no event log.
+/// Only bounded replay sessions collect this log. Recording an accepted
+/// command must never block the next command from reaching the mixer.
 #[derive(Resource, Default)]
 pub(super) struct Trace(pub Vec<serde_json::Value>);
 impl Control {
@@ -1051,6 +1070,17 @@ struct BoundSound {
     volume: u8,
 }
 
+impl BoundSound {
+    fn new(prepared: Arc<PreparedEffect>, pan: u8, volume: u8, battle_entry: bool) -> Self {
+        Self {
+            pan: prepared.initial_pan(pan),
+            prepared,
+            battle_entry,
+            volume,
+        }
+    }
+}
+
 // Slots 0 through 4 belong to the script. Spatial ambience manages slots 5 and 6.
 type SoundBindings = [Option<BoundSound>; 5];
 
@@ -1248,7 +1278,7 @@ impl Frames {
                     .and_then(PreparedSound::effect)
                     .with_context(|| format!("sound {sound} is not prepared"))?
                     .clone();
-                self.start_sound(prepared, pan, volume, slot, repeat, false)?;
+                self.start_sound(BoundSound::new(prepared, pan, volume, false), slot, repeat)?;
             }
             NamedAudioCommand::Voice {
                 sound,
@@ -1323,35 +1353,20 @@ impl Frames {
         ensure!(pan < 128 && volume < 128, "invalid cue controls");
         let score = self.assets.native_sound(id)?.clone();
         let battle_entry = id == resonance_content::field_audio::ServiceCue::BattleEntry as i16;
-        self.start_sound(score, pan, volume, slot, repeat, battle_entry)
+        let cue = BoundSound::new(score, pan, volume, battle_entry);
+        self.start_sound(cue, slot, repeat)
     }
-    fn start_sound(
-        &mut self,
-        prepared: Arc<PreparedEffect>,
-        pan: u8,
-        volume: u8,
-        slot: Option<u8>,
-        repeat: bool,
-        battle_entry: bool,
-    ) -> Result<()> {
-        let mut player = ScorePlayer::new(prepared.clone(), &self.synth)?;
+    fn start_sound(&mut self, cue: BoundSound, slot: Option<u8>, repeat: bool) -> Result<()> {
+        let mut player = ScorePlayer::new(cue.prepared.clone(), &self.synth)?;
         player.effect = true;
-        player.volume = f32::from(volume) / 127.;
-        player.controls.pan = Some(pan);
-        player.controls.priority = battle_entry.then_some(u16::from(u8::MAX - 1));
-        player.battle_entry = battle_entry;
+        player.volume = f32::from(cue.volume) / 127.;
+        player.controls.pan = Some(cue.pan);
+        player.controls.priority = cue.battle_entry.then_some(u16::from(u8::MAX - 1));
+        player.battle_entry = cue.battle_entry;
         player.slot = slot.map(u16::from);
-        player.repeat = repeat.then(|| prepared.clone());
+        player.repeat = repeat.then(|| cue.prepared.clone());
         if let Some(slot) = player.slot {
-            self.replace_sound_slot(
-                slot,
-                (!repeat).then_some(BoundSound {
-                    prepared,
-                    pan,
-                    volume,
-                    battle_entry,
-                }),
-            );
+            self.replace_sound_slot(slot, (!repeat).then_some(cue));
         }
         self.sounds.push(player);
         Ok(())
@@ -1494,14 +1509,26 @@ impl Frames {
             return Err(error).context("audio synthesizer");
         }
         // A failed cue must not consume an unrelated recording's next block.
-        if let Some(music) = &mut self.music {
+        if let Some(music) = &mut self.music
+            && self.frame.is_multiple_of(BLOCK_FRAMES as u64)
+        {
+            // Interpolate between points on the recording's gain curve. A scene
+            // leaves the user level and the track's own transition untouched.
+            let mut gains = block_gains(master, Some(music.fade));
+            let full = music.player.gain(levels[0]);
+            if let Some((level, fade)) = self.battle.as_ref().and_then(|b| b.scene_music(levels[0]))
+            {
+                let reduced = music.player.gain(level);
+                for (quantum, gain) in gains.iter_mut().enumerate() {
+                    let mix = fade.value_at((quantum * CONTROL_FRAMES) as u64);
+                    *gain *= full + (reduced - full) * mix;
+                }
+            } else {
+                gains = gains.map(|v| v * full);
+            }
             music
                 .player
-                .prepare(
-                    block_gains(master, Some(music.fade)).map(|v| v * music.player.gain(levels[0])),
-                    self.frame,
-                    &mut self.music_block,
-                )
+                .prepare(gains, self.frame, &mut self.music_block)
                 .with_context(|| format!("music {}", music.key))?;
         }
         if self
@@ -1777,24 +1804,9 @@ pub(super) fn update(world: &mut World) {
 // before any cues. A partial queue admission remains retryable on Control.
 fn synchronize_settings(world: &mut World) -> Result<()> {
     let owner = world.resource::<super::new_game::Session>();
-    let preferences = owner
-        .events()
-        .world
-        .party
-        .as_ref()
-        .map(|p| &p.settings.preferences);
-    let stereo = preferences.is_none_or(|p| p.stereo);
-    let mut levels = preferences.map_or([127; 3], |p| {
-        [
-            p.volumes.music,
-            p.volumes.effects,
-            if p.event_voiceover {
-                p.volumes.voice
-            } else {
-                0
-            },
-        ]
-    });
+    let party = owner.events().world.party.as_ref();
+    let stereo = party.is_none_or(|p| p.settings.preferences.stereo);
+    let mut levels = party.map_or([127; 3], |p| p.field_audio_levels());
     // Music previews while editing. New cues and stereo use the committed
     // settings, including the Back cue emitted when Customize commits.
     if let Some(preview) = owner
@@ -1877,19 +1889,6 @@ fn flush_commands(world: &mut World) -> Result<()> {
         .context("field audio session is unavailable")?
         .clone();
     control.check()?;
-    if world.contains_resource::<Trace>() {
-        ensure!(
-            world.resource::<Trace>().0.len()
-                + world
-                    .resource::<super::new_game::Session>()
-                    .events()
-                    .world
-                    .audio_commands
-                    .len()
-                <= 4096,
-            "field audio evidence limit exceeded"
-        );
-    }
     // Polling an empty queue must not mark the whole simulation as changed:
     // field and world predictions retain endpoints between committed updates.
     if world
@@ -3098,7 +3097,7 @@ mod tests {
     #[ignore = "requires cooked fields; no window or audio device"]
     fn idle_field_observes_decoder_failure_and_recovers_or_exits() -> Result<()> {
         let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
             std::path::PathBuf::from,
         );
         for paranoid in [false, true] {
@@ -3212,7 +3211,7 @@ mod tests {
     fn field_transition_retries_full_audio_and_retires_stopped_audio() -> Result<()> {
         use super::super::{loading::Resident, new_game};
         let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
             std::path::PathBuf::from,
         );
         for paranoid in [false, true] {
@@ -3610,15 +3609,46 @@ mod tests {
             .resources()
             .namespace()
             .map_err(anyhow::Error::msg)?
-            .native_key::<resonance_content::music::Definition>(106)?;
+            .native_key::<resonance_content::music::Definition>(
+                symphonia_constants::MusicId::Kratos.raw().into(),
+            )?;
+        let introduction =
+            symphonia_constants::VoiceArchiveReference::EventScenes041Through050.raw() + 245;
         let mut heard_introduction = false;
         let battles = field.replay(|field| {
-            if field.events.world.dialogue.values().any(|d| d.body.tokens.iter().any(|token| {
-                matches!(token, resonance_events::dialogue::TextToken::Text { text } if text.contains("I am of Cruxis"))
-            })) {
+            let introducing = field.events.world.dialogue.values().any(|d| {
+                d.body.tokens.iter().any(|token| {
+                    matches!(token, resonance_events::dialogue::TextToken::Control { opcode, value }
+                        if *opcode == symphonia_constants::MessageControl::Voice.raw()
+                            && *value as u32 == introduction)
+                })
+            });
+            if introducing && !heard_introduction {
+                assert_eq!(
+                    field.audio.frames.music.as_ref().map(|music| &music.key),
+                    Some(&theme)
+                );
+                // The introduction opens on the same tick as a 300-tick fade.
+                // Leave the window open until the music has reached its target.
+                field.ticks(300, Default::default())?;
+                let frames = &field.audio.frames;
+                let music = frames
+                    .music
+                    .as_ref()
+                    .context("Kratos theme stopped during its fade")?;
+                assert_eq!(music.key, theme);
+                assert!(
+                    music.fade.value() > 0.5,
+                    "Kratos theme was muted after the battle"
+                );
+                assert!(
+                    frames
+                        .music_block
+                        .iter()
+                        .flatten()
+                        .any(|sample| sample.abs() > 0.001)
+                );
                 heard_introduction = true;
-                assert_eq!(field.audio.frames.music.as_ref().map(|music| &music.key), Some(&theme));
-                assert!(field.audio.frames.music.as_ref().unwrap().fade.value() > 0.5, "Kratos theme was muted after the battle");
             }
             Ok(field.events.world.field_transition.is_some())
         })?;
@@ -3768,40 +3798,34 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires cooked outdoor music 77; no window or audio device"]
-    fn one_shot_music_finishes_and_can_be_requested_again() {
-        let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/cooked"),
-            Into::into,
-        );
-        let library = resonance_content::library::Library::open(&root, &[]).unwrap();
-        let assets = Assets::for_native_field(&library, 332).unwrap();
-        let outdoor = assets.bindings.music.target(77).unwrap().clone();
-        assert!(assets.named_recordings.contains_key(&outdoor));
+    #[ignore = "requires imported Steam inn music; no window or audio device"]
+    fn one_shot_music_finishes_and_can_be_requested_again() -> Result<()> {
+        let root = std::env::var_os("RESONANCE_TEST_ASSETS").context("assets required")?;
+        let library = resonance_content::library::Library::open(Path::new(&root), &[])?;
+        let assets = Assets::for_native_field(&library, 96)?;
+        let id = symphonia_constants::MusicId::HaveASweatDream.raw();
+        let inn = assets.bindings.music.target(id.into())?.clone();
+        let mut snapshot = library.snapshot();
+        let music = snapshot.capture_resource(&inn)?;
+        let song = resonance_content::music::capture(&mut snapshot, &music.file, &|| false)?;
+        let recording = resonance_audio::recording::Prepared::from_source(song)?;
+        assert!(recording.repeat().is_none());
+        let duration = (u64::from(recording.frames()) * u64::from(RATE))
+            .div_ceil(u64::from(recording.sample_rate()));
         let (source, _control) = assets.session();
         let mut frames = source.decoder();
-        frames
-            .command(AudioCommand::Music(MusicCommand::Play(77)))
-            .unwrap();
+        frames.command(AudioCommand::Music(MusicCommand::PlayJingle(id)))?;
         let mut audible = false;
-        let mut count = 0;
-        while frames.music.is_some() {
-            assert!(count < RATE * 120, "one-shot music did not finish");
-            let frame = frames.frame().unwrap().expect("mixer stopped");
+        for _ in 0..duration {
+            let frame = frames.frame()?.context("mixer stopped")?;
             audible |= frame.iter().any(|sample| sample.abs() > 0.001);
-            count += 1;
+            assert!(frames.music.is_some(), "one-shot music ended early");
         }
         assert!(audible);
-        assert_eq!(frames.music.as_ref().map(|music| &music.key), None);
-        assert!(frames.frame().unwrap().is_some());
-        frames
-            .command(AudioCommand::Music(MusicCommand::Play(77)))
-            .unwrap();
-        assert!(frames.music.is_some());
-        assert_eq!(
-            frames.music.as_ref().map(|music| &music.key),
-            Some(&outdoor)
-        );
+        assert!(frames.frame()?.is_some());
+        assert!(frames.music.is_none(), "one-shot music did not finish");
+        frames.command(AudioCommand::Music(MusicCommand::PlayJingle(id)))?;
+        assert_eq!(frames.music.as_ref().map(|music| &music.key), Some(&inn));
         assert!((0..RATE * 2).any(|_| {
             frames
                 .frame()
@@ -3810,7 +3834,7 @@ mod tests {
                 .iter()
                 .any(|sample| sample.abs() > 0.001)
         }));
-        eprintln!("Music 77 completed after {count} source frames; field mixer remains live");
+        Ok(())
     }
 
     #[test]

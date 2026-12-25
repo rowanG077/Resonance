@@ -18,8 +18,8 @@ pub(crate) struct Target(Handle<Image>);
 
 #[derive(Resource)]
 pub(crate) struct Panel {
-    font: std::sync::Arc<BitmapFont>,
-    input_atlas: std::sync::Arc<crate::input_icons::Atlas>,
+    pub(super) font: std::sync::Arc<BitmapFont>,
+    pub(super) input_atlas: std::sync::Arc<crate::input_icons::Atlas>,
     layers: [Layer; 3],
 }
 
@@ -74,7 +74,7 @@ pub(crate) fn prepare(world: &mut World, field: &super::Artwork) {
     let layers = [
         background,
         field.menu.input_material(),
-        field.surfaces[9].clone(),
+        field.surfaces[FONT_ATLAS].clone(),
     ]
     .map(|material| {
         let layer = Layer::new(material, index as f32, &mut world.commands());
@@ -98,6 +98,7 @@ pub(crate) fn update(
     time: Res<Time<Real>>,
     session: Option<Res<crate::new_game::Session>>,
     preferences: Option<Res<crate::config::Preferences>>,
+    resident: Res<crate::loading::Resident>,
     device: Res<crate::input_icons::DeviceTracker>,
     mut panel: Option<ResMut<Panel>>,
     mut camera: Single<&mut Camera, With<PauseCamera>>,
@@ -117,6 +118,7 @@ pub(crate) fn update(
     match draw(
         &panel.font,
         &panel.input_atlas,
+        resident.menu_labels(),
         &settings.keymap,
         device.device(),
         *elapsed,
@@ -181,6 +183,7 @@ pub(crate) fn composite(
 fn draw(
     font: &BitmapFont,
     atlas: &crate::input_icons::Atlas,
+    labels: &BTreeMap<String, String>,
     map: &Keymap,
     device: crate::input_icons::PromptDevice,
     elapsed: f32,
@@ -189,13 +192,19 @@ fn draw(
     background.quad([152., 176., 488., 300.], [0.5; 4], [0.03, 0.05, 0.09, 0.92]);
     let mut caption = Batch::default();
     let mut icons = Batch::default();
-    centered(&mut caption, font, "Pause", 194., 32.)?;
+    centered(&mut caption, font, &labels["pause"], 194., 32.)?;
     if let Some(input) = crate::input_icons::action_input(map, StandardAction::Pause, device) {
-        let prefix = text_width(font, "Press", 18., Spacing::Font)?;
-        let suffix = text_width(font, "to continue", 18., Spacing::Font)?;
-        let x = 320. - (prefix + 8. + 28. + 8. + suffix) * 0.5;
-        text(&mut caption, font, "Press", [x, 254.], [18.; 2], [1.; 4])?;
-        let x = x + prefix + 8.;
+        let (before, after) = labels["pause_continue"]
+            .split_once("%s")
+            .context("pause_continue requires a button placeholder")?;
+        let (before, after) = (before.trim_end(), after.trim_start());
+        let measure = |text| text_width(font, text, 18., Spacing::Font);
+        let prefix = measure(before)?;
+        let suffix = measure(after)?;
+        let gap = |width: f32| if width > 0. { 8. } else { 0. };
+        let x = 320. - (prefix + gap(prefix) + 28. + gap(suffix) + suffix) * 0.5;
+        text(&mut caption, font, before, [x, 254.], [18.; 2], [1.; 4])?;
+        let x = x + prefix + gap(prefix);
         // Use the same two-state icon and cadence as the menu's input prompts.
         let pressed = (elapsed * 60.) as u32 % 40 < 20;
         let [u, v, w, h] = crate::input_icons::rect_state(atlas, input, pressed).map(|v| v as f32);
@@ -216,13 +225,13 @@ fn draw(
         text(
             &mut caption,
             font,
-            "to continue",
-            [x + 28. + 8., 254.],
+            after,
+            [x + 28. + gap(suffix), 254.],
             [18.; 2],
             [1.; 4],
         )?;
     } else {
-        centered(&mut caption, font, "Pause control is unbound", 254., 18.)?;
+        centered(&mut caption, font, &labels["pause_unbound"], 254., 18.)?;
     }
     Ok([background, icons, caption])
 }
@@ -380,8 +389,9 @@ mod tests {
         map.assign(StandardAction::Pause, PhysicalInput::Button("North".into()));
         let atlas = crate::input_icons::default_atlas();
         for device in [PromptDevice::Keyboard, PromptDevice::Controller] {
-            let pressed = draw(&font, atlas, &map, device, 0.2)?;
-            let released = draw(&font, atlas, &map, device, 0.5)?;
+            let labels = &resonance_content::menu::engine().ui;
+            let pressed = draw(&font, atlas, labels, &map, device, 0.2)?;
+            let released = draw(&font, atlas, labels, &map, device, 0.5)?;
             assert!(pressed[0] == released[0], "background must stay steady");
             assert!(pressed[2] == released[2], "text must stay steady");
             assert_eq!(pressed[1].positions, released[1].positions);

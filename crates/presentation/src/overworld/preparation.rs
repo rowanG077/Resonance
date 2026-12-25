@@ -138,9 +138,29 @@ impl Package {
         cancelled: impl Fn() -> bool,
         diagnostics: Diagnostics,
     ) -> Result<Self> {
-        let mut snapshot = cache.snapshot(library)?;
+        Self::from_snapshot(
+            cache.snapshot(library)?,
+            cache,
+            cinematic,
+            state_assets,
+            models,
+            cancelled,
+            diagnostics,
+        )
+    }
+
+    pub(crate) fn from_snapshot(
+        mut snapshot: Snapshot,
+        cache: &mut crate::loading::Cache,
+        cinematic: Option<&document::cinematics::Key>,
+        state_assets: &[AssetReference],
+        models: &std::collections::BTreeSet<document::ModelKey>,
+        cancelled: impl Fn() -> bool,
+        diagnostics: Diagnostics,
+    ) -> Result<Self> {
         if cinematic.is_none()
-            && let Some(world) = cache.common.get().and_then(|common| common.world.as_ref())
+            && let Some(common) = cache.common.get()
+            && let Some(world) = &common.world
             && models
                 .iter()
                 .all(|key| world.world.definition.visuals.models.contains_key(key))
@@ -196,7 +216,8 @@ impl Package {
             cache
                 .audio
                 .augment_named(&mut inputs.audio, &references, &mut snapshot, &cancelled)?;
-            let mut resources = crate::new_game::ScriptResources::new(library, None, |path| {
+            let library = snapshot.library().clone();
+            let mut resources = crate::new_game::ScriptResources::new(&library, None, |path| {
                 snapshot.read(path, preparation::ASSET_LIMIT)
             });
             for line in inputs

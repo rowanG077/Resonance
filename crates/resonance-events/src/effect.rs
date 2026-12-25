@@ -115,6 +115,7 @@ pub struct RefractionPulse {
     pub owner: Option<i32>,
     pub image: RefractionImage,
     pub palette: u8,
+    pub tint: [Option<u8>; 3],
     pub orientation: SpriteOrientation,
     pub rotation: [f32; 3],
     pub rotation_order: RotationOrder,
@@ -264,7 +265,7 @@ impl crate::GameWorld {
                 actor.face(angle);
                 let mut position = actor.position;
                 position[2] += angle.to_radians().sin() * 10. + 150.;
-                let rgb = actor.tint;
+                let rgb = actor.script_tint;
                 (position, rgb)
             })
             .collect();
@@ -578,7 +579,8 @@ impl CharacterLight {
         match operation {
             0 => {
                 self.bright = color();
-                self.shade = self.bright.map(|v| (f32::from(v) * 0.75) as u8);
+                // GameCube derives shade from the full quotient before byte truncation.
+                self.shade = value.map(|v| (v / 4 * 3 / 4) as u8);
             }
             1 => self.mode = value[0] as u8,
             2 => self.strength = value[0] as u8,
@@ -669,6 +671,8 @@ pub enum OwnerTail {
 pub enum SpriteOrientation {
     Camera,
     World,
+    /// World-space quad with rotations authored in a Y-up coordinate system.
+    WorldYUp,
 }
 
 #[derive(Debug, Clone, Copy, Default)]

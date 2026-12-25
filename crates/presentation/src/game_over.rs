@@ -150,7 +150,9 @@ fn advance(world: &mut World) {
                 discard_field(world);
                 active.art.hide(&mut world.commands());
                 world.insert_resource(menu);
-                world.insert_resource(saves::title::TitleMenu::load());
+                world.insert_resource(saves::title::TitleMenu::load(
+                    &world.resource::<crate::config::Preferences>().settings,
+                ));
                 active.loading = true;
                 clear_title_input(world);
             }
@@ -277,7 +279,6 @@ pub(super) fn return_to_title(world: &mut World) -> Result<()> {
         sound_test: old.sound_test,
         ..Default::default()
     }));
-    world.insert_resource(super::TitleActive);
     super::scene::resume_title(world);
     world.resource_mut::<super::timing::Ready>().0 = false;
     let projection =

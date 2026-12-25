@@ -245,7 +245,8 @@ pub(super) fn argument<'a>(
             if matches!(
                 known(at(0)),
                 Some(
-                    SessionCommand::Rumble
+                    SessionCommand::EventVoiceover
+                        | SessionCommand::Rumble
                         | SessionCommand::SkitNotifications
                         | SessionCommand::Stereo
                         | SessionCommand::LeaderLocked

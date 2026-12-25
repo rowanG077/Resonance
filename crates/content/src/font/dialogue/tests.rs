@@ -3,7 +3,7 @@ use super::*;
 fn document() -> serde_json::Value {
     let image = |path| serde_json::json!({"image":path,"size":[32,16]});
     serde_json::json!({
-        "font":"fonts/dialogue.json", "symbols":image("ui/symbols.ktx2"), "shading":image("ui/shading.ktx2"),
+        "font":"fonts/dialogue/font.jsonc", "symbols":image("ui/symbols.ktx2"), "shading":image("ui/shading.ktx2"),
         "patterns":[image("ui/a.ktx2"),image("ui/b.ktx2"),image("ui/c.ktx2"),image("ui/d.ktx2"),image("ui/e.ktx2")],
         "lined_fill":image("ui/lines.ktx2"), "plain_fill":image("ui/white.ktx2"), "cursor":image("ui/cursor.ktx2"),
         "default_style":"ornate", "selection":{"color":[112,144,24,128],
@@ -28,6 +28,17 @@ fn dialogue_roles_styles_and_coordinate_sizes_roundtrip() -> Result<()> {
         assert_eq!(art.textures[8].path, "ui/white.ktx2");
         assert_eq!(json(&art)?, source);
     }
+    source["layout"] = serde_json::json!({
+        "scale": [0.875, 0.8], "speaker_width": 0.7, "head_clearance": 2.0
+    });
+    let mut graph = symphonia_script::schema::Graph::default();
+    let schema = graph.register::<DialogueArt>();
+    let art: DialogueArt =
+        serde_json::from_value(graph.normalize(schema, source.clone()).unwrap())?;
+    assert_eq!(json(&art)?, source);
+    let mut invalid = source.clone();
+    invalid["layout"]["scale"][0] = 0.into();
+    assert!(serde_json::from_value::<DialogueArt>(invalid).is_err());
     for (key, value) in [
         ("default_style", serde_json::json!(1)),
         (

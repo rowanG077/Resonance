@@ -90,7 +90,6 @@ img { max-width: 100%; }
 .play-notes { font-size: 13px; color: var(--muted); padding: 20px 15px; }
 .play-notes h2 { font-size: 26px; margin-bottom: 16px; }
 .play-notes p { margin-bottom: 15px; }
-.play-notes .planned-support { margin: 22px 0 0; padding-top: 17px; border-top: 1px solid var(--line); }
 .download-heading { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 8px 20px; }
 .download-heading h2 { margin: 0; font-size: 31px; }
 .version-link { color: var(--gold); font-size: 13px; border-bottom: 1px solid #d1c69c66; }
@@ -238,7 +237,6 @@ button:disabled { opacity: .6; cursor: wait; }
   .intro-copy { max-width: none; }
   .intro-copy h1 { font-size: 34px; }
   .play-notes h2 { font-size: 26px; }
-  .play-notes .planned-support { margin-top: 16px; padding-top: 14px; }
   .platform-row { grid-template-columns: 40px minmax(0, 1fr) auto; gap: 12px; }
   .platform-description h3 { font-size: 26px; }
   .platform-description p { font-size: 11px; }

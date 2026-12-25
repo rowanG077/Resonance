@@ -1,6 +1,12 @@
 //! Fixed-cell feedback and proportional labels fitted to their available space.
 use super::*;
 
+/// Keep the authored cell spacing for short captions and fit longer translations
+/// inside the same strip without letting adjacent glyphs overlap.
+pub(super) fn fit_columns(label: &str, columns: usize) -> f32 {
+    columns as f32 / label.chars().count().max(columns) as f32
+}
+
 /// Stretch atlas glyphs with separate spacing and a vertical color gradient.
 #[expect(
     clippy::too_many_arguments,

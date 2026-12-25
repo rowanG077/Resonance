@@ -121,6 +121,40 @@ pub struct MotionCamera {
     pub target: [f32; 3],
 }
 impl MotionCamera {
+    pub(crate) fn toggle_mode(&mut self) -> u8 {
+        let previous = self.mode;
+        if previous == 0 {
+            // Use the last eye and target even if SetActor just selected
+            // a new actor for the next update. Omit the 90-degree pitch
+            // bias used by ReadAnglesToActor.
+            let [x, y, z] = std::array::from_fn(|i| self.position.value[i] as f32 - self.target[i]);
+            let angles = [
+                z.atan2(x.hypot(y)).to_degrees().rem_euclid(360.),
+                0.,
+                (y.atan2(x).to_degrees() - 90.).rem_euclid(360.),
+            ];
+            // Rebase both ends of a rotation without restarting its clock.
+            self.angles.value = angles.map(f64::from);
+            self.angles.target = self.angles.value;
+            self.mode = 1;
+        } else {
+            self.mode = 0;
+        }
+        previous
+    }
+
+    /// The native parameter bank is zero-initialized independently of activation.
+    pub(super) fn dormant() -> Self {
+        Self {
+            mode: 0,
+            actor: 0,
+            position: Tween::new([0.; 3]),
+            offset: Tween::new([0.; 3]),
+            angles: Tween::new([0.; 3]),
+            fov: FovTween::new(0.),
+            target: [0.; 3],
+        }
+    }
     pub fn settled(&self, channel: u8) -> bool {
         match channel {
             9 => {

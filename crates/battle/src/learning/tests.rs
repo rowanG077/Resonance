@@ -30,7 +30,7 @@ fn member(
             character: owner(),
             level: 10,
             balance,
-            story_unlocked: true,
+            angel_progress: 1,
             current: current.iter().copied().map(TechniqueId).collect(),
             counts: counts
                 .iter()
@@ -55,7 +55,7 @@ fn both_paths_learn_the_missing_successor_on_the_next_eligible_use() -> Result<(
     let other = &mut data.rules[3];
     other.required_level = 11;
     other.learning.route = Some(LearningRoute::Strike);
-    other.learning.requires_story_unlock = true;
+    other.learning.minimum_angel_progress = 1;
     other.learning.excludes = vec![key(2)];
     other.learning.prerequisites = vec![LearningPrerequisite {
         any_of: vec![key(2)],
@@ -74,9 +74,9 @@ fn both_paths_learn_the_missing_successor_on_the_next_eligible_use() -> Result<(
         assert_eq!(learner.current(), &[TechniqueId(1), TechniqueId(2)].into());
         assert_eq!(select(&learner)?, None);
         learner.entry.level = 11;
-        learner.entry.story_unlocked = false;
+        learner.entry.angel_progress = 0;
         assert_eq!(select(&learner)?, None);
-        learner.entry.story_unlocked = true;
+        learner.entry.angel_progress = 1;
         learner.entry.counts.insert(TechniqueId(1), 49);
         assert_eq!(select(&learner)?, None);
         learner.record_use(TechniqueId(1));
@@ -155,7 +155,7 @@ fn elemental_variant_learns_on_its_fiftieth_use_only_when_enabled() -> Result<()
                 character: owner(),
                 level: 1,
                 balance: 0,
-                story_unlocked: false,
+                angel_progress: 0,
                 current: [TechniqueId(6)].into(),
                 counts: [
                     (TechniqueId(6), 999),
@@ -187,9 +187,16 @@ fn elemental_variant_learns_on_its_fiftieth_use_only_when_enabled() -> Result<()
 #[test]
 fn learns_bases_and_successors_from_eligible_usage() -> Result<()> {
     let mut data = catalogue();
-    data.rules[2].learning.requires_story_unlock = true;
+    data.rules[1].learning.minimum_angel_progress = 2000;
+    data.rules[2].learning.minimum_angel_progress = 1;
     let mut learner = member(data, &[], 0, &[(1, 49), (4, 20)]);
     assert_eq!(learner.counts(), &[(TechniqueId(1), 49)].into());
+    learner.entry.angel_progress = 1999;
+    assert_eq!(
+        learner.select_after_count(attempt(None), |_| true, || 0)?,
+        None
+    );
+    learner.entry.angel_progress = 2000;
     assert_eq!(
         learner.select_after_count(attempt(None), |_| true, || 0)?,
         Some(TechniqueId(1))
@@ -200,12 +207,12 @@ fn learns_bases_and_successors_from_eligible_usage() -> Result<()> {
         None
     );
     assert_eq!(learner.record_use(TechniqueId(1)), Some(()));
-    learner.entry.story_unlocked = false;
+    learner.entry.angel_progress = 0;
     assert_eq!(
         learner.select_after_count(attempt(Some(1)), |_| true, || 0)?,
         None
     );
-    learner.entry.story_unlocked = true;
+    learner.entry.angel_progress = 1;
     assert_eq!(
         learner.select_after_count(attempt(Some(1)), |_| true, || 0)?,
         Some(TechniqueId(2))

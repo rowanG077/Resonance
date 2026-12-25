@@ -1,8 +1,8 @@
 # Skits and portraits
 
-A skit has a notification, a title, a sequence of timed actions and
-reusable portrait artwork. Let's change the title and first spoken line
-of **An Assassin** independently.
+A skit combines a sequence of timed actions with reusable portrait
+artwork. Let's change the notification title and first spoken line of
+**An Assassin** independently.
 To start with a blank script and direct the cast yourself, try
 [Just Like the Professor](just-like-the-professor.md).
 
@@ -49,44 +49,72 @@ prompt, leave and re-enter the world map without reloading. For repeat
 tests, reload a save from before entering the map with any competing
 skits already watched.
 
-Skits with an `exploration` trigger are checked periodically during free
-movement.
+## Choose when a skit appears
+
+To try the same prompt in [Moonlit Pass](fields.md), copy
+`skits/an-assassin/skit.jsonc` into a separate mod at the same path.
+In `notification`, replace `"location": "sylvarant"` with
+`"location": {"field": "fields/moonlit-pass"}`. Enable Moonlit Pass
+and your new mod together. The story and party requirements still apply.
+
+| Inside `notification` | Choices |
+| --- | --- |
+| `trigger` | `entry` for arrival or `exploration` for periodic checks during free movement |
+| `location` | A `field` key, a `fields` array of keys, `"any_field"`, `"overworld"`, `"sylvarant"` or `"tethe_alla"`. Omit for anywhere. |
+| `condition` | Combine `all`, `any` and `not` with checks such as `flag`, `viewed`, `member`, `item` and `title`. |
+
+Use `range` with a `min`, a `max` or both to test story progress,
+level, time or affinity rank. For `affinity_rank`, list the comparison
+group in `among`, including each character exactly once. Ranks start
+at 1. The earlier name wins ties.
+
+A notification needs a nonempty `title` of up to 80 characters. The
+skit's key breaks ties in `order`. Set `replay_order` separately to
+include it in the Katz' Village replay list. Skipping requires both
+`allow_skip` (true by default) and a playback request that permits it.
+
+Return to `workshop/stranger` for the subtitle edit.
 
 ## Change Lloyd's first subtitle
 
 Open the script named by `skits/an-assassin/skit.jsonc`. Search for
-`line_0000`. It appears in a `set_skit_subtitle` call, then in the
-`messages32` table. Create
-`workshop/stranger/skits/an-assassin/scenario.sym.patch`.
+`line_0000`. The `set_skit_subtitle` call uses this label to find the
+text in the selected language's `messages32` table. Follow the
+[door exercise](scripts.md#change-a-single-line) to make a local diff
+in `workshop/stranger/localization/english/skits/an-assassin/scenario.messages.patch`.
+Replace the placeholder after `-` with the complete `line_0000` declaration
+from `localization/english/skits/an-assassin/scenario.messages` in your library.
 
 ```diff
---- a/skits/an-assassin/scenario.sym
-+++ b/skits/an-assassin/scenario.sym
-@@ -387 +387 @@
--    line_0000 = j"Who was that girl earlier?\0";
-+    line_0000 = j"Who was that stranger?\0";
+--- a/localization/english/skits/an-assassin/scenario.messages
++++ b/localization/english/skits/an-assassin/scenario.messages
+@@ -2 +2 @@
+-<original line_0000 declaration>
++    line_0000 = u"Who was that stranger?\0";
 ```
 
 ```sh
 ./resonance --no-default-mods --mod workshop/stranger --save-directory local/modding-player
 ```
 
-Trigger or replay the skit. Watch the first subtitle and the time it
-stays on screen. Changing the words leaves the voice, talking animation
+Select English text and play the skit. Watch the first subtitle and the
+time it stays on screen. Changing the words leaves the voice, talking animation
 and media waits intact. To refine the wording, edit the existing diff
 and replay. Restart for edits to the title patch.
 
-The `media.speed` in this entry is 1.000875. It scales recorded playback.
-Preserve intentional silence, timing instructions and the data after
-the message table when editing dialogue. A new skit can have its own
-`skits/<name>/skit.jsonc` and scenario. Give it a way to run through a
-notification or script, and select the media it needs.
+Keep the timing instructions, voice cues and `media.speed` when editing
+[translated lines](localization.md#translate-dialogue). Even a
+[silent voice](audio.md#replace-one-voice) can time a wait.
+To add a skit, give it a `skits/<name>/skit.jsonc`,
+a scenario and a notification or script that starts it.
+`bindings/skits.jsonc` maps original request numbers to skit keys.
+New notifications need no entry there.
 
 ## Repaint a portrait
 
 The beginning of the script loads several poses for each character.
 Follow Lloyd's neutral pose to `portraits/lloyd/neutral/portrait.jsonc`.
-The imported owner uses `kind: "states"`, a 200 × 248 coordinate canvas
+The imported portrait uses `kind: "states"`, a 200 × 248 coordinate canvas
 and `initial: "state-0005"`.
 
 1. Prepare a visible test edit to a copy of the image referenced by
@@ -98,13 +126,93 @@ and `initial: "state-0005"`.
    disappears during speech or a blink, check which other states the
    animation selects. Apply the corresponding edit to each required state.
 
-A state is an assembled image. The `resting` file can be a base before
-the eyes and mouth have been placed. Changing this shared pose affects
-other skits using it too.
+A state is an assembled image. Start with `initial` to see the face
+as it first appears. The `resting` file can be a base before the eyes
+and mouth have been placed. Changing this shared pose affects other
+skits using it too. A repaint needs no metadata or binding edits.
 
-For your own layered portraits, a base and image patches share a canvas.
-Tile positions use an eight-pixel grid. Keep each patch rectangle inside
-the canvas, and use compatible formats and scales across images. Tracks
-hold timed frames. A nonrepeating track holds its last frame. Consult
-the [portrait reference](https://github.com/rowanG077/Resonance/blob/main/docs/cooked-library.md#skit-portraits)
-for full states, layers and the original request bindings.
+### Trace the original expression
+
+If a new face keeps the old mouth, check **both** the image and timeline
+in [`create_portrait`](just-like-the-professor.md#make-the-first-exchange-play).
+Follow the requests through these files under `bindings/`.
+
+| File | What to look for |
+| --- | --- |
+| `portraits.jsonc` | Lloyd's selector `851968` names `portraits/lloyd/neutral`. |
+| `portrait-tracks.jsonc` | Timeline `851968` uses recipe `0`. It controls eye, mouth and body frames. |
+| `portrait-copies.jsonc` | Known combinations use the matching full state. Other tile copies still use the original cutouts. |
+
+Check the script's talking and expression commands as well. A pose's
+filename alone won't tell you which animation is playing.
+
+## Animate a portrait
+
+For your own pose, choose one representation in
+`portraits/<character>/<pose>/portrait.jsonc`.
+
+- **`states`** uses a canvas `size`, an `initial` name and a `states` map
+  from names to complete KTX2 files. A frame can select a whole image
+  with `"action": {"state": "eyes-closed"}`.
+- **`layered`** names a `base` from the `images` map. Each entry gives
+  an `image` path and coordinate `size`. Use a new pose key for this
+  format. Poses with original copy bindings require full states.
+
+For example, a layered pose at `portraits/scout/neutral/portrait.jsonc`
+can define a blink with two patches for the eyes.
+
+```json
+{
+  "kind": "layered",
+  "base": "face",
+  "images": {
+    "face": {"image": "portraits/scout/neutral/face.ktx2", "size": [200, 248]},
+    "open": {"image": "portraits/scout/neutral/open.ktx2", "size": [80, 24]},
+    "closed": {"image": "portraits/scout/neutral/closed.ktx2", "size": [80, 24]}
+  },
+  "tracks": {
+    "blink": {
+      "repeat": true,
+      "frames": [
+        {"duration_ticks": 180, "action": {"layer": {"image": "open", "position": [64, 128]}}},
+        {"duration_ticks": 8, "action": {"layer": {"image": "closed", "position": [64, 128]}}}
+      ]
+    }
+  }
+}
+```
+
+Use multiples of eight for layer sizes and positions. Check the whole
+rectangle against the base canvas. At `[64, 128]` on a 200 × 248 canvas,
+the patch can be at most 136 × 120. Keep the same texture format and
+whole-number resolution scale across the base and patches.
+
+Frames run in order. Each needs a positive `duration_ticks`. Omit
+`action` to keep the canvas unchanged. With `repeat` off, the last
+frame stays visible. End a one-shot blink on open eyes.
+
+### Try the blink
+
+Put the portrait and its three KTX2 files in `workshop/stranger`.
+In your title patch, add `skit.script = "skits/an-assassin/blink.sym";`
+before `return skit;`. Save this short test as
+`workshop/stranger/skits/an-assassin/blink.sym`. A `script field;` task
+can play a named track directly inside a skit.
+
+```text
+script field;
+use game::field;
+use game::portraits;
+
+asset Scout: portraits::Portrait = "portraits/scout/neutral";
+
+pub task entry() {
+    let face = portraits::create(Scout, 320.0, 200.0);
+    portraits::track(face, "blink");
+    await field::wait_ticks(400ticks);
+}
+```
+
+Restart and play the skit from the same save. Look for two blinks
+before control returns. Remove the `skit.script` assignment to restore
+the dialogue and the original numbered timelines.

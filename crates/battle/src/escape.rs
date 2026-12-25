@@ -149,8 +149,7 @@ impl Battle {
         let definition = *self.escape_actor_definition(actor).unwrap();
         let requested = !self.escape.requested;
         if !requested {
-            self.ledger.escape_cancellations =
-                self.ledger.escape_cancellations.saturating_add(1).min(3);
+            self.ledger.escape_cancellations = self.ledger.escape_cancellations.saturating_add(1);
         }
         if self.actors[actor.index()].available()
             && let Some(line) = if requested {

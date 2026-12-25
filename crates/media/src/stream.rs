@@ -1,12 +1,14 @@
 //! Audio delivery never waits for the presentation thread to drain video.
-use crate::{AudioChunk, MovieDecoder, MovieEvent, Track, VideoFrame, output::Resampler};
-use anyhow::{Result, ensure};
+use crate::{
+    AudioChunk, MovieDecoder, MovieEvent, Mpeg1, Track, VideoFrame, decoder, output::Resampler,
+};
+use anyhow::{Context, Result, ensure};
 use resonance_playback::{Converter, Pcm, SOURCE_BLOCK};
 use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -83,9 +85,7 @@ impl Shared {
 }
 pub struct MovieStream {
     shared: Arc<Shared>,
-    video: Track<VideoFrame>,
-    prepared: Mutex<VecDeque<VideoFrame>>,
-    position: Arc<AtomicU64>,
+    video: VideoStream,
 }
 impl MovieStream {
     /// Deliver both prepared and newly decoded audio at the requested output rate.
@@ -108,9 +108,8 @@ impl MovieStream {
         let state = shared.clone();
         let MovieDecoder {
             audio: decoder_audio,
-            video: decoder_video,
+            video: mut decoder_video,
             format,
-            position,
             ..
         } = decoder;
         thread::Builder::new()
@@ -121,11 +120,10 @@ impl MovieStream {
                         Some(format!("{error:#}"));
                 }
             })?;
+        decoder_video.prepared = Mutex::new(video);
         Ok(Self {
             shared,
             video: decoder_video,
-            prepared: Mutex::new(video),
-            position,
         })
     }
     pub fn audio(&self) -> Arc<Pcm> {
@@ -139,49 +137,16 @@ impl MovieStream {
         lookahead: usize,
         position: Option<Duration>,
     ) -> Result<Option<VideoFrame>> {
-        if let Some(position) = position {
-            // Let the JPEG decoder skip pictures superseded by another due picture.
-            self.position.store(
-                position.as_nanos().try_into().unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
-        }
-        let mut latest = None;
-        loop {
-            if let Some(position) = position
-                && frames
-                    .front()
-                    .is_some_and(|frame| frame.timestamp <= position)
-            {
-                latest = frames.pop_front();
-                continue;
-            }
-            if frames.len() >= lookahead {
-                break;
-            }
-            let Some(frame) = self.try_video()? else {
-                break;
-            };
-            frames.push_back(frame);
-        }
-        Ok(latest)
+        self.video.advance_video(frames, lookahead, position)
     }
     pub fn try_video(&self) -> Result<Option<VideoFrame>> {
-        if let Some(frame) = self
-            .prepared
-            .lock()
-            .expect("movie frames poisoned")
-            .pop_front()
-        {
-            return Ok(Some(frame));
-        }
-        self.video.try_next()
+        self.video.try_video()
     }
     pub fn complete(&self) -> bool {
-        self.shared.audio.finished() && self.video.complete()
+        self.shared.audio.finished() && self.video_complete()
     }
     pub fn video_complete(&self) -> bool {
-        self.video.complete()
+        self.video.video_complete()
     }
     /// Offline consumers can outrun decoding after loading or GPU stalls. Wait
     /// before pulling PCM; live mixer and device callbacks must never call this.
@@ -216,5 +181,98 @@ impl MovieStream {
 impl Drop for MovieStream {
     fn drop(&mut self) {
         self.shared.cancelled.store(true, Ordering::Release);
+    }
+}
+
+/// A bounded decoder driven by the caller's clock. Credits supply their own
+/// music, so they need only this part of ordinary movie playback.
+pub struct VideoStream {
+    video: Track<VideoFrame>,
+    prepared: Mutex<VecDeque<VideoFrame>>,
+}
+
+impl Mpeg1 {
+    /// Credits use the music clock, independent of the background duration.
+    pub fn stream(self) -> Result<VideoStream> {
+        VideoStream::start(self, 2, None)
+    }
+}
+
+impl VideoStream {
+    pub(super) fn start(
+        mut reader: Mpeg1,
+        capacity: usize,
+        audio_duration: Option<Duration>,
+    ) -> Result<Self> {
+        let video = Track::start("movie-video-decoder", capacity, move |stop, sender| {
+            // Even late pictures may be references for the next frame. Decode
+            // in order and let the consumer choose the newest due picture.
+            let mut count = 0;
+            while !stop.load(Ordering::Acquire) {
+                let Some(frame) = reader.next_frame()? else {
+                    ensure!(count != 0, "movie contains no video frames");
+                    if let Some(audio) = audio_duration {
+                        let video = decoder::timestamp(reader.rate, count);
+                        ensure!(
+                            video.abs_diff(audio) < Duration::from_millis(100),
+                            "movie audio and video durations disagree: {audio:?} audio, {video:?} video"
+                        );
+                    }
+                    break;
+                };
+                count += 1;
+                sender
+                    .send(Ok(Some(frame)))
+                    .context("movie consumer closed")?;
+            }
+            Ok(())
+        })?;
+        Ok(Self {
+            video,
+            prepared: Default::default(),
+        })
+    }
+
+    pub fn advance_video(
+        &self,
+        frames: &mut VecDeque<VideoFrame>,
+        lookahead: usize,
+        position: Option<Duration>,
+    ) -> Result<Option<VideoFrame>> {
+        let mut latest = None;
+        loop {
+            if let Some(position) = position
+                && frames
+                    .front()
+                    .is_some_and(|frame| frame.timestamp <= position)
+            {
+                latest = frames.pop_front();
+                continue;
+            }
+            if frames.len() >= lookahead {
+                break;
+            }
+            let Some(frame) = self.try_video()? else {
+                break;
+            };
+            frames.push_back(frame);
+        }
+        Ok(latest)
+    }
+
+    pub(super) fn try_video(&self) -> Result<Option<VideoFrame>> {
+        if let Some(frame) = self
+            .prepared
+            .lock()
+            .expect("movie frames poisoned")
+            .pop_front()
+        {
+            return Ok(Some(frame));
+        }
+        self.video.try_next()
+    }
+
+    pub fn video_complete(&self) -> bool {
+        self.video.complete()
     }
 }

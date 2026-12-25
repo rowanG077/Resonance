@@ -8,10 +8,11 @@ mod gains;
 mod named_tests;
 #[path = "battle_audio/pcm.rs"]
 mod pcm;
-use resonance_battle::{ActionId, ActorId, Cue, Sound, VoicePriority, VoiceTiming};
+use resonance_battle::{ActionId, ActorId, ActorSet, Cue, Sound, VoicePriority, VoiceTiming};
+use resonance_content::battle_audio::document::SceneMix;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct VoiceId(u64);
+pub(crate) struct VoiceId(u64);
 use resonance_content::diagnostics::Diagnostics;
 
 #[cfg(test)]
@@ -26,6 +27,7 @@ pub(crate) struct Assets {
     sounds: resonance_content::resources::Catalogue<resonance_content::sound::Definition>,
     effect_spatial: [f32; 5],
     voice_spatial: [f32; 5],
+    scene_mix: Option<SceneMix>,
 }
 impl Assets {
     pub(crate) fn capture_named(
@@ -52,7 +54,25 @@ impl Assets {
             sounds: catalogue.sounds.clone(),
             effect_spatial: catalogue.definition.effect_spatial,
             voice_spatial: catalogue.definition.voice_spatial,
+            scene_mix: catalogue.definition.scene_mix,
         }))
+    }
+
+    /// The two dubs share an authored hold table. Use the same prepared
+    /// recording that the defeated actor's contact cue will play.
+    pub(crate) fn install_defeat_voice_clocks(
+        &self,
+        prepared: &mut resonance_game::battle::encounter::Prepared,
+    ) {
+        let Some(audio) = &prepared.feedback.contact_audio else {
+            return;
+        };
+        prepared.core.extend_enemy_defeat_holds(|actor| {
+            let line = audio.actors.get(actor.index())?.voices.defeat?;
+            let source = self.sound(line).ok()?;
+            let clip = source.clip().filter(|clip| !clip.pcm.is_empty())?;
+            Some(clip.duration_ticks())
+        });
     }
 
     pub(crate) fn recording(
@@ -120,8 +140,10 @@ pub(crate) struct Playback {
     control: Control,
     assets: Arc<Assets>,
     voices: Vec<PlayingVoice>,
+    started_lines: Vec<(VoiceId, Sound)>,
     pending_voices: Vec<VoiceRequest>,
     voice_streams_paused: bool,
+    scene_owners: ActorSet,
     next_voice: u64,
     handoff: Handoff,
 }
@@ -162,6 +184,29 @@ struct PlayingVoice {
 }
 
 impl Playback {
+    /// Report each admitted take once, newest first. A channel can be replaced
+    /// again in the same visit, and queued calls may select a different take.
+    pub(crate) fn take_started_lines(&mut self) -> impl Iterator<Item = (VoiceId, &sound::Key)> {
+        let assets = &self.assets;
+        self.started_lines
+            .drain(..)
+            .rev()
+            .filter_map(move |(id, sound)| {
+                let key = match sound {
+                    Sound::Named(handle) => &assets.sounds.entry(handle as usize).ok()?.0,
+                    Sound::Stream(index) => assets.mixer.bindings.voices.find(index.into())?,
+                    Sound::Cue(index) => assets.mixer.bindings.sounds.find(index.into())?,
+                };
+                Some((id, key))
+            })
+    }
+
+    pub(crate) fn line_playing(&self, id: VoiceId) -> bool {
+        self.voices
+            .iter()
+            .any(|voice| voice.playback == id && !voice.complete.load(Ordering::Acquire))
+    }
+
     pub(crate) fn native_music(&self, original: u16) -> Result<resonance_content::music::Key> {
         self.assets
             .mixer
@@ -181,6 +226,20 @@ impl Playback {
             }
         }
         busy
+    }
+
+    /// Idle-only cast responses also wait for reactions, chants and queued speech.
+    pub(crate) fn occupied_voices(&self) -> resonance_battle::ActorSet {
+        let mut occupied = resonance_battle::ActorSet::default();
+        for voice in &self.voices {
+            if !voice.complete.load(Ordering::Acquire) {
+                occupied.insert(voice.actor);
+            }
+        }
+        for voice in &self.pending_voices {
+            occupied.insert(voice.actor);
+        }
+        occupied
     }
 }
 #[derive(Clone)]
@@ -274,8 +333,10 @@ impl Playback {
             control: control.clone(),
             assets,
             voices: vec![],
+            started_lines: vec![],
             pending_voices: vec![],
             voice_streams_paused: false,
+            scene_owners: ActorSet::default(),
             next_voice: 0,
             handoff: Handoff::Beginning { settings, music },
         };
@@ -317,6 +378,31 @@ impl Playback {
             "battle audio handoff is pending"
         );
         self.control.enqueue_battle(command)
+    }
+
+    /// Follow committed reservations so cancellation and overlapping scenes use
+    /// the same lifetimes as gameplay. A full queue retries on the next frame.
+    pub(crate) fn update_scene_mix(&mut self, owners: impl Iterator<Item = ActorId>) -> Result<()> {
+        if self.assets.scene_mix.is_none() {
+            return Ok(());
+        }
+        let mut active = ActorSet::default();
+        for owner in owners {
+            active.insert(owner);
+        }
+        if active != self.scene_owners
+            && self
+                .assets
+                .diagnostics
+                .attempt(
+                    "battle scene mix",
+                    self.enqueue(Command::SceneOwners(active)),
+                )?
+                .is_some()
+        {
+            self.scene_owners = active;
+        }
+        Ok(())
     }
     /// Authored battle dialogue uses the existing spoken-line channel and its audible completion.
     pub(crate) fn event_audio(&self, commands: Vec<AudioCommand>) -> Result<()> {
@@ -396,6 +482,15 @@ impl Playback {
                         timing,
                     } => {
                         if action.is_some_and(|action| cancelled(actor, action)) {
+                            return Ok(());
+                        }
+                        if timing == VoiceTiming::IfIdle
+                            && (self.voices.iter().any(|playing| playing.actor == actor)
+                                || self
+                                    .pending_voices
+                                    .iter()
+                                    .any(|queued| queued.actor == actor))
+                        {
                             return Ok(());
                         }
                         let voice = VoiceRequest {
@@ -549,6 +644,7 @@ impl Playback {
             x,
             complete: complete.clone(),
         })?;
+        self.started_lines.push((playback, sound));
         self.voices.retain(|voice| voice.actor != actor);
         self.voices.push(PlayingVoice {
             actor,
@@ -646,6 +742,7 @@ pub(super) enum Command {
         actor: ActorId,
         percent: u8,
     },
+    SceneOwners(ActorSet),
     PauseVoiceStreams(bool),
     Stop(VoiceId),
     Music(Option<resonance_content::music::Key>, u16),
@@ -697,6 +794,7 @@ impl std::fmt::Debug for Command {
                 .field("actor", actor)
                 .field("percent", percent)
                 .finish(),
+            Self::SceneOwners(owners) => f.debug_tuple("SceneOwners").field(owners).finish(),
             Self::Stop(playback) => f.debug_tuple("Stop").field(playback).finish(),
             Self::Music(track, fade_ms) => {
                 f.debug_tuple("Music").field(track).field(fade_ms).finish()
@@ -777,7 +875,20 @@ struct Voice {
     complete: Arc<AtomicBool>,
 }
 impl Voice {
-    fn set_volume(&mut self, percent: u8, state: &Assets, settings: Settings) {
+    fn set_volume(
+        &mut self,
+        mut percent: u8,
+        owners: ActorSet,
+        state: &Assets,
+        settings: Settings,
+    ) {
+        // Conversation controls keep their own level under a scene.
+        if let Some(mix) = state.scene_mix
+            && owners != ActorSet::default()
+            && !owners.contains(self.actor)
+        {
+            percent = percent.min(mix.other_voice_percent);
+        }
         let level = |percent: u8| {
             usize::from(settings.voice) * usize::from(percent.min(100)) / 100
                 * usize::from(self.spatial_percent)
@@ -816,11 +927,19 @@ pub(super) struct State {
     effects: Vec<ScorePlayer>,
     voices: Vec<Voice>,
     voice_volumes: [u8; 256],
+    scene_owners: ActorSet,
+    scene_fade: Fade,
     stop_music: bool,
     voice_streams_paused: bool,
     limiter: Option<gains::PeakLimiter>,
 }
 impl State {
+    pub(super) fn scene_music(&self, level: u8) -> Option<(u8, Fade)> {
+        let mix = self.assets.scene_mix?;
+        let reduced = u16::from(level) * u16::from(mix.music_percent) / 100;
+        Some((reduced as u8, self.scene_fade))
+    }
+
     pub(super) fn limit_output(&mut self, output: &mut [f32; 2]) {
         if let Some(limiter) = &mut self.limiter {
             limiter.process(output);
@@ -911,6 +1030,8 @@ impl Frames {
                     effects,
                     voices: vec![],
                     voice_volumes: [100; 256],
+                    scene_owners: ActorSet::default(),
+                    scene_fade: Fade::new(0., 0., 0)?,
                     stop_music: false,
                     voice_streams_paused: false,
                 });
@@ -959,14 +1080,7 @@ impl Frames {
                     self.sound_bindings = state.field.sound_bindings;
                     for (slot, binding) in self.sound_bindings.clone().into_iter().enumerate() {
                         if let Some(cue) = binding {
-                            let result = self.start_sound(
-                                cue.prepared,
-                                cue.pan,
-                                cue.volume,
-                                Some(slot as u8),
-                                false,
-                                cue.battle_entry,
-                            );
+                            let result = self.start_sound(cue, Some(slot as u8), false);
                             self.assets
                                 .diagnostics
                                 .attempt("replay field sound", result)?;
@@ -1006,6 +1120,7 @@ impl Frames {
             } => {
                 let state = self.battle.as_mut().context("battle audio is not active")?;
                 let (pan, percent) = spatial(x, state.assets.effect_spatial)?;
+                let pan = score.initial_pan(pan);
                 let volume = if x.is_some() {
                     state.settings.battle_effects
                 } else {
@@ -1046,6 +1161,10 @@ impl Frames {
             } => {
                 let state = self.battle.as_mut().context("battle audio is not active")?;
                 let (pan, percent) = spatial(x, state.assets.voice_spatial)?;
+                let pan = match &source {
+                    Source::Score(score) => score.initial_pan(pan),
+                    Source::Stream(_) => pan,
+                };
                 let level = (u16::from(state.settings.voice) * u16::from(percent) / 100) as u8;
                 let source = match source {
                     Source::Score(score) => {
@@ -1058,7 +1177,9 @@ impl Frames {
                     }
                     Source::Stream(clip) => {
                         let ticks = match timing {
-                            VoiceTiming::Immediate | VoiceTiming::ShortIfDelayed(_) => 0,
+                            VoiceTiming::Immediate
+                            | VoiceTiming::IfIdle
+                            | VoiceTiming::ShortIfDelayed(_) => 0,
                             VoiceTiming::Victory => 18,
                             VoiceTiming::EnemyDefeat { final_enemy } => {
                                 // A cry during combat starts sooner than the final enemy's line.
@@ -1091,6 +1212,7 @@ impl Frames {
                 };
                 voice.set_volume(
                     state.voice_volumes[actor.index()],
+                    state.scene_owners,
                     &state.assets,
                     state.settings,
                 );
@@ -1109,7 +1231,28 @@ impl Frames {
                 let state = self.battle.as_mut().context("battle audio is not active")?;
                 state.voice_volumes[actor.index()] = percent.min(100);
                 for voice in state.voices.iter_mut().filter(|voice| voice.actor == actor) {
-                    voice.set_volume(percent, &state.assets, state.settings);
+                    voice.set_volume(percent, state.scene_owners, &state.assets, state.settings);
+                }
+            }
+            Command::SceneOwners(owners) => {
+                let state = self.battle.as_mut().context("battle audio is not active")?;
+                let mix = state.assets.scene_mix.context("missing battle scene mix")?;
+                let active = owners != ActorSet::default();
+                if active != (state.scene_owners != ActorSet::default()) {
+                    state.scene_fade = Fade::new(
+                        state.scene_fade.value(),
+                        if active { 1. } else { 0. },
+                        u64::from(mix.fade_ms),
+                    )?;
+                }
+                state.scene_owners = owners;
+                for voice in &mut state.voices {
+                    voice.set_volume(
+                        state.voice_volumes[voice.actor.index()],
+                        owners,
+                        &state.assets,
+                        state.settings,
+                    );
                 }
             }
             Command::PauseVoiceStreams(paused) => {
@@ -1245,6 +1388,7 @@ impl State {
         frame: u64,
         completions: &Completions,
     ) -> Result<()> {
+        self.scene_fade.advance(1);
         let diagnostics = &self.assets.diagnostics;
         let mut index = 0;
         while index < self.effects.len() {
@@ -1344,6 +1488,7 @@ mod tests {
             sounds: Default::default(),
             effect_spatial: [320., 5., 64., 0., 127.],
             voice_spatial: [320., 5., 64., 24., 104.],
+            scene_mix: None,
         })
     }
     fn settings() -> Settings {
@@ -1896,6 +2041,11 @@ mod tests {
             let (source, mut control) = Arc::new(mixer()).session();
             let mut frames = source.decoder();
             let mut prepared = assets();
+            Arc::get_mut(&mut prepared).unwrap().scene_mix = Some(SceneMix {
+                music_percent: 75,
+                fade_ms: 750,
+                other_voice_percent: 50,
+            });
             let mixer = Arc::get_mut(&mut Arc::get_mut(&mut prepared).unwrap().mixer).unwrap();
             mixer.voice_gains = std::array::from_fn(|i| (i as f32 / 127.).powi(2));
             test_insert_sound(mixer, 1, test_score());
@@ -1959,9 +2109,27 @@ mod tests {
                 assert_eq!(frames.battle.as_ref().unwrap().voices[0].playback, id);
                 assert!(!playback.voices[0].complete.load(Ordering::Acquire));
             }
-            // A command queued before a new voice must also duck its first notes.
+            // A scene ducks current voices and the first notes of replacements.
+            let other = ActorId::from_index(1)?;
+            playback.update_scene_mix([other].into_iter())?;
+            assert!((sample(&mut frames)? / full - (63_f32 / 127.).powi(2)).abs() < 0.001);
             playback.dispatch(&[Cue::VoiceVolume { actor, percent: 50 }, voice], |_| None)?;
             assert!((sample(&mut frames)? / full - (63_f32 / 127.).powi(2)).abs() < 0.001);
+            playback.dispatch(
+                &[Cue::VoiceVolume {
+                    actor,
+                    percent: 100,
+                }],
+                |_| None,
+            )?;
+            assert!((sample(&mut frames)? / full - (63_f32 / 127.).powi(2)).abs() < 0.001);
+            playback.update_scene_mix([other, actor].into_iter())?;
+            assert!((sample(&mut frames)? / full - 1.).abs() < 0.001);
+            playback.update_scene_mix([other].into_iter())?;
+            playback.dispatch(&[Cue::VoiceVolume { actor, percent: 0 }], |_| None)?;
+            assert_eq!(sample(&mut frames)?, 0.);
+            playback.update_scene_mix(std::iter::empty())?;
+            assert_eq!(sample(&mut frames)?, 0.);
             playback.dispatch(
                 &[Cue::VoiceVolume {
                     actor,
@@ -2302,6 +2470,14 @@ mod tests {
         assert!(playback.voices.is_empty());
         playback.dispatch(&[cue(VoicePriority::Reaction)], |_| None)?;
         assert_eq!(playback.voices.len(), 1);
+        // A shorter chant must yield even to a reaction, then expire.
+        let mut fallback = cue(VoicePriority::Action);
+        if let Cue::Voice { timing, .. } = &mut fallback {
+            *timing = VoiceTiming::IfIdle;
+        }
+        playback.dispatch(std::slice::from_ref(&fallback), |_| None)?;
+        assert_eq!(playback.voices[0].priority, VoicePriority::Reaction);
+        assert!(playback.pending_voices.is_empty());
         playback.dispatch(
             &[Cue::StopVoice {
                 actor: ActorId::from_index(11).unwrap(),
@@ -2312,6 +2488,8 @@ mod tests {
         frames.frame()?;
         assert!(playback.voices.is_empty());
         assert!(frames.battle.as_ref().unwrap().voices.is_empty());
+        playback.dispatch(&[fallback], |_| None)?;
+        assert_eq!(playback.voices[0].priority, VoicePriority::Action);
         Ok(())
     }
 
@@ -2853,6 +3031,11 @@ mod tests {
             let saved = frames.music.as_ref().unwrap().fade;
             let saved_reverb = frames.studio.music_reverb();
             let mut battle = assets();
+            Arc::get_mut(&mut battle).unwrap().scene_mix = Some(SceneMix {
+                music_percent: 75,
+                fade_ms: 5,
+                other_voice_percent: 50,
+            });
             test_insert_music(
                 Arc::get_mut(&mut Arc::get_mut(&mut battle).unwrap().mixer).unwrap(),
                 1,
@@ -2864,8 +3047,20 @@ mod tests {
                 settings(),
                 Some(test_music_key(1)),
             ))?;
-            for _ in 0..960 {
-                frames.frame()?;
+            let mut owners = ActorSet::default();
+            owners.insert(ActorId::from_index(0)?);
+            // Preserve the track fade under both directions of the scene fade.
+            let fade = Fade::new(0., 1., 40)?;
+            frames.music.as_mut().unwrap().fade = fade;
+            let start = frames.frame;
+            for (active, level) in [(owners, 68), (ActorSet::default(), 91)] {
+                frames.apply_battle_command(Command::SceneOwners(active))?;
+                for _ in 0..BLOCK_FRAMES * 3 {
+                    frames.frame()?;
+                }
+                let at = frames.frame - start - BLOCK_FRAMES as u64;
+                let expected = 12000. / 32768. * fade.value_at(at) * track.gains[level];
+                assert!((frames.music_block[0][0] - expected).abs() < 0.0001);
             }
             frames.apply_battle_command(Command::End(true))?;
             frames.command(AudioCommand::Music(MusicCommand::Resume))?;
@@ -3181,6 +3376,7 @@ mod tests {
             diagnostics: diagnostics.clone(),
             effect_spatial: DEFAULT_EFFECT_SPATIAL,
             voice_spatial: DEFAULT_VOICE_SPATIAL,
+            scene_mix: None,
         });
         let (source, mut control) = assets.mixer.clone().session();
         let mut frames = source.decoder();

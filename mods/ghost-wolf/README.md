@@ -1,14 +1,12 @@
 # Ghost Wolf modding example
 
 Ghost Wolf is an additive arte for Lloyd. Full imports install it automatically
-when the destination is missing or empty. The importer also archives and
-replaces copies generated in the old JSON format, preserving any edits in
-a hidden backup under the mods directory. To refresh a current-format copy,
-move it outside the mods directory before importing.
+when the destination is missing or empty. To refresh the example, move the
+installed copy outside the mods directory before importing.
 To try edits in this source directory without loading the installed copy, run
 
 ```sh
-cargo run --release -p resonance -- --assets local/all-assets --no-default-mods --mod mods/ghost-wolf
+cargo run --release -p resonance -- --assets local/steam-assets --no-default-mods --mod mods/ghost-wolf
 ```
 
 Edit the files and restart to prepare a new snapshot. Disabling the mod leaves
@@ -36,12 +34,11 @@ The learning patch maps `battle/artes/ghost-wolf` to its display order.
 The Unison placement uses the same path for recipe matching by default.
 Both patches preserve other entries.
 
-The effects reference the imported texture
-`battle/effects/common/textures/atlas-0-0-palette-0.ktx2`; this mod does not bundle
-it. Audio refers directly to the publisher's named owners:
-`audio/sounds/speech/battle/lloyd/voice-0104` and
-`audio/sounds/effects/cue-0060`. These are full resource keys, independent of
-runtime handles and original selector bindings.
+The effects use sprites from the imported common and technique textures
+and the Tethe’alla Base arena. Audio references Lloyd's voice at
+`audio/sounds/speech/english/btlstr/line-0094` and the sword sound at
+`audio/sounds/effects/btl/effect-058`. The chosen audio language determines
+the voice recording. All artwork and audio stay in your Steam library.
 
 ## Animation source
 
@@ -55,9 +52,8 @@ nix develop .#art --command blender mods/ghost-wolf/source/ghost-wolf.blend \
   --python-expr "import bpy; bpy.context.preferences.filepaths.file_preview_type = 'NONE'"
 ```
 
-The helper selects the declared body mesh and idle pose from `local/all-assets` and writes
-`local/ghost-wolf-preview/preview.blend`. It prepares the linked dependencies;
-it does not invent or alter the authored performance. Keep this library linked
+The helper reads Lloyd’s battle model and idle pose from `local/steam-assets`
+and writes `local/ghost-wolf-preview/preview.blend`. Keep this library linked
 when saving the source. Never pack or make the game meshes, textures, rigs or
 reference action local to the distributable `.blend`. The Blender launch also
 disables file thumbnails so saving does not embed a preview of game artwork.
@@ -88,8 +84,8 @@ absolute GLB channels. No numeric slot or preparation command selects this mode.
    forward-kinematics controls: rotating an upper arm carries its forearm, palm
    and sword with it. Pose the legs and feet together when changing a planted
    stance.
-3. The **Advanced · skin rings, fingers and attachments** bone collection exposes
-   the finer deformation and grip controls. The visible character is bound
+3. The **Advanced · skin rings and attachments** bone collection exposes
+   the finer deformation and attachment controls. The visible character is bound
    directly to the control rig; a separate native rig follows it for export.
    Large changes to a shoulder arc may also need adjustments to these skin-ring
    keys; this preserves the native model's deformation controls rather than
@@ -161,8 +157,7 @@ Ability Plus equipped, three forward normal attacks can lead into Ghost Wolf,
 Lightning Tiger, and Sword Rain: Alpha. A miss still completes the movement and
 recovery; interruption stops the pass and clears its collision override.
 
-The voice event uses Lloyd's imported “Take this!” recording by its full named
-sound key. Native sword ribbons follow the blades. The effect bank
+Native sword ribbons follow the blades. The effect bank
 adds blue-white arte light and a stronger second impact while the animation
 continues through contact. The design adapts Yuri's Ghost Wolf from Vesperia to
 Lloyd's twin blades; it does not need Vesperia assets at runtime.
@@ -179,6 +174,6 @@ cargo test --offline -p resonance-content ghost_wolf_assets_are_editable_with_im
 
 It checks that the motion contains no meshes, skins, images, materials, textures,
 native hierarchy, rest transforms or external buffers. It binds the named tracks,
-checks gameplay/animation timing, and prepares the imported effect texture through
-the base library. This CPU check does not establish in-game playback or GPU output;
+checks gameplay/animation timing, and verifies the effect texture paths
+against a small fixture library. This CPU check does not establish in-game playback or GPU output;
 those require the current cooked base and the enabled mod.

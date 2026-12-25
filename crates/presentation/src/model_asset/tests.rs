@@ -351,12 +351,15 @@ fn fixture() -> (WorldAsset, Mat4, Mat4) {
             joints: vec![second, first],
         },
     ));
-    world.spawn((
-        local,
-        ChildOf(wrapper),
-        Mesh3d::default(),
-        crate::materials::MaterialSlot(1),
-    ));
+    // Reuse mesh 0 on the parent. Hiding joint 1 must leave this copy visible.
+    for slot in [0, 1] {
+        world.spawn((
+            local,
+            ChildOf(wrapper),
+            Mesh3d::default(),
+            crate::materials::MaterialSlot(slot),
+        ));
+    }
     // Neither this branch nor non-joint wrappers need live entities.
     world.spawn((Transform::from_xyz(99., 0., 0.), ChildOf(root)));
     (
@@ -385,16 +388,17 @@ fn prepared_layout_preserves_affine_suffixes_and_validates_ancestry() -> Result<
     data.check_bones(0)?;
     assert_eq!(
         data.render.len(),
-        4,
+        5,
         "only draws and skin joints need live battle entities"
     );
     for &index in &data.render {
         let node = &data.nodes[index];
         let Some(draw) = &node.draw else { continue };
-        if draw.slot.0 == 0 {
+        if let Some(skin) = &draw.skin {
+            assert_eq!(draw.slot.0, 0);
             assert_eq!(node.bone, Some(1));
+            assert!(data.bone_chain(node).eq([1, 0]));
             assert!(node.suffix.abs_diff_eq(local, 0.00001));
-            let skin = draw.skin.as_ref().unwrap();
             assert_eq!(
                 skin.joints
                     .iter()
@@ -409,8 +413,8 @@ fn prepared_layout_preserves_affine_suffixes_and_validates_ancestry() -> Result<
             );
         } else {
             assert_eq!(node.bone, Some(0));
+            assert!(data.bone_chain(node).eq([0]));
             assert!(node.suffix.abs_diff_eq(nested, 0.00001));
-            assert!(draw.skin.is_none());
         }
     }
     let data = Arc::new(data);

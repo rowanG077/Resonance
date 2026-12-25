@@ -2,7 +2,7 @@
 use anyhow::{Context as ContextExt, Result, ensure};
 use resonance_audio::recording::{Player, Prepared};
 use resonance_audio::stream::{StreamIdentity, StreamReader};
-use resonance_content::{library::Snapshot, music};
+use resonance_content::{field_audio::mix, library::Snapshot, music};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -10,7 +10,6 @@ use std::{
 
 struct Entry {
     identity: StreamIdentity,
-    tables: Arc<[u8]>,
     recording: Weak<Recording>,
 }
 
@@ -27,23 +26,22 @@ impl Cache {
     ) -> Result<Arc<Recording>> {
         let file = music::capture(snapshot, path, cancelled)?;
         let identity = file.identity()?;
-        let tables = snapshot.read(resonance_audio::effect::recipe::TABLES, 4 * 1024 * 1024)?;
+        let gains = mix::Mix::music_gains(snapshot)?;
         self.0.retain(|_, entry| entry.recording.strong_count() > 0);
         if let Some(entry) = self.0.get(path)
             && identity.as_ref() == Some(&entry.identity)
-            && resonance_content::same_bytes(&tables, &entry.tables)
             && let Some(recording) = entry.recording.upgrade()
+            && recording.gains == gains
         {
             ensure!(!cancelled(), "music preparation cancelled");
             return Ok(recording);
         }
-        let recording = Recording::prepare(file, &tables, path, cancelled)?;
+        let recording = Recording::prepare(file, gains, path, cancelled)?;
         if let Some(identity) = identity {
             self.0.insert(
                 path.into(),
                 Entry {
                     identity,
-                    tables,
                     recording: Arc::downgrade(&recording),
                 },
             );
@@ -89,27 +87,17 @@ impl Recording {
     ) -> Result<Arc<Self>> {
         let captured = music::capture(snapshot, path, cancelled)
             .with_context(|| format!("music recording {path}"))?;
-        let tables = snapshot.read(resonance_audio::effect::recipe::TABLES, 4 * 1024 * 1024)?;
-        Self::prepare(captured, &tables, path, cancelled)
+        let gains = mix::Mix::music_gains(snapshot)?;
+        Self::prepare(captured, gains, path, cancelled)
     }
 
     fn prepare(
         captured: StreamReader,
-        tables: &[u8],
+        gains: [f32; 128],
         path: &str,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Arc<Self>> {
         let main = Prepared::from_source(captured).with_context(|| format!("music FLAC {path}"))?;
-        // Baking removes the synthesizer that used to apply this curve. Keep
-        // the user's music slider on the same scale as the live effect mixer.
-        #[derive(serde::Deserialize)]
-        struct Tables {
-            mix: resonance_audio::mix::Tables,
-        }
-        let tables: Tables = serde_json::from_slice(tables)
-            .with_context(|| format!("decode {}", resonance_audio::effect::recipe::TABLES))?;
-        tables.mix.validate()?;
-        let gains = std::array::from_fn(|i| tables.mix.volume[i]);
         ensure!(!cancelled(), "music preparation cancelled");
         Ok(Arc::new(Self { main, gains }))
     }

@@ -1,5 +1,5 @@
 //! A short, independent notice; the accumulated reward belongs to gameplay.
-use super::super::{Batch, BitmapFont, text};
+use super::super::{Art, Batch, text};
 use anyhow::Result;
 use resonance_battle::{BattleFrame, Cue, TechnicalSmash};
 
@@ -29,11 +29,13 @@ impl Notice {
         }
     }
 
-    pub fn draw(&self, font: &BitmapFont, fraction: f32, batch: &mut Batch) -> Result<()> {
+    pub fn draw(&self, art: &Art, fraction: f32, batch: &mut Batch) -> Result<()> {
         let Some((bonuses, total, age)) = self.0 else {
             return Ok(());
         };
         let age = age as f32 + fraction;
+        let font = &art.font;
+        let captions = &art.captions;
         let fade = (age - HOLD_TICKS as f32).max(0.);
         let alpha = ((age * 16.).min(255.) - fade * 6.).round() as u8;
         let x = -4. * (FADE_IN_TICKS as f32 - age).max(0.) - fade * (fade - 1.).max(0.) / 32.;
@@ -48,7 +50,7 @@ impl Notice {
             text::italic(
                 batch,
                 font,
-                "TECHNICAL SMASH!",
+                &captions.technical_smash,
                 [x + offset[0], 40. + offset[1]],
                 [16., 22.],
                 13.,
@@ -66,29 +68,30 @@ impl Notice {
                 colors,
             )?;
         }
-        let combo = format!("{} HITS", bonuses.combo_hits);
+        let combo = format!("{} {}", bonuses.combo_hits, captions.hits);
         let mut y = 68.;
         for (earned, label) in [
             (bonuses.combo_hits != 0, combo.as_str()),
-            (bonuses.no_damage, "NO DAMAGE"),
-            (bonuses.aerial, "AERIAL"),
-            (bonuses.summon, "SUMMON"),
-            (bonuses.high_speed, "HIGH SPEED"),
-            (bonuses.consecutive, "CONTINUE"),
-            (bonuses.counter, "COUNTER"),
-            (bonuses.skill, "SKILL"),
+            (bonuses.no_damage, &captions.no_damage),
+            (bonuses.aerial, &captions.aerial),
+            (bonuses.summon, &captions.summon),
+            (bonuses.high_speed, &captions.high_speed),
+            (bonuses.consecutive, &captions.consecutive),
+            (bonuses.counter, &captions.counter),
+            (bonuses.skill, &captions.skill),
         ] {
             if !earned {
                 continue;
             }
+            let scale = text::fit_columns(label, 10);
             for (offset, colors) in [(2., [[0, 0, 64, alpha / 2]; 2]), (0., detail)] {
                 text::italic(
                     batch,
                     font,
                     label,
                     [x + 16. + offset, y + offset],
-                    [14., 18.],
-                    13.,
+                    [14. * scale, 18.],
+                    13. * scale,
                     8.,
                     colors,
                 )?;

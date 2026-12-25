@@ -51,8 +51,6 @@ fn menu_files() -> Arc<resonance_content::prepared::Files> {
     scene_files(&common::original(340))
 }
 fn classroom(mut entry: FieldEntry) -> FieldSession {
-    // This device-free fixture acknowledges playback in skip_movie(). It must
-    // still bind the opening movie just like a prepared field package does.
     entry.menu_files = menu_files();
     let data = entry
         .data
@@ -61,15 +59,6 @@ fn classroom(mut entry: FieldEntry) -> FieldSession {
     if entry.persistent.party.is_none() {
         entry.persistent.party = Some(Party::new(&data, Default::default()).unwrap());
     }
-    let mut snapshot = entry.menu_files.library().unwrap().snapshot();
-    let key = entry
-        .menu_files
-        .library()
-        .unwrap()
-        .native_key::<resonance_content::movie::Definition>(1)
-        .unwrap();
-    resonance_content::movie::capture(&mut snapshot, &key).unwrap();
-    entry.available_movies.insert(key);
     entry.menu_data = Some(Arc::new(MenuData::load(&entry.menu_files).unwrap()));
     entry.text = Arc::new(resonance_content::session::GameText::load(&entry.menu_files).unwrap());
     let assets: FieldAssets = entry.menu_files.field(&common::original(340)).unwrap();
@@ -434,7 +423,7 @@ fn party_order_and_field_leader_survive_menu_close_and_field_restart() {
 }
 
 #[test]
-#[ignore = "requires locally cooked GQSEAF menus/classroom; no devices"]
+#[ignore = "requires locally imported Steam menus/classroom; no devices"]
 fn customization_drafts_commit_and_confirm_destructive_changes() {
     use resonance_content::{
         arte::elemental,
@@ -455,7 +444,10 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
         }
     }
     let data = session_data();
-    let party = Party::new(&data, Default::default()).unwrap();
+    let options = cooked::<resonance_content::options::Document>(CUSTOMIZE_PATH);
+    let defaults = options.validated_defaults().unwrap();
+    let mut party = Party::new(&data, Default::default()).unwrap();
+    party.settings.preferences.message_speed = 5;
     let original = party.settings.preferences.clone();
     let mut session = classroom(classroom_entry(&data, party, 2000));
     advance_to(&mut session, |s| s.checkpoint().is_ok(), |_, _| false);
@@ -465,10 +457,8 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
     }
     let menu = session.menu.as_ref().unwrap();
     assert_eq!(menu.page, Page::Customize);
-    assert_eq!(
-        menu.customize.draft,
-        menu.customize_data().unwrap().defaults
-    );
+    assert_eq!(menu.customize.draft, original);
+    assert_eq!(menu.customize_data().unwrap().defaults, defaults);
     for key in [Right, Up, Accept] {
         press(&mut session, key);
     }
@@ -520,10 +510,10 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
     assert!(expected.learn_elemental_artes);
     assert!(expected.learn_both_arte_paths);
     expected.validate().unwrap();
-    assert_eq!(expected.message_speed, 4);
+    assert_eq!(expected.message_speed, 6);
     assert_eq!(expected.battle_rank, 1);
     assert_eq!((expected.window, expected.background), (2, 4));
-    assert_eq!(expected.colors.menu, [88, 72, 64, 216]);
+    assert_eq!(expected.colors.menu, [144, 96, 72, 224]);
     assert_eq!(expected.volumes.channels(), [120, 120, 120, 127, 127]);
     assert_eq!(expected.keymap, original.keymap);
     assert!(
@@ -608,7 +598,7 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
     for key in [Accept, Down, Down, Accept, Up, Right, Accept] {
         press(&mut session, key);
     }
-    assert_eq!(session.menu.as_ref().unwrap().customize.draft, original);
+    assert_eq!(session.menu.as_ref().unwrap().customize.draft, defaults);
     press(&mut session, Cancel);
     assert_eq!(
         session.menu.as_ref().unwrap().customize.focus,
@@ -711,11 +701,7 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
     );
 
     // Title preferences also affect existing saves when they are loaded later.
-    let mut title = Menu::title_customize(
-        expected,
-        cooked::<resonance_content::options::Document>(CUSTOMIZE_PATH),
-    )
-    .unwrap();
+    let mut title = Menu::title_customize(expected, options).unwrap();
     press_menu(&mut title, Default::default());
     title.customize.draft.learn_both_arte_paths = false;
     press_menu(&mut title, Cancel.input());
@@ -1078,8 +1064,9 @@ fn cooking_menu_commits_party_and_rng_and_preserves_them_in_saves() {
 }
 
 #[test]
-#[ignore = "requires locally cooked GQSEAF synopsis/classroom; no devices"]
+#[ignore = "requires locally cooked Steam synopsis/classroom; no devices"]
 fn synopsis_script_records_variants_paging_and_saved_metadata() {
+    use resonance_content::menu_data::SYNOPSIS_TEXT_ROWS;
     use resonance_events::{EventRuntime, GameWorld, ResourceLibrary};
     use resonance_game::menu::Page;
     use symphonia_script::{NativeCall, Width};
@@ -1186,11 +1173,18 @@ fn synopsis_script_records_variants_paging_and_saved_metadata() {
     for key in [Previous, Previous, Down, Down, Down, Accept] {
         press(&mut session, key);
     }
-    let (entry, record) = session.menu.as_ref().unwrap().synopsis_entry().unwrap();
-    assert_eq!(entry.title, "Iselia Forest");
+    let menu = session.menu.as_ref().unwrap();
+    assert_eq!(menu.synopsis_records()[menu.synopsis.row], 4);
+    let (entry, record) = menu.synopsis_entry().unwrap();
     assert_eq!(record.value, 2);
-    assert_eq!(entry.lines(record.value).len(), 30);
-    assert_eq!(entry.lines(1).len(), 14);
+    assert_eq!(entry.lines(record.value), entry.updates[&2].as_slice());
+    assert!((1..=SYNOPSIS_TEXT_ROWS).contains(&entry.lines(1).len()));
+    assert!(entry.lines(record.value).len() > SYNOPSIS_TEXT_ROWS);
+    press(&mut session, Next);
+    assert_eq!(
+        session.menu.as_ref().unwrap().synopsis.line,
+        SYNOPSIS_TEXT_ROWS
+    );
     assert_eq!(
         session.events.tick(),
         tick,
@@ -2265,14 +2259,14 @@ fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
     for key in [Accept, Right, Accept] {
         press(&mut menu, key);
     }
-    assert_eq!(menu.rename.value, "MIoyd");
+    assert_eq!(menu.rename.value, "Mloyd");
     for key in [Cancel, Up, Accept] {
         press(&mut menu, key);
     }
     settle(&mut menu);
     assert_eq!(menu.page, Page::Status);
-    assert_eq!(menu.character_name(0), "MIoyd");
-    assert_eq!(menu.full_name(0).unwrap(), "MIoyd Irving");
+    assert_eq!(menu.character_name(0), "Mloyd");
+    assert_eq!(menu.full_name(0).unwrap(), "Mloyd Irving");
     let saved = serde_json::to_value(menu.checkpoint.as_ref().unwrap()).unwrap();
     press(&mut menu, Accept);
     settle(&mut menu);
@@ -2341,7 +2335,7 @@ fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
         EventRuntime::with_state(program, Arc::new(library), world, Default::default()).unwrap();
     let dialogue = &events.world.dialogue[&0];
     for message in [&dialogue.speaker, &dialogue.body] {
-        assert!(matches!(&message.tokens[..], [TextToken::Text { text }] if text == "MIoyd"));
+        assert!(matches!(&message.tokens[..], [TextToken::Text { text }] if text == "Mloyd"));
     }
     let mut invalid = restored.progress.party;
     invalid.members[0].name = Some("Bad\nName".into());
@@ -3048,7 +3042,7 @@ fn advance_to(
 }
 
 #[test]
-#[ignore = "requires locally cooked GQSEAF classroom assets; no devices"]
+#[ignore = "requires locally imported Steam classroom assets; no devices"]
 fn skit_playback_suspends_field_and_persists_viewed_state() {
     let skits = Arc::new(common::skits());
     let data: Arc<SessionData> = session_data();
@@ -3165,7 +3159,7 @@ fn skit_playback_suspends_field_and_persists_viewed_state() {
         &files,
         restored.events.resources(),
         &key,
-        program,
+        program.clone(),
     )
     .unwrap();
     restored
@@ -3207,16 +3201,16 @@ fn skit_playback_suspends_field_and_persists_viewed_state() {
         }
     }
     assert!(restored.active_skit.is_none(), "skit never completed");
-    assert_eq!(
-        subtitles,
-        [
-            "I wonder if Raine is going to be mad at us.",
-            "Don't worry. All we have to do is\nget back to class before she does.",
-            "But wasn't Professor Raine\ngoing to the temple, too?",
-            "What if we run into her?",
-            "Ah, haha...we'll be fine...probably.",
-        ]
-    );
+    // Skit 600 shows all five localized lines once, in message-table order.
+    assert_eq!(subtitles.len(), 5);
+    for (index, subtitle) in subtitles.iter().enumerate() {
+        let [symphonia_script::message::Token::Text { text }] =
+            program.messages()[index].tokens.as_slice()
+        else {
+            panic!("expected plain text in skit 600 message {index}");
+        };
+        assert_eq!(subtitle, text, "skit 600 message {index}");
+    }
     let saved = restored.checkpoint().unwrap();
     assert!(
         saved
@@ -3421,18 +3415,21 @@ fn classroom_examination_and_rewards_survive_repeated_interaction_and_reload() {
 }
 
 #[test]
-#[ignore = "requires the original GQSEAF skits; scenario/resource coverage, no devices"]
+#[ignore = "requires locally imported Steam skits; scenario/resource coverage, no devices"]
 fn cooked_skit_scenarios_have_complete_native_and_portrait_resources() {
     use resonance_events::{EventRuntime, GameWorld, ResourceLibrary};
     let library = common::library();
     let catalog = Arc::new(common::skits());
-    // The discs contain 475 bound scenarios and 12 additional skit packages.
-    assert_eq!(catalog.bindings.iter().count(), 475);
-    assert_eq!(catalog.definitions.len(), 487);
+    // Steam supplies 471 scenarios with native bindings.
+    assert_eq!(catalog.bindings.iter().count(), 471);
+    assert_eq!(catalog.definitions.len(), 471);
     let traitors_key = catalog
         .native_skit(symphonia_constants::SkitId::Traitors as u32)
         .unwrap();
     assert_eq!(traitors_key.as_str(), "skits/traitors");
+    let debugger_key = catalog
+        .native_skit(symphonia_constants::SkitId::EmptyId5 as u32)
+        .unwrap();
     let text: Arc<resonance_content::session::GameText> = Arc::new(common::game_text());
     let mut failures = Vec::new();
     let data: Arc<SessionData> = session_data();
@@ -3478,8 +3475,11 @@ fn cooked_skit_scenarios_have_complete_native_and_portrait_resources() {
                 EventRuntime::with_state(idle.clone(), resources, world, Default::default())?;
             let mut playback =
                 resonance_game::skit::Playback::start(&prepared, &mut parent, true, false, None)?;
-            // Traitors uses Zelos's fifth native file handle as the X target.
-            // Observe both his travel and his arrival so a skipped MoveActor fails.
+            if key == debugger_key {
+                // The interactive portrait debugger polls held Right to exit.
+                playback.events.world.input.held = [Button::Right].into();
+            }
+            // Steam's Traitors moves Zelos 620 pixels to the right in 30 ticks.
             let traitors = key == traitors_key;
             let mut zelos_departed = None;
             let mut zelos_arrived = None;
@@ -3496,7 +3496,7 @@ fn cooked_skit_scenarios_have_complete_native_and_portrait_resources() {
                             || zelos_departed
                                 .zip(zelos_arrived)
                                 .is_some_and(|(first, last)| last - first + 1 == 30),
-                        "Zelos must reach the fifth native portrait handle over 30 updates, observed {zelos_departed:?} to {zelos_arrived:?}"
+                        "Zelos must reach (1040, 200) over 30 updates, observed {zelos_departed:?} to {zelos_arrived:?}"
                     );
                     return Ok(());
                 }
@@ -3512,10 +3512,10 @@ fn cooked_skit_scenarios_have_complete_native_and_portrait_resources() {
                 {
                     if traitors && portrait.id == symphonia_constants::CharacterId::Zelos as i32 {
                         let [x, y, _] = portrait.position;
-                        if x < 0. {
+                        if x > 420. {
                             zelos_departed.get_or_insert(tick);
                         }
-                        if (x + 131_068.).abs() < 1. && (y + 100.).abs() < 1. {
+                        if (x - 1040.).abs() < 1. && (y - 200.).abs() < 1. {
                             zelos_arrived.get_or_insert(tick);
                         }
                     }
@@ -3616,10 +3616,10 @@ fn steady_keyboard_walking_keeps_the_walk_clip_across_loops() {
 }
 
 #[test]
-#[ignore = "requires locally cooked GQSEAF classroom assets; no devices"]
+#[ignore = "requires locally imported Steam classroom assets; no devices"]
 fn eraser_impact_plays_sound_and_dust_grows_fades_and_expires() {
     use resonance_events::{AudioCommand, NamedAudioCommand};
-    let impact_sound: resonance_content::sound::Key = common::original(236);
+    let impact_sound: resonance_content::sound::Key = common::original(2317);
     let is_impact = |command: &AudioCommand| matches!(command, AudioCommand::Named(NamedAudioCommand::Sound { sound, .. }) if sound == &impact_sound);
     let mut session = classroom(Default::default());
     for _ in 0..20_000 {
@@ -3917,9 +3917,9 @@ fn conversations_wait_for_facing_then_return_smoothly_for_colette_and_a_classmat
 }
 
 #[test]
-#[ignore = "requires locally cooked GQSEAF classroom assets; no devices"]
+#[ignore = "requires locally imported Steam classroom assets; no devices"]
 fn walking_to_the_door_runs_both_choices_and_joins_the_party_once() {
-    let fanfare: resonance_content::sound::Key = common::original(80);
+    let fanfare: resonance_content::sound::Key = common::original(2318);
     let assets: FieldAssets = common::field(340);
     let data: Arc<SessionData> = session_data();
     for stay in [false, true] {
@@ -4198,7 +4198,7 @@ fn original_chosen_answer_waits_for_its_complete_spoken_audio() {
 }
 
 #[test]
-#[ignore = "requires locally cooked GQSEAF classroom assets"]
+#[ignore = "requires locally imported Steam classroom assets"]
 fn original_classroom_reaches_control_walks_and_runs_every_child_conversation() {
     let mut session = classroom(Default::default());
     advance_to(
@@ -4220,13 +4220,11 @@ fn original_classroom_reaches_control_walks_and_runs_every_child_conversation() 
     );
     assert_eq!(session.events.world.actors[&1].position, [92., -679., 0.]);
     let camera = session.events.world.field_camera.as_ref().unwrap();
-    // Independent classroom-lesson-four-silent Dolphin checkpoint.
-    for (actual, expected) in camera.position.into_iter().zip([75.44142, -1278., 186.]) {
-        assert!((actual - expected).abs() < 0.002);
-    }
-    assert_eq!(camera.target, [92., -329., 87.]);
+    // At Lloyd's starting position the Steam classroom clamps both X coordinates.
+    assert_eq!(camera.position, [66., -1278., 186.]);
+    assert_eq!(camera.target, [83., -329., 87.]);
     // The window-side attribute regions select a different script light.
-    // These are the current colors in the same independent Dolphin state.
+    // The colors match the classroom-lesson-four-silent Dolphin checkpoint.
     for id in [1, 2, 301, 303, 304, 305] {
         let light = session.character_light(id);
         assert_eq!(light.shade, [45; 3], "actor {id}");
@@ -4329,7 +4327,7 @@ fn original_classroom_reaches_control_walks_and_runs_every_child_conversation() 
     // above. This covers dialogue/glyph behavior, not their navigation paths.
     let art: resonance_content::font::DialogueArt = cooked("ui/dialogue.jsonc");
     let font: resonance_content::font::BitmapFont = cooked(art.font);
-    let mut saw_curly_quote = false;
+    let mut saw_quote = false;
     for actor in 301..=306 {
         assert!(session.events.interact(actor).unwrap(), "child {actor}");
         let mut saw_dialogue = false;
@@ -4342,9 +4340,10 @@ fn original_classroom_reaches_control_walks_and_runs_every_child_conversation() 
                 .unwrap();
             for player in session.dialogue.values().filter(|p| !p.closed) {
                 saw_dialogue = true;
+                // The English Steam script uses two apostrophes for a quotation mark.
+                saw_quote |= player.current().text().contains("''");
                 for glyph in &player.current().glyphs {
                     let ch = glyph.character;
-                    saw_curly_quote |= ch == '“';
                     assert!(
                         ch == '\n' || font.glyphs.contains_key(&ch),
                         "child {actor} requested uncooked glyph {ch:?}"
@@ -4362,10 +4361,7 @@ fn original_classroom_reaches_control_walks_and_runs_every_child_conversation() 
             "child {actor} did not finish"
         );
     }
-    assert!(
-        saw_curly_quote,
-        "reported curly-quote conversation was not exercised"
-    );
+    assert!(saw_quote, "quoted conversation was not exercised");
 }
 
 #[test]

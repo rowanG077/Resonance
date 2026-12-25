@@ -12,21 +12,20 @@ use symphonia_constants::CommonEffect;
 pub struct Inventory<'a> {
     pub party: &'a resonance_events::party::Party,
     pub menus: &'a resonance_content::menu_data::MenuData,
+    pub font: Option<&'a resonance_content::font::BitmapFont>,
     pub roster: &'a [(ActorId, resonance_content::characters::Key)],
 }
 impl Inventory<'_> {
-    pub fn name(&self, owner: &resonance_content::characters::Key) -> Result<&str> {
+    pub fn name(&self, owner: &resonance_content::characters::Key) -> Result<String> {
         let member = self
             .party
             .member(owner)
             .context("missing inventory actor owner")?;
-        member
-            .display_name(self.menus)
-            .context("missing inventory actor caption")
+        Ok(member.rendered_name(self.menus, self.font)?.into_owned())
     }
 }
 
-/// Scene feedback for committed item releases. Each use requests one user voice.
+/// Scene feedback for committed item releases.
 #[derive(Clone)]
 pub struct Feedback {
     pub use_effect: EffectAppearance,
@@ -41,6 +40,7 @@ pub struct Feedback {
 pub struct ActorFeedback {
     pub use_offset: [f32; 3],
     pub used: Option<Sound>,
+    pub for_ally: Option<Sound>,
     pub discovery: Option<Sound>,
 }
 
@@ -84,15 +84,12 @@ pub fn prepare<'a>(
         feedback.push(ActorFeedback {
             use_offset: resolver.party_table().member(character)?.item_use_offset,
             used: resolver.select(source.clone(), |v| v.item_use.clone(), &mut resolve)?,
-            discovery: if resolver.original_role(&source)? == Some(super::party::Character::Raine) {
-                resolver.original_voice(
-                    source.clone(),
-                    Some(voice::Sound::from(BattleCue::RaineLearnedArte)),
-                    &mut resolve,
-                )?
-            } else {
-                None
-            },
+            for_ally: resolver.select(source.clone(), |v| v.item_for_ally.clone(), &mut resolve)?,
+            discovery: resolver.select_original(
+                source,
+                |v| v.item_discovery.clone(),
+                &mut resolve,
+            )?,
         });
     }
     Ok((
@@ -154,12 +151,12 @@ pub(super) fn policies(
                 Source::Acuity => Effect::Buff(Buff::Acuity),
                 Source::PhysicalAilmentGuard => Effect::Buff(Buff::PhysicalAilmentGuard),
                 Source::MagicalAilmentGuard => Effect::Buff(Buff::MagicalAilmentGuard),
-                Source::PhysicalBarrier { persistent } => {
-                    Effect::Buff(Buff::PhysicalBarrier { persistent })
-                }
-                Source::MagicalBarrier { persistent } => {
-                    Effect::Buff(Buff::MagicalBarrier { persistent })
-                }
+                Source::PhysicalBarrier { persistent } => Effect::Buff(Buff::PhysicalBarrier {
+                    duration: (!persistent).then_some(900),
+                }),
+                Source::MagicalBarrier { persistent } => Effect::Buff(Buff::MagicalBarrier {
+                    duration: (!persistent).then_some(900),
+                }),
                 Source::Quartz { element } => Effect::Buff(Buff::Quartz(element)),
                 Source::Scan => Effect::Scan,
                 Source::AllDivide => Effect::AllDivide,

@@ -1,6 +1,15 @@
 //! Recover optional selections and history without inventing progression.
 use super::*;
 
+fn recover_name(saved: &mut Option<String>, max: usize) {
+    if let Some(name) = saved {
+        *name = name.chars().filter(|c| !c.is_control()).take(max).collect();
+        if name.is_empty() {
+            *saved = None;
+        }
+    }
+}
+
 fn strategy(choices: &mut [u8; 3]) {
     for (choice, count) in choices
         .iter_mut()
@@ -37,27 +46,17 @@ impl Party {
         }
         if let Some(presets) = &mut self.strategy_presets {
             for preset in presets {
-                preset.name = preset
-                    .name
-                    .chars()
-                    .filter(|c| c.is_ascii_graphic() || *c == ' ')
-                    .take(7)
-                    .collect();
-                if preset.name.is_empty() {
-                    preset.name = "Custom".into();
-                }
+                recover_name(
+                    &mut preset.name,
+                    resonance_content::menu_data::STRATEGY_NAME_CHARACTERS,
+                );
                 for choices in preset.members.values_mut() {
                     strategy(choices);
                 }
             }
         }
         for member in &mut self.members {
-            if let Some(name) = &mut member.name {
-                *name = name.chars().filter(|c| !c.is_control()).take(12).collect();
-                if name.is_empty() {
-                    member.name = None;
-                }
-            }
+            recover_name(&mut member.name, 12);
             strategy(&mut member.strategy);
         }
     }

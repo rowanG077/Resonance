@@ -7,6 +7,27 @@ use resonance_game::TitleState;
 use std::{fs, path::PathBuf, thread};
 
 #[test]
+fn movie_frame_fits_the_viewport_at_its_encoded_aspect_ratio() {
+    let wide = crate::Resolution {
+        width: 1280,
+        height: 720,
+    };
+    let standard = crate::Resolution::default();
+    for (width, height, display, expected) in [
+        (640, 360, wide, Vec2::new(480. * 16. / 9., 480.)),
+        (640, 360, standard, Vec2::new(640., 360.)),
+        (640, 480, wide, Vec2::new(640., 480.)),
+        (1920, 1080, standard, Vec2::new(640., 360.)),
+    ] {
+        assert!(
+            movie_scale(width, height, display)
+                .truncate()
+                .abs_diff_eq(expected, 0.001)
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires cooked opening/classroom movies; no window or audio device"]
 fn movie_soundtrack_respects_music_volume_and_stereo() {
     use bevy::ecs::system::RunSystemOnce;
@@ -84,15 +105,18 @@ fn subtitles_follow_media_time_when_video_is_held() {
         asset: Some(Format {
             width: 640,
             height: 480,
-            frame_duration: Duration::from_micros(33367),
+            frame_rate: resonance_media::FrameRate {
+                numerator: 30_000,
+                denominator: 1001,
+            },
             sample_rate: 32028,
-            audio_frames: Some(106868),
+            audio_frames: 106868,
         }),
         ..Default::default()
     };
     assert_eq!(movie.timeline_frame(None), Some(5)); // Static capture.
     assert_eq!(
-        movie.timeline_frame(Some(Duration::from_micros(333670))),
+        movie.timeline_frame(Some(Duration::from_nanos(333_666_667))),
         Some(10)
     );
     assert_eq!(
@@ -105,7 +129,7 @@ fn subtitles_follow_media_time_when_video_is_held() {
 
 pub(crate) fn fixture() -> App {
     let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
         PathBuf::from,
     );
     let options = RunOptions {
@@ -113,8 +137,9 @@ pub(crate) fn fixture() -> App {
         record_title_ticks: 1000,
         ..crate::test_support::run_options(&root)
     };
-    let library = resonance_content::library::Library::open(&root, &[]).expect("cook-all first");
-    let mut movie = Playback::load(&library, &options).expect("cook-all first");
+    let library =
+        resonance_content::library::Library::open(&root, &[]).expect("import Steam assets first");
+    let mut movie = Playback::load(&library, &options).expect("import Steam assets first");
     let asset = movie.asset.as_ref().unwrap();
     let mut images = Assets::<Image>::default();
     movie.texture = images.add(Image::new(
@@ -199,7 +224,13 @@ pub(crate) fn verify_surface(app: &mut App) {
         .resource::<Assets<Image>>()
         .get(&movie.texture)
         .unwrap();
-    let size = Vec3::new(asset.width as f32, asset.height as f32, 1.);
+    let resolution = app
+        .world()
+        .get_resource::<crate::display::Display>()
+        .copied()
+        .unwrap_or_default()
+        .0;
+    let size = movie_scale(asset.width, asset.height, resolution);
     let texture = movie.texture.clone();
     assert_eq!(image.size(), UVec2::new(asset.width, asset.height));
     assert_eq!(
@@ -228,7 +259,7 @@ pub(crate) fn verify_surface(app: &mut App) {
 fn movie_play_time_excludes_preparation_and_pause() {
     use bevy::ecs::system::RunSystemOnce;
     let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
         PathBuf::from,
     );
     let mut app = App::new();
@@ -272,7 +303,7 @@ fn movie_play_time_excludes_preparation_and_pause() {
 }
 
 #[test]
-#[ignore = "requires locally cooked GQSEAF opening/title; never opens a device"]
+#[ignore = "requires the imported opening and title assets"]
 fn skip_cancels_the_decoder_and_does_not_reveal_the_next_menu() {
     let mut app = fixture();
     app.world_mut().resource_mut::<Clock>().0 = resonance_game::clock::PresentationClock::new(2364);
@@ -547,7 +578,43 @@ fn new_game_confirm_opens_script_movie_and_preserves_the_field_session() {
 }
 
 #[test]
-fn named_opening_prepares_short_unknown_lengths_and_preserves_cancellation() -> Result<()> {
+fn small_audio_packets_prepare_by_sample_lookahead() -> Result<()> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../media/tests/data/motion.m1v");
+    let prepared = Prepared::prepare(
+        resonance_content::movie::Key::new("movies/motion")?,
+        Vec::new(),
+        MovieDecoder::open(&path, &path.with_extension("flac"))?,
+        || false,
+    )?;
+    let target = prepared.decoder.format().sample_rate as usize;
+    let mut samples = 0;
+    let mut chunks = 0;
+    let mut video = 0;
+    for event in &prepared.events {
+        match event {
+            MovieEvent::Audio(chunk) => {
+                assert_eq!(chunk.start_frame, samples as u64 / 2);
+                assert!(samples < target, "PCM must stop at the sample target");
+                assert!(!chunk.samples.is_empty() && chunk.samples.len().is_multiple_of(2));
+                samples += chunk.samples.len();
+                chunks += 1;
+            }
+            MovieEvent::Video(_) => video += 1,
+            MovieEvent::End => panic!("preparation must retain the live decoder"),
+        }
+    }
+    assert_eq!(video, prepared.decoder.format().video_lookahead());
+    assert!(samples >= target);
+    assert!(
+        samples < target + 65536 * 2,
+        "at most one validated stereo block may overshoot"
+    );
+    assert!(chunks > 64, "fixture must exercise small FLAC packets");
+    Ok(())
+}
+
+#[test]
+fn named_opening_prepares_short_movies_and_preserves_cancellation() -> Result<()> {
     use resonance_content::library::Library;
     let root = tempfile::tempdir()?;
     fs::create_dir_all(root.path().join("movies/short"))?;
@@ -560,17 +627,22 @@ fn named_opening_prepares_short_unknown_lengths_and_preserves_cancellation() -> 
     )?;
     fs::write(
         root.path().join("movies/short/movie.jsonc"),
-        br#"{"file":"movies/short/movie.mkv"}"#,
+        br#"{"file":"movies/short/movie.m1v","audio":"movies/short/audio.flac"}"#,
     )?;
     fs::create_dir(root.path().join("bindings"))?;
+    // A mod's additional selector does not opt into alternating openings.
     fs::write(
         root.path().join("bindings/movies.jsonc"),
-        br#"{"0":"movies/short"}"#,
+        br#"{"0":"movies/short","13":"movies/short"}"#,
     )?;
     let key = resonance_content::movie::Key::new("movies/short")?;
     fs::write(
-        root.path().join("movies/short/movie.mkv"),
-        include_bytes!("../../../media/tests/data/short.mkv"),
+        root.path().join("movies/short/movie.m1v"),
+        include_bytes!("../../../media/tests/data/short.m1v"),
+    )?;
+    fs::write(
+        root.path().join("movies/short/audio.flac"),
+        include_bytes!("../../../media/tests/data/short.flac"),
     )?;
     let library = Library::open(root.path(), &[])?;
     assert!(Prepared::capture(&mut library.snapshot(), &key, || true).is_err());
@@ -583,7 +655,7 @@ fn named_opening_prepares_short_unknown_lengths_and_preserves_cancellation() -> 
     .context("cancellation after stream admission was ignored")?;
     assert!(error.to_string().contains("cancelled"));
     let prepared = Prepared::capture(&mut library.snapshot(), &key, || false)?;
-    assert_eq!(prepared.decoder.format().audio_frames, None);
+    assert_eq!(prepared.decoder.format().audio_frames, 320);
     assert_eq!(
         prepared
             .events
@@ -612,6 +684,7 @@ fn named_opening_prepares_short_unknown_lengths_and_preserves_cancellation() -> 
     };
     let movie = Playback::load(&library, &options)?;
     assert!(movie.active);
+    assert_eq!(movie.resource, Some(0));
     assert_eq!(movie.asset.unwrap().sample_rate, 8000);
     assert_eq!(movie.video_timestamps()?, [Duration::ZERO]);
     assert!(movie.subtitles.is_empty());
@@ -653,6 +726,8 @@ fn named_opening_prepares_short_unknown_lengths_and_preserves_cancellation() -> 
     write(
         "ui/dialogue.jsonc",
         serde_json::to_value(DialogueArt {
+            glyph_widths: Default::default(),
+            layout: Default::default(),
             font: "fonts/subtitles/font.jsonc".into(),
             textures: vec![image.clone(); 9],
             cursor: image.clone(),
@@ -666,7 +741,7 @@ fn named_opening_prepares_short_unknown_lengths_and_preserves_cancellation() -> 
         })?,
     )?;
     let definition = serde_json::json!({
-        "file":"movies/short/movie.mkv",
+        "file":"movies/short/movie.m1v","audio":"movies/short/audio.flac",
         "subtitles":[{"frame":1,"lines":[{"position":[0,0],"text":"Ready"}]}]
     });
     write(&key.entry_path(), definition.clone())?;
@@ -727,8 +802,8 @@ fn replacement_reaches_the_mixer_and_drains_a_full_video_queue_after_audio() -> 
 
 fn check_replacement_after_audio(capture: bool) -> Result<()> {
     use bevy::ecs::system::RunSystemOnce;
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../media/tests/data/alternate.mkv");
-    let decoder = MovieDecoder::open(&path, 0)?;
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../media/tests/data/alternate.m1v");
+    let decoder = MovieDecoder::open(&path, &path.with_extension("flac"))?;
     let format = decoder.format();
     assert_eq!(format.sample_rate, 48_000);
     let mut images = Assets::<Image>::default();

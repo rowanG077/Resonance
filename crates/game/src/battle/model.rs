@@ -253,9 +253,15 @@ pub(super) fn body(
         weapon_fallbacks: Default::default(),
         weapons: vec![],
         skeleton: rig.skeleton.clone(),
-        body_spheres: marker_spheres(&rig.skeleton, actor.body.scale, &[b"mo"])?,
+        body_spheres: marker_spheres(
+            &rig.skeleton,
+            &profile.marker_radii,
+            actor.body.scale,
+            &[b"mo"],
+        )?,
         reception_spheres: Some(marker_spheres(
             &rig.skeleton,
+            &profile.marker_radii,
             actor.body.scale,
             &[b"mo", b"dm"],
         )?),
@@ -273,40 +279,22 @@ pub(super) fn body(
     Ok(Arc::new(model))
 }
 
-/// Body and reception markers encode their radius in ten-unit steps.
 fn marker_spheres(
     skeleton: &resonance_content::animation::Skeleton,
+    radii: &BTreeMap<String, f32>,
     scale: f32,
     prefixes: &[&[u8; 2]],
 ) -> Result<Vec<resonance_battle::BodySphere>> {
     let mut spheres = Vec::new();
     for (bone, definition) in skeleton.bones.iter().enumerate() {
-        let name = definition.name.as_bytes();
-        if name.len() < 3
-            || !prefixes
-                .iter()
-                .any(|prefix| name[..2].eq_ignore_ascii_case(*prefix))
-        {
+        let name = &definition.name;
+        let Some(units) = resonance_content::battle_profile::marker_units(name, prefixes)? else {
             continue;
-        }
-        let digits = name[2..]
-            .iter()
-            .take_while(|byte| byte.is_ascii_digit())
-            .count();
-        if digits == 0 {
-            continue;
-        }
-        let units: u8 = definition.name[2..2 + digits]
-            .parse()
-            .with_context(|| format!("invalid body marker {}", definition.name))?;
-        ensure!(
-            (1..=15).contains(&units),
-            "unsupported body marker {}",
-            definition.name
-        );
+        };
+        let radius = radii.get(name).copied().unwrap_or(f32::from(units) * 10.);
         spheres.push(resonance_battle::BodySphere {
             bone: bone.try_into().context("too many battle body bones")?,
-            radius: f32::from(units) * 10. * scale,
+            radius: radius * scale,
         });
     }
     Ok(spheres)

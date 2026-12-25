@@ -510,14 +510,14 @@ fn bone_rotation_and_scale_signatures_distinguish_axes_slots_and_duration() {
 #[test]
 fn session_commands_type_only_consumed_toggle_values_and_keep_ignored_expressions() {
     let mut body = String::new();
-    for command in [3, 4, 5, 12, 15] {
+    for command in [2, 3, 4, 5, 12, 15] {
         for value in [-1, 0, 1, 2, 65535] {
             body.push_str(&format!(
                 "result = native::configure_session({command},{value});\n"
             ));
         }
     }
-    for command in [10, 11, 13, 14, 16, 18] {
+    for command in [10, 11, 13, 14, 16, 18, 19, 20] {
         body.push_str(&format!(
             "result = native::configure_session({command},0);\n"
         ));
@@ -550,14 +550,14 @@ fn session_commands_type_only_consumed_toggle_values_and_keep_ignored_expression
                 "value: u16(scenario::SessionToggle::Enabled)",
             ],
         );
-        assert_eq!(result.identities.len(), 60);
+        assert_eq!(result.identities.len(), 72);
         assert_eq!(
             identities_in(&result, "scenario::SessionToggle").count(),
-            26
+            31
         );
         assert_eq!(
             result.identities.iter().filter(|id| !id.symbolic).count(),
-            11
+            13
         );
     }
 }

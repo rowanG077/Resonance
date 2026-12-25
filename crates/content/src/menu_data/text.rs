@@ -11,11 +11,15 @@ pub struct MenuText {
     pub lines: Vec<Vec<MenuSpan>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MenuSpan {
-    Text { text: String, color: u8 },
-    Button { sprite: u8 },
+impl Default for MenuText {
+    fn default() -> Self {
+        Self {
+            lines: vec![Vec::new()],
+        }
+    }
 }
+
+pub use crate::font::TextSpan as MenuSpan;
 
 // Names describe the visible palette roles and glyphs, not input bindings.
 const COLORS: [&str; 11] = [
@@ -31,7 +35,7 @@ const COLORS: [&str; 11] = [
     "white",
     "pale_green",
 ];
-const BUTTONS: [&str; 32] = [
+pub(crate) const BUTTONS: [&str; 32] = [
     "stick",
     "stick_up",
     "stick_down",
@@ -169,6 +173,10 @@ impl<'de> Deserialize<'de> for MenuText {
 }
 
 impl MenuText {
+    pub(super) fn is_empty(&self) -> bool {
+        matches!(&self.lines[..], [line] if line.is_empty())
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(!self.lines.is_empty(), "menu text has no lines");
         for span in self.lines.iter().flatten() {

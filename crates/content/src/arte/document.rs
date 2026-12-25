@@ -43,6 +43,9 @@ pub struct Menu {
     pub elemental: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elemental_base: Option<Key>,
+    /// Number of uses of the base arte needed to trigger this alternative.
+    #[serde(skip_serializing_if = "crate::defaults::is_default")]
+    pub elemental_uses: u16,
 }
 
 impl crate::menu::Captioned for Entry {

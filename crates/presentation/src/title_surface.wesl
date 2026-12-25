@@ -83,6 +83,12 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             raster = vec4<f32>(raster.rgb * in.world_normal, raster.a);
         }
         raster = tev_input(raster, red_channel);
+        @if(!WORLD_SURFACE && VERTEX_COLORS)
+        if !field_lighting && (material.flags & 64u) != 0u && (in.channels & 8u) != 0u {
+            // Add ambient light before texturing. Opacity still multiplies.
+            raster = vec4<f32>(saturate(raster.rgb + tint.rgb), raster.a);
+            tint = vec4<f32>(1.0, 1.0, 1.0, tint.a);
+        }
         color = raster;
         @if(MULTIPLY_ALPHA_ONLY)
         let raster_alpha = color.a;

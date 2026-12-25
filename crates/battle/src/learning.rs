@@ -75,24 +75,16 @@ impl LearningCatalogue {
                             })
                             .collect::<Result<_>>()?,
                         excludes: rule.excludes.iter().map(id).collect::<Result<_>>()?,
-                        requires_story_unlock: rule.requires_story_unlock,
+                        minimum_angel_progress: rule.minimum_angel_progress,
                     },
                 })
             })
             .collect::<Result<_>>()?;
+        // Steam rolls for base artes in the character's learning slot order.
         let learning = catalogue
             .learning()
-            .keys()
-            .map(|owner| {
-                Ok((
-                    owner.clone(),
-                    catalogue
-                        .battle_candidates(owner)?
-                        .into_iter()
-                        .map(id)
-                        .collect::<Result<_>>()?,
-                ))
-            })
+            .iter()
+            .map(|(owner, keys)| Ok((owner.clone(), keys.iter().map(id).collect::<Result<_>>()?)))
             .collect::<Result<_>>()?;
         Ok(Self {
             data: Arc::new(LearningData {
@@ -173,7 +165,7 @@ pub struct LearningEntry {
     pub character: CharacterKey,
     pub level: u8,
     pub balance: i8,
-    pub story_unlocked: bool,
+    pub angel_progress: u32,
     pub current: BTreeSet<TechniqueId>,
     pub counts: BTreeMap<TechniqueId, u16>,
 }
@@ -241,7 +233,7 @@ impl LearningMember {
         let capabilities = row.capabilities;
         self.allowed.contains(&id)
             && !self.entry.current.contains(&id)
-            && (!row.learning.requires_story_unlock || self.entry.story_unlocked)
+            && self.entry.angel_progress >= row.learning.minimum_angel_progress
             && row.required_level != 0
             && u16::from(self.entry.level) >= row.required_level
             && capabilities.spell == (attempt.mode == LearningMode::Casting)
@@ -249,7 +241,7 @@ impl LearningMember {
                 == attempt.airborne
     }
 
-    /// Visit candidates in battle priority order, consuming a roll for each eligible rule.
+    /// Visit base artes in learning slot order, consuming a roll for each eligible rule.
     pub fn select_after_count(
         &self,
         attempt: LearningAttempt,

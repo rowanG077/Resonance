@@ -1,16 +1,11 @@
 --- a/fields/martel-temple-0309/scenario.sym
 +++ b/fields/martel-temple-0309/scenario.sym
-@@ -926,7 +926,7 @@
- }
- 
+@@ -4025,3 +4025,3 @@
  pub task spawned_1100() {
 -    native::preload_field(field_id: fields::FieldId::MartelTemple0307);
 +    native::preload_field("fields/martel-chamber");
      if (globals[story::GlobalId::Story] == story::StoryStage::ColetteOracleReceived) {
-         call sub_2FFC;
-     } else {
-@@ -935,15 +935,8 @@
-         call sub_0351;
+@@ -4033,13 +4033,6 @@
          native::yield_command(command: scenario::WaitCondition::Ticks, value: 60);
          native::enable_mapped_input();
 -        result = native::select_camera(camera: scenario::CameraSelector::NextFieldEntry);
@@ -26,4 +21,3 @@
 +        native::change_field("fields/martel-chamber", 0, 6200, 480, 0);
      }
      end;
- }

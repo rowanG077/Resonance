@@ -307,7 +307,6 @@ fn sylvarant_electrified_drones_open_the_panel_door() -> Result<()> {
             })
         })?;
         let enemy = field.actor(id).enemy.as_ref().unwrap();
-        assert!(enemy.pause_ticks > 0);
         assert_eq!(
             enemy.stun_effect(),
             Some(resonance_events::effect::StunEffect::Electric)
@@ -321,8 +320,14 @@ fn sylvarant_electrified_drones_open_the_panel_door() -> Result<()> {
                 .any(|spark| spark.alpha(field.events.tick()) > 0.)
         );
         if id == 8001 {
+            assert!(enemy.pause_ticks > 0);
             assert!(field.events.world.actors.contains_key(&401));
             assert!(!field.events.world.event_flags.contains(&154));
+        } else {
+            // Opening the door replaces both temporary stuns with a scripted pause.
+            for drone in [8001, 8002] {
+                assert_eq!(field.actor(drone).enemy.as_ref().unwrap().pause_ticks, -1);
+            }
         }
     }
     assert!(
@@ -344,6 +349,10 @@ fn sylvarant_electrified_drones_open_the_panel_door() -> Result<()> {
         }
         Ok(field.player_has_control() && !field.events.world.actors.contains_key(&200))
     })?;
+    // Both live orbs resume applying their timed stun once the scene releases input.
+    for drone in [8001, 8002] {
+        assert!(field.actor(drone).enemy.as_ref().unwrap().pause_ticks > 0);
+    }
     assert!(
         field
             .events

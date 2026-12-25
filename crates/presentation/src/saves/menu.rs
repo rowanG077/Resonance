@@ -43,27 +43,24 @@ pub(super) fn update(world: &mut World) {
         };
         world.remove_resource::<Pending>();
         match result {
-            Ok(completion) => {
+            Ok(Completion::Slots(slots)) => {
                 if let Some(mut menu) = current(world) {
-                    match completion {
-                        Completion::Slots(slots) => {
-                            menu.slots = slots;
-                            menu.finish(None);
-                        }
-                        Completion::Saved(index, slot) => {
-                            menu.slots[index] = slot;
-                            menu.finish(Some("Save successful.".into()));
-                        }
-                    }
+                    menu.slots = slots;
+                    menu.finish(None);
+                }
+            }
+            Ok(Completion::Saved(index, slot)) => {
+                let notice =
+                    world.resource::<loading::Resident>().menu_labels()["slot_success"].clone();
+                if let Some(mut menu) = current(world) {
+                    menu.slots[index] = slot;
+                    menu.finish(Some(notice));
                 }
             }
             Err(error) => failed(world, error),
         }
     }
     if let Some(pending) = world.get_resource::<Loading>() {
-        if !loading::startup::ready(world) {
-            return;
-        }
         let result = match pending.0.poll() {
             Ok(None) => return,
             Ok(Some(result)) => result,
@@ -77,10 +74,17 @@ pub(super) fn update(world: &mut World) {
             Err(error) => failed(world, error),
         }
     }
+    let ready = loading::startup::ready(world);
     let Some(mut menu) = current(world).filter(|menu| matches!(menu.page, Page::Slots(_))) else {
         return;
     };
-    let command = menu.has_command().then(|| menu.take_command()).flatten();
+    // Slot previews can run immediately. Leave a confirmed load on the menu
+    // until startup has finished installing the cache the worker will lock.
+    let command = match menu.command() {
+        Some(Command::Load(_)) if !ready => return,
+        Some(_) => menu.take_command(),
+        None => None,
+    };
     if command != Some(Command::ReadSlots) {
         let selection = Selection {
             bank: menu.bank,
@@ -111,10 +115,9 @@ fn current(world: &mut World) -> Option<Mut<'_, Menu>> {
 }
 pub(super) fn failed(world: &mut World, error: anyhow::Error) {
     warn!("Save menu operation failed: {error:#}");
+    let message = world.resource::<loading::Resident>().menu_labels()["slot_failure"].clone();
     if let Some(mut menu) = current(world) {
-        let notice = (!menu.slots.is_empty()).then(|| {
-            "Unable to complete the operation. Please choose another slot or go back.".into()
-        });
+        let notice = (!menu.slots.is_empty()).then_some(message);
         menu.finish(notice);
     }
 }
@@ -275,9 +278,7 @@ fn read_slots(
                 Ok(slot) => slot,
                 Err(error) => {
                     warn!("Cannot read save slot {}: {error:#}", id.as_str());
-                    Slot::Invalid(
-                        "This data is damaged or belongs to an incompatible version.".into(),
-                    )
+                    Slot::Invalid(resident.menu_labels()["slot_damaged"].clone())
                 }
             })
         })

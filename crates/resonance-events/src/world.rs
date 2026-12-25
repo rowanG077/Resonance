@@ -54,6 +54,7 @@ pub struct FieldModelPose {
     pub shadow_alpha: u8,
     pub shadow_radius: f32,
     pub texture_variant: u8,
+    texture_variant_frames: Option<u8>,
     pub costume_frame: u8,
     pub mouth: Option<Face>,
 }
@@ -61,6 +62,11 @@ pub struct FieldModelPose {
 impl FieldModelPose {
     pub fn visible(&self) -> bool {
         self.actor_visible && !self.model_hidden
+    }
+
+    pub fn texture_variant_offset(&self, model_frames: u8) -> f32 {
+        let frames = self.texture_variant_frames.unwrap_or(model_frames);
+        f32::from(self.texture_variant % frames) / f32::from(frames)
     }
 }
 
@@ -128,6 +134,8 @@ pub struct Actor {
     /// depth, including equal-depth fragments. This is presentation state.
     pub depth_write: bool,
     pub blend: Option<crate::effect::Blend>,
+    /// Particle emitters can blend independently of the actor model.
+    pub(crate) emitter_blend: Option<crate::effect::Blend>,
     pub animation: Option<Animation>,
     /// Independent scenery motion layers, sampled over its base animation.
     pub scenery_animations: BTreeMap<i8, Animation>,
@@ -139,6 +147,9 @@ pub struct Actor {
     /// Model pitch and roll retained across script edits and rotation locks.
     pub(crate) rendered_tilt: Option<[i32; 2]>,
     pub tilt: [i32; 2],
+    /// Actor properties and emitters retain their color when automatic
+    /// lighting replaces the model's tint.
+    pub(crate) script_tint: [u8; 3],
     pub tint: [u8; 3],
     pub opacity: u8,
     /// Retained native ambient-enable bit; custom lighting updates it from opacity.
@@ -199,6 +210,7 @@ pub struct Actor {
     pub(crate) emitter: Option<crate::emitter::Emitter>,
     pub ring_station: bool,
     pub attachment: Option<Attachment>,
+    pub(crate) attachment_uses_model_axes: bool,
     /// Native equipment choreography and its actual owner survive detached throws.
     pub field_weapon: Option<FieldWeapon>,
     pub field_weapon_owner: Option<resonance_content::characters::Key>,
@@ -252,7 +264,9 @@ impl Actor {
     }
 
     pub(crate) fn particle_blend(&self) -> Option<crate::effect::Blend> {
-        self.blend.and_then(crate::effect::Blend::particle_override)
+        self.emitter_blend
+            .or(self.blend)
+            .and_then(crate::effect::Blend::particle_override)
     }
 
     /// Custom lighting retains script colours and also disables view culling.
@@ -273,6 +287,18 @@ impl Actor {
     pub fn model_resource(&self) -> Option<u32> {
         self.appearance.model.or(self.resource)
     }
+
+    fn model_position(&self) -> [f32; 3] {
+        // Convert before the parent rotation. Keep the script coordinates
+        // intact for position reads and for the eventual detach.
+        if self.attachment.is_some() && self.attachment_uses_model_axes {
+            let [x, y, z] = self.position;
+            [x, z, -y]
+        } else {
+            self.position
+        }
+    }
+
     fn live_field_pose(&self) -> FieldModelPose {
         FieldModelPose {
             draw_layer: self.draw_layer,
@@ -281,7 +307,7 @@ impl Actor {
             depth_write: self.depth_write,
             toon_lighting: self.toon_lighting,
             secondary_motion_disabled: self.appearance.secondary_motion_disabled,
-            position: self.position,
+            position: self.model_position(),
             actor_visible: self.visible,
             model_hidden: self.appearance.model_hidden,
             opacity: self.opacity,
@@ -289,6 +315,7 @@ impl Actor {
             shadow_alpha: self.shadow_alpha,
             shadow_radius: self.radius,
             texture_variant: self.appearance.expression,
+            texture_variant_frames: self.appearance.texture_variant_frames,
             costume_frame: self.appearance.costume_frame,
             mouth: self.appearance.mouth,
         }
@@ -296,6 +323,12 @@ impl Actor {
 
     /// Scripts run after the field models update and can immediately read their own writes.
     pub fn sample_field_model(&mut self, controlled: bool) {
+        // Reset out-of-range expressions when sampling the model.
+        if let Some(frames) = self.appearance.texture_variant_frames
+            && self.appearance.expression >= frames
+        {
+            self.appearance.expression = 0;
+        }
         self.sampled_field_model = Some(FieldModelSample {
             pose: self.live_field_pose(),
             animation: self.animation.clone(),
@@ -523,9 +556,10 @@ impl Actor {
         // Physical model surfaces follow the displayed pose, even when the
         // actor's travel heading turns independently of the model.
         let transform_vector = self.local_transform(self.tilt_degrees(), self.model_heading());
+        let position = self.model_position();
         move |point| {
             let vector = transform_vector(point);
-            let point = std::array::from_fn(|axis| vector[axis] + self.position[axis]);
+            let point = std::array::from_fn(|axis| vector[axis] + position[axis]);
             self.collision_parent.map_or(point, |parent| {
                 resonance_content::animation::transform_point(parent, point)
             })
@@ -537,7 +571,8 @@ impl Actor {
         let transform_vector = self.local_transform(self.tilt_degrees(), self.model_heading());
         std::array::from_fn(|column| {
             if column == 3 {
-                return [self.position[0], self.position[1], self.position[2], 1.];
+                let [x, y, z] = self.model_position();
+                return [x, y, z, 1.];
             }
             let mut axis = [0.; 3];
             axis[column] = 1.;
@@ -574,6 +609,7 @@ impl Actor {
             interaction_anchor: false,
             depth_write: true,
             blend: None,
+            emitter_blend: None,
             animation: None,
             scenery_animations: BTreeMap::new(),
             scale_percent: [100; 3],
@@ -582,6 +618,7 @@ impl Actor {
             rendered_tilt: None,
             tilt: [0; 2],
             tint: [crate::effect::NEUTRAL_TINT; 3],
+            script_tint: [crate::effect::NEUTRAL_TINT; 3],
             opacity: 255,
             ambient_modulation: true,
             heading_lock: 0,
@@ -626,6 +663,7 @@ impl Actor {
             emitter: None,
             ring_station: false,
             attachment: None,
+            attachment_uses_model_axes: false,
             field_weapon: None,
             field_weapon_owner: None,
             motion: None,
@@ -770,8 +808,12 @@ impl Actor {
             self.motion = None;
             return;
         }
-        let forward = if battle_space { delta[2] } else { -delta[1] };
-        self.target_heading = delta[0].atan2(forward).to_degrees().rem_euclid(360.);
+        let heading = if battle_space {
+            delta[2].atan2(delta[0])
+        } else {
+            delta[0].atan2(-delta[1])
+        };
+        self.target_heading = heading.to_degrees().rem_euclid(360.);
         let fraction = (motion.speed / distance).min(1.);
         for (i, delta) in delta.into_iter().enumerate() {
             self.position[i] += delta * fraction;
@@ -832,6 +874,8 @@ pub struct Appearance {
     pub eyes: Option<crate::EyeBlink>,
     pub mouth: Option<Face>,
     pub expression: u8,
+    /// Script override for the model's two- or four-row body texture.
+    pub texture_variant_frames: Option<u8>,
     pub costume_frame: u8,
     pub model: Option<u32>,
     pub model_hidden: bool,
@@ -982,6 +1026,8 @@ pub struct GameWorld {
     pub scene_dissolve: Option<SceneDissolve>,
     /// Nonzero applies the field's monochrome flashback treatment and border.
     pub frame_feedback: u8,
+    /// Nonzero skips distant unattached model-contact candidates; reset per field.
+    pub model_contact_distance_cull: i8,
     pub next_transition_white: Option<bool>,
     pub overlays: BTreeMap<i32, Overlay>,
     pub effect_settings: BTreeMap<(i32, i32), [i32; 3]>,
@@ -1066,6 +1112,8 @@ pub struct GameWorld {
 #[derive(Debug, Clone)]
 pub struct VoicePlayback {
     pub resource: symphonia_script_vm::NativeValue,
+    /// Live dialogue reports playback completion. Silent playback uses the clip clock.
+    pub completion: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Unprepared dynamic voices receive their clock before the next simulation update.
     pub end_tick: Option<u32>,
 }
@@ -1175,6 +1223,8 @@ impl GameWorld {
     pub(crate) fn remove_actor(&mut self, id: i32) {
         self.actors.remove(&id);
         self.billboards.retain(|_, p| p.owner != Some(id));
+        // A movement wait can remove the anchor after this tick's emote update.
+        self.emotes.retain(|_, emote| emote.actor != id);
         self.overlays.remove(&id);
         self.remove_emotes(id);
     }
@@ -1980,6 +2030,25 @@ impl Overlay {
 #[cfg(test)]
 mod tests {
     use super::Actor;
+
+    #[test]
+    fn battle_event_walk_uses_the_same_facing_as_script_placement() {
+        for (target, script, battle) in [
+            ([0., 0., -100.], 270., 0.),
+            ([0., 0., 100.], 90., 180.),
+            ([100., 0., 0.], 0., 90.),
+            ([-100., 0., 0.], 180., 270.),
+        ] {
+            let mut actor = Actor::new(17, [0.; 3]);
+            actor.motion = Some(super::ActorMotion { target, speed: 2. });
+            actor.step_motion(true);
+            assert_eq!(actor.target_heading, script);
+            assert_eq!(
+                crate::battle_event::battle_heading(actor.target_heading),
+                battle
+            );
+        }
+    }
 
     #[test]
     fn half_turn_animation_matches_the_first_heading_step() {

@@ -19,10 +19,19 @@ fn battle(actor: Actor) -> Battle {
 
 #[test]
 fn recovery_down_extends_stagger_only_while_active() {
+    let duration = resonance_content::battle_conditions::Duration {
+        ticks: 900,
+        prolonged: 1350,
+    };
     let mut battle = battle(actor(Side::Party));
-    battle.actors[0].equipment.contact.prolong = true;
     battle
-        .apply_recovery_down(ActorId(0), ActorId(1), [40, 40, 112], &mut Vec::new())
+        .apply_recovery_down(
+            ActorId(0),
+            ActorId(1),
+            [40, 40, 112],
+            duration,
+            &mut Vec::new(),
+        )
         .unwrap();
     for (base, expected) in [(30, 40), (45, 55)] {
         assert_eq!(
@@ -34,11 +43,27 @@ fn recovery_down_extends_stagger_only_while_active() {
         .conditions
         .remaining(crate::conditions::Condition::RecoveryDown)
         .unwrap();
-    assert_eq!(lifetime, 1350);
+    assert_eq!(lifetime, 900);
     for _ in 0..=lifetime {
         battle.actors[1].advance_conditions(true);
     }
     assert_eq!(hitstun(&battle.actors[0], &battle.actors[1], 30), 30);
+    battle.actors[0].equipment.contact.prolong = true;
+    battle
+        .apply_recovery_down(
+            ActorId(0),
+            ActorId(1),
+            [40, 40, 112],
+            duration,
+            &mut Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        battle.actors[1]
+            .conditions
+            .remaining(crate::conditions::Condition::RecoveryDown),
+        Some(1350)
+    );
 }
 
 #[test]
@@ -170,7 +195,7 @@ fn hurt_recovery_waits_for_movement_and_landing() {
 fn hurt_interrupts_actor_tasks_and_rejects_commands_without_spending_tp() {
     let mut prepared = prepared(vec![actor(Side::Party), actor(Side::Enemy)], 30);
     crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0])).events =
-        vec![(2, crate::AttackEvent::Sound(Some(crate::Sound::Stream(1))))];
+        vec![(2, crate::AttackEvent::sound(Some(crate::Sound::Stream(1))))];
     let mut battle = prepared.finish().unwrap();
     let input = || {
         BattleInput::from(ActionRequest {

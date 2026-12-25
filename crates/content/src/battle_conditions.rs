@@ -2,6 +2,30 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
+/// Durations supplied by an arte for casters without and with Prolong.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
+pub struct Duration {
+    pub ticks: u16,
+    pub prolonged: u16,
+}
+
+impl Duration {
+    pub fn for_caster(self, prolong: bool) -> u32 {
+        u32::from(if prolong { self.prolonged } else { self.ticks })
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryKind {
+    Hp,
+    Tp,
+}
+
 #[derive(
     Debug,
     Clone,

@@ -17,7 +17,7 @@ mod menu_fixture;
 pub use ambient::AmbientSound;
 pub mod battle;
 mod battle_party;
-pub use battle_party::prepare_field_program;
+pub use native::prepare_field_program;
 pub mod battle_event;
 pub use autonomy::{Activity, Autonomy, Behavior};
 mod face;

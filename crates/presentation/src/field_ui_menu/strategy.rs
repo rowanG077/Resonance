@@ -2,7 +2,7 @@ use super::*;
 use anyhow::ensure;
 use resonance_game::menu::{
     VISIBLE_PARTY,
-    strategy::{Focus, Page as StrategyPage, Strategy},
+    strategy::{Focus, PRESET_EDIT_CELLS, Page as StrategyPage, Strategy},
 };
 
 impl Drawing<'_> {
@@ -72,32 +72,28 @@ impl Drawing<'_> {
                 },
             )?;
             self.portrait(&party.members[member], [32., y - 4.])?;
-            self.text(page.character_name(member), [96., y + 4.], 24., WHITE)?;
+            self.fitted_text(
+                &party.members[member].rendered_name(data, self.font)?,
+                [96., y + 4.],
+                [24.; 2],
+                row_x - 96.,
+                WHITE,
+            )?;
             for (group, option) in choices.into_iter().enumerate() {
                 if focus.setting() && slot == state.character && group == state.group {
                     description = Some([group, usize::from(option)]);
                 }
                 let option = data.strategy_option(group, usize::from(option))?;
                 let y = y + group as f32 * 19.;
-                if slot == state.character
+                let selected = slot == state.character
                     && group == state.group
-                    && (focus.setting() || focus.options())
-                {
-                    self.highlight(
-                        [
-                            row_x,
-                            y,
-                            if preset {
-                                136.
-                            } else {
-                                self.text_width(&option.name, 17.)?
-                            },
-                            19.,
-                        ],
-                        if focus.setting() { 255 } else { 127 },
-                    );
-                }
-                self.text_size(&option.name, [row_x, y], [17., 19.], WHITE)?;
+                    && (focus.setting() || focus.options());
+                self.strategy_choice(
+                    &option.name,
+                    [row_x, y, 418. - row_x, 19.],
+                    preset,
+                    selected.then_some(if focus.setting() { 255 } else { 127 }),
+                )?;
             }
         }
         self.clip_rows(starts, [55., 336.]);
@@ -112,23 +108,11 @@ impl Drawing<'_> {
             for (row, id) in page.option_indices().enumerate() {
                 let y = 64. + row as f32 * 28.;
                 let label = &data.strategy_option(state.group, id)?.name;
-                if focus.options() && row == state.option {
+                let selected = focus.options() && row == state.option;
+                if selected {
                     description = Some([state.group, id]);
-                    self.highlight(
-                        [
-                            452.,
-                            y,
-                            if preset {
-                                136.
-                            } else {
-                                self.text_width(label, 17.)?
-                            },
-                            24.,
-                        ],
-                        255,
-                    );
                 }
-                self.text(label, [452., y], 17., WHITE)?;
+                self.strategy_choice(label, [452., y, 156., 24.], preset, selected.then_some(255))?;
             }
             self.offset = [0., slide(312)];
             for (description, opacity) in [
@@ -142,8 +126,9 @@ impl Drawing<'_> {
                     let option = data.strategy_option(group, option)?;
                     self.opacity = opacity;
                     self.shadowed_text(&option.name, [24., 336.], 28., 2.)?;
-                    self.text(&option.description, [128., 370.], 20., WHITE)?;
-                    self.text(&option.details, [128., 396.], 20., WHITE)?;
+                    for (line, text) in option.description.iter().enumerate() {
+                        self.text(text, [128., 370. + line as f32 * 26.], 20., WHITE)?;
+                    }
                 }
             }
             self.opacity = 255;
@@ -177,13 +162,14 @@ impl Drawing<'_> {
                     [("strategy_rename", 10, 68.), ("strategy_default", 12, 96.)]
                 {
                     self.button(button, [448., y])?;
-                    self.text(
+                    self.fitted_text(
                         data.presentation
                             .labels
                             .get(key)
                             .with_context(|| format!("Strategy label {key} was not prepared"))?,
                         [472., y],
-                        20.,
+                        [20., 24.],
+                        136.,
                         WHITE,
                     )?;
                 }
@@ -198,7 +184,7 @@ impl Drawing<'_> {
             self.shade([100., 16., 540., 48.]);
             self.plane = 3;
             self.frame([100., 16., 440., 32.])?;
-            for (i, command) in page.presets()?.iter().enumerate() {
+            for i in 0..data.strategy.presets.len() {
                 let x = 108. + i as f32 * 144.;
                 if i == state.preset {
                     self.highlight(
@@ -206,10 +192,11 @@ impl Drawing<'_> {
                         if focus == Focus::Presets { 255 } else { 127 },
                     );
                 }
-                self.text(
-                    &command.name,
+                let name = party.preset_name(data, i, Some(self.font))?;
+                self.text_size(
+                    &name,
                     [x, 20.],
-                    17.,
+                    [(17. * 119. / self.text_width(&name, 17.)?).min(17.), 17.],
                     if focus == Focus::Presets || i == state.preset {
                         WHITE
                     } else {
@@ -221,6 +208,22 @@ impl Drawing<'_> {
         self.offset = [0.; 2];
         self.opacity = main_opacity(state);
         Ok(anchor)
+    }
+
+    fn strategy_choice(
+        &mut self,
+        label: &str,
+        [x, y, maximum, height]: [f32; 4],
+        preset: bool,
+        highlight: Option<u8>,
+    ) -> Result<()> {
+        let width = self.fitted_width(label, 17., maximum)?;
+        if let Some(alpha) = highlight {
+            let length = self.text_width(label, width)?;
+            let length = if preset { length.max(136.) } else { length };
+            self.highlight([x, y, length, height], alpha);
+        }
+        self.text_size(label, [x, y], [width, height], WHITE)
     }
 
     fn strategy_formation(
@@ -328,9 +331,25 @@ impl Drawing<'_> {
         self.shade([94., 116., 546., 392.]);
         self.plane = 5;
         self.frame([196., 48., 248., 48.])?;
-        self.highlight([208. + edit.position as f32 * 32., 60., 24., 24.], 255);
-        for (i, c) in edit.value.chars().enumerate() {
-            self.text(&c.to_string(), [208. + i as f32 * 32., 60.], 24., WHITE)?;
+        let cells = edit.value.chars().count().max(PRESET_EDIT_CELLS);
+        let cell_width = 224. / cells as f32;
+        let glyph_width = cell_width.min(24.);
+        self.highlight(
+            [
+                208. + edit.position as f32 * cell_width,
+                60.,
+                glyph_width,
+                24.,
+            ],
+            255,
+        );
+        for (i, c) in self.font.player_text(&edit.value).chars().enumerate() {
+            self.text_size(
+                &c.to_string(),
+                [208. + i as f32 * cell_width, 60.],
+                [glyph_width, 24.],
+                WHITE,
+            )?;
         }
         self.frame([94., 116., 452., 276.])?;
         let [x, y] = key_position(edit.column, edit.row);
@@ -339,10 +358,11 @@ impl Drawing<'_> {
             self.text(&c.to_string(), key_position(i % 10, i / 10), 24., WHITE)?;
         }
         for (row, label) in data.keys()?.iter().enumerate() {
-            self.text(
+            self.fitted_text(
                 label,
                 [414., 128. + row as f32 * 28.],
-                24.,
+                [24.; 2],
+                120.,
                 if row < 3 && row != usize::from(edit.mode) {
                     DISABLED
                 } else {

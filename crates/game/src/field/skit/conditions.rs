@@ -34,11 +34,18 @@ impl Context<'_> {
             Flag(id) => self.events.world.event_flags.contains(id),
             Viewed(id) => self.party.viewed_skits.contains(id),
             Member(id) => self.party.formation.contains(id),
+            MildPoison(character) => self
+                .party
+                .member(character)
+                .is_some_and(|member| member.ailments.poison.has_mild()),
             Title { character, title } => self
                 .party
                 .member(character)
                 .is_some_and(|member| &member.title == title),
             Item(id) => self.party.items.get(id).is_some_and(|count| *count > 0),
+            CookingFull => self.party.cooking.full,
+            CookingSuccess => self.party.cooking.last_success,
+            Chef(character) => &self.party.cooking.chef == character,
             Terrain(required) => self
                 .overworld
                 .is_some_and(|(_, terrain)| terrain == Some(*required)),

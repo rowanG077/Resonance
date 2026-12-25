@@ -52,6 +52,51 @@ fn source_snapshot_and_cli_preserve_comments_and_report_bad_formatting() {
 }
 
 #[test]
+fn checking_a_localized_import_keeps_the_translation_out_of_the_formatted_script()
+-> Result<(), Box<dyn std::error::Error>> {
+    let project = tempfile::tempdir()?;
+    let locale = tempfile::tempdir()?;
+    let shared = project.path().join("lines.sym");
+    let table = locale.path().join("lines.messages");
+    fs::write(&shared, "script library;\r\n// localized messages\r\n")?;
+    fs::write(
+        project.path().join("unrelated.sym"),
+        "script library;\n// localized messages\n",
+    )?;
+    fs::write(
+        project.path().join("entry.sym"),
+        "script field; use lines::visits; pub fn line() -> Message { return visits(2); }",
+    )?;
+    let text = r#"pub message visits(n: i32) = "Bezoek {n}.";"#;
+    let command = |verb| {
+        let mut args = args(
+            &[verb, "--messages-root", locale.path().to_str().unwrap()],
+            &project,
+        );
+        args.push("entry".into());
+        args
+    };
+    let check = command("check");
+    let missing = run(check.clone(), &[], &mut Vec::new()).unwrap_err();
+    assert!(missing.to_string().contains("lines.messages"));
+    fs::write(&shared, "script library;\n// localized messages")?;
+    fs::write(&table, text)?;
+    run(check.clone(), &[], &mut Vec::new())?;
+    let mut fmt = command("fmt");
+    fmt.push("lines".into());
+    run(fmt, &[], &mut Vec::new())?;
+    assert_eq!(fs::read_to_string(&table)?, text);
+    assert_eq!(
+        fs::read_to_string(&shared)?.lines().collect::<Vec<_>>(),
+        ["script library;", "// localized messages"]
+    );
+    run(check.clone(), &[], &mut Vec::new())?;
+    fs::write(&table, format!("{text}\npub task extra() {{}}"))?;
+    assert!(run(check, &[], &mut Vec::new()).is_err());
+    Ok(())
+}
+
+#[test]
 fn filesystem_resolver_rejects_non_identifier_paths() {
     let directory = tempfile::tempdir().unwrap();
     fs::write(

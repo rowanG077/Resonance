@@ -569,6 +569,7 @@ mod tests {
                 bone: 0,
                 nodes: vec![std::sync::Arc::new(
                     resonance_content::animation::NodeTrack {
+                        visibility: None,
                         bind: resonance_content::animation::Transform::default(),
                         translation: Some(resonance_content::animation::Channel {
                             times: (vec![0., 60.])
@@ -683,6 +684,7 @@ mod tests {
                 bone: 0,
                 nodes: vec![std::sync::Arc::new(
                     resonance_content::animation::NodeTrack {
+                        visibility: None,
                         bind: resonance_content::animation::Transform::default(),
                         translation: Some(resonance_content::animation::Channel {
                             times: (vec![0., 30.])

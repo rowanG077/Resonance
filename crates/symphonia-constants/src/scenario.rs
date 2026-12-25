@@ -31,7 +31,11 @@ ids! { pub enum ActorProperty: u8 {
     EnemyReaction = 56, ShadeRed = 57, ShadeGreen = 58, ShadeBlue = 59,
     EnemyScriptFlag = 60, DisableRepulsion = 61, SpriteImage = 62,
     PortraitTimeline = 63, PortraitEyes = 64, PortraitMouth = 65,
-    RerollLuck = 66, PauseOffscreen = 67, Conditions = 100, Level = 101,
+    RerollLuck = 66, PauseOffscreen = 67,
+    /// Overrides the body texture layout for Expression. A byte of 255 restores
+    /// the model default, 0 selects two rows and other values select four.
+    TextureVariantLayout = 68,
+    Conditions = 100, Level = 101,
     Hp = 102, Tp = 104, Luck = 112,
     // The emitter recipe determines what each of the ten parameters controls.
     // Slots 0–3 take signed 16-bit values. Slots 4–9 store floats initialized
@@ -82,7 +86,10 @@ ids! { pub enum CameraTrackCommand: i32 {
 ids! { pub enum WorldTransferId: u16 { Standard = 3000, Alternate = 3001 } }
 
 ids! { pub enum CameraPathCommand: u8 {
-    SetMode = 0, GetMode = 1, MovePosition = 3, ReadPosition = 6,
+    SetMode = 0, GetMode = 1,
+    /// Returns the previous mode in slot 0 and switches between actor and angle tracking.
+    ToggleMode = 2,
+    MovePosition = 3, ReadPosition = 6,
     ChangeFov = 7, ReadFov = 8, SetActor = 9, ReadActor = 10,
     MoveOffset = 11, ReadOffset = 12, Rotate = 14, ReadAngles = 18,
     /// Takes an actor and XYZ offset. Writes the angles from the camera path
@@ -158,10 +165,10 @@ pub const NATIVE_CRAFTING_VENDOR_COUNT: usize = 22;
 pub const CRAFTING_VENDOR_BASE: i32 = 9999;
 
 ids! { pub enum SessionCommand: i32 {
-    Rumble = 3, SkitNotifications = 4, Stereo = 5,
+    EventVoiceover = 2, Rumble = 3, SkitNotifications = 4, Stereo = 5,
     RecordGameClear = 10, GameClearCount = 11, LeaderLocked = 12,
     ReturnToTitle = 13, GameOver = 14, MenuDisabled = 15,
-    StartNewGamePlus = 16, Credits = 18,
+    StartNewGamePlus = 16, Credits = 18, Casino = 19, ReplayMovie = 20,
 } }
 // Only toggle commands interpret -1 as a query and store other values' low bit.
 ids! { pub enum SessionToggle: i32 { Query = -1, Disabled = 0, Enabled = 1 } }
@@ -236,7 +243,7 @@ ids! { pub enum DialogueAnchor: i32 {
 ids! { pub enum MessageControl: u8 {
     CharacterName = 1, Delay = 2, Color = 3, ItemName = 4, Number = 5,
     Evaluate = 6, Control7 = 7, NumberInput = 8, Voice = 9,
-    TitleName = 17, TechniqueName = 18,
+    TitleName = 17, TechniqueName = 18, InputGlyph = 19,
 } }
 
 ids! {
@@ -322,7 +329,7 @@ ids! { pub enum ModelParticleProperty: u16 {
     ScaleX = 432, ScaleY = 433, ScaleZ = 434, GrowthX = 435, GrowthY = 436,
     GrowthZ = 437, Red = 438, Green = 439, Blue = 440, Alpha = 441,
     Speed = 442, Motion = 443, VelocityX = 444, VelocityY = 445,
-    VelocityZ = 446, Blend = 447, GravityAndFade = 448, Shading = 449,
+    VelocityZ = 446, Blend = 447, GravityAndFade = 448, Shading = 449, Lifetime = 450,
 } }
 
 // Billboard particle types used by both particles and effect objects.

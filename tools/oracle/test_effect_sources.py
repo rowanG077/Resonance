@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
-from named_content import CONTENT_VERSION, Snapshot
+from named_content import Snapshot, write_fixture_descriptor
 import effect_sources
 
 
@@ -40,7 +40,7 @@ class EffectSources(unittest.TestCase):
             dict(at=3,kind='set_motion',previous_spawn=2,velocity=[None,2,None])])]]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "content.jsonc").write_text(json.dumps(dict(version=CONTENT_VERSION,game="tales-of-symphonia")))
+            write_fixture_descriptor(root)
             entry = "battle/effects/common/effects.jsonc"
             path = root / entry
             path.parent.mkdir(parents=True)

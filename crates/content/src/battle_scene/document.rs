@@ -86,6 +86,21 @@ impl crate::resources::Resource for Definition {
         Ok(())
     }
     fn validate_links(&self, owner: &Key, library: &crate::library::Library) -> Result<()> {
+        if let Some(cutin) = self.spell_recipe.as_ref().and_then(SpellRecipe::cutin) {
+            for (_, voice) in &cutin.voices {
+                crate::sound::require_role(library, voice, crate::sound::Role::ActionVoice)?;
+            }
+            if let Some(speaker) = &cutin.enemy_speaker {
+                library
+                    .catalogue::<crate::battle_enemy::document::Entry>()?
+                    .get(speaker)?;
+            }
+            if let Some(EnemyPortrait::Alternate { except }) = &cutin.enemy_portrait {
+                library
+                    .catalogue::<crate::battle_enemy::document::Entry>()?
+                    .get(except)?;
+            }
+        }
         if let Some(performance) = &self.unison {
             for role in performance.roles.iter().flatten() {
                 ensure!(

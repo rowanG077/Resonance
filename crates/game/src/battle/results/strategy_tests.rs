@@ -45,14 +45,20 @@ fn lone_general_records_a_completed_strategy_order_with_only_lloyd_alive() -> Re
         })?;
     enter_battle(&mut f.candidate, &mut f.battle)?;
     let lloyd = f.candidate.setup.actors[0].0;
-    assert!(!f.battle.ledger().achievements[lloyd.index()].commanded_alone);
+    assert!(
+        f.battle.ledger().achievements[lloyd.index()]
+            .title_milestones
+            .is_empty()
+    );
     issue_order(&mut f, QuickOrder::LeftPreset, Default::default())?;
     for _ in 0..60 {
         visit(&mut f, Default::default())?;
     }
     let facts = &f.battle.ledger().achievements[lloyd.index()];
-    assert_eq!(facts.strategy_orders, 1);
-    assert!(facts.commanded_alone);
+    assert_eq!(facts.orders_as_leader, 1);
+    assert!(facts.title_milestones.iter().any(
+        |&(event, _, manual)| manual && event == resonance_battle::TitleMilestone::SoleCommand
+    ));
     Ok(())
 }
 
@@ -61,14 +67,14 @@ fn lone_general_records_a_completed_strategy_order_with_only_lloyd_alive() -> Re
 fn quick_orders_apply_on_entry_and_after_the_combat_notice() -> Result<()> {
     let mut f =
         super::test_support::prepared_fixture_with_party(&[1, 3], 2, &[], |party, _, menus| {
-            let mut presets = menus.strategy_presets()?;
-            presets[0].name = "Custom".into();
-            presets[0].members = party
+            let members = party
                 .members
                 .iter()
                 .map(|member| (member.character.clone(), [2, 1, 6]))
                 .collect();
-            party.strategy_presets = Some(presets);
+            let preset = party.preset_mut(&menus.strategy, 0);
+            preset.name = Some("Custom".into());
+            preset.members = members;
             Ok(())
         })?;
     let open_menu = command::Input {
@@ -103,20 +109,23 @@ fn quick_orders_apply_on_entry_and_after_the_combat_notice() -> Result<()> {
     issue_order(&mut f, QuickOrder::LeftPreset, Default::default())?;
     assert_eq!(f.lifecycle.order_selection(), QuickOrder::LeftPreset);
     assert_eq!(f.lifecycle.order_revision(), 3);
-    assert_eq!(f.candidate.order_name(QuickOrder::LeftPreset)?, "Custom");
+    assert_eq!(
+        f.candidate.preset_name(QuickOrder::LeftPreset)?.as_deref(),
+        Some("Custom")
+    );
     for _ in 0..59 {
         visit(&mut f, Default::default())?;
     }
     assert_eq!(f.candidate.active_order(), QuickOrder::UpperPreset);
     assert_eq!(
-        f.battle.ledger().achievements[f.candidate.setup.actors[0].0.index()].strategy_orders,
+        f.battle.ledger().achievements[f.candidate.setup.actors[0].0.index()].orders_as_leader,
         0
     );
     visit(&mut f, Default::default())?;
     assert_eq!(f.candidate.active_order(), QuickOrder::LeftPreset);
     f.candidate.finish_strategy(&mut f.battle)?;
     assert_eq!(
-        f.battle.ledger().achievements[f.candidate.setup.actors[0].0.index()].strategy_orders,
+        f.battle.ledger().achievements[f.candidate.setup.actors[0].0.index()].orders_as_leader,
         1
     );
     for &(actor, _) in &f.candidate.setup.actors {
@@ -127,7 +136,7 @@ fn quick_orders_apply_on_entry_and_after_the_combat_notice() -> Result<()> {
         visit(&mut f, Default::default())?;
     }
     assert_eq!(
-        f.battle.ledger().achievements[f.candidate.setup.actors[0].0.index()].strategy_orders,
+        f.battle.ledger().achievements[f.candidate.setup.actors[0].0.index()].orders_as_leader,
         1
     );
     assert_eq!(f.lifecycle.order_selection(), QuickOrder::Cancel);
@@ -149,7 +158,7 @@ fn quick_orders_apply_on_entry_and_after_the_combat_notice() -> Result<()> {
         );
     }
     assert_eq!(
-        f.battle.ledger().achievements[f.candidate.setup.actors[0].0.index()].strategy_orders,
+        f.battle.ledger().achievements[f.candidate.setup.actors[0].0.index()].orders_as_leader,
         2
     );
     assert_eq!(f.candidate.party.strategy_presets, f.field.strategy_presets);

@@ -19,7 +19,7 @@
       [11, { "effect": "battle/effects/prism-cross/flare" }],
       [14, { "trail": { "slot": 0, "duration": 10 } }],
       [14, { "trail": { "slot": 1, "duration": 10 } }],
-      [17, { "sound": "audio/sounds/effects/cue-0060" }],
+      [17, { "sound": { "cue": "audio/sounds/effects/btl/effect-058", "priority": 1 } }],
       [18, {
         "contact": {
           "groups": [0],

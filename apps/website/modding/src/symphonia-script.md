@@ -19,7 +19,7 @@ the operations that program can call.
 | First line | What the program does |
 | --- | --- |
 | `script assets;` | In a file like `item.patch.sym` or `overlay.sym`, a `patch` function takes the inherited value and returns an edited one. |
-| `script field;` | A field starts a public task from a module under `scripts/`. Overworld rules also use this header with the [world host](world.md#know-which-surface-youre-editing). |
+| `script field;` | A field starts a public task from a module under `scripts/`. Overworld rules also use this header with the [world host](world.md#change-travel-music). |
 | `script library;` | Other modules import its public names. A helper that calls game operations needs a host that supplies them. |
 | `script model;` | A model's behavior script can look up a node by name and change its appearance. |
 | `script scenario;` | In imported scenes, an `events` table connects events to tasks that call `native::` operations. |
@@ -208,7 +208,7 @@ root. This checks the gameplay module and its imports without starting
 a scene. Point the checker at the directory **containing** `trail_log/`.
 
 ```sh
-cargo run -p resonance-script -- check --assets local/all-assets workshop/trail-log/scripts trail_log::journal
+cargo run -p resonance-script -- check --assets local/steam-assets workshop/trail-log/scripts trail_log::journal
 ```
 
 Try deleting only `await` from the notice line and run the check again.
@@ -284,7 +284,7 @@ earlier progress to see all three notices.
 
 ## Read a larger program
 
-Open `local/all-assets/scripts/field/treasure.sym`. Find `pub task open`
+Open `local/steam-assets/scripts/field/treasure.sym`. Find `pub task open`
 and follow the calls in order.
 
 1. `treasure::actor(chest)` gets a handle to the actor in this scene.
@@ -302,7 +302,7 @@ and follow the calls in order.
    A successful reward marks the chest opened. A full inventory lets it
    close again so the player can retry.
 
-Now open `local/all-assets/fields/iselia-0332/scenario.sym`. Its
+Now open `local/steam-assets/fields/iselia-0332/scenario.sym`. Its
 `script scenario;` header signals different rules. Find
 `spawned_1010` in the event table and follow it to the task. The door
 uses `native::configure_dialogue` and an explicit
@@ -315,7 +315,7 @@ with `include`.
 In imported scenarios, keep `result =` on calls that consume a returned
 value. It records the current VM calculation. Dropping the assignment
 can leave a value on the operand stack. Keep the existing named selectors,
-waits and `j"Hello.\0"` message conventions when editing this code.
+waits and `u"Hello.\0"` message conventions when editing this code.
 
 ## Find the next operation
 
@@ -338,9 +338,9 @@ The header is `script field;`, so tell the checker to use the overworld
 operations explicitly.
 
 ```sh
-cargo run -p resonance-script -- check --host world --assets local/all-assets local/all-assets/scripts world::rules
+cargo run -p resonance-script -- check --host world --assets local/steam-assets local/steam-assets/scripts world::rules
 ```
 
-The [language reference](https://github.com/rowanG077/Resonance/blob/main/docs/symphonia-script.md)
+The [language reference](language-reference.md)
 covers child tasks, cleanup with `defer`, persistent enums, model behavior
 and the native operations in original scenarios.

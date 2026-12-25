@@ -1,6 +1,5 @@
 //! Startup recording uses the same scenario runner as field and battle validation.
 use super::*;
-use resonance_playback::Decodable;
 
 pub(super) fn capture(mut app: App, at: CaptureAt, path: &std::path::Path) -> Result<()> {
     use saves::{CheckpointReplay, ScenarioEvent as Event, ScenarioStep as Step};
@@ -22,7 +21,7 @@ pub(super) fn capture(mut app: App, at: CaptureAt, path: &std::path::Path) -> Re
                     .get(frame as usize)
                     .context("movie frame exceeds duration")?;
                 movie.schedule_capture(time);
-                let seconds = (time + asset.frame_duration).as_secs_f64();
+                let seconds = (time + asset.frame_duration()).as_secs_f64();
                 (seconds * resonance_game::clock::UPDATE_HZ).ceil() as u32 + 120
             } else {
                 // Startup already reported missing media. The shared runner
@@ -81,7 +80,7 @@ pub(super) fn record(mut app: App, output: PathBuf) -> Result<()> {
             previous = times[frame];
         }
         title_wait +=
-            updates_for(times.last().unwrap().saturating_sub(previous) + movie.frame_duration);
+            updates_for(times.last().unwrap().saturating_sub(previous) + movie.frame_duration());
     }
     for tick in [0, ticks] {
         steps.push(Step::wait(Event::TitleTick { tick }, tick + title_wait));
@@ -97,11 +96,4 @@ pub(super) fn check_exit(app: &App) -> Result<()> {
         "recording application exited before completion"
     );
     Ok(())
-}
-
-pub(super) fn attach<T: Asset + Decodable + Clone>(
-    world: &mut World,
-    mixer: &resonance_playback::Control,
-) -> Result<()> {
-    super::audio_output::attach::<T>(world, mixer)
 }

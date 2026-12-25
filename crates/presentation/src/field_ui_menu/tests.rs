@@ -318,7 +318,7 @@ fn status_titles_and_costumes_draw_with_numeric_growth_and_fit_the_panels() -> R
             }
         }
     }
-    assert_eq!(count, 159);
+    assert_eq!(count, fixture.data.titles.len());
     Ok(())
 }
 
@@ -530,7 +530,7 @@ fn optional_battle_menu_text_is_admitted_when_drawn() -> Result<()> {
     data.presentation.strategy.as_mut().unwrap().groups[0][choice]
         .as_mut()
         .unwrap()
-        .details
+        .description[0]
         .push('🙂');
     for (id, tech) in data.presentation.techniques.as_mut().unwrap().iter_mut() {
         if id != &selected
@@ -847,7 +847,7 @@ fn battle_menu_cursors_stay_visible_and_repeatable() -> Result<()> {
     let mut queue = bevy::ecs::world::CommandQueue::default();
     artwork.prepare_windows(crate::Resolution::default());
     queue.apply(&mut world);
-    artwork.animation.trail.slots(0, [0, 0]);
+    artwork.animation.trail.slots(0, [0, 0], 128);
     let mut cursor = |page: BattlePage<'_>, fraction: Option<f32>, tick| -> Result<Batch> {
         artwork.render_battle_page(
             page.clone(),

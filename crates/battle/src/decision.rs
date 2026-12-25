@@ -22,15 +22,15 @@ pub(crate) const QUEUED_COMMAND_DELAY: u32 = 15;
 const MIN_REACTION_DELAY: u32 = 15;
 const REACTION_DELAY_DIVISOR: u32 = 8;
 
-fn scaled_delay(roll: u16, upper: u32) -> u32 {
-    (u64::from(roll) * u64::from(upper) / (u64::from(u16::MAX) + 1)) as u32
+fn idle_offset(roll: u16, variation: u32) -> u32 {
+    u32::from(roll).checked_rem(variation).unwrap_or(0)
 }
 
 impl DecisionDefinition {
     pub(crate) fn idle_delay(self, roll: u16, after_hit: bool) -> u32 {
         let delay = self
             .idle_ticks
-            .saturating_add(scaled_delay(roll, self.idle_variation));
+            .saturating_add(idle_offset(roll, self.idle_variation));
         if after_hit {
             (delay / REACTION_DELAY_DIVISOR).max(MIN_REACTION_DELAY)
         } else {
@@ -73,6 +73,7 @@ impl PreparedBattle {
             .map(|(index, actor)| {
                 crate::TargetActor::new(
                     actor,
+                    crate::Activity::Idle,
                     self.resources.actor_setup[index].target_excluded,
                     false,
                     None,
@@ -170,7 +171,7 @@ impl Battle {
             runtime.idle_timer = if variation == 0 {
                 0
             } else {
-                scaled_delay(self.random.next_u16(), variation)
+                idle_offset(self.random.next_u16(), variation)
             };
         }
         Ok(())
@@ -322,9 +323,15 @@ mod tests {
     #[test]
     fn idle_delays_are_bounded_and_shorter_after_hit_recovery() {
         let mut definition = DecisionDefinition {
-            idle_ticks: 70_000,
-            idle_variation: 70_000,
+            idle_ticks: 40,
+            idle_variation: 50,
         };
+        assert_eq!(idle_offset(32768, definition.idle_variation), 18);
+        assert_eq!(definition.idle_delay(32768, false), 58);
+        definition.idle_variation = 0;
+        assert_eq!(definition.idle_delay(32768, false), 40);
+        definition.idle_ticks = 70_000;
+        definition.idle_variation = 70_000;
         for roll in [0, u16::MAX] {
             assert!((70_000..140_000).contains(&definition.idle_delay(roll, false)));
         }

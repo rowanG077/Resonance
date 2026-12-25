@@ -1,6 +1,8 @@
 use super::*;
 use resonance_game::menu::techniques::{Focus, Page};
 
+const CONTROL_MODES: [&str; 3] = ["tech_manual", "tech_semi_auto", "tech_auto_mode"];
+
 pub(super) fn target_cursor(menu: &Menu, slot: usize) -> [f32; 2] {
     target_cursor_page(menu.tech_page(), slot)
 }
@@ -28,11 +30,13 @@ fn slot_y(slot: usize, unison: bool) -> f32 {
 impl Drawing<'_> {
     fn arte_bindings_page(&mut self, page: Page<'_>) -> Result<[f32; 2]> {
         let state = page.state;
+        let data = page.data;
         let owner = page.member_index();
         let member = &page.party.members[owner];
         self.opacity = 255;
         self.offset = [0.; 2];
-        self.heading("Artes")?;
+        let tech = menu_label(&self.spec.labels, "tech")?;
+        self.heading(tech)?;
         self.framed([16., 60., 604., 254.], true)?;
         let mut cursor = [32., 76.];
         if state.focus == Focus::Character {
@@ -42,12 +46,17 @@ impl Drawing<'_> {
             self.highlight([450., 64., 158., 26.], 255);
             cursor = [448., 76.];
         }
-        self.text(page.character_name(owner), [40., 64.], 24., GOLD)?;
-        let mode = page.control_mode();
         self.text(
-            ["Manual", "Semi-Auto", "Auto"][usize::from(mode)],
+            &member.rendered_name(data, self.font)?,
+            [40., 64.],
+            24.,
+            GOLD,
+        )?;
+        self.fitted_text(
+            data.label(CONTROL_MODES[usize::from(page.control_mode())])?,
             [460., 68.],
-            18.,
+            [18., 24.],
+            140.,
             if state.focus == Focus::Control {
                 GOLD
             } else {
@@ -93,7 +102,13 @@ impl Drawing<'_> {
                 self.text_size("-", [310., y + 2.], [14., 20.], GOLD)?;
             }
             if member.disabled_techniques.contains(key) {
-                self.text("AI off", [550., y], 12., DISABLED)?;
+                self.fitted_text(
+                    data.label("tech_ai_off")?,
+                    [550., y],
+                    [12.; 2],
+                    58.,
+                    DISABLED,
+                )?;
             }
         }
         if state.first > 0 {
@@ -104,11 +119,15 @@ impl Drawing<'_> {
         }
 
         self.framed([16., 320., 604., 108.], true)?;
+        if state.focus == Focus::Target {
+            let all = selected.is_some_and(|s| page.targets_all(&s.technique));
+            return self.tech_target_page(page, all);
+        }
         use resonance_content::input::StandardAction as A;
         let map = &page.party.settings.preferences.keymap;
         if let Some(capture) = &state.capture {
             self.fitted_text(
-                "Hold your combo, then release all inputs.",
+                data.label("tech_combo_hold")?,
                 [28., 330.],
                 [16., 20.],
                 580.,
@@ -116,31 +135,32 @@ impl Drawing<'_> {
             )?;
             self.binding_icons(capture.inputs(), "+", [28., 358.], 28., 600.)?;
             self.fitted_text(
-                "Release the opener first if it is not part of the combo.",
+                data.label("tech_combo_release")?,
                 [28., 398.],
                 [14., 20.],
                 580.,
                 WHITE,
             )?;
         } else {
+            let back = (A::Cancel, data.label("keymap_back")?, 490., 608.);
             let hints: &[(A, &str, f32, f32)] = match state.focus {
                 Focus::Character if state.character < 4 => &[
-                    (A::Confirm, "Artes", 28., 160.),
-                    (A::Start, "Mode", 200., 360.),
-                    (A::Cancel, "Back", 490., 608.),
+                    (A::Confirm, tech, 28., 160.),
+                    (A::Start, data.label("tech_control")?, 200., 468.),
+                    back,
                 ],
                 Focus::Control => &[
-                    (A::MoveLeft, "Previous", 28., 180.),
-                    (A::MoveRight, "Next", 200., 340.),
-                    (A::Confirm, "Done", 360., 470.),
-                    (A::Cancel, "Back", 490., 608.),
+                    (A::MoveLeft, data.label("tech_previous")?, 28., 180.),
+                    (A::MoveRight, data.label("tech_next")?, 200., 340.),
+                    (A::Confirm, data.label("tech_done")?, 360., 470.),
+                    back,
                 ],
                 _ => &[
-                    (A::Confirm, "Bind", 28., 120.),
-                    (A::Menu, "Use", 140., 232.),
-                    (A::Alternate, "AI", 252., 328.),
-                    (A::Start, "Clear", 348., 470.),
-                    (A::Cancel, "Back", 490., 608.),
+                    (A::Confirm, data.label("tech_bind")?, 28., 128.),
+                    (A::Menu, data.label("tech_execute")?, 140., 244.),
+                    (A::Alternate, data.label("tech_ai")?, 252., 328.),
+                    (A::Start, data.label("tech_remove")?, 348., 470.),
+                    back,
                 ],
             };
             for &(action, label, x, right) in hints {
@@ -167,8 +187,9 @@ impl Drawing<'_> {
                 }
                 if let Some(doll) = &member.doll_progress {
                     let uses = doll.uses.get(&selected.technique).copied().unwrap_or(0);
+                    let usage = page.data.label("tech_usage")?.trim_end_matches(':');
                     self.fitted_text(
-                        &format!("{}: {uses}", page.data.label("tech_usage")?),
+                        &format!("{usage}: {uses}"),
                         [332., 402.],
                         [16., 20.],
                         168.,
@@ -177,7 +198,8 @@ impl Drawing<'_> {
                 }
                 self.text_size(
                     &format!(
-                        "TP: {}",
+                        "{}: {}",
+                        self.stat_label("tp", "TP"),
                         page.arte_cost(owner, &selected.technique).unwrap_or(0)
                     ),
                     [520., 402.],
@@ -195,7 +217,13 @@ impl Drawing<'_> {
             let height = message.split('\n').count() as f32 * 26.;
             self.popup(&message, None, 255)?;
             let y = 224. + height / 2. - 26.;
-            self.input_hint(map, A::Confirm, "OK", [280., y], 400.)?;
+            self.input_hint(
+                map,
+                A::Confirm,
+                menu_label(&self.spec.labels, "shop_ok")?,
+                [280., y],
+                400.,
+            )?;
             return Ok([280., y + 8.]);
         }
         if let Focus::ReplaceBinding { yes } = state.focus {
@@ -203,22 +231,20 @@ impl Drawing<'_> {
                 .pending_binding
                 .as_ref()
                 .context("Missing combo replacement")?;
-            let name = page.character_name(
-                page.party
-                    .member_index(&pending.previous.character)
-                    .map_err(anyhow::Error::msg)?,
-            );
+            let name = page
+                .party
+                .member(&pending.previous.character)
+                .context("missing previous combo owner")?
+                .rendered_name(data, self.font)?;
             let arte = &page.data.technique_text(&pending.previous.technique)?.name;
-            let message =
-                format!("This combo is attached to {name}'s {arte}. Do you want to replace it?");
+            let message = data
+                .label("tech_combo_replace")?
+                .replace("{arte}", arte)
+                .replace("{name}", &name);
             let message = self.wrap_notice(&message, 24., 540.)?.join("\n");
             return self
                 .popup(&message, Some(yes), 255)?
                 .context("Missing replacement choices");
-        }
-        if state.focus == Focus::Target {
-            let all = selected.is_some_and(|s| page.targets_all(&s.technique));
-            return self.tech_target_page(page, all);
         }
         Ok(cursor)
     }
@@ -268,7 +294,12 @@ impl Drawing<'_> {
         let header = matches!(focus, Focus::Character | Focus::AssistCharacter);
         self.highlight([24., 60., 144., 24.], if header { 255 } else { 127 });
         self.portrait(member, [176., 20.])?;
-        self.text(page.character_name(owner), [32., 60.], 24., WHITE)?;
+        self.text(
+            &member.rendered_name(data, self.font)?,
+            [32., 60.],
+            24.,
+            WHITE,
+        )?;
         let [hp, tp] = member.maximum_vitals();
         self.gauge(false, [24., 85.], [16., 18.], member.hp, hp, Compact)?;
         self.gauge(true, [128., 85.], [16., 18.], member.tp, tp, Compact)?;
@@ -282,10 +313,7 @@ impl Drawing<'_> {
             self.frame([328., 18., 292., 32.])?;
             let mode = usize::from(page.control_mode());
             let mut x = 340.;
-            for (index, key) in ["tech_manual", "tech_semi_auto", "tech_auto_mode"]
-                .into_iter()
-                .enumerate()
-            {
+            for (index, key) in CONTROL_MODES.into_iter().enumerate() {
                 let label = data.label(key)?;
                 let width = self.text_width(label, 18.)?;
                 let selected = index == mode;
@@ -320,11 +348,10 @@ impl Drawing<'_> {
                     member.active_shortcuts()[slot].as_ref()
                 } else if let Some(shortcut) = &member.assist_shortcuts[slot - 4] {
                     self.text_size(
-                        page.character_name(
-                            party
-                                .member_index(&shortcut.character)
-                                .map_err(anyhow::Error::msg)?,
-                        ),
+                        &party
+                            .member(&shortcut.character)
+                            .context("missing assist character")?
+                            .rendered_name(data, self.font)?,
                         [64., if slot == 4 { 192. } else { 232. }],
                         [20.; 2],
                         WHITE,
@@ -544,8 +571,9 @@ impl Drawing<'_> {
         let tech_text = data.technique_text(key)?;
         self.shadowed_text(&tech_text.name, [40., 322.], 28., 2.)?;
         self.text(&tech_text.description, [48., 358.], 20., WHITE)?;
-        self.text("TP : ", [488., 336.], 16., GOLD)?;
-        let x = 488. + self.text_width("TP : ", 16.)?;
+        let label = self.stat_label("tech_cost", "TP : ");
+        self.text(label, [488., 336.], 16., GOLD)?;
+        let x = 488. + self.text_width(label, 16.)?;
         self.text(
             &cost.map_or_else(|| "--".into(), |value| value.to_string()),
             [x, 336.],
@@ -598,10 +626,12 @@ impl Drawing<'_> {
             .native_role
             == Some(resonance_content::overworld::PartyCharacter::Lloyd);
         self.portrait(member, [32., 346.])?;
-        let name = member
-            .display_name(data)
-            .context("missing Tech target name")?;
-        self.text_size(name, [96., 332.], [20.; 2], WHITE)?;
+        self.text_size(
+            &member.rendered_name(data, self.font)?,
+            [96., 332.],
+            [20.; 2],
+            WHITE,
+        )?;
         self.gauge(false, [224., 332.], [16., 20.], member.hp, stats.hp, Full)?;
         self.gauge(true, [408., 332.], [16., 20.], member.tp, stats.tp, Full)?;
         for (i, (key, value)) in [
@@ -626,12 +656,14 @@ impl Drawing<'_> {
         }
         self.plane = 6;
         self.opacity = 255;
-        let label = data.label(if all {
-            "tech_target_all"
+        let (label, icon_width) = if all {
+            // The GameCube caption starts with a space for the Confirm icon.
+            (data.label("tech_target_all")?.trim_start(), 24.)
         } else {
-            "tech_target"
-        })?;
-        let width = self.text_width(label, 20.)?;
+            (data.label("tech_target")?, 0.)
+        };
+        let width = self.text_width(label, 20.)? + icon_width;
+        let label_x = 320. - width / 2.;
         let count = page.party_count();
         let panel_width = if count > 4 { 384. } else { 192. };
         let panel_x = target_panel_x(count);
@@ -645,10 +677,10 @@ impl Drawing<'_> {
         self.shade([panel_x, 60., panel_x + panel_width, 324.]);
         self.plane = 7;
         self.frame([316. - width / 2., label_y - 4., width + 8., 32.])?;
-        self.text_size(label, [320. - width / 2., label_y], [20.; 2], WHITE)?;
         if all {
-            self.button(6, [320. - width / 2., label_y])?;
+            self.button(6, [label_x, label_y])?;
         }
+        self.text_size(label, [label_x + icon_width, label_y], [20.; 2], WHITE)?;
         self.frame([panel_x, 60., panel_width, 264.])?;
         for slot in 0..count {
             let character = if slot == state.target {
@@ -824,9 +856,9 @@ mod binding_tests {
                 )?;
                 assert_eq!(tech.focus, Focus::List);
                 assert!(tech.capture.is_some());
-                tech.capture_physical(party, &Default::default());
-                tech.capture_physical(party, &inputs.into_iter().collect());
-                tech.capture_physical(party, &Default::default());
+                tech.capture_physical(party, &fixture.data, &Default::default());
+                tech.capture_physical(party, &fixture.data, &inputs.into_iter().collect());
+                tech.capture_physical(party, &fixture.data, &Default::default());
                 Ok(())
             };
         record(

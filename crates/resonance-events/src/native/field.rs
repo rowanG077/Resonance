@@ -321,6 +321,10 @@ impl NativeHost<'_> {
                 &mut self.world.frame_feedback,
                 value as u8,
             )),
+            SetModelContactDistanceCull => i32::from(std::mem::replace(
+                &mut self.world.model_contact_distance_cull,
+                value as i8,
+            )),
             PlayTime => self.world.played_ticks as i32,
             LastBattleDuration => party?.battles.combat_ticks as i32,
             LastBattleFormationCount => i32::try_from(party?.battles.formation_count.max(1))
@@ -555,10 +559,10 @@ impl NativeHost<'_> {
                 self.instantiate(self.actor_model_argument(value)?, position)?
             }
         };
-        if let Some(resource) = actor.resource
+        if let Some(resource) = actor.model_resource()
             && let Some(clip) = self
                 .resources
-                .actor_model(&actor)
+                .model(resource)
                 .and_then(|model| model.clips.get(&slot::IDLE))
         {
             actor.animation = Some(Animation::new(
@@ -685,6 +689,7 @@ impl NativeHost<'_> {
             }
             90022 => actor.set_wings(crate::WingStyle::Feathered),
             90026 => actor.set_wings(crate::WingStyle::Echo),
+            90030 => actor.set_wings(crate::WingStyle::LayeredWithoutSparkles),
             90027 | 90028 => {
                 actor.grounded = false;
                 actor.collidable = false;
@@ -769,6 +774,9 @@ impl NativeHost<'_> {
                 })
         });
         let weapon_owner = owner.character.clone();
+        // Props carried by a party member already use the character's axes.
+        // Riders and objects attached to scenery or vehicles use model axes.
+        let model_axes = !owner.party_member;
         let mut ancestor = Some(parent);
         for _ in 0..=self.world.actors.len() {
             let Some(id) = ancestor else {
@@ -792,6 +800,7 @@ impl NativeHost<'_> {
                 actor.field_weapon = Some(weapon);
                 actor.field_weapon_owner = weapon_owner;
             }
+            actor.attachment_uses_model_axes = model_axes;
             actor.attachment = Some(Attachment {
                 actor: parent,
                 bone,
@@ -1209,6 +1218,7 @@ impl NativeHost<'_> {
                             self.world.effect_textures.get(&(i as u8)).copied()
                         }),
                         rising_light_destination: self.resources.rising_light_destination,
+                        single_tick_column_stacks: self.resources.single_tick_column_stacks,
                     },
                 )?;
                 let position = [a[1] as f32, a[2] as f32, a[3] as f32];
@@ -1436,6 +1446,7 @@ impl NativeHost<'_> {
                                 RefractionImage::Ripple
                             },
                             palette: palette as u8,
+                            tint: [None; 3],
                             orientation: if kind == WORLD_RIPPLE {
                                 SpriteOrientation::World
                             } else {
@@ -1533,7 +1544,7 @@ impl NativeHost<'_> {
                 value = Some(previous as i32);
             }
             NativeCall::FindActorBodyPart => {
-                // Map script bone selectors to model node names.
+                // Out-of-range selectors return -1 without a model lookup.
                 const NAMES: [&str; 17] = [
                     "neck",
                     "head",
@@ -1553,14 +1564,11 @@ impl NativeHost<'_> {
                     "leg-03-right",
                     "leg-04-right",
                 ];
-                let unknown = format!("<body part {}>", a[1]);
-                let name = usize::try_from(a[1])
-                    .ok()
-                    .and_then(|i| NAMES.get(i))
-                    .copied()
-                    .unwrap_or(&unknown);
                 value = Some(
-                    self.find_actor_node(a[0], name)
+                    usize::try_from(a[1])
+                        .ok()
+                        .and_then(|i| NAMES.get(i))
+                        .and_then(|name| self.find_actor_node(a[0], name))
                         .map_or(-1, |index| index as i32),
                 );
             }
@@ -1980,7 +1988,7 @@ impl NativeHost<'_> {
                     ));
                 } else {
                     rig.selected = selected;
-                    rig.motion = None;
+                    rig.stop_path();
                     rig.position_settled = false;
                     rig.target_settled = false;
                 }

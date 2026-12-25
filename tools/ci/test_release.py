@@ -7,12 +7,17 @@ from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
+import tomllib
 import unittest
 import zipfile
 from unittest.mock import patch
 
 from package_release import EXECUTABLES, PLATFORMS, ROOT, package, package_symbols, strip_executable
+from release_notices import license_files
 from crash_symbols import analyze, check_crash_frame, check_debug_id, crash, source_range, symbolize_text, temporary_installation, verify_analysis, verify_archives
+
+
+LOCKED = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))["package"]
 
 
 class ArchiveTests(unittest.TestCase):
@@ -180,7 +185,58 @@ class ArchiveTests(unittest.TestCase):
         self.strip = patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_every_platform_contains_only_executables_readme_and_license(self):
+        # CI runs these tests before fetching Cargo dependencies. Exercise the
+        # real notice generator against a small local substitute for the cache.
+        packages = patch("release_notices.cargo_packages", side_effect=self.synthetic_packages)
+        packages.start()
+        self.addCleanup(packages.stop)
+        self.addCleanup(license_files.cache_clear)
+
+    def synthetic_packages(self, root, target):
+        cache = tempfile.TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        licenses = {"bevy": "MIT", "bevy_core_pipeline": "MIT", "symphonia": "MPL-2.0",
+                    "encoding_rs": "(Apache-2.0 OR MIT) AND BSD-3-Clause"}
+        if "linux" in target:
+            licenses["sctk-adwaita"] = "MIT"
+        packages = []
+        for package in LOCKED:
+            name = package["name"]
+            if name in licenses:
+                directory = Path(cache.name) / name
+                directory.mkdir()
+                filename = "LICENSE" if name in ("symphonia", "sctk-adwaita") else "LICENSE-MIT"
+                (directory / filename).write_text(f"Test license for {name}")
+                if name == "encoding_rs":
+                    (directory / "LICENSE-WHATWG").write_text("Test data copyright")
+                packages.append(dict(package, manifest_path=str(directory / "Cargo.toml"), license=licenses[name]))
+        return packages
+
+    def check_licenses(self, archive, prefix):
+        if archive.suffix == ".zip":
+            with zipfile.ZipFile(archive) as bundle:
+                contents = {Path(p).name: bundle.read(p) for p in bundle.namelist()}
+        else:
+            with tarfile.open(archive) as bundle:
+                contents = {Path(p.name).name: bundle.extractfile(p).read() for p in bundle if p.isfile()}
+        self.assertNotIn("private-disc.iso", contents)
+        self.assertEqual(contents["LICENSE"], (ROOT / "LICENSE").read_bytes())
+        self.assertEqual(contents["LICENSE-plmpeg"], (ROOT / "crates/media/plmpeg/LICENSE").read_bytes())
+        self.assertEqual(contents["LICENSE-PL_MPEG"], (ROOT / "crates/media/plmpeg/LICENSE-PL_MPEG").read_bytes())
+        notices = contents["THIRD-PARTY-NOTICES.txt"].decode("utf-8")
+        self.assertIn("Test license for symphonia", notices)
+        symphonia = next(p for p in LOCKED if p["name"] == "symphonia")
+        self.assertIn(f"https://static.crates.io/crates/symphonia/symphonia-{symphonia['version']}.crate", notices)
+        self.assertIn(symphonia["checksum"], notices)
+        self.assertIn("Test license for encoding_rs", notices)
+        self.assertIn("Test data copyright", notices)
+        self.assertIn("Bevy 0.19.1", notices)
+        self.assertIn("Bevy 0.20.1", notices)
+        self.assertIn("Kenney", notices)
+        self.assertIn("Native32Emu", notices)
+        self.assertEqual("SIL OPEN FONT LICENSE" in notices, "linux" in prefix)
+
+    def test_every_platform_contains_only_executables_readme_and_notices(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             binaries = root / "binaries"
@@ -196,7 +252,12 @@ class ArchiveTests(unittest.TestCase):
                     archive = package("v1.2.3", platform, binaries, root / "dist")
                     prefix = f"resonance-v1.2.3-{platform}"
                     suffix = ".exe" if platform.startswith("windows") else ""
-                    expected = {"README.md", "LICENSE", f"resonance{suffix}", f"resonance-import{suffix}"}
+                    expected = {
+                        "README.md", "LICENSE", "LICENSE-plmpeg", "LICENSE-PL_MPEG",
+                        "THIRD-PARTY-NOTICES.txt",
+                        f"resonance{suffix}", f"resonance-import{suffix}",
+                    }
+                    self.check_licenses(archive, prefix)
                     if suffix:
                         with zipfile.ZipFile(archive) as bundle:
                             names = set(bundle.namelist())
@@ -226,6 +287,7 @@ class ArchiveTests(unittest.TestCase):
             root = Path(temporary)
             binaries = root / "binaries"
             binaries.mkdir()
+            (binaries / "private-disc.iso").write_bytes(b"must not ship")
             for executable in EXECUTABLES:
                 (binaries / executable).write_bytes(b"exact ELF or Mach-O")
                 (binaries / f"{executable}.exe").write_bytes(b"exact PE")
@@ -248,6 +310,7 @@ class ArchiveTests(unittest.TestCase):
                 with patch.dict(os.environ, RELEASE_COMMIT="a" * 40, GITHUB_SHA="b" * 40):
                     archive = package_symbols("v1.2.3", platform, binaries, root / "dist")
                 prefix = f"resonance-v1.2.3-{platform}-symbols"
+                self.check_licenses(archive, prefix)
                 if platform.startswith("windows"):
                     with zipfile.ZipFile(archive) as bundle:
                         self.assertIn(b"Revision: " + b"a" * 40, bundle.read(f"{prefix}/BUILD.txt"))

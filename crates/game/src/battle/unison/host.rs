@@ -78,13 +78,21 @@ pub(crate) fn prepare_host(
                     events: opener.events.clone(),
                     chain_at: None,
                     effect: None,
-                    flight: None,
+                    skill_effects: false,
+                    presentation: None,
+                    finish_pose: None,
                     pose_sequence: None,
+                    launches: Vec::new(),
                     callback_hits: Default::default(),
                     hammer: None,
                     steal: None,
                     fierce_fang: None,
-                    hurricane_hit: None,
+                    contact_burst: None,
+                    shots: None,
+                    chain_delay: None,
+                    manual_trails: false,
+                    landing: None,
+                    seal: None,
                 };
                 action::remove_empty_opening_blend(&mut track, actor.null_motions)?;
                 for (_, event) in &mut track.events {
@@ -234,7 +242,16 @@ pub(crate) fn prepare_host(
                         });
                     }
                 }
-                if family::has_pair(native.scene, &participants) {
+                if let Some(execution) = &combination.execution {
+                    authored::prepare(
+                        execution,
+                        &scene.choreography,
+                        scene.bank.as_ref(),
+                        &participants,
+                        resources,
+                        actions,
+                    )?
+                } else if family::has_pair(native.scene, &participants) {
                     family::prepare(
                         native,
                         &scene.choreography,
@@ -262,6 +279,11 @@ pub(crate) fn prepare_host(
         } else {
             None
         };
+        let prelude = &host.prelude;
+        let mut prelude_x = [prelude.first_x, prelude.first_x + prelude.spacing];
+        if prelude.mirrored_scenes.contains(&combination.scene) {
+            prelude_x = prelude_x.map(|x| -x);
+        }
         recipes.push(UnisonRecipe {
             id: UnisonRecipeId(u8::try_from(index + 1)?),
             native_id: UnisonArteId(u16::try_from(
@@ -269,8 +291,11 @@ pub(crate) fn prepare_host(
                     .catalogue::<resonance_content::battle_scene::document::Definition>()?
                     .resolve(&combination.scene)?,
             )?),
-            duration: combination.duration,
+            duration: combination
+                .duration
+                .saturating_add(host.combination_recovery),
             camera_pitch: combination.camera_pitch,
+            prelude_x,
             ingredients,
             execution,
         });
@@ -290,10 +315,10 @@ pub(crate) fn prepare_host(
         windup_effect: effect,
         windup_sound: sound,
         windup_color: Some(host.windup_color),
+        entry_recovery: host.entry_recovery,
         recipes: Some(recipes),
         combination_prelude: Some(UnisonPrelude {
-            first_x: host.prelude.first_x,
-            spacing: host.prelude.spacing,
+            duration: host.prelude.duration,
             camera: CameraPose {
                 eye: host.prelude.camera_eye,
                 focus: host.prelude.camera_target,

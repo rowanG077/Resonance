@@ -12,13 +12,14 @@ impl Drawing<'_> {
         self.offset = [0., -(fade * 132 / 256) as f32];
         self.frame([304., 60., 316., 60.])?;
         self.text(&entry.heading, [312., 64.], 16., WHITE)?;
-        self.text("Lv", [312., 92.], 16., GOLD)?;
+        let label = self.stat_label("level", "Lv");
+        self.text(label, [312., 92.], 16., GOLD)?;
         let level = record
             .level
             .map_or_else(|| " --".into(), |v| format!("{v:3}"));
         self.text(
             &level,
-            [312. + self.text_width("Lv", 16.)?, 92.],
+            [312. + self.text_width(label, 16.)?, 92.],
             16.,
             WHITE,
         )?;
@@ -71,10 +72,11 @@ impl Drawing<'_> {
                 .rows(state.first, state.list_scroll, SYNOPSIS_LIST_ROWS, 1, 28);
         for (row, &id) in records.iter().skip(rows.first).take(rows.count).enumerate() {
             let record = &menu.checkpoint.as_ref().unwrap().progress().event_records[&id];
-            self.text(
+            self.fitted_text(
                 &catalog.record(id)?.title,
                 [32., 84. + row as f32 * 28. - rows.offset],
-                20.,
+                [20., 24.],
+                240.,
                 if record.value == 3 { WHITE } else { 6 },
             )?;
         }

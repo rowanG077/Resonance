@@ -13,12 +13,14 @@ pub struct TargetActor {
     pub available: bool,
     pub hidden: bool,
     pub dying: bool,
+    pub knocked_down: bool,
     pub target: Option<ActorId>,
 }
 
 impl TargetActor {
     pub(crate) fn new(
         actor: &crate::Actor,
+        activity: crate::Activity,
         hidden: bool,
         has_cast_spell: bool,
         target: Option<ActorId>,
@@ -31,6 +33,7 @@ impl TargetActor {
             flying: actor.movement.flying,
             available: actor.available(),
             dying: actor.availability == crate::ActorAvailability::Dead,
+            knocked_down: activity == crate::Activity::KnockedDown,
             hidden,
             has_cast_spell,
             target,
@@ -74,7 +77,7 @@ pub(crate) fn select_target_pool(
     if policy == TargetPolicy::SelfTarget {
         return Ok(eligible(&actors[owner]).then_some(ActorId(owner as u8)));
     }
-    let candidates: Vec<_> = actors
+    let mut candidates: Vec<_> = actors
         .iter()
         .enumerate()
         .filter(|(_, actor)| {
@@ -89,10 +92,27 @@ pub(crate) fn select_target_pool(
         })
         .map(|(index, _)| index)
         .collect();
+    let Some(&first) = candidates.first() else {
+        return Ok(None);
+    };
     if policy == TargetPolicy::Random {
         // One draw from the full opposing roster, including unavailable actors.
-        return Ok((!candidates.is_empty())
-            .then(|| ActorId(candidates[usize::from(random()) % candidates.len()] as u8)));
+        return Ok(Some(ActorId(
+            candidates[usize::from(random()) % candidates.len()] as u8,
+        )));
+    }
+    // Count active participants regardless of visibility. If all visible
+    // candidates are down, keep the first as fallback after Spread's retries.
+    if !matches!(
+        policy,
+        TargetPolicy::Leader | TargetPolicy::NearestIncapacitated
+    ) && actors
+        .iter()
+        .filter(|actor| (actor.side == side) == allies && actor.available && !actor.dying)
+        .nth(1)
+        .is_some()
+    {
+        candidates.retain(|&index| !actors[index].knocked_down);
     }
     let distance = |from: usize, to: usize| {
         let a = actors[from].position;
@@ -112,9 +132,6 @@ pub(crate) fn select_target_pool(
             .filter(|(_, actor)| (actor.side == side) == allies)
             .map(|(index, _)| index)
             .collect();
-        if candidates.is_empty() {
-            return None;
-        }
         // Sample the whole roster, including invalid and already
         // claimed entries. Sixteen rejected draws precede nearest fallback.
         for _ in 0..16 {
@@ -181,7 +198,7 @@ pub(crate) fn select_target_pool(
         TargetPolicy::Casting | TargetPolicy::Spread => spread(),
         TargetPolicy::SelfTarget | TargetPolicy::Random => unreachable!(),
     };
-    Ok(target.map(|index| ActorId(index as u8)))
+    Ok(Some(ActorId(target.unwrap_or(first) as u8)))
 }
 
 impl crate::Battle {
@@ -192,6 +209,7 @@ impl crate::Battle {
             .map(|(index, actor)| {
                 TargetActor::new(
                     actor,
+                    self.activity(ActorId(index as u8)),
                     self.prepared.actor_setup[index].target_excluded,
                     self.runtime[index].has_cast_spell,
                     self.target(ActorId(index as u8)),
@@ -280,6 +298,7 @@ mod tests {
             available: true,
             hidden: false,
             dying: false,
+            knocked_down: false,
             target: None,
         }
     }
@@ -522,17 +541,18 @@ mod tests {
         Ok(())
     }
 
-    fn battle() -> crate::Battle {
+    fn battle(enemy_count: usize) -> crate::Battle {
         let mut actors = vec![
             crate::tests::actor(Side::Party),
             crate::tests::actor(Side::Party),
-            crate::tests::actor(Side::Enemy),
-            crate::tests::actor(Side::Enemy),
         ];
         actors[0].control = crate::Control::SemiAuto;
         actors[1].control = crate::Control::Auto;
-        actors[2].position = [100., 0., 0.];
-        actors[3].position = [200., 0., 0.];
+        for index in 1..=enemy_count {
+            let mut enemy = crate::tests::actor(Side::Enemy);
+            enemy.position[0] = 100. * index as f32;
+            actors.push(enemy);
+        }
         let mut action = crate::tests::action(3);
         crate::tests::attack_mut(&mut action).recovery = 3;
         let mut prepared = crate::PreparedBattle::new(
@@ -559,15 +579,67 @@ mod tests {
     }
 
     #[test]
+    fn nearest_and_spread_prefer_standing_opponents_and_keep_a_fallback() -> Result<()> {
+        let mut battle = battle(2);
+        let owner = ActorId(2);
+        battle.actors[0].position[0] = 90.;
+        battle.actors[3].availability = crate::ActorAvailability::Dead;
+        battle.enter_knockdown(ActorId(0), &mut Vec::new());
+        assert_eq!(
+            battle.decision_target(owner, TargetPolicy::Nearest)?,
+            Some(ActorId(1))
+        );
+        let mut draws = [0, 1].into_iter();
+        assert_eq!(
+            select_target(
+                &battle.target_roster(),
+                owner,
+                TargetPolicy::Spread,
+                &mut || { draws.next().unwrap() }
+            )?,
+            Some(ActorId(1))
+        );
+        assert_eq!(draws.len(), 0);
+        battle.enter_knockdown(ActorId(1), &mut Vec::new());
+        battle.actors[0].position[0] = 300.;
+        let mut draws = 0;
+        let selected = select_target(
+            &battle.target_roster(),
+            owner,
+            TargetPolicy::Spread,
+            &mut || {
+                draws += 1;
+                1
+            },
+        )?;
+        assert_eq!(selected, Some(ActorId(0)));
+        assert_eq!(draws, 16);
+        battle.actors[1].availability = crate::ActorAvailability::Dead;
+        for policy in [TargetPolicy::Nearest, TargetPolicy::Spread] {
+            assert_eq!(battle.decision_target(owner, policy)?, Some(ActorId(0)));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn defeat_retargets_remaining_opponents() -> Result<()> {
-        let mut battle = battle();
+        let mut battle = battle(3);
+        battle.actors[0].control = crate::Control::Manual;
         battle.actors[2].availability = crate::ActorAvailability::Dead;
+        battle.enter_knockdown(ActorId(3), &mut Vec::new());
+        battle.enter_knockdown(ActorId(4), &mut Vec::new());
+        battle.actors[4].position[0] = 50.;
 
         battle.retarget_after_defeat(crate::ActorId(2))?;
         assert_eq!(battle.target(crate::ActorId(0)), Some(crate::ActorId(3)));
         assert_eq!(battle.target(crate::ActorId(1)), Some(crate::ActorId(3)));
 
-        battle.actors[3].availability = crate::ActorAvailability::Dead;
+        battle.prepared.actor_setup[3].target_excluded = true;
+        assert_eq!(
+            battle.decision_target(ActorId(0), TargetPolicy::Nearest)?,
+            Some(ActorId(4))
+        );
+        battle.actors[4].availability = crate::ActorAvailability::Dead;
         assert_eq!(
             battle.decision_target(crate::ActorId(0), TargetPolicy::Nearest)?,
             None
@@ -577,7 +649,7 @@ mod tests {
 
     #[test]
     fn selected_opponent_keeps_committed_actions_and_respects_pause() -> Result<()> {
-        let mut battle = battle();
+        let mut battle = battle(2);
         battle.start(
             crate::ActionRequest {
                 actor: crate::ActorId(2),

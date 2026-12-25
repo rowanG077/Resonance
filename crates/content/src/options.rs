@@ -1,14 +1,34 @@
 //! Named menu options and reset defaults; saved preferences keep their own values.
 use crate::input::{Keymap, StandardAction};
 use crate::menu_data::{
-    AntiAliasing, CUSTOMIZE_OPTIONS, CustomizeOption, CustomizeSettings, DisplayMode,
-    GraphicsBackend, Volumes, WindowColors,
+    AUDIO_LANGUAGE_OPTION, AntiAliasing, CUSTOMIZE_OPTIONS, CustomizeOption, CustomizeSettings,
+    DisplayMode, GraphicsBackend, TEXT_LANGUAGE_OPTION, Volumes, WindowColors,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub const PATH: &str = "game/options.jsonc";
+
+/// Text for engine features absent from the native menus. Both importers publish
+/// it in the ordinary options document. Older documents can omit the extra labels.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineOptions {
+    pub options: BTreeMap<String, CustomizeOption>,
+    pub confirmations: BTreeMap<String, String>,
+    pub labels: BTreeMap<String, String>,
+    pub delay_spell: String,
+    pub audio_output: String,
+}
+
+pub fn engine() -> &'static EngineOptions {
+    static ENGINE: std::sync::LazyLock<EngineOptions> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("options-engine.json")).expect("invalid engine options")
+    });
+    &ENGINE
+}
+
 /// Fixed engine meanings and menu order.
 pub const OPTIONS: [&str; CUSTOMIZE_OPTIONS] = [
     "message_speed",
@@ -95,6 +115,16 @@ pub struct Document {
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Defaults {
+    #[serde(
+        default = "crate::localization::english",
+        skip_serializing_if = "crate::localization::is_english"
+    )]
+    pub text_language: String,
+    #[serde(
+        default = "crate::localization::english",
+        skip_serializing_if = "crate::localization::is_english"
+    )]
+    pub audio_language: String,
     /// Updates per character, zero means immediate.
     pub message_speed: u8,
     pub difficulty: String,
@@ -157,6 +187,8 @@ impl Defaults {
             *slot = bindings;
         }
         let settings = CustomizeSettings {
+            text_language: self.text_language.clone(),
+            audio_language: self.audio_language.clone(),
             message_speed: self.message_speed,
             battle_rank: index(&self.difficulty, &DIFFICULTIES)?,
             window: index(&self.window, &WINDOWS)?,
@@ -197,6 +229,8 @@ impl Defaults {
     ) -> Result<Self> {
         settings.validate()?;
         Ok(Self {
+            text_language: settings.text_language.clone(),
+            audio_language: settings.audio_language.clone(),
             message_speed: settings.message_speed,
             difficulty: DIFFICULTIES[usize::from(settings.battle_rank)].into(),
             window: WINDOWS[usize::from(settings.window)].into(),
@@ -234,15 +268,38 @@ pub struct Prepared {
 
 impl Prepared {
     pub fn new(document: impl Into<Arc<Document>>) -> Result<Self> {
-        let document = document.into();
+        let mut document = document.into();
         let defaults = document.validated_defaults()?;
+        // Older libraries and complete mod replacements predate these editor labels.
+        // Fill only missing captions, retaining the shared Arc on current imports.
+        for (key, value) in &engine().labels {
+            if !document.labels.contains_key(key) {
+                Arc::make_mut(&mut document)
+                    .labels
+                    .insert(key.clone(), value.clone());
+            }
+        }
+        if document.options["controls"].description.is_empty() {
+            Arc::make_mut(&mut document)
+                .options
+                .get_mut("controls")
+                .unwrap()
+                .description
+                .clone_from(&engine().options["controls"].description);
+        }
         Ok(Self { document, defaults })
     }
 }
 
 impl Document {
     pub fn validated_defaults(&self) -> Result<CustomizeSettings> {
-        require_names(&self.confirmations, CONFIRMATIONS)?;
+        for (key, text) in &self.confirmations {
+            ensure!(
+                (key == "display" || CONFIRMATIONS.contains(&key.as_str()))
+                    && !text.trim().is_empty(),
+                "invalid option confirmation {key}"
+            );
+        }
         require_names(&self.options, OPTIONS)?;
         require_names(&self.difficulties, DIFFICULTIES)?;
         require_names(&self.actions, ACTIONS)?;
@@ -252,7 +309,7 @@ impl Document {
         let defaults = self.defaults.prepare(&self.themes)?;
         for key in CONFIRMATIONS {
             ensure!(
-                self.confirmations.get(key).is_some_and(|s| !s.is_empty()),
+                self.confirmations.contains_key(key),
                 "missing option confirmation {key}"
             );
         }
@@ -275,23 +332,36 @@ impl Document {
         }
         Ok(defaults)
     }
+
+    // Raw documents can be queried before preparation, including older files
+    // without the two optional language rows.
+    fn language_caption(&self, key: &'static str) -> &str {
+        self.labels
+            .get(key)
+            .or_else(|| engine().labels.get(key))
+            .map_or(key, String::as_str)
+    }
+
     pub fn option_name(&self, row: usize) -> &str {
-        if row == 6 {
-            "Keymap"
-        } else {
-            &self.options[OPTIONS[row]].name
+        match row {
+            TEXT_LANGUAGE_OPTION => self.language_caption("text_language"),
+            AUDIO_LANGUAGE_OPTION => self.language_caption("audio_language"),
+            _ => &self.options[OPTIONS[row]].name,
         }
     }
+
     pub fn option_description(&self, row: usize) -> &str {
-        if row == 6 {
-            "Map keyboard keys, controller buttons, D-pad and sticks to standard actions."
-        } else {
-            &self.options[OPTIONS[row]].description
+        match row {
+            TEXT_LANGUAGE_OPTION => self.language_caption("text_language_help"),
+            AUDIO_LANGUAGE_OPTION => self.language_caption("audio_language_help"),
+            _ => &self.options[OPTIONS[row]].description,
         }
     }
+
     pub fn confirmation(&self, key: &str) -> Result<&str> {
         self.confirmations
             .get(key)
+            .or_else(|| engine().confirmations.get(key))
             .map(String::as_str)
             .with_context(|| format!("missing option confirmation {key}"))
     }

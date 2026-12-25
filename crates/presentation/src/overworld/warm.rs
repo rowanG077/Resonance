@@ -215,8 +215,7 @@ impl Warm {
             .resource::<crate::loading::Resident>()
             .common
             .get()
-            .and_then(|common| common.world.as_ref())
-            .map(|package| package.world.clone())
+            .and_then(|common| common.world.as_ref().map(|package| package.world.clone()))
         else {
             return Ok(None);
         };

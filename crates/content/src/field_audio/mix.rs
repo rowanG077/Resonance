@@ -1,5 +1,5 @@
 //! Shared mixer settings. Places own selections and optional local acoustics;
-//! the library owns its volume curve and music-driven reverb changes once.
+//! the library owns its music and voice volume curves.
 use super::reverb::{Buses, Parameters};
 use crate::{library::Snapshot, preparation::JSON_LIMIT};
 use anyhow::{Context, Result, ensure};
@@ -15,6 +15,9 @@ struct Document {
     field_reverbs: Buses<String>,
     battle_reverbs: Buses<String>,
     voice_gains: Vec<f32>,
+    music_gains: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    battle_voice_gains: Option<Vec<f32>>,
 }
 
 /// The admitted mix retains every named preset and both sets of bus selections.
@@ -45,6 +48,8 @@ impl Mix {
 
     pub fn from_native(
         voice_gains: Vec<f32>,
+        music_gains: Vec<f32>,
+        battle_voice_gains: Option<Vec<f32>>,
         field: [[f32; 5]; 2],
         battle: [[f32; 5]; 2],
     ) -> Result<Self> {
@@ -64,12 +69,18 @@ impl Mix {
             },
             reverbs,
             voice_gains,
+            music_gains,
+            battle_voice_gains,
         }
         .try_into()
     }
 
     pub fn validate(&self) -> Result<()> {
-        super::validate_voice_gains(&self.0.voice_gains)?;
+        super::validate_gains(&self.0.voice_gains).context("dialogue")?;
+        super::validate_gains(&self.0.music_gains).context("music")?;
+        if let Some(gains) = &self.0.battle_voice_gains {
+            super::validate_gains(gains).context("battle voices")?;
+        }
         for (name, preset) in &self.0.reverbs {
             ensure!(!name.is_empty(), "empty reverb name");
             preset
@@ -96,12 +107,24 @@ impl Mix {
         self.resolve(&self.0.battle_reverbs)
     }
 
+    pub fn music_gains(snapshot: &mut Snapshot) -> Result<[f32; 128]> {
+        let mix = snapshot.document::<Self>(PATH)?;
+        super::validate_gains(&mix.0.music_gains).context("music")
+    }
+
     pub fn environment(self, reverbs: [[f32; 5]; 2]) -> Result<Environment> {
         validate_reverbs(reverbs)?;
         Ok(Environment {
-            voice_gains: super::validate_voice_gains(&self.0.voice_gains)?,
+            voice_gains: super::validate_gains(&self.0.voice_gains)?,
             reverbs,
         })
+    }
+
+    pub(crate) fn battle_environment(mut self, reverbs: [[f32; 5]; 2]) -> Result<Environment> {
+        if let Some(gains) = self.0.battle_voice_gains.take() {
+            self.0.voice_gains = gains;
+        }
+        self.environment(reverbs)
     }
 }
 

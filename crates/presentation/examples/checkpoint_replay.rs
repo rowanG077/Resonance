@@ -56,7 +56,7 @@ impl Args {
         let output = args.next().context("OUTPUT")?.into();
         let root = args
             .next()
-            .unwrap_or_else(|| "local/all-assets".into())
+            .unwrap_or_else(|| "local/steam-assets".into())
             .into();
         let resolution = args
             .next()

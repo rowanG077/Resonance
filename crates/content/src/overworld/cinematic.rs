@@ -8,6 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(deny_unknown_fields, bound(deserialize = "A: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct CinematicPresentation<A = crate::sound::Key> {
+    /// Override the selected sky's horizon color for this scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fog_color: Option<[u8; 3]>,
     pub fade: CinematicFade,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub initial_audio: Vec<CinematicAudio<A>>,
@@ -414,6 +417,7 @@ mod tests {
             },
         };
         let mut presentation = CinematicPresentation {
+            fog_color: None,
             fade: CinematicFade {
                 white: false,
                 end_rate: 8,

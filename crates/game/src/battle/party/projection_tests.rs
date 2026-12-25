@@ -339,14 +339,16 @@ fn seal_and_aerial_compounds_follow_equipped_recipes_without_spell_charge() -> R
     assert!(equipped.attributes.recovery.life_drain);
     assert!(equipped.attributes.recovery.spirit_drain);
     assert!(equipped.aerial_spells);
-    assert!(equipped.attributes.damage.charge_guard_break);
+    assert!(!equipped.attributes.damage.charge_guard_break);
     assert!(!equipped.spell_charge);
     member.ex_skills[1] = None;
     let removed = bound_loadout(&menus, &member, Character::Lloyd)?;
     assert!(!removed.attributes.recovery.life_drain);
     assert!(!removed.attributes.recovery.spirit_drain);
     assert!(!removed.aerial_spells);
-    assert!(!removed.attributes.damage.charge_guard_break);
+    member.ex_skills[1] = Some(effect(ex::CHARGE_GUARD_BREAK));
+    let direct = bound_loadout(&menus, &member, Character::Lloyd)?;
+    assert!(direct.attributes.damage.charge_guard_break);
     Ok(())
 }
 

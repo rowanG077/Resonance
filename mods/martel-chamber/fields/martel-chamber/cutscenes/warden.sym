@@ -97,7 +97,7 @@ pub task victory() {
     native::set_camera_target_offset(45, 995, 90);
     native::set_camera_orbit(329, 0, 0, 1030);
     native::yield_command(scenario::WaitCondition::Ticks, 46);
-    native::play_sound_simple(effects::EffectId::TeleportPadActivation, 0);
+    native::play_sound_simple("audio/sounds/effects/d01/effect-009", 0);
     memory::i32[0x0960] = 1;
     call power_pads;
     // Show both columns rising once. Then return to the hall's proximity behavior.

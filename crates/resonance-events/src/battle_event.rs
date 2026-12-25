@@ -1,4 +1,21 @@
 //! Battle-event presentation state shared by the ordinary scenario host.
+
+/// Scenario stage depth increases in the opposite direction to battle model space.
+pub fn battle_position([x, y, z]: [f32; 3]) -> [f32; 3] {
+    [x, y, -z]
+}
+
+pub fn actor_position(actor: &crate::Actor) -> [f32; 3] {
+    let [x, y, z] = battle_position(actor.position);
+    let lift = actor.visual_position()[2] - actor.position[2];
+    [x, y + lift, z]
+}
+
+/// Script actors measure yaw from +X toward script +Z, which is battle -Z.
+pub fn battle_heading(script_degrees: f32) -> f32 {
+    (script_degrees + 90.).rem_euclid(360.)
+}
+
 #[derive(Clone)]
 pub struct State {
     pub camera: crate::camera::stage::Camera,

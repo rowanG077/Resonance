@@ -1879,7 +1879,7 @@ fn observed_inventory(source: &Value) -> Result<BTreeMap<u32, u8>> {
 
 fn cooking_state(native: &Value, source: &Value, library: &Library) -> Result<Value> {
     let word = |key: &str| -> Result<u32> { Ok(observed_word(source, key)?.try_into()?) };
-    let [full, recipe, chef, _] = word("cooking_settings_word")?.to_be_bytes();
+    let [full, recipe, chef, last_success] = word("cooking_settings_word")?.to_be_bytes();
     let party = if native["menu"].is_null() {
         // A restartable capture can carry this same persistent state in its checkpoint.
         native
@@ -1903,6 +1903,7 @@ fn cooking_state(native: &Value, source: &Value, library: &Library) -> Result<Va
         None
     };
     let expected = json!({"known":known,"full":full != 0,"recipe":selected,
+        "last_success":last_success != 0,
         "chef":original_value::<content_assets::characters::Entry>(library,u64::from(chef)+1)?});
     let items = named_inventory(observed_inventory(source)?, library)?;
     let mut passed = party["cooking"] == expected && party["items"] == items;

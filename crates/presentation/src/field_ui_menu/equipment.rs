@@ -82,7 +82,12 @@ impl Drawing<'_> {
             if focus == Focus::Character { 255 } else { 127 },
         );
         self.portrait(current, [176., 20.])?;
-        self.text_size(page.character_name(), [32., 60.], [20.; 2], WHITE)?;
+        self.text_size(
+            &member.rendered_name(data, self.font)?,
+            [32., 60.],
+            [20.; 2],
+            WHITE,
+        )?;
         self.gauge(false, [32., 86.], [16., 24.], current.hp, stats.hp, Compact)?;
         self.gauge(true, [144., 86.], [16., 24.], current.tp, stats.tp, Compact)?;
         let mut anchor = [32. + left, 68.];
@@ -231,19 +236,13 @@ impl Drawing<'_> {
         position: [f32; 2],
         size: [f32; 2],
     ) -> Result<f32> {
-        let key = LABELS[row];
-        if SLOTS[row] != NARIKIRI_SLOT {
-            self.text_size(data.label(key)?, position, size, GOLD)?;
-            return Ok(position[0] + 80.);
-        }
-        let label = data
-            .presentation
-            .labels
-            .get(key)
-            .map(String::as_str)
-            .unwrap_or("Narikiri Doll");
-        self.fitted_text(label, position, [16., size[1]], 104., GOLD)?;
-        Ok(position[0] + 104.)
+        let (size, width) = if SLOTS[row] == NARIKIRI_SLOT {
+            ([16., size[1]], 104.)
+        } else {
+            (size, 80.)
+        };
+        self.fitted_text(data.label(LABELS[row])?, position, size, width, GOLD)?;
+        Ok(position[0] + width)
     }
 
     fn equipment_row(
@@ -273,11 +272,7 @@ impl Drawing<'_> {
                 self.sprite_rect(sprite, [x, y, x + 24., y + 24.], [1.; 4]);
             }
             let name = &data.item_text(key)?.name;
-            if item.properties.battle_form.is_some() {
-                self.fitted_text(name, [x + 24., y], [16., 20.], right - x - 24., WHITE)?;
-            } else {
-                self.text_size(name, [x + 24., y], [16., 20.], WHITE)?;
-            }
+            self.fitted_text(name, [x + 24., y], [16., 20.], right - x - 24., WHITE)?;
         }
         Ok(())
     }

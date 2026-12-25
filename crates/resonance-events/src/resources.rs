@@ -32,6 +32,9 @@ pub struct ResourceLibrary {
     pub texture_animations: Vec<resonance_content::field::FieldTextureAnimation>,
     pub field_wind: Option<resonance_content::field::FieldWind>,
     pub rising_light_destination: Option<[f32; 3]>,
+    pub single_tick_column_stacks: bool,
+    pub halve_actor_tint_writes: bool,
+    pub particle_only_actor_blend: bool,
     pub memory_circle_text: MemoryCircleText,
     pub station_script: Option<std::sync::Arc<symphonia_script::Program>>,
     pub landmark_modules: BTreeMap<String, std::sync::Arc<symphonia_script::Program>>,
@@ -44,7 +47,6 @@ pub struct ResourceLibrary {
     pub particles: BTreeMap<i32, ParticleKind>,
     pub actor_names: BTreeMap<i32, String>,
     pub text: std::sync::Arc<resonance_content::session::GameText>,
-    pub movies: BTreeSet<resonance_content::movie::Key>,
     pub locators: BTreeSet<i32>,
     pub session_data: Option<std::sync::Arc<resonance_content::session::SessionData>>,
     pub fields: resonance_content::field::document::Catalogue,
@@ -266,10 +268,17 @@ impl ResourceLibrary {
     }
     pub(crate) fn names(&self, world: &crate::GameWorld) -> crate::dialogue::Names {
         let mut characters = self.text.characters.clone();
-        if let Some(party) = &world.party {
+        if let Some(party) = &world.party
+            && party.members.iter().any(|member| member.name.is_some())
+        {
+            // Both native controls and authored templates substitute these names.
+            let font = self
+                .library
+                .as_ref()
+                .and_then(resonance_content::font::DialogueArt::active_font);
             for member in &party.members {
-                if let Some(name) = &member.name {
-                    characters.insert(member.character.clone(), name.clone());
+                if let Some(name) = member.saved_name(font) {
+                    characters.insert(member.character.clone(), name.into_owned());
                 }
             }
         }
@@ -434,6 +443,9 @@ impl ResourceLibrary {
                 .attachment_animation_pose(actor, animation)
                 .context("node animation pose missing")?;
             if let Some(track) = pose.motion.tracks.iter().find(|track| track.bone == bone) {
+                if model.reset_pose && !track.is_affine() && track.nodes[0].translation.is_none() {
+                    continue;
+                }
                 let elapsed = animation.sample(
                     tick,
                     model.attachment_pose_delay,
@@ -505,7 +517,7 @@ impl ResourceLibrary {
                 Ok((pose.motion.as_ref(), pose.frame(elapsed)))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        skeleton.sample_adjusted_matrix(&layers, bone, &|index, bone, local| {
+        skeleton.sample_adjusted_matrix(&layers, bone, model.reset_pose, &|index, bone, local| {
             actor.adjust_bone_pose(index, bone, local, tick)
         })
     }
@@ -550,6 +562,8 @@ pub struct ModelResource {
     pub toon_lighting: bool,
     /// Attachment queries observe the scene's last evaluated model pose.
     pub attachment_pose_delay: u32,
+    /// Compose sparse field controllers by channel from the mesh's rest pose.
+    pub reset_pose: bool,
     pub names: Vec<String>,
     pub hidden_nodes: BTreeSet<u16>,
     pub clips: BTreeMap<u16, AnimationClip>,

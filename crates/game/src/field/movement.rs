@@ -49,7 +49,7 @@ pub(super) fn resolve_script_motion(
     // Snapshot the support under a rider before applying the platform's step.
     let moving = world.actors.get_mut(&id).unwrap();
     let target = std::mem::replace(&mut moving.position, previous);
-    let mesh = walkmesh.with_actors(world.actors.values());
+    let mesh = walkmesh.with_world_actors(world);
     world.actors.get_mut(&id).unwrap().position = target;
     if grounded {
         let bodies = if clips_bodies(
@@ -100,21 +100,23 @@ pub(super) fn resolve_motion(
                 }
             }
         }
-        let position =
-            if id == controlled_actor && !grabbing && (!scripted_control || actor.motion.is_none())
-            {
-                walkmesh
-                    .resolve_player(previous, actor.position, player_fall, event_paused)
-                    .or_else(|| {
-                        (!scripted_control && !event_paused)
-                            .then(|| walkmesh.landing_near(actor.position, actor.radius))
-                            .flatten()
-                    })
-            } else if actor.enemy.is_some() {
-                walkmesh.resolve_enemy(actor.position, actor.instance)
-            } else {
-                walkmesh.resolve_actor_motion(actor.position)
-            };
+        let position = if id == controlled_actor && grabbing {
+            // Grip already moves both bodies together. Projecting along a
+            // ramp normal would push the player into the block on release.
+            walkmesh.resolve_motion(actor.position)
+        } else if id == controlled_actor && (!scripted_control || actor.motion.is_none()) {
+            walkmesh
+                .resolve_player(previous, actor.position, player_fall, event_paused)
+                .or_else(|| {
+                    (!scripted_control && !event_paused)
+                        .then(|| walkmesh.landing_near(actor.position, actor.radius))
+                        .flatten()
+                })
+        } else if actor.enemy.is_some() {
+            walkmesh.resolve_enemy(actor.position, actor.instance)
+        } else {
+            walkmesh.resolve_actor_motion(actor.position)
+        };
         if let Some(autonomy) = &mut actor.autonomy {
             autonomy.resolve_floor(position.is_some());
         }

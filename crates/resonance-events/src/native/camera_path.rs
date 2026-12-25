@@ -8,10 +8,7 @@ impl NativeHost<'_> {
             .world
             .field_camera
             .get_or_insert_with(CameraRig::default);
-        let path = rig
-            .motion
-            .as_mut()
-            .ok_or("script camera path is not active")?;
+        let path = rig.path_parameters();
         let xyz = [a[1] as f32, a[2] as f32, a[3] as f32];
         match CameraPathCommand::try_from(a[0]) {
             Ok(CameraPathCommand::SetMode) => {
@@ -20,6 +17,9 @@ impl NativeHost<'_> {
             }
             Ok(CameraPathCommand::GetMode) => {
                 self.registers[0] = NativeValue::Scalar(i32::from(path.mode))
+            }
+            Ok(CameraPathCommand::ToggleMode) => {
+                self.registers[0] = NativeValue::Scalar(i32::from(path.toggle_mode()))
             }
             Ok(CameraPathCommand::MovePosition) => path.position.request(xyz, a[4])?,
             Ok(CameraPathCommand::ReadPosition) => self.registers[..3]

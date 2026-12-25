@@ -177,6 +177,41 @@ fn tick(synth: &Synthesizer, stream: &Stream, controls: LiveControls) -> Result<
 }
 
 #[test]
+#[ignore = "requires imported Steam battle cues; no audio device"]
+fn named_battle_recordings_play_and_finish() -> Result<()> {
+    use resonance_content::{battle_audio::document::Catalogue, library::Library};
+    let root = std::env::var_os("RESONANCE_TEST_ASSETS").context("assets required")?;
+    let mut snapshot = Library::open(std::path::Path::new(&root), &[])?.snapshot();
+    let catalogue = Catalogue::capture(&mut snapshot, &|| false)?;
+    for id in [73, 80, 132] {
+        let key = catalogue.bindings.sounds.target(id)?;
+        let file = catalogue
+            .sounds
+            .get(key)?
+            .effect_file()
+            .context("expected effect")?;
+        let mut read = |path: &str, limit| snapshot.read(path, limit);
+        let effect = Definition::read(file, &mut read)?.prepare_in(
+            Some(catalogue.audio.reverbs),
+            &mut read,
+            &mut SampleCache::default(),
+        )?;
+        let synth = Synthesizer::default();
+        let stream = Stream::in_synthesizer(effect, &synth)?;
+        let mut audible = false;
+        let mut frames = 0;
+        while let Some(frame) = tick(&synth, &stream, LiveControls::default())? {
+            audible |= frame.iter().flatten().any(|sample| sample.abs() > 100);
+            frames += 1;
+            assert!(frames < 5 * SOURCE_RATE, "cue {id} did not finish");
+        }
+        assert!(audible, "cue {id} must contain audible samples");
+        assert_eq!(synth.unread_frame(), [[0; 2]; 3]);
+    }
+    Ok(())
+}
+
+#[test]
 fn silent_effect_has_the_same_voice_lifetime_as_its_flac_without_a_file() -> Result<()> {
     let recorded = prepared(flac(2, SOURCE_RATE, &[0; 640])?, json!({}))?;
     let definition: Definition = serde_json::from_value(json!({
@@ -190,7 +225,7 @@ fn silent_effect_has_the_same_voice_lifetime_as_its_flac_without_a_file() -> Res
     let Prepared::Wave(clock) = &silence else {
         panic!("missing silence clock")
     };
-    assert!(clock.pcm.is_empty());
+    assert!(clock.audio.pcm.is_empty());
     let original_synth = Synthesizer::default();
     let silent_synth = Synthesizer::default();
     let original = Stream::in_synthesizer(recorded, &original_synth)?;
@@ -201,6 +236,45 @@ fn silent_effect_has_the_same_voice_lifetime_as_its_flac_without_a_file() -> Res
             tick(&silent_synth, &silent, LiveControls::default())?
         );
     }
+    Ok(())
+}
+
+#[test]
+fn wave_alternatives_choose_once_per_play_and_keep_the_selected_loop() -> Result<()> {
+    let definition: Definition = serde_json::from_value(json!({
+        "kind":"wave", "audio":"third.flac",
+        "alternatives":[
+            {"audio":"first.flac", "chance_percent":34},
+            {"audio":"second.flac", "chance_percent":51}
+        ],
+        "loop":{"start_frame":0, "end_frame":1}
+    }))?;
+    let effect = definition.prepare_in(
+        Some([[0., 0., 1., 0., 0.]; 2]),
+        &mut |path, _| {
+            let sample = match path {
+                "first.flac" => 1000,
+                "second.flac" => 2000,
+                "third.flac" => 3000,
+                _ => anyhow::bail!("unexpected audio {path}"),
+            };
+            flac(2, SOURCE_RATE, &[sample; 2])
+        },
+        &mut SampleCache::default(),
+    )?;
+    let synth = Synthesizer::default();
+    let mut heard = std::collections::BTreeSet::new();
+    for _ in 0..16 {
+        let stream = Stream::in_synthesizer(effect.clone(), &synth)?;
+        let first = tick(&synth, &stream, LiveControls::default())?.unwrap();
+        heard.insert(first[0][0]);
+        let random = synth.random_state();
+        for _ in 1..BLOCK_FRAMES {
+            assert_eq!(tick(&synth, &stream, LiveControls::default())?, Some(first));
+        }
+        assert_eq!(synth.random_state(), random);
+    }
+    assert_eq!(heard, [1000, 2000, 3000].into());
     Ok(())
 }
 
@@ -346,6 +420,8 @@ fn malformed_replacements_do_not_fall_back_to_synthesis() -> Result<()> {
         json!({"release_ms":5001}),
         json!({"loop":{"start_frame":1,"end_frame":3}}),
         json!({"loop":{"start_frame":1,"end_frame":1}}),
+        json!({"alternatives":[{"chance_percent":100,"audio":"other.flac"}]}),
+        json!({"alternatives":[{"chance_percent":50,"audio":"../escape.flac"}]}),
         json!({"audio":"../escape.flac"}),
         json!({"unexpected":true}),
     ] {

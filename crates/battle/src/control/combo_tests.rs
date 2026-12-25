@@ -331,11 +331,28 @@ fn chained_normal_accepts_technique_after_its_first_pose_and_chains_families() -
     battle.step(player_buttons(false, true, false, [0; 2]))?;
     crate::tests::assert_close(battle.actors[0].position[0], entry[0] + 2., 0.001);
     until_age(&mut battle, 15)?;
+    for (third, contact, qualified) in [
+        (NormalAttack::Thrust, false, false),
+        (NormalAttack::Finisher, true, false),
+        (NormalAttack::Thrust, true, true),
+    ] {
+        let mut linked = battle.clone();
+        linked.runtime[0].combo.normal_kinds |= 1 << third as u8;
+        if contact {
+            linked.confirm_actor_contact(ActorId(0));
+        }
+        linked.step(BattleInput::default())?;
+        let milestones = &linked.ledger.achievements[0].title_milestones;
+        assert_eq!(
+            milestones.iter().any(|&(event, _, manual)| manual
+                && event.reaches(crate::TitleMilestone::NormalChain(3))),
+            qualified
+        );
+    }
     battle.step(BattleInput::default())?;
     let first = actor_sequence(&battle).0;
     assert!(battle.sequence(&normal).is_none());
     assert_eq!(actor_sequence(&battle).1.action, crate::ActionKey(7));
-    assert_eq!(battle.ledger.normal_variety[0], 2);
     until_age(&mut battle, 1)?;
     battle.step(player_buttons(false, true, false, [0, 80]))?;
     until_age(&mut battle, 3)?;
@@ -682,7 +699,7 @@ fn add_chain_learning(
             character: crate::tests::learning_owner(),
             level: 1,
             balance: 0,
-            story_unlocked: true,
+            angel_progress: 1,
             current: current.iter().copied().map(TechniqueId).collect(),
             counts: [(TechniqueId(1), 49), (TechniqueId(34), 49)]
                 .into_iter()

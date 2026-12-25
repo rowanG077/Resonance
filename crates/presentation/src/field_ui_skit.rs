@@ -341,6 +341,7 @@ impl Artwork {
         let top = if lines.len() == 1 { 402. } else { 392. };
         let alpha = fade(scene.subtitle_started, 8, 255);
         for (i, line) in lines.iter().enumerate() {
+            let first = text.positions.len();
             centered(
                 &mut text,
                 font,
@@ -350,14 +351,15 @@ impl Artwork {
                 alpha,
                 true,
             )?;
+            let positions = &mut text.positions[first..];
             // A line break occupies one blank glyph before the following text.
             if i > 0 {
                 let advance = (font.glyphs[&' '].advance as f32 * 13. / 17.).trunc() - 1.;
-                let vertices = line.chars().count() * 4;
-                for position in text.positions.iter_mut().rev().take(vertices) {
+                for position in positions.iter_mut() {
                     position[0] += advance;
                 }
             }
+            fit_subtitle_line(positions, left - 320., right - 320.);
         }
         self.layers[1].update(text, [font.width, font.height]);
         self.layers[1].show(true, commands);
@@ -547,6 +549,26 @@ fn tile_runs(
         asset.scale,
         [w, h],
     )
+}
+
+// The centering pass and the glyph quads use different advances. Keep the
+// original placement when it fits, and squeeze only lines wider than the view.
+fn fit_subtitle_line(positions: &mut [[f32; 3]], left: f32, right: f32) {
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    for &[x, ..] in positions.iter() {
+        min = min.min(x);
+        max = max.max(x);
+    }
+    if min >= left && max <= right {
+        return;
+    }
+    let width = max - min;
+    let start = min.min(right - width).max(left);
+    let scale = ((right - left) / width).min(1.);
+    for position in positions {
+        position[0] = start + (position[0] - min) * scale;
+    }
 }
 
 pub(super) fn centered(

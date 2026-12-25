@@ -6,9 +6,20 @@ use std::sync::Arc;
 #[cfg(test)]
 mod tests;
 
+pub(super) fn vertical_fov(aspect_ratio: f32) -> f32 {
+    // The title's forest and pond end at the sides of the authored camera shot.
+    // Keep that horizontal framing on wide displays without stretching the art.
+    let fov = 27_f32.to_radians();
+    let authored_aspect = resonance_content::WIDTH as f32 / resonance_content::HEIGHT as f32;
+    if aspect_ratio <= authored_aspect {
+        return fov;
+    }
+    2. * ((fov * 0.5).tan() * authored_aspect / aspect_ratio).atan()
+}
+
 pub(super) fn projection(aspect_ratio: f32) -> Projection {
     Projection::custom(camera::TitleProjection(PerspectiveProjection {
-        fov: 27_f32.to_radians(),
+        fov: vertical_fov(aspect_ratio),
         aspect_ratio,
         near: camera::FIELD_NEAR,
         far: camera::FIELD_FAR,

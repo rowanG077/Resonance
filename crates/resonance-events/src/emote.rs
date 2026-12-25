@@ -15,7 +15,8 @@ pub enum Kind {
     Exclamation,
     Question,
     Music,
-    Heart,
+    LightBulb,
+    RisingLightBulb,
     Hidden,
     Sweat,
     SweatDrops,
@@ -36,8 +37,9 @@ impl TryFrom<i32> for Kind {
             Ok(EmoteId::Exclamation) => Self::Exclamation,
             Ok(EmoteId::Question) => Self::Question,
             Ok(EmoteId::Music) => Self::Music,
-            Ok(EmoteId::Heart) => Self::Heart,
-            Ok(EmoteId::Hidden) => Self::Hidden,
+            // Keep the original script selectors while using the Steam atlas labels.
+            Ok(EmoteId::Heart) => Self::LightBulb,
+            Ok(EmoteId::Hidden) => Self::RisingLightBulb,
             Ok(EmoteId::Sweat) => Self::Sweat,
             Ok(EmoteId::SweatDrops) => Self::SweatDrops,
             Ok(EmoteId::Sleep) => Self::Sleep,
@@ -127,7 +129,7 @@ pub fn sprites(kind: Kind, tick: u32, phase: u32) -> Vec<Sprite> {
     let mut sprites = Vec::new();
     if matches!(
         kind,
-        Ellipsis | Distress | Blush | Exclamation | Question | Music | Heart | Sweat | Sleep
+        Ellipsis | Distress | Blush | Exclamation | Question | Music | LightBulb | Sweat | Sleep
     ) {
         let left = if matches!(kind, Exclamation) { 96. } else { 0. };
         sprites.push(glyph(
@@ -153,7 +155,7 @@ pub fn sprites(kind: Kind, tick: u32, phase: u32) -> Vec<Sprite> {
             let poses = if first {
                 [
                     (-20., 24., 50., 50., 192., 50.),
-                    (-4., 24., 65., 90., 128., 30.),
+                    (-5., 24., 65., 90., 128., 30.),
                     (-1., 44., 45., 70., 96., 10.),
                     (5., 24., 90., 80., 160., -32.),
                     (20., 29., 50., 50., 128., -55.),
@@ -161,7 +163,7 @@ pub fn sprites(kind: Kind, tick: u32, phase: u32) -> Vec<Sprite> {
             } else {
                 [
                     (-10., 26., 55., 50., 96., 50.),
-                    (-4., 24., 1., 1., 128., 30.),
+                    (-5., 24., 1., 1., 128., 30.),
                     (-1., 9., 30., 80., 128., 10.),
                     (5., 32., 30., 50., 96., -32.),
                     (10., 29., 30., 50., 192., -55.),
@@ -200,7 +202,19 @@ pub fn sprites(kind: Kind, tick: u32, phase: u32) -> Vec<Sprite> {
             sprite.vertical_anchor = VerticalAnchor::Bottom;
             sprites.push(sprite);
         }
-        Heart => mark(24., 90., entrance, [32., 112., 64., 144.]),
+        LightBulb => mark(24., 90., entrance, [32., 112., 64., 144.]),
+        RisingLightBulb => {
+            // GameCube submits the same sprite with an empty texture cell.
+            let age = tick - 1;
+            let mut bulb = glyph(
+                24.,
+                52. + 2. * age.min(20) as f32,
+                52.,
+                [0., 112., 32., 144.],
+            );
+            bulb.alpha = age.saturating_mul(8).min(255) as u8;
+            sprites.push(bulb);
+        }
         Sweat => {
             let mut sprite = glyph(
                 27.,
@@ -260,18 +274,12 @@ pub fn sprites(kind: Kind, tick: u32, phase: u32) -> Vec<Sprite> {
             }
         }
         Surprise => {
-            const FAN_ENTRANCE: [[(f32, f32); 4]; 3] = [
-                [(6., 41.), (13., 37.), (16., 32.), (20., 25.)],
-                [(8., 46.), (17., 42.), (22., 35.), (26., 27.)],
-                [(10., 50.), (19., 45.), (26., 37.), (29.5, 27.)],
-            ];
-            for ((x, z), angle) in FAN_ENTRANCE[(tick as usize - 1).min(2)]
-                .into_iter()
-                .zip([-19., -39., -59., -79.])
-            {
-                let mut sprite = glyph(x, z, 30., [192., 176., 224., 208.]);
-                sprite.rotation = angle;
-                sprite.size[0] = 13.;
+            let radius = [20., 26., 30.][(tick as usize - 1).min(2)];
+            for angle in [19_f32, 39., 59., 79.] {
+                let (x, z) = angle.to_radians().sin_cos();
+                let mut sprite = glyph(x * radius, 22. + z * radius, 30., [192., 176., 224., 208.]);
+                sprite.rotation = -angle;
+                sprite.size[0] = 12.;
                 sprites.push(sprite);
             }
         }
@@ -287,6 +295,11 @@ mod tests {
 
     #[test]
     fn gesture_sprites_follow_their_native_reveal_and_restart_clocks() {
+        let bulb = Kind::try_from(9).unwrap();
+        for (tick, z, alpha) in [(1, 52., 0), (11, 72., 80), (21, 92., 160), (33, 92., 255)] {
+            let sprite = &sprites(bulb, tick, 0)[0];
+            assert_eq!((sprite.offset, sprite.alpha), ([24., 0., z], alpha));
+        }
         for kind in [Kind::Ellipsis, Kind::Blush] {
             for phase in 0..16 {
                 assert_eq!(sprites(kind, 1, phase).len(), 1);

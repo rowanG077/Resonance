@@ -104,6 +104,7 @@ impl GameWorld {
                 owner: None,
                 image: RefractionImage::Ripple,
                 palette: 0,
+                tint: [None; 3],
                 orientation: SpriteOrientation::World,
                 rotation: [0.; 3],
                 rotation_order: RotationOrder::default(),

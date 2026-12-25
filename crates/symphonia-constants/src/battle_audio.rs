@@ -11,7 +11,6 @@ ids! {
         KratosDuelOpening = 60,
         Guard = 65,
         OverLimit = 66,
-        SpecialGuard = 69,
         Knockdown = 72,
         Defeat = 73,
         ItemUse = 76,
@@ -37,20 +36,11 @@ ids! {
 ids! {
     /// Keys in bindings/voices.jsonc for streamed battle speech.
     pub enum BattleStream: u16 {
-        LloydGuardian = 92,
         ColetteStealSuccess = 179,
         ColetteStealFailure = 180,
-        ColetteDamageGuard = 202,
         ColetteJudgmentFallback = 231,
         ColetteHolySongFallback = 232,
-        GenisForceField = 329,
-        RaineForceField = 445,
-        SheenaGuardianSeal = 548,
-        ZelosGuardian = 677,
         PreseaCharge = 753,
-        PreseaEarthlyProtection = 782,
-        RegalBastion = 892,
-        KratosGuardian = 995,
         UndineSummon = 1291,
         SephieSummon = 1308,
         YutisSummon = 1323,

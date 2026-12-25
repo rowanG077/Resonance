@@ -75,11 +75,7 @@ pub enum ContactSource {
     Projectile(ProjectileId),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecoveryKind {
-    Hp,
-    Tp,
-}
+pub use resonance_content::battle_conditions::RecoveryKind;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RecoveryTraits {
@@ -96,6 +92,8 @@ pub struct RecoveryTraits {
 pub struct Actor {
     pub side: Side,
     pub species: Species,
+    /// Matches for this target's species among the last 32 enemy spawns.
+    pub species_encounters: u8,
     pub one_damage_per_hit: bool,
     /// Enemy information learned before entry, from contact, or through a scan.
     pub weakness_known: bool,
@@ -175,6 +173,7 @@ impl Actor {
             movement: Default::default(),
             reaction: Default::default(),
             species: Species::default(),
+            species_encounters: 0,
             control_slot: crate::ControllerPort::One,
             stored_spell: None,
             attack_power: 100,
@@ -395,6 +394,31 @@ impl WeaponTrailDuration {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MartialNotice {
+    TossHammer,
+    Stole(crate::item::Stolen),
+}
+
+/// Speech decisions sampled during contact, before later hits or healing change the actor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefenderVoice {
+    Guard,
+    RepeatGuard,
+    ArteGuardBreak,
+    Critical,
+    FifthHit,
+    HalfHp,
+    InterruptedCast,
+    Hurt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElementalVoice {
+    AttackNullified,
+    WeaknessExploited,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cue {
     TechnicalSmash {
@@ -450,6 +474,7 @@ pub enum Cue {
     Cutin {
         action: ActionId,
         catalogue: crate::TechniqueId,
+        image: u8,
         duration: u16,
     },
     /// Start on the next scene update, independently of the actor's hit stop.
@@ -641,7 +666,8 @@ pub enum Cue {
         element: Option<crate::Element>,
         contact_sound: Option<crate::Sound>,
         suppress_guard_sound: bool,
-        was_casting: bool,
+        defender_voice: Option<DefenderVoice>,
+        attacker_voice: Option<ElementalVoice>,
         overlimit: bool,
         stunned: bool,
         /// This contact confirmed the victim’s defeat after rescue and encounter rules.
@@ -662,6 +688,11 @@ pub enum Cue {
         actor: ActorId,
         text: String,
         duration: u16,
+    },
+    /// A variant or result selected after the attack started.
+    MartialNotice {
+        actor: ActorId,
+        kind: MartialNotice,
     },
     Rescued {
         actor: ActorId,
@@ -700,6 +731,10 @@ pub enum Cue {
         actor: ActorId,
         nominal: i32,
         applied: i32,
+    },
+    /// A support spell or party recovery item reached this recipient.
+    AidReceived {
+        actor: ActorId,
     },
     Voice {
         actor: ActorId,
@@ -878,6 +913,7 @@ pub struct BattleFrame {
     pub weapon_flights: Vec<crate::WeaponFlightFrame>,
     pub actions: Vec<(ActionId, ActorId, u32)>,
     pub spell_origins: Vec<(ActionId, [f32; 3])>,
+    pub spell_effect_positions: Vec<(ActionId, u16, [f32; 3])>,
     pub projectiles: Vec<ProjectileFrame>,
     pub projectile_shadows: Vec<crate::ProjectileShadowFrame>,
     pub camera: Option<crate::CameraPose>,
@@ -1011,7 +1047,7 @@ pub(crate) struct ActorRuntime {
     pub(crate) control: Option<crate::control::Controller>,
     pub(crate) target: ActorId,
     pub(crate) target_settle_remaining: u16,
-    pub(crate) enemy_defeated_voice_cooldown: u16,
+    pub(crate) contact_voices: crate::voice::ContactState,
     pub(crate) enemy_choice: Option<EnemyChoiceId>,
     pub(crate) last_executed_enemy_row: Option<EnemyChoiceId>,
     pub(crate) enemy_effective_hit: bool,
@@ -1068,6 +1104,9 @@ pub struct Battle {
     pub(crate) unison_gauge: i16,
     pub(crate) highlighted_weapon_trails: ActorSet,
     pub(crate) unison: crate::unison::State,
+    pub(crate) action_scenes: Vec<crate::action_scene::Reservation>,
+    pub(crate) used_finishers: BTreeSet<(ActorId, crate::ActionKey)>,
+    pub(crate) finisher_ready_at: u64,
     pub(crate) summon_entry: crate::summon_entry::State,
     pub(crate) enemy_presentation: crate::enemy_presentation::State,
     pub(crate) enemy_conversations: crate::enemy_conversation::State,
@@ -1095,6 +1134,7 @@ pub struct Battle {
     pub(crate) random: Random,
     /// Voice variation follows speculative clones without consuming combat rolls.
     pub(crate) voice_random: Random,
+    pub(crate) elemental_voice_used: bool,
     pub(crate) model_requests: Vec<crate::ModelRequest>,
     pub(crate) models: Option<crate::Models>,
     pub(crate) projectiles: BTreeMap<ProjectileId, Projectile>,
@@ -1103,7 +1143,7 @@ pub struct Battle {
     pub(crate) entry_remaining: u8,
     pub(crate) update: u64,
     pub(crate) timed_hold: Option<crate::overlimit::Hold>,
-    pub(crate) event_boss: Option<ActorId>,
+    pub(crate) event_boss: Option<crate::outcome::EventBossHold>,
     pub(crate) clock: BattleClock,
     pub(crate) action_substep: Option<ActorSet>,
     paused_actors: Vec<ActorId>,
@@ -1118,6 +1158,8 @@ pub struct Battle {
 /// Equipment-derived values; live action, movement and presentation state stay with the actor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EquipmentAttributes {
+    /// Live equipped weapon, including changes from the battle equipment menu.
+    pub weapon: Option<resonance_content::items::Key>,
     pub max_hp: i32,
     pub max_tp: u16,
     pub tp_cost_reduction: bool,
@@ -1156,6 +1198,7 @@ impl EquipmentAttributes {
             max_hp,
             max_tp,
             stats,
+            weapon: None,
             tp_cost_reduction: false,
             free_arte_chance: 0,
             combo_damage: Vec::new(),
@@ -1250,19 +1293,33 @@ impl Battle {
         &self,
         actor: ActorId,
         action: crate::ActionKey,
-    ) -> Result<(), Rejection> {
+    ) -> Result<crate::ActionKey, Rejection> {
         let owner = &self.actors[actor.index()];
         let technique = self
             .learned_technique(actor, action)
             .ok_or(Rejection::Unavailable)?;
-        if !owner.conditions.arte_queue_allowed() || !technique.meets_activation_requirements(owner)
+        if !owner.conditions.arte_queue_allowed()
+            || !self
+                .prepared
+                .meets_activation_requirements(owner, technique)
         {
             return Err(Rejection::Unavailable);
         }
-        if u32::from(owner.tp) < self.action_quote(actor, action) {
+        let selected = if let Some(selected) = self.approach_selection(actor, action) {
+            if selected != action && self.martial_finisher_blocked() {
+                return Err(Rejection::Busy);
+            }
+            if selected != action && self.used_finishers.contains(&(actor, selected)) {
+                return Err(Rejection::Unavailable);
+            }
+            selected
+        } else {
+            self.attack_finisher(actor, action).unwrap_or(action)
+        };
+        if u32::from(owner.tp) < self.action_quote(actor, selected) {
             return Err(Rejection::InsufficientTp);
         }
-        Ok(())
+        Ok(selected)
     }
 
     pub(crate) fn special_guard_learned(&self, actor: ActorId, action: crate::ActionKey) -> bool {
@@ -1315,7 +1372,7 @@ impl Battle {
                         ),
                         target,
                         target_settle_remaining: TARGET_SETTLE_UPDATES,
-                        enemy_defeated_voice_cooldown: 0,
+                        contact_voices: Default::default(),
                         enemy_choice: None,
                         last_executed_enemy_row: None,
                         enemy_effective_hit: false,
@@ -1350,7 +1407,8 @@ impl Battle {
             ledger: {
                 let mut ledger = crate::Ledger::new(actor_count, prepared.resources.grade_rank);
                 for (facts, actor) in ledger.achievements.iter_mut().zip(&actors) {
-                    facts.stayed_poisoned = actor
+                    facts.available_at_entry = actor.available();
+                    facts.poisoned_at_entry = actor
                         .conditions
                         .effective()
                         .intersects(crate::conditions::POISON);
@@ -1376,6 +1434,7 @@ impl Battle {
             actors,
             random: Random::new(prepared.random_seed),
             voice_random: Random::new(!prepared.random_seed),
+            elemental_voice_used: false,
             model_requests: Vec::new(),
             models: None,
             camera: prepared.camera,
@@ -1407,6 +1466,9 @@ impl Battle {
             hourglass_actors: ActorSet::default(),
             next_action: 1,
             next_projectile: 1,
+            action_scenes: Vec::with_capacity(2),
+            used_finishers: BTreeSet::new(),
+            finisher_ready_at: 0,
             terminal: Default::default(),
             ended: false,
             prepared: prepared.resources,
@@ -1554,6 +1616,9 @@ impl Battle {
                 .volleys
                 .values()
                 .any(crate::release::Volley::transitioning)
+            && !self
+                .scene_owners()
+                .any(|owner| self.actors[owner.index()].side == Side::Party)
     }
 
     pub fn random_state(&self) -> u64 {
@@ -1595,6 +1660,10 @@ impl Battle {
     }
 
     pub(crate) fn set_task(&mut self, index: usize, task: ActorTask) {
+        self.action_scenes.retain(|scene| {
+            scene.owner.index() != index
+                || matches!(&task, ActorTask::Action { id, .. } if *id == scene.action)
+        });
         self.runtime[index].task = task;
     }
 
@@ -1641,6 +1710,7 @@ impl Battle {
     }
 
     pub(crate) fn interrupt_actor(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
+        self.action_scenes.retain(|scene| scene.owner != actor);
         self.interrupt_capture(actor);
         let runtime = &mut self.runtime[actor.index()];
         runtime.body_bypass = false;
@@ -2236,8 +2306,9 @@ impl Battle {
                 Ok(true) => {
                     self.put_sequence(id, sequence);
                 }
-                Ok(false) => {}
+                Ok(false) => self.end_action_scene(id),
                 Err(error) => {
+                    self.end_action_scene(id);
                     self.diagnostics.report("battle action transition", error)?;
                     self.diagnostic = true;
                     self.discard_action(id, &sequence, cues);
@@ -2825,7 +2896,7 @@ impl Battle {
             ));
         }
         // A policy change applies to movement beginning with the next update.
-        self.update_enemy_walk_override(actor);
+        self.update_enemy_overrides(actor);
         Ok(next)
     }
 
@@ -2905,7 +2976,10 @@ impl Battle {
     ) -> Result<Option<ActionTransition>> {
         let mut sequence = self.take_sequence(&id).unwrap();
         match self.advance_sequence_inner(id, &mut sequence, contacts, items, cues) {
-            Ok(SequenceStep::Finished) => Ok(None),
+            Ok(SequenceStep::Finished) => {
+                self.end_action_scene(id);
+                Ok(None)
+            }
             Ok(step) => {
                 self.put_sequence(id, sequence);
                 Ok(match step {
@@ -2914,6 +2988,7 @@ impl Battle {
                 })
             }
             Err(error) => {
+                self.end_action_scene(id);
                 self.diagnostics.report("battle action", error)?;
                 self.diagnostic = true;
                 // Cancel partially executed work and its pending contacts; never retry it.
@@ -3233,6 +3308,16 @@ impl Battle {
                 .iter()
                 .filter_map(|(&id, volley)| volley.effect_origin.map(|point| (id, point)))
                 .collect(),
+            spell_effect_positions: self
+                .volleys
+                .iter()
+                .flat_map(|(&action, volley)| {
+                    volley
+                        .effect_positions
+                        .iter()
+                        .map(move |&(index, position)| (action, index, position))
+                })
+                .collect(),
             cues,
             recognized_result: self.terminal.result,
             victory_results_active: self.victory_results_active(),
@@ -3302,6 +3387,7 @@ impl Battle {
         } else if self.phase() == crate::BattlePhase::Entry
             || busy
             || self.unison.owns_commands(request.actor)
+            || self.action_scene_blocks(request.actor)
             || actor.time_stop != 0
             || self.clock.paused()
         {
@@ -3416,7 +3502,10 @@ impl Battle {
 
     pub(crate) fn select_weapon_trail_palette(&mut self, actor: ActorId, action: crate::ActionKey) {
         if let Some(technique) = self.prepared.technique(actor, action) {
-            if technique.capabilities.spell || technique.capabilities.family.is_some() {
+            if technique.capabilities.spell
+                || technique.capabilities.family.is_some()
+                || technique.capabilities.regal_family.is_some()
+            {
                 self.highlighted_weapon_trails.insert(actor);
             } else {
                 self.highlighted_weapon_trails.remove(actor);
@@ -3432,10 +3521,37 @@ impl Battle {
         request: ActionRequest,
         cues: &mut Vec<Cue>,
     ) -> Result<()> {
-        let (mut action, variation) = self.elemental_action(request.actor, request.action, cues);
+        let finisher = self.attack_finisher(request.actor, request.action);
+        self.start_selected_action(request, finisher, cues)
+    }
+
+    pub(crate) fn start_selected_action(
+        &mut self,
+        mut request: ActionRequest,
+        finisher: Option<crate::ActionKey>,
+        cues: &mut Vec<Cue>,
+    ) -> Result<()> {
+        if self.action_scene_blocks(request.actor) {
+            cues.push(Cue::Rejected {
+                actor: request.actor,
+                reason: Rejection::Busy,
+            });
+            return Ok(());
+        }
+        let command = request.action;
+        let (mut action, variation) = if let Some(output) = finisher {
+            request.action = output;
+            (output, None)
+        } else {
+            self.elemental_action(request.actor, request.action, cues)
+        };
         let selected = action;
         let mut learning = false;
-        if matches!(
+        if finisher.is_some() {
+            self.used_finishers.insert((request.actor, action));
+            self.record_technique_use(request.actor, action, false);
+            self.end_overlimit(request.actor)?;
+        } else if matches!(
             &self.prepared.actions[action].execution,
             crate::ActionExecution::Attack(_)
         ) {
@@ -3485,10 +3601,12 @@ impl Battle {
             }
         }
         {
-            let technique = self
-                .prepared
-                .technique(request.actor, action)
-                .map(|row| row.capabilities);
+            let technique = self.prepared.technique(request.actor, action);
+            if let Some(row) = technique {
+                self.ledger.achievements[index]
+                    .admit_technique(row.catalogue, self.actors[index].control);
+            }
+            let technique = technique.map(|row| row.capabilities);
             if technique.is_some_and(|row| row.requires_overlimit) {
                 self.end_overlimit(request.actor)?;
             }
@@ -3502,10 +3620,11 @@ impl Battle {
         match &sequence.definition.execution {
             crate::ActionExecution::LeaveArena => {}
             crate::ActionExecution::Attack(attack) => {
+                self.ledger.achievements[index].attacked_or_hit = true;
                 if sequence.definition.normal.is_some() {
                     self.apply_normal_guard(request.actor, attack.end_at);
                 }
-                self.clear_matching_technique_command(request.actor, request.action);
+                self.clear_matching_technique_command(request.actor, command);
                 self.snapshot_technique_proficiency(request.actor, action);
             }
             crate::ActionExecution::Casting(cast) => {
@@ -3522,10 +3641,14 @@ impl Battle {
                 }
             }
         }
-        self.ledger.achievements[index].acted = true;
-        self.ledger.achievements[index].used_arte |= self
-            .technique_catalogue_for_action(request.actor, action)
-            .is_some();
+        if let crate::ActionExecution::Attack(attack) = &sequence.definition.execution
+            && let Some(protection) = attack.events.iter().find_map(|(_, event)| match event {
+                crate::AttackEvent::ActionScene { party_protection } => Some(*party_protection),
+                _ => None,
+            })
+        {
+            self.begin_action_scene(id, request.actor, protection);
+        }
         self.put_sequence(id, sequence);
         self.record_enemy_action(request.actor, action);
         cues.push(Cue::Started {

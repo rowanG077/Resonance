@@ -40,8 +40,8 @@ fn saved_poison_roundtrips_through_completion_and_fresh_entry() -> Result<()> {
         )
     };
     let mut f = prepare(None)?;
-    assert!(f.battle.ledger().achievements[0].stayed_poisoned);
-    assert!(!f.battle.ledger().achievements[1].stayed_poisoned);
+    assert!(f.battle.ledger().achievements[0].poisoned_at_entry);
+    assert!(!f.battle.ledger().achievements[1].poisoned_at_entry);
     let original = serde_json::to_value(&f.field)?;
     let outcome = escape(&mut f.candidate, &mut f.battle)?;
     let completed = f.candidate.finish(&f.battle, &outcome)?;
@@ -110,6 +110,7 @@ fn real_panacea_and_miracle_clear_saved_poison_through_candidate_item_and_finish
         assert!(f.battle.actors()[target.index()].hp <= target_before.hp);
         assert!(!f.battle.item_target_eligible(item, target)?);
         assert!(!poisoned(&f.candidate, &f.battle, &character)?);
+        assert!(f.battle.ledger().achievements[target.index()].poisoned_at_entry);
         assert!(!f.candidate.party.items.contains_key(&key));
         assert_eq!(f.battle.ledger().items[user.index()], 1);
         assert_eq!(

@@ -8,7 +8,34 @@ mod syntax;
 use std::collections::BTreeMap;
 use symphonia_script::{Program, authored::NativeDeclaration};
 
+pub use compile::selected_sources;
 pub use format::{format, format_modules};
+
+/// A source ending in this line takes its messages from a separate language file.
+pub const MESSAGE_MARKER: &str = "// localized messages\n";
+
+/// Return the separator to insert before the translation. A marker at EOF
+/// needs a newline so its comment does not swallow the first declaration.
+pub fn message_separator(source: &[u8]) -> Option<&'static str> {
+    let (body, separator) = match source.strip_suffix(b"\n") {
+        Some(body) => (body.strip_suffix(b"\r").unwrap_or(body), ""),
+        None => (source, "\n"),
+    };
+    (body.rsplit(|&b| b == b'\n').next() == Some(MESSAGE_MARKER.trim_end().as_bytes()))
+        .then_some(separator)
+}
+
+/// Check the translation before joining it to a module or included scenario part.
+/// The complete script resolves imports, type-checks templates and links references.
+pub fn validate_messages(file: &str, source: &str) -> Result<(), Diagnostic> {
+    let tokens = syntax::lex(file, source)?;
+    let mut input = syntax::Cursor::new(&tokens);
+    if input.token().is("message") || input.token().is("pub") {
+        input.message_declarations()
+    } else {
+        scenario::validate_messages(input)
+    }
+}
 
 /// A source module's execution host, declared before its imports and definitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +92,11 @@ pub struct Diagnostic {
 /// Logical module IDs use `::`; callers choose their own filesystem or archive.
 pub trait SourceResolver {
     fn source(&self, module: &str) -> Option<&str>;
+
+    /// The editable file, before any separately stored translations were joined.
+    fn original_source(&self, module: &str) -> Option<&str> {
+        self.source(module)
+    }
 }
 impl SourceResolver for BTreeMap<String, String> {
     fn source(&self, module: &str) -> Option<&str> {

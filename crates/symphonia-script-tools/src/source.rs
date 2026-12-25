@@ -4,12 +4,15 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use symphonia_script_compiler::SourceResolver;
+use symphonia_script_compiler::{SourceResolver, message_separator, validate_messages};
 
 pub(crate) fn reject_symlinks(path: &Path) -> Result<(), Error> {
     let mut current = PathBuf::new();
     for part in path.components() {
         current.push(part);
+        if matches!(part, std::path::Component::Prefix(_)) {
+            continue;
+        }
         match fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(Error::SourcePath(current));
@@ -47,7 +50,14 @@ impl SourceResolver for StandardSources<'_> {
 /// changed between the cache comparison and the compiler reading that input.
 #[derive(Debug)]
 pub struct SourceTree {
-    files: BTreeMap<String, (PathBuf, String)>,
+    files: BTreeMap<String, SourceFile>,
+}
+
+#[derive(Debug)]
+struct SourceFile {
+    path: PathBuf,
+    source: String,
+    original_len: usize,
 }
 
 impl SourceTree {
@@ -119,11 +129,61 @@ impl SourceTree {
                         path: path.clone(),
                         source,
                     })?;
-                    files.insert(module, (path, source));
+                    files.insert(
+                        module,
+                        SourceFile {
+                            path,
+                            original_len: source.len(),
+                            source,
+                        },
+                    );
                 }
             }
         }
         Ok(Self { files })
+    }
+
+    /// Join translations for validation, including imports and scenario parts.
+    /// Keep the original source available for formatting.
+    pub fn with_messages(mut self, root: Option<&Path>, modules: &[String]) -> Result<Self, Error> {
+        if !self
+            .files
+            .values()
+            .any(|file| message_separator(file.source.as_bytes()).is_some())
+        {
+            return Ok(self);
+        }
+        for module in symphonia_script_compiler::selected_sources(modules, &self)? {
+            let file = self
+                .files
+                .get_mut(&module)
+                .expect("resolved project module");
+            let Some(separator) = message_separator(file.source.as_bytes()) else {
+                continue;
+            };
+            let root = root.ok_or_else(|| {
+                Error::Usage(format!(
+                    "{} requires --messages-root DIR",
+                    file.path.display()
+                ))
+            })?;
+            let table = root
+                .join(module.replace("::", "/"))
+                .with_extension("messages");
+            reject_symlinks(&table)?;
+            let read_error = |source| Error::Io {
+                path: table.clone(),
+                source,
+            };
+            if !fs::symlink_metadata(&table).map_err(read_error)?.is_file() {
+                return Err(Error::SourcePath(table));
+            }
+            let messages = fs::read_to_string(&table).map_err(read_error)?;
+            validate_messages(&table.display().to_string(), &messages)?;
+            file.source.push_str(separator);
+            file.source.push_str(&messages);
+        }
+        Ok(self)
     }
 
     pub fn modules(&self) -> impl Iterator<Item = &str> {
@@ -131,12 +191,17 @@ impl SourceTree {
     }
 
     pub fn path(&self, module: &str) -> Option<&Path> {
-        self.files.get(module).map(|(path, _)| path.as_path())
+        self.files.get(module).map(|file| file.path.as_path())
     }
 }
 
 impl SourceResolver for SourceTree {
     fn source(&self, module: &str) -> Option<&str> {
-        self.files.get(module).map(|(_, source)| source.as_str())
+        self.files.get(module).map(|file| file.source.as_str())
+    }
+
+    fn original_source(&self, module: &str) -> Option<&str> {
+        let file = self.files.get(module)?;
+        Some(&file.source[..file.original_len])
     }
 }

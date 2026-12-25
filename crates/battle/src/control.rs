@@ -992,6 +992,9 @@ impl Battle {
             }
             return Ok(());
         }
+        if !escape_targeting && self.try_button_finisher(input, cues)? {
+            return Ok(());
+        }
         if escape_targeting {
             if self.escape_jump_commands(actor) {
                 self.player_control(&definition, input, cues)?;
@@ -1321,6 +1324,8 @@ impl Battle {
                     self.clear_technique_command(actor);
                     return Ok(false);
                 }
+                // Starting the successor clears the outgoing attack's contact flag.
+                let connected = self.runtime[index].combo.confirmed_contact;
                 let started = self.start_actor_command(
                     ActionRequest {
                         actor,
@@ -1330,10 +1335,24 @@ impl Battle {
                     cues,
                 )?;
                 if started {
+                    // A hidden finisher has its own admission flash and ring.
+                    let action = self.runtime[index]
+                        .combo
+                        .last
+                        .filter(|&selected| self.used_finishers.contains(&(actor, selected)))
+                        .unwrap_or(action);
                     cues.push(Cue::TechniqueLinked { actor, action });
-                    let variety = self.runtime[index].combo.normal_kinds.count_ones() as u8;
-                    self.ledger.normal_variety[index] =
-                        self.ledger.normal_variety[index].max(variety);
+                    let kinds = self.runtime[index].combo.normal_kinds;
+                    // Connected chains skip Finisher and count both aerials as one kind.
+                    let ground = kinds & ((1 << NormalAttack::Finisher as u8) - 1);
+                    let aerial = kinds >> NormalAttack::AerialSlash as u8 != 0;
+                    let count = ground.count_ones() as u8 + u8::from(aerial);
+                    if connected && count != 0 {
+                        self.ledger.achievements[index].qualify(
+                            crate::TitleMilestone::NormalChain(count),
+                            self.actors[index].control,
+                        );
+                    }
                 }
                 started
             }

@@ -251,6 +251,59 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires locally cooked Steam Tower of Salvation; no devices"]
+    fn tower_scenery_slots_preserve_earlier_motion_until_cleared() -> anyhow::Result<()> {
+        use resonance_content::{
+            animation::Skeleton,
+            field::{SCENERY_RESOURCE_BASE, document},
+            library::Library,
+        };
+        let root = std::path::PathBuf::from(std::env::var_os("RESONANCE_TEST_ASSETS").unwrap());
+        let library = Library::open(&root, &[])?;
+        let key = library.native_key::<document::Definition>(180)?;
+        let (_, assets) = document::capture_scene(&mut library.snapshot(), &key, || false)?;
+        let spec = assets.parts.iter().find(|p| p.resource == 0).unwrap();
+        let skeleton = Skeleton::from_glb(&std::fs::read(root.join(&spec.mesh))?)?;
+        let joint = usize::from(skeleton.bone("_15").unwrap());
+        let mut rig = continuity_tests::rig(&skeleton);
+        let model = Part {
+            spec: spec.clone(),
+            motions: spec.prepared_motion_snapshot().unwrap(),
+            has_eye_material: false,
+            gltf: default(),
+            scene: default(),
+            layout: None,
+            clips: vec![],
+            materials: vec![],
+        };
+        let mut actor = resonance_events::Actor::new(SCENERY_RESOURCE_BASE, [0.; 3]);
+        let part = ActorPart::new(0, &actor, 0, 0, vec![]);
+        let mut world = resonance_events::GameWorld::default();
+        world.tick = 1000;
+        let mut output = Sample::default();
+        // Slot zero removes the first section. Each later slot removes another.
+        for slot in 0..=4 {
+            let expected = if slot == 4 {
+                actor.scenery_animations.remove(&0);
+                rig.bones[joint].1.translation.z
+            } else {
+                let mut animation = Animation::new(0xffee_0003 + slot, 12, 100, 0);
+                animation.source = resonance_events::animation::AnimationSource::Resource;
+                animation.repeat = false;
+                actor.scenery_animations.insert(slot as i8, animation);
+                -3500.
+            };
+            let (predicted, _, _) = rig.next_pose(&part, &model, &actor, &world, None, None);
+            rig.sample_pose(&part, &model, &actor, &world, None, &mut output, |_| {});
+            rig.presented.clone_from(&output.poses);
+            let pose = rig.presented[joint].pose;
+            assert_eq!(pose, predicted[&rig.bones[joint].0]);
+            assert!((pose.global().translation().z - expected).abs() < 0.001);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn expiring_wing_echo_keeps_its_snapshot_when_the_slots_shift() {
         let bytes: Vec<_> = [4u16, 0, 0, 0, 0x20ff]
             .into_iter()

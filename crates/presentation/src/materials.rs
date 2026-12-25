@@ -24,6 +24,17 @@ pub(crate) use world_state::WorldRecords;
 #[path = "surface_shader_tests.rs"]
 mod shader_tests;
 
+pub(crate) fn scene_blend(
+    material: &resonance_content::SceneMaterial,
+    translucent: bool,
+) -> Option<Blend> {
+    if material.additive {
+        Some(Blend::Additive)
+    } else {
+        (material.blend || translucent).then_some(Blend::Alpha)
+    }
+}
+
 pub(crate) fn embed_effect_color(app: &mut App) {
     bevy::shader::load_shader_library!(app, "effect_color.wesl");
 }
@@ -220,6 +231,7 @@ pub struct TitleSurface {
     /// Apply the ambient tint's fourfold TEV gain before the toon palette.
     pub ambient_modulation: bool,
     pub vertex_color: bool,
+    pub additive_light: bool,
     pub constant_color: bool,
     /// Clamp the texture/color product before fog and framebuffer blending.
     pub clamp_color: bool,
@@ -259,6 +271,7 @@ impl Default for TitleSurface {
             ambient_scale: Vec3::ONE,
             ambient_modulation: true,
             vertex_color: true,
+            additive_light: false,
             constant_color: false,
             clamp_color: false,
             vertex_alpha: false,
@@ -319,7 +332,8 @@ impl From<&TitleSurface> for SurfaceUniform {
             flags: u32::from(value.red_channel)
                 | (u32::from(value.clip_below_floor) << 1)
                 | (u32::from(value.vertex_color) << 2)
-                | (u32::from(value.toon_ramp.is_some()) << 3),
+                | (u32::from(value.toon_ramp.is_some()) << 3)
+                | (u32::from(value.additive_light) << 6),
             ambient_scale: value.ambient_scale.extend(if value.ambient_modulation {
                 1.
             } else {

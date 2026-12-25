@@ -50,7 +50,7 @@ pub struct Prepared {
         Arc<resonance_battle::ParticleDefinition>,
     )>,
     pub head_anchors: Vec<resonance_battle::HeadAnchor>,
-    pub ambient_effect: Option<(resonance_battle::EffectAppearance, u16)>,
+    pub ambient_effect: Option<resonance_battle::AmbientEffect>,
     pub passive_effects: Vec<resonance_battle::PassiveEffect>,
     pub trails: Vec<RenderTrail>,
     pub characters: Vec<resonance_content::characters::Key>,

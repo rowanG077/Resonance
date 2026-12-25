@@ -134,12 +134,11 @@ fn arena_boundary_rejects_or_slides_steps_and_preserves_vertical_motion() {
             ]);
             battle.actors[0].control = Control::Manual;
             battle.runtime[0].target = ActorId(2);
-            battle.actors[1].position[1] = height;
             battle.actors[1].movement.vertical = 7.;
             let boundary = if side == Side::Party { 850. } else { 885. };
             let before = [800., 12., 0.];
             for forced in [false, true] {
-                battle.actors[1].position[0] = 900.;
+                battle.actors[1].position = [900., height, 0.];
                 battle.constrain_actor(1, (!forced).then_some(before));
                 let actor = &battle.actors[1];
                 let blocked = height == 50. && !forced;
@@ -151,15 +150,18 @@ fn arena_boundary_rejects_or_slides_steps_and_preserves_vertical_motion() {
                         ArenaContact::Slid
                     }
                 );
-                assert!(
-                    (actor.position[0] - if blocked { before[0] } else { boundary }).abs() < 0.001
-                );
-                assert_eq!(actor.position[1], height);
+                if blocked {
+                    assert_eq!(actor.position, [before[0], height, before[2]]);
+                } else {
+                    let scale = 1. - (900. - boundary) / 900_f32.hypot(height);
+                    assert!((actor.position[0] - 900. * scale).abs() < 0.001);
+                    assert!((actor.position[1] - height * scale).abs() < 0.001);
+                }
                 assert_eq!(actor.movement.vertical, 7.);
             }
             // The selected opponent keeps its position even on the ground.
             battle.runtime[0].target = ActorId(1);
-            battle.actors[1].position[0] = 900.;
+            battle.actors[1].position = [900., height, 0.];
             battle.constrain_actor(1, Some(before));
             assert_eq!(battle.actors[1].position, [before[0], height, before[2]]);
             assert_eq!(

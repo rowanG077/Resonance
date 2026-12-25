@@ -72,7 +72,10 @@ pub fn prepare_native(
                 hit.overlimit_pause = false;
                 AttackEvent::Throw(Arc::new(flight(*slot, *profile, *radius, hit)))
             }
-            Event::Sound(cue) => AttackEvent::Sound(sound(Sound::Cue(*cue))?),
+            Event::Sound { cue, priority } => AttackEvent::Sound {
+                sound: sound(Sound::Cue(*cue))?,
+                priority: *priority,
+            },
             Event::Voice(Some(voice)) if actor.voices_enabled => {
                 let Some(line) = sound(*voice)? else {
                     continue;
@@ -82,7 +85,18 @@ pub fn prepare_native(
                     priority: resonance_battle::VoicePriority::Action,
                 }
             }
-            Event::Voice(_) => continue,
+            Event::WeightedVoice(choice) if actor.voices_enabled => {
+                let mut choice = *choice;
+                choice.validate()?;
+                for take in &mut choice.sounds {
+                    *take = take.map(&mut *sound).transpose()?.flatten();
+                }
+                AttackEvent::WeightedVoice {
+                    choice,
+                    priority: resonance_battle::VoicePriority::Action,
+                }
+            }
+            Event::Voice(_) | Event::WeightedVoice(_) => continue,
             Event::Effect(member) => {
                 let appearance = resources.effect_member(actor.common, *member)?;
                 AttackEvent::Effect {
@@ -190,6 +204,19 @@ pub(super) fn movement_event<H, E, S, V, P, F, M>(
             max_distance: *max_distance,
         },
         Event::ReactionArmor(duration) => AttackEvent::ReactionArmor(*duration),
+        Event::TransitionProtection(duration) => AttackEvent::TransitionProtection(*duration),
+        Event::ActionScene { party_protection } => AttackEvent::ActionScene {
+            party_protection: *party_protection,
+        },
+        Event::HealOtherAllies {
+            radius,
+            percent,
+            tint,
+        } => AttackEvent::HealOtherAllies {
+            radius: *radius,
+            percent: *percent,
+            tint: *tint,
+        },
         Event::HealSelf(percent) => AttackEvent::HealSelf(*percent),
         Event::DefenseUp(amount) => AttackEvent::StatUp {
             condition: resonance_battle::conditions::Condition::DefenseUp,
@@ -214,6 +241,9 @@ pub(super) fn movement_event<H, E, S, V, P, F, M>(
         Event::WeaponVisibility { slot, visible } => {
             AttackEvent::WeaponVisibility(vec![(Some(*slot), *visible)])
         }
+        Event::ActionWeaponVisibility { slot, visible } => {
+            AttackEvent::ActionWeaponVisibility(vec![(Some(*slot), *visible)])
+        }
         Event::Trail { slot, duration } => AttackEvent::Trail {
             slot: *slot,
             duration: WeaponTrailDuration::Set(*duration),
@@ -221,9 +251,11 @@ pub(super) fn movement_event<H, E, S, V, P, F, M>(
         Event::Pose(_)
         | Event::Contact(_)
         | Event::Projectile { .. }
+        | Event::EmitProjectile { .. }
         | Event::Throw { .. }
-        | Event::Sound(_)
+        | Event::Sound { .. }
         | Event::Voice(_)
+        | Event::WeightedVoice(_)
         | Event::VoiceChoice { .. }
         | Event::Effect(_) => {
             anyhow::bail!("attack event requires actor resources")

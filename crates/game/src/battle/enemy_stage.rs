@@ -1,69 +1,48 @@
-//! Sword Dancer's authored variants select appearance and available actions once.
-use anyhow::{Context, Result, ensure};
-use resonance_battle::{EnemyBehavior, EnemyChoiceId, EnemyDecisionDefinition, ModelDefinition};
+//! Apply the selected statistics variant to the prepared actor and its AI.
+use anyhow::{Context, Result};
+use resonance_battle::{EnemyBehavior, EnemyDecisionDefinition, ModelDefinition};
+use resonance_content::battle_enemy::rules::{Rules, VariantChange};
 
-const LAST_STAGE: usize = 2;
-const WINGS: [&str; 2] = ["Bone_hane01_L", "Bone_hane01_R"];
-const TAIL: &str = "Bone_sippo01";
-
-pub fn sword_scale(variant: usize, authored_scale: f32) -> Result<f32> {
-    ensure!(
-        variant <= LAST_STAGE,
-        "unsupported Sword Dancer stage {variant}"
-    );
-    let scale = authored_scale - (LAST_STAGE - variant) as f32 * 0.1;
-    ensure!(
-        scale.is_finite() && scale > 0.,
-        "invalid Sword Dancer scale"
-    );
-    Ok(scale)
+pub(super) fn changes(rules: &Rules, variant: usize) -> impl Iterator<Item = &VariantChange> {
+    rules
+        .variant_changes
+        .iter()
+        .filter(move |change| variant < usize::from(change.before_variant))
 }
 
-pub fn apply_sword(
+pub(super) fn apply(
+    rules: &Rules,
     variant: usize,
     model: Option<&ModelDefinition>,
     decision: &mut EnemyDecisionDefinition,
 ) -> Result<()> {
-    ensure!(
-        variant <= LAST_STAGE,
-        "unsupported Sword Dancer stage {variant}"
-    );
-    ensure!(
-        decision.choices.len() == 9,
-        "Sword Dancer requires nine prepared choices"
-    );
-    ensure!(
-        decision.behavior.is_none(),
-        "Sword Dancer already has a prepared behavior"
-    );
-    let model = model.context("Sword Dancer requires its prepared body")?;
-    let roots: Vec<&str> = match variant {
-        0 => WINGS.into_iter().chain([TAIL]).collect(),
-        1 => WINGS.into_iter().collect(),
-        _ => Vec::new(),
-    };
-    let bone_scales = roots
-        .into_iter()
-        .map(|name| {
+    for change in changes(rules, variant) {
+        for &row in &change.inactive_actions {
+            let choice = decision
+                .choices
+                .get_mut(usize::from(row))
+                .context("missing enemy variant action")?;
+            choice.weight = 0;
+            choice.chain_group = 0;
+        }
+        for name in &change.hidden_bones {
             let index = model
+                .context("enemy variant requires a prepared body")?
                 .skeleton
                 .bones
                 .iter()
-                .position(|bone| bone.name == name)
-                .with_context(|| format!("Sword Dancer is missing part {name}"))?;
-            Ok((u16::try_from(index)?, [0.; 3]))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    decision.disabled_choices = match variant {
-        0 => (2..9).map(EnemyChoiceId).collect(),
-        1 => (5..8).map(EnemyChoiceId).collect(),
-        _ => Vec::new(),
-    };
-    if variant == 0 {
-        decision.choices[8].chain_group = 0;
-    }
-    if !bone_scales.is_empty() {
-        decision.behavior = Some(EnemyBehavior::ModelParts { bone_scales });
+                .position(|bone| bone.name == *name)
+                .with_context(|| format!("missing enemy variant bone {name}"))?;
+            let behavior = decision
+                .behavior
+                .get_or_insert_with(|| EnemyBehavior::ModelParts {
+                    bone_scales: Vec::new(),
+                });
+            let EnemyBehavior::ModelParts { bone_scales } = behavior else {
+                anyhow::bail!("enemy variant bone overrides require model-parts behavior");
+            };
+            bone_scales.push((u16::try_from(index)?, [0.; 3]));
+        }
     }
     Ok(())
 }

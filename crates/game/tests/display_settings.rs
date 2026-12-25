@@ -1,7 +1,11 @@
 #[path = "common/action.rs"]
 mod action;
 use action::Action::{self, *};
-use resonance_content::{menu_data::*, options};
+use resonance_content::{
+    localization::{Language, TextLanguage},
+    menu_data::*,
+    options,
+};
 use resonance_game::menu::{
     Menu,
     customize::{DisplayState, Focus},
@@ -9,6 +13,15 @@ use resonance_game::menu::{
 
 fn data() -> options::Document {
     resonance_content::test_support::options(["Normal", "Hard", "Mania"])
+}
+fn audio_choices() -> [TextLanguage; 2] {
+    [
+        Language::English.into(),
+        TextLanguage {
+            id: "japanese".into(),
+            label: "Japanese".into(),
+        },
+    ]
 }
 fn press(menu: &mut Menu, action: Action) {
     menu.step(action.input());
@@ -151,12 +164,21 @@ fn desktop_menu_edits_restore_reset_and_exit_with_committed_choices() -> anyhow:
     data.defaults.resolution = [1920, 1080];
     data.defaults.vsync = true;
     data.defaults.experimental_high_fps = true;
+    data.defaults.text_language = "dutch".into();
+    data.defaults.audio_language = "japanese".into();
     let original = CustomizeSettings {
         resolution: [1279, 719],
         ..Default::default()
     };
     let mut menu = Menu::title_customize(original.clone(), data.clone())?;
     press(&mut menu, Idle);
+    assert_eq!(menu.customize.option_count(), CUSTOMIZE_OPTIONS);
+    let mut languages = Language::ALL.map(TextLanguage::from).to_vec();
+    languages.push(TextLanguage {
+        id: "dutch".into(),
+        label: "Nederlands".into(),
+    });
+    menu.customize.set_languages(&languages, &audio_choices());
     menu.customize.row = VSYNC_OPTION;
     menu.customize.first = VSYNC_OPTION - 8;
     for (action, enabled) in [(Left, true), (Right, false), (Left, true)] {
@@ -221,11 +243,27 @@ fn desktop_menu_edits_restore_reset_and_exit_with_committed_choices() -> anyhow:
     press(&mut menu, Accept);
     assert_eq!(menu.customize.draft.resolution, DISPLAY_RESOLUTIONS[0]);
     keep_display(&mut menu);
-    // Navigation reaches the existing Cancel/Default row after the final option.
-    for _ in RESOLUTION_OPTION..CUSTOMIZE_OPTIONS {
+    for _ in RESOLUTION_OPTION..TEXT_LANGUAGE_OPTION {
         press(&mut menu, Down);
     }
-    assert_eq!(menu.customize.row, CUSTOMIZE_OPTIONS);
+    for language in &languages {
+        assert_eq!(menu.customize.draft.text_language, language.id);
+        assert_eq!(menu.customize.text_language_label(), language.label);
+        press(&mut menu, Right);
+    }
+    assert_eq!(menu.customize.draft.text_language, "english");
+    press(&mut menu, Left);
+    assert_eq!(menu.customize.draft.text_language, "dutch");
+    assert_eq!(menu.customize.draft.audio_language, "english");
+    press(&mut menu, Down);
+    assert_eq!(menu.customize.row, AUDIO_LANGUAGE_OPTION);
+    press(&mut menu, Right);
+    assert_eq!(menu.customize.draft.audio_language, "japanese");
+    assert_eq!(menu.customize.audio_language_label(), "Japanese");
+    assert_eq!(menu.customize.draft.text_language, "dutch");
+    // Navigation reaches the existing Cancel/Default row after the final option.
+    press(&mut menu, Down);
+    assert_eq!(menu.customize.row, menu.customize.option_count());
     press(&mut menu, Accept);
     assert_eq!(menu.customize.draft, original);
     keep_display(&mut menu);
@@ -239,6 +277,44 @@ fn desktop_menu_edits_restore_reset_and_exit_with_committed_choices() -> anyhow:
     assert_eq!(menu.customize.draft.resolution, [1920, 1080]);
     assert!(menu.preferences().unwrap().vsync);
     assert!(menu.preferences().unwrap().experimental_high_fps);
+    assert_eq!(menu.preferences().unwrap().text_language, "dutch");
+    assert_eq!(menu.preferences().unwrap().audio_language, "japanese");
+    Ok(())
+}
+
+#[test]
+fn a_single_language_selector_preserves_the_hidden_preference() -> anyhow::Result<()> {
+    let text = Language::ALL.map(TextLanguage::from);
+    let audio = audio_choices();
+    let original = CustomizeSettings {
+        text_language: "french".into(),
+        audio_language: "japanese".into(),
+        ..Default::default()
+    };
+    for option in [TEXT_LANGUAGE_OPTION, AUDIO_LANGUAGE_OPTION] {
+        let mut menu = Menu::title_customize(original.clone(), data())?;
+        let mut expected = original.clone();
+        if option == TEXT_LANGUAGE_OPTION {
+            menu.customize.set_languages(&text, &audio[..1]);
+            expected.text_language = "english".into();
+        } else {
+            menu.customize.set_languages(&text[..1], &audio);
+            expected.audio_language = "english".into();
+        }
+        assert_eq!(menu.customize.option_count(), CUSTOMIZE_OPTIONS + 1);
+        press(&mut menu, Idle);
+        press(&mut menu, Up);
+        press(&mut menu, Up);
+        assert_eq!(menu.customize.option_id(menu.customize.row), option);
+        press(&mut menu, Left);
+        assert_eq!(menu.customize.draft, expected);
+        press(&mut menu, Right);
+        assert_eq!(menu.customize.draft, original);
+        press(&mut menu, Down);
+        press(&mut menu, Right);
+        press(&mut menu, Accept);
+        assert_eq!(menu.customize.draft, expected);
+    }
     Ok(())
 }
 

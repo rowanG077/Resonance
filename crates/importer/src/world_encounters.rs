@@ -1,33 +1,25 @@
 //! Native world encounter tables directly into named regions and dock rules.
-use crate::{dol, rel::Rel};
 use anyhow::{Context, Result, ensure};
 use resonance_content::overworld::{
     Terrain, TerrainSurface,
     encounters::{
-        Continent, Definition, Dock, Endpoint, Groups, Region, RegionGroups, SurfaceTerrain,
-        TerrainGroups,
+        Continent, Definition, Dock, Groups, Region, RegionGroups, SurfaceTerrain, TerrainGroups,
     },
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-};
+use std::collections::BTreeMap;
+use symphonia_constants::ArenaId;
 
-const DATA: usize = 6;
-const RODATA: usize = 5;
+pub fn pool_source_key(id: u16) -> Result<resonance_content::battle_rules::PoolKey> {
+    resonance_content::battle_rules::PoolKey::new(format!("battle/encounter-pools/pool-{id:04}"))
+}
+
 const TERRAIN_COUNT: usize = 10;
 const AREA_COUNT: usize = 12;
 const AREA_SLOTS: usize = 21;
-const AREA_BYTES: usize = TERRAIN_COUNT * 4;
 const ROWS: usize = 18;
 const COLUMNS: usize = 24;
 const SURFACES: usize = 16;
-const AREA_ROWS: usize = 0x2fa20;
-const WORLD_LISTS: usize = 0x300bc;
-const ARENAS: usize = 0x3018c;
-const SURFACE_TERRAIN: usize = 0x3c8;
-type NativeArea = [[u16; 2]; TERRAIN_COUNT];
+pub type NativeArea = [[u16; 2]; TERRAIN_COUNT];
 
 const REGION_NAMES: [[&str; AREA_COUNT]; 2] = [
     [
@@ -60,59 +52,12 @@ const REGION_NAMES: [[&str; AREA_COUNT]; 2] = [
     ],
 ];
 
-fn native_areas(rel: &Rel) -> Result<Vec<Vec<Option<NativeArea>>>> {
-    let end = AREA_ROWS + 3 * AREA_COUNT * AREA_BYTES;
-    let expected: BTreeSet<_> = (AREA_ROWS..end).step_by(AREA_BYTES).collect();
-    ensure!(
-        rel.pointers
-            .range((DATA, AREA_ROWS)..(DATA, end))
-            .next()
-            .is_none(),
-        "unexpected relocation inside encounter group IDs"
-    );
-    let mut used = BTreeSet::new();
-    let worlds = (0..3)
-        .map(|world| {
-            let (section, list) = rel.pointer(DATA, WORLD_LISTS + world * 4)?;
-            ensure!(section == DATA, "encounter area list outside data section");
-            rel.slice(DATA, list, AREA_SLOTS * 4)?;
-            (0..AREA_SLOTS)
-                .map(|index| {
-                    let slot = list + index * 4;
-                    let Some(&(section, at)) = rel.pointers.get(&(DATA, slot)) else {
-                        ensure!(
-                            dol::u32(rel.slice(DATA, slot, 4)?, 0)? == 0,
-                            "unrelocated encounter area pointer"
-                        );
-                        return Ok(None);
-                    };
-                    ensure!(
-                        section == DATA && expected.contains(&at),
-                        "invalid encounter area pointer"
-                    );
-                    used.insert(at);
-                    let mut groups = [[0; 2]; TERRAIN_COUNT];
-                    for (pair, row) in groups
-                        .iter_mut()
-                        .zip(rel.slice(DATA, at, AREA_BYTES)?.as_chunks::<4>().0)
-                    {
-                        *pair = [dol::u16(row, 0)?, dol::u16(row, 2)?];
-                    }
-                    Ok(Some(groups))
-                })
-                .collect::<Result<Vec<_>>>()
-        })
-        .collect::<Result<Vec<_>>>()?;
-    ensure!(
-        used == expected,
-        "unreferenced authored encounter area rows"
-    );
-    Ok(worlds)
+pub(crate) fn arena_key(id: u16) -> Result<resonance_content::battle_stage::document::Key> {
+    crate::authoring::source_key(ArenaId::try_from(id)?)
 }
 
-fn native_surfaces(rel: &Rel) -> Result<Vec<[Option<Terrain>; 12]>> {
-    rel.slice(RODATA, SURFACE_TERRAIN, 2 * SURFACES)?
-        .as_chunks::<SURFACES>()
+fn native_surfaces(data: &[u8]) -> Result<Vec<[Option<Terrain>; 12]>> {
+    data.as_chunks::<SURFACES>()
         .0
         .iter()
         .map(|row| {
@@ -136,12 +81,25 @@ fn native_surfaces(rel: &Rel) -> Result<Vec<[Option<Terrain>; 12]>> {
         .collect()
 }
 
-fn convert(bytes: Vec<u8>) -> Result<Definition> {
-    let rel = Rel::read(bytes)?;
-    let areas = native_areas(&rel)?;
-    let surfaces = native_surfaces(&rel)?;
-    let grids = rel
-        .slice(RODATA, SURFACE_TERRAIN + 2 * SURFACES, 2 * ROWS * COLUMNS)?
+/// Preserve the native group IDs, terrain order and later-story threshold.
+pub fn from_native(
+    areas: &[Vec<Option<NativeArea>>],
+    surface_table: &[u8],
+    grids: &[u8],
+    arena_table: &[u8],
+    docks: Vec<Dock>,
+    later_story: i32,
+) -> Result<Definition> {
+    ensure!(
+        areas.len() == 3
+            && areas.iter().all(|world| world.len() == AREA_SLOTS)
+            && surface_table.len() == 2 * SURFACES
+            && grids.len() == 2 * ROWS * COLUMNS
+            && arena_table.len() == 2 * TERRAIN_COUNT,
+        "invalid world encounter table dimensions"
+    );
+    let surfaces = native_surfaces(surface_table)?;
+    let grids = grids
         .as_chunks::<{ ROWS * COLUMNS }>()
         .0
         .iter()
@@ -177,10 +135,7 @@ fn convert(bytes: Vec<u8>) -> Result<Definition> {
         .map(|(pair, _)| pair)
         .unwrap_or([0; 2]);
     let pair_keys = |pair: [u16; 2]| -> Result<_> {
-        Ok([
-            crate::battle_formations::pool_source_key(pair[0])?,
-            crate::battle_formations::pool_source_key(pair[1])?,
-        ])
+        Ok([pool_source_key(pair[0])?, pool_source_key(pair[1])?])
     };
     let compact = |area: NativeArea| -> Result<TerrainGroups> {
         Terrain::ALL
@@ -243,12 +198,12 @@ fn convert(bytes: Vec<u8>) -> Result<Definition> {
         let arenas = Terrain::ALL
             .into_iter()
             .zip(
-                rel.slice(DATA, ARENAS + world * TERRAIN_COUNT, TERRAIN_COUNT)?
+                arena_table.as_chunks::<TERRAIN_COUNT>().0[world]
                     .iter()
                     .copied(),
             )
             .filter(|(terrain, _)| surfaces[world].contains(&Some(*terrain)))
-            .map(|(terrain, id)| Ok((terrain, crate::battle_stages::source_key(u16::from(id))?)))
+            .map(|(terrain, id)| Ok((terrain, arena_key(u16::from(id))?)))
             .collect::<Result<_>>()?;
         let surface_terrain: SurfaceTerrain = surfaces[world]
             .iter()
@@ -264,24 +219,6 @@ fn convert(bytes: Vec<u8>) -> Result<Definition> {
             surface_terrain,
         })
     };
-    let endpoint = |row: &[u8]| -> Result<Endpoint> {
-        Ok(Endpoint {
-            position: [dol::u32(row, 0)? as i32, dol::u32(row, 4)? as i32],
-            height: f32::from_bits(dol::u32(row, 8)?),
-        })
-    };
-    let docks = rel
-        .slice(RODATA, 0x60, 8 * 32)?
-        .as_chunks::<32>()
-        .0
-        .iter()
-        .map(|pair| {
-            Ok(Dock {
-                land: endpoint(&pair[..16])?,
-                sea: endpoint(&pair[16..])?,
-            })
-        })
-        .collect::<Result<_>>()?;
     Ok(Definition {
         default_group: Groups::new(pair_keys(default)?),
         surface_terrain: surfaces[0]
@@ -290,15 +227,8 @@ fn convert(bytes: Vec<u8>) -> Result<Definition> {
             .filter_map(|(id, &terrain)| terrain.map(|_| (TerrainSurface::ALL[id], terrain)))
             .collect(),
         docks,
-        later_story: 10_405_000,
+        later_story,
         sylvarant: continent(0)?,
         tethe_alla: continent(1)?,
     })
-}
-
-pub fn cook(root: &Path, library: &Path) -> Result<()> {
-    let output = library.join("world/encounters.jsonc");
-    let document = convert(fs::read(root.join("disc1/files/US_r_Top2field.rel"))?)?;
-    crate::output::json(&output, &document)?;
-    Ok(())
 }

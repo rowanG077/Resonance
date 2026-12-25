@@ -2,9 +2,9 @@
 
 These six images contain nine four-byte files and no original game data.
 They were encoded by the unmodified crates.io `nod` **2.0.0-alpha.9** release
-with its default native compression backends. The CLI extraction regression
-compares their files with a freshly generated raw ISO and rejects truncated
-containers. There is no local dependency patch.
+with its default native compression backends. The CLI regression checks that
+these images and a raw ISO reach the same missing-resource check during
+augmentation. There is no local dependency patch.
 
 `generate_reference.rs` uses the existing synthetic-image helper and pads the
 ISO with zeros to 2 MiB. The padding avoids an upstream writer header-bound

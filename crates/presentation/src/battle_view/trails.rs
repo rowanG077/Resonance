@@ -44,7 +44,7 @@ impl Trails {
                     "invalid weapon trail endpoints"
                 );
                 ensure!(
-                    (1..=2).contains(&asset.textures.len())
+                    !asset.textures.is_empty()
                         && asset
                             .textures
                             .iter()
@@ -210,7 +210,11 @@ impl Trails {
             }
             let result = (|| -> Result<()> {
                 let ribbon = &self.ribbons[&trail.resource];
-                let variant = usize::from(trail.highlighted);
+                let variant = if ribbon.material.texture.is_some() {
+                    trail.variant
+                } else {
+                    0
+                };
                 let size = ribbon
                     .textures
                     .get(variant)
@@ -374,7 +378,7 @@ const FADE_PER_UPDATE: f32 = 16.;
 struct Trail {
     resource: ResourceId,
     remaining: u16,
-    highlighted: bool,
+    variant: usize,
     fade: u8,
     // Keep the last pose for movement detection when no visible history remains.
     drained_head: Option<Vec<Vec3>>,
@@ -526,13 +530,29 @@ impl Trail {
             head.as_deref(),
             &ribbon.material,
             size,
-            self.highlighted,
+            self.variant,
             alpha,
         ))
     }
 }
 
 impl Ribbon {
+    fn variant(&self, frame: &BattleFrame, actor: ActorId) -> usize {
+        let owner = &frame.actors[actor.index()];
+        if owner.side != resonance_battle::Side::Party {
+            return 0;
+        }
+        // A live element overrides an arte highlight. Solid ribbons use the
+        // same tint with their one untextured draw. Custom two-page textures
+        // only supply base and highlight.
+        if let Some(element) = owner.inherited_element()
+            && (self.material.texture.is_none() || self.textures.len() > 2)
+        {
+            return 2 + element as usize;
+        }
+        usize::from(frame.highlighted_weapon_trails.contains(actor))
+    }
+
     fn sample(&self, weapon: &WeaponFrame) -> Result<Vec<Vec3>> {
         let world = Mat4::from_cols_array_2d(&weapon.world);
         self.bones
@@ -621,7 +641,6 @@ impl Trails {
             }
         }
         for (&(actor, slot), trail) in &mut self.history {
-            trail.highlighted = frame.highlighted_weapon_trails.contains(actor);
             let Some(weapon) = weapon(actor, slot).filter(|weapon| weapon.visible) else {
                 trail.remaining = 0;
                 trail.drained_head = None;
@@ -634,6 +653,7 @@ impl Trails {
                 trail.samples.clear();
                 trail.fade = 0;
             }
+            trail.variant = self.ribbons[&trail.resource].variant(frame, actor);
             if paused || !samples_weapon(frame, actor) {
                 continue;
             }
@@ -690,7 +710,8 @@ impl RibbonPath<'_> {
         if self.count < 3 {
             0.
         } else {
-            (HEAD_ALPHA - 16. * slice - FADE_PER_UPDATE * f32::from(self.fade)).max(0.) / 255.
+            // Steam halves the even alpha samples before normalizing by 128.
+            (HEAD_ALPHA - 16. * slice - FADE_PER_UPDATE * f32::from(self.fade)).max(0.) / 256.
         }
     }
 
@@ -856,7 +877,7 @@ fn ribbon_vertices<const N: usize>(
     visual_head: Option<&[Vec3]>,
     material: &TrailMaterial,
     size: [u32; 2],
-    highlighted: bool,
+    variant: usize,
     alpha: f32,
 ) -> Vertices {
     let mut data = Vertices::default();
@@ -873,7 +894,11 @@ fn ribbon_vertices<const N: usize>(
     let inset = if material.smooth { 0.5 } else { 0. };
     let u_step = (width - 2. * inset) / N as f32;
     let v_step = -(height - 2. * inset) / (rows - 1) as f32;
-    let rgb = if highlighted { [1.; 3] } else { material.color };
+    let rgb = match variant {
+        0 => material.color,
+        1 => [1.; 3],
+        _ => [0.75; 3],
+    };
     let colors: [_; N] = std::array::from_fn(|i| {
         let slice = i as f32 * (EDGE_SAMPLES - 1) as f32 / (N - 1) as f32;
         let opacity = from.opacity(slice).lerp(to.opacity(slice), alpha);
@@ -951,7 +976,7 @@ mod tests {
                         Ribbon {
                             bones,
                             material,
-                            textures: vec![None, None],
+                            textures: vec![None],
                             draws: Vec::new(),
                         },
                     )
@@ -1012,7 +1037,7 @@ mod tests {
         let mut next = frame.clone();
         next.weapons[0].world[3][2] += 4.;
         next.weapons[0].normal_draw_override = Some(true);
-        for (visible, expected_opacity) in [(true, 120. / 255.), (false, 0.)] {
+        for (visible, expected_opacity) in [(true, 120. / 256.), (false, 0.)] {
             next.weapons[0].visible = visible;
             let sample = super::super::interpolation::Input {
                 source: &frame,
@@ -1032,8 +1057,8 @@ mod tests {
             let start = i as f32;
             assert_eq!(quad[0].position, [16. - start / 4., 20., 30., 1.]);
             assert_eq!(quad[1].position, [16. - (start + 1.) / 4., 20., 30., 1.]);
-            assert_eq!(quad[0].color[3], (240. - 16. * start) / 255.);
-            assert_eq!(quad[1].color[3], (224. - 16. * start) / 255.);
+            assert_eq!(quad[0].color[3], (240. - 16. * start) / 256.);
+            assert_eq!(quad[1].color[3], (224. - 16. * start) / 256.);
             // Each width is truncated separately from the next segment's atlas origin.
             let u = (3. + 63. * start / 16.).trunc();
             assert_eq!(quad[0].uv[..2], [u / 256., 69. / 256.]);
@@ -1066,10 +1091,15 @@ mod tests {
         // Selecting an arte recolors an existing swing before another ribbon request.
         frame.highlighted_weapon_trails.insert(actor);
         trails.advance(&frame, true)?;
-        assert!(trails.history[&key].highlighted);
+        assert_eq!(trails.history[&key].variant, 1);
         assert_eq!(vertices(&trails)?[0].color[..3], [1.; 3]);
         assert_eq!(before[0].color[..3], [0.5, 0.25, 0.25]);
         assert_eq!(trails.history[&key].samples.len(), 3);
+        frame.actors[actor.index()].elements.enchantment = Some(resonance_battle::Element::Fire);
+        trails.advance(&frame, true)?;
+        assert_eq!(trails.history[&key].variant, 4);
+        assert_eq!(vertices(&trails)?[0].color[..3], [0.75; 3]);
+        frame.actors[actor.index()].elements.enchantment = None;
         frame.highlighted_weapon_trails.remove(actor);
         trails.advance(&frame, true)?;
         assert_eq!(vertices(&trails)?, before);
@@ -1243,8 +1273,8 @@ mod tests {
         for (row, band) in committed.as_chunks::<{ 15 * 6 }>().0.iter().enumerate() {
             assert_eq!(Vec3::from_slice(&band[0].position), head[row]);
             assert_eq!(Vec3::from_slice(&band[2].position), head[row + 1]);
-            assert_eq!(band[0].color[3], 224. / 255.);
-            assert_eq!(band[6].color[3], 208. / 255.);
+            assert_eq!(band[0].color[3], 224. / 256.);
+            assert_eq!(band[6].color[3], 208. / 256.);
         }
 
         // A nearly still blade sheds a held pose as well as a fading one.
@@ -1260,12 +1290,12 @@ mod tests {
         frame.weapons[0].world[3][0] += 2.;
         trails.advance(&frame, false)?;
         assert_eq!(trails.history[&key].remaining, 1);
-        assert_eq!(vertices(&trails)?[0].color[3], 240. / 255.);
+        assert_eq!(vertices(&trails)?[0].color[3], 240. / 256.);
         frame.cues.clear();
         frame.weapons[0].world[3][0] += 2.;
         trails.advance(&frame, false)?;
         assert_eq!(trails.history[&key].remaining, 0);
-        assert_eq!(vertices(&trails)?[0].color[3], 224. / 255.);
+        assert_eq!(vertices(&trails)?[0].color[3], 224. / 256.);
 
         // With no displayed flight, a hit drops the slot and the next request starts a new path.
         frame.cues = vec![
@@ -1297,7 +1327,7 @@ mod tests {
                 let mut vertices = mesh.packed();
                 let head = vertices.next().unwrap();
                 // Dropping from three poses to two fades the last visible strip.
-                assert_eq!(head.color[3], (240. / 255.) * (1. - t));
+                assert_eq!(head.color[3], (240. / 256.) * (1. - t));
                 assert_eq!(vertices.nth(47).unwrap().uv[0], 34. / 256.);
                 assert!(
                     mesh.packed()

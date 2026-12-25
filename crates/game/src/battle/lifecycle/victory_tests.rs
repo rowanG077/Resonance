@@ -2,7 +2,7 @@ use super::victory_selection::*;
 use crate::battle::party::Character::{self, *};
 use crate::battle::results::PreparedGroup;
 use resonance_battle::{Control, Sound};
-use resonance_content::battle_victory::{Condition, RandomGate, SelectionRule};
+use resonance_content::battle_victory::{Availability, Condition, RandomGate, SelectionRule};
 
 fn owner(role: Character) -> resonance_content::characters::Key {
     crate::battle::rewards::tests::key(role as u16)
@@ -23,8 +23,8 @@ fn context<'a>(characters: &[Character], groups: &'a [PreparedGroup]) -> Context
                 available: true,
                 dead: false,
                 hp_percent: 100,
-                close_to_lloyd: false,
-                distant_from_lloyd: false,
+                affinity_rank: 1,
+                exchange_rank: 1,
                 participation: 0,
                 poisoned: false,
                 control: Control::Auto,
@@ -32,6 +32,8 @@ fn context<'a>(characters: &[Character], groups: &'a [PreparedGroup]) -> Context
             })
             .collect(),
         colette: ColetteState::Normal,
+        story: 0,
+        seen: 0,
         presea_recovered: true,
         regal_recovered: true,
         party_was_hit: false,
@@ -42,13 +44,16 @@ fn context<'a>(characters: &[Character], groups: &'a [PreparedGroup]) -> Context
     }
 }
 
-fn group(id: u8, participants: &[Character], condition: Condition) -> PreparedGroup {
+fn group(id: u8, participants: &[Character], conditions: Vec<Condition>) -> PreparedGroup {
     PreparedGroup {
         id: VictoryGroupId(id),
         leader: owner(participants[0]),
         participants: participants.iter().copied().map(owner).collect(),
         required_leader: None,
-        condition,
+        requirements: resonance_content::battle_victory::Requirements {
+            conditions,
+            ..Default::default()
+        },
         // Synthetic rules preserve these tests' established odds and ordering.
         selection: match id {
             46 | 47 => SelectionRule::Encounter {
@@ -79,7 +84,7 @@ fn group(id: u8, participants: &[Character], condition: Condition) -> PreparedGr
 
 #[test]
 fn dialogue_identity_does_not_override_declared_formation_or_random_gate() {
-    let mut ordinary = group(47, &[Lloyd], Condition::Always);
+    let mut ordinary = group(47, &[Lloyd], vec![]);
     ordinary.selection = SelectionRule::Ordinary {
         priority: 0,
         gate: RandomGate {
@@ -97,7 +102,7 @@ fn dialogue_identity_does_not_override_declared_formation_or_random_gate() {
     );
     assert_eq!(draws.next(), None);
 
-    let mut forced = group(15, &[Lloyd, Colette], Condition::Always);
+    let mut forced = group(15, &[Lloyd, Colette], vec![]);
     forced.selection = SelectionRule::Encounter {
         priority: 0,
         formations: vec![formation(900)],
@@ -118,7 +123,7 @@ fn dialogue_identity_does_not_override_declared_formation_or_random_gate() {
 
 #[test]
 fn solo_celebrations_never_require_absent_companions() {
-    let groups = [group(15, &[Lloyd, Colette, Genis], Condition::Always)];
+    let groups = [group(15, &[Lloyd, Colette, Genis], vec![])];
     for character in [
         Lloyd, Colette, Genis, Raine, Sheena, Zelos, Presea, Regal, Kratos,
     ] {
@@ -148,62 +153,123 @@ fn colettes_normal_poses_keep_the_chakram_grip_even_when_injured() {
 
 #[test]
 fn unavailable_and_silent_characters_do_not_join_dialogue() {
-    let groups = [group(15, &[Lloyd, Colette, Genis], Condition::Always)];
-    let mut context = context(&[Lloyd, Colette, Genis], &groups);
-    assert_eq!(select(&context, || 0), Selection::Group(VictoryGroupId(15)));
-    for state in [ColetteState::Silent, ColetteState::Sealed] {
-        context.colette = state;
-        assert!(matches!(select(&context, || 0), Selection::Solo(_)));
+    for draw_before_speech in [true, false] {
+        let mut groups = [group(15, &[Lloyd, Colette, Genis], vec![])];
+        groups[0].requirements.draw_before_speech = draw_before_speech;
+        let mut state = context(&[Lloyd, Colette, Genis], &groups);
+        assert_eq!(select(&state, || 0), Selection::Group(VictoryGroupId(15)));
+        for silent in [ColetteState::Silent, ColetteState::Sealed] {
+            state.colette = silent;
+            let mut draws = [0, 0, 0].into_iter();
+            assert!(matches!(
+                select(&state, || draws.next().unwrap()),
+                Selection::Solo(_)
+            ));
+            assert_eq!(draws.len(), usize::from(!draw_before_speech));
+        }
+        state.colette = ColetteState::Normal;
+        state.party[2].available = false;
+        assert!(matches!(select(&state, || 0), Selection::Solo(_)));
     }
-    context.colette = ColetteState::Normal;
-    context.party[2].available = false;
-    assert!(matches!(select(&context, || 0), Selection::Solo(_)));
 }
 
 #[test]
 fn fallen_companion_dialogue_needs_a_survivor_and_the_fallen_member() {
-    for (id, condition, survivor, fallen) in [
-        (2, Condition::RaineFallen, Sheena, vec![Raine]),
-        (3, Condition::SheenaFallen, Raine, vec![Sheena]),
-        (
-            4,
-            Condition::RaineAndSheenaFallen,
-            Kratos,
-            vec![Raine, Sheena],
-        ),
-        (26, Condition::ColetteFallen, Lloyd, vec![Colette]),
-        (37, Condition::KratosFallen, Raine, vec![Kratos]),
-        (
-            40,
-            Condition::GenisFallenBeforePreseaRecovery,
-            Presea,
-            vec![Genis],
-        ),
+    for (id, survivor, fallen) in [
+        (2, Sheena, vec![Raine]),
+        (3, Raine, vec![Sheena]),
+        (4, Kratos, vec![Raine, Sheena]),
+        (26, Lloyd, vec![Colette]),
+        (37, Raine, vec![Kratos]),
+        (40, Presea, vec![Genis]),
     ] {
         let characters: Vec<_> = [survivor].into_iter().chain(fallen).collect();
-        let groups = [group(id, &characters, condition)];
-        let mut context = context(&characters, &groups);
-        context.presea_recovered = false;
-        assert!(matches!(select(&context, || 0), Selection::Solo(_)));
-        for member in &mut context.party[1..] {
+        let mut conditions = characters[1..]
+            .iter()
+            .map(|&id| Condition::Fallen(owner(id)))
+            .collect::<Vec<_>>();
+        if id == 26 {
+            conditions.push(Condition::RankBelow {
+                character: owner(Colette),
+                rank: 1,
+            });
+        }
+        if id == 40 {
+            conditions.push(Condition::PreseaRecovered(false));
+        }
+        let groups = [group(id, &characters, conditions)];
+        let wins_gate = |state: &Context| {
+            let mut draws = [0, if id == 26 { 4 } else { 1 }].into_iter();
+            select(state, || draws.next().unwrap()) == Selection::Group(VictoryGroupId(id))
+        };
+        let mut state = context(&characters, &groups);
+        state.presea_recovered = false;
+        assert!(!wins_gate(&state));
+        for member in &mut state.party[1..] {
             member.available = false;
             member.dead = true;
             member.hp_percent = 0;
-            member.close_to_lloyd = true;
+            member.affinity_rank = 0;
+            member.exchange_rank = 0;
         }
-        let mut draws = [0, if id == 26 { 4 } else { 1 }].into_iter();
+        assert!(wins_gate(&state));
+        let mut restricted = groups.clone();
+        if id == 4 {
+            restricted[0].requirements.seen = vec![50, 51];
+            restricted[0].requirements.availability = Availability::Present;
+            state.prepared_groups = &restricted;
+            state.seen = 1 << 50;
+            assert!(!wins_gate(&state));
+            state.seen |= 1 << 51;
+            state.party[0].available = false;
+            assert!(wins_gate(&state));
+        } else if matches!(id, 26 | 37 | 40) {
+            restricted[0].requirements.availability = Availability::AllActive;
+            state.prepared_groups = &restricted;
+            assert!(!wins_gate(&state));
+        }
+        state.prepared_groups = &groups;
+        state.party[0].available = false;
+        assert!(!wins_gate(&state));
+    }
+}
+
+#[test]
+fn affinity_cutoff_and_tie_order_are_independent_per_exchange() {
+    let party = [Lloyd, Colette, Genis];
+    for (exchange_sort, cutoff, eligible) in [(true, 4, false), (true, 3, true), (false, 3, false)]
+    {
+        let mut groups = [group(
+            27,
+            &party,
+            vec![
+                Condition::RankBelow {
+                    character: owner(Colette),
+                    rank: 1,
+                },
+                Condition::RankAtLeast {
+                    character: owner(Genis),
+                    rank: cutoff,
+                },
+            ],
+        )];
+        groups[0].requirements.exchange_sort = exchange_sort;
+        let mut state = context(&party, &groups);
+        state.party[1].affinity_rank = 0;
+        state.party[1].exchange_rank = 0;
+        state.party[2].affinity_rank = 2;
+        state.party[2].exchange_rank = 3;
+        let mut draws = [0, 1].into_iter();
         assert_eq!(
-            select(&context, || draws.next().unwrap()),
-            Selection::Group(VictoryGroupId(id))
+            select(&state, || draws.next().unwrap()) == Selection::Group(VictoryGroupId(27)),
+            eligible
         );
-        context.party[0].available = false;
-        assert!(matches!(select(&context, || 0), Selection::Solo(_)));
     }
 }
 
 #[test]
 fn group_selection_keeps_ordered_odds_and_only_draws_for_eligible_choices() {
-    let groups = [group(15, &[Lloyd, Colette, Genis], Condition::Always)];
+    let groups = [group(15, &[Lloyd, Colette, Genis], vec![])];
     let isolated = context(&[Lloyd, Colette, Genis], &groups);
     let mut selected = 0;
     for gate in 0..2 {
@@ -217,11 +283,13 @@ fn group_selection_keeps_ordered_odds_and_only_draws_for_eligible_choices() {
     assert_eq!(selected, 1, "group 15 needs both the half and eighth gates");
 
     // Input order does not replace exchange precedence.
-    let groups = [
-        group(39, &[Kratos, Colette, Genis], Condition::Always),
-        group(38, &[Kratos, Colette, Genis], Condition::Flawless),
+    let mut groups = [
+        group(39, &[Kratos, Colette, Genis], vec![]),
+        group(38, &[Kratos, Colette, Genis], vec![Condition::Flawless]),
     ];
+    groups[1].requirements.before_story = Some(2_304_000);
     let mut context = context(&[Kratos, Colette, Genis], &groups);
+    context.story = 2_303_999;
     for (draws, expected) in [(vec![0, 1], 38), (vec![0, 0, 0], 39)] {
         let mut draws = draws.into_iter();
         assert_eq!(
@@ -230,20 +298,23 @@ fn group_selection_keeps_ordered_odds_and_only_draws_for_eligible_choices() {
         );
         assert_eq!(draws.next(), None);
     }
-    context.party_was_hit = true;
-    let mut draws = [0, 0].into_iter();
-    assert_eq!(
-        select(&context, || draws.next().unwrap()),
-        Selection::Group(VictoryGroupId(39))
-    );
-    assert_eq!(draws.next(), None, "ineligible group 38 consumes no draw");
+    for (story, hit) in [(2_304_000, false), (0, true)] {
+        context.story = story;
+        context.party_was_hit = hit;
+        let mut draws = [0, 0].into_iter();
+        assert_eq!(
+            select(&context, || draws.next().unwrap()),
+            Selection::Group(VictoryGroupId(39))
+        );
+        assert_eq!(draws.next(), None, "ineligible group 38 consumes no draw");
+    }
 }
 
 #[test]
 fn encounter_exchange_uses_prepared_roster_priority_without_random_draws() {
     let groups = [
-        group(46, &[Lloyd], Condition::Always),
-        group(47, &[Lloyd, Kratos], Condition::Always),
+        group(46, &[Lloyd], vec![]),
+        group(47, &[Lloyd, Kratos], vec![]),
     ];
     let mut context = context(&[Lloyd, Kratos], &groups);
     context.formation = formation(31);

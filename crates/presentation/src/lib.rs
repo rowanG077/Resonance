@@ -29,10 +29,10 @@ mod test_support;
 static ALLOCATOR: resonance_simulation_memory::Allocator = resonance_simulation_memory::Allocator;
 
 use anyhow::{Context as ContextExt, Result};
+#[cfg(test)]
 use bevy::render::render_resource::TextureFormat;
 use bevy::{
     camera::{RenderTarget, ScalingMode, visibility::RenderLayers},
-    image::ImageSampler,
     prelude::*,
     render::render_resource::TextureUsages,
     window::ExitCondition,
@@ -65,6 +65,7 @@ mod field_warm;
 mod gpu_prepare;
 mod input;
 mod input_icons;
+mod language;
 mod loading;
 mod model_asset;
 #[cfg(all(test, feature = "preparation-trace"))]
@@ -150,7 +151,7 @@ use scene::{FieldAssets, animate_field, prepare_field, update_materials};
 #[derive(Resource)]
 struct PendingAudio(Option<PlaybackAssets>);
 
-#[derive(Resource)]
+#[derive(Resource, Clone)]
 pub struct RunOptions {
     /// Force next-tick smoothing on, overriding the saved preference.
     /// Deterministic captures always disable it.
@@ -215,6 +216,45 @@ struct TitleQuad {
     selected_index: Option<usize>,
     top: f32,
 }
+
+impl Art {
+    fn textures(
+        manifest: &TitleAssets,
+    ) -> impl Iterator<Item = &resonance_content::font::UiTexture> {
+        manifest
+            .iter()
+            .flat_map(|art| std::iter::once(&art.image).chain(art.selected_image.iter()))
+    }
+
+    fn quads(
+        &self,
+        mesh: Handle<Mesh>,
+        text: &mut Assets<TitleText>,
+    ) -> Vec<(Mesh2d, MeshMaterial2d<TitleText>, Transform, TitleQuad)> {
+        let mut quads = Vec::with_capacity(self.manifest.len());
+        let mut index = 0;
+        for artwork in &self.manifest {
+            let selected_index = artwork.selected_image.as_ref().map(|_| index + 1);
+            quads.push((
+                Mesh2d(mesh.clone()),
+                MeshMaterial2d(text.add(TitleText {
+                    source: self.images[index].handle.clone(),
+                    opacity_pulse: Vec4::ZERO,
+                })),
+                Transform::from_xyz(0., 0., 1.),
+                TitleQuad {
+                    index,
+                    row: artwork.choice.map(|choice| choice.row()),
+                    selected_index,
+                    top: artwork.top,
+                },
+            ));
+            index += 1 + usize::from(selected_index.is_some());
+        }
+        quads
+    }
+}
+
 #[derive(Resource, Default, Clone)]
 struct RenderReady(Arc<AtomicBool>);
 #[derive(Resource)]
@@ -335,31 +375,20 @@ fn build_app(
         || matches!(options.capture_at, Some(CaptureAt::TitleTick(_)));
     let assets = fs::canonicalize(&options.assets).with_context(|| {
         format!(
-            "missing cooked assets at {}; run resonance-import cook-all first",
+            "Missing cooked assets at {}. Run resonance-import steam <STEAM_DIRECTORY> first.",
             options.assets.display()
         )
     })?;
-    info!(
-        "Opening content library: {}; mods={:?}",
-        assets.display(),
-        options.mods
-    );
-    let library = resonance_content::library::Library::open_paths(&assets, &options.mods)
-        .with_context(|| format!("opening content library {}", assets.display()))?;
-    info!("Preparing title and startup media");
-    let title_field::Prepared {
-        scene,
-        events,
-        art: manifest,
-        audio,
-        boot,
-        files,
-    } = title_field::prepare(
-        &library,
-        !options.skip_intro && !matches!(options.capture_at, Some(CaptureAt::MovieFrame(_))),
-        diagnostics.clone(),
-    )
-    .context("preparing title, scripts, audio and startup media")?;
+    let mut app = App::new();
+    diagnostics::install(&mut app);
+    let interactive_display = matches!(display_source, DisplaySource::Player(_))
+        && !options.headless()
+        && options.replay.is_none();
+    saves::install(&mut app, &options.saves, interactive_display)
+        .context("initializing saves and preferences")?;
+    app.insert_resource(crate::diagnostics::Diagnostics(diagnostics));
+    loading::install(&mut app, None);
+    loading::startup::begin(&mut app, &assets, &options, interactive_display)?;
     let replay = options
         .replay
         .as_ref()
@@ -370,25 +399,8 @@ fn build_app(
             Ok(replay)
         })
         .transpose()?;
-    let music = Some(audio).filter(|audio| !audio.is_empty());
-    let movie = movie::Playback::load(&library, &options)?;
-    let boot = boot::Playback::from_assets(boot)?;
     let initial_clock = PresentationClock::new(options.presentation_start.unwrap_or(0));
-    let mut app = App::new();
-    diagnostics::install(&mut app);
-    app.insert_resource(session_screen::Title {
-        events: Some(events.fresh()?),
-        audio: music.clone(),
-        files: Some(files.clone()),
-    });
-    app.insert_resource(crate::diagnostics::Diagnostics(diagnostics));
-    app.insert_resource(TitleActive);
     let offscreen = matches!(display_source, DisplaySource::Offscreen(_));
-    let interactive_display = matches!(display_source, DisplaySource::Player(_))
-        && !options.headless()
-        && options.replay.is_none();
-    saves::install(&mut app, &options.saves, interactive_display)
-        .context("initializing saves and preferences")?;
     let state = TitleState {
         // Title input fixtures always start at New Game.
         selected: if replay.is_some() {
@@ -421,12 +433,6 @@ fn build_app(
             size
         }
     };
-    loading::install(&mut app, Some(&library));
-    *app.world()
-        .resource::<loading::Resident>()
-        .files
-        .write()
-        .unwrap() = Some(files);
     let recording = options.record_playthrough.clone();
     let silent = options.silent || options.headless();
     let capture_only = options.headless();
@@ -458,7 +464,6 @@ fn build_app(
             .disable::<bevy::winit::WinitPlugin>()
             .disable::<bevy::gilrs::GilrsPlugin>();
     }
-    app.insert_resource(Events(events));
     app.insert_resource(display::Display(resolution))
         .insert_resource(if no_window {
             display::OutputStage::Framebuffer
@@ -466,22 +471,12 @@ fn build_app(
             display::OutputStage::Scanout
         })
         .insert_resource(bevy::winit::WinitSettings::continuous())
-        .insert_resource(PendingAudio(if options.saves.load.is_some() {
-            None
-        } else {
-            music
-        }))
-        .insert_resource(movie)
-        .insert_resource(boot)
+        .init_resource::<movie::Playback>()
+        .init_resource::<boot::Playback>()
         .insert_resource(options)
         .insert_resource(Menu(state))
         .insert_resource(Clock(initial_clock))
         .insert_resource(Replay(replay))
-        .insert_resource(scene)
-        .insert_resource(Art {
-            manifest,
-            images: Vec::new(),
-        })
         .init_resource::<PendingInput>()
         .init_resource::<FieldAssets>()
         .init_resource::<scene::SampledImages>()
@@ -503,7 +498,9 @@ fn build_app(
         .add_systems(
             PreUpdate,
             (
-                gather_input.run_if(not(resource_exists::<saves::ScenarioInput>)),
+                gather_input
+                    .run_if(|state: loading::Transitions| !state.loading_assets())
+                    .run_if(not(resource_exists::<saves::ScenarioInput>)),
                 field_audio::acknowledge,
             )
                 .after(bevy::input::InputSystems),
@@ -520,7 +517,6 @@ fn build_app(
                 .before(saves::scenario_consumed)
                 .run_if(resource_exists::<saves::ScenarioInput>),
         )
-        .add_systems(Startup, (setup, glow::setup, display::initialize).chain())
         .add_systems(
             PostUpdate,
             (loading::black_hold, new_game::scene_fade::update).chain(),
@@ -531,10 +527,12 @@ fn build_app(
             (
                 timing::advance_clock,
                 boot::advance,
-                advance,
+                advance.run_if(not(resource_exists::<new_game::Request>)),
                 new_game::advance.run_if(battle::field_running),
             )
-                .chain(),
+                .chain()
+                .run_if(resource_exists::<title_field::Scene>)
+                .run_if(not(resource_exists::<language::Pending>)),
         )
         .add_systems(
             Update,
@@ -562,8 +560,24 @@ fn build_app(
                 field_audio::update.run_if(battle::field_running),
                 layout,
             )
+                .chain()
+                .run_if(resource_exists::<title_field::Scene>),
+        );
+    let title = (setup_title, glow::setup, display::initialize).chain();
+    if interactive_display {
+        loading::screen::install(&mut app);
+        app.add_systems(Startup, (setup, display::initialize).chain());
+        app.add_systems(
+            First,
+            (
+                loading::startup::receive,
+                title.run_if(resource_added::<title_field::Scene>),
+            )
                 .chain(),
         );
+    } else {
+        app.add_systems(Startup, (setup, title).chain());
+    }
     app.add_systems(
         Update,
         field_ui::transition_failure.after(new_game::transition),
@@ -605,7 +619,7 @@ fn build_app(
     battle::install(&mut app);
     game_over::install(&mut app)?;
     renderer::configure(&mut app);
-    loading::startup::install(&mut app)?;
+    loading::startup::install(&mut app);
     transition_metrics::install(&mut app);
     diagnostics::record(app.world(), true);
     info!("Presentation initialized");
@@ -625,8 +639,44 @@ fn check_pipelines(
     ready.0.store(complete, Ordering::Relaxed);
 }
 
-#[allow(clippy::too_many_arguments)] // Bevy injects independent resources into this startup system.
+#[allow(clippy::too_many_arguments)] // Window and render-target resources.
 fn setup(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut outputs: ResMut<Assets<TitleOutput>>,
+    stage: Res<display::OutputStage>,
+    mut display: ResMut<display::Display>,
+    device: Res<bevy::render::renderer::RenderDevice>,
+    mut exit: crate::diagnostics::Fatal,
+) {
+    if let Err(error) = display.0.validate(device.limits().max_texture_dimension_2d) {
+        exit.fail("render resolution", error);
+        // Keep subsequent setup safe while AppExit is handled.
+        display.0 = Resolution::default();
+    }
+    let targets = display::Targets::new(
+        &mut images,
+        display.0,
+        matches!(*stage, display::OutputStage::Framebuffer),
+    );
+    let (quad, camera) = targets.spawn_output(
+        &mut commands,
+        &mut meshes,
+        &mut outputs,
+        Camera {
+            order: -1,
+            clear_color: ClearColorConfig::Custom(Color::BLACK),
+            ..default()
+        },
+    );
+    commands.entity(quad).insert(display::OutputQuad);
+    commands.entity(camera).insert(display::OutputCamera);
+    commands.insert_resource(targets);
+}
+
+#[allow(clippy::too_many_arguments)] // Title assets and their rendering resources.
+fn setup_title(
     mut commands: Commands,
     server: Res<AssetServer>,
     mut art: ResMut<Art>,
@@ -635,101 +685,15 @@ fn setup(
     mut images: ResMut<Assets<Image>>,
     mut field: ResMut<FieldAssets>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut outputs: ResMut<Assets<TitleOutput>>,
     mut text: ResMut<Assets<TitleText>>,
     mut movie: ResMut<movie::Playback>,
     mut boot: ResMut<boot::Playback>,
-    stage: Res<display::OutputStage>,
+    targets: Res<display::Targets>,
     display: Res<display::Display>,
-    device: Res<bevy::render::renderer::RenderDevice>,
-    mut exit: crate::diagnostics::Fatal,
 ) {
-    let size = match display.0.validate(device.limits().max_texture_dimension_2d) {
-        Ok(()) => display.0,
-        Err(error) => {
-            exit.fail("render resolution", error);
-            // Complete startup with small valid resources so other startup
-            // systems can finish while AppExit is handled, without allocating
-            // the invalid requested framebuffer.
-            Resolution::default()
-        }
-    };
-    // Convert directly into the window. Offscreen captures use the same pass
-    // with an image target, without an additional full-screen sprite copy.
-    let output = matches!(*stage, display::OutputStage::Framebuffer).then(|| {
-        let mut image =
-            Image::new_target_texture(size.width, size.height, TextureFormat::Bgra8UnormSrgb, None);
-        image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
-        images.add(image)
-    });
-    let framebuffer = output.as_ref().map_or_else(RenderTarget::default, |image| {
-        RenderTarget::Image(image.clone().into())
-    });
-    commands.insert_resource(Framebuffer(framebuffer.clone()));
-    // Art and vertex colors are combined in encoded color space.
-    // Keep that presentation choice in one pass, then convert for modern output.
-    let mut source = Image::new_target_texture(
-        size.width,
-        size.scene_height(),
-        TextureFormat::Bgra8Unorm,
-        None,
-    );
-    source.sampler = ImageSampler::linear();
-    source.texture_descriptor.usage |= TextureUsages::COPY_SRC;
-    let source = images.add(source);
-    commands.insert_resource(display::Targets {
-        source: source.clone(),
-        output,
-    });
-    commands.spawn((
-        Mesh2d(meshes.add(Rectangle::new(WIDTH as f32, HEIGHT as f32))),
-        MeshMaterial2d(outputs.add(TitleOutput {
-            overlay: None,
-            source: source.clone(),
-            brightness: Vec4::new(1., 0., 0., 0.),
-        })),
-        RenderLayers::layer(2),
-        display::OutputQuad,
-        Transform::default(),
-    ));
-    commands.spawn((
-        Camera2d,
-        Msaa::Off,
-        RenderLayers::layer(2),
-        display::OutputCamera,
-        Camera {
-            order: -1,
-            clear_color: ClearColorConfig::Custom(Color::BLACK),
-            ..default()
-        },
-        framebuffer,
-        Projection::Orthographic(OrthographicProjection {
-            scaling_mode: ScalingMode::Fixed {
-                width: WIDTH as f32,
-                height: HEIGHT as f32,
-            },
-            ..OrthographicProjection::default_2d()
-        }),
-    ));
-    commands.spawn((
-        Camera2d,
-        Msaa::Off,
-        Camera {
-            order: -3,
-            clear_color: ClearColorConfig::None,
-            ..default()
-        },
-        FieldOverlayCamera,
-        camera::overlay_alignment(),
-        RenderTarget::Image(source.clone().into()),
-        Projection::Orthographic(OrthographicProjection {
-            scaling_mode: ScalingMode::Fixed {
-                width: WIDTH as f32,
-                height: HEIGHT as f32,
-            },
-            ..OrthographicProjection::default_2d()
-        }),
-    ));
+    let source = targets.source.clone();
+    let size = display.0;
+    targets.spawn_overlay(&mut commands, -3);
     movie::setup(
         &mut commands,
         &mut images,
@@ -737,6 +701,7 @@ fn setup(
         &mut text,
         &mut movie,
         source.clone(),
+        size,
     );
     boot::setup(
         &mut commands,
@@ -746,10 +711,7 @@ fn setup(
         &mut boot,
         source.clone(),
     );
-    art.images = art
-        .manifest
-        .iter()
-        .flat_map(|art| std::iter::once(&art.image).chain(art.selected_image.iter()))
+    art.images = Art::textures(&art.manifest)
         .map(|image| TitleImage {
             handle: server.load(image.path.clone()),
             size: [image.width, image.height],
@@ -773,25 +735,7 @@ fn setup(
     ));
     field.load(&scene.assets, &events.0, &server, &mut commands);
     let quad = meshes.add(Rectangle::new(1., 1.));
-    let mut index = 0;
-    for artwork in &art.manifest {
-        let selected_index = artwork.selected_image.as_ref().map(|_| index + 1);
-        commands.spawn((
-            Mesh2d(quad.clone()),
-            MeshMaterial2d(text.add(TitleText {
-                source: art.images[index].handle.clone(),
-                opacity_pulse: Vec4::ZERO,
-            })),
-            Transform::from_xyz(0., 0., 1.),
-            TitleQuad {
-                index,
-                row: artwork.choice.map(|choice| choice.row()),
-                selected_index,
-                top: artwork.top,
-            },
-        ));
-        index += 1 + usize::from(selected_index.is_some());
-    }
+    commands.spawn_batch(art.quads(quad, &mut text));
 }
 
 #[allow(clippy::too_many_arguments)] // Readiness, movie handoff, and audio asset ownership.
@@ -916,6 +860,32 @@ fn gather_input(
     };
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+struct TitleContext<'w> {
+    session: Option<Res<'w, new_game::Session>>,
+    menu: Option<Res<'w, saves::title::TitleMenu>>,
+    resident: Option<Res<'w, loading::Resident>>,
+    preferences: Option<Res<'w, config::Preferences>>,
+}
+
+impl TitleContext<'_> {
+    fn at_title(&self) -> bool {
+        self.session.is_none() && self.menu.is_none()
+    }
+
+    // Customize can close while gameplay is warming. The title waits for
+    // the selected languages even before the worker is allowed to start.
+    fn waiting_for_language(&self) -> bool {
+        let Some(library) = self.resident.as_ref().and_then(|r| r.library.as_ref()) else {
+            return false;
+        };
+        self.at_title()
+            && self.preferences.as_ref().is_some_and(|preferences| {
+                language::requested_change(library, &preferences.settings).is_some()
+            })
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // Input, clock, readiness, and cue playback resources.
 fn advance(
     mut commands: Commands,
@@ -929,20 +899,28 @@ fn advance(
     sounds: Res<audio::MenuSounds>,
     movie: Res<movie::Playback>,
     boot: Res<boot::Playback>,
-    new_game: Option<Res<new_game::Session>>,
+    title: TitleContext,
     loading: Option<Res<loading::Pending>>,
-    title_menu: Option<Res<saves::title::TitleMenu>>,
     game_over: Option<Res<game_over::Active>>,
     scenario: Option<ResMut<saves::ScenarioInput>>,
 ) {
     if game_over.is_some()
-        || new_game.is_some()
-        || title_menu.is_some()
+        || !title.at_title()
         || loading.is_some()
         || movie.active
         || boot.active()
         || !ready.0
     {
+        return;
+    }
+    if let Some(events) = &mut events
+        && let Err(error) = events.0.step()
+    {
+        exit.fail("title script", error);
+        return;
+    }
+    // Authored tasks must finish before the language worker can start.
+    if title.waiting_for_language() {
         return;
     }
     if let Some(replay) = replay.as_ref().and_then(|replay| replay.0.as_ref()) {
@@ -953,12 +931,6 @@ fn advance(
     if let Some(mut scenario) = scenario {
         scenario.acknowledge_input();
     }
-    if let Some(events) = &mut events
-        && let Err(error) = events.0.step()
-    {
-        exit.fail("title script", error);
-        return;
-    }
     match menu.0.step(input) {
         Some(resonance_game::TitleAction::NewGame) => {
             commands.insert_resource(new_game::Request(None));
@@ -967,17 +939,15 @@ fn advance(
             action @ (resonance_game::TitleAction::Load | resonance_game::TitleAction::Customize),
         ) => {
             commands.queue(move |world: &mut World| {
+                let settings = &world.resource::<config::Preferences>().settings;
                 let menu = match action {
-                    resonance_game::TitleAction::Load => Ok(saves::title::TitleMenu::load()),
+                    resonance_game::TitleAction::Load => {
+                        Ok(saves::title::TitleMenu::load(settings))
+                    }
                     _ => world
                         .resource::<loading::Resident>()
                         .library(&world.resource::<RunOptions>().assets)
-                        .and_then(|library| {
-                            saves::title::TitleMenu::customize(
-                                &world.resource::<config::Preferences>().settings,
-                                &library,
-                            )
-                        }),
+                        .and_then(|library| saves::title::TitleMenu::customize(settings, &library)),
                 };
                 match menu {
                     Ok(menu) => {

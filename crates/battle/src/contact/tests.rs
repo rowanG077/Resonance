@@ -1000,6 +1000,11 @@ fn accepted_combo_contacts_adjust_grade_for_each_victim_side() -> Result<()> {
         for (victim, grade) in [(Side::Enemy, enemy_grade), (Side::Party, party_grade)] {
             let (battle, cues) = combo_grade_contact(victim, prior, 1000, false)?;
             assert_eq!(battle.actors[1].reaction.combo_hits, prior + 1);
+            let recipient = usize::from(victim == Side::Party);
+            assert_eq!(
+                battle.ledger().achievements[recipient].title_combo,
+                (prior + 1) as u16
+            );
             assert_eq!(battle.ledger().grade(), grade, "{victim:?}, prior={prior}");
             assert_eq!(
                 cues.iter().any(|cue| matches!(cue, Cue::Combo { .. })),
@@ -1011,6 +1016,7 @@ fn accepted_combo_contacts_adjust_grade_for_each_victim_side() -> Result<()> {
     // It must not replay the combo-grade adjustment on that same count.
     let (battle, cues) = combo_grade_contact(Side::Enemy, 5, 1000, true)?;
     assert_eq!(battle.actors[1].reaction.combo_hits, 5);
+    assert_eq!(battle.ledger().achievements[0].title_combo, 0);
     assert_eq!(battle.ledger().grade(), 0);
     assert!(matches!(
         hit_result(&cues).guard,
@@ -1467,7 +1473,7 @@ fn ailment_ward_reports_feedback_without_erasing_critical_damage() -> Result<()>
 }
 
 #[test]
-fn title_spell_resistance_counts_casts_not_contacts() -> Result<()> {
+fn title_counts_absorbed_and_immune_contacts_but_skips_resisted_hits() -> Result<()> {
     let owner = crate::tests::actor(Side::Party);
     let mut target = crate::tests::actor(Side::Enemy);
     target.hp = 1000;
@@ -1480,8 +1486,14 @@ fn title_spell_resistance_counts_casts_not_contacts() -> Result<()> {
     for _ in 0..5 {
         strike(&mut battle, hit)?;
     }
-    assert_eq!(battle.ledger.achievements[0].resisted_spells, 1);
-    assert_eq!(battle.ledger.achievements[1].resisted_spells, 0);
+    assert_eq!(battle.ledger.achievements[0].nullified_contacts, 0);
+    assert!(battle.ledger.achievements[1].attacked_or_hit);
+    for affinity in [Affinity::Absorb, Affinity::Immune] {
+        battle.actors[1].equipment.affinities[0] = affinity;
+        strike(&mut battle, hit)?;
+    }
+    assert_eq!(battle.ledger.achievements[0].nullified_contacts, 2);
+    assert_eq!(battle.ledger.achievements[1].nullified_contacts, 0);
     assert!(battle.ledger.damage_outside_unison);
     Ok(())
 }

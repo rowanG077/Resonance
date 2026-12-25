@@ -63,6 +63,8 @@ fn all_divide_halves_damage_and_healing_on_both_sides() {
     }
     let guarded = contact(Side::Enemy, 100, Affinity::Normal, true);
     assert_eq!(guarded.amount, 35);
+    // Guard rounds 103 down to 72, then All-Divide halves it.
+    assert_eq!(contact(Side::Enemy, 103, Affinity::Normal, true).amount, 36);
     let minimum = contact(Side::Enemy, 1, Affinity::Normal, false);
     assert_eq!(minimum.hp_change, -1);
     for victim in [Side::Party, Side::Enemy] {

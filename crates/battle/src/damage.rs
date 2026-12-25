@@ -2,7 +2,7 @@
 //! Equipment and EX parameters are prepared separately from live conditions.
 #[cfg(test)]
 use crate::Random;
-use crate::conditions::Condition;
+use crate::conditions::{Condition, ConditionSet};
 use crate::{Actor, GuardKind, GuardResult, GuardRule, guard};
 pub use resonance_content::menu_data::Element;
 
@@ -64,18 +64,32 @@ pub struct AttackElements {
 }
 
 impl Actor {
+    /// Physical accuracy against this target before Accuracy Up and Down.
+    pub fn familiarity_percent(&self) -> u8 {
+        match self.species_encounters {
+            0..=3 => 100,
+            4..=11 => 101,
+            12..=15 => 102,
+            _ => 104,
+        }
+    }
+
     pub(crate) fn affinity(&self, element: Option<Element>) -> Affinity {
         self.equipment.affinities[element.map_or(0, |element| element as usize + 1)]
+    }
+
+    /// Weapon ribbons use the same live element as an inherited hit.
+    pub fn inherited_element(&self) -> Option<Element> {
+        self.elements
+            .action
+            .or(self.elements.enchantment)
+            .or(self.equipment.base_element)
     }
 }
 
 pub(crate) fn resolve_element(element: HitElement, actor: &Actor) -> Option<Element> {
     match element {
-        HitElement::Inherited => actor
-            .elements
-            .action
-            .or(actor.elements.enchantment)
-            .or(actor.equipment.base_element),
+        HitElement::Inherited => actor.inherited_element(),
         HitElement::Neutral => None,
         HitElement::Element(element) => Some(element),
     }
@@ -101,20 +115,21 @@ pub struct CombatAdjustments {
     /// Floor bonuses, expressed as signed fractions of the conditioned stat.
     pub attack_quarters: i8,
     pub defense_eighths: i8,
-    pub accuracy_quarters: i8,
+    /// Each active accuracy floor modifier subtracts a quarter of the current stat.
+    pub accuracy_quarters: u8,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DamageTraits {
     /// Normal guard also blocks attacks from behind.
     pub rear_guard: bool,
-    /// Charged physical attacks break normal guard.
+    /// Directly equipped G. Breaker prevents P. Charge from breaking this actor's guard.
     pub charge_guard_break: bool,
     /// Deal 15 percentage points more damage through normal physical guard.
     pub guard_damage_boost: bool,
     /// Special Guard takes 15% damage instead of 20%.
     pub special_guard_reduction: bool,
-    /// Special Guard avoids damage at or below one tenth of maximum HP.
+    /// Special Guard avoids damage when the whole HP percentage is at most 10.
     pub low_hp_special_guard: bool,
     /// Retain one HP while actively using Special Guard.
     pub special_guard_survival: bool,
@@ -149,7 +164,7 @@ pub struct DamageTraits {
     pub magic_damage_boost: bool,
     /// Reduce incoming damage by 10%.
     pub damage_reduction: bool,
-    /// Halve incoming ailment chance and label resisted applications.
+    /// Grant a separate saving throw against physical ailments.
     pub ailment_resistance: bool,
     /// Counter guarantees a physical critical against an attacking opponent.
     pub physical_counter: bool,
@@ -157,7 +172,7 @@ pub struct DamageTraits {
     pub elemental_physical_boost: bool,
     /// Variable increases physical attack as HP falls.
     pub variable_attack: bool,
-    /// Suppress hits below 1% of maximum HP, before guard and protection.
+    /// Suppress hits below 1% of maximum HP after mitigation and battle scaling.
     pub suppress_small_hits: bool,
     /// A 5% chance to avoid damage.
     pub nullify_damage: bool,
@@ -274,15 +289,38 @@ fn physical_attack(owner: &Actor, kind: DamageKind) -> i32 {
     proficient(proficient(stat, variable), i64::from(owner.proficiency))
 }
 
+fn physical_accuracy(owner: &Actor, target: &Actor, conditions: ConditionSet) -> i64 {
+    let stat = proficient(owner.equipment.stats.accuracy, i64::from(owner.proficiency));
+    let mut accuracy = i64::from(owner.conditions.accuracy_with_conditions(stat));
+    for _ in 0..owner.combat_adjustments.accuracy_quarters {
+        accuracy -= accuracy / 4;
+    }
+    if conditions.contains(Condition::Acuity) {
+        accuracy = percentage(accuracy, 120);
+    }
+    // Both flags act independently of the stored magnitude. Species familiarity
+    // adds percentage points to the same multiplier before truncation.
+    let rate = i64::from(target.familiarity_percent())
+        + 20 * i64::from(conditions.contains(Condition::AccuracyUp))
+        - 20 * i64::from(conditions.contains(Condition::AccuracyDown));
+    percentage(accuracy, rate)
+}
+
+fn strike_bonus(owner: &Actor, amount: i64) -> i64 {
+    if owner.side == crate::Side::Party && owner.equipment.contact.technique_balance >= 100 {
+        amount + percentage(amount, 5)
+    } else {
+        amount
+    }
+}
+
 fn physical_bonuses(
     owner: &Actor,
     species: crate::Species,
     element: Option<Element>,
     mut amount: i64,
 ) -> (i64, bool) {
-    if owner.side == crate::Side::Party && owner.equipment.contact.technique_balance >= 100 {
-        amount += percentage(amount, 5);
-    }
+    amount = strike_bonus(owner, amount);
     let charge = match owner.control_ex_state.charge {
         crate::ChargeLevel::None => 0,
         crate::ChargeLevel::Normal => 20,
@@ -321,21 +359,23 @@ fn calculate_amount(
     let defense_traits = &target.equipment.damage;
     let attacking = owner.conditions.effective();
     let defending = target.conditions.effective();
-    let mut mitigation = 100;
-    if !physical {
-        if defending.contains(Condition::MagicDefenseUp) {
-            mitigation -= 20;
-        }
-        if defending.contains(Condition::MagicDefenseDown) {
-            mitigation += 20;
-        }
-    }
 
     let mut critical = false;
     let amount = if let Power::Fixed(amount) = rule.power {
-        i64::from(amount)
+        let amount = i64::from(amount);
+        if physical {
+            amount
+        } else {
+            let mut mitigation = 100;
+            if defending.contains(Condition::MagicDefenseUp) {
+                mitigation -= 20;
+            }
+            if defending.contains(Condition::MagicDefenseDown) {
+                mitigation += 20;
+            }
+            guard::soften_magic(target, (amount * mitigation + 50) / 100)
+        }
     } else {
-        let mut bonus = 100;
         let mut base = if physical {
             let attack = owner
                 .conditions
@@ -349,15 +389,7 @@ fn calculate_amount(
                 + i64::from(defense / 8) * i64::from(target.combat_adjustments.defense_eighths);
             let attack = adjusted(attack, owner.combat_adjustments.attack);
             let defense = adjusted(defense, target.combat_adjustments.defense);
-            let mut accuracy = owner.conditions.accuracy_with_conditions(proficient(
-                owner.equipment.stats.accuracy,
-                i64::from(owner.proficiency),
-            ));
-            if attacking.contains(Condition::Acuity) {
-                accuracy = proficient(accuracy, 20);
-            }
-            let accuracy = i64::from(accuracy)
-                + i64::from(accuracy / 4) * i64::from(owner.combat_adjustments.accuracy_quarters);
+            let accuracy = physical_accuracy(owner, target, attacking);
             let evasion = target
                 .conditions
                 .evasion_with_conditions(target.equipment.stats.evasion);
@@ -395,18 +427,6 @@ fn calculate_amount(
             }
             percentage(base, accuracy_percent)
         } else {
-            if attacking.intersects(crate::conditions::PROTECTION) {
-                bonus -= 20;
-            }
-            if attack_traits.magic_damage_boost {
-                bonus += 10;
-            }
-            if attacking.contains(Condition::MagicAttackUp) {
-                bonus += 20;
-            }
-            if attacking.contains(Condition::MagicAttackDown) {
-                bonus -= 20;
-            }
             let intelligence = proficient(
                 owner.equipment.stats.intelligence,
                 i64::from(owner.proficiency),
@@ -427,10 +447,30 @@ fn calculate_amount(
                     i64::from(roll(Draw::MagicResistance) % level)
                 };
             let resistance = adjusted(resistance, target.combat_adjustments.intelligence);
-            percentage(
+            let mut base = percentage(
                 intelligence - resistance,
                 i64::from(owner.casting_state.power_percent),
-            )
+            );
+            // Steam truncates each multiplier separately before the critical roll.
+            if attack_traits.magic_damage_boost {
+                base = percentage(base, 110);
+            }
+            if attacking.contains(Condition::MagicAttackUp) {
+                base = base * 12 / 10;
+            }
+            if attacking.contains(Condition::MagicAttackDown) {
+                base = base * 10 / 12;
+            }
+            if defending.contains(Condition::MagicDefenseDown) {
+                base = base * 12 / 10;
+            }
+            if defending.contains(Condition::MagicDefenseUp) {
+                base = base * 10 / 12;
+            }
+            if attacking.intersects(crate::conditions::PROTECTION) {
+                base = percentage(base, 80);
+            }
+            base
         };
         if physical || owner.equipment.recovery.lucky {
             let chance = (BASE_CRITICAL_CHANCE
@@ -439,9 +479,10 @@ fn calculate_amount(
                 + i32::from(attack_traits.critical_chance_bonus)
                 + i32::from(roll(Draw::CriticalChance) % CRITICAL_CHANCE_SPREAD))
             .clamp(0, 100);
-            critical =
-                (physical && attack_traits.physical_counter && activity == crate::Activity::Action)
-                    || i32::from(roll(Draw::Critical) % 100) < chance;
+            critical = i32::from(roll(Draw::Critical) % 100) < chance
+                || (physical
+                    && attack_traits.physical_counter
+                    && activity == crate::Activity::Action);
             if critical {
                 base += base >> 1;
             }
@@ -451,24 +492,14 @@ fn calculate_amount(
                 base = percentage(base, i64::from(percent));
             }
         } else {
-            base = vary(guard::soften_magic(target, base), roll);
+            base = vary(strike_bonus(owner, guard::soften_magic(target, base)), roll);
         }
-        percentage(base, bonus)
+        base
     };
-    let (amount, boosted) = if physical {
+    let (mut amount, boosted) = if physical {
         physical_bonuses(owner, target.species, element, amount)
     } else {
         (amount, false)
-    };
-    let mut amount = if matches!(rule.power, Power::Fixed(_)) {
-        let amount = (amount * mitigation + 50) / 100;
-        if physical {
-            amount
-        } else {
-            guard::soften_magic(target, amount)
-        }
-    } else {
-        percentage(amount, mitigation)
     };
     if target.equipment.damage.damage_reduction {
         amount -= percentage(amount, 10);
@@ -598,9 +629,6 @@ pub(crate) fn resolve_contact(
         Affinity::Resistant => amount / 2,
         _ => amount,
     };
-    if !unison {
-        amount = scale.apply(amount);
-    }
     let mut hit = HitResult {
         amount: 0,
         hp_change: 0,
@@ -616,7 +644,7 @@ pub(crate) fn resolve_contact(
         return (hit, None);
     }
     if affinity == Affinity::Absorb {
-        hit.amount = contact_amount(amount);
+        hit.amount = contact_amount(scale.apply(amount));
         if hp_before > 0 {
             target.recover_flat_hp(hit.amount);
         }
@@ -631,26 +659,14 @@ pub(crate) fn resolve_contact(
         rule.reaction.hits_down,
     );
     let special_guard = target.guard.active && target.guard.kind == GuardKind::Special;
-    let small_hit = target.equipment.damage.suppress_small_hits
-        && amount < i64::from(target.equipment.max_hp) / 100;
-    let force_reaction =
-        rule.reaction.force && !single_point && !overlimit && !special_guard && !small_hit;
-    let low_hp_guard = target.equipment.damage.low_hp_special_guard
-        && special_guard
-        && i64::from(target.hp) * 10 <= i64::from(target.equipment.max_hp);
-    let avoids = (!unison && protection == HitProtection::Avoided) || low_hp_guard || small_hit;
+    let force_reaction = rule.reaction.force && !single_point && !overlimit && !special_guard;
+    let avoids = !unison && protection == HitProtection::Avoided;
     let nullified =
         !avoids && target.equipment.damage.nullify_damage && roll(Draw::Avoidance) % 100 < 5;
     if avoids || (nullified && !unison) {
         hit.protection = HitProtection::Avoided;
-        if low_hp_guard && !unison {
-            hit.guard = GuardResult::Blocked {
-                first: false,
-                special: true,
-            };
-        }
         if force_reaction {
-            hit.amount = contact_amount(amount);
+            hit.amount = contact_amount(scale.apply(amount));
             hit.critical = critical;
             hit.boosted = boosted;
             hit.protection = HitProtection::None;
@@ -670,12 +686,14 @@ pub(crate) fn resolve_contact(
         label = Some(ConditionLabel::ExSkillEffect);
     }
     hit.protection = protection;
-    let mut protected_amount = amount >> shift;
     if overlimit {
-        protected_amount = protected_amount.min(amount / 2);
+        // Over Limit uses the stance only for mitigation, skipping pressure and breaks.
+        amount = percentage(amount, guard::percentage(owner, target, rule.kind).min(50));
         if hit.protection == HitProtection::None {
             hit.protection = HitProtection::Armored;
         }
+    } else {
+        amount >>= shift;
     }
     if rule.guard.enabled
         && !target.guard.active
@@ -706,7 +724,7 @@ pub(crate) fn resolve_contact(
             hit.protection = HitProtection::Armored;
         }
     }
-    if !hit.reaction_suppressed && (hit.protection == HitProtection::None || overlimit) {
+    if !hit.reaction_suppressed && hit.protection == HitProtection::None {
         hit.guard = guard::resolve_from(
             owner,
             target,
@@ -717,12 +735,21 @@ pub(crate) fn resolve_contact(
             &mut amount,
         );
     }
-    amount = amount.min(protected_amount);
     if matches!(mode, ContactMode::Unison { bonus: true, .. }) {
         amount += amount / 10;
     }
-    if unison {
-        amount = scale.apply(amount);
+    amount = scale.apply(amount);
+    let low_hp_guard = target.equipment.damage.low_hp_special_guard
+        && matches!(hit.guard, GuardResult::Blocked { special: true, .. })
+        && target.hp_percent() <= 10;
+    let small_hit = target.equipment.damage.suppress_small_hits
+        && amount < i64::from(target.equipment.max_hp) / 100;
+    if !unison && (low_hp_guard || small_hit) {
+        hit.protection = HitProtection::Avoided;
+        if hit.guard == GuardResult::Broken {
+            hit.guard = GuardResult::None;
+        }
+        return (hit, label);
     }
     hit.amount = contact_amount(amount);
     let survives = rule.prevents_defeat
@@ -734,8 +761,11 @@ pub(crate) fn resolve_contact(
         .saturating_sub(hit.amount)
         .max(i32::from(hp_before > 0 && survives));
     hit.hp_change = target.hp - hp_before;
-    hit.critical = critical && !matches!(hit.guard, GuardResult::Blocked { .. });
-    hit.boosted = boosted;
+    // Blocking and breaking replace the hit markers after their damage bonuses apply.
+    if hit.guard == GuardResult::None {
+        hit.critical = critical;
+        hit.boosted = boosted;
+    }
     if target.hp == 0 {
         target.guard.active = false;
         hit.guard = GuardResult::None;
@@ -775,7 +805,7 @@ pub(crate) fn resolve_contact(
     (hit, label)
 }
 
-/// Luck lowers the incoming chance; equipped resistance gets a separate saving throw.
+/// Luck lowers the incoming chance. Only physical ailments allow a separate saving throw.
 fn apply_contact_condition(
     target: &mut Actor,
     condition: HitCondition,
@@ -796,22 +826,10 @@ fn apply_contact_condition(
     if i32::from(roll(Draw::Ailment) % 100) >= chance {
         return None;
     }
-    let resistance = if target.equipment.damage.ailment_resistance {
-        Some(ConditionLabel::ExSkillEffect)
-    } else if target
-        .conditions
-        .effective()
-        .contains(Condition::AilmentResistance)
+    if crate::conditions::PHYSICAL_AILMENTS.contains(condition.condition)
+        && let Some(label) = target.resist_ailment(|| roll(Draw::AilmentResistance))
     {
-        Some(ConditionLabel::EquipmentEffect)
-    } else {
-        None
-    };
-    if let Some(label) = resistance {
-        let resist_chance = 20 + luck / 10;
-        if i32::from(roll(Draw::AilmentResistance) % 100) < resist_chance {
-            return Some(label);
-        }
+        return Some(label);
     }
     target.conditions.apply_hit(condition)
 }
@@ -1458,6 +1476,22 @@ mod tests {
             false,
         );
         assert_eq!((baseline.amount, resisted.amount), (281, 261));
+        owner.equipment.contact.technique_balance = 100;
+        let strike = resolve(
+            &owner,
+            &mut target.clone(),
+            hit,
+            100,
+            [0.; 3],
+            &mut |draw| match draw {
+                Draw::Variance => -4i16 as u16,
+                _ => roll(draw),
+            },
+            false,
+        );
+        // Strike before variance gives 281 -> 295 -> 283. Reversing them gives 282.
+        assert_eq!(strike.amount, 283);
+        owner.equipment.contact.technique_balance = 0;
         owner.attack_power = 10;
         owner.casting_state.power_percent = 200;
         let charged = resolve(
@@ -1480,9 +1514,27 @@ mod tests {
             &mut roll,
             false,
         );
-        assert!(boosted.amount > charged.amount);
+        assert_eq!(boosted.amount, 618);
         let divided = resolve(&owner, &mut target, hit, 200, [0.; 3], &mut roll, true);
         assert_eq!(divided.amount, boosted.amount / 2);
+        owner.conditions = crate::conditions::Conditions::new(crate::conditions::Layers {
+            base: Condition::MagicalProtection.into(),
+            ..Default::default()
+        });
+        let protected = resolve(
+            &owner,
+            &mut target,
+            hit,
+            200,
+            [0.; 3],
+            &mut |draw| match draw {
+                Draw::Variance => -4i16 as u16,
+                _ => roll(draw),
+            },
+            false,
+        );
+        // Magic Ring, protection, then variance: 562 -> 618 -> 494 -> 474.
+        assert_eq!(protected.amount, 474);
     }
 
     #[test]

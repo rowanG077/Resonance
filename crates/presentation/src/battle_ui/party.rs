@@ -368,7 +368,7 @@ fn vital(
     Ok(())
 }
 
-fn reserve_label(batch: &mut Batch, font: &BitmapFont, x: f32, phase: f32) -> Result<()> {
+fn reserve_label(batch: &mut Batch, art: &Art, x: f32, phase: f32) -> Result<()> {
     let alpha = (160. + 80. * (phase * 6.).to_radians().sin()) as u8;
     for (offset, colors) in [
         (2., [[0, 0, 0, alpha / 2]; 2]),
@@ -376,8 +376,8 @@ fn reserve_label(batch: &mut Batch, font: &BitmapFont, x: f32, phase: f32) -> Re
     ] {
         text::italic(
             batch,
-            font,
-            "RESERVE.",
+            &art.font,
+            &art.captions.reserve,
             [x - 4. + offset, TOP + 34. + offset],
             [13., 16.],
             10.,
@@ -390,7 +390,7 @@ fn reserve_label(batch: &mut Batch, font: &BitmapFont, x: f32, phase: f32) -> Re
 
 fn cast_target_label(
     batch: &mut Batch,
-    font: &BitmapFont,
+    art: &Art,
     x: f32,
     caster: usize,
     eligible: bool,
@@ -405,22 +405,23 @@ fn cast_target_label(
     let alpha = (160. + 80. * ((tick + caster as f32 * 15.) * 6.).to_radians().sin()) as u8;
     let mut player_color = CONTROLLER_COLORS[caster];
     player_color[3] = alpha;
+    let player = art
+        .commands
+        .player_format
+        .replace("%d", &(caster + 1).to_string());
     for (label, left, colors) in [
-        ("TARGET", x + 28., [target_color, white]),
-        (
-            ["1P", "2P", "3P", "4P"][caster],
-            x,
-            [player_color, [128, 128, 128, alpha]],
-        ),
+        (&art.captions.target, x + 28., [target_color, white]),
+        (&player, x, [player_color, [128, 128, 128, alpha]]),
     ] {
+        let scale = text::fit_columns(label, 7);
         for (offset, colors) in [(2., [[0, 0, 0, colors[0][3] / 2]; 2]), (0., colors)] {
             text::italic(
                 batch,
-                font,
+                &art.font,
                 label,
                 [left + offset, TOP + offset],
-                [14., 16.],
-                11.,
+                [14. * scale, 16.],
+                11. * scale,
                 6.,
                 colors,
             )?;
@@ -526,11 +527,12 @@ impl Artwork {
             }
             if actor.control_label_ticks != 0 {
                 let name = match actor.control {
-                    resonance_battle::Control::Manual => "MANUAL",
-                    resonance_battle::Control::SemiAuto => "SEMIAUTO",
-                    resonance_battle::Control::Auto => "AUTO",
+                    resonance_battle::Control::Manual => &self.art.captions.manual,
+                    resonance_battle::Control::SemiAuto => &self.art.captions.semi_auto,
+                    resonance_battle::Control::Auto => &self.art.captions.auto,
                     resonance_battle::Control::Enemy => anyhow::bail!("invalid party control mode"),
                 };
+                let scale = text::fit_columns(name, 8);
                 for (offset, colors) in [
                     (2., [self.art.commands.shadow_color; 2]),
                     (0., [[64, 128, 64, 255], [128, 128, 128, 255]]),
@@ -540,8 +542,8 @@ impl Artwork {
                         &self.art.font,
                         name,
                         [x + 28. + offset, TOP - 1. + offset],
-                        [16., 16.],
-                        12.,
+                        [16. * scale, 16.],
+                        12. * scale,
                         4.,
                         colors,
                     )?;
@@ -554,7 +556,7 @@ impl Artwork {
             if queued {
                 reserve_label(
                     &mut reserved_commands,
-                    &self.art.font,
+                    &self.art,
                     x,
                     (tick % 60) as f32 + time.visit,
                 )?;
@@ -614,7 +616,7 @@ impl Artwork {
             let recipient = &frame.actors[cursor.actor.index()];
             cast_target_label(
                 &mut reserved_commands,
-                &self.art.font,
+                &self.art,
                 left(recipient.control_slot.index()),
                 slot,
                 cursor.eligible,

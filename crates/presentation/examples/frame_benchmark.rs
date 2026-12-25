@@ -1,7 +1,7 @@
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let root = std::env::var_os("RESONANCE_TEST_ASSETS")
-        .map_or_else(|| "local/all-assets".into(), std::path::PathBuf::from);
+        .map_or_else(|| "local/steam-assets".into(), std::path::PathBuf::from);
     let output = args.next().expect("output directory");
     let size = args
         .next()

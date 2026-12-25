@@ -111,6 +111,7 @@ impl FieldSession {
             item_statistics: self.item_statistics,
             shop: self.shop.as_ref().map(|s| s.fork_for_prediction(fork)),
             crafting: self.crafting.as_ref().map(|s| s.fork_for_prediction(fork)),
+            casino: self.casino.clone(),
             menu_operation: self.menu_operation.as_ref().map(|op| fork.fork(op)),
             menu_resources: self.menu_resources.clone(),
             dialogue: self

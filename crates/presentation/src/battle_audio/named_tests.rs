@@ -28,6 +28,7 @@ fn prepared_music(mixer: Arc<super::super::Assets>, library: &Library) -> Result
             .clone(),
         effect_spatial: DEFAULT_EFFECT_SPATIAL,
         voice_spatial: DEFAULT_VOICE_SPATIAL,
+        scene_mix: None,
     }))
 }
 
@@ -204,13 +205,11 @@ fn health_conversations_bind_party_branches_and_play_original_audio() -> Result<
 #[test]
 fn recorded_music_volume_curve_survives_battle_entry_song_changes_and_return() -> Result<()> {
     let root = fixture()?;
-    let path = resonance_audio::effect::recipe::TABLES;
-    let mut tables: serde_json::Value = serde_json::from_slice(&fs::read(root.path().join(path))?)?;
-    let gains: Vec<_> = (0..129)
-        .map(|i| (i.min(127) as f32 / 127.).powi(2))
-        .collect();
-    tables["mix"]["volume"] = serde_json::to_value(&gains)?;
-    write(root.path(), path, &serde_json::to_vec(&tables)?)?;
+    let path = resonance_content::field_audio::mix::PATH;
+    let mut mix: serde_json::Value = serde_json::from_slice(&fs::read(root.path().join(path))?)?;
+    let gains: Vec<_> = (0..128).map(|i| (i as f32 / 127.).powi(2)).collect();
+    mix["music_gains"] = serde_json::to_value(&gains)?;
+    write(root.path(), path, &serde_json::to_vec(&mix)?)?;
     let mixer = Cache::default().capture_test_field(
         "fields/iselia/field.jsonc",
         &mut Library::open(root.path(), &[])?.snapshot(),
@@ -271,6 +270,7 @@ fn a_shared_mix_edit_reaches_field_and_battle_and_preserves_captured_settings() 
         reverbs: None,
         effect_spatial: DEFAULT_EFFECT_SPATIAL,
         voice_spatial: DEFAULT_VOICE_SPATIAL,
+        scene_mix: None,
     };
     write(
         root.path(),
@@ -528,6 +528,7 @@ fn named_battle_audio_uses_current_samples_context_and_aliases() -> Result<()> {
         reverbs: Some([[0.5, 0.5, 2., 0.5, 0.], field_environment[1]]),
         effect_spatial: DEFAULT_EFFECT_SPATIAL,
         voice_spatial: DEFAULT_VOICE_SPATIAL,
+        scene_mix: None,
     };
     write(
         root.path(),

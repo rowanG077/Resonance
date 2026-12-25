@@ -9,10 +9,10 @@
         "state": {
           "colors": [[255, 194, 77, 248], [0, 0, 0, 0]],
           "geometry": { "Size": { "value": [13, 13, 0], "velocity": [-0.8, -0.8, 0] } },
-          "uv": [65, 1, 30, 30]
+          "uv": [1, 1, 30, 30]
         }
       },
-      "visual": { "blend": "additive", "texture": { "kind": "atlas", "slot": "bank-0" } }
+      "visual": { "blend": "additive", "texture": { "kind": "atlas", "slot": "bank-0", "dual": true } }
     }
   },
   "programs": [[
@@ -29,7 +29,11 @@
   "artwork": {
     "textures": {
       "bank-0": [{
-        "images": [{ "image": "battle/effects/common/textures/atlas-0-0-palette-0.ktx2", "size": [512, 512] }],
+        "images": [{ "image": "battle/effects/techniques/textures/atlas-0-23.ktx2", "size": [32, 32] }],
+        "sampler": { "wrap": ["clamp", "clamp"] }
+      }, {
+        // The glint stores brightness in RGB. Use opaque alpha for additive blending.
+        "images": [{ "image": "battle/effects/common/textures/atlas-0-19.ktx2", "size": [32, 32] }],
         "sampler": { "wrap": ["clamp", "clamp"] }
       }]
     }

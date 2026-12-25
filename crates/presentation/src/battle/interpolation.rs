@@ -758,7 +758,8 @@ mod tests {
 
     fn particles() -> Result<Vec<ParticleFrame>> {
         use resonance_battle::{
-            EffectAppearance, EffectBank, EffectDefinition, Effects, ParticleDefinition,
+            AmbientEffect, EffectAppearance, EffectBank, EffectDefinition, Effects,
+            ParticleDefinition,
         };
         use resonance_content::battle_effect::{
             EffectOperation, ScheduledEvent, declaration::Declaration,
@@ -795,13 +796,16 @@ mod tests {
             &mut |_| Ok(None),
             &diagnostics,
         )?;
-        let mut effects = Effects::new(vec![bank], None, 1, diagnostics)?.with_ambient(Some((
-            EffectAppearance {
-                resource: ResourceId(1),
-                member: 0,
-            },
-            u16::MAX,
-        )))?;
+        let mut effects =
+            Effects::new(vec![bank], None, 1, diagnostics)?.with_ambient(Some(AmbientEffect {
+                appearance: EffectAppearance {
+                    resource: ResourceId(1),
+                    member: 0,
+                },
+                interval: u16::MAX,
+                translation: [0.; 3],
+                yaw_degrees: 0.,
+            }))?;
         effects.advance(&BattleFrame::default(), false)?;
         effects.advance(&BattleFrame::default(), false)?;
         Ok(effects.frames())

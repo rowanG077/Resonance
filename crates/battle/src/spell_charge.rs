@@ -129,12 +129,15 @@ impl Battle {
                 && self.begin_summon_entry(summon.entry, release, actor, target, parent, cues)?
         } else {
             let resident = self.release_volley(release, actor, target, slot, parent, cues)?;
-            if let Some(resident) = resident {
-                self.volleys.get_mut(&resident).unwrap().scene_action = (phase
-                    == crate::CastPhase::SceneOpening
-                    && !(parent.is_some()
-                        && matches!(release_pose, crate::CastReleasePose::Scene { .. })))
-                .then_some(action);
+            if let Some(resident) = resident
+                && phase == crate::CastPhase::SceneOpening
+            {
+                self.volleys.get_mut(&resident).unwrap().scene_action =
+                    Some(crate::release::SceneAction {
+                        key: action,
+                        emit_release: !(parent.is_some()
+                            && matches!(release_pose, crate::CastReleasePose::Scene { .. })),
+                    });
             }
             if let (
                 Some(resident),
@@ -161,6 +164,16 @@ impl Battle {
         };
         if !started {
             return Ok(false);
+        }
+        if self.prepared.actor_setup[actor.index()]
+            .cast_replacements
+            .iter()
+            .any(|rule| {
+                rule.output == action
+                    && matches!(rule.trigger, crate::CastReplacementTrigger::SpendOverlimit)
+            })
+        {
+            self.end_overlimit(actor)?;
         }
         cues.push(Cue::Casting {
             source: parent,

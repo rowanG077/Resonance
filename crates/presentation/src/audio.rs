@@ -214,21 +214,19 @@ pub fn record_title_music(
 mod tests {
     use super::*;
 
-    fn assets() -> std::path::PathBuf {
-        std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
-            Into::into,
-        )
-    }
-
     #[test]
-    #[ignore = "requires cooked menu programs; never opens a device"]
+    #[ignore = "requires imported Steam menu audio; no audio device"]
     fn menu_programs_preserve_authored_gain_stereo_and_output_completion() -> Result<()> {
         use resonance_audio::{
+            CONTROLS_PER_BLOCK, SOURCE_RATE,
             cue::Studio,
-            sequence::{LiveControls, stream::Stream},
+            effect::{Definition, Stream},
+            recording::Prepared,
+            sequence::{LiveControls, shared::Synthesizer},
         };
-        let root = assets();
+        let root = std::env::var_os("RESONANCE_TEST_ASSETS")
+            .map(std::path::PathBuf::from)
+            .context("assets required")?;
         let library = resonance_content::library::Library::open(&root, &[])?;
         let mut snapshot = library.snapshot();
         let startup: resonance_content::startup::Definition = snapshot.json(
@@ -254,54 +252,38 @@ mod tests {
             else {
                 anyhow::bail!("menu cue {name} must be an effect");
             };
-            let program = snapshot
-                .json::<resonance_audio::effect::Definition>(
-                    &file,
-                    resonance_content::preparation::JSON_LIMIT,
-                )?
-                .into_program(&mut |path, limit| snapshot.read(path, limit))?;
-            let loaded = program.prepare_in(
+            let mut read = |path: &str, limit| snapshot.read(path, limit);
+            let loaded = Definition::read(&file, &mut read)?.prepare_in(
                 Some(reverbs),
-                &mut |path, limit| snapshot.read(path, limit),
+                &mut read,
                 &mut samples,
             )?;
-            let loaded = Arc::new(loaded);
             let render = |volume, pan| -> Result<Vec<sequence::BusFrame>> {
-                let mut stream = Stream::new(loaded.clone(), false)?;
+                let synth = Synthesizer::default();
+                let stream = Stream::in_synthesizer(loaded.clone(), &synth)?;
                 let control = LiveControls {
                     volume,
                     pan,
                     ..Default::default()
                 };
+                stream.set_shared_controls([control; CONTROLS_PER_BLOCK])?;
                 let mut output = Vec::new();
                 loop {
-                    let mut block = [[[0; 2]; 3]; BLOCK_FRAMES];
-                    let length = stream
-                        .render_block([control; resonance_audio::CONTROLS_PER_BLOCK], &mut block)?;
-                    output.extend_from_slice(&block[..length]);
+                    synth.advance()?;
+                    let Some(frame) = stream.shared_frame() else {
+                        synth.advance()?;
+                        assert!(stream.shared_frame().is_none(), "{name} restarted");
+                        return Ok(output);
+                    };
+                    output.push(frame);
                     assert_eq!(
                         stream.submitted_until(),
                         output.len() as u64,
                         "{name} output fence"
                     );
-                    if length == 0 {
-                        block.fill([[1; 2]; 3]);
-                        assert_eq!(
-                            stream.render_block(
-                                [control; resonance_audio::CONTROLS_PER_BLOCK],
-                                &mut block
-                            )?,
-                            0
-                        );
-                        assert_eq!(
-                            block, [[[0; 2]; 3]; BLOCK_FRAMES],
-                            "{name} stale output after completion"
-                        );
-                        return Ok(output);
-                    }
-                    assert!(
-                        output.len() <= 60 * resonance_audio::SOURCE_RATE as usize,
-                        "{name} exceeded the test’s 60-second completion watchdog"
+                    ensure!(
+                        output.len() <= 60 * SOURCE_RATE as usize,
+                        "{name} did not finish"
                     );
                 }
             };
@@ -322,6 +304,17 @@ mod tests {
                 "{name} did not resume after the group gain changed"
             );
             let baseline = render(1., None)?;
+            // Compare the entire mixed cue to an independent streaming decode
+            // of the mono FLAC at the mixer's rate.
+            let mut reference =
+                Prepared::new(fs::File::open(root.join(file))?)?.start(SOURCE_RATE)?;
+            for frame in &baseline {
+                let expected = reference
+                    .next_frame()?
+                    .context("cue outlasted its recording")?;
+                assert_eq!(frame[0], expected.map(|v| v.round() as i32), "{name} PCM");
+            }
+            assert!(reference.next_frame()?.is_none(), "{name} ended early");
             let total = energy(&baseline, 0) + energy(&baseline, 1);
             assert!(total > 0., "{name} must be audible");
             for (volume, pan) in [(0., None), (0.5, None), (1., Some(0)), (1., Some(127))] {
@@ -345,57 +338,6 @@ mod tests {
                         "{name} half volume must attenuate without muting"
                     ),
                 }
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires cooked menu program samples; never opens a device"]
-    fn every_menu_sample_preserves_complete_decoded_pcm() -> Result<()> {
-        let root = assets();
-        let library = resonance_content::library::Library::open(&root, &[])?;
-        let mut snapshot = library.snapshot();
-        let startup: resonance_content::startup::Definition = snapshot.json(
-            resonance_content::startup::PATH,
-            resonance_content::preparation::JSON_LIMIT,
-        )?;
-        let manifest: resonance_content::startup::Cues =
-            snapshot.json(&startup.cues, resonance_content::preparation::JSON_LIMIT)?;
-        let reverbs = match manifest.reverbs {
-            Some(reverbs) => reverbs,
-            None => resonance_content::field_audio::mix::Mix::read(&mut snapshot)?.field_reverbs(),
-        };
-        let mut samples = Default::default();
-        for (name, cue) in manifest.cues {
-            let resonance_content::sound::Definition::Effect { file } =
-                snapshot.capture_resource(&cue)?
-            else {
-                anyhow::bail!("menu cue {name} must be an effect");
-            };
-            let program = snapshot
-                .json::<resonance_audio::effect::Definition>(
-                    &file,
-                    resonance_content::preparation::JSON_LIMIT,
-                )?
-                .into_program(&mut |path, limit| snapshot.read(path, limit))?;
-            let paths: Vec<_> = program
-                .samples
-                .iter()
-                .map(|(&id, sample)| (id, sample.path.clone()))
-                .collect();
-            let loaded = program.prepare_in(
-                Some(reverbs),
-                &mut |path, limit| snapshot.read(path, limit),
-                &mut samples,
-            )?;
-            for (id, path) in paths {
-                let bytes = fs::read(root.join(path))?;
-                let reader = resonance_content::flac::Reader::from_bytes(&bytes)?;
-                assert_eq!(reader.format().channels, 1);
-                let expected = reader.decode(32_000_000)?;
-                let sample = &loaded.resources().samples[&id];
-                assert_eq!(sample.pcm, expected, "{name} sample {id} decode");
             }
         }
         Ok(())
@@ -511,9 +453,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires cooked title music; never opens a device"]
-    fn title_music_preserves_playback_across_the_first_score_loop() -> Result<()> {
-        let library = resonance_content::library::Library::open(&assets(), &[])?;
+    #[ignore = "requires imported Steam title music; no audio device"]
+    fn title_music_plays_to_the_end_of_the_recording() -> Result<()> {
+        let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
+            Into::into,
+        );
+        let library = resonance_content::library::Library::open(&root, &[])?;
         let mut snapshot = library.snapshot();
         let startup: resonance_content::startup::Definition = snapshot.json(
             resonance_content::startup::PATH,
@@ -521,28 +467,26 @@ mod tests {
         )?;
         let music = snapshot.capture_resource(&startup.music)?;
         let song = resonance_content::music::capture(&mut snapshot, &music.file, &|| false)?;
-        let first_loop = resonance_audio::recording::Prepared::from_source(song)?
-            .repeat()
-            .context("title did not loop")?
-            .end as usize;
-        let second = resonance_audio::SOURCE_RATE as usize;
+        let source = resonance_audio::recording::Prepared::from_source(song)?;
+        assert!(source.repeat().is_none());
+        let second = u64::from(resonance_audio::SOURCE_RATE);
+        let end = (u64::from(source.frames()) * second).div_ceil(u64::from(source.sample_rate()));
         let title = TitleMusic {
             music: Recording::capture(&mut snapshot, &music.file, &|| false)?,
             master_lead_ms: 1185,
         };
-        assert!(first_loop >= second);
         let mut music = MusicFrames::start(&title)?;
-        let mut audible = [false; 2];
-        for frame in 0..first_loop + second {
+        let mut audible_near_end = false;
+        for frame in 0..end {
             let sample = music.next_frame()?;
-            if frame >= first_loop - second {
-                audible[usize::from(frame >= first_loop)] |= sample != [0.; 2];
+            if frame + second >= end {
+                audible_near_end |= sample != [0.; 2];
             }
         }
-        assert_eq!(
-            audible, [true; 2],
-            "title music fell silent around its loop"
-        );
+        assert!(audible_near_end, "title ended early");
+        for _ in 0..second {
+            assert_eq!(music.next_frame()?, [0.; 2], "title restarted");
+        }
         Ok(())
     }
 

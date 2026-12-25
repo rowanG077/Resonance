@@ -69,6 +69,7 @@ pub(super) fn snapshot(paranoid: bool) -> Result<(Files, battle_profile::Table)>
             death_voice_pairs: vec![],
             affinity_voice: None,
             elemental_contact_sounds: [55, 56, 54, 58, 59, 54, 54, 54].map(sound).into(),
+            weapon_contact_sounds: Default::default(),
             lethal_rescue_names: ["Angel Tear", "Revive", "Resurrect", "Ring", "Doll"]
                 .map(str::to_owned)
                 .into(),
@@ -126,7 +127,9 @@ pub(super) fn snapshot(paranoid: bool) -> Result<(Files, battle_profile::Table)>
                             )
                         })
                         .collect(),
+                    special_guard: None,
                     chant_sequence: vec![],
+                    finishers: vec![],
                     casting_voices,
                     contact_sound: sound(if matches!(id, 1 | 2 | 6 | 7 | 9) {
                         46
@@ -297,32 +300,47 @@ fn contact_inventory_prepares_without_audio_packages() -> Result<()> {
         .unwrap()
         .defeat = Some(sound(618));
     let enemy = profile::profile();
-    let resolver = Resolver::new(&files, &profiles, [(36, &enemy)])?;
-    let mut requested = Vec::new();
-    let audio = battle::contact_audio::prepare(
-        &resolver,
-        &[
-            ModelSource::Party(character(1)),
-            ModelSource::Party(character(2)),
-            ModelSource::Enemy(36),
-        ],
-        |sound| {
-            requested.push(sound);
-            resolve(sound)
-        },
-    )?;
-    assert!(!files.contains_key(resonance_content::battle_audio::document::PATH));
-    assert_eq!(audio.actors[0].neutral, Some(selected(&files, 46)?));
-    assert_eq!(audio.actors[0].voices.defeat, Some(selected(&files, 618)?));
-    assert_eq!(audio.actors[1].voices.hurt, [None; 2]);
-    assert_eq!(audio.actors[1].voices.stunned, None);
-    assert_eq!(audio.actors[2].voices.hurt, [None; 2]);
-    for cue in [46, 54, 55, 56, 58, 59, 618] {
-        assert!(requested.contains(&selected(&files, cue)?));
+    for (state, line, voiced) in [
+        (0_u32, false, false),
+        (0, true, true),
+        (301, true, false),
+        (1000, true, false),
+        (1001, true, true),
+    ] {
+        let colette = &mut profiles.members.get_mut(&character(2)).unwrap().profile;
+        colette.voices = line.then(|| battle_voice::Voices {
+            stunned: Some(sound(2)),
+            ..Default::default()
+        });
+        let resolver =
+            Resolver::new(&files, &profiles, [(36, &enemy)])?.with_colette_state(state.into());
+        let mut requested = Vec::new();
+        let audio = battle::contact_audio::prepare(
+            &resolver,
+            &[
+                ModelSource::Party(character(1)),
+                ModelSource::Party(character(2)),
+                ModelSource::Enemy(36),
+            ],
+            |sound| {
+                requested.push(sound);
+                resolve(sound)
+            },
+        )?;
+        assert_eq!(audio.actors[0].neutral, Some(selected(&files, 46)?));
+        assert_eq!(audio.actors[0].voices.defeat, Some(selected(&files, 618)?));
+        assert_eq!(audio.actors[1].voices.hurt, [None; 2]);
+        let stunned = selected(&files, 2)?;
+        assert_eq!(audio.actors[1].voices.stunned, voiced.then_some(stunned));
+        assert_eq!(requested.contains(&stunned), voiced);
+        assert_eq!(audio.actors[2].voices.hurt, [None; 2]);
+        for cue in [46, 54, 55, 56, 58, 59, 618] {
+            assert!(requested.contains(&selected(&files, cue)?));
+        }
+        for cue in [46, 54, 65, 66] {
+            assert!(requested.contains(&Sound::Cue(cue)));
+        }
+        assert!(!files.contains_key(resonance_content::battle_audio::document::PATH));
     }
-    for cue in [46, 54, 65, 66] {
-        assert!(requested.contains(&Sound::Cue(cue)));
-    }
-    assert!(!files.contains_key(resonance_content::battle_audio::document::PATH));
     Ok(())
 }

@@ -15,12 +15,12 @@ pub(crate) use skeleton::{node_parents, rest_transform};
 /// The game animation clock. glTF timestamps are stored in seconds.
 pub const FRAME_HZ: f32 = 30.;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Skeleton {
     pub bones: Vec<Bone>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Bone {
     /// An authored label; repeated labels do not merge indexed bones or tracks.
     pub name: String,
@@ -177,7 +177,7 @@ impl Skeleton {
 
     /// Later layers replace only the bones they animate, retaining other branches.
     pub fn sample_layered_matrix(&self, layers: &[(&Motion, f32)], bone: u16) -> Result<Matrix> {
-        self.sample_adjusted_matrix(layers, bone, &|_, _, local| local)
+        self.sample_adjusted_matrix(layers, bone, false, &|_, _, local| local)
     }
 
     /// Apply local joint adjustments before composing the attachment's ancestor chain.
@@ -185,6 +185,7 @@ impl Skeleton {
         &self,
         layers: &[(&Motion, f32)],
         bone: u16,
+        compose_channels: bool,
         adjust: &impl Fn(u16, &Bone, pose::LocalPose) -> pose::LocalPose,
     ) -> Result<Matrix> {
         for &(motion, frame) in layers {
@@ -193,7 +194,7 @@ impl Skeleton {
                 "motion frame outside clip"
             );
         }
-        self.sampled_global(layers, bone, 0, adjust)
+        self.sampled_global(layers, bone, 0, compose_channels, adjust)
     }
 
     fn sampled_global(
@@ -201,6 +202,7 @@ impl Skeleton {
         layers: &[(&Motion, f32)],
         index: u16,
         depth: usize,
+        compose_channels: bool,
         adjust: &impl Fn(u16, &Bone, pose::LocalPose) -> pose::LocalPose,
     ) -> Result<Matrix> {
         ensure!(depth < self.bones.len(), "cyclic attachment hierarchy");
@@ -208,27 +210,32 @@ impl Skeleton {
             .bones
             .get(usize::from(index))
             .context("missing attachment bone")?;
-        let local = layers
-            .iter()
-            .rev()
-            .find_map(|&(motion, frame)| {
-                motion
-                    .tracks
-                    .iter()
-                    .find(|track| track.bone == index)
-                    .map(|track| (track, frame))
-            })
-            .map_or_else(
-                || pose::sample_bone(bone.bind, None, 0.),
-                |(track, frame)| pose::sample_bone(bone.bind, Some(track), frame),
-            )?;
-        let local = pose::BonePose::complete(adjust(index, bone, local.value())).matrix();
+        let mut tracks = layers.iter().filter_map(|&(motion, frame)| {
+            motion
+                .tracks
+                .iter()
+                .find(|track| track.bone == index)
+                .map(|track| (track, frame))
+        });
+        let mut local = pose::LocalPose::Trs(bone.bind);
+        if compose_channels {
+            for (track, frame) in tracks {
+                let bind = match local {
+                    pose::LocalPose::Trs(previous) => previous,
+                    pose::LocalPose::Affine(_) => bone.bind,
+                };
+                local = pose::sample_bone(bind, Some(track), frame)?.value();
+            }
+        } else if let Some((track, frame)) = tracks.next_back() {
+            local = pose::sample_bone(bone.bind, Some(track), frame)?.value();
+        }
+        let local = pose::BonePose::complete(adjust(index, bone, local)).matrix();
         let local = bone
             .parent_transform
             .map_or(local, |parent| multiply(parent, local));
         match bone.parent {
             Some(parent) => Ok(multiply(
-                self.sampled_global(layers, parent, depth + 1, adjust)?,
+                self.sampled_global(layers, parent, depth + 1, compose_channels, adjust)?,
                 local,
             )),
             None => Ok(local),

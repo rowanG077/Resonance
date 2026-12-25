@@ -1,58 +1,51 @@
 //! Compose real entry documents in layer order using their one Rust descriptor.
 use super::*;
 use crate::resources::{Admitted, Catalogue, Descriptor, Erased, Pattern, Registry, Resource};
+use crate::sound;
 use serde_json::{Map, Value};
 use std::any::TypeId;
-use std::sync::OnceLock;
+use std::cell::OnceCell;
 use symphonia_script::{
     schema::{Graph, ResourceReference},
     value::Value as Managed,
 };
 
-struct Input<'a> {
-    layer: &'a Layer,
-    path: &'a str,
-    edits: Vec<&'a Layer>,
-    source: OnceLock<std::result::Result<String, String>>,
+type Modules = BTreeMap<String, OnceCell<std::result::Result<String, String>>>;
+
+/// The compiler borrows module text for the duration of a layer. A later
+/// layer can change the text by editing just the message table.
+struct Sources<'a> {
+    index: &'a Index,
+    layers: &'a [Layer],
+    tables: MessageTables,
+    modules: &'a Modules,
 }
-#[derive(Default)]
-struct Sources<'a>(BTreeMap<String, Input<'a>>);
+
 impl symphonia_script_compiler::SourceResolver for Sources<'_> {
     fn source(&self, module: &str) -> Option<&str> {
-        let input = self.0.get(module)?;
-        input
-            .source
-            .get_or_init(|| {
-                (|| -> Result<String> {
-                    let file = input
-                        .layer
-                        .open(input.path)?
-                        .with_context(|| format!("selected script disappeared: {}", input.path))?;
-                    let mut bytes = file.read(crate::preparation::JSON_LIMIT)?;
-                    for edit in &input.edits {
-                        bytes = super::apply_script_patch(
-                            edit,
-                            input.path,
-                            &bytes,
-                            crate::preparation::JSON_LIMIT,
-                        )?;
-                    }
-                    String::from_utf8(bytes.as_ref().to_vec()).with_context(|| {
-                        format!("{}: script is not UTF-8: {}", input.layer.name, input.path)
-                    })
-                })()
-                .map_err(|error| format!("{error:#}"))
-            })
+        let path = format!("{}.sym", module.replace("::", "/"));
+        self.modules
+            .get(path.as_str())?
+            .get_or_init(|| self.read(&path).map_err(|error| format!("{error:#}")))
             .as_deref()
             .ok()
     }
 }
 
-impl Sources<'_> {
+impl<'a> Sources<'a> {
+    fn read(&self, path: &str) -> Result<String> {
+        let limit = crate::preparation::JSON_LIMIT;
+        let (file, _) = self
+            .index
+            .open_selected(self.layers, &self.tables, path, limit)?;
+        String::from_utf8(file.read(limit)?.to_vec())
+            .with_context(|| format!("script is not UTF-8: {path}"))
+    }
+
     fn error(&self) -> Option<&str> {
-        self.0
+        self.modules
             .values()
-            .filter_map(|input| input.source.get()?.as_ref().err())
+            .filter_map(|source| source.get()?.as_ref().err())
             .map(String::as_str)
             .next()
     }
@@ -68,6 +61,17 @@ struct Writes {
 }
 
 impl Writes {
+    // A no-op patch leaves the last actual writer in place. A plain file
+    // needs no extra attribution: its physical layer stays with the owner.
+    fn last_edit(&self, layers: &[Layer]) -> Option<Arc<Contribution>> {
+        self.layers.iter().rev().find_map(|&ordinal| {
+            self.properties
+                .values()
+                .find(|edit| edit.layer == layers[ordinal].name)
+                .cloned()
+        })
+    }
+
     /// Normalize just the entry that changed. Link targets can be supplied by
     /// a later layer, so keep the reference paths until composition finishes.
     fn admit(
@@ -103,7 +107,7 @@ impl Writes {
     }
 }
 
-fn edited_members<'a>(
+pub(super) fn edited_members<'a>(
     before: &'a Fields,
     after: &'a Fields,
 ) -> impl Iterator<Item = (&'a String, Option<&'a Managed>, Option<&'a Managed>)> {
@@ -386,11 +390,10 @@ impl Library {
 /// A path identifies one Library field and, for collections, one entry in that field.
 type Fields = BTreeMap<String, Managed>;
 
-fn entry<'schema, 'state>(
+fn owner<'schema, 'path>(
     descriptors: &'schema [Descriptor],
-    state: &'state mut Fields,
-    path: &str,
-) -> Result<(&'schema Descriptor, &'state mut Managed)> {
+    path: &'path str,
+) -> Result<(&'schema Descriptor, &'path str)> {
     let mut matches = descriptors
         .iter()
         .filter_map(|descriptor| descriptor.pattern.key(path).map(|key| (descriptor, key)));
@@ -401,6 +404,10 @@ fn entry<'schema, 'state>(
         matches.next().is_none(),
         "ambiguous metadata ownership {path}"
     );
+    Ok((descriptor, key))
+}
+
+fn slot<'a>(state: &'a mut Fields, descriptor: &Descriptor, key: &str) -> Result<&'a mut Managed> {
     let field = state
         .get_mut(&descriptor.field)
         .expect("registered Library field");
@@ -411,7 +418,7 @@ fn entry<'schema, 'state>(
             .or_insert(Managed::Null),
         _ => anyhow::bail!("expected a Library collection"),
     };
-    Ok((descriptor, slot))
+    Ok(slot)
 }
 
 // The VM copies only the path it edits. Equality of shared nodes is constant
@@ -425,11 +432,11 @@ fn same(a: &Managed, b: &Managed) -> bool {
 }
 
 fn overlay(
-    graph: &Graph,
-    descriptors: &[Descriptor],
+    registry: &Registry,
     state: &mut Fields,
     result: Managed,
     writers: &mut BTreeMap<String, Writes>,
+    translations: &mut translations::Documents,
     ordinal: usize,
     source: &Arc<Contribution>,
 ) -> Result<()> {
@@ -440,7 +447,7 @@ fn overlay(
         result.keys().all(|field| state.contains_key(field)),
         "unknown Library field"
     );
-    for descriptor in descriptors {
+    for descriptor in &registry.descriptors {
         let field = &descriptor.field;
         let before = state.get_mut(field).expect("registered Library field");
         // Library fields have defaults. A newly constructed, partial record
@@ -451,17 +458,24 @@ fn overlay(
         };
         let after = result.get(field).unwrap_or(&empty);
         let mut edit = |path: String, old: Option<&Managed>, new: Option<&Managed>| {
-            writers
+            if old.is_none() || new.is_none() {
+                translations.replace(&path, None);
+            }
+            let admitted = writers
                 .entry(path.clone())
                 .or_default()
                 .admit(
-                    graph,
+                    &registry.graph,
                     descriptor,
                     ordinal,
                     new.cloned().map(Value::from),
                     Some((old, source)),
                 )
-                .with_context(|| path)
+                .with_context(|| path.clone())?;
+            if let Some(old) = old {
+                translations.edit(&path, old, &admitted, source);
+            }
+            Ok::<_, anyhow::Error>(admitted)
         };
         if let Pattern::Single(path) = &descriptor.pattern {
             if !same(before, after) {
@@ -526,11 +540,19 @@ fn run_patch(
 // Validate selected supporting documents after every resource catalogue has been published.
 pub(super) type LinkCheck = (&'static Descriptor, Vec<String>);
 
+struct Input<'a> {
+    path: &'a str,
+    descriptor: &'static Descriptor,
+    key: &'a str,
+    bytes: Option<Arc<[u8]>>,
+    value: Managed,
+    writes: Writes,
+}
+
 pub(super) fn compose(
     index: &mut Index,
     layers: &[Layer],
-    paths: &[Vec<String>],
-    mut spellings: BTreeMap<String, String>,
+    inventories: Vec<Vec<(String, selection::Kind)>>,
     root: symphonia_script::schema::TypeId,
 ) -> Result<Vec<LinkCheck>> {
     let registry = index.metadata.registry;
@@ -543,49 +565,93 @@ pub(super) fn compose(
         anyhow::bail!("invalid Library schema")
     };
     let mut state = Arc::unwrap_or_clone(fields);
-    let mut sources = Sources::default();
+    let mut spellings = HashMap::new();
+    let mut modules = Modules::new();
     let mut writers = BTreeMap::<String, Writes>::new();
-    for (ordinal, (layer, paths)) in layers.iter().zip(paths).enumerate() {
-        let read = |path: &str| -> Result<Arc<[u8]>> {
-            layer
+    let mut localized = Localized {
+        documents: translations::Documents::new(layers),
+        aliases: BTreeMap::new(),
+    };
+    for (ordinal, (layer, entries)) in layers.iter().zip(inventories).enumerate() {
+        let paths = index.select_layer(ordinal, layers, entries, &mut spellings)?;
+        // Only scripts can be imported. Keep their names across layers but
+        // discard compiled inputs because later mods can patch their text.
+        for cell in modules.values_mut() {
+            cell.take();
+        }
+        for path in paths.iter().filter(|path| path.ends_with(".sym")) {
+            modules.entry(path.clone()).or_default();
+        }
+        let sources = Sources {
+            index,
+            layers,
+            tables: MessageTables::default(),
+            modules: &modules,
+        };
+        let translations = &mut localized.documents;
+        // Full documents within a layer are independent. Publish them in
+        // path order before applying any patches or looking up links.
+        let documents = paths
+            .iter()
+            .map(String::as_str)
+            .filter(|&path| path.ends_with(".jsonc") && path != DESCRIPTOR)
+            .map(|path| (path, writers.remove(path).unwrap_or_default()));
+        let inputs = source::read_paths(documents, |(path, mut writes)| {
+            let (descriptor, key) = owner(&registry.descriptors, path)?;
+            let bytes = layer
                 .open(path)?
                 .with_context(|| format!("missing selected input {path}"))?
-                .read(crate::preparation::JSON_LIMIT)
-        };
-        for path in paths.iter().filter(|path| path.ends_with(".sym")) {
-            sources.0.insert(
-                path.strip_suffix(".sym").unwrap().replace('/', "::"),
-                Input {
-                    layer,
-                    path,
-                    edits: Vec::new(),
-                    source: OnceLock::new(),
-                },
-            );
-        }
-        for patch in paths
-            .iter()
-            .filter_map(|path| path.strip_suffix(".sym.patch"))
-        {
-            let input = sources
-                .0
-                .get_mut(&patch.replace('/', "::"))
-                .context("missing inherited module")?;
-            input.edits.push(layer);
-            input.source.take();
-        }
-        for path in paths
-            .iter()
-            .filter(|path| path.ends_with(".jsonc") && path.as_str() != DESCRIPTOR)
-        {
-            let (descriptor, slot) = entry(&registry.descriptors, &mut state, path)?;
-            let value = decode_value(&read(path)?)
+                .read(crate::preparation::JSON_LIMIT)?;
+            let value = decode_value(&bytes)
                 .with_context(|| format!("{} ({}): {path}", layer.name, layer.source.origin()))?;
-            *slot = writers
-                .entry(path.clone())
-                .or_default()
-                .admit(checked, descriptor, ordinal, Some(value), None)
-                .with_context(|| format!("{}: {path}", layer.name))?;
+            let bytes = translations.is_diff_target(path).then_some(bytes);
+            let value = if layer.translations.document(path).is_some() {
+                // Validate the final typed value after merging this layer's translation.
+                checked
+                    .normalize(descriptor.schema, value)
+                    .map(Managed::from)
+                    .map_err(anyhow::Error::msg)
+            } else {
+                writes.admit(checked, descriptor, ordinal, Some(value), None)
+            }
+            .with_context(|| format!("{}: {path}", layer.name))?;
+            Ok(Input {
+                path,
+                descriptor,
+                key,
+                bytes,
+                value,
+                writes,
+            })
+        })?;
+        for Input {
+            path,
+            descriptor,
+            key,
+            bytes,
+            value,
+            mut writes,
+        } in inputs
+        {
+            let slot = slot(&mut state, descriptor, key)?;
+            translations.replace(path, bytes);
+            if let Some(translation) = layer.translations.document(path) {
+                *slot = translations.apply(layer, path, translation, &value, |merged| {
+                    writes
+                        .admit(checked, descriptor, ordinal, Some(merged), None)
+                        .with_context(|| format!("{}: {path}", layer.name))
+                })?;
+                changed(
+                    &mut writes.properties,
+                    Some(&value),
+                    Some(slot),
+                    "$",
+                    &Arc::new(layer.contribution(translation)),
+                );
+            } else {
+                *slot = value;
+            }
+            writers.insert(path.to_owned(), writes);
         }
         for patch in paths.iter().filter(|path| path.ends_with(".patch.sym")) {
             let path = format!("{}.jsonc", patch.strip_suffix(".patch.sym").unwrap());
@@ -594,7 +660,8 @@ pub(super) fn compose(
                 "{} supplies both {path} and {patch}",
                 layer.name
             );
-            let (descriptor, slot) = entry(&registry.descriptors, &mut state, &path)?;
+            let (descriptor, key) = owner(&registry.descriptors, &path)?;
+            let slot = slot(&mut state, descriptor, key)?;
             ensure!(
                 !matches!(slot, Managed::Null),
                 "patch requires an inherited document: {path}"
@@ -602,17 +669,20 @@ pub(super) fn compose(
             let module = patch.strip_suffix(".sym").unwrap().replace('/', "::");
             let value = run_patch(&module, &sources, &registry.graph, descriptor.schema, slot)
                 .with_context(|| format!("{}: {patch}", layer.name))?;
-            *slot = writers
-                .entry(path)
+            let source = Arc::new(layer.contribution(patch));
+            let admitted = writers
+                .entry(path.clone())
                 .or_default()
                 .admit(
                     checked,
                     descriptor,
                     ordinal,
                     Some(value.into()),
-                    Some((Some(slot), &Arc::new(layer.contribution(patch)))),
+                    Some((Some(slot), &source)),
                 )
                 .with_context(|| format!("{}: {patch}", layer.name))?;
+            translations.edit(&path, slot, &admitted, &source);
+            *slot = admitted;
         }
         if paths.iter().any(|path| path == "overlay.sym") {
             let previous = Managed::Map(Arc::new(state.clone()));
@@ -620,16 +690,43 @@ pub(super) fn compose(
                 .with_context(|| format!("{}: overlay.sym", layer.name))?;
             drop(previous);
             overlay(
-                checked,
-                &registry.descriptors,
+                registry,
                 &mut state,
                 result,
                 &mut writers,
+                translations,
                 ordinal,
                 &Arc::new(layer.contribution("overlay.sym")),
             )
             .with_context(|| format!("{}: overlay.sym", layer.name))?;
         }
+        // A mod may translate individual properties of an inherited resource
+        // without copying its gameplay values or its other translations.
+        for (path, translation) in layer.translations.documents() {
+            if paths.binary_search(path).is_ok() {
+                continue;
+            }
+            let (descriptor, key) = owner(&registry.descriptors, path)?;
+            let slot = slot(&mut state, descriptor, key)?;
+            ensure!(
+                !matches!(slot, Managed::Null),
+                "translation requires an owner: {translation}"
+            );
+            *slot = translations.apply(layer, path, translation, slot, |value| {
+                writers
+                    .entry(path.clone())
+                    .or_default()
+                    .admit(
+                        checked,
+                        descriptor,
+                        ordinal,
+                        Some(value),
+                        Some((Some(slot), &Arc::new(layer.contribution(translation)))),
+                    )
+                    .with_context(|| format!("{}: {translation}", layer.name))
+            })?;
+        }
+        localized.select_speech(index, layers, ordinal, &mut state, &mut writers)?;
     }
     index.files.retain(|path, _| {
         if path != DESCRIPTOR && path.ends_with(".jsonc") {
@@ -745,4 +842,173 @@ pub(super) fn compose(
         .writers
         .retain(|_, writes| !writes.properties.is_empty());
     Ok(checks)
+}
+
+/// Native selectors and authored scenes both use the same stable sound keys.
+/// Keep the displaced values until a later layer removes or redirects a dub.
+struct Localized {
+    documents: translations::Documents,
+    aliases: BTreeMap<sound::Key, (u32, sound::Key)>,
+}
+
+impl Localized {
+    fn select_speech(
+        &mut self,
+        index: &Index,
+        layers: &[Layer],
+        ordinal: usize,
+        state: &mut Fields,
+        writers: &mut BTreeMap<String, Writes>,
+    ) -> Result<()> {
+        use crate::{field_audio::document::SPEECH, resources::NativeBindings};
+        const ENGLISH: &str = "audio/speech/english/bindings.jsonc";
+        if localization::is_english(&index.audio_language) {
+            return Ok(());
+        }
+        let layer = &layers[ordinal];
+        let path = format!("audio/speech/{}/bindings.jsonc", index.audio_language);
+        let edited = |path: &str| writers.get(path).and_then(|w| w.layers.last()) == Some(&ordinal);
+        let document = |path: &str| writers.get(path)?.admitted.as_deref();
+        let catalogue =
+            |path: &str| document(path)?.downcast_ref::<NativeBindings<sound::Definition>>();
+        let selected = catalogue(&path);
+        if !std::mem::take(&mut self.documents.speech_changed)
+            && !edited(&path)
+            && !edited(ENGLISH)
+            && !edited(SPEECH)
+        {
+            return Ok(());
+        }
+
+        let registry = index.metadata.registry;
+        let family = registry
+            .family_descriptor(sound::Definition::FAMILY)
+            .context("missing sound family")?;
+        let Some(Managed::Map(sounds)) = state.get_mut(&family.field) else {
+            anyhow::bail!("expected a sound collection");
+        };
+        // Only a pair with both owners can be active. A forward reference
+        // becomes a new pair when the missing owner arrives. A full replacement
+        // of an existing target keeps the pair unchanged and wins as usual.
+        self.documents.speech_paths.clear();
+        let previous = std::mem::take(&mut self.aliases);
+        if let Some(selected) = selected {
+            // Existing English keys stay stable across selector redirects.
+            // Mods can add new selectors directly to the shared bindings.
+            let owners = [catalogue(ENGLISH), catalogue(SPEECH)];
+            for (selector, replacement) in selected.iter() {
+                let Some(key) = owners.iter().flatten().find_map(|base| base.find(selector)) else {
+                    continue;
+                };
+                // Watch both ends, including missing owners supplied by later mods.
+                self.documents.speech_paths.insert(key.entry_path());
+                self.documents.speech_paths.insert(replacement.entry_path());
+                if sounds.contains_key(key.as_str()) && sounds.contains_key(replacement.as_str()) {
+                    ensure!(
+                        self.aliases
+                            .insert(key.clone(), (selector, replacement.clone()))
+                            .is_none_or(|(_, old)| old == *replacement),
+                        "inconsistent recordings for {key} in {path}"
+                    );
+                }
+            }
+            self.aliases
+                .retain(|key, (_, replacement)| key != replacement);
+        }
+        let graph = registry.graph.checked().map_err(anyhow::Error::msg)?;
+        let contribution = |document: &str, property: Option<&str>| {
+            let writes = writers.get(document)?;
+            let edit = match property {
+                Some(key) => writes
+                    .properties
+                    .get(key)
+                    .or_else(|| writes.properties.get("$"))
+                    .filter(|source| source.layer == layer.name),
+                None => writes
+                    .properties
+                    .values()
+                    .find(|source| source.layer == layer.name),
+            };
+            edit.cloned().or_else(|| {
+                (writes.physical == Some(ordinal)).then(|| Arc::new(layer.contribution(document)))
+            })
+        };
+        // A redirect to an inherited recording (or removal of a dub) comes
+        // from the binding edit. Either side of the pairing can change.
+        let binding = |selector: u32| {
+            let property = format!("$[\"{selector}\"]");
+            [path.as_str(), ENGLISH, SPEECH]
+                .into_iter()
+                .find_map(|document| contribution(document, Some(&property)))
+        };
+        let mut updates = Vec::new();
+        for (key, (selector, replacement)) in &self.aliases {
+            let source = replacement.entry_path();
+            // A translation can edit the underlying recording without
+            // changing the visible value of a dubbed key.
+            let original = self.documents.recording(&source);
+            let recording = match original {
+                Some(recording) => recording
+                    .edit
+                    .as_ref()
+                    .filter(|edit| edit.layer == layer.name)
+                    .cloned(),
+                None => contribution(&source, None),
+            };
+            if recording.is_none() && previous.get(key).is_some_and(|(_, old)| old == replacement) {
+                continue;
+            }
+            // Swaps and chains always read the underlying recording.
+            let value = match original {
+                Some(original) => original.owner.clone(),
+                None => sounds[replacement.as_str()].clone(),
+            };
+            // When the target arrives last, both the binding and the dub are
+            // inherited. Attribute the recording to its underlying supplier.
+            let contribution = recording
+                .or_else(|| binding(*selector))
+                .or_else(|| {
+                    let writes = writers.get(&source)?;
+                    let edit = match original {
+                        Some(original) => original.edit.clone(),
+                        None => writes.last_edit(layers),
+                    };
+                    edit.or_else(|| Some(Arc::new(layers[writes.physical?].contribution(&source))))
+                })
+                .with_context(|| format!("missing recording source for {source}"))?;
+            updates.push((key, value, contribution, true));
+        }
+        for (key, (selector, replacement)) in &previous {
+            if self.aliases.contains_key(key) {
+                continue;
+            }
+            if let Some(original) = self.documents.undub(&key.entry_path()) {
+                let source = binding(*selector)
+                    .or_else(|| contribution(&replacement.entry_path(), None))
+                    .with_context(|| format!("missing voice binding source for {selector}"))?;
+                updates.push((key, original, source, false));
+            }
+        }
+        for (key, value, contribution, dubbed) in updates {
+            let target = key.entry_path();
+            let slot = Arc::make_mut(sounds)
+                .get_mut(key.as_str())
+                .with_context(|| format!("missing sound {key}"))?;
+            let writes = writers
+                .get_mut(&target)
+                .with_context(|| format!("missing speech owner {target}"))?;
+            if dubbed && ordinal + 1 < layers.len() {
+                self.documents
+                    .dub(target, slot, || writes.last_edit(layers));
+            }
+            *slot = writes.admit(
+                graph,
+                family,
+                ordinal,
+                Some(value.into()),
+                Some((Some(slot), &contribution)),
+            )?;
+        }
+        Ok(())
+    }
 }

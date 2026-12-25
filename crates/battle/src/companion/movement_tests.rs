@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn cornered_healer_casts_after_retreat_times_out() -> Result<()> {
+    let mut prepared = prepared_with_spell(spell_capabilities(true))?.with_arena_boundary();
+    let setup = &mut prepared.resources.actor_setup[2];
+    setup.techniques[0].ai_range = [500., 800.];
+    let policy = setup.companion.as_mut().unwrap();
+    policy.initial_policy = [1, 7, 5];
+    policy.positioning.approach_timeout_ticks = 30;
+    prepared.actors[2].hp = 10;
+    prepared.actors[2].position = [800., 0., 0.];
+    prepared.actors[3].position = [500., 0., 0.];
+    prepared.actors[4].availability = crate::ActorAvailability::Absent;
+    let mut battle = prepared.finish()?;
+    for _ in 0..30 {
+        battle.step(crate::BattleInput::default())?;
+    }
+    assert_eq!(battle.activity(ActorId(2)), crate::Activity::Approaching);
+    assert_eq!(battle.actors[2].position[0], 850.);
+    for _ in 0..60 {
+        battle.step(crate::BattleInput::default())?;
+    }
+    assert_eq!(battle.actors[2].hp, 40);
+    Ok(())
+}
+
+#[test]
 fn idle_formation_occupancy_uses_size_and_a_strict_editable_boundary() -> Result<()> {
     for (enemy_x, unit, available, moved) in [
         (607.5, 100., true, true),

@@ -6,8 +6,6 @@ a seal appears on the floor, then the strike drives a ring of glass up
 through the stone. The player can back away, guard, or risk finishing
 a combo before the blow lands.
 
-![Shatter Chime in combat. The guardian has brought its fist down and clusters of glass rise through the floor.](images/shatter-chime.png)
-
 Use the full room project for this chapter. If you haven't made a working
 copy yet, copy [the entire mod](https://github.com/rowanG077/Resonance/tree/main/mods/martel-chamber)
 to `workshop/choir-full`. All the paths below are inside that copy.
@@ -239,10 +237,10 @@ effect from above with **V**.
 ./resonance --no-default-mods --mod workshop/choir-full --preview-effect battle/effects/martel-chamber/glass-choir
 ```
 
-| Hollow ring on beats 1 and 3 | Filled disk on beats 2 and 4 |
-|---|---|
-| ![A cyan ring leaves bare stone at the Golem's feet.](images/choir-outer.png) | ![The gold disk covers the center and leaves the party safe outside it.](images/choir-inner.png) |
-| Get close or stay beyond the outer edge. | Back away or guard. |
+| Beats | Floor marking | How to avoid the strike |
+|---|---|---|
+| 1 and 3 | A ring leaves bare stone at the Golem's feet. | Move inside the ring or stay beyond its outer edge. |
+| 2 and 4 | A disk covers the center. | Back away or guard. |
 
 Open [the action](https://github.com/rowanG077/Resonance/blob/main/mods/martel-chamber/battle/artes/enemies/martel-chamber/glass-choir/action.jsonc)
 beside [the effect](https://github.com/rowanG077/Resonance/blob/main/mods/martel-chamber/battle/effects/martel-chamber/glass-choir/effect.jsonc).

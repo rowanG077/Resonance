@@ -80,6 +80,10 @@ pub enum Condition {
     Flag(u16),
     Viewed(Key),
     Member(crate::characters::Key),
+    MildPoison(crate::characters::Key),
+    CookingFull,
+    CookingSuccess,
+    Chef(crate::characters::Key),
     Item(crate::items::Key),
     Title {
         character: crate::characters::Key,

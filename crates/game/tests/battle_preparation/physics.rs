@@ -54,6 +54,7 @@ impl Fixture {
             .catalogue::<resonance_content::characters::Entry>()?
             .get(&owner)?
             .native_role;
+        let profiles = resonance_content::battle_rules::party(&self.files)?;
         for key in catalogue.learned_by(&owner)? {
             let entry = self
                 .files
@@ -65,7 +66,13 @@ impl Fixture {
                 .get(&entry.action)?;
             let supported = match action.execution {
                 resonance_content::action::Execution::NativeRecipe { original_arte } => role
-                    .is_some_and(|role| battle::martial::technique(role, original_arte).is_some()),
+                    .is_some_and(|role| {
+                        if entry.rules.capabilities.spell {
+                            entry.rules.casting.action.is_some()
+                        } else {
+                            profiles.martial_attack(original_arte, role as u8).is_ok()
+                        }
+                    }),
                 resonance_content::action::Execution::Martial(_)
                 | resonance_content::action::Execution::Spell(_) => true,
                 _ => false,

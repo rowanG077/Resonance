@@ -1,29 +1,24 @@
 //! The resident battle projectile table directly into one editable document.
-use crate::{dol, native_archive, rel::Rel};
-use anyhow::{Context, Result, ensure};
-use resonance_content::{
-    battle_action::{ActionHit, Condition, HitCondition, HitElement, Power},
-    battle_projectile::{
-        Contact, DamageKind, Effect, FireBall, HitShape, Projectile, ProjectileDeparture,
-        ProjectileMotion, ProjectileResponse, ProjectileShadow, ProjectileSteering,
-        ProjectileVelocityReset, RecoilDirection, ResidentSpell, Table, VERSION,
-    },
-    menu_data::Element,
+use crate::le::{signed, word};
+use anyhow::{Result, ensure};
+use resonance_content::battle_projectile::{
+    Contact, Effect, HitShape, Projectile, ProjectileDeparture, ProjectileMotion,
+    ProjectileResponse, ProjectileShadow, ProjectileSteering, ProjectileVelocityReset,
+    RecoilDirection,
 };
-use std::{collections::BTreeMap, fs, path::Path};
 
 fn float(data: &[u8], at: usize) -> Result<f32> {
-    let value = f32::from_bits(dol::u32(data, at)?);
+    let value = f32::from_bits(word(data, at)?);
     ensure!(value.is_finite(), "non-finite projectile value at {at:#x}");
     Ok(value)
 }
 
 fn vector<const N: usize>(data: &[u8], at: usize) -> Result<[f32; N]> {
-    (0..N)
-        .map(|index| float(data, at + index * 4))
-        .collect::<Result<Vec<_>>>()?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid projectile vector"))
+    let mut values = [0.; N];
+    for (index, value) in values.iter_mut().enumerate() {
+        *value = float(data, at + index * 4)?;
+    }
+    Ok(values)
 }
 
 fn effect(row: &[u8], at: usize) -> Effect {
@@ -34,8 +29,8 @@ fn effect(row: &[u8], at: usize) -> Effect {
 }
 
 /// Decode one native 400-byte projectile row shared by resident spells and
-/// stored battle scenes. The caller supplies the REL's acceleration reset scale.
-pub(crate) fn scene_record(row: &[u8], reset_scale: f32) -> Result<Projectile> {
+/// stored battle scenes. The caller supplies the acceleration reset scale.
+pub fn scene_record(row: &[u8], reset_scale: f32) -> Result<Projectile> {
     ensure!(row.len() == 400, "invalid projectile record size");
     ensure!(
         [0..8, 0x10..0x11, 0x18..0x24, 0x58..0x5c, 0x9e..400]
@@ -43,7 +38,7 @@ pub(crate) fn scene_record(row: &[u8], reset_scale: f32) -> Result<Projectile> {
             .all(|range| row[range].iter().all(|&byte| byte == 0)),
         "projectile has unsupported instance state"
     );
-    let flags = dol::u32(row, 8)? & !0x10; // Native standard declaration bit.
+    let flags = word(row, 8)? & !0x10; // Native standard declaration bit.
     let ground_lance = flags == 0xd0609 && row[0x9c] == 4 && row[0x14..0x18] == [1, 0, 1, 0];
     let departure = flags == 0x0200_1049 && row[0x9c] == 0 && row[0x14..0x18] == [1, 0, 0, 0];
     let clashing_flight = flags == 0x620a && row[0x9c] == 2 && row[0x14] == 1;
@@ -59,8 +54,8 @@ pub(crate) fn scene_record(row: &[u8], reset_scale: f32) -> Result<Projectile> {
         matches!(row[0x9c], 0 | 2 | 4) && row[0x9a..0x9c] == [0; 2],
         "unsupported projectile motion mode"
     );
-    let active_start = dol::u16(row, 0x84)? as i16;
-    let active_duration = dol::u16(row, 0x86)? as i16;
+    let active_start = signed(row, 0x84)?;
+    let active_duration = signed(row, 0x86)?;
     ensure!(
         active_start >= 0 && active_duration >= 0,
         "invalid projectile active interval"
@@ -68,13 +63,13 @@ pub(crate) fn scene_record(row: &[u8], reset_scale: f32) -> Result<Projectile> {
     let trail = effect(row, 0x5e);
     let trail_interval = if trail.member != 0 {
         ensure!(row[0x92] == 4, "unsupported periodic effect mode");
-        let interval = dol::u16(row, 0x90)? as i16;
+        let interval = signed(row, 0x90)?;
         ensure!(interval > 0, "invalid periodic effect interval");
         Some(interval as u32)
     } else {
         None
     };
-    let lifetime = dol::u16(row, 0xc)? as i16;
+    let lifetime = signed(row, 0xc)?;
     ensure!(lifetime >= 0, "invalid projectile lifetime");
     let radius = float(row, 0x44)?;
     let shape = match row[0x15] {
@@ -115,6 +110,8 @@ pub(crate) fn scene_record(row: &[u8], reset_scale: f32) -> Result<Projectile> {
         0 => RecoilDirection::Travel,
         1 => RecoilDirection::AwayFromOwner,
         2 => RecoilDirection::AwayFromContact,
+        3 => RecoilDirection::TowardContact,
+        4 => RecoilDirection::None,
         kind => anyhow::bail!("unsupported projectile recoil direction {kind}"),
     };
     Ok(Projectile {
@@ -171,156 +168,4 @@ pub(crate) fn scene_record(row: &[u8], reset_scale: f32) -> Result<Projectile> {
             unsupported_reason: None,
         },
     })
-}
-
-/// Decode the simple contact rule used by resident and stored spell scenes.
-/// The native effect-bank selector has no meaning when no effect is selected.
-pub(crate) fn scene_hit(row: &[u8], recoil: u8) -> Result<ActionHit> {
-    ensure!(row.len() >= 28, "truncated resident spell hit");
-    let flags = dol::u16(row, 0)?;
-    let condition = dol::u32(row, 8)?;
-    ensure!(
-        flags & !0x622f == 0 && row[13] == 1 && matches!(condition, 0 | 0x200),
-        "unsupported resident spell hit"
-    );
-    ensure!(
-        row[23] == 0 && row[25..28] == [0; 3] && row[18..21] == [0; 3] && matches!(row[24], 0 | 6),
-        "unsupported resident spell effect"
-    );
-    let element = match row[2] {
-        0 => HitElement::Inherited,
-        10 => HitElement::Neutral,
-        value @ 1..=8 => HitElement::Element(Element::ALL[usize::from(value - 1)]),
-        _ => anyhow::bail!("invalid spell element {}", row[2]),
-    };
-    Ok(ActionHit {
-        kind: DamageKind::Magic,
-        effect: (row[22] != 0).then_some(u16::from(row[22])),
-        effect_on_guard: false,
-        suppress_guard_sound: false,
-        capture: false,
-        sound: (dol::u16(row, 16)? != 0).then_some(dol::u16(row, 16)?),
-        power: Power::Percent(dol::u16(row, 14)?),
-        element,
-        arte: true,
-        prevents_defeat: flags & 1 != 0,
-        finisher_grade: flags & 0x200 != 0,
-        hp_drain: false,
-        suppress_reaction: flags & 0x4000 != 0,
-        force_reaction: flags & 0x2000 != 0,
-        alternate_motion: flags & 2 != 0,
-        knock_down: flags & 4 != 0,
-        launch: flags & 8 != 0,
-        hits_down: false,
-        breaks_guard: false,
-        unbreakable_guard: false,
-        lift_guard: false,
-        guard_pressure: row[7],
-        bypass_guard: false,
-        hitstun: row[3],
-        cooldown: row[4],
-        stun_chance: row[5],
-        stagger: row[6],
-        armor_damage: row[20],
-        recoil,
-        recoil_delay: row[21],
-        condition: (condition == 0x200).then_some(HitCondition {
-            condition: Condition::Heavy,
-            chance: row[12],
-            value: row[23] as i8,
-        }),
-    })
-}
-
-fn spell(parameters: &[u8], id: u16) -> Result<&[u8]> {
-    let index = usize::from(
-        id.checked_sub(symphonia_constants::FIRST_SPELL_ACTION)
-            .context("not a spell action")?,
-    );
-    ensure!(
-        index < dol::u32(parameters, 0)? as usize,
-        "missing resident spell {id}"
-    );
-    let start = dol::u32(parameters, 4 + index * 4)? as usize;
-    parameters
-        .get(start..)
-        .context("spell parameters exceed table")
-}
-
-fn convert(root: &Path) -> Result<Table> {
-    let disc = root.join("disc1/files");
-    let usual = fs::read(disc.join("BTL/BTLusual.dat"))?;
-    let rows =
-        native_archive::member(&usual, 7, 14)?.context("resident projectile table is missing")?;
-    ensure!(
-        rows.len() == 26 * 400,
-        "unexpected resident projectile count"
-    );
-    let parameters =
-        native_archive::member(&usual, 9, 14)?.context("spell parameters are missing")?;
-    let module = Rel::read(fs::read(disc.join("US_r_Top2Btl.rel"))?)?;
-    let reset_scale = float(module.slice(4, 0xce8, 4)?, 0)?;
-    let records = rows
-        .as_chunks::<400>()
-        .0
-        .iter()
-        .map(|row| scene_record(row, reset_scale))
-        .collect::<Result<_>>()?;
-    let mut resident_spells = BTreeMap::new();
-    use symphonia_constants::{ResidentSpellId, SupportSpellId};
-    for action in ResidentSpellId::ALL {
-        let recoil = match action {
-            ResidentSpellId::AquaEdge
-            | ResidentSpellId::WindBlade
-            | ResidentSpellId::StoneBlast => 6,
-            ResidentSpellId::FireBall | ResidentSpellId::Lightning => 1,
-            ResidentSpellId::Icicle => 10,
-        };
-        let id = action.raw();
-        let source = spell(parameters, id)?;
-        let start = dol::u32(source, 0)? as usize;
-        let end = dol::u32(source, 4)? as usize;
-        let rules = source
-            .get(start..end)
-            .context("spell hit rules exceed parameters")?;
-        resident_spells.insert(
-            id,
-            ResidentSpell {
-                duration: dol::u16(source, 16)?,
-                hit: scene_hit(rules.get(..28).context("spell has no hit")?, recoil)?,
-                followup_hit: (action == ResidentSpellId::Icicle)
-                    .then(|| scene_hit(rules.get(28..56).context("spell has no followup hit")?, 7))
-                    .transpose()?,
-            },
-        );
-    }
-    let mut support_durations = BTreeMap::new();
-    for action in SupportSpellId::ALL {
-        if action == SupportSpellId::PurgatorySeal {
-            continue;
-        }
-        let id = action.raw();
-        let duration = dol::u16(spell(parameters, id)?, 16)?;
-        ensure!(duration > 0, "empty support spell duration");
-        support_durations.insert(id, duration);
-    }
-    let fire = module.slice(4, 0x3928, 44)?;
-    Ok(Table {
-        version: VERSION,
-        records,
-        resident_spells,
-        support_durations,
-        fire_ball: Some(FireBall {
-            velocities: [vector(fire, 0)?, vector(fire, 12)?, vector(fire, 24)?],
-            height_offset: float(fire, 36)?,
-            center_height_scale: float(fire, 40)?,
-        }),
-    })
-}
-
-pub fn cook(root: &Path, library: &Path) -> Result<()> {
-    let table = convert(root)?;
-    let output = library.join("battle/projectiles.jsonc");
-    crate::output::json(&output, &table)?;
-    Ok(())
 }

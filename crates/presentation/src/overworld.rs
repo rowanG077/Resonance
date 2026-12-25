@@ -2,7 +2,7 @@
 use super::{
     field_view::Part,
     materials::{TitleOutput, TitleSurface, WorldRecords, WorldSurface},
-    sparse_animation,
+    sparse_animation::{self, affine},
 };
 use crate::native::{DistanceFog, MeshMaterial3d};
 use resonance_events::effect::Blend;
@@ -14,6 +14,7 @@ mod capture;
 mod cinematic;
 mod effects;
 mod interpolation;
+mod motion;
 mod particles;
 mod preparation;
 mod residency;
@@ -39,8 +40,6 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, atomic::Ordering},
 };
-
-const FOG_COLOR: Vec4 = Vec4::new(208. / 255., 208. / 255., 224. / 255., 1.);
 
 #[derive(bevy::ecs::system::SystemParam)]
 struct State<'w> {
@@ -374,6 +373,16 @@ impl Scene {
         }
         Ok(())
     }
+    fn fog_color(&self) -> Vec4 {
+        let rgb = self
+            .session
+            .cinematic
+            .as_ref()
+            .and_then(|scene| scene.definition.presentation.fog_color)
+            .unwrap_or(self.package.definition.visuals.sky_fog_colors[self.sky]);
+        Vec3::from_array(rgb.map(|channel| f32::from(channel) / 255.)).extend(1.)
+    }
+
     fn leader(&self) -> &CharacterKey {
         self.session
             .events
@@ -429,7 +438,8 @@ impl Scene {
                         >>(
                             resonance_content::overworld::document::MARKERS
                         )?;
-                    Some(Model::Marker(bindings.target(17)?.clone()))
+                    let world = u32::from(self.session.travel.state().world.raw());
+                    Some(Model::Marker(bindings.target(world * 256 + 17)?.clone()))
                 }
                 _ => None,
             },
@@ -555,6 +565,7 @@ impl Plugin for OverworldPlugin {
         app.add_systems(
             FixedUpdate,
             advance
+                .run_if(not(resource_exists::<super::language::Pending>))
                 .run_if(super::battle::field_running)
                 .before(super::new_game::advance)
                 .before(super::field_view::advance_live),
@@ -653,7 +664,10 @@ pub(super) fn controls(
     input.travel.vehicle |= physical.edge(map, A::Cancel);
     input.travel.toggle_perspective |= physical.edge(map, A::Perspective);
     input.travel.cycle_map |= physical.edge(map, A::Start);
-    input.travel.rotate_camera = physical.value(map, A::Next) - physical.value(map, A::Previous);
+    let previous = physical.down(map, A::Previous);
+    let next = physical.down(map, A::Next);
+    input.travel.rotate_camera = f32::from(next) - f32::from(previous);
+    input.travel.recenter_camera = previous && next;
     input.confirm |= physical.edge(map, A::Confirm);
     input.cancel |= physical.edge(map, A::Cancel);
     input.skit |= physical.edge(map, A::Skit);
@@ -663,14 +677,18 @@ pub(super) fn controls(
         f32::from(physical.down(map, A::OrderRight)) - f32::from(physical.down(map, A::OrderLeft)),
         f32::from(physical.down(map, A::OrderUp)) - f32::from(physical.down(map, A::OrderCancel)),
     );
-    let movement = if session
+    let mount = session
         .as_deref()
         .and_then(|owner| owner.overworld())
-        .is_some_and(|scene| is_airborne(scene.session.travel.state().mount))
-    {
-        physical.flight_movement(map, pads)
-    } else {
-        physical.movement(map)
+        .map(|scene| scene.session.travel.state().mount);
+    let movement = match mount {
+        Some(Mount::Rheairds) => physical.flight_movement(map, pads),
+        Some(Mount::Ship) => physical.movement(map),
+        _ => {
+            let movement = physical.movement(map);
+            input.travel.secondary = physical.world_camera(map, pads).to_array();
+            movement
+        }
     };
     input.travel.stick = (movement + orders).clamp_length_max(1.).to_array();
 }
@@ -745,7 +763,7 @@ struct Retained([Option<Art>; 2]);
 
 #[derive(Resource)]
 struct Art {
-    package: Arc<game::Prepared>,
+    definition: Arc<resonance_content::overworld::Package>,
     world: game::World,
     cinematic: Option<resonance_content::overworld::document::cinematics::Key>,
     generation: Arc<()>,
@@ -762,6 +780,13 @@ struct Art {
     retired: Vec<(Entity, Instance)>,
     dormant: residency::Dormant,
 }
+
+pub(super) fn active_menu(world: &mut World) -> Option<Mut<'_, super::field_ui::Artwork>> {
+    world
+        .get_resource_mut::<Art>()?
+        .filter_map_unchanged(|art| art.ui.as_mut().map(|ui| &mut ui.common))
+}
+
 impl Art {
     fn skit_ready(
         &mut self,
@@ -822,16 +847,14 @@ fn retire(world: &mut World) {
     if let Some(ui) = art.ui.take() {
         ui.despawn(world);
     }
-    let common = world
-        .resource::<super::loading::Resident>()
-        .common
-        .get()
-        .and_then(|common| common.world.as_ref());
+    let common = world.resource::<super::loading::Resident>().common.get();
     let retain = art.ready
         && art.spawned
         && art.cinematic.is_none()
         && common
-            .is_some_and(|common| Arc::ptr_eq(&common.world.definition, &art.package.definition))
+            .as_ref()
+            .and_then(|common| common.world.as_ref())
+            .is_some_and(|common| Arc::ptr_eq(&common.world.definition, &art.definition))
         && world.query::<&Instance>().iter(world).all(|i| i.prepared);
     let entities: Vec<_> = world
         .query_filtered::<Entity, With<Instance>>()
@@ -842,6 +865,9 @@ fn retire(world: &mut World) {
             let mut root = world.entity_mut(entity);
             let mut instance = root.take::<Instance>().unwrap();
             instance.clip = None;
+            if let Some(mut layer) = root.get_mut::<motion::Layer>() {
+                layer.hide();
+            }
             root.insert(Visibility::Hidden);
             art.retired.push((entity, instance));
         }
@@ -890,10 +916,9 @@ fn load(
     {
         // Both terrain appearances and skies belong to this immutable package;
         // fresh travel selects their visibility without rebuilding the graph.
-        if Arc::ptr_eq(&scene.package.definition, &cached.package.definition)
+        if Arc::ptr_eq(&scene.package.definition, &cached.definition)
             && scene.selected_models == cached.selected_models
         {
-            cached.package = scene.package.clone();
             cached.generation = scene.generation.clone();
             let dormant = std::mem::take(&mut cached.dormant);
             commands.queue(move |world: &mut World| dormant.resume(world));
@@ -933,7 +958,7 @@ fn load(
     }
     let loads = super::loading::LoadTasks::default();
     commands.insert_resource(Art {
-        package: scene.package.clone(),
+        definition: scene.package.definition.clone(),
         world: scene.session.travel.state().world,
         cinematic: scene.session.cinematic.as_ref().map(|c| c.key.clone()),
         generation: scene.generation.clone(),
@@ -1039,6 +1064,7 @@ fn instances(
         let Some(parts) = art.models.get(&model) else {
             return;
         };
+        let mut body = None;
         for (index, part) in parts.iter().enumerate() {
             let surfaces = part
                 .surfaces()
@@ -1105,12 +1131,19 @@ fn instances(
                         motion_draws: Vec::new(),
                         binding: Default::default(),
                         clip: None,
-                        render: Default::default(),
+                        render: interpolation::Cache {
+                            motion_source: body
+                                .filter(|_| motion::shares_motion(&parts[0].spec, &part.spec)),
+                            ..default()
+                        },
                     },
                 ))
                 .id();
-            if index == 0 && shadows::is_anchor(model.clone(), flight) {
-                commands.entity(root).insert(shadows::Anchor);
+            if index == 0 {
+                body = Some(root);
+                if shadows::is_anchor(model.clone(), flight) {
+                    commands.entity(root).insert(shadows::Anchor);
+                }
             }
             crate::model_asset::instantiate(&mut commands, root, part.scene.clone());
         }
@@ -1211,7 +1244,7 @@ fn bind(
             return;
         }
     };
-    for (_root, mut instance, model) in &mut roots {
+    for (root, mut instance, model) in &mut roots {
         if model.is_none() {
             // Cosmetic impacts may grow their draw pool while travel continues.
             if instance.barrier.is_none() {
@@ -1226,6 +1259,14 @@ fn bind(
             let part = &art.models[&instance.model][instance.part];
             let model = model.context("world model instance missing")?;
             instance.binding = model.binding(part.spec.bone_names.len())?;
+            if part.spec.secondary_motion.has_active_chains() {
+                commands.entity(root).insert(motion::Layer::bind(
+                    root,
+                    &part.spec,
+                    model,
+                    instance.render.motion_source,
+                )?);
+            }
             instance.draws.clear();
             for (entity, draw) in model.draws() {
                 {
@@ -1235,8 +1276,7 @@ fn bind(
                         // Complete the terrain and water before drawing the scene's
                         // actors, preserving each actor's own material sequence.
                         cinematic::draw_order(
-                            &art.package.definition.visuals.cinematics
-                                [art.cinematic.as_ref().unwrap()],
+                            &art.definition.visuals.cinematics[art.cinematic.as_ref().unwrap()],
                             actor,
                             part.spec.materials[slot].draw_order,
                         )
@@ -1415,6 +1455,7 @@ fn pose(
         .world()
         .filter(|next| interpolation::continuous(scene, next));
     let sleep_hidden = warming.is_none();
+    let fog_color = scene.fog_color();
     let key = interpolation::Key {
         source,
         prediction: future.map(|_| prediction.counts()[0]),
@@ -1509,6 +1550,7 @@ fn pose(
                         || surface.uv_motion != motion
                         || surface.tint != from.tint
                         || surface.tint_motion != tint_motion
+                        || surface.fog_color != fog_color
                         || surface.fog_range != fog_range
                         || surface.world_fog != view_fog
                         || from.blend.is_some_and(|blend| surface.blend != blend)
@@ -1518,7 +1560,7 @@ fn pose(
                     surface.uv_motion = motion;
                     surface.tint = from.tint;
                     surface.tint_motion = tint_motion;
-                    surface.fog_color = FOG_COLOR;
+                    surface.fog_color = fog_color;
                     surface.fog_range = fog_range;
                     surface.world_fog = view_fog;
                     if let Some(blend) = from.blend {
@@ -1735,41 +1777,40 @@ fn model_pose(
                 ])
                 .unwrap()
             }
-            Model::Character(ref owner, rider) => {
+            Model::Character(ref owner, true) => {
+                let member = formation.iter().take(4).position(|key| key == owner);
+                visible = mount == Mount::Rheairds && member.is_some();
+                slot = Some(0);
+                if let Some(member) = member {
+                    let (position, lift) = flight_position(session, member);
+                    scale = Vec3::splat(lift);
+                    position
+                } else {
+                    state.position
+                }
+            }
+            Model::Character(ref owner, false) => {
                 heading = state.heading;
                 let leader = owner == scene.leader();
-                visible = if rider {
-                    mount == Mount::Rheairds && formation.iter().take(4).any(|key| key == owner)
-                } else {
-                    matches!(mount, Mount::Foot | Mount::Noishe) && leader
-                        || mount == Mount::Ship && state.mount == Mount::Foot && leader
-                };
-                slot = Some(if rider {
-                    0
-                } else if let Some(animation) = &scene.animation
-                    && leader
-                {
-                    animation.slot
-                } else if mount == Mount::Noishe && leader {
-                    4
-                } else {
-                    locomotion_slot(mount, session.travel.speed())
-                });
-                if rider {
-                    formation
-                        .iter()
-                        .take(4)
-                        .position(|key| key == owner)
-                        .map(|member| flight_position(session, member).0)
-                        .unwrap_or(state.position)
-                } else {
-                    Position::from_map([
-                        state.position.map()[0],
-                        state.position.map()[1],
-                        state.altitude,
-                    ])
-                    .unwrap()
-                }
+                visible = matches!(mount, Mount::Foot | Mount::Noishe) && leader
+                    || mount == Mount::Ship && state.mount == Mount::Foot && leader;
+                slot = Some(
+                    if let Some(animation) = &scene.animation
+                        && leader
+                    {
+                        animation.slot
+                    } else if mount == Mount::Noishe && leader {
+                        4
+                    } else {
+                        locomotion_slot(mount, session.travel.speed())
+                    },
+                );
+                Position::from_map([
+                    state.position.map()[0],
+                    state.position.map()[1],
+                    state.altitude,
+                ])
+                .unwrap()
             }
             Model::Actor(id) => {
                 heading = state.heading;
@@ -1939,7 +1980,7 @@ fn model_pose(
             let vehicle_blend = if instance.model == Model::Actor(RHEAIRD_EXHAUST) {
                 Some(Blend::Additive)
             } else {
-                (alpha < 1. || binding.blend).then_some(Blend::Alpha)
+                crate::materials::scene_blend(binding, alpha < 1.)
             };
             out.materials.push(interpolation::SurfacePose {
                 offsets: offset,
@@ -1949,7 +1990,7 @@ fn model_pose(
                     let texture = [&binding.color, &binding.multiply][stage]
                         .as_ref()
                         .map(|b| b.texture);
-                    interpolation::scroll(scene, instance, part, texture)
+                    interpolation::scroll(scene, instance, part, stage, texture)
                 }),
             });
         }
@@ -2095,14 +2136,19 @@ fn animation_sample<'a>(
     };
     Some((clip, seconds))
 }
-#[allow(clippy::too_many_arguments)] // Independent Bevy resources and queries for visual publication.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn animate(
     owner: State,
     art: Option<Res<Art>>,
     prediction: Res<crate::field_view::Prediction>,
-    mut roots: Query<&mut Instance>,
-    mut nodes: Query<&mut Transform>,
-    mut affine: ResMut<sparse_animation::affine::Locals>,
+    mut roots: Query<(Entity, &mut Instance)>,
+    mut layers: Query<&mut motion::Layer, With<Instance>>,
+    mut transforms: ParamSet<(
+        affine::Helper,
+        (Query<&mut Transform>, ResMut<affine::Locals>),
+    )>,
+    mut overlays: Local<Vec<affine::PoseEndpoint>>,
+    mut workspace: Local<affine::PoseWorkspace>,
     mut exit: Failures,
 ) {
     let Some(scene) = owner.get() else { return };
@@ -2113,20 +2159,23 @@ fn animate(
     let future = prediction
         .world()
         .filter(|next| interpolation::continuous(scene, next));
-    for mut instance in &mut roots {
+    for (root, mut instance) in &mut roots {
         if !instance.prepared {
             continue;
         }
         // Native animation sampling is absolute in time. Hidden models can
         // sample the current endpoints immediately on becoming visible again.
-        if !instance.render.from.visible {
-            continue;
-        }
-        let Some((slot, start)) = instance.clip else {
-            continue;
-        };
-        let part = &art.models[&instance.model][instance.part];
-        let Some(current) = animation_sample(scene, &instance, part, slot, start) else {
+        let current = instance
+            .clip
+            .filter(|_| instance.render.from.visible)
+            .and_then(|(slot, start)| {
+                let part = &art.models[&instance.model][instance.part];
+                Some((part, animation_sample(scene, &instance, part, slot, start)?))
+            });
+        let Some((part, current)) = current else {
+            if let Ok(mut layer) = layers.get_mut(root) {
+                layer.hide();
+            }
             continue;
         };
         let next = future
@@ -2141,10 +2190,10 @@ fn animate(
             });
         if instance.render.bones_key != instance.render.key {
             let mut poses = std::mem::take(&mut instance.render.bones);
-            let next = next.unwrap_or(current);
+            let target = next.unwrap_or(current);
             let result = instance.binding.sample_endpoints(
                 (current.0.as_ref(), current.1),
-                (next.0.as_ref(), next.1),
+                (target.0.as_ref(), target.1),
                 &mut poses,
             );
             instance.render.bones = poses;
@@ -2152,9 +2201,22 @@ fn animate(
                 exit.fail("World animation failed", error);
                 return;
             }
+            if let Ok(mut layer) = layers.get_mut(root)
+                && let Err(error) = layer.sample(
+                    &transforms.p0(),
+                    scene,
+                    future.filter(|_| next.is_some()),
+                    &part.spec,
+                    &instance.render,
+                )
+            {
+                exit.fail("World secondary motion failed", error);
+                return;
+            }
             instance.render.bones_key = instance.render.key;
         }
         let alpha = if next.is_some() { prediction.alpha } else { 0. };
+        let (mut nodes, mut affine) = transforms.p1();
         for pose in &instance.render.bones {
             if let Ok(mut transform) = nodes.get_mut(pose.entity) {
                 let sampled = pose.poses.sample(alpha);
@@ -2163,6 +2225,10 @@ fn animate(
                 }
             }
         }
+    }
+    motion::collect(&layers, &mut overlays);
+    if !overlays.is_empty() {
+        affine::apply_poses(&overlays, prediction.alpha, &mut transforms, &mut workspace);
     }
 }
 
@@ -2323,9 +2389,10 @@ fn camera(
         }
     }
     terrain_order(scene, center, direction, &mut terrain);
+    let fog_color = scene.fog_color();
     for (mut transform, mut projection, mut fog) in &mut cameras {
         *fog = DistanceFog {
-            color: Color::linear_rgb(FOG_COLOR.x, FOG_COLOR.y, FOG_COLOR.z),
+            color: Color::linear_rgb(fog_color.x, fog_color.y, fog_color.z),
             start: fog_range.x,
             end: fog_range.y,
         };

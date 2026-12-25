@@ -1,10 +1,7 @@
 //! Direct reader for the native `ef1` battle-effect program bank.
-//! Conversion stays strict: unsupported commands cannot silently become a
-//! partial cooked definition.
-use crate::battle_effect_media::{
-    AtlasEntry, ResidentAtlas, model_artwork, read_atlases, resident_archive,
-};
-use crate::{battle_effect_media, battle_effect_tints, dol};
+//! Unsupported commands never become a partial program. The cross-source API
+//! can retain a whole unavailable program until its controller is implemented.
+use crate::dol;
 use anyhow::{Context, Result, ensure};
 use resonance_content::battle_effect::{
     BirthField, BirthSum, EffectOperation, ModelAnimation, ModelAttachment, ModelBinding,
@@ -14,14 +11,11 @@ use resonance_content::battle_effect::{
 use resonance_content::battle_effect::{
     ParticleGeometry, ParticleState, ParticleTemplate,
     declaration::Declaration,
-    document::{Artwork, Definition, STUN_BIRD},
+    document::{Definition, STUN_BIRD},
     visual::{ModelVisual, Orientation, ParticleShape, ParticleTexture, ParticleVisual, UvLayout},
 };
-use std::collections::HashSet;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 struct Row<'a>(&'a [u8]);
 
@@ -42,13 +36,13 @@ impl Row<'_> {
         std::array::from_fn(|axis| self.float(at + axis * 4))
     }
 
-    fn color(&self, at: usize) -> [i16; 4] {
+    fn shorts(&self, at: usize) -> [i16; 4] {
         std::array::from_fn(|axis| self.short(at + axis * 2))
     }
 }
 
 /// Collect native spawn selectors before each owner's declaration policy runs.
-pub(crate) fn palette_selectors(programs: &[Vec<ScheduledEvent>]) -> BTreeMap<u8, BTreeSet<u8>> {
+fn palette_selectors(programs: &[Vec<ScheduledEvent>]) -> BTreeMap<u8, BTreeSet<u8>> {
     let mut used = BTreeMap::<u8, BTreeSet<u8>>::new();
     for event in programs.iter().flatten() {
         if let EffectOperation::Spawn {
@@ -76,11 +70,74 @@ fn duration(value: i16) -> Result<Option<u32>> {
     Ok((value > 0).then_some(value as u32))
 }
 
+/// Independent draws cannot be collapsed into a single range. Once a field
+/// needs an explicit sum, append subsequent terms in the native order.
+fn accumulate(
+    sums: &mut Vec<BirthSum>,
+    field: BirthField,
+    before: ValueRange,
+    mut value: ValueRange,
+    subtract: bool,
+) -> bool {
+    let existing = sums.iter_mut().find(|sum| sum.field == field);
+    if existing.is_none()
+        && (before.min == before.max || value.min == value.max || before.draw == value.draw)
+    {
+        return false;
+    }
+    if subtract {
+        (value.min, value.max) = (-value.max, -value.min);
+        value.reverse = !value.reverse;
+    }
+    if let Some(sum) = existing {
+        sum.terms.push(value);
+    } else {
+        sums.push(BirthSum {
+            field,
+            terms: vec![before, value],
+        });
+    }
+    true
+}
+
+fn scaled(mut range: ValueRange, factor: f32) -> ValueRange {
+    let a = range.min * factor;
+    let b = range.max * factor;
+    range.min = a.min(b);
+    range.max = a.max(b);
+    range.step *= factor.abs();
+    range.reverse ^= factor.is_sign_negative();
+    range
+}
+
+/// Two contiguous runs of xyz vectors in a native actor record. Both
+/// constructor and delayed commands address individual floats by byte offset.
+fn vector_field(target: u16) -> Option<(u16, usize)> {
+    let start = match target {
+        0x34..=0x78 => 0x34,
+        0x98..=0x10c => 0x98,
+        _ => return None,
+    };
+    let offset = (target - start) % 12;
+    offset
+        .is_multiple_of(4)
+        .then_some((target - offset, usize::from(offset / 4)))
+}
+
 struct EditState {
     scratch: [Option<ValueRange>; 4],
     integers: [Option<ValueRange>; 4],
     draws: i64,
 }
+
+impl EditState {
+    fn draw(&self, birth: &mut ParticleBirth) -> i64 {
+        let draw = self.draws + i64::from(birth.random_draws);
+        birth.random_draws += 1;
+        draw
+    }
+}
+
 impl Default for EditState {
     fn default() -> Self {
         Self {
@@ -98,15 +155,10 @@ fn uv_animation(rows: &[u8], index: usize) -> Result<UvAnimation> {
         .get(index * 10..)
         .context("effect UV track exceeds pool")?;
     let first = rows.get(..10).context("effect UV track is empty")?;
-    let values = |row: &[u8]| -> Result<[i16; 4]> {
-        Ok(std::array::from_fn(|axis| {
-            i16::from_be_bytes([row[2 + axis * 2], row[3 + axis * 2]])
-        }))
-    };
     if (128..255).contains(&first[0]) {
         let interval = u32::from(first[0] & 127);
         ensure!(interval > 0, "zero effect UV scroll interval");
-        let value = values(first)?;
+        let value = Row(first).shorts(2);
         return Ok(UvAnimation::Scroll {
             origin: [value[0], value[1]],
             step: [value[2], value[3]],
@@ -115,7 +167,7 @@ fn uv_animation(rows: &[u8], index: usize) -> Result<UvAnimation> {
     }
     let mut frames = Vec::new();
     for row in rows.as_chunks::<10>().0 {
-        let value = values(row)?;
+        let value = Row(row).shorts(2);
         if row[0] == 255 {
             let loop_start = usize::from(row[1]);
             ensure!(loop_start < frames.len(), "effect UV loop exceeds frames");
@@ -154,15 +206,16 @@ fn uv_animation(rows: &[u8], index: usize) -> Result<UvAnimation> {
 
 fn simple_particle(bytes: &[u8], uv: &[u8]) -> Result<Declaration> {
     let row = Row(bytes);
-    if bytes[0] == 22 {
+    let kind = bytes[0];
+    if kind == 22 {
         return Ok(Declaration::CameraShake {
             duration: u32::try_from(row.short(16)).context("negative effect shake duration")?,
             amplitude: row.word(20),
         });
     }
-    if bytes[0] == 24 {
+    if kind == 24 {
         let duration = row.short(16);
-        let color = row.color(24);
+        let color = row.shorts(24);
         ensure!(
             duration > 0 && row.word(20) == 0 && color[3] == 64,
             "invalid effect stage tint"
@@ -172,13 +225,10 @@ fn simple_particle(bytes: &[u8], uv: &[u8]) -> Result<Declaration> {
             duration: duration as u16,
         });
     }
-    if bytes[0] == 25 {
-        let end = bytes[176..]
-            .iter()
-            .position(|&byte| byte == 0)
+    if kind == 25 {
+        let notice = std::ffi::CStr::from_bytes_until_nul(&bytes[176..])
             .context("unterminated effect notice")?;
-        let (text, invalid) =
-            encoding_rs::SHIFT_JIS.decode_without_bom_handling(&bytes[176..176 + end]);
+        let (text, invalid) = encoding_rs::SHIFT_JIS.decode_without_bom_handling(notice.to_bytes());
         ensure!(
             !invalid && !text.is_empty() && !text.chars().any(char::is_control),
             "invalid effect notice"
@@ -188,14 +238,17 @@ fn simple_particle(bytes: &[u8], uv: &[u8]) -> Result<Declaration> {
         });
     }
     ensure!(
-        matches!(
-            bytes[0],
-            3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 15 | 18 | 19
-        ),
+        matches!(kind, 3..=15 | 18..=20),
         "effect actor needs a specialized controller"
     );
     let flags = row.word(20);
-    let kind = bytes[0];
+    if flags & 0x10000 != 0 {
+        return Ok(Declaration::Unsupported {
+            reason: format!(
+                "native point-history particle controller is not yet decoded (kind {kind}, flags {flags:#x})"
+            ),
+        });
+    }
     let group_quad = kind == 5
         && flags & 0x200 != 0
         && flags & !(0x200 | 0x40 | 0x0400_0000 | 0x400 | 0x20_2000 | 0x80000) == 0;
@@ -204,43 +257,16 @@ fn simple_particle(bytes: &[u8], uv: &[u8]) -> Result<Declaration> {
         && flags & !(0x4000_0000 | 0x2000_0000 | 0x0400_0000 | 0x40000 | 0x10 | 8 | 2) == 0
         && bytes[2] != 10
         && bytes[142] == 0;
-    let unsupported_bone = kind == 5 && flags == 0x4400_0040;
+    // Wyvern program 3 uses the same owner joint field as an attached
+    // ring. Its billboard has no point-history flag or auxiliary controller.
+    let bone_quad = kind == 5 && flags == 0x4400_0040 && bytes[2] == 2 && bytes[141..144] == [0; 3];
     let owner_bone_model = kind == 3
         && bytes[2] == 2
         && bytes[142] == 0
         && ((flags == 0x4000_0000 | 0x400 | 0x20 && bytes[145] == 0)
             || (flags == 0x4000_0000 | 4 && bytes[140..150] == [10, 0, 0, 0, 0, 2, 0, 0, 0, 0]));
-    const ALLOWED: u32 = 0x0400_0000
-        | 0x40
-        | 0x100
-        | 0x400
-        | 0x8
-        | 0x20_2000
-        | 1
-        | 0x0800_0000
-        | 0x400000
-        | 0x1000_0000
-        | 0x80000
-        | 0x800000
-        | 0x1000
-        | 2
-        | 0x2000
-        | 0x0200_0000
-        | 0x100000
-        | 0x1000000
-        | 0x800
-        | 0x20
-        | 0x10
-        | 0x80
-        | 0x4
-        | 0x8
-        | 0x40000
-        | 0x20000
-        | 0x2000_0000
-        | 0x4000_0000
-        | 0x200;
     ensure!(
-        flags & !ALLOWED == 0,
+        flags & (0x4000 | 0x8000) == 0,
         "particle uses an unsupported native controller"
     );
     let follow_bone = flags & 0x2000_0000 != 0 && !bone_ring;
@@ -256,7 +282,7 @@ fn simple_particle(bytes: &[u8], uv: &[u8]) -> Result<Declaration> {
         "unsupported effect group controller"
     );
     ensure!(
-        flags & 0x4000_0000 == 0 || bone_ring || owner_bone_model || unsupported_bone,
+        flags & 0x4000_0000 == 0 || bone_ring || owner_bone_model || bone_quad,
         "unsupported effect owner-bone controller"
     );
     let periodic = kind == 3
@@ -266,19 +292,18 @@ fn simple_particle(bytes: &[u8], uv: &[u8]) -> Result<Declaration> {
         && bytes[146] != 0
         && bytes[147] > 0
         && bytes[148..150] == [0; 2];
-    let child_effect = if bytes[145..150] == [0; 5] || periodic {
+    // Model playback shares the child controller bytes with repeat/reverse.
+    let playback =
+        kind == 3 && bytes[145] & !3 == 0 && bytes[146..148] == [0; 2] && bytes[149] == 0;
+    let child_effect = if bytes[145..150] == [0; 5] || periodic || playback {
         None
-    } else if bytes[0] == 3 && bytes[145] & !3 == 0 && bytes[146..148] == [0; 2] && bytes[149] == 0
-    {
-        // Model playback uses these bytes for repeat/reverse, not a child.
-        None
-    } else if matches!(bytes[0], 5 | 15) && bytes[145..149] == [4, 0, 0, 0] {
+    } else if matches!(kind, 5 | 15) && bytes[145..149] == [4, 0, 0, 0] {
         Some(u16::from(bytes[149]))
     } else {
         anyhow::bail!("particle needs child controller")
     };
-    let mut rectangle = std::array::from_fn(|axis| row.short(8 + axis * 2));
-    let uv_animation = if bytes[0] == 3 && bytes[50] != 255 {
+    let mut rectangle = row.shorts(8);
+    let uv_animation = if kind == 3 && bytes[50] != 255 {
         let track = uv
             .get(usize::from(bytes[50]) * 10..usize::from(bytes[50]) * 10 + 10)
             .context("model effect UV scroll is missing")?;
@@ -286,9 +311,7 @@ fn simple_particle(bytes: &[u8], uv: &[u8]) -> Result<Declaration> {
             track[0] == 128 && track[1] == 0,
             "unsupported model effect UV controller"
         );
-        let values: [i16; 4] = std::array::from_fn(|axis| {
-            i16::from_be_bytes([track[2 + axis * 2], track[3 + axis * 2]])
-        });
+        let values = Row(track).shorts(2);
         ensure!(
             values[2] > 0 && values[3] > 0,
             "invalid model effect UV scroll extent"
@@ -304,7 +327,7 @@ fn simple_particle(bytes: &[u8], uv: &[u8]) -> Result<Declaration> {
             .then(|| uv_animation(uv, usize::from(bytes[50])))
             .transpose()?
     };
-    if bytes[0] == 3
+    if kind == 3
         && flags & 0x20000 == 0
         && !follow_bone
         && !owner_bone_model
@@ -321,14 +344,14 @@ fn simple_particle(bytes: &[u8], uv: &[u8]) -> Result<Declaration> {
     let template = ParticleTemplate {
         during_pause: flags & 0x100 != 0,
         lifetime,
-        owner_bone: (bone_ring || owner_bone_model).then_some(bytes[140]),
+        owner_bone: (bone_ring || owner_bone_model || bone_quad).then_some(bytes[140]),
         follow_bone: follow_bone.then_some(bytes[140]),
         follow_origin: flags & 0x400 != 0 && !follow_bone && !owner_bone_model,
-        follow_orientation: matches!(bytes[0], 3 | 15) && flags & 0x80 != 0,
-        fixed_orientation: bytes[0] == 4 && flags & 0x80 != 0,
+        follow_orientation: matches!(kind, 3 | 15) && flags & 0x80 != 0,
+        fixed_orientation: kind == 4 && flags & 0x80 != 0,
         origin_motion: false,
-        model_elevation: (bytes[0] == 3 && flags & 2 != 0).then(|| row.float(324)),
-        model_ground_relative: bytes[0] == 3 && flags & 0x1000 != 0,
+        model_elevation: (kind == 3 && flags & 2 != 0).then(|| row.float(324)),
+        model_ground_relative: kind == 3 && flags & 0x1000 != 0,
         draw_after_target: flags & 0x20_2000 != 0,
         ground_restitution: (flags & 1 != 0).then_some(0.65),
         ground_clamp: flags & 0x0800_0000 != 0,
@@ -350,12 +373,12 @@ fn simple_particle(bytes: &[u8], uv: &[u8]) -> Result<Declaration> {
             angles: row.vector(88),
             angular_velocity: row.vector(100),
             orbit: row.vector(152),
-            geometry: if bytes[0] == 15 {
+            geometry: if kind == 15 {
                 ParticleGeometry::Quad {
                     vertices: std::array::from_fn(|i| row.vector(176 + i * 12)),
                     velocity: std::array::from_fn(|i| row.vector(224 + i * 12)),
                 }
-            } else if bytes[0] == 8 {
+            } else if kind == 8 {
                 let value = row.vector(176);
                 ParticleGeometry::BillboardTrail {
                     size: [value[0], value[1]],
@@ -366,14 +389,14 @@ fn simple_particle(bytes: &[u8], uv: &[u8]) -> Result<Declaration> {
                     segment_angle_step: row.float(132),
                     steps_per_segment: bytes[19],
                 }
-            } else if bytes[0] == 10 {
+            } else if kind == 10 {
                 ParticleGeometry::Spiral {
                     value: row.vector(176),
                     velocity: row.vector(188),
                     acceleration: row.vector(200),
                     segment_angle_step: row.float(132),
                 }
-            } else if bytes[0] == 18 {
+            } else if kind == 18 {
                 let value = row.vector(176);
                 let velocity = row.vector(188);
                 ParticleGeometry::Ribbon {
@@ -390,7 +413,7 @@ fn simple_particle(bytes: &[u8], uv: &[u8]) -> Result<Declaration> {
                     acceleration: row.vector(200),
                 }
             },
-            colors: [row.color(24), row.color(32)],
+            colors: [row.shorts(24), row.shorts(32)],
             brighten: bytes[40..44].try_into()?,
             brighten_until: (bytes[48] != 0).then_some(u32::from(bytes[48])),
             uv: rectangle,
@@ -398,21 +421,24 @@ fn simple_particle(bytes: &[u8], uv: &[u8]) -> Result<Declaration> {
             geometry_count: bytes[18],
             effect_group: group_quad.then_some(bytes[140]),
         },
-        jerk: if matches!(bytes[0], 8 | 10) {
+        jerk: if matches!(kind, 8 | 10) {
             [0.; 3]
         } else {
             row.vector(112)
         },
         orbit_velocity: row.vector(164),
-        linear_orbit: bytes[0] == 5,
+        linear_orbit: kind == 5,
         geometry_acceleration_until: duration(row.short(136))?,
         gradient: flags & 8 != 0,
+        // The native color loop skips its secondary endpoint only in the
+        // brighten branch; this bit does not allocate point history.
+        brighten_primary_only: flags & 0x8000_0000 != 0,
         fade: bytes[44..48].try_into()?,
         fade_from: u32::from(bytes[49]),
         uv_animation,
     };
     template.validate()?;
-    if bytes[0] == 3 {
+    if kind == 3 {
         return Ok(Declaration::ModelParticle {
             template,
             binding: ModelBinding {
@@ -435,86 +461,73 @@ fn simple_particle(bytes: &[u8], uv: &[u8]) -> Result<Declaration> {
             },
         });
     }
+    let segments = if flags & 0x1000000 != 0 { 8 } else { 16 };
+    let uv_layout = if flags & 0x10 != 0 {
+        UvLayout::Cycle
+    } else {
+        UvLayout::Repeat
+    };
     Ok(Declaration::Particle {
         template,
         visual: ParticleVisual {
-            geometry: if unsupported_bone {
-                ParticleShape::Unsupported {
-                    reason:
-                        "particle requires an unsupported bone or point-history drawing binding"
-                            .into(),
-                }
-            } else {
-                match bytes[0] {
-                    4 => ParticleShape::Ring {
-                        segments: if flags & 0x100000 != 0 {
-                            32
-                        } else if flags & 0x1000000 != 0 {
-                            8
-                        } else {
-                            16
-                        },
-                        flared: flags & 0x800 != 0,
-                        hidden: flags & 0x20 != 0,
-                        uv_layout: if flags & 0x100000 != 0 {
-                            UvLayout::HalfWidthCycle
-                        } else if flags & 0x10 != 0 {
-                            UvLayout::Cycle
-                        } else {
-                            UvLayout::Repeat
-                        },
+            geometry: match kind {
+                4 => ParticleShape::Ring {
+                    segments: if flags & 0x100000 != 0 { 32 } else { segments },
+                    flared: flags & 0x800 != 0,
+                    hidden: flags & 0x20 != 0,
+                    uv_layout: if flags & 0x100000 != 0 {
+                        UvLayout::HalfWidthCycle
+                    } else {
+                        uv_layout
                     },
-                    5 => ParticleShape::Quad,
-                    14 => ParticleShape::NoDraw,
-                    6 => ParticleShape::Hemisphere { columns: 16 },
-                    7 => ParticleShape::Orbit,
-                    8 => ParticleShape::BillboardTrail,
-                    9 => ParticleShape::RadialQuads {
-                        flat: flags & 0x20 != 0,
-                        advance_u: flags & 0x10 != 0,
+                },
+                5 => ParticleShape::Quad,
+                14 => ParticleShape::NoDraw,
+                6 => ParticleShape::Hemisphere { columns: 16 },
+                7 => ParticleShape::Orbit,
+                8 => ParticleShape::BillboardTrail,
+                9 => ParticleShape::RadialQuads {
+                    flat: flags & 0x20 != 0,
+                    advance_u: flags & 0x10 != 0,
+                },
+                10 => ParticleShape::Spiral {
+                    radius_step: row.float(212),
+                    segment_offset: row.vector(112),
+                    steps_per_segment: bytes[19],
+                    uv_layout: if flags & 0x10 != 0 {
+                        UvLayout::Advance
+                    } else {
+                        UvLayout::Repeat
                     },
-                    10 => ParticleShape::Spiral {
-                        radius_step: row.float(212),
-                        segment_offset: row.vector(112),
-                        steps_per_segment: bytes[19],
-                        uv_layout: if flags & 0x10 != 0 {
-                            UvLayout::Advance
-                        } else {
-                            UvLayout::Repeat
-                        },
+                },
+                11 => ParticleShape::Disc {
+                    fade_edge: false,
+                    segments,
+                },
+                12 => ParticleShape::Shell {
+                    segments: if flags & 0x100000 != 0 { 16 } else { 8 },
+                    elliptical: flags & 0x20 != 0,
+                    uv_layout: if flags & 0x100000 != 0 {
+                        UvLayout::AlternatingHalves { panels_per_half: 4 }
+                    } else {
+                        uv_layout
                     },
-                    11 => ParticleShape::Disc {
-                        fade_edge: false,
-                        segments: if flags & 0x1000000 != 0 { 8 } else { 16 },
-                    },
-                    12 => ParticleShape::Shell {
-                        segments: if flags & 0x100000 != 0 { 16 } else { 8 },
-                        elliptical: flags & 0x20 != 0,
-                        uv_layout: if flags & 0x100000 != 0 {
-                            UvLayout::AlternatingHalves { panels_per_half: 4 }
-                        } else if flags & 0x10 != 0 {
-                            UvLayout::Cycle
-                        } else {
-                            UvLayout::Repeat
-                        },
-                    },
-                    13 => ParticleShape::Sphere {
-                        columns: if flags & 0x1000000 != 0 { 8 } else { 16 },
-                    },
-                    15 => ParticleShape::VertexQuad {
-                        copy_axis: bytes[51],
-                        local_copies: flags & 0x20 != 0,
-                    },
-                    18 => ParticleShape::Ribbon {
-                        depth: flags & 0x20 != 0,
-                    },
-                    19 => ParticleShape::TriangleBand,
-                    _ => unreachable!(),
-                }
+                },
+                13 => ParticleShape::Sphere { columns: segments },
+                15 => ParticleShape::VertexQuad {
+                    copy_axis: bytes[51],
+                    local_copies: flags & 0x20 != 0,
+                },
+                18 => ParticleShape::Ribbon {
+                    depth: flags & 0x20 != 0,
+                },
+                19 => ParticleShape::TriangleBand,
+                20 => ParticleShape::SquareBand,
+                _ => unreachable!(),
             },
-            orientation: if bytes[0] == 4 && flags & 0x80 != 0 {
+            orientation: if kind == 4 && flags & 0x80 != 0 {
                 Orientation::FixedWorld
-            } else if bytes[0] == 15 && flags & 0x80 != 0 {
+            } else if kind == 15 && flags & 0x80 != 0 {
                 Orientation::FollowMotion
             } else if flags & 0x40 != 0 {
                 Orientation::Billboard
@@ -549,32 +562,27 @@ fn simple_particle(bytes: &[u8], uv: &[u8]) -> Result<Declaration> {
     })
 }
 
-pub(crate) struct NativeBank<'a> {
-    bytes: &'a [u8],
+/// The six pools need not be stored in directory order. A shared start
+/// marks an empty actor pool or an empty data pool before the program roots.
+pub struct Pools<'a> {
     pub actors: &'a [u8],
-    uv: &'a [u8],
-    commands: &'a [u8],
-    roots: &'a [u8],
-    count: usize,
+    pub commands: &'a [u8],
+    pub modifiers: &'a [u8],
+    pub modifier_offset: usize,
+    pub uv: &'a [u8],
+    pub roots: &'a [u8],
+    pub uv_roots: &'a [u8],
 }
 
-impl<'a> NativeBank<'a> {
-    pub fn read(bytes: &'a [u8]) -> Result<Self> {
-        ensure!(
-            bytes.starts_with(b"ef1\0") && bytes.len() >= 20,
-            "invalid effect bank"
-        );
-        let offsets = (8..20)
-            .step_by(2)
-            .map(|at| dol::u16(bytes, at).map(usize::from))
-            .collect::<Result<Vec<_>>>()?;
-        ensure!(
-            offsets
-                .iter()
-                .all(|&offset| (20..=bytes.len()).contains(&offset)),
-            "effect section exceeds bank"
-        );
-        let section = |index: usize| -> Result<&[u8]> {
+impl<'a> Pools<'a> {
+    pub fn split(bytes: &'a [u8], offsets: [usize; 6], header: usize) -> Option<Self> {
+        if offsets
+            .iter()
+            .any(|offset| !(header..=bytes.len()).contains(offset))
+        {
+            return None;
+        }
+        let pool = |index: usize| {
             let start = offsets[index];
             let end = offsets
                 .iter()
@@ -582,9 +590,67 @@ impl<'a> NativeBank<'a> {
                 .filter(|&at| at > start)
                 .min()
                 .unwrap_or(bytes.len());
-            bytes.get(start..end).context("effect section exceeds bank")
+            &bytes[start..end]
         };
-        let actors = section(0)?;
+        let data = |index| {
+            if offsets[index] == offsets[4] {
+                &[][..]
+            } else {
+                pool(index)
+            }
+        };
+        let actors = if offsets[1..].contains(&offsets[0]) {
+            &[][..]
+        } else {
+            pool(0)
+        };
+        Some(Self {
+            actors,
+            commands: data(1),
+            modifiers: data(2),
+            modifier_offset: offsets[2],
+            uv: data(3),
+            roots: pool(4),
+            uv_roots: pool(5),
+        })
+    }
+}
+
+/// Both sources use the same timeline. Sound commands keep their full
+/// identifier in the operand and their priority in the argument.
+#[derive(Clone, Copy)]
+pub struct Command {
+    pub age: i16,
+    pub opcode: u8,
+    pub argument: u8,
+    pub operand: u16,
+}
+
+/// Disc banks borrow their big-endian records. The Steam reader supplies
+/// converted records directly, without fabricating a disc file and offsets.
+pub struct NativeBank<'a> {
+    pub modifiers: Cow<'a, [u8]>,
+    pub actors: Cow<'a, [u8]>,
+    pub uv: Cow<'a, [u8]>,
+    pub commands: Vec<Command>,
+    /// Command indices, in native program order.
+    pub roots: Vec<usize>,
+}
+
+impl<'a> NativeBank<'a> {
+    pub(crate) fn read(bytes: &'a [u8]) -> Result<Self> {
+        ensure!(
+            bytes.starts_with(b"ef1\0") && bytes.len() >= 20,
+            "invalid effect bank"
+        );
+        let offsets: &[[u8; 2]; 6] = bytes[8..20].as_chunks::<2>().0.try_into()?;
+        let pools = Pools::split(
+            bytes,
+            offsets.map(|raw| usize::from(u16::from_be_bytes(raw))),
+            20,
+        )
+        .context("effect section exceeds bank")?;
+        let actors = pools.actors;
         let remainder = actors.len() % 352;
         let tail = &actors[actors.len() - remainder..];
         ensure!(
@@ -592,42 +658,60 @@ impl<'a> NativeBank<'a> {
             "misaligned effect actor pool"
         );
         let actors = &actors[..actors.len() - remainder];
-        let uv = if offsets[3] == offsets[4] {
-            &[][..]
-        } else {
-            section(3)?
-        };
+        let uv = pools.uv;
         ensure!(uv.len().is_multiple_of(10), "misaligned effect UV pool");
         let count = usize::from(bytes[4]);
-        let roots = section(4)?
+        let roots = pools
+            .roots
             .get(..count * 2)
             .context("effect program table is truncated")?;
+        let commands = pools
+            .commands
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .map(|row| {
+                let opcode = row[2];
+                let mut argument = row[3];
+                let mut operand = Row(row).short(4) as u16;
+                if opcode == 252 {
+                    (argument, operand) = (operand as u8, u16::from(argument));
+                }
+                Command {
+                    age: Row(row).short(0),
+                    opcode,
+                    argument,
+                    operand,
+                }
+            })
+            .collect();
+        let roots = roots
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|row| usize::from(u16::from_be_bytes(*row)) / 6)
+            .collect();
         Ok(Self {
-            bytes,
-            actors,
-            uv,
-            commands: section(1)?,
+            modifiers: bytes.into(),
+            actors: actors.into(),
+            uv: uv.into(),
+            commands,
             roots,
-            count,
         })
     }
 
-    pub fn actor(&self, index: u8) -> Result<&[u8]> {
+    pub(crate) fn actor(&self, index: u8) -> Result<&[u8]> {
         self.actors
             .get(usize::from(index) * 352..(usize::from(index) + 1) * 352)
             .context("effect actor is absent")
     }
 
-    pub fn program_count(&self) -> usize {
-        self.count
-    }
-
-    pub fn simple_particle(&self, index: u8) -> Result<Declaration> {
-        simple_particle(self.actor(index)?, self.uv)
+    pub(crate) fn simple_particle(&self, index: u8) -> Result<Declaration> {
+        simple_particle(self.actor(index)?, &self.uv)
     }
 
     /// Exact atlas requests shared by stored scene and skill programs.
-    pub fn palette_requests(
+    pub(crate) fn palette_requests(
         &self,
         programs: &[Vec<ScheduledEvent>],
     ) -> Result<BTreeMap<(u8, u8), BTreeSet<u8>>> {
@@ -664,49 +748,42 @@ impl<'a> NativeBank<'a> {
         target: u16,
         kind: u8,
     ) -> Result<&mut Option<ValueRange>> {
-        if kind == 15 {
-            for (vertex, base) in [0xb0, 0xbc, 0xc8].into_iter().enumerate() {
-                if (base..=base + 8).contains(&target) && (target - base).is_multiple_of(4) {
-                    return Ok(&mut birth.vertices[vertex][usize::from((target - base) / 4)]);
-                }
-            }
-        }
-        let vectors: [(u16, &mut [Option<ValueRange>; 3]); 11] = [
-            (0x34, &mut birth.offset),
-            (0x40, &mut birth.velocity),
-            (0x4c, &mut birth.acceleration),
-            (0x58, &mut birth.angles),
-            (0x64, &mut birth.angular_velocity),
-            (0x70, &mut birth.segment_offset),
-            (0x98, &mut birth.orbit),
-            (0xa4, &mut birth.orbit_velocity),
-            (0xb0, &mut birth.size),
-            (0xbc, &mut birth.size_velocity),
-            (0xc8, &mut birth.size_acceleration),
-        ];
-        for (base, vector) in vectors {
-            if (base..=base + 8).contains(&target) && (target - base).is_multiple_of(4) {
-                return Ok(&mut vector[usize::from((target - base) / 4)]);
-            }
-        }
         if target == 0x84 {
             return Ok(&mut birth.segment_angle_step);
         }
-        anyhow::bail!("unsupported effect scalar destination {target:#x}")
+        let invalid = || anyhow::anyhow!("unsupported effect scalar destination {target:#x}");
+        let (base, axis) = vector_field(target).ok_or_else(invalid)?;
+        let vector = match base {
+            0x34 => &mut birth.offset,
+            0x40 => &mut birth.velocity,
+            0x4c => &mut birth.acceleration,
+            0x58 => &mut birth.angles,
+            0x64 => &mut birth.angular_velocity,
+            0x70 => &mut birth.segment_offset,
+            0x98 => &mut birth.orbit,
+            0xa4 => &mut birth.orbit_velocity,
+            0xb0..0xe0 if kind == 15 => &mut birth.vertices[usize::from((base - 0xb0) / 12)],
+            0xe0.. if kind == 15 => &mut birth.vertex_velocity[usize::from((base - 0xe0) / 12)],
+            0xb0 => &mut birth.size,
+            0xbc => &mut birth.size_velocity,
+            0xc8 => &mut birth.size_acceleration,
+            _ => return Err(invalid()),
+        };
+        Ok(&mut vector[axis])
     }
 
     fn model_animation(&self, at: usize) -> Result<ModelAnimation> {
         ensure!(
-            dol::u16(self.bytes, at + 2)? == 0x5c,
+            dol::u16(&self.modifiers, at + 2)? == 0x5c,
             "unsupported effect animation destination"
         );
-        let model = u8::try_from(dol::u16(self.bytes, at + 4)?)?;
-        let clip = dol::u16(self.bytes, at + 6)?;
-        let blend_ticks = u8::try_from(dol::u16(self.bytes, at + 8)?)?;
-        let speed = dol::u16(self.bytes, at + 10)?;
-        let repeat = dol::u16(self.bytes, at + 12)?;
+        let model = u8::try_from(dol::u16(&self.modifiers, at + 4)?)?;
+        let clip = dol::u16(&self.modifiers, at + 6)?;
+        let blend_ticks = u8::try_from(dol::u16(&self.modifiers, at + 8)?)?;
+        let speed = dol::u16(&self.modifiers, at + 10)?;
+        let repeat = dol::u16(&self.modifiers, at + 12)?;
         ensure!(
-            matches!(repeat, 0 | 8) && dol::u16(self.bytes, at + 14)? == 0,
+            matches!(repeat, 0 | 8) && dol::u16(&self.modifiers, at + 14)? == 0,
             "unsupported effect animation control"
         );
         let animation = ModelAnimation {
@@ -737,7 +814,7 @@ impl<'a> NativeBank<'a> {
         let mut at = usize::from(pointer);
         let mut explicit_set = HashSet::new();
         loop {
-            let opcode = dol::u16(self.bytes, at)?;
+            let opcode = dol::u16(&self.modifiers, at)?;
             if opcode == 65535 {
                 if let Some(animation) = birth.animation {
                     let model = birth
@@ -748,53 +825,42 @@ impl<'a> NativeBank<'a> {
                         "effect animation selects a different model"
                     );
                 }
-                for base in [
-                    0x34, 0x40, 0x4c, 0x58, 0x64, 0x70, 0x98, 0xa4, 0xb0, 0xbc, 0xc8,
-                ] {
-                    for axis in 0..3 {
-                        let target = base + axis * 4;
-                        let slot = Self::scalar_slot(birth, target, actor[0])?;
-                        if !explicit_set.contains(&target)
-                            && *slot == Some(ValueRange::fixed(row.float(usize::from(target))))
-                        {
-                            *slot = None;
-                        }
+                // Preserve explicit overrides even when equal to the actor's default.
+                let targets = (0x34..=0x78)
+                    .step_by(4)
+                    .chain([0x84])
+                    .chain((0x98..=0xd0).step_by(4));
+                for target in targets {
+                    let slot = Self::scalar_slot(birth, target, actor[0])?;
+                    if !explicit_set.contains(&target)
+                        && *slot == Some(ValueRange::fixed(row.float(usize::from(target))))
+                    {
+                        *slot = None;
                     }
-                }
-                let slot = Self::scalar_slot(birth, 0x84, actor[0])?;
-                if !explicit_set.contains(&0x84)
-                    && *slot == Some(ValueRange::fixed(row.float(0x84)))
-                {
-                    *slot = None;
                 }
                 return Ok(());
             }
             if opcode == 9 {
-                let target = dol::u16(self.bytes, at + 2)?;
-                let floats = (0..4)
-                    .map(|i| dol::u32(self.bytes, at + 4 + i * 4).map(f32::from_bits))
-                    .collect::<Result<Vec<_>>>()?;
+                let target = dol::u16(&self.modifiers, at + 2)?;
+                let polar = Row(self
+                    .modifiers
+                    .get(at..at + 24)
+                    .context("truncated effect polar modifier")?);
+                let angles = polar.vector(4);
+                let radius = polar.float(16);
                 ensure!(
-                    floats.iter().all(|value| value.is_finite()),
+                    angles.into_iter().all(f32::is_finite) && radius.is_finite(),
                     "invalid effect polar modifier"
                 );
-                let radius_jitter = i16::from_be_bytes(self.bytes[at + 20..at + 22].try_into()?);
-                let angle_jitter = i16::from_be_bytes(self.bytes[at + 22..at + 24].try_into()?);
+                let radius_jitter = polar.short(20);
+                let angle_jitter = polar.short(22);
                 let spread = PolarSpread {
-                    angles: floats[..3].try_into()?,
-                    radius: floats[3],
+                    angles,
+                    radius,
                     radius_jitter: f32::from(radius_jitter).abs() * 0.1,
                     angle_jitter: f32::from(angle_jitter).abs() * 0.1,
-                    radius_draw: (radius_jitter != 0).then(|| {
-                        let draw = state.draws + i64::from(birth.random_draws);
-                        birth.random_draws += 1;
-                        draw
-                    }),
-                    angle_draw: (angle_jitter != 0).then(|| {
-                        let draw = state.draws + i64::from(birth.random_draws);
-                        birth.random_draws += 1;
-                        draw
-                    }),
+                    radius_draw: (radius_jitter != 0).then(|| state.draw(birth)),
+                    angle_draw: (angle_jitter != 0).then(|| state.draw(birth)),
                 };
                 match target {
                     0x34 => {
@@ -824,11 +890,11 @@ impl<'a> NativeBank<'a> {
                 continue;
             }
             if opcode == 1 {
-                let target = dol::u16(self.bytes, at + 2)?;
+                let target = dol::u16(&self.modifiers, at + 2)?;
                 for axis in 0..3 {
                     let offset = target + axis * 4;
                     let value =
-                        f32::from_bits(dol::u32(self.bytes, at + 4 + usize::from(axis) * 4)?);
+                        f32::from_bits(dol::u32(&self.modifiers, at + 4 + usize::from(axis) * 4)?);
                     ensure!(value.is_finite(), "non-finite effect vector modifier");
                     *Self::scalar_slot(birth, offset, actor[0])? = Some(ValueRange::fixed(value));
                     explicit_set.insert(offset);
@@ -837,14 +903,14 @@ impl<'a> NativeBank<'a> {
                 continue;
             }
             if opcode == 18 {
-                let target = dol::u16(self.bytes, at + 2)?;
+                let target = dol::u16(&self.modifiers, at + 2)?;
                 let channels = match target {
                     0x18 => &mut birth.color,
                     0x20 => &mut birth.end_color,
                     _ => anyhow::bail!("unsupported packed effect color destination"),
                 };
                 for (channel, value) in channels.iter_mut().enumerate() {
-                    let raw = dol::u16(self.bytes, at + 4 + channel * 2)?;
+                    let raw = dol::u16(&self.modifiers, at + 4 + channel * 2)?;
                     ensure!(raw < 0x7ff8, "dynamic packed effect color is unsupported");
                     *value = Some(ValueRange::fixed(f32::from(raw as i16)));
                 }
@@ -853,7 +919,7 @@ impl<'a> NativeBank<'a> {
             }
             if opcode == 26 {
                 let words = (0..12)
-                    .map(|i| dol::u16(self.bytes, at + i * 2))
+                    .map(|i| dol::u16(&self.modifiers, at + i * 2))
                     .collect::<Result<Vec<_>>>()?;
                 ensure!(
                     words[0..4] == [26, 0x40, 0, 0]
@@ -880,26 +946,24 @@ impl<'a> NativeBank<'a> {
                 continue;
             }
             if matches!(opcode, 0 | 2 | 3 | 4 | 5 | 10 | 12 | 23 | 25) {
-                let target = dol::u16(self.bytes, at + 2)?;
+                let target = dol::u16(&self.modifiers, at + 2)?;
                 if opcode == 25 {
                     ensure!(
                         (0x2c..=0x2f).contains(&target),
                         "unsupported effect integer division destination"
                     );
                 }
-                let operand = dol::u16(self.bytes, at + 4)?;
+                let operand = dol::u16(&self.modifiers, at + 4)?;
                 let value = if opcode == 2 {
                     ensure!(
                         (1..0x7ff8).contains(&operand),
                         "invalid effect integer random range"
                     );
-                    let draw = state.draws + i64::from(birth.random_draws);
-                    birth.random_draws += 1;
                     ValueRange {
                         min: 0.,
                         max: f32::from(operand - 1),
                         step: 1.,
-                        draw: Some(draw),
+                        draw: Some(state.draw(birth)),
                         reverse: false,
                     }
                 } else if (0x7ffc..=0x7fff).contains(&operand) {
@@ -961,89 +1025,38 @@ impl<'a> NativeBank<'a> {
                     let field = BirthField::Uv(axis as u8);
                     let before = birth.uv[axis]
                         .unwrap_or(ValueRange::fixed(f32::from(row.short(usize::from(target)))));
-                    let existing = birth.sums.iter().position(|sum| sum.field == field);
-                    if existing.is_some()
-                        || (before.min != before.max
-                            && value.min != value.max
-                            && before.draw != value.draw)
-                    {
-                        let term = if opcode == 4 {
-                            ValueRange {
-                                min: -value.max,
-                                max: -value.min,
-                                step: value.step,
-                                draw: value.draw,
-                                reverse: !value.reverse,
-                            }
-                        } else {
-                            value
-                        };
-                        if let Some(index) = existing {
-                            birth.sums[index].terms.push(term);
-                        } else {
-                            birth.sums.push(BirthSum {
-                                field,
-                                terms: vec![before, term],
-                            });
-                        }
+                    if accumulate(&mut birth.sums, field, before, value, opcode == 4) {
                         birth.uv[axis] = None;
                         at += 8;
                         continue;
                     }
                 }
-                let slot = if (0x7ffc..=0x7fff).contains(&target) {
-                    &mut state.integers[usize::from(target - 0x7ffc)]
-                } else if (8..=14).contains(&target) && target.is_multiple_of(2) {
-                    &mut birth.uv[usize::from((target - 8) / 2)]
-                } else if (0x18..=0x26).contains(&target) && target.is_multiple_of(2) {
-                    let channel = usize::from((target - 0x18) / 2);
-                    if channel < 4 {
-                        &mut birth.color[channel]
-                    } else {
-                        &mut birth.end_color[channel - 4]
+                let index = usize::from(target);
+                let (slot, default) = match target {
+                    0x7ffc..=0x7fff => (&mut state.integers[index - 0x7ffc], 0),
+                    8..=14 if index.is_multiple_of(2) => {
+                        (&mut birth.uv[(index - 8) / 2], row.short(index))
                     }
-                } else if target == 0x12 {
-                    &mut birth.geometry_count
-                } else if target == 0x13 {
-                    &mut birth.phase
-                } else if opcode == 3 && target == 3 {
-                    &mut birth.alpha_palette
-                } else if target == 3 {
-                    &mut birth.palette
-                } else if target == 0x10 {
-                    &mut birth.lifetime
-                } else if target == 0xd4 {
-                    &mut birth.model
-                } else if target == 0x8d {
-                    &mut birth.uv[1]
-                } else if target == 0x30 {
-                    &mut birth.brighten_until
-                } else if target == 0x31 {
-                    &mut birth.fade_from
-                } else if (0x28..=0x2b).contains(&target) {
-                    &mut birth.brighten[usize::from(target - 0x28)]
-                } else if (0x2c..=0x2f).contains(&target) {
-                    &mut birth.fade[usize::from(target - 0x2c)]
-                } else {
-                    anyhow::bail!("unsupported effect integer destination {target:#x}")
+                    0x18..=0x1e if index.is_multiple_of(2) => {
+                        (&mut birth.color[(index - 0x18) / 2], row.short(index))
+                    }
+                    0x20..=0x26 if index.is_multiple_of(2) => {
+                        (&mut birth.end_color[(index - 0x20) / 2], row.short(index))
+                    }
+                    3 if opcode == 3 => (&mut birth.alpha_palette, i16::from(actor[4])),
+                    3 => (&mut birth.palette, i16::from(actor[3])),
+                    0x10 => (&mut birth.lifetime, row.short(index)),
+                    0x12 => (&mut birth.geometry_count, i16::from(actor[index])),
+                    0x13 => (&mut birth.phase, i16::from(actor[index])),
+                    0x28..=0x2b => (&mut birth.brighten[index - 0x28], i16::from(actor[index])),
+                    0x2c..=0x2f => (&mut birth.fade[index - 0x2c], i16::from(actor[index])),
+                    0x30 => (&mut birth.brighten_until, 0),
+                    0x31 => (&mut birth.fade_from, i16::from(actor[index])),
+                    0x8d => (&mut birth.uv[1], 0),
+                    0xd4 => (&mut birth.model, i16::from(actor[index])),
+                    _ => anyhow::bail!("unsupported effect integer destination {target:#x}"),
                 };
-                let initial = slot.unwrap_or_else(|| {
-                    if matches!(target, 8..=14 | 0x18..=0x26) {
-                        ValueRange::fixed(f32::from(row.short(usize::from(target))))
-                    } else if opcode == 3 && target == 3 {
-                        ValueRange::fixed(f32::from(actor[4]))
-                    } else if target == 0x12 || target == 0x13 || target == 3 {
-                        ValueRange::fixed(f32::from(actor[usize::from(target)]))
-                    } else if target == 0x10 {
-                        ValueRange::fixed(f32::from(row.short(16)))
-                    } else if target == 0xd4 {
-                        ValueRange::fixed(f32::from(actor[212]))
-                    } else if target == 0x31 || (0x28..=0x2f).contains(&target) {
-                        ValueRange::fixed(f32::from(actor[usize::from(target)]))
-                    } else {
-                        ValueRange::fixed(0.)
-                    }
-                });
+                let initial = slot.unwrap_or_else(|| ValueRange::fixed(f32::from(default)));
                 let result = match opcode {
                     3 | 12 | 4 | 23 => {
                         let sign = if matches!(opcode, 4 | 23) { -1. } else { 1. };
@@ -1102,7 +1115,7 @@ impl<'a> NativeBank<'a> {
                 continue;
             }
             if opcode == 21 {
-                let flags = dol::u32(self.bytes, at + 4)?;
+                let flags = dol::u32(&self.modifiers, at + 4)?;
                 ensure!(
                     flags & !0x10400020 == 0,
                     "unsupported effect modifier flags"
@@ -1120,26 +1133,21 @@ impl<'a> NativeBank<'a> {
                 matches!(opcode, 7 | 8 | 11 | 13 | 14 | 15),
                 "unsupported effect modifier opcode {opcode}"
             );
-            let target = dol::u16(self.bytes, at + 2)?;
+            let target = dol::u16(&self.modifiers, at + 2)?;
             if opcode == 7 && target == 0x80 {
                 ensure!(
                     actor[0] == 4
                         && row.word(20) & 0x4000_0000 != 0
-                        && dol::u32(self.bytes, at + 8)? == 0
-                        && f32::from_bits(dol::u32(self.bytes, at + 4)?).is_finite(),
+                        && dol::u32(&self.modifiers, at + 8)? == 0
+                        && f32::from_bits(dol::u32(&self.modifiers, at + 4)?).is_finite(),
                     "unsupported owner-bone auxiliary scalar"
                 );
                 at += 12;
                 continue;
             }
-            if opcode == 7 || opcode == 11 {
-                explicit_set.insert(target);
-            }
             let value = if opcode == 11 {
-                let range = i16::from_be_bytes(self.bytes[at + 4..at + 6].try_into()?);
+                let range = dol::signed(&self.modifiers, at + 4)?;
                 let extent = (f32::from(range).abs() - 1.) * 0.1;
-                let draw = state.draws + i64::from(birth.random_draws);
-                birth.random_draws += 1;
                 ValueRange {
                     min: if range == 0 {
                         f32::from(i16::MIN) * 0.1
@@ -1152,21 +1160,20 @@ impl<'a> NativeBank<'a> {
                         extent
                     },
                     step: if range == 1 || range == -1 { 0. } else { 0.1 },
-                    draw: Some(draw),
+                    draw: Some(state.draw(birth)),
                     reverse: false,
                 }
             } else {
-                let source = dol::u16(self.bytes, at + 8)?;
+                let source = dol::u16(&self.modifiers, at + 8)?;
                 if (0x7ff8..=0x7ffb).contains(&source) {
-                    explicit_set.insert(target);
                     state.scratch[usize::from(source - 0x7ff8)]
                         .context("effect modifier reads empty scalar scratch")?
                 } else {
                     ensure!(
-                        dol::u32(self.bytes, at + 8)? == 0,
+                        dol::u32(&self.modifiers, at + 8)? == 0,
                         "dynamic effect modifier needs decoding"
                     );
-                    let value = f32::from_bits(dol::u32(self.bytes, at + 4)?);
+                    let value = f32::from_bits(dol::u32(&self.modifiers, at + 4)?);
                     ensure!(value.is_finite(), "non-finite effect modifier");
                     ValueRange::fixed(value)
                 }
@@ -1180,53 +1187,28 @@ impl<'a> NativeBank<'a> {
                 (opcode != 7 && opcode != 11 && target < 0x7ff8)
                     .then(|| ValueRange::fixed(row.float(usize::from(target))))
             });
-            let yaw_heading = if actor[0] == 3 && target == 0x5c {
-                Some(if birth.angles[1].is_some() {
-                    birth.yaw_heading
-                } else {
-                    1.
-                })
-            } else {
-                None
-            };
-            let sum_field = if (0x34..=0x3c).contains(&target) {
-                Some(BirthField::Offset(((target - 0x34) / 4) as u8))
-            } else if (0x40..=0x48).contains(&target) {
-                Some(BirthField::Velocity(((target - 0x40) / 4) as u8))
-            } else if (0xb0..=0xb8).contains(&target) {
-                Some(BirthField::Size(((target - 0xb0) / 4) as u8))
-            } else {
-                None
-            }
-            .filter(|_| target.is_multiple_of(4));
-            if inherited
-                && matches!(opcode, 8 | 13)
+            let sum_field = vector_field(target).and_then(|(base, axis)| {
+                let axis = axis as u8;
+                match base {
+                    0x34 => Some(BirthField::Offset(axis)),
+                    0x40 => Some(BirthField::Velocity(axis)),
+                    0xb0..0xe0 if actor[0] == 15 => Some(BirthField::QuadVertex {
+                        corner: ((base - 0xb0) / 12) as u8,
+                        axis,
+                    }),
+                    0xe0.. if actor[0] == 15 => Some(BirthField::QuadVertexVelocity {
+                        corner: ((base - 0xe0) / 12) as u8,
+                        axis,
+                    }),
+                    0xb0 => Some(BirthField::Size(axis)),
+                    _ => None,
+                }
+            });
+            if matches!(opcode, 8 | 13)
                 && let Some(field) = sum_field
             {
-                let before = initial.context("grouped effect has no initial scalar")?;
-                let existing = birth.sums.iter().position(|sum| sum.field == field);
-                let independent =
-                    before.min != before.max && value.min != value.max && before.draw != value.draw;
-                if independent || existing.is_some() {
-                    let term = if opcode == 13 {
-                        ValueRange {
-                            min: -value.max,
-                            max: -value.min,
-                            step: value.step,
-                            draw: value.draw,
-                            reverse: !value.reverse,
-                        }
-                    } else {
-                        value
-                    };
-                    if let Some(index) = existing {
-                        birth.sums[index].terms.push(term);
-                    } else {
-                        birth.sums.push(BirthSum {
-                            field,
-                            terms: vec![before, term],
-                        });
-                    }
+                let before = initial.context("effect has no initial scalar")?;
+                if accumulate(&mut birth.sums, field, before, value, opcode == 13) {
                     *Self::scalar_slot(birth, target, actor[0])? = None;
                     explicit_set.insert(target);
                     at += 12;
@@ -1237,27 +1219,31 @@ impl<'a> NativeBank<'a> {
                 value
             } else if opcode == 8 || opcode == 13 {
                 let initial = initial.context("effect scratch arithmetic before initialization")?;
+                let correlated = initial.draw.is_some() && initial.draw == value.draw;
                 ensure!(
-                    initial.min == initial.max || value.min == value.max,
-                    "independent effect variations need decoding"
+                    initial.min == initial.max || value.min == value.max || correlated,
+                    "independent effect variations need decoding at {at:#x}, target {target:#x}"
                 );
                 let sign = if opcode == 13 { -1. } else { 1. };
-                let (value_start, value_end) = if value.reverse {
-                    (value.max, value.min)
-                } else {
-                    (value.min, value.max)
+                let endpoints = |v: ValueRange| {
+                    if v.reverse {
+                        (v.max, v.min)
+                    } else {
+                        (v.min, v.max)
+                    }
                 };
-                let (start, end) = if initial.reverse {
-                    (initial.max, initial.min)
-                } else {
-                    (initial.min, initial.max)
-                };
+                let (value_start, value_end) = endpoints(value);
+                let (start, end) = endpoints(initial);
                 let a = start + sign * value_start;
                 let b = end + sign * value_end;
                 ValueRange {
                     min: a.min(b),
                     max: a.max(b),
-                    step: if initial.min == initial.max {
+                    step: if initial.min != initial.max && value.min != value.max && correlated {
+                        let initial_step = initial.step * if initial.reverse { -1. } else { 1. };
+                        let value_step = value.step * if value.reverse { -1. } else { 1. };
+                        (initial_step + sign * value_step).abs()
+                    } else if initial.min == initial.max {
                         value.step
                     } else {
                         initial.step
@@ -1276,15 +1262,7 @@ impl<'a> NativeBank<'a> {
                 } else {
                     value.min
                 };
-                let a = initial.min * factor;
-                let b = initial.max * factor;
-                ValueRange {
-                    min: a.min(b),
-                    max: a.max(b),
-                    step: initial.step * factor.abs(),
-                    draw: initial.draw,
-                    reverse: initial.reverse ^ factor.is_sign_negative(),
-                }
+                scaled(initial, factor)
             };
             // The native draw still advances `random_draws`, but a collapsed
             // range carries no randomness into the authored birth value.
@@ -1292,7 +1270,12 @@ impl<'a> NativeBank<'a> {
                 result = ValueRange::fixed(result.min);
             }
             result.validate()?;
-            if let Some(heading) = yaw_heading {
+            if actor[0] == 3 && target == 0x5c {
+                let heading = if birth.angles[1].is_some() {
+                    birth.yaw_heading
+                } else {
+                    1.
+                };
                 birth.yaw_heading = match opcode {
                     7 | 11 => 0.,
                     14 => heading * value.min,
@@ -1314,11 +1297,11 @@ impl<'a> NativeBank<'a> {
         }
     }
 
-    fn delayed_motion(&self, pointer: u16) -> Result<MotionChange> {
+    fn delayed_motion(&self, pointer: u16, state: &mut EditState) -> Result<MotionChange> {
         let mut at = usize::from(pointer);
         let mut motion = MotionChange::default();
         loop {
-            let opcode = dol::u16(self.bytes, at)?;
+            let opcode = dol::u16(&self.modifiers, at)?;
             if opcode == 65535 {
                 return Ok(motion);
             }
@@ -1332,12 +1315,35 @@ impl<'a> NativeBank<'a> {
                 continue;
             }
             ensure!(
-                matches!(opcode, 7 | 8 | 14 | 30) && dol::u32(self.bytes, at + 8)? == 0,
+                matches!(opcode, 7 | 8 | 14 | 30) && dol::u32(&self.modifiers, at + 8)? == 0,
                 "unsupported delayed effect motion edit"
             );
-            let target = dol::u16(self.bytes, at + 2)?;
-            let value = f32::from_bits(dol::u32(self.bytes, at + 4)?);
+            let target = dol::u16(&self.modifiers, at + 2)?;
+            let value = f32::from_bits(dol::u32(&self.modifiers, at + 4)?);
             ensure!(value.is_finite(), "non-finite delayed effect motion");
+            if (0x7ff8..=0x7ffb).contains(&target) {
+                ensure!(
+                    matches!(opcode, 7 | 8 | 14),
+                    "unsupported delayed scratch edit"
+                );
+                let slot = &mut state.scratch[usize::from(target - 0x7ff8)];
+                let result = if opcode == 7 {
+                    ValueRange::fixed(value)
+                } else {
+                    let mut range = slot.context("delayed effect scratch is empty")?;
+                    if opcode == 8 {
+                        range.min += value;
+                        range.max += value;
+                    } else {
+                        range = scaled(range, value);
+                    }
+                    range
+                };
+                result.validate()?;
+                *slot = Some(result);
+                at += 12;
+                continue;
+            }
             if opcode == 30 {
                 let forward = motion.forward_motion.get_or_insert_default();
                 match target {
@@ -1348,161 +1354,196 @@ impl<'a> NativeBank<'a> {
                 at += 12;
                 continue;
             }
-            if matches!(opcode, 8 | 14) {
-                ensure!(
-                    (0x40..=0x48).contains(&target) && (target - 0x40).is_multiple_of(4),
-                    "unsupported delayed effect velocity arithmetic target {target:#x}"
-                );
-                let axis = usize::from((target - 0x40) / 4);
-                if opcode == 8 {
-                    motion.velocity_add.get_or_insert([0.; 3])[axis] += value;
+            let invalid = || {
+                if opcode == 7 {
+                    anyhow::anyhow!("unsupported delayed effect motion target {target:#x}")
                 } else {
+                    anyhow::anyhow!(
+                        "unsupported delayed effect velocity arithmetic target {target:#x}"
+                    )
+                }
+            };
+            let (base, axis) = vector_field(target).ok_or_else(invalid)?;
+            let add = match base {
+                0x40 => Some(&mut motion.velocity_add),
+                0x58 => Some(&mut motion.angles_add),
+                0x64 => Some(&mut motion.angular_velocity_add),
+                _ => None,
+            };
+            match opcode {
+                8 => add.ok_or_else(invalid)?.get_or_insert([0.; 3])[axis] += value,
+                14 if base == 0x40 => {
                     motion.velocity_scale.get_or_insert([1.; 3])[axis] *= value;
                     if let Some(add) = &mut motion.velocity_add {
                         add[axis] *= value;
                     }
                 }
-                at += 12;
-                continue;
-            }
-            let vectors: [(u16, &mut [Option<f32>; 3]); 7] = [
-                (0x34, &mut motion.offset),
-                (0x40, &mut motion.velocity),
-                (0x4c, &mut motion.acceleration),
-                (0x64, &mut motion.angular_velocity),
-                (0xb0, &mut motion.size),
-                (0xbc, &mut motion.size_velocity),
-                (0xc8, &mut motion.size_acceleration),
-            ];
-            let mut found = false;
-            for (base, vector) in vectors {
-                if (base..=base + 8).contains(&target) && (target - base).is_multiple_of(4) {
-                    vector[usize::from((target - base) / 4)] = Some(value);
-                    found = true;
-                    break;
+                7 => {
+                    let vector = match base {
+                        0x34 => &mut motion.offset,
+                        0x40 => &mut motion.velocity,
+                        0x4c => &mut motion.acceleration,
+                        0x58 => &mut motion.angles,
+                        0x64 => &mut motion.angular_velocity,
+                        0xb0 => &mut motion.size,
+                        0xbc => &mut motion.size_velocity,
+                        0xc8 => &mut motion.size_acceleration,
+                        _ => return Err(invalid()),
+                    };
+                    vector[axis] = Some(value);
+                    if let Some(Some(add)) = add {
+                        add[axis] = 0.;
+                    }
+                    if base == 0x40
+                        && let Some(scale) = &mut motion.velocity_scale
+                    {
+                        scale[axis] = 1.;
+                    }
                 }
-            }
-            ensure!(
-                found,
-                "unsupported delayed effect motion target {target:#x}"
-            );
-            if (0x40..=0x48).contains(&target) {
-                let axis = usize::from((target - 0x40) / 4);
-                if let Some(add) = &mut motion.velocity_add {
-                    add[axis] = 0.;
-                }
-                if let Some(scale) = &mut motion.velocity_scale {
-                    scale[axis] = 1.;
-                }
+                _ => return Err(invalid()),
             }
             at += 12;
         }
     }
 
-    pub fn simple_program(&self, index: usize) -> Result<Vec<ScheduledEvent>> {
+    pub(crate) fn simple_program(&self, index: usize) -> Result<Vec<ScheduledEvent>> {
         self.program(index, None)
     }
 
-    pub fn grouped_program(&self, index: usize, bones: &[String]) -> Result<Vec<ScheduledEvent>> {
-        self.program(index, Some(bones))
+    fn schedule(
+        &self,
+        index: usize,
+        bones: Option<&[String]>,
+    ) -> Result<Vec<(u32, Command, bool)>> {
+        let start = *self.roots.get(index).context("effect program is absent")?;
+        let mut rows = self
+            .commands
+            .get(start..)
+            .context("effect command root exceeds bank")?
+            .iter();
+        let mut at = 0;
+        let mut events = Vec::new();
+        loop {
+            let &row = rows.next().context("unterminated effect program")?;
+            at = at.max(row.age.max(0) as u32);
+            match row.opcode {
+                254 => break,
+                255 => {
+                    let &payload = rows.next().context("effect repeat has no payload")?;
+                    let interval = (row.operand as i16).max(0) as u32;
+                    for emission in 0..row.argument.max(1) {
+                        events.push((at + u32::from(emission) * interval, true, payload));
+                    }
+                }
+                _ => events.push((at, false, row)),
+            }
+        }
+        // Ties preserve source order, with ordinary events before repeats.
+        events.retain(|(tick, repeated, _)| !repeated || *tick < at);
+        events.sort_by_key(|&(tick, repeated, _)| (tick, repeated));
+        let mut expanded = Vec::new();
+        for (tick, repeated, row) in events {
+            if row.opcode >= 252 || !(250..=253).contains(&row.argument) {
+                expanded.push((tick, row, false));
+                continue;
+            }
+            ensure!(!repeated, "repeated effect origin groups are unsupported");
+            let bones = bones.context("effect origin group has no owner bones")?;
+            let prefix = format!("ef{:02}", row.argument - 250);
+            let mut inherited = false;
+            for (bone, name) in bones.iter().enumerate() {
+                if name.to_ascii_lowercase().starts_with(&prefix) {
+                    ensure!(
+                        (1..128).contains(&bone),
+                        "effect origin group bone is out of range"
+                    );
+                    expanded.push((
+                        tick,
+                        Command {
+                            argument: bone as u8,
+                            ..row
+                        },
+                        inherited,
+                    ));
+                    inherited = true;
+                }
+            }
+            ensure!(inherited, "effect origin group {prefix} is empty");
+        }
+        Ok(expanded)
     }
 
     fn program(&self, index: usize, bones: Option<&[String]>) -> Result<Vec<ScheduledEvent>> {
-        ensure!(index < self.count, "effect program is absent");
-        let start = usize::from(dol::u16(self.roots, index * 2)?);
-        let commands = self
-            .commands
-            .get(start..)
-            .context("effect command root exceeds bank")?;
-        let mut at = 0;
-        type PendingCommand = (u32, Option<(u16, u32)>, u8, u8, u16);
-
-        let mut pending: Vec<PendingCommand> = Vec::new();
-        let mut rows = commands.as_chunks::<6>().0.iter();
-        while let Some(row) = rows.next() {
-            let age = i16::from_be_bytes(row[..2].try_into()?);
-            at = at.max(age.max(0) as u32);
-            let command = row[2];
-            if command == 254 {
-                let end = at;
-                let mut events = Vec::new();
-                for (order, (at, repeat, command, argument, operand)) in
-                    pending.into_iter().enumerate()
-                {
-                    if let Some((count, interval)) = repeat {
-                        for emission in 0..count {
-                            let tick = at + u32::from(emission) * interval;
-                            if tick < end {
-                                events.push((tick, true, order, command, argument, operand));
-                            }
-                        }
-                    } else {
-                        events.push((at, false, order, command, argument, operand));
+        let mut state = EditState::default();
+        let mut retained_spawns = Vec::new();
+        let mut spawns = 0;
+        let mut events = Vec::new();
+        for (at, row, inherited) in self.schedule(index, bones)? {
+            let Command {
+                opcode: command,
+                argument,
+                operand,
+                ..
+            } = row;
+            let operation = match command {
+                252 => EffectOperation::Sound {
+                    id: operand,
+                    priority: argument,
+                },
+                253 => EffectOperation::SetMotion {
+                    spawn: *retained_spawns
+                        .get(usize::from(argument))
+                        .context("delayed effect refers to missing retained spawn")?,
+                    motion: Box::new(self.delayed_motion(operand, &mut state)?),
+                },
+                0..=251 => {
+                    let actor = self.actor(command)?;
+                    if actor[0] == 0
+                        && actor
+                            .iter()
+                            .enumerate()
+                            .all(|(index, &byte)| byte == if index == 50 { 255 } else { 0 })
+                    {
+                        continue;
                     }
-                }
-                events.sort_by_key(|(tick, repeated, order, _, _, _)| (*tick, *repeated, *order));
-                let mut expanded = Vec::new();
-                for (at, repeated, order, command, argument, operand) in events {
-                    if command < 252 && (250..=253).contains(&argument) {
-                        ensure!(!repeated, "repeated effect origin groups are unsupported");
-                        let bones = bones.context("effect origin group has no owner bones")?;
-                        let prefix = format!("ef{:02}", argument - 250);
-                        let mut first = true;
-                        for (bone, name) in bones.iter().enumerate() {
-                            if name.starts_with(&prefix) {
-                                ensure!(
-                                    (1..128).contains(&bone),
-                                    "effect origin group bone is out of range"
-                                );
-                                expanded.push((
-                                    at, repeated, order, command, bone as u8, operand, !first,
-                                ));
-                                first = false;
-                            }
+                    if actor[0] == 22 {
+                        EffectOperation::Shake {
+                            duration: u32::try_from(Row(actor).short(16))?,
+                            amplitude: Row(actor).word(20),
                         }
-                        ensure!(!first, "effect origin group {prefix} is empty");
+                    } else if actor[0] == 24 {
+                        let Declaration::StageTint { color, duration } =
+                            self.simple_particle(command)?
+                        else {
+                            unreachable!()
+                        };
+                        EffectOperation::StageTint { color, duration }
+                    } else if actor[0] == 25 {
+                        let Declaration::Notice { text } = self.simple_particle(command)? else {
+                            unreachable!()
+                        };
+                        EffectOperation::Notice { text }
                     } else {
-                        expanded.push((at, repeated, order, command, argument, operand, false));
-                    }
-                }
-                let mut state = EditState::default();
-                let mut retained_spawns = Vec::new();
-                let mut spawns = 0;
-                let mut previous_birth: Option<ParticleBirth> = None;
-                return expanded.into_iter().filter(|(_, _, _, command, _, _, _)| {
-                    *command >= 252 || self.actor(*command).map(|actor| {
-                        actor[0] != 0 || !actor.iter().enumerate().all(|(index, &byte)| byte == if index == 50 { 255 } else { 0 })
-                    }).unwrap_or(true)
-                }).map(|(at, _, _, command, argument, operand, inherited)| {
-                    let operation = if command == 252 {
-                        EffectOperation::Sound { id: u16::from(argument), priority: operand as u8 }
-                    } else if command == 253 {
-                        EffectOperation::SetMotion {
-                            spawn: *retained_spawns.get(usize::from(argument))
-                                .context("delayed effect refers to missing retained spawn")?,
-                            motion: Box::new(self.delayed_motion(operand)?),
-                        }
-                    } else {
-                        ensure!(command < 252, "effect program requires retained edit");
-                        let actor = self.actor(command)?;
-                        if actor[0] == 22 {
-                            EffectOperation::Shake {
-                                duration: u32::try_from(Row(actor).short(16))?,
-                                amplitude: Row(actor).word(20),
-                            }
-                        } else if actor[0] == 24 {
-                            let Declaration::StageTint { color, duration } = self.simple_particle(command)? else { unreachable!() };
-                            EffectOperation::StageTint { color, duration }
-                        } else if actor[0] == 25 {
-                            let Declaration::Notice { text } = self.simple_particle(command)? else { unreachable!() };
-                            EffectOperation::Notice { text }
-                        } else {
-                        ensure!(argument < 128, "unsupported effect origin selector {argument} for actor {command}");
+                        ensure!(
+                            argument < 128,
+                            "unsupported effect origin selector {argument} for actor {command}"
+                        );
                         ensure!(actor[0] != 0, "effect spawn refers to an empty actor");
                         let mut birth = if inherited {
-                            let mut previous = previous_birth.clone().context("grouped effect has no predecessor")?;
+                            let Some(ScheduledEvent {
+                                operation: EffectOperation::Spawn { birth, .. },
+                                ..
+                            }) = events.last()
+                            else {
+                                anyhow::bail!("grouped effect has no predecessor");
+                            };
+                            let mut previous = ParticleBirth::clone(birth);
                             if let Some(lifetime) = &mut previous.lifetime
-                                && lifetime.min > 0. { lifetime.min -= 1.; lifetime.max -= 1.; }
+                                && lifetime.min > 0.
+                            {
+                                lifetime.min -= 1.;
+                                lifetime.max -= 1.;
+                            }
                             previous.random_draws = 0;
                             previous
                         } else {
@@ -1512,81 +1553,81 @@ impl<'a> NativeBank<'a> {
                         let (mut blend, mut palette) = (None, None);
                         let mut edits = usize::from(operand);
                         if edits != 0 {
-                            while dol::u16(self.bytes, edits)? == 10
-                                && matches!(dol::u16(self.bytes, edits + 2)?, 1 | 3)
+                            while dol::u16(&self.modifiers, edits)? == 10
+                                && matches!(dol::u16(&self.modifiers, edits + 2)?, 1 | 3)
                             {
-                                let target = dol::u16(self.bytes, edits + 2)?;
-                                let value = u8::try_from(dol::u16(self.bytes, edits + 4)?)?;
-                                if target == 1 { ensure!(value <= 1, "unsupported effect blend"); blend = Some(value); }
-                                else { palette = Some(value); }
+                                let target = dol::u16(&self.modifiers, edits + 2)?;
+                                let value = u8::try_from(dol::u16(&self.modifiers, edits + 4)?)?;
+                                if target == 1 {
+                                    ensure!(value <= 1, "unsupported effect blend");
+                                    blend = Some(value);
+                                } else {
+                                    palette = Some(value);
+                                }
                                 edits += 8;
                             }
-                            self.scalar_edits(actor, u16::try_from(edits)?, &mut birth, &mut state, inherited)?;
+                            self.scalar_edits(
+                                actor,
+                                u16::try_from(edits)?,
+                                &mut birth,
+                                &mut state,
+                                inherited,
+                            )?;
                         }
                         if let Some(lifetime) = &mut birth.lifetime
-                            && lifetime.min > 0. { lifetime.min += 1.; lifetime.max += 1.; }
-                        if actor[0] == 3 && matches!(blend.unwrap_or(actor[1]), 1 | 2)
+                            && lifetime.min > 0.
+                        {
+                            lifetime.min += 1.;
+                            lifetime.max += 1.;
+                        }
+                        if actor[0] == 3
+                            && matches!(blend.unwrap_or(actor[1]), 1 | 2)
                             && let Some(animation) = &mut birth.animation
                         {
                             animation.frame += animation.rate;
                         }
                         if Row(actor).word(20) & 0x20000 != 0 {
                             birth.model_parent = Some(ModelParent {
-                                spawn: *retained_spawns.get(usize::from(actor[141]))
-                                    .context("effect model attachment has no earlier retained birth")?,
+                                spawn: *retained_spawns.get(usize::from(actor[141])).context(
+                                    "effect model attachment has no earlier retained birth",
+                                )?,
                                 joint: actor[140],
                             });
                         }
                         state.draws += i64::from(birth.random_draws);
-                        if Row(actor).word(20) & 0x40000 != 0 { retained_spawns.push(spawns); }
-                        spawns += 1;
-                        previous_birth = Some(birth.clone());
-                        EffectOperation::Spawn { particle: command, blend, palette, birth: Box::new(birth) }
+                        if Row(actor).word(20) & 0x40000 != 0 {
+                            retained_spawns.push(spawns);
                         }
-                    };
-                    Ok(ScheduledEvent { at, operation })
-                }).collect();
-            }
-            let repeat = if command == 255 {
-                Some((
-                    u16::from(row[3].max(1)),
-                    (dol::u16(row, 4)? as i16).max(0) as u32,
-                ))
-            } else {
-                None
+                        spawns += 1;
+                        EffectOperation::Spawn {
+                            particle: command,
+                            blend,
+                            palette,
+                            birth: Box::new(birth),
+                        }
+                    }
+                }
+                _ => anyhow::bail!("effect program requires retained edit"),
             };
-            let row = if repeat.is_some() {
-                rows.next().context("effect repeat has no payload")?
-            } else {
-                row
-            };
-            let command = row[2];
-            let argument = row[3];
-            let operand = dol::u16(row, 4)?;
-            pending.push((at, repeat, command, argument, operand));
+            events.push(ScheduledEvent { at, operation });
         }
-        anyhow::bail!("unterminated effect program")
+        Ok(events)
     }
 }
 
-pub(crate) fn label(declaration: &Declaration) -> String {
-    if let Declaration::ModelParticle { visual, .. } = declaration {
-        let blend = match visual.blend {
-            0 => "alpha",
-            1 => "additive",
-            2 => "subtractive",
-            _ => "effect",
-        };
-        return format!("{blend}-model");
-    }
-    let Declaration::Particle { visual, .. } = declaration else {
-        return "effect".into();
-    };
-    let blend = match visual.blend {
+fn label(declaration: &Declaration) -> String {
+    let blend = |mode| match mode {
         0 => "alpha",
         1 => "additive",
         2 => "subtractive",
         _ => "effect",
+    };
+    let visual = match declaration {
+        Declaration::ModelParticle { visual, .. } => {
+            return format!("{}-model", blend(visual.blend));
+        }
+        Declaration::Particle { visual, .. } => visual,
+        _ => return "effect".into(),
     };
     let facing = match visual.orientation {
         Orientation::Billboard => "billboard-",
@@ -1608,10 +1649,11 @@ pub(crate) fn label(declaration: &Declaration) -> String {
         ParticleShape::Ribbon { .. } => "ribbon",
         ParticleShape::VertexQuad { .. } => "vertex-quad",
         ParticleShape::TriangleBand => "triangle-band",
+        ParticleShape::SquareBand => "square-band",
         ParticleShape::Unsupported { .. } => "unsupported-geometry",
         _ => "effect",
     };
-    format!("{blend}-{facing}{shape}")
+    format!("{}-{facing}{shape}", blend(visual.blend))
 }
 
 pub(crate) fn name_programs(
@@ -1631,7 +1673,12 @@ pub(crate) fn name_programs(
     let mut remap = BTreeMap::new();
     let mut counts = BTreeMap::<String, usize>::new();
     for actor in used {
-        let mut declaration = bank.simple_particle(actor)?;
+        let mut declaration = bank.simple_particle(actor).with_context(|| {
+            format!(
+                "effect actor {actor}, kind {}",
+                bank.actor(actor).map(|row| row[0]).unwrap_or(255)
+            )
+        })?;
         bind(actor, &mut declaration)?;
         let special = include.contains(&actor) && actor == 19;
         if !special && let Some(index) = templates.iter().position(|old| old == &declaration) {
@@ -1661,154 +1708,33 @@ pub(crate) fn name_programs(
     Ok((names, templates))
 }
 
-enum Resident {
-    Common,
-    Techniques,
-}
-
-fn resident_banks(usual: &[u8]) -> Result<[NativeBank<'_>; 2]> {
-    Ok([
-        NativeBank::read(battle_effect_media::member(usual, 2)?)?,
-        NativeBank::read(battle_effect_media::member(usual, 3)?)?,
-    ])
-}
-
-fn resident_bindings(banks: &[NativeBank<'_>; 2]) -> Result<Vec<(u8, u8)>> {
-    let mut bindings = Vec::new();
-    for source in banks {
-        for (index, actor) in source.actors.as_chunks::<352>().0.iter().enumerate() {
-            if let Ok(Declaration::Particle { visual, .. }) =
-                source.simple_particle(u8::try_from(index)?)
-                && let ParticleTexture::Atlas { slot, .. } = visual.texture
-            {
-                bindings.push((slot, actor[6]));
-            }
-        }
-    }
-    // Stored scene effects also select this resident window (for example,
-    // Dreaded Wave). It must exist in the common artwork before scene lookup.
-    bindings.push((0, 32));
-    Ok(bindings)
-}
-
-type TextureSlots = BTreeMap<(u8, u8), u8>;
-type ResidentTextures = BTreeMap<u8, Vec<resonance_content::battle_effect::EffectTexture>>;
-
-fn resident_atlas(
-    bindings: Vec<(u8, u8)>,
-    mut atlas: ResidentAtlas,
-) -> Result<(ResidentTextures, TextureSlots)> {
-    let mut sets = BTreeMap::new();
-    for (slot, stride) in bindings {
-        if let Some(entries) = atlas.get_mut(&slot) {
-            let set = AtlasEntry::register(entries, |capacity| {
-                if capacity == 0 || stride == 0 {
-                    capacity
-                } else {
-                    usize::from(stride)
-                }
-            })?;
-            sets.insert((slot, stride), set);
-        }
-    }
-    let textures = atlas
-        .into_iter()
-        .map(|(slot, entries)| {
-            (
-                slot,
-                entries.into_iter().map(|entry| entry.effect).collect(),
-            )
+/// Bind palette strides before interning declarations. A controller we cannot
+/// decode leaves an explicit whole-program marker instead of a partial effect.
+pub fn decode_effect_bank(
+    bank: &NativeBank<'_>,
+    bones: &[String],
+    include: &[u8],
+    mut bind: impl FnMut(u8, &mut Declaration) -> Result<()>,
+) -> Result<Definition> {
+    let mut programs = (0..bank.roots.len())
+        .map(|index| match bank.program(index, Some(bones)) {
+            Ok(program) => program,
+            Err(error) => vec![ScheduledEvent {
+                at: 0,
+                operation: EffectOperation::Unsupported {
+                    reason: format!("effect program {index}: {error:#}"),
+                },
+            }],
         })
-        .collect();
-    Ok((textures, sets))
-}
-
-/// Resolve local effect actor strides against the resident atlas definition.
-/// This uses the same palette deduplication as the common bank but writes no media.
-pub(crate) fn resident_palette_sets(root: &Path) -> Result<BTreeMap<(u8, u8), u8>> {
-    let usual = resident_archive(root)?;
-    let banks = resident_banks(&usual)?;
-    Ok(resident_atlas(resident_bindings(&banks)?, read_atlases(&usual, None)?.0)?.1)
-}
-
-pub fn cook_common_effects(root: &Path, library: &Path) -> Result<()> {
-    cook_one(root, library, Resident::Common)
-}
-
-pub fn cook_technique_effects(root: &Path, library: &Path) -> Result<()> {
-    cook_one(root, library, Resident::Techniques)
-}
-
-fn cook_one(root: &Path, library: &Path, owner: Resident) -> Result<()> {
-    let usual = resident_archive(root)?;
-    let banks = resident_banks(&usual)?;
-    let (textures, sets) =
-        resident_atlas(resident_bindings(&banks)?, read_atlases(&usual, None)?.0)?;
-    let artwork = Artwork {
-        textures,
-        models: model_artwork(&usual, None)?,
-    };
-    write_resident(library, &banks, artwork, &sets, &[owner])
-}
-
-fn write_resident(
-    library: &Path,
-    banks: &[NativeBank<'_>; 2],
-    artwork: Artwork,
-    sets: &BTreeMap<(u8, u8), u8>,
-    selected: &[Resident],
-) -> Result<()> {
-    for owner in selected {
-        let (bank, directory, include): (_, _, &[u8]) = match owner {
-            Resident::Common => (&banks[0], "common", &[19]),
-            Resident::Techniques => (&banks[1], "techniques", &[]),
-        };
-        let mut programs = (0..bank.count)
-            .map(|index| bank.simple_program(index))
-            .collect::<Result<Vec<_>>>()?;
-        let (template_names, templates) =
-            name_programs(bank, &mut programs, include, |actor, declaration| {
-                if let Declaration::Particle { visual, .. } = declaration
-                    && let ParticleTexture::Atlas {
-                        slot, palette_set, ..
-                    } = &mut visual.texture
-                {
-                    *palette_set = *sets
-                        .get(&(*slot, bank.actor(actor)?[6]))
-                        .context("effect atlas palette binding is missing")?;
-                }
-                Ok(())
-            })?;
-        let definition = Definition {
-            programs,
-            template_names,
-            templates,
-            artwork: Some(artwork.clone()),
-        };
-        crate::output::json(
-            &library.join(format!("battle/effects/{directory}/effects.jsonc")),
-            &definition,
-        )?;
-    }
-    Ok(())
-}
-
-/// Convert the shared resident effect library once, with one owner for each file.
-pub fn cook(root: &Path, library: &Path) -> Result<()> {
-    battle_effect_tints::cook(root, library)?;
-    eprintln!("  Cooking shared battle effect atlas pages");
-    let usual = resident_archive(root)?;
-    let (atlas, _) = read_atlases(&usual, Some(library))?;
-    eprintln!("  Cooking shared battle effect models");
-    let models = model_artwork(&usual, Some(library))?;
-    eprintln!("  Building common and technique battle effect bindings");
-    let banks = resident_banks(&usual)?;
-    let (textures, sets) = resident_atlas(resident_bindings(&banks)?, atlas)?;
-    write_resident(
-        library,
-        &banks,
-        Artwork { textures, models },
-        &sets,
-        &[Resident::Common, Resident::Techniques],
-    )
+        .collect::<Vec<_>>();
+    let (template_names, templates) =
+        name_programs(bank, &mut programs, include, |actor, declaration| {
+            bind(bank.actor(actor)?[6], declaration)
+        })?;
+    Ok(Definition {
+        programs,
+        template_names,
+        templates,
+        artwork: None,
+    })
 }

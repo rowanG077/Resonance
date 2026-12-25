@@ -90,22 +90,29 @@ in place of the price assignment in `gel-fee`. Load it in either order with
 
 ## Work out the order
 
-Resonance starts with `local/all-assets` or the library supplied to `--assets`.
+Resonance starts with `local/steam-assets` or the library supplied to `--assets`.
 It then loads two groups of directories.
 
-1. **Automatic mods** come from `local/mods/`. Each visible directory there
-   needs six digits, a hyphen and a name. They sort by the whole directory
-   name. Thus `000100-a` comes before `000100-b`, then `000200-fee`.
+1. **Automatic mods** come from `local/mods/`. Each visible directory
+   needs six digits, a hyphen and a name. Mods sort by the whole directory
+   name. For example, `000100-a` comes before `000100-b`, then `000200-fee`.
    An invalid visible directory name stops discovery. Files, including ZIP
-   downloads, are ignored.
+   downloads, are ignored. To override the optional
+   `000001-gamecube-augmentation`, give your mod a higher number.
 2. **Explicit mods** follow in the order you pass `--mod`. These directories
    can have ordinary names. If you also name an automatic directory explicitly,
    the game gives it its command-line position.
 
 Use `--mods-directory` to pick a different automatic directory, or
-`--no-default-mods` to skip automatic loading. A full import can install
+`--no-default-mods` to skip automatic loading. The importer's corrections
+are part of the base library in either case. A full import can install
 `local/mods/000100-ghost-wolf`. When editing a separate source copy of Ghost
 Wolf, skip automatic mods to avoid loading two copies.
+
+Keep `local/steam-assets` and `local/mods/000001-gamecube-augmentation`
+private. They contain files built from your game. When
+[packaging a mod](sharing.md#package-the-files), list any required
+layers so each player can install them.
 
 For a separate play set, copy your two complete folders to
 `play-set/000100-gel-price` and `play-set/000200-gel-fee`. Verify that
@@ -118,13 +125,19 @@ this command produces 210 again.
 ## Inside one layer
 
 1. **Select files.** Add new files such as `items/unison-force/item.jsonc`
-   and replace entire files at matching paths.
+   and replace entire files at matching paths. Apply translations supplied
+   alongside those new or replacement documents.
 2. **Run adjacent metadata patches.** Pass each inherited document to its
    typed patch. For example, `items/apple-gel/item.patch.sym` changes
    just the price.
 3. **Run the root `overlay.sym`.** One program receives the current
    library. It can borrow an icon for Unison Force and add it to Marble's
    stock in the same pass.
+4. **Translate inherited and newly created entries.** This includes entries
+   the overlay added. A [localized patch](localization.md#patch-a-translation)
+   works on the current version of its target.
+5. **Resolve voices.** Pair the available recordings for the
+   [selected dub](localization.md#add-a-dub).
 
 Resonance repeats those steps for the next layer. An overlay sees the full
 documents **and** adjacent edits in its own layer. This makes the

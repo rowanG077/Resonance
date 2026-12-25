@@ -20,7 +20,7 @@ pub task prepare_arrivals() {
 
 pub task materialize() {
     for (memory::i32[0x08BC] = memory::i32[0x08B4]; memory::i32[0x08BC] <= memory::i32[0x08B8]; memory::i32[0x08BC]++) {
-        native::play_sound_simple(effects::EffectId::MagicalFade, 0);
+        native::play_sound_simple("audio/sounds/effects/d10/effect-050", 0);
     }
     for (memory::i32[0x08C4] = 0; memory::i32[0x08C4] <= 30; memory::i32[0x08C4]++) {
         for (memory::i32[0x08BC] = memory::i32[0x08B4]; memory::i32[0x08BC] <= memory::i32[0x08B8]; memory::i32[0x08BC]++) {

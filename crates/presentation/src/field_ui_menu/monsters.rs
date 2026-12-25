@@ -132,7 +132,7 @@ impl Drawing<'_> {
                 let item = &data.items[id];
                 let item_text = data.item_text(id)?;
                 if known && let Some(sprite) = self.item_sprite(item.category)? {
-                    self.sprite(sprite, [40., y]);
+                    self.item_category_icon(sprite, [40., y]);
                 }
                 self.text(
                     if known {

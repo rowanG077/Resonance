@@ -1,6 +1,6 @@
 //! Actor templates. Session statistics and equipment are applied on loading.
 use crate::{battle_conditions::ConditionSet, battle_voice::Sound};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -134,6 +134,28 @@ impl CompanionPositioning {
     }
 }
 
+/// MO markers participate in spacing and damage. DM markers receive damage only.
+/// The digit prefix after the marker type gives its radius in ten-unit steps.
+pub fn marker_units(name: &str, prefixes: &[&[u8; 2]]) -> Result<Option<u8>> {
+    let bytes = name.as_bytes();
+    if bytes.len() < 3
+        || !prefixes
+            .iter()
+            .any(|prefix| bytes[..2].eq_ignore_ascii_case(*prefix))
+    {
+        return Ok(None);
+    }
+    let digits = bytes[2..].iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return Ok(None);
+    }
+    let units: u8 = name[2..2 + digits]
+        .parse()
+        .with_context(|| format!("invalid body marker {name}"))?;
+    ensure!((1..=15).contains(&units), "unsupported body marker {name}");
+    Ok(Some(units))
+}
+
 /// Fixed actor-local body envelope; posed reception markers remain authoritative for hits.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
@@ -230,6 +252,9 @@ pub struct VoicePolicy<A = Sound, K: Ord = u16> {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub techniques: BTreeMap<K, VoiceSequence<A>>,
 }
+
+/// Quiet time between an incantation and the end of the cast, in battle ticks.
+pub const INCANTATION_TAIL_TICKS: u16 = 20;
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
@@ -497,6 +522,9 @@ impl<A> std::ops::DerefMut for Profile<A> {
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileBody {
+    /// Actor-local collision radii for markers whose names encode a different size.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub marker_radii: BTreeMap<String, f32>,
     pub walk_speed: f32,
     pub run_speed: f32,
     pub turn_ticks: u8,

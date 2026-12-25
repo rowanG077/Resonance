@@ -283,10 +283,7 @@ fn recipient_rule(
         "reaction recipient differs from observed formation"
     );
     let evidence = super::content_evidence::Evidence::parse(&binding["content"])?;
-    let enemy = binding["enemy"]
-        .as_u64()
-        .and_then(|id| u8::try_from(id).ok())
-        .context("invalid reaction enemy ID")?;
+    let enemy = u16::try_from(original_enemy).context("invalid reaction enemy ID")?;
     let (definition, preview) = evidence.enemy(enemy)?;
     let package_digest = evidence.source_digest()?;
     ensure!(

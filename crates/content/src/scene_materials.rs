@@ -89,9 +89,34 @@ pub(crate) type Wire = Vec<Binding>;
 
 #[cfg(test)]
 mod tests {
+    use crate::SceneMaterial;
     use serde_json::json;
 
     type Part = crate::ScenePart;
+
+    #[test]
+    fn alpha_cutoff_keeps_existing_documents_and_grouped_overrides() {
+        let old: SceneMaterial = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(old.alpha_cutoff, 1);
+        assert!(
+            serde_json::to_value(&old)
+                .unwrap()
+                .get("alpha_cutoff")
+                .is_none()
+        );
+        let input =
+            json!({"mesh":"models/example.glb","materials":[{"meshes":[0,1],"alpha_cutoff":129}]});
+        let mut graph = symphonia_script::schema::Graph::default();
+        let schema = graph.register::<Part>();
+        let part: Part =
+            serde_json::from_value(graph.normalize(schema, input.clone()).unwrap()).unwrap();
+        assert!(
+            part.materials
+                .iter()
+                .all(|material| material.alpha_cutoff == 129)
+        );
+        assert_eq!(serde_json::to_value(part).unwrap(), input);
+    }
 
     #[test]
     fn grouped_edits_preserve_mesh_order_draw_priority_and_sampler_exceptions() {

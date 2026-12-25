@@ -447,6 +447,7 @@ mod tests {
                 bone: 1,
                 nodes: vec![
                     NodeTrack {
+                        visibility: None,
                         translation: Some(Channel {
                             interpolation: Interpolation::Linear,
                             times: vec![0., 12.],

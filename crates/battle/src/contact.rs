@@ -588,6 +588,11 @@ impl Contact {
             battle.runtime[actor_index].recovery.last_hit_damage = nominal;
             battle.runtime[actor_index].recovery.last_hit_recovery = nominal >> 1;
         }
+        let nullified = matches!(
+            result.affinity,
+            crate::Affinity::Absorb | crate::Affinity::Immune
+        );
+        let resisted = nullified || result.affinity == crate::Affinity::Resistant;
         if combat {
             if battle.actors[actor_index].side == Side::Enemy
                 && result.protection != crate::HitProtection::Avoided
@@ -596,10 +601,7 @@ impl Contact {
                     battle.actors[actor_index].weakness_known = true;
                     battle.ledger.discovered_weaknesses.insert(actor);
                 }
-                if matches!(
-                    result.affinity,
-                    crate::Affinity::Resistant | crate::Affinity::Absorb | crate::Affinity::Immune
-                ) {
+                if resisted {
                     battle.actors[actor_index].resistance_known = true;
                     battle.ledger.discovered_resistances.insert(actor);
                 }
@@ -613,23 +615,16 @@ impl Contact {
                 {
                     battle.ledger.damage_outside_unison = true;
                 }
-                if self.rule.kind == crate::DamageKind::Magic
-                    && matches!(
-                        result.affinity,
-                        crate::Affinity::Resistant
-                            | crate::Affinity::Immune
-                            | crate::Affinity::Absorb
-                    )
-                {
-                    battle.ledger.achievements[self.owner.index()].resisted_spell(source_action);
+                if nullified {
+                    let count =
+                        &mut battle.ledger.achievements[self.owner.index()].nullified_contacts;
+                    *count = count.saturating_add(1);
                 }
             }
         }
         battle.contact_retaliation(self.owner, actor, result, cues)?;
-        let unprotected_hit = !matches!(
-            result.affinity,
-            crate::Affinity::Absorb | crate::Affinity::Immune
-        ) && result.protection == crate::HitProtection::None
+        let unprotected_hit = !nullified
+            && result.protection == crate::HitProtection::None
             && !result.reaction_suppressed;
         let effective_hit =
             result.amount > 0 && unprotected_hit && result.guard == crate::GuardResult::None;
@@ -697,9 +692,12 @@ impl Contact {
             });
         }
         if combo_hits != previous_combo {
-            battle
-                .ledger
-                .combo_contact(battle.actors[actor_index].side, combo_hits);
+            battle.ledger.achievements[actor_index].attacked_or_hit = true;
+            battle.ledger.combo_contact(
+                &battle.actors,
+                battle.actors[actor_index].side,
+                combo_hits,
+            );
         }
         // Guarded and absorbed hits also enable automatic chains. For forms,
         // a projectile from a previous arte cannot confirm the current one.
@@ -834,6 +832,14 @@ impl Contact {
                 || (!battle.restore_event_boss_hp(actor)
                     && !battle.try_lethal_rescue(actor, rescue_conditions, cues)?))
             && !battle.defer_unison_defeat(actor, self.rule.finisher_grade);
+        let (attacker_voice, defender_voice) = battle.contact_voices(
+            self.owner,
+            actor,
+            result,
+            self.rule.arte,
+            was_casting,
+            defeated,
+        );
         let hit = Cue::Hit {
             source: self.source,
             owner: self.owner,
@@ -847,7 +853,8 @@ impl Contact {
                         || matches!(result.guard, crate::GuardResult::Blocked { .. })
                 })),
             suppress_guard_sound: self.rule.guard.suppress_sound,
-            was_casting,
+            defender_voice,
+            attacker_voice,
             overlimit: battle.actors[actor_index].overlimit.is_active(),
             stunned: battle.activity(actor) == crate::Activity::Stunned,
             defeated,
@@ -864,11 +871,12 @@ impl Contact {
             }
             if battle.actors[self.owner.index()].side == Side::Party {
                 battle.ledger.kill(self.owner);
-                let cooldown =
-                    &mut battle.runtime[self.owner.index()].enemy_defeated_voice_cooldown;
                 // The pre-contact count includes the victim. Two enemies must survive.
-                if available_counts[Side::Enemy as usize] >= 3 && *cooldown == 0 {
-                    *cooldown = 360;
+                if available_counts[Side::Enemy as usize] >= 3
+                    && battle.runtime[self.owner.index()]
+                        .contact_voices
+                        .enemy_defeated()
+                {
                     cues.push(Cue::EnemyDefeatedReaction { actor: self.owner });
                 }
             }
@@ -903,9 +911,7 @@ impl Contact {
         }
         match self.source {
             ContactSource::Projectile(id) => {
-                let effective = battle.actors[actor_index].hp == 0 || effective_hit;
                 let projectile = battle.projectiles.get_mut(&id).unwrap();
-                projectile.seal_contact(actor, effective);
                 projectile.hit(actor, result.guard != crate::GuardResult::None);
             }
             ContactSource::Melee {

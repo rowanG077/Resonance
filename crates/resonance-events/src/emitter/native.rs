@@ -54,6 +54,7 @@ impl Emitter {
             EmitterRecipe::Column | EmitterRecipe::ExpandingColumn => {
                 Kind::Column(super::column::Column {
                     expands: recipe == EmitterRecipe::ExpandingColumn,
+                    single_tick_stack: assets.single_tick_column_stacks,
                     ..Default::default()
                 })
             }
@@ -1199,6 +1200,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stationary_column_layers_follow_the_authored_overlap() -> Result<(), String> {
+        for recipe in [EmitterRecipe::Column, EmitterRecipe::ExpandingColumn] {
+            let id = i32::from(recipe.raw());
+            for (single_tick_column_stacks, layers) in [(false, 120), (true, 60)] {
+                let mut world = crate::GameWorld::default();
+                let mut actor = crate::Actor::empty([0.; 3]);
+                actor.emitter = Some(Emitter::from_native(
+                    &[500, 0, 0, 0, 0, id, 0, 0, 48, 250, 60, 15, 0, 4, 0, 0, 0, 0],
+                    crate::emitter::Assets {
+                        single_tick_column_stacks,
+                        ..Default::default()
+                    },
+                )?);
+                world.insert_actor(500, actor);
+                let resources = crate::ResourceLibrary::default();
+                for tick in 0..2 {
+                    world.tick = tick;
+                    world.step_billboards(tick);
+                    world.step_emitter(500, &resources)?;
+                }
+                assert_eq!(world.billboards.len(), layers);
+                assert!(world.billboards.values().all(|disc| disc.rgba[3] == 15));
+            }
+        }
+        Ok(())
     }
 
     #[test]

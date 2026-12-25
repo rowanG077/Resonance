@@ -92,7 +92,7 @@ fn qualify(
     if source.setup["catalogue"] != native.setup["catalogue"] {
         return decline();
     }
-    let enemy = u8::try_from(
+    let enemy = u16::try_from(
         authored["enemy"]
             .as_u64()
             .context("missing authored enemy")?,

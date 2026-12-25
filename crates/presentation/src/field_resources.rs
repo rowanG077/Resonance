@@ -137,7 +137,6 @@ pub(super) fn update(
                     .cloned()
                     .map(|part| Part::load(part, &server, &art.loads))
                     .collect();
-                art.register_model(actor);
                 art.models.insert(resource, parts);
                 art.failed_models.remove(&resource);
             }

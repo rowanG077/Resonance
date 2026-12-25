@@ -1,6 +1,6 @@
 //! Device-independent physical bindings, shared by preferences, saves and menus.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(
     Debug,
@@ -280,37 +280,41 @@ impl StandardAction {
         Self::Pause,
         Self::SkipEvent,
     ];
-    pub fn label(self) -> &'static str {
+    pub fn label_key(self) -> &'static str {
         match self {
-            Self::Confirm => "Confirm / Attack",
-            Self::Cancel => "Cancel",
-            Self::Alternate => "Ring / Guard",
-            Self::Menu => "Menu",
-            Self::Previous => "Previous / Delay Spell",
-            Self::Next => "Next / Target",
-            Self::Skit => "Skit / Unison",
-            Self::Start => "Pause / Details",
-            Self::MoveLeft => "Move Left",
-            Self::MoveRight => "Move Right",
-            Self::MoveDown => "Move Down",
-            Self::MoveUp => "Move Up",
-            Self::OrderLeft => "Navigate / Order Left",
-            Self::OrderRight => "Navigate / Order Right",
-            Self::OrderCancel => "Navigate Down / Cancel Orders",
-            Self::OrderUp => "Navigate / Order Up",
-            Self::CameraLeft => "Camera / Preview Left",
-            Self::CameraRight => "Camera / Preview Right",
-            Self::CameraDown => "Camera / Page Down",
-            Self::CameraUp => "Camera / Page Up",
-            Self::Walk => "Walk",
-            Self::Perspective => "Change Perspective",
-            Self::Fullscreen => "Toggle Fullscreen",
-            Self::PerformanceOverlay => "Performance Overlay",
-            Self::PerformanceSnapshot => "Save Performance Snapshot",
-            Self::SpeedToggle => "Toggle Double Speed",
-            Self::Pause => "Pause / Resume Game",
-            Self::SkipEvent => "Skip Event",
+            Self::Confirm => "action_confirm",
+            Self::Cancel => "action_cancel",
+            Self::Alternate => "action_alternate",
+            Self::Menu => "action_menu",
+            Self::Previous => "action_previous",
+            Self::Next => "action_next",
+            Self::Skit => "action_skit",
+            Self::Start => "action_start",
+            Self::MoveLeft => "action_move_left",
+            Self::MoveRight => "action_move_right",
+            Self::MoveDown => "action_move_down",
+            Self::MoveUp => "action_move_up",
+            Self::OrderLeft => "action_order_left",
+            Self::OrderRight => "action_order_right",
+            Self::OrderCancel => "action_order_cancel",
+            Self::OrderUp => "action_order_up",
+            Self::CameraLeft => "action_camera_left",
+            Self::CameraRight => "action_camera_right",
+            Self::CameraDown => "action_camera_down",
+            Self::CameraUp => "action_camera_up",
+            Self::Walk => "action_walk",
+            Self::Perspective => "action_perspective",
+            Self::Fullscreen => "action_fullscreen",
+            Self::PerformanceOverlay => "action_performance_overlay",
+            Self::PerformanceSnapshot => "action_performance_snapshot",
+            Self::SpeedToggle => "action_speed_toggle",
+            Self::Pause => "action_pause",
+            Self::SkipEvent => "action_skip_event",
         }
+    }
+    /// English action name for diagnostics outside a prepared menu.
+    pub fn label(self) -> &'static str {
+        &crate::options::engine().labels[self.label_key()]
     }
     /// Protected combat and host controls. Contextual field/camera actions
     /// remain available for arte bindings.
@@ -509,7 +513,12 @@ impl Keymap {
     }
     /// An empty row cannot exchange a binding back to an essential
     /// action. Keep navigation usable when recording a newly added shortcut.
-    pub fn can_assign(&self, action: StandardAction, input: &PhysicalInput) -> Result<(), String> {
+    /// A failed edit returns its options label for the active menu language.
+    pub fn can_assign(
+        &self,
+        action: StandardAction,
+        input: &PhysicalInput,
+    ) -> Result<(), &'static str> {
         if !self
             .get(action)
             .iter()
@@ -520,15 +529,14 @@ impl Keymap {
                     && self.get(other).contains(input)
             })
         {
-            return Err("This input is needed for navigation. Assign a free input to this action first so the bindings can be exchanged.".into());
+            return Err("keymap_exchange");
         }
         Ok(())
     }
-    pub fn clear(&mut self, action: StandardAction) -> Result<(), String> {
+    /// A failed edit returns its options label for the active menu language.
+    pub fn clear(&mut self, action: StandardAction) -> Result<(), &'static str> {
         if action.required_for_navigation() {
-            return Err(
-                "This action is needed for navigation. Assign another input instead.".into(),
-            );
+            return Err("keymap_required");
         }
         self.bindings[action as usize].clear();
         Ok(())
@@ -615,17 +623,19 @@ impl InputChord {
             .join(" + ")
     }
     pub fn validate_shape(&self) -> Result<(), String> {
+        self.check_shape()
+            .map_err(|key| crate::menu::engine().presentation[key].clone())
+    }
+    fn check_shape(&self) -> Result<(), &'static str> {
         if self.0.is_empty() {
-            return Err("Press a key, button or stick direction.".into());
+            return Err("tech_combo_empty");
         }
         if self.0.iter().any(|i| matches!(i, PhysicalInput::Key(n) | PhysicalInput::Button(n) if n.is_empty() || n.len() > 64)) {
-            return Err("This input is not supported. Choose another key or controller input.".into());
+            return Err("tech_combo_unsupported");
         }
         let key = |name: &str| self.0.contains(&PhysicalInput::Key(name.into()));
         if key("Tab") && (key("ShiftLeft") || key("ShiftRight")) {
-            return Err(
-                "Shift + Tab is reserved for the platform overlay. Choose another combo.".into(),
-            );
+            return Err("tech_combo_overlay");
         }
         use AxisDirection::*;
         for (a, b) in [
@@ -636,10 +646,7 @@ impl InputChord {
         ] {
             if self.0.contains(&PhysicalInput::Axis(a)) && self.0.contains(&PhysicalInput::Axis(b))
             {
-                return Err(
-                    "A stick cannot point in opposite directions at once. Choose another combo."
-                        .into(),
-                );
+                return Err("tech_combo_opposite");
             }
         }
         if self.0.iter().enumerate().any(|(index, input)| {
@@ -647,26 +654,29 @@ impl InputChord {
                 .iter()
                 .any(|other| input.same_arte_input(other))
         }) {
-            return Err("A combo cannot repeat the same input.".into());
+            return Err("tech_combo_repeat");
         }
         Ok(())
     }
     pub fn validate(&self, keymap: &Keymap) -> Result<(), String> {
-        self.validate_shape()?;
-        if let Some(action) = StandardAction::HOST.into_iter().find(|&action| {
-            keymap.get(action).iter().any(|bound| {
-                self.0
-                    .iter()
-                    .any(|input| keymap.same_arte_input(input, bound))
-            })
-        }) {
-            return Err(format!(
-                "This input is used for {}. Rebind that control or choose another input.",
-                action.label()
-            ));
+        self.validate_with_labels(keymap, &crate::menu::engine().presentation)
+    }
+    pub fn validate_with_labels(
+        &self,
+        keymap: &Keymap,
+        labels: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let label = |key: &str| {
+            labels
+                .get(key)
+                .unwrap_or_else(|| &crate::menu::engine().presentation[key])
+        };
+        self.check_shape().map_err(|key| label(key).clone())?;
+        if let Some(name) = self.protected_action(keymap, &StandardAction::HOST, labels) {
+            return Err(label("tech_combo_host").replace("%s", name));
         }
         if !self.single_direction_per_source(keymap) {
-            return Err("Choose one direction per input source: left/right, up, or down.".into());
+            return Err(label("tech_combo_direction").clone());
         }
         let contains_key = |key: &str| {
             self.0
@@ -674,25 +684,48 @@ impl InputChord {
                 .any(|input| keymap.same_arte_input(input, &PhysicalInput::Key(key.into())))
         };
         if contains_key("Tab") && (contains_key("ShiftLeft") || contains_key("ShiftRight")) {
-            return Err(
-                "Shift + Tab is reserved for the platform overlay. Choose another combo.".into(),
-            );
+            return Err(label("tech_combo_overlay").clone());
         }
         if self.0.len() == 1
-            && let Some(action) = StandardAction::ALL.into_iter().find_map(|action| {
-                action.combat_action().filter(|_| {
-                    keymap
-                        .get(action)
-                        .iter()
-                        .any(|input| keymap.same_arte_input(&self.0[0], input))
-                })
-            })
+            && let Some(name) = self.protected_action(keymap, &StandardAction::ALL, labels)
         {
-            return Err(format!(
-                "This input is used for {action} in combat. Add another input to make a combo, or choose a free input."
-            ));
+            return Err(label("tech_combo_combat").replace("%s", name));
         }
         Ok(())
+    }
+    // Both horizontal directions share one arte slot. Prefer the actual key
+    // the player pressed when naming the conflicting control.
+    fn protected_action<'a>(
+        &self,
+        keymap: &Keymap,
+        actions: &[StandardAction],
+        labels: &'a BTreeMap<String, String>,
+    ) -> Option<&'a str> {
+        let mut alias = None;
+        for &action in actions {
+            let Some(fallback) = action.combat_action() else {
+                continue;
+            };
+            for bound in keymap.get(action) {
+                let name = || {
+                    labels
+                        .get(action.label_key())
+                        .map_or(fallback, String::as_str)
+                };
+                if self.0.contains(bound) {
+                    return Some(name());
+                }
+                if alias.is_none()
+                    && self
+                        .0
+                        .iter()
+                        .any(|input| keymap.same_arte_input(input, bound))
+                {
+                    alias = Some(name());
+                }
+            }
+        }
+        alias
     }
     fn single_direction_per_source(&self, keymap: &Keymap) -> bool {
         let mut seen = [false; 4];

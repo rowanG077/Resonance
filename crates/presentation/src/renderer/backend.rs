@@ -231,7 +231,7 @@ mod tests {
         world.init_resource::<display::InteractiveDisplay>();
         world.init_resource::<ButtonInput<KeyCode>>();
         world.init_resource::<field_view::Controls>();
-        world.insert_resource(TitleMenu::load());
+        world.insert_resource(TitleMenu::load(&Default::default()));
         world.insert_resource(Capabilities {
             choices: vec![GraphicsBackend::Automatic, GraphicsBackend::Vulkan],
             active: GraphicsBackend::Vulkan,

@@ -10,8 +10,8 @@ pub struct Recoil {
     pub guard_speed: f32,
     pub light_vertical_scale: f32,
     pub heavy_vertical_scale: f32,
+    pub guard_recovery: recoil::GuardRecovery,
     pub default_guard_recovery_bonuses: BTreeMap<crate::characters::Key, u8>,
-    pub default_guard_recovery_bonus: u8,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
@@ -43,7 +43,7 @@ impl Recoil {
             guard_speed: value.guard_speed,
             light_vertical_scale: value.light_vertical_scale,
             heavy_vertical_scale: value.heavy_vertical_scale,
-            default_guard_recovery_bonus: value.default_guard_recovery_bonus,
+            guard_recovery: value.guard_recovery,
             default_guard_recovery_bonuses: value
                 .default_guard_recovery_bonuses
                 .into_iter()
@@ -71,7 +71,7 @@ impl Recoil {
             guard_speed: self.guard_speed,
             light_vertical_scale: self.light_vertical_scale,
             heavy_vertical_scale: self.heavy_vertical_scale,
-            default_guard_recovery_bonus: self.default_guard_recovery_bonus,
+            guard_recovery: self.guard_recovery,
             default_guard_recovery_bonuses: self.default_guard_recovery_bonuses,
         })
     }

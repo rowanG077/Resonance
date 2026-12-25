@@ -67,11 +67,18 @@ pub fn capture(
     snapshot.capture_resource(&entry.monster)?;
     let definition = entry.rules;
     let mut actions = BTreeMap::new();
+    let periodic = definition
+        .periodic_spell
+        .iter()
+        .flat_map(|spell| &spell.choices)
+        .map(|arte| Ok(snapshot.resource(arte)?.action.clone()))
+        .collect::<Result<Vec<_>>>()?;
     for action in definition
         .actions
         .rows
         .iter()
         .filter_map(|row| row.execution.as_ref())
+        .chain(&periodic)
     {
         if !actions.contains_key(action) {
             actions.insert(

@@ -26,6 +26,8 @@ class Context:
     protection_shift: int = 0
     stat_adjustments: tuple[int, int, int, int] = (0, 0, 0, 0)  # Attack, defense, accuracy, evasion percentages.
     magic_modifiers: tuple[str, ...] = ()
+    accuracy_modifiers: tuple[str, ...] = ()
+    accuracy_quarters: int = 0
 
 
 def integer(value, name, maximum):
@@ -108,7 +110,11 @@ than assume that ready-state strength or modifiers remain unchanged.
     magic_factors = {"magic_attack_up": (12, 10), "magic_attack_down": (10, 12),
                      "magic_defense_down": (12, 10), "magic_defense_up": (10, 12),
                      "physical_protection": (80, 100), "magical_protection": (80, 100)}
-    if (any(name not in magic_factors for name in context.magic_modifiers)
+    integer(context.accuracy_quarters, "accuracy penalties", 2)
+    if (any(name not in ("accuracy_up", "accuracy_down", "acuity") for name in context.accuracy_modifiers)
+            or len(set(context.accuracy_modifiers)) != len(context.accuracy_modifiers)
+            or not physical and (context.accuracy_modifiers or context.accuracy_quarters)
+            or any(name not in magic_factors for name in context.magic_modifiers)
             or len(set(context.magic_modifiers)) != len(context.magic_modifiers)
             or physical and context.magic_modifiers or not physical and any(context.stat_adjustments)):
         raise UnsupportedDamage("condition modifiers do not match the contact damage kind")
@@ -125,7 +131,16 @@ than assume that ready-state strength or modifiers remain unchanged.
         defense = adjusted(target["defense"], 1)
         accuracy = adjusted(percent(owner["accuracy"], 100 + accuracy_bonus), 2)
         evasion = adjusted(target["evasion"], 3)
-        accuracy = percent(accuracy, context.familiarity_percent)
+        for _ in range(context.accuracy_quarters):
+            accuracy -= accuracy // 4
+        if "acuity" in context.accuracy_modifiers:
+            accuracy = percent(accuracy, 120)
+        rate = context.familiarity_percent
+        if "accuracy_up" in context.accuracy_modifiers:
+            rate += 20
+        if "accuracy_down" in context.accuracy_modifiers:
+            rate -= 20
+        accuracy = percent(accuracy, rate)
         delta = (accuracy - evasion - 5) >> 1
         if not -32768 <= delta <= 32767:
             raise UnsupportedDamage("accuracy intermediate exceeds signed halfword range")

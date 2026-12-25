@@ -1,0 +1,28 @@
+[package]
+name = "resonance-steam-importer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tempfile = "3"
+anyhow.workspace = true
+glam.workspace = true
+image.workspace = true
+flate2 = "1"
+encoding_rs = "0.8"
+hound = "3.5"
+resonance-asset-writer.workspace = true
+resonance-audio.workspace = true
+resonance-content.workspace = true
+resonance-importer.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+symphonia-constants.workspace = true
+symphonia-script.workspace = true
+symphonia-script-compiler.workspace = true
+
+[dev-dependencies]
+resonance-events.workspace = true
+symphonia-script-vm.workspace = true

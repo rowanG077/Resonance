@@ -4,7 +4,7 @@ use crate::{ActorId, Battle, BattlePhase, Difficulty, PreparedBattle, Side};
 use anyhow::{Result, ensure};
 
 mod achievements;
-pub use achievements::ActorAchievements;
+pub use achievements::{ActorAchievements, TitleMilestone};
 
 const FINISHER_GRADE_BONUS: i64 = 50;
 
@@ -30,6 +30,8 @@ pub struct Ledger {
     pub enemy_was_scanned: bool,
     /// Actor slots whose elemental information was discovered by contact.
     pub discovered_weaknesses: crate::ActorSet,
+    pub discovered_scans: crate::ActorSet,
+    pub discovered_locations: crate::ActorSet,
     pub discovered_resistances: crate::ActorSet,
     pub party_item_effect_used: bool,
     /// Actor slots, not character IDs. The session maps these on persistence.
@@ -38,8 +40,6 @@ pub struct Ledger {
     pub items: Vec<u8>,
     /// Ordered successful learning events, separate from current membership and counts.
     pub technique_acquisitions: Vec<crate::learning::TechniqueAcquisition>,
-    /// Most distinct normal attacks chained into a technique by each actor.
-    pub normal_variety: Vec<u8>,
     reward_exclusions: Vec<ActorId>,
     grade: i16,
     rank: Difficulty,
@@ -63,13 +63,14 @@ impl Ledger {
             party_was_hit: false,
             enemy_was_scanned: false,
             discovered_weaknesses: Default::default(),
+            discovered_scans: Default::default(),
+            discovered_locations: Default::default(),
             discovered_resistances: Default::default(),
             party_item_effect_used: false,
             kills: vec![0; actors],
             deaths: vec![0; actors],
             items: vec![0; actors],
             technique_acquisitions: Vec::new(),
-            normal_variety: vec![0; actors],
             reward_exclusions: Vec::new(),
             grade: 0,
             rank,
@@ -115,7 +116,6 @@ impl Ledger {
     }
 
     pub(crate) fn death(&mut self, actor: ActorId, first_party_slot: bool) {
-        self.achievements[actor.index()].stayed_poisoned = false;
         self.deaths[actor.index()] = self.deaths[actor.index()].saturating_add(1).min(250);
         self.adjust(if first_party_slot { -100 } else { -50 });
     }
@@ -124,7 +124,14 @@ impl Ledger {
         self.maximum_combo_damage = self.maximum_combo_damage.max(damage.max(0) as u32);
     }
 
-    pub(crate) fn combo_contact(&mut self, victim: Side, hits: i32) {
+    pub(crate) fn combo_contact(&mut self, actors: &[crate::Actor], victim: Side, hits: i32) {
+        // The live title check precedes the per-side combo records.
+        let count = hits.min(i32::from(u16::MAX)) as u16;
+        for (actor, facts) in actors.iter().zip(&mut self.achievements) {
+            if actor.side == Side::Party && actor.available() {
+                facts.title_combo = facts.title_combo.max(count);
+            }
+        }
         match victim {
             Side::Enemy if hits % 5 == 0 => self.adjust(2),
             Side::Party => self.adjust(if hits % 5 == 0 { -10 } else { -1 }),

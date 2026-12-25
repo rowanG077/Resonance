@@ -1,22 +1,21 @@
-# Install and use Resonance
+# Install and play Resonance
 
-Resonance is a Rust reimplementation of Tales of Symphonia.
-Download a prebuilt archive from
-[GitHub Releases](https://github.com/rowanG077/Resonance/releases).
-Each archive includes the game, the asset importer, this README and the license.
-Rust, Nix and external media conversion tools are not required.
+Use your installed Steam copy of *Tales of Symphonia*. The download includes
+Resonance and its importer. Allow about 15 GiB for the imported files. You can
+also add [GameCube visuals](#optional-gamecube-visuals) from one disc image.
 
 ## Choose a download
 
-| Platform | Archive ending | Requirements |
-| --- | --- | --- |
-| Windows | `windows-x64.zip` | 64-bit Windows 10/11; DirectX 12 or Vulkan graphics drivers |
-| macOS | `macos-arm64.tar.gz` | Apple Silicon, macOS 14 or newer; Metal |
-| Linux | `linux-x64.tar.gz` | x86-64, Ubuntu 24.04 or compatible; Vulkan graphics drivers |
-| Linux | `linux-arm64.tar.gz` | ARM64, Ubuntu 24.04 or compatible; Vulkan graphics drivers |
+Extract the [release archive](https://github.com/rowanG077/Resonance/releases)
+for your system into a writable folder outside the Steam installation.
 
-The macOS build runs natively on Apple Silicon. Intel Macs are not included.
-Linux binaries use system audio, windowing and Vulkan libraries. On Ubuntu 24.04:
+| Platform | Archive ending | Graphics |
+| --- | --- | --- |
+| Windows 10 or 11 (x64) | `windows-x64.zip` | DirectX 12 or Vulkan |
+| macOS 14 or newer (Apple Silicon) | `macos-arm64.tar.gz` | Metal |
+| Linux (Ubuntu 24.04 or compatible) | `linux-x64.tar.gz` or `linux-arm64.tar.gz` | Vulkan |
+
+On Ubuntu 24.04, install your GPU's Vulkan driver and the following libraries.
 
 ```sh
 sudo apt-get update
@@ -25,111 +24,89 @@ sudo apt-get install libasound2t64 libdbus-1-3 libudev1 libvulkan1 \
   libwayland-client0 libwayland-cursor0 libwayland-egl1
 ```
 
-Install the Vulkan driver appropriate for your GPU as well (for example,
-`mesa-vulkan-drivers` for supported Intel/AMD GPUs).
+On macOS, if Gatekeeper blocks a binary you trust, use **System Settings →
+Privacy & Security → Open Anyway**. You may need to allow both executables.
 
-## Extract and run
+## Import from Steam
 
-Extract the whole archive into a writable folder. Keep both executables together.
-Open a terminal in the extracted `resonance-vX.X.X-PLATFORM` folder and run the
-commands below there. Relative paths use the current directory.
+Close Resonance. In Steam, choose **Manage → Browse local files** to find
+the folder containing `TOS.exe` and `P12E`. Open a terminal in the extracted
+Resonance folder. Replace the example path with your Steam game folder.
 
-You need your own images of **both North American GameCube discs, GQSEAF
-revision 0**. RVZ, ISO and GCM are supported. Game assets and disc images are
-not included in these downloads.
+If upgrading from the old GameCube importer, move `local/mods/000100-ghost-wolf`
+outside `local/mods` before importing. This preserves your edits and lets the
+importer install the current example.
+
+Run the first command once and the second whenever you want to play.
 
 ### Windows (PowerShell)
 
-Use **Extract All** on the ZIP, open PowerShell in the extracted folder, then:
-
 ```powershell
-.\resonance-import.exe "C:\Games\Symphonia\Disc1.rvz" "C:\Games\Symphonia\Disc2.rvz"
+.\resonance-import.exe steam "C:\Program Files (x86)\Steam\steamapps\common\Tales of Symphonia"
 .\resonance.exe
 ```
 
 ### macOS and Linux
 
-Extract your downloaded archive, then enter its folder:
-
 ```sh
-tar -xzf resonance-vX.X.X-PLATFORM.tar.gz
-cd resonance-vX.X.X-PLATFORM
-./resonance-import "/path/to/Disc1.rvz" "/path/to/Disc2.rvz"
+./resonance-import steam "/path/to/steamapps/common/Tales of Symphonia"
 ./resonance
 ```
 
-Replace the example version, platform and disc paths with your actual filenames.
-The importer reads both discs and creates `local/all-assets`. Importing can take
-some time and requires free disk space for temporary extraction and cooked assets.
-The game reads `local/all-assets` by default. A full import clears its output
-directory, so keep your mods and original disc images elsewhere.
+A full import builds a new `local/steam-assets` library before replacing the
+old one. Allow space for both copies. Keep imported game files private and
+put your edits in separate mods under `local/mods`.
 
-Libraries in format 143 or earlier need a full recook. The importer installs
-the current Ghost Wolf example in `local/mods/000100-ghost-wolf`. If it finds
-the earlier generated JSON version there, it moves the entire old directory
-to `local/mods/.before-ghost-wolf-*/000100-ghost-wolf` first. The game skips
-these hidden backups. You can copy your edits from the backup into the new
-format. The importer leaves other nonempty mod directories alone.
+## Optional GameCube visuals
 
-These builds are unsigned. On macOS, if Gatekeeper blocks a binary you trust,
-allow it in **System Settings → Privacy & Security → Open Anyway**. You may need
-to allow both executables separately.
+Use your own image of **either North American disc** (`GQSEAF` revision 0,
+RVZ, ISO, GCM or GCZ). Both supply the same angel wings, sharper Sylvarant
+terrain, world textures, scenery masks, heat haze, refraction and selected
+battle effects. Steam supplies the gameplay, scripts, languages and audio.
 
-For assets in another directory:
+- **During the Steam import**, append `--gamecube "/path/to/Disc1.rvz"` to
+  the import command.
+- **After importing Steam**, close Resonance and run one of these commands
+  from the same folder to install or refresh just the mod.
 
-```sh
-./resonance-import "/path/to/Disc1.rvz" "/path/to/Disc2.rvz" --output "/path/to/assets"
-./resonance --assets "/path/to/assets"
+### Windows (PowerShell)
+
+```powershell
+.\resonance-import.exe augment "C:\Games\Symphonia\Disc1.rvz"
 ```
 
-In PowerShell use `.\resonance-import.exe` and `.\resonance.exe` instead.
-Use `--help` with either executable to see all command-line options.
+### macOS and Linux
+
+```sh
+./resonance-import augment "/path/to/Disc1.rvz"
+```
+
+Resonance loads `local/mods/000001-gamecube-augmentation` automatically.
+Move that folder outside `local/mods` and restart to disable it. Refreshing
+the mod replaces its contents and leaves the Steam library and saves intact.
+
+## Choose languages
+
+In **Customize**, set **Text Language** for dialogue, menus and artwork
+(English, French, Spanish, German or Italian). Set **Audio Language** for
+voices and movies (English or Japanese). Close Customize to save your choices.
 
 ## Play
 
-Move with WASD or the arrow keys, confirm with Enter, and open the field menu
-with Tab. Gamepads are supported. Movement runs by default; hold Shift or L2,
-or tilt the movement stick halfway or less, to walk.
-With default controls, press F1 to enter or leave fullscreen. It returns to the
-last fullscreen mode used this session (Borderless by default), keeping the
-selected resolution.
-The Controls keymap can reassign or clear Fullscreen, Performance Overlay (F3),
-Save Performance Snapshot (F4), Double Speed (F6), Pause / Resume (F7), and Skip Event (F8).
-Pause displays a visible panel and resumes with the same configured control.
+Move with WASD or the arrow keys, confirm with Enter and open the menu with
+Tab. Hold Shift or L2 to walk. Gamepads are supported. Press F1 for fullscreen,
+F3 for performance, F4 for a performance snapshot, F6 for double speed,
+F7 to pause or resume and F8 to skip an event.
 
-Use **Customize** in the game to change display mode, resolution, graphics
-backend, anti-aliasing and controls. Saves and `config.toml` normally live in:
+Use **Customize** for graphics and controls. The default locations for saves
+and `config.toml` are
 
-- Windows: `%LOCALAPPDATA%\Resonance`
-- macOS: `~/Library/Application Support/Resonance`
-- Linux: `$XDG_DATA_HOME/resonance`, or `~/.local/share/resonance` by default
+- **Windows** — `%LOCALAPPDATA%\Resonance`
+- **macOS** — `~/Library/Application Support/Resonance`
+- **Linux** — `$XDG_DATA_HOME/resonance` or `~/.local/share/resonance`
 
 For a custom location, pass `--save-directory "/path/to/player-data"` to both
 executables. Choose the parent directory of `saves/`.
-
-Close the game before importing. Once the assets are ready, the importer
-upgrades version 10 and 30 saves to version 31. It keeps the original files
-under `backups/before-save-v31-*/` in your player data directory. It reports
-any saves it cannot convert and leaves those files in place. Use
-`--skip-save-migration` to import assets only.
-
-If you already imported the assets, run `resonance-import migrate-saves`
-from the game directory. See [save migration](cooking.md#saves-after-format-changes)
-for custom paths and old quicksaves.
-
-### Upgrade your preferences
-
-Full imports and `resonance-import migrate-saves` also upgrade older
-`config.toml` files containing `button_map`. This works even if you have no
-saves. The importer backs up the original under `backups/before-save-v31-*/`,
-applies the old button order to your physical key bindings and keeps your
-other preferences. For older builds it sets a missing experimental high FPS
-option to off and replaces the retired OpenGL backend with Automatic.
-
-If conversion fails, the importer leaves the original preferences in place.
-Check the reported setting, then run `resonance-import migrate-saves` again.
-To start with defaults, move `config.toml` out of the player data directory
-and restore your choices in **Customize**.
 
 **Learn Elemental Artes** and **Both T/S Arte Paths** apply to every save.
 If you used either option, enable it in **Customize** on the title screen
@@ -143,20 +120,12 @@ If a saved field is missing, the party returns to the last world-map
 position or, before the first world visit, outside Iselia. Keep the
 original slot to return to the exact spot in the modded room.
 
-An unsupported cooked layout requires a fresh import from the discs.
-
-For more details, see the
-[cooking guide](https://github.com/rowanG077/Resonance/blob/main/docs/cooking.md),
-[editing guide](https://github.com/rowanG077/Resonance/blob/main/docs/editable-content.md)
-and [project README](https://github.com/rowanG077/Resonance#readme).
-
 ## Logs and crash reports
 
-After a crash, ZIP and send the entire matching `logs/session-TIMESTAMP-PID/` folder in your launch directory.
-If that directory is unwritable, look under `logs` in the default per-user save location listed above (regardless of `--save-directory`).
-The folder contains logs, build identification, recent game context, text reports and any native crash dump; older sessions are pruned automatically.
-Nothing is uploaded automatically; review reports before sharing, since dumps may contain private process memory.
-Use `--no-crash-dumps` to disable native dumps while keeping text reports. Maintainers: see [crash debugging](https://github.com/rowanG077/Resonance/blob/main/docs/crash-debugging.md).
+After a crash, look for `logs/session-TIMESTAMP-PID/` in the launch folder
+or under the default player directory. Review the folder before sharing a ZIP
+of it. Native dumps can contain private process memory. Nothing is uploaded
+automatically. Use `--no-crash-dumps` to keep only text reports.
 
 ## Verify downloads
 
@@ -166,3 +135,6 @@ On Linux run `sha256sum --ignore-missing -c SHA256SUMS`. On macOS run
 `shasum -a 256 /path/to/archive.tar.gz` and compare its hash with the listed one.
 On Windows run `Get-FileHash .\resonance-vX.X.X-windows-x64.zip -Algorithm SHA256`
 in PowerShell and compare its hash with `SHA256SUMS`.
+
+See `THIRD-PARTY-NOTICES.txt` in the archive for license details and
+source download instructions for components covered by the MPL.

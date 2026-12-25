@@ -476,6 +476,10 @@ fn router_with_releases(
             }),
         )
         .route(
+            "/static/kalam-OFL.txt",
+            get(|| async { include_str!("../static/kalam-OFL.txt") }),
+        )
+        .route(
             "/static/upload.js",
             get(|| async {
                 (

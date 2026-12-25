@@ -25,7 +25,7 @@ fn declaration_authoring_names_preserve_random_bits_and_character_identity() -> 
         );
     }
     let mut group: victories::NamedGroup = serde_json::from_value(
-        json!({"id":1,"character":"characters/lloyd","participants":["characters/lloyd","characters/sheena"],"required_leader":"characters/sheena","voice":null,"condition":"sheena_affinity","selection":{"kind":"ordinary","priority":1,"gate":{"set":[0]}}}),
+        json!({"id":1,"character":"characters/lloyd","participants":["characters/lloyd","characters/sheena"],"required_leader":"characters/sheena","voice":null,"requirements":{"conditions":[{"rank_below":{"character":"characters/sheena","rank":1}}]},"selection":{"kind":"ordinary","priority":1,"gate":{"set":[0]}}}),
     )?;
     let before = group.clone().prepare()?;
     group.character = crate::characters::Key::new("characters/hero")?;
@@ -45,7 +45,7 @@ fn declaration_authoring_names_preserve_random_bits_and_character_identity() -> 
         serde_json::to_value(renamed.selection)?
     );
     let recoil: Recoil = serde_json::from_value(
-        json!({"impulses":{"1":{"horizontal":4,"vertical":10},"0":{"horizontal":0,"vertical":0}},"guard_speed":3,"suppression_distance":400,"light_vertical_scale":1.15,"heavy_vertical_scale":0.75,"default_guard_recovery_bonus":10,"default_guard_recovery_bonuses":{"characters/hero":25,"characters/colette":5}}),
+        json!({"impulses":{"1":{"horizontal":4,"vertical":10},"0":{"horizontal":0,"vertical":0}},"guard_speed":3,"suppression_distance":400,"light_vertical_scale":1.15,"heavy_vertical_scale":0.75,"guard_recovery":{"base_chance":75,"variation":4,"position_bonuses":[10,0,5,25,10,10,10]},"default_guard_recovery_bonuses":{"characters/hero":25,"characters/colette":5}}),
     )?;
     let retained = recoil.clone().prepare()?;
     assert_eq!(retained.impulses, [[0., 0.], [4., 10.]]);

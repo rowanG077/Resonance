@@ -43,7 +43,7 @@ fn main() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let available_fields = library.catalogue()?.select(keys)?;
     let mut snapshot = library.snapshot();
-    let (definition, assets) =
+    let (_, assets) =
         resonance_content::field::document::capture_scene(&mut snapshot, &field, || false)?;
     let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
     resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
@@ -70,7 +70,6 @@ fn main() -> Result<()> {
         }
     };
     entry.menu_files = files.clone();
-    entry.available_movies = definition.movies;
     let program = resonance_content::scenario::program(&files, &assets.script)?;
     let mut session = FieldSession::enter_prepared(
         &resonance_game::field::PreparedProgram::new((*program).clone()),
@@ -259,7 +258,7 @@ fn main() -> Result<()> {
                 follow,
                 "transition requested; use --follow to enter the next field"
             );
-            let (definition, assets) = resonance_content::field::document::capture_scene(
+            let (_, assets) = resonance_content::field::document::capture_scene(
                 &mut snapshot,
                 &transition.map,
                 || false,
@@ -278,7 +277,6 @@ fn main() -> Result<()> {
                     persistent: session.events.persistent_state()?,
                     data: Some(data.clone()),
                     available_fields: available_fields.clone(),
-                    available_movies: definition.movies,
                     menu_files: next_files.clone(),
                     position: transition.position,
                     heading: transition.heading,

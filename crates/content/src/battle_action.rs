@@ -34,6 +34,20 @@ impl TryFrom<u16> for WeaponSlot {
     }
 }
 
+/// Distant enemies take turns in front. Larger parties and higher difficulty
+/// can admit more attackers. Nearby enemies always engage immediately.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+pub struct Engagement {
+    pub nearby: f32,
+    /// Up to this party size, allow one more attacker than party members.
+    pub small_party_limit: u8,
+    pub normal_capacity: u8,
+    pub unrestricted_difficulty: u8,
+    pub unrestricted_capacity: u8,
+    /// The sum of back-row weights can fall short of this roll, causing a wait.
+    pub back_row_roll: std::num::NonZeroU16,
+}
+
 /// Enemy choices and their resolved contact resources.
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(bound(deserialize = "E: Deserialize<'de>, A: Deserialize<'de>, I: Deserialize<'de>"))]
@@ -64,14 +78,15 @@ pub struct EnemyPolicy {
     pub back_row: Vec<EnemyBackRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub walk_override: Option<EnemyWalkOverride>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cast_override: Option<EnemyCastOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behavior: Option<EnemyBehavior>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub items_forbidden: bool,
     /// Requires an encounter event to release the enemy's health hold.
-    #[serde(default)]
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub event_hp_hold: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_hp_hold: Option<EventHpHold>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsupported_reason: Option<String>,
 }
@@ -82,11 +97,23 @@ impl EnemyPolicy {
             && self.fixed_hp.is_none()
             && self.normalize_affinities.is_empty()
             && self.walk_override.is_none()
+            && self.cast_override.is_none()
             && self.behavior.is_none()
             && !self.items_forbidden
-            && !self.event_hp_hold
+            && self.event_hp_hold.is_none()
             && self.unsupported_reason.is_none()
     }
+}
+
+/// Temporary boss modifiers measured on the combat clock.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
+pub struct EventHpHold {
+    pub hold_ticks: u32,
+    pub hp_floor_percent: u8,
+    /// Subtract the rounded-down portion of each physical attack stat.
+    pub attack_reduction_percent: u8,
 }
 
 /// Return these damage responses to normal when every event flag is set.
@@ -113,12 +140,12 @@ pub enum EnemyBehavior {
         hp_percent: u8,
         after_ticks: u32,
     },
-    /// Switch choices permanently and release turning, pushing and Unison restrictions.
+    /// Switch choices permanently and clear selected restrictions.
     HealthStage {
         hp_percent: u8,
-        /// Replace the thirty common motion slots from this offset when the stage changes.
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-        common_motion_offset: u16,
+        #[serde(with = "crate::battle_motion::pairs")]
+        motion_aliases: Vec<(u16, u16)>,
+        release: StageRelease,
         initial_station: EnemyStation,
         initial_actions: std::ops::Range<u8>,
         final_actions: std::ops::Range<u8>,
@@ -150,6 +177,9 @@ pub enum EnemyBehavior {
         drop_on_hurt: Option<WeaponDrop>,
     },
     ThreeStations {
+        /// Choice that changes stations and the interval for clearing its used flag.
+        action: u8,
+        rearm_ticks: u32,
         stations: [EnemyStation; 3],
         /// Elapsed action time, including animation blend holds.
         change_at: u16,
@@ -172,6 +202,13 @@ pub enum EnemyBehavior {
         initial_actions: std::ops::Range<u8>,
         final_actions: std::ops::Range<u8>,
     },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+pub struct StageRelease {
+    pub turning: bool,
+    pub pushing: bool,
+    pub unison: bool,
 }
 
 /// Equipment knocked loose by a hit at low health, then left on the ground.
@@ -198,9 +235,14 @@ pub struct EnemyWalkOverride {
     /// Logical walking clip and the replacement clip.
     #[serde(with = "crate::battle_motion::pair")]
     pub motion_alias: (u16, u16),
-    /// Replace base casting ticks when this transition occurs on Hard with one enemy left.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_enemy_hard_cast_ticks: Option<i16>,
+}
+
+/// Retain a new base casting time once both conditions are met.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+pub struct EnemyCastOverride {
+    pub minimum_difficulty: u8,
+    pub allies_remaining: u8,
+    pub base_ticks: i16,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -246,6 +288,10 @@ pub struct EnemyRequirements<I = u16> {
 #[serde(rename_all = "snake_case")]
 #[derive(symphonia_script::TryMap)]
 pub enum EnemyPredicate<I = u16> {
+    /// Available participants on the acting side, including the actor itself.
+    AlliesAtLeast(u8),
+    /// No released stored spell occupies the acting side's scene slot.
+    SceneAvailable,
     AllyAbsent(I),
     DoNotRepeat,
     OriginDistance {
@@ -415,6 +461,8 @@ pub struct ActionPose<M = u16> {
 pub enum ContactAttachments {
     Groups(Vec<u8>),
     BodyBone(u16),
+    /// A callback resolves this joint on the current costume.
+    BodyJoint(String),
     BodyCenter {},
 }
 
@@ -440,6 +488,16 @@ pub struct MeleeContact<H = ActionHit> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EnemyEvent {
+    /// A callback command uses the ordinary authored action contract and this skill's artwork.
+    AuthoredCallback {
+        skill: u16,
+        event: Box<crate::battle_normal::Event>,
+    },
+    /// A stored skill presentation command on this enemy's own action clock.
+    SkillPresentation {
+        skill: u16,
+        event: crate::battle_martial::Presentation,
+    },
     Effect(u16),
     /// A burst at a carried model's current bone position.
     CarriedEffect {
@@ -449,6 +507,8 @@ pub enum EnemyEvent {
     },
     /// Shared effect attached to the actor's body center.
     CommonEffect(u16),
+    /// Hold gameplay while the acting model and its activation effects animate.
+    BattlePause(u16),
     /// Temporary RGB tint, returning to the stage color one unit per update.
     Tint([u8; 3]),
     /// End the actor's participation without dealing damage to it.
@@ -542,6 +602,8 @@ pub enum EnemyEvent {
     /// Apply one random condition from each group to every living opponent.
     AfflictOpponents {
         groups: Vec<Vec<Condition>>,
+        /// Magnitude for stat changes. Ordinary ailments ignore this.
+        value: i8,
         dispel: bool,
     },
     Stun,
@@ -596,6 +658,7 @@ impl EnemyExecution {
             };
             sounds.extend(hit.and_then(|hit| hit.sound).map(Sound::Cue));
             match event {
+                EnemyEvent::AuthoredCallback { event, .. } => sounds.extend(event.sounds()),
                 EnemyEvent::Sound(id) => {
                     sounds.insert(Sound::Cue(*id));
                 }

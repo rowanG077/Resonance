@@ -68,7 +68,7 @@ pub task light_seal() {
 }
 
 pub task press_seal() {
-    native::play_sound_simple(effects::EffectId::MechanismSignal, 0);
+    native::play_sound_simple("audio/sounds/effects/d08/effect-036", 0);
     if (!native::test_event_bit(WestSeal) || !native::test_event_bit(EastSeal)) {
         return;
     };
@@ -82,7 +82,7 @@ pub task press_seal() {
         call frame_gate;
     }
     // The stone door in Martel Temple's hall uses this grinding sound.
-    native::play_sound("audio/sounds/effects/cue-0241", 0, 85, scenario::SoundBinding::Unbound);
+    native::play_sound("audio/sounds/effects/d01/effect-026", 0, 85, scenario::SoundBinding::Unbound);
     native::move_actor(84, 0, 3280, -160, -2147483648 | 80);
     native::yield_command(scenario::WaitCondition::ActorMotion, 84);
     native::despawn_actor(84);

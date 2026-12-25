@@ -223,7 +223,6 @@ impl Warm {
         let field = world.resource_scope(|world, mut materials: Mut<Assets<Surface>>| {
             Artwork::load_shared(
                 &common.files,
-                common.data.experience.clone().into(),
                 &BTreeMap::new(),
                 &server,
                 &mut materials,
@@ -253,7 +252,7 @@ impl Warm {
             )?;
             for (id, texture) in common.cutins.iter().enumerate() {
                 hud.add_cutin(
-                    resonance_battle::TechniqueId(u16::try_from(id)?),
+                    (resonance_battle::TechniqueId(u16::try_from(id)?), 0),
                     texture,
                     &mut materials,
                     &server,
@@ -283,12 +282,8 @@ impl Warm {
                     return Ok(false);
                 }
             }
+            // The title may already be using canvases while the GPU prepares them.
             resident.check(world)?;
-            // These canvases were drawn under the startup black hold. Retain
-            // their bindings, but retire the representative geometry before play.
-            for layer in resident.0.lock().unwrap().menus.values() {
-                world.entity_mut(layer.entity).insert(Visibility::Hidden);
-            }
             return Ok(true);
         }
         let field = self.field.as_mut().unwrap();
@@ -369,7 +364,7 @@ impl Warm {
                         "startup world UI",
                         super::world::Graphics::prepare(
                             &field.menu,
-                            &field.surfaces[9],
+                            &field.surfaces[FONT_ATLAS],
                             &mut world.commands(),
                         ),
                     )

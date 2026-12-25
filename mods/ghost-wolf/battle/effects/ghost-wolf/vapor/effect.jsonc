@@ -46,12 +46,7 @@
               ]
             }
           },
-          "uv": [
-            226,
-            2,
-            60,
-            60
-          ],
+          "uv": [3, 3, 60, 60],
           "velocity": [
             0,
             0.65,
@@ -63,7 +58,8 @@
         "blend": "additive",
         "texture": {
           "kind": "atlas",
-          "slot": "bank-0"
+          "slot": "bank-0",
+          "dual": true
         }
       }
     },
@@ -112,12 +108,8 @@
               ]
             }
           },
-          "uv": [
-            141,
-            100,
-            16,
-            30
-          ],
+          "uv": [0, 1, 16, 30],
+          "palettes": [1, 0],
           "velocity": [
             0,
             1.5,
@@ -235,20 +227,17 @@
       "bank-0": [
         {
           "images": [
-            {
-              "image": "battle/effects/common/textures/atlas-0-0-palette-0.ktx2",
-              "size": [
-                512,
-                512
-              ]
-            }
+            {"image": "battle/effects/techniques/textures/atlas-0-48.ktx2", "size": [66, 66]},
+            {"image": "battle/effects/techniques/textures/atlas-0-26.ktx2", "size": [16, 32]}
           ],
-          "sampler": {
-            "wrap": [
-              "clamp",
-              "clamp"
-            ]
-          }
+          "sampler": {"wrap": ["clamp", "clamp"]}
+        },
+        // Sample opaque alpha at each sprite size. Brightness is already in its RGB.
+        {
+          "images": [
+            {"image": "battle/effects/common/textures/atlas-0-19.ktx2", "size": [66, 66]}
+          ],
+          "sampler": {"wrap": ["clamp", "clamp"]}
         }
       ]
     }

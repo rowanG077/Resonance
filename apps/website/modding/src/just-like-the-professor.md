@@ -5,8 +5,6 @@ world that still worked? Ask her little brother. In **Just Like the
 Professor**, Genis does an impression of his sister, Colette joins in
 and Lloyd has a hard time figuring out who's still playing.
 
-![Genis tries his best Professor Raine impression in the Glass Choir.](images/just-like-the-professor.png)
-
 The complete [skit project](https://github.com/rowanG077/Resonance/tree/main/mods/martel-chamber/skits/martel-chamber-impressions)
 lives in the same mod as [the Glass Choir](martel-chamber.md). Keep it there. The notification refers
 to the new field by key. To follow along, edit a working copy of the

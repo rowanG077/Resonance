@@ -16,7 +16,7 @@ pub fn read_inputs(
     party: &Party,
     prepared: &[Actor],
     roster: &[(ActorId, resonance_content::characters::Key)],
-    colette_learning_unlocked: bool,
+    angel_progress: u32,
 ) -> Result<Vec<TechniqueLearningMember>> {
     let policy = LearningCatalogue::new(catalogue)?
         .with_elemental_artes(
@@ -68,7 +68,7 @@ pub fn read_inputs(
                 character: owner.clone(),
                 level: saved.level,
                 balance: admitted.equipment.contact.technique_balance,
-                story_unlocked: colette_learning_unlocked,
+                angel_progress,
                 current: saved
                     .techniques
                     .iter()
@@ -175,7 +175,7 @@ mod tests {
         party.members[0].shortcuts = [Some(arte(1)), None, None, None];
         party.members[0].technique_uses.insert(arte(2), 999);
         let roster = roster();
-        let rows = read_inputs(catalogue(), &menus(), &party, &actors(), &roster, false).unwrap();
+        let rows = read_inputs(catalogue(), &menus(), &party, &actors(), &roster, 0).unwrap();
         assert_eq!(rows[0].member.counts()[&id(2)], 999);
         assert!(!rows[0].member.current().contains(&id(2)));
         assert_eq!(party.members[0].techniques, [arte(1)].into());
@@ -196,42 +196,21 @@ mod tests {
             airborne: false,
         };
         admitted[0].equipment.contact.technique_balance = 20;
-        let rows = read_inputs(
-            catalogue(),
-            &menus(),
-            &party,
-            &admitted,
-            &roster()[..1],
-            true,
-        )?;
+        let rows = read_inputs(catalogue(), &menus(), &party, &admitted, &roster()[..1], 1)?;
         assert_eq!(
             rows[0].member.select_after_count(attempt, |_| true, || 9)?,
             Some(id(3))
         );
         assert_eq!(party.members[0].technique_balance, -1);
         admitted[0].equipment.contact.technique_balance = -20;
-        let rows = read_inputs(
-            catalogue(),
-            &menus(),
-            &party,
-            &admitted,
-            &roster()[..1],
-            true,
-        )?;
+        let rows = read_inputs(catalogue(), &menus(), &party, &admitted, &roster()[..1], 1)?;
         assert_eq!(
             rows[0].member.select_after_count(attempt, |_| true, || 9)?,
             Some(id(2))
         );
         party.settings.preferences.learn_both_arte_paths = true;
         party.members[0].techniques.insert(arte(2));
-        let rows = read_inputs(
-            catalogue(),
-            &menus(),
-            &party,
-            &admitted,
-            &roster()[..1],
-            true,
-        )?;
+        let rows = read_inputs(catalogue(), &menus(), &party, &admitted, &roster()[..1], 1)?;
         assert_eq!(
             rows[0]
                 .member

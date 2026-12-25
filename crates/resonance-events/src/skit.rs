@@ -149,6 +149,7 @@ pub struct Portrait {
     pub tiles: Vec<PortraitTile>,
     pub state: Option<String>,
     pub track: Option<(String, usize, u32)>,
+    /// Signed alpha units per tick. The renderer uses normalized opacity.
     pub(crate) fade_step: f32,
     pub(crate) scale_target: f32,
     pub(crate) scale_step: f32,
@@ -280,11 +281,21 @@ impl Portrait {
             }
         }
         self.drawn_position = [self.position[0], self.position[1]];
-        self.opacity = (self.opacity + self.fade_step).clamp(0., self.color[3]);
-        if (self.scale - self.scale_target).abs() <= self.scale_step.abs() {
+        if self.fade_step != 0. {
+            let alpha = self.opacity * 255. + self.fade_step;
+            let limit = self.color[3] * 255.;
+            // At exactly zero the script can still read the negative rate.
+            if alpha < 0. || alpha >= limit {
+                self.fade_step = 0.;
+            }
+            self.opacity = alpha.clamp(0., limit) / 255.;
+        }
+        self.scale += self.scale_step;
+        if self.scale_step > 0. && self.scale > self.scale_target
+            || self.scale_step < 0. && self.scale < self.scale_target
+        {
             self.scale = self.scale_target;
-        } else {
-            self.scale += self.scale_step;
+            self.scale_step = 0.;
         }
         if let Some((name, cursor, elapsed)) = self.track.clone() {
             let track = asset

@@ -50,7 +50,7 @@ struct Fixture {
 
 fn root() -> PathBuf {
     std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
         Into::into,
     )
 }
@@ -1068,7 +1068,7 @@ fn failed_battle_page_hides_stale_geometry_and_returns_input_to_commands() -> Re
                 .flatten()
                 .flatten()
             {
-                caption.description = "Uncooked \u{10ffff}".into();
+                caption.description = vec!["Uncooked \u{10ffff}".into()];
             }
         })?;
         fixture.open_commands(paranoid)?;
@@ -1175,7 +1175,11 @@ fn failed_item_selector_hides_previous_actor_and_recovers_input_by_policy() -> R
                 .iter_mut()
                 .find(|member| member.character == second)
                 .unwrap()
-                .name = Some("B\u{10ffff}".into());
+                .name = None;
+            // Unsupported saved names get a fallback glyph. Authored names stay strict.
+            Arc::make_mut(&mut package.menus)
+                .initial_names
+                .insert(second, "B\u{10ffff}".into());
             let item = package
                 .assets
                 .files

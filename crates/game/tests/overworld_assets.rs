@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 fn root() -> PathBuf {
     std::env::var_os("RESONANCE_ASSETS")
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"))
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"))
 }
 
 #[test]
@@ -114,7 +114,7 @@ fn world_package(root: &Path) -> Result<Package> {
 }
 
 #[test]
-#[ignore = "requires cooked original assets; set RESONANCE_ASSETS or cook local/all-assets"]
+#[ignore = "requires Steam assets in local/steam-assets or RESONANCE_ASSETS"]
 fn original_worlds_prepare_every_base_and_alternate_tile() -> Result<()> {
     let root = root();
     let package = world_package(&root)?;
@@ -189,7 +189,7 @@ fn original_worlds_prepare_every_base_and_alternate_tile() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires cooked original assets; set RESONANCE_ASSETS or cook local/all-assets"]
+#[ignore = "requires Steam assets in local/steam-assets or RESONANCE_ASSETS"]
 fn original_encounters_select_iselia_groups_and_the_later_tethealla_table() -> Result<()> {
     let root = root();
     let library = Library::open(&root, &[])?;

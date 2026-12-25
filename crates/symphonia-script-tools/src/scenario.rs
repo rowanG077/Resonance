@@ -6,8 +6,9 @@ use std::{
     path::Path,
 };
 use symphonia_script::scenario::{self, BINARY_LIMIT};
+use symphonia_script_compiler::scenario::Source;
 
-const USAGE: &str = "usage: symphonia-script scenario decompile INPUT.ssb OUTPUT.sym [--assets ROOT]\n       symphonia-script scenario compile INPUT.sym OUTPUT.ssb [--assets ROOT]\n       symphonia-script scenario disassemble INPUT.ssb OUTPUT.ssasm\n       symphonia-script scenario assemble INPUT.ssasm OUTPUT.ssb";
+const USAGE: &str = "usage: symphonia-script scenario decompile INPUT.ssb OUTPUT.sym [--assets ROOT] [--utf8]\n       symphonia-script scenario compile INPUT.sym OUTPUT.ssb [--assets ROOT] [--messages FILE]\n       symphonia-script scenario disassemble INPUT.ssb OUTPUT.ssasm\n       symphonia-script scenario assemble INPUT.ssasm OUTPUT.ssb";
 const SOURCE_LIMIT: usize = 64 * 1024 * 1024;
 
 pub(crate) fn run(
@@ -15,14 +16,27 @@ pub(crate) fn run(
     output: &mut impl Write,
 ) -> Result<(), Error> {
     let args = args.collect::<Vec<_>>();
-    let (args, assets) = match args.as_slice() {
-        [_, _, _, flag, assets] if flag == "--assets" => (&args[..3], Some(assets)),
-        [_, _, _] => (args.as_slice(), None),
-        _ => return Err(Error::Usage(USAGE.into())),
+    let [command, input, target, options @ ..] = args.as_slice() else {
+        return Err(Error::Usage(USAGE.into()));
     };
-    let [command, input, target] = args else {
-        unreachable!()
-    };
+    let mut assets = None;
+    let mut messages = None;
+    let mut utf8 = false;
+    let mut options = options.iter();
+    while let Some(flag) = options.next() {
+        match flag.as_str() {
+            "--assets" if assets.is_none() => {
+                assets = Some(options.next().ok_or_else(|| Error::Usage(USAGE.into()))?);
+            }
+            "--messages" if command == "compile" && messages.is_none() => {
+                messages = Some(Path::new(
+                    options.next().ok_or_else(|| Error::Usage(USAGE.into()))?,
+                ));
+            }
+            "--utf8" if command == "decompile" && !utf8 => utf8 = true,
+            _ => return Err(Error::Usage(USAGE.into())),
+        }
+    }
     let input = Path::new(input);
     let target = Path::new(target);
     crate::source::reject_symlinks(target)?;
@@ -48,7 +62,6 @@ pub(crate) fn run(
         path: input.into(),
         message,
     };
-    let bytes = read_input(input, limit)?;
     let (encoded, diagnostics) = if command == "decompile" || command == "compile" {
         use symphonia_script_compiler::scenario::Definitions;
         let definitions = match assets {
@@ -58,6 +71,7 @@ pub(crate) fn run(
             None => Definitions::from_sources(&resonance_script_content::modules()),
         }?;
         let encoded = if command == "decompile" {
+            let bytes = read_input(input, limit)?;
             let context = assets
                 .and_then(|root| {
                     let root = fs::canonicalize(root).ok()?;
@@ -68,24 +82,20 @@ pub(crate) fn run(
                         .map(symphonia_script_compiler::scenario::Context::from_path)
                 })
                 .unwrap_or_else(|| symphonia_script_compiler::scenario::Context::from_path(input));
-            symphonia_script_compiler::scenario::decompile_with_context(
-                &bytes,
-                &definitions,
-                context,
-            )?
-            .source
-            .into_bytes()
+            let decompile = if utf8 {
+                symphonia_script_compiler::scenario::decompile_utf8_with_context
+            } else {
+                symphonia_script_compiler::scenario::decompile_with_context
+            };
+            decompile(&bytes, &definitions, context)?
+                .source
+                .into_bytes()
         } else {
-            let source = std::str::from_utf8(&bytes).map_err(|e| invalid(e.to_string()))?;
-            symphonia_script_compiler::scenario::Source::load(
-                &input.display().to_string(),
-                source,
-                |part| read_input(Path::new(part), SOURCE_LIMIT),
-            )?
-            .compile(&definitions)?
+            read_scenario(input, assets.map(Path::new), messages)?.compile(&definitions)?
         };
         (encoded, Vec::new())
     } else if command == "disassemble" {
+        let bytes = read_input(input, limit)?;
         let (listing, analysis) =
             scenario::disassemble(&bytes).map_err(|error| invalid(error.to_string()))?;
         if listing.len() > SOURCE_LIMIT {
@@ -99,6 +109,7 @@ pub(crate) fn run(
         }
         (listing.into_bytes(), analysis.diagnostics)
     } else {
+        let bytes = read_input(input, limit)?;
         let source = std::str::from_utf8(&bytes).map_err(|error| invalid(error.to_string()))?;
         let encoded = scenario::assemble(source).map_err(|error| invalid(error.to_string()))?;
         if encoded.len() > BINARY_LIMIT {
@@ -155,6 +166,70 @@ pub(crate) fn run(
         )?;
     }
     Ok(())
+}
+
+/// The entry and its included parts share one table. Its marker can be in any part.
+pub fn read_scenario(
+    input: &Path,
+    assets: Option<&Path>,
+    mut messages: Option<&Path>,
+) -> Result<Source, Error> {
+    let bytes = read_part(input, assets, &mut messages)?;
+    let text = std::str::from_utf8(&bytes).map_err(|e| Error::Scenario {
+        path: input.into(),
+        message: e.to_string(),
+    })?;
+    let source = Source::load(&input.display().to_string(), text, |part| {
+        read_part(Path::new(part), assets, &mut messages)
+    })?;
+    if messages.is_some() {
+        return Err(Error::Scenario {
+            path: input.into(),
+            message: "--messages requires a localized scenario".into(),
+        });
+    }
+    Ok(source)
+}
+
+fn read_part(
+    input: &Path,
+    assets: Option<&Path>,
+    messages: &mut Option<&Path>,
+) -> Result<Vec<u8>, Error> {
+    let mut source = read_input(input, SOURCE_LIMIT)?;
+    let invalid = |message: &str| Error::Scenario {
+        path: input.into(),
+        message: message.into(),
+    };
+    let Some(separator) = symphonia_script_compiler::message_separator(&source) else {
+        return Ok(source);
+    };
+    let table = if let Some(path) = messages.take() {
+        path.to_owned()
+    } else {
+        let root = assets.ok_or_else(|| {
+            invalid("localized scenario requires --assets ROOT or --messages FILE")
+        })?;
+        crate::source::reject_symlinks(root)?;
+        let path = fs::canonicalize(input)?;
+        let relative = path
+            .strip_prefix(fs::canonicalize(root)?)
+            .map_err(|_| invalid("scenario outside --assets ROOT requires --messages FILE"))?;
+        root.join("localization/english")
+            .join(relative)
+            .with_extension("messages")
+    };
+    let remaining = SOURCE_LIMIT
+        .checked_sub(source.len() + separator.len())
+        .ok_or_else(|| invalid("localized scenario exceeds source size limit"))?;
+    let bytes = read_input(&table, remaining)?;
+    symphonia_script_compiler::validate_messages(
+        &table.display().to_string(),
+        std::str::from_utf8(&bytes).map_err(|_| invalid("scenario messages are not UTF-8"))?,
+    )?;
+    source.extend_from_slice(separator.as_bytes());
+    source.extend(bytes);
+    Ok(source)
 }
 
 fn read_input(input: &Path, limit: usize) -> Result<Vec<u8>, Error> {

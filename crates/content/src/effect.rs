@@ -66,6 +66,8 @@ impl<Image: AsRef<str>> FlutterRecipe<Image> {
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct FieldEffects<Image = String> {
     pub emote_texture: Image,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emote_placements: Vec<EmotePlacement>,
     pub status_texture: Image,
     pub flashback_mask: Image,
     #[serde(with = "sprite::named")]
@@ -76,6 +78,26 @@ pub struct FieldEffects<Image = String> {
     #[serde(with = "frame_cycle")]
     pub mouth_cycle: Vec<u8>,
     pub rising_light_destination: [f32; 3],
+    /// Replace the stationary discs of a light column on each tick.
+    /// By default the previous stack remains visible for one extra tick.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single_tick_column_stacks: bool,
+    /// Apply the script's actor blend override to particles only. Field models
+    /// and equipment keep their material blend modes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub particle_only_actor_blend: bool,
+    /// Halve actor RGB property writes, including those targeting sprite overlays.
+    /// Initial colors, opacity and particle properties keep their own ranges.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub halve_actor_tint_writes: bool,
+}
+/// Places a complete atlas cell inside the sprite's local coordinate system.
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EmotePlacement {
+    pub uv: [f32; 4],
+    /// Left, top, right, bottom relative to the authored quad. Edges can extend past it.
+    pub rect: [f32; 4],
 }
 /// Independent field billboard artwork and motion. The existing native
 /// controllers keep their original selectors. New sprites use catalogue-local
@@ -201,7 +223,8 @@ impl<Image: AsRef<str>> SpriteRecipe<Image> {
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct RefractionRecipe<Image = String> {
     pub sprite: SpriteRecipe<Image>,
-    /// Signed displacements in authored scene texels.
+    /// Signed displacements in authored scene texels. `[0, 0]` disables both
+    /// local distortions and full-screen heat haze.
     pub displacement: [f32; 2],
 }
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -255,6 +278,17 @@ impl<Image: AsRef<str>> FieldEffects<Image> {
             "invalid light destination"
         );
         crate::validate_asset_path(self.emote_texture.as_ref())?;
+        for frame in &self.emote_placements {
+            ensure!(
+                frame.uv.iter().all(|v| (0.0..=1.0).contains(v))
+                    && frame.uv[0] < frame.uv[2]
+                    && frame.uv[1] < frame.uv[3]
+                    && frame.rect.iter().all(|v| v.is_finite())
+                    && frame.rect[0] < frame.rect[2]
+                    && frame.rect[1] < frame.rect[3],
+                "invalid emote atlas placement"
+            );
+        }
         crate::validate_asset_path(self.status_texture.as_ref())?;
         crate::validate_asset_path(self.flashback_mask.as_ref())?;
         for sprite in self

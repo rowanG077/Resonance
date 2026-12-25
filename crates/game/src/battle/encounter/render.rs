@@ -453,7 +453,7 @@ pub struct RenderTrail {
     pub resource: ResourceId,
     pub bones: Vec<u16>,
     pub material: TrailMaterial,
-    /// Default material, then the highlighted material for party weapons.
+    /// Base texture, then party highlight and resident element pages in Element order.
     pub textures: Vec<Option<(UiTexture, Sampler)>>,
 }
 
@@ -556,10 +556,6 @@ pub(super) fn weapon_trail(
 ) -> Result<Option<RenderTrail>> {
     let prepared = (|| {
         let material = trail.material;
-        let mut palettes = vec![material.palette];
-        if party_weapon {
-            palettes.push(1);
-        }
         let textures = if let Some(texture) = material.texture {
             let (bank, slot) = match texture {
                 TrailTexture::Common { slot } => (common, slot),
@@ -572,6 +568,13 @@ pub(super) fn weapon_trail(
                 .and_then(|art| art.textures.get(&slot))
                 .and_then(|textures| textures.first())
                 .context("missing weapon trail texture")?;
+            let mut palettes = vec![material.palette];
+            if party_weapon {
+                palettes.push(1);
+                if matches!(texture, TrailTexture::Common { slot: 0 }) {
+                    palettes.extend(7..=14);
+                }
+            }
             palettes
                 .into_iter()
                 .map(|palette| {
@@ -580,7 +583,7 @@ pub(super) fn weapon_trail(
                 })
                 .collect::<Result<Vec<_>>>()?
         } else {
-            vec![None; palettes.len()]
+            vec![None]
         };
         Ok(Some(RenderTrail {
             resource,
@@ -709,6 +712,7 @@ mod tests {
                     translation: [0.; 3],
                     clips: vec![],
                     autoplay: false,
+                    reset_pose: false,
                     texture_animations: vec![],
                     prepared_motions: None,
                     prepared_geometry: None,
@@ -927,7 +931,10 @@ mod tests {
 
     #[test]
     fn weapon_trails_require_a_complete_optional_resource() -> Result<()> {
-        let common = bank(BTreeMap::from([(2, vec![texture("common", true, 2)])]));
+        let common = bank(BTreeMap::from([
+            (0, vec![texture("blade", true, 15)]),
+            (2, vec![texture("common", true, 2)]),
+        ]));
         let enemy = bank(BTreeMap::from([(2, vec![texture("owner", true, 2)])]));
         let material = TrailMaterial {
             smooth: false,
@@ -958,6 +965,23 @@ mod tests {
         assert!(prepare(&diagnostics, None)?.is_none());
         assert_eq!(diagnostics.entries().len(), 1);
         assert!(prepare(&Diagnostics::new(true), None).is_err());
+        let mut blade = trail;
+        blade.material.texture = Some(TrailTexture::Common { slot: 0 });
+        blade.material.palette = 0;
+        let party = weapon_trail(
+            &diagnostics,
+            ResourceId(2),
+            &blade,
+            true,
+            Some(&common),
+            None,
+        )?
+        .unwrap();
+        let fire = 2 + resonance_battle::Element::Fire as usize;
+        assert_eq!(
+            party.textures[fire].as_ref().unwrap().0.path,
+            "blade-9.ktx2"
+        );
         Ok(())
     }
 }

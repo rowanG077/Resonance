@@ -37,7 +37,7 @@ fn equip(candidate: &mut Candidate, weapon: u16) -> Result<()> {
 
 #[test]
 #[ignore = "requires cooked equipment, titles and encounter assets; CPU only"]
-fn zelos_victory_displays_gilgamesh_between_casanova_and_commander_in_chief() -> Result<()> {
+fn zelos_entry_award_takes_priority_over_completed_equipment_set() -> Result<()> {
     let mut fixture = prepared_fixture_with_party(&[6, 2, 4, 5], 2, &[], |party, _, _| {
         let member = &mut party.members[5];
         for (slot, item) in [
@@ -54,10 +54,7 @@ fn zelos_victory_displays_gilgamesh_between_casanova_and_commander_in_chief() ->
     let candidate = &mut fixture.candidate;
     let battle = &mut fixture.battle;
     enter_battle(candidate, battle)?;
-    let (actor, zelos) = candidate.setup.actors[0].clone();
-    for _ in 0..4 {
-        battle.record_strategy_order(actor);
-    }
+    let zelos = candidate.setup.actors[0].1.clone();
     for (actor, _) in &candidate.setup.actors {
         battle.set_control_mode(*actor, resonance_battle::Control::Auto)?;
     }
@@ -92,14 +89,7 @@ fn zelos_victory_displays_gilgamesh_between_casanova_and_commander_in_chief() ->
             _ => None,
         })
         .collect();
-    assert_eq!(
-        titles,
-        [
-            "titles/zelos/casanova",
-            "titles/zelos/gilgamesh",
-            "titles/zelos/commander-in-chief"
-        ]
-    );
+    assert_eq!(titles, ["titles/zelos/casanova"]);
     Ok(())
 }
 

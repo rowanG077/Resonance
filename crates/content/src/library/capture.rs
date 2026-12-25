@@ -1,6 +1,5 @@
 //! Independent preparation views over one transition's captured namespace.
 use super::*;
-use std::sync::Mutex;
 
 pub struct Capture(Arc<Mutex<Snapshot>>);
 
@@ -25,7 +24,9 @@ impl Snapshot {
         let _reading = path_lock.lock().unwrap();
         let mut reader = {
             let source = source.lock().unwrap();
-            let mut reader = source.library.snapshot();
+            let mut reader = source
+                .library
+                .snapshot_with_tables(source.message_tables.clone());
             reader.source = source.source.clone();
             reader.captured.common = source.captured.common.clone();
             reader.reused = source.reused.clone();
@@ -52,6 +53,9 @@ impl Snapshot {
         if let Some(stream) = reader.streams.get(path) {
             self.streams.insert(path.to_owned(), stream.clone());
         }
+        if let Some(stream) = reader.captured.pinned.get(path) {
+            self.captured.pinned.insert(path.to_owned(), stream.clone());
+        }
         if reader.missing.contains(path) {
             self.missing.insert(path.to_owned());
         }
@@ -64,7 +68,9 @@ impl Snapshot {
 impl Capture {
     pub fn view(&self) -> Snapshot {
         let source = self.0.lock().unwrap();
-        let mut snapshot = source.library.snapshot();
+        let mut snapshot = source
+            .library
+            .snapshot_with_tables(source.message_tables.clone());
         snapshot.captured.common = source.captured.common.clone();
         if let Some(common) = &snapshot.captured.common {
             snapshot

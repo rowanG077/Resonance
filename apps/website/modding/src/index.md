@@ -24,11 +24,13 @@ a new room in Martel Temple with a puzzle, roaming enemies,
 
 | I want to… | Try this |
 | --- | --- |
-| Learn SymphoniaScript by writing a playable event | [Build a trail log](symphonia-script.md) |
+| Learn SymphoniaScript by writing a playable event | [Build a trail log](symphonia-script.md) and [look up the syntax](language-reference.md) |
 | Translate a line without replacing a cutscene | [Patch a script](scripts.md) and [edit dialogue](story.md) |
+| Add another language or change the voice track | [Translations and dubs](localization.md) |
 | Sell an item, craft it or cook with it | [Shop stock](items.md) and [recipes](recipes.md) |
 | Make a ring that rewards long combos | [Equipment effects](equipment.md) |
 | Change a party member or give Lloyd a new look | [Growth and skills](characters.md) and [costumes and animation](models.md) |
+| Edit an existing animation | [Blender workflow](animation.md#edit-in-blender) |
 | Teach a two-hit arte or a support spell | [Ghost Wolf and Haste](artes.md) |
 | Give a monster a reward and mark the fight with a beacon | [Enemies and drops](enemies.md) and [visual effects](effects.md) |
 | Add a detour, an arrival event or a skit | [Fields](fields.md), [story events](story.md) and [skits](skits.md) |

@@ -171,6 +171,11 @@ impl<'a> Regions<'a> {
     pub fn shared_exit(&mut self, start: usize, at: usize, looping: bool) -> Option<usize> {
         let (exit, body, end) = self.header(start, at)?;
         let (first, stop, close) = if looping {
+            // A loop folds the jump after its condition into the header. A
+            // separate entry there (including retained code) still needs a label.
+            if self.incoming.contains_key(&at) || self.required.contains(&at) {
+                return None;
+            }
             let check = self.analysis.at_offset(body)?;
             let back = self.predecessor(end)?;
             if check.encoding.mnemonic != "branch_false"

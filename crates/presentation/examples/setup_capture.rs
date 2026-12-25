@@ -11,7 +11,7 @@ fn main() -> anyhow::Result<()> {
         .transpose()?;
     anyhow::ensure!(args.next().is_none(), "unexpected arguments");
     let assets = std::env::var_os("RESONANCE_TEST_ASSETS")
-        .map_or_else(|| "local/all-assets".into(), std::path::PathBuf::from);
+        .map_or_else(|| "local/steam-assets".into(), std::path::PathBuf::from);
     resonance_presentation::capture_setup(
         &assets,
         std::path::Path::new(&output),

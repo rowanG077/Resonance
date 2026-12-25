@@ -17,10 +17,17 @@ pub(crate) fn publish(
         }
         let Some((binding, item)) = world
             .field_model_actor(part.actor)
-            .and_then(|actor| selection(actor, world))
+            .and_then(|actor| selection(actor, world, &cache.props))
         else {
             continue;
         };
+        // Once the prop breaks, its independently animated fragments own the
+        // draw again. Keep the replacement ready in case the script resets it.
+        if roots.iter().any(|(root, _)| {
+            root.owner == owner && root.choreography.as_ref().is_some_and(|map| map.broken)
+        }) {
+            continue;
+        }
         let model = item
             .and_then(|item| cache.equipment.get(item))
             .filter(|model| model.ready);

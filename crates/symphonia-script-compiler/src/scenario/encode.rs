@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use symphonia_script::{
     Program,
     authored::AssetDeclaration,
+    message::TextEncoding,
     scenario,
     semantics::{self, NativeProcedure},
 };
@@ -22,22 +23,32 @@ pub fn compile(file: &str, source: &str, definitions: &Definitions) -> Result<Ve
 impl Source {
     /// Assemble an original scenario binary, including all referenced parts.
     pub fn compile(&self, definitions: &Definitions) -> Result<Vec<u8>, Diagnostic> {
-        let (bytes, at) = self.assemble(definitions)?;
+        self.compile_with_encoding(definitions)
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// Retain the message literal encoding for tools that read the binary back.
+    /// The original scenario header has no field for this information.
+    pub fn compile_with_encoding(
+        &self,
+        definitions: &Definitions,
+    ) -> Result<(Vec<u8>, TextEncoding), Diagnostic> {
+        let (bytes, at, encoding) = self.assemble(definitions)?;
         scenario::Analysis::decode(&bytes).map_err(|e| at.error(e.to_string()))?;
-        Ok(bytes)
+        Ok((bytes, encoding))
     }
 
     pub(super) fn assemble(
         &self,
         definitions: &Definitions,
-    ) -> Result<(Vec<u8>, Location), Diagnostic> {
+    ) -> Result<(Vec<u8>, Location, TextEncoding), Diagnostic> {
         let output = Parser::new(scenario_body(&self.0)?, definitions, false).module()?;
         if !output.assets.is_empty() {
             return Err(output
                 .at
                 .error("original scenario binaries cannot encode named assets"));
         }
-        Ok((output.bytes, output.at))
+        Ok((output.bytes, output.at, output.encoding))
     }
 
     /// Link the executable and discover dependencies from the same graph.
@@ -46,8 +57,13 @@ impl Source {
         definitions: &Definitions,
     ) -> Result<(Program, scenario::Analysis), Diagnostic> {
         let output = Parser::new(scenario_body(&self.0)?, definitions, false).module()?;
-        Program::link_scenario(&output.bytes, output.assets, &output.offsets)
-            .map_err(|e| output.at.error(e.to_string()))
+        Program::link_scenario_with_encoding(
+            &output.bytes,
+            output.assets,
+            &output.offsets,
+            output.encoding,
+        )
+        .map_err(|e| output.at.error(e.to_string()))
     }
 
     pub(crate) fn validate_syntax(&self) -> Result<(), Diagnostic> {
@@ -75,6 +91,7 @@ pub fn compile_program(
 }
 
 struct Assembly {
+    encoding: TextEncoding,
     bytes: Vec<u8>,
     at: Location,
     assets: Vec<AssetDeclaration>,
@@ -86,6 +103,7 @@ struct Parser<'a> {
     named: BTreeMap<String, u32>,
     message_indices: BTreeMap<String, u16>,
     message_offset: Option<usize>,
+    message_encoding: Option<TextEncoding>,
     offsets: Vec<usize>,
     input: Cursor<'a>,
     definitions: &'a Definitions,
@@ -93,7 +111,8 @@ struct Parser<'a> {
     code_base: Option<u16>,
     labels: BTreeMap<String, usize>,
     fixups: Vec<(usize, String, Fixup, &'a Location)>,
-    imports: BTreeSet<String>,
+    // A standalone translation inherits its imports from the owning scenario.
+    imports: Option<BTreeSet<String>>,
     exits: Vec<String>,
     temporary: u32,
     syntax_only: bool,
@@ -110,6 +129,33 @@ enum Fixup {
 
 fn is_message_table(input: &Cursor<'_>) -> bool {
     (input.token().is("messages16") || input.token().is("messages32")) && input.ahead_is(1, "{")
+}
+
+/// A translation supplies one table and optional alignment. The complete
+/// scenario resolves its constants against the shared imports during linking.
+pub(crate) fn validate_messages(input: Cursor<'_>) -> Result<(), Diagnostic> {
+    assemble_messages(input, &Definitions::default(), None).map(drop)
+}
+
+pub(super) fn assemble_messages(
+    input: Cursor<'_>,
+    definitions: &Definitions,
+    imports: Option<&BTreeSet<String>>,
+) -> Result<Vec<u8>, Diagnostic> {
+    let mut parser = Parser::new(input.clone(), definitions, imports.is_none());
+    parser.imports = imports.cloned();
+    parser.message_indices = message_indices(input)?;
+    parser.message_table()?;
+    if parser.input.take("data") {
+        parser.data(true)?;
+    }
+    if !matches!(parser.input.token().kind, Kind::End) {
+        return Err(parser
+            .input
+            .at()
+            .error("unexpected data after message table"));
+    }
+    Ok(parser.bytes)
 }
 
 /// Calls usually precede the auxiliary section. Resolve the names first so
@@ -185,12 +231,13 @@ impl<'a> Parser<'a> {
             named: BTreeMap::new(),
             message_indices: BTreeMap::new(),
             message_offset: None,
+            message_encoding: None,
             assets: Vec::new(),
             offsets: Vec::new(),
             code_base: None,
             labels: BTreeMap::new(),
             fixups: Vec::new(),
-            imports: BTreeSet::new(),
+            imports: Some(BTreeSet::new()),
             exits: Vec::new(),
             temporary: 0,
             message_expressions: Vec::new(),
@@ -260,7 +307,11 @@ impl<'a> Parser<'a> {
                 .split("::")
                 .next()
                 .unwrap();
-            if !self.imports.contains(domain) {
+            if self
+                .imports
+                .as_ref()
+                .is_some_and(|modules| !modules.contains(domain))
+            {
                 return Err(at.error(format!("constant '{path}' requires 'use std::{domain};'")));
             }
             i64::from(
@@ -461,7 +512,7 @@ impl<'a> Parser<'a> {
                         .at()
                         .error("scenario imports must name a generated std module"));
                 };
-                self.imports.insert(module.into());
+                self.imports.get_or_insert_default().insert(module.into());
                 self.input.expect(";")?;
             } else if self.input.take("asset") {
                 let name = self.input.name()?;
@@ -501,7 +552,7 @@ impl<'a> Parser<'a> {
                 }
                 self.input.expect(";")?;
             } else if self.input.take("data") {
-                self.data()?;
+                self.data(false)?;
             } else if is_message_table(&self.input) {
                 self.message_table()?;
             } else {
@@ -595,6 +646,7 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(Assembly {
+            encoding: self.message_encoding.unwrap_or(TextEncoding::ShiftJis),
             bytes: self.bytes,
             at: at.clone(),
             assets: self.assets,
@@ -635,9 +687,9 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            self.message_part()?;
+            self.message_part(true)?;
             while self.input.take("+") {
-                self.message_part()?;
+                self.message_part(true)?;
             }
             if self.bytes.len() == start {
                 return Err(self
@@ -650,8 +702,14 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn message_part(&mut self) -> Result<(), Diagnostic> {
-        if let Kind::Jis(bytes) = &self.input.token().kind {
+    fn message_part(&mut self, in_table: bool) -> Result<(), Diagnostic> {
+        if let Kind::Bytes(bytes, encoding) = &self.input.token().kind {
+            if in_table && self.message_encoding.get_or_insert(*encoding) != encoding {
+                return Err(self
+                    .input
+                    .at()
+                    .error("cannot mix UTF-8 and Shift-JIS literals in a message table"));
+            }
             self.bytes.extend_from_slice(bytes);
             self.input.advance();
             return Ok(());
@@ -660,7 +718,7 @@ impl<'a> Parser<'a> {
         self.input.expect("(")?;
         let opcode = u8::try_from(self.integer()?)
             .map_err(|_| self.input.at().error("message control must fit u8"))?;
-        if !self.syntax_only && !matches!(opcode, 1..=9 | 17 | 18) {
+        if !self.syntax_only && symphonia_constants::MessageControl::try_from(opcode).is_err() {
             return Err(self.input.at().error("unrecognized message control"));
         }
         self.input.expect(",")?;
@@ -680,13 +738,19 @@ impl<'a> Parser<'a> {
         self.input.expect(")")
     }
 
-    fn data(&mut self) -> Result<(), Diagnostic> {
+    fn data(&mut self, padding_only: bool) -> Result<(), Diagnostic> {
         self.input.expect("{")?;
         while !self.input.take("}") {
-            if matches!(self.input.token().kind, Kind::Jis(_))
+            if padding_only && !self.input.token().is("zeros") {
+                return Err(self
+                    .input
+                    .at()
+                    .error("only zero padding may follow localized messages"));
+            }
+            if matches!(self.input.token().kind, Kind::Bytes(..))
                 || self.input.token().is("message_control")
             {
-                self.message_part()?;
+                self.message_part(false)?;
                 self.input.expect(";")?;
                 continue;
             }

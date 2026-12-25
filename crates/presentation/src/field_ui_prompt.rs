@@ -3,6 +3,22 @@ use super::*;
 use crate::field_view::prediction::Endpoint;
 
 impl Artwork {
+    // The prompt and damage digits share a filtered copy of the dialogue symbols.
+    fn prompt_surface(&self, materials: &Assets<Surface>) -> Surface {
+        let mut atlas = materials.get(&self.surfaces[0]).unwrap().clone();
+        atlas.sampling = self.images[FONT_ATLAS].clone();
+        atlas
+    }
+
+    pub(super) fn refresh_prompt(&self, materials: &mut Assets<Surface>) {
+        if let Some(layer) = self.prompt_layers.first() {
+            let atlas = self.prompt_surface(materials);
+            if let Some(mut surface) = materials.get_mut(&layer.material) {
+                *surface = atlas;
+            }
+        }
+    }
+
     pub(super) fn prepare_prompt(
         &mut self,
         commands: &mut Commands,
@@ -11,12 +27,10 @@ impl Artwork {
         if !self.prompt_layers.is_empty() {
             return;
         }
-        // The same atlas supplies sharp dialogue slices and filtered field hints.
-        let mut atlas = materials.get(&self.surfaces[0]).unwrap().clone();
-        atlas.sampling = self.images[9].clone();
+        let atlas = self.prompt_surface(materials);
         for (index, material) in [
             materials.add(atlas),
-            self.surfaces[9].clone(),
+            self.surfaces[FONT_ATLAS].clone(),
             self.menu.input_material(),
         ]
         .into_iter()
@@ -51,29 +65,59 @@ impl Artwork {
             skit::centered(&mut batches[1], &self.font, hint, 16., 15., 0.9, true)?;
         }
         if let Some(prompt) = session.action_prompt() {
+            // In widescreen, truncate each glyph advance on the 1280×720
+            // canvas before anchoring the prompt at x=1104.
+            let wide = self.spec.layout.widescreen;
             let glyphs = self
                 .menu
                 .action_label(prompt.action)?
                 .chars()
-                .map(|c| {
-                    self.font
+                .map(|c| -> Result<_> {
+                    let glyph = self
+                        .font
                         .glyphs
                         .get(&c)
-                        .with_context(|| format!("uncooked action prompt glyph {c:?}"))
+                        .with_context(|| format!("uncooked action prompt glyph {c:?}"))?;
+                    Ok(if wide {
+                        let texels = self
+                            .spec
+                            .glyph_widths
+                            .get(&c)
+                            .copied()
+                            .unwrap_or(48)
+                            .min(48);
+                        let width = f32::from(texels) * 0.75;
+                        (width.trunc(), width, dialogue_uv(glyph.rect, Some(texels)))
+                    } else {
+                        let [u, v, w, h] = glyph.rect.map(|v| v as f32);
+                        (
+                            glyph.advance as f32,
+                            24.,
+                            [u, v, u + w * 255. / 256., v + h * 255. / 256.],
+                        )
+                    })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let width = glyphs.iter().map(|g| g.advance).sum::<u32>() as f32;
-            let left = 608. - width;
-            let right = (left + width * (f32::from(prompt.opacity) * 3. / 255.).min(1.)).trunc();
+            let width = glyphs.iter().map(|g| g.0).sum::<f32>();
+            let (anchor, top, scale, v) = if wide {
+                let [x, y] = widescreen_mesh_position([1104., 600.]);
+                let end = (320. + x).min(self.resolution.ui_rect()[2] - 16.);
+                (end, 240. - y, 1.5, 201.)
+            } else {
+                (608., 432., 1., 200.)
+            };
+            let left = anchor - width / scale;
+            let revealed = (width * (f32::from(prompt.opacity) * 3. / 255.).min(1.)).trunc();
+            let right = left + revealed / scale;
             let color = [1., 1., 1., f32::from(prompt.opacity) / 255.];
             batches[0].quad(
-                [left - 12., 440., right, 464.],
-                [208., 200., 216., 224.],
+                [left - 12., top + 8., right, top + 32.],
+                [208., v, 216., 224.],
                 color,
             );
             batches[0].quad(
-                [right, 440., right + 16., 464.],
-                [224., 200., 240., 224.],
+                [right, top + 8., right + 16., top + 32.],
+                [224., v, 240., 224.],
                 color,
             );
             let map = session
@@ -91,20 +135,23 @@ impl Artwork {
                 self.menu.prompt_device(),
             )
             .map(|v| v as f32);
-            batches[2].quad(
-                [left - 30., 428., left + 2., 460.],
-                [u, v, u + w, v + h],
-                color,
-            );
+            let button = if wide {
+                // The input renderer draws a 37-pixel key at y=605.
+                let x = left - 39. / scale;
+                let y = top + 5. / scale;
+                [x, y, x + 37. / scale, y + 37. / scale]
+            } else {
+                [left - 30., top - 4., left + 2., top + 28.]
+            };
+            batches[2].quad(button, [u, v, u + w, v + h], color);
             let mut x = left;
-            for glyph in glyphs {
-                let [u, v, w, h] = glyph.rect.map(|v| v as f32);
+            for (advance, width, uv) in glyphs {
                 batches[1].quad(
-                    [x, 432., x + 24., 456.],
-                    [u, v, u + w * 255. / 256., v + h * 255. / 256.],
+                    [x, top, x + width / scale, top + 24.],
+                    uv,
                     [1., 1., 1., f32::from(prompt.text_opacity) / 255.],
                 );
-                x += glyph.advance as f32;
+                x += advance / scale;
             }
         }
         draw_skit_prompt(

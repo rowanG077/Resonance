@@ -53,7 +53,7 @@ mod tests;
 #[serde(tag = "side", rename_all = "snake_case")]
 pub(super) enum Binding {
     Party { character: u8, arte: u16 },
-    Enemy { enemy: u8, row: usize },
+    Enemy { enemy: u16, row: usize },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -450,7 +450,7 @@ impl Oracle {
             resonance_content::preparation::JSON_LIMIT,
         )?;
         for (id, key) in enemies.iter() {
-            let enemy = u8::try_from(id)?;
+            let enemy = u16::try_from(id)?;
             let captured = battle_enemy::document::capture(
                 &mut snapshot,
                 key,
@@ -550,7 +550,7 @@ impl Oracle {
         Ok(cases)
     }
 
-    fn enemy(&self, id: u8) -> Result<battle_enemy::document::Captured> {
+    fn enemy(&self, id: u16) -> Result<battle_enemy::document::Captured> {
         let mut snapshot = self
             .retained
             .library()
@@ -1569,12 +1569,11 @@ impl Oracle {
             .collect();
         let ambient_effect = prepared.ambient_effect;
         if let Some(observed) = &ambient_clock {
-            let (appearance, interval) =
-                ambient_effect.context("source ambient effect is not prepared")?;
+            let effect = ambient_effect.context("source ambient effect is not prepared")?;
             ensure!(
-                banks.get(&appearance.resource) == Some(&observed.bank)
-                    && appearance.member == observed.program
-                    && interval == observed.interval,
+                banks.get(&effect.appearance.resource) == Some(&observed.bank)
+                    && effect.appearance.member == observed.program
+                    && effect.interval == observed.interval,
                 "source ambient identity differs from the prepared stage"
             );
         }
@@ -2461,10 +2460,8 @@ impl Oracle {
                 let update = frame.update;
                 let cues = std::mem::take(&mut frame.cues);
                 if let Some(observed) = &ambient_clock {
-                    let (appearance, interval) = ambient_effect.unwrap();
                     effects.restore_fixture_ambient_phase(
-                        appearance,
-                        interval,
+                        ambient_effect.unwrap(),
                         observed.elapsed_updates,
                         &frame,
                     )?;
@@ -3315,6 +3312,9 @@ fn attachment(
             json!({"kind":"projectile","projectile":projectiles.get(&id)})
         }
         Some(EffectFollow::Spell(_)) => json!({"kind":"spell","action":1}),
+        Some(EffectFollow::SpellPath { path, .. }) => {
+            json!({"kind":"spell_path","action":1,"path":path})
+        }
     }
 }
 fn linked(

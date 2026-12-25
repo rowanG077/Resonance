@@ -1,6 +1,6 @@
 use super::*;
 
-fn assist_input(
+pub(super) fn assist_input(
     battle: &mut Battle,
     actor: ActorId,
     action: crate::ActionKey,
@@ -511,7 +511,7 @@ fn explicitly_targeted_support_spell_keeps_its_recipient() -> Result<()> {
 }
 
 #[test]
-fn revival_assist_cancels_when_the_last_fallen_ally_recovers_during_approach() -> Result<()> {
+fn revival_assist_cancels_when_the_last_fallen_ally_recovers_before_casting() -> Result<()> {
     let caster = ActorId(2);
     let fallen = ActorId(1);
     let action = crate::ActionKey(7);
@@ -526,18 +526,36 @@ fn revival_assist_cancels_when_the_last_fallen_ally_recovers_during_approach() -
     ));
     prepared.actors[fallen.index()].hp = 0;
     prepared.actors[fallen.index()].availability = crate::ActorAvailability::Dead;
-    let mut battle = prepared.finish()?;
-    approach_to_support(&mut battle, caster, fallen)?;
-    let tp = battle.actors[caster.index()].tp;
-    let input = assist_input(&mut battle, caster, action)?;
-    battle.step(input.into())?;
-    assert_eq!(battle.pending_technique(caster), Some(action));
-    assert_eq!(battle.activity(caster), crate::Activity::Approaching);
+    let mut idle = prepared.finish()?;
+    let mut approaching = idle.clone();
+    idle.runtime[caster.index()].idle_timer = 2;
+    approach_to_support(&mut approaching, caster, fallen)?;
+    for (mut battle, activity) in [
+        (idle, crate::Activity::Idle),
+        (approaching, crate::Activity::Approaching),
+    ] {
+        let tp = battle.actors[caster.index()].tp;
+        let input = assist_input(&mut battle, caster, action)?;
+        battle.step(input.into())?;
+        assert_eq!(battle.pending_technique(caster), Some(action));
+        assert_eq!(battle.activity(caster), activity);
 
-    crate::tests::revive(&mut battle, fallen, 30, &mut Vec::new())?;
-    crate::tests::step_idle(&mut battle, 120)?;
-    assert_eq!(battle.pending_technique(caster), None);
-    assert_eq!(battle.actors[caster.index()].tp, tp);
+        crate::tests::revive(&mut battle, fallen, 30, &mut Vec::new())?;
+        let mut attacked = false;
+        for _ in 0..120 {
+            battle.step(crate::BattleInput::default())?;
+            if battle
+                .sequences()
+                .any(|(_, sequence)| sequence.actor == caster && sequence.normal.is_some())
+            {
+                attacked = true;
+                break;
+            }
+        }
+        assert_eq!(battle.pending_technique(caster), None);
+        assert_eq!(battle.actors[caster.index()].tp, tp);
+        assert!(attacked, "caster stayed idle after cancelling the assist");
+    }
     Ok(())
 }
 

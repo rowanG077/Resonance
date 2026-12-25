@@ -161,7 +161,7 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
                 character: genis_owner.clone(),
                 level: 5,
                 balance: 0,
-                story_unlocked: false,
+                angel_progress: 0,
                 current: [fire_ball].into(),
                 counts: Default::default(),
             },
@@ -377,6 +377,8 @@ fn optional_body_art_preserves_placement_casting_items_and_results() -> Result<(
                 diagnostics.clone(),
                 |party, session, _, snapshot, modification| {
                     party.settings.battle_controls[0] = 1;
+                    // Newly learned spells replace Fire Ball without spending TP.
+                    party.members[2].level = 2;
                     if matches!(fault, "enemy mesh" | "enemy definition") {
                         use resonance_content::battle_enemy::document;
                         let key = native_key::<document::Entry>(session, 49)?;
@@ -546,7 +548,9 @@ fn optional_body_art_preserves_placement_casting_items_and_results() -> Result<(
                         ..Default::default()
                     },
                 )?;
-                released |= cues.iter().any(|cue| matches!(cue, Cue::Released { .. }));
+                released |= cues
+                    .iter()
+                    .any(|cue| matches!(cue, Cue::Released { actor, .. } if *actor == user));
                 if released && battle.activity(user) == Activity::Idle {
                     break;
                 }
@@ -596,7 +600,7 @@ impl GhostWolfFixture {
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let root = std::env::var_os("RESONANCE_TEST_ASSETS")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| repo.join("local/all-assets"));
+            .unwrap_or_else(|| repo.join("local/steam-assets"));
         let imported = format!(
             "Ghost Wolf requires current imported assets at {}",
             root.display()

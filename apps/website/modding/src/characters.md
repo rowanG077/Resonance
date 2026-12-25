@@ -35,7 +35,10 @@ an established save uses the player's saved money.
 The rest of `game/party.jsonc` includes initial members, active formation,
 leader, chef, inventory, recipes, start field and experience thresholds.
 The thresholds use the level as their index. Keep them in ascending order.
-Two equal thresholds can give multiple levels in one battle.
+The last playable level is the final index or 250, whichever comes first.
+Equal thresholds can give multiple levels in one battle. If the current and
+next levels already share a threshold before battle EXP, the HP and TP growth
+skills skip their extra rolls for that battle.
 
 ## Change Lloyd's growth
 
@@ -53,9 +56,14 @@ growth skills disabled. The base gain should now be 70. A loaded
 character keeps HP already earned.
 
 Some entries refer to a shared `growth-profiles/<name>/growth.jsonc`.
-Check who else uses a profile before changing it. HP and TP use whole
-points. Other growth stats support tenths. Title bonuses add separately
-to ordinary growth.
+Check who else uses a profile before changing it. Ranges include both
+endpoints. Omitted gains are zero and fixed gains still consume a random
+draw. HP and TP use whole points. Other growth stats support tenths.
+Title bonuses add separately to ordinary growth.
+
+To rename a character, edit `name` or translate `/name`. The optional
+`full_name` format can include `{name}`. A name saved by the player or
+`native::set_character_name` takes precedence even after a language change.
 
 ## Award a new title
 
@@ -82,8 +90,62 @@ another 5 HP and 0.3 strength to his growth. The top-level `order` places
 the title in the menu. The award's own `order` sorts notices of its kind.
 A title can also have combo or equipment conditions.
 
-A title can unlock a [costume](models.md) for the same character. Choosing
-a title and changing the current outfit are separate actions.
+A title can unlock a [costume](models.md) for the same character. The first
+owned title in menu order that unlocks an outfit supplies its caption. The
+menu breaks ties by title key. Equipping the title leaves the outfit alone.
+
+## Change the Tetra Slash award
+
+Zelos earns Tetra Slash by linking an arte after three different types of
+normal attack. To require four types, save this as
+`workshop/chain/titles/zelos/tetra-slash/title.patch.sym`.
+
+```text
+script assets;
+use assets::Title;
+
+pub fn patch(original: Title) -> Title {
+    let mut title = original;
+    title.awards["battle"] = Title::Award::Battle {
+        order: 13,
+        manual: true,
+        at_entry: false,
+        formation: None,
+        check: Title::BattleCheck::NormalChain { minimum: 4 }
+    };
+    return title;
+}
+```
+
+```sh
+./resonance --no-default-mods --mod workshop/chain --check-mods titles/zelos/tetra-slash/title.jsonc
+```
+
+Look for `minimum` of 4 and the inherited `battle_priority` of 20. The
+patch replaces only the award named `battle`. Other awards on the same
+title offer alternative ways to earn it. Update the description before
+sharing the mod.
+
+Test on a save where Zelos still needs the title. Equip Slasher, Super
+Chain and Eternal to activate **Super Blast**, which lets him link an
+arte after the fourth normal. Control Zelos and try neutral, thrust
+(down), low (side) and rising (up), then link the arte after making
+contact. Repeating a normal adds no new type. The game skips the finisher
+and counts both aerials as one type.
+
+When an award fails to appear, check these conditions.
+
+- `manual` requires player control when a live event occurs, or at victory
+  for a result check. `at_entry` requires the recipient to be available at
+  entry and victory. Use `formation` to restrict the encounter.
+- The lowest `battle_priority` among newly eligible titles wins one ranked
+  award per character. Ties use the first qualifying combat event, then
+  award order. Titles without a priority can unlock independently. Scripts
+  can grant titles directly.
+- An equipment award needs **all** its requirements. Each can allow several
+  items or slots. `check_leader` checks the first non-Auto member's gear,
+  falling back to the first battle slot. Gilgamesh uses this rule and still
+  awards the title to Zelos.
 
 ## Trace an EX skill
 
@@ -96,7 +158,10 @@ with the skill equipped and unequipped.
 This changes Strong for everyone who uses that skill. To change only the
 choices available to Lloyd, edit his `ex.levels` instead. Keep each bonus
 entry intact where independent rounding matters. The shared menu labels
-and gem item keys live in `game/ex-skills.jsonc`.
+and gem item keys live in `game/ex-skills.jsonc`. Declare a skill's
+`tendency` as `technical` or `strike`. Omit it for a compound skill.
+Activation defaults to constant. A character without `ex` can browse
+the menu but can't equip gems.
 
 ### Change a compound recipe for one character
 
@@ -141,6 +206,29 @@ in that first battle, even if the player has never discovered Self Cure.
 After victory, check Lloyd's EX menu. Switch Strong back to Tough and
 the new recipe stops matching. Presea and Sheena still use Tough.
 
-For combat behavior, follow Lloyd's `battle` reference to
-`battle/profiles/lloyd/profile.jsonc`. For which artes he can learn, open
-`characters/lloyd/learning.jsonc` and continue to [artes](artes.md).
+## Adjust a battle profile
+
+Follow Lloyd's `battle` reference to `battle/profiles/lloyd/profile.jsonc`.
+Look here for his default strategy, [normal attacks](artes.md#change-a-normal-attack),
+special guard and standing collision capsule. The capsule uses world units.
+Changing `profile.size` changes positioning, recoil and framing while
+leaving the model's scale alone. After editing a rig, check the head,
+target and Over Limit anchors against its joint names.
+
+For a change to the whole party, open `battle/party/rules.jsonc`. It sets
+companion positioning, target strategies, technique policies and contact
+sounds. For example, `weapon_contact_sounds` can override a character's
+ordinary neutral melee sound by weapon key. Elemental and explicit sounds
+take precedence. Test companion behavior on Auto as well as by command.
+Hold Position suppresses autonomous action and still accepts orders.
+
+For a special move, compare Colette's `finishers` with her
+[learning list](artes.md#give-the-player-access). The game checks finishers
+in order. Once Colette has used both Holy Song and Judgment 50 times,
+`one_in: 16` gives Holy Song a 1 in 16 chance of becoming Holy Judgment.
+Other triggers can replace a cast or attack in Over Limit or check for
+Attack, Technique and Guard held together with Delay Spell released.
+Watch the HP boundary. `maximum_hp_percent` includes equality and
+`hp_below_percent` requires strictly lower HP. A martial finisher can
+trigger once per battle. To grant a separate arte afterward, use
+`learn_on_victory`. All rules with the same output must agree on it.

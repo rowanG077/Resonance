@@ -156,6 +156,9 @@ pub fn roles(group: Sprite) -> Vec<String> {
                 .collect();
         }
         Sprite::Leader | Sprite::Numbers | Sprite::ItemImages | Sprite::Recipes => &[],
+        Sprite::Blackjack | Sprite::Slots | Sprite::CasinoPortraits | Sprite::CasinoLabels => {
+            return casino::roles(group);
+        }
     };
     names.iter().map(|name| (*name).into()).collect()
 }
@@ -186,6 +189,7 @@ impl Gradient {
 #[serde(default, deny_unknown_fields)]
 struct Source {
     rects: Value,
+    item_category_size: Option<[u32; 2]>,
     number_colors: Value,
     bar_colors: Value,
     names: Value,
@@ -203,6 +207,8 @@ pub enum Rectangles {
 #[serde(default, deny_unknown_fields)]
 pub struct SpriteDocument {
     pub rects: BTreeMap<Sprite, Rectangles>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_category_size: Option<[u32; 2]>,
     pub number_colors: BTreeMap<String, Gradient>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub bar_colors: BTreeMap<String, [[u8; 4]; 4]>,
@@ -215,6 +221,7 @@ impl SpriteDocument {
         let source: Source = decode_art_group(value, diagnostics, "menu sprite groups")?;
         Ok(Self {
             rects: decode_art_rows(source.rects, diagnostics, "menu sprites")?,
+            item_category_size: source.item_category_size,
             number_colors: decode_art_rows(
                 source.number_colors,
                 diagnostics,
@@ -231,6 +238,13 @@ impl SpriteDocument {
         diagnostics: &Diagnostics,
     ) -> Result<MenuSprites> {
         let mut result = MenuSprites::default();
+        if let Some(size) = self.item_category_size {
+            ensure!(
+                size.iter().all(|n| (1..=4096).contains(n)),
+                "invalid item category icon size"
+            );
+            result.item_category_size = Some(size);
+        }
         for (group, rows) in self.rects {
             let decoded = (|| -> Result<_> {
                 if matches!(group, Sprite::Leader | Sprite::Numbers) {

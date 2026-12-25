@@ -59,6 +59,7 @@ pub struct Guard {
     pub enemy_chance: i8,
     /// Guard preference contribution at controller entry.
     pub recovery_bonus: u8,
+    pub recovery_rule: resonance_content::battle_recoil::GuardRecovery,
     pub allow_airborne: bool,
     pub auto_disabled: bool,
     pub recent_hurt_ticks: u8,
@@ -66,15 +67,17 @@ pub struct Guard {
 
 pub(crate) const BLOCK_RECOVERY_TICKS: u8 = 30;
 const COUNTER_WINDOW_TICKS: u8 = 8;
+const PRESSURE_MASK: u32 = 0x1f;
 
 impl Guard {
     pub(crate) fn can_counter(&self) -> bool {
         self.recovery > BLOCK_RECOVERY_TICKS - COUNTER_WINDOW_TICKS
     }
 
-    /// Vary the controller's guard chance by at most four percentage points.
-    pub(crate) fn reset_auto_chance(&mut self, base: u8, random: &mut Random) {
-        let variation = (random.next_u16() % 9) as i16 - 4;
+    pub(crate) fn reset_auto_chance(&mut self, random: &mut Random) {
+        // Steam uses the signed remainder of the upper half of the roll.
+        let variation = random.next_u16() as i16 % (i16::from(self.recovery_rule.variation) + 1);
+        let base = self.recovery_rule.base_chance;
         self.auto_chance =
             (i16::from(base) + i16::from(self.recovery_bonus) + variation).clamp(0, 100) as u8;
     }
@@ -258,9 +261,11 @@ pub(crate) fn soften_magic(target: &mut Actor, amount: i64) -> i64 {
     }
 }
 
-/// Damage remaining when a contact stays guarded.
-fn percentage(owner: &Actor, target: &Actor, kind: DamageKind) -> i32 {
-    if target.guard.kind == GuardKind::Special {
+/// Damage remaining under the current stance, including during Over Limit.
+pub(crate) fn percentage(owner: &Actor, target: &Actor, kind: DamageKind) -> i64 {
+    if !target.guard.active {
+        100
+    } else if target.guard.kind == GuardKind::Special {
         if target.equipment.damage.special_guard_reduction {
             15
         } else {
@@ -269,7 +274,7 @@ fn percentage(owner: &Actor, target: &Actor, kind: DamageKind) -> i32 {
     } else if kind == DamageKind::Magic {
         50
     } else {
-        let mut percent = 100 - i32::from(target.guard.reduction);
+        let mut percent = 100 - i64::from(target.guard.reduction);
         if owner.equipment.damage.guard_damage_boost {
             percent += 15;
         }
@@ -313,7 +318,8 @@ pub(crate) fn resolve_from(
             guard.active = false;
             return GuardResult::None;
         }
-        guard.pressure = guard.pressure.saturating_add(u32::from(rule.pressure));
+        // Only the stored pressure wraps to five bits. The limit can exceed 31.
+        guard.pressure = guard.pressure.wrapping_add(u32::from(rule.pressure)) & PRESSURE_MASK;
         let behind = !target.equipment.damage.rear_guard
             && distance::dot(target.facing_direction, incoming) > 0.75;
         let broken = !rule.unbreakable
@@ -321,9 +327,9 @@ pub(crate) fn resolve_from(
                 || behind
                 || (kind != DamageKind::Magic
                     && owner.control_ex_state.charge.charged()
-                    && owner.equipment.damage.charge_guard_break));
+                    && !target.equipment.damage.charge_guard_break));
         if broken {
-            guard.pressure = guard.break_pressure;
+            guard.pressure = guard.break_pressure & PRESSURE_MASK;
         }
         if broken || rule.breaks {
             guard.active = false;
@@ -331,8 +337,7 @@ pub(crate) fn resolve_from(
         }
     }
     let special = guard.kind == GuardKind::Special;
-    let percent = percentage(owner, target, kind).min(100);
-    *amount = *amount * i64::from(percent) / 100;
+    *amount = *amount * percentage(owner, target, kind) / 100;
     GuardResult::Blocked {
         first: first && !special,
         special,
@@ -483,45 +488,40 @@ mod tests {
     }
 
     #[test]
-    fn cumulative_pressure_breaks_guard_above_one_byte() {
+    fn pressure_wraps_at_five_bits_before_comparing_to_the_limit() {
         let mut target = defender();
-        target.guard.break_pressure = 600;
+        target.guard.break_pressure = 32;
+        target.guard.pressure = 31;
         let rule = GuardRule {
-            pressure: 100,
+            pressure: 1,
             ..Default::default()
         };
-        for expected in [100, 200, 300, 400, 500] {
+        for (first, expected) in [(false, 0), (true, 1)] {
+            let mut amount = 100;
             let result = resolve(
                 &mut target,
                 DamageKind::Slash,
                 rule,
                 Affinity::Normal,
                 [0.; 3],
-                &mut 40,
+                &mut amount,
             );
-            assert!(matches!(result, GuardResult::Blocked { .. }));
-            assert_eq!(target.guard.pressure, expected);
+            assert_eq!(
+                result,
+                GuardResult::Blocked {
+                    first,
+                    special: false
+                }
+            );
+            assert_eq!((amount, target.guard.pressure), (25, expected));
             assert!(target.guard.active);
         }
-        assert_eq!(
-            resolve(
-                &mut target,
-                DamageKind::Slash,
-                rule,
-                Affinity::Normal,
-                [0.; 3],
-                &mut 40
-            ),
-            GuardResult::Broken
-        );
-        assert_eq!(target.guard.pressure, 600);
-        assert!(!target.guard.active);
     }
 
     #[test]
-    fn pressure_saturates_and_unbreakable_guard_still_allows_forced_break() {
+    fn unbreakable_guard_accumulates_pressure_and_still_allows_forced_break() {
         let mut target = defender();
-        target.guard.pressure = u32::MAX - 1;
+        target.guard.pressure = 29;
         let mut rule = GuardRule {
             pressure: 2,
             unbreakable: true,
@@ -542,7 +542,7 @@ mod tests {
                 special: false
             }
         );
-        assert_eq!(target.guard.pressure, u32::MAX);
+        assert_eq!(target.guard.pressure, 31);
         rule.pressure = 10;
         amount = 40;
         assert!(matches!(
@@ -556,7 +556,7 @@ mod tests {
             ),
             GuardResult::Blocked { .. }
         ));
-        assert_eq!(target.guard.pressure, u32::MAX);
+        assert_eq!(target.guard.pressure, 9);
         rule.breaks = true;
         assert_eq!(
             resolve(
@@ -569,7 +569,7 @@ mod tests {
             ),
             GuardResult::Broken
         );
-        assert_eq!(target.guard.pressure, u32::MAX);
+        assert_eq!(target.guard.pressure, 19);
     }
 
     #[test]
@@ -637,9 +637,14 @@ mod tests {
                 let mut guard = Guard {
                     enemy_chance: -30,
                     recovery_bonus: bonus,
+                    recovery_rule: resonance_content::battle_recoil::GuardRecovery {
+                        base_chance: base,
+                        variation: 4,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 };
-                guard.reset_auto_chance(base, &mut random);
+                guard.reset_auto_chance(&mut random);
                 assert!(expected.contains(&guard.auto_chance));
                 assert_eq!(guard.enemy_chance, -30);
             }

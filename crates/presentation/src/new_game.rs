@@ -30,12 +30,16 @@ fn transition_failed(world: &mut World, error: anyhow::Error) {
     world.remove_resource::<super::loading::FieldPrefetch>();
     world.remove_resource::<super::loading::WorldPending>();
     world.insert_resource(TransitionFailure);
-    world
-        .resource::<super::loading::Resident>()
+    let resident = world.resource::<super::loading::Resident>();
+    resident
         .active
         .store(true, std::sync::atomic::Ordering::Release);
+    let title = format!(
+        "Resonance — {error:#} — {}",
+        resident.menu_labels()["area_retry"]
+    );
     for mut window in world.query::<&mut Window>().iter_mut(world) {
-        window.title = format!("Resonance — {error:#} — Enter: Retry");
+        window.title.clone_from(&title);
     }
 }
 
@@ -86,7 +90,6 @@ pub(super) struct FieldScene {
 }
 
 impl Session {
-    #[cfg(test)]
     pub(super) fn audio_assets(&self) -> &Arc<crate::field_audio::Assets> {
         &self.audio_bank
     }
@@ -555,6 +558,7 @@ pub(super) fn initialize_checkpoint(
         settled,
         "saved field did not keep control through a complete update"
     );
+    checkpoint.validate_ground(field)?;
     // Setup builds transient actors and services against a private copy of the
     // saved progress. Its writes and random draws are construction-only. Keep
     // the event clock advancing so waits and effect timestamps stay coherent,

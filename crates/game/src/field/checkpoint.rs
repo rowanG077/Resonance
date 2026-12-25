@@ -174,17 +174,12 @@ impl FieldCheckpoint {
         }
         Ok(())
     }
-    /// Saved positions use the static field floor available before scripts run.
-    pub fn validate_ground(
-        &self,
-        ground: &[resonance_content::field::CollisionGroup],
-    ) -> Result<()> {
+    /// Check the saved pose after setup restores platforms and placed blocks.
+    pub fn validate_ground(&self, field: &FieldSession) -> Result<()> {
         if !self.starts_new_game_plus() {
-            let ground = navigation::WalkMesh::new(ground)?;
+            let ground = field.walkmesh.with_world_actors(&field.events.world);
             ensure!(
-                ground
-                    .height(self.position, 32.)
-                    .is_some_and(|height| (height - self.position[2]).abs() <= 32.),
+                ground.resolve_motion(self.position).is_some(),
                 "saved player position is outside the field ground"
             );
         }
@@ -202,7 +197,6 @@ impl FieldCheckpoint {
             self.field == assets.key,
             "saved field differs from prepared field"
         );
-        self.validate_ground(&assets.ground)?;
         Ok(FieldEntry {
             effect_palette: Default::default(),
             rising_light_destination: None,
@@ -222,7 +216,6 @@ impl FieldCheckpoint {
             skits: None,
             text: Default::default(),
             available_fields,
-            available_movies: Default::default(),
             position: self.position,
             heading: self.heading,
             idle_animation: None,

@@ -109,7 +109,12 @@ fn assert_stored_spell_art(effect: &battle::encounter::RenderEffect, palette: u8
 
 /// Begin a fresh capture of the original game and use the menu rules prepared by that session.
 fn installed_session() -> Result<(Files, SessionData, Arc<MenuData>)> {
-    let library = resonance_content::library::Library::open(&common::asset_root(), &[])?;
+    let overlays = std::env::var_os("RESONANCE_TEST_OVERLAY")
+        .map(std::path::PathBuf::from)
+        .into_iter()
+        .collect::<Vec<_>>();
+    let library =
+        resonance_content::library::Library::open_paths(&common::asset_root(), &overlays)?;
     let files = resonance_content::preparation::capture(
         &library,
         &[],
@@ -298,21 +303,23 @@ fn prepare_party_fixture(
 
 fn single_party_fixture(
     files: &Files,
-    character: u8,
+    owner: &resonance_content::characters::Key,
+    costume: resonance_content::costumes::Key,
     weapon: u16,
     setup: battle::party::Setup,
 ) -> Result<battle::encounter::PreparedPartyMember> {
     let menus = resonance_content::menu_data::MenuData::load(files)?;
     let data = resonance_content::session::SessionData::load(files)?;
     let mut party = resonance_events::party::Party::new(&data, Default::default())?;
-    let owner = native_key::<resonance_content::characters::Entry>(files, u32::from(character))?;
     party.formation = vec![owner.clone()];
     party.field_leader = Some(owner.clone());
-    let index = party.member_index(&owner).map_err(anyhow::Error::msg)?;
+    let index = party.member_index(owner).map_err(anyhow::Error::msg)?;
     let member = party
         .members
         .get_mut(index)
         .context("missing fixture character")?;
+    // The story can start a member in a different outfit from the captured model.
+    member.costume = costume;
     member.equipment = Default::default();
     member.equipment[0] = (weapon != 0)
         .then(|| native_key::<resonance_content::items::Entry>(files, u32::from(weapon)))
@@ -324,7 +331,7 @@ fn single_party_fixture(
 
 fn prepare_enemy_fixture(
     files: &Files,
-    enemy: u8,
+    enemy: u16,
     variant: usize,
     resource: u32,
 ) -> Result<battle::encounter::PreparedEnemyMember> {
@@ -421,7 +428,7 @@ fn files() -> Files {
             resonance_content::battle_projectile::PATH,
             &serde_json::json!({
                 "version": resonance_content::battle_projectile::VERSION,
-                "resident_spells": {}, "support_durations": {}, "fire_ball": null,
+                "resident_spells": {}, "support_spells": {},
                 "records": [{
                     "lifetime": 20, "clamp_ground": true, "active": null,
                     "ground_effect": {"bank": 0, "member": 0},

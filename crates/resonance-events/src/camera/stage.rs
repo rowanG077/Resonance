@@ -1,4 +1,4 @@
-//! Camera channels used by prepared battle events, in battle world coordinates.
+//! Camera channels used by prepared battle events, in scenario stage coordinates.
 use super::motion::Tween;
 use symphonia_constants::BattleCameraCommand;
 

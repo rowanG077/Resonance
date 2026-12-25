@@ -1,15 +1,20 @@
 //! Repeated hammers choose their contact variant independently at each release.
-use super::HammerVariant;
-use crate::{ActionId, ActorId, Battle, Element, HitElement, ProjectileDefinition, Random};
+use crate::{ActionId, Battle, Element, HitElement, ProjectileDefinition, Random};
 use anyhow::{Result, ensure};
+use resonance_content::battle_martial::HammerOdds;
 use std::sync::Arc;
+
+enum HammerVariant {
+    Ordinary,
+    Ice,
+    Toss,
+}
 
 #[derive(Debug, Clone)]
 pub struct HammerProjectile {
+    pub odds: HammerOdds,
     /// Plain, Ice and Toss Hammer, with their own contact and appearance.
     pub choices: [Arc<ProjectileDefinition>; 3],
-    /// Hammer Rain uses Pow Pow Hammer's experience.
-    pub uses_catalogue: crate::TechniqueId,
     pub ring: Option<HammerRing>,
 }
 
@@ -28,6 +33,10 @@ pub struct HammerRing {
 
 impl HammerProjectile {
     pub(super) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.odds.ice_one_in > 0 && self.odds.toss_luck_divisor > 0,
+            "invalid hammer odds"
+        );
         for projectile in &self.choices {
             projectile.validate()?;
         }
@@ -58,18 +67,17 @@ impl HammerProjectile {
         &self,
         battle: &mut Battle,
         action: ActionId,
-        owner: ActorId,
-        target: ActorId,
+        sequence: &crate::action::Sequence,
     ) -> Result<()> {
-        let uses = battle
-            .technique_uses(owner, self.uses_catalogue)
-            .unwrap_or(0);
+        let owner = sequence.actor;
+        let target = sequence.target;
+        let uses = battle.action_uses(sequence);
         let actor = battle.actor(owner)?;
         let position = actor.position;
         let luck = actor.equipment.luck;
         let element = crate::damage::resolve_element(HitElement::Inherited, actor);
         for index in 0..self.ring.map_or(1, |ring| ring.count) {
-            let choice = choose(uses, luck, element, &mut battle.random);
+            let choice = choose(self.odds, uses, luck, element, &mut battle.random);
             let mut projectile = Arc::clone(&self.choices[choice as usize]);
             if let Some(ring) = self.ring {
                 #[cfg(any(test, feature = "test-support"))]
@@ -105,13 +113,19 @@ impl HammerProjectile {
     }
 }
 
-fn choose(uses: u16, luck: u16, element: Option<Element>, random: &mut Random) -> HammerVariant {
-    const EXPERIENCED_USES: u16 = 200;
-    if uses < EXPERIENCED_USES {
+fn choose(
+    odds: HammerOdds,
+    uses: u16,
+    luck: u16,
+    element: Option<Element>,
+    random: &mut Random,
+) -> HammerVariant {
+    if uses < odds.minimum_uses {
         HammerVariant::Ordinary
-    } else if random.next_u16() % 100 < luck / 16 {
+    } else if random.next_u16() % 100 < luck / odds.toss_luck_divisor {
         HammerVariant::Toss
-    } else if element == Some(Element::Ice) && random.next_u16() & 3 == 0 {
+    } else if element == Some(odds.ice_element) && random.next_u16().is_multiple_of(odds.ice_one_in)
+    {
         HammerVariant::Ice
     } else {
         HammerVariant::Ordinary

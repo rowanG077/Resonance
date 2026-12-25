@@ -38,10 +38,18 @@ impl Drawing<'_> {
         let x = 64. - (fade * 304 / 256) as f32;
         self.framed([x - 16., 64., 272., 38.], false)?;
         let alpha = if state.focus == Focus::Name { 255 } else { 127 };
-        let nx = x + state.position as f32 * 40.;
-        self.highlight([nx, 68., 32., 32.], alpha);
-        for (i, c) in state.value.chars().take(6).enumerate() {
-            self.text_size(&c.to_string(), [x + i as f32 * 40., 68.], [32.; 2], WHITE)?;
+        // Localized reset names can occupy more than six character cells.
+        let cell_width = 240. / state.value.chars().count().max(6) as f32;
+        let glyph_width = cell_width.min(32.);
+        let nx = x + state.position as f32 * cell_width;
+        self.highlight([nx, 68., glyph_width, 32.], alpha);
+        for (i, c) in self.font.player_text(&state.value).chars().enumerate() {
+            self.text_size(
+                &c.to_string(),
+                [x + i as f32 * cell_width, 68.],
+                [glyph_width, 32.],
+                WHITE,
+            )?;
         }
         let mut anchor = if state.focus == Focus::Keyboard {
             [kx, ky + 8.]

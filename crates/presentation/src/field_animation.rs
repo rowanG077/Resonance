@@ -68,25 +68,15 @@ pub(super) fn bind(
             let echo = sample
                 .wings
                 .and_then(|w| w.layer(part.pass, sample.effect_tick).echo);
-            let mut channels = vec![0; rig.bones.len()];
-            for animation in start.animation.iter().chain(&start.scenery_animations) {
-                if let Some(clip) = sample.clip(artwork, animation, echo) {
-                    let tracks = sample_tracks(
-                        &rig.bones,
-                        &mut channels,
-                        clip.motion,
-                        clip.time,
-                        clip.echo_weight,
-                    )
-                    .collect::<anyhow::Result<Vec<_>>>()
-                    .expect("validated animation must evaluate");
-                    for (bone, pose) in tracks {
-                        rig.presented[bone] =
-                            rig.blended_bone(bone, pose, rig.from[bone], weight, true);
-                    }
-                }
-            }
-            rig.sampled = channels.iter().any(|&channels| channels != 0);
+            let clips = start
+                .animation
+                .iter()
+                .chain(&start.scenery_animations)
+                .filter_map(|animation| sample.clip(artwork, animation, echo));
+            let mut output = Sample::default();
+            rig.sample_layers(clips, spec.reset_pose, &rig.from, weight, &mut output);
+            rig.presented = output.poses;
+            rig.sampled = output.channels.iter().any(|&channels| channels != 0);
         }
         commands.entity(root).insert(rig);
     }
@@ -122,26 +112,32 @@ fn sample_clips<'a>(
         .filter_map(move |animation| sample.clip(model, animation, echo))
 }
 
-fn sample_tracks<'a>(
-    bones: &'a [(Entity, Transform)],
-    channels: &'a mut [u8],
-    motion: &'a resonance_content::animation::Motion,
-    time: f32,
-    echo_weight: Option<f32>,
-) -> impl Iterator<Item = anyhow::Result<(usize, Frame)>> + 'a {
-    motion.tracks.iter().map(move |track| {
-        let i = usize::from(track.bone);
-        let rest = bones[i].1;
-        channels[i] |= track.channels().0;
-        let mut frame = Frame::sample(
-            super::sparse_animation::sample_track(track, time, rest)?,
-            channels[i],
-        );
-        if let Some(weight) = echo_weight {
-            frame = Frame::sample(rest.into(), 0).mix(frame, rest, weight);
+/// Use the same clip clock as the skeletal sampler. Visibility is discrete
+/// even while transforms blend between poses.
+pub(super) fn hidden_joints(
+    model: &Part,
+    actor: &resonance_events::Actor,
+    part: &ActorPart,
+    world: &resonance_events::GameWorld,
+) -> Vec<usize> {
+    let echo = actor
+        .wings
+        .as_ref()
+        .and_then(|w| w.layer(part.pass, world.effect_tick).echo);
+    let mut hidden = Vec::new();
+    for clip in sample_clips(model, actor, part, world, echo) {
+        for track in &clip.motion.tracks {
+            if track.hidden(clip.time) {
+                hidden.push(usize::from(track.bone));
+            } else if model.spec.reset_pose
+                && !hidden.is_empty()
+                && track.nodes.iter().any(|node| node.visibility.is_some())
+            {
+                hidden.retain(|&bone| bone != usize::from(track.bone));
+            }
         }
-        Ok((i, frame))
-    })
+    }
+    hidden
 }
 
 #[derive(Clone, Copy)]
@@ -353,29 +349,8 @@ impl Rig {
         world: &resonance_events::GameWorld,
         echo: Option<&resonance_events::WingEcho>,
         output: &mut Sample,
-        mut sampled: impl FnMut(&SampledClip),
+        sampled: impl FnMut(&SampledClip),
     ) {
-        output.poses.clear();
-        output.poses.extend(
-            self.bones
-                .iter()
-                .map(|(_, rest)| Frame::sample((*rest).into(), 0)),
-        );
-        output.channels.resize(self.bones.len(), 0);
-        output.channels.fill(0);
-        for clip in sample_clips(model, actor, part, world, echo) {
-            for frame in sample_tracks(
-                &self.bones,
-                &mut output.channels,
-                clip.motion,
-                clip.time,
-                clip.echo_weight,
-            ) {
-                let (i, frame) = frame.expect("validated animation must evaluate");
-                output.poses[i] = frame;
-            }
-            sampled(&clip);
-        }
         let key = actor
             .field_model_animation()
             .map(|a| (a.source, a.resource, a.slot, a.start_tick));
@@ -385,6 +360,46 @@ impl Rig {
             &self.presented
         };
         let weight = self.blend_weight(actor, part.pass, world.tick);
+        let clips = sample_clips(model, actor, part, world, echo).inspect(sampled);
+        self.sample_layers(clips, model.spec.reset_pose, source, weight, output);
+    }
+
+    fn sample_layers<'a>(
+        &self,
+        clips: impl IntoIterator<Item = SampledClip<'a>>,
+        reset_pose: bool,
+        source: &[Frame],
+        weight: f32,
+        output: &mut Sample,
+    ) {
+        output.poses.clear();
+        output.poses.extend(
+            self.bones
+                .iter()
+                .map(|(_, rest)| Frame::sample((*rest).into(), 0)),
+        );
+        output.channels.resize(self.bones.len(), 0);
+        output.channels.fill(0);
+        for clip in clips {
+            for track in &clip.motion.tracks {
+                let i = usize::from(track.bone);
+                let rest = self.bones[i].1;
+                // A reset happens once per pose. Unkeyed components come from
+                // the preceding controller, even on a partially keyed joint.
+                let bind = match output.poses[i].pose {
+                    Pose::Trs(previous) if reset_pose => previous,
+                    _ => rest,
+                };
+                output.channels[i] |= track.channels().0;
+                let pose = super::sparse_animation::sample_track(track, clip.time, bind)
+                    .expect("validated animation must evaluate");
+                let mut frame = Frame::sample(pose, output.channels[i]);
+                if let Some(weight) = clip.echo_weight {
+                    frame = Frame::sample(rest.into(), 0).mix(frame, rest, weight);
+                }
+                output.poses[i] = frame;
+            }
+        }
         for (i, pose) in output.poses.iter_mut().enumerate() {
             // Match the authored channel mask after all overlapping controllers.
             *pose = self.blended_bone(
@@ -392,7 +407,7 @@ impl Rig {
                 Frame::sample(pose.pose, output.channels[i]),
                 source[i],
                 weight,
-                output.channels[i] != 0,
+                reset_pose || output.channels[i] != 0,
             );
         }
     }

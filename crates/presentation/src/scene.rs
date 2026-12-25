@@ -6,7 +6,6 @@ use resonance_content::field::{
     FieldTextureAnimation, MODEL_DRAW_SPAN, SCENERY_RESOURCE_BASE, scenery_actor,
 };
 use resonance_content::{ANIMATION_HZ, TextureBinding, TextureWrap};
-use resonance_events::effect::Blend;
 use std::sync::Arc;
 
 pub(crate) mod residency;
@@ -41,6 +40,7 @@ pub(super) fn suspend_title(world: &mut World) {
 }
 
 pub(super) fn resume_title(world: &mut World) {
+    world.insert_resource(super::TitleActive);
     if let Some(title) = world.remove_resource::<SuspendedTitle>() {
         title.0.resume(world);
     }
@@ -278,7 +278,8 @@ pub(super) fn prepare_field(
                     part.materials.push(surfaces.add(TitleSurface {
                         multiply: material.sampled[1].clone(),
                         vertex_color: spec.vertex_color,
-                        blend: spec.blend.then_some(Blend::Alpha),
+                        alpha_cutoff: spec.alpha_cutoff,
+                        blend: crate::materials::scene_blend(spec, false),
                         depth_write: spec.depth_write,
                         ..TitleSurface::textured(material.sampled[0].clone())
                     }));

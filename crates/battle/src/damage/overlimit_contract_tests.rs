@@ -25,7 +25,7 @@ fn active() -> Actor {
 }
 
 #[test]
-fn guard_and_overlimit_use_the_strongest_reduction() {
+fn overlimit_caps_guard_damage_and_skips_pressure_breaks_and_down_reduction() {
     use DamageKind::{Magic, Slash};
     use GuardKind::{Normal, Special};
 
@@ -34,20 +34,22 @@ fn guard_and_overlimit_use_the_strongest_reduction() {
         (Slash, Some(Normal), false, false, 255, 1),
         (Magic, Some(Normal), false, false, 75, 50),
         (Magic, Some(Special), false, false, 75, 20),
-        (Slash, Some(Normal), false, true, 75, 50),
-        (Slash, None, true, false, 75, 25),
+        (Slash, Some(Normal), false, true, 75, 25),
+        (Slash, None, true, false, 75, 50),
     ] {
         let mut target = active();
         target.guard.active = guard.is_some();
         target.guard.kind = guard.unwrap_or_default();
         target.guard.reduction = reduction;
         target.guard.break_pressure = 10;
+        target.guard.pressure = 9;
         target.reaction.armor.threshold = 3;
         if down {
             target.reaction.protection.mode = ProtectionMode::Down;
         }
         let mut rule = fixed(kind, 100);
         rule.guard.breaks = breaks;
+        rule.guard.pressure = 1;
         let hit = resolve(
             &actor(Side::Party),
             &mut target,
@@ -58,8 +60,9 @@ fn guard_and_overlimit_use_the_strongest_reduction() {
             false,
         );
         assert_eq!(hit.hp_change, -amount);
-        assert_eq!(target.guard.active, guard.is_some() && !breaks);
-        assert_eq!(hit.guard == GuardResult::Broken, breaks);
+        assert_eq!(target.guard.active, guard.is_some());
+        assert_eq!(target.guard.pressure, 9);
+        assert_eq!(hit.guard, GuardResult::None);
         assert!(hit.suppresses_reaction());
         assert_eq!(target.reaction.armor.received, 0);
     }

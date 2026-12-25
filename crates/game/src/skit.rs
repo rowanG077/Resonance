@@ -181,7 +181,7 @@ impl Playback {
             .as_ref()
             .is_some_and(|operation| !operation.is_pending())
         {
-            self.retire(parent);
+            self.retire(parent)?;
             return Ok(true);
         }
         self.events.world.played_ticks = parent.world.played_ticks;
@@ -258,15 +258,17 @@ impl Playback {
                 .viewed_skits
                 .insert(self.key.clone());
         }
+        self.retire(parent)?;
         if let Some(operation) = &self.completion {
             operation.complete(None).map_err(anyhow::Error::msg)?;
         }
         parent.world.random_state = self.events.world.random_state;
-        self.retire(parent);
         Ok(true)
     }
 
-    fn retire(&mut self, parent: &mut EventRuntime) {
+    fn retire(&mut self, parent: &mut EventRuntime) -> Result<()> {
+        // A cancelled or automatically started skit also releases the caller's input context.
+        parent.finish_script_scene()?;
         parent.world.audio_commands.extend([
             AudioCommand::StopVoice,
             AudioCommand::MusicVolume {
@@ -275,24 +277,19 @@ impl Playback {
             },
         ]);
         self.finished = true;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use symphonia_script::{COMPILER_TRANSIENT_BYTE, Width};
 
-    #[test]
-    fn prepared_skits_respect_skip_policy_and_commit_story_only_on_completion() -> Result<()> {
-        // Both IDs share a script. Deliberately reverse their original permissions
-        // to prove playback uses per-ID prepared data rather than an ID blacklist.
-        let source = "script scenario;
-            events { entry entry; }
-            pub task entry() {
-                native::set_synopsis_record(7, native::get_synopsis_status(7) + 1, 0);
-                native::yield_command(0, 121);
-                end;
-            }";
+    fn prepare_skits(
+        source: &str,
+        resources: &ResourceLibrary,
+    ) -> Result<(tempfile::TempDir, BTreeMap<u16, Prepared>)> {
         let root = tempfile::tempdir()?;
         let write = |path: &str, bytes: &[u8]| -> Result<()> {
             let path = root.path().join(path);
@@ -318,9 +315,6 @@ mod tests {
             )?;
         }
         let library = resonance_content::library::Library::open(root.path(), &[])?;
-        let mut parent = crate::field::skit::tests::events();
-        parent.world.tick = 700;
-        parent.world.calendar_time = Some(1_700_000_000);
         let mut prepared = BTreeMap::new();
         for id in [472, 450] {
             let key = resonance_content::skit::document::Key::new(format!("skits/test-{id}"))?;
@@ -336,9 +330,86 @@ mod tests {
             )?;
             prepared.insert(
                 id,
-                Prepared::load_one(Arc::new(catalog), &files, parent.resources(), &key, program)?,
+                Prepared::load_one(Arc::new(catalog), &files, resources, &key, program)?,
             );
         }
+        Ok((root, prepared))
+    }
+
+    const CALLER_DATA: [(u16, i32); 4] = [(0x20, 1234), (0x24, 91), (0x40, 23500), (0x800, 789)];
+
+    fn with_input_context(parent: EventRuntime) -> Result<EventRuntime> {
+        let mut memory = parent.memory().clone();
+        for (offset, value) in CALLER_DATA {
+            memory.write(offset, Width::S32, value)?;
+        }
+        memory.write(COMPILER_TRANSIENT_BYTE, Width::S8, 5)?;
+        EventRuntime::with_state(
+            Arc::new(parent.program().clone()),
+            Arc::new(parent.resources().clone()),
+            parent.world,
+            memory,
+        )
+    }
+
+    fn input_context(events: &EventRuntime) -> Result<i32> {
+        Ok(events.memory().read(COMPILER_TRANSIENT_BYTE, Width::S8)?)
+    }
+
+    #[test]
+    fn automatic_skits_clear_input_context_and_preserve_caller_data() -> Result<()> {
+        let source = format!(
+            "script scenario;
+            events {{ entry entry; }}
+            pub task entry() {{
+                result = (memory::i8[{COMPILER_TRANSIENT_BYTE}] = 7);
+                native::yield_command(0, 121);
+                end;
+            }}"
+        );
+        let (_root, prepared) = prepare_skits(&source, &ResourceLibrary::default())?;
+        let skit = &prepared[&472];
+        for (preview, skip) in [(false, false), (true, true)] {
+            let mut parent = with_input_context(crate::field::skit::tests::events())?;
+            // Automatic playback has no completion operation to reset the parent.
+            let mut playback = Playback::start(skit, &mut parent, true, preview, None)?;
+            assert_eq!(input_context(&playback.events)?, 7);
+            assert_eq!(input_context(&parent)?, 5);
+            let input = Input {
+                skip,
+                ..Default::default()
+            };
+            for _ in 0..121 {
+                if playback.step(&mut parent, input)? {
+                    break;
+                }
+            }
+            assert!(playback.finished);
+            assert_eq!(input_context(&parent)?, 0);
+            for (offset, value) in CALLER_DATA {
+                assert_eq!(parent.memory().read(offset, Width::S32)?, value);
+            }
+            let party = parent.world.party.as_ref().unwrap();
+            assert_eq!(party.viewed_skits.contains(&skit.key), !preview);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_skits_respect_skip_policy_and_commit_story_only_on_completion() -> Result<()> {
+        // Both IDs share a script. Deliberately reverse their original permissions
+        // to prove playback uses per-ID prepared data rather than an ID blacklist.
+        let source = "script scenario;
+            events { entry entry; }
+            pub task entry() {
+                native::set_synopsis_record(7, native::get_synopsis_status(7) + 1, 0);
+                native::yield_command(0, 121);
+                end;
+            }";
+        let mut parent = crate::field::skit::tests::events();
+        parent.world.tick = 700;
+        parent.world.calendar_time = Some(1_700_000_000);
+        let (_root, prepared) = prepare_skits(source, parent.resources())?;
         let mut playback = Playback::start(&prepared[&472], &mut parent, true, false, None)?;
         for _ in 0..120 {
             assert!(!playback.step(&mut parent, Input::default())?);
@@ -376,6 +447,7 @@ mod tests {
                 assert_eq!(parent.world.audio_commands.len(), commands);
             }
         }
+        let mut parent = with_input_context(parent)?;
         let key = prepared[&472].key.clone();
         let retired = parent
             .world
@@ -392,9 +464,11 @@ mod tests {
         assert!(parent.world.skit_request.is_some());
         let mut playback = Playback::start_pending(&prepared[&472], &mut parent)?;
         assert!(parent.world.skit_request.is_none());
+        assert_eq!(input_context(&parent)?, 5);
         active.cancel();
         let tick = playback.events.tick();
         assert!(playback.step(&mut parent, Input::default())?);
+        assert_eq!(input_context(&parent)?, 0);
         assert_eq!(parent.world.event_records[&7].value, 1);
         assert_eq!(
             playback.events.tick(),

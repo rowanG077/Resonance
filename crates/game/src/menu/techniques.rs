@@ -715,7 +715,7 @@ impl Tech {
         );
         match self.request_step(input, party, session, data, context)? {
             Step::Navigate(visit) => Ok(visit),
-            Step::BindingDecision(yes) => Ok(self.finish_binding_replacement(party, yes)),
+            Step::BindingDecision(yes) => Ok(self.finish_binding_replacement(party, data, yes)),
             Step::Edit(edit) => {
                 let result = edit.clone().apply_field(party, data)?;
                 Ok(self.finish_edit(edit, result, party, session, data, context))
@@ -787,7 +787,7 @@ impl Tech {
     ) -> Visit {
         let cue = match edit {
             Edit::RemoveBinding { .. } => {
-                self.binding_message = Some("Combo cleared.".into());
+                self.binding_message = Some(data.presentation.labels["tech_combo_cleared"].clone());
                 Some(ServiceCue::Navigate)
             }
             Edit::Control { .. } => {
@@ -1143,6 +1143,7 @@ impl Tech {
     pub fn capture_physical(
         &mut self,
         party: &mut Party,
+        data: &MenuData,
         held: &std::collections::BTreeSet<resonance_content::input::PhysicalInput>,
     ) -> (bool, bool) {
         let Some(capture) = &mut self.capture else {
@@ -1151,7 +1152,10 @@ impl Tech {
         let Some(chord) = capture.sample(held) else {
             return (true, false);
         };
-        if let Err(error) = chord.validate(&party.settings.preferences.keymap) {
+        if let Err(error) = chord.validate_with_labels(
+            &party.settings.preferences.keymap,
+            &data.presentation.labels,
+        ) {
             self.reject_binding(error);
             return (true, false);
         }
@@ -1177,16 +1181,16 @@ impl Tech {
             self.binding_technique.clone().expect("captured Tech arte"),
             chord,
         );
-        let changed = result.as_ref().copied().unwrap_or(false);
-        match result {
-            Ok(_) => self.binding_message = Some("Combo assigned.".into()),
-            Err(error) => self.reject_binding(error),
-        }
         self.capture = None;
-        (true, changed)
+        (true, self.finish_binding(data, result))
     }
 
-    pub fn finish_binding_replacement(&mut self, party: &mut Party, yes: bool) -> Visit {
+    pub fn finish_binding_replacement(
+        &mut self,
+        party: &mut Party,
+        data: &MenuData,
+        yes: bool,
+    ) -> Visit {
         let pending = self.pending_binding.take();
         self.focus = Focus::List;
         if !yes {
@@ -1198,7 +1202,7 @@ impl Tech {
             };
         }
         let result = pending
-            .ok_or_else(|| "Record the combo again.".to_string())
+            .ok_or_else(|| data.presentation.labels["tech_combo_retry"].clone())
             .and_then(|pending| {
                 party.transfer_arte_binding(
                     pending.member,
@@ -1207,20 +1211,29 @@ impl Tech {
                     pending.previous,
                 )
             });
-        let changed = result.as_ref().copied().unwrap_or(false);
         let cue = if result.is_ok() {
             ServiceCue::Confirm
         } else {
             ServiceCue::Error
         };
-        match result {
-            Ok(_) => self.binding_message = Some("Combo assigned.".into()),
-            Err(error) => self.reject_binding(error),
-        }
         Visit {
             cue: Some(cue),
-            changed,
+            changed: self.finish_binding(data, result),
             exit: None,
+        }
+    }
+
+    fn finish_binding(&mut self, data: &MenuData, result: Result<bool, String>) -> bool {
+        match result {
+            Ok(changed) => {
+                self.binding_message =
+                    Some(data.presentation.labels["tech_combo_assigned"].clone());
+                changed
+            }
+            Err(error) => {
+                self.reject_binding(error);
+                false
+            }
         }
     }
 
@@ -1305,9 +1318,7 @@ impl Tech {
                             if action == Alternate {
                                 return Ok((Some(ServiceCue::Error), None));
                             }
-                            self.reject_binding(
-                                "Learn this arte before assigning an input.".into(),
-                            );
+                            self.reject_binding(data.label("tech_combo_learn")?.to_owned());
                             return Ok((Some(ServiceCue::Error), None));
                         };
                         if action == Alternate {

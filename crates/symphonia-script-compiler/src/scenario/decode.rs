@@ -266,6 +266,23 @@ pub fn decompile_with_context(
         definitions,
         context,
         super::operand_profiles::OperandProfiles::for_bytes(bytes, context),
+        symphonia_script::message::TextEncoding::ShiftJis,
+    )
+}
+
+/// Lift normalized UTF-8 scenarios to editable Unicode message literals.
+/// The script compiler verifies the same byte-for-byte round trip as for native binaries.
+pub fn decompile_utf8_with_context(
+    bytes: &[u8],
+    definitions: &Definitions,
+    context: Context,
+) -> Result<Decompilation, Diagnostic> {
+    decompile_with_profiles(
+        bytes,
+        definitions,
+        context,
+        super::operand_profiles::OperandProfiles::for_bytes(bytes, context),
+        symphonia_script::message::TextEncoding::Utf8,
     )
 }
 
@@ -274,8 +291,10 @@ pub(super) fn decompile_with_profiles(
     definitions: &Definitions,
     context: Context,
     operand_profiles: super::operand_profiles::OperandProfiles,
+    encoding: symphonia_script::message::TextEncoding,
 ) -> Result<Decompilation, Diagnostic> {
     let mut analysis = scenario::Analysis::decode(bytes).map_err(|e| error(e.to_string()))?;
+    analysis.text_encoding = encoding;
     let base = analysis.header.code_base();
     let retained = analysis.recover_retained();
     let mut labels = BTreeMap::new();
@@ -689,7 +708,7 @@ pub(super) fn decompile_with_profiles(
     source.push_str(&wrap_calls(&regions.finish(&body)));
     // The input already passed VM admission. Exact byte equality below proves
     // the assembled source has the same program, including all event roots.
-    let (restored, _) = super::Source::single("scenario", &source)?.assemble(definitions)?;
+    let (restored, _, _) = super::Source::single("scenario", &source)?.assemble(definitions)?;
     if restored != bytes {
         let at = restored
             .iter()
@@ -1118,7 +1137,10 @@ fn lift(
     rendering: &mut Rendering,
 ) -> Option<(usize, Lifted)> {
     let mut values: Vec<Expression> = Vec::new();
-    let mut arguments: Vec<Expression> = Vec::new();
+    // The VM has separate argument and operand stacks. For a source call to
+    // preserve evaluation order, its arguments must form a contiguous tree
+    // above the same pending operands until the native instruction consumes them.
+    let mut arguments: Vec<(Expression, usize)> = Vec::new();
     let mut line = super::straight_line(analysis, labels, start).peekable();
     // Limits keep malformed or very large blocks from causing quadratic scans.
     for _ in 0..1024 {
@@ -1127,10 +1149,16 @@ fn lift(
             values.push(operand);
             continue;
         }
+        let reserved = arguments.last().map_or(0, |(_, depth)| *depth);
         match i.operation().ok()? {
             // A standalone argument reuses the register, including across jumps.
-            Op::Argument if values.is_empty() => arguments.push(Expression::text("result".into())),
+            Op::Argument if values.is_empty() => {
+                arguments.push((Expression::text("result".into()), 0))
+            }
             Op::Calculate(0) => {
+                if reserved != 0 && values.len() <= reserved {
+                    return None;
+                }
                 let argument = line.next_if(|i| i.encoding.mnemonic == "arg");
                 let expression = values.pop().or_else(|| {
                     // This sequence passes the empty stack depth (-1) as an
@@ -1145,7 +1173,7 @@ fn lift(
                     .then(|| Expression::text("stack_depth()".into()))
                 })?;
                 if argument.is_some() {
-                    arguments.push(expression);
+                    arguments.push((expression, values.len()));
                 } else if values.is_empty() && arguments.is_empty() {
                     if let Some(branch) = line.next_if(|i| i.encoding.mnemonic == "branch_false") {
                         // PC targets are relative to the same code base as i.
@@ -1162,6 +1190,9 @@ fn lift(
             }
             Op::Calculate(opcode) => {
                 let spec = semantics::calculator(opcode)?;
+                if values.len() < reserved + usize::from(spec.inputs) {
+                    return None;
+                }
                 let mut expression = match spec.form {
                     OperatorForm::Prefix | OperatorForm::Noop => {
                         let value = values.pop()?;
@@ -1237,7 +1268,13 @@ fn lift(
             Op::Native(opcode) => {
                 let native = NativeProcedure::get(opcode)?;
                 let at = arguments.len().checked_sub(native.arguments.len())?;
-                let mut args = arguments.split_off(at);
+                if arguments
+                    .get(at)
+                    .is_some_and(|(_, depth)| *depth != values.len())
+                {
+                    return None;
+                }
+                let mut args: Vec<_> = arguments.drain(at..).map(|(arg, _)| arg).collect();
                 let argument_values: Vec<_> = args.iter().map(|arg| arg.constant).collect();
                 for (index, arg) in args.iter_mut().enumerate() {
                     if domains::message_slot(native.opcode, index, &argument_values)

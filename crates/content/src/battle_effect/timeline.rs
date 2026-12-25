@@ -1,6 +1,6 @@
 //! Scheduled feedback with direct settings for each particle birth.
 pub use super::range::ValueRange;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -102,7 +102,13 @@ pub struct MotionChange {
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub acceleration: [Option<f32>; 3],
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub angles: [Option<f32>; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angles_add: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub angular_velocity: [Option<f32>; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angular_velocity_add: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_motion: Option<ForwardMotion>,
     /// Multiply the current velocity after any explicit assignment.
@@ -250,6 +256,8 @@ pub enum BirthField {
     Velocity(u8),
     Size(u8),
     Uv(u8),
+    QuadVertex { corner: u8, axis: u8 },
+    QuadVertexVelocity { corner: u8, axis: u8 },
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
@@ -464,6 +472,20 @@ impl ParticleBirth {
                 BirthField::Velocity(axis) => (axis, &self.velocity[..]),
                 BirthField::Size(axis) => (axis, &self.size[..]),
                 BirthField::Uv(axis) => (axis, &self.uv[..]),
+                BirthField::QuadVertex { corner, axis } => (
+                    axis,
+                    &self
+                        .vertices
+                        .get(usize::from(corner))
+                        .context("invalid quad corner")?[..],
+                ),
+                BirthField::QuadVertexVelocity { corner, axis } => (
+                    axis,
+                    &self
+                        .vertex_velocity
+                        .get(usize::from(corner))
+                        .context("invalid quad corner")?[..],
+                ),
             };
             ensure!(
                 fields.insert(sum.field)
@@ -550,5 +572,49 @@ impl ParticleBirth {
             spread.validate()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod quad_birth_tests {
+    use super::*;
+
+    #[test]
+    fn four_corner_edits_round_trip() -> Result<()> {
+        let mut birth = ParticleBirth::default();
+        birth.vertices[0][0] = Some(ValueRange::fixed(2.));
+        birth.vertices[3][2] = Some(ValueRange::fixed(7.));
+        birth.sums.push(BirthSum {
+            field: BirthField::QuadVertexVelocity { corner: 3, axis: 2 },
+            terms: vec![ValueRange::fixed(1.), ValueRange::fixed(2.)],
+        });
+        let value = serde_json::to_value(&birth)?;
+        let mut graph = symphonia_script::schema::Graph::default();
+        let schema = graph.register::<ParticleBirth>();
+        let decoded: ParticleBirth =
+            serde_json::from_value(graph.normalize(schema, value).unwrap())?;
+        assert_eq!(decoded, birth);
+        decoded.validate()?;
+        assert!(
+            serde_json::from_str::<ParticleBirth>("{\"vertices\":[[null,null,null]]}").is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn quad_sum_coordinates_are_bounded() {
+        for field in [
+            BirthField::QuadVertex { corner: 4, axis: 0 },
+            BirthField::QuadVertexVelocity { corner: 0, axis: 3 },
+        ] {
+            let birth = ParticleBirth {
+                sums: vec![BirthSum {
+                    field,
+                    terms: vec![ValueRange::fixed(1.), ValueRange::fixed(2.)],
+                }],
+                ..Default::default()
+            };
+            assert!(birth.validate().is_err());
+        }
     }
 }

@@ -55,6 +55,7 @@ fn startup_capture_follows_mod_order_and_can_remove_all_logos() -> Result<()> {
             artwork: vec![],
             music: crate::music::Key::new("audio/music/title")?,
             cues: "audio/menu.jsonc".into(),
+            alternate_opening: None,
         })?,
     )?;
     let original = serde_json::json!([

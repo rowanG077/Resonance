@@ -307,25 +307,29 @@ impl Battle {
         action: crate::ActionKey,
         range: [f32; 2],
     ) -> Result<ActionCandidate, Rejection> {
+        self.approach_candidate(actor, action, range, false)
+    }
+
+    pub(crate) fn approach_candidate(
+        &self,
+        actor: ActorId,
+        action: crate::ActionKey,
+        mut range: [f32; 2],
+        jump_before_attack: bool,
+    ) -> Result<ActionCandidate, Rejection> {
         let owner = &self.actors[actor.index()];
         let definition = self
             .prepared
             .actions
             .get(action)
             .ok_or(Rejection::Unavailable)?;
-        let technique = self
+        let mut technique = self
             .prepared
             .technique(actor, action)
             .map(|row| row.capabilities);
         let normal = definition.normal;
-        if matches!(&definition.execution, crate::ActionExecution::Casting(cast)
-            if cast.release.summon.is_some())
-            && !owner.overlimit.is_active()
-        {
-            return Err(Rejection::Unavailable);
-        }
         if let Some(capabilities) = technique {
-            if !self.aerial_arte_available(actor, capabilities)
+            if (!jump_before_attack && !self.aerial_arte_available(actor, capabilities))
                 || !self.action_family_available(actor, action)
                 || self.prepared.special_guard(actor).is_some_and(|row| {
                     row == action && !self.special_guard_admission_allowed(actor, action)
@@ -333,13 +337,24 @@ impl Battle {
             {
                 return Err(Rejection::Unavailable);
             }
-        } else if normal == Some(crate::NormalAttack::Rising)
-            && owner.conditions.effective().contains(Condition::Heavy)
+        } else if (normal == Some(crate::NormalAttack::Rising)
+            && owner.conditions.effective().contains(Condition::Heavy))
+            || (!owner.overlimit.is_active() && self.prepared.is_spirit_summon(action))
         {
             return Err(Rejection::Unavailable);
         }
         if technique.is_some() {
-            self.technique_readiness(actor, action)?;
+            let selected = self.technique_readiness(actor, action)?;
+            if selected != action {
+                // Keep the learned command for combo and queue checks. Approach
+                // using the same finisher that supplied the TP quote.
+                let finisher = self
+                    .prepared
+                    .technique(actor, selected)
+                    .ok_or(Rejection::Unavailable)?;
+                range = finisher.player_range;
+                technique = Some(finisher.capabilities);
+            }
         } else if u32::from(owner.tp) < self.action_quote(actor, action) {
             return Err(Rejection::InsufficientTp);
         }

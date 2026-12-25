@@ -284,7 +284,7 @@ mod tests {
         party.battles.battle_gel_used = true;
         party.battles.lloyd_non_wooden_blade_used = true;
         party.battles.ordinary_escape_used = true;
-        party.battles.hunting_symbol = Some(key(42));
+        party.battles.hunting_symbol = Some(crate::battle::HuntingSymbol::Model(key(42)));
         party.battles.hunting_streak = 4;
         assert!(party.battles.death_this_run);
         party.new_game_plus.purchases = Some([Benefit::BattleInfo].into());

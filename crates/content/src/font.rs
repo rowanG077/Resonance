@@ -9,24 +9,53 @@ pub use text::SystemText;
 
 /// Latin text and halfwidth kana use the source font's narrow glyph metrics.
 pub fn is_single_byte(character: char) -> bool {
-    character.is_ascii() || ('\u{ff61}'..='\u{ff9f}').contains(&character)
+    // Latin-1 letters exclude the multiplication and division symbols.
+    character.is_ascii()
+        || matches!(
+            character,
+            'À'..='Ö' | 'Ø'..='ö' | 'ø'..='ÿ' | 'Œ' | 'œ' | 'Š' | 'š' | 'Ÿ' | 'Ž' | 'ž' | 'ƒ'
+        )
+        || is_halfwidth_kana(character)
 }
 
-/// A literal text run using the dialogue palette, shared by system notices and menus.
+fn is_halfwidth_kana(character: char) -> bool {
+    ('\u{ff61}'..='\u{ff9f}').contains(&character)
+}
+
+/// The Western atlas measures Latin-1 and the two borrowed quote cells.
+/// Dialogue scales glyph images separately according to their source encoding.
+pub fn uses_proportional_advance(character: char) -> bool {
+    character <= '\u{ff}' || is_single_byte(character) || matches!(character, '‘' | '’')
+}
+
+/// Halfwidth kana and math symbols still break between characters.
+pub fn wraps_by_word(character: char) -> bool {
+    uses_proportional_advance(character)
+        && !is_halfwidth_kana(character)
+        && !matches!(character, '×' | '÷')
+}
+
+/// A text run in the enclosing notice or menu palette, or an inline input glyph.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TextSpan {
-    pub text: String,
-    pub color: u8,
+#[serde(untagged)]
+pub enum TextSpan {
+    Text { text: String, color: u8 },
+    Button { sprite: u8 },
 }
 impl TextSpan {
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate_system(&self) -> Result<()> {
         ensure!(
-            self.color <= 6
-                && self.text.len() <= 8192
-                && self
-                    .text
-                    .chars()
-                    .all(|c| !c.is_control() || matches!(c, '\n' | '\u{c}')),
+            match self {
+                Self::Text { text, color } =>
+                    *color <= 6
+                        && text.len() <= 8192
+                        && text
+                            .chars()
+                            .all(|c| !c.is_control() || matches!(c, '\n' | '\u{c}')),
+                Self::Button { sprite } =>
+                    usize::from(*sprite) < crate::menu_data::BUTTONS.len()
+                        && !crate::input_prompts::PANEL_GLYPHS.contains(&usize::from(*sprite)),
+            },
             "invalid system text span"
         );
         Ok(())
@@ -84,6 +113,10 @@ pub struct SubtitleCue {
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct SubtitleLine {
     pub position: [f32; 2],
+    /// When present, position and glyph dimensions use a 1280 × 720 canvas
+    /// with proportional crops from the dialogue font.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widescreen_glyph_size: Option<[u16; 2]>,
     pub text: String,
 }
 impl MovieSubtitles {
@@ -100,7 +133,10 @@ impl MovieSubtitles {
             ensure!(
                 cue.lines.len() <= 3
                     && cue.lines.iter().all(|l| {
-                        l.position.iter().all(|v| v.is_finite()) && l.text.len() <= 1024
+                        l.position.iter().all(|v| v.is_finite())
+                            && l.widescreen_glyph_size
+                                .is_none_or(|size| !size.contains(&0))
+                            && l.text.len() <= 1024
                     }),
                 "invalid subtitle line"
             );
@@ -113,10 +149,37 @@ impl MovieSubtitles {
 #[asset_schema(as = "dialogue::Definition")]
 pub struct DialogueArt {
     pub font: String,
+    pub layout: DialogueLayout,
+    /// Optional proportional crops in the source font's 48-pixel cells.
+    pub glyph_widths: BTreeMap<char, u16>,
     pub textures: Vec<UiTexture>,
     pub cursor: UiTexture,
     pub selection: SelectionArt,
 }
+
+/// Window artwork units relative to the UI, including speaker-name advances.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DialogueLayout {
+    /// Use the 1280×720 dialogue canvas for anchors and safe margins.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub widescreen: bool,
+    pub scale: [f32; 2],
+    pub speaker_width: f32,
+    pub head_clearance: f32,
+}
+
+impl Default for DialogueLayout {
+    fn default() -> Self {
+        Self {
+            widescreen: false,
+            scale: [1.; 2],
+            speaker_width: 1.,
+            head_clearance: 12.,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(from = "ImageDefinition", into = "ImageDefinition")]
 pub struct UiTexture {
@@ -170,6 +233,16 @@ pub struct SelectionArt {
 impl DialogueArt {
     pub fn validate(&self) -> Result<()> {
         ensure!(
+            self.layout
+                .scale
+                .into_iter()
+                .chain([self.layout.speaker_width])
+                .all(|v| v.is_finite() && v > 0.)
+                && self.layout.head_clearance.is_finite()
+                && self.layout.head_clearance >= 0.,
+            "invalid dialogue layout"
+        );
+        ensure!(
             self.textures.len() == 9,
             "dialogue artwork requires its nine drawing roles"
         );
@@ -194,6 +267,35 @@ impl DialogueArt {
     }
 }
 impl BitmapFont {
+    /// A shared atlas can map many unsupported characters to one missing glyph.
+    pub fn covers(&self, character: char) -> bool {
+        character == ' '
+            || self.glyphs.get(&character).is_some_and(|glyph| {
+                self.glyphs
+                    .get(&char::REPLACEMENT_CHARACTER)
+                    .is_none_or(|missing| glyph.rect != missing.rect)
+            })
+    }
+
+    /// Player-entered names can outlive the language or mod that supplied their
+    /// keyboard. Use the same display text for measurement and drawing, keeping
+    /// the original characters in the editor and save. Authored text stays strict.
+    pub fn player_text<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        if text.chars().all(|c| self.covers(c)) {
+            return text.into();
+        }
+        // Keep one cell per original character even if the only available
+        // fallback is the menu's built-in blank advance.
+        let fallback = [char::REPLACEMENT_CHARACTER, '?']
+            .into_iter()
+            .find(|c| self.glyphs.contains_key(c))
+            .unwrap_or(' ');
+        text.chars()
+            .map(|c| if self.covers(c) { c } else { fallback })
+            .collect::<String>()
+            .into()
+    }
+
     /// Validate a single line. A space may be supplied by the renderer's advance.
     pub fn validate_text(&self, text: &str) -> Result<()> {
         ensure!(

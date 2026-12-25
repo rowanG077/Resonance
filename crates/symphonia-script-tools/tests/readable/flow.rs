@@ -66,6 +66,24 @@ fn original_loop_and_shared_exit_jumps_survive_structured_source() {
         compile_body("if (1) { return; };"),
         compile_body("if (1) { return; }")
     );
+    // Asgard has a retained jump directly to the instruction between a
+    // calculation and its loop test. The jump still needs a relocatable label.
+    let reentry = compile_body(
+        "start: result = 1;
+        recheck: goto check;
+        exit: goto done;
+        check: if_false (result) goto exit;
+        goto start;
+        goto recheck;
+        goto start;
+        done: native::discard_value(2);",
+    );
+    assert_rendering(
+        &reentry,
+        Context::Unspecified,
+        &["L_0002:", "goto L_0002;"],
+        &[],
+    );
 }
 
 #[test]

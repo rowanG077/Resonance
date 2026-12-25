@@ -1,4 +1,4 @@
-use crate::scenario;
+use crate::{message::TextEncoding, scenario};
 use std::{collections::BTreeMap, sync::Arc};
 use thiserror::Error;
 
@@ -133,6 +133,17 @@ impl Program {
         Self::decode_with_analysis(bytes).map(|(program, _)| program)
     }
 
+    /// Decode an imported scenario whose auxiliary text has already been normalized.
+    pub fn decode_utf8(bytes: &[u8]) -> Result<Self, ProgramError> {
+        Self::decode_with_analysis_utf8(bytes).map(|(program, _)| program)
+    }
+
+    pub fn decode_with_analysis_utf8(
+        bytes: &[u8],
+    ) -> Result<(Self, scenario::Analysis), ProgramError> {
+        Self::link_scenario_with_encoding(bytes, Vec::new(), &[], TextEncoding::Utf8)
+    }
+
     /// Decode a runtime program and retain the same instruction analysis for source tools.
     pub fn decode_with_analysis(bytes: &[u8]) -> Result<(Self, scenario::Analysis), ProgramError> {
         Self::link_scenario(bytes, Vec::new(), &[])
@@ -145,7 +156,18 @@ impl Program {
         assets: Vec<crate::authored::AssetDeclaration>,
         offsets: &[usize],
     ) -> Result<(Self, scenario::Analysis), ProgramError> {
+        Self::link_scenario_with_encoding(bytes, assets, offsets, TextEncoding::ShiftJis)
+    }
+
+    /// Resolve a source table's encoding once, while linking its dialogue and assets.
+    pub fn link_scenario_with_encoding(
+        bytes: &[u8],
+        assets: Vec<crate::authored::AssetDeclaration>,
+        offsets: &[usize],
+        encoding: TextEncoding,
+    ) -> Result<(Self, scenario::Analysis), ProgramError> {
         let mut analysis = scenario::Analysis::decode(bytes)?;
+        analysis.text_encoding = encoding;
         for &offset in offsets {
             let instruction = analysis.at_offset(offset).copied().ok_or_else(|| {
                 ProgramError::Invalid(format!("asset outside executable code at {offset:#x}"))
@@ -388,6 +410,18 @@ impl Program {
         &self.messages
     }
 
+    /// Suspended calls may keep their PCs and resource operands when only
+    /// the scene's message table changes.
+    pub fn same_scenario(&self, other: &Self) -> bool {
+        self.authored.is_none()
+            && other.authored.is_none()
+            && self.entry == other.entry
+            && self.events == other.events
+            && self.code == other.code
+            && self.scenario_assets == other.scenario_assets
+            && self.messages.len() == other.messages.len()
+    }
+
     pub fn authored(&self) -> Option<&crate::authored::Module> {
         self.authored.as_ref()
     }
@@ -407,12 +441,28 @@ impl Program {
     }
     /// Specialize a native call with a known result consumer, preserving all PCs.
     pub fn specialize_native(&mut self, from: u8, to: u8, suffix: &[Op]) {
+        self.specialize_native_in(from, to, &[], suffix);
+    }
+
+    /// Match adjacent operations on either side of the call, regardless of literal width.
+    pub fn specialize_native_in(&mut self, from: u8, to: u8, prefix: &[Op], suffix: &[Op]) {
         let sites: Vec<_> = self
             .code
             .iter()
             .filter_map(|(&pc, i)| {
                 if i.executable() != Op::Native(from) {
                     return None;
+                }
+                if !prefix.is_empty() {
+                    let mut before = self.code.range(..pc).rev();
+                    let mut end = pc;
+                    for expected in prefix.iter().rev() {
+                        let (_, op) = before.next()?;
+                        if op.end_pc() != end || op.executable() != *expected {
+                            return None;
+                        }
+                        end = op.pc;
+                    }
                 }
                 let mut next = i.end_pc();
                 for expected in suffix {
@@ -429,7 +479,7 @@ impl Program {
             Arc::make_mut(&mut self.code).get_mut(&pc).unwrap().operand = i32::from(to);
         }
     }
-    /// Decode identifiers from the resource's auxiliary table into host text.
+    /// Identifiers are decoded once when the program is linked.
     pub fn string(&self, index: u16) -> Option<std::borrow::Cow<'_, str>> {
         if let Some(module) = &self.authored {
             return module

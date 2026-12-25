@@ -123,6 +123,11 @@ jobs:
             libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
             libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev
 
+      - name: Use the runner's temporary directory on macOS
+        if: runner.os == 'macOS'
+        # The default TMPDIR starts with /var, a symlink the importer rejects.
+        run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
       - name: Fetch locked dependencies for offline shader validation
         # The shader test reads workspace metadata offline. Compiling selected
         # packages does not download every dependency that metadata resolves.
@@ -134,7 +139,7 @@ jobs:
           RESONANCE_SMOKE_OUTPUT: ${{ github.workspace }}/target/smoke
         run: |
           cargo test --locked --profile release-fast -p resonance-asset-writer
-          cargo test --locked --profile release-fast -p resonance-importer --lib
+          cargo test --locked --profile release-fast -p resonance-importer -p resonance-steam-importer --lib
           cargo test --locked --profile release-fast -p resonance-audio-cook --lib interpolation::tests::
           cargo test --locked --profile release-fast -p resonance-import-cli
           cargo test --locked --profile release-fast -p symphonia-constants -p symphonia-script -p symphonia-script-compiler -p symphonia-script-tools -p symphonia-script-vm --tests
@@ -156,6 +161,15 @@ jobs:
           # A stale --exact filter also exits successfully.
           grep -F 'test result: ok. 1 passed' target/save-archive.log
 
+      - name: Check effect comparison gates and generators
+        if: matrix.platform == 'linux-x64'
+        env:
+          RESONANCE_ORACLE: ${{ github.workspace }}/target/release-fast/resonance-oracle
+        run: |
+          cargo build --locked --profile release-fast -p resonance-oracle
+          python3 -m pip install --target target/oracle-tests numpy Pillow
+          PYTHONPATH=target/oracle-tests python3 -m unittest discover -s tools/oracle -p 'test_effect*.py'
+
       - name: Install crash analysis tools
         run: |
           cargo install --locked --version 2.3.9 dump_syms
@@ -164,13 +178,6 @@ jobs:
       - name: Resolve an application crash to its source
         if: needs.prepare.outputs.publish != 'true'
         run: python tools/ci/crash_symbols.py --verify target/smoke/crash-symbols
-
-      - name: Check effect comparison gates and generators
-        if: matrix.platform == 'linux-x64'
-        run: |
-          python3 -m venv target/oracle-tests
-          target/oracle-tests/bin/pip install numpy Pillow
-          target/oracle-tests/bin/python -m unittest discover -s tools/oracle -p 'test_effect*.py'
 
       - name: Install pinned Windows software renderer and shader compiler
         if: runner.os == 'Windows'

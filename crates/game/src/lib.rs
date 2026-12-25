@@ -2,6 +2,7 @@
 pub mod authored;
 pub mod battle;
 pub mod boot;
+pub mod casino;
 mod checkpoint;
 pub use checkpoint::Checkpoint;
 pub mod choice;

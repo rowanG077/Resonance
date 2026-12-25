@@ -39,6 +39,20 @@ impl Rename {
             .map_or(self.value.len(), |(i, _)| i);
         self.value.replace_range(start..chars.offset(), text);
     }
+
+    fn erase(&mut self) -> bool {
+        if self.value.is_empty() {
+            return false;
+        }
+        self.position = self.position.min(self.value.chars().count() - 1);
+        self.replace_cell("");
+        true
+    }
+
+    fn replace(&mut self, character: char) {
+        self.replace_cell(character.encode_utf8(&mut [0; 4]));
+        self.position = (self.position + 1).min(5);
+    }
 }
 
 impl Menu {
@@ -54,15 +68,24 @@ impl Menu {
             .expect("prepared character name")
     }
     pub fn full_name(&self, member: usize) -> anyhow::Result<String> {
-        Ok(self
+        self.full_name_for(member, None)
+    }
+    pub fn full_name_for(
+        &self,
+        member: usize,
+        font: Option<&resonance_content::font::BitmapFont>,
+    ) -> anyhow::Result<String> {
+        let data = &self
             .resources
             .as_ref()
             .context("menu resources are unavailable")?
-            .data
+            .data;
+        let member = &self.party().members[member];
+        Ok(data
             .full_names()?
-            .get(&self.party().members[member].character)
+            .get(&member.character)
             .context("unknown character full name")?
-            .replace("{name}", self.character_name(member)))
+            .replace("{name}", &member.rendered_name(data, font)?))
     }
     pub fn can_rename(&self) -> bool {
         self.checkpoint.as_ref().is_some_and(|c| {
@@ -169,12 +192,7 @@ impl Menu {
                     return Some(ServiceCue::Confirm);
                 }
                 if input == Some(Alternate) {
-                    if state.value.is_empty() {
-                        return None;
-                    }
-                    state.position = state.position.min(state.value.chars().count() - 1);
-                    state.replace_cell("");
-                    return Some(ServiceCue::Navigate);
+                    return state.erase().then_some(ServiceCue::Navigate);
                 }
                 if left && state.position > 0 {
                     state.position -= 1;
@@ -192,8 +210,12 @@ impl Menu {
                 }
                 if input == Some(Confirm) {
                     let key = state.row * 13 + state.column;
-                    state.replace_cell(&data.keyboard[key..key + 1]);
-                    state.position = (state.position + 1).min(5);
+                    state.replace(
+                        data.keyboard
+                            .chars()
+                            .nth(key)
+                            .expect("validated name keyboard"),
+                    );
                     return Some(ServiceCue::Confirm);
                 }
                 if left {
@@ -253,5 +275,31 @@ impl Menu {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn localized_name_cursor_edits_character_cells() {
+        let mut state = Rename {
+            value: "Génis".into(),
+            position: 2,
+            ..Default::default()
+        };
+        assert!(state.erase());
+        assert_eq!(state.value, "Géis");
+        state.position = 1;
+        state.replace('e');
+        assert_eq!((state.value.as_str(), state.position), ("Geis", 2));
+        state.position = 4;
+        assert!(state.erase());
+        assert_eq!((state.value.as_str(), state.position), ("Gei", 3));
+        state.value.clear();
+        state.position = 0;
+        assert!(!state.erase());
+        state.replace('L');
+        assert_eq!((state.value.as_str(), state.position), ("L", 1));
     }
 }

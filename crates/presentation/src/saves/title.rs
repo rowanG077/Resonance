@@ -12,15 +12,20 @@ use resonance_game::menu::{Menu, Mode, Page};
 #[derive(Resource)]
 pub(crate) struct TitleMenu(pub Menu);
 impl TitleMenu {
-    pub fn load() -> Self {
-        Self(Menu::new(Page::Slots(Mode::Load), None, false))
+    pub fn load(preferences: &CustomizeSettings) -> Self {
+        let mut menu = Menu::new(Page::Slots(Mode::Load), None, false);
+        menu.customize.draft = preferences.clone();
+        Self(menu)
     }
 
     pub fn customize(preferences: &CustomizeSettings, library: &Library) -> Result<Self> {
         let document = library.document_arc::<resonance_content::options::Document>(
             resonance_content::options::PATH,
         )?;
-        Ok(Self(Menu::title_customize(preferences.clone(), document)?))
+        let mut menu = Menu::title_customize(preferences.clone(), document)?;
+        menu.customize
+            .set_languages(library.languages(), library.audio_languages());
+        Ok(Self(menu))
     }
 }
 
@@ -39,9 +44,6 @@ pub(super) fn install(app: &mut App) {
         );
 }
 fn prepare(world: &mut World) {
-    if !crate::loading::startup::ready(world) {
-        return;
-    }
     let ui_resident = world
         .get_resource::<crate::field_ui::Resident>()
         .cloned()
@@ -234,7 +236,7 @@ mod tests {
     #[ignore = "requires prepared menu artwork and title audio; no device"]
     fn stopped_audio_preserves_tolerant_load_menu_navigation_and_cancel() -> Result<()> {
         let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
+            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
             PathBuf::from,
         );
         let view = std::cell::RefCell::new(
@@ -269,7 +271,7 @@ mod tests {
                 control: Some(control),
             })
             .insert_resource(crate::TitleActive)
-            .insert_resource(TitleMenu::load())
+            .insert_resource(TitleMenu::load(&Default::default()))
             .add_systems(Update, (field_view::gather_controls, advance).chain());
             let mut materials = Assets::<Surface>::default();
             let mut overlay = MenuOverlay::load_with(
@@ -381,7 +383,7 @@ mod tests {
         use std::{fs, time::Duration};
 
         let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
+            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
             PathBuf::from,
         );
         let base = resonance_content::library::Library::open(&root, &[])?;
@@ -466,7 +468,7 @@ mod tests {
                 .add_message::<AppExit>()
                 .insert_resource(crate::diagnostics::Diagnostics(diagnostics.clone()))
                 .insert_resource(crate::TitleActive)
-                .insert_resource(TitleMenu::load())
+                .insert_resource(TitleMenu::load(&Default::default()))
                 .add_systems(Update, render);
                 let server = app.world().resource::<AssetServer>().clone();
                 let mut materials = Assets::<Surface>::default();
@@ -554,7 +556,7 @@ mod tests {
             world.init_resource::<PendingInput>();
             world.resource_mut::<PendingInput>().held.accept = true;
             world.resource_mut::<PendingInput>().pressed.accept = true;
-            world.insert_resource(TitleMenu::load());
+            world.insert_resource(TitleMenu::load(&Default::default()));
             unavailable(&mut world, anyhow::anyhow!("missing menu glyph"));
             assert!(!world.contains_resource::<TitleMenu>());
             assert!(world.resource::<PendingInput>().held.accept);
@@ -644,6 +646,10 @@ mod options_tests {
         fs::write(&config, toml::to_string_pretty(&preferences)?)?;
         let loaded = Preferences::load(config)?;
         assert_eq!(loaded.settings, preferences);
+        assert_eq!(
+            TitleMenu::load(&loaded.settings).0.preferences(),
+            Some(&preferences)
+        );
         assert_eq!(
             TitleMenu::customize(&loaded.settings, &library)?
                 .0

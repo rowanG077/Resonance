@@ -1,22 +1,11 @@
 //! Cook named hair, scarf, and clothing chains into joint dynamics.
 mod names;
-mod tuning;
 use anyhow::{Context, Result, ensure};
-pub(crate) use names::chain_name;
+use names::chain_name;
 use resonance_content::secondary_motion::{Chain, Definition, Joint};
 use serde_json::Value;
 
-/// Native chain-root labels paired with the same readable names written to model.json.
-pub(crate) fn chain_roots(raw_names: &[String]) -> Vec<(String, String)> {
-    let mut used = std::collections::BTreeSet::new();
-    raw_names
-        .iter()
-        .filter(|name| name.starts_with("AB_ROOT"))
-        .map(|name| (name.clone(), chain_name(name, &mut used)))
-        .collect()
-}
-
-pub(crate) fn tag_value(name: &str, tag: &str) -> Result<Option<f32>> {
+fn tag_value(name: &str, tag: &str) -> Result<Option<f32>> {
     let Some((_, value)) = name.split_once(tag) else {
         return Ok(None);
     };
@@ -31,7 +20,7 @@ pub(crate) fn tag_value(name: &str, tag: &str) -> Result<Option<f32>> {
 }
 
 /// Decode the joint tags and follow the child selected by the model's hierarchy.
-pub(crate) fn read_chain<'a>(
+fn read_chain<'a>(
     mut node: usize,
     root_name: &str,
     mut joint: impl FnMut(usize) -> Result<(&'a str, Option<usize>)>,
@@ -47,9 +36,9 @@ pub(crate) fn read_chain<'a>(
     let parameter = |name: &str, tag: &str| {
         Ok::<_, anyhow::Error>(tag_value(name, tag)?.filter(|value| *value != 0.))
     };
-    let gravity = parameter(root_name, "_Dt")?.unwrap_or(1.2);
-    let damping = parameter(root_name, "_Bb")?.unwrap_or(0.1);
-    let mut attraction = 0.019;
+    let gravity = parameter(root_name, "_Dt")?.unwrap_or_default();
+    let damping = parameter(root_name, "_Bb")?.unwrap_or_default();
+    let mut attraction = 0.;
     let mut follows_pose = false;
     loop {
         ensure!(
@@ -72,12 +61,7 @@ pub(crate) fn read_chain<'a>(
     Ok(chain)
 }
 
-pub(crate) fn bind(
-    model: &str,
-    gltf: &Value,
-    names: &[String],
-    friendly: &[String],
-) -> Result<Definition> {
+pub fn bind(gltf: &Value, names: &[String], friendly: &[String]) -> Result<Definition> {
     ensure!(
         names.len() == friendly.len(),
         "native and cooked skeletons differ"
@@ -91,7 +75,7 @@ pub(crate) fn bind(
         .enumerate()
         .filter(|(_, name)| name.starts_with("AB_ROOT"))
     {
-        let mut chain = read_chain(index, name, |node| {
+        let chain = read_chain(index, name, |node| {
             let name = names.get(node).context("chain joint outside skeleton")?;
             let child = nodes[node]["children"].as_array().and_then(|c| c.first());
             let child = match child {
@@ -100,8 +84,16 @@ pub(crate) fn bind(
             };
             Ok((name, child))
         })?;
-        tuning::apply(model, &mut chain, names)?;
         chains.push((chain_name(name, &mut used), chain));
     }
-    Definition::from_chains(chains, friendly)
+    let mut definition = Definition::from_chains(chains, friendly)?;
+    // Keep the hierarchy and authored tracks even when a port has stripped
+    // some coefficients. Only simulate roots with a complete motion profile.
+    let roots = names.iter().filter(|name| name.starts_with("AB_ROOT"));
+    for (chain, root) in definition.chains.iter_mut().zip(roots) {
+        chain.enabled = root.contains("_Dt")
+            && root.contains("_Bb")
+            && (!root.contains("_FP_") || root.contains("_Pow"));
+    }
+    Ok(definition)
 }

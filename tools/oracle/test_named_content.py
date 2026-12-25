@@ -8,7 +8,7 @@ import subprocess
 
 from unittest.mock import patch
 
-from named_content import CONTENT_VERSION, Snapshot, same_evidence
+from named_content import Snapshot, same_evidence, write_fixture_descriptor
 import resolved_content
 
 
@@ -20,7 +20,7 @@ def write(root, path, value):
 
 def library(directory):
     root = Path(directory)
-    write(root, "content.jsonc", dict(version=CONTENT_VERSION, game="tales-of-symphonia"))
+    write_fixture_descriptor(root)
     return root
 
 

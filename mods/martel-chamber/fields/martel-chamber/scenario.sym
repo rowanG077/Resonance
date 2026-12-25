@@ -1,7 +1,6 @@
 script scenario;
 use std::battle;
 use std::characters;
-use std::effects;
 use std::scenario;
 use std::story;
 use std::treasure;

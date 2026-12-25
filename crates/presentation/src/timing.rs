@@ -4,9 +4,8 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
-/// Latched once the startup scene's assets and pipelines have been prepared.
-/// The live player and recorder use the same gate before starting either audio
-/// or fixed updates. GPU readback preparation is therefore not part of a replay.
+/// The title has its own scene and media. Interactive players can use it
+/// while gameplay warms up. Replays and captures keep a fixed starting point.
 #[derive(Resource, Default)]
 pub(super) struct Ready(pub bool);
 
@@ -18,8 +17,15 @@ pub(super) fn prepare(
     art: Res<Art>,
     server: Res<AssetServer>,
     boot: Res<boot::Playback>,
+    (interactive, request): (
+        Option<Res<display::InteractiveDisplay>>,
+        Option<Res<new_game::Request>>,
+    ),
 ) {
-    ready.0 |= startup.ready()
+    if ready.0 {
+        return;
+    }
+    ready.0 = (startup.ready() || interactive.is_some() && request.is_none())
         && field.ready
         && boot.ready(&server)
         && renderer.0.load(Ordering::Acquire)
@@ -27,6 +33,9 @@ pub(super) fn prepare(
             .images
             .iter()
             .all(|image| server.is_loaded_with_dependencies(image.handle.id()));
+    if ready.0 {
+        info!("Title scene and startup media ready");
+    }
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
@@ -34,6 +43,7 @@ pub(crate) struct ClockGate<'w> {
     ready: Res<'w, Ready>,
     movie: Res<'w, movie::Playback>,
     boot: Res<'w, boot::Playback>,
+    request: Option<Res<'w, new_game::Request>>,
     loading: Option<Res<'w, super::loading::Pending>>,
     resident: Option<Res<'w, super::loading::Resident>>,
     battle: Option<Res<'w, super::battle::Owner>>,
@@ -54,7 +64,8 @@ impl ClockGate<'_> {
             .as_ref()
             .is_some_and(|battle| battle.presenting())
             || self.shattering();
-        self.loading.is_none()
+        self.request.is_none()
+            && self.loading.is_none()
             && (battle
                 || session.is_none()
                 || self

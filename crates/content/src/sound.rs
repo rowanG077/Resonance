@@ -157,6 +157,7 @@ pub fn register(registry: &mut crate::resources::Registry) -> Result<()> {
         document::SPEECH,
         Selectors::Checked(|sound| sound.require(Role::RecordedVoice)),
     )?;
+    crate::field_audio::speech::register(registry)?;
     crate::field_audio::mix::register(registry)?;
     crate::battle_audio::document::register(registry)
 }
