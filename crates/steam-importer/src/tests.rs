@@ -80,6 +80,16 @@ fn installed_ui_preserves_menu_and_font_texels_at_authored_size() -> Result<()> 
     let pixels = atlas.pixels.clone();
     menu_art::cook(source, root, atlas)?;
     let menu: MenuArt = json(root, "ui/menu.jsonc")?;
+    let ornate = &menu.windows[&1];
+    let blade = menu.texture(ornate.cursor.context("missing ornate blade")?)?;
+    assert_eq!([blade.width, blade.height], [32, 32]);
+    assert_eq!(ornate.right_flourish_inset, [26, 37]);
+    assert_eq!(menu.windows[&2].right_flourish_inset, [25, 37]);
+    ensure!(
+        resonance_importer::output::read(&root.join(&blade.path))?
+            == encode(&ui_images::read(source, "MENUSTYLE1TEX_PIC013.TOTEXB_D")?)?,
+        "ornate cursor does not match the source blade"
+    );
     let texture = menu.texture(MenuArt::ATLAS_TEXTURE)?;
     ensure!(
         resonance_importer::output::read(&root.join(&texture.path))? == expected,

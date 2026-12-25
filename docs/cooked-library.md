@@ -475,6 +475,10 @@ number color can be one RGBA value or a top/bottom pair. Preserve role names and
 rectangle order where a consumer selects them. A missing optional portrait does
 not remove unrelated UI.
 
+Each window can supply its own `cursor`. The horizontal and vertical offsets in `flourish_outset`
+place the upper-left ornament outward from its corner. The offsets in
+`right_flourish_inset` place the lower-right ornament inward from its corner.
+
 The optional dialogue `layout` selects horizontal and vertical `scale`, the
 `speaker_width` multiplier for name lettering and the `head_clearance` between
 the pointer and the speaker. The defaults are unit scales and 12 units of

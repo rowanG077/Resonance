@@ -2228,10 +2228,13 @@ impl<'a> Drawing<'a> {
                     };
                     ([left, y + JOIN, left + tw, y + h - JOIN], [0., 0., tw, h])
                 }
+                9 => {
+                    let [dx, dy] = window.right_flourish_inset.map(f32::from);
+                    let (left, top) = (x + w - dx, y + h - dy);
+                    ([left, top, left + tw, top + th], [0., 0., tw, th])
+                }
                 _ => {
-                    let left = if texture == 9 {
-                        x + w + flourish_outset[0] - tw
-                    } else if texture % 2 == 0 {
+                    let left = if texture % 2 == 0 {
                         x + w + outset - tw
                     } else {
                         x - outset
