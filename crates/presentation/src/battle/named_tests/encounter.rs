@@ -484,6 +484,12 @@ fn normal_attacks_activate_the_authored_weapon_ribbon() -> Result<()> {
     )?;
     let (_, mut prepared, _) = inputs.prepare_named(&menus, options(&library, 1)?, &catalogue)?;
     let owner = ActorId::from_index(0)?;
+    // Learning Demon Fang on the first swing would replace the normal attack.
+    let demon_fang =
+        crate::battle::native_technique(&files, symphonia_constants::TechniqueId::DemonFangLloyd)?;
+    prepared
+        .core
+        .record_technique_acquisition(owner, demon_fang)?;
     let mut ready = false;
     for _ in 0..600 {
         let mut frame = prepared.core.step(Default::default())?;
