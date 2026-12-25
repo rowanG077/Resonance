@@ -390,11 +390,10 @@ impl Library {
 /// A path identifies one Library field and, for collections, one entry in that field.
 type Fields = BTreeMap<String, Managed>;
 
-fn entry<'schema, 'state>(
+fn owner<'schema, 'path>(
     descriptors: &'schema [Descriptor],
-    state: &'state mut Fields,
-    path: &str,
-) -> Result<(&'schema Descriptor, &'state mut Managed)> {
+    path: &'path str,
+) -> Result<(&'schema Descriptor, &'path str)> {
     let mut matches = descriptors
         .iter()
         .filter_map(|descriptor| descriptor.pattern.key(path).map(|key| (descriptor, key)));
@@ -405,6 +404,10 @@ fn entry<'schema, 'state>(
         matches.next().is_none(),
         "ambiguous metadata ownership {path}"
     );
+    Ok((descriptor, key))
+}
+
+fn slot<'a>(state: &'a mut Fields, descriptor: &Descriptor, key: &str) -> Result<&'a mut Managed> {
     let field = state
         .get_mut(&descriptor.field)
         .expect("registered Library field");
@@ -415,7 +418,7 @@ fn entry<'schema, 'state>(
             .or_insert(Managed::Null),
         _ => anyhow::bail!("expected a Library collection"),
     };
-    Ok((descriptor, slot))
+    Ok(slot)
 }
 
 // The VM copies only the path it edits. Equality of shared nodes is constant
@@ -537,6 +540,15 @@ fn run_patch(
 // Validate selected supporting documents after every resource catalogue has been published.
 pub(super) type LinkCheck = (&'static Descriptor, Vec<String>);
 
+struct Input<'a> {
+    path: &'a str,
+    descriptor: &'static Descriptor,
+    key: &'a str,
+    bytes: Option<Arc<[u8]>>,
+    value: Managed,
+    writes: Writes,
+}
+
 pub(super) fn compose(
     index: &mut Index,
     layers: &[Layer],
@@ -577,45 +589,69 @@ pub(super) fn compose(
             modules: &modules,
         };
         let translations = &mut localized.documents;
-        let read = |path: &str| -> Result<Arc<[u8]>> {
-            layer
+        // Full documents within a layer are independent. Publish them in
+        // path order before applying any patches or looking up links.
+        let documents = paths
+            .iter()
+            .map(String::as_str)
+            .filter(|&path| path.ends_with(".jsonc") && path != DESCRIPTOR)
+            .map(|path| (path, writers.remove(path).unwrap_or_default()));
+        let inputs = source::read_paths(documents, |(path, mut writes)| {
+            let (descriptor, key) = owner(&registry.descriptors, path)?;
+            let bytes = layer
                 .open(path)?
                 .with_context(|| format!("missing selected input {path}"))?
-                .read(crate::preparation::JSON_LIMIT)
-        };
-        for path in paths
-            .iter()
-            .filter(|path| path.ends_with(".jsonc") && path.as_str() != DESCRIPTOR)
-        {
-            let (descriptor, slot) = entry(&registry.descriptors, &mut state, path)?;
-            let bytes = read(path)?;
+                .read(crate::preparation::JSON_LIMIT)?;
             let value = decode_value(&bytes)
                 .with_context(|| format!("{} ({}): {path}", layer.name, layer.source.origin()))?;
-            translations.replace(path, Some(bytes));
-            let writes = writers.entry(path.clone()).or_default();
-            let mut admit = |value| {
-                writes
-                    .admit(checked, descriptor, ordinal, Some(value), None)
-                    .with_context(|| format!("{}: {path}", layer.name))
-            };
+            let bytes = translations.is_diff_target(path).then_some(bytes);
+            let value = if layer.translations.document(path).is_some() {
+                // Validate the final typed value after merging this layer's translation.
+                checked
+                    .normalize(descriptor.schema, value)
+                    .map(Managed::from)
+                    .map_err(anyhow::Error::msg)
+            } else {
+                writes.admit(checked, descriptor, ordinal, Some(value), None)
+            }
+            .with_context(|| format!("{}: {path}", layer.name))?;
+            Ok(Input {
+                path,
+                descriptor,
+                key,
+                bytes,
+                value,
+                writes,
+            })
+        })?;
+        for Input {
+            path,
+            descriptor,
+            key,
+            bytes,
+            value,
+            mut writes,
+        } in inputs
+        {
+            let slot = slot(&mut state, descriptor, key)?;
+            translations.replace(path, bytes);
             if let Some(translation) = layer.translations.document(path) {
-                let before = Managed::from(
-                    checked
-                        .normalize(descriptor.schema, value)
-                        .map_err(anyhow::Error::msg)
-                        .with_context(|| format!("{}: {path}", layer.name))?,
-                );
-                *slot = translations.apply(layer, path, translation, &before, admit)?;
+                *slot = translations.apply(layer, path, translation, &value, |merged| {
+                    writes
+                        .admit(checked, descriptor, ordinal, Some(merged), None)
+                        .with_context(|| format!("{}: {path}", layer.name))
+                })?;
                 changed(
                     &mut writes.properties,
-                    Some(&before),
+                    Some(&value),
                     Some(slot),
                     "$",
                     &Arc::new(layer.contribution(translation)),
                 );
             } else {
-                *slot = admit(value)?;
+                *slot = value;
             }
+            writers.insert(path.to_owned(), writes);
         }
         for patch in paths.iter().filter(|path| path.ends_with(".patch.sym")) {
             let path = format!("{}.jsonc", patch.strip_suffix(".patch.sym").unwrap());
@@ -624,7 +660,8 @@ pub(super) fn compose(
                 "{} supplies both {path} and {patch}",
                 layer.name
             );
-            let (descriptor, slot) = entry(&registry.descriptors, &mut state, &path)?;
+            let (descriptor, key) = owner(&registry.descriptors, &path)?;
+            let slot = slot(&mut state, descriptor, key)?;
             ensure!(
                 !matches!(slot, Managed::Null),
                 "patch requires an inherited document: {path}"
@@ -669,7 +706,8 @@ pub(super) fn compose(
             if paths.binary_search(path).is_ok() {
                 continue;
             }
-            let (descriptor, slot) = entry(&registry.descriptors, &mut state, path)?;
+            let (descriptor, key) = owner(&registry.descriptors, path)?;
+            let slot = slot(&mut state, descriptor, key)?;
             ensure!(
                 !matches!(slot, Managed::Null),
                 "translation requires an owner: {translation}"

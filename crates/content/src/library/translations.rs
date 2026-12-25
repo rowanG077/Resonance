@@ -80,6 +80,10 @@ impl Documents {
         }
     }
 
+    pub(super) fn is_diff_target(&self, path: &str) -> bool {
+        self.files.contains_key(path)
+    }
+
     pub(super) fn replace(&mut self, path: &str, bytes: Option<Arc<[u8]>>) {
         self.recordings.remove(path);
         if let Some(file) = self.files.get_mut(path) {
