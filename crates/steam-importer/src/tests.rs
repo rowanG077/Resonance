@@ -54,6 +54,7 @@ pub(crate) fn cooked_library() -> Result<&'static Library> {
 #[test]
 #[ignore = "requires RESONANCE_TEST_STEAM pointing to an installed Steam copy"]
 fn installed_ui_preserves_menu_and_font_texels_at_authored_size() -> Result<()> {
+    use resonance_content::font::DialogueArt;
     use resonance_content::menu::{MenuArt, Sprite, casino};
 
     fn encode(pixels: &image::RgbaImage) -> Result<Vec<u8>> {
@@ -62,6 +63,13 @@ fn installed_ui_preserves_menu_and_font_texels_at_authored_size() -> Result<()> 
     let source = english_source()?;
     let output = tempfile::tempdir()?;
     let root = output.path();
+    dialogue::cook(source, root)?;
+    let dialogue: DialogueArt = json(root, DialogueArt::PATH)?;
+    assert_eq!(
+        dialogue.selection.row_offsets,
+        [0, 5, 9, 12, 14, 12, 9, 5, 0]
+    );
+
     let atlas = menu_art::sprites(source)?;
     items::cook(source, root, &atlas)?;
     cooking::cook(source, root, &atlas)?;

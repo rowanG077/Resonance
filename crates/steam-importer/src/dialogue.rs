@@ -1,9 +1,7 @@
 //! Dialogue drawing roles and authored story subtitles in the shared UI format.
-use crate::{output, package::Package, pe, source::Source, ui_images};
+use crate::{menu_art, output, package::Package, pe, source::Source, ui_images};
 use anyhow::{Context, Result};
-use resonance_content::font::{
-    BitmapFont, DialogueArt, MovieSubtitles, SelectionArt, SubtitleCue, SubtitleLine,
-};
+use resonance_content::font::{BitmapFont, DialogueArt, MovieSubtitles, SubtitleCue, SubtitleLine};
 use std::path::Path;
 
 pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
@@ -49,13 +47,7 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
             "ui/cursors/gold-blade.ktx2",
             true,
         )?,
-        selection: SelectionArt {
-            mode: 2,
-            color: [255; 4],
-            row_offsets: [0; 9],
-            bob_amplitude: 2.,
-            bob_step: 0.1,
-        },
+        selection: menu_art::selection(&source.executable)?,
     };
     art.validate()?;
     output::json(&output.join(DialogueArt::PATH), &art)
