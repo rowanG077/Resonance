@@ -658,7 +658,7 @@ ids! {
         /// The Sacrificial Altar synopsis reaches status 3 when the party holds the Map of
         /// Balacruf and progress is at least 7000 but below 8000.
         BalacrufMapSynopsisUpperBound = 8000,
-        /// Colette must climb the central stairs and offer the map at the altar.
+        /// Colette plans to present the map at the altar above the central stairs.
         BalacrufAltarPlanAgreed = 10000,
         /// The map responds and Colette touches the oracle stone, opening the entrance before
         /// the party goes inside.
@@ -2036,8 +2036,7 @@ ids! {
         /// begin before the party holds the letter.
         RuneCrestMaterialsSearchActive = 21305000,
         /// The material search begins below this synopsis boundary. From here on, seeking Zelos's
-        /// Cruxis Crystal with both Zircon and Mana Leaf Herb sets the "To Derris-Kharlan" synopsis
-        /// to status 1.
+        /// Cruxis Crystal with both Zircon and Mana Leaf Herb sets synopsis record 149 to status 1.
         RuneCrestMaterialsSynopsisBoundary = 21306000,
         SeekingZelosCruxisCrystal = 21400000,
         /// At the abbey, Seles agrees to return Zelos's Cruxis Crystal. Their awkward farewell
@@ -2083,8 +2082,8 @@ ids! {
         /// Angels discover the party at the emergency exit, and Lloyd urges everyone to flee. The
         /// pursuers report the escape before the giant transporter hint resets.
         WelgaiaEmergencyExitEscapeStarted = 21605000,
-        /// "A Fine Chosen" is available from PopeAntidoteConfrontationComplete through this value
-        /// if Lloyd and Zelos are present and the skit is still unseen.
+        /// SkitId::AFineChosen is available from PopeAntidoteConfrontationComplete through this
+        /// value if Lloyd and Zelos are present and the skit is still unseen.
         AFineChosenSkitUpperBound = 21701000,
         /// Lloyd starts floating, and Raine and Genis explain Gnome and gravity. Raine warns that
         /// contact is the only way to stop. Zelos demonstrates the danger, and Lloyd agrees to be
@@ -2149,7 +2148,7 @@ ids! {
         /// Lloyd and Zelos finish discussing trust before leaving Flanoir. The wording depends on
         /// Lloyd's chosen companion.
         FlanoirCruxisAssaultDepartureReady = 22006000,
-        /// The "Maxwell" skit is available from here through LateJourneySkitsUpperBound if Sheena
+        /// SkitId::Maxwell is available from here through LateJourneySkitsUpperBound if Sheena
         /// and Presea are present and the skit is unseen. The Maxwell pact is separate.
         MaxwellSkitLowerBound = 22082000,
         /// The party reaches the tower after preparing to leave Flanoir for the assault. The
@@ -2164,7 +2163,7 @@ ids! {
         /// On the Kratos route, the party battles Zelos. Otherwise, Mizuho intervenes. Both
         /// outcomes immediately lead to the final descent.
         ZelosBetrayalEncounterAftermath = 22104000,
-        /// Just before the descent, the "Betrayal" synopsis takes status 0 on the Kratos route or 2
+        /// Just before the descent, synopsis record 161 takes status 0 on the Kratos route or 2
         /// otherwise.
         FinalTowerDescentPending = 22105000,
         /// The party begins the final descent through the tower. The companion rescues follow
@@ -2221,16 +2220,15 @@ ids! {
         /// determines Kratos's return and Judgment. The Eternal Ring and any Judgment title come
         /// afterward.
         DirkEternalRingForged = 22701000,
-        /// The "Dumb" word game is available through this value. The Aisha and Izoold dialogue and
-        /// later word chains start here. Both ranges include the boundary, with the word game
-        /// taking priority.
+        /// The word game with a repeated reply runs through this value. The Aisha and Izoold
+        /// dialogue and later word chains start here. Both ranges include the boundary, with
+        /// the word game taking priority.
         SalvationWordGameLateDialogueBoundary = 22701999,
         /// Outside Dirk's house, Lloyd gathers the available party and urges everyone onward. The
         /// Eternal Sword comes later.
         DirkFinalJourneyDepartureReady = 22702000,
-        /// "Colette Dressed Up", "My Sister", "I'm a Pirate" and "Maxwell" are available through
-        /// this value. Each also has its own start point, party, costume, viewing and quest
-        /// requirements.
+        /// Skits ColetteDressedUp, MySister, ImAPirate and Maxwell are available through this
+        /// value. Each has its own start point, party, costume, viewing and quest requirements.
         LateJourneySkitsUpperBound = 22704000,
         /// Lloyd obtains the Eternal Sword and the Eternal Swordsman title. He asks the sword to
         /// carry the party to Mithos and their captured friend. The late Tethe'alla music returns
@@ -2277,8 +2275,8 @@ ids! {
         /// The first Great Seed ending sequence finishes before the closing sounds and the return
         /// to the tower. The seed has yet to awaken.
         GreatSeedFirstEndingCameraSequenceComplete = 30000100,
-        /// Lloyd sees the mana deflect, and Colette says the Great Seed is already dead. Lloyd
-        /// pleads for it to wake. Their final wish comes later.
+        /// When the mana deflects, Colette believes the Great Seed has died. Lloyd pleads for it
+        /// to wake. Their final wish comes later.
         GreatSeedAwakeningFailureMarked = 30000200,
         /// When the Eternal Sword returns, Lloyd and Colette make their final wish to awaken the
         /// seed and raise the Giant Kharlan Tree. The epilogue begins in Iselia.
@@ -2851,7 +2849,7 @@ ids! {
         TetheAllaBridgeClosureLearned = 375,
         /// In Meltokio, the party connects the Pope and Vharley to Rodyle's experiments.
         PopeExsphereConspiracyLearned = 376,
-        /// An elf in Heimdall explains that Aionis and the elves came from Derris-Kharlan.
+        /// In Heimdall, an elf explains how the elves brought Aionis with them from Derris-Kharlan.
         AionisOriginLearned = 377,
         /// At Thoda, Lloyd asks whether Colette still agrees to release the seal.
         ThodaSealReleaseConsentDiscussed = 378,
@@ -3124,7 +3122,7 @@ ids! {
         /// Sheena tries to cheer Lloyd up about a father and son fighting to the death. Lloyd
         /// promises to think carefully.
         HeimdallSheenaKratosDuelConversationSeen = 530,
-        /// Zelos criticizes Kratos and shares his magic words, "Whatever will be, will be."
+        /// Zelos criticizes Kratos and teaches Lloyd a saying about accepting uncertainty.
         HeimdallZelosMagicWordsConversationSeen = 531,
         /// Presea wonders whether saving the world defies nature and encourages Lloyd to follow his
         /// beliefs.
@@ -3331,7 +3329,7 @@ ids! {
         /// In Dorr's empty room, Colette hears voices below and Kratos directs the party to the
         /// basement. This conversation happens only once.
         DorrMansionBasementVoicesHeard = 610,
-        /// Kilia nearly mentions reporting to "Pro..." before asking to see the Chosen's wings
+        /// Kilia starts to name the person she reports to, then asks to see the Chosen's wings
         /// again. The first request counts even if Dorr interrupts.
         KiliaAngelWingsRequestSeen = 611,
         /// If the boulder hits the player, it cannot hit the Bacura on the same attempt.
@@ -3717,8 +3715,8 @@ ids! {
         /// The second clue identifies High Priest Auguste and his plan to offer Spiritua's
         /// treasure at the end of his pilgrimage.
         AugusteOfferingPilgrimageClueHeard = 1046,
-        /// The last clue reveals that Auguste is at the House of Salvation by Thoda Dock at
-        /// Aifread's request.
+        /// The last clue places Auguste near Thoda Dock, at the House of Salvation where
+        /// Aifread asked him to go.
         AugusteAtThodaDockReported = 1047,
         /// The party receives Spiritua's Ring during Auguste's conversation about Aifread at
         /// Thoda Dock.
@@ -3761,8 +3759,8 @@ ids! {
         /// In the mine, Tabatha explains the living Exspheres' loneliness and Presea resolves to
         /// understand them.
         TabathaExsphereVoicesSceneSeen = 1063,
-        /// Back at Altessa's house, Presea reflects that hatred gives birth to nothing. The
-        /// companion who stayed behind rejoins the party.
+        /// Back at Altessa's house, Presea reflects on the futility of hatred. The companion
+        /// who stayed behind rejoins the party.
         TabathaMineExcursionComplete = 1064,
         /// The party agrees to find a lost child's mother in Sybak.
         SybakLostChildSearchStarted = 1065,
@@ -3926,8 +3924,8 @@ ids! {
         PreseaHoraceVisitAftermathSeen = 1177,
         /// Raine earns the Sisterly Love title in Triet after discussing her care for Genis.
         RaineSisterlyLoveTitleReceived = 1178,
-        /// Wells calls Presea a monster and asks the party to take her away from Ozette. Either
-        /// response counts.
+        /// Wells calls Presea a monster and wants the party to remove her from Ozette.
+        /// Either response counts.
         PreseaOstracismInOzetteSeen = 1185,
         /// In Altamira, Wells apologizes for driving Presea away, and she earns the Mature Kid
         /// title.

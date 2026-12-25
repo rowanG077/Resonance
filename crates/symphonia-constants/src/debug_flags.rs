@@ -13,8 +13,8 @@ ids! { pub enum DebugLightningFlag: u16 {
 ids! { pub enum DebugActorSlotFlag: u16 {
     /// ID1..ID8 in the debug menu reserve actors 32..39. Creation marks a slot;
     /// removal tests it and clears it before despawning the corresponding actor.
-    /// The UI says "used" or "not present" according to the marker, not an engine
-    /// actor-existence query. The first three overlap the lightning selectors.
+    /// The menu reads this marker to show slot occupancy without checking for a
+    /// live actor. The first three slots overlap the lightning selectors.
     Actor32InUse = 150,
     Actor33InUse = 151,
     Actor34InUse = 152,

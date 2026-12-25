@@ -1,6 +1,6 @@
 ids! {
-    /// Track names preserve the original sound test's spellings, including
-    /// "Dike,I'm home" and "Have a sweat dream". Cooked music paths can differ.
+    /// Track names preserve the original sound test's spellings. Tracks 6 and
+    /// 97 use different spellings in their cooked music paths.
     /// All nine Placeholder entries select byte-identical dummy arrangements.
     pub enum MusicId: u16 {
         Placeholder0 = 0 => "placeholder0",

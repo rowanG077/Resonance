@@ -530,8 +530,8 @@ scene_flags! { visit_scene_flags;
     LinkedBlocks3107And3108OffsetBit150 = 166,
     LinkedBlocks3107And3108OffsetBit300 = 167,
     /// Region 5003 removes its own trigger and sets this before the controlled character
-    /// points out the Shadow fragment and suggests moving the red-eyed rock to the
-    /// front. Entry requires it clear before recreating the trigger, along with the
+    /// points out the Shadow fragment and suggests moving the rock with red eyes
+    /// forward. Entry requires it clear before recreating the trigger, along with the
     /// separate progression and fully-shifted-once conditions. It records the hint
     /// starting, not the block being moved or a Shadow gathered.
     RedEyedRockHintStarted = 179,
@@ -1207,9 +1207,8 @@ scene_flags! { visit_scene_flags;
     /// both marked at the applicable stage, the teams reunite and the saved leader
     /// returns.
     RightSupportSwitchActivated = 188,
-    /// On the first passage from room 215 to 210, event 6006 displays
-    /// “Lock disengaged.” and sets this bit before changing field.
-    /// Subsequent traversals skip the message.
+    /// On the first passage from room 215 to 210, event 6006 shows the unlock
+    /// notice and sets this bit before changing fields. Later trips skip the notice.
     PassageTo0210UnlockMessageShown = 189,
 }
 
@@ -1520,23 +1519,23 @@ scene_flags! { visit_scene_flags;
     /// phrase recorded in bits 170..178. Terminal 220 in room 254 compares these
     /// with separate selection bits 180..188. Acquiring a phrase leaves the door
     /// locked.
-    /// Defeating the room 261 guard 1st gives “THE POWER OF”.
+    /// The room 261 guard sets this when defeated first.
     PassCodePowerOfAcquired = 170,
-    /// Defeating the room 261 guard 2nd gives “MANA IS”.
+    /// The room 261 guard sets this when defeated second.
     PassCodeManaIsAcquired = 171,
-    /// Defeating the room 261 guard 3rd gives “THE WHISPERING OF THE GIANT TREE”.
+    /// The room 261 guard sets this when defeated third.
     PassCodeWhisperingOfGiantTreeAcquired = 172,
-    /// Defeating the room 264 guard 1st gives “THE LIFE OF”.
+    /// The room 264 guard sets this when defeated first.
     PassCodeLifeOfAcquired = 173,
-    /// Defeating the room 264 guard 2nd gives “THE SEED IS”.
+    /// The room 264 guard sets this when defeated second.
     PassCodeSeedIsAcquired = 174,
-    /// Defeating the room 264 guard 3rd gives “THE RADIANCE OF LIFE”.
+    /// The room 264 guard sets this when defeated third.
     PassCodeRadianceOfLifeAcquired = 175,
-    /// Defeating the room 253 guard 1st gives “THE LIGHT OF”.
+    /// The room 253 guard sets this when defeated first.
     PassCodeLightOfAcquired = 176,
-    /// Defeating the room 253 guard 2nd gives “THE STAR IS”.
+    /// The room 253 guard sets this when defeated second.
     PassCodeStarIsAcquired = 177,
-    /// Defeating the room 253 guard 3rd gives “THE FOUNDATION OF THE WORLD”.
+    /// The room 253 guard sets this when defeated third.
     PassCodeFoundationOfWorldAcquired = 178,
 }
 
@@ -1570,41 +1569,41 @@ scene_flags! { visit_scene_flags;
     /// Passenger levels are Z 10 and 2560. Operation also depends on story stage
     /// 12203200.
     Lift153UpperLandingSelected = 163,
-    /// Defeating the room 261 guard 1st gives “THE POWER OF”.
+    /// The room 261 guard sets this when defeated first.
     PassCodePowerOfAcquired = 170,
-    /// Defeating the room 261 guard 2nd gives “MANA IS”.
+    /// The room 261 guard sets this when defeated second.
     PassCodeManaIsAcquired = 171,
-    /// Defeating the room 261 guard 3rd gives “THE WHISPERING OF THE GIANT TREE”.
+    /// The room 261 guard sets this when defeated third.
     PassCodeWhisperingOfGiantTreeAcquired = 172,
-    /// Defeating the room 264 guard 1st gives “THE LIFE OF”.
+    /// The room 264 guard sets this when defeated first.
     PassCodeLifeOfAcquired = 173,
-    /// Defeating the room 264 guard 2nd gives “THE SEED IS”.
+    /// The room 264 guard sets this when defeated second.
     PassCodeSeedIsAcquired = 174,
-    /// Defeating the room 264 guard 3rd gives “THE RADIANCE OF LIFE”.
+    /// The room 264 guard sets this when defeated third.
     PassCodeRadianceOfLifeAcquired = 175,
-    /// Defeating the room 253 guard 1st gives “THE LIGHT OF”.
+    /// The room 253 guard sets this when defeated first.
     PassCodeLightOfAcquired = 176,
-    /// Defeating the room 253 guard 2nd gives “THE STAR IS”.
+    /// The room 253 guard sets this when defeated second.
     PassCodeStarIsAcquired = 177,
-    /// Defeating the room 253 guard 3rd gives “THE FOUNDATION OF THE WORLD”.
+    /// The room 253 guard sets this when defeated third.
     PassCodeFoundationOfWorldAcquired = 178,
-    /// 1st prompt, “THE POWER OF” (acquired bit 170).
+    /// Prompt 1, choice line 3. The terminal checks acquired bit 170.
     PassCodePowerOfSelected = 180,
-    /// 1st prompt, “THE LIFE OF” (acquired bit 173).
+    /// Prompt 1, choice line 4. The terminal checks acquired bit 173.
     PassCodeLifeOfSelected = 181,
-    /// 1st prompt, “THE LIGHT OF” (acquired bit 176).
+    /// Prompt 1, choice line 5. The terminal checks acquired bit 176.
     PassCodeLightOfSelected = 182,
-    /// 2nd prompt, “MANA IS” (acquired bit 171).
+    /// Prompt 2, choice line 3. The terminal checks acquired bit 171.
     PassCodeManaIsSelected = 183,
-    /// 2nd prompt, “THE SEED IS” (acquired bit 174).
+    /// Prompt 2, choice line 4. The terminal checks acquired bit 174.
     PassCodeSeedIsSelected = 184,
-    /// 2nd prompt, “THE STAR IS” (acquired bit 177).
+    /// Prompt 2, choice line 5. The terminal checks acquired bit 177.
     PassCodeStarIsSelected = 185,
-    /// 3rd prompt, “THE WHISPERING OF THE GIANT TREE” (acquired bit 172).
+    /// Prompt 3, choice line 3. The terminal checks acquired bit 172.
     PassCodeWhisperingOfGiantTreeSelected = 186,
-    /// 3rd prompt, “THE RADIANCE OF LIFE” (acquired bit 175).
+    /// Prompt 3, choice line 4. The terminal checks acquired bit 175.
     PassCodeRadianceOfLifeSelected = 187,
-    /// 3rd prompt, “THE FOUNDATION OF THE WORLD” (acquired bit 178).
+    /// Prompt 3, choice line 5. The terminal checks acquired bit 178.
     PassCodeFoundationOfWorldSelected = 188,
     /// The terminal sets this only on the successful pass-code path, after clearing the
     /// nine current-selection bits and immediately before removing blocker 230 and
@@ -1634,23 +1633,23 @@ scene_flags! { visit_scene_flags;
     /// phrase recorded in bits 170..178. Terminal 220 in room 254 compares these
     /// with separate selection bits 180..188. Acquiring a phrase leaves the door
     /// locked.
-    /// Defeating the room 261 guard 1st gives “THE POWER OF”.
+    /// The room 261 guard sets this when defeated first.
     PassCodePowerOfAcquired = 170,
-    /// Defeating the room 261 guard 2nd gives “MANA IS”.
+    /// The room 261 guard sets this when defeated second.
     PassCodeManaIsAcquired = 171,
-    /// Defeating the room 261 guard 3rd gives “THE WHISPERING OF THE GIANT TREE”.
+    /// The room 261 guard sets this when defeated third.
     PassCodeWhisperingOfGiantTreeAcquired = 172,
-    /// Defeating the room 264 guard 1st gives “THE LIFE OF”.
+    /// The room 264 guard sets this when defeated first.
     PassCodeLifeOfAcquired = 173,
-    /// Defeating the room 264 guard 2nd gives “THE SEED IS”.
+    /// The room 264 guard sets this when defeated second.
     PassCodeSeedIsAcquired = 174,
-    /// Defeating the room 264 guard 3rd gives “THE RADIANCE OF LIFE”.
+    /// The room 264 guard sets this when defeated third.
     PassCodeRadianceOfLifeAcquired = 175,
-    /// Defeating the room 253 guard 1st gives “THE LIGHT OF”.
+    /// The room 253 guard sets this when defeated first.
     PassCodeLightOfAcquired = 176,
-    /// Defeating the room 253 guard 2nd gives “THE STAR IS”.
+    /// The room 253 guard sets this when defeated second.
     PassCodeStarIsAcquired = 177,
-    /// Defeating the room 253 guard 3rd gives “THE FOUNDATION OF THE WORLD”.
+    /// The room 253 guard sets this when defeated third.
     PassCodeFoundationOfWorldAcquired = 178,
 }
 
@@ -1961,9 +1960,9 @@ scene_flags! { visit_scene_flags;
     /// while it is set. All four normal room exits clear both temporary block bits;
     /// these are separate from the permanently frozen lake flag.
     IceBlock5001FormationStarted = 155,
-    /// The first interaction with actor 204 discusses The answer lies in the place with
-    /// a view, then sets this. Later interactions still show the clue text. It records
-    /// the introductory conversation, not the statue puzzle solution or door opening.
+    /// The first interaction with actor 204 sets this after the party discusses the
+    /// door clue. Later interactions still show the clue. Bit 150 marks the door
+    /// opening when the party solves the statue puzzle.
     DoorRiddleConversationSeen = 165,
 }
 
@@ -2829,8 +2828,8 @@ scene_flags! { visit_scene_flags;
     Block321Destroyed = 167,
     /// Red electricity.
     Block322Destroyed = 168,
-    /// The debug menu option “Set necessary NPC talk ON” sets this bit along with the
-    /// raised flag for rod 4112. Its effect in normal play is unknown.
+    /// The debug command for completing the required NPC conversation sets this bit
+    /// and the raised flag for rod 4112. Its effect in normal play is unknown.
     DebugNecessaryNpcTalkMarked = 170,
     /// On returning from any of the four dark-path falls, this bit skips the descending
     /// camera motion, rumble and release of actor 4301's temporary animation. What
@@ -2965,8 +2964,8 @@ scene_flags! { visit_scene_flags;
 
 [Field0481Flag] {
     /// When forest 482 clears bit 190 during cleanup, it sets this request. Entering
-    /// room 481 clears the request and displays “Lost sight of the bush baby.” This
-    /// sequence may be unreachable in normal play.
+    /// room 481 clears the request and reports that the party lost the bush baby's
+    /// trail. This sequence may be unreachable in normal play.
     BushBabyLostNoticePending = 197,
 }
 
@@ -2977,8 +2976,8 @@ scene_flags! { visit_scene_flags;
     Field0482Flag,
 ] {
     /// Unless bit 196 suppresses cleanup, this mark clears and enables the pending
-    /// notice at 197. Room 481 clears 197 and displays “Lost sight of the bush baby.”
-    /// What enables this mark is unknown.
+    /// notice at 197. Room 481 clears 197 and reports that the party lost the bush
+    /// baby's trail. What enables this mark is unknown.
     BushBabyLostNoticeEnabled = 190,
     /// With both 195 and 196 clear, this mark allows cleanup to remove touch triggers
     /// 6100 and actor 201, clearing the mark. A later check can also clear the mark
@@ -2991,8 +2990,8 @@ scene_flags! { visit_scene_flags;
     /// to display the lost notice. What enables it is unknown.
     RetainedCleanupSuppressed = 196,
     /// When forest 482 clears bit 190 during cleanup, it sets this request. Entering
-    /// room 481 clears the request and displays “Lost sight of the bush baby.” This
-    /// sequence may be unreachable in normal play.
+    /// room 481 clears the request and reports that the party lost the bush baby's
+    /// trail. This sequence may be unreachable in normal play.
     BushBabyLostNoticePending = 197,
 }
 
