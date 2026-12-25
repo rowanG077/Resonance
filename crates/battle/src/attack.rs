@@ -52,6 +52,29 @@ impl AttackEvent {
     pub fn sound(sound: Option<Sound>) -> Self {
         Self::Sound { sound, priority: 1 }
     }
+
+    /// Events after a terminal landing keep their own times during the wait and settle.
+    pub fn runs_during_landing(&self) -> bool {
+        matches!(
+            self,
+            Self::Sound { .. } | Self::PassThrough { enabled: false, .. }
+        )
+    }
+
+    fn emit_sound(&self, actor: crate::ActorId, position: [f32; 3], cues: &mut Vec<Cue>) {
+        if let Self::Sound {
+            sound: Some(sound),
+            priority,
+        } = self
+        {
+            cues.push(Cue::Sound {
+                actor,
+                sound: *sound,
+                position,
+                priority: *priority,
+            });
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -293,7 +316,7 @@ pub enum AttackEvent {
     WaitForLandingChain {
         settle: u16,
     },
-    /// Wait for the ground before consuming this event or those after it.
+    /// Wait for the ground. Timed commands after a terminal landing run independently.
     Land {
         pose: Option<AttackPose>,
         effect: Option<crate::EffectAppearance>,
@@ -498,11 +521,10 @@ impl PreparedAttack {
                     settle: Some(_), ..
                 } => {
                     ensure!(
-                        self.events[index + 1..].iter().all(|(_, event)| matches!(
-                            event,
-                            AttackEvent::PassThrough { enabled: false, .. }
-                        )),
-                        "settling landing only permits collision cleanup afterward"
+                        self.events[index + 1..]
+                            .iter()
+                            .all(|(_, event)| event.runs_during_landing()),
+                        "settling landing only permits sounds and collision cleanup afterward"
                     );
                 }
                 AttackEvent::Move {
@@ -1006,6 +1028,33 @@ pub(crate) fn step(
         sequence.traversal = None;
         battle.actors[index].movement.forward = 0.;
     }
+    // The impact and pose wait for ground. The commands after the terminal
+    // landing use the original action age, even on an early touchdown.
+    let age = sequence.age;
+    let step_landing_tail = |battle: &mut Battle, cues: &mut Vec<Cue>| {
+        let terminal = attack.events.iter().rposition(|(_, event)| {
+            matches!(
+                event,
+                AttackEvent::Land {
+                    settle: Some(_),
+                    ..
+                }
+            )
+        })?;
+        for (at, event) in &attack.events[terminal + 1..] {
+            match event {
+                AttackEvent::Sound { .. } if age == u32::from(*at) => {
+                    event.emit_sound(actor, battle.actors[index].position, cues);
+                }
+                AttackEvent::PassThrough { enabled: false, .. } if age >= u32::from(*at) => {
+                    battle.runtime[index].body_bypass = false;
+                    battle.runtime[index].body_bypass_ticks = 0;
+                }
+                _ => {}
+            }
+        }
+        Some(&attack.events[terminal].1)
+    };
     let (mut next_event, mut delay) = match run {
         AttackRun::Starting => {
             let movement = &mut battle.actors[index].movement;
@@ -1024,25 +1073,8 @@ pub(crate) fn step(
         AttackRun::Active { next_event, delay } => (next_event, delay),
         AttackRun::Settling { recover_at } => {
             sequence.execution = crate::action::Execution::Attack(run);
-            let landing = attack
-                .events
-                .iter()
-                .position(|(_, event)| {
-                    matches!(
-                        event,
-                        AttackEvent::Land {
-                            settle: Some(_),
-                            ..
-                        }
-                    )
-                })
-                .expect("settling attack has a landing event");
-            for (at, _) in &attack.events[landing + 1..] {
-                if sequence.age >= u32::from(*at) {
-                    battle.runtime[index].body_bypass = false;
-                    battle.runtime[index].body_bypass_ticks = 0;
-                }
-            }
+            let terminal =
+                step_landing_tail(battle, cues).expect("settling attack has a landing event");
             if sequence.age < recover_at {
                 advance_contact(id, sequence, contacts, cues, false)?;
                 return Ok(None);
@@ -1050,7 +1082,7 @@ pub(crate) fn step(
             if let AttackEvent::Land {
                 recovery_pose: Some(pose),
                 ..
-            } = &attack.events[landing].1
+            } = terminal
             {
                 pose.play(battle, index);
             }
@@ -1712,15 +1744,8 @@ pub(crate) fn step(
                     cues.push(cue);
                 }
             }
-            AttackEvent::Sound { sound, priority } => {
-                if let Some(sound) = sound {
-                    cues.push(Cue::Sound {
-                        actor,
-                        sound: *sound,
-                        position: battle.actors[index].position,
-                        priority: *priority,
-                    });
-                }
+            AttackEvent::Sound { .. } => {
+                event.emit_sound(actor, battle.actors[index].position, cues)
             }
             AttackEvent::Move { forward, vertical } => {
                 let minimum_forward = battle.actors[index].side == crate::Side::Party
@@ -1853,6 +1878,7 @@ pub(crate) fn step(
                     window.ends_at = landing + tail;
                 }
                 if airborne {
+                    step_landing_tail(battle, cues);
                     break;
                 }
             }
@@ -1863,6 +1889,7 @@ pub(crate) fn step(
                 recovery_pose,
             } => {
                 if battle.actors[index].airborne() {
+                    step_landing_tail(battle, cues);
                     break;
                 }
                 if let Some(pose) = pose {
@@ -1883,12 +1910,15 @@ pub(crate) fn step(
                     }));
                 }
                 if let Some(settle) = settle {
+                    step_landing_tail(battle, cues);
                     // Landing changes the pose, not the lifetime of an active strike.
                     advance_contact(id, sequence, contacts, cues, false)?;
                     if battle.runtime[index].body_bypass_ticks == 0 {
-                        battle.runtime[index].body_bypass &= attack.events[next_event + 1..]
-                            .iter()
-                            .any(|(at, _)| sequence.age < u32::from(*at));
+                        battle.runtime[index].body_bypass &=
+                            attack.events[next_event + 1..].iter().any(|(at, event)| {
+                                matches!(event, AttackEvent::PassThrough { enabled: false, .. })
+                                    && sequence.age < u32::from(*at)
+                            });
                     }
                     sequence.execution = crate::action::Execution::Attack(AttackRun::Settling {
                         recover_at: sequence.age + u32::from(*settle),
@@ -3868,6 +3898,8 @@ mod tests {
                                 }),
                             },
                         ),
+                        (5, AttackEvent::sound(Some(Sound::Cue(1)))),
+                        (12, AttackEvent::sound(Some(Sound::Cue(2)))),
                         (
                             13,
                             AttackEvent::PassThrough {
@@ -3897,8 +3929,23 @@ mod tests {
             }))
             .unwrap();
         let action = first.actions[0].0;
+        let mut sounds = Vec::new();
+        let mut record_sounds = |age, frame: &crate::BattleFrame| {
+            for cue in &frame.cues {
+                if let Cue::Sound {
+                    actor: ActorId(0),
+                    sound: Sound::Cue(id),
+                    ..
+                } = cue
+                {
+                    sounds.push((age, *id));
+                }
+            }
+        };
         for _ in 0..10 {
-            battle.step(BattleInput::default()).unwrap();
+            let age = battle.action_age(action).unwrap();
+            let frame = battle.step(BattleInput::default()).unwrap();
+            record_sounds(age, &frame);
             assert_eq!(battle.activity(ActorId(0)), crate::Activity::Action);
         }
         let landed_age = battle.action_age(action).unwrap();
@@ -3922,6 +3969,7 @@ mod tests {
                 .unwrap();
             assert_eq!(battle.action_age(action), Some(landed_age + elapsed));
             let frame = battle.step(BattleInput::default()).unwrap();
+            record_sounds(landed_age + elapsed, &frame);
             let landing = battle.sequence(&action).unwrap();
             let window = landing.player_combo_window().unwrap();
             assert_eq!(window.opens_at, landed_age + 2);
@@ -3947,6 +3995,8 @@ mod tests {
                 landed_age + elapsed < 13
             );
         }
+        // The first cue ran during the dive and the second during settling.
+        assert_eq!(sounds, [(5, 1), (12, 2)]);
         let frame = battle.step(BattleInput::default()).unwrap();
         assert!(frame.model_requests.iter().any(|request| matches!(request,
             crate::ModelRequest::Play { actor: ActorId(0), motion: MotionBinding { model: ResourceId(1), clip: 0 }, pose } if pose.repeat && pose.blend == 3
