@@ -1,8 +1,9 @@
 //! Real-resource encounter coverage for mixed Ghoul, Pumpkin and Phantom groups.
-use super::{opening_options, opening_setup};
+use super::{enter_battle, opening_options, opening_setup};
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{
     ActionRequest, Activity, ActorId, BattleInput, ButtonInput, ContactSource, ControlInput, Cue,
+    GuardResult,
 };
 use resonance_content::{battle_effect, diagnostics::Diagnostics};
 use resonance_events::{battle::DefeatPolicy, libc_random, party::Party};
@@ -307,16 +308,26 @@ fn enemy_formations_select_attacks_and_damage_a_guarding_party() -> Result<()> {
     for formation in [0, 2, 251, 266] {
         let fixture = prepare(formation, false)?;
         let mut battle = fixture.prepared.core;
+        // The Ghost can walk all the way to the back row. Count only combat
+        // updates toward its approach and attack, excluding the entrance.
+        enter_battle(&mut battle)?;
         let mut hit = false;
         for update in 0..ENCOUNTER_COMPLETION_BUDGET {
             let frame = battle.step(guard_input(&fixture.party, update))?;
-            hit |= frame.cues.iter().any(|cue| matches!(cue,
-                Cue::Hit { actor, result, .. } if fixture.party.contains(actor) && result.hp_change < 0));
+            hit = frame.cues.iter().any(|cue| {
+                matches!(cue, Cue::Hit { actor, result, .. }
+                    if fixture.party.contains(actor)
+                        && result.hp_change < 0
+                        && matches!(result.guard, GuardResult::Blocked { .. }))
+            });
             if hit {
                 break;
             }
         }
-        assert!(hit, "formation {formation} never damaged the party");
+        assert!(
+            hit,
+            "formation {formation} never damaged a guarding party member"
+        );
         assert!(!battle.is_diagnostic());
     }
     Ok(())
