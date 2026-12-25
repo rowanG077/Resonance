@@ -475,7 +475,7 @@ impl Session {
         Ok(self
             .assets
             .terrain
-            .query(position, 1.)?
+            .query(position, self.assets.movement.collision.radius)?
             .surface(collision::Mode::Ground))
     }
     /// The contacting symbol selects the region/formation variant while the
