@@ -377,6 +377,8 @@ fn optional_body_art_preserves_placement_casting_items_and_results() -> Result<(
                 diagnostics.clone(),
                 |party, session, _, snapshot, modification| {
                     party.settings.battle_controls[0] = 1;
+                    // Newly learned spells replace Fire Ball without spending TP.
+                    party.members[2].level = 2;
                     if matches!(fault, "enemy mesh" | "enemy definition") {
                         use resonance_content::battle_enemy::document;
                         let key = native_key::<document::Entry>(session, 49)?;
@@ -546,7 +548,9 @@ fn optional_body_art_preserves_placement_casting_items_and_results() -> Result<(
                         ..Default::default()
                     },
                 )?;
-                released |= cues.iter().any(|cue| matches!(cue, Cue::Released { .. }));
+                released |= cues
+                    .iter()
+                    .any(|cue| matches!(cue, Cue::Released { actor, .. } if *actor == user));
                 if released && battle.activity(user) == Activity::Idle {
                     break;
                 }
