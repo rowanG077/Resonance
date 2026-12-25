@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod battle_flags_tests;
 mod battles;
 mod bestiary;
-pub use battles::BattleStatistics;
+pub use battles::{BattleStatistics, SpeciesHistory};
 mod conditions;
 mod cooking;
 mod crafting;

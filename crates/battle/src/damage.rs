@@ -2,7 +2,7 @@
 //! Equipment and EX parameters are prepared separately from live conditions.
 #[cfg(test)]
 use crate::Random;
-use crate::conditions::Condition;
+use crate::conditions::{Condition, ConditionSet};
 use crate::{Actor, GuardKind, GuardResult, GuardRule, guard};
 pub use resonance_content::menu_data::Element;
 
@@ -64,6 +64,16 @@ pub struct AttackElements {
 }
 
 impl Actor {
+    /// Physical accuracy against this target before Accuracy Up and Down.
+    pub fn familiarity_percent(&self) -> u8 {
+        match self.species_encounters {
+            0..=3 => 100,
+            4..=11 => 101,
+            12..=15 => 102,
+            _ => 104,
+        }
+    }
+
     pub(crate) fn affinity(&self, element: Option<Element>) -> Affinity {
         self.equipment.affinities[element.map_or(0, |element| element as usize + 1)]
     }
@@ -105,20 +115,21 @@ pub struct CombatAdjustments {
     /// Floor bonuses, expressed as signed fractions of the conditioned stat.
     pub attack_quarters: i8,
     pub defense_eighths: i8,
-    pub accuracy_quarters: i8,
+    /// Each active accuracy floor modifier subtracts a quarter of the current stat.
+    pub accuracy_quarters: u8,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DamageTraits {
     /// Normal guard also blocks attacks from behind.
     pub rear_guard: bool,
-    /// Charged physical attacks break normal guard.
+    /// Directly equipped G. Breaker prevents P. Charge from breaking this actor's guard.
     pub charge_guard_break: bool,
     /// Deal 15 percentage points more damage through normal physical guard.
     pub guard_damage_boost: bool,
     /// Special Guard takes 15% damage instead of 20%.
     pub special_guard_reduction: bool,
-    /// Special Guard avoids damage at or below one tenth of maximum HP.
+    /// Special Guard avoids damage when the whole HP percentage is at most 10.
     pub low_hp_special_guard: bool,
     /// Retain one HP while actively using Special Guard.
     pub special_guard_survival: bool,
@@ -153,7 +164,7 @@ pub struct DamageTraits {
     pub magic_damage_boost: bool,
     /// Reduce incoming damage by 10%.
     pub damage_reduction: bool,
-    /// Halve incoming ailment chance and label resisted applications.
+    /// Grant a separate saving throw against physical ailments.
     pub ailment_resistance: bool,
     /// Counter guarantees a physical critical against an attacking opponent.
     pub physical_counter: bool,
@@ -161,7 +172,7 @@ pub struct DamageTraits {
     pub elemental_physical_boost: bool,
     /// Variable increases physical attack as HP falls.
     pub variable_attack: bool,
-    /// Suppress hits below 1% of maximum HP, before guard and protection.
+    /// Suppress hits below 1% of maximum HP after mitigation and battle scaling.
     pub suppress_small_hits: bool,
     /// A 5% chance to avoid damage.
     pub nullify_damage: bool,
@@ -278,6 +289,23 @@ fn physical_attack(owner: &Actor, kind: DamageKind) -> i32 {
     proficient(proficient(stat, variable), i64::from(owner.proficiency))
 }
 
+fn physical_accuracy(owner: &Actor, target: &Actor, conditions: ConditionSet) -> i64 {
+    let stat = proficient(owner.equipment.stats.accuracy, i64::from(owner.proficiency));
+    let mut accuracy = i64::from(owner.conditions.accuracy_with_conditions(stat));
+    for _ in 0..owner.combat_adjustments.accuracy_quarters {
+        accuracy -= accuracy / 4;
+    }
+    if conditions.contains(Condition::Acuity) {
+        accuracy = percentage(accuracy, 120);
+    }
+    // Both flags act independently of the stored magnitude. Species familiarity
+    // adds percentage points to the same multiplier before truncation.
+    let rate = i64::from(target.familiarity_percent())
+        + 20 * i64::from(conditions.contains(Condition::AccuracyUp))
+        - 20 * i64::from(conditions.contains(Condition::AccuracyDown));
+    percentage(accuracy, rate)
+}
+
 fn strike_bonus(owner: &Actor, amount: i64) -> i64 {
     if owner.side == crate::Side::Party && owner.equipment.contact.technique_balance >= 100 {
         amount + percentage(amount, 5)
@@ -361,15 +389,7 @@ fn calculate_amount(
                 + i64::from(defense / 8) * i64::from(target.combat_adjustments.defense_eighths);
             let attack = adjusted(attack, owner.combat_adjustments.attack);
             let defense = adjusted(defense, target.combat_adjustments.defense);
-            let mut accuracy = owner.conditions.accuracy_with_conditions(proficient(
-                owner.equipment.stats.accuracy,
-                i64::from(owner.proficiency),
-            ));
-            if attacking.contains(Condition::Acuity) {
-                accuracy = proficient(accuracy, 20);
-            }
-            let accuracy = i64::from(accuracy)
-                + i64::from(accuracy / 4) * i64::from(owner.combat_adjustments.accuracy_quarters);
+            let accuracy = physical_accuracy(owner, target, attacking);
             let evasion = target
                 .conditions
                 .evasion_with_conditions(target.equipment.stats.evasion);
@@ -459,9 +479,10 @@ fn calculate_amount(
                 + i32::from(attack_traits.critical_chance_bonus)
                 + i32::from(roll(Draw::CriticalChance) % CRITICAL_CHANCE_SPREAD))
             .clamp(0, 100);
-            critical =
-                (physical && attack_traits.physical_counter && activity == crate::Activity::Action)
-                    || i32::from(roll(Draw::Critical) % 100) < chance;
+            critical = i32::from(roll(Draw::Critical) % 100) < chance
+                || (physical
+                    && attack_traits.physical_counter
+                    && activity == crate::Activity::Action);
             if critical {
                 base += base >> 1;
             }
@@ -608,9 +629,6 @@ pub(crate) fn resolve_contact(
         Affinity::Resistant => amount / 2,
         _ => amount,
     };
-    if !unison {
-        amount = scale.apply(amount);
-    }
     let mut hit = HitResult {
         amount: 0,
         hp_change: 0,
@@ -626,7 +644,7 @@ pub(crate) fn resolve_contact(
         return (hit, None);
     }
     if affinity == Affinity::Absorb {
-        hit.amount = contact_amount(amount);
+        hit.amount = contact_amount(scale.apply(amount));
         if hp_before > 0 {
             target.recover_flat_hp(hit.amount);
         }
@@ -641,26 +659,14 @@ pub(crate) fn resolve_contact(
         rule.reaction.hits_down,
     );
     let special_guard = target.guard.active && target.guard.kind == GuardKind::Special;
-    let small_hit = target.equipment.damage.suppress_small_hits
-        && amount < i64::from(target.equipment.max_hp) / 100;
-    let force_reaction =
-        rule.reaction.force && !single_point && !overlimit && !special_guard && !small_hit;
-    let low_hp_guard = target.equipment.damage.low_hp_special_guard
-        && special_guard
-        && i64::from(target.hp) * 10 <= i64::from(target.equipment.max_hp);
-    let avoids = (!unison && protection == HitProtection::Avoided) || low_hp_guard || small_hit;
+    let force_reaction = rule.reaction.force && !single_point && !overlimit && !special_guard;
+    let avoids = !unison && protection == HitProtection::Avoided;
     let nullified =
         !avoids && target.equipment.damage.nullify_damage && roll(Draw::Avoidance) % 100 < 5;
     if avoids || (nullified && !unison) {
         hit.protection = HitProtection::Avoided;
-        if low_hp_guard && !unison {
-            hit.guard = GuardResult::Blocked {
-                first: false,
-                special: true,
-            };
-        }
         if force_reaction {
-            hit.amount = contact_amount(amount);
+            hit.amount = contact_amount(scale.apply(amount));
             hit.critical = critical;
             hit.boosted = boosted;
             hit.protection = HitProtection::None;
@@ -680,12 +686,14 @@ pub(crate) fn resolve_contact(
         label = Some(ConditionLabel::ExSkillEffect);
     }
     hit.protection = protection;
-    let mut protected_amount = amount >> shift;
     if overlimit {
-        protected_amount = protected_amount.min(amount / 2);
+        // Over Limit uses the stance only for mitigation, skipping pressure and breaks.
+        amount = percentage(amount, guard::percentage(owner, target, rule.kind).min(50));
         if hit.protection == HitProtection::None {
             hit.protection = HitProtection::Armored;
         }
+    } else {
+        amount >>= shift;
     }
     if rule.guard.enabled
         && !target.guard.active
@@ -716,7 +724,7 @@ pub(crate) fn resolve_contact(
             hit.protection = HitProtection::Armored;
         }
     }
-    if !hit.reaction_suppressed && (hit.protection == HitProtection::None || overlimit) {
+    if !hit.reaction_suppressed && hit.protection == HitProtection::None {
         hit.guard = guard::resolve_from(
             owner,
             target,
@@ -727,12 +735,21 @@ pub(crate) fn resolve_contact(
             &mut amount,
         );
     }
-    amount = amount.min(protected_amount);
     if matches!(mode, ContactMode::Unison { bonus: true, .. }) {
         amount += amount / 10;
     }
-    if unison {
-        amount = scale.apply(amount);
+    amount = scale.apply(amount);
+    let low_hp_guard = target.equipment.damage.low_hp_special_guard
+        && matches!(hit.guard, GuardResult::Blocked { special: true, .. })
+        && target.hp_percent() <= 10;
+    let small_hit = target.equipment.damage.suppress_small_hits
+        && amount < i64::from(target.equipment.max_hp) / 100;
+    if !unison && (low_hp_guard || small_hit) {
+        hit.protection = HitProtection::Avoided;
+        if hit.guard == GuardResult::Broken {
+            hit.guard = GuardResult::None;
+        }
+        return (hit, label);
     }
     hit.amount = contact_amount(amount);
     let survives = rule.prevents_defeat
@@ -744,8 +761,11 @@ pub(crate) fn resolve_contact(
         .saturating_sub(hit.amount)
         .max(i32::from(hp_before > 0 && survives));
     hit.hp_change = target.hp - hp_before;
-    hit.critical = critical && !matches!(hit.guard, GuardResult::Blocked { .. });
-    hit.boosted = boosted;
+    // Blocking and breaking replace the hit markers after their damage bonuses apply.
+    if hit.guard == GuardResult::None {
+        hit.critical = critical;
+        hit.boosted = boosted;
+    }
     if target.hp == 0 {
         target.guard.active = false;
         hit.guard = GuardResult::None;
@@ -785,7 +805,7 @@ pub(crate) fn resolve_contact(
     (hit, label)
 }
 
-/// Luck lowers the incoming chance; equipped resistance gets a separate saving throw.
+/// Luck lowers the incoming chance. Only physical ailments allow a separate saving throw.
 fn apply_contact_condition(
     target: &mut Actor,
     condition: HitCondition,
@@ -806,7 +826,9 @@ fn apply_contact_condition(
     if i32::from(roll(Draw::Ailment) % 100) >= chance {
         return None;
     }
-    if let Some(label) = target.resist_ailment(|| roll(Draw::AilmentResistance)) {
+    if crate::conditions::PHYSICAL_AILMENTS.contains(condition.condition)
+        && let Some(label) = target.resist_ailment(|| roll(Draw::AilmentResistance))
+    {
         return Some(label);
     }
     target.conditions.apply_hit(condition)

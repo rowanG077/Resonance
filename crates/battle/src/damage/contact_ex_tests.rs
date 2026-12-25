@@ -61,28 +61,44 @@ fn counter_guarantees_physical_criticals_against_attacking_opponents() {
         false,
     );
     assert!(!normal.critical);
-    for (kind, power, critical) in [
+    for (kind, power, breaks) in [
+        (DamageKind::Slash, Power::Normal, false),
         (DamageKind::Slash, Power::Normal, true),
         (DamageKind::Slash, Power::Fixed(19), false),
         (DamageKind::Magic, Power::Fixed(19), false),
     ] {
         let mut target = target();
+        target.guard.active = breaks;
+        target.guard.pressure = 9;
+        let mut hit = rule(kind, power);
+        hit.guard.pressure = 1;
+        let mut draws = Vec::new();
         let result = resolve_with_condition(
             &owner,
             &mut target,
             Activity::Action,
-            rule(kind, power),
+            hit,
             100,
             [0.; 3],
-            &mut neutral_roll,
+            &mut |draw| {
+                draws.push(draw);
+                neutral_roll(draw)
+            },
             false,
             [2; 2],
         )
         .0;
-        assert_eq!(result.critical, critical);
-        if critical {
-            assert!(result.amount > normal.amount);
+        if power == Power::Normal {
+            assert!(matches!(
+                draws.as_slice(),
+                [Draw::Variance, Draw::CriticalChance, Draw::Critical]
+            ));
+            assert_eq!(result.guard == GuardResult::Broken, breaks);
+            assert_eq!(result.critical, !breaks);
+            assert_eq!(result.amount, normal.amount * 3 / 2);
         } else {
+            assert!(draws.is_empty());
+            assert!(!result.critical);
             assert_eq!(result.amount, 19);
         }
     }
@@ -240,19 +256,25 @@ fn nullification_preserves_defenses_and_blocks_ailments() {
 }
 
 #[test]
-fn suppression_stops_small_hits_before_guard_break_or_stagger() {
+fn suppression_checks_damage_after_guard_and_all_divide_before_stagger() {
     let owner = actor(Side::Party);
-    for (raw, divide, avoided) in [
-        (9, false, true),
-        (10, false, false),
-        (19, true, true),
-        (20, true, false),
+    for (raw, breaks, divide, avoided) in [
+        (9, true, false, true),
+        (10, true, false, false),
+        (19, true, true, true),
+        (20, true, true, false),
+        (20, false, false, true),
+        (50, false, false, false),
+        (99, false, true, true),
+        (100, false, true, false),
     ] {
         let mut target = target();
         target.equipment.damage.suppress_small_hits = true;
         target.guard.active = true;
+        target.guard.reduction = 80;
         let mut rule = rule(DamageKind::Slash, Power::Fixed(raw));
-        rule.guard.breaks = true;
+        rule.guard.breaks = breaks;
+        rule.guard.pressure = 1;
         rule.reaction.stagger = 3;
         let (hit, label) = resolve_with_condition(
             &owner,
@@ -269,18 +291,24 @@ fn suppression_stops_small_hits_before_guard_break_or_stagger() {
         assert_eq!(hit.hp_change, if avoided { 0 } else { -10 });
         assert_eq!(
             hit.guard,
-            if avoided {
+            if !breaks {
+                GuardResult::Blocked {
+                    first: true,
+                    special: false,
+                }
+            } else if avoided {
                 GuardResult::None
             } else {
                 GuardResult::Broken
             }
         );
-        assert_eq!(target.guard.active, avoided);
+        assert_eq!(target.guard.active, !breaks);
+        assert_eq!(target.guard.pressure, 1);
         assert_eq!(
             target.reaction.stagger.received,
-            if avoided { 0 } else { 3 }
+            if breaks && !avoided { 3 } else { 0 }
         );
-        assert_eq!(hit.is_unblocked_damage(), !avoided);
+        assert_eq!(hit.is_unblocked_damage(), breaks && !avoided);
         assert_eq!(label, None);
     }
 }

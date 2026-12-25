@@ -275,6 +275,7 @@ pub(crate) fn native_fixture(
     actors.push(enemy);
     let mut setup = Setup {
         devils_arms_unlocked: false,
+        species_history: field.battles.species_history,
         enemies: vec![PreparedEnemy {
             actor: enemy_id,
             level: 1,

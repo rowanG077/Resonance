@@ -3,6 +3,7 @@ use super::{CharacterKey, Party};
 use crate::battle::HuntingSymbol;
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
+    battle_profile::Species,
     library::Library,
     menu_data::{ExTendency, MenuData},
 };
@@ -46,9 +47,26 @@ fn technique_drift(member: &super::Member, data: &MenuData) -> Result<i32> {
     Ok(drift)
 }
 
+/// The last 32 enemy spawns in the current session. Empty slots count as Unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpeciesHistory([Species; 32]);
+
+impl SpeciesHistory {
+    pub fn record(&mut self, species: Species) {
+        self.0.rotate_right(1);
+        self.0[0] = species;
+    }
+
+    pub fn count(&self, species: Species) -> u8 {
+        self.0.iter().filter(|&&entry| entry == species).count() as u8
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BattleStatistics {
+    #[serde(skip)]
+    pub species_history: SpeciesHistory,
     /// No previous formation until the first encounter starts.
     pub previous_formation: Option<resonance_content::battle_rules::FormationKey>,
     pub battle_gel_used: bool,
@@ -138,6 +156,7 @@ impl BattleStatistics {
 
     pub(super) fn for_new_game_plus(&self) -> Self {
         Self {
+            species_history: SpeciesHistory::default(),
             previous_formation: None,
             battle_gel_used: false,
             lloyd_non_wooden_blade_used: false,
@@ -300,7 +319,16 @@ mod tests {
             victory_groups: (1 << 5) | (1 << 27) | (1 << 54),
             ..Default::default()
         };
-        let encoded = serde_json::to_value(&history)?;
+        let mut active = history.clone();
+        active.species_history.record(Species::Plant);
+        for _ in 0..31 {
+            active.species_history.record(Species::Beast);
+        }
+        assert_eq!(active.species_history.count(Species::Plant), 1);
+        active.species_history.record(Species::Human);
+        assert_eq!(active.species_history.count(Species::Plant), 0);
+        assert_eq!(active.species_history.count(Species::Beast), 31);
+        let encoded = serde_json::to_value(&active)?;
         let restored: BattleStatistics = serde_json::from_value(encoded.clone())?;
         assert_eq!(restored, history);
         restored.validate()?;
