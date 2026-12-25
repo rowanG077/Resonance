@@ -1679,6 +1679,7 @@ fn cinematic_completion_preserves_return_pose_and_publishes_each_destination_onc
             camera_shake: None,
             completion: completion(id),
             presentation: resonance_content::overworld::CinematicPresentation {
+                fog_color: None,
                 fade: resonance_content::overworld::CinematicFade {
                     white: false,
                     end_rate: 8,

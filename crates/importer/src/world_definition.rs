@@ -14,6 +14,7 @@ pub fn publish(
     mut effects: BTreeSet<u32>,
     mut voices: BTreeSet<u32>,
     scenes: &std::collections::BTreeMap<u16, crate::world_cinematics::SceneRule>,
+    sky_fog_colors: [[u8; 3]; 2],
 ) -> Result<()> {
     music.extend(
         [
@@ -67,6 +68,7 @@ pub fn publish(
             world::ModelKey::new("world/models/skies/normal")?,
             world::ModelKey::new("world/models/skies/late")?,
         ],
+        sky_fog_colors,
     };
     definition.validate()?;
     crate::output::json(&library.join(world::PATH), &definition)

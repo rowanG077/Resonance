@@ -87,6 +87,17 @@ fn motions(package: &Package<'_>, indices: &[usize; 4]) -> Result<Vec<(u16, Stri
     Ok(motions)
 }
 
+// The fog color stores red separately and packs green and blue together.
+fn fog_color(image: &pe::Image, red: u32, green_blue: u32) -> Result<[u8; 3]> {
+    let r = image.slice(red, 2)?;
+    let gb = image.slice(green_blue, 7)?;
+    ensure!(
+        r[0] == 0xb3 && gb[..4] == [0x66, 0xc7, 0x44, 0x24],
+        "unexpected world fog instructions"
+    );
+    Ok([r[1], gb[5], gb[6]])
+}
+
 fn stack_array(image: &pe::Image, origin: i32, runs: &[(u32, usize, usize)]) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     for &(start, count, stride) in runs {
@@ -148,12 +159,17 @@ fn assemble(
         &voices,
     )?;
     selected_voices.extend(select(script.voices.iter().copied(), &voices)?);
+    let image = source.executable.as_ref();
     resonance_importer::world_definition::publish(
         library,
         selected_music,
         selected_effects,
         selected_voices,
         scenes,
+        [
+            fog_color(image, 0x4b739b, 0x4b73a1)?,
+            fog_color(image, 0x4b757d, 0x4b757f)?,
+        ],
     )
 }
 
@@ -182,13 +198,20 @@ mod tests {
             12
         );
         assert_eq!(world.visuals.native_actors.iter().count(), 29);
+        assert_eq!(
+            world.visuals.sky_fog_colors,
+            [[208, 208, 224], [226, 193, 238]]
+        );
         assert!(world.visuals.cinematics.is_empty());
         let cinematics = library
             .document::<NativeBindings<document::Presentation>>(document::cinematics::BINDINGS)?;
         assert_eq!(cinematics.iter().count(), 14);
-        for (_, key) in cinematics.iter() {
+        for (id, key) in cinematics.iter() {
             let scenes = document::cinematics::capture(&mut snapshot, key, &|| false)?;
-            assert!(scenes.contains_key(key));
+            assert_eq!(
+                scenes[key].presentation.fog_color,
+                (id == 521).then_some([156, 166, 176])
+            );
         }
         definition.audio.resolve(&mut snapshot)?;
         Ok(())

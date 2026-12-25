@@ -52,6 +52,7 @@ fn prepared_actor_tracks_control_layers_materials_opacity_and_uv_clocks() -> Res
         camera_shake: None,
         completion: Default::default(),
         presentation: CinematicPresentation {
+            fog_color: None,
             fade: CinematicFade {
                 white: false,
                 end_rate: 8,

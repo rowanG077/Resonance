@@ -22,6 +22,7 @@ fn fixture() -> Cinematic {
             text: "fixture".into(),
         }],
         presentation: CinematicPresentation {
+            fog_color: None,
             fade: CinematicFade {
                 white: true,
                 end_rate: 128,

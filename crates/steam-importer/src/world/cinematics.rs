@@ -154,9 +154,12 @@ fn dialogue(source: &Source, id: u16) -> Result<Vec<world::CinematicDialogue<u32
 
 fn rules(source: &Source, image: &pe::Image) -> Result<BTreeMap<u16, SceneRule>> {
     let windows = windows::read(image)?;
+    let fog_scene = pe::word(image.slice(0x4b7786, 4)?, 0)?;
+    let fog_color = super::fog_color(image, 0x4b77d8, 0x4b77da)?;
     let mut rules = BTreeMap::new();
     for id in 513..=526 {
         let mut presentation = world::CinematicPresentation {
+            fog_color: (u32::from(id) == fog_scene).then_some(fog_color),
             fade: fade::read(image, id)?,
             actors: actors::read(image, id, &windows)?,
             audio: Vec::new(),

@@ -4355,7 +4355,8 @@ fn scene_resources_for(ids: impl IntoIterator<Item = u32>) -> ResourceLibrary {
         write(root,"world/world.jsonc",&json!({
             "script":"world/scenario.sym","movement":"world/movement.jsonc","encounters":"world/encounters.jsonc",
             "continents":{"sylvarant":"world/sylvarant.jsonc","tethe_alla":"world/tethealla.jsonc"},
-            "dust":["world/dust.ktx2","world/dust.ktx2","world/dust.ktx2","world/dust.ktx2"],"skies":["world/models/scene","world/models/scene"]
+            "dust":["world/dust.ktx2","world/dust.ktx2","world/dust.ktx2","world/dust.ktx2"],"skies":["world/models/scene","world/models/scene"],
+            "sky_fog_colors":[[0,0,0],[0,0,0]]
         }))?;
         for id in [516,518] {
             write(root,&format!("world/cinematics/scene-{id}/cinematic.jsonc"),&json!({"world":"sylvarant","camera":"world/cinematics/scene.camera","presentation":{"fade":{"end_rate":1}},"actors":{"1":"world/models/scene"}}))?;

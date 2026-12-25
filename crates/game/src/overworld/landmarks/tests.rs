@@ -96,7 +96,8 @@ pub(crate) fn library_with(
             &serde_json::json!({
                 "script":"world/scenario.sym", "movement":"world/movement.jsonc",
                 "encounters":"world/encounters.jsonc", "continents":{"sylvarant":"world/sylvarant.jsonc","tethe_alla":"world/tethe-alla.jsonc"},
-                "dust":vec!["world/dust.ktx2";4], "skies":[marker(0,1),marker(1,1)]
+                "dust":vec!["world/dust.ktx2";4], "skies":[marker(0,1),marker(1,1)],
+                "sky_fog_colors":[[0,0,0],[0,0,0]]
             }),
         )?;
         for id in 8..=symphonia_constants::ItemId::SoulEater.raw() {
