@@ -15,17 +15,16 @@ pub(super) enum Pass {
 
 impl Pass {
     pub(super) fn read(material: &Reader<'_>) -> Result<Self> {
-        // MXD describes the two sides of a split texture stage independently.
-        // The base selects two inputs (optionally with the upper flag set).
+        // The second input descriptor starts with the stage type and UV channel.
         let alpha_blend = material.words(0)? == [1, 11, 13];
         Ok(
             match (
                 material.word(0x7c)?,
-                material.word(0x90)?,
+                material.word(0x90)?.to_le_bytes(),
                 material.word(0xac)?,
             ) {
-                (0, 2 | 0x102, 1) => Self::Base { alpha_blend },
-                (1, 0, 0) => Self::Overlay { alpha_blend },
+                (0, [2, _, 0, 0], 1) => Self::Base { alpha_blend },
+                (1, [0, 0, 0, 0], 0) => Self::Overlay { alpha_blend },
                 _ => Self::Single,
             },
         )
@@ -216,7 +215,7 @@ mod tests {
             },
         };
         let mut parameters = [0u8; 192];
-        parameters[0x90..0x94].copy_from_slice(&0x102u32.to_le_bytes());
+        parameters[0x90..0x94].copy_from_slice(&0x302u32.to_le_bytes());
         parameters[0xac] = 1;
         let base = Pass::read(&Reader(&parameters))?;
         parameters.fill(0);
