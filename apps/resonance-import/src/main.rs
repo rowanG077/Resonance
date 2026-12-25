@@ -1,9 +1,10 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use resonance_importer::{augment::Disc, check_separate_directory};
-use std::{io::Read, path::PathBuf};
-
-const STEAM_ASSETS: &str = "local/steam-assets";
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 #[derive(Parser)]
 #[command(
@@ -12,9 +13,6 @@ const STEAM_ASSETS: &str = "local/steam-assets";
     about = "Import Symphonia game data into the editable asset library"
 )]
 struct Args {
-    /// Automatic mods directory, matching the game's --mods-directory option.
-    #[arg(long, global = true, default_value = "local/mods")]
-    mods_directory: PathBuf,
     /// Player data root containing saves/, matching the game's --save-directory.
     #[arg(long, global = true)]
     save_directory: Option<PathBuf>,
@@ -28,8 +26,6 @@ enum Action {
     Steam {
         #[arg(value_name = "STEAM_DIRECTORY")]
         directory: PathBuf,
-        #[arg(long, default_value = STEAM_ASSETS)]
-        output: PathBuf,
         /// Install the GameCube enhancements mod from either US disc.
         #[arg(long, value_name = "DISC", conflicts_with = "category")]
         gamecube: Option<PathBuf>,
@@ -44,8 +40,6 @@ enum Action {
     Augment {
         /// Either US GameCube disc image (RVZ, ISO, GCM or GCZ).
         disc: PathBuf,
-        #[arg(long, default_value = STEAM_ASSETS)]
-        assets: PathBuf,
     },
     /// Decode native effect declarations for an external observation.
     InspectEffectTemplates,
@@ -77,24 +71,21 @@ enum Action {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let mods = &args.mods_directory;
-    if let Ok(root) = args
-        .save_directory
-        .map(Ok)
-        .unwrap_or_else(resonance_persistence::default_directory)
+    let assets = Path::new("local/steam-assets");
+    let mods = Path::new("local/mods");
+    if matches!(args.command, Action::Steam { .. } | Action::Augment { .. })
+        && let Some(root) = args
+            .save_directory
+            .or_else(|| resonance_persistence::default_directory().ok())
     {
-        let mut outputs = vec![mods.as_path()];
-        if let Action::Steam { output, .. } = &args.command {
-            outputs.push(output);
-        }
         for name in ["saves", "quicksaves", "backups"] {
-            check_separate_directory(&root.join(name), &outputs)?;
+            check_separate_directory(&root.join(name), &[assets, mods])?;
         }
     }
     match args.command {
-        Action::Augment { disc, assets } => {
-            check_separate_directory(mods, &[&assets, &disc])?;
-            Disc::open(&disc)?.install(&assets, mods)?;
+        Action::Augment { disc } => {
+            check_separate_directory(mods, &[assets, &disc])?;
+            Disc::open(&disc)?.install(assets, mods)?;
         }
         Action::InspectEnemyProjectiles {
             package,
@@ -126,33 +117,32 @@ fn main() -> Result<()> {
         }
         Action::Steam {
             directory,
-            output,
             category,
             id,
             gamecube,
         } => {
-            check_separate_directory(mods, &[&output, &directory])?;
+            check_separate_directory(mods, &[assets, &directory])?;
             if let Some(category) = category {
-                resonance_steam_importer::cook_category(&directory, &output, category, &id)?;
+                resonance_steam_importer::cook_category(&directory, assets, category, &id)?;
             } else {
                 let source = gamecube
                     .as_deref()
                     .map(|disc| {
-                        check_separate_directory(&output, &[disc])?;
+                        check_separate_directory(assets, &[disc])?;
                         check_separate_directory(mods, &[disc])?;
                         Disc::open(disc)
                     })
                     .transpose()?;
-                resonance_steam_importer::cook_all(&directory, &output)?;
+                resonance_steam_importer::cook_all(&directory, assets)?;
                 if let Some(source) = source {
-                    source.install(&output, mods)?;
+                    source.install(assets, mods)?;
                 }
                 let example = mods.join("000100-ghost-wolf");
-                if resonance_importer::install_ghost_wolf(&output, &example)? {
+                if resonance_importer::install_ghost_wolf(assets, &example)? {
                     println!("Installed Ghost Wolf: {}", example.display());
                 }
             }
-            println!("Cooked Steam assets: {}", output.display());
+            println!("Cooked Steam assets: {}", assets.display());
         }
         Action::InspectEffectTemplates => {
             let mut bytes = Vec::new();

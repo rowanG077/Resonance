@@ -42,16 +42,8 @@ fn failed_steam_import_preserves_the_previous_library_and_saves() {
     fs::write(&slot, b"existing save").unwrap();
 
     for args in [
-        &["steam", "installation", "--output", "player"][..],
-        &[
-            "steam",
-            "installation",
-            "--category",
-            "tables",
-            "--output",
-            "local/mods",
-        ],
-        &["steam", "installation", "--output", "installation"],
+        &["steam", "local/steam-assets"][..],
+        &["steam", "local/mods", "--category", "tables"],
     ] {
         fails_with(root, args, "overlaps protected input");
     }
@@ -67,25 +59,16 @@ fn failed_steam_import_preserves_the_previous_library_and_saves() {
 }
 
 #[test]
-fn reimport_preserves_installed_edits_and_rejects_overlapping_mods() {
+fn reimport_preserves_installed_example_edits() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     previous_import(root);
-    let layer = root.join("local/steam-assets/mods/000100-ghost-wolf");
+    let layer = root.join("local/mods/000100-ghost-wolf");
     fs::create_dir_all(&layer).unwrap();
     fs::write(layer.join("overlay.sym"), b"author edits").unwrap();
-    fails_with(
-        root,
-        &[
-            "steam",
-            "installation",
-            "--mods-directory",
-            "local/missing/../steam-assets/mods",
-        ],
-        "overlaps protected input",
+    assert!(
+        !resonance_importer::install_ghost_wolf(&root.join("local/steam-assets"), &layer).unwrap()
     );
-    assert!(root.join("local/steam-assets/existing.ktx2").is_file());
-    assert!(!resonance_importer::install_ghost_wolf(&root.join("assets"), &layer).unwrap());
     assert_eq!(
         fs::read(layer.join("overlay.sym")).unwrap(),
         b"author edits"
@@ -98,7 +81,9 @@ fn invalid_command_combinations_fail_before_import() {
     for args in [
         &[][..],
         &["first.iso", "second.iso"],
-        &["--output", "alternate", "steam", "installation"],
+        &["steam", "installation", "--output", "alternate"],
+        &["steam", "installation", "--mods-directory", "alternate"],
+        &["augment", "first.iso", "--assets", "alternate"],
         &[
             "steam",
             "installation",

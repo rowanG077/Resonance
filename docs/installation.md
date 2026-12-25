@@ -128,16 +128,10 @@ These builds are unsigned. On macOS, if Gatekeeper blocks a binary you trust,
 allow it in **System Settings → Privacy & Security → Open Anyway**. You may need
 to allow both executables separately.
 
-For assets in another directory:
-
-```sh
-./resonance-import steam "/path/to/steamapps/common/Tales of Symphonia" --output "/path/to/assets"
-./resonance --assets "/path/to/assets"
-```
-
-Pass the same `--assets` path to `augment`. To relocate
-mods, pass `--mods-directory "/path/to/mods"` to both executables.
-In PowerShell use `.\resonance-import.exe` and `.\resonance.exe` instead.
+Run `resonance-import steam` and `resonance-import augment` from the same
+folder. The importer always uses `local/steam-assets` and `local/mods` inside
+that folder.
+In PowerShell use `.\resonance-import.exe` and `.\resonance.exe`.
 Use `--help` with either executable to see all command-line options.
 
 ## Play
