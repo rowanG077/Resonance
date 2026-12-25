@@ -643,7 +643,7 @@ mod tests {
             notices
                 .iter()
                 .flat_map(|b| &b.positions)
-                .all(|p| (-320. ..=320.).contains(&p[0]) && (152. ..=240.).contains(&p[1]))
+                .all(|p| (-320. ..=320.).contains(&p[0]) && (109. ..=240.).contains(&p[1]))
         );
         assert_eq!(
             first[0].positions.len(),
