@@ -586,7 +586,7 @@ mod installed_tests {
             }
             count += 1;
         }
-        ensure!(count == 501, "expected all 501 fields, read {count}");
+        ensure!(count == 509, "expected all 509 Steam fields, read {count}");
         println!(
             "All {count} fields assemble current models, collisions, visibility and animation bindings."
         );
