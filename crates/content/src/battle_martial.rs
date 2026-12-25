@@ -765,7 +765,8 @@ mod authored_tests {
             serde_json::json!({
                 "host":{"placement":[[0,0,0],[0,0,0],[0,0,0],[0,0,0]], "minimum_distance":1,
                     "short_weapon_penalty":0,"restore_height":0,"windup_rate":1,"windup_color":[255,255,255],
-                    "prelude":{"first_x":0,"spacing":1,"camera_eye":[0,0,1],"camera_target":[0,0,0],"color":[255,255,255]}},
+                    "entry_recovery":30,"combination_recovery":20,
+                    "prelude":{"duration":76,"first_x":0,"spacing":1,"camera_eye":[0,0,1],"camera_target":[0,0,0],"color":[255,255,255]}},
                 "members":{}, "combinations":[]
             }),
         )?;

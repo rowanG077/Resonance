@@ -119,7 +119,8 @@ pub fn library_with_roster(
             "host":{"placement":[[0,0,-1],[-1,0,0],[1,0,0],[0,0,1]],
                 "minimum_distance":25,"short_weapon_penalty":40,"restore_height":0.1,
                 "windup_rate":0.5,"windup_color":[16,16,16],
-                "prelude":{"first_x":-75,"spacing":150,"camera_eye":[0,200,1500],
+                "entry_recovery":30,"combination_recovery":20,
+                "prelude":{"duration":76,"first_x":-75,"spacing":150,"camera_eye":[0,200,1500],
                     "camera_target":[0,75,0],"color":[64,64,64]}},
             "members":{(character(1).as_str()):{"opener":"battle/artes/test","contact_ticks":1}},
             "placements":(2..=12).map(|id| (arte(id), json!({"distance":80,"duration":1})))
