@@ -72,10 +72,11 @@ impl Drawing<'_> {
                 .rows(state.first, state.list_scroll, SYNOPSIS_LIST_ROWS, 1, 28);
         for (row, &id) in records.iter().skip(rows.first).take(rows.count).enumerate() {
             let record = &menu.checkpoint.as_ref().unwrap().progress().event_records[&id];
-            self.text(
+            self.fitted_text(
                 &catalog.record(id)?.title,
                 [32., 84. + row as f32 * 28. - rows.offset],
-                20.,
+                [20., 24.],
+                240.,
                 if record.value == 3 { WHITE } else { 6 },
             )?;
         }
