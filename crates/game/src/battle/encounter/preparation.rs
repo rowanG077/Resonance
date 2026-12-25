@@ -1243,6 +1243,7 @@ impl Assets {
         let style = battle::results::ResultStyle {
             play_music: self.enemies.settings.play_music,
             celebrate: self.enemies.settings.celebrate,
+            victory_performance: self.enemies.settings.victory_performance,
         };
         // Reject unimplemented E7 damage/reward bits before preparing any
         // candidate resources, including caller-made Party values from tests.

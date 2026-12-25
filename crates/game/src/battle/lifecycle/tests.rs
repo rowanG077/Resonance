@@ -7,6 +7,10 @@ use resonance_battle::{ActorAvailability, PreparedBattle, Side};
 
 // Prepare terminal combat state; the lifecycle owns recognition and every result transition.
 fn fixture(defeated: Option<Side>) -> Result<PreparedFixture> {
+    fixture_with_performance(defeated, true)
+}
+
+fn fixture_with_performance(defeated: Option<Side>, perform: bool) -> Result<PreparedFixture> {
     native_fixture(
         &[1],
         |party, _, _| {
@@ -23,6 +27,7 @@ fn fixture(defeated: Option<Side>) -> Result<PreparedFixture> {
             }
             setup.style.play_music = true;
             setup.style.celebrate = true;
+            setup.style.victory_performance = perform;
             setup.victory_voices.insert(
                 setup.actors[0].1.clone(),
                 vec![[Some(resonance_battle::Sound::Stream(29)); 2]; 5],
@@ -359,7 +364,12 @@ fn defeat_plays_music_once_and_finishes_without_constructing_rewards() -> Result
 
 #[test]
 fn victory_fades_and_confirmation_keep_the_result_opening_readable() -> Result<()> {
-    let mut fixture = fixture(Some(Side::Enemy))?;
+    check_victory(true)?;
+    check_victory(false)
+}
+
+fn check_victory(perform: bool) -> Result<()> {
+    let mut fixture = fixture_with_performance(Some(Side::Enemy), perform)?;
     let mut solo_voice = resonance_battle::ActorSet::default();
     solo_voice.insert(fixture.battle.actor_ids().next().unwrap());
     let mut display = Display {
@@ -391,7 +401,7 @@ fn victory_fades_and_confirmation_keep_the_result_opening_readable() -> Result<(
                     ..
                 }
             )),
-            visit == 86,
+            perform && visit == 86,
             "victory voice at visit {visit}",
         );
         assert_eq!(

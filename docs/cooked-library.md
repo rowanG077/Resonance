@@ -1390,7 +1390,9 @@ actor order. Count repeats adjacent identical actors. Omitted positions use
 normal placement. Reserves declare additional prepared enemy kinds without
 spawning them. `statistics_variant`, `texture_variant` and `weapon_variant`
 default independently to zero; hidden_name and escape_restricted default false.
-Music, celebration and entry voices default enabled.
+Music, celebration, victory performance and entry voices default to enabled.
+Set `victory_performance` to false to skip victory poses and speech while
+keeping the normal result lineup.
 
 An EncounterPool's `pool.jsonc` contains ordered choices with full Formation keys
 and positive weights. Repeated choices and order affect which draw selects an
@@ -1406,7 +1408,8 @@ against the same field model with Presea in slot one and under player control.
 Steam pool zero uses `"skip"`. Other Steam pools use `{"group":6}`, for example,
 so different field models can contribute to one group. With Presea in slot one,
 even on Auto, a win in a new group sets its repeat count to zero. Four more
-wins qualify. The initial group is zero, so it can qualify in four wins.
+wins qualify. The repeat count stops at five. The initial group is zero,
+so it can qualify in four wins.
 Unrelated battles and escapes leave this group and its count intact. Presea
 must be under player control to receive the title.
 

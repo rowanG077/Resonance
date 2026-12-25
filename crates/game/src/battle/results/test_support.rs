@@ -302,6 +302,7 @@ pub(crate) fn native_fixture(
         style: ResultStyle {
             play_music: false,
             celebrate: false,
+            victory_performance: true,
         },
         story: 0,
         colette_state: ColetteState::Normal,
