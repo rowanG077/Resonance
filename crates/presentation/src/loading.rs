@@ -521,7 +521,7 @@ impl BattlePending {
                         &cancelled,
                     )?,
                 };
-                let (mut assets, prepared, selected) =
+                let (mut assets, mut prepared, selected) =
                     inputs.prepare_named(&menus, options, &catalogue)?;
                 let audio = super::battle_audio::Assets::capture_named(
                     &catalogue,
@@ -531,6 +531,7 @@ impl BattlePending {
                     &mut cache.audio,
                     &cancelled,
                 )?;
+                audio.install_defeat_voice_clocks(&mut prepared);
                 super::battle::capture_view_files(&mut snapshot)?;
                 assets.files = Files::from_snapshot(snapshot, cancelled, diagnostics)?;
                 let catalogue = assets.catalogue.clone();

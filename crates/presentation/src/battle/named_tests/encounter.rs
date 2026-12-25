@@ -546,10 +546,17 @@ fn normal_attacks_activate_the_authored_weapon_ribbon() -> Result<()> {
 #[test]
 #[ignore = "requires a complete cooked library at RESONANCE_TEST_ASSETS"]
 fn named_boss_defeat_voices_finish_before_victory() -> Result<()> {
+    check_boss_defeat_voices("english")?;
+    check_boss_defeat_voices("japanese")
+}
+
+fn check_boss_defeat_voices(dub: &str) -> Result<()> {
     use resonance_battle::{
         ActionRequest, ActorId, BattleInput, BattlePhase, BattleResult, Cue, VoicePriority,
     };
-    let library = named_library()?;
+    let root = directory("RESONANCE_TEST_ASSETS")?;
+    let library = Library::open_with_languages(&root, &[], "english", dub)?;
+    assert_eq!(library.audio_language(), dub);
     let diagnostics = Diagnostics::new(true);
     let mut snapshot = library.snapshot();
     resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
@@ -564,18 +571,20 @@ fn named_boss_defeat_voices_finish_before_victory() -> Result<()> {
     let catalogue =
         resonance_content::battle_audio::document::Catalogue::capture(&mut snapshot, &|| false)?;
     let mut cache = crate::loading::Cache::default();
-    for (formation, stream, ticks) in [
-        (19, Some(1056), 279), // Kilia
-        (34, Some(1223), 0),   // Yggdrasill retreats without his defeat cry
-        (66, Some(1223), 0),
-        (76, None, 75), // Silent guardians
-        (77, None, 75),
-        (78, None, 75),
-        (73, Some(1223), 388), // Yggdrasill
-        (79, Some(1203), 334), // Mithos
-        (81, Some(1244), 133), // Final Mithos
-        (4, Some(1027), 288),  // Vidarr
+    // Steam BTLSTR rows and elapsed updates from the fatal hit to full cover.
+    for (formation, stream, english, japanese) in [
+        (19, Some(813), 292, 292), // Kilia
+        (34, Some(907), 0, 0),     // Yggdrasill retreats without his defeat cry
+        (66, Some(907), 0, 0),
+        (76, None, 76, 76), // Silent guardians
+        (77, None, 76, 76),
+        (78, None, 76, 76),
+        (73, Some(907), 389, 251), // Yggdrasill
+        (79, Some(894), 335, 310), // Mithos
+        (81, Some(921), 134, 116), // Final Mithos
+        (4, Some(798), 289, 206),  // Vidarr
     ] {
+        let ticks = if dub == "japanese" { japanese } else { english };
         let event = formation == 4;
         let members: &[u32] = if event { &[1, 2, 3, 9] } else { &[1] };
         party.formation = members
@@ -603,7 +612,7 @@ fn named_boss_defeat_voices_finish_before_victory() -> Result<()> {
             diagnostics.clone(),
             &|| false,
         )?;
-        let (_, prepared, selected) =
+        let (_, mut prepared, selected) =
             inputs.prepare_named(&menus, options(&library, formation)?, &catalogue)?;
         let audio = crate::battle_audio::Assets::capture_named(
             &catalogue,
@@ -613,6 +622,7 @@ fn named_boss_defeat_voices_finish_before_victory() -> Result<()> {
             &mut cache.audio,
             &|| false,
         )?;
+        audio.install_defeat_voice_clocks(&mut prepared);
         let mut battle = prepared.core;
         let mut feedback = crate::battle::feedback::Feedback::new(prepared.feedback, 1);
         let owner = ActorId::from_index(0)?;
@@ -706,7 +716,7 @@ fn named_boss_defeat_voices_finish_before_victory() -> Result<()> {
             }
             if fade_complete {
                 let elapsed = update - defeat.context("victory without a defeat cue")?;
-                assert_eq!(elapsed, ticks, "formation {formation}");
+                assert_eq!(elapsed, ticks, "{dub} formation {formation}");
                 let expected = defeat
                     .zip(defeat_cry)
                     .map(|(update, sound)| (update, sound, VoicePriority::Announcement));
