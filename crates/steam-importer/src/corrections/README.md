@@ -41,7 +41,8 @@ Keep the library private. The importer builds it from your own Steam files.
   its own purple palette. [Spell artwork](spells.rs) recovers missing
   rings, stars, flashes and shards from other Steam textures.
 * World cinematics restore cape movement, flashes and sound cues. Camera
-  paths and dialogue come from Steam.
+  paths and dialogue come from Steam. The world transfer ring uses the
+  portal texture from the escape from Sylvarant Base.
 * [Menus](../menu_art.rs) use GameCube window dimensions and number colors
   with Steam artwork.
 

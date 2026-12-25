@@ -14,6 +14,7 @@ mod spells;
 pub(crate) mod wings;
 
 pub(super) fn finish(source: &Source, output: &Path) -> Result<()> {
+    scenery::portal(output).context("world portal")?;
     spells::cook(source, output).context("spell artwork")?;
     wings::field(source, output).context("angel wings")?;
     filters::actors(output).context("field actor texture filtering")?;
