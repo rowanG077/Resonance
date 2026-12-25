@@ -691,30 +691,47 @@ fn grounded_companion_uses_normals_unless_ordered_to_jump_for_an_aerial_arte() -
     setup.techniques[0].capabilities.regal_family = Some(crate::RegalArteFamily::Aerial);
     setup.techniques[0].player_range = [0., 50.];
     let action = setup.techniques[0].action;
-    let mut battle = prepared.finish()?;
-    let mut random = battle.random;
-    let opening = selector(&battle, owner, &mut random, None).opening()?;
-    let OpeningAction::Action { request, .. } = opening.action else {
-        panic!("Regal should approach for a normal attack");
-    };
-    assert!(battle.prepared.actions[request.action].normal.is_some());
-
-    let target = ActorId(3);
-    let tp = battle.actors[owner.index()].tp;
-    assert!(battle.queue_technique_target(owner, action, target)?);
-    battle.step(crate::BattleInput::default())?;
-    assert_eq!(battle.activity(owner), crate::Activity::Approaching);
-    for _ in 0..120 {
-        battle.step(crate::BattleInput::default())?;
-        if let Some((_, sequence)) = battle.sequences().find(|(_, row)| row.actor == owner) {
+    prepared.actors[4].position = [0., 0., 300.];
+    let idle = prepared.finish()?;
+    let tp = idle.actors[owner.index()].tp;
+    for during_normal in [false, true] {
+        let mut battle = idle.clone();
+        let target = if during_normal {
+            battle.step(crate::BattleInput::default())?;
+            assert!(battle.approach_normal(owner).is_some());
+            assert_eq!(battle.target(owner), Some(ActorId(3)));
+            let target = ActorId(4);
+            assert!(battle.queue_technique_target_from(owner, action, target, ActorId(0))?);
+            target
+        } else {
+            let input = command_tests::assist_input(&mut battle, owner, action)?;
+            battle.step(input.into())?;
+            ActorId(3)
+        };
+        assert_eq!(battle.activity(owner), crate::Activity::Approaching);
+        let mut attacked = false;
+        for _ in 0..180 {
+            battle.step(crate::BattleInput::default())?;
+            let Some((_, sequence)) = battle.sequences().find(|(_, row)| row.actor == owner) else {
+                continue;
+            };
+            if sequence.normal.is_some() {
+                assert_eq!(sequence.target, ActorId(3));
+                assert_eq!(battle.pending_technique_target(owner), Some(target));
+                attacked = true;
+                continue;
+            }
             assert_eq!((sequence.action, sequence.target), (action, target));
+            assert!(battle.approach_body_gap(owner, target) <= 50.);
             assert!(battle.actors[owner.index()].position[1] > 175.);
-            assert_eq!(battle.pending_technique(owner), None);
-            assert_eq!(battle.actors[owner.index()].tp, tp - 5);
-            return Ok(());
+            assert!(battle.actors[owner.index()].movement.vertical <= 0.);
+            break;
         }
+        assert_eq!(attacked, during_normal);
+        assert_eq!(battle.pending_technique(owner), None);
+        assert_eq!(battle.actors[owner.index()].tp, tp - 5);
     }
-    panic!("Regal should jump and use the ordered aerial arte");
+    Ok(())
 }
 
 #[test]

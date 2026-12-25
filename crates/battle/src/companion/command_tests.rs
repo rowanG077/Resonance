@@ -1,6 +1,6 @@
 use super::*;
 
-fn assist_input(
+pub(super) fn assist_input(
     battle: &mut Battle,
     actor: ActorId,
     action: crate::ActionKey,
