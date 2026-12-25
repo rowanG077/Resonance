@@ -454,7 +454,11 @@ pub(super) fn read(image: &Image, id: u32, address: u32) -> Result<Vec<Track>> {
             } else {
                 third()
             };
-            add(layer, s(0x8d)?, Field, scroll(n(0x7d)?, -n(0x7d)?)?);
+            // Hima draws the rounded cloud offset on every tick, including
+            // the last sample just past one repeat.
+            let speed = n(0x7d)?;
+            let animation = timelines::accumulated_scroll([speed, -speed])?;
+            add(layer, s(0x8d)?, Field, TextureMotion::Sampled { animation });
         }
         0x4e24d0 => add(third(), s(0x89)?, Field, scroll(n(0x79)?, 0.)?),
         0x4e2600 => add(third(), s(0x89)?, Field, scroll(0., n(0x79)?)?),

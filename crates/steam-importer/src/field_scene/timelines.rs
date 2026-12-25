@@ -45,16 +45,16 @@ fn vertical(length: u32, interval: u32, step: f32) -> TextureAnimation<()> {
 
 // Steam stores each sum as f32, draws it, then resets after crossing one
 // repeat. Include that last draw when the step doesn't divide evenly.
-fn horizontal_scroll(speed: f32) -> Result<TextureAnimation<()>> {
+pub(super) fn accumulated_scroll(velocity: [f32; 2]) -> Result<TextureAnimation<()>> {
     let mut offsets = vec![[0., 0.]];
-    let mut u = 0.;
-    while u < 1. {
+    let mut offset = [0., 0.];
+    while offset[0] < 1. {
         ensure!(offsets.len() < 36000, "field scroll never wraps");
-        u += speed;
-        offsets.push([u, 0.]);
+        offset[0] += velocity[0];
+        offset[1] += velocity[1];
+        offsets.push(offset);
     }
     let mut scroll = steps(offsets);
-    scroll.delay_ticks = 1;
     scroll.loop_start = 1;
     scroll.interpolation = TextureInterpolation::Scroll;
     Ok(scroll)
@@ -174,7 +174,8 @@ pub(super) fn append(
             };
             if base == 0x4ebf70 {
                 add(layer(), setting(0xe3)?, Field, strip(0x99)?, None);
-                let scroll = horizontal_scroll(number(0x179)?)?;
+                let mut scroll = accumulated_scroll([number(0x179)?, 0.])?;
+                scroll.delay_ticks = 1;
                 add(layer(), setting(0xef)?, Field, scroll, None);
                 add(layer(), setting(0x268)?, Field, strip(0x21a)?, None);
             } else {
