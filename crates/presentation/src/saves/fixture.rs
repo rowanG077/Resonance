@@ -3,14 +3,13 @@ use super::*;
 use std::{fs, io::Write, path::Path};
 
 pub fn prepare_checkpoint_fixture(
-    root: &Path,
+    library: &resonance_content::library::Library,
     checkpoint: FieldCheckpoint,
     output: &Path,
 ) -> Result<()> {
     ensure!(!output.exists(), "checkpoint fixture already exists");
-    let library = resonance_content::library::Library::open(root, &[])?;
     let session = new_game::Session::capture_start(
-        &library,
+        library,
         Some(checkpoint),
         None,
         &mut Default::default(),

@@ -234,14 +234,15 @@ mod tests {
         let root = std::env::var_os("RESONANCE_TEST_ASSETS")
             .map(std::path::PathBuf::from)
             .expect("set RESONANCE_TEST_ASSETS");
-        let mut snapshot = Library::open(&root, &[])?.snapshot();
+        let library = Library::open(&root, &[])?;
+        let mut snapshot = library.snapshot();
         let diagnostics = Diagnostics::new(true);
         resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
         let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
         let checkpoint = crate::test_support::field_checkpoint(&files)?;
         let work = tempfile::tempdir()?;
         let save = work.path().join("checkpoint.json");
-        crate::saves::prepare_checkpoint_fixture(&root, checkpoint, &save)?;
+        crate::saves::prepare_checkpoint_fixture(&library, checkpoint, &save)?;
         let output = std::env::var_os("RESONANCE_AA_CAPTURE")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| work.path().join("msaa-field.png"));

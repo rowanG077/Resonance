@@ -12,7 +12,9 @@ fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
     let root = std::env::var_os("RESONANCE_TEST_ASSETS")
         .map(std::path::PathBuf::from)
         .expect("set RESONANCE_TEST_ASSETS");
-    let mut snapshot = Library::open(&root, &[])?.snapshot();
+    let library = Library::open(&root, &[])?;
+    let mut snapshot = library.snapshot();
+    resonance_content::preparation::scripts(&mut snapshot, &|| false)?;
     let diagnostics = Diagnostics::new(true);
     resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
     let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
@@ -20,7 +22,7 @@ fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
     let data = resonance_content::options::load(&files)?;
     let work = tempfile::tempdir()?;
     let save = work.path().join("checkpoint.json");
-    crate::saves::prepare_checkpoint_fixture(&root, checkpoint.clone(), &save)?;
+    crate::saves::prepare_checkpoint_fixture(&library, checkpoint.clone(), &save)?;
     // Desktop settings are deliberately omitted from game saves. Load a real
     // temporary user configuration so session activation mirrors interactive play.
     let config = work.path().join("config.toml");

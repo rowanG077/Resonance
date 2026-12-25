@@ -158,7 +158,7 @@ impl Scenario {
             let work = tempfile::tempdir()?;
             let save = work.path().join("checkpoint.json");
             crate::saves::prepare_checkpoint_fixture(
-                &self.app.world().resource::<crate::RunOptions>().assets,
+                common.files.library().context("missing startup library")?,
                 crate::test_support::field_checkpoint(&common.files)?,
                 &save,
             )?;
