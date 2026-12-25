@@ -1434,7 +1434,9 @@ fn advance(
         playback.dispatch(&frame.cues, |point| {
             Some(resonance_battle::project_screen_x(camera, point))
         })?;
-        scene.hud.update_spoken_line(playback.playing_lines());
+        scene
+            .hud
+            .update_spoken_line(&mut playback, scene.lifecycle.command_input_kind());
         if let Some(outcome) = &frame.outcome {
             scene.completed = Some(
                 scene

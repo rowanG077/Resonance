@@ -2,6 +2,71 @@
 use anyhow::{Context, Result};
 use resonance_content::font::{BitmapFont, uses_proportional_advance};
 
+/// Widescreen subtitles advance by whole pixels on a 1280×720 canvas, but
+/// draw the full fractional glyph width. Fit narrow displays about the center.
+pub(super) struct WidescreenText<'a> {
+    pub font: &'a BitmapFont,
+    pub widths: Option<&'a std::collections::BTreeMap<char, u16>>,
+    pub scale_x: f32,
+}
+
+impl WidescreenText<'_> {
+    fn texels(&self, c: char) -> u16 {
+        match self.widths {
+            Some(widths) => widths.get(&c).copied().unwrap_or(48).min(48),
+            // Older libraries only provide advances on the 24-unit font grid.
+            None => self
+                .font
+                .glyphs
+                .get(&c)
+                .map_or(48, |g| g.advance.min(24) as u16 * 2),
+        }
+    }
+
+    pub fn width(&self, text: &str, height: f32) -> f32 {
+        text.chars()
+            .map(|c| (f32::from(self.texels(c)) * height / 48.).trunc())
+            .sum()
+    }
+
+    pub fn draw(
+        &self,
+        batch: &mut super::Batch,
+        text: &str,
+        [mut x, y]: [f32; 2],
+        height: f32,
+        alpha: f32,
+    ) -> Result<()> {
+        for c in text.chars() {
+            let glyph = self
+                .font
+                .glyphs
+                .get(&c)
+                .context("missing cinematic glyph")?;
+            let source_width = self.texels(c);
+            let w = f32::from(source_width) * height / 48.;
+            let left = 320. + (x - 640.) * self.scale_x / 1.5;
+            // The printer samples one texel down and two beyond the advance.
+            let mut uv = super::dialogue_uv(glyph.rect, Some(source_width + 2));
+            let offset = glyph.rect[3] as f32 / 48.;
+            uv[1] += offset;
+            uv[3] += offset;
+            batch.quad(
+                [
+                    left,
+                    y / 1.5,
+                    left + w * self.scale_x / 1.5,
+                    (y + height) / 1.5,
+                ],
+                uv,
+                [1., 1., 1., alpha],
+            );
+            x += w.trunc();
+        }
+        Ok(())
+    }
+}
+
 pub(super) const LINE_SPACING: f32 = 2.;
 
 #[derive(Clone, Copy)]

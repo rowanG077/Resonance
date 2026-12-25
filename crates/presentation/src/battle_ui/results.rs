@@ -2,6 +2,7 @@
 use super::*;
 use resonance_content::battle_ui::Captions;
 use resonance_content::characters::Key as CharacterKey;
+use resonance_game::battle::command::InputKind;
 use resonance_game::battle::results::{ResultNotice, Results as Model};
 use symphonia_constants::{BattleCue, EffectId};
 
@@ -251,42 +252,81 @@ impl Results {
     }
 }
 
+pub(super) struct SpokenLine {
+    key: resonance_content::sound::Key,
+    voice: crate::battle_audio::VoiceId,
+    hold: u8,
+    hidden: bool,
+}
+
 impl Artwork {
-    pub(crate) fn update_spoken_line<'a>(
+    pub(crate) fn update_spoken_line(
         &mut self,
-        mut voices: impl Iterator<Item = &'a resonance_content::sound::Key>,
+        playback: &mut crate::battle_audio::Playback,
+        input: InputKind,
     ) {
         let captions = &self.art.captions.voice_subtitles;
-        self.spoken_line = voices.find(|key| captions.contains_key(*key)).cloned();
+        if let Some((voice, key)) = playback
+            .take_started_lines()
+            .find(|(_, key)| captions.get(*key).is_some_and(|text| !text.is_empty()))
+        {
+            self.spoken_line = Some(SpokenLine {
+                key: key.clone(),
+                voice,
+                // Two seconds at the fixed battle cadence, independent of render rate.
+                hold: 120,
+                hidden: false,
+            });
+        }
+        let Some(line) = &mut self.spoken_line else {
+            return;
+        };
+        // The quick strip and targeting pause speech but still visit the caption.
+        line.hidden = input == InputKind::SharedMenu;
+        if line.hidden {
+            return;
+        }
+        if line.hold > 0 {
+            line.hold -= 1;
+        } else if !playback.line_playing(line.voice) {
+            self.spoken_line = None;
+        }
     }
 
     fn draw_spoken_line(&self, background: &mut Batch, lettering: &mut Batch) -> Result<()> {
-        use bitmap_text::{Spacing, draw, width};
-        let Some(key) = &self.spoken_line else {
+        let Some(line) = self.spoken_line.as_ref().filter(|line| !line.hidden) else {
             return Ok(());
         };
-        let caption = &self.art.captions.voice_subtitles[key];
-        let available = self.resolution.ui_size().x - 64.;
-        let cell = 21. * (available / width(&self.font, caption, 21., Spacing::Menu)?).min(1.);
-        let half = width(&self.font, caption, cell, Spacing::Menu)? / 2. + 18.;
-        // A group voice is one recording. Grow the panel upwards from the
-        // same baseline as a solo line so the result notices stay clear.
-        let top = 306. - 24. * caption.lines().count() as f32;
+        let caption = &self.art.captions.voice_subtitles[&line.key];
+        let mut printer = bitmap_text::WidescreenText {
+            font: &self.font,
+            widths: (!self.dialogue.glyph_widths.is_empty()).then_some(&self.dialogue.glyph_widths),
+            scale_x: 1.,
+        };
+        let widest = caption
+            .lines()
+            .map(|row| printer.width(row, 36.))
+            .fold(0., f32::max);
+        let available = self.resolution.ui_size().x * 1.5 - 48.;
+        printer.scale_x = (available / widest).min(1.);
+        // The bar measures 38 pixels per row. The printer advances by 39 and
+        // restarts each row at the integer left edge of the entire block.
+        let height = 38. * caption.lines().count() as f32;
+        let top = 450. - height / 2.;
+        let half = (widest * printer.scale_x / 2. + 24.) / 1.5;
         background.quad(
-            [320. - half, top, 320. + half, 318.],
+            [
+                320. - half,
+                (top - 8.) / 1.5,
+                320. + half,
+                (top + height + 8.) / 1.5,
+            ],
             [0.5; 4],
-            [0.28, 0.28, 0.28, 0.78],
+            [40., 40., 40., 100.].map(|channel| channel / 128.),
         );
+        let x = (640. - widest / 2.).trunc();
         for (row, line) in caption.lines().enumerate() {
-            let x = 320. - width(&self.font, line, cell, Spacing::Menu)? / 2.;
-            draw(
-                &self.font,
-                line,
-                [x, top + 6. + row as f32 * 24.],
-                [cell, 24.],
-                Spacing::Menu,
-                |rect, uv| lettering.quad(rect, uv, [1.; 4]),
-            )?;
+            printer.draw(lettering, line, [x, top + row as f32 * 39.], 36., 1.)?;
         }
         Ok(())
     }

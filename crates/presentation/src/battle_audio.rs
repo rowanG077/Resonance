@@ -12,7 +12,7 @@ use resonance_battle::{ActionId, ActorId, ActorSet, Cue, Sound, VoicePriority, V
 use resonance_content::battle_audio::document::SceneMix;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct VoiceId(u64);
+pub(crate) struct VoiceId(u64);
 use resonance_content::diagnostics::Diagnostics;
 
 #[cfg(test)]
@@ -123,6 +123,7 @@ pub(crate) struct Playback {
     control: Control,
     assets: Arc<Assets>,
     voices: Vec<PlayingVoice>,
+    started_lines: Vec<(VoiceId, Sound)>,
     pending_voices: Vec<VoiceRequest>,
     voice_streams_paused: bool,
     scene_owners: ActorSet,
@@ -159,7 +160,6 @@ struct ArteCall {
 
 struct PlayingVoice {
     actor: ActorId,
-    sound: Sound,
     playback: VoiceId,
     priority: VoicePriority,
     arte: Option<ArteCall>,
@@ -167,22 +167,27 @@ struct PlayingVoice {
 }
 
 impl Playback {
-    /// Actual selected takes, newest first. Only admitted voices still on a
-    /// mixer channel count, so queued calls and rejected requests cannot speak.
-    pub(crate) fn playing_lines(&self) -> impl Iterator<Item = &sound::Key> {
+    /// Report each admitted take once, newest first. A channel can be replaced
+    /// again in the same visit, and queued calls may select a different take.
+    pub(crate) fn take_started_lines(&mut self) -> impl Iterator<Item = (VoiceId, &sound::Key)> {
+        let assets = &self.assets;
+        self.started_lines
+            .drain(..)
+            .rev()
+            .filter_map(move |(id, sound)| {
+                let key = match sound {
+                    Sound::Named(handle) => &assets.sounds.entry(handle as usize).ok()?.0,
+                    Sound::Stream(index) => assets.mixer.bindings.voices.find(index.into())?,
+                    Sound::Cue(index) => assets.mixer.bindings.sounds.find(index.into())?,
+                };
+                Some((id, key))
+            })
+    }
+
+    pub(crate) fn line_playing(&self, id: VoiceId) -> bool {
         self.voices
             .iter()
-            .rev()
-            .filter_map(|voice| match voice.sound {
-                Sound::Named(handle) => self
-                    .assets
-                    .sounds
-                    .entry(handle as usize)
-                    .ok()
-                    .map(|(key, _)| key),
-                Sound::Stream(id) => self.assets.mixer.bindings.voices.find(id.into()),
-                Sound::Cue(id) => self.assets.mixer.bindings.sounds.find(id.into()),
-            })
+            .any(|voice| voice.playback == id && !voice.complete.load(Ordering::Acquire))
     }
 
     pub(crate) fn native_music(&self, original: u16) -> Result<resonance_content::music::Key> {
@@ -311,6 +316,7 @@ impl Playback {
             control: control.clone(),
             assets,
             voices: vec![],
+            started_lines: vec![],
             pending_voices: vec![],
             voice_streams_paused: false,
             scene_owners: ActorSet::default(),
@@ -621,10 +627,10 @@ impl Playback {
             x,
             complete: complete.clone(),
         })?;
+        self.started_lines.push((playback, sound));
         self.voices.retain(|voice| voice.actor != actor);
         self.voices.push(PlayingVoice {
             actor,
-            sound,
             playback,
             priority: voice.playback_priority(),
             arte,

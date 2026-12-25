@@ -134,7 +134,7 @@ pub(crate) struct Artwork {
     windows: menu::MenuArtwork,
     settings: resonance_content::menu_data::CustomizeSettings,
     results: Option<results::Results>,
-    spoken_line: Option<resonance_content::sound::Key>,
+    spoken_line: Option<results::SpokenLine>,
     notices: notice::Notices,
     labels: BTreeMap<ActorId, overlays::ActorLabel>,
     tp_warnings: BTreeMap<ActorId, overlays::TpWarning>,
