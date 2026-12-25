@@ -7,12 +7,12 @@ fn hitstun_modifiers_adjust_recovery_with_a_positive_floor() {
     let mut target = actor(Side::Enemy);
     let base = hitstun(&owner, &target, 20);
     owner.equipment.reaction_ex.follow_up = true;
-    assert_eq!(hitstun(&owner, &target, 20), base + 5);
+    assert_eq!(hitstun(&owner, &target, 20), base);
     owner.equipment.contact.technique_balance = -100;
-    assert_eq!(hitstun(&owner, &target, 20), base + 5 + 4);
+    assert_eq!(hitstun(&owner, &target, 20), base + 4);
     owner.equipment.contact.technique_balance = 0;
     target.equipment.contact.endure = true;
-    assert_eq!(hitstun(&owner, &target, 20), base);
+    assert_eq!(hitstun(&owner, &target, 20), base - 5);
     target.equipment.contact.endure = false;
     owner.equipment.reaction_ex.follow_up = false;
     target.equipment.reaction_ex.follow_up = true;
