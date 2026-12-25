@@ -999,17 +999,15 @@ fn advance(
             action @ (resonance_game::TitleAction::Load | resonance_game::TitleAction::Customize),
         ) => {
             commands.queue(move |world: &mut World| {
+                let settings = &world.resource::<config::Preferences>().settings;
                 let menu = match action {
-                    resonance_game::TitleAction::Load => Ok(saves::title::TitleMenu::load()),
+                    resonance_game::TitleAction::Load => {
+                        Ok(saves::title::TitleMenu::load(settings))
+                    }
                     _ => world
                         .resource::<loading::Resident>()
                         .library(&world.resource::<RunOptions>().assets)
-                        .and_then(|library| {
-                            saves::title::TitleMenu::customize(
-                                &world.resource::<config::Preferences>().settings,
-                                &library,
-                            )
-                        }),
+                        .and_then(|library| saves::title::TitleMenu::customize(settings, &library)),
                 };
                 match menu {
                     Ok(menu) => {

@@ -143,7 +143,9 @@ fn return_to_title(world: &mut World, load: bool) -> Result<()> {
         }
     }
     if load {
-        world.insert_resource(saves::title::TitleMenu::load());
+        world.insert_resource(saves::title::TitleMenu::load(
+            &world.resource::<crate::config::Preferences>().settings,
+        ));
     }
     Ok(())
 }

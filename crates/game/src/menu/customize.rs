@@ -376,7 +376,9 @@ impl Menu {
     }
 
     pub fn preferences(&self) -> Option<&CustomizeSettings> {
-        if self.page == Page::Customize {
+        if self.page == Page::Customize
+            || (self.checkpoint.is_none() && self.page == Page::Slots(Mode::Load))
+        {
             Some(&self.customize.draft)
         } else {
             self.checkpoint
