@@ -1,0 +1,163 @@
+script menu;
+use std::math;
+use std::text;
+use menu::rename_state::Cursor;
+use menu::rename_state::view;
+use menu::prompt;
+use game::navigation;
+use game::navigation::Return;
+use game::page;
+use game::rename;
+use game::ui;
+use game::ui::Action;
+use menu::common;
+use menu::name_input::Cells;
+use menu::name_input::Columns;
+use menu::name_input::Focus;
+const Navigate: i32 = 1;
+const Confirm: i32 = 2;
+const Cancel: i32 = 3;
+const Error: i32 = 4;
+fn horizontal(action: Action) -> i32 {
+    if action == Action::Left {
+        return - 1;
+    }
+    if action == Action::Right {
+        return 1;
+    }
+    return 0;
+}
+fn name_line(action: Action, old: Cursor) -> Cursor {
+    let mut c = old;
+    if action == Action::Cancel || action == Action::Up {
+        c.focus = Focus::Commands;
+        c.command = 0;
+        ui::cue(Navigate);
+    } else if action == Action::Confirm || action == Action::Down {
+        // Begin on the letter at the caret, or on the first keyboard cell.
+        c.focus = Focus::Keyboard;
+        let letter = math::max(0, rename::draft(c.position).letter);
+        c.column = letter % Columns;
+        c.row = letter / Columns;
+        if action == Action::Confirm {
+            ui::cue(Confirm);
+        } else {
+            ui::cue(Navigate);
+        }
+    } else if action == Action::Menu {
+        rename::reset(true);
+        c.position = 0;
+        ui::cue(Confirm);
+    } else if action == Action::Alternate {
+        let length = text::length(rename::draft(c.position).value);
+        if length != 0 {
+            c.position = math::min(c.position, length - 1);
+            rename::replace(c.position, rename::Edit::Erase);
+            ui::cue(Navigate);
+        }
+    } else {
+        let next = c.position + horizontal(action);
+        if next != c.position && next >= 0 && next < Cells && next <= text::length(rename::draft(c.position).value) {
+            c.position = next;
+            ui::cue(Navigate);
+        }
+    }
+    return c;
+}
+fn keyboard(action: Action, old: Cursor) -> Cursor {
+    let mut c = old;
+    if action == Action::Cancel {
+        c.focus = Focus::Name;
+        ui::cue(Cancel);
+    } else if action == Action::Confirm {
+        rename::replace(c.position, rename::Edit::Key(c.row * Columns + c.column));
+        c.position = math::min(Cells - 1, c.position + 1);
+        ui::cue(Confirm);
+    } else {
+        let dx = horizontal(action);
+        let dy = common::delta(action);
+        if dx != 0 || dy != 0 {
+            // A custom grid can end on a partial row.
+            let keys = text::length(rename::draft(c.position).keyboard);
+            let width = math::min(Columns, keys - c.row * Columns);
+            c.column = common::wrap(c.column, width, dx);
+            let height =(keys - c.column + Columns - 1) / Columns;
+            c.row = common::wrap(c.row, height, dy);
+            ui::cue(Navigate);
+        }
+    }
+    return c;
+}
+fn commands(action: Action, old: Cursor) -> Cursor {
+    let mut c = old;
+    if action == Action::Cancel || action == Action::Down {
+        c.focus = Focus::Name;
+        ui::cue(Navigate);
+    } else if action == Action::Confirm {
+        if c.command == 0 {
+            if rename::save() {
+                c.closing = true;
+                ui::cue(Confirm);
+            } else {
+                ui::cue(Error);
+            }
+        } else if c.command == 1 {
+            // Restore the name from this save. The Menu button uses the localized preset.
+            c.position = math::min(c.position, rename::reset(false));
+            ui::cue(Confirm);
+        } else {
+            c.closing = true;
+            ui::cue(Cancel);
+        }
+    } else {
+        let dx = horizontal(action);
+        if dx != 0 {
+            c.command = common::wrap(c.command, 3, dx);
+            ui::cue(Navigate);
+        }
+    }
+    return c;
+}
+fn edit(old: Cursor, action: Action) -> Cursor {
+    let mut cursor = old;
+    match old.focus {
+        Focus::Name => {
+            cursor = name_line(action, old);
+        },
+        Focus::Keyboard => {
+            cursor = keyboard(action, old);
+        },
+        Focus::Commands => {
+            cursor = commands(action, old);
+        },
+    }
+    return cursor;
+}
+pub task run() {
+    while true {
+        if await prompt::begin() {
+            // Keep the fully closed editor on screen for one frame.
+            if view.closing && view.fade == 255 {
+                if view.from_items {
+                    navigation::back(Return::Reopen);
+                } else {
+                    navigation::back(Return::Resume);
+                }
+            } else {
+                if view.closing || view.fade != 0 {
+                    view.fade = common::slide(view.fade, view.closing);
+                }
+                let action = ui::action();
+                if !view.closing && view.fade == 0 && action != Action::Idle {
+                    view = edit(view, action);
+                }
+            }
+        } else {
+            if ui::route().entering {
+                view.fade = common::slide(view.fade, false);
+            }
+            page::paint();
+        }
+        await ui::next_tick();
+    }
+}

@@ -1,0 +1,140 @@
+script menu;
+use std::math;
+use menu::editor::Request;
+use menu::editor::Result;
+use menu::rename_state;
+use menu::status_state;
+use menu::prompt;
+use game::navigation;
+use game::page;
+use game::party;
+use game::status;
+use game::ui;
+use game::ui::Action;
+use menu::common;
+use menu::profile;
+use menu::title_list::Focus;
+use menu::title_list::Visible;
+asset Titles: ui::Screen = "menus/titles";
+asset Rename: ui::Screen = "menus/rename";
+const OpeningFade: i32 = 206;
+fn open() {
+    status_state::focus = Focus::Name;
+    status_state::details = false;
+    status_state::row = 0;
+    status_state::first = 0;
+    status_state::fade = OpeningFade;
+    status_state::closing = false;
+    status_state::previous = - 1;
+    status_state::portrait_fade = 240;
+    status_state::title_opacity = 0;
+    status_state::title_closing = false;
+}
+fn activate() {
+    let focus = status_state::focus;
+    if focus == Focus::Name {
+        let result = status::begin_rename();
+        if result == status::Rename::Locked {
+            return;
+        }
+        if result == status::Rename::Opened {
+            rename_state::view = rename_state::opening(false);
+            status_state::closing = true;
+            ui::cue(2);
+            return;
+        }
+    } else {
+        let options = status::choices(focus == Focus::Costume);
+        if options.count > 0 && navigation::show(Titles) {
+            // Event-only outfits may have no corresponding list entry.
+            let row = math::max(0, options.equipped);
+            status_state::row = row;
+            status_state::first = math::max(0, row + 1 - Visible);
+            ui::cue(2);
+            return;
+        }
+    }
+    ui::cue(4);
+}
+fn navigate(action: Action) {
+    let details = status_state::details;
+    if action == Action::PageUp && details || action == Action::PageDown && !details {
+        status_state::details = !details;
+        ui::cue(38);
+    } else if action == Action::Left || action == Action::PreviousTab || action == Action::Right || action == Action::NextTab {
+        let mut delta = 1;
+        if action == Action::Left || action == Action::PreviousTab {
+            delta = - 1;
+        }
+        common::select_character(common::wrap(ui::context().character, party::summary().members, delta));
+        ui::cue(1);
+    } else {
+        let focus = status_state::focus;
+        let rows = [Focus::Name, Focus::Title, Focus::Costume];
+        let next = rows[math::clamp(i32(focus) + common::delta(action), 0, 2)];
+        if focus != next {
+            status_state::focus = next;
+            ui::cue(1);
+        }
+    }
+}
+fn update(action: Action) -> bool {
+    profile::remember();
+    let before = status_state::fade;
+    // Keep the fully closed sheet on screen for one frame.
+    if before == 255 {
+        page::defer_repeat();
+        return true;
+    }
+    let closing = status_state::closing;
+    let fade = common::slide(before, closing);
+    if fade != before {
+        status_state::fade = fade;
+        if fade == 255 {
+            status_state::closing = false;
+        }
+    }
+    if fade == 0 {
+        if action == Action::Menu || action == Action::Cancel {
+            status_state::closing = true;
+            ui::cue(3);
+        } else if action == Action::Confirm {
+            profile::portrait();
+            activate();
+            return false;
+        } else if action != Action::Idle {
+            navigate(action);
+        }
+    }
+    profile::portrait();
+    return false;
+}
+pub task run(request: Request) -> Result {
+    let mut initial = true;
+    while true {
+        if await prompt::begin() {
+            if update(ui::action()) {
+                if !rename_state::view.pending {
+                    return Result::Closed(ui::context().character);
+                }
+                rename_state::view.pending = false;
+                navigation::show(Rename);
+                await ui::next_tick();
+                status_state::fade = OpeningFade;
+                continue;
+            }
+        } else {
+            if game::ui::route().entering {
+                open();
+            }
+            // From the character picker or Rename, only the portrait advances.
+            let fade = status_state::fade;
+            if initial && fade != 0 {
+                profile::portrait();
+            }
+            profile::paint(fade == 0 && !status_state::closing);
+        }
+        initial = false;
+        await ui::next_tick();
+    }
+}

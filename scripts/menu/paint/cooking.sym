@@ -1,0 +1,330 @@
+script menu;
+use game::party::Actor;
+use std::math;
+use menu::widgets;
+use menu::cooking_state;
+use menu::popup_state;
+use menu::paint::popup;
+use game::paint;
+use game::paint::Portrait;
+use menu::captions;
+use menu::widgets::GaugeLayout;
+use game::paint::WindowStyle;
+use menu::layout;
+use menu::paint::typography;
+use game::cooking;
+use game::cooking::Source;
+use game::party;
+use game::paint::Sprite;
+use game::view;
+use menu::paint::cooking_grid::Focus;
+use menu::paint::cooking_grid::Popup;
+use menu::paint::cooking_grid::RecipeSlots;
+use menu::paint::cooking_grid::RecipeColumns;
+use menu::paint::cooking_grid::CookColumns;
+use menu::paint::cooking_grid::ScrollTicks;
+use menu::skin;
+use std;
+use std::format;
+use std::text::Text;
+const White: i32 = 9;
+const Gold: i32 = 8;
+const Disabled: i32 = 7;
+const RecipePitch: i32 = 27;
+const HeaderX: i32 = 16;
+const HeaderY: i32 = 60;
+const PickerX: i32 = 16;
+const PickerY: i32 = 118;
+const PickerWidth: i32 = 378;
+const PickerHeight: i32 = 208;
+const IngredientsX: i32 = 404;
+const IngredientsY: i32 = 60;
+const IngredientsWidth: i32 = 216;
+fn color(available: bool) -> i32 {
+    return skin::pick(available, White, Disabled);
+}
+fn recipe_info(row: i32) -> cooking::Recipe {
+    return cooking::recipe(row, cooking_state::view.chef);
+}
+fn recipe_name(recipe: cooking::Recipe, x: i32, y: i32, size: i32) {
+    layout::scaled_sprite(Sprite::Recipes, recipe.icon, x, y, 24, 24);
+    layout::text(recipe.name, x + 24, y, size, 24, color(recipe.available));
+}
+fn description(row: i32, x: i32, y: i32) {
+    if row >= 0 {
+        let recipe = recipe_info(row);
+        if recipe.known {
+            layout::scaled_sprite(Sprite::Recipes, recipe.icon, x + 16, y + 14, 64, 64);
+            layout::text(recipe.description, x + 102, y + 8, 20, 24, White);
+        }
+    }
+}
+fn descriptions(recipe: i32, fade: i32) {
+    let x = 16;
+    let y = 336;
+    paint::offset(0.0, f32(fade * 112 / 256));
+    widgets::frame(f32(x), f32(y), 604.0, 92.0, true, true, WindowStyle::Normal);
+    let caption = cooking_state::view.caption;
+    if caption != 0 {
+        paint::opacity(caption);
+        description(cooking_state::view.previous, x, y);
+    }
+    let opacity = 255 - fade;
+    paint::opacity(skin::pick(fade == 0, 255 - caption, opacity));
+    description(recipe, x, y);
+    paint::opacity(opacity);
+}
+fn header(recipe: i32, saved: i32, focus: Focus, choose_recipe: bool) {
+    let x = HeaderX;
+    let y = HeaderY;
+    layout::frame(x, y, 378, 48);
+    layout::frame(PickerX, PickerY, PickerWidth, PickerHeight);
+    layout::highlight(x + 12, y + skin::pick(choose_recipe, 24, 0), skin::pick(choose_recipe, 200, 120), 24, skin::pick(focus == Focus::Header, 255, 127));
+    let chef = cooking_state::view.chef;
+    layout::text(game::party::member(Actor::Formation(chef)).name, x + 12, y, 20, 24, White);
+    paint::portrait(Portrait::Party(chef), f32(x + 304), f32(y - 14));
+    if recipe >= 0 {
+        let preview = recipe_info(recipe);
+        let stars = preview.stars;
+        if stars > 0 {
+            let filled = stars - 1 + preview.grade;
+            for i in 0 .. stars + 1 {
+                layout::sprite(Sprite::CookingStars, skin::flag(i >= filled), x + 136 + i * 24, y);
+            }
+        }
+    }
+    if saved >= 0 {
+        recipe_name(recipe_info(saved), x + 12, y + 24, 20);
+    }
+}
+// Use the actual items consumed by a meal in both the panel and its popup.
+fn ingredient(item: cooking::Ingredient, x: i32, y: i32, tint: i32) {
+    if item.category > 0 {
+        layout::sprite(Sprite::Items, item.category - 1, x, y);
+    }
+    layout::text(item.name, x + 24, y, 16, 24, tint);
+}
+fn ingredient_heading(label: Text, y: i32, size: i32) {
+    let offset =(IngredientsWidth - 4 - layout::width(label, size)) / 2;
+    layout::text(label, IngredientsX + offset, y, size, 24, Gold);
+}
+fn ingredients(recipe: i32, result: bool) {
+    let mut y = IngredientsY;
+    ingredient_heading(view::label(captions::CookingRequired), y, 20);
+    y += 24;
+    let mut required = 0;
+    let mut count = 0;
+    let mut source = Source::Recipe(recipe, cooking_state::view.chef);
+    if recipe >= 0 {
+        let preview = recipe_info(recipe);
+        required = preview.required;
+        count = preview.ingredients;
+    }
+    if result {
+        source = Source::Meal;
+        count = cooking::meal(false).ingredients;
+    }
+    for i in 0 .. count {
+        if i == required {
+            paint::quad(paint::Area::Rect(f32(IngredientsX + 8), f32(y), f32(IngredientsWidth - 20), 1.0), paint::Brush::Solid(0.0, 0.0, 0.0, 1.0), 0.0);
+            paint::quad(paint::Area::Rect(f32(IngredientsX + 8), f32(y + 1), f32(IngredientsWidth - 20), 1.0), paint::Brush::Solid(128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0), 0.0);
+            ingredient_heading(view::label(captions::CookingAdditional), y + 4, skin::pick(result, 20, 24));
+            y += 28;
+        }
+        let item = cooking::ingredient(source, i);
+        ingredient(item, IngredientsX + 4, y, color(result || item.stock > 0));
+        if !result {
+            let text = std::text::concat(std::text::literal(": "), format::decimal(item.stock));
+            layout::text(text, IngredientsX + IngredientsWidth - 8 - layout::width(text, 14), y, 14, 24, 5);
+        }
+        y += 28;
+    }
+}
+fn recipe_x(row: i32) -> i32 {
+    return PickerX + 16 + row % RecipeColumns * 176;
+}
+fn recipe_y(row: i32) -> i32 {
+    return PickerY + 18 + row / RecipeColumns * RecipePitch;
+}
+fn recipes(row: i32, first: i32, focused: bool, active: bool) {
+    let count = cooking_state::view.saved.count;
+    let locked = view::label(captions::CookingLocked);
+    let position = skin::pick(count == 0, 0, row + 1);
+    layout::text(format::ratio(position, count), PickerX + 8, PickerY + 1, 16, 16, White);
+    if focused {
+        layout::highlight(recipe_x(row - first), recipe_y(row - first), 160, 24, skin::pick(active, 127, 255));
+    }
+    let time = paint::prediction(true);
+    let other = skin::sample(time, cooking_state::view.first, cooking_state::view.scroll);
+    paint::prediction(false);
+    let visible_rows = skin::scroll(first, cooking_state::view.scroll, other, RecipeSlots, RecipeColumns, RecipePitch, ScrollTicks);
+    let start = visible_rows.first;
+    let cells = math::min(count - start, visible_rows.count);
+    paint::scroll(f32(recipe_y(0)), f32(PickerY + PickerHeight - 1), visible_rows.shift);
+    for cell in 0 .. cells {
+        let recipe = recipe_info(start + cell);
+        let x = recipe_x(cell);
+        let y = recipe_y(cell) - visible_rows.offset;
+        if recipe.known {
+            recipe_name(recipe, x, y, 16);
+        } else {
+            layout::text(locked, x + 24, y, 16, 24, Disabled);
+        }
+    }
+    paint::end_clip();
+    let middle = PickerX + PickerWidth / 2 - 12;
+    if first > 0 {
+        widgets::arrow(false, f32(middle), f32(PickerY + 2));
+    }
+    if first + RecipeSlots < count {
+        widgets::arrow(true, f32(middle), f32(PickerY + PickerHeight - 9));
+    }
+}
+fn cook_x(slot: i32) -> i32 {
+    return PickerX + 8 + slot % CookColumns * 90;
+}
+fn cook_y(slot: i32) -> i32 {
+    return PickerY + 2 + slot / CookColumns * 104;
+}
+fn cooks(selected: i32, focused: bool) {
+    let count = party::summary().members;
+    for slot in 0 .. count {
+        let x = cook_x(slot);
+        let y = cook_y(slot);
+        if focused && slot == selected {
+            layout::highlight(x, y, 72, 96, 255);
+        }
+        paint::portrait(Portrait::Party(slot), f32(x + 4), f32(y));
+        let vitals = party::member(Actor::Formation(slot));
+        widgets::gauge(false, f32(x), f32(y + 63), 16.0, 18.0, vitals.hp, vitals.max_hp, GaugeLayout::Unlabelled);
+        widgets::gauge(true, f32(x), f32(y + 79), 16.0, 18.0, vitals.tp, vitals.max_tp, GaugeLayout::Unlabelled);
+    }
+}
+fn picker(focus: Focus, choose_recipe: bool, active: bool, modal: bool, left: i32, opacity: i32) {
+    let row = cooking_state::view.row - cooking_state::view.first;
+    let slot = cooking_state::view.slot;
+    paint::offset(f32(left), 0.0);
+    if choose_recipe {
+        recipes(cooking_state::view.row, cooking_state::view.first, focus == Focus::Recipes, active);
+    } else {
+        cooks(slot, focus == Focus::Cooks);
+    }
+    paint::offset(0.0, 0.0);
+    paint::opacity(255);
+    paint::plane(skin::pick(modal, 1, 2));
+    let x = HeaderX + 12 + left;
+    let y = HeaderY + skin::pick(choose_recipe, 32, 8);
+    if focus != Focus::Header {
+        widgets::cursor(f32(x), f32(y), paint::Cursor::Fixed(opacity / 2));
+    }
+    if menu::skin::cursor_visible() {
+        let alpha = skin::pick(modal, opacity / 2, opacity);
+        if focus == Focus::Recipes {
+            widgets::cursor(f32(recipe_x(row) + left), f32(recipe_y(row) + 8), paint::Cursor::Trail(alpha));
+        } else if focus == Focus::Cooks {
+            widgets::cursor(f32(cook_x(slot) + left), f32(cook_y(slot) + 48), paint::Cursor::Trail(alpha));
+        } else {
+            widgets::cursor(f32(x), f32(y), paint::Cursor::Trail(alpha));
+        }
+    }
+}
+fn warning() -> Text {
+    let kind = cooking_state::view.popup;
+    if kind == Popup::Full {
+        return view::label(captions::CookingFull);
+    }
+    if kind == Popup::Missing {
+        return view::label(captions::CookingMissing);
+    }
+    return view::label(captions::CookingUnknown);
+}
+fn result_frame(caption: Text, width: i32, height: i32, warning: bool) ->[i32; 2] {
+    let x =(640 - width) / 2;
+    let y =(448 - height) / 2;
+    let opacity = cooking_state::view.opacity;
+    paint::plane(2);
+    widgets::dim(opacity / 2, false);
+    paint::opacity(opacity);
+    paint::quad(paint::Area::Rect(f32(x - 12), f32(y - 12), f32(width + 24), f32(height + 24)), paint::Brush::Shade(warning), 0.0);
+    paint::plane(3);
+    widgets::frame(f32(x - 12), f32(y - 12), f32(width + 24), f32(height + 24), false, false, WindowStyle::Popup);
+    layout::text(caption, x, y, 24, 24, White);
+    return [x, y];
+}
+fn result(saved: i32) {
+    let dish = cooking::meal(true);
+    let mut outcome = view::label(captions::CookingFailure);
+    if dish.success {
+        outcome = view::label(captions::CookingSuccess);
+    }
+    let name = std::text::concat(view::label(captions::CookingResultJoin), recipe_info(saved).name);
+    let caption = std::text::concat(name, outcome);
+    let column = 192;
+    let pitch = 26;
+    let mut width = layout::width(caption, 24);
+    let count = math::max(1, dish.effect_count);
+    let mut effects = dish.effects;
+    for i in 0 .. count {
+        let mut item = effects[i];
+        if dish.effect_count == 0 {
+            item.name = view::label(captions::CookingNoEffect);
+        } else if item.recovery >= 0 {
+            let amount = std::text::concat(format::decimal(item.recovery), std::text::literal("%"));
+            item.name = std::text::concat(std::text::concat(item.name, std::text::literal(" ")), amount);
+        }
+        effects[i] = item;
+        width = math::max(width, column + layout::width(item.name, 16));
+    }
+    let height = math::max(dish.ingredients, count) * pitch + 28;
+    let origin = result_frame(caption, width, height, false);
+    for row in 0 .. dish.ingredients {
+        ingredient(cooking::ingredient(Source::Meal, row), origin[0], origin[1] + 30 + row * pitch, White);
+    }
+    for row in 0 .. count {
+        layout::text(effects[row].name, origin[0] + column, origin[1] + 30 + row * pitch, 16, 24, White);
+    }
+}
+pub task run() {
+    skin::background();
+    let fade = cooking_state::view.fade;
+    let left = 0 - fade * 402 / 256;
+    let right = fade * 244 / 256;
+    let focus = cooking_state::view.focus;
+    let choose_recipe = cooking_state::choose_recipe;
+    let saved = cooking_state::view.saved.recipe;
+    let recipe = cooking_state::view.recipe;
+    // A dismissed popup still dims the cursor while fading. Its consumed
+    // ingredients immediately give way to the current recipe's requirements.
+    let kind = cooking_state::view.popup;
+    let popup = kind != Popup::None;
+    let active = cooking_state::view.active;
+    let meal = kind == Popup::Meal;
+    let global_popup = popup_state::opacity != 0;
+    paint::opacity(255 - fade);
+    typography::heading(view::label(captions::Cooking), 16, 16 - fade * 76 / 256, 32);
+    if focus == Focus::Header && !active {
+        let label = view::label(captions::CookingCook);
+        let x = 624 - layout::width(label, 24);
+        let y = 20 - fade * 44 / 256;
+        paint::button(10, f32(x - 24), f32(y));
+        layout::text(label, x, y, 24, 24, White);
+    }
+    paint::offset(f32(right), 0.0);
+    layout::frame(IngredientsX, IngredientsY, IngredientsWidth, 266);
+    descriptions(recipe, fade);
+    paint::offset(f32(left), 0.0);
+    header(recipe, saved, focus, choose_recipe);
+    paint::offset(f32(right), 0.0);
+    ingredients(recipe, active && meal);
+    picker(focus, choose_recipe, active, popup || global_popup, left, 255 - fade);
+    if popup && !global_popup {
+        if meal {
+            result(saved);
+        } else {
+            let caption = warning();
+            result_frame(caption, layout::width(caption, 24), 24, true);
+        }
+        paint::opacity(255);
+    }
+    popup::draw();
+}

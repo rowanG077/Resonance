@@ -1,0 +1,18 @@
+script library;
+pub enum Focus {
+    Header,
+    Cooks,
+    Recipes,
+}
+pub enum Popup {
+    None,
+    Meal,
+    Full,
+    Missing,
+    Unknown,
+}
+// Keep page jumps, cursor movement and the visible recipe cells in sync.
+pub const RecipeSlots: i32 = 14;
+pub const RecipeColumns: i32 = 2;
+pub const CookColumns: i32 = 4;
+pub const ScrollTicks: i32 = 5;

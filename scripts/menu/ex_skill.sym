@@ -1,0 +1,319 @@
+script menu;
+use std::math;
+use menu::editor::Request;
+use menu::editor::Result;
+use menu::ex_state::inventory;
+use menu::ex_state::Caption;
+use menu::ex_state::Cursor;
+use menu::ex_state::view;
+use menu::prompt;
+use game::ui;
+use game::ui::Action;
+use game::page;
+use game::party;
+use game::ex_skill;
+use menu::paint::ex_board::Focus;
+use menu::common;
+use menu::paint::ex_board::Rows;
+use menu::paint::ex_board::ScrollTicks;
+const Navigate: i32 = 1;
+const Confirm: i32 = 2;
+const Cancel: i32 = 3;
+const Error: i32 = 4;
+const Page: i32 = 38;
+const FadeStep: i32 = 32;
+fn slots(old: Cursor, action: Action) -> Cursor {
+    let mut c = old;
+    let delta = common::delta(action);
+    if delta != 0 {
+        let mut next = c.slot + delta;
+        // The right column skips slots without an EX gem.
+        if c.focus == Focus::Skills {
+            let equipped = ex_skill::gems().slots;
+            while next >= 0 && next < 4 && equipped[next].level == 0 {
+                next += delta;
+            }
+        }
+        if next >= 4 {
+            return c;
+        }
+        if next < 0 {
+            c.focus = Focus::Character;
+        } else {
+            c.slot = next;
+        }
+    } else if c.focus == Focus::Gems && action == Action::Right {
+        if ex_skill::gems().slots[c.slot].level == 0 {
+            ui::cue(Error);
+            return c;
+        }
+        c.focus = Focus::Skills;
+    } else if c.focus == Focus::Skills && action == Action::Left {
+        c.focus = Focus::Gems;
+    } else if c.focus == Focus::Skills && action == Action::Right {
+        if ex_skill::compound(c.slot, - 1, - 1).count == 0 {
+            return c;
+        }
+        c.focus = Focus::Compounds;
+        c.compound = 0;
+    } else if action == Action::Confirm {
+        if c.focus == Focus::Gems {
+            if inventory(ex_skill::gems()).count == 0 {
+                ui::cue(Error);
+                return c;
+            }
+            c.gem = 0;
+            c.first = 0;
+            c.focus = Focus::GemList;
+        } else {
+            let gems = ex_skill::gems();
+            let slot = gems.slots[c.slot];
+            c.skill = math::max(0, slot.skill_index - gems.levels[slot.level - 1].first);
+            c.first = math::max(0, c.skill - Rows + 1);
+            c.focus = Focus::SkillList;
+        }
+        c.scroll = 0;
+        c.preview = 0;
+        ui::cue(Confirm);
+        return c;
+    } else {
+        return c;
+    }
+    c.first = 0;
+    ui::cue(Navigate);
+    return c;
+}
+fn list(old: Cursor, action: Action) -> Cursor {
+    let mut c = old;
+    let gem_list = c.focus == Focus::GemList;
+    if action == Action::Confirm {
+        if gem_list {
+            let gems = ex_skill::gems();
+            c.pending_gem = inventory(gems).levels[c.gem];
+            if gems.slots[c.slot].level == c.pending_gem {
+                ui::cue(Error);
+                return c;
+            }
+            c.focus = Focus::Confirm;
+            c.yes = true;
+        } else {
+            if !ex_skill::apply(c.slot, ex_skill::Edit::Skill(c.skill)) {
+                ui::cue(Error);
+                return c;
+            }
+            c.preview_closing = true;
+        }
+        ui::cue(Confirm);
+        return c;
+    }
+    let mut count = 0;
+    let mut row = c.skill;
+    if gem_list {
+        count = inventory(ex_skill::gems()).count;
+        row = c.gem;
+    } else {
+        let gems = ex_skill::gems();
+        count = gems.levels[gems.slots[c.slot].level - 1].skills;
+    }
+    let before = row;
+    let paging = action == Action::PageUp || action == Action::PageDown;
+    if paging {
+        if action == Action::PageUp {
+            c.first = math::max(0, c.first - Rows);
+        } else {
+            c.first = math::min(c.first + Rows, math::max(0, count - Rows));
+        }
+        row = math::clamp(row, c.first, math::min(c.first + Rows, count) - 1);
+    } else {
+        row = math::clamp(row + common::delta(action), 0, count - 1);
+        c.first = math::clamp(c.first, row - Rows + 1, row);
+        c.scroll = math::clamp(c.first - old.first, - 1, 1);
+    }
+    if gem_list {
+        c.gem = row;
+    } else {
+        c.skill = row;
+    }
+    if before != row || old.first != c.first {
+        if paging {
+            ui::cue(Page);
+        } else {
+            ui::cue(Navigate);
+        }
+    }
+    return c;
+}
+fn question(old: Cursor, action: Action) -> Cursor {
+    let mut c = old;
+    if common::delta(action) != 0 {
+        c.yes = !c.yes;
+        ui::cue(Navigate);
+    } else if action == Action::Confirm {
+        if !c.yes {
+            c.focus = Focus::GemList;
+            ui::cue(Cancel);
+        } else if ex_skill::apply(c.slot, ex_skill::Edit::Gem(c.pending_gem)) {
+            // Crossfade the old gem preview into the new stat comparison.
+            c.focus = Focus::SkillList;
+            c.skill = 0;
+            c.first = 0;
+            c.scroll = 0;
+            c.preview = 0;
+            c.previous = 255;
+            ui::cue(Confirm);
+        } else {
+            ui::cue(Error);
+        }
+    }
+    return c;
+}
+fn input(old: Cursor, action: Action) -> Cursor {
+    let mut c = old;
+    let board = c.focus == Focus::Character || c.focus == Focus::Gems || c.focus == Focus::Skills;
+    if action == Action::Cancel {
+        if board {
+            common::select_parent();
+            c.closing = true;
+        } else if c.focus == Focus::Compounds {
+            c.focus = Focus::Skills;
+            ui::cue(Navigate);
+            return c;
+        } else if c.focus == Focus::Confirm {
+            c.focus = Focus::GemList;
+        } else {
+            c.preview_closing = true;
+        }
+        ui::cue(Cancel);
+        return c;
+    }
+    let tab = action == Action::PreviousTab || action == Action::NextTab;
+    let horizontal = action == Action::Left || action == Action::Right;
+    if board &&(tab || c.focus == Focus::Character && horizontal) {
+        let mut step = 1;
+        if action == Action::PreviousTab || action == Action::Left {
+            step = - 1;
+        }
+        common::select_character(common::wrap(ui::context().character, party::summary().members, step));
+        if c.focus == Focus::Skills && ex_skill::gems().slots[c.slot].level == 0 {
+            c.focus = Focus::Gems;
+        }
+        c.first = 0;
+        ui::cue(Navigate);
+    } else if c.focus == Focus::Character {
+        if action == Action::Confirm || action == Action::Down {
+            c.focus = Focus::Gems;
+            c.slot = 0;
+            ui::cue(Confirm);
+        }
+    } else if c.focus == Focus::Gems || c.focus == Focus::Skills {
+        return slots(c, action);
+    } else if c.focus == Focus::GemList || c.focus == Focus::SkillList {
+        return list(c, action);
+    } else if c.focus == Focus::Confirm {
+        return question(c, action);
+    } else if c.focus == Focus::Compounds {
+        if action == Action::Left {
+            c.focus = Focus::Skills;
+            ui::cue(Navigate);
+        } else if common::delta(action) != 0 {
+            let count = ex_skill::compound(c.slot, - 1, - 1).count;
+            c.compound = math::clamp(c.compound + common::delta(action), 0, count - 1);
+            if c.compound != old.compound {
+                ui::cue(Navigate);
+            }
+        }
+    }
+    return c;
+}
+fn has_preview(c: Cursor) -> bool {
+    return c.focus == Focus::GemList || c.focus == Focus::SkillList || c.focus == Focus::Confirm;
+}
+fn update(old: Cursor, action: Action) -> Cursor {
+    let mut c = old;
+    // The last tick of a preview or scroll also accepts input.
+    if c.preview_closing {
+        c.preview = math::max(0, c.preview - FadeStep);
+        if c.preview != 0 {
+            return c;
+        }
+        c.preview_closing = false;
+        if c.focus == Focus::GemList {
+            c.focus = Focus::Gems;
+        } else {
+            c.focus = Focus::Skills;
+        }
+    } else if has_preview(c) && c.preview < 255 {
+        c.preview = math::min(255, c.preview + FadeStep);
+        c.previous = math::max(0, c.previous - FadeStep);
+        if c.preview < 255 {
+            return c;
+        }
+    }
+    if c.scroll != 0 {
+        c.scroll =(c.scroll + math::clamp(c.scroll, - 1, 1)) % ScrollTicks;
+        if c.scroll != 0 {
+            return c;
+        }
+    }
+    c = input(c, action);
+    if c.focus == Focus::Confirm {
+        c.popup = math::min(255, c.popup + FadeStep);
+    } else {
+        c.popup = math::max(0, c.popup - FadeStep);
+    }
+    return c;
+}
+fn caption(c: Cursor) -> Caption {
+    let mut text = Caption {
+        gem: 0,
+        skill: 0 };
+    if c.focus == Focus::Gems {
+        text.gem = ex_skill::gems().slots[c.slot].level;
+    } else if c.focus == Focus::GemList {
+        text.gem = inventory(ex_skill::gems()).levels[c.gem];
+    } else if c.focus == Focus::Confirm {
+        text.gem = c.pending_gem;
+    } else if c.focus == Focus::Skills || c.focus == Focus::SkillList {
+        let gems = ex_skill::gems();
+        let slot = gems.slots[c.slot];
+        let mut index = slot.skill_index;
+        if c.focus == Focus::SkillList {
+            index = gems.levels[slot.level - 1].first + c.skill;
+        }
+        if index >= 0 {
+            text.skill = gems.skills[index];
+        }
+    } else if c.focus == Focus::Compounds {
+        text.skill = ex_skill::compound(c.slot, - 1, c.compound).id;
+    }
+    return text;
+}
+pub task run(request: Request) -> Result {
+    view.caption = caption(view);
+    if game::ui::route().entering {
+        view.fade = 255;
+        view.prior = view.caption;
+    }
+    while true {
+        if await prompt::begin() {
+            if view.blend == 255 {
+                view.prior = view.caption;
+            }
+            view.fade = common::slide(view.fade, view.closing);
+            if view.fade == 0 {
+                view = update(view, ui::action());
+                view.caption = caption(view);
+            }
+            if view.closing && view.fade == 255 {
+                return Result::Closed(ui::context().character);
+            }
+            let changed = view.caption.gem != view.prior.gem || view.caption.skill != view.prior.skill;
+            view.blend = 255 - common::description(255 - view.blend, changed);
+        } else {
+            let ready = !has_preview(view) || view.preview == 255;
+            page::motion(0, 0, view.fade == 0 && !view.closing && !view.preview_closing && view.scroll == 0 && ready && view.previous == 0);
+            page::paint();
+        }
+        await ui::next_tick();
+    }
+}

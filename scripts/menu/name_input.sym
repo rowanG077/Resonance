@@ -1,0 +1,9 @@
+script library;
+// Navigation and drawing share the same grid and editable name length.
+pub const Columns: i32 = 13;
+pub const Cells: i32 = 6;
+pub enum Focus {
+    Name,
+    Keyboard,
+    Commands,
+}

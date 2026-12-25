@@ -1,0 +1,25 @@
+script library;
+use std::math;
+use menu::status_state;
+use game::page;
+use game::party;
+use game::ui;
+// Both pages draw the same sheet. Freeze the outgoing member through the
+// entire blend, even when another character switch arrives mid-transition.
+pub fn remember() {
+    if status_state::portrait_fade == 0 {
+        status_state::previous = party::member(party::Actor::Formation(ui::context().character)).index;
+    }
+}
+pub fn portrait() {
+    let blend = status_state::portrait_fade;
+    if blend != 0 {
+        status_state::portrait_fade = math::max(0, blend - 16);
+    } else if status_state::previous != party::member(party::Actor::Formation(ui::context().character)).index {
+        status_state::portrait_fade = 240;
+    }
+}
+pub fn paint(settled: bool) {
+    page::motion(0, 0, settled && status_state::portrait_fade == 0);
+    page::paint();
+}

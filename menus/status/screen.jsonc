@@ -1,0 +1,12 @@
+{
+  "access": "status",
+  "paint": "menu::paint::status",
+  "module": "menu::status",
+  "entries": {
+    "menus/main": {
+      "label": "status",
+      "order": 40,
+      "pick_character": true
+    }
+  }
+}

@@ -1,0 +1,73 @@
+script library;
+use menu::paint::ex_board::Focus;
+use game::ex_skill;
+pub struct Inventory {
+    count: i32,
+    levels: [i32; 5],
+}
+pub fn inventory(source: ex_skill::Gems) -> Inventory {
+    let mut list = Inventory {
+        count: 0,
+        levels: [0, 0, 0, 0, 0] };
+    if source.available {
+        for i in 0 .. 5 {
+            if source.levels[i].count > 0 {
+                list.levels[list.count] = i + 1;
+                list.count += 1;
+            }
+        }
+    }
+    return list;
+}
+// Remember a level or a catalogue handle so changing the character or
+// consuming the final gem cannot change the outgoing description.
+pub struct Caption {
+    gem: i32,
+    skill: i32,
+}
+pub struct Cursor {
+    focus: Focus,
+    slot: i32,
+    gem: i32,
+    skill: i32,
+    compound: i32,
+    first: i32,
+    scroll: i32,
+    preview: i32,
+    previous: i32,
+    popup: i32,
+    preview_closing: bool,
+    yes: bool,
+    pending_gem: i32,
+    fade: i32,
+    closing: bool,
+    caption: Caption,
+    prior: Caption,
+    blend: i32,
+}
+pub instance view: Cursor = Cursor {
+    focus: Focus::Gems,
+    slot: 0,
+    gem: 0,
+    skill: 0,
+    compound: 0,
+    first: 0,
+    scroll: 0,
+    preview: 0,
+    previous: 0,
+    popup: 0,
+    preview_closing: false,
+    yes: false,
+    pending_gem: 0,
+    fade: 0,
+    closing: false,
+    caption: Caption {
+        gem: 0,
+        skill: 0,
+    },
+    prior: Caption {
+        gem: 0,
+        skill: 0,
+    },
+    blend: 255,
+};

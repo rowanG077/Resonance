@@ -1,0 +1,132 @@
+script menu;
+use std::math;
+use menu::widgets;
+use menu::popup_state;
+use menu::rename_state;
+use menu::paint::popup;
+use game::paint;
+use game::rename;
+use menu::layout;
+use menu::paint::typography;
+use game::view;
+use menu::name_input::Cells;
+use menu::name_input::Columns;
+use menu::name_input::Focus;
+use menu::skin;
+use std::text;
+use std::text::Text;
+const White: i32 = 9;
+struct Anchor {
+    x: f32,
+    y: f32,
+}
+fn hints(x: i32, editor: rename::Draft) {
+    paint::button(10, f32(x), 58.0);
+    layout::text(editor.delete, x + 24, 58, 24, 24, White);
+    paint::button(12, f32(x), 84.0);
+    layout::text(editor.default, x + 24, 84, 24, 24, White);
+}
+// Separate five-key groups, with an extra gap every ten keys.
+fn gap(col: i32) -> i32 {
+    return col / 5 * 4 + col / 10 * 8;
+}
+fn key_x(col: i32, pitch: i32) -> i32 {
+    return 156 + col * pitch + gap(col);
+}
+fn keyboard(top: i32, active: bool, keys: Text) -> Anchor {
+    let rows =(text::length(keys) + Columns - 1) / Columns;
+    let dx =(328 - gap(Columns - 1)) / Columns;
+    let dy = 224 / rows;
+    let width = math::min(20, dx);
+    let height = math::min(24, dy);
+    let left = key_x(rename_state::view.column, dx);
+    let y = top + 4 + rename_state::view.row * dy;
+    layout::frame(140, top, 344, 232);
+    if active {
+        layout::highlight(left, y, width, height, 255);
+    }
+    for i in 0 .. text::length(keys) {
+        let x = key_x(i % Columns, dx);
+        let row = top + 4 + i / Columns * dy;
+        layout::text(text::char_at(keys, i), x, row, width, height, White);
+    }
+    return Anchor {
+        x: f32(left),
+        y: f32(y + height / 3),
+    };
+}
+fn name_line(left: i32, active: bool, value: Text) -> Anchor {
+    // A translated preset or a saved override can fill more cells than the editor.
+    let pitch = 240.0 / f32(math::max(Cells, text::length(value)));
+    let mut width = pitch;
+    if width > 32.0 {
+        width = 32.0;
+    }
+    let x = f32(left + 16);
+    let caret = x + f32(rename_state::view.position) * pitch;
+    layout::frame(left, 64, 272, 38);
+    widgets::highlight(caret, 68.0, width, 32.0, skin::pick(active, 255, 127));
+    for i in 0 .. text::length(value) {
+        paint::text(text::char_at(value, i), x + f32(i) * pitch, 68.0, width, 32.0, White);
+    }
+    if !active {
+        widgets::cursor(caret, 84.0, paint::Cursor::Fixed(127));
+    }
+    return Anchor {
+        x: caret,
+        y: 84.0,
+    };
+}
+fn commands(left: i32, active: bool, labels: [Text; 3]) -> Anchor {
+    layout::frame(left, 20, 324, 32);
+    let mut x = left + 8;
+    let mut selected = x;
+    let command = rename_state::view.command;
+    for i in 0 .. 3 {
+        let label = labels[i];
+        let width = layout::width(label, 24);
+        if active && i == command {
+            layout::highlight(x, 24, width, 24, 255);
+            selected = x;
+        }
+        layout::text(label, x, 24, 24, 24, White);
+        x += width + 12;
+    }
+    return Anchor {
+        x: f32(selected),
+        y: 32.0,
+    };
+}
+pub task run() {
+    skin::background();
+    let mut anchor = Anchor {
+        x: 0.0,
+        y: 0.0,
+    };
+    let mut alpha = 0;
+    if !rename_state::view.pending {
+        let fade = rename_state::view.fade;
+        let focus = rename_state::view.focus;
+        alpha = 255 - fade;
+        paint::opacity(alpha);
+        let editor = rename::draft(rename_state::view.position);
+        typography::heading(editor.heading, 16, 16 - fade * 76 / 256, 32);
+        if focus == Focus::Name {
+            hints(416 + fade * 224 / 256, editor);
+        }
+        let key = keyboard(144 + fade * 308 / 256, focus == Focus::Keyboard, editor.keyboard);
+        anchor = name_line(48 - fade * 304 / 256, focus == Focus::Name, editor.value);
+        let command = commands(312 + fade * 320 / 256, focus == Focus::Commands, editor.commands);
+        if focus == Focus::Keyboard {
+            anchor = key;
+        } else if focus == Focus::Commands {
+            anchor = command;
+        }
+        paint::opacity(255);
+    }
+    paint::plane(skin::pick(popup_state::opacity != 0, 1, 2));
+    if menu::skin::cursor_visible() {
+        widgets::cursor(anchor.x, anchor.y, paint::Cursor::Trail(alpha));
+    }
+    popup::draw();
+}
