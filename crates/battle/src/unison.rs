@@ -10,7 +10,6 @@ use std::{collections::BTreeSet, sync::Arc};
 const WINDUP_TICKS: u16 = 60;
 const OPENER_PROTECTION_TICKS: u32 = 60;
 const FIRST_SELECTION_TICKS: u16 = 90;
-const COMBINATION_POSE_TICKS: u16 = 60;
 const START_GRADE: i64 = 50;
 const RETAIN_GAUGE_PERCENT: u16 = 10;
 const CAMERA_MIN_RADIUS: f32 = 1800.;
@@ -107,6 +106,7 @@ pub struct UnisonCombination {
 
 #[derive(Debug, Clone)]
 pub struct UnisonPrelude {
+    pub duration: u16,
     pub camera: CameraPose,
     pub color: Option<[u8; 3]>,
     pub effect: EffectAppearance,
@@ -127,6 +127,7 @@ pub struct UnisonDefinition {
     pub windup_effect: EffectAppearance,
     pub windup_sound: Sound,
     pub windup_color: Option<[u8; 3]>,
+    pub entry_recovery: u16,
     /// None means the catalogue is unavailable, not that no combination exists.
     /// Some must contain the complete ordered recipe catalogue.
     pub recipes: Option<Vec<UnisonRecipe>>,
@@ -1022,7 +1023,7 @@ impl State {
                 run.elapsed = 0;
                 return Ok(());
             }
-            UnisonPhase::CombinationPose if run.elapsed > COMBINATION_POSE_TICKS => {
+            UnisonPhase::CombinationPose if run.elapsed > run.deadline => {
                 run.launch_combination(battle, definition, cues)?;
             }
             UnisonPhase::Combined if run.elapsed > run.deadline => {
@@ -1264,10 +1265,13 @@ impl Run {
             },
             cues,
         )?;
-        self.deadline = self.deadline.max(
-            self.elapsed
-                .saturating_add(selection.arte.duration.max(duration)),
-        );
+        let end = self
+            .elapsed
+            .saturating_add(selection.arte.duration.max(duration));
+        // An arte that ends inside the existing recovery window adds no extra time.
+        if end > self.deadline {
+            self.deadline = end.saturating_add(definition.entry_recovery);
+        }
         Ok(())
     }
 
@@ -1383,6 +1387,7 @@ impl Run {
             priority: 2,
         });
         self.phase = UnisonPhase::CombinationPose;
+        self.deadline = prelude.duration;
         self.elapsed = 1;
         self.orbit = None;
         self.camera = Some(prelude.camera);

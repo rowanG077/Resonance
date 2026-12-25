@@ -1416,8 +1416,15 @@ contact interval and optional Sound voice. A placement supplies distance, altitu
 duration. Its arte key is also its recipe ingredient by default. Set `matches`
 only when the arte counts as a different ingredient. The alias keeps its own
 placement and timing. A member can select a learned offensive arte for Unison
-when it targets an enemy and has a placement. Elemental variants use their
-base arte’s placement. An arte without a placement remains usable in normal combat.
+when it targets an enemy, has a placement and lacks the `summon` flag.
+Elemental variants use their base arte’s placement. An arte without a placement
+remains usable in normal combat.
+
+The host sets three intervals in battle ticks. When an arte would finish
+after the current deadline, `entry_recovery` extends the deadline past its end.
+An overlapping arte that finishes sooner leaves the deadline unchanged.
+`prelude.duration` controls the joint pose before a combination, and
+`combination_recovery` extends the combination's duration.
 
 Each combination has a keyed scene, explicit participant count, alternative
 ordered ingredient lists, duration and optional camera pitch/native provenance.

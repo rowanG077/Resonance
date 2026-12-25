@@ -291,7 +291,9 @@ pub(crate) fn prepare_host(
                     .catalogue::<resonance_content::battle_scene::document::Definition>()?
                     .resolve(&combination.scene)?,
             )?),
-            duration: combination.duration,
+            duration: combination
+                .duration
+                .saturating_add(host.combination_recovery),
             camera_pitch: combination.camera_pitch,
             prelude_x,
             ingredients,
@@ -313,8 +315,10 @@ pub(crate) fn prepare_host(
         windup_effect: effect,
         windup_sound: sound,
         windup_color: Some(host.windup_color),
+        entry_recovery: host.entry_recovery,
         recipes: Some(recipes),
         combination_prelude: Some(UnisonPrelude {
+            duration: host.prelude.duration,
             camera: CameraPose {
                 eye: host.prelude.camera_eye,
                 focus: host.prelude.camera_target,

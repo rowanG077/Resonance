@@ -58,7 +58,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             id.try_into()?,
             NativePlacement {
                 native_id: pe::half(row, 0)?,
-                altitude: pe::word(row, 0x50)?,
+                altitude: u32::from(row[0x53]),
                 distance: pe::half(row, 0x54)?,
                 duration: pe::half(row, 0x56)?,
             },
@@ -193,7 +193,10 @@ fn host(
         restore_height: scalar(image, 0x882e7c)?,
         windup_rate: scalar(image, 0x72f3b8)?,
         windup_color: [image.slice(0x46fdd2, 1)?[0]; 3],
+        entry_recovery: u16::from(image.slice(0x472d35, 1)?[0]),
+        combination_recovery: u16::from(image.slice(0x471ddf, 1)?[0]),
         prelude: Prelude {
+            duration: u16::from(image.slice(0x471c7c, 1)?[0]),
             // Steam subtracts slot * spacing from first_x. Three scene
             // comparisons reverse the subtraction before placing the actors.
             first_x: double(image, 0x883ef8)?,

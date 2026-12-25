@@ -67,7 +67,10 @@ impl Unison {
         entry: &arte::document::Entry,
     ) -> Option<(&arte::document::Key, &Placement)> {
         let capabilities = &entry.rules.capabilities;
-        if !capabilities.offensive || capabilities.target != arte::TechniqueTarget::Enemy {
+        if capabilities.summon
+            || !capabilities.offensive
+            || capabilities.target != arte::TechniqueTarget::Enemy
+        {
             return None;
         }
         self.ingredient(key)

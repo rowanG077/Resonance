@@ -149,6 +149,7 @@ fn party_fixture(combination: bool, participants: [u8; 2]) -> Battle {
             },
             windup_sound: Sound::Stream(1),
             windup_color: Some([1, 2, 3]),
+            entry_recovery: 0,
             recipes: combination.then(|| {
                 vec![UnisonRecipe {
                     id: crate::UnisonRecipeId(1),
@@ -173,6 +174,7 @@ fn party_fixture(combination: bool, participants: [u8; 2]) -> Battle {
                 }]
             }),
             combination_prelude: combination.then_some(UnisonPrelude {
+                duration: 60,
                 camera: CameraPose {
                     eye: [0., 100., 100.],
                     focus: [0.; 3],

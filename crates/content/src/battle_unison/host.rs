@@ -11,12 +11,16 @@ pub struct Host {
     pub restore_height: f32,
     pub windup_rate: f32,
     pub windup_color: [u8; 3],
+    /// Extra time when a selected arte extends the current phase.
+    pub entry_recovery: u16,
+    pub combination_recovery: u16,
     pub prelude: Prelude,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Prelude {
+    pub duration: u16,
     pub first_x: f32,
     /// Signed offset from the first performer to the second.
     pub spacing: f32,
