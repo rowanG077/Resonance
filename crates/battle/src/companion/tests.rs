@@ -681,7 +681,7 @@ fn ranged_companion_with_a_melee_only_form_falls_back_to_normals() -> Result<()>
 }
 
 #[test]
-fn grounded_companion_falls_back_to_normals_with_only_an_aerial_arte_enabled() -> Result<()> {
+fn grounded_companion_uses_normals_unless_ordered_to_jump_for_an_aerial_arte() -> Result<()> {
     let owner = ActorId(2);
     let mut prepared = prepared_combo_arte(true)?;
     let setup = &mut prepared.resources.actor_setup[owner.index()];
@@ -689,14 +689,32 @@ fn grounded_companion_falls_back_to_normals_with_only_an_aerial_arte_enabled() -
     companion.character = Some(crate::Character::Regal);
     companion.initial_policy = [1, 1, 6];
     setup.techniques[0].capabilities.regal_family = Some(crate::RegalArteFamily::Aerial);
-    let battle = prepared.finish()?;
+    setup.techniques[0].player_range = [0., 50.];
+    let action = setup.techniques[0].action;
+    let mut battle = prepared.finish()?;
     let mut random = battle.random;
     let opening = selector(&battle, owner, &mut random, None).opening()?;
     let OpeningAction::Action { request, .. } = opening.action else {
         panic!("Regal should approach for a normal attack");
     };
     assert!(battle.prepared.actions[request.action].normal.is_some());
-    Ok(())
+
+    let target = ActorId(3);
+    let tp = battle.actors[owner.index()].tp;
+    assert!(battle.queue_technique_target(owner, action, target)?);
+    battle.step(crate::BattleInput::default())?;
+    assert_eq!(battle.activity(owner), crate::Activity::Approaching);
+    for _ in 0..120 {
+        battle.step(crate::BattleInput::default())?;
+        if let Some((_, sequence)) = battle.sequences().find(|(_, row)| row.actor == owner) {
+            assert_eq!((sequence.action, sequence.target), (action, target));
+            assert!(battle.actors[owner.index()].position[1] > 175.);
+            assert_eq!(battle.pending_technique(owner), None);
+            assert_eq!(battle.actors[owner.index()].tp, tp - 5);
+            return Ok(());
+        }
+    }
+    panic!("Regal should jump and use the ordered aerial arte");
 }
 
 #[test]

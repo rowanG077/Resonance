@@ -305,7 +305,17 @@ impl Battle {
         &self,
         actor: ActorId,
         action: crate::ActionKey,
+        range: [f32; 2],
+    ) -> Result<ActionCandidate, Rejection> {
+        self.approach_candidate(actor, action, range, false)
+    }
+
+    pub(crate) fn approach_candidate(
+        &self,
+        actor: ActorId,
+        action: crate::ActionKey,
         mut range: [f32; 2],
+        jump_before_attack: bool,
     ) -> Result<ActionCandidate, Rejection> {
         let owner = &self.actors[actor.index()];
         let definition = self
@@ -325,7 +335,7 @@ impl Battle {
             return Err(Rejection::Unavailable);
         }
         if let Some(capabilities) = technique {
-            if !self.aerial_arte_available(actor, capabilities)
+            if (!jump_before_attack && !self.aerial_arte_available(actor, capabilities))
                 || !self.action_family_available(actor, action)
                 || self.prepared.special_guard(actor).is_some_and(|row| {
                     row == action && !self.special_guard_admission_allowed(actor, action)

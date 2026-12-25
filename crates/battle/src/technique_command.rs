@@ -418,7 +418,11 @@ impl Battle {
             return self.start_special_guard(actor, action, cues);
         }
         let range = self.selection_technique(actor, binding).player_range;
-        let Ok(candidate) = self.action_candidate(actor, action, range) else {
+        // A queued dive jumps on arrival and checks its attack height on descent.
+        let jump_before_attack = binding.capabilities.target == TechniqueTarget::Enemy
+            && self.pending_aerial_jump(actor, Some(action));
+        let Ok(candidate) = self.approach_candidate(actor, action, range, jump_before_attack)
+        else {
             return Ok(false);
         };
         if binding.capabilities.target != TechniqueTarget::Enemy {
