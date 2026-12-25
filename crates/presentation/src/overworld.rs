@@ -1757,41 +1757,40 @@ fn model_pose(
                 ])
                 .unwrap()
             }
-            Model::Character(ref owner, rider) => {
+            Model::Character(ref owner, true) => {
+                let member = formation.iter().take(4).position(|key| key == owner);
+                visible = mount == Mount::Rheairds && member.is_some();
+                slot = Some(0);
+                if let Some(member) = member {
+                    let (position, lift) = flight_position(session, member);
+                    scale = Vec3::splat(lift);
+                    position
+                } else {
+                    state.position
+                }
+            }
+            Model::Character(ref owner, false) => {
                 heading = state.heading;
                 let leader = owner == scene.leader();
-                visible = if rider {
-                    mount == Mount::Rheairds && formation.iter().take(4).any(|key| key == owner)
-                } else {
-                    matches!(mount, Mount::Foot | Mount::Noishe) && leader
-                        || mount == Mount::Ship && state.mount == Mount::Foot && leader
-                };
-                slot = Some(if rider {
-                    0
-                } else if let Some(animation) = &scene.animation
-                    && leader
-                {
-                    animation.slot
-                } else if mount == Mount::Noishe && leader {
-                    4
-                } else {
-                    locomotion_slot(mount, session.travel.speed())
-                });
-                if rider {
-                    formation
-                        .iter()
-                        .take(4)
-                        .position(|key| key == owner)
-                        .map(|member| flight_position(session, member).0)
-                        .unwrap_or(state.position)
-                } else {
-                    Position::from_map([
-                        state.position.map()[0],
-                        state.position.map()[1],
-                        state.altitude,
-                    ])
-                    .unwrap()
-                }
+                visible = matches!(mount, Mount::Foot | Mount::Noishe) && leader
+                    || mount == Mount::Ship && state.mount == Mount::Foot && leader;
+                slot = Some(
+                    if let Some(animation) = &scene.animation
+                        && leader
+                    {
+                        animation.slot
+                    } else if mount == Mount::Noishe && leader {
+                        4
+                    } else {
+                        locomotion_slot(mount, session.travel.speed())
+                    },
+                );
+                Position::from_map([
+                    state.position.map()[0],
+                    state.position.map()[1],
+                    state.altitude,
+                ])
+                .unwrap()
             }
             Model::Actor(id) => {
                 heading = state.heading;
