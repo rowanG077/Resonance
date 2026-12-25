@@ -2323,8 +2323,7 @@ fn layout_with_camera(
                 )
             });
             let mut upper_top = head[1] - height - if wide { 43. * unit_y } else { 24. };
-            if !wide
-                && above
+            if above
                 && request.flags & flags::FRAMELESS == 0
                 && let Some((position, head_height)) = actor.zip(head_height)
             {
@@ -3666,29 +3665,38 @@ mod tests {
                         );
                     }
                 }
-                request.flags = flags::ABOVE;
                 request.height_offset = 0;
-                let (rect, _, above) = layout_with_camera(
-                    &font,
-                    &request,
-                    &player,
-                    &camera,
-                    &BTreeMap::new(),
-                    Some(300.),
-                    viewport,
-                )?;
-                assert!(above, "a clamped pointer may reach the speaker");
-                assert_eq!(rect[1], FRAME_MARGIN);
-                let (_, _, above) = layout_with_camera(
-                    &font,
-                    &request,
-                    &player,
-                    &camera,
-                    &BTreeMap::new(),
-                    Some(400.),
-                    viewport,
-                )?;
-                assert!(!above, "an overlapping close-up box must fit below instead");
+                let wide = DialogueViewport {
+                    layout: DialogueLayout {
+                        widescreen: true,
+                        scale: [0.8; 2],
+                        head_clearance: 2.,
+                        ..Default::default()
+                    },
+                    ..viewport
+                };
+                for (view, side, margin) in [
+                    (viewport, flags::ABOVE, FRAME_MARGIN),
+                    (wide, flags::AUTO_SIDE, wide.canvas([640., 95.])[1]),
+                ] {
+                    request.flags = side;
+                    let draw = |height| {
+                        layout_with_camera(
+                            &font,
+                            &request,
+                            &player,
+                            &camera,
+                            &BTreeMap::new(),
+                            Some(height),
+                            view,
+                        )
+                    };
+                    let (rect, _, above) = draw(300.)?;
+                    assert!(above, "a clamped pointer may reach the speaker");
+                    assert_eq!(rect[1], margin);
+                    assert!(!draw(400.)?.2, "an overlapping box must fit below instead");
+                }
+                request.flags = flags::ABOVE;
                 request.dimensions = Some([250, 50]);
                 for (anchor, [x, y]) in [
                     (DialogueAnchor::Screen([200., 200.]), [200., 200.]),
