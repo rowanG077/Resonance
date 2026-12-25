@@ -3,7 +3,7 @@ mod common;
 
 use resonance_content::{field::FieldAssets, session::SessionData};
 use resonance_events::{PersistentState, input::Button, party::Party};
-use resonance_game::field::{FieldEntry, FieldInput, FieldSession};
+use resonance_game::field::{FieldEntry, FieldInput, FieldSession, PreparedProgram};
 use std::sync::Arc;
 
 fn room(map: u32, position: [f32; 3]) -> FieldSession {
@@ -16,7 +16,8 @@ fn room(map: u32, position: [f32; 3]) -> FieldSession {
     )
     .unwrap();
     let script =
-        resonance_content::scenario::capture(&mut snapshot, &assets.script, &|| false).unwrap();
+        resonance_content::scenario::capture_prepared(&mut snapshot, &assets.script, &|| false)
+            .unwrap();
     let files = Arc::new(
         resonance_content::prepared::Files::from_snapshot(snapshot, || false, Default::default())
             .unwrap(),
@@ -53,7 +54,9 @@ fn room(map: u32, position: [f32; 3]) -> FieldSession {
         .memory
         .write(0x40, symphonia_script::Width::S32, 12_203_000)
         .unwrap();
-    let mut session = FieldSession::enter(&script, &assets, entry).unwrap();
+    let mut session =
+        FieldSession::enter_prepared(&PreparedProgram::new(script.program), &assets, entry)
+            .unwrap();
     for _ in 0..60 {
         step(&mut session, FieldInput::default());
     }
