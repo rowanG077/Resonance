@@ -50,6 +50,10 @@ mod escape_tests;
 #[cfg(test)]
 pub(crate) mod item_tests;
 #[cfg(test)]
+mod menu_failure_tests;
+#[cfg(test)]
+mod menu_trace_tests;
+#[cfg(test)]
 mod overlimit_tests;
 #[cfg(test)]
 mod petrify_tests;

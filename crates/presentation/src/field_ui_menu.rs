@@ -35,6 +35,9 @@ mod lettering;
 #[path = "field_ui_menu/script.rs"]
 pub(super) mod script;
 #[cfg(test)]
+#[path = "field_ui_menu/script_equivalence.rs"]
+mod script_equivalence;
+#[cfg(test)]
 #[path = "field_ui_menu/script_external.rs"]
 mod script_external;
 #[path = "field_ui_menu/shapes.rs"]
