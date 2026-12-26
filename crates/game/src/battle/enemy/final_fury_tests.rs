@@ -27,7 +27,7 @@ fn native_final_fury_enemy_prepares_its_explicit_skill_artwork() -> Result<()> {
     let slot = party.member_index(&lloyd).map_err(anyhow::Error::msg)?;
     party.members[slot].techniques = [first.clone()].into();
     party.members[slot].disabled_techniques.clear();
-    party.members[slot].shortcuts = [Some(first), None, None, None];
+    party.members[slot].set_active_shortcuts([Some(first), None, None, None]);
     let inputs = Assets::capture(
         &mut library.snapshot(),
         menus,

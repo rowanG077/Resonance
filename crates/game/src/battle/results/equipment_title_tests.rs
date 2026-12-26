@@ -1,35 +1,34 @@
 use super::item_tests::{
-    PreparedFixture, close_equipment as finish_equipment, enter_battle, prepared_fixture_with_party,
+    Display, PreparedFixture, close_equipment, enter_battle, native_item,
+    prepared_fixture_with_party,
 };
 use super::*;
+use crate::menu::Page;
 use resonance_content::diagnostics::Diagnostics;
 
-fn close_equipment(
-    fixture: &mut PreparedFixture,
-    edit: impl FnOnce(&mut Candidate) -> Result<()>,
-) -> Result<()> {
-    let (mut page, mut character) = fixture.candidate.begin_equipment(&mut fixture.battle, 0)?;
-    edit(&mut fixture.candidate)?;
-    finish_equipment(
-        &mut fixture.candidate,
-        &mut fixture.battle,
-        &mut page,
-        &mut character,
-    )
+fn wooden_blade_fixture() -> Result<PreparedFixture> {
+    prepared_fixture_with_party(&[1, 2], 2, &[], |party, session, _| {
+        party.members[0].equipment[0] = Some(native_item(session, 135)?);
+        party
+            .change_item(session, &native_item(session, 136)?, 1)
+            .map_err(anyhow::Error::msg)?;
+        Ok(())
+    })
+}
+
+fn change_weapons(f: &mut PreparedFixture, weapons: &[u16]) -> Result<()> {
+    f.candidate.open_editor(&f.battle, Page::Equip, 0)?;
+    for &weapon in weapons {
+        equip(&mut f.candidate, weapon)?;
+    }
+    close_equipment(&mut f.candidate, &mut f.battle)
 }
 
 fn equip(candidate: &mut Candidate, weapon: u16) -> Result<()> {
-    let weapon = super::test_support::native_key::<resonance_content::items::Entry>(
-        &candidate.session,
-        u32::from(weapon),
-    )?;
+    let weapon = native_item(&candidate.session, weapon)?;
+    let draft = candidate.menu_party.as_mut().unwrap();
     ensure!(
-        candidate.menu_party.as_mut().unwrap().equip_slot(
-            &candidate.session,
-            0,
-            0,
-            Some(&weapon)
-        )?,
+        draft.equip_slot(&candidate.session, 0, 0, Some(&weapon))?,
         "weapon edit did not change inventory"
     );
     Ok(())
@@ -69,12 +68,9 @@ fn zelos_entry_award_takes_priority_over_completed_equipment_set() -> Result<()>
         )?;
     }
     for _ in 0..4000 {
-        fixture.lifecycle.step(
-            battle,
-            Default::default(),
-            candidate,
-            &mut super::test_support::Display,
-        )?;
+        fixture
+            .lifecycle
+            .step(battle, Default::default(), candidate, &mut Display)?;
         if candidate.results().is_some() {
             break;
         }
@@ -97,33 +93,21 @@ fn zelos_entry_award_takes_priority_over_completed_equipment_set() -> Result<()>
 #[ignore = "requires current prepared battle assets; CPU only"]
 fn wooden_blade_equip_history_commits_only_final_changed_weapon_and_survives_return() -> Result<()>
 {
-    let mut fixture = prepared_fixture_with_party(&[1, 2], 2, &[], |party, session, _| {
-        party.members[0].equipment[0] = Some(super::test_support::native_key(session, 135)?);
-        party
-            .change_item(session, &super::test_support::native_key(session, 136)?, 1)
-            .map_err(anyhow::Error::msg)?;
-        Ok(())
-    })?;
+    let mut fixture = wooden_blade_fixture()?;
     enter_battle(&mut fixture.candidate, &mut fixture.battle)?;
     let random = fixture.battle.random_state();
-    close_equipment(&mut fixture, |candidate| {
-        equip(candidate, 136)?;
-        equip(candidate, 135)
-    })?;
+    change_weapons(&mut fixture, &[136, 135])?;
     assert!(!fixture.candidate.party.battles.lloyd_non_wooden_blade_used);
     assert_eq!(fixture.battle.ledger().achievements[0].weapon_changes, 0);
-    close_equipment(&mut fixture, |candidate| equip(candidate, 136))?;
+    change_weapons(&mut fixture, &[136])?;
     assert!(fixture.candidate.party.battles.lloyd_non_wooden_blade_used);
-    close_equipment(&mut fixture, |candidate| equip(candidate, 135))?;
+    change_weapons(&mut fixture, &[135])?;
     assert!(fixture.candidate.party.battles.lloyd_non_wooden_blade_used);
     assert_eq!(fixture.battle.ledger().achievements[0].weapon_changes, 2);
     assert!(!fixture.field.battles.lloyd_non_wooden_blade_used);
     assert_eq!(
         fixture.field.members[0].equipment[0],
-        Some(super::test_support::native_key(
-            &fixture.candidate.session,
-            135
-        )?)
+        Some(native_item(&fixture.candidate.session, 135)?)
     );
     assert_eq!(fixture.battle.random_state(), random);
     Ok(())
@@ -139,16 +123,10 @@ fn rejected_equipment_keeps_party_actors_and_title_history_under_both_error_poli
             mut battle,
             field,
             ..
-        } = prepared_fixture_with_party(&[1, 2], 2, &[], |party, session, _| {
-            party.members[0].equipment[0] = Some(super::test_support::native_key(session, 135)?);
-            party
-                .change_item(session, &super::test_support::native_key(session, 136)?, 1)
-                .map_err(anyhow::Error::msg)?;
-            Ok(())
-        })?;
+        } = wooden_blade_fixture()?;
         battle.set_diagnostics(Diagnostics::new(paranoid));
         enter_battle(&mut candidate, &mut battle)?;
-        let (mut page, mut character) = candidate.begin_equipment(&mut battle, 0)?;
+        candidate.open_editor(&battle, Page::Equip, 0)?;
         let party = serde_json::to_value(&candidate.party)?;
         let field_before = serde_json::to_value(&field)?;
         let random = battle.random_state();
@@ -161,7 +139,7 @@ fn rejected_equipment_keeps_party_actors_and_title_history_under_both_error_poli
             None,
             None,
         ];
-        let closed = finish_equipment(&mut candidate, &mut battle, &mut page, &mut character);
+        let closed = close_equipment(&mut candidate, &mut battle);
         assert_eq!(closed.is_err(), paranoid);
         assert!(
             battle

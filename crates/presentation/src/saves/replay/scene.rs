@@ -192,16 +192,13 @@ pub(crate) fn diagnostic(world: &World) -> Result<serde_json::Value> {
             .and_then(|battle| battle.entry_diagnostic(world)),
         "game_over":world.get_resource::<crate::game_over::Active>().map(|active|active.diagnostic()),
         "load":world.get_resource::<super::super::title::TitleMenu>().map(|load| {
-            let menu = &load.0;
-            serde_json::json!({"page":format!("{:?}",menu.page), "bank":menu.bank,
-                "slot":menu.slot, "first_slot":menu.first_slot,
-                "focus":format!("{:?}",menu.focus), "tick":menu.tick,
-                "notice":menu.notice, "confirmation":menu.confirmation,
-                "busy":menu.busy, "closed":menu.closed,
-                "activating":super::super::menu::loading(world)})
+            let mut menu = super::menu_metadata(&load.0);
+            menu["activating"] = serde_json::json!(super::super::menu::loading(world));
+            menu
         }),
         "title":world.contains_resource::<crate::TitleActive>().then(|| serde_json::json!({
-            "menu":world.resource::<crate::Menu>().0,
+            "tick":world.resource::<crate::Menu>().0.tick,
+            "ui":world.get_resource::<super::super::title::Selector>().and_then(|s| s.frame()).map(|frame| frame.snapshot()),
             "script_tick":world.get_resource::<crate::Events>().map(|events|events.0.tick()),
             "preparing":world.contains_resource::<crate::game_over::Returning>()
         })),
@@ -307,21 +304,21 @@ mod tests {
     #[test]
     fn a_stale_title_menu_does_not_authorize_a_missing_field() {
         let mut world = World::new();
-        world.insert_resource(crate::Menu(resonance_game::TitleState::default()));
+        world.insert_resource(crate::Menu(Default::default()));
         assert!(phase(&world).is_err());
         world.insert_resource(new_game::Request(None));
         assert_eq!(phase(&world).unwrap(), Phase::Loading);
         world.remove_resource::<new_game::Request>();
-        world.insert_resource(super::super::super::title::TitleMenu::load(
-            &Default::default(),
-        ));
+        let mut load = super::super::super::title::TitleMenu::load(&Default::default());
+        load.0.prime_page().unwrap();
+        world.insert_resource(load);
         assert_eq!(phase(&world).unwrap(), Phase::Load);
         let metadata = diagnostic(&world).unwrap();
         assert_eq!(metadata["phase"], "load");
         assert_eq!(metadata["session_retained"], false);
         assert!(metadata["field"].is_null());
         assert!(metadata["title"].is_null());
-        assert_eq!(metadata["load"]["slot"], 0);
+        assert_eq!(metadata["load"]["ui"]["menu::slots_state::row"], 0);
         assert_eq!(metadata["load"]["tick"], 0);
     }
 
@@ -329,17 +326,13 @@ mod tests {
     fn title_input_and_observation_survive_an_unavailable_scene_script() {
         let mut world = World::new();
         world.insert_resource(crate::TitleActive);
-        world.insert_resource(crate::Menu(resonance_game::TitleState {
-            revealed: true,
-            opacity: 255,
-            selected: 1,
-            ..Default::default()
-        }));
+        world.insert_resource(crate::saves::title::selector_tests::revealed(1));
+        world.insert_resource(crate::Menu(Default::default()));
         assert_eq!(phase(&world).unwrap(), Phase::Title);
         assert!(Event::Title.matches(&world).unwrap());
         assert!(Event::TitleLoad.matches(&world).unwrap());
         let metadata = diagnostic(&world).unwrap();
-        assert_eq!(metadata["title"]["menu"]["selected"], 1);
+        assert_eq!(metadata["title"]["ui"]["menu::title_state::selected"], 1);
         assert!(metadata["title"]["script_tick"].is_null());
     }
 }

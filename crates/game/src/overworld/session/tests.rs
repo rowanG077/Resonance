@@ -15,20 +15,53 @@ use resonance_events::input::Button;
 use resonance_events::party::Party;
 use symphonia_constants::{ItemId, StoryFlag};
 
+mod landmark_menus;
+
+#[test]
+fn player_menu_opening_failure_keeps_world_control_and_travel_audio() -> Result<()> {
+    let mut session = start(definitions(), vec![])?;
+    let broken = crate::menu::script::test_controller(
+        "main",
+        "roster::present(main_state::Mode::Commands, true);",
+        "ui::select_character(-1);",
+    )?;
+    Arc::make_mut(&mut session.assets).menu_scripts = Some(Arc::new(broken));
+    session.events.world.audio_commands.clear();
+    session.open_menu()?;
+    assert!(session.menu.is_none() && session.player_has_control());
+    assert!(session.assets.files.diagnostics().has_errors());
+    assert!(matches!(
+        session.events.world.audio_commands.as_slice(),
+        [resonance_events::AudioCommand::Sound { id, .. }]
+            if *id == symphonia_constants::ServiceCue::Error.raw()
+    ));
+
+    Ok(())
+}
+
 #[test]
 fn item_statistics_survives_world_menu_reopening_and_host_transfer() -> Result<()> {
+    const STATISTICS: &str = "menu::item_state::statistics";
     let mut session = start(definitions(), vec![])?;
-    session.set_item_statistics(true);
+    let mut memory = UiState::default();
+    memory.retain(STATISTICS, 1);
+    session.set_menu_memory(memory.clone());
     session.open_menu()?;
-    assert!(session.menu.as_ref().unwrap().item_statistics);
-    session.menu.as_mut().unwrap().item_statistics = false;
-    session.set_item_statistics(true);
-    assert!(!session.item_statistics(), "the active menu owns its mode");
-    session.menu.as_mut().unwrap().closed = true;
+    let menu = session.menu.as_mut().unwrap();
+    assert_eq!(menu.ui.get(STATISTICS, -1), 1);
+    menu.ui.retain(STATISTICS, 0);
+    menu.ui.set("test.transient", 5);
+    session.set_menu_memory(memory);
+    let menu = session.menu.as_mut().unwrap();
+    assert_eq!(menu.ui.get(STATISTICS, -1), 0);
+    menu.closed = true;
     session.step(Default::default())?;
     assert!(session.menu.is_none());
+    assert_eq!(session.menu_memory().get(STATISTICS, -1), 0);
     session.open_menu()?;
-    assert!(!session.menu.as_ref().unwrap().item_statistics);
+    let menu = session.menu.as_ref().unwrap();
+    assert_eq!(menu.ui.get(STATISTICS, -1), 0);
+    assert_eq!(menu.ui.get("test.transient", -1), -1);
     Ok(())
 }
 
@@ -89,6 +122,7 @@ fn start_in(
         program,
         story_rules: crate::overworld::scripts::fixture(),
         resources,
+        menu_scripts: Some(crate::menu::script::Catalog::stock()?),
         rheairds_item: None,
     });
     Session::enter(
@@ -1155,7 +1189,8 @@ fn keyed_landmark_tasks_and_travel_music_share_the_prepared_world() -> Result<()
             package.files,
             package.resources,
             programs,
-        );
+            Default::default(),
+        )?;
         let persistent = initial.events.persistent_state()?;
         let assets = package.assets(initial.assets.world, &persistent)?;
         let mut scene = Session::enter(assets, state(Mount::Foot), persistent, Default::default())?;

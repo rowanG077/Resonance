@@ -19,7 +19,6 @@ pub mod replay;
 pub mod screen_resources;
 pub mod skit;
 pub mod title_events;
-pub const TITLE_REVEAL_TICKS: u32 = 843;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MenuInput {
@@ -36,81 +35,14 @@ pub enum TitleAction {
     Customize,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct TitleState {
+/// Title clock and launch context, independent of the selected menu script.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TitleSession {
     pub tick: u32,
-    pub revealed: bool,
-    pub opacity: u8,
-    pub selected: usize,
+    pub has_saves: bool,
     pub sound_test: bool,
-    pub pulse_tick: u32,
-    pub expansion: [f32; 4],
-}
-
-impl Default for TitleState {
-    fn default() -> Self {
-        Self {
-            tick: 0,
-            revealed: false,
-            opacity: 0,
-            selected: 0,
-            sound_test: false,
-            pulse_tick: 90,
-            expansion: [0.; 4],
-        }
-    }
-}
-
-impl TitleState {
-    /// Selected rows receive a second additive draw.
-    pub fn pulse_alpha(&self) -> u8 {
-        let intensity =
-            (128. * (self.pulse_tick as f32 * std::f32::consts::PI / 180.).sin()).abs() as u8;
-        (u16::from(intensity) * u16::from(self.opacity) / 255) as u8
-    }
-
-    pub fn accepts_input(&self) -> bool {
-        self.revealed && self.opacity >= 128
-    }
-
-    pub fn step(&mut self, input: MenuInput) -> Option<TitleAction> {
-        // Revealing the menu must not also confirm its first entry.
-        let can_confirm = self.accepts_input();
-        self.tick += 1;
-        self.pulse_tick += 1;
-        for value in &mut self.expansion {
-            *value = (*value - 0.6).max(0.);
-        }
-        if self.revealed {
-            self.opacity = self.opacity.saturating_add(8);
-        }
-        if self.tick >= TITLE_REVEAL_TICKS || input.reveal {
-            self.revealed = true;
-        }
-        if self.opacity < 128 {
-            return None;
-        }
-        let count = if self.sound_test { 4 } else { 3 };
-        if input.up || input.down {
-            self.selected = if input.up {
-                (self.selected + count - 1) % count
-            } else {
-                (self.selected + 1) % count
-            };
-            self.pulse_tick = 90;
-            self.expansion[self.selected] = 6.;
-        }
-        if can_confirm && input.accept {
-            match self.selected {
-                0 => Some(TitleAction::NewGame),
-                1 => Some(TitleAction::Load),
-                2 => Some(TitleAction::Customize),
-                _ => None,
-            }
-        } else {
-            None
-        }
-    }
+    pub replay: bool,
+    pub reveal_requested: bool,
 }
 
 /// Repeat immediately on press, then every fourth update after a 30-update hold.
@@ -137,47 +69,64 @@ impl DirectionRepeat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use menu::script::{Catalog, TitleController};
+
     #[test]
-    fn confirm_requires_a_visible_menu_and_dispatches_supported_entries() {
+    fn confirm_requires_a_visible_menu_and_dispatches_supported_entries() -> anyhow::Result<()> {
         let accept = MenuInput {
             reveal: true,
             accept: true,
             ..Default::default()
         };
-        let mut title = TitleState::default();
-        assert_eq!(title.step(accept), None);
+        let mut title = TitleSession::default();
+        let mut controller = TitleController::open(Catalog::stock()?, title, Default::default())?;
+        let mut step = |session: &mut TitleSession, input| {
+            controller.advance(session, input, Default::default(), None)
+        };
+        assert_eq!(step(&mut title, accept)?.0, None);
         for _ in 0..32 {
-            title.step(MenuInput::default());
+            step(&mut title, MenuInput::default())?;
         }
-        assert_eq!(title.step(accept), Some(TitleAction::NewGame));
-        title.selected = 1;
-        assert_eq!(title.step(accept), Some(TitleAction::Load));
-        title.selected = 3;
-        assert_eq!(title.step(accept), None);
+        assert_eq!(step(&mut title, accept)?.0, Some(TitleAction::NewGame));
+        let down = MenuInput {
+            down: true,
+            ..accept
+        };
+        assert_eq!(step(&mut title, down)?.0, Some(TitleAction::Load));
+        title.sound_test = true;
+        assert_eq!(step(&mut title, down)?.0, Some(TitleAction::Customize));
+        assert_eq!(step(&mut title, down)?.0, None);
+        Ok(())
     }
+
     #[test]
-    fn reveal_and_wrap_visible_entries() {
-        let mut title = TitleState::default();
-        title.step(MenuInput {
+    fn reveal_and_wrap_visible_entries() -> anyhow::Result<()> {
+        let mut title = TitleSession::default();
+        let mut controller = TitleController::open(Catalog::stock()?, title, Default::default())?;
+        let up = MenuInput {
             reveal: true,
             up: true,
             ..Default::default()
-        });
-        assert_eq!(title.selected, 0);
+        };
+        controller.advance(&mut title, up, Default::default(), None)?;
+        assert_eq!(controller.ui().get("menu::title_state::selected", -1), 0);
         for _ in 0..32 {
-            title.step(MenuInput::default());
+            controller.advance(&mut title, MenuInput::default(), Default::default(), None)?;
         }
-        assert_eq!(title.opacity, 255);
-        title.step(MenuInput {
-            up: true,
-            ..Default::default()
-        });
-        assert_eq!(title.selected, 2);
-        title.step(MenuInput {
-            down: true,
-            ..Default::default()
-        });
-        assert_eq!(title.selected, 0);
+        assert_eq!(controller.ui().get("menu::title_state::opacity", -1), 255);
+        controller.advance(&mut title, up, Default::default(), None)?;
+        assert_eq!(controller.ui().get("menu::title_state::selected", -1), 2);
+        controller.advance(
+            &mut title,
+            MenuInput {
+                down: true,
+                ..Default::default()
+            },
+            Default::default(),
+            None,
+        )?;
+        assert_eq!(controller.ui().get("menu::title_state::selected", -1), 0);
+        Ok(())
     }
 
     #[test]

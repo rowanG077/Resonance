@@ -1164,11 +1164,11 @@ pub(super) mod tests {
         assert_eq!(awarded.party.monsters[&key(36)].drops, [true, true]);
         assert!(!awarded.party.monsters[&key(36)].scanned);
         assert_eq!(
-            awarded.party.members[0].shortcuts,
+            awarded.party.members[0].active_shortcuts(),
             [Some(key(1)), None, None, None]
         );
         assert_eq!(
-            awarded.party.members[4].shortcuts,
+            awarded.party.members[4].active_shortcuts(),
             [Some(key(2)), Some(key(1)), Some(key(302)), None]
         );
         assert!(!awarded.party.members[0].techniques.contains(&key(300)));

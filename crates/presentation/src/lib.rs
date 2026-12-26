@@ -21,7 +21,7 @@ macro_rules! profile_span {
 mod diagnostics;
 pub use diagnostics::{crash_context, write_crash_context_to};
 #[cfg(test)]
-#[path = "../../game/tests/common/menu_party.rs"]
+#[path = "../../game/tests/common/field_menu.rs"]
 mod menu_fixture;
 #[cfg(test)]
 mod test_support;
@@ -39,7 +39,7 @@ use bevy::{
 };
 use resonance_content::{HEIGHT, TitleAssets, WIDTH};
 use resonance_game::clock::PresentationClock;
-use resonance_game::{DirectionRepeat, MenuInput, TitleState};
+use resonance_game::{DirectionRepeat, MenuInput, TitleSession};
 use std::{
     fs,
     path::PathBuf,
@@ -114,6 +114,7 @@ pub use materials::{
     TitleOutput, TitleSurface, TitleText, install_output_materials, install_surface_material,
 };
 mod menu_backdrop;
+mod menu_scene;
 mod model_preview;
 mod movie;
 mod native;
@@ -193,7 +194,7 @@ pub enum CaptureAt {
 #[derive(Resource)]
 struct Replay(Option<resonance_game::replay::TitleReplay>);
 #[derive(Resource)]
-struct Menu(TitleState);
+struct Menu(TitleSession);
 #[derive(Resource, Default)]
 struct Clock(PresentationClock);
 #[derive(Resource)]
@@ -389,7 +390,6 @@ fn build_app(
         .context("initializing saves and preferences")?;
     app.insert_resource(crate::diagnostics::Diagnostics(diagnostics));
     loading::install(&mut app, None);
-    loading::startup::begin(&mut app, &assets, &options, interactive_display)?;
     let replay = options
         .replay
         .as_ref()
@@ -402,16 +402,13 @@ fn build_app(
         .transpose()?;
     let initial_clock = PresentationClock::new(options.presentation_start.unwrap_or(0));
     let offscreen = matches!(display_source, DisplaySource::Offscreen(_));
-    let state = TitleState {
-        // Title input fixtures always start at New Game.
-        selected: if replay.is_some() {
-            0
-        } else {
-            saves::title_selection(app.world())
-        },
-        revealed: options.reveal,
-        ..Default::default()
-    };
+    app.insert_resource(Menu(TitleSession {
+        has_saves: saves::has_saves(app.world()),
+        replay: replay.is_some(),
+        reveal_requested: options.reveal,
+        ..default()
+    }));
+    loading::startup::begin(&mut app, &assets, &options, interactive_display)?;
     let resolution = match display_source {
         DisplaySource::Fixed(size) | DisplaySource::Offscreen(size) => size,
         DisplaySource::Player(override_size) if !interactive_display => {
@@ -475,7 +472,6 @@ fn build_app(
         .init_resource::<movie::Playback>()
         .init_resource::<boot::Playback>()
         .insert_resource(options)
-        .insert_resource(Menu(state))
         .insert_resource(Clock(initial_clock))
         .insert_resource(Replay(replay))
         .init_resource::<PendingInput>()
@@ -528,7 +524,9 @@ fn build_app(
             (
                 timing::advance_clock,
                 boot::advance,
-                advance.run_if(not(resource_exists::<new_game::Request>)),
+                advance
+                    .before(field_view::advance_live)
+                    .run_if(not(resource_exists::<new_game::Request>)),
                 new_game::advance.run_if(battle::field_running),
             )
                 .chain()
@@ -869,6 +867,28 @@ struct TitleContext<'w> {
     preferences: Option<Res<'w, config::Preferences>>,
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+struct SelectorContext<'w> {
+    selector: Option<ResMut<'w, saves::title::Selector>>,
+    memory: Option<ResMut<'w, battle::MenuMemory>>,
+    controls: Option<ResMut<'w, field_view::Controls>>,
+    overlay: Option<Res<'w, field_ui::MenuOverlay>>,
+    images: Option<Res<'w, Assets<Image>>>,
+}
+
+impl SelectorContext<'_> {
+    fn waiting_for_artwork(&self) -> bool {
+        self.selector
+            .as_deref()
+            .is_some_and(saves::title::Selector::draws)
+            && self
+                .overlay
+                .as_ref()
+                .zip(self.images.as_ref())
+                .is_none_or(|(overlay, images)| !overlay.ready(images))
+    }
+}
+
 impl TitleContext<'_> {
     fn at_title(&self) -> bool {
         self.session.is_none() && self.menu.is_none()
@@ -901,12 +921,14 @@ fn advance(
     movie: Res<movie::Playback>,
     boot: Res<boot::Playback>,
     title: TitleContext,
+    mut script: SelectorContext,
     loading: Option<Res<loading::Pending>>,
     game_over: Option<Res<game_over::Active>>,
     scenario: Option<ResMut<saves::ScenarioInput>>,
 ) {
     if game_over.is_some()
         || !title.at_title()
+        || script.waiting_for_artwork()
         || loading.is_some()
         || movie.active
         || boot.active()
@@ -914,6 +936,9 @@ fn advance(
     {
         return;
     }
+    let Some(selector) = script.selector.as_deref_mut() else {
+        return;
+    };
     if let Some(events) = &mut events
         && let Err(error) = events.0.step()
     {
@@ -927,12 +952,31 @@ fn advance(
     if let Some(replay) = replay.as_ref().and_then(|replay| replay.0.as_ref()) {
         pending.record_replay(replay, menu.0.tick + 1);
     }
-    let previous_selection = menu.0.selected;
+    let pressed = pending.pressed;
     let input = pending.consume(clock.0);
     if let Some(mut scenario) = scenario {
         scenario.acknowledge_input();
     }
-    match menu.0.step(input) {
+    let controls = script
+        .controls
+        .as_deref_mut()
+        .filter(|_| replay.as_ref().is_none_or(|r| r.0.is_none()))
+        .map(field_view::Controls::consume)
+        .unwrap_or_default();
+    let (destination, cue) =
+        match selector.step(&mut menu.0, input, pressed, pending.held, controls) {
+            Ok(step) => step,
+            Err(error) => {
+                exit.fail("title menu script", error);
+                return;
+            }
+        };
+    if destination.is_some()
+        && let Some(mut memory) = script.memory
+    {
+        memory.ui = selector.ui().retained();
+    }
+    match destination {
         Some(resonance_game::TitleAction::NewGame) => {
             commands.insert_resource(new_game::Request(None));
         }
@@ -940,17 +984,7 @@ fn advance(
             action @ (resonance_game::TitleAction::Load | resonance_game::TitleAction::Customize),
         ) => {
             commands.queue(move |world: &mut World| {
-                let settings = &world.resource::<config::Preferences>().settings;
-                let menu = match action {
-                    resonance_game::TitleAction::Load => {
-                        Ok(saves::title::TitleMenu::load(settings))
-                    }
-                    _ => world
-                        .resource::<loading::Resident>()
-                        .library(&world.resource::<RunOptions>().assets)
-                        .and_then(|library| saves::title::TitleMenu::customize(settings, &library)),
-                };
-                match menu {
+                match saves::title::TitleMenu::open(world, action) {
                     Ok(menu) => {
                         world.insert_resource(menu);
                     }
@@ -959,7 +993,9 @@ fn advance(
                     }
                 }
             });
-            if let Some(control) = &sounds.control
+            // Preserve both sounds for a simultaneous move and confirmation.
+            if cue.is_none_or(|id| id == symphonia_constants::ServiceCue::Navigate.raw())
+                && let Some(control) = &sounds.control
                 && let Err(error) = control.play("confirm")
             {
                 error!("could not play confirmation cue: {error:#}");
@@ -967,37 +1003,28 @@ fn advance(
         }
         None => {}
     }
-    if menu.0.selected != previous_selection
+    if let Some(id) = cue
         && let Some(control) = &sounds.control
-        && let Err(error) = control.play("navigate")
+        && let Err(error) = control.play(saves::title::cue_name(id))
     {
-        error!("could not play navigation cue: {error:#}");
+        error!("could not play scripted title cue: {error:#}");
     }
 }
 
 #[allow(clippy::too_many_arguments)] // Scene layout and output material resources.
 fn layout(
-    menu: Res<Menu>,
     events: Option<Res<Events>>,
-    art: Res<Art>,
-    images: Res<Assets<Image>>,
-    mut quads: Query<(&TitleQuad, &MeshMaterial2d<TitleText>, &mut Transform)>,
-    mut materials: ResMut<Assets<TitleText>>,
+    mut artwork: saves::title::Artwork,
     mut outputs: ResMut<Assets<TitleOutput>>,
     movie: Res<movie::Playback>,
     boot: Res<boot::Playback>,
     title_menu: Option<Res<saves::title::TitleMenu>>,
-    diagnostics: Res<crate::diagnostics::Diagnostics>,
     mut exit: crate::diagnostics::Fatal,
     prediction: Option<Res<field_view::Prediction>>,
 ) {
-    let state = &menu.0;
     let next = prediction
         .as_ref()
         .and_then(|p| p.title().map(|(s, e)| (s, e, p.alpha)));
-    let smooth = |value: f32, target: fn(&TitleState) -> f32| {
-        next.map_or(value, |(s, _, a)| value + (target(s) - value) * a)
-    };
     TitleOutput::update(&mut outputs, |b| {
         b.x = if movie.active || boot.active() || title_menu.is_some() {
             1.
@@ -1008,52 +1035,8 @@ fn layout(
             })
         };
     });
-    for (quad, handle, mut transform) in &mut quads {
-        let Some(mut material) = materials.get_mut(&handle.0) else {
-            if let Err(error) = diagnostics
-                .0
-                .report("title layout", anyhow::anyhow!("missing title material"))
-            {
-                exit.fail("title layout", error);
-                return;
-            }
-            continue;
-        };
-        let selected = quad.row == Some(state.selected);
-        let index = if selected {
-            quad.selected_index.unwrap_or(quad.index)
-        } else {
-            quad.index
-        };
-        let image = &art.images[index];
-        let source = &image.handle;
-        if !images.contains(source) {
-            continue;
-        }
-        let opacity_pulse = Vec4::new(
-            smooth(state.opacity as f32, |s| s.opacity as f32) / 255.,
-            if selected {
-                smooth(state.pulse_alpha() as f32, |s| s.pulse_alpha() as f32) / 255.
-            } else {
-                0.
-            },
-            0.,
-            0.,
-        );
-        if material.source != *source || material.opacity_pulse != opacity_pulse {
-            material.source = source.clone();
-            material.opacity_pulse = opacity_pulse;
-        }
-        let [width, height] = image.size;
-        let size = Vec2::new(width as f32, height as f32);
-        transform.translation.y = HEIGHT as f32 / 2. - quad.top - size.y / 2.;
-        let expand = quad.row.map_or(0., |r| {
-            next.map_or(state.expansion[r].trunc(), |(n, _, a)| {
-                state.expansion[r].trunc()
-                    + (n.expansion[r].trunc() - state.expansion[r].trunc()) * a
-            })
-        });
-        transform.scale = Vec3::new(size.x + expand * 2., size.y + expand * 2., 1.);
+    if let Err(error) = artwork.paint(next.map(|(frame, _, alpha)| (frame, alpha))) {
+        exit.fail("title layout", error);
     }
 }
 

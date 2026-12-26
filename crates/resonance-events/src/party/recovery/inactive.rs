@@ -24,6 +24,19 @@ pub(crate) struct Inactive {
 }
 
 impl Inactive {
+    /// An absent owner can still have a command for a caster who forgets an arte.
+    pub(in crate::party) fn retain_bindings(
+        &mut self,
+        keep: impl Fn(&CharacterKey, &ArteBinding) -> bool,
+    ) {
+        for (_, owner) in &mut self.members {
+            owner.arte_bindings.retain(|b| keep(&owner.character, b));
+        }
+        for (owner, saved) in &mut self.loadouts {
+            saved.arte_bindings.retain(|(_, b)| keep(owner, b));
+        }
+    }
+
     pub(in crate::party) fn return_doll(&mut self, key: ItemKey) {
         self.items.insert(key, 1);
     }
@@ -42,7 +55,7 @@ impl Inactive {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 struct Loadout {
     title: Option<TitleKey>,
     titles: BTreeSet<TitleKey>,
@@ -50,10 +63,8 @@ struct Loadout {
     equipment: [Option<ItemKey>; 6],
     techniques: BTreeSet<ArteKey>,
     disabled_techniques: BTreeSet<ArteKey>,
-    shortcuts: [Option<ArteKey>; 4],
     unison_arte: Option<ArteKey>,
     arte_bindings: Vec<(usize, ArteBinding)>,
-    assist_shortcuts: [Option<TechniqueShortcut>; 2],
     ex_gems: [u8; 4],
     ex_skills: [Option<ExSkillKey>; 4],
     compound_ex_skills: BTreeSet<ExSkillKey>,
@@ -176,15 +187,6 @@ impl Party {
                 fresh.inherit(member, &benefits, data);
                 *member = fresh;
             }
-            // Recheck shortcuts against assignments made while the owner was absent.
-            let saved = inactive
-                .loadouts
-                .entry(member.character.clone())
-                .or_default();
-            merge(&mut member.arte_bindings, &mut saved.arte_bindings);
-            saved
-                .arte_bindings
-                .extend(member.arte_bindings.drain(..).enumerate());
             if let Some(presets) = &mut self.strategy_presets {
                 for preset in presets {
                     preset
@@ -284,50 +286,31 @@ impl Inactive {
         members: &mut [Member],
         data: &SessionData,
     ) -> anyhow::Result<()> {
-        let mut assigned = BTreeSet::new();
-        for member in members.iter_mut() {
+        for member in members {
             let saved = self.loadouts.entry(member.character.clone()).or_default();
             saved.reconcile(member, data, &mut self.items)?;
-            assigned.extend(
-                member
-                    .arte_bindings
-                    .iter()
-                    .filter(|binding| !saved.techniques.contains(&binding.technique))
-                    .filter_map(|binding| binding.chord.stored_inputs()),
-            );
-        }
-        // Assist shortcuts and bindings depend on the whole party. Existing
-        // assignments take priority over any previously unavailable binding.
-        for member in members.iter_mut() {
-            let saved = self.loadouts.get_mut(&member.character).unwrap();
-            for (slot, old) in member
-                .assist_shortcuts
-                .iter_mut()
-                .zip(&mut saved.assist_shortcuts)
-            {
-                selection(slot, old, |s| {
-                    data.characters.get(&s.character).is_some_and(|owner| {
-                        owner.allowed_techniques.contains(&s.technique)
-                            || techniques::is_form_arte(data, &s.technique)
-                    })
-                });
-            }
-            saved.arte_bindings.retain(|(_, binding)| {
-                !member.can_bind_arte(data, &binding.technique)
-                    || (!member
-                        .arte_bindings
-                        .iter()
-                        .any(|b| b.technique == binding.technique)
+            saved.restore_bindings(member);
+            let mut slots = BTreeSet::new();
+            anyhow::ensure!(
+                member.arte_bindings.iter().all(|binding| {
+                    assignments::valid_shape(binding)
                         && binding
                             .chord
-                            .stored_inputs()
-                            .is_some_and(|inputs| assigned.insert(inputs)))
-            });
-            merge(&mut member.arte_bindings, &mut saved.arte_bindings);
+                            .shortcut_slot()
+                            .is_none_or(|slot| slots.insert(slot))
+                }),
+                "invalid saved arte assignment"
+            );
             park(
                 &mut member.arte_bindings,
                 &mut saved.arte_bindings,
                 |binding| {
+                    if let Some(caster) = &binding.caster {
+                        return data.characters.get(caster).is_none_or(|owner| {
+                            !owner.allowed_techniques.contains(&binding.technique)
+                                && !techniques::is_form_arte(data, &binding.technique)
+                        });
+                    }
                     saved.techniques.contains(&binding.technique)
                         || data
                             .rules
@@ -348,6 +331,27 @@ fn add_item(items: &mut BTreeMap<ItemKey, u8>, key: ItemKey, count: u8) {
 }
 
 impl Loadout {
+    fn restore_bindings(&mut self, member: &mut Member) {
+        // Only this owner's new choices can supersede a missing chord or command.
+        if self.arte_bindings.is_empty() {
+            return;
+        }
+        let mut chords: BTreeSet<_> = member
+            .arte_bindings
+            .iter()
+            .filter_map(|b| b.chord.stored_inputs())
+            .collect();
+        self.arte_bindings.retain(|(_, old)| {
+            let caster = old.caster.as_ref().unwrap_or(&member.character);
+            (old.chord.is_logical() || member.recorded_binding(caster, &old.technique).is_none())
+                && old
+                    .chord
+                    .stored_inputs()
+                    .is_none_or(|inputs| chords.insert(inputs))
+        });
+        merge(&mut member.arte_bindings, &mut self.arte_bindings);
+    }
+
     fn reconcile(
         &mut self,
         member: &mut Member,
@@ -428,9 +432,6 @@ impl Loadout {
             },
         );
         selection(&mut member.unison_arte, &mut self.unison_arte, available);
-        for (slot, old) in member.shortcuts.iter_mut().zip(&mut self.shortcuts) {
-            selection(slot, old, available);
-        }
         let ex = data
             .rules
             .as_ref()

@@ -58,7 +58,10 @@ impl PresentationClock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MenuInput, TitleState};
+    use crate::{
+        MenuInput, TitleSession,
+        menu::script::{Catalog, TitleController},
+    };
 
     #[test]
     fn play_time_accumulates_and_resets_session_on_load() {
@@ -70,20 +73,22 @@ mod tests {
     }
 
     #[test]
-    fn title_entry_preserves_the_clock_including_counter_wrap() {
+    fn title_entry_preserves_the_clock_including_counter_wrap() -> anyhow::Result<()> {
         let mut clock = PresentationClock::new(u32::MAX);
         clock.advance();
         assert_eq!(clock.tick(), 0);
         for _ in 0..75 {
             clock.advance();
         }
-        let mut title = TitleState::default();
+        let mut title = TitleSession::default();
+        let mut controller = TitleController::open(Catalog::stock()?, title, Default::default())?;
         for _ in 0..53 {
             clock.advance();
-            title.step(MenuInput::default());
+            controller.advance(&mut title, MenuInput::default(), Default::default(), None)?;
         }
         assert_eq!((clock.tick(), title.tick), (128, 53));
-        let next_title = TitleState::default();
+        let next_title = TitleSession::default();
         assert_eq!((clock.tick(), next_title.tick), (128, 0));
+        Ok(())
     }
 }

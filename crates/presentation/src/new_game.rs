@@ -710,6 +710,7 @@ pub(super) fn activate(world: &mut World, mut session: Session) {
         preferences.apply(&mut session, new_game);
     }
     world.remove_resource::<super::TitleActive>();
+    world.remove_resource::<super::saves::title::Selector>();
     super::saves::title::retire(world);
     super::session_screen::retire(world);
     let files = session.files();

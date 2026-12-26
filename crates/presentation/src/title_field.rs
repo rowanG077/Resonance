@@ -40,6 +40,7 @@ pub(super) struct Prepared {
     pub audio: super::audio::PlaybackAssets,
     pub boot: Option<resonance_content::BootAssets>,
     pub files: Arc<Files>,
+    pub menu_scripts: Arc<resonance_game::menu::script::Catalog>,
 }
 
 pub(super) fn prepare(
@@ -128,6 +129,9 @@ fn capture(
         .context("missing title glow sprite")?
         .clone();
     let events = resonance_game::title_events::start(program, &assets, &files)?;
+    // The title scenario captured the full script tree. Load and Customize
+    // can open while common gameplay assets are still being prepared.
+    let menu_scripts = Arc::new(resonance_game::menu::script::Catalog::prepare(&files)?);
     ensure!(!cancelled(), "title preparation cancelled");
     Ok(Prepared {
         scene: Scene { assets, glow },
@@ -136,5 +140,6 @@ fn capture(
         audio,
         boot,
         files,
+        menu_scripts,
     })
 }

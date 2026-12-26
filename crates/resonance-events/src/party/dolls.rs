@@ -5,9 +5,9 @@ use resonance_content::{arte::MAX_USES, menu_data::BattleForm, session::NARIKIRI
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct DollProgress {
-    pub shortcuts: [Option<ArteKey>; 4],
+    pub arte_bindings: Vec<resonance_content::input::ArteBinding>,
     pub learned: BTreeSet<ArteKey>,
     pub unison_arte: Option<ArteKey>,
     #[serde(deserialize_with = "super::recovery::counts")]
@@ -32,7 +32,7 @@ pub(super) fn form<'a>(data: &'a SessionData, id: &ItemKey) -> Option<&'a Battle
 impl DollProgress {
     pub(super) fn new(form: &BattleForm) -> Self {
         Self {
-            shortcuts: form.shortcuts.clone(),
+            arte_bindings: super::assignments::initial_bindings(&form.shortcuts),
             gems: [1, 2, 3, 4],
             skills: form.ex_skills.initial.clone().map(Some),
             unison_arte: form.unison_artes.first().cloned(),
@@ -49,14 +49,16 @@ impl DollProgress {
         self.learned
             .retain(|id| form.artes.contains(id) && elemental(id));
         let unlocked = |id: &ArteKey| !elemental(id) || self.learned.contains(id);
-        for shortcut in &mut self.shortcuts {
-            if shortcut
-                .as_ref()
-                .is_some_and(|id| !form.artes.contains(id) || !unlocked(id))
-            {
-                *shortcut = None;
-            }
-        }
+        let mut slots = BTreeSet::new();
+        self.arte_bindings.retain(|binding| {
+            binding.caster.is_none()
+                && form.artes.contains(&binding.technique)
+                && unlocked(&binding.technique)
+                && binding
+                    .chord
+                    .shortcut_slot()
+                    .is_some_and(|slot| slot < 4 && slots.insert(slot))
+        });
         self.unison_arte = self
             .unison_arte
             .take()

@@ -17,8 +17,7 @@ fn equipped_artwork_binds_without_attaching_inventory_models() -> Result<()> {
     for member in &mut party.members {
         member.techniques.clear();
         member.disabled_techniques.clear();
-        member.shortcuts = Default::default();
-        member.assist_shortcuts = Default::default();
+        member.arte_bindings.clear();
         member.ex_skills = Default::default();
         member.compound_ex_skills.clear();
         member.recent_compound_ex_skills.clear();

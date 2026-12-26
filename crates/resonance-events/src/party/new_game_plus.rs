@@ -45,14 +45,8 @@ impl Member {
         }
         if has(Benefit::Tech) {
             self.techniques = previous.techniques.clone();
-            for shortcut in &mut self.shortcuts {
-                if shortcut
-                    .as_ref()
-                    .is_some_and(|key| !self.techniques.contains(key))
-                {
-                    *shortcut = None;
-                }
-            }
+            self.arte_bindings
+                .retain(|binding| self.techniques.contains(&binding.technique));
             self.unison_arte = self
                 .unison_arte
                 .take()
@@ -504,7 +498,7 @@ mod tests {
             assert!(!party.add_member(&data, &key(7)).unwrap());
             let returning = party.member(&key(7)).unwrap();
             assert_eq!(returning.technique_uses[&key(10)], 37);
-            assert!(returning.shortcuts[0].is_none());
+            assert!(returning.active_shortcuts()[0].is_none());
             assert_eq!(returning.hp, starting_hp);
             assert!(party.add_member(&data, &key(8)).unwrap());
             assert_eq!(party.member(&key(8)).unwrap().hp, starting_hp);

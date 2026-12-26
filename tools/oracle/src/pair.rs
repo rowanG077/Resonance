@@ -612,7 +612,8 @@ pub(super) fn run(
                 let menu = &native_state["menu"];
                 let page = &menu["page"];
                 if page.as_str().is_some_and(|page| {
-                    matches!(page, "Main" | "Party" | "System") || page.starts_with("Character(")
+                    matches!(page, "Main" | "Party" | "System" | "Character")
+                        || page.starts_with("Character(")
                 }) {
                     expected["first"] = json!(
                         observed_word(source_state, "party_menu_first_word")
@@ -2401,7 +2402,7 @@ fn tech_state(native: &Value, source: &Value, loadout: bool, library: &Library) 
         let member = observed_member(&menu["party"], character, library)?;
         let actual = json!({"hp":member.hp,"tp":member.tp,"conditions":super::inventory_fixture::conditions(&member),
             "ex_skills":member.ex_skills,"equipment":member.equipment,
-            "shortcuts":member.shortcuts,"assists":member.assist_shortcuts});
+            "shortcuts":member.active_shortcuts(),"assists":member.assist_shortcuts()});
         passed &= expected == actual;
         let bits = |name| -> Result<u64> {
             Ok(
@@ -2490,8 +2491,9 @@ fn unison_state(native: &Value, source: &Value, library: &Library) -> Result<Val
                 )?);
             }
         }
-        let actual =
-            serde_json::to_value(observed_member(&menu["party"], character, library)?.shortcuts)?;
+        let actual = serde_json::to_value(
+            observed_member(&menu["party"], character, library)?.active_shortcuts(),
+        )?;
         passed &= actual == json!(shortcuts);
         members.push(json!({"character":character,"expected":shortcuts,"actual":actual}));
     }

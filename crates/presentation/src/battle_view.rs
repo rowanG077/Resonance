@@ -5,6 +5,7 @@ use resonance_events::effect::Blend;
 use resonance_game::battle::encounter::{RenderEffect, RenderInstances, RenderModel, RenderTrail};
 mod effects;
 pub(super) mod interpolation;
+pub(crate) mod menu_actor;
 mod model_particles;
 pub(super) mod preview;
 pub(super) use model_particles::Stats as ModelParticleStats;

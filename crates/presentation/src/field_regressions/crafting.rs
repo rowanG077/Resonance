@@ -8,7 +8,14 @@ fn luin_crafting_returns_to_the_shopkeeper_and_restores_control() -> Result<()> 
     let mut field = enter(MARTEL_START, 461, None)?;
     field.advance_until(FieldSession::player_has_control)?;
     assert!(field.events.interact(310)?);
-    field.advance_until(|f| f.crafting.as_ref().is_some_and(|c| c.fade == 0))?;
+    field.advance_until(|f| {
+        f.crafting.as_ref().and_then(|c| {
+            c.scripts
+                .as_ref()?
+                .frame()?
+                .value("menu::crafting_state::view.fade")
+        }) == Some(0)
+    })?;
     assert!(!field.crafting.as_ref().unwrap().recipes().is_empty());
     assert!(!field.player_has_control());
     assert!(field.checkpoint().is_err());

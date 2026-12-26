@@ -858,9 +858,13 @@ impl InputChord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ArteBinding {
     pub technique: crate::arte::document::Key,
     pub chord: InputChord,
+    /// An assist is owned by the player issuing it, even when an ally casts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caster: Option<crate::characters::Key>,
 }
 
 #[cfg(test)]

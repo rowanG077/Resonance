@@ -138,7 +138,13 @@ fn advance(world: &mut World) {
                     &mut world.resource_mut::<Assets<super::field_ui::Surface>>(),
                     &ui_resident,
                 );
-                let menu = match menu {
+                let menu = menu.and_then(|art| {
+                    Ok((
+                        art,
+                        saves::title::TitleMenu::open(world, resonance_game::TitleAction::Load)?,
+                    ))
+                });
+                let (overlay, menu) = match menu {
                     Ok(menu) => menu,
                     Err(error) => {
                         world.insert_resource(active);
@@ -149,10 +155,8 @@ fn advance(world: &mut World) {
                 // Never complete the suspended battle operation with a success code.
                 discard_field(world);
                 active.art.hide(&mut world.commands());
+                world.insert_resource(overlay);
                 world.insert_resource(menu);
-                world.insert_resource(saves::title::TitleMenu::load(
-                    &world.resource::<crate::config::Preferences>().settings,
-                ));
                 active.loading = true;
                 clear_title_input(world);
             }
@@ -244,8 +248,15 @@ fn restore_cameras(world: &mut World) {
 }
 pub(super) fn return_to_title(world: &mut World) -> Result<()> {
     // Build the new event lifetime before cancelling the failed field.
-    let events = world
-        .resource::<super::session_screen::Title>()
+    let title = world.resource::<super::session_screen::Title>();
+    let session = resonance_game::TitleSession {
+        has_saves: saves::has_saves(world),
+        sound_test: world.resource::<super::Menu>().0.sound_test,
+        ..default()
+    };
+    let ui = crate::battle::MenuMemory::retained(world);
+    let selector = saves::title::Selector::open(title.menu_scripts.clone(), session, ui)?;
+    let events = title
         .events
         .as_ref()
         .map(resonance_events::EventRuntime::fresh)
@@ -253,12 +264,10 @@ pub(super) fn return_to_title(world: &mut World) -> Result<()> {
     let events = super::diagnostics::policy(world)
         .attempt("title return script", events)?
         .flatten();
-    let audio = world
-        .resource::<super::session_screen::Title>()
-        .audio
-        .clone();
+    let audio = title.audio.clone();
     discard_field(world);
     retire(world);
+    world.insert_resource(selector);
     let resident = world.resource::<loading::Resident>();
     *resident.files.write().unwrap() = world
         .resource::<super::session_screen::Title>()
@@ -272,13 +281,7 @@ pub(super) fn return_to_title(world: &mut World) -> Result<()> {
     if let Some(events) = events {
         world.insert_resource(super::Events(events));
     }
-    let old = &world.resource::<super::Menu>().0;
-    world.insert_resource(super::Menu(resonance_game::TitleState {
-        selected: saves::title_selection(world),
-        opacity: old.opacity,
-        sound_test: old.sound_test,
-        ..Default::default()
-    }));
+    world.insert_resource(super::Menu(session));
     super::scene::resume_title(world);
     world.resource_mut::<super::timing::Ready>().0 = false;
     let projection =

@@ -3,6 +3,7 @@ use super::super::loading::Cache;
 use super::*;
 use resonance_content::prepared::Files;
 use resonance_content::session::GameText;
+use resonance_game::menu::script::Catalog;
 mod preparation;
 #[cfg(test)]
 mod tests;
@@ -24,6 +25,7 @@ pub(crate) struct FieldPackage {
     effects: resonance_content::effect::FieldEffects,
     pub audio: Arc<super::super::field_audio::Assets>,
     pub files: Arc<Files>,
+    pub(crate) menu_scripts: Arc<Catalog>,
     authored: Option<resonance_game::authored::FieldEvent>,
     pub(crate) services: Arc<resonance_game::authored::FieldServices>,
     attachments: resonance_game::field::attachments::Attachments,
@@ -41,6 +43,7 @@ impl FieldPackage {
         let program = resonance_game::field::PreparedProgram::new(Arc::unwrap_or_clone(
             resonance_content::scenario::program(&files, &self.assets.script)?,
         ));
+        let menu_scripts = crate::loading::startup::Common::menu_scripts(Some(common), &files)?;
         let menu = Arc::new(resonance_game::menu::Resources {
             session: common.data.clone(),
             data: common
@@ -49,6 +52,7 @@ impl FieldPackage {
                 .clone()
                 .context("field menu rules missing")?,
             files: files.clone(),
+            scripts: Some(menu_scripts.clone()),
         });
         let definition = files.resource(&self.assets.key)?;
         let library = files.library().context("field namespace missing")?;
@@ -57,6 +61,7 @@ impl FieldPackage {
             definition.entry.as_ref(),
             ScriptResources::new(library, Some(&common.text), |path| files.read(path)),
         )?;
+        menu_scripts.check_field(scripts.authored.as_ref(), &scripts.services)?;
         let scene: document::Scene = files.json(&definition.scene)?;
         let notices = files
             .document::<settings::Settings>(&self.assets.effects)?
@@ -82,6 +87,7 @@ impl FieldPackage {
         self.data = common.data.clone();
         self.skits = common.skits.clone();
         self.files = files;
+        self.menu_scripts = menu_scripts;
         Ok(())
     }
 
@@ -231,6 +237,9 @@ impl FieldPackage {
             .audio
             .augment_named(&mut audio, references, &mut snapshot, &cancelled)?;
         let files = Arc::new(Files::from_snapshot(snapshot, &cancelled, diagnostics)?);
+        let menu_scripts =
+            crate::loading::startup::Common::menu_scripts(common.as_deref(), &files)?;
+        menu_scripts.check_field(authored.as_ref(), &services)?;
         cache.previous = Arc::downgrade(&files);
 
         let mut effects = files
@@ -251,6 +260,7 @@ impl FieldPackage {
             effects,
             audio,
             files,
+            menu_scripts,
             authored,
             services,
             attachments,
@@ -329,6 +339,7 @@ impl FieldPackage {
         entry.services = Some(self.services.clone());
         entry.attachments = self.attachments.clone();
         entry.menu_files = self.files.clone();
+        entry.menu_scripts = Some(self.menu_scripts.clone());
         let mut field = FieldSession::enter_prepared(&self.program, &self.assets, entry)?;
         field.set_diagnostics(self.files.diagnostics().clone());
         self.audio.install_voice_clocks(&mut field.events.world);

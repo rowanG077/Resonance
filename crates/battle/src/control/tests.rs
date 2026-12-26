@@ -40,7 +40,6 @@ fn prepared(control: Control) -> PreparedBattle {
         run_speed: 10.,
         turn_ticks: 8,
         motions: None,
-        shortcuts: [None; 4],
         normals: crate::tests::normal_controls(
             &mut actions,
             crate::PreparedAttack {
@@ -1293,6 +1292,7 @@ fn player_buttons(attack: bool, technique: bool, guard: bool, stick: [i8; 2]) ->
             held: attack,
             released: false,
         },
+        assigned_arte: technique.then_some(TechniqueId(1)),
         technique: ButtonInput {
             pressed: technique,
             held: technique,
@@ -1308,6 +1308,12 @@ fn player_buttons(attack: bool, technique: bool, guard: bool, stick: [i8; 2]) ->
     })
 }
 
+fn player_arte(id: Option<TechniqueId>, stick: [i8; 2]) -> BattleInput {
+    let mut input = player_buttons(false, id.is_some(), false, stick);
+    input.controllers[0].assigned_arte = id;
+    input
+}
+
 fn shortcuts_prepared(control: Control) -> PreparedBattle {
     let mut candidate = prepared(control);
     let prepared = &mut candidate.resources;
@@ -1321,12 +1327,6 @@ fn shortcuts_prepared(control: Control) -> PreparedBattle {
                 tp_cost: 4,
             }));
     }
-    Arc::make_mut(prepared.actor_setup[0].control.as_mut().unwrap()).shortcuts = [
-        Some(TechniqueId(1)),
-        Some(TechniqueId(35)),
-        Some(TechniqueId(34)),
-        Some(TechniqueId(4)),
-    ];
     prepared.actor_setup[0].techniques = [1, 35, 34, 4]
         .into_iter()
         .enumerate()
@@ -1435,15 +1435,17 @@ fn held_guard_survives_countdown_and_hit_stop_then_allows_attack() -> Result<()>
 }
 
 #[test]
-fn shortcut_edges_keep_direction_priority_and_pay_tp_once() -> Result<()> {
-    for (stick, selected) in [
-        ([48, 48], 7),
-        ([-49, 48], 10),
-        ([80, 49], 8),
-        ([-80, -49], 9),
+fn resolved_artes_take_priority_over_attack_and_guard_and_pay_tp_once() -> Result<()> {
+    for (stick, catalogue, selected) in [
+        ([48, 48], 1, 7),
+        ([-49, 48], 4, 10),
+        ([80, 49], 35, 8),
+        ([-80, -49], 34, 9),
     ] {
         let mut battle = shortcuts_battle(Control::Manual);
-        battle.step(player_buttons(true, true, true, stick))?;
+        let mut pressed = player_buttons(true, true, true, stick);
+        pressed.controllers[0].assigned_arte = Some(TechniqueId(catalogue));
+        battle.step(pressed)?;
         let action = wait_for_action(&mut battle, crate::ActionKey(selected))?;
         assert!(!battle.is_diagnostic());
         assert_eq!(battle.sequence(&action).unwrap().target, ActorId(1));
@@ -1460,7 +1462,7 @@ fn shortcut_edges_keep_direction_priority_and_pay_tp_once() -> Result<()> {
 }
 
 #[test]
-fn insufficient_tp_and_empty_shortcuts_do_not_admit_or_spend() -> Result<()> {
+fn insufficient_tp_and_unbound_tech_button_do_not_admit_or_spend() -> Result<()> {
     let mut battle = shortcuts_battle(Control::Manual);
     battle.actors[0].tp = 3;
     let frame = battle.step(player_buttons(false, true, true, [0; 2]))?;
@@ -1474,10 +1476,10 @@ fn insufficient_tp_and_empty_shortcuts_do_not_admit_or_spend() -> Result<()> {
         }
     )));
     let mut empty = shortcuts_battle(Control::Manual);
-    empty
-        .prepare_shortcut(ActorId(0), crate::ShortcutSlot::Neutral, None)?
-        .commit();
-    let frame = empty.step(player_buttons(true, true, false, [0; 2]))?;
+    let mut pressed = player_buttons(false, true, false, [0; 2]);
+    pressed.controllers[0].assigned_arte = None;
+    let frame = empty.step(pressed)?;
+    assert_eq!(frame.actors[0].tp, 40);
     assert!(frame.actions.is_empty());
     assert_eq!(frame.actors[0].activity, Activity::Idle);
     Ok(())
@@ -2120,7 +2122,7 @@ fn equipped_combo_limit_allows_an_extra_normal() -> Result<()> {
 }
 
 #[test]
-fn assigned_artes_ignore_legacy_slots_and_keep_manual_and_auto_tp_admission() -> Result<()> {
+fn assigned_artes_ignore_stick_direction_and_keep_manual_and_auto_tp_admission() -> Result<()> {
     for mode in [Control::Manual, Control::SemiAuto, Control::Auto] {
         let mut prepared = shortcuts_prepared(mode);
         if mode == Control::Auto {
@@ -2131,8 +2133,6 @@ fn assigned_artes_ignore_legacy_slots_and_keep_manual_and_auto_tp_admission() ->
             });
         }
 
-        Arc::make_mut(prepared.resources.actor_setup[0].control.as_mut().unwrap()).shortcuts =
-            [None; 4];
         let mut battle = prepared.finish()?;
         let initial = battle.actors[0].tp;
         battle.step(BattleInput::from(ControlInput {

@@ -1,46 +1,82 @@
-//! Copy live technique state only when a Party snapshot is needed.
+//! Learned assignments are available on the next input. Usage counts and AI
+//! toggles are copied at menu and result boundaries.
 use super::*;
 
 impl Candidate {
-    pub(super) fn project_techniques(
+    /// Project membership changes into the party's bindings. Re-projecting
+    /// the same battle must never restore a slot the player has cleared.
+    pub(in crate::battle) fn project_learning(
         session: &SessionData,
         battle: &Battle,
         roster: &[(ActorId, CharacterKey)],
         party: &mut Party,
     ) -> Result<()> {
         let catalogue = session.catalogue::<ArteEntry>()?;
+        for (actor, owner) in roster {
+            let Some(current) = battle.current_techniques(*actor) else {
+                continue;
+            };
+            let index = party.member_index(owner).map_err(anyhow::Error::msg)?;
+            let member = &party.members[index];
+            // Base form artes come from the doll itself. Only permanent
+            // elemental variants belong to its learned set.
+            let previous = member
+                .doll_progress
+                .as_ref()
+                .map_or(&member.techniques, |p| &p.learned);
+            let mut learned = BTreeSet::new();
+            for id in current {
+                let (key, entry) = catalogue.entry(usize::from(id.0))?;
+                if member.doll_progress.is_none() || entry.menu.elemental {
+                    learned.insert(key.clone());
+                }
+            }
+            if previous == &learned {
+                continue;
+            }
+            let mut added = learned
+                .difference(previous)
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            let forgotten = previous.difference(&learned).cloned().collect::<Vec<_>>();
+            for key in forgotten {
+                party.remove_active_technique(index, &key);
+            }
+            let member = &mut party.members[index];
+            if let Some(progress) = &mut member.doll_progress {
+                progress.learned = learned;
+            } else {
+                member.techniques = learned;
+            }
+            // Acquisitions can arrive together. Fill slots in the order
+            // the player learned them, independent of catalogue order.
+            for acquired in battle
+                .technique_acquisitions()
+                .iter()
+                .filter(|a| a.actor == *actor)
+            {
+                let key = catalogue.key(usize::from(acquired.catalogue.0))?;
+                if added.remove(key) {
+                    member.disabled_techniques.remove(key);
+                    member.fill_empty_shortcut(key);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn project_techniques(
+        session: &SessionData,
+        battle: &Battle,
+        roster: &[(ActorId, CharacterKey)],
+        party: &mut Party,
+    ) -> Result<()> {
+        Self::project_learning(session, battle, roster, party)?;
+        let catalogue = session.catalogue::<ArteEntry>()?;
         let key = |id: TechniqueId| catalogue.key(usize::from(id.0)).cloned();
         for (actor, owner) in roster {
             let index = party.member_index(owner).map_err(anyhow::Error::msg)?;
             let member = &mut party.members[index];
-            if let Some(progress) = &mut member.doll_progress {
-                for id in battle.current_techniques(*actor).into_iter().flatten() {
-                    let (key, entry) = catalogue.entry(usize::from(id.0))?;
-                    if entry.menu.elemental {
-                        progress.learned.insert(key.clone());
-                    }
-                }
-            } else if let Some(current) = battle.current_techniques(*actor) {
-                let previous = std::mem::take(&mut member.techniques);
-                member.techniques = current.iter().map(|id| key(*id)).collect::<Result<_>>()?;
-                member.unison_arte = member
-                    .unison_arte
-                    .take()
-                    .filter(|id| member.techniques.contains(id));
-                // A disabled form arte can be dormant while its doll is unequipped.
-                member
-                    .disabled_techniques
-                    .retain(|id| !previous.contains(id) || member.techniques.contains(id));
-            }
-            if let Some(shortcuts) = battle.shortcuts(*actor) {
-                let choice = |id: Option<TechniqueId>| id.map(key).transpose();
-                *member.active_shortcuts_mut() = [
-                    choice(shortcuts[0])?,
-                    choice(shortcuts[1])?,
-                    choice(shortcuts[2])?,
-                    choice(shortcuts[3])?,
-                ];
-            }
             if let Some(counts) = battle.technique_counts(*actor) {
                 for (id, count) in counts {
                     if let Some(progress) = &mut member.doll_progress {

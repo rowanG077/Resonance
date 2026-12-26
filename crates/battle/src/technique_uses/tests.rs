@@ -111,7 +111,6 @@ fn learning_capacity_requires_a_real_actor_action_and_publishes_once() -> Result
             .is_err()
     );
     assert!(ownerless.technique_acquisitions().is_empty());
-    let shortcuts = ownerless.shortcuts(ActorId(0)).copied();
     assert!(
         ownerless
             .validate_forget_technique(ActorId(0), crate::ActionKey(0))
@@ -127,7 +126,6 @@ fn learning_capacity_requires_a_real_actor_action_and_publishes_once() -> Result
             .learned_technique(ActorId(0), crate::ActionKey(0))
             .is_some()
     );
-    assert_eq!(ownerless.shortcuts(ActorId(0)).copied(), shortcuts);
     assert!(
         ownerless.runtime[0]
             .control
@@ -180,7 +178,11 @@ fn forgetting_and_relearning_keep_the_accumulated_count() -> Result<()> {
         battle.technique_is_current(ActorId(0), TechniqueId(1)),
         Some(false)
     );
-    assert_eq!(battle.shortcuts(ActorId(0)), Some(&[None; 4]));
+    assert!(
+        battle
+            .learned_technique(ActorId(0), crate::ActionKey(0))
+            .is_none()
+    );
     assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(50));
     assert_eq!(
         battle.record_technique_acquisition(ActorId(0), TechniqueId(1))?,
@@ -188,8 +190,11 @@ fn forgetting_and_relearning_keep_the_accumulated_count() -> Result<()> {
     );
     assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(50));
     assert_eq!(
-        battle.shortcuts(ActorId(0)),
-        Some(&[Some(TechniqueId(1)), None, None, None])
+        battle
+            .learned_technique(ActorId(0), crate::ActionKey(0))
+            .unwrap()
+            .catalogue,
+        TechniqueId(1)
     );
     assert_eq!(
         battle.record_technique_use(ActorId(0), crate::ActionKey(0), false),
@@ -429,7 +434,6 @@ fn dormant_martial() -> Result<PreparedBattle> {
     )?;
     prepared.resources.actor_setup[0].control = Some(Arc::new(crate::ControlDefinition {
         normals,
-        shortcuts: [None; 4],
         walk_speed: 5.,
         run_speed: 10.,
         turn_ticks: 1,
@@ -490,46 +494,22 @@ fn normal_learning_battle(mode: Control) -> Result<Battle> {
         &[1, 2, 3],
         &[],
     )])?;
-    let mut battle = prepared.finish().unwrap();
+    let mut battle = prepared.finish()?;
     // Forgetting a technique disables it until it is learned again.
     battle.forget_technique(ActorId(0), crate::ActionKey(0))?;
-    for (slot, action) in [
-        (crate::ShortcutSlot::Neutral, crate::ActionKey(8)),
-        (crate::ShortcutSlot::Down, crate::ActionKey(9)),
-    ] {
-        let binding = battle.learned_technique(ActorId(0), action).unwrap();
-        battle
-            .prepare_shortcut(ActorId(0), slot, Some(binding.action))?
-            .commit();
-    }
-    let control = battle.runtime[0].control.as_mut().unwrap();
-    control.disabled_techniques.insert(crate::ActionKey(9));
-    control.assist_shortcuts[1] = Some((ActorId(0), crate::ActionKey(9)));
+    battle.set_technique_enabled(ActorId(0), crate::ActionKey(9), false)?;
     Ok(battle)
 }
 
 #[test]
-fn learning_updates_vacant_shortcuts_once_without_changing_other_assignments() -> Result<()> {
-    for full in [false, true] {
-        let mut battle = normal_learning_battle(Control::Manual)?;
-        if full {
-            for (slot, action) in [
-                (crate::ShortcutSlot::Up, crate::ActionKey(9)),
-                (crate::ShortcutSlot::Side, crate::ActionKey(8)),
-            ] {
-                battle
-                    .prepare_shortcut(ActorId(0), slot, Some(action))?
-                    .commit();
-            }
-        }
-        let mut expected = *battle.shortcuts(ActorId(0)).unwrap();
-        if !full {
-            expected[1] = Some(TechniqueId(1));
-        }
+fn relearning_publishes_once_and_only_enables_the_relearned_arte() -> Result<()> {
+    for mode in [Control::Manual, Control::SemiAuto, Control::Auto] {
+        let mut battle = normal_learning_battle(mode)?;
+        assert!(!battle.technique_enabled(ActorId(0), crate::ActionKey(0)));
         battle.record_technique_acquisition(ActorId(0), TechniqueId(1))?;
         battle.record_technique_acquisition(ActorId(0), TechniqueId(1))?;
-        assert_eq!(battle.shortcuts(ActorId(0)), Some(&expected));
         assert!(battle.technique_enabled(ActorId(0), crate::ActionKey(0)));
+        assert!(battle.technique_enabled(ActorId(0), crate::ActionKey(8)));
         assert!(!battle.technique_enabled(ActorId(0), crate::ActionKey(9)));
         assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(0));
         assert_eq!(battle.technique_acquisitions().len(), 1);
@@ -538,9 +518,8 @@ fn learning_updates_vacant_shortcuts_once_without_changing_other_assignments() -
 }
 
 #[test]
-fn unprepared_acquisition_preserves_membership_shortcuts_and_ledger() -> Result<()> {
+fn unprepared_acquisition_preserves_membership_and_ledger() -> Result<()> {
     let mut battle = dormant_martial()?.finish()?;
-    let shortcuts = *battle.shortcuts(ActorId(0)).unwrap();
     let member = battle.learning_members[0].member.current().clone();
     let counts = battle.technique_counts(ActorId(0)).cloned();
     let ledger = battle.ledger().clone();
@@ -548,7 +527,6 @@ fn unprepared_acquisition_preserves_membership_shortcuts_and_ledger() -> Result<
         .record_technique_acquisition(ActorId(0), TechniqueId(35))
         .unwrap_err();
     assert!(error.to_string().contains("unprepared learning action"));
-    assert_eq!(battle.shortcuts(ActorId(0)), Some(&shortcuts));
     assert_eq!(battle.learning_members[0].member.current(), &member);
     assert_eq!(battle.technique_counts(ActorId(0)), counts.as_ref());
     assert_eq!(battle.ledger(), &ledger);

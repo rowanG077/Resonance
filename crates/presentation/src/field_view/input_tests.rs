@@ -1,11 +1,15 @@
 use super::*;
 
 #[test]
-fn page_scroll_taps_survive_until_fixed_update() {
+fn page_scroll_and_position_taps_survive_until_fixed_update() {
+    use GamepadAxis::{RightStickX, RightStickY};
     for analog in [false, true] {
-        for (key, value, expected) in [
-            (KeyCode::PageUp, 1., [true, false]),
-            (KeyCode::PageDown, -1., [false, true]),
+        let none = [false; 2];
+        for (key, axis, value, scroll, position) in [
+            (KeyCode::PageUp, RightStickY, 1., [true, false], none),
+            (KeyCode::PageDown, RightStickY, -1., [false, true], none),
+            (KeyCode::BracketLeft, RightStickX, -1., none, [true, false]),
+            (KeyCode::BracketRight, RightStickX, 1., none, [false, true]),
         ] {
             let mut app = App::new();
             app.init_resource::<ButtonInput<KeyCode>>()
@@ -17,22 +21,21 @@ fn page_scroll_taps_survive_until_fixed_update() {
                     .get_mut::<Gamepad>(pad)
                     .unwrap()
                     .analog_mut()
-                    .set(GamepadAxis::RightStickY, value);
+                    .set(axis, value);
             } else {
                 app.world_mut()
                     .resource_mut::<ButtonInput<KeyCode>>()
                     .press(key);
             }
             app.update();
-            assert_eq!(
-                app.world().resource::<Controls>().input.scroll_pressed,
-                expected
-            );
+            let input = app.world().resource::<Controls>().input;
+            assert_eq!(input.scroll_pressed, scroll);
+            assert_eq!(input.position_pressed, position);
             app.world_mut()
                 .get_mut::<Gamepad>(pad)
                 .unwrap()
                 .analog_mut()
-                .set(GamepadAxis::RightStickY, 0.);
+                .set(axis, 0.);
             app.world_mut()
                 .resource_mut::<ButtonInput<KeyCode>>()
                 .release(key);
@@ -45,8 +48,12 @@ fn page_scroll_taps_survive_until_fixed_update() {
             let mut controls = app.world_mut().resource_mut::<Controls>();
             let input = controls.consume();
             assert_eq!(input.scroll_direction, 0);
-            assert_eq!(input.scroll_pressed, expected);
-            assert_eq!(controls.consume().scroll_pressed, [false; 2]);
+            assert_eq!(input.preview_direction, [0.; 2]);
+            assert_eq!(input.scroll_pressed, scroll);
+            assert_eq!(input.position_pressed, position);
+            let consumed = controls.consume();
+            assert_eq!(consumed.scroll_pressed, none);
+            assert_eq!(consumed.position_pressed, none);
         }
     }
 }

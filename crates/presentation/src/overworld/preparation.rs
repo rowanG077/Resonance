@@ -180,12 +180,15 @@ impl Package {
                 &cancelled,
             )?;
             let files = Arc::new(Files::from_snapshot(snapshot, &cancelled, diagnostics)?);
+            let menu_scripts =
+                crate::loading::startup::Common::menu_scripts(Some(&common), &files)?;
             let world = game::Prepared::with_scripts(
                 world.world.definition.clone(),
                 files,
                 world.world.resources.clone(),
                 programs,
-            );
+                menu_scripts,
+            )?;
             return Ok(Self {
                 world: Arc::new(world),
                 audio,
@@ -243,7 +246,9 @@ impl Package {
             &cancelled,
         )?;
         let files = Arc::new(Files::from_snapshot(snapshot, &cancelled, diagnostics)?);
-        inputs.prepare(files, skits, &cancelled)
+        let menu_scripts =
+            crate::loading::startup::Common::menu_scripts(cache.common.get().as_deref(), &files)?;
+        inputs.prepare(files, skits, menu_scripts, &cancelled)
     }
 }
 
@@ -286,6 +291,7 @@ impl Inputs {
         self,
         files: Arc<Files>,
         skits: Arc<skit::SkitCatalog>,
+        menu_scripts: Arc<resonance_game::menu::script::Catalog>,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Package> {
         anyhow::ensure!(!cancelled(), "world preparation cancelled");
@@ -296,6 +302,7 @@ impl Inputs {
             skits,
             fields,
             self.programs,
+            menu_scripts,
         )?);
         anyhow::ensure!(!cancelled(), "world preparation cancelled");
         Ok(Package {

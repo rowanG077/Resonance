@@ -211,7 +211,7 @@ pub fn check_field_events(
                         }
                     }
                     if let Some(menu) = &field.menu {
-                        menus.insert(format!("{:?}", menu.page));
+                        menus.insert(format!("{:?}", menu.page()));
                     }
                     if let Some(shop) = &field.shop {
                         shops.insert(shop.id.clone());

@@ -597,5 +597,6 @@ fn prepare_world(root: &std::path::Path) -> Result<resonance_game::overworld::Pr
         &world.landmarks,
         &files.script_sources()?,
     )?;
-    resonance_game::overworld::Prepared::from_prepared(world, files, skits, fields, programs)
+    let menus = std::sync::Arc::new(resonance_game::menu::script::Catalog::prepare(&files)?);
+    resonance_game::overworld::Prepared::from_prepared(world, files, skits, fields, programs, menus)
 }

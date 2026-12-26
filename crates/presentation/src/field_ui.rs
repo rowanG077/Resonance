@@ -46,6 +46,12 @@ pub(super) use overlay::Change as OverlayChange;
 pub(super) fn model_preview_depth() -> f32 {
     menu::model_preview_depth()
 }
+pub(super) fn script_scene_depth(panel: bool, command: usize) -> f32 {
+    menu::script::scene_depth(menu::DepthBand::Field, panel, command)
+}
+pub(super) fn battle_script_scene_depth(panel: bool, command: usize) -> f32 {
+    menu::script::scene_depth(menu::DepthBand::Battle, panel, command)
+}
 #[path = "field_ui_pause.rs"]
 pub(crate) mod pause;
 #[path = "field_ui_prompt.rs"]
@@ -655,6 +661,7 @@ impl MenuOverlay {
             &self.dialogue,
             presentation_tick,
             resolution,
+            None,
             prediction,
             commands,
         )
@@ -917,6 +924,7 @@ impl Artwork {
         &mut self,
         session: &FieldSession,
         tick: u32,
+        viewer: Option<&crate::menu_scene::Viewer>,
         prediction: Option<&mut crate::field_view::Prediction>,
         commands: &mut Commands,
 
@@ -931,6 +939,7 @@ impl Artwork {
                 &self.spec,
                 tick,
                 self.resolution,
+                viewer,
                 prediction,
                 commands,
             )
@@ -2746,24 +2755,34 @@ impl Batch {
 
     /// Clip axis-aligned quads after composition, including their gradient colours.
     fn clip_vertical(&mut self, start: usize, top: f32, bottom: f32) {
+        self.clip_axis::<1>(start, top, bottom);
+    }
+
+    fn clip_axis<const AXIS: usize>(&mut self, start: usize, first: f32, last: f32) {
+        // Vertices run left to right in X and top to bottom (decreasing) in Y.
+        let (low, high, edges) = if AXIS == 0 {
+            (first, last, [(0, 1), (3, 2)])
+        } else {
+            (last, first, [(0, 3), (1, 2)])
+        };
         for i in (start..self.positions.len()).step_by(4) {
-            let y0 = self.positions[i][1];
-            let y1 = self.positions[i + 2][1];
-            if y0 <= y1 {
+            let from = self.positions[i][AXIS];
+            let to = self.positions[i + 2][AXIS];
+            if (AXIS == 1 && from <= to) || (AXIS == 0 && from >= to) {
                 continue;
             }
-            if y0 > top || y1 < bottom {
+            if from.min(to) < low || from.max(to) > high {
                 self.clipped_bounds
                     .entry(i)
                     .or_insert_with(|| Self::uv_bounds(&self.uv[i..i + 4]));
             }
-            for (a, b) in [(0, 3), (1, 2)] {
+            for (a, b) in edges {
                 let (uv0, uv1) = (self.uv[i + a], self.uv[i + b]);
                 let (c0, c1) = (self.colors[i + a], self.colors[i + b]);
                 for j in [i + a, i + b] {
-                    let y = self.positions[j][1].clamp(bottom, top);
-                    let t = ((y0 - y) / (y0 - y1)).clamp(0., 1.);
-                    self.positions[j][1] = y;
+                    let value = self.positions[j][AXIS].clamp(low, high);
+                    let t = ((from - value) / (from - to)).clamp(0., 1.);
+                    self.positions[j][AXIS] = value;
                     self.uv[j] = std::array::from_fn(|c| uv0[c] + (uv1[c] - uv0[c]) * t);
                     self.colors[j] = std::array::from_fn(|c| c0[c] + (c1[c] - c0[c]) * t);
                 }
@@ -3212,9 +3231,15 @@ mod tests {
                         images: Res<Assets<Image>>,
                         server: Res<AssetServer>,
                         mut failures: crate::field_view::Failures| {
-                if let Err(error) =
-                    art.render_menu(live.field(), 100, None, &mut commands, &images, &server)
-                {
+                if let Err(error) = art.render_menu(
+                    live.field(),
+                    100,
+                    None,
+                    None,
+                    &mut commands,
+                    &images,
+                    &server,
+                ) {
                     failures.menu_page(live.field_mut(), error);
                 }
             };
@@ -3264,13 +3289,12 @@ mod tests {
                     .unwrap()
                     .party(),
             )?;
-            world
-                .resource_mut::<Session>()
-                .field_mut()
-                .menu
-                .as_mut()
-                .unwrap()
-                .page = Page::WorldMap;
+            {
+                let mut live = world.resource_mut::<Session>();
+                let menu = live.field_mut().menu.as_mut().unwrap();
+                menu.start_at(Page::WorldMap);
+                menu.prime_page()?;
+            }
             world.run_system_once(advance_live).unwrap();
             world.run_system_once(draw).unwrap();
             world.flush();
@@ -3286,7 +3310,7 @@ mod tests {
             assert_eq!(world.resource::<Messages<AppExit>>().is_empty(), !paranoid);
             let menu = world.resource::<Session>().field().menu.as_ref().unwrap();
             assert_eq!(
-                menu.page,
+                menu.page(),
                 if paranoid { Page::WorldMap } else { Page::Main }
             );
             assert_eq!(serde_json::to_value(menu.party())?, retained);

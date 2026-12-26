@@ -2,9 +2,11 @@
 use super::*;
 use crate::field_audio::PreparedSound;
 use resonance_content::{library::Library, preparation};
+use resonance_game::menu::script::Catalog;
 
 pub(crate) struct Common {
     pub files: Arc<Files>,
+    menu_scripts: Arc<Catalog>,
     pub data: Arc<resonance_content::session::SessionData>,
     pub text: Arc<resonance_content::session::GameText>,
     pub skits: Arc<resonance_content::skit::SkitCatalog>,
@@ -18,6 +20,17 @@ pub(crate) struct Common {
 }
 
 impl Common {
+    /// A mod can edit any imported library between entries. Only share the
+    /// compiled programs when this capture selected the same code and language.
+    pub(crate) fn menu_scripts(common: Option<&Self>, files: &Files) -> Result<Arc<Catalog>> {
+        if let Some(common) = common
+            && common.files.same_script_sources(files)
+        {
+            return Ok(common.menu_scripts.clone());
+        }
+        Ok(Arc::new(Catalog::prepare(files)?))
+    }
+
     #[cfg(test)]
     pub(crate) fn audio_owners(&self) -> Vec<std::sync::Weak<dyn std::any::Any + Send + Sync>> {
         self._sounds
@@ -127,6 +140,15 @@ impl Common {
             let world = world
                 .join()
                 .map_err(|_| anyhow::anyhow!("startup world preparation panicked"))??;
+            // World capture normally selects the script tree. A library with
+            // only fields, or a skipped speculative world, still needs menus.
+            if world.is_none()
+                && !library
+                    .catalogue::<resonance_content::menu_screen::Screen>()?
+                    .is_empty()
+            {
+                preparation::scripts(&mut snapshot, &cancelled)?;
+            }
             anyhow::ensure!(!cancelled(), "startup preparation cancelled");
             drop(snapshot);
             let files = Arc::new(Files::from_snapshot(
@@ -134,9 +156,15 @@ impl Common {
                 cancelled,
                 diagnostics.clone(),
             )?);
+            let menu_scripts = Arc::new(Catalog::prepare(&files)?);
             let world = match world {
                 Some(inputs) => diagnostics.preload("startup world", &cancelled, || {
-                    inputs.prepare(files.clone(), skits.clone(), &cancelled)
+                    inputs.prepare(
+                        files.clone(),
+                        skits.clone(),
+                        menu_scripts.clone(),
+                        &cancelled,
+                    )
                 })?,
                 None => None,
             };
@@ -160,6 +188,7 @@ impl Common {
             };
             let common = Self {
                 files,
+                menu_scripts,
                 data,
                 text,
                 skits,
@@ -351,13 +380,20 @@ impl Opening {
             audio,
             boot,
             files,
+            menu_scripts,
         } = self.title;
         let music = Some(audio).filter(|audio| !audio.is_empty());
         let boot = crate::boot::Playback::from_assets(boot)?;
+        world.insert_resource(crate::saves::title::Selector::open(
+            menu_scripts.clone(),
+            world.resource::<crate::Menu>().0,
+            default(),
+        )?);
         world.insert_resource(crate::session_screen::Title {
             events: Some(events.fresh()?),
             audio: music.clone(),
             files: Some(files.clone()),
+            menu_scripts,
         });
         let mut resident = world.resource_mut::<Resident>();
         resident.library = Some(self.library);

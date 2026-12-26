@@ -34,6 +34,9 @@ use std::{
 };
 use symphonia_constants::EquipmentSlot;
 mod character;
+mod editor;
+use crate::menu::script::EditorVisit;
+pub(super) use editor::{Cast, EditorFault};
 #[cfg(test)]
 mod condition_refresh_tests;
 mod cooking;
@@ -70,7 +73,6 @@ mod technique_uses;
 #[cfg(test)]
 mod test_support;
 mod titles;
-mod unison;
 #[cfg(test)]
 mod unison_tests;
 
@@ -251,7 +253,8 @@ pub struct Candidate {
     party: Party,
     active_order: QuickOrder,
     /// Shared menu pages see only actors currently present in battle.
-    menu_party: Option<Party>,
+    menu_party: Option<Box<Party>>,
+    pub(super) script: super::command::Script,
     menu_actors: Vec<(ActorId, CharacterKey)>,
     gameplay_random: resonance_events::GameplayRandom,
     cosmetic_random: resonance_battle::Random,
@@ -371,8 +374,18 @@ impl Candidate {
             .collect();
     }
 
-    fn menu_party(&self) -> &Party {
-        self.menu_party.as_ref().unwrap_or(&self.party)
+    /// The editor can preview a pending loadout before it reaches the battle.
+    pub fn menu_party(&self) -> &Party {
+        self.menu_party.as_deref().unwrap_or(&self.party)
+    }
+
+    // The compact menu roster retains the order of the original controller slots.
+    fn menu_slots(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let roster = &self.setup.actors;
+        self.menu_actors
+            .iter()
+            .map(move |(actor, _)| roster.iter().position(|(id, _)| id == actor).unwrap())
+            .enumerate()
     }
 
     fn begin_menu(&mut self, battle: &Battle) -> Result<()> {
@@ -390,16 +403,10 @@ impl Candidate {
                         == resonance_battle::ActorAvailability::Absent
             })
         });
-        for (slot, &(actor, _)) in self.menu_actors.iter().enumerate() {
-            let original = self
-                .setup
-                .actors
-                .iter()
-                .position(|&(id, _)| id == actor)
-                .unwrap();
+        for (slot, original) in self.menu_slots() {
             party.settings.battle_controls[slot] = self.party.settings.battle_controls[original];
         }
-        self.menu_party = Some(party);
+        self.menu_party = Some(Box::new(party));
         Ok(())
     }
 
@@ -407,21 +414,28 @@ impl Candidate {
     fn restore_menu_roster(&self, party: &mut Party) {
         let selected = party.settings.battle_controls;
         party.settings.battle_controls = self.party.settings.battle_controls;
-        for (slot, &(actor, _)) in self.menu_actors.iter().enumerate() {
-            let original = self
-                .setup
-                .actors
-                .iter()
-                .position(|&(id, _)| id == actor)
-                .unwrap();
+        for (slot, original) in self.menu_slots() {
             party.settings.battle_controls[original] = selected[slot];
         }
         party.formation.clone_from(&self.party.formation);
     }
 
     fn publish_menu_edits(&mut self) {
-        if let Some(mut party) = self.menu_party.clone() {
+        if let Some(mut party) = self.menu_party.as_deref().cloned() {
             self.restore_menu_roster(&mut party);
+            // A Tech or Strategy edit may share a screen with a pending
+            // loadout. Keep inventory changes and clamped vitals with the
+            // draft until replace_equipment_batch accepts the whole change.
+            if self.script.equipment_pending {
+                party.items.clone_from(&self.party.items);
+                party.found_items.clone_from(&self.party.found_items);
+                party.recent_items.clone_from(&self.party.recent_items);
+                for (member, saved) in party.members.iter_mut().zip(&self.party.members) {
+                    member.equipment.clone_from(&saved.equipment);
+                    member.hp = saved.hp;
+                    member.tp = saved.tp;
+                }
+            }
             self.party = party;
         }
     }
@@ -442,49 +456,6 @@ impl Candidate {
         }
     }
 
-    fn menu_stats<'a>(
-        &'a self,
-        party: &'a Party,
-        ledger: &'a resonance_battle::Ledger,
-    ) -> crate::menu::stats::Projection<'a> {
-        crate::menu::stats::Projection::new(self.setup.devils_arms_unlocked, &party.battles.kills)
-            .with_battle(&self.setup.actors, ledger)
-    }
-
-    pub fn equipment_page<'a>(
-        &'a self,
-        battle: &'a Battle,
-        state: &'a crate::menu::equipment::Equipment,
-        character: usize,
-    ) -> crate::menu::equipment::Page<'a> {
-        let party = self.menu_party();
-        let battle_stats = party.formation.get(character).and_then(|member| {
-            self.setup
-                .actors
-                .iter()
-                .find(|(_, saved)| saved == member)
-                .map(
-                    |&(actor, ref character)| crate::menu::equipment::BattleStats {
-                        actor: &battle.actors()[actor.index()],
-                        committed: self
-                            .party
-                            .member(character)
-                            .expect("validated result owner"),
-                        formation: &self.party.formation,
-                    },
-                )
-        });
-        crate::menu::equipment::Page {
-            state,
-            party,
-            session: &self.session,
-            data: &self.menus,
-            character,
-            stats: self.menu_stats(party, battle.ledger()),
-            battle: battle_stats,
-        }
-    }
-
     fn equipment_replacement(
         &self,
         battle: &Battle,
@@ -497,12 +468,15 @@ impl Candidate {
             .actors()
             .get(actor_id.index())
             .context("equipment actor is absent")?;
-        let loadout = self.menu_stats(party, battle.ledger()).battle_loadout(
-            &self.session,
-            &self.menus,
-            &party.members[member],
-            &party.formation,
-        )?;
+        let loadout = self
+            .setup
+            .menu_stats(party, battle.ledger())
+            .battle_loadout(
+                &self.session,
+                &self.menus,
+                &party.members[member],
+                &party.formation,
+            )?;
         let (attributes, conditions) =
             loadout.equipment_attributes(&party.members[member], &live.conditions, false)?;
         let current = &party.members[member].equipment;
@@ -526,62 +500,15 @@ impl Candidate {
         })
     }
 
-    pub(in crate::battle) fn begin_equipment(
-        &mut self,
-        battle: &mut Battle,
-        remembered: usize,
-    ) -> Result<(crate::menu::equipment::Equipment, usize)> {
-        self.begin_menu(battle)?;
-        let party = self.menu_party.as_mut().unwrap();
-        party.formation = self
-            .menu_actors
-            .iter()
-            .map(|(_, member)| member.clone())
-            .collect();
-        let count = party.formation.len();
-        Ok((
-            crate::menu::equipment::Equipment {
-                lock_battle_forms: true,
-                ..crate::menu::equipment::Equipment::opening()
-            },
-            remembered.min(count - 1),
-        ))
-    }
-
-    pub(in crate::battle) fn step_equipment(
-        &mut self,
-        battle: &mut Battle,
-        state: &mut crate::menu::equipment::Equipment,
-        character: &mut usize,
-        input: crate::menu::Input,
-    ) -> Result<crate::menu::equipment::Visit> {
-        let draft = self
+    fn finish_equipment(&mut self, battle: &mut Battle) -> Result<()> {
+        let next = self
             .menu_party
-            .as_mut()
+            .take()
             .context("equipment page has no draft")?;
-        let visit = match state.step_shared(input, draft, &self.session, &self.menus, character) {
-            Err(error) if error.is::<resonance_events::party::EquipmentInventoryFull>() => {
-                return Ok(crate::menu::equipment::Visit {
-                    cue: Some(symphonia_constants::ServiceCue::Error),
-                    ..Default::default()
-                });
-            }
-            result => result?,
-        };
-        if visit.closed {
-            let next = self
-                .menu_party
-                .take()
-                .context("equipment page has no draft")?;
-            if let Err(error) = self.commit_equipment(battle, next) {
-                battle.diagnostics().report("battle equipment", error)?;
-            }
+        if let Err(error) = self.commit_equipment(battle, *next) {
+            battle.diagnostics().report("battle equipment", error)?;
         }
-        Ok(visit)
-    }
-
-    pub(in crate::battle) fn cancel_equipment(&mut self) {
-        self.menu_party = None;
+        Ok(())
     }
 
     fn commit_equipment(&mut self, battle: &mut Battle, mut next: Party) -> Result<()> {
@@ -768,6 +695,7 @@ impl Candidate {
             party,
             active_order: QuickOrder::Cancel,
             menu_party: None,
+            script: Default::default(),
             menu_actors,
             cosmetic_random: resonance_battle::Random::new(!gameplay_random.state()),
             gameplay_random,
@@ -1397,28 +1325,22 @@ impl resonance_battle::item::Provider for Candidate {
 }
 
 impl Candidate {
-    pub(in crate::battle) fn tech_target_actor(
-        &self,
-        _battle: &Battle,
-        member: usize,
-    ) -> Result<ActorId> {
-        Self::tech_actor(
-            &self.setup,
-            &self
-                .menu_party()
-                .members
-                .get(member)
-                .context("Tech owner is missing")?
-                .character,
-        )
-    }
     pub fn world_update(
         &mut self,
         battle: &mut Battle,
         input: resonance_battle::BattleInput,
     ) -> Result<Vec<Cue>> {
         let advance_performance = !input.paused;
+        let acquired_before = battle.technique_acquisitions().len();
         let cues = battle.update(input, self)?;
+        if self.results.is_none()
+            && (battle.technique_acquisitions().len() != acquired_before
+                || cues
+                    .iter()
+                    .any(|cue| matches!(cue, Cue::TechniqueAcquired { .. })))
+        {
+            Self::project_learning(&self.session, battle, &self.setup.actors, &mut self.party)?;
+        }
         if advance_performance
             && battle.phase() == BattlePhase::Results
             && let Some(performance) = &mut self.performance

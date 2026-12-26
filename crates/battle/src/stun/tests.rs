@@ -537,7 +537,6 @@ fn stun_recovery_and_chirps_follow_the_active_countdown() {
         let setup = crate::ActorSetup {
             control: Some(std::sync::Arc::new(crate::ControlDefinition {
                 normals,
-                shortcuts: [None; 4],
                 walk_speed: 1.,
                 run_speed: 1.,
                 turn_ticks: 1,

@@ -7,7 +7,7 @@ pub use slots::{SlotId, Store, WriteTask, default_directory, read_bounded};
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 
 /// Version of the serialized save state, independent of asset contents.
-pub const VERSION: u32 = 31;
+pub const VERSION: u32 = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

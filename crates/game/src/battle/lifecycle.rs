@@ -203,7 +203,7 @@ impl Lifecycle {
             "encounter lifecycle has ended"
         );
         if battle.phase() != BattlePhase::Combat {
-            self.command.close();
+            self.command.close(Some(candidate));
         }
         let result = (|| {
             if matches!(self.phase, Phase::Finish) {
@@ -223,7 +223,7 @@ impl Lifecycle {
                 battle.hold_event_boss_hp(events.boss_hold(battle.ledger().combat_ticks))?;
             }
             let cues = if event_visit != super::event::Visit::Combat {
-                self.command.close();
+                self.command.close(Some(candidate));
                 let mut cues = candidate.world_update(
                     battle,
                     BattleInput {
@@ -264,7 +264,7 @@ impl Lifecycle {
         })();
         if result.is_err() {
             self.phase = Phase::Faulted;
-            self.command.close();
+            self.command.close(Some(candidate));
             self.command_events.clear();
             battle.invalidate();
         }
@@ -299,8 +299,17 @@ impl Lifecycle {
         }
         let phase = battle.phase();
         let accepts_orders = matches!(phase, BattlePhase::Entry | BattlePhase::Combat);
+        let command_kind = self.command.input_kind();
+        let admission = self
+            .command_setup
+            .as_ref()
+            .and_then(|setup| setup.admission(battle, input.command.controller));
+        let command =
+            self.command
+                .step_with_candidate(input.command, admission, battle, candidate)?;
         if accepts_orders
-            && self.command.input_kind() == command::InputKind::Command
+            && !command.consumed
+            && command_kind == command::InputKind::Command
             && let Some(order) = input.order
             && (order != self.order || self.order_age >= ORDER_RESELECT_DELAY)
         {
@@ -313,13 +322,6 @@ impl Lifecycle {
             self.order_age = 0;
             self.order_revision = self.order_revision.wrapping_add(1);
         }
-        let admission = self
-            .command_setup
-            .as_ref()
-            .and_then(|setup| setup.admission(battle, input.command.controller));
-        let command =
-            self.command
-                .step_with_candidate(input.command, admission, battle, candidate)?;
         self.command_events.extend(command.events);
         if accepts_orders {
             // Opening orders set the initial tactics. Mid-fight changes wait for the notice.
@@ -345,20 +347,6 @@ impl Lifecycle {
         }
     }
 
-    /// Host shortcuts yield to the live battle recorder without cloning its view.
-    pub fn capturing_arte_binding(&self) -> bool {
-        self.command.capturing_arte_binding()
-    }
-
-    /// Pending and visible command visits keep the admitted controller slot.
-    pub fn capture_arte_binding(
-        &mut self,
-        candidate: &mut Candidate,
-        held: &std::collections::BTreeSet<resonance_content::input::PhysicalInput>,
-    ) -> bool {
-        self.command.capture_arte_binding(candidate, held)
-    }
-
     pub fn command_controller(&self) -> Option<resonance_battle::ControllerPort> {
         self.command.controller()
     }
@@ -375,12 +363,8 @@ impl Lifecycle {
         self.command.input_kind()
     }
 
-    pub fn equipment_character(&self) -> usize {
-        self.command.equipment_character()
-    }
-
-    pub fn take_menu_memory(&mut self) -> command::Memory {
-        self.command.close();
+    pub fn take_menu_memory(&mut self, candidate: Option<&mut Candidate>) -> command::Memory {
+        self.command.close(candidate);
         self.command.memory()
     }
 
@@ -391,6 +375,10 @@ impl Lifecycle {
     /// Immutable command state is consumed directly by the presentation strip.
     pub fn command_frame(&self) -> Option<command::Frame> {
         self.command.frame()
+    }
+
+    pub fn take_menu_failure(&mut self) -> Option<anyhow::Error> {
+        self.command.take_failure()
     }
 
     pub fn formation_notice(&self) -> Option<command::FormationNotice> {
@@ -406,12 +394,7 @@ impl Lifecycle {
         battle: &mut Battle,
         candidate: &mut Candidate,
     ) -> Result<()> {
-        match self.command.return_to_strip() {
-            Some(command::View::Strategy(_)) => candidate.finish_strategy(battle)?,
-            Some(command::View::Equipment(_)) => candidate.cancel_equipment(),
-            _ => {}
-        }
-        Ok(())
+        self.command.return_to_strip(battle, candidate)
     }
 
     pub fn take_command_events(&mut self) -> Vec<command::Event> {

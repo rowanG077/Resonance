@@ -16,6 +16,7 @@ pub struct Prepared {
     pub definition: Arc<Package>,
     pub files: Arc<Files>,
     pub resources: Arc<ResourceLibrary>,
+    pub menu_scripts: Option<Arc<crate::menu::script::Catalog>>,
     pub(super) program: Arc<Program>,
     pub(super) story_rules: Arc<super::scripts::Rules>,
 }
@@ -27,6 +28,7 @@ impl Prepared {
         skits: Arc<resonance_content::skit::SkitCatalog>,
         available_fields: resonance_content::field::document::Catalogue,
         programs: super::scripts::Programs,
+        menu_scripts: Arc<crate::menu::script::Catalog>,
     ) -> Result<Self> {
         definition.validate_content(|path| files.contains_key(path))?;
         let data = Arc::new(resonance_content::session::SessionData::load(&files)?);
@@ -41,12 +43,13 @@ impl Prepared {
             fields: available_fields,
             ..Default::default()
         });
-        Ok(Self::with_scripts(
+        Self::with_scripts(
             Arc::new(definition),
             files,
             resources,
             programs,
-        ))
+            menu_scripts,
+        )
     }
 
     /// Re-enter with fresh code while keeping the world geometry and session data.
@@ -55,17 +58,24 @@ impl Prepared {
         files: Arc<Files>,
         mut resources: Arc<ResourceLibrary>,
         programs: super::scripts::Programs,
-    ) -> Self {
+        menu_scripts: Arc<crate::menu::script::Catalog>,
+    ) -> Result<Self> {
+        for (module, program) in &programs.landmark_modules {
+            menu_scripts
+                .check_event_links(program)
+                .with_context(|| format!("link world landmark task module {module}"))?;
+        }
         if !programs.landmark_modules.is_empty() || !resources.landmark_modules.is_empty() {
             Arc::make_mut(&mut resources).landmark_modules = programs.landmark_modules;
         }
-        Self {
+        Ok(Self {
             story_rules: programs.rules,
             definition,
             files,
             resources,
+            menu_scripts: Some(menu_scripts),
             program: Arc::new(programs.scenario),
-        }
+        })
     }
 
     /// Validate the actual completion placement against its staged persistent state.
@@ -191,6 +201,7 @@ impl Prepared {
             program: self.program.clone(),
             story_rules: self.story_rules.clone(),
             resources: self.resources.clone(),
+            menu_scripts: self.menu_scripts.clone(),
             rheairds_item: self.definition.rheairds_item.clone(),
         }))
     }
@@ -245,6 +256,7 @@ pub(super) fn test_prepared(assets: &Assets) -> Result<Prepared> {
         }),
         files: assets.files.clone(),
         resources: assets.resources.clone(),
+        menu_scripts: assets.menu_scripts.clone(),
         program: assets.program.clone(),
         story_rules: assets.story_rules.clone(),
     })

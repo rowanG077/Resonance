@@ -6,7 +6,7 @@
     {"do": "hold", "keys": [], "updates": 1},
     {"do": "hold", "keys": ["interact"], "updates": 1},
     {"do": "hold", "keys": [], "updates": 1},
-    {"do": "wait", "until": {"kind": "slots", "mode": "load", "state": "bank"}, "max_updates": 180},
+    {"do": "wait", "until": {"kind": "menu_value", "screen": "menus/load", "key": "menu::slots_state::listed", "value": 0}, "max_updates": 180},
     {"do": "wait", "until": {"kind": "menu_settled", "page": "load"}, "max_updates": 180},
     {"do": "capture", "name": "continue"},
     {"do": "hold", "keys": ["right"], "updates": 1},

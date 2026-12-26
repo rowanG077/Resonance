@@ -81,7 +81,7 @@ fn taunt_cancel_uses_guard_hold_only_and_requires_live_trait() {
             input.guard.held = held;
             input.guard.pressed = true;
             input.attack.pressed = true;
-            input.technique.pressed = true;
+            input.assigned_arte = Some(crate::TechniqueId(1));
             input.taunt.pressed = true;
             input.horizontal_pressed = -1;
             input.stick = [-70, 70];

@@ -1,14 +1,81 @@
 //! Shared CPU encounter preparation and lifecycle helpers for battle result tests.
 use super::*;
 use crate::battle::{
-    command,
+    command::{self, Command, Event, Input, View},
     encounter::{Assets, PrepareOptions},
     lifecycle,
     voice::Sound,
 };
+use crate::menu::{
+    MenuAction, Page,
+    script::{External, UiState},
+};
 use resonance_battle::{BattleFrame, BattleInput, ButtonInput};
 use resonance_content::diagnostics::Diagnostics;
 use resonance_events::battle::DefeatPolicy;
+
+impl Candidate {
+    pub(super) fn begin_editor(&mut self, page: Page, battle: &Battle, ui: UiState) -> Result<()> {
+        let mut frame = command::test_frame(View::Strip);
+        frame.actor = self.setup.actors[0].0;
+        self.script.screen = Some(External::open_battle_with_resources(
+            self.script.catalog()?,
+            &frame,
+            ui,
+            Some(self.menu_resources()),
+        )?);
+        self.start_editor(page, battle, frame.connected).map(|_| ())
+    }
+
+    pub(super) fn open_editor(
+        &mut self,
+        battle: &Battle,
+        page: Page,
+        character: i32,
+    ) -> Result<()> {
+        let mut ui = UiState::default();
+        ui.retain("menu::battle_state::character", character);
+        self.begin_editor(page, battle, ui)
+    }
+
+    pub(super) fn update_editor(
+        &mut self,
+        battle: &mut Battle,
+        input: crate::menu::Input,
+    ) -> Result<EditorVisit> {
+        let page = self.editor().unwrap().page();
+        let issuer = self.setup.actors[0].0;
+        let input = (Default::default(), input);
+        let (visit, cast) = self.advance_editor(page, battle, &[false; 4], issuer, input)?;
+        assert!(cast.is_none());
+        Ok(visit)
+    }
+
+    pub(super) fn actor_for(&self, character: u32) -> Result<ActorId> {
+        Self::tech_actor(
+            &self.setup,
+            &native_key::<CharacterEntry>(&self.session, character)?,
+        )
+    }
+
+    pub(super) fn capture_keys(&mut self, keys: &[&str]) {
+        use resonance_content::input::PhysicalInput;
+        let inputs = keys
+            .iter()
+            .map(|&key| PhysicalInput::Key(key.into()))
+            .collect();
+        assert!(self.capture_arte_binding(&Default::default()));
+        assert!(self.capture_arte_binding(&inputs));
+        assert!(self.capture_arte_binding(&Default::default()));
+    }
+
+    pub(super) fn editor_value(&self, key: &str) -> i32 {
+        self.editor()
+            .expect("missing battle editor")
+            .ui
+            .get(key, -1)
+    }
+}
 
 pub(crate) fn native_key<T: resonance_content::resources::Resource>(
     session: &SessionData,
@@ -47,6 +114,43 @@ pub(super) fn edge() -> ButtonInput {
     }
 }
 
+impl Input {
+    pub(in crate::battle) fn open() -> Self {
+        Self {
+            open: edge(),
+            ..Default::default()
+        }
+    }
+
+    pub(in crate::battle) fn confirm() -> Self {
+        Self {
+            confirm_a: edge(),
+            ..Default::default()
+        }
+    }
+
+    pub(in crate::battle) fn cancel() -> Self {
+        Self {
+            cancel_b: edge(),
+            ..Default::default()
+        }
+    }
+
+    pub(in crate::battle) fn shared(action: MenuAction) -> Self {
+        Self {
+            shared_menu: Some(action),
+            ..Default::default()
+        }
+    }
+
+    pub(in crate::battle) fn step(step: i8) -> Self {
+        Self {
+            step,
+            ..Default::default()
+        }
+    }
+}
+
 pub(crate) struct Display;
 impl Presentation for Display {
     fn request(&mut self, _: Request, _: Option<&Results>, _: &Battle) -> Result<()> {
@@ -72,10 +176,55 @@ pub(crate) struct PreparedFixture {
     pub lifecycle: crate::battle::lifecycle::Lifecycle,
 }
 
+impl PreparedFixture {
+    pub(super) fn enable_commands(&mut self, enabled: u8) -> Result<()> {
+        let actors = self
+            .candidate
+            .setup
+            .actors
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        let setup = command::Setup::new(actors, enabled, self.battle.actors(), false)?;
+        self.lifecycle = lifecycle::Lifecycle::new(Some(setup));
+        Ok(())
+    }
+
+    pub(super) fn view(&self) -> View {
+        self.lifecycle
+            .command_frame()
+            .expect("command menu closed")
+            .view
+    }
+
+    pub(super) fn open_command(&mut self, command: Command) -> Result<Vec<Event>> {
+        let (_, events) = command_visit(self, Input::open())?;
+        assert!(events.contains(&Event::VoiceStreamsPaused(true)));
+        assert_eq!(self.view(), View::Strip);
+        for _ in 0..command.index() {
+            command_visit(self, Input::step(1))?;
+        }
+        Ok(command_visit(self, Input::confirm())?.1)
+    }
+
+    pub(super) fn press(&mut self, action: MenuAction) -> Result<()> {
+        let (frame, _) = command_visit(self, Input::shared(action))?;
+        if let Some(error) = self.lifecycle.take_menu_failure() {
+            return Err(error);
+        }
+        assert!(frame.clock.paused());
+        Ok(())
+    }
+
+    pub(super) fn edit(&mut self, action: MenuAction) -> Result<EditorVisit> {
+        self.candidate.update_editor(&mut self.battle, Some(action))
+    }
+}
+
 pub(super) fn command_visit(
     f: &mut PreparedFixture,
-    command: command::Input,
-) -> Result<(BattleFrame, Vec<command::Event>)> {
+    command: Input,
+) -> Result<(BattleFrame, Vec<Event>)> {
     let frame = f.lifecycle.step(
         &mut f.battle,
         lifecycle::Input {
@@ -370,6 +519,7 @@ pub(crate) struct LoadedFixture {
     pub(super) party: Party,
     pub(in crate::battle) session: Arc<SessionData>,
     pub(super) menus: Arc<MenuData>,
+    pub(super) scripts: Arc<crate::menu::script::Catalog>,
     pub(super) catalogue: Arc<Catalogue>,
 }
 
@@ -389,7 +539,7 @@ pub(crate) fn load_fixture(
     let root = std::env::var_os("RESONANCE_TEST_ASSETS")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/cooked")
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets")
         });
 
     let load = |library: &resonance_content::library::Library| -> Result<_> {
@@ -400,10 +550,19 @@ pub(crate) fn load_fixture(
             .rules
             .clone()
             .context("missing fixture menu rules")?;
-        Ok((session, menus))
+        let scripts = Arc::new(crate::menu::script::Catalog::prepare(&files)?);
+        Ok((session, menus, scripts))
     };
-    let mut library = resonance_content::library::Library::open(&root, &[])?;
-    let (mut session, mut menus) = load(&library)?;
+    // Share only the immutable stock index. Each encounter captures a fresh
+    // snapshot and any fixture edits open a separate layered library below.
+    static STOCK: std::sync::OnceLock<Result<resonance_content::library::Library>> =
+        std::sync::OnceLock::new();
+    let mut library = STOCK
+        .get_or_init(|| resonance_content::library::Library::open(&root, &[]))
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("{error:#}"))?
+        .clone();
+    let (mut session, mut menus, mut scripts) = load(&library)?;
     let mut party = Party::new(&session, Default::default())?;
     party.formation = formation_keys(&session, formation)?;
     party.field_leader = party.formation.first().cloned();
@@ -417,8 +576,7 @@ pub(crate) fn load_fixture(
     for member in &mut party.members {
         member.techniques.clear();
         member.disabled_techniques.clear();
-        member.shortcuts = [None, None, None, None];
-        member.assist_shortcuts = [None, None];
+        member.arte_bindings.clear();
         member.ex_skills = [None, None, None, None];
         member.compound_ex_skills.clear();
         member.recent_compound_ex_skills.clear();
@@ -458,7 +616,7 @@ pub(crate) fn load_fixture(
                 root: modification.path().into(),
             }],
         )?;
-        (session, menus) = load(&library)?;
+        (session, menus, scripts) = load(&library)?;
     }
     party.bind_rules(&session);
     party.validate(&session)?;
@@ -483,6 +641,7 @@ pub(crate) fn load_fixture(
         party,
         session,
         menus,
+        scripts,
         catalogue,
     })
 }
@@ -499,6 +658,7 @@ impl LoadedFixture {
             party,
             session,
             menus,
+            scripts,
             catalogue,
         } = self;
         let prepared = inputs.prepare(
@@ -518,7 +678,7 @@ impl LoadedFixture {
             sound,
         )?;
         let lifecycle = prepared.lifecycle;
-        let candidate = Candidate::new(
+        let mut candidate = Candidate::new(
             prepared.results,
             prepared.core.actors(),
             party.clone(),
@@ -527,6 +687,7 @@ impl LoadedFixture {
             menus,
             catalogue,
         )?;
+        candidate.set_menu_scripts(scripts);
         Ok(PreparedFixture {
             candidate,
             battle: prepared.core,

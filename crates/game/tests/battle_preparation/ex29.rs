@@ -36,7 +36,7 @@ fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
     party.settings.battle_controls[0] = 0;
     party.items.clear();
     for member in &mut party.members {
-        member.assist_shortcuts = Default::default();
+        member.arte_bindings.clear();
     }
     let member_index = party.member_index(&owner).map_err(anyhow::Error::msg)?;
     let member = &mut party.members[member_index];
@@ -51,7 +51,6 @@ fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
     ];
     member.techniques.clear();
     member.disabled_techniques.clear();
-    member.shortcuts = Default::default();
     party.validate(&data)?;
 
     let (assets, prepared) = super::prepare_encounter(
@@ -99,21 +98,10 @@ fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
         active.technique_is_current(actor, catalogue_id),
         Some(false)
     );
-    assert!(
-        active
-            .shortcuts(actor)
-            .context("prepared actor shortcuts before acquisition")?
-            .iter()
-            .all(Option::is_none)
-    );
     let random = active.random_state();
     let action = active.record_technique_acquisition(actor, catalogue_id)?;
     assert_eq!(active.random_state(), random);
     assert_eq!(active.technique_is_current(actor, catalogue_id), Some(true));
-    let shortcuts = active
-        .shortcuts(actor)
-        .context("prepared actor shortcuts after acquisition")?;
-    assert_eq!(shortcuts[0], Some(catalogue_id));
     let event = active
         .technique_acquisitions()
         .last()
@@ -126,7 +114,7 @@ fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
     assert!(!active.is_diagnostic());
 
     // Entry setup already supplies a retained movement direction. Exercise
-    // public movement input before selecting the newly acquired shortcut.
+    // public movement input before selecting the newly acquired spell.
     let mut orient = ControlInput::neutral(actor);
     orient.stick = [30, 0];
     active.step(BattleInput::from(orient))?;
@@ -139,11 +127,10 @@ fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
         "public movement input did not establish a retained cast direction"
     );
 
-    // Select the acquired row through the same public shortcut path used by
-    // gameplay. Keep Technique held for its cast delay; only after the
-    // callback is delayed/at clock zero send a fresh Attack edge.
+    // Issue the acquired spell through the resolved assignment used by gameplay.
+    // Keep Technique held until the delayed callback reads a fresh Attack edge.
     let mut select = ControlInput::neutral(actor);
-    select.technique.pressed = true;
+    select.assigned_arte = Some(catalogue_id);
     select.technique.held = true;
     active.step(BattleInput::from(select))?;
     assert!(!active.is_diagnostic());

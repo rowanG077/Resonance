@@ -1,9 +1,12 @@
 //! Scene setup supplies the original script with cooked resource bindings.
+use crate::menu::{Menu, Page, Resources, script::UiState};
 use anyhow::{Context, Result, ensure};
 use resonance_content::field::{
     FieldAssets, LOCAL_MODEL_RESOURCES, SCENERY_RESOURCE_BASE, SLIDING_SURFACE,
 };
 use resonance_events::input::{Button, Buttons};
+use resonance_events::menu::Target;
+use resonance_events::party::Party;
 use resonance_events::{
     ACTOR_CONTACT_HEIGHT, Actor, AnimationClip, EventRuntime, ModelResource, ResourceKind,
     ResourceLibrary,
@@ -24,6 +27,7 @@ mod prediction;
 mod prompt;
 pub mod replay;
 mod save_point;
+pub(crate) mod service;
 pub mod shop;
 pub(crate) mod skit;
 mod treasure;
@@ -74,6 +78,7 @@ pub struct FieldEntry {
     pub data: Option<Arc<resonance_content::session::SessionData>>,
     pub menu_data: Option<Arc<resonance_content::menu_data::MenuData>>,
     pub menu_files: Arc<resonance_content::prepared::Files>,
+    pub menu_scripts: Option<Arc<crate::menu::script::Catalog>>,
     pub skits: Option<Arc<resonance_content::skit::SkitCatalog>>,
     pub text: Arc<resonance_content::session::GameText>,
     pub available_fields: resonance_content::field::document::Catalogue,
@@ -97,6 +102,8 @@ pub struct FieldInput {
     pub scroll_direction: i8,
     /// Page Up/Down presses retained until the next gameplay update.
     pub scroll_pressed: [bool; 2],
+    /// Previous/next position presses (right stick left/right), latched like page scroll.
+    pub position_pressed: [bool; 2],
     /// Held model-viewer controls: rotation and zoom (right stick).
     pub preview_direction: [f32; 2],
 }
@@ -141,16 +148,14 @@ pub struct FieldSession {
     pub field: resonance_content::field::document::Key,
     pub events: EventRuntime,
     authored_entry: Option<Arc<crate::authored::PreparedEvent>>,
-    pub menu: Option<crate::menu::Menu>,
+    pub menu: Option<Menu>,
     pub shop: Option<shop::Shop>,
     pub crafting: Option<crafting::Crafting>,
     pub casino: Option<crate::casino::Casino>,
-    menu_operation: Option<resonance_events::Operation>,
-    /// The Unison selection survives each temporary menu.
-    unison_character: usize,
-    /// Shared item-information page survives menus and shop equipment visits.
-    item_statistics: bool,
-    menu_resources: Option<Arc<crate::menu::Resources>>,
+    menu_caller: Option<resonance_events::menu::Request>,
+    /// Only values explicitly retained by scripts pass between menu visits.
+    menu_memory: UiState,
+    menu_resources: Option<Arc<Resources>>,
     pub dialogue: BTreeMap<u8, crate::dialogue::DialoguePlayer>,
     choices: crate::choice::ChoicePlayer,
     walkmesh: navigation::WalkMesh,
@@ -168,6 +173,26 @@ pub struct FieldSession {
     /// Actor -> first update of its current continuous dialogue mouth cycle.
     pub talking: BTreeMap<i32, u32>,
 }
+
+pub(crate) fn menu_sound(events: &mut EventRuntime, cue: Option<i16>) -> Result<()> {
+    if let Some(id) = cue {
+        ensure!(
+            resonance_content::field_audio::ServiceCue::try_from(id).is_ok(),
+            "menu emitted undeclared service cue {id}"
+        );
+        events
+            .world
+            .audio_commands
+            .push(resonance_events::AudioCommand::Sound {
+                id,
+                volume: 127,
+                pan: 64,
+                slot: None,
+            });
+    }
+    Ok(())
+}
+
 impl FieldSession {
     pub fn authored_event_pending(&self) -> bool {
         self.authored_entry.is_some() || self.events.authored_task_active()
@@ -177,7 +202,7 @@ impl FieldSession {
         &mut self,
         program: &PreparedProgram,
         services: Arc<crate::authored::FieldServices>,
-        menu: Arc<crate::menu::Resources>,
+        menu: Arc<Resources>,
         text: Arc<resonance_content::session::GameText>,
         skits: Arc<resonance_content::skit::SkitCatalog>,
         notices: resonance_events::MemoryCircleText,
@@ -185,6 +210,10 @@ impl FieldSession {
         ensure!(
             self.authored_entry.is_none(),
             "field entry is waiting to start"
+        );
+        ensure!(
+            self.menu.as_ref().is_none_or(Menu::can_change_language),
+            "cannot change language until the menu closes or returns to the main screen"
         );
         let resources = ResourceLibrary {
             library: menu.files.library().cloned(),
@@ -294,8 +323,7 @@ impl FieldSession {
     /// Preserve ambient clocks across field changes, dismissing the skit title.
     /// Saved checkpoints restart ambient services through ordinary field initialization.
     pub fn continue_ambient(&mut self, previous: &Self) {
-        self.unison_character = previous.unison_character();
-        self.item_statistics = previous.item_statistics();
+        self.menu_memory = previous.menu_memory.clone();
         self.skits = previous.skits.next_field();
         self.effect_clock = previous.effect_clock;
     }
@@ -303,26 +331,15 @@ impl FieldSession {
         self.action_hints.prompt.filter(|_| !self.menu_is_open())
     }
 
-    /// Import app-lifetime UI scratch before a new Menu is opened. An already
-    /// active Menu continues to own its own in-progress selection.
-    pub fn set_unison_character(&mut self, character: usize) {
-        self.unison_character = character;
+    /// An active menu keeps ownership of its state until it returns.
+    pub fn set_menu_memory(&mut self, memory: UiState) {
+        if !self.menu_is_open() {
+            self.menu_memory = memory;
+        }
     }
 
-    pub fn unison_character(&self) -> usize {
-        self.menu
-            .as_ref()
-            .map_or(self.unison_character, |menu| menu.unison.character)
-    }
-
-    pub fn set_item_statistics(&mut self, statistics: bool) {
-        self.item_statistics = statistics;
-    }
-
-    pub fn item_statistics(&self) -> bool {
-        self.menu
-            .as_ref()
-            .map_or(self.item_statistics, |menu| menu.item_statistics)
+    pub fn menu_memory(&self) -> &UiState {
+        &self.menu_memory
     }
 
     /// Colette's character state, independent of main story progression.
@@ -354,10 +371,11 @@ impl FieldSession {
                 .clone()
                 .zip(entry.menu_data.clone())
                 .map(|(session, data)| {
-                    Arc::new(crate::menu::Resources {
+                    Arc::new(Resources {
                         session,
                         data,
                         files: entry.menu_files.clone(),
+                        scripts: entry.menu_scripts.clone(),
                     })
                 });
         if let Some(resources) = &menu_resources {
@@ -395,9 +413,8 @@ impl FieldSession {
             shop: None,
             crafting: None,
             casino: None,
-            menu_operation: None,
-            unison_character: 0,
-            item_statistics: false,
+            menu_caller: None,
+            menu_memory: UiState::default(),
             dialogue: BTreeMap::new(),
             choices: Default::default(),
             conversation_facing: None,
@@ -465,6 +482,12 @@ impl FieldSession {
             self.enter_exploration(format!("{error:#}"))?;
         }
         if !self.entered_control {
+            // A menu gives the player control. Allow the entrance script a
+            // fresh timeout to resume and release walking after it closes.
+            if self.menu_is_open() || self.events.world.menu_request.is_some() {
+                self.entry_wait_ticks = 0;
+                return Ok(());
+            }
             self.entry_wait_ticks += 1;
             if self.entry_wait_ticks >= 1200
                 && self.events.world.dialogue.is_empty()
@@ -486,7 +509,7 @@ impl FieldSession {
         self.shop = None;
         self.crafting = None;
         self.casino = None;
-        self.menu_operation = None;
+        self.menu_caller = None;
         self.dialogue.clear();
         self.choices = Default::default();
         self.talking.clear();
@@ -564,51 +587,43 @@ impl FieldSession {
         }
         if let Some(request) = self.events.world.menu_request.take() {
             ensure!(!self.menu_is_open(), "nested field menu");
+            if !request.operation.is_pending() {
+                self.events.cancel_screen(&request.operation);
+                return Ok(());
+            }
             match request.target {
-                resonance_events::menu::Target::Blackjack
-                | resonance_events::menu::Target::Slots => {
-                    self.casino = Some(self.open_casino(request.target)?);
-                    self.menu_operation = Some(request.operation);
+                Target::Blackjack | Target::Slots => {
+                    self.casino = Some(
+                        self.open_casino(request.target.clone())
+                            .inspect_err(|_| request.operation.cancel())?,
+                    );
+                    self.menu_caller = Some(request);
                     return Ok(());
                 }
-                resonance_events::menu::Target::GradeShop
-                | resonance_events::menu::Target::ClearSave => {
-                    let saving = request.target == resonance_events::menu::Target::ClearSave;
-                    let page = if saving {
-                        crate::menu::Page::Slots(crate::menu::Mode::Save)
-                    } else {
-                        crate::menu::Page::GradeShop
-                    };
-                    self.open_menu(page, self.endgame_checkpoint()?, saving);
-                    self.menu_operation = Some(request.operation);
-                    return Ok(());
+                Target::Shop(id) => {
+                    let (resources, party, ui, scaling) = self.vendor_context()?;
+                    let shop =
+                        shop::Shop::open(id, resources, party, request.operation, ui, scaling)?;
+                    self.shop = Some(shop);
                 }
-                resonance_events::menu::Target::Shop(id) => {
-                    self.shop = Some(shop::Shop::open(
+                Target::Crafting(id) => {
+                    let (resources, party, ui, scaling) = self.vendor_context()?;
+                    let vendor = crafting::Crafting::open(
                         id,
-                        self.menu_resources
-                            .clone()
-                            .context("shop resources are missing")?,
-                        self.events
-                            .world
-                            .party
-                            .as_mut()
-                            .context("shop party is missing")?,
+                        resources,
                         request.operation,
-                    )?);
+                        party,
+                        ui,
+                        scaling,
+                    )?;
+                    self.crafting = Some(vendor);
                 }
-                resonance_events::menu::Target::Crafting(id) => {
-                    self.crafting = Some(crafting::Crafting::open(
-                        id,
-                        self.menu_resources
-                            .clone()
-                            .context("crafting resources are missing")?,
-                        request.operation,
-                    )?);
-                }
-                resonance_events::menu::Target::Main => {
-                    self.open_menu(crate::menu::Page::Main, self.menu_checkpoint()?, false);
-                    self.menu_operation = Some(request.operation);
+                Target::Main | Target::Script { .. } | Target::GradeShop | Target::ClearSave => {
+                    self.menu = Some(
+                        self.event_menu(&request.target)
+                            .inspect_err(|_| self.events.cancel_screen(&request.operation))?,
+                    );
+                    self.menu_caller = Some(request);
                     return Ok(());
                 }
             }
@@ -616,95 +631,57 @@ impl FieldSession {
         if self.casino.is_some() {
             return self.step_casino(input);
         }
-        if let Some(menu) = &mut self.menu {
-            menu.set_play_time(self.play_time);
-            let cue = menu.step(input);
-            if let Some(error) = menu.take_failure() {
-                return Err(error);
-            }
-            self.unison_character = menu.unison.character;
-            self.item_statistics = menu.item_statistics;
-            if let Some((party, gameplay_random)) = menu.take_party_changes() {
-                self.events.world.party = Some(party);
-                self.events.world.gameplay_random = gameplay_random;
-            }
-            if !self.events.prepare_costumes()? {
-                self.menu_sound(cue)?;
-                return Ok(());
-            }
-            if let Some(shop) = &mut self.shop
-                && (menu.closed || menu.page == crate::menu::Page::Main)
-            {
-                self.menu = None;
-                shop.statistics = self.item_statistics;
-                shop.return_from_equipment();
-            } else if menu.closed {
-                let leader_changed = menu.field_leader_changed();
-                self.menu = None;
-                self.events.finish_script_scene()?;
-                if leader_changed {
-                    self.events.restore_field_leader()?;
+        if self.menu.is_some() {
+            return self.step_menu(input).inspect_err(|_| {
+                if let Some(request) = self.menu_caller.take() {
+                    self.events.cancel_screen(&request.operation);
+                    self.menu = None;
                 }
-                if let Some(operation) = self.menu_operation.take() {
-                    operation.complete(Some(0)).map_err(anyhow::Error::msg)?;
-                } else {
-                    self.events.world.input_enabled = true;
-                }
-            }
-            self.menu_sound(cue)?;
-            return Ok(());
+            });
         }
-        if let Some(shop) = &mut self.shop {
-            shop.statistics = self.item_statistics;
-            let cue = shop.step(
-                input,
-                self.events
-                    .world
-                    .party
-                    .as_mut()
-                    .context("shop party is missing")?,
-            )?;
-            self.item_statistics = shop.statistics;
-            if shop.closed {
+        if self.shop.is_some() || self.crafting.is_some() {
+            let world = &mut self.events.world;
+            let party = world.party.as_mut().context("missing vendor party")?;
+            let (cue, scripts, closed) = if let Some(shop) = &mut self.shop {
+                (shop.step(input, party)?, &shop.scripts, shop.closed)
+            } else {
+                let vendor = self.crafting.as_mut().unwrap();
+                (vendor.step(input, party)?, &vendor.scripts, vendor.closed)
+            };
+            let scripts = scripts.as_ref().context("missing vendor script")?;
+            self.menu_memory = scripts.ui().retained();
+            if closed {
                 self.shop = None;
-            } else if shop.take_equipment_request() {
-                self.open_menu(crate::menu::Page::Equip, self.menu_checkpoint()?, false);
-            }
-            self.menu_sound(cue.map(|cue| cue as i16))?;
-            return Ok(());
-        }
-        if let Some(crafting) = &mut self.crafting {
-            crafting.statistics = self.item_statistics;
-            let cue = crafting.step(
-                input,
-                self.events
-                    .world
-                    .party
-                    .as_mut()
-                    .context("crafting party is missing")?,
-            )?;
-            self.item_statistics = crafting.statistics;
-            if crafting.closed {
                 self.crafting = None;
+            } else if self
+                .shop
+                .as_mut()
+                .is_some_and(shop::Shop::take_equipment_request)
+            {
+                let mut menu = self.new_menu(Page::Equip, self.menu_checkpoint()?, false);
+                menu.direct = true;
+                menu.prepare_scripts()?;
+                self.menu = Some(menu);
             }
-            self.menu_sound(cue.map(|cue| cue as i16))?;
-            return Ok(());
+            return menu_sound(&mut self.events, cue.map(|cue| cue as i16));
         }
         let at_circle = self.events.world.save_points.iter().any(|p| p.active);
         if (input.pressed(Button::Menu) || input.pressed(Button::Accept) && at_circle)
             && let Ok(checkpoint) = self.player_menu_checkpoint()
         {
             let page = if input.pressed(Button::Menu) {
-                crate::menu::Page::Main
+                Page::Main
             } else {
-                crate::menu::Page::Slots(crate::menu::Mode::Save)
+                Page::Slots(crate::menu::Mode::Save)
             };
-            self.open_menu(page, checkpoint, at_circle);
-            self.events.world.input_enabled = false;
-            self.menu_sound(Some(
-                resonance_content::field_audio::ServiceCue::MenuOpen as i16,
-            ))?;
-            return Ok(());
+            let (menu, cue) = self
+                .new_menu(page, checkpoint, at_circle)
+                .prime_player_menu()?;
+            if let Some(menu) = menu {
+                self.menu = Some(menu);
+                self.events.world.input_enabled = false;
+            }
+            return menu_sound(&mut self.events, Some(cue));
         }
         if input.pressed(Button::Skit)
             && self.player_has_control()
@@ -1075,36 +1052,71 @@ impl FieldSession {
         Ok(())
     }
 
-    fn open_menu(&mut self, page: crate::menu::Page, checkpoint: FieldCheckpoint, at_circle: bool) {
-        let mut menu =
-            crate::menu::Menu::new(page, Some(crate::Checkpoint::Field(checkpoint)), at_circle);
-        // Unison keeps its character selection between menu visits.
-        menu.unison.character = self.unison_character;
-        menu.item_statistics = self.item_statistics;
+    fn vendor_context(&mut self) -> Result<(Arc<Resources>, &mut Party, UiState, bool)> {
+        let resources = self
+            .menu_resources
+            .clone()
+            .context("missing vendor resources")?;
+        let world = &mut self.events.world;
+        let party = world.party.as_mut().context("missing vendor party")?;
+        let scaling = crate::menu::stats::Projection::scaling_unlocked(&world.event_flags);
+        Ok((resources, party, self.menu_memory.clone(), scaling))
+    }
+
+    fn event_menu(&self, target: &Target) -> Result<Menu> {
+        // Only a clear save may save while a field event owns control.
+        let mut menu = match target {
+            Target::ClearSave => self.new_menu(
+                Page::Slots(crate::menu::Mode::Save),
+                self.endgame_checkpoint()?,
+                true,
+            ),
+            Target::GradeShop => self.new_menu(Page::GradeShop, self.endgame_checkpoint()?, false),
+            _ => self.new_menu(Page::Main, self.menu_checkpoint()?, false),
+        };
+        menu.prepare_event(target)?;
+        Ok(menu)
+    }
+
+    fn step_menu(&mut self, input: FieldInput) -> Result<()> {
+        let menu = self.menu.as_mut().unwrap();
+        menu.set_play_time(self.play_time);
+        let cue = menu.step_with_caller(input, self.menu_caller.as_ref())?;
+        self.menu_memory = menu.ui.retained();
+        if let Some((party, gameplay_random)) = menu.take_party_changes() {
+            self.events.world.party = Some(party);
+            self.events.world.gameplay_random = gameplay_random;
+        }
+        if !self.events.prepare_costumes()? || !menu.closed {
+            return menu_sound(&mut self.events, cue);
+        }
+        let menu = self.menu.take().unwrap();
+        if self.shop.is_none() {
+            self.events.finish_script_scene()?;
+        }
+        if menu.field_leader_changed() {
+            self.events.restore_field_leader()?;
+        }
+        if let Some(shop) = &mut self.shop {
+            shop.return_from_equipment(&self.menu_memory);
+        } else if let Some(request) = &self.menu_caller {
+            menu.finish_caller(&mut self.events, request)?;
+            self.menu_caller = None;
+        } else {
+            self.events.world.input_enabled = true;
+        }
+        menu_sound(&mut self.events, cue)
+    }
+
+    fn new_menu(&self, page: Page, checkpoint: FieldCheckpoint, at_circle: bool) -> Menu {
+        let mut menu = Menu::new(page, Some(crate::Checkpoint::Field(checkpoint)), at_circle);
+        menu.ui = self.menu_memory.clone();
         menu.begin_opening();
         menu.resources = self.menu_resources.clone();
         menu.set_play_time(self.play_time);
-        self.menu = Some(menu);
+        menu
     }
 
-    fn menu_sound(&mut self, cue: Option<i16>) -> Result<()> {
-        if let Some(id) = cue {
-            ensure!(
-                resonance_content::field_audio::ServiceCue::try_from(id).is_ok(),
-                "native menu emitted undeclared service cue {id}"
-            );
-            self.events
-                .world
-                .audio_commands
-                .push(resonance_events::AudioCommand::Sound {
-                    id,
-                    volume: 127,
-                    pan: 64,
-                    slot: None,
-                });
-        }
-        Ok(())
-    }
     fn step_triggers(events: &mut EventRuntime, confirm: bool) -> Result<Option<FieldAction>> {
         let world = &mut events.world;
         let Some(actor) = world.actors.get(&world.controlled_actor) else {
@@ -1903,9 +1915,11 @@ mod tests {
     }
 
     use super::*;
+    use resonance_content::diagnostics::{Diagnostics, speculative};
+    use resonance_events::{Operation, Outcome};
     use symphonia_script::{NativeCall, Width};
 
-    fn native(words: &mut Vec<u16>, op: NativeCall, arguments: &[i32]) {
+    pub(super) fn native(words: &mut Vec<u16>, op: NativeCall, arguments: &[i32]) {
         for &value in arguments {
             words.extend([
                 0x0200,
@@ -1968,6 +1982,284 @@ mod tests {
             vec![4, 0, 0, 0, 0x20ff],
             ResourceLibrary::default(),
         ))
+    }
+
+    pub(super) fn press(button: Button) -> FieldInput {
+        FieldInput {
+            pressed_buttons: [button].into(),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn menu_session(
+        script: Option<&str>,
+        scenario: Vec<u16>,
+        diagnostics: Diagnostics,
+    ) -> Result<FieldSession> {
+        use crate::menu_fixture::{library_with, write};
+        use resonance_content::{prepared::Files, session::SessionData};
+
+        let (_root, library) = library_with(|root| {
+            for name in ["main", "question", "casino"] {
+                write(
+                    root,
+                    &format!("menus/{name}/screen.jsonc"),
+                    &serde_json::json!({"module":"question"}),
+                )?;
+            }
+            let controller = script.unwrap_or("pub task run() {}");
+            let source = format!("script menu; use game::ui; use game::ui::Action; {controller}");
+            std::fs::create_dir_all(root.join("scripts"))?;
+            std::fs::write(root.join("scripts/question.sym"), source)?;
+            if script.is_none() {
+                for (file, source) in resonance_script_content::menu_files() {
+                    let path = root.join(file);
+                    std::fs::create_dir_all(path.parent().unwrap())?;
+                    std::fs::write(path, source)?;
+                }
+            }
+            Ok(())
+        })?;
+        let mut snapshot = library.metadata_snapshot()?;
+        resonance_content::preparation::scripts(&mut snapshot, &|| false)?;
+        let files = Arc::new(Files::from_snapshot(snapshot, || false, diagnostics)?);
+        let session_data = Arc::new(SessionData::load(&files)?);
+        let data = session_data.rules.clone().unwrap();
+        let bytes = [4, 0, 0, 0]
+            .into_iter()
+            .chain(scenario)
+            .chain([0x20ff])
+            .flat_map(u16::to_be_bytes)
+            .collect::<Vec<_>>();
+        let mut world = resonance_events::GameWorld::default();
+        world.party = Some(Party::new(&session_data, Default::default())?);
+        world.controlled_actor = 1;
+        let mut actor = Actor::new(1, [0.; 3]);
+        actor.character = Some(crate::menu_fixture::character(1));
+        world.insert_actor(1, actor);
+        world.field_camera = Some(resonance_events::camera::CameraRig::following(1));
+        world.input_enabled = true;
+        let mut memory = symphonia_script_vm::Memory::default();
+        for address in [0x24, 0x28] {
+            memory.write(address, Width::S32, 31)?;
+        }
+        let mut field = session(EventRuntime::with_state(
+            Arc::new(Program::decode(&bytes)?),
+            Arc::new(ResourceLibrary {
+                library: Some(library),
+                session_data: Some(session_data.clone()),
+                menu_data: Some(data.clone()),
+                ..Default::default()
+            }),
+            world,
+            memory,
+        )?);
+        field.menu_resources = Some(Arc::new(Resources {
+            scripts: Some(Arc::new(crate::menu::script::Catalog::prepare(&files)?)),
+            session: session_data,
+            data,
+            files,
+        }));
+        Ok(field)
+    }
+
+    #[test]
+    fn player_menu_opening_failure_keeps_field_control_and_respects_diagnostics() -> Result<()> {
+        let script =
+            "session value: i32 = 0; pub task run() { value = 9; ui::select_character(-1); }";
+        for paranoid in [false, true] {
+            let diagnostics = Diagnostics::new(paranoid);
+            let mut field = menu_session(Some(script), vec![], diagnostics.clone())?;
+            field.menu_memory.retain("question::value", 3);
+            let open = press(Button::Menu);
+            assert!(speculative(|| field.predict_next(open)).is_err());
+            assert!(!diagnostics.has_errors());
+            assert_eq!(field.step(open).is_err(), paranoid);
+            assert!(field.player_has_control());
+            assert_eq!(field.menu_memory().get("question::value", 0), 3);
+            assert_eq!(diagnostics.entries().len(), 1);
+            assert!(diagnostics.entries()[0].message.contains("menus/main"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scenario_menu_keeps_zero_result_and_status_when_main_is_scripted() -> Result<()> {
+        let mut scenario = Vec::new();
+        native(
+            &mut scenario,
+            NativeCall::OpenMenu,
+            &[symphonia_constants::MenuCommand::Main as i32],
+        );
+        scenario.push(0x3000);
+        native(&mut scenario, NativeCall::SetEventBit, &[511]);
+        let controller = "pub task run() { ui::set_result(42); }";
+        let mut field = menu_session(Some(controller), scenario, Diagnostics::new(true))?;
+        field.step(Default::default())?;
+        assert!(field.menu_is_open());
+        field.step(Default::default())?;
+        assert!(!field.menu_is_open());
+        field.events.step()?;
+        assert!(field.events.world.event_flags.contains(&511));
+        for address in [0x20, 0x24, 0x28] {
+            assert_eq!(field.events.memory().read(address, Width::S32)?, 0);
+        }
+        Ok(())
+    }
+
+    fn start_menu_caller(
+        menu: Option<&str>,
+        caller: &str,
+        strict: bool,
+    ) -> Result<(FieldSession, i32, Operation)> {
+        let mut field = menu_session(menu, vec![], Diagnostics::new(strict))?;
+        let files = &field.menu_resources.as_ref().unwrap().files;
+        let mut sources = files.script_sources()?;
+        sources.insert(
+            "caller".into(),
+            format!("script field; use game::ui; use game::story; {caller}"),
+        );
+        let caller = symphonia_script_compiler::compile(
+            "caller",
+            &sources,
+            &resonance_events::authored::native_declarations(),
+        )?;
+        let handle = field
+            .events
+            .start_authored(Arc::new(caller.program), "caller::run", &[])?;
+        field.events.step()?;
+        let request = field.events.world.menu_request.as_ref().unwrap();
+        let operation = request.operation.clone();
+        Ok((field, handle, operation))
+    }
+
+    #[test]
+    fn field_task_receives_closed_and_unavailable_from_stock_equip() -> Result<()> {
+        let caller = r#"
+            use menu::editor::Request;
+            use menu::editor::Result;
+            use menu::screens::Equip;
+            pub task run() {
+                let answer = await ui::open(Equip, Request::Member(0));
+                match answer {
+                    Result::Closed(slot) => { story::set_flag(41, slot == 0); },
+                    Result::Unavailable => { return; },
+                }
+                let missing = await ui::open(Equip, Request::Member(1));
+                match missing {
+                    Result::Closed(slot) => { return; },
+                    Result::Unavailable => { story::set_flag(42, true); },
+                }
+            }
+        "#;
+        let (mut field, handle, operation) = start_menu_caller(None, caller, true)?;
+
+        // A queued request cannot be rerouted to an incompatible replacement.
+        let mut wrong = field.fork_for_prediction(&mut Default::default());
+        let request = wrong.events.world.menu_request.as_mut().unwrap();
+        let Target::Script { key, .. } = &mut request.target else {
+            unreachable!();
+        };
+        *key = resonance_content::menu_screen::Key::new("menus/question")?;
+        let error = wrong.step(Default::default()).unwrap_err();
+        assert!(format!("{error:#}").contains("screen interface mismatch"));
+        assert!(wrong.player_has_control());
+
+        // Waiting for the player must not consume the exploration entrance timeout.
+        let mut exploration = field.fork_for_prediction(&mut Default::default());
+        exploration.allow_incomplete_scripts = true;
+        exploration.entry_wait_ticks = 1199;
+        exploration.step(Default::default())?;
+        exploration.step(Default::default())?;
+        assert!(exploration.menu_is_open() && exploration.events.is_active(handle));
+
+        field.step(Default::default())?;
+        let mut aborted = field.fork_for_prediction(&mut Default::default());
+        assert!(
+            aborted
+                .events
+                .finish_screen(&operation, &[0.into(), 0.into()])
+                .is_err()
+        );
+        aborted.menu.as_mut().unwrap().closed = true;
+        assert!(aborted.step(Default::default()).is_err());
+        assert!(aborted.player_has_control());
+        assert!(!aborted.events.is_active(handle));
+
+        field.step(Default::default())?;
+        assert_eq!(field.menu.as_ref().unwrap().page(), Page::Equip);
+        assert!(operation.is_pending());
+        // Back out of the equipment slots, then close the character picker.
+        field.step(press(Button::Cancel))?;
+        field.step(press(Button::Cancel))?;
+        for flag in [41, 42] {
+            for _ in 0..120 {
+                field.step(Default::default())?;
+                if !field.menu_is_open() {
+                    break;
+                }
+            }
+            assert!(!field.menu_is_open());
+            assert!(!field.events.world.event_flags.contains(&flag));
+            field.events.step()?;
+            assert!(field.events.world.event_flags.contains(&flag));
+        }
+        assert!(!field.events.is_active(handle));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_returned_choice_resumes_the_waiting_task_tree() -> Result<()> {
+        let caller = r#"
+            asset Question: ui::Screen = "menus/question";
+            pub task run() {
+                let child = spawn ask();
+                await child;
+                story::set_flag(41, true);
+            }
+            task ask() {
+                let choice = await ui::open(Question);
+                story::set_flag(choice, true);
+            }
+        "#;
+        for (body, expected) in [
+            ("return;", Some(0)),
+            ("ui::set_result(42);", Some(42)),
+            ("ui::set_result(42); ui::select_character(-1);", None),
+            ("while true { await ui::next_tick(); }", None),
+        ] {
+            let menu = format!("pub task run() {{ {body} }}");
+            let (mut field, handle, operation) = start_menu_caller(Some(&menu), caller, false)?;
+            field.step(Default::default())?;
+            let mut cancelled = field.fork_for_prediction(&mut Default::default());
+            cancelled.events.cancel_authored(handle)?;
+            cancelled.step(Default::default())?;
+            assert!(!cancelled.menu_is_open() && operation.is_pending());
+
+            let escape = FieldInput {
+                held_buttons: [Button::Cancel, Button::Menu].into(),
+                ..Default::default()
+            };
+            for _ in 0..120 {
+                field.step(escape)?;
+                if !field.menu_is_open() {
+                    break;
+                }
+            }
+            let outcome =
+                expected.map_or(Outcome::Cancelled, |value| Outcome::Completed(Some(value)));
+            assert_eq!(operation.progress().outcome, Some(outcome));
+            assert_eq!(field.events.is_active(handle), expected.is_some());
+            for _ in 0..2 {
+                field.events.step()?;
+            }
+            assert!(field.player_has_control());
+            for flag in [0, 41, 42] {
+                let set = expected.is_some_and(|choice| flag == 41 || i32::from(flag) == choice);
+                assert_eq!(field.events.world.event_flags.contains(&flag), set);
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -2203,7 +2495,7 @@ mod tests {
             ResourceLibrary::default(),
         );
         let mut field = session(events);
-        let mut menu = crate::menu::Menu::new(crate::menu::Page::Main, None, false);
+        let mut menu = Menu::new(Page::Main, None, false);
         menu.closed = true;
         field.menu = Some(menu);
         assert_eq!(
@@ -2470,7 +2762,7 @@ mod tests {
     #[test]
     fn a_menu_repeat_waits_for_the_committed_tick() {
         let mut field = empty_session();
-        field.menu = Some(crate::menu::Menu::new(crate::menu::Page::Main, None, false));
+        field.menu = Some(Menu::new(Page::Main, None, false));
         let right = FieldInput {
             direction: [1., 0.],
             ..Default::default()
@@ -2479,7 +2771,14 @@ mod tests {
             pressed_buttons: [Button::Right].into(),
             ..Default::default()
         };
-        let selection = |field: &FieldSession| field.menu.as_ref().unwrap().selected;
+        let selection = |field: &FieldSession| {
+            field
+                .menu
+                .as_ref()
+                .unwrap()
+                .ui
+                .get("menu::main_state::selected", 0)
+        };
         let predicted = |field: &FieldSession, input| {
             selection(&field.predict_next(input).unwrap().state.unwrap())
         };
@@ -2501,11 +2800,10 @@ mod tests {
     #[test]
     fn menu_predictions_use_fixed_slots_while_field_time_is_paused() {
         let mut field = empty_session();
-        field.menu = Some(crate::menu::Menu::new(
-            crate::menu::Page::Slots(crate::menu::Mode::Load),
-            None,
-            false,
-        ));
+        // Load the shared program before stepping the bounded, disposable simulation.
+        let mut menu = Menu::new(Page::Slots(crate::menu::Mode::Load), None, false);
+        menu.prepare_scripts().unwrap();
+        field.menu = Some(menu);
         let mut storage = PredictionBuffer::new().unwrap();
         for _ in 0..40 {
             let tick = field.events.tick();
@@ -2683,8 +2981,7 @@ mod tests {
         FieldSession {
             allow_incomplete_scripts: false,
             diagnostics: Default::default(),
-            unison_character: 0,
-            item_statistics: false,
+            menu_memory: UiState::default(),
             entered_control: false,
             entry_wait_ticks: 0,
             field: resonance_content::field::document::Key::new("fields/test").unwrap(),
@@ -2696,7 +2993,7 @@ mod tests {
             shop: None,
             crafting: None,
             casino: None,
-            menu_operation: None,
+            menu_caller: None,
             conversation_facing: None,
             save_points: Default::default(),
             treasures: Default::default(),
@@ -4154,118 +4451,53 @@ mod tests {
         assert_eq!(choice.selection.lines().unwrap().selected_line, 1);
     }
     #[test]
-    #[ignore = "requires prepared session/menu data; no devices"]
-    fn menu_memory_survives_field_owners_while_main_character_resets() {
-        let root = std::env::var_os("RESONANCE_TEST_ASSETS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/cooked")
-            });
-        let mut snapshot = resonance_content::library::Library::open(&root, &[])
-            .unwrap()
-            .snapshot();
-        let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
-        resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false).unwrap();
-        let files =
-            resonance_content::prepared::Files::from_snapshot(snapshot, || false, diagnostics)
-                .unwrap();
-        let data = Arc::new(resonance_content::session::SessionData::load(&files).unwrap());
-        let menus: Arc<resonance_content::menu_data::MenuData> =
-            Arc::new(resonance_content::menu_data::MenuData::load(&files).unwrap());
-        let mut party = resonance_events::party::Party::new(&data, Default::default()).unwrap();
-        party.formation = data.initial.members.iter().take(4).cloned().collect();
-        party.field_leader = Some(party.formation[0].clone());
-        let mut globals = vec![0; 256];
-        globals[16] = 1_403_000;
-        let checkpoint = FieldCheckpoint {
-            allow_incomplete_scripts: false,
-            field: resonance_content::field::document::Key::new("fields/test").unwrap(),
-            new_game_plus: false,
-            position: [0.; 3],
-            heading: 0.,
-            camera: {
-                let mut rig = resonance_events::camera::CameraRig::default();
-                *rig.current_mut() = resonance_events::camera::EntryCamera::following(1).camera;
-                Some(rig.settings(1).unwrap())
-            },
-            played_ticks: 0,
-            progress: resonance_events::SavedProgress {
-                script_globals: globals,
-                script_assets: Vec::new(),
-                script_state: Default::default(),
-                party: party.clone(),
-                event_flags: Default::default(),
-                event_records: Default::default(),
-                random_state: 0,
-                gameplay_random: Default::default(),
-                tick: 0,
-            },
-        };
-        let mut resources = ResourceLibrary {
-            library: data.namespace.clone(),
-            session_data: Some(data.clone()),
-            ..Default::default()
-        };
-        let costumes = files
-            .catalogue::<resonance_content::costumes::Entry>()
-            .unwrap();
-        let models = files
-            .catalogue::<resonance_content::field::document::Model>()
-            .unwrap();
-        for member in &party.members {
-            if let Some(key) = &costumes.get(&member.costume).unwrap().field {
-                let handle = u32::try_from(models.resolve(key).unwrap()).unwrap();
-                resources.models.insert(handle, ModelResource::default());
+    fn menu_memory_survives_field_owners_while_main_character_resets() -> Result<()> {
+        let script = r#"
+            session slot: i32 = 0;
+            visit transient: i32 = 0;
+            pub task run() {
+                if ui::action() != Action::Idle { return; }
+                await ui::next_tick();
+                ui::select_character(2);
+                slot -= 1;
+                transient = 7;
+                await ui::next_tick();
             }
-        }
-        let mut field = session(runtime(vec![4, 0, 0, 0, 0x20ff], resources));
-        field.events.world.party = Some(party);
-        field.events.world.controlled_actor = 1;
-        field.menu_resources = Some(Arc::new(crate::menu::Resources {
-            session: data.clone(),
-            data: menus.clone(),
-            files: Default::default(),
-        }));
-        field.set_unison_character(3);
-        field.set_item_statistics(true);
-        field.open_menu(crate::menu::Page::Main, checkpoint.clone(), false);
-        assert_eq!(field.menu.as_ref().unwrap().character, 0);
-        assert_eq!(field.menu.as_ref().unwrap().unison.character, 3);
-        assert!(field.menu.as_ref().unwrap().item_statistics);
-        // The active field Menu's scratch wins over a stale host import.
-        field.menu.as_mut().unwrap().unison.character = 2;
-        field.menu.as_mut().unwrap().character = 2;
-        field.set_unison_character(0);
-        field.set_item_statistics(false);
-        assert!(field.item_statistics());
-        assert_eq!(field.unison_character(), 2);
-        field.menu.as_mut().unwrap().closed = true;
-        field
-            .events
-            .world
-            .insert_actor(1, resonance_events::Actor::new(1, [0.; 3]));
-        field.step(Default::default()).unwrap();
+            "#;
+        let mut field = menu_session(Some(script), vec![], Diagnostics::new(true))?;
+        field.events.world.party.as_mut().unwrap().formation =
+            (1..=4).map(crate::menu_fixture::character).collect();
+        let mut next = field.fork_for_prediction(&mut Default::default());
+        let open = press(Button::Menu);
+        let mut memory = UiState::default();
+        memory.retain("question::slot", 3);
+        memory.retain("menu::item_state::statistics", 1);
+        field.set_menu_memory(memory);
+        field.step(open)?;
+        let menu = field.menu.as_ref().unwrap();
+        assert_eq!(menu.character, 0);
+        assert_eq!(menu.ui.get("question::slot", -1), 3);
+        assert_eq!(menu.ui.get("menu::item_state::statistics", -1), 1);
+
+        let predicted = field.predict_next(Default::default())?.state.unwrap();
+        assert_eq!(predicted.menu_memory().get("question::slot", -1), 2);
+        assert_eq!(field.menu_memory().get("question::slot", -1), 3);
+        field.step(Default::default())?;
+        field.set_menu_memory(UiState::default());
+        assert_eq!(field.menu_memory().get("question::slot", -1), 2);
+        let menu = field.menu.as_ref().unwrap();
+        assert_eq!(menu.character, 2);
+        assert_eq!(menu.ui.get("question::transient", -1), 7);
+        field.step(Default::default())?;
         assert!(field.menu.is_none());
-        assert_eq!(field.unison_character(), 2);
-        let mut next = choice_session();
+
         next.continue_ambient(&field);
-        next.open_menu(crate::menu::Page::Main, checkpoint.clone(), false);
-        assert_eq!(next.menu.as_ref().unwrap().character, 0);
-        assert_eq!(next.unison_character(), 2);
-        assert!(next.menu.as_ref().unwrap().item_statistics);
-        let retained = crate::menu::unison::Unison::opening(
-            next.unison_character(),
-            &checkpoint.progress.party,
-        )
-        .unwrap();
-        assert_eq!(retained.character, 2);
-        let mut smaller = checkpoint.progress.party;
-        smaller.formation.truncate(1);
-        assert_eq!(
-            crate::menu::unison::Unison::opening(2, &smaller)
-                .unwrap()
-                .character,
-            0
-        );
+        next.step(open)?;
+        let menu = next.menu.as_ref().unwrap();
+        assert_eq!(menu.character, 0);
+        assert_eq!(menu.ui.get("question::slot", -1), 2);
+        assert_eq!(menu.ui.get("menu::item_state::statistics", -1), 1);
+        assert_eq!(menu.ui.get("question::transient", -1), -1);
+        Ok(())
     }
 }

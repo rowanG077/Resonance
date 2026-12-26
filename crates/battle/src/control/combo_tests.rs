@@ -132,23 +132,24 @@ fn martial(battle: &mut Battle, action: crate::ActionKey) -> Result<ActionId> {
 }
 
 #[test]
-fn buffered_shortcut_keeps_its_action_when_mapping_changes_and_pays_once() -> Result<()> {
-    for (mode, shortcut, cursed) in [
-        (Control::Manual, Some(crate::ActionKey(9)), false),
-        (Control::SemiAuto, None, false),
-        (Control::Manual, Some(crate::ActionKey(9)), true),
+fn buffered_arte_keeps_its_action_during_hit_stop_and_pays_once() -> Result<()> {
+    for (mode, cursed) in [
+        (Control::Manual, false),
+        (Control::SemiAuto, false),
+        (Control::Manual, true),
     ] {
         let mut battle = shared_fixture(mode);
         let old = normal(&mut battle)?;
         battle.actors[0].equipment.combo_traits.flash = true;
         battle.actors[0].hit_stop = 3;
         let age = actor_sequence(&battle).1.age;
-        battle.step(player_buttons(false, true, false, [0, 80]))?;
+        battle.step(player_arte(Some(TechniqueId(35)), [0, 80]))?;
         assert_eq!(actor_sequence(&battle).1.age, age);
 
-        battle
-            .prepare_shortcut(ActorId(0), crate::ShortcutSlot::Up, shortcut)?
-            .commit();
+        assert_eq!(
+            battle.runtime[0].combo.buffered,
+            Some(BufferedAction::Technique(crate::ActionKey(8)))
+        );
         if cursed {
             battle.actors[0]
                 .conditions
@@ -285,12 +286,12 @@ fn recovery_discards_player_combo_edges_until_a_fresh_attack_can_start() -> Resu
         for remaining in (0..=5).rev() {
             assert_eq!(battle.action_recovery_remaining(parent), Some(remaining));
             let pressed = remaining == press_remaining;
-            battle.step(player_buttons(
-                pressed && !technique,
-                pressed && technique,
-                false,
-                [0, 80],
-            ))?;
+            let input = if technique {
+                player_arte(pressed.then_some(TechniqueId(35)), [0, 80])
+            } else {
+                player_buttons(pressed, false, false, [0, 80])
+            };
+            battle.step(input)?;
             assert!(battle.runtime[0].combo.buffered.is_none());
         }
         assert!(battle.sequence(&parent).is_none());
@@ -354,7 +355,7 @@ fn chained_normal_accepts_technique_after_its_first_pose_and_chains_families() -
     assert!(battle.sequence(&normal).is_none());
     assert_eq!(actor_sequence(&battle).1.action, crate::ActionKey(7));
     until_age(&mut battle, 1)?;
-    battle.step(player_buttons(false, true, false, [0, 80]))?;
+    battle.step(player_arte(Some(TechniqueId(35)), [0, 80]))?;
     until_age(&mut battle, 3)?;
 
     battle.step(BattleInput::default())?;
@@ -534,7 +535,10 @@ fn martial_follow_up_uses_the_proficiency_of_the_current_use() -> Result<()> {
         let tp = battle.actors[0].tp;
         for age in 1..=decision_at {
             assert_eq!(actor_sequence(&battle).0, parent);
-            battle.step(player_buttons(false, age == input_at, false, [0, 80]))?;
+            battle.step(player_arte(
+                (age == input_at).then_some(TechniqueId(35)),
+                [0, 80],
+            ))?;
         }
         let expected = if links { crate::ActionKey(8) } else { opener };
         assert_eq!(actor_sequence(&battle).1.action, expected);
@@ -597,12 +601,6 @@ fn regal_fixture(mode: Control) -> Battle {
         prepared.resources.actor_setup[0].techniques[i].capabilities = capabilities;
         prepared.resources.actor_setup[0].techniques[i].catalogue = TechniqueId(catalogue);
     }
-    Arc::make_mut(prepared.resources.actor_setup[0].control.as_mut().unwrap()).shortcuts = [
-        Some(TechniqueId(176)),
-        Some(TechniqueId(177)),
-        Some(TechniqueId(185)),
-        None,
-    ];
     prepared = prepared
         .with_technique_learning_members(vec![crate::tests::counted_techniques(
             ActorId(0),
@@ -685,8 +683,6 @@ fn add_chain_learning(
     table.rules[34].learning.parent_uses = 50;
     let catalogue = crate::learning::LearningCatalogue::new(Arc::new(table.build()))?;
     prepared.random_seed = seed;
-    Arc::make_mut(prepared.resources.actor_setup[0].control.as_mut().unwrap()).shortcuts =
-        [None; 4];
     let row = prepared.resources.actor_setup[0]
         .techniques
         .iter_mut()
@@ -743,29 +739,36 @@ fn adjacent_arte_grades_skip_their_direct_upgrade() -> Result<()> {
 }
 
 #[test]
-fn initial_shortcut_and_assist_reject_dormant_techniques() -> Result<()> {
-    for assist in [false, true] {
-        let mut prepared = add_chain_learning(
-            shared_prepared(Control::Manual),
-            crate::ActionKey(7),
-            6,
-            &[34],
-        )?;
-        let setup = &mut prepared.resources.actor_setup[0];
-        if assist {
-            setup.assist_shortcuts[0] = Some((ActorId(0), crate::ActionKey(7)));
-        } else {
-            Arc::make_mut(setup.control.as_mut().unwrap()).shortcuts[0] = Some(TechniqueId(1));
-        }
-        assert!(
-            prepared
-                .finish()
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("not learned")
-        );
-    }
+fn resolved_local_and_assist_commands_reject_dormant_techniques() -> Result<()> {
+    let actor = ActorId(0);
+    let dormant = TechniqueId(1);
+    let mut battle = learning_chain_fixture(Control::Manual, 6)?;
+    let before = battle.actors[0].tp;
+    battle.step(player_arte(Some(dormant), [0; 2]))?;
+    assert_eq!(battle.activity(actor), Activity::Idle);
+    assert_eq!(battle.actors[0].tp, before);
+
+    // Keep the command issuer manual and let the Auto recipient know only
+    // arte 34. A stale assignment must not queue a prepared but unlearned arte.
+    let mut prepared = shared_prepared(Control::Auto);
+    let mut issuer = prepared.actors[0].clone();
+    issuer.control = Control::Manual;
+    issuer.control_slot = ControllerPort::Two;
+    issuer.position[0] = -200.;
+    prepared.actors[2] = issuer;
+    prepared.resources.actor_setup[2] = prepared.resources.actor_setup[0].clone();
+    prepared.targets[2] = ActorId(1);
+    let mut battle = add_chain_learning(prepared, crate::ActionKey(7), 6, &[34])?.finish()?;
+    let owner = ActorId(2);
+    let mut cues = vec![];
+    battle.consume_assist_input(owner, actor, dormant, &mut cues)?;
+    assert!(cues.is_empty());
+    assert_eq!(battle.pending_technique(actor), None);
+    assert_eq!(battle.ledger.achievements[2].assist_commands, 0);
+
+    battle.consume_assist_input(owner, actor, TechniqueId(34), &mut cues)?;
+    assert!(cues.contains(&Cue::TechniqueQueued { actor }));
+    assert_eq!(battle.ledger.achievements[2].assist_commands, 1);
     Ok(())
 }
 
@@ -776,9 +779,6 @@ fn learning_on_a_link_keeps_the_requested_technique_for_its_flash() -> Result<()
     let learned = crate::ActionKey(9);
     let mut battle =
         add_chain_learning(shared_prepared(Control::Manual), requested, 0, &[1])?.finish()?;
-    battle
-        .prepare_shortcut(actor, crate::ShortcutSlot::Neutral, Some(requested))?
-        .commit();
     normal(&mut battle)?;
     battle.step(player_buttons(false, true, false, [0; 2]))?;
     until_age(&mut battle, 15)?;
@@ -1095,7 +1095,7 @@ fn landing_carries_only_techniques_still_waiting_for_the_aerial_chain_opening() 
         let mut landed = false;
         let mut successors = Vec::new();
         for _ in 0..60 {
-            // Submit the shortcut on the last airborne input visit.
+            // Submit the assigned arte on the last airborne input visit.
             let input = player_buttons(
                 false,
                 technique
@@ -1214,10 +1214,11 @@ fn committed_family_chains_obey_ability_plus_and_super_chain() -> Result<()> {
         for (index, &action) in actions.iter().enumerate().skip(1) {
             let old = actor_sequence(&battle).0;
             let tp = battle.actors[0].tp;
-            battle
-                .prepare_shortcut(ActorId(0), crate::ShortcutSlot::Neutral, Some(action))?
-                .commit();
-            battle.step(player_buttons(false, true, false, [0; 2]))?;
+            let id = battle
+                .learned_technique(ActorId(0), action)
+                .unwrap()
+                .catalogue;
+            battle.step(player_arte(Some(id), [0; 2]))?;
             until_age(&mut battle, 3)?;
             battle.step(BattleInput::default())?;
             let allowed = index + 1 < actions.len() || last_allowed;

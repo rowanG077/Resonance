@@ -724,7 +724,6 @@ fn queued_item_takes_priority_over_new_player_actions() {
         run_speed: 10.,
         turn_ticks: 8,
         motions: None,
-        shortcuts: [None; 4],
         normals,
     }));
     let mut battle = candidate.finish().unwrap();

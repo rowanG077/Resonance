@@ -4787,6 +4787,7 @@ dependencies = [
  "symphonia-script-compiler",
  "symphonia-script-vm",
  "tempfile",
+ "time",
 ]
 
 [[package]]

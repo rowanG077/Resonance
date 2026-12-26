@@ -29,8 +29,7 @@ fn prepare_martial(
         member.techniques.clear();
         member.technique_uses.clear();
         member.disabled_techniques.clear();
-        member.shortcuts = Default::default();
-        member.assist_shortcuts = Default::default();
+        member.arte_bindings.clear();
     }
     let index = party.member_index(&owner).map_err(anyhow::Error::msg)?;
     let member = &mut party.members[index];
@@ -41,7 +40,6 @@ fn prepare_martial(
         })
         .collect::<Result<Vec<_>>>()?;
     member.techniques.extend(learned.iter().cloned());
-    member.shortcuts[0] = learned.first().cloned();
     member.base_stats[0] = 4096;
     member.hp = 4096;
     member.overlimit = if overlimit { 100 } else { 0 };

@@ -74,8 +74,8 @@ pub use technical_smash::TechnicalSmash;
 mod technique_command;
 mod technique_uses;
 pub use technique_command::{
-    ArteFamily, AssistShortcuts, PreparedTechnique, RegalArteFamily, TechniqueCapabilities,
-    TechniqueId, TechniqueTarget,
+    ArteFamily, PreparedTechnique, RegalArteFamily, TechniqueCapabilities, TechniqueId,
+    TechniqueTarget,
 };
 mod attack;
 mod body_push;
@@ -140,8 +140,8 @@ pub use casting::{
 };
 pub use control::{
     ButtonInput, ControlDefinition, ControlInput, ControlMotions, ControllerPort, Locomotion,
-    NormalAttack, NormalContinuation, NormalControl, ShortcutEdit, ShortcutSlot,
-    direction_from_heading, project_screen_point, project_screen_x,
+    NormalAttack, NormalContinuation, NormalControl, direction_from_heading, project_screen_point,
+    project_screen_x,
 };
 pub use damage::{
     Affinity, AttackElements, CombatAdjustments, CombatStats, DamageKind, DamageTraits, Element,

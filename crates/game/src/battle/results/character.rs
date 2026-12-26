@@ -48,7 +48,10 @@ impl Candidate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle::{command, results::test_support::*};
+    use crate::battle::{
+        command::{Event, Input},
+        results::test_support::*,
+    };
 
     fn fixture(formation: &[u8], modes: [u8; 4]) -> Result<PreparedFixture> {
         let mut f = prepared_fixture_with_party(formation, 2, &[], |party, _, _| {
@@ -56,25 +59,23 @@ mod tests {
             Ok(())
         })?;
         enter_battle(&mut f.candidate, &mut f.battle)?;
-        command_visit(
-            &mut f,
-            command::Input {
-                open: edge(),
-                ..Default::default()
-            },
-        )?;
+        command_visit(&mut f, Input::open())?;
         Ok(f)
     }
 
-    fn change(f: &mut PreparedFixture) -> Result<Vec<command::Event>> {
-        Ok(command_visit(
-            f,
-            command::Input {
-                change_character: true,
-                ..Default::default()
-            },
-        )?
-        .1)
+    fn change(f: &mut PreparedFixture) -> Result<Vec<Event>> {
+        let input = Input {
+            change_character: true,
+            ..Default::default()
+        };
+        Ok(command_visit(f, input)?.1)
+    }
+
+    fn control_mode() -> Input {
+        Input {
+            control_mode: true,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -88,14 +89,9 @@ mod tests {
                 native_battle(actors)
             },
         )?;
-        let party = f.battle.actor_ids().take(2).collect();
-        let setup = command::Setup::new(party, 0xff, f.battle.actors(), false)?;
-        f.lifecycle = crate::battle::lifecycle::Lifecycle::new(Some(setup));
-        let menu = command::Input {
-            open: edge(),
-            ..Default::default()
-        };
-        let press = command::Input {
+        f.enable_commands(u8::MAX)?;
+        let menu = Input::open();
+        let press = Input {
             formation: true,
             ..Default::default()
         };
@@ -108,7 +104,7 @@ mod tests {
         for _ in 0..60 {
             command_visit(&mut f, Default::default())?;
         }
-        assert_eq!(f.lifecycle.formation_notice().unwrap().opacity, 255);
+        assert_eq!(f.lifecycle.formation_notice().unwrap().remaining, 30);
         command_visit(&mut f, press)?;
         assert!(f.lifecycle.formation_notice().unwrap().reversed);
         assert_ne!(
@@ -123,7 +119,7 @@ mod tests {
         for _ in 0..48 {
             command_visit(&mut f, Default::default())?;
         }
-        assert!(f.lifecycle.formation_notice().is_none());
+        assert!(f.lifecycle.formation_notice().unwrap().remaining < 0);
         command_visit(&mut f, menu)?;
         command_visit(&mut f, press)?;
         assert!(f.lifecycle.formation_notice().unwrap().reversed);
@@ -141,13 +137,7 @@ mod tests {
     fn z_rotates_party_and_preserves_slot_modes_through_battle_completion() -> Result<()> {
         let mut f = fixture(&[1, 2, 3, 4, 5], [1, 2, 2, 2])?;
         let selected_actor = f.candidate.setup.actors[0].0;
-        command_visit(
-            &mut f,
-            command::Input {
-                control_mode: true,
-                ..Default::default()
-            },
-        )?;
+        command_visit(&mut f, control_mode())?;
         let random = f.battle.random_state();
         let ticks = f.battle.ledger().elapsed_ticks;
         for expected in [
@@ -158,7 +148,7 @@ mod tests {
         ] {
             let expected = formation_keys(&f.candidate.session, &expected)?;
             let before = f.battle.snapshot();
-            assert_eq!(change(&mut f)?, [command::Event::Cue(1)]);
+            assert_eq!(change(&mut f)?, [Event::Cue(1)]);
             assert_eq!(f.candidate.persistent_party().formation, expected);
             assert_eq!(
                 f.candidate.persistent_party().settings.battle_controls,
@@ -195,10 +185,9 @@ mod tests {
         }
         command_visit(
             &mut f,
-            command::Input {
+            Input {
                 change_character: true,
-                control_mode: true,
-                ..Default::default()
+                ..control_mode()
             },
         )?;
         let next = f.candidate.setup.actors[0].0;
@@ -225,13 +214,7 @@ mod tests {
             Ok(())
         })?;
         enter_battle(&mut f.candidate, &mut f.battle)?;
-        command_visit(
-            &mut f,
-            command::Input {
-                open: edge(),
-                ..Default::default()
-            },
-        )?;
+        command_visit(&mut f, Input::open())?;
         change(&mut f)?;
         assert_eq!(
             f.candidate.persistent_party().formation,
@@ -242,22 +225,10 @@ mod tests {
         assert_eq!(other_player.control_slot, ControllerPort::Two);
         let actor = f.candidate.setup.actors[0].0;
         assert_eq!(f.battle.actors()[actor.index()].hp, 0);
-        command_visit(
-            &mut f,
-            command::Input {
-                control_mode: true,
-                ..Default::default()
-            },
-        )?;
+        command_visit(&mut f, control_mode())?;
         assert_eq!(f.battle.actors()[actor.index()].control, Control::SemiAuto);
         assert_eq!(f.battle.actors()[actor.index()].control_label_ticks, 60);
-        command_visit(
-            &mut f,
-            command::Input {
-                control_mode: true,
-                ..Default::default()
-            },
-        )?;
+        command_visit(&mut f, control_mode())?;
         assert_eq!(f.battle.actors()[actor.index()].control, Control::Auto);
         assert_eq!(
             f.candidate.persistent_party().settings.battle_controls,
@@ -282,7 +253,7 @@ mod tests {
         let mut f = fixture(&[1, 2, 3, 4], [0, 0, 2, 2])?;
         let events = command_visit(
             &mut f,
-            command::Input {
+            Input {
                 controller: ControllerPort::Two,
                 change_character: true,
                 ..Default::default()

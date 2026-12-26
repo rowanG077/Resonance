@@ -1068,8 +1068,7 @@ impl Oracle {
         for member in &mut party.members {
             member.techniques.clear();
             member.disabled_techniques.clear();
-            member.shortcuts = std::array::from_fn(|_| None);
-            member.assist_shortcuts = std::array::from_fn(|_| None);
+            member.arte_bindings.clear();
         }
         for member in setup["party_members"]
             .as_array()
@@ -1085,8 +1084,7 @@ impl Oracle {
                 .get_mut(index)
                 .context("invalid source character")?;
             prepared.disabled_techniques.clear();
-            prepared.shortcuts = std::array::from_fn(|_| None);
-            prepared.assist_shortcuts = std::array::from_fn(|_| None);
+            prepared.arte_bindings.clear();
             prepared.equipment =
                 self.original_slots::<items::Entry, 6>(field(member, "equipment")?)?;
             let costumes = self
@@ -1154,7 +1152,7 @@ impl Oracle {
             );
             if technique_selection.is_some() || menu_prelude.is_some() {
                 party.settings.battle_controls = field(&setup["initial_battle"], "party_controls")?;
-                party.members[index].shortcuts[0] = Some(arte);
+                party.members[index].set_active_shortcuts([Some(arte), None, None, None]);
             }
         }
         party.validate(&self.session)?;
@@ -1920,7 +1918,19 @@ impl Oracle {
                         )?;
                     }
                     let mut control = resonance_battle::ControlInput::neutral(owner);
-                    control.technique.pressed = update == press;
+                    if update == press {
+                        // The fixture supplies a neutral Tech press. Resolve the saved
+                        // assignment once, just as a live controller would on its edge.
+                        let party = candidate.persistent_party();
+                        let assignment = party
+                            .formation
+                            .get(owner.index())
+                            .and_then(|character| party.member(character))
+                            .and_then(|member| member.shortcut(0))
+                            .context("missing neutral Tech assignment in source replay")?;
+                        control.assigned_arte =
+                            Some(candidate.technique_handle(&assignment.technique)?);
+                    }
                     control.technique.held = update < press + held_updates;
                     control.technique.released = update == press + held_updates;
                     input.controllers.push(control);

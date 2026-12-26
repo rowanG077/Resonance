@@ -6,6 +6,7 @@ use crate::field_view::prediction::{Endpoint as CachedScene, Key, Prediction};
 pub(crate) struct Endpoint {
     pub frame: BattleFrame,
     pub menu: Option<Box<resonance_game::battle::command::Frame>>,
+    pub editor: Option<Box<resonance_game::menu::script::Frame>>,
     pub event: Option<Box<resonance_game::battle::event::Playback>>,
     pub cover: Option<resonance_battle::TransitionFrame>,
     pub particles: Vec<resonance_battle::ParticleFrame>,
@@ -115,14 +116,31 @@ pub(super) fn predict(
         let paused = frame.clock.feedback_paused();
         feedback.advance(&mut frame, paused, effects.actor_effect_ticks());
     }
+    use resonance_game::{
+        battle::command::{InputKind, View},
+        menu::Page,
+    };
+    let menu = (lifecycle.command_input_kind() == InputKind::SharedMenu)
+        .then(|| lifecycle.command_frame())
+        .flatten()
+        .filter(|command| {
+            // Equipment previews borrow the current actor's committed loadout.
+            !matches!(command.view, View::Editor(Page::Equip))
+                || candidate.editor_character()
+                    == scene
+                        .candidate
+                        .as_ref()
+                        .and_then(|current| current.editor_character())
+        });
+    let editor = match menu.as_ref().map(|command| &command.view) {
+        Some(View::Inventory(_)) => candidate.command_script().cloned(),
+        Some(View::Editor(_)) => candidate.editor_frame().cloned(),
+        _ => None,
+    };
     Ok((
         Some(Endpoint {
-            menu: (lifecycle.command_input_kind()
-                == resonance_game::battle::command::InputKind::SharedMenu
-                && lifecycle.equipment_character() == scene.lifecycle.equipment_character())
-            .then(|| lifecycle.command_frame())
-            .flatten()
-            .map(Box::new),
+            menu: menu.map(Box::new),
+            editor: editor.map(Box::new),
             event: lifecycle.into_event().map(Box::new),
             cover: scene_cover(&frame).or_else(|| core.transition().cloned()),
             frame,

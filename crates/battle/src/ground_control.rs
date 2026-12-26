@@ -77,12 +77,7 @@ impl Battle {
         self.actors[index].input = intent;
     }
 
-    pub(crate) fn project_moving_command(
-        &mut self,
-        definition: &ControlDefinition,
-        input: ControlInput,
-        cues: &mut Vec<Cue>,
-    ) {
+    pub(crate) fn project_moving_command(&mut self, input: ControlInput, cues: &mut Vec<Cue>) {
         let actor = input.actor;
         let index = actor.index();
         let delta = self.ground_screen_delta(index, self.runtime[index].target.index());
@@ -94,7 +89,7 @@ impl Battle {
         let mut intent = InputIntent::default();
         if let Some(id) = input.assigned_arte {
             intent.action = self
-                .shortcut_action(actor, id)
+                .assigned_action(actor, id)
                 .and_then(|action| self.project_local_technique(actor, action, cues));
         } else if input.guard.held {
             intent.motion = if self.pursuing_ground_normal(index) {
@@ -104,17 +99,6 @@ impl Battle {
             };
         } else if away {
             intent.motion = GroundMotion::Stop;
-        } else if input.technique.pressed {
-            let direction = crate::ShortcutSlot::from_input(input.stick).index();
-            let shortcut = self.runtime[index].control.as_ref().unwrap().shortcuts[direction];
-            intent.action =
-                if let Some(binding) = shortcut.and_then(|id| self.shortcut_action(actor, id)) {
-                    self.project_local_technique(actor, binding, cues)
-                } else {
-                    let normal = definition.normals[direction];
-                    self.action_candidate(actor, normal.action, [0., normal.reach])
-                        .ok()
-                };
         }
         let control = self.runtime[index].control.as_mut().unwrap();
         intent.jump = input.assigned_arte.is_none()
@@ -138,31 +122,12 @@ impl Battle {
         cues: &mut Vec<Cue>,
     ) -> Option<ActionCandidate> {
         let actor = input.actor;
-        let control = self.runtime[actor.index()].control.as_ref().unwrap();
-        let direction = crate::ShortcutSlot::from_input(input.stick).index();
-        let technique = if let Some(id) = input.assigned_arte {
-            self.shortcut_action(actor, id)
-        } else if input.technique.pressed {
-            control.shortcuts[direction].and_then(|id| self.shortcut_action(actor, id))
-        } else {
-            input
-                .assist
-                .iter()
-                .zip(control.assist_shortcuts)
-                .rev()
-                .find_map(|(button, binding)| {
-                    binding
-                        .filter(|(recipient, _)| button.pressed && *recipient == actor)
-                        .map(|(_, binding)| binding)
-                })
-        };
+        let technique = input
+            .assigned_arte
+            .and_then(|id| self.assigned_action(actor, id));
         if let Some(action) = technique {
             self.project_local_technique(actor, action, cues)
-        } else if input.attack.pressed
-            && !input.technique.pressed
-            && input.assigned_arte.is_none()
-            && allow_normal
-        {
+        } else if input.attack.pressed && input.assigned_arte.is_none() && allow_normal {
             let direction =
                 NormalAttack::from_input(input.stick, self.actors[actor.index()].airborne())
                     as usize;

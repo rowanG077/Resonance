@@ -42,7 +42,6 @@ pub struct SaveOptions {
 #[derive(Resource)]
 struct Persistence {
     store: Store,
-    selection: menu::Selection,
 }
 
 pub(super) fn install(app: &mut App, options: &SaveOptions, user_config: bool) -> Result<()> {
@@ -68,19 +67,18 @@ pub(super) fn install(app: &mut App, options: &SaveOptions, user_config: bool) -
     }
     app.insert_resource(Persistence {
         store: Store::new(directory),
-        selection: Default::default(),
     });
     title::install(app);
     Ok(())
 }
 
 /// Only files addressable through Continue affect the title default.
-pub(super) fn title_selection(world: &World) -> usize {
+pub(super) fn has_saves(world: &World) -> bool {
     match menu::has_save_data(&world.resource::<Persistence>().store) {
-        Ok(saved) => usize::from(saved),
+        Ok(saved) => saved,
         Err(error) => {
             warn!("Cannot check title save data: {error:#}");
-            0
+            false
         }
     }
 }

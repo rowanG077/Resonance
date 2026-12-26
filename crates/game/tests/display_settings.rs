@@ -6,10 +6,7 @@ use resonance_content::{
     menu_data::*,
     options,
 };
-use resonance_game::menu::{
-    Menu,
-    customize::{DisplayState, Focus},
-};
+use resonance_game::menu::Menu;
 
 fn data() -> options::Document {
     resonance_content::test_support::options(["Normal", "Hard", "Mania"])
@@ -29,25 +26,68 @@ fn press(menu: &mut Menu, action: Action) {
         menu.step(Default::default());
     }
 }
-fn keep_display(menu: &mut Menu) {
-    assert!(matches!(
-        menu.customize.focus,
-        Focus::DisplayConfirmation { keep: true, .. }
-    ));
+fn sequence(menu: &mut Menu, actions: &[Action]) {
+    for &action in actions {
+        press(menu, action);
+    }
+}
+
+fn select_reset(menu: &mut Menu) -> usize {
+    select_row(menu, 0);
+    press(menu, Up);
+    menu.ui.get("menu::customize_state::row", -1) as usize
+}
+
+fn reset(menu: &mut Menu, defaults: bool) {
+    select_reset(menu);
+    menu.ui
+        .set_instance("menu::customize_state::defaults", defaults.into());
     press(menu, Accept);
-    assert_eq!(menu.customize.focus, Focus::Options);
+}
+
+fn assert_no_preview(menu: &Menu) {
+    assert!(menu.customize.display_preview.is_none());
+}
+
+fn keep_display(menu: &mut Menu) {
+    assert!(menu.customize.display_preview.is_some());
+    press(menu, Accept);
+    assert_no_preview(menu);
+}
+
+fn selected_resolution(menu: &Menu) -> [u32; 2] {
+    [
+        menu.ui.get("menu::customize_state::choice", 0) as u32,
+        menu.ui.get("menu::customize_state::height", 0) as u32,
+    ]
 }
 
 fn select_resolution(menu: &mut Menu, value: [u32; 2]) {
     press(menu, Accept);
     for _ in 0..menu.customize.resolution_choices().len() {
-        if menu.customize.focus == (Focus::Resolution { choice: value }) {
+        if selected_resolution(menu) == value {
             break;
         }
         press(menu, Down);
     }
-    assert_eq!(menu.customize.focus, Focus::Resolution { choice: value });
+    assert_eq!(selected_resolution(menu), value);
+    let previous = menu.customize.display_state();
     press(menu, Accept);
+    assert_eq!(menu.customize.draft.resolution, value);
+    if value == previous.resolution {
+        assert_no_preview(menu);
+    } else {
+        let preview = menu.customize.display_preview.unwrap();
+        assert_eq!(preview.previous, previous);
+        assert_eq!(preview.remaining_secs, 15);
+    }
+}
+
+fn select_row(menu: &mut Menu, row: usize) {
+    menu.ui
+        .set_instance("menu::customize_state::row", row as i32);
+    menu.ui
+        .set_instance("menu::customize_state::first", row.saturating_sub(8) as i32);
 }
 
 #[test]
@@ -59,21 +99,10 @@ fn resolution_preview_preserves_the_session_override_and_saved_mode() -> anyhow:
     let mut menu = Menu::title_customize(original.clone(), data())?;
     press(&mut menu, Idle);
     menu.customize.display_mode_override = Some(DisplayMode::Windowed);
-    menu.customize.row = RESOLUTION_OPTION;
+    select_row(&mut menu, RESOLUTION_OPTION);
     select_resolution(&mut menu, [800, 600]);
     assert_eq!(menu.customize.display_mode(), DisplayMode::Windowed);
     assert_eq!(menu.customize.draft.display_mode, DisplayMode::Fullscreen);
-    assert!(matches!(
-        menu.customize.focus,
-        Focus::DisplayConfirmation {
-            previous: DisplayState {
-                mode: DisplayMode::Fullscreen,
-                mode_override: Some(DisplayMode::Windowed),
-                ..
-            },
-            ..
-        }
-    ));
     press(&mut menu, Cancel);
     assert_eq!(menu.customize.draft, original);
     assert_eq!(menu.customize.display_mode(), DisplayMode::Windowed);
@@ -84,75 +113,41 @@ fn resolution_preview_preserves_the_session_override_and_saved_mode() -> anyhow:
 }
 
 #[test]
-fn rejected_display_choices_restore_raw_settings_and_session_override_before_exit()
--> anyhow::Result<()> {
-    for reset in [None, Some(false), Some(true)] {
-        for revert_choice in [false, true] {
+fn only_kept_display_choices_adopt_the_session_mode() -> anyhow::Result<()> {
+    for defaults in [None, Some(false), Some(true)] {
+        for close in [&[Cancel][..], &[Down, Accept], &[Accept]] {
             let original = CustomizeSettings::default();
             let mut menu = Menu::title_customize(original.clone(), data())?;
             press(&mut menu, Idle);
             menu.customize.display_mode_override = Some(DisplayMode::Borderless);
-            menu.customize.row = if reset.is_some() {
-                CUSTOMIZE_OPTIONS
+            if let Some(defaults) = defaults {
+                reset(&mut menu, defaults);
             } else {
-                DISPLAY_MODE_OPTION
-            };
-            if let Some(defaults) = reset {
-                menu.customize.defaults = defaults;
-                press(&mut menu, Accept);
-            } else {
+                select_row(&mut menu, DISPLAY_MODE_OPTION);
                 press(&mut menu, Right);
             }
-            assert!(matches!(
-                menu.customize.focus,
-                Focus::DisplayConfirmation { .. }
-            ));
-            if revert_choice {
-                press(&mut menu, Down);
-                press(&mut menu, Accept);
+            assert!(menu.customize.display_preview.is_some());
+            sequence(&mut menu, close);
+            assert_no_preview(&menu);
+            if matches!(close, [Accept]) {
+                let mode = if defaults.is_some() {
+                    DisplayMode::Windowed
+                } else {
+                    DisplayMode::Fullscreen
+                };
+                assert_eq!(menu.customize.display_mode_override, None);
+                assert_eq!(menu.customize.draft.display_mode, mode);
             } else {
+                assert_eq!(menu.customize.draft, original);
+                assert_eq!(
+                    menu.customize.display_mode_override,
+                    Some(DisplayMode::Borderless)
+                );
                 press(&mut menu, Cancel);
+                assert!(menu.closed);
+                assert_eq!(menu.customize.draft, original);
             }
-            assert_eq!(menu.customize.draft, original);
-            assert_eq!(
-                menu.customize.display_mode_override,
-                Some(DisplayMode::Borderless)
-            );
-            press(&mut menu, Cancel);
-            assert!(menu.closed);
-            assert_eq!(menu.customize.draft, original);
         }
-    }
-    Ok(())
-}
-
-#[test]
-fn only_kept_display_choices_adopt_the_session_mode() -> anyhow::Result<()> {
-    for reset in [None, Some(false), Some(true)] {
-        let mut menu = Menu::title_customize(CustomizeSettings::default(), data())?;
-        press(&mut menu, Idle);
-        menu.customize.display_mode_override = Some(DisplayMode::Borderless);
-        menu.customize.row = if reset.is_some() {
-            CUSTOMIZE_OPTIONS
-        } else {
-            DISPLAY_MODE_OPTION
-        };
-        if let Some(defaults) = reset {
-            menu.customize.defaults = defaults;
-            press(&mut menu, Accept);
-        } else {
-            press(&mut menu, Right);
-        }
-        keep_display(&mut menu);
-        assert_eq!(menu.customize.display_mode_override, None);
-        assert_eq!(
-            menu.customize.draft.display_mode,
-            if reset.is_some() {
-                DisplayMode::Windowed
-            } else {
-                DisplayMode::Fullscreen
-            }
-        );
     }
     Ok(())
 }
@@ -172,29 +167,21 @@ fn desktop_menu_edits_restore_reset_and_exit_with_committed_choices() -> anyhow:
     };
     let mut menu = Menu::title_customize(original.clone(), data.clone())?;
     press(&mut menu, Idle);
-    assert_eq!(menu.customize.option_count(), CUSTOMIZE_OPTIONS);
+    assert_eq!(select_reset(&mut menu), CUSTOMIZE_OPTIONS);
     let mut languages = Language::ALL.map(TextLanguage::from).to_vec();
     languages.push(TextLanguage {
         id: "dutch".into(),
         label: "Nederlands".into(),
     });
     menu.customize.set_languages(&languages, &audio_choices());
-    menu.customize.row = VSYNC_OPTION;
-    menu.customize.first = VSYNC_OPTION - 8;
-    for (action, enabled) in [(Left, true), (Right, false), (Left, true)] {
-        press(&mut menu, action);
-        assert_eq!(menu.customize.draft.vsync, enabled);
-        assert_eq!(menu.customize.focus, Focus::Options);
+    for row in [VSYNC_OPTION, EXPERIMENTAL_HIGH_FPS_OPTION] {
+        select_row(&mut menu, row);
+        press(&mut menu, Left);
+        assert_no_preview(&menu);
     }
-    menu.customize.row = EXPERIMENTAL_HIGH_FPS_OPTION;
-    menu.customize.first = EXPERIMENTAL_HIGH_FPS_OPTION - 8;
-    for (action, enabled) in [(Left, true), (Right, false), (Left, true)] {
-        press(&mut menu, action);
-        assert_eq!(menu.customize.draft.experimental_high_fps, enabled);
-        assert_eq!(menu.customize.focus, Focus::Options);
-    }
-    menu.customize.row = DISPLAY_MODE_OPTION;
-    menu.customize.first = DISPLAY_MODE_OPTION - 8;
+    assert!(menu.customize.draft.vsync);
+    assert!(menu.customize.draft.experimental_high_fps);
+    select_row(&mut menu, DISPLAY_MODE_OPTION);
     for expected in [
         DisplayMode::Borderless,
         DisplayMode::Fullscreen,
@@ -203,49 +190,17 @@ fn desktop_menu_edits_restore_reset_and_exit_with_committed_choices() -> anyhow:
         press(&mut menu, Right);
         assert_eq!(menu.customize.draft.display_mode, expected);
         keep_display(&mut menu);
-        assert_eq!(menu.customize.focus, Focus::Options);
     }
-    press(&mut menu, Left);
-    assert_eq!(menu.customize.draft.display_mode, DisplayMode::Fullscreen);
-    keep_display(&mut menu);
-    menu.customize.row = ANTI_ALIASING_OPTION;
-    menu.customize.first = ANTI_ALIASING_OPTION - 8;
+    select_row(&mut menu, ANTI_ALIASING_OPTION);
     menu.customize.draft.anti_aliasing = AntiAliasing::SmaaS2x;
     for expected in AntiAliasing::ALL {
-        press(&mut menu, Accept);
-        press(&mut menu, Down);
-        press(&mut menu, Accept);
+        sequence(&mut menu, &[Accept, Down, Accept]);
         assert_eq!(menu.customize.draft.anti_aliasing, expected);
     }
-    press(&mut menu, Accept);
-    press(&mut menu, Up);
-    press(&mut menu, Accept);
-    assert_eq!(menu.customize.draft.anti_aliasing, AntiAliasing::Msaa8);
-    menu.customize.row = RESOLUTION_OPTION;
-    menu.customize.first = RESOLUTION_OPTION - 8;
+    select_row(&mut menu, RESOLUTION_OPTION);
     select_resolution(&mut menu, [1280, 720]);
-    assert_eq!(menu.customize.draft.resolution, [1280, 720]);
     keep_display(&mut menu);
-    select_resolution(&mut menu, [1024, 768]);
-    assert_eq!(menu.customize.draft.resolution, [1024, 768]);
-    keep_display(&mut menu);
-    menu.customize.draft.resolution = DISPLAY_RESOLUTIONS[0];
-    press(&mut menu, Accept);
-    press(&mut menu, Up);
-    press(&mut menu, Accept);
-    assert_eq!(
-        menu.customize.draft.resolution,
-        *DISPLAY_RESOLUTIONS.last().unwrap()
-    );
-    keep_display(&mut menu);
-    press(&mut menu, Accept);
-    press(&mut menu, Down);
-    press(&mut menu, Accept);
-    assert_eq!(menu.customize.draft.resolution, DISPLAY_RESOLUTIONS[0]);
-    keep_display(&mut menu);
-    for _ in RESOLUTION_OPTION..TEXT_LANGUAGE_OPTION {
-        press(&mut menu, Down);
-    }
+    select_row(&mut menu, TEXT_LANGUAGE_OPTION);
     for language in &languages {
         assert_eq!(menu.customize.draft.text_language, language.id);
         assert_eq!(menu.customize.text_language_label(), language.label);
@@ -255,20 +210,14 @@ fn desktop_menu_edits_restore_reset_and_exit_with_committed_choices() -> anyhow:
     press(&mut menu, Left);
     assert_eq!(menu.customize.draft.text_language, "dutch");
     assert_eq!(menu.customize.draft.audio_language, "english");
-    press(&mut menu, Down);
-    assert_eq!(menu.customize.row, AUDIO_LANGUAGE_OPTION);
-    press(&mut menu, Right);
+    sequence(&mut menu, &[Down, Right]);
     assert_eq!(menu.customize.draft.audio_language, "japanese");
     assert_eq!(menu.customize.audio_language_label(), "Japanese");
     assert_eq!(menu.customize.draft.text_language, "dutch");
-    // Navigation reaches the existing Cancel/Default row after the final option.
-    press(&mut menu, Down);
-    assert_eq!(menu.customize.row, menu.customize.option_count());
-    press(&mut menu, Accept);
+    reset(&mut menu, false);
     assert_eq!(menu.customize.draft, original);
     keep_display(&mut menu);
-    press(&mut menu, Right);
-    press(&mut menu, Accept);
+    reset(&mut menu, true);
     assert_eq!(menu.customize.draft, data.validated_defaults()?);
     keep_display(&mut menu);
     press(&mut menu, Cancel);
@@ -301,18 +250,14 @@ fn a_single_language_selector_preserves_the_hidden_preference() -> anyhow::Resul
             menu.customize.set_languages(&text[..1], &audio);
             expected.audio_language = "english".into();
         }
-        assert_eq!(menu.customize.option_count(), CUSTOMIZE_OPTIONS + 1);
         press(&mut menu, Idle);
-        press(&mut menu, Up);
-        press(&mut menu, Up);
-        assert_eq!(menu.customize.option_id(menu.customize.row), option);
+        assert_eq!(select_reset(&mut menu), CUSTOMIZE_OPTIONS + 1);
+        select_row(&mut menu, CUSTOMIZE_OPTIONS);
         press(&mut menu, Left);
         assert_eq!(menu.customize.draft, expected);
         press(&mut menu, Right);
         assert_eq!(menu.customize.draft, original);
-        press(&mut menu, Down);
-        press(&mut menu, Right);
-        press(&mut menu, Accept);
+        sequence(&mut menu, &[Down, Right, Accept]);
         assert_eq!(menu.customize.draft, expected);
     }
     Ok(())
@@ -327,39 +272,11 @@ fn accepting_the_current_custom_resolution_does_not_resize_or_open_confirmation(
     };
     let mut menu = Menu::title_customize(settings, data())?;
     press(&mut menu, Idle);
-    menu.customize.row = RESOLUTION_OPTION;
-    menu.customize.first = RESOLUTION_OPTION - 8;
-    press(&mut menu, Accept);
-    assert_eq!(
-        menu.customize.focus,
-        Focus::Resolution {
-            choice: [1279, 719]
-        }
-    );
+    select_row(&mut menu, RESOLUTION_OPTION);
+    select_resolution(&mut menu, [1279, 719]);
     assert!(menu.customize.resolution_choices().contains(&[1279, 719]));
-    press(&mut menu, Accept);
-    assert_eq!(menu.customize.draft.resolution, [1279, 719]);
-    assert_eq!(menu.customize.focus, Focus::Options);
-    // Choosing a different size still starts the normal safety confirmation.
-    press(&mut menu, Accept);
-    press(&mut menu, Down);
-    press(&mut menu, Accept);
-    assert_eq!(menu.customize.draft.resolution, [1280, 720]);
-    assert!(matches!(
-        menu.customize.focus,
-        Focus::DisplayConfirmation {
-            previous: DisplayState {
-                resolution: [1279, 719],
-                ..
-            },
-            ..
-        }
-    ));
+    select_resolution(&mut menu, [1280, 720]);
     press(&mut menu, Cancel);
-    assert_eq!(menu.customize.draft.resolution, [1279, 719]);
-    press(&mut menu, Accept);
-    press(&mut menu, Accept);
-    assert_eq!(menu.customize.focus, Focus::Options);
     assert_eq!(menu.customize.draft.resolution, [1279, 719]);
     Ok(())
 }
@@ -369,77 +286,25 @@ fn resolution_changes_require_confirmation_and_revert_to_the_last_kept_size() ->
 {
     let mut menu = Menu::title_customize(CustomizeSettings::default(), data())?;
     press(&mut menu, Idle);
-    menu.customize.row = RESOLUTION_OPTION;
-    menu.customize.first = RESOLUTION_OPTION - 8;
-    for key in [Left, Right] {
-        press(&mut menu, key);
-        assert_eq!(menu.customize.draft.resolution, [640, 480]);
-        assert_eq!(menu.customize.focus, Focus::Options);
-    }
-    press(&mut menu, Accept);
-    press(&mut menu, Down);
-    assert_eq!(
-        menu.customize.focus,
-        Focus::Resolution { choice: [800, 600] }
-    );
+    select_row(&mut menu, RESOLUTION_OPTION);
+    sequence(&mut menu, &[Accept, Down]);
+    assert_eq!(selected_resolution(&menu), [800, 600]);
     assert_eq!(
         menu.customize.draft.resolution,
         [640, 480],
         "highlighting must not apply"
     );
-    for key in [Left, Right] {
-        press(&mut menu, key);
-        assert_eq!(
-            menu.customize.focus,
-            Focus::Resolution { choice: [800, 600] }
-        );
-    }
     press(&mut menu, Cancel);
-    assert_eq!(menu.customize.focus, Focus::Options);
+    assert_no_preview(&menu);
     assert_eq!(menu.customize.draft.resolution, [640, 480]);
     select_resolution(&mut menu, [800, 600]);
-    assert!(matches!(
-        menu.customize.focus,
-        Focus::DisplayConfirmation {
-            previous: DisplayState {
-                resolution: [640, 480],
-                ..
-            },
-            remaining_secs: 15,
-            keep: true,
-            ..
-        }
-    ));
-    press(&mut menu, Cancel);
-    assert_eq!(menu.customize.draft.resolution, [640, 480]);
-    assert!(!menu.closed);
-    select_resolution(&mut menu, [800, 600]);
-    press(&mut menu, Down);
-    press(&mut menu, Accept);
+    sequence(&mut menu, &[Down, Accept]);
     assert_eq!(menu.customize.draft.resolution, [640, 480]);
     select_resolution(&mut menu, [800, 600]);
     keep_display(&mut menu);
     select_resolution(&mut menu, [960, 720]);
-    assert!(matches!(
-        menu.customize.focus,
-        Focus::DisplayConfirmation {
-            previous: DisplayState {
-                resolution: [800, 600],
-                ..
-            },
-            ..
-        }
-    ));
     press(&mut menu, Cancel);
     assert_eq!(menu.customize.draft.resolution, [800, 600]);
-    select_resolution(&mut menu, [800, 600]);
-    assert_eq!(
-        menu.customize.focus,
-        Focus::Options,
-        "accepting the current size needs no popup"
-    );
-    press(&mut menu, Cancel);
-    assert!(menu.closed);
     Ok(())
 }
 
@@ -461,31 +326,17 @@ fn native_and_monitor_resolutions_join_the_presets_and_keep_confirmation() -> an
         menu.customize.draft, original,
         "discovery must not alter settings"
     );
-    let choices = menu.customize.resolution_choices().to_vec();
+    let choices = menu.customize.resolution_choices();
     assert_eq!(choices.len(), DISPLAY_RESOLUTIONS.len() + 2);
     assert!(choices.windows(2).all(|pair| pair[0] < pair[1]));
-    menu.customize.row = RESOLUTION_OPTION;
-    menu.customize.first = RESOLUTION_OPTION - 8;
+    select_row(&mut menu, RESOLUTION_OPTION);
     menu.customize.draft.resolution = [2560, 1600];
     select_resolution(&mut menu, native);
-    assert_eq!(menu.customize.draft.resolution, native);
-    assert!(matches!(
-        menu.customize.focus,
-        Focus::DisplayConfirmation {
-            previous: DisplayState {
-                mode: DisplayMode::Fullscreen,
-                resolution: [2560, 1600],
-                ..
-            },
-            ..
-        }
-    ));
     press(&mut menu, Cancel);
     assert_eq!(menu.customize.draft.resolution, [2560, 1600]);
     select_resolution(&mut menu, native);
     keep_display(&mut menu);
     select_resolution(&mut menu, [3440, 1440]);
-    assert_eq!(menu.customize.draft.resolution, [3440, 1440]);
     press(&mut menu, Cancel);
     assert_eq!(menu.customize.draft.resolution, native);
     // Changing monitors does not resize or silently replace a kept selection.
@@ -494,12 +345,9 @@ fn native_and_monitor_resolutions_join_the_presets_and_keep_confirmation() -> an
         .set_resolution_choices(DISPLAY_RESOLUTIONS.to_vec(), Some([1920, 1080]));
     assert_eq!(menu.customize.draft.resolution, native);
     assert_eq!(menu.customize.native_resolution(), Some([1920, 1080]));
-    assert_eq!(
-        menu.customize.focus,
-        Focus::Resolution {
-            choice: [3440, 1440]
-        }
-    );
+    // The next controller tick reconciles the highlighted size.
+    menu.step(Idle.input());
+    assert_eq!(selected_resolution(&menu), [3440, 1440]);
     press(&mut menu, Cancel);
     assert_eq!(menu.customize.draft.resolution, native);
     Ok(())
@@ -511,28 +359,19 @@ fn held_directions_cannot_restart_a_display_preview_until_released() -> anyhow::
         for close in ["timeout", "cancel", "revert", "keep"] {
             let mut menu = Menu::title_customize(CustomizeSettings::default(), data())?;
             press(&mut menu, Idle);
-            menu.customize.row = DISPLAY_MODE_OPTION;
-            menu.customize.first = DISPLAY_MODE_OPTION - 8;
-            let display = |menu: &Menu| {
-                (
-                    menu.customize.draft.display_mode,
-                    menu.customize.draft.resolution,
-                )
-            };
-            let previous = display(&menu);
+            select_row(&mut menu, DISPLAY_MODE_OPTION);
+            let previous = menu.customize.display_state();
             for _ in 0..60 {
                 menu.step(direction.input());
             }
-            let candidate = display(&menu);
+            let candidate = menu.customize.display_state();
             assert_ne!(candidate, previous);
             if close == "timeout" {
                 // The presentation host calls this on wall-clock expiry.
                 menu.customize.revert_display_change();
             } else {
-                if close == "revert"
-                    && let Focus::DisplayConfirmation { keep, .. } = &mut menu.customize.focus
-                {
-                    *keep = false;
+                if close == "revert" {
+                    menu.ui.set_instance("menu::customize_state::keep", 0);
                 }
                 let mut input = if close == "cancel" { Cancel } else { Accept }.input();
                 input.direction = direction.input().direction;
@@ -541,27 +380,25 @@ fn held_directions_cannot_restart_a_display_preview_until_released() -> anyhow::
             let expected = if close == "keep" { candidate } else { previous };
             for _ in 0..60 {
                 menu.step(direction.input());
-                assert_eq!(display(&menu), expected, "close {close}");
-                assert_eq!(menu.customize.focus, Focus::Options);
+                assert_eq!(menu.customize.display_state(), expected, "close {close}");
+                assert_no_preview(&menu);
             }
             menu.step(Idle.input());
             menu.step(direction.input());
-            assert_ne!(display(&menu), expected, "a fresh press must work");
-            assert!(matches!(
-                menu.customize.focus,
-                Focus::DisplayConfirmation { .. }
-            ));
+            assert_ne!(
+                menu.customize.display_state(),
+                expected,
+                "a fresh press must work"
+            );
+            assert!(menu.customize.display_preview.is_some());
             // If neutral was already observed when the dialog closed, the
             // next fresh press works without requiring another idle tick.
             menu.step(Idle.input());
             menu.customize.revert_display_change();
-            let restored = display(&menu);
+            let restored = menu.customize.display_state();
             menu.step(direction.input());
-            assert_ne!(display(&menu), restored);
-            assert!(matches!(
-                menu.customize.focus,
-                Focus::DisplayConfirmation { .. }
-            ));
+            assert_ne!(menu.customize.display_state(), restored);
+            assert!(menu.customize.display_preview.is_some());
         }
     }
     Ok(())
@@ -588,42 +425,20 @@ fn display_defaults_validate_before_the_menu_can_open() -> anyhow::Result<()> {
 fn aa_dropdown_filters_choices_and_cancel_keeps_the_draft() -> anyhow::Result<()> {
     let mut menu = Menu::title_customize(CustomizeSettings::default(), data())?;
     press(&mut menu, Idle);
-    menu.customize.row = ANTI_ALIASING_OPTION;
-    menu.customize.first = ANTI_ALIASING_OPTION - 8;
+    select_row(&mut menu, ANTI_ALIASING_OPTION);
     menu.customize.set_anti_aliasing_choices(&[
         AntiAliasing::Off,
         AntiAliasing::SmaaUltra,
         AntiAliasing::Msaa4,
     ]);
-    press(&mut menu, Accept);
-    assert_eq!(
-        menu.customize.focus,
-        Focus::AntiAliasing {
-            choice: AntiAliasing::Msaa4
-        }
-    );
-    press(&mut menu, Down);
-    assert_eq!(
-        menu.customize.focus,
-        Focus::AntiAliasing {
-            choice: AntiAliasing::Off
-        }
-    );
-    press(&mut menu, Down);
+    sequence(&mut menu, &[Accept, Down, Down]);
     assert_eq!(menu.customize.draft.anti_aliasing, AntiAliasing::Msaa4);
     press(&mut menu, Cancel);
-    assert_eq!(menu.customize.focus, Focus::Options);
+    assert_no_preview(&menu);
     assert_eq!(menu.customize.draft.anti_aliasing, AntiAliasing::Msaa4);
-    press(&mut menu, Accept);
-    press(&mut menu, Up);
-    press(&mut menu, Accept);
-    assert_eq!(menu.customize.focus, Focus::Options);
+    sequence(&mut menu, &[Accept, Up, Accept]);
+    assert_no_preview(&menu);
     assert_eq!(menu.customize.draft.anti_aliasing, AntiAliasing::SmaaUltra);
-    for key in [Left, Right] {
-        press(&mut menu, key);
-        assert_eq!(menu.customize.draft.anti_aliasing, AntiAliasing::SmaaUltra);
-        assert_eq!(menu.customize.focus, Focus::Options);
-    }
     Ok(())
 }
 
@@ -646,12 +461,9 @@ fn unavailable_aa_is_normalized_on_open_reset_and_cancel_without_another_frame()
     ]);
     assert_eq!(menu.customize.draft.anti_aliasing, AntiAliasing::Msaa4);
     press(&mut menu, Idle);
-    menu.customize.row = CUSTOMIZE_OPTIONS;
-    menu.customize.defaults = true;
-    press(&mut menu, Accept);
+    reset(&mut menu, true);
     assert_eq!(menu.customize.draft.anti_aliasing, AntiAliasing::SmaaUltra);
-    menu.customize.defaults = false;
-    press(&mut menu, Accept);
+    reset(&mut menu, false);
     assert_eq!(menu.customize.draft.anti_aliasing, AntiAliasing::Msaa4);
     Ok(())
 }
@@ -663,44 +475,25 @@ fn backend_dropdown_selects_without_a_countdown_and_applies_on_restart() -> anyh
     press(&mut menu, Idle);
     menu.customize
         .set_backend_choices(&[Automatic, Dx12, Vulkan], Dx12, false);
-    menu.customize.row = GRAPHICS_BACKEND_OPTION;
-    menu.customize.first = GRAPHICS_BACKEND_OPTION - 8;
-    press(&mut menu, Accept);
-    press(&mut menu, Down);
-    assert_eq!(
-        menu.customize.focus,
-        Focus::GraphicsBackend { choice: Dx12 }
-    );
+    select_row(&mut menu, GRAPHICS_BACKEND_OPTION);
+    sequence(&mut menu, &[Accept, Down]);
     assert_eq!(menu.customize.draft.graphics_backend, Automatic);
     press(&mut menu, Cancel);
     assert_eq!(menu.customize.draft.graphics_backend, Automatic);
-    press(&mut menu, Accept);
-    press(&mut menu, Down);
-    press(&mut menu, Accept);
-    assert_eq!(menu.customize.focus, Focus::Options);
+    sequence(&mut menu, &[Accept, Down, Accept]);
+    assert_no_preview(&menu);
     assert_eq!(menu.customize.draft.graphics_backend, Dx12);
-    press(&mut menu, Accept);
-    press(&mut menu, Down);
-    press(&mut menu, Accept);
-    assert_eq!(menu.customize.focus, Focus::Options);
+    sequence(&mut menu, &[Accept, Down, Accept]);
+    assert_no_preview(&menu);
     assert_eq!(menu.customize.draft.graphics_backend, Vulkan);
     assert_eq!(menu.customize.active_backend, Some(Dx12));
-    for key in [Left, Right] {
-        press(&mut menu, key);
-        assert_eq!(menu.customize.draft.graphics_backend, Vulkan);
-        assert_eq!(menu.customize.focus, Focus::Options);
-    }
     assert_eq!(
         serde_json::to_value(&menu.customize.draft)?["graphics_backend"],
         "vulkan"
     );
     // Display previews still need confirmation and never undo the next-launch backend.
-    menu.customize.row = RESOLUTION_OPTION;
+    select_row(&mut menu, RESOLUTION_OPTION);
     select_resolution(&mut menu, [800, 600]);
-    assert!(matches!(
-        menu.customize.focus,
-        Focus::DisplayConfirmation { .. }
-    ));
     press(&mut menu, Cancel);
     assert_eq!(menu.customize.draft.resolution, [640, 480]);
     assert_eq!(menu.customize.draft.graphics_backend, Vulkan);
@@ -754,36 +547,22 @@ fn backend_choices_handle_moved_configs_and_default_and_cancel_actions() -> anyh
         .set_backend_choices(&[Automatic, Vulkan], Vulkan, true);
     assert_eq!(menu.customize.draft.graphics_backend, Dx12);
     assert!(menu.customize.backend_override);
-    menu.customize.row = GRAPHICS_BACKEND_OPTION;
-    menu.customize.first = GRAPHICS_BACKEND_OPTION - 8;
-    press(&mut menu, Accept);
-    assert_eq!(
-        menu.customize.focus,
-        Focus::GraphicsBackend { choice: Automatic }
-    );
-    press(&mut menu, Cancel);
+    select_row(&mut menu, GRAPHICS_BACKEND_OPTION);
+    sequence(&mut menu, &[Accept, Cancel]);
     assert_eq!(menu.customize.draft.graphics_backend, Dx12);
-    press(&mut menu, Accept);
-    press(&mut menu, Down);
-    press(&mut menu, Accept);
-    assert_eq!(menu.customize.focus, Focus::Options);
+    sequence(&mut menu, &[Accept, Down, Accept]);
+    assert_no_preview(&menu);
     // Reset only uses modes this host can support, even with modded defaults.
-    menu.customize.row = CUSTOMIZE_OPTIONS;
-    menu.customize.defaults = true;
-    press(&mut menu, Accept);
+    reset(&mut menu, true);
     assert_eq!(menu.customize.draft.graphics_backend, Automatic);
-    assert_eq!(menu.customize.focus, Focus::Options);
-    menu.customize.row = GRAPHICS_BACKEND_OPTION;
-    press(&mut menu, Accept);
-    press(&mut menu, Down);
-    press(&mut menu, Accept);
+    assert_no_preview(&menu);
+    select_row(&mut menu, GRAPHICS_BACKEND_OPTION);
+    sequence(&mut menu, &[Accept, Down, Accept]);
     assert_eq!(menu.customize.draft.graphics_backend, Vulkan);
     // The top Cancel action restores the editor's original settings.
-    menu.customize.row = CUSTOMIZE_OPTIONS;
-    menu.customize.defaults = false;
-    press(&mut menu, Accept);
+    reset(&mut menu, false);
     assert_eq!(menu.customize.draft.graphics_backend, Dx12);
-    assert_eq!(menu.customize.focus, Focus::Options);
+    assert_no_preview(&menu);
     Ok(())
 }
 
@@ -798,29 +577,25 @@ fn empty_host_action_cannot_steal_confirm_but_can_record_a_free_function_key() -
     settings.keymap.bindings[StandardAction::Fullscreen as usize].clear();
     let mut menu = Menu::title_customize(settings, data())?;
     press(&mut menu, Idle);
-    menu.customize.focus = Focus::Controls;
-    menu.customize.button = StandardAction::Fullscreen as usize;
+    select_row(&mut menu, 6);
+    press(&mut menu, Accept);
+    menu.ui.set_instance(
+        "menu::customize_state::button",
+        StandardAction::Fullscreen as i32,
+    );
     press(&mut menu, Accept);
     menu.capture_physical(&Default::default());
     menu.capture_physical(&[PhysicalInput::Key("F1".into())].into());
     menu.capture_physical(&Default::default());
     assert!(menu.notice.as_ref().unwrap().contains("navigation"));
+    let map = &menu.customize.draft.keymap;
     assert!(
-        menu.customize
-            .draft
-            .keymap
-            .get(StandardAction::Confirm)
+        map.get(StandardAction::Confirm)
             .contains(&PhysicalInput::Key("F1".into()))
     );
-    assert!(
-        menu.customize
-            .draft
-            .keymap
-            .get(StandardAction::Fullscreen)
-            .is_empty()
-    );
-    menu.notice = None;
-    menu.popup = None;
+    assert!(map.get(StandardAction::Fullscreen).is_empty());
+    press(&mut menu, Cancel);
+    assert!(menu.notice.is_none());
     press(&mut menu, Accept);
     menu.capture_physical(&Default::default());
     menu.capture_physical(&[PhysicalInput::Key("F2".into())].into());

@@ -3,6 +3,8 @@ use super::*;
 #[test]
 #[ignore = "requires prepared field/menu assets; no output devices"]
 fn offline_restore_preserves_artes_while_user_config_applies_explicit_preferences() -> Result<()> {
+    use resonance_content::input::{InputChord, PhysicalInput};
+
     let root = asset_root();
     let package = Arc::new(FieldPackage::prepare(
         &root,
@@ -30,7 +32,20 @@ fn offline_restore_preserves_artes_while_user_config_applies_explicit_preference
         .next()
         .context("fixture has no opposite-path arte")?
         .clone();
-    party.members[0].shortcuts[0] = Some(opposite.clone());
+    let mut shortcuts = party.members[0].active_shortcuts();
+    shortcuts[0] = Some(opposite.clone());
+    party.members[0].set_active_shortcuts(shortcuts);
+    party
+        .assign_arte_binding(
+            0,
+            opposite.clone(),
+            InputChord(vec![PhysicalInput::Key("F11".into())]),
+        )
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        party.members[0].active_shortcuts()[0].as_ref(),
+        Some(&opposite)
+    );
     party.members[0]
         .disabled_techniques
         .insert(opposite.clone());
@@ -100,7 +115,13 @@ fn offline_restore_preserves_artes_while_user_config_applies_explicit_preference
         assert_eq!(party.settings.preferences.battle_rank, 2);
         assert!(!party.members[0].techniques.contains(&opposite));
         assert!(!party.members[0].disabled_techniques.contains(&opposite));
-        assert_eq!(party.members[0].shortcuts[0], None);
+        assert_eq!(party.members[0].shortcut(0), None);
+        assert!(
+            party.members[0]
+                .arte_bindings
+                .iter()
+                .all(|binding| binding.technique != opposite)
+        );
         assert_eq!(party.members[0].technique_uses[&opposite], 37);
     }
     Ok(())

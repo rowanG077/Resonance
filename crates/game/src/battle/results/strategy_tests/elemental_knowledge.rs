@@ -15,6 +15,7 @@ fn cooked_elemental_contact_knowledge_survives_save_and_next_encounter() -> Resu
             party,
             session,
             menus,
+            scripts,
             catalogue,
         } = load_fixture(
             &[1, 3],
@@ -66,6 +67,7 @@ fn cooked_elemental_contact_knowledge_survives_save_and_next_encounter() -> Resu
             menus,
             catalogue,
         )?;
+        candidate.set_menu_scripts(scripts);
         enter_battle(&mut candidate, &mut battle)?;
         assert!(!battle.actors()[target.index()].weakness_known);
         assert!(!battle.actors()[target.index()].resistance_known);

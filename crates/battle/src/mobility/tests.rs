@@ -31,7 +31,6 @@ pub(crate) fn prepared() -> PreparedBattle {
                 run_speed: 10.,
                 turn_ticks: 8,
                 motions: None,
-                shortcuts: [None; 4],
                 normals,
             })),
             decision: Some(DecisionDefinition {

@@ -35,54 +35,69 @@ fn party_fixture(controls: &[Control], enemies: usize) -> Result<Battle> {
 #[test]
 fn unaffordable_assist_warns_on_the_recipient_once_per_press() -> Result<()> {
     for mode in [Control::Manual, Control::SemiAuto] {
-        for slot in 0..2 {
-            let mut battle = party_fixture(&[mode, Control::Auto], 1)?;
-            let owner = ActorId(0);
-            let recipient = ActorId(1);
-            battle
-                .prepare_assist_shortcut(owner, slot, Some((recipient, crate::ActionKey(7))))?
-                .commit();
-            battle.actors[recipient.index()].tp = 0;
-            let rejection = Cue::Rejected {
-                actor: recipient,
-                reason: crate::Rejection::InsufficientTp,
-            };
-            let mut input = ControlInput::neutral(owner);
-            input.assist[slot] = ButtonInput {
-                pressed: true,
-                held: true,
-                released: false,
-            };
-            let frame = battle.step(BattleInput {
-                controllers: vec![input],
-                ..Default::default()
-            })?;
-            assert_eq!(frame.cues, std::slice::from_ref(&rejection));
-            assert_eq!(frame.actors[recipient.index()].tp, 0);
-            assert!(battle.pending_technique(recipient).is_none());
-            assert_eq!(battle.ledger.achievements[owner.index()].assist_commands, 0);
+        let mut battle = party_fixture(&[mode, Control::Auto], 1)?;
+        let owner = ActorId(0);
+        let recipient = ActorId(1);
+        let assist = Some((recipient, TechniqueId(1)));
+        battle.actors[recipient.index()].tp = 0;
+        let rejection = Cue::Rejected {
+            actor: recipient,
+            reason: crate::Rejection::InsufficientTp,
+        };
+        let mut input = ControlInput::neutral(owner);
+        input.assigned_assist = assist;
+        let frame = battle.step(BattleInput {
+            controllers: vec![input],
+            ..Default::default()
+        })?;
+        assert_eq!(frame.cues, std::slice::from_ref(&rejection));
+        assert_eq!(frame.actors[recipient.index()].tp, 0);
+        assert!(battle.pending_technique(recipient).is_none());
+        assert_eq!(battle.ledger.achievements[owner.index()].assist_commands, 0);
 
-            input.assist[slot].pressed = false;
-            let held = battle.step(BattleInput {
-                controllers: vec![input],
-                ..Default::default()
-            })?;
-            assert!(!held.cues.contains(&rejection));
+        input.assigned_assist = None;
+        let held = battle.step(BattleInput {
+            controllers: vec![input],
+            ..Default::default()
+        })?;
+        assert!(!held.cues.contains(&rejection));
 
-            battle.actors[recipient.index()].tp = 5;
-            input.assist[slot].pressed = true;
-            let admitted = battle.step(BattleInput {
-                controllers: vec![input],
-                ..Default::default()
-            })?;
-            assert!(
-                admitted
-                    .cues
-                    .contains(&Cue::TechniqueQueued { actor: recipient })
-            );
-            assert!(!admitted.cues.contains(&rejection));
-            assert_eq!(battle.ledger.achievements[owner.index()].assist_commands, 1);
-        }
+        battle.actors[recipient.index()].tp = 5;
+        input.assigned_assist = assist;
+        let admitted = battle.step(BattleInput {
+            controllers: vec![input],
+            ..Default::default()
+        })?;
+        assert!(
+            admitted
+                .cues
+                .contains(&Cue::TechniqueQueued { actor: recipient })
+        );
+        assert!(!admitted.cues.contains(&rejection));
+        assert_eq!(battle.ledger.achievements[owner.index()].assist_commands, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_assist_cannot_command_another_player_or_an_unavailable_arte() -> Result<()> {
+    let owner = ActorId(0);
+    for (recipient, technique) in [
+        (ActorId(1), TechniqueId(1)), // another player
+        (ActorId(2), TechniqueId(7)), // action index, not a learned technique
+        (ActorId(3), TechniqueId(1)), // enemy
+        (ActorId(u8::MAX), TechniqueId(1)),
+    ] {
+        let mut battle = party_fixture(&[Control::Manual, Control::Manual, Control::Auto], 1)?;
+        let mut input = ControlInput::neutral(owner);
+        input.assigned_assist = Some((recipient, technique));
+        let frame = battle.step(input.into())?;
+        assert!(
+            !frame
+                .cues
+                .contains(&Cue::TechniqueQueued { actor: recipient })
+        );
+        assert_eq!(battle.ledger.achievements[owner.index()].assist_commands, 0);
     }
     Ok(())
 }
@@ -93,9 +108,6 @@ fn assist_callout_precedes_the_recipients_projectile_kill_in_the_same_update() -
     let owner = ActorId(0);
     let recipient = ActorId(1);
     let victim = ActorId(2);
-    battle
-        .prepare_assist_shortcut(owner, 0, Some((recipient, crate::ActionKey(7))))?
-        .commit();
     battle.actors[victim.index()].hp = 1;
     battle.emit(
         Arc::new(crate::tests::contact_projectile(false, false)),
@@ -107,7 +119,7 @@ fn assist_callout_precedes_the_recipients_projectile_kill_in_the_same_update() -
     let birth = battle.step(BattleInput::default())?;
     assert!(!birth.projectiles[0].contact_active);
     let mut input = ControlInput::neutral(owner);
-    input.assist[0].pressed = true;
+    input.assigned_assist = Some((recipient, TechniqueId(1)));
     let frame = battle.step(BattleInput {
         controllers: vec![input],
         ..Default::default()

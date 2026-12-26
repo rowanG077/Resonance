@@ -1,6 +1,7 @@
 //! Shared bitmap text layout for menus and host overlays.
 use anyhow::{Context, Result};
-use resonance_content::font::{BitmapFont, uses_proportional_advance};
+use resonance_content::font::BitmapFont;
+pub(super) use resonance_content::font::Spacing;
 
 /// Widescreen subtitles advance by whole pixels on a 1280×720 canvas, but
 /// draw the full fractional glyph width. Fit narrow displays about the center.
@@ -69,46 +70,31 @@ impl WidescreenText<'_> {
 
 pub(super) const LINE_SPACING: f32 = 2.;
 
-#[derive(Clone, Copy)]
-pub(super) enum Spacing {
-    /// Fixed half-cell spaces used by the menu artwork.
-    Menu,
-    /// Authored advances for every glyph, including spaces.
-    Font,
-}
-
-fn advance(font: &BitmapFont, character: char, width: f32, spacing: Spacing) -> Result<f32> {
-    if character == ' ' && matches!(spacing, Spacing::Menu) {
-        return Ok((width / 2.).trunc());
-    }
-    let glyph = font
-        .glyphs
-        .get(&character)
-        .with_context(|| format!("uncooked menu glyph {character:?}"))?;
-    Ok(if uses_proportional_advance(character) {
-        (glyph.advance as f32 * width / 24.).trunc()
-    } else {
-        width
-    })
-}
-
 pub(super) fn width(font: &BitmapFont, text: &str, width: f32, spacing: Spacing) -> Result<f32> {
-    text.split('\n').try_fold(0_f32, |widest, line| {
-        let measured = line
-            .chars()
-            .map(|c| advance(font, c, width, spacing))
-            .sum::<Result<f32>>()?;
-        Ok(widest.max(measured))
-    })
+    font.text_width(text, width, spacing)
 }
 
 pub(super) fn draw(
     font: &BitmapFont,
     text: &str,
+    position: [f32; 2],
+    size: [f32; 2],
+    spacing: Spacing,
+    mut quad: impl FnMut([f32; 4], [f32; 4]),
+) -> Result<()> {
+    layout(font, text, position, size, spacing, |character, rect| {
+        quad(rect, super::glyph_uv(font.glyphs[&character].rect));
+    })
+}
+
+/// Keep measurement, glyph validation and positioning independent of the atlas.
+pub(super) fn layout(
+    font: &BitmapFont,
+    text: &str,
     [left, mut y]: [f32; 2],
     [width, height]: [f32; 2],
     spacing: Spacing,
-    mut quad: impl FnMut([f32; 4], [f32; 4]),
+    mut glyph: impl FnMut(char, [f32; 4]),
 ) -> Result<()> {
     let mut x = left;
     for character in text.chars() {
@@ -117,10 +103,9 @@ pub(super) fn draw(
             y += height + LINE_SPACING;
             continue;
         }
-        let advance = advance(font, character, width, spacing)?;
+        let advance = font.advance(character, width, spacing)?;
         if character != ' ' || matches!(spacing, Spacing::Font) {
-            let [u, v, w, h] = font.glyphs[&character].rect.map(|v| v as f32);
-            quad([x, y, x + width, y + height], [u, v, u + w, v + h]);
+            glyph(character, [x, y, x + width, y + height]);
         }
         x += advance;
     }
@@ -153,6 +138,9 @@ mod tests {
                 .collect(),
         };
         assert_eq!(width(&font, "A 界ｱ\nA", 18., Spacing::Menu)?, 40.);
+        assert_eq!(font.menu_width("A\nA 界ｱ", 18.)?, 40.);
+        // A 17-unit cell advances 7 units for A and 8 for a blank.
+        assert_eq!(font.menu_width("A A", 17.)?, 22.);
         assert_eq!(width(&font, "A\nA 界ｱ", 18., Spacing::Font)?, 43.);
         let mut quads = Vec::new();
         draw(

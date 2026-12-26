@@ -3,7 +3,7 @@ use resonance_content::menu_data::{Item, MenuData};
 use resonance_content::{characters::Key as CharacterKey, items::Key as ItemKey};
 use resonance_events::party::{Member, Stats};
 use std::collections::BTreeMap;
-use symphonia_constants::EquipmentSlot;
+use symphonia_constants::{EquipmentSlot, StoryFlag};
 
 type BattleRoster = [(resonance_battle::ActorId, CharacterKey)];
 
@@ -14,6 +14,10 @@ pub struct Projection<'a> {
 }
 
 impl<'a> Projection<'a> {
+    pub fn scaling_unlocked(flags: &std::collections::BTreeSet<u16>) -> bool {
+        flags.contains(&StoryFlag::DevilsArmsPreseaPossessionSceneSeen.raw())
+    }
+
     pub fn new(unlocked: bool, kills: &'a BTreeMap<CharacterKey, u16>) -> Self {
         Self {
             kills: unlocked.then_some(kills),

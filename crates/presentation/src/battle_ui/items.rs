@@ -397,7 +397,6 @@ impl Artwork {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_game::battle::command::Command;
 
     #[test]
     fn inspection_tracks_manual_and_command_targets_and_dismisses() -> Result<()> {
@@ -413,7 +412,6 @@ mod tests {
         assert_eq!(inspection_target(&frame, None), Some(second));
         let mut command = Frame {
             actor: owner,
-            selected: Command::Items,
             enabled: 0xff,
             controller: resonance_battle::ControllerPort::One,
             connected: [true, false, false, false],

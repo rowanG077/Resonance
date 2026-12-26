@@ -213,6 +213,7 @@ impl FieldCheckpoint {
             data: Some(data),
             menu_data: None,
             menu_files: Default::default(),
+            menu_scripts: None,
             skits: None,
             text: Default::default(),
             available_fields,

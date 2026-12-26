@@ -44,7 +44,7 @@ fn fixture() -> Result<SessionData> {
 }
 
 #[test]
-#[ignore = "unpack tests/save-archive/v31.zip into RESONANCE_TEST_SAVES first"]
+#[ignore = "unpack tests/save-archive/v32.zip into RESONANCE_TEST_SAVES first"]
 fn load_save_archive() -> Result<()> {
     let store = Store::new(std::env::var_os("RESONANCE_TEST_SAVES").context("missing archive")?);
     let ids = store.list()?;

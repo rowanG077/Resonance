@@ -595,19 +595,8 @@ impl ActorRow<'_> {
                 .flatten()
                 .collect();
             setup.companion = Some(battle::companion::prepare(table, role, member)?);
-            let mut definition =
+            let definition =
                 battle::control::party(profile, actions.normals, battle::control::motions(model));
-            definition.shortcuts = member
-                .shortcuts
-                .iter()
-                .map(|key| {
-                    key.as_ref()
-                        .map(|key| inputs.arte_handle(key).map(TechniqueId))
-                        .transpose()
-                })
-                .collect::<Result<Vec<_>>>()?
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid shortcut count"))?;
             if let Some(form) = member.battle_form() {
                 setup.special_guard = Some(
                     *techniques
@@ -2745,12 +2734,6 @@ impl Assets {
             row.prepare_control(self, difficulty)?;
             row.prepare_feedback(&voices, common_id, unison_ready, &mut feedback, &mut sound)?;
         }
-        prepare_assists(
-            &self.files,
-            party,
-            &mut rows[..self.party_actors.len()],
-            &ids,
-        )?;
         let camera_leader = entry::camera_leader(
             rows.iter()
                 .take(self.party_actors.len())
@@ -3147,44 +3130,6 @@ impl Assets {
             results,
         })
     }
-}
-
-/// Resolve saved assist targets against the admitted party and prepared actions.
-fn prepare_assists(
-    files: &resonance_content::prepared::Files,
-    party: &resonance_events::party::Party,
-    rows: &mut [ActorRow<'_>],
-    ids: &[resonance_battle::ActorId],
-) -> Result<()> {
-    for (slot, owner) in party.formation.iter().take(rows.len()).enumerate() {
-        let member = party.member(owner).context("missing assist owner")?;
-        for (assist, selected) in member.assist_shortcuts.iter().enumerate() {
-            let Some(selected) = selected else { continue };
-            let Some(target) = party
-                .formation
-                .iter()
-                .take(rows.len())
-                .position(|owner| owner == &selected.character)
-            else {
-                continue;
-            };
-            let technique = TechniqueId(u16::try_from(
-                files
-                    .catalogue::<resonance_content::arte::document::Entry>()?
-                    .resolve(&selected.technique)?,
-            )?);
-            if let Some(action) = rows[target]
-                .setup
-                .techniques
-                .iter()
-                .find(|row| row.catalogue == technique)
-                .map(|row| row.action)
-            {
-                rows[slot].setup.assist_shortcuts[assist] = Some((ids[target], action));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn render_weapon_layers(

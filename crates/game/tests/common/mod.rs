@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 pub fn asset_root() -> PathBuf {
     std::env::var_os("RESONANCE_TEST_ASSETS")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/cooked"))
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets")
+        })
 }
 
 #[allow(dead_code)]
@@ -110,10 +112,39 @@ pub fn gameplay(
     Files::from_snapshot(snapshot, || false, diagnostics)
 }
 
+/// A package that goes through the same manifest checks as a player-installed mod.
+#[allow(dead_code)]
+pub fn temporary_mod() -> anyhow::Result<tempfile::TempDir> {
+    let layer = tempfile::tempdir()?;
+    resonance_content::library::init_mod(layer.path())?;
+    Ok(layer)
+}
+
+/// Publish menu files for synthetic fixtures without an installed game.
+#[allow(dead_code)]
+pub fn published_menus() -> anyhow::Result<tempfile::TempDir> {
+    let layer = temporary_mod()?;
+    for (path, source) in resonance_script_content::menu_files() {
+        let target = layer.path().join(path);
+        std::fs::create_dir_all(target.parent().unwrap())?;
+        std::fs::write(target, source)?;
+    }
+    Ok(layer)
+}
+
 /// Use the menu rules prepared by the session from these exact captured files.
 #[allow(dead_code)]
 pub fn menu_resources(
     files: resonance_content::prepared::Files,
+) -> anyhow::Result<std::sync::Arc<resonance_game::menu::Resources>> {
+    let scripts = std::sync::Arc::new(resonance_game::menu::script::Catalog::prepare(&files)?);
+    menu_resources_with_catalog(files, scripts)
+}
+
+#[allow(dead_code)]
+pub fn menu_resources_with_catalog(
+    files: resonance_content::prepared::Files,
+    scripts: std::sync::Arc<resonance_game::menu::script::Catalog>,
 ) -> anyhow::Result<std::sync::Arc<resonance_game::menu::Resources>> {
     use anyhow::Context;
     use std::sync::Arc;
@@ -125,6 +156,7 @@ pub fn menu_resources(
             .context("missing session menu rules")?,
         session,
         files: Arc::new(files),
+        scripts: Some(scripts),
     }))
 }
 
@@ -200,4 +232,28 @@ pub fn merchant_request(
         memory,
     )
     .map_err(anyhow::Error::msg)
+}
+
+// Independent expectations for the order and labels of the stock commands.
+#[allow(dead_code)]
+pub const MAIN_ENTRIES: [(resonance_game::menu::Page, &str); 10] = [
+    (resonance_game::menu::Page::Tech, "tech"),
+    (resonance_game::menu::Page::Unison, "unison"),
+    (resonance_game::menu::Page::Strategy, "strategy"),
+    (resonance_game::menu::Page::Status, "status"),
+    (resonance_game::menu::Page::Synopsis, "synopsis"),
+    (resonance_game::menu::Page::Items, "items"),
+    (resonance_game::menu::Page::ExSkills, "ex_skill"),
+    (resonance_game::menu::Page::Equip, "equip"),
+    (resonance_game::menu::Page::Cooking, "cooking"),
+    (resonance_game::menu::Page::System, "system"),
+];
+
+#[allow(dead_code)]
+pub fn selected_main_page(menu: &resonance_game::menu::Menu) -> resonance_game::menu::Page {
+    let index = menu.ui.get("menu::main_state::selected", 0) as usize;
+    menu.main_entries()
+        .nth(index)
+        .and_then(|(page, _)| page)
+        .expect("a stock Main command")
 }

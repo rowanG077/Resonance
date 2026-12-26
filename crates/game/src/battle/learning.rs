@@ -51,7 +51,7 @@ pub fn read_inputs(
             ensure!(
                 saved.disabled_techniques.is_subset(&saved.techniques)
                     && saved
-                        .shortcuts
+                        .active_shortcuts()
                         .iter()
                         .flatten()
                         .all(|key| saved.techniques.contains(key)),
@@ -137,7 +137,7 @@ mod tests {
             member.base_stats = [100, 20, 1, 1, 1, 1, 1];
             member.techniques.clear();
             member.technique_uses.clear();
-            member.shortcuts = std::array::from_fn(|_| None);
+            member.arte_bindings.clear();
         }
         party
     }
@@ -172,7 +172,7 @@ mod tests {
     fn preparation_preserves_forgotten_technique_use_counts() {
         let mut party = party();
         party.members[0].techniques.insert(arte(1));
-        party.members[0].shortcuts = [Some(arte(1)), None, None, None];
+        party.members[0].set_active_shortcuts([Some(arte(1)), None, None, None]);
         party.members[0].technique_uses.insert(arte(2), 999);
         let roster = roster();
         let rows = read_inputs(catalogue(), &menus(), &party, &actors(), &roster, 0).unwrap();

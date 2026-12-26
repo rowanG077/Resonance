@@ -64,53 +64,21 @@ fn manual_tech_queue_does_not_bypass_the_player_callback() -> Result<()> {
     Ok(())
 }
 
-fn edit_only_slot(
-    battle: &mut Battle,
-    slot: ShortcutSlot,
-    selected: Option<crate::ActionKey>,
-) -> Result<()> {
-    let frame = battle.snapshot();
-    let ledger = battle.ledger().clone();
-    let mut expected = *battle.shortcuts(ActorId(0)).unwrap();
-    expected[slot.index()] = selected.map(|action| {
-        battle
-            .technique_catalogue_for_action(ActorId(0), action)
-            .unwrap()
-    });
-    battle
-        .prepare_shortcut(ActorId(0), slot, selected)?
-        .commit();
-    assert_eq!(battle.shortcuts(ActorId(0)), Some(&expected));
-    assert_eq!(battle.snapshot(), frame);
-    assert_eq!(battle.ledger(), &ledger);
-    Ok(())
-}
-
 #[test]
-fn shortcut_preflight_drop_clear_and_change_affect_only_later_fresh_input() -> Result<()> {
+fn the_same_input_direction_can_trigger_any_assigned_arte() -> Result<()> {
     for mode in [Control::Manual, Control::SemiAuto] {
-        for (slot, stick) in ShortcutSlot::ALL
-            .into_iter()
-            .zip([[0, 0], [0, 80], [0, -80], [80, 0]])
-        {
+        for (id, action) in [(35, 8), (34, 9), (4, 10), (1, 7)] {
             let mut battle = shortcuts_battle(mode);
-            let replacement = crate::ActionKey(7 + (slot.index() + 1) % 4);
-            let before = *battle.shortcuts(ActorId(0)).unwrap();
-            let frame = battle.snapshot();
-            {
-                let _edit = battle.prepare_shortcut(ActorId(0), slot, Some(replacement))?;
-            }
-            assert_eq!(battle.shortcuts(ActorId(0)), Some(&before));
-            assert_eq!(battle.snapshot(), frame);
-            edit_only_slot(&mut battle, slot, None)?;
-            let empty = battle.step(player_buttons(false, true, false, stick))?;
+            let empty = battle.step(player_arte(None, [0; 2]))?;
             assert!(empty.actions.is_empty());
             assert_eq!(empty.actors[0].activity, Activity::Idle);
             assert_eq!(empty.actors[0].tp, 40);
-            edit_only_slot(&mut battle, slot, Some(replacement))?;
-            battle.step(player_buttons(false, true, false, stick))?;
+            battle.step(player_arte(Some(TechniqueId(id)), [0; 2]))?;
             battle.step(BattleInput::default())?;
-            assert_eq!(battle.sequence(&ActionId(1)).unwrap().action, replacement);
+            assert_eq!(
+                battle.sequence(&ActionId(1)).unwrap().action,
+                crate::ActionKey(action)
+            );
             assert_eq!(battle.actors[0].tp, 36);
         }
     }
@@ -118,28 +86,20 @@ fn shortcut_preflight_drop_clear_and_change_affect_only_later_fresh_input() -> R
 }
 
 #[test]
-fn invalid_live_shortcut_edits_are_atomic_and_do_not_replace_buffers() -> Result<()> {
+fn invalid_controller_input_does_not_replace_a_buffered_arte() -> Result<()> {
     let mut battle = shortcuts_battle(Control::Manual);
     battle.step(input([0; 2], true))?;
     battle.step(BattleInput::default())?;
-    battle.step(player_buttons(false, true, false, [0; 2]))?;
-    let allowed = crate::ActionKey(8);
+    battle.step(player_arte(Some(TechniqueId(1)), [0; 2]))?;
     let frame = battle.snapshot();
-    let shortcuts = *battle.shortcuts(ActorId(0)).unwrap();
-
     let ledger = battle.ledger().clone();
-    for (actor, slot, value) in [
-        (ActorId(u8::MAX), ShortcutSlot::Neutral, Some(allowed)),
-        (ActorId(1), ShortcutSlot::Neutral, Some(allowed)),
-        (ActorId(0), ShortcutSlot::Neutral, Some(crate::ActionKey(0))),
-    ] {
-        assert!(battle.prepare_shortcut(actor, slot, value).is_err());
+    for actor in [ActorId(u8::MAX), ActorId(1)] {
+        let mut invalid = player_arte(Some(TechniqueId(35)), [0; 2]);
+        invalid.controllers[0].actor = actor;
+        assert!(battle.step(invalid).is_err());
         assert_eq!(battle.snapshot(), frame);
-        assert_eq!(battle.shortcuts(ActorId(0)), Some(&shortcuts));
         assert_eq!(battle.ledger(), &ledger);
     }
-    assert_eq!(battle.shortcuts(ActorId(1)), None);
-    assert_eq!(battle.shortcuts(ActorId(u8::MAX)), None);
     let mut starts = 0;
     for _ in 0..30 {
         let frame = battle.step(BattleInput::default())?;
@@ -157,22 +117,21 @@ fn invalid_live_shortcut_edits_are_atomic_and_do_not_replace_buffers() -> Result
     }
     assert_eq!(
         starts, 1,
-        "rejected edits lost or duplicated the buffered technique"
+        "rejected inputs lost or duplicated the buffered technique"
     );
     assert_eq!(battle.actors()[0].tp, 36);
     Ok(())
 }
 
 #[test]
-fn shortcut_edit_does_not_require_available_actor_but_rejects_results_phase() -> Result<()> {
+fn unavailable_actors_and_retired_controllers_do_not_admit_artes() -> Result<()> {
     for availability in [
         crate::ActorAvailability::Dead,
         crate::ActorAvailability::Petrified,
     ] {
         let mut battle = shortcuts_battle(Control::Auto);
         battle.actors[0].availability = availability;
-        let replacement = crate::ActionKey(8);
-        edit_only_slot(&mut battle, ShortcutSlot::Neutral, Some(replacement))?;
+        assert!(!battle.technique_queue_admitted(ActorId(0), crate::ActionKey(8)));
         assert_eq!(battle.actors[0].availability, availability);
     }
     let mut battle = shortcuts_battle(Control::Manual);
@@ -182,87 +141,50 @@ fn shortcut_edit_does_not_require_available_actor_but_rejects_results_phase() ->
         Some(crate::BattleResult::Escaped)
     );
     battle.retire_combat()?;
-    let frame = battle.snapshot();
-    assert!(
-        battle
-            .prepare_shortcut(ActorId(0), crate::ShortcutSlot::Neutral, None)
-            .is_err()
-    );
-    assert_eq!(battle.snapshot(), frame);
+    assert!(!battle.technique_queue_admitted(ActorId(0), crate::ActionKey(8)));
+    let frame = battle.step(player_arte(Some(TechniqueId(35)), [0; 2]))?;
+    assert!(frame.actions.is_empty());
+    assert_eq!(frame.actors[0].tp, 40);
     Ok(())
 }
 
 #[test]
-fn unsupported_learned_shortcut_stays_occupied_through_acquisition_and_edits() -> Result<()> {
-    let mut prepared = shortcuts_prepared(Control::Manual);
-    Arc::make_mut(prepared.resources.actor_setup[0].control.as_mut().unwrap()).shortcuts =
-        [Some(TechniqueId(2)), Some(TechniqueId(34)), None, None];
-    let mut battle = prepared
+fn assigned_arte_requires_an_action_and_current_learning() -> Result<()> {
+    let mut battle = shortcuts_prepared(Control::Manual)
         .with_technique_learning_members(vec![crate::tests::counted_techniques(
             ActorId(0),
             &[2, 34],
             &[(1, 0)],
         )])?
         .finish()?;
-    assert_eq!(
-        battle.shortcuts(ActorId(0)),
-        Some(&[Some(TechniqueId(2)), Some(TechniqueId(34)), None, None])
-    );
-    let frame = battle.step(player_buttons(false, true, false, [0; 2]))?;
-    assert!(frame.actions.is_empty());
-    assert_eq!(battle.actors[0].tp, 40);
-    assert_eq!(
-        battle.shortcuts(ActorId(0)),
-        Some(&[Some(TechniqueId(2)), Some(TechniqueId(34)), None, None])
-    );
-
+    // Arte 2 is learned but lacks a prepared action. Arte 1 is prepared but unlearned.
+    for id in [2, 1] {
+        let frame = battle.step(player_arte(Some(TechniqueId(id)), [0; 2]))?;
+        assert!(frame.actions.is_empty());
+        assert_eq!(frame.actors[0].tp, 40);
+    }
     assert_eq!(
         battle.record_technique_acquisition(ActorId(0), TechniqueId(1))?,
         crate::ActionKey(7)
     );
-    assert_eq!(
-        battle.shortcuts(ActorId(0)),
-        Some(&[
-            Some(TechniqueId(2)),
-            Some(TechniqueId(34)),
-            Some(TechniqueId(1)),
-            None
-        ])
-    );
-    battle
-        .prepare_shortcut(
-            ActorId(0),
-            crate::ShortcutSlot::Neutral,
-            Some(crate::ActionKey(9)),
-        )?
-        .commit();
-    assert_eq!(
-        battle.shortcuts(ActorId(0)),
-        Some(&[
-            Some(TechniqueId(34)),
-            Some(TechniqueId(34)),
-            Some(TechniqueId(1)),
-            None
-        ])
-    );
+    assert!(battle.technique_queue_admitted(ActorId(0), crate::ActionKey(7)));
     battle.forget_technique(ActorId(0), crate::ActionKey(7))?;
-    assert_eq!(
-        battle.shortcuts(ActorId(0)),
-        Some(&[Some(TechniqueId(34)), Some(TechniqueId(34)), None, None])
-    );
+    let frame = battle.step(player_arte(Some(TechniqueId(1)), [0; 2]))?;
+    assert!(frame.actions.is_empty());
+    assert_eq!(frame.actors[0].tp, 40);
+    battle.step(player_arte(Some(TechniqueId(34)), [0; 2]))?;
+    wait_for_action(&mut battle, crate::ActionKey(9))?;
+    assert_eq!(battle.actors[0].tp, 36);
     Ok(())
 }
 
 #[test]
-fn clearing_a_shortcut_does_not_stop_the_running_action_from_turning() -> Result<()> {
+fn running_arte_keeps_turning_after_the_input_edge() -> Result<()> {
     let mut battle = shortcuts_battle(Control::Manual);
-    battle.step(player_buttons(false, true, false, [0; 2]))?;
+    battle.step(player_arte(Some(TechniqueId(1)), [0; 2]))?;
     battle.step(BattleInput::default())?;
     battle.actors[0].heading = 0.;
     battle.actors[0].movement.direction = [1., 0., 0.];
-    battle
-        .prepare_shortcut(ActorId(0), crate::ShortcutSlot::Neutral, None)?
-        .commit();
     let age = battle.sequence(&ActionId(1)).unwrap().age;
     step_idle(&mut battle, 5)?;
     assert_eq!(battle.actors[0].heading, 90.);
@@ -271,7 +193,7 @@ fn clearing_a_shortcut_does_not_stop_the_running_action_from_turning() -> Result
 }
 
 #[test]
-fn automatic_captured_action_is_not_reinterpreted_as_a_manual_slot() -> Result<()> {
+fn automatic_captured_action_records_its_own_technique_on_contact() -> Result<()> {
     let mut battle = companion_prepared(true)
         .with_technique_learning_members(vec![crate::tests::counted_techniques(
             ActorId(0),
@@ -287,12 +209,9 @@ fn automatic_captured_action_is_not_reinterpreted_as_a_manual_slot() -> Result<(
         },
         &mut vec![],
     )?;
-    let selected = crate::ActionKey(7);
-    edit_only_slot(&mut battle, ShortcutSlot::Neutral, Some(selected))?;
     step_idle(&mut battle, 15)?;
     assert_eq!(battle.actors[0].tp, 40);
     assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(49));
-    edit_only_slot(&mut battle, ShortcutSlot::Neutral, None)?;
     battle.confirm_actor_contact(ActorId(0));
 
     let frame = battle.step(BattleInput::default())?;
@@ -308,7 +227,6 @@ fn automatic_captured_action_is_not_reinterpreted_as_a_manual_slot() -> Result<(
             .map(|(_, sequence)| sequence)
             .any(|sequence| sequence.action == crate::ActionKey(7))
     );
-    assert_eq!(battle.shortcuts(ActorId(0)).unwrap()[0], None);
     assert_eq!(battle.actors[0].tp, 40);
     assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(50));
     for _ in 0..3 {

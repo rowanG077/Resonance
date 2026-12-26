@@ -39,7 +39,6 @@ pub(super) fn apply(
         .as_ref()
         .context("missing battle form progress")?;
     member.technique_uses.clone_from(&progress.uses);
-    member.shortcuts.clone_from(&progress.shortcuts);
     member.unison_arte.clone_from(&progress.unison_arte);
 
     let sounds = snapshot.library().catalogue::<sound::Definition>()?;

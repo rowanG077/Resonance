@@ -1,8 +1,22 @@
 //! Cooked equipment-bank composition through the production Candidate path.
 use super::*;
-use crate::menu::{Input, MenuAction};
+use crate::menu::{MenuAction::*, Page};
 use anyhow::{Context, Result};
 use resonance_battle::{ActionId, Activity, ActorId, ButtonInput, ContactSource, ControlInput};
+
+pub(super) fn native_member(party: &Party, session: &SessionData, id: u32) -> Result<usize> {
+    party
+        .member_index(&native_key::<CharacterEntry>(session, id)?)
+        .map_err(anyhow::Error::msg)
+}
+
+pub(super) fn open_equipment(candidate: &mut Candidate, battle: &mut Battle) -> Result<()> {
+    candidate.open_editor(battle, Page::Equip, 0)?;
+    for _ in 0..12 {
+        candidate.update_editor(battle, None)?;
+    }
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires current cooked equipment resources; CPU only"]
@@ -16,61 +30,33 @@ fn equipped_arm_item_transfers_between_members_and_commits_without_inventory_sto
         party.items.retain(|item, _| {
             session.items[item].equipment_kind != Some(symphonia_constants::EquipmentClass::Arm)
         });
-        let lloyd = party
-            .member_index(&native_key::<CharacterEntry>(session, 1)?)
-            .map_err(anyhow::Error::msg)?;
-        let presea = party
-            .member_index(&native_key::<CharacterEntry>(session, 7)?)
-            .map_err(anyhow::Error::msg)?;
+        let lloyd = native_member(party, session, 1)?;
+        let presea = native_member(party, session, 7)?;
         party.members[lloyd].equipment[5] = Some(native_item(session, 367)?);
         party.members[presea].equipment[5] = None;
         Ok(())
     })?;
     let arm = native_item(&candidate.session, 367)?;
-    let members = [1, 7].map(|id| {
-        candidate
-            .party
-            .member_index(&native_key::<CharacterEntry>(&candidate.session, id).unwrap())
-            .unwrap()
-    });
+    let members = [1, 7].map(|id| native_member(&candidate.party, &candidate.session, id).unwrap());
+    let arms = |party: &Party| members.map(|member| party.members[member].equipment[5].clone());
     assert!(!candidate.party.items.contains_key(&arm));
     enter_battle(&mut candidate, &mut battle)?;
     let before = battle.snapshot();
-    let (mut page, mut character) = candidate.begin_equipment(&mut battle, 0)?;
-    for _ in 0..12 {
-        candidate.step_equipment(&mut battle, &mut page, &mut character, Input::default())?;
-    }
+    open_equipment(&mut candidate, &mut battle)?;
     // Arm row, unequip Lloyd, page to Presea, open its list and choose the returned item.
-    for action in [
-        MenuAction::Down,
-        MenuAction::Down,
-        MenuAction::Down,
-        MenuAction::Alternate,
-        MenuAction::PageDown,
-        MenuAction::Confirm,
-        MenuAction::Confirm,
-    ] {
-        candidate.step_equipment(&mut battle, &mut page, &mut character, Some(action))?;
+    for action in [Down, Down, Down, Alternate, PageDown, Confirm, Confirm] {
+        candidate.update_editor(&mut battle, Some(action))?;
     }
-    assert_eq!(character, 1);
+    assert_eq!(candidate.editor_character(), Some(1));
     let draft = candidate.menu_party.as_ref().unwrap();
-    assert_eq!(
-        members.map(|member| draft.members[member].equipment[5].clone()),
-        [None, Some(arm.clone())]
-    );
+    assert_eq!(arms(draft), [None, Some(arm.clone())]);
     assert!(!draft.items.contains_key(&arm));
-    assert_eq!(
-        members.map(|member| candidate.party.members[member].equipment[5].clone()),
-        [Some(arm.clone()), None]
-    );
+    assert_eq!(arms(&candidate.party), [Some(arm.clone()), None]);
     assert_eq!(battle.snapshot().actors, before.actors);
     let expected_defense =
         members.map(|member| draft.members[member].stats(&candidate.menus).defense);
-    close_equipment(&mut candidate, &mut battle, &mut page, &mut character)?;
-    assert_eq!(
-        members.map(|member| candidate.party.members[member].equipment[5].clone()),
-        [None, Some(arm.clone())]
-    );
+    close_equipment(&mut candidate, &mut battle)?;
+    assert_eq!(arms(&candidate.party), [None, Some(arm.clone())]);
     assert!(!candidate.party.items.contains_key(&arm));
     for (slot, defense) in expected_defense.into_iter().enumerate() {
         let actor = candidate.setup.actors[slot].0;
@@ -82,15 +68,9 @@ fn equipped_arm_item_transfers_between_members_and_commits_without_inventory_sto
     assert!(!battle.is_diagnostic());
     let outcome = escape(&mut candidate, &mut battle)?;
     let completed = candidate.finish(&battle, &outcome)?;
-    assert_eq!(
-        members.map(|member| completed.party.members[member].equipment[5].clone()),
-        [None, Some(arm.clone())]
-    );
+    assert_eq!(arms(&completed.party), [None, Some(arm.clone())]);
     assert!(!completed.party.items.contains_key(&arm));
-    assert_eq!(
-        members.map(|member| field.members[member].equipment[5].clone()),
-        [Some(arm.clone()), None]
-    );
+    assert_eq!(arms(&field), [Some(arm.clone()), None]);
     Ok(())
 }
 
@@ -161,35 +141,22 @@ fn weapon_swap_preserves_active_contacts_and_native_state() -> Result<()> {
     } = prepared_fixture_with_party(&[1, 2], 0, &[], |party, session, _| {
         party.settings.battle_controls[0] = 1;
         party.settings.preferences.battle_rank = 2;
-        let lloyd = party
-            .member_index(&native_key::<CharacterEntry>(session, 1)?)
-            .map_err(anyhow::Error::msg)?;
+        let lloyd = native_member(party, session, 1)?;
         party.members[lloyd].equipment[0] = Some(native_item(session, 135)?);
         party.members[lloyd].equipment[5] = Some(native_item(session, 367)?);
-        party
-            .change_item(session, &native_item(session, 136)?, 1)
-            .map_err(anyhow::Error::msg)?;
-        party
-            .change_item(session, &native_item(session, 44)?, 1)
-            .map_err(anyhow::Error::msg)?;
+        for item in [136, 44] {
+            party
+                .change_item(session, &native_item(session, item)?, 1)
+                .map_err(anyhow::Error::msg)?;
+        }
         Ok(())
     })?;
-    let lloyd = native_key::<CharacterEntry>(&candidate.session, 1)?;
-    let member = candidate
-        .party
-        .member_index(&lloyd)
-        .map_err(anyhow::Error::msg)?;
+    let member = native_member(&candidate.party, &candidate.session, 1)?;
     let enchant = native_item_id(&candidate.session, 44)?;
     let replacement = native_item(&candidate.session, 136)?;
     enter_battle(&mut candidate, &mut battle)?;
 
-    let actor = candidate
-        .setup
-        .actors
-        .iter()
-        .find(|(_, character)| character == &lloyd)
-        .map(|&(actor, _)| actor)
-        .context("missing Lloyd actor")?;
+    let actor = candidate.actor_for(1)?;
     release(
         &mut candidate,
         &mut battle,
@@ -211,10 +178,7 @@ fn weapon_swap_preserves_active_contacts_and_native_state() -> Result<()> {
     // Reach a real contact through SemiAuto approach and the prepared normal action.
     // Swap while that admitted action still owns its contact window.
     let (admitted, definition) = strike(&mut candidate, &mut battle, actor, None)?;
-    let (mut page, mut character) = candidate.begin_equipment(&mut battle, 0)?;
-    for _ in 0..12 {
-        candidate.step_equipment(&mut battle, &mut page, &mut character, Input::default())?;
-    }
+    open_equipment(&mut candidate, &mut battle)?;
     let age_before = battle
         .action_age(admitted)
         .context("normal ended before equipment page")?;
@@ -226,7 +190,7 @@ fn weapon_swap_preserves_active_contacts_and_native_state() -> Result<()> {
         0,
         Some(&replacement)
     )?);
-    close_equipment(&mut candidate, &mut battle, &mut page, &mut character)?;
+    close_equipment(&mut candidate, &mut battle)?;
     assert_eq!(battle.action_definition(admitted), Some(definition));
     assert_eq!(battle.action_age(admitted), Some(age_before));
     assert_eq!(
@@ -270,12 +234,8 @@ fn missing_required_actor_resources_abort_preparation() -> Result<()> {
                         Ok(())
                     };
                     party.settings.battle_controls[0] = 1;
-                    let lloyd = party
-                        .member_index(&native_key::<CharacterEntry>(session, 1)?)
-                        .map_err(anyhow::Error::msg)?;
-                    let kratos = party
-                        .member_index(&native_key::<CharacterEntry>(session, 9)?)
-                        .map_err(anyhow::Error::msg)?;
+                    let lloyd = native_member(party, session, 1)?;
+                    let kratos = native_member(party, session, 9)?;
                     party.members[lloyd].equipment[0] = Some(native_item(session, 135)?);
                     party.members[kratos].equipment[5] = Some(native_item(session, 356)?);
                     party.items.insert(native_item(session, 136)?, 1);

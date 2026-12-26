@@ -66,6 +66,13 @@ pub(crate) fn installed_assets() -> anyhow::Result<std::path::PathBuf> {
         .context("set RESONANCE_TEST_ASSETS to a complete current named library")
 }
 
+pub(crate) fn asset_root() -> std::path::PathBuf {
+    std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
+        || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
+        Into::into,
+    )
+}
+
 pub(crate) fn await_preparation<T: Send + 'static>(
     pending: &crate::loading::Task<T>,
 ) -> anyhow::Result<T> {
@@ -210,6 +217,24 @@ pub(crate) fn validate_shader(
     .validate(&module)
     .map_err(|error| ShaderCacheError::ProcessShaderError(error.emit_to_string(&source)))?;
     Ok(())
+}
+
+/// CPU menu fixtures use the same texture loader as the renderer.
+pub(crate) fn image_app(root: &std::path::Path) -> App {
+    use bevy::prelude::*;
+    let mut app = App::new();
+    crate::texture::decoded_files(&mut app, root);
+    image_plugins(&mut app);
+    app
+}
+
+pub(crate) fn image_plugins(app: &mut App) {
+    use bevy::prelude::*;
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .register_asset_loader(crate::texture::Loader(
+            bevy::image::CompressedImageFormats::NONE,
+        ))
+        .init_asset::<Image>();
 }
 
 /// Headless native renderer shared by GPU tests.

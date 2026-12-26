@@ -1,4 +1,4 @@
-use super::{Button, Controls, Cue, MAX_CHIPS, PartyCharacterId, Random};
+use super::{Cue, MAX_CHIPS, MAX_HAND_CARDS, Order, PartyCharacterId, Random};
 use BlackjackPhase::*;
 
 pub const DEAL_TICKS: u16 = 10;
@@ -24,9 +24,6 @@ pub fn total(hand: &[Card]) -> u8 {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BlackjackPhase {
     #[default]
-    Menu,
-    Rules,
-    Help,
     Bet,
     Deal,
     Split,
@@ -36,7 +33,6 @@ pub enum BlackjackPhase {
     Result,
     Again,
     Collect,
-    Broke,
     InsuranceWin,
     InsuranceLoss,
     InsuranceVoid,
@@ -57,9 +53,6 @@ pub enum Outcome {
 pub struct Blackjack {
     pub phase: BlackjackPhase,
     pub age: u16,
-    pub selection: usize,
-    /// The renderer wraps this offset to the translated topic's page count.
-    pub page: isize,
     pub player: Vec<Card>,
     pub second: Vec<Card>,
     pub dealer: Vec<Card>,
@@ -75,23 +68,14 @@ pub struct Blackjack {
     pub record: [u32; 3],
     pub remaining: u16,
     pub limit: u16,
-    last_bet: u32,
     deck: Vec<Card>,
     stood: bool,
 }
 
 impl Blackjack {
-    pub(super) fn new() -> Self {
-        Self {
-            last_bet: 100,
-            ..Self::default()
-        }
-    }
-
     fn enter(&mut self, phase: BlackjackPhase) {
         self.phase = phase;
         self.age = 0;
-        self.selection = 0;
         self.limit = 0;
         self.remaining = 0;
         self.dealt = None;
@@ -203,7 +187,7 @@ impl Blackjack {
         self.dealer_hidden = false;
         let all_bust =
             total(&self.player) > 21 && (self.second.is_empty() || total(&self.second) > 21);
-        if self.dealer.len() < 7 && total(&self.dealer) < 17 && !all_bust {
+        if self.dealer.len() < MAX_HAND_CARDS && total(&self.dealer) < 17 && !all_bust {
             return Some(self.draw(2, random));
         }
         self.hand = 0;
@@ -271,7 +255,7 @@ impl Blackjack {
                 self.enter(Bust);
                 return Some(Cue::Error);
             }
-        } else if self.player_hand().len() == 7 {
+        } else if self.player_hand().len() == MAX_HAND_CARDS {
             self.dealer_hidden = false;
             self.outcome = Outcome::Win;
             self.payout = (self.bet * 10).min(MAX_CHIPS);
@@ -299,14 +283,6 @@ impl Blackjack {
         cue
     }
 
-    fn clear(&mut self, phase: BlackjackPhase) {
-        *self = Self {
-            phase,
-            last_bet: self.last_bet,
-            ..Self::default()
-        };
-    }
-
     fn cash_out(&mut self, chips: &mut u32) -> Cue {
         *chips = (*chips + self.payout).min(MAX_CHIPS);
         self.bet = 0;
@@ -314,79 +290,41 @@ impl Blackjack {
         Cue::Collect
     }
 
+    pub(crate) fn max_bet(&self, chips: u32) -> u32 {
+        (chips + self.bet).min(100)
+    }
+
+    pub(crate) fn expires(&self) -> bool {
+        self.limit != 0 && self.remaining <= 1
+    }
+
     pub(super) fn step(
         &mut self,
-        controls: Controls,
+        order: Order,
         chips: &mut u32,
         leader: PartyCharacterId,
         random: &mut Random,
     ) -> Option<Cue> {
+        use Order::*;
         self.age = self.age.saturating_add(1);
         self.remaining = self.remaining.saturating_sub(1);
-        let accept = controls.pressed(Button::Accept);
-        let cancel = controls.pressed(Button::Cancel);
-        let advance = accept || cancel;
-        let timed = self.limit != 0 && self.remaining == 0;
-        let yes = !cancel && self.selection == 0;
+        let cancel = order == Cancel;
+        let advance = matches!(order, Advance | Cancel | Yes | No);
+        let yes = order == Yes;
         match self.phase {
-            Menu if cancel || (accept && self.selection == 2) => return Some(Cue::Exit),
-            Menu if accept => self.enter(if self.selection == 1 {
-                Rules
-            } else if *chips == 0 {
-                Broke
-            } else {
-                Bet
-            }),
-            Menu => return controls.navigate(&mut self.selection, 3),
-            Rules if cancel || (accept && self.selection == 12) => {
-                self.enter(Menu);
-                self.selection = 1;
-            }
-            Rules if accept => {
-                self.phase = Help;
-                self.page = 0;
-            }
-            Rules => return controls.navigate(&mut self.selection, 13),
-            Help if advance => self.phase = Rules,
-            Help if controls.horizontal != 0 => {
-                self.page += isize::from(controls.horizontal);
-                return Some(Cue::Move);
-            }
-            Help if controls.vertical != 0 => {
-                self.page = 0;
-                return controls.navigate(&mut self.selection, 12);
-            }
             Bet if cancel => {
                 *chips += self.bet;
-                self.clear(Menu);
+                *self = Self::default();
             }
-            Bet if accept => {
+            Bet if order == Play => {
                 if self.bet == 0 {
                     return Some(Cue::Error);
                 }
-                self.last_bet = self.bet;
                 return Some(self.shuffle(leader, random));
             }
             Bet => {
-                let max = (*chips + self.bet).min(100);
-                let wager = if controls.pressed(Button::Menu) {
-                    self.last_bet.min(max)
-                } else {
-                    let step = if controls.input.held_buttons.contains(Button::NextPage) {
-                        10
-                    } else {
-                        1
-                    };
-                    let delta = if controls.vertical == 0 {
-                        -controls.horizontal
-                    } else {
-                        -controls.vertical
-                    };
-                    self.bet
-                        .saturating_add_signed(i32::from(delta) * step)
-                        .min(max)
-                };
-                if wager == self.bet {
+                let Stake(wager) = order else { return None };
+                if wager == self.bet || wager > self.max_bet(*chips) {
                     return None;
                 }
                 *chips = *chips + self.bet - wager;
@@ -409,7 +347,7 @@ impl Blackjack {
                 }
                 return self.after_deal(*chips, leader, random);
             }
-            Insurance if advance || timed => {
+            Insurance if advance => {
                 if yes {
                     self.premium = (self.bet / 2).max(1);
                 }
@@ -424,7 +362,7 @@ impl Blackjack {
                 self.decide(Hit, leader);
             }
             InsuranceVoid if advance => return self.finish_hand(random),
-            Split | NoSplit if advance || timed => {
+            Split | NoSplit if advance => {
                 if self.phase == Split && yes {
                     *chips -= self.bet;
                     self.bet *= 2;
@@ -434,15 +372,13 @@ impl Blackjack {
                 self.dealer_hidden = true;
                 return Some(self.draw(2, random));
             }
-            Hit if advance || timed => {
+            Hit if advance => {
                 if yes {
                     return Some(self.draw(self.hand, random));
                 }
                 return self.finish_hand(random).or(Some(Cue::Confirm));
             }
-            Insurance | Split | Hit | Again if !advance => {
-                return controls.navigate(&mut self.selection, 2);
-            }
+            Again if !advance => return None,
             Bust if advance => return self.finish_hand(random),
             Showdown if advance => {
                 let score = |hand: &[Card]| if total(hand) > 21 { 0 } else { total(hand) };
@@ -481,19 +417,12 @@ impl Blackjack {
             }
             Again if yes && self.bet != 0 => {
                 let bet = self.payout;
-                self.clear(Deal);
+                *self = Self::default();
                 self.bet = bet;
                 return Some(self.shuffle(leader, random));
             }
             Again if self.bet != 0 => return Some(self.cash_out(chips)),
-            Again => self.clear(if !yes {
-                Menu
-            } else if *chips == 0 {
-                Broke
-            } else {
-                Bet
-            }),
-            Collect | Broke if advance => self.clear(Menu),
+            Again | Collect if advance => *self = Self::default(),
             _ => return None,
         }
         Some(if cancel { Cue::Cancel } else { Cue::Confirm })
@@ -502,12 +431,10 @@ impl Blackjack {
 
 #[test]
 fn split_reserves_the_second_wager_and_cashes_both_hands_once() {
-    use super::{Casino, FieldInput, Game};
-
     // The opening wager has already been deducted. Three nines finish the
     // left, dealer and right hands at 19, 17 and 19 in any draw order.
     let card = |rank| Card { suit: 0, rank };
-    let table = Blackjack {
+    let mut table = Blackjack {
         phase: Split,
         player: vec![card(10), card(10)],
         dealer: vec![card(8)],
@@ -515,25 +442,23 @@ fn split_reserves_the_second_wager_and_cashes_both_hands_once() {
         bet: 100,
         ..Default::default()
     };
-    let mut game = Casino::new(900, PartyCharacterId::Lloyd, Game::Blackjack(table));
+    let mut chips = 900;
     let mut random = Random::default();
     for _ in 0..60 {
-        let Game::Blackjack(table) = &game.game else {
-            unreachable!()
-        };
-        let mut input = FieldInput::default();
-        match table.phase {
-            Deal => {}
-            Hit | Again => input.pressed_buttons = [Button::Cancel].into(),
+        let order = match table.phase {
+            Split => Order::Yes,
+            Deal => Order::Wait,
+            Hit | Again => Order::Cancel,
             Result => {
-                assert_eq!(game.chips, 800);
+                assert_eq!(chips, 800);
                 assert_eq!(table.payout, 400);
-                input.pressed_buttons = [Button::Accept].into();
+                Order::Advance
             }
-            Menu => break,
-            _ => input.pressed_buttons = [Button::Accept].into(),
-        }
-        game.step(input, &mut random);
+            Bet => break,
+            _ => Order::Advance,
+        };
+        table.step(order, &mut chips, PartyCharacterId::Lloyd, &mut random);
     }
-    assert_eq!(game.chips, 1200);
+    assert_eq!(table.phase, Bet);
+    assert_eq!(chips, 1200);
 }

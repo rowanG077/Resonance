@@ -1,11 +1,14 @@
+use super::results::{Candidate, Cast, EditorFault};
+use crate::menu::{Page as MenuPage, script::UiState};
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{ActorId, Battle, ButtonInput, Control, ControllerPort, Side, TechniqueId};
-use symphonia_constants::BattleCue;
-use symphonia_constants::ServiceCue;
+use symphonia_constants::{BattleCue, ServiceCue};
 mod items;
-pub use items::{ActorSelection, InventoryInput, ItemRow, ListFrame};
+mod script;
+pub use items::{ItemActor, ItemRow, ItemSelection, ListFrame};
+pub(super) use script::Script;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Input {
     pub controller: ControllerPort,
     /// Current physical-pad connections in stable local slots. Keyboard input
@@ -24,14 +27,64 @@ pub struct Input {
     pub formation: bool,
     /// Independent left/right events (bits1/2), including digital repeat.
     pub picker_directions: u8,
-    /// The shared menu ORs all four physical input channels.
+    /// Physical sample accompanying the resolved action.
+    pub raw_menu: crate::field::FieldInput,
+    /// Resolved action for this sample, including directional repeat.
     pub shared_menu: crate::menu::Input,
     /// Shared analog repeat event, -1/0/1.
     pub step: i8,
 }
 
-/// Command-owned post-Tech target selection. The page has already validated
-/// the learned action; this state owns navigation, the selected enemy and its issuer.
+/// One destination requested by the controller on this tick. The battle
+/// checks the active picker and its selections before changing pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request {
+    Stay,
+    Open,
+    User,
+    Inventory,
+    Target,
+    Commit,
+    Strip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuOrder {
+    Idle,
+    Close,
+    Submenu {
+        action: crate::menu::Input,
+    },
+    Strip {
+        selected: Command,
+        request: Request,
+        cancel: bool,
+        change_character: bool,
+        control_mode: bool,
+        formation: bool,
+    },
+    Target {
+        actor: Option<ActorId>,
+        confirm: bool,
+        cancel: bool,
+    },
+    Items {
+        request: Request,
+        selection: ItemSelection,
+    },
+}
+
+impl MenuOrder {
+    fn editor_input(self, input: Input) -> (crate::field::FieldInput, crate::menu::Input) {
+        match self {
+            Self::Submenu { action } => (input.raw_menu, action),
+            _ => Default::default(),
+        }
+    }
+}
+
+/// A pending cast retains its actor and issuer while the script selects a
+/// live enemy. The battle checks the chosen target again before casting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TechTarget {
     pub actor: ActorId,
@@ -124,7 +177,6 @@ pub struct Admission {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub actor: ActorId,
-    pub selected: Command,
     /// Static command capabilities projected through the sampled item lock.
     pub enabled: u8,
     pub controller: ControllerPort,
@@ -137,13 +189,10 @@ pub struct Frame {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum View {
     Strip,
-    User(ActorSelection),
+    User(Vec<ItemActor>),
     Inventory(ListFrame),
-    Tech(crate::menu::techniques::Tech),
-    Strategy(crate::menu::strategy::Strategy),
-    Unison(crate::menu::unison::Unison),
-    Equipment(crate::menu::equipment::Equipment),
-    Ally(ActorSelection),
+    Editor(MenuPage),
+    Ally(Vec<ItemActor>),
     Enemy { target: ActorId },
     TechTarget { target: Option<ActorId> },
 }
@@ -153,12 +202,6 @@ pub enum InputKind {
     #[default]
     Command,
     SharedMenu,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct InventoryMemory {
-    pub selected: usize,
-    pub first: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -187,17 +230,10 @@ impl Command {
     pub fn mask(self) -> u8 {
         1 << self.index()
     }
-    fn next(self, direction: i8) -> Self {
-        Self::ALL[(i16::from(self.index()) + i16::from(direction.signum()))
-            .rem_euclid(Self::ALL.len() as i16) as usize]
-    }
-    fn intent(self, input: Input, controller: ControllerPort, enabled: u8) -> StripIntent {
-        if input.controller != controller || input.change_character {
-            return StripIntent::Stay;
-        }
-        if input.confirm_a.pressed && enabled & self.mask() != 0 {
+    fn intent(self, confirm: bool, cancel: bool, enabled: u8) -> StripIntent {
+        if confirm && enabled & self.mask() != 0 {
             StripIntent::Choose(self)
-        } else if input.cancel_b.pressed || input.open.pressed {
+        } else if cancel {
             StripIntent::Close
         } else {
             StripIntent::Stay
@@ -212,13 +248,10 @@ enum StripIntent {
     Choose(Command),
 }
 
-/// UI selections and information mode transferred when a battle opens or closes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Retained script data, independent of the save.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Memory {
-    pub tech_character: usize,
-    pub unison_character: usize,
-    pub inventory: InventoryMemory,
-    pub item_statistics: bool,
+    pub ui: UiState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,6 +264,13 @@ pub enum Event {
 pub struct Step {
     pub events: Vec<Event>,
     pub paused: bool,
+    pub(super) consumed: bool,
+}
+
+impl Step {
+    fn cue(&mut self, cue: ServiceCue) {
+        self.events.push(Event::Cue(cue as u16));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -242,34 +282,59 @@ struct Session {
 #[derive(Debug, Clone)]
 enum Page {
     Strip,
-    Items(items::Owner),
-    Tech(Box<crate::menu::techniques::BattlePage>),
+    Items(items::Picker),
+    Editor(MenuPage),
     TechTarget(TechTarget),
-    Strategy(crate::menu::strategy::Strategy),
-    Unison(crate::menu::unison::Unison),
-    Equipment(crate::menu::equipment::Equipment),
 }
+
+enum Transition {
+    Stay,
+    Open(Page),
+    Close,
+}
+
 impl Page {
+    /// A failed draw and a successful command must release the same combat state.
+    fn leave(&self, battle: &mut Battle, candidate: &mut Candidate) -> Result<()> {
+        match self {
+            Self::Editor(_) => {
+                // Refresh accepted changes even when a later frame failed.
+                if candidate.script.strategy_pending {
+                    candidate.finish_strategy(battle)?;
+                }
+                candidate.leave_editor();
+            }
+            Self::TechTarget(_) => battle.project_command_target(None)?,
+            Self::Strip | Self::Items(_) => {}
+        }
+        Ok(())
+    }
+
+    fn targets(&self, battle: &Battle) -> Result<Vec<ActorId>> {
+        match self {
+            Self::TechTarget(target) => Ok(battle.targets_in_screen_order(target.issuer)),
+            Self::Items(items) => items.targets(battle),
+            _ => Ok(Vec::new()),
+        }
+    }
+
     fn input_kind(&self) -> InputKind {
         match self {
             Self::Items(items) => items.input_kind(),
-            Self::Tech(_) | Self::Strategy(_) | Self::Unison(_) | Self::Equipment(_) => {
-                InputKind::SharedMenu
-            }
-            Self::Strip | Self::TechTarget(_) => InputKind::Command,
+            // A script opened by the strip still belongs to the admitting
+            // controller and supplies its own overlay.
+            Self::Strip | Self::Editor(MenuPage::Main) | Self::TechTarget(_) => InputKind::Command,
+            Self::Editor(_) => InputKind::SharedMenu,
         }
     }
     fn view(&self) -> View {
         match self {
-            Self::Strip => View::Strip,
+            Self::Strip | Self::Editor(MenuPage::Main) => View::Strip,
             Self::TechTarget(target) => View::TechTarget {
                 target: target.selected,
             },
             Self::Items(items) => items.view(),
-            Self::Tech(tech) => View::Tech(tech.state.clone()),
-            Self::Strategy(state) => View::Strategy(state.clone()),
-            Self::Unison(state) => View::Unison(state.clone()),
-            Self::Equipment(state) => View::Equipment(state.clone()),
+            Self::Editor(page) => View::Editor(*page),
         }
     }
 }
@@ -277,90 +342,62 @@ impl Page {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FormationNotice {
     pub reversed: bool,
-    pub opacity: u8,
+    /// Time since the formation command and its remaining reversal window.
+    pub age: u32,
+    pub remaining: i32,
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct Owner {
-    formation: FormationNotice,
-    formation_ticks: u8,
+    formation: Option<FormationNotice>,
     session: Option<Session>,
-    selected: Command,
     connected: [bool; 4],
-    equipment_character: usize,
-    tech_character: usize,
-    unison_character: usize,
-    item_statistics: bool,
-    item_memory: items::Memory,
+    ui: UiState,
+    failure: Option<String>,
     items_available: bool,
     escape_requested: bool,
 }
 impl Owner {
-    pub(super) fn capturing_arte_binding(&self) -> bool {
-        matches!(self.session.as_ref().map(|session| &session.page), Some(Page::Tech(page)) if page.state.capture.is_some())
-    }
-
-    pub(in crate::battle) fn capture_arte_binding(
-        &mut self,
-        candidate: &mut super::results::Candidate,
-        held: &std::collections::BTreeSet<resonance_content::input::PhysicalInput>,
-    ) -> bool {
-        match self.session.as_mut().map(|s| &mut s.page) {
-            Some(Page::Tech(page)) => candidate.capture_arte_binding(page, held),
-            _ => false,
-        }
-    }
-
     /// Failed shared-page drawing returns input to the retained command strip.
-    /// The caller completes or discards the departed page's edits.
-    pub(super) fn return_to_strip(&mut self) -> Option<View> {
-        let view = self.frame()?.view;
-        let page = std::mem::replace(&mut self.session.as_mut()?.page, Page::Strip);
-        self.remember_page(&page);
-        Some(view)
+    pub(super) fn return_to_strip(
+        &mut self,
+        battle: &mut Battle,
+        candidate: &mut Candidate,
+    ) -> Result<()> {
+        if let Some(session) = self.session.as_mut() {
+            session.page.leave(battle, candidate)?;
+            session.page = Page::Strip;
+            self.prime_restarted_strip(&mut candidate.script, battle)?;
+        }
+        Ok(())
     }
 
     pub(super) fn formation_notice(&self) -> Option<FormationNotice> {
-        (self.formation.opacity != 0).then_some(self.formation)
-    }
-
-    pub fn equipment_character(&self) -> usize {
-        self.equipment_character
+        self.formation
     }
 
     pub fn memory(&self) -> Memory {
         Memory {
-            tech_character: self.tech_character,
-            unison_character: self.unison_character,
-            inventory: self.item_memory.inventory(),
-            item_statistics: self.item_statistics,
+            ui: self.ui.retained(),
         }
     }
 
     pub fn restore_memory(&mut self, memory: Memory) {
-        self.tech_character = memory.tech_character;
-        self.unison_character = memory.unison_character;
-        self.item_memory.restore(memory.inventory);
-        self.item_statistics = memory.item_statistics;
+        self.ui = memory.ui;
     }
 
-    fn remember_page(&mut self, page: &Page) {
-        match page {
-            Page::Tech(tech) => self.tech_character = tech.state.character,
-            Page::Unison(unison) => {
-                self.unison_character = unison.character;
-                self.tech_character = unison.character;
-            }
-            Page::Items(items) => items.remember(&mut self.item_memory),
-            Page::Equipment(equipment) => self.item_statistics = equipment.statistics,
-            _ => {}
-        }
+    pub(super) fn take_failure(&mut self) -> Option<anyhow::Error> {
+        self.failure.take().map(anyhow::Error::msg)
     }
 
-    pub(super) fn close(&mut self) {
-        if let Some(session) = self.session.take() {
-            self.remember_page(&session.page);
+    pub(super) fn close(&mut self, candidate: Option<&mut Candidate>) {
+        if let Some(candidate) = candidate
+            && self.session.is_some()
+        {
+            candidate.leave_editor();
+            self.close_script(&mut candidate.script);
         }
+        self.session = None;
         self.escape_requested = false;
     }
 
@@ -372,7 +409,7 @@ impl Owner {
     pub(super) fn strip_open(&self) -> bool {
         matches!(
             self.session.as_ref().map(|session| &session.page),
-            Some(Page::Strip)
+            Some(Page::Strip | Page::Editor(MenuPage::Main))
         )
     }
 
@@ -390,16 +427,61 @@ impl Owner {
     }
 
     pub fn frame(&self) -> Option<Frame> {
-        let session = self.session.as_ref()?;
-        Some(Frame {
+        self.session.as_ref().map(|session| self.snapshot(session))
+    }
+
+    fn snapshot(&self, session: &Session) -> Frame {
+        Frame {
             actor: session.admission.actor,
             controller: session.admission.controller,
             enabled: self.effective_enabled(session.admission.enabled),
-            selected: self.selected,
             connected: self.connected,
             view: session.page.view(),
             escape_requested: self.escape_requested,
-        })
+        }
+    }
+
+    fn menu_input(
+        &mut self,
+        session: &Session,
+        script: &mut Script,
+        battle: &Battle,
+        mut input: Input,
+        events: &mut Vec<Event>,
+    ) -> Result<MenuOrder> {
+        // Only inventory and shared editors accept another pad. The script
+        // still needs a neutral sample to follow changes to live targets.
+        let other_pad = session.page.input_kind() == InputKind::Command
+            && input.controller != session.admission.controller;
+        if other_pad {
+            input = Input {
+                controller: session.admission.controller,
+                connected: input.connected,
+                ..Default::default()
+            };
+        }
+        let mut child = matches!(session.page, Page::Editor(MenuPage::Main));
+        if let Some(screen) = &mut script.screen {
+            screen.set_battle_command(&self.snapshot(session));
+            if !self.ui.is_empty() {
+                screen
+                    .ui_mut()
+                    .merge_retained(&std::mem::take(&mut self.ui));
+            }
+            screen.set_battle_targets(session.page.targets(battle)?);
+            child |= screen.0.awaiting_battle_editor();
+        }
+        if child {
+            if other_pad {
+                return Ok(MenuOrder::Idle);
+            }
+            return Ok(script
+                .active()
+                .map_or(MenuOrder::Close, |s| s.battle_child_input(input)));
+        }
+        let (order, cue) = self.advance_script(script, input);
+        events.extend(cue.map(|cue| Event::Cue(cue as u16)));
+        Ok(order)
     }
 
     pub fn step_with_candidate(
@@ -407,355 +489,365 @@ impl Owner {
         input: Input,
         admission: Option<Admission>,
         battle: &mut Battle,
-        candidate: &mut super::results::Candidate,
+        candidate: &mut Candidate,
     ) -> Result<Step> {
-        if self.formation_ticks != 0 {
-            self.formation.opacity = self.formation.opacity.saturating_add(16);
-            if self.session.is_none() {
-                self.formation_ticks -= 1;
+        if let Some(formation) = &mut self.formation {
+            formation.age = formation.age.saturating_add(1);
+            // The reversal window only runs while combat owns input.
+            if self.session.is_none() || formation.remaining <= 0 {
+                formation.remaining = formation.remaining.saturating_sub(1);
             }
-        } else {
-            self.formation.opacity = self.formation.opacity.saturating_sub(16);
         }
         self.connected = input.connected;
         self.items_available = battle.item_cooldown() == 0 && battle.pending_item().is_none();
         self.escape_requested = battle.escape_frame().is_some_and(|frame| frame.requested);
-        let Some(mut session) = self.session.take() else {
-            let Some(admission) = admission.filter(|_| input.open.pressed) else {
-                return Ok(Step::default());
-            };
-            candidate.refresh_menu_roster(battle);
-            self.session = Some(Session {
-                admission,
-                page: Page::Strip,
-            });
-            return Ok(Step {
-                events: vec![
-                    Event::Cue(ServiceCue::Confirm as u16),
-                    Event::VoiceStreamsPaused(true),
-                ],
-                paused: true,
-            });
-        };
         let mut result = Step {
             paused: true,
             ..Default::default()
         };
-        let next = match std::mem::replace(&mut session.page, Page::Strip) {
-            Page::Strip => {
-                let enabled = self.effective_enabled(session.admission.enabled);
-                if input.controller == session.admission.controller {
-                    if input.change_character
-                        && let Some(actor) = candidate.change_character(battle, input.controller)?
-                    {
-                        session.admission.actor = actor;
-                        result.events.push(Event::Cue(ServiceCue::Navigate as u16));
-                    }
-                    if input.control_mode {
-                        candidate.show_or_cycle_control_mode(battle, session.admission.actor)?;
-                        result.events.push(Event::Cue(ServiceCue::Navigate as u16));
-                    }
-                    if input.formation {
-                        // The first press reveals the current order. A second press
-                        // while the notice is active mirrors the formation offsets.
-                        if self.formation_ticks != 0 {
-                            battle.reverse_party_formation();
-                            self.formation.reversed = !self.formation.reversed;
-                        }
-                        self.formation_ticks = 30;
-                        self.formation.opacity = 16;
-                    }
-                    if input.step != 0 {
-                        self.selected = self.selected.next(input.step);
-                        result.events.push(Event::Cue(ServiceCue::Navigate as u16));
-                    }
-                    if !input.change_character
-                        && input.confirm_a.pressed
-                        && enabled & self.selected.mask() == 0
-                    {
-                        result.events.push(Event::Cue(ServiceCue::Error as u16));
-                    }
+        let (mut session, order) = if let Some(session) = self.session.take() {
+            let order = self.menu_input(
+                &session,
+                &mut candidate.script,
+                battle,
+                input,
+                &mut result.events,
+            )?;
+            result.consumed = matches!(order, MenuOrder::Idle | MenuOrder::Close)
+                || matches!(session.page, Page::Editor(MenuPage::Main));
+            (session, order)
+        } else {
+            let Some(admission) = admission.filter(|_| input.open.pressed) else {
+                return Ok(Step::default());
+            };
+            candidate.refresh_menu_roster(battle);
+            let session = Session {
+                admission,
+                page: Page::Strip,
+            };
+            let resources = candidate.menu_resources();
+            self.open_script(
+                &mut candidate.script,
+                &self.snapshot(&session),
+                Some(resources),
+            );
+            result.events.extend([
+                Event::Cue(ServiceCue::Confirm as u16),
+                Event::VoiceStreamsPaused(true),
+            ]);
+            // A replacement may push a child even on its first yield.
+            (session, MenuOrder::Idle)
+        };
+        let next = match self.dispatch(&mut session, input, order, battle, candidate, &mut result) {
+            Err(error) if error.is::<EditorFault>() => {
+                self.failure = Some(format!("{error:#}"));
+                result.cue(ServiceCue::Error);
+                if !matches!(session.page, Page::Editor(_)) {
+                    // Opening failed before the new page took ownership.
+                    candidate.leave_editor();
                 }
-                match self
-                    .selected
-                    .intent(input, session.admission.controller, enabled)
+                Transition::Open(Page::Strip)
+            }
+            other => other?,
+        };
+        if !matches!(next, Transition::Stay) {
+            session.page.leave(battle, candidate)?;
+        }
+        match next {
+            Transition::Stay => self.session = Some(session),
+            Transition::Open(page) => {
+                session.page = page;
+                self.session = Some(session);
+                self.prime_restarted_strip(&mut candidate.script, battle)?;
+            }
+            Transition::Close => {
+                self.close_script(&mut candidate.script);
+                result.events.push(Event::VoiceStreamsPaused(false));
+            }
+        }
+        Ok(result)
+    }
+
+    fn dispatch(
+        &mut self,
+        session: &mut Session,
+        input: Input,
+        order: MenuOrder,
+        battle: &mut Battle,
+        candidate: &mut Candidate,
+        result: &mut Step,
+    ) -> Result<Transition> {
+        Ok(match &mut session.page {
+            _ if order == MenuOrder::Close => {
+                result.cue(ServiceCue::Cancel);
+                Transition::Close
+            }
+            Page::Strip => {
+                if let Some(menu) = candidate.editor() {
+                    return Self::open_editor(menu.page(), input, battle, candidate, result);
+                }
+                let MenuOrder::Strip {
+                    selected,
+                    request,
+                    cancel,
+                    change_character,
+                    control_mode,
+                    formation,
+                } = order
+                else {
+                    return Ok(Transition::Stay);
+                };
+                if change_character
+                    && let Some(actor) =
+                        candidate.change_character(battle, session.admission.controller)?
                 {
-                    StripIntent::Stay => Some(Page::Strip),
+                    session.admission.actor = actor;
+                    result.cue(ServiceCue::Navigate);
+                }
+                if control_mode {
+                    candidate.show_or_cycle_control_mode(battle, session.admission.actor)?;
+                    result.cue(ServiceCue::Navigate);
+                }
+                if formation {
+                    let formation = self.formation.get_or_insert_default();
+                    if formation.remaining > 0 {
+                        battle.reverse_party_formation();
+                        formation.reversed = !formation.reversed;
+                    }
+                    formation.remaining = 30;
+                    formation.age = 0;
+                }
+                let enabled = self.effective_enabled(session.admission.enabled);
+                let confirm = request != Request::Stay;
+                if confirm && enabled & selected.mask() == 0 {
+                    result.cue(ServiceCue::Error);
+                }
+                match selected.intent(confirm, cancel, enabled) {
+                    StripIntent::Stay => Transition::Stay,
                     StripIntent::Close => {
-                        result.events.push(Event::Cue(ServiceCue::Cancel as u16));
-                        None
+                        result.cue(ServiceCue::Cancel);
+                        Transition::Close
                     }
                     StripIntent::Choose(command) => {
-                        result.events.push(Event::Cue(ServiceCue::Confirm as u16));
-                        match command {
-                            Command::Tech => {
-                                let tech = candidate.begin_tech(
-                                    battle,
-                                    self.tech_character,
-                                    input.connected,
-                                )?;
-                                Some(Page::Tech(Box::new(tech)))
-                            }
-                            Command::Unison => {
-                                let unison =
-                                    candidate.begin_unison(battle, self.unison_character)?;
-                                Some(Page::Unison(unison))
-                            }
-                            Command::Strategy => {
-                                candidate.begin_strategy(battle)?;
-                                Some(Page::Strategy(crate::menu::strategy::Strategy::opening()))
-                            }
-                            Command::Equipment => {
-                                let (mut equipment, character) =
-                                    candidate.begin_equipment(battle, self.equipment_character)?;
-                                equipment.statistics = self.item_statistics;
-                                self.equipment_character = character;
-                                Some(Page::Equipment(equipment))
-                            }
+                        let page = match command {
+                            Command::Tech => MenuPage::Tech,
+                            Command::Unison => MenuPage::Unison,
+                            Command::Strategy => MenuPage::Strategy,
+                            Command::Equipment => MenuPage::Equip,
                             Command::Items => {
-                                let inventory = candidate.items();
-                                let items =
-                                    items::Owner::new(&mut self.item_memory, &inventory, battle)?;
-                                Some(Page::Items(items))
+                                result.cue(ServiceCue::Confirm);
+                                return items::Picker::open(request, &candidate.items(), battle);
                             }
                             Command::Escape => {
                                 self.escape_requested =
                                     candidate.toggle_escape(battle, session.admission.actor)?;
-                                if !self.escape_requested {
-                                    *result.events.last_mut().unwrap() =
-                                        Event::Cue(ServiceCue::Cancel as u16);
-                                }
-                                None
+                                result.cue(if self.escape_requested {
+                                    ServiceCue::Confirm
+                                } else {
+                                    ServiceCue::Cancel
+                                });
+                                return Ok(Transition::Close);
                             }
-                        }
+                        };
+                        result.cue(ServiceCue::Confirm);
+                        Self::open_editor(page, input, battle, candidate, result)?
                     }
                 }
             }
-            Page::Tech(mut tech) => {
-                use crate::menu::techniques::TargetKind;
-
-                tech.connected = input.connected;
-                let visit = candidate.step_tech(
+            Page::Editor(page) => {
+                let (visit, cast) = candidate.advance_editor(
+                    *page,
                     battle,
-                    &mut tech,
+                    &input.connected,
                     session.admission.actor,
-                    input.shared_menu,
+                    order.editor_input(input),
                 )?;
-                result
-                    .events
-                    .extend(visit.cue.map(|cue| Event::Cue(cue as u16)));
-                match visit.exit {
-                    Some(exit) => {
-                        self.tech_character = tech.state.character;
-                        match (exit.technique, exit.target_kind) {
-                            (Some(technique), Some(TargetKind::Enemy)) => {
-                                let actor = candidate.tech_target_actor(battle, exit.member)?;
-                                let selected = battle.select_target_step(
-                                    session.admission.actor,
-                                    battle.target(session.admission.actor),
-                                    0,
-                                );
-                                battle.project_command_target(
-                                    selected.map(|target| (session.admission.actor, target)),
-                                )?;
-                                Some(Page::TechTarget(TechTarget {
-                                    actor,
-                                    issuer: session.admission.actor,
-                                    technique: candidate.technique_handle(&technique)?,
-                                    selected,
-                                }))
-                            }
-                            (Some(_), Some(TargetKind::SelfTarget)) => None,
-                            _ => Some(Page::Strip),
-                        }
+                if let Some(cue) = visit.cue {
+                    result.cue(cue);
+                }
+                if visit.closed {
+                    match cast {
+                        Some(Cast::Enemy(target)) => Transition::Open(Page::TechTarget(target)),
+                        Some(Cast::SelfTarget) => Transition::Close,
+                        Some(Cast::Ally) | None => Transition::Open(Page::Strip),
                     }
-                    None => Some(Page::Tech(tech)),
+                } else {
+                    Transition::Stay
                 }
             }
-            Page::TechTarget(mut target) => {
-                let owns_input = input.controller == session.admission.controller;
+            Page::TechTarget(target) => {
                 let previous = target.selected;
-                target.selected = battle.select_target_step(
-                    target.issuer,
-                    target.selected,
-                    if owns_input { input.step } else { 0 },
-                );
-                if owns_input
-                    && input.step != 0
-                    && target.selected != previous
+                let (actor, confirm, cancel) = match order {
+                    MenuOrder::Target {
+                        actor,
+                        confirm,
+                        cancel,
+                    } => (actor, confirm, cancel),
+                    _ => (previous, false, false),
+                };
+                let eligible = |id| battle.command_target_eligible(target.issuer, id);
+                target.selected = actor.filter(|&id| eligible(id));
+                if target.selected != previous
                     && target.selected.is_some()
+                    && (input.step != 0 || previous.is_some_and(eligible))
                 {
                     result
                         .events
                         .push(Event::Cue(BattleCue::TargetChanged.raw()));
                 }
-                let queued = owns_input
-                    && input.confirm_a.pressed
-                    && candidate.queue_tech_target(battle, target)?;
-                if owns_input && (queued || input.cancel_b.pressed || input.cancel_y.pressed) {
-                    battle.project_command_target(None)?;
-                    result.events.push(Event::Cue(if queued {
-                        ServiceCue::Confirm
-                    } else {
-                        ServiceCue::Cancel
-                    } as u16));
-                    (!queued).then_some(Page::Strip)
+                if confirm && candidate.queue_tech_target(battle, *target)? {
+                    result.cue(ServiceCue::Confirm);
+                    Transition::Close
+                } else if cancel {
+                    result.cue(ServiceCue::Cancel);
+                    Transition::Open(Page::Strip)
                 } else {
                     battle.project_command_target(
                         target.selected.map(|selected| (target.issuer, selected)),
                     )?;
                     result.paused = target.selected.is_none();
-                    if owns_input && input.confirm_a.pressed {
-                        result.events.push(Event::Cue(ServiceCue::Error as u16));
+                    if confirm {
+                        result.cue(ServiceCue::Error);
                     }
-                    Some(Page::TechTarget(target))
+                    Transition::Stay
                 }
             }
-            Page::Unison(mut unison) => {
-                let visit = candidate.step_unison(battle, &mut unison, input.shared_menu)?;
-                if visit.closed {
-                    self.unison_character = unison.character;
-                    self.tech_character = unison.character;
-                }
-                result
-                    .events
-                    .extend(visit.cue.map(|cue| Event::Cue(cue as u16)));
-                Some(if visit.closed {
-                    Page::Strip
-                } else {
-                    Page::Unison(unison)
-                })
-            }
-            Page::Equipment(mut equipment) => {
-                let visit = candidate.step_equipment(
-                    battle,
-                    &mut equipment,
-                    &mut self.equipment_character,
-                    input.shared_menu,
-                )?;
-                self.item_statistics = equipment.statistics;
-                result
-                    .events
-                    .extend(visit.cue.map(|cue| Event::Cue(cue as u16)));
-                Some(if visit.closed {
-                    Page::Strip
-                } else {
-                    Page::Equipment(equipment)
-                })
-            }
-            Page::Strategy(mut strategy) => {
-                let visit = candidate.step_strategy(&mut strategy, input.shared_menu)?;
-                result
-                    .events
-                    .extend(visit.cue.map(|cue| Event::Cue(cue as u16)));
-                if visit.closed {
-                    candidate.finish_strategy(battle)?;
-                }
-                Some(if visit.closed {
-                    Page::Strip
-                } else {
-                    Page::Strategy(strategy)
-                })
-            }
-            Page::Items(mut items) => {
-                let inventory = candidate.items();
-                let owned_input = if input.controller == session.admission.controller
-                    || items.input_kind() == InputKind::SharedMenu
-                {
-                    input
-                } else {
-                    Input::default()
-                };
-                let visit = items.step(
-                    owned_input,
-                    session.admission.actor,
-                    &mut self.item_memory,
-                    &inventory,
-                    battle,
-                )?;
-                result.events.extend(visit.cues.into_iter().map(Event::Cue));
-                match visit.outcome {
-                    items::Outcome::Stay => Some(Page::Items(items)),
-                    items::Outcome::Strip => Some(Page::Strip),
-                    items::Outcome::Close => None,
-                }
-            }
-        };
-        if let Some(page) = next {
-            session.page = page;
-            self.session = Some(session);
-        } else {
-            result.events.push(Event::VoiceStreamsPaused(false));
+            Page::Items(items) => items.step(
+                order,
+                session.admission.actor,
+                &candidate.items(),
+                battle,
+                &mut result.events,
+            )?,
+        })
+    }
+
+    fn open_editor(
+        page: MenuPage,
+        input: Input,
+        battle: &Battle,
+        candidate: &mut Candidate,
+        result: &mut Step,
+    ) -> Result<Transition> {
+        let visit = candidate.start_editor(page, battle, input.connected)?;
+        if let Some(cue) = visit.cue {
+            result.cue(cue);
         }
-        Ok(result)
+        // A replacement may return before its first yield.
+        if visit.closed {
+            candidate.leave_editor();
+            Ok(Transition::Stay)
+        } else {
+            Ok(Transition::Open(Page::Editor(page)))
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_frame(view: View) -> Frame {
+    Frame {
+        actor: ActorId::from_index(0).unwrap(),
+        controller: Default::default(),
+        enabled: 0xff,
+        connected: Default::default(),
+        view,
+        escape_requested: false,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_battle::{Actor, PreparedBattle};
+    use resonance_battle::{Actor, ActorAvailability::*, EquipmentAttributes, PreparedBattle};
 
-    fn actor(side: Side) -> Actor {
-        Actor {
-            hp: 100,
-            tp: 20,
-            ..Actor::new(
-                side,
-                Default::default(),
-                resonance_battle::EquipmentAttributes {
-                    normal_combo_limit: 3,
-                    ..resonance_battle::EquipmentAttributes::new(100, 30, Default::default())
-                },
-            )
-        }
+    fn single_actor(configure: impl FnOnce(&mut Actor)) -> (Battle, Setup) {
+        let mut gear = EquipmentAttributes::new(100, 30, Default::default());
+        gear.normal_combo_limit = 3;
+        let mut actor = Actor::new(Side::Party, Control::SemiAuto, gear);
+        actor.hp = 100;
+        actor.tp = 20;
+        configure(&mut actor);
+        let prepared =
+            PreparedBattle::new(vec![(actor, Default::default())], Default::default(), 1).unwrap();
+        let setup = Setup {
+            actors: prepared.actor_ids().collect(),
+            enabled: 0xdd,
+            coliseum: false,
+        };
+        (prepared.finish().unwrap(), setup)
     }
 
     pub(super) fn battle() -> (Battle, Setup) {
-        let mut actor = actor(Side::Party);
-        actor.control = Control::SemiAuto;
-        let prepared =
-            PreparedBattle::new(vec![(actor, Default::default())], Default::default(), 1).unwrap();
-        let id = prepared.actor_ids().next().unwrap();
-        (
-            prepared.finish().unwrap(),
-            Setup {
-                actors: vec![id],
-                enabled: 0xdd,
-                coliseum: false,
-            },
-        )
+        single_actor(|_| {})
     }
+
     #[test]
-    fn commands_wrap_and_admit_only_the_owner_and_enabled_choice() {
-        assert_eq!(Command::Tech.next(-1), Command::Escape);
-        assert_eq!(Command::Escape.next(1), Command::Tech);
-        let pressed = ButtonInput {
-            pressed: true,
-            held: true,
-            released: false,
-        };
-        for command in Command::ALL {
-            let input = Input {
+    fn commands_wrap_and_admit_only_the_owner_and_enabled_choice() -> Result<()> {
+        let session = Session {
+            admission: Admission {
+                actor: ActorId::from_index(0)?,
                 controller: ControllerPort::Three,
-                confirm_a: pressed,
-                cancel_b: pressed,
-                ..Default::default()
-            };
+                enabled: 0xff,
+            },
+            page: Page::Strip,
+        };
+        let mut owner = Owner::default();
+        let battle = battle().0;
+        let mut script = Script::default();
+        for (index, start) in Command::ALL.into_iter().enumerate() {
+            for step in [-1, 0, 1] {
+                owner
+                    .ui
+                    .set_encounter("menu::battle_state::selected", start as i32);
+                owner.open_script(&mut script, &owner.snapshot(&session), None);
+                let mut input = Input::confirm();
+                input.step = step;
+                input.cancel_b.pressed = true;
+                input.controller = ControllerPort::Three;
+                let resolved =
+                    owner.menu_input(&session, &mut script, &battle, input, &mut vec![])?;
+                // Movement precedes confirmation, including both wrap points.
+                let next = (index as i8 + 6 + step) % 6;
+                let expected = Command::ALL[next as usize];
+                let destination = if expected == Command::Items {
+                    Request::User
+                } else {
+                    Request::Open
+                };
+                assert!(matches!(resolved, MenuOrder::Strip {
+                    selected, request, cancel: true, ..
+                } if selected == expected && request == destination));
+                input.controller = ControllerPort::Two;
+                let ignored =
+                    owner.menu_input(&session, &mut script, &battle, input, &mut vec![])?;
+                assert!(matches!(ignored, MenuOrder::Strip {
+                    selected, request: Request::Stay, cancel: false, ..
+                } if selected == expected));
+                owner.close_script(&mut script);
+            }
+        }
+        for command in Command::ALL {
             assert_eq!(
-                command.intent(input, ControllerPort::Three, command.mask()),
+                command.intent(true, true, command.mask()),
                 StripIntent::Choose(command)
             );
-            assert_eq!(
-                command.intent(input, ControllerPort::Three, 0),
-                StripIntent::Close
-            );
-            assert_eq!(
-                command.intent(input, ControllerPort::Two, command.mask()),
-                StripIntent::Stay
-            );
+            assert_eq!(command.intent(true, true, 0), StripIntent::Close);
+            assert_eq!(command.intent(true, false, 0), StripIntent::Stay);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scripted_visits_only_apply_submitted_orders() {
+        use crate::menu::MenuAction::{Cancel, Confirm};
+        let input = Input::shared(Confirm);
+        assert_eq!(MenuOrder::Idle.editor_input(input).1, None);
+        for action in [Some(Cancel), None] {
+            let order = MenuOrder::Submenu { action };
+            assert_eq!(order.editor_input(input).1, action);
         }
     }
+
     #[test]
     fn story_and_encounter_gates_are_independent() {
         assert_eq!(enabled_rows(true, 2500) & Command::Escape.mask(), 0);
@@ -768,24 +860,13 @@ mod tests {
     }
     #[test]
     fn admission_excludes_absent_members_but_allows_dead_and_petrified_members() {
-        use resonance_battle::ActorAvailability::*;
         for availability in [Active, Dead, Petrified, Absent] {
-            let mut member = actor(Side::Party);
-            member.control = Control::SemiAuto;
-            member.availability = availability;
-            if availability == Dead {
-                member.hp = 0;
-            }
-            let prepared =
-                PreparedBattle::new(vec![(member, Default::default())], Default::default(), 1)
-                    .unwrap();
-            let id = prepared.actor_ids().next().unwrap();
-            let setup = Setup {
-                actors: vec![id],
-                enabled: 0xdd,
-                coliseum: false,
-            };
-            let mut battle = prepared.finish().unwrap();
+            let (mut battle, setup) = single_actor(|member| {
+                member.availability = availability;
+                if availability == Dead {
+                    member.hp = 0;
+                }
+            });
             assert!(setup.admission(&battle, ControllerPort::Two).is_none());
             assert_eq!(
                 setup.admission(&battle, ControllerPort::One).is_some(),
@@ -805,19 +886,10 @@ mod tests {
             (Control::SemiAuto, true),
             (Control::Auto, false),
         ] {
-            let mut party = actor(Side::Party);
-            party.control = control;
-            party.control_slot = resonance_battle::ControllerPort::Two;
-            let prepared =
-                PreparedBattle::new(vec![(party, Default::default())], Default::default(), 1)
-                    .unwrap();
-            let id = prepared.actor_ids().next().unwrap();
-            let setup = Setup {
-                actors: vec![id],
-                enabled: 0xdd,
-                coliseum: false,
-            };
-            let battle = prepared.finish().unwrap();
+            let (battle, setup) = single_actor(|member| {
+                member.control = control;
+                member.control_slot = ControllerPort::Two;
+            });
             assert_eq!(
                 setup.admission(&battle, ControllerPort::Two).is_some(),
                 allowed

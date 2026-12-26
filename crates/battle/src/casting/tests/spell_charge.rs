@@ -396,8 +396,6 @@ fn revenge() -> Battle {
         target: crate::TechniqueTarget::Ally,
         ..Default::default()
     };
-    Arc::make_mut(prepared.resources.actor_setup[0].control.as_mut().unwrap()).shortcuts[0] =
-        Some(TechniqueId(66));
     let mut battle = prepared.finish().unwrap();
     battle.begin_hurt(ActorId(0), 15, &mut vec![]);
     battle.actors[0].reaction.recoil.kind = crate::RecoilKind::Down;
@@ -417,7 +415,7 @@ fn counter_release_has_an_independent_slot_and_commits_only_after_admission() {
         )
         .unwrap();
     let mut input = crate::ControlInput::neutral(ActorId(0));
-    input.technique.pressed = true;
+    input.assigned_arte = Some(TechniqueId(66));
     let tp = battle.actors[0].tp;
     let mut cues = vec![];
     battle

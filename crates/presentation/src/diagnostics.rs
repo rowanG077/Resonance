@@ -284,7 +284,7 @@ fn describe(world: &World) -> String {
             ),
             events.player_has_control(),
             session.ready_for_field,
-            session.menu().map(|menu| menu.page),
+            session.menu().map(resonance_game::menu::Menu::page),
             events.world.field_transition,
             events.world.world_transition
         );

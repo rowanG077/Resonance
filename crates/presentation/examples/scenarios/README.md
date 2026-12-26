@@ -8,11 +8,16 @@ Loading is allowed to finish at native speed; waits measure gameplay updates.
 
 `field-menus.json` uses a free-control school-grounds save with an Apple Gel in
 the inventory. It captures Main, Items, the item target panel, cancellation back
-to the list, and Equipment. `items_focus` requires the requested List or Target
-state before `menu_settled` observes entrance slides and selection
-trails before capture; input remains immediate. Ordinary taps need only one
-press update and one release update, without fixed animation padding. Decorative
-cursor bobs and blinking markers continue normally.
+to the list, and Equipment. A `menu_command` wait looks up the scripted row
+(`menu::main_state::selected`) in the active command list so entries can be
+reordered. A `menu_value` wait names a screen and a fully qualified state
+field. For example, `menus/items` publishes `menu::items_state::focus` as 1
+for the list and 2 for the target panel. Only the active screen can satisfy
+the wait.
+
+Use `menu_settled` before capture to let entrance slides and selection trails
+finish. Ordinary taps need only one press update and one release update.
+Decorative cursor bobs and blinking markers continue normally.
 
 `title-menus.json` opens Continue, navigates its save banks, cancels back to the
 title, opens and edits Customize, returns, and enters New Game setup. It uses

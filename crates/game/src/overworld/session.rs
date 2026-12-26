@@ -5,8 +5,12 @@ use super::{
     landmarks::{Contact, Locations, Progress},
     travel::{self, Mount, Travel},
 };
+use crate::field::menu_sound;
+use crate::menu::script::{Catalog, UiState};
+use crate::menu::{Menu, Resources};
 use anyhow::{Context, Result, ensure};
 use resonance_content::overworld::{Landmarks, MovementParameters};
+use resonance_content::prepared::Files;
 use resonance_events::{EventRuntime, PersistentState, ResourceLibrary, SavedProgress};
 use std::sync::Arc;
 use symphonia_constants::{GlobalId, MusicBankId};
@@ -16,7 +20,7 @@ use symphonia_script::{Program, Width};
 /// Prepared immutable dependencies. Construction performs no runtime file reads.
 #[derive(Clone)]
 pub struct Assets {
-    pub files: Arc<resonance_content::prepared::Files>,
+    pub files: Arc<Files>,
     pub world: super::World,
     pub terrain: Arc<collision::Terrain>,
     pub rules: Arc<Rules>,
@@ -25,6 +29,7 @@ pub struct Assets {
     pub program: Arc<Program>,
     pub story_rules: Arc<super::scripts::Rules>,
     pub resources: Arc<ResourceLibrary>,
+    pub menu_scripts: Option<Arc<Catalog>>,
     pub rheairds_item: Option<resonance_content::items::Key>,
 }
 
@@ -120,8 +125,9 @@ pub struct Session {
     pub locations: Locations,
     pub play_time: crate::clock::PlayTime,
     pub active_skit: Option<crate::skit::Playback>,
-    pub menu: Option<crate::menu::Menu>,
-    item_statistics: bool,
+    pub menu: Option<Menu>,
+    menu_caller: Option<resonance_events::menu::Request>,
+    menu_memory: UiState,
     skits: crate::field::skit::Skits,
     pub(super) assets: Arc<Assets>,
     pub cinematic: Option<super::cinematic::Playback>,
@@ -133,25 +139,36 @@ pub struct Session {
     landing_requested: bool,
     field_departure: Option<FieldDeparture>,
 }
+
+fn menu_resources(
+    resources: &ResourceLibrary,
+    files: &Arc<Files>,
+    scripts: &Option<Arc<Catalog>>,
+) -> Result<Arc<Resources>> {
+    let session = resources.session_data.clone();
+    let data = resources.menu_data.clone();
+    Ok(Arc::new(Resources {
+        session: session.context("world party data missing")?,
+        data: data.context("world menu data missing")?,
+        files: files.clone(),
+        scripts: scripts.clone(),
+    }))
+}
+
 impl Session {
     pub fn change_language(&mut self, prepared: &super::Prepared) -> Result<()> {
+        ensure!(
+            self.menu.as_ref().is_none_or(Menu::can_change_language),
+            "cannot change language until the menu closes or returns to the main screen"
+        );
         let resources = &prepared.resources;
-        let menu = Arc::new(crate::menu::Resources {
-            session: resources
-                .session_data
-                .clone()
-                .context("world party data missing")?,
-            data: resources
-                .menu_data
-                .clone()
-                .context("world menu data missing")?,
-            files: prepared.files.clone(),
-        });
+        let menu = menu_resources(resources, &prepared.files, &prepared.menu_scripts)?;
         self.events
             .change_language(prepared.program.clone(), resources.clone())?;
         let assets = Arc::make_mut(&mut self.assets);
         assets.files = prepared.files.clone();
         assets.resources = resources.clone();
+        assets.menu_scripts = prepared.menu_scripts.clone();
         assets.program = prepared.program.clone();
         assets.story_rules = prepared.story_rules.clone();
         assets.landmarks = Arc::new(prepared.definition.landmarks.clone());
@@ -177,7 +194,11 @@ impl Session {
                 .as_ref()
                 .map(|s| s.fork_for_prediction(fork)),
             menu: self.menu.clone(),
-            item_statistics: self.item_statistics,
+            menu_caller: self
+                .menu_caller
+                .as_ref()
+                .map(|request| request.fork_for_prediction(fork)),
+            menu_memory: self.menu_memory.clone(),
             skits: self.skits.clone(),
             assets: self.assets.clone(),
             cinematic: self.cinematic.clone(),
@@ -225,6 +246,7 @@ impl Session {
         let assets = Arc::make_mut(&mut self.assets);
         assets.files = prepared.files.clone();
         assets.resources = prepared.resources.clone();
+        assets.menu_scripts = prepared.menu_scripts.clone();
         Ok(())
     }
 
@@ -297,7 +319,8 @@ impl Session {
             active_skit: None,
             cinematic: None,
             menu: None,
-            item_statistics: false,
+            menu_caller: None,
+            menu_memory: UiState::default(),
             assets,
             play_time,
             prompt: None,
@@ -661,6 +684,7 @@ impl Session {
     pub fn player_has_control(&self) -> bool {
         self.cinematic.is_none()
             && self.menu.is_none()
+            && self.events.world.menu_request.is_none()
             && self.prompt.is_none()
             && self.active_skit.is_none()
             && self.battle.is_none()
@@ -698,6 +722,12 @@ impl Session {
             self.player_has_control(),
             "cannot save while a world service owns control"
         );
+        self.menu_checkpoint()
+    }
+
+    // A landmark task can edit the party while it owns control. Its menu
+    // receives the current position but cannot save a suspended event.
+    fn menu_checkpoint(&self) -> Result<Checkpoint> {
         let state = self.travel.checkpoint()?;
         let mut progress = self.events.save_progress()?;
         progress.party.travel.overworld = Some(state);
@@ -706,73 +736,85 @@ impl Session {
             played_ticks: self.play_time.total(),
         })
     }
-    pub fn set_item_statistics(&mut self, statistics: bool) {
-        self.item_statistics = statistics;
+    pub fn set_menu_memory(&mut self, memory: UiState) {
+        if self.menu.is_none() {
+            self.menu_memory = memory;
+        }
     }
 
-    pub fn item_statistics(&self) -> bool {
-        self.menu
-            .as_ref()
-            .map_or(self.item_statistics, |menu| menu.item_statistics)
+    pub fn menu_memory(&self) -> &UiState {
+        &self.menu_memory
+    }
+
+    fn new_menu(&self, checkpoint: Checkpoint, can_save: bool) -> Result<Menu> {
+        let assets = &self.assets;
+        let resources = menu_resources(&assets.resources, &assets.files, &assets.menu_scripts)?;
+        let mut menu = Menu::new(
+            crate::menu::Page::Main,
+            Some(crate::Checkpoint::World(checkpoint)),
+            can_save,
+        );
+        menu.resources = Some(resources);
+        menu.ui = self.menu_memory.clone();
+        menu.set_play_time(self.play_time);
+        menu.begin_opening();
+        Ok(menu)
     }
 
     fn open_menu(&mut self) -> Result<()> {
-        let checkpoint = self.checkpoint()?;
-        let resources = Arc::new(crate::menu::Resources {
-            files: self.assets.files.clone(),
-            session: self
-                .assets
-                .resources
-                .session_data
-                .clone()
-                .context("world menu party data missing")?,
-            data: self
-                .assets
-                .resources
-                .menu_data
-                .clone()
-                .context("world menu data missing")?,
-        });
-        let world = self.travel.state().world;
-        let mut menu = crate::menu::Menu::new(
-            crate::menu::Page::Main,
-            Some(crate::Checkpoint::World(checkpoint)),
-            true,
+        let (menu, cue) = self
+            .new_menu(self.checkpoint()?, true)?
+            .prime_player_menu()?;
+        if let Some(menu) = menu {
+            self.show_menu(menu);
+            self.events.world.input_enabled = false;
+        }
+        menu_sound(&mut self.events, Some(cue))
+    }
+
+    fn event_menu(&self, target: &resonance_events::menu::Target) -> Result<Menu> {
+        use resonance_events::menu::Target;
+        ensure!(self.menu.is_none(), "nested world menu");
+        ensure!(
+            matches!(target, Target::Script { .. } | Target::Main),
+            "menu service {target:?} is unavailable on the world map"
         );
-        menu.resources = Some(resources);
-        menu.item_statistics = self.item_statistics;
-        menu.world_map.world = world.index() as u8;
-        menu.set_play_time(self.play_time);
-        menu.begin_opening();
+        let mut menu = self.new_menu(self.menu_checkpoint()?, false)?;
+        menu.prepare_event(target)?;
+        Ok(menu)
+    }
+
+    fn show_menu(&mut self, menu: Menu) {
         self.menu = Some(menu);
-        self.events.world.input_enabled = false;
         self.events
             .world
             .audio_commands
             .push(resonance_events::AudioCommand::StopSound(15));
-        self.menu_sound(Some(
-            resonance_content::field_audio::ServiceCue::MenuOpen as i16,
-        ))
     }
 
-    fn menu_sound(&mut self, cue: Option<i16>) -> Result<()> {
-        if let Some(id) = cue {
-            ensure!(
-                resonance_content::field_audio::ServiceCue::try_from(id).is_ok(),
-                "world menu emitted undeclared service cue {id}"
-            );
-            self.events
-                .world
-                .audio_commands
-                .push(resonance_events::AudioCommand::Sound {
-                    id,
-                    volume: 127,
-                    pan: 64,
-                    slot: None,
-                });
+    fn step_menu(&mut self, input: crate::field::FieldInput) -> Result<()> {
+        let menu = self.menu.as_mut().unwrap();
+        menu.set_play_time(self.play_time);
+        let cue = menu.step_with_caller(input, self.menu_caller.as_ref())?;
+        self.menu_memory = menu.ui.retained();
+        if let Some((party, random)) = menu.take_party_changes() {
+            self.events.world.party = Some(party);
+            self.events.world.gameplay_random = random;
         }
-        Ok(())
+        if menu.closed {
+            let menu = self.menu.take().unwrap();
+            self.events.finish_script_scene()?;
+            self.travel_audio(self.travel.state().mount)?;
+            if let Some(request) = &self.menu_caller {
+                menu.finish_caller(&mut self.events, request)?;
+                self.menu_caller = None;
+            } else {
+                self.events.world.input_enabled = true;
+            }
+        }
+        menu_sound(&mut self.events, cue)
     }
+
     /// Destination preparation receives a copy. It can fail without retiring the
     /// source VM, consuming its operation, or losing the saved world position.
     pub fn field_entry(&self) -> Result<crate::field::FieldEntry> {
@@ -884,21 +926,25 @@ impl Session {
             self.step_cinematic()?;
             return Ok(Vec::new());
         }
-        if let Some(menu) = &mut self.menu {
-            menu.set_play_time(self.play_time);
-            let cue = menu.step(input.menu);
-            self.item_statistics = menu.item_statistics;
-            if let Some((party, random)) = menu.take_party_changes() {
-                self.events.world.party = Some(party);
-                self.events.world.gameplay_random = random;
+        if let Some(request) = self.events.world.menu_request.take() {
+            if request.operation.is_pending() {
+                let menu = self
+                    .event_menu(&request.target)
+                    .inspect_err(|_| self.events.cancel_screen(&request.operation))?;
+                self.show_menu(menu);
+                self.menu_caller = Some(request);
+            } else {
+                self.events.cancel_screen(&request.operation);
             }
-            if menu.closed {
-                self.menu = None;
-                self.events.finish_script_scene()?;
-                self.events.world.input_enabled = true;
-                self.travel_audio(self.travel.state().mount)?;
-            }
-            self.menu_sound(cue)?;
+            return Ok(Vec::new());
+        }
+        if self.menu.is_some() {
+            self.step_menu(input.menu).inspect_err(|_| {
+                if let Some(request) = self.menu_caller.take() {
+                    self.events.cancel_screen(&request.operation);
+                    self.menu = None;
+                }
+            })?;
             return Ok(Vec::new());
         }
         if input.menu.pressed(resonance_events::input::Button::Menu) && self.player_has_control() {
@@ -976,9 +1022,10 @@ impl Session {
                                 destination,
                                 ticks: 0,
                             });
-                            self.menu_sound(Some(
-                                resonance_content::field_audio::ServiceCue::Confirm as i16,
-                            ))?;
+                            menu_sound(
+                                &mut self.events,
+                                Some(resonance_content::field_audio::ServiceCue::Confirm as i16),
+                            )?;
                             self.events.world.audio_commands.push(
                                 resonance_events::AudioCommand::Sound {
                                     id: PORTAL_DEPARTURE_SOUND,

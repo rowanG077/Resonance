@@ -51,6 +51,17 @@ pub(super) fn screenshot_held(
         if fixed_tick.is_some() {
             super::model_preview::synchronize_capture(app)?;
         }
+        let began = Instant::now();
+        while !super::menu_scene::ready(app.world())? {
+            anyhow::ensure!(
+                began.elapsed() < Duration::from_secs(30),
+                "menu viewport did not render: {:?}",
+                super::menu_scene::diagnostic(app.world())
+            );
+            app.update();
+            playthrough::check_exit(app)?;
+            thread::sleep(Duration::from_millis(1));
+        }
     }
     let fixed_scene = crate::saves::recording_scene(app.world())?;
     let completed = Arc::new(AtomicBool::new(false));
@@ -82,6 +93,9 @@ pub(super) fn screenshot_held(
     {
         let metadata = metadata.get_or_insert_with(|| serde_json::json!({}));
         metadata["scene"] = fixed_scene.clone();
+        if let Some(viewport) = super::menu_scene::diagnostic(app.world()) {
+            metadata["menu_viewport"] = viewport;
+        }
         metadata["state_tick_locked"] = serde_json::json!(true);
         metadata["audio_device"] = serde_json::json!(!app.world().resource::<RunOptions>().silent);
         metadata["presentation_counter"] = serde_json::json!(fixed_presentation);

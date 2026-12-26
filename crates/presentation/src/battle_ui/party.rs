@@ -128,6 +128,7 @@ pub(super) fn formation_number(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn card_rect(slot: usize) -> [f32; 4] {
     let x = left(slot);
     [x, TOP + 8., x + CARD_SPACING, TOP + 72.]

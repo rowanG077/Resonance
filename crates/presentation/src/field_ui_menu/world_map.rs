@@ -1,238 +1,78 @@
 use super::*;
-use resonance_game::menu::world_map::{Focus, ITEM_ROWS, LOCATION_ROWS, SHOP_ROWS};
 
-impl Drawing<'_> {
-    pub(super) fn world_map(&mut self, menu: &Menu) -> Result<[f32; 2]> {
-        let state = &menu.world_map;
-        let data = &menu.resources.as_ref().unwrap().data;
-        let travel = &menu.party().travel;
-        let map_text = data.world_map_text()?;
-        let fade = u32::from(state.page_fade);
-        let opacity = 255 - state.page_fade;
-        let left = -((fade * 224 / 256) as f32);
-        self.opacity = opacity;
-        self.offset = [0., -((fade * 76 / 256) as f32)];
-        self.heading(
-            map_text
-                .names
-                .get(usize::from(state.world))
-                .context("world map caption was not prepared")?,
-        )?;
-        self.offset = [left, 0.];
-        self.frame([16., 60., 212., 266.])?;
-        self.offset = [0., (fade * 120 / 256) as f32];
-        self.frame_detail([16., 336., 604., 92.], true, self.menu_color(), true)?;
-        let current = menu.map_description();
-        for (id, alpha) in [
-            (state.description_previous, 255 - state.description_opacity),
-            (
-                current,
-                crossfade_opacity(state.description_opacity, opacity),
-            ),
-        ] {
-            if id != 0 {
-                self.opacity = alpha;
-                self.item_description(menu, id)?;
-            }
-        }
-        self.opacity = opacity;
-        self.offset = [(fade * 404 / 256) as f32, 0.];
-        let index = WORLD_MAPS + usize::from(state.world);
-        let texture = self.spec.texture(index)?;
-        self.plane = 0;
-        self.quad_role(
+impl Canvas<'_, '_> {
+    pub(super) fn world_map_resource(&mut self, world: i32, [x, y, w, h]: [f32; 4]) -> Result<()> {
+        let mut maps = MenuArt::WORLD_MAP_TEXTURES;
+        let index = maps.nth(world.try_into()?).context("invalid world map")?;
+        let texture = self.draw.spec.texture(index)?;
+        self.draw.quad_role(
             DrawRole::Content,
             MaterialKey::Texture(index),
-            [236., 40., 620., 328.],
+            [x, y, x + w, y + h],
             [0., 0., texture.width as f32, texture.height as f32],
             [1.; 4],
         );
-        self.plane = 1;
-        self.opacity = 255;
-        let locations = menu.map_locations();
-        let phase = self.tick % 60 * 512 / 60;
-        let alpha = if phase < 256 { phase } else { 511 - phase } as f32 / 255.;
-        let current =
-            if menu.checkpoint.as_ref().is_some_and(|checkpoint| {
-                matches!(checkpoint, resonance_game::Checkpoint::World(_))
-            }) {
-                travel
-                    .overworld
-                    .as_ref()
-                    .filter(|world| world.world.index() == usize::from(state.world))
-                    .map(|world| {
-                        let [x, z, _] = world.position.map();
-                        [(x / 200.).trunc() as i16, (z / 200.).trunc() as i16]
-                    })
-            } else {
-                travel
-                    .current_location
-                    .as_ref()
-                    .and_then(|id| data.world_map.locations.get(id))
-                    .filter(|location| location.world.index() == usize::from(state.world))
-                    .map(|location| location.map_point())
-            };
-        if let Some(point) = current {
-            self.map_crosshair(point, [1., 128. / 255., 128. / 255., 1. - alpha])?;
-        }
-        if let Some((_, location)) = locations.get(state.location) {
-            self.map_crosshair(location.map_point(), [1., 1., 1., alpha])?;
-        }
-        self.offset = [left, 0.];
-        self.opacity = opacity;
-        self.text_size(
-            &format!("{}/{}", state.location + 1, locations.len()),
-            [28., 60.],
-            [16.; 2],
-            WHITE,
-        )?;
-        let y = 86. + (state.location - state.first_location) as f32 * 26.;
-        self.highlight(
-            [24., y, 184., 24.],
-            if state.focus == Focus::Locations {
-                255
-            } else {
-                127
-            },
-        );
-        let starts = self.vertex_counts();
-        let rows = self.scroll.primary.rows(
-            state.first_location,
-            state.location_scroll,
-            LOCATION_ROWS,
-            1,
-            26,
-        );
-        for (row, (_, location)) in locations
-            .iter()
-            .skip(rows.first)
-            .take(rows.count)
-            .enumerate()
-        {
-            self.text(
-                &location.name,
-                [24., 86. + row as f32 * 26. - rows.offset],
-                16.,
-                WHITE,
-            )?;
-        }
-        self.clip_rows(starts, [84., 318.]);
-        if state.first_location > 0 {
-            self.scroll_arrow(SCROLL_UP, [108., 68.])?;
-        }
-        if state.first_location + LOCATION_ROWS < locations.len() {
-            self.scroll_arrow(SCROLL_DOWN, [108., 310.])?;
-        }
-        let mut anchor = [24. + left, y + 8.];
-        if state.focus != Focus::Locations {
-            self.cursor([24., y + 8.], 127);
-        }
-        if state.focus != Focus::Locations || state.shops_opacity != 0 {
-            let shops = menu.map_shops();
-            let height = shops.len().min(SHOP_ROWS) as f32 * 26. + 28.;
-            self.opacity = state.shops_opacity;
-            self.shade([80., 76., 288., 76. + height]);
-            self.plane = 2;
-            self.frame([80., 76., 208., height])?;
-            let y = 102. + (state.shop - state.first_shop) as f32 * 26.;
-            self.highlight(
-                [88., y, 192., 24.],
-                if state.focus == Focus::Shops {
-                    255
-                } else {
-                    127
-                },
-            );
-            self.text_size(
-                &format!("{}/{}", state.shop + 1, shops.len()),
-                [88., 76.],
-                [16.; 2],
-                WHITE,
-            )?;
-            for (row, id) in shops
-                .iter()
-                .skip(state.first_shop)
-                .take(SHOP_ROWS)
-                .enumerate()
-            {
-                self.text(
-                    data.shop_text(id)?,
-                    [88., 102. + row as f32 * 26.],
-                    16.,
-                    if travel.visited_shops.contains(id) {
-                        WHITE
-                    } else {
-                        DISABLED
-                    },
-                )?;
-            }
-            if state.first_shop > 0 {
-                self.scroll_arrow(SCROLL_UP, [172., 84.])?;
-            }
-            if state.first_shop + SHOP_ROWS < shops.len() {
-                self.scroll_arrow(SCROLL_DOWN, [172., 300.])?;
-            }
-            if state.focus == Focus::Shops {
-                anchor = [88. + left, y + 8.];
-            } else {
-                self.cursor([88., y + 8.], 127);
-            }
-            if state.focus == Focus::Items || state.items_opacity != 0 {
-                self.opacity = state.items_opacity;
-                self.shade([144., 92., 352., 328.]);
-                self.plane = 3;
-                self.frame([144., 92., 208., 236.])?;
-                let (_, shop) = menu.map_shop().context("missing selected map shop")?;
-                let items = shop.items();
-                let y = 118. + (state.item - state.first_item) as f32 * 26.;
-                self.highlight([152., y, 184., 24.], 255);
-                self.text_size(
-                    &format!("{}/{}", state.item + 1, items.len()),
-                    [152., 92.],
-                    [16.; 2],
-                    WHITE,
-                )?;
-                let starts = self.vertex_counts();
-                let rows =
-                    self.scroll
-                        .detail
-                        .rows(state.first_item, state.item_scroll, ITEM_ROWS, 1, 26);
-                for (row, id) in items.iter().skip(rows.first).take(rows.count).enumerate() {
-                    let item = &data.items[id];
-                    let item_text = data.item_text(id)?;
-                    let y = 118. + row as f32 * 26. - rows.offset;
-                    if let Some(sprite) = self.item_sprite(item.category)? {
-                        self.sprite_rect(sprite, [152., y, 176., y + 24.], [1.; 4]);
-                    }
-                    self.text(&item_text.name, [176., y], 16., WHITE)?;
-                }
-                self.clip_rows(starts, [116., 324.]);
-                if state.first_item > 0 {
-                    self.scroll_arrow(SCROLL_UP, [236., 100.])?;
-                }
-                if state.first_item + ITEM_ROWS < items.len() {
-                    self.scroll_arrow(SCROLL_DOWN, [236., 316.])?;
-                }
-                if state.focus == Focus::Items {
-                    anchor = [152. + left, y + 8.];
-                } else {
-                    self.cursor([152., y + 8.], 255);
-                }
-            }
-        }
-        self.offset = [0.; 2];
-        self.opacity = 255;
-        Ok(anchor)
-    }
-
-    fn map_crosshair(&mut self, [x, y]: [i16; 2], color: [f32; 4]) -> Result<()> {
-        anyhow::ensure!(
-            (0..384).contains(&x) && (0..288).contains(&y),
-            "invalid selected map position"
-        );
-        let [x, y] = [236. + f32::from(x), 40. + f32::from(y)];
-        self.quad(FONT, [x - 1., 40., x + 1., 328.], [0.5; 4], color);
-        self.quad(FONT, [236., y - 1., 620., y + 1.], [0.5; 4], color);
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "requires cooked game assets, CPU only"]
+fn map_stock_scroll_and_cursor_survive_fading_back_to_shops() -> Result<()> {
+    let mut fixture = test_support::Fixture::load()?;
+    let data = &fixture.data.world_map;
+    fixture.party.travel.visited_locations = data.locations.keys().cloned().collect();
+    fixture.party.travel.visited_shops = data.shops.keys().cloned().collect();
+    let mut menu = fixture.menu(Page::WorldMap);
+    let globals = &menu.checkpoint.as_ref().unwrap().progress().script_globals;
+    let (location, shop) = menu
+        .map_locations(0)
+        .iter()
+        .enumerate()
+        .find_map(|(row, (_, landmark))| {
+            landmark
+                .shops(globals)
+                .iter()
+                .position(|id| data.shops[id].stock.len() >= 10)
+                .map(|shop| (row, shop))
+        })
+        .context("missing map shop with scrollable stock")?;
+    menu.prime_page()?;
+    // At the last tick of the fade the active shop cursor still draws above stock.
+    for (focus, opacity) in [(2, 255), (1, 31), (1, 0)] {
+        for (key, value) in [
+            ("locations.row", location as i32),
+            ("locations.first", location as i32),
+            ("shops.row", shop as i32),
+            ("shops.first", shop as i32),
+            ("shops_opacity", 255),
+            ("items.row", 8),
+            ("items.first", 1),
+            ("description_opacity", 255),
+            ("focus", focus),
+            ("items_opacity", opacity),
+            ("items.scroll", i32::from(focus == 2)),
+        ] {
+            menu.ui
+                .set_instance(&format!("menu::world_map_state::view.{key}"), value);
+        }
+        let mut draw = fixture.drawing(15);
+        draw.paint_menu_test(&menu)?;
+        for arrow in [SCROLL_UP, SCROLL_DOWN] {
+            assert_eq!(
+                draw.batches
+                    .contains_key(&(3, DrawRole::Scroll, MaterialKey::Texture(arrow))),
+                opacity != 0
+            );
+        }
+        let cursor = |plane| {
+            draw.batches
+                .keys()
+                .any(|&(p, role, _)| p == plane && role == DrawRole::Cursor)
+        };
+        assert!(cursor(1));
+        assert_eq!(cursor(2), focus == 2 || opacity == 0);
+        assert_eq!(cursor(3), opacity != 0);
+    }
+    Ok(())
 }

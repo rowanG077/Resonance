@@ -1,95 +1,39 @@
 use super::*;
-use symphonia_constants::ServiceCue;
-
-pub(super) fn page_shift(input: Input, length: usize, first: usize) -> isize {
-    use MenuAction::*;
-    if matches!(input, Some(PageDown | NextTab)) {
-        VISIBLE_PARTY.min(length.saturating_sub(first + VISIBLE_PARTY)) as isize
-    } else if matches!(input, Some(PageUp | PreviousTab)) {
-        -(VISIBLE_PARTY.min(first) as isize)
-    } else {
-        0
-    }
-}
 
 impl Menu {
     pub fn party(&self) -> &resonance_events::party::Party {
-        &self.checkpoint.as_ref().unwrap().progress().party
+        self.scripts
+            .draft
+            .as_deref()
+            .unwrap_or_else(|| &self.checkpoint.as_ref().unwrap().progress().party)
+    }
+
+    pub(crate) fn party_mut(&mut self) -> &mut resonance_events::party::Party {
+        self.scripts
+            .draft
+            .as_deref_mut()
+            .unwrap_or_else(|| &mut self.checkpoint.as_mut().unwrap().progress_mut().party)
+    }
+
+    pub(crate) fn has_party(&self) -> bool {
+        self.in_battle() || self.checkpoint.is_some()
+    }
+
+    pub(crate) fn in_battle(&self) -> bool {
+        self.scripts.draft.is_some()
     }
 
     pub(super) fn clamp_party_view(&mut self) {
         if let Some(checkpoint) = &self.checkpoint {
-            self.character = self
-                .character
-                .min(checkpoint.progress().party.formation.len() - 1);
-            if matches!(
-                self.page,
-                Page::Main | Page::Party | Page::Character(_) | Page::System
-            ) {
-                self.first_character = self
-                    .first_character
-                    .min(self.character)
-                    .max(self.character.saturating_sub(VISIBLE_PARTY - 1));
-            }
+            self.character = self.character.min(
+                checkpoint
+                    .progress()
+                    .party
+                    .formation
+                    .len()
+                    .saturating_sub(1),
+            );
         }
-    }
-
-    pub(super) fn page_party(&mut self, input: Input) -> Option<ServiceCue> {
-        let length = self.checkpoint.as_ref()?.progress().party.formation.len();
-        let shift = page_shift(input, length, self.first_character);
-        self.first_character = self.first_character.saturating_add_signed(shift);
-        self.character = self.character.saturating_add_signed(shift);
-        (shift != 0).then_some(ServiceCue::Page)
-    }
-
-    pub(super) fn move_party_cursor(&mut self, input: Input) -> Option<ServiceCue> {
-        use MenuAction::*;
-        let length = self.checkpoint.as_ref()?.progress().party.formation.len();
-        let previous = self.character;
-        if input == Some(Up) {
-            self.character = self.character.saturating_sub(1);
-        } else if input == Some(Down) {
-            self.character = (self.character + 1).min(length - 1);
-        } else {
-            return self.page_party(input);
-        }
-        (previous != self.character).then_some(ServiceCue::Navigate)
-    }
-
-    pub(super) fn step_party(&mut self, input: Input) -> Option<ServiceCue> {
-        use MenuAction::*;
-        if input == Some(Cancel) {
-            if self.swap_character.take().is_none() {
-                self.page = Page::Main;
-            }
-            return Some(ServiceCue::Cancel);
-        }
-        if matches!(input, Some(Confirm | Menu)) {
-            let party = &mut self.checkpoint.as_mut()?.progress_mut().party;
-            if let Some(origin) = self.swap_character.take() {
-                party.formation.swap(origin, self.character);
-            } else if input == Some(Menu) {
-                self.swap_character = Some(self.character);
-                return Some(ServiceCue::Confirm);
-            } else {
-                let id = party.formation[self.character].clone();
-                if party.leader_locked
-                    || !party
-                        .member(&id)
-                        .is_some_and(|member| member.can_lead_field())
-                {
-                    return Some(ServiceCue::Error);
-                }
-                party.field_leader = Some(id);
-            }
-            self.party_changed = true;
-            return Some(ServiceCue::Confirm);
-        }
-        if input == Some(Up) && self.character == 0 && self.swap_character.is_none() {
-            self.page = Page::Main;
-            return Some(ServiceCue::Navigate);
-        }
-        self.move_party_cursor(input)
     }
 }
 
@@ -99,109 +43,35 @@ mod tests {
     use crate::field::FieldInput;
     use resonance_events::input::Button;
 
-    use crate::menu_fixture::character;
-
-    fn menu(page: Page, length: usize) -> Menu {
-        let mut checkpoint = crate::field::FieldCheckpoint::fixture();
-        checkpoint.progress.party.formation.truncate(length);
-        Menu::new(page, Some(Checkpoint::Field(checkpoint)), false)
-    }
-
-    fn page_input(down: bool, shoulder: bool) -> FieldInput {
-        FieldInput {
-            scroll_direction: if shoulder {
-                0
-            } else if down {
-                -1
-            } else {
-                1
-            },
-            pressed_buttons: if shoulder {
-                [if down {
-                    Button::NextPage
-                } else {
-                    Button::PreviousPage
-                }]
-                .into()
-            } else {
-                Default::default()
-            },
+    #[test]
+    fn party_edits_validate_formation_and_leader_eligibility() {
+        let mut menu = Menu::new(
+            Page::Party,
+            Some(Checkpoint::Field(crate::field::FieldCheckpoint::fixture())),
+            false,
+        );
+        let original = menu.party().formation.clone();
+        let accept = FieldInput {
+            pressed_buttons: [Button::Accept].into(),
             ..Default::default()
-        }
-    }
-
-    #[test]
-    fn party_page_inputs_preserve_visible_row_and_stop_at_both_edges() {
-        for shoulder in [false, true] {
-            for page in [
-                Page::Main,
-                Page::Party,
-                Page::Character(CharacterMenu::Equip),
-                Page::Character(CharacterMenu::Tech),
-                Page::Character(CharacterMenu::Status),
-                Page::Character(CharacterMenu::ExSkills),
-            ] {
-                // A partial final page must shift by the number of remaining
-                // members, not four, and retain the cursor's visible row.
-                for length in [4, 5, 6, 8] {
-                    let mut menu = menu(page, length);
-                    menu.character = 2;
-                    let shift = length - VISIBLE_PARTY;
-                    let expected = (shift != 0).then_some(0x26);
-                    assert_eq!(menu.step(page_input(true, shoulder)), expected);
-                    assert_eq!((menu.character, menu.first_character), (2 + shift, shift));
-                    menu.step(Default::default());
-                    assert_eq!(menu.step(page_input(true, shoulder)), None);
-                    menu.step(Default::default());
-                    assert_eq!(menu.step(page_input(false, shoulder)), expected);
-                    assert_eq!((menu.character, menu.first_character), (2, 0));
-                    menu.step(Default::default());
-                    assert_eq!(menu.step(page_input(false, shoulder)), None);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn exchange_origin_survives_page_inputs_and_cancel() {
-        for shoulder in [false, true] {
-            let mut menu = menu(Page::Party, 8);
-            menu.character = 2;
-            let exchange = FieldInput {
-                pressed_buttons: [Button::Menu].into(),
-                ..Default::default()
-            };
-            assert_eq!(menu.step(exchange), Some(2));
-            menu.step(Default::default());
-            assert_eq!(menu.step(page_input(true, shoulder)), Some(0x26));
-            assert_eq!((menu.character, menu.first_character), (6, 4));
-            assert_eq!(menu.swap_character, Some(2));
-            menu.step(Default::default());
-            assert_eq!(menu.step(exchange), Some(2));
-            assert_eq!(
-                menu.party().formation,
-                [1, 2, 7, 4, 5, 6, 3, 8].map(character)
-            );
-            assert_eq!(menu.swap_character, None);
-            menu.step(Default::default());
-            assert_eq!(menu.step(exchange), Some(2));
-            menu.step(Default::default());
-            assert_eq!(menu.step(page_input(false, shoulder)), Some(0x26));
-            assert_eq!(menu.swap_character, Some(6));
-            menu.step(Default::default());
-            assert_eq!(
-                menu.step(FieldInput {
-                    pressed_buttons: [Button::Cancel].into(),
-                    ..Default::default()
-                }),
-                Some(3)
-            );
-            assert_eq!(menu.swap_character, None);
-            assert_eq!(menu.page, Page::Party);
-            assert_eq!(
-                menu.party().formation,
-                [1, 2, 7, 4, 5, 6, 3, 8].map(character)
-            );
-        }
+        };
+        menu.ui.set("menu::main_state::swap", original.len() as i32);
+        assert_eq!(menu.step(accept), Some(ServiceCue::Error.raw()));
+        assert_eq!(menu.party().formation, original);
+        assert_eq!(menu.ui.get("menu::main_state::swap", -1), -1);
+        let previous_leader = menu.party().field_leader.clone();
+        menu.character = 1;
+        menu.party_mut().leader_locked = true;
+        assert_eq!(menu.step(accept), Some(ServiceCue::Error.raw()));
+        menu.party_mut().leader_locked = false;
+        menu.party_mut().members[1].ailments.petrified = true;
+        assert_eq!(menu.step(accept), Some(ServiceCue::Error.raw()));
+        assert_eq!(menu.party().field_leader, previous_leader);
+        assert!(menu.take_party_changes().is_none());
+        menu.party_mut().members[1].ailments.petrified = false;
+        assert_eq!(menu.step(accept), Some(ServiceCue::Confirm.raw()));
+        assert_eq!(menu.party().field_leader.as_ref(), Some(&original[1]));
+        assert!(menu.take_party_changes().is_some());
+        assert!(menu.take_failure().is_none());
     }
 }

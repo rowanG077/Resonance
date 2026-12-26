@@ -197,20 +197,23 @@ pub(crate) enum Event {
     MenuSettled {
         page: MenuPage,
     },
-    ItemsFocus {
-        focus: ItemsFocus,
+    /// The active scripted screen has finished drawing.
+    MenuScreen {
+        screen: resonance_content::menu_screen::Key,
     },
-    /// The inventory shows this category tab.
-    ItemsCategory {
-        category: usize,
+    /// Match the script's command index against the prepared entry keys.
+    MenuCommand {
+        key: String,
+        entry: resonance_content::menu_screen::Key,
     },
-    /// The inventory list highlights this item.
-    ItemSelected {
-        item: u16,
+    /// Observe a value in the last completed layout of the named screen.
+    MenuValue {
+        screen: resonance_content::menu_screen::Key,
+        key: String,
+        value: i32,
     },
-    MenuSelection {
+    MenuNotice {
         page: MenuPage,
-        entry: MenuPage,
     },
     TitleLoad,
     SavePoint,
@@ -231,34 +234,7 @@ pub(crate) enum Event {
     TitleTick {
         tick: u32,
     },
-    Slots {
-        mode: SlotMode,
-        state: SlotState,
-    },
     Title,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum SlotMode {
-    Save,
-    Load,
-}
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum SlotState {
-    Bank,
-    List,
-    Confirm,
-    Notice,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ItemsFocus {
-    Categories,
-    List,
-    Target,
 }
 
 /// The menu position a timed-out wait reports, if a menu is open.
@@ -266,16 +242,12 @@ fn menu_state(world: &World) -> String {
     let Some(menu) = current_menu(world) else {
         return String::new();
     };
-    let mut state = format!(
-        "; menu: page {:?}, selected {}, busy {}",
-        menu.page, menu.selected, menu.busy
-    );
-    if menu.page == resonance_game::menu::Page::Items {
-        let items = menu.inventory_items();
-        state += &format!(
-            ", inventory tab {} focus {:?} row {} of {:?}",
-            menu.inventory.category, menu.inventory.focus, menu.inventory.row, items
-        );
+    let mut state = format!("; menu: page {:?}, busy {}", menu.page(), menu.busy);
+    if let Some(key) = menu.script_key() {
+        state += &format!(", screen {}", key.as_str());
+    }
+    if let Some(frame) = menu.script_frame() {
+        state += &format!(", ui {:?}", frame.snapshot());
     }
     state
 }
@@ -285,6 +257,33 @@ fn current_menu(world: &World) -> Option<&resonance_game::menu::Menu> {
         .get_resource::<title::TitleMenu>()
         .map(|menu| &menu.0)
         .or_else(|| world.get_resource::<new_game::Session>()?.menu())
+}
+
+/// A custom child can suspend its parent on the same underlying native page.
+/// The parent's focus should not satisfy a replay wait until it returns.
+fn native_menu(world: &World) -> Option<&resonance_game::menu::Menu> {
+    current_menu(world).filter(|menu| {
+        menu.script_key()
+            .is_some_and(|key| key.as_str() == menu.page().screen())
+    })
+}
+
+/// Probe the active selector's confirmation policy without advancing the live
+/// VM or dispatching a session request, sound, or save operation.
+fn title_confirmation(world: &World) -> Result<Option<resonance_game::TitleAction>> {
+    let mut selector = world
+        .get_resource::<title::Selector>()
+        .context("missing title selector")?
+        .clone();
+    let mut state = world.resource::<crate::Menu>().0;
+    let confirm = resonance_game::MenuInput {
+        reveal: true,
+        accept: true,
+        ..default()
+    };
+    Ok(selector
+        .step(&mut state, confirm, confirm, confirm, default())?
+        .0)
 }
 
 fn menu_settled(world: &World, menu: &resonance_game::menu::Menu) -> bool {
@@ -349,6 +348,15 @@ impl MenuPage {
     }
 }
 impl Event {
+    pub(crate) fn menu_value(page: MenuPage, key: &str, value: i32) -> Self {
+        Self::MenuValue {
+            screen: resonance_content::menu_screen::Key::new(page.page().screen())
+                .expect("valid stock menu key"),
+            key: key.into(),
+            value,
+        }
+    }
+
     fn matches(&self, world: &World) -> Result<bool> {
         let session = world
             .get_resource::<new_game::Session>()
@@ -448,53 +456,34 @@ impl Event {
                             }
                         }
                 }),
-            Self::Menu { page } => current_menu(world).is_some_and(|menu| {
-                menu.page == page.page() && !menu.busy && !menu.main_animating()
+            Self::Menu { page } => native_menu(world).is_some_and(|menu| {
+                menu.page() == page.page() && !menu.busy && !menu.main_animating()
             }),
-            Self::MenuSettled { page } => current_menu(world)
-                .is_some_and(|menu| menu.page == page.page() && menu_settled(world, menu)),
-            Self::ItemsFocus { focus } => current_menu(world).is_some_and(|menu| {
-                use resonance_game::menu::{Page, items::Focus};
-                menu.page == Page::Items
-                    && menu.inventory.focus
-                        == match focus {
-                            ItemsFocus::Categories => Focus::Categories,
-                            ItemsFocus::List => Focus::List,
-                            ItemsFocus::Target => Focus::Target,
-                        }
+            Self::MenuSettled { page } => native_menu(world)
+                .is_some_and(|menu| menu.page() == page.page() && menu_settled(world, menu)),
+            Self::MenuScreen { screen } => current_menu(world)
+                .is_some_and(|menu| menu.script_key() == Some(screen) && menu_settled(world, menu)),
+            Self::MenuCommand { key, entry } => native_menu(world).is_some_and(|menu| {
+                menu.page() == resonance_game::menu::Page::Main
+                    && menu.settled()
+                    && menu
+                        .script_frame()
+                        .and_then(|frame| frame.value(key))
+                        .and_then(|row| usize::try_from(row).ok())
+                        .and_then(|row| menu.main_entry_key(row))
+                        == Some(entry)
             }),
-            Self::ItemsCategory { category } => current_menu(world).is_some_and(|menu| {
-                menu.page == resonance_game::menu::Page::Items
-                    && menu.inventory.category == *category
-            }),
-            Self::ItemSelected { item } => current_menu(world).is_some_and(|menu| {
-                use resonance_game::menu::{Page, items::Focus};
-                menu.page == Page::Items
-                    && menu.inventory.focus == Focus::List
-                    && menu.inventory_items().get(menu.inventory.row) == Some(item)
-            }),
-            Self::MenuSelection { page, entry } => current_menu(world).is_some_and(|menu| {
-                use resonance_game::menu::{MAIN_ENTRIES, Mode, Page};
-                let selected = match menu.page {
-                    Page::Main => MAIN_ENTRIES.get(menu.selected).map(|(page, _)| *page),
-                    Page::System => [
-                        Page::Slots(Mode::Save),
-                        Page::Slots(Mode::Load),
-                        Page::Customize,
-                    ]
-                    .get(menu.selected)
-                    .copied(),
-                    _ => None,
-                };
-                menu.page == page.page()
+            Self::MenuValue { screen, key, value } => current_menu(world).is_some_and(|menu| {
+                menu.script_key() == Some(screen)
                     && !menu.busy
-                    && !menu.main_animating()
-                    && selected == Some(entry.page())
+                    && menu.script_frame().and_then(|frame| frame.value(key)) == Some(*value)
+            }),
+            Self::MenuNotice { page } => native_menu(world).is_some_and(|menu| {
+                menu.page() == page.page() && !menu.busy && menu.notice.is_some()
             }),
             Self::TitleLoad => {
                 scene::phase(world)? == scene::Phase::Title
-                    && world.resource::<crate::Menu>().0.accepts_input()
-                    && world.resource::<crate::Menu>().0.selected == 1
+                    && title_confirmation(world)? == Some(resonance_game::TitleAction::Load)
             }
             Self::SavePoint => session.is_some_and(|session| {
                 session.field().player_has_control()
@@ -557,33 +546,8 @@ impl Event {
                 scene::phase(world)? == scene::Phase::Title
                     && world.resource::<crate::Menu>().0.tick >= *tick
             }
-            Self::Slots { mode, state } => current_menu(world).is_some_and(|menu| {
-                use resonance_game::menu::{Mode, Page, SlotFocus};
-                menu.page
-                    == Page::Slots(match mode {
-                        SlotMode::Save => Mode::Save,
-                        SlotMode::Load => Mode::Load,
-                    })
-                    && !menu.busy
-                    && !menu.main_animating()
-                    && match state {
-                        SlotState::Bank => {
-                            menu.focus == SlotFocus::Bank
-                                && menu.confirmation.is_none()
-                                && menu.notice.is_none()
-                        }
-                        SlotState::List => {
-                            menu.focus == SlotFocus::List
-                                && menu.confirmation.is_none()
-                                && menu.notice.is_none()
-                        }
-                        SlotState::Confirm => menu.confirmation == Some(true),
-                        SlotState::Notice => menu.notice.is_some(),
-                    }
-            }),
             Self::Title => {
-                scene::phase(world)? == scene::Phase::Title
-                    && world.resource::<crate::Menu>().0.accepts_input()
+                scene::phase(world)? == scene::Phase::Title && title_confirmation(world)?.is_some()
             }
         })
     }
@@ -835,24 +799,27 @@ pub(crate) fn install_scenario_input(app: &mut App, mut scenario: CheckpointRepl
     scenario
         .steps
         .retain(|step| !matches!(step, Step::Capture { .. }));
-    install_cursor(app, scenario.steps, None);
-    Ok(())
+    install_cursor(app, scenario.steps, None)
 }
 
-fn install_cursor(app: &mut App, steps: Vec<Step>, pad: Option<Entity>) {
+fn install_cursor(app: &mut App, steps: Vec<Step>, pad: Option<Entity>) -> Result<()> {
     use bevy::input::{
         InputSystems,
         gamepad::{gamepad_connection_system, gamepad_event_processing_system},
         keyboard::keyboard_input_system,
     };
-    // Input fixtures start at New Game; observation-only captures keep the player default.
+    // Tell the selector whether this recording drives the title or only observes it.
     let has_input = steps.iter().any(|step| match step {
         Step::Hold { keys, .. } | Step::Wait { keys, .. } => !keys.is_empty(),
         Step::AdvanceDialogue { .. } => true,
         Step::Capture { .. } | Step::Travel { .. } => false,
     });
     if has_input && let Some(mut menu) = app.world_mut().get_resource_mut::<crate::Menu>() {
-        menu.0.selected = 0;
+        menu.0.replay = true;
+        let session = menu.0;
+        if let Some(mut selector) = app.world_mut().get_resource_mut::<title::Selector>() {
+            selector.restart(session)?;
+        }
     }
     app.insert_resource(ScenarioInput {
         steps,
@@ -881,6 +848,7 @@ fn install_cursor(app: &mut App, steps: Vec<Step>, pad: Option<Entity>) {
             .in_set(InputSystems),
     )
     .add_systems(FixedPostUpdate, scenario_consumed);
+    Ok(())
 }
 
 /// Run the ordinary input cursor on the wall clock; capture steps only mark the stream.
@@ -894,7 +862,7 @@ pub(crate) fn install_benchmark_replay(
     spec.validate()?;
     let mut markers = BufWriter::new(fs::File::create(output.join("markers.jsonl"))?);
     fs::write(output.join("replay.json"), serde_json::to_vec_pretty(spec)?)?;
-    install_cursor(app, spec.steps.clone(), None);
+    install_cursor(app, spec.steps.clone(), None)?;
     let output = output.to_owned();
     let began = Instant::now();
     let capture_workload = std::env::var_os("RESONANCE_BENCH_CAPTURE").is_some();
@@ -1140,7 +1108,7 @@ pub fn record_checkpoint_window(
         "window replay currently uses keyboard input"
     );
     let mut app = options.app(root, Some(save), output, true)?;
-    install_cursor(&mut app, spec.steps.clone(), None);
+    install_cursor(&mut app, spec.steps.clone(), None)?;
     let output = output.to_owned();
     let started = Instant::now();
     let written = Arc::new(AtomicU32::new(0));
@@ -1267,7 +1235,7 @@ fn run_app(
 ) -> Result<()> {
     spec.validate()?;
     let pad = gamepad.then(|| app.world_mut().spawn(Gamepad::default()).id());
-    install_cursor(app, spec.steps.clone(), pad);
+    install_cursor(app, spec.steps.clone(), pad)?;
     let began = Instant::now();
     while app.plugins_state() == PluginsState::Adding {
         ensure!(
@@ -1498,56 +1466,56 @@ fn record_live(
     Ok(())
 }
 
-fn item_description(
-    data: &resonance_content::menu_data::MenuData,
-    description: resonance_game::menu::items::Description,
-) -> Result<serde_json::Value> {
-    use resonance_game::menu::items::Description;
-    Ok(match description {
-        Description::None => serde_json::json!("None"),
-        Description::Category(index) => serde_json::json!({"Category":index}),
-        Description::Item(handle) => serde_json::json!({"Item":data.item_ui_key(handle)
-            .context("observed description item is not in the menu catalogue")?}),
-    })
-}
-
 fn shop_observation(
     shop: &resonance_game::field::shop::Shop,
-    party: &resonance_events::party::Party,
+    party: Option<&resonance_events::party::Party>,
 ) -> Result<serde_json::Value> {
-    let data = &shop.resources.data;
+    let party = party.context("observed shop has no party")?;
     Ok(serde_json::json!({
-        "id":shop.id,"choice":shop.choice,"focus":shop.focus,"rows":shop.rows,
-        "row":shop.row,"first":shop.first,"category":shop.category,"character":shop.character,
-        "fade":shop.fade,"scroll":shop.scroll,"statistics":shop.statistics,"closed":shop.closed,
-        "description_previous":item_description(data,shop.description_previous)?,
-        "description_opacity":shop.description_opacity,"total":shop.total(party),
+        "id":shop.id, "rows":shop.rows, "closed":shop.closed,
+        "ui":shop.scripts.as_ref().and_then(|scripts| scripts.frame()).map(|frame| frame.snapshot()),
+        "total":shop.total(party),
         "gald":party.gald,"spent_gald":party.spent_gald,"visited":party.travel.visited_shops,
         "items":party.items
     }))
 }
 
+/// Title submenus and field menus expose the same completed script sample.
+fn menu_metadata(menu: &resonance_game::menu::Menu) -> serde_json::Value {
+    serde_json::json!({
+        "page":format!("{:?}", menu.page()), "screen":menu.script_key(),
+        "ui":menu.script_frame().map(|frame| frame.snapshot()),
+        "tick":menu.tick, "notice":menu.notice, "busy":menu.busy, "closed":menu.closed,
+    })
+}
+
 fn menu_observation(world: &World, menu: &resonance_game::menu::Menu) -> Result<serde_json::Value> {
-    use resonance_game::menu::{Page, items::Focus};
+    use resonance_game::menu::{Page, Slot};
     use serde_json::{json, to_value};
-    let mut result = json!({
-        "page":format!("{:?}",menu.page), "focus":format!("{:?}",menu.focus),
-        "visually_settled":menu_settled(world,menu), "selected":menu.selected,
-        "character":menu.character,"first_character":menu.first_character,"busy":menu.busy,
-        "bank":menu.bank,"slot":menu.slot,"first_slot":menu.first_slot,
-        "checkpoint":menu.checkpoint,"statistics":{"party":menu.party_statistics,"status":menu.status.details},
-        "at_save_point":menu.at_save_point,"main_fade":menu.main_fade,
-        "equipment":menu.equipment,"tech":menu.tech,"strategy":menu.strategy,"unison":menu.unison,
-        "ex_skills":menu.ex_skills,"rename":menu.rename,"synopsis":menu.synopsis,
-        "collection":menu.collection,"world_map":menu.world_map,"monsters":menu.monsters,
-        "figurines":menu.figurines,"manual":menu.manual,"cooking":menu.cooking,
-        "customize":menu.customize,"status":menu.status,
-        "confirmation":menu.confirmation,"notice":menu.notice,"popup":menu.popup,
-        "slots":menu.slots.iter().map(|slot| match slot {
-            resonance_game::menu::Slot::Empty=>"empty", resonance_game::menu::Slot::Saved{..}=>"saved",
-            resonance_game::menu::Slot::Invalid(_)=>"invalid",
-        }).collect::<Vec<_>>()
-    });
+    use std::collections::BTreeMap;
+    let mut result = menu_metadata(menu);
+    result["visually_settled"] = json!(menu_settled(world, menu));
+    result["character"] = json!(menu.character);
+    result["checkpoint"] = to_value(&menu.checkpoint)?;
+    result["at_save_point"] = json!(menu.at_save_point);
+    result["rename"] = to_value(&menu.drafts().rename)?;
+    result["strategy_name"] = to_value(&menu.drafts().strategy_name)?;
+    result["cooked_meal"] = to_value(&menu.drafts().cooked_meal)?;
+    result["customize"] = to_value(&menu.customize.draft)?;
+    result["slots"] = menu
+        .slots
+        .iter()
+        .map(|slot| match slot {
+            Slot::Empty => "empty",
+            Slot::Saved { .. } => "saved",
+            Slot::Invalid(_) => "invalid",
+        })
+        .collect();
+    if menu.page() == Page::Main {
+        let rows = 0..menu.main_entries().len();
+        let commands = rows.filter_map(|row| menu.main_entry_key(row));
+        result["commands"] = to_value(commands.collect::<Vec<_>>())?;
+    }
     let Some(checkpoint) = &menu.checkpoint else {
         return Ok(result);
     };
@@ -1559,105 +1527,68 @@ fn menu_observation(world: &World, menu: &resonance_game::menu::Menu) -> Result<
         return Ok(result);
     };
     let data = &resources.data;
-    let item = |handle| {
-        data.item_ui_key(handle)
-            .cloned()
-            .context("observed item handle is not in the menu catalogue")
-    };
     let arte = |handle| {
         data.arte_ui_key(handle)
             .cloned()
             .context("observed arte handle is not in the menu catalogue")
     };
-    let description = |description| item_description(data, description);
-    result["names"] = to_value(
-        party
-            .members
-            .iter()
-            .enumerate()
-            .map(|(index, member)| (member.character.clone(), menu.character_name(index)))
-            .collect::<std::collections::BTreeMap<_, _>>(),
-    )?;
-    result["rename_gems"] = json!(
-        party
-            .items
-            .iter()
-            .filter(|(key, _)| data.items.get(*key).is_some_and(
-                |row| row.view == Some(resonance_content::menu_data::ItemView::NameEditor)
-            ))
-            .map(|(_, count)| u64::from(*count))
-            .sum::<u64>()
-    );
-    result["tech_flags"] = to_value(
-        party
-            .members
-            .iter()
-            .map(|member| {
-                let enabled = member
-                    .techniques
-                    .difference(&member.disabled_techniques)
-                    .cloned()
-                    .collect::<BTreeSet<_>>();
-                (
-                    member.character.clone(),
-                    [member.techniques.clone(), enabled],
-                )
-            })
-            .collect::<std::collections::BTreeMap<_, _>>(),
-    )?;
-    result["equipment"]["description_previous"] =
-        to_value(menu.equipment.description_previous.map(item).transpose()?)?;
-    result["collection"]["description_previous"] =
-        description(menu.collection.description_previous)?;
-    result["world_map"]["description_previous"] = to_value(
-        (menu.world_map.description_previous != 0)
-            .then(|| item(menu.world_map.description_previous))
-            .transpose()?,
-    )?;
-    let inventory = &menu.inventory;
-    result["inventory"] = json!({
-        "category":inventory.category,"row":inventory.row,"first":inventory.first,"scroll":inventory.scroll,
-        "focus":match inventory.focus {
-            Focus::Categories=>json!("Categories"),Focus::List=>json!("List"),Focus::Target=>json!("Target"),
-            Focus::Transform(handle)=>json!({"Transform":item(handle)?}),Focus::Discard(yes)=>json!({"Discard":yes}),
-        },
-        "page_fade":inventory.page_fade,"page_closing":inventory.page_closing,"notice":inventory.notice,
-        "target":inventory.target,"target_all":inventory.target_all,"target_equipment":inventory.target_equipment,
-        "target_preview":inventory.target_preview,"target_ticks":inventory.target_ticks,
-        "target_opacity":inventory.target_opacity,"target_closing":inventory.target_closing,
-        "description_previous":description(inventory.description_previous)?,
-        "description_fade":inventory.description_fade,"description_opacity":inventory.description_opacity,
-        "transform":{"original_row":inventory.transform.original_row,"original_first":inventory.transform.original_first,
-            "result":inventory.transform.result.map(item).transpose()?}
+    let mut names = BTreeMap::new();
+    let mut flags = BTreeMap::new();
+    for (index, member) in party.members.iter().enumerate() {
+        names.insert(&member.character, menu.character_name(index));
+        let enabled = member.techniques.difference(&member.disabled_techniques);
+        flags.insert(
+            &member.character,
+            (&member.techniques, enabled.collect::<Vec<_>>()),
+        );
+    }
+    result["names"] = to_value(names)?;
+    result["tech_flags"] = to_value(flags)?;
+    let rename_gems = party.items.iter().filter_map(|(key, count)| {
+        use resonance_content::menu_data::ItemView;
+        (data.items.get(key)?.view == Some(ItemView::NameEditor)).then_some(u64::from(*count))
     });
-    match menu.page {
-        Page::Equip => result["equipment_count"] = json!(menu.equipment_items().len()),
+    result["rename_gems"] = json!(rename_gems.sum::<u64>());
+    // Record the gameplay choices by slot. Which slot is highlighted belongs to
+    // the script, and can change independently of the available choices.
+    match menu.page() {
+        Page::Equip => {
+            use resonance_game::menu::equipment::{equipment_items_for, slot_count};
+            let session = &resources.session;
+            let member = menu.member_index();
+            let counts = (0..slot_count(session, false))
+                .map(|slot| equipment_items_for(party, session, data, member, slot, false).len());
+            result["equipment_counts"] = to_value(counts.collect::<Vec<_>>())?;
+        }
         Page::Tech => {
-            result["tech_choices"] = to_value(
-                menu.technique_list()
-                    .into_iter()
-                    .map(&arte)
-                    .collect::<Result<Vec<_>>>()?,
-            )?;
-            result["tech_unison_available"] = json!(menu.tech_unison_available());
+            let page = menu.tech_page();
+            let mut choices = Vec::new();
+            let mut available = Vec::new();
+            for slot in 0..page.party_count() {
+                let ids = page.technique_list(slot)?;
+                choices.push(ids.into_iter().map(&arte).collect::<Result<Vec<_>>>()?);
+                available.push(page.shortcut_count(slot) == 4);
+            }
+            result["tech_choices"] = to_value(choices)?;
+            result["tech_unison_available"] = to_value(available)?;
         }
         Page::Unison => {
-            result["unison_choices"] = to_value(
-                menu.unison_techniques()
-                    .into_iter()
-                    .map(&arte)
-                    .collect::<Result<Vec<_>>>()?,
-            )?
+            let page = menu.unison_page();
+            let mut choices = Vec::new();
+            for slot in 0..page.party_count() {
+                choices.push(page.arte_ids(slot).map(&arte).collect::<Result<Vec<_>>>()?);
+            }
+            result["unison_choices"] = to_value(choices)?;
         }
         Page::ExSkills => {
             result["ex_compounds"] = to_value(menu.ex_compounds())?;
-            result["ex_stats"] = to_value(menu.ex_preview().stats(data))?;
+            result["ex_stats"] = to_value(menu.member().stats(data))?;
         }
         Page::Strategy => result["strategy_presets"] = to_value(menu.strategy_presets()?)?,
         _ => {}
     }
     if let Some(preview) = menu.preview() {
-        result["preview"] = to_value(preview.id)?;
+        result["preview"] = to_value(&preview.id)?;
     }
     Ok(result)
 }
@@ -1724,8 +1655,6 @@ fn observe(
         capture["controlled_owner"] =
             serde_json::to_value(actor.and_then(|actor| actor.character.as_ref()))?;
         capture["effect_counter"] = serde_json::json!(field.effect_clock.tick());
-        capture["main_menu_fade"] =
-            serde_json::to_value(field.menu.as_ref().map(|menu| menu.main_fade))?;
         capture["action_prompt"] = serde_json::to_value(field.action_prompt().map(|prompt| {
             serde_json::json!({
                 "id":prompt.action as u8,"opacity":prompt.opacity,"text_opacity":prompt.text_opacity
@@ -1738,17 +1667,7 @@ fn observe(
         capture["shop"] = field
             .shop
             .as_ref()
-            .map(|shop| {
-                shop_observation(
-                    shop,
-                    field
-                        .events
-                        .world
-                        .party
-                        .as_ref()
-                        .context("observed shop has no party")?,
-                )
-            })
+            .map(|shop| shop_observation(shop, field.events.world.party.as_ref()))
             .transpose()?
             .unwrap_or(serde_json::Value::Null);
         capture["party"] = serde_json::to_value(field.events.world.party.as_ref().map(|party|serde_json::json!({
@@ -1958,7 +1877,6 @@ mod tests {
         .insert_resource(Clock::default())
         .insert_resource(Persistence {
             store: Store::new(std::env::temp_dir()),
-            selection: Default::default(),
         })
         .insert_resource(pending)
         .add_systems(Update, move |world: &mut World| {
@@ -1992,7 +1910,6 @@ mod tests {
         .insert_resource(boot)
         .insert_resource(Persistence {
             store: Store::new(std::env::temp_dir()),
-            selection: Default::default(),
         })
         .add_systems(Update, || panic!("ready scene received an extra update"));
         let mut timed_out = true;
@@ -2131,10 +2048,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn checkpoint_comparison_at_publication_preserves_all_state_except_setup_tick() {
+    fn checkpoint_fixture(party: resonance_events::party::Party) -> FieldCheckpoint {
         use resonance_events::{SavedProgress, camera::CameraSettings};
-        let expected = FieldCheckpoint {
+        FieldCheckpoint {
             field: resonance_content::field::document::Key::new("fields/test/checkpoint").unwrap(),
             new_game_plus: false,
             position: [0.; 3],
@@ -2163,9 +2079,14 @@ mod tests {
                 random_state: 1,
                 gameplay_random: Default::default(),
                 tick: 100,
-                party: replay_party_source::fixture().2,
+                party,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn checkpoint_comparison_at_publication_preserves_all_state_except_setup_tick() {
+        let expected = checkpoint_fixture(replay_party_source::fixture().2);
         let mut advanced = expected.clone();
         advanced.progress.tick += 1;
         assert_checkpoint(&advanced, &expected).unwrap();
@@ -2201,23 +2122,63 @@ mod tests {
     }
 
     #[test]
-    fn items_focus_requires_the_requested_panel() {
-        use resonance_game::menu::{Menu, Page, items::Focus};
+    fn menu_waits_and_diagnostics_use_the_last_layout_of_the_active_screen() -> Result<()> {
+        use resonance_game::menu::{Menu, Page, Resources, script::Catalog};
+        use std::sync::Arc;
+        let (session, data, party) = replay_party_source::fixture();
+        let checkpoint = SceneCheckpoint::Field(checkpoint_fixture(party));
+        let mut menu = Menu::new(Page::Items, Some(checkpoint), false);
+        menu.resources = Some(Arc::new(Resources {
+            session,
+            data: Arc::new(data),
+            files: default(),
+            scripts: Some(Catalog::stock()?),
+        }));
+        menu.prime_page()?;
         let mut world = World::new();
-        world.insert_resource(title::TitleMenu(Menu::new(Page::Items, None, false)));
-        let list = Event::ItemsFocus {
-            focus: ItemsFocus::List,
+        world.insert_resource(Clock::default());
+        world.insert_resource(title::TitleMenu(menu));
+        let list = Event::menu_value(MenuPage::Items, "menu::items_state::focus", 1);
+        let target = Event::menu_value(MenuPage::Items, "menu::items_state::focus", 2);
+        assert!(list.matches(&world)?);
+        assert!(!target.matches(&world)?);
+        assert!(!Event::menu_value(MenuPage::Items, "missing", 0).matches(&world)?);
+        assert!(!Event::menu_value(MenuPage::Main, "menu::items_state::focus", 1).matches(&world)?);
+        let sample = menu_observation(&world, current_menu(&world).unwrap())?;
+        assert_eq!(sample["ui"]["menu::items_state::focus"], 1);
+
+        world
+            .resource_mut::<title::TitleMenu>()
+            .0
+            .ui
+            .set("menu::items_state::focus", 2);
+        assert!(
+            list.matches(&world)?,
+            "a pending edit must not change a completed frame"
+        );
+        world.resource_mut::<title::TitleMenu>().0.prime_page()?;
+        assert!(!list.matches(&world)?);
+        assert!(target.matches(&world)?);
+        assert!(menu_state(&world).contains("menu::items_state::focus"));
+        Ok(())
+    }
+
+    #[test]
+    fn menu_command_matches_the_published_row_by_entry_key() -> Result<()> {
+        use resonance_game::menu::{Menu, Page};
+        let mut menu = Menu::new(Page::Main, None, false);
+        menu.ui.set("menu::main_state::selected", 1);
+        menu.prime_page()?;
+        let command = |row| Event::MenuCommand {
+            key: "menu::main_state::selected".into(),
+            entry: menu.main_entry_key(row).unwrap().clone(),
         };
-        let target = Event::ItemsFocus {
-            focus: ItemsFocus::Target,
-        };
-        assert!(list.matches(&world).unwrap());
-        assert!(!target.matches(&world).unwrap());
-        world.resource_mut::<title::TitleMenu>().0.inventory.focus = Focus::Target;
-        assert!(!list.matches(&world).unwrap());
-        assert!(target.matches(&world).unwrap());
-        world.resource_mut::<title::TitleMenu>().0.page = Page::Main;
-        assert!(!target.matches(&world).unwrap());
+        let (first, second) = (command(0), command(1));
+        let mut world = World::new();
+        world.insert_resource(title::TitleMenu(menu));
+        assert!(!first.matches(&world)?);
+        assert!(second.matches(&world)?);
+        Ok(())
     }
 
     #[test]
@@ -2228,6 +2189,8 @@ mod tests {
                 {"do":"hold","keys":["menu"],"updates":1},
                 {"do":"wait","until":{"kind":"menu","page":"main"},"max_updates":60},
                 {"do":"wait","until":{"kind":"menu_settled","page":"main"},"max_updates":60},
+                {"do":"wait","until":{"kind":"menu_command","key":"menu::main_state::selected","entry":"menus/test/log"},"max_updates":60},
+                {"do":"wait","until":{"kind":"menu_screen","screen":"menus/test/log"},"max_updates":60},
                 {"do":"capture","name":"main"}
             ]
         })).unwrap();
@@ -2245,21 +2208,44 @@ mod tests {
     }
 
     #[test]
+    fn title_waits_probe_the_script_without_advancing_or_opening_a_slot() -> Result<()> {
+        let selector = title::selector_tests::selector(Some(
+            r#"
+            script menu;
+            use game::paint;
+            use game::title;
+            use game::title::Destination;
+            use game::ui;
+            use game::ui::Action;
+            pub task run() {
+                paint::frame(24.0, 32.0, 180.0, 90.0, false, false, paint::WindowStyle::Normal);
+                await ui::next_tick();
+                if ui::action() == Action::Confirm { title::launch(Destination::Load); }
+            }
+            "#,
+        ))?;
+        let mut world = World::new();
+        world.insert_resource(crate::TitleActive);
+        world.insert_resource(crate::Menu(default()));
+        world.insert_resource(selector);
+        assert!(Event::Title.matches(&world)?);
+        assert!(Event::TitleLoad.matches(&world)?);
+        let state = &world.resource::<crate::Menu>().0;
+        assert_eq!(state.tick, 0);
+        assert!(world.resource::<title::Selector>().ui().is_empty());
+        assert!(world.resource::<title::Selector>().draws());
+        assert!(!world.contains_resource::<title::TitleMenu>());
+        Ok(())
+    }
+
+    #[test]
     fn title_selection_resets_only_for_scenarios_with_input() {
         for (steps, selected) in [
             (Step::tap(Key::Interact).to_vec(), 0),
             (vec![Step::select(Event::TitleLoad, Key::Down)], 0),
             (
                 vec![Step::AdvanceDialogue {
-                    until: Event::Field {
-                        field: resonance_content::field::document::Key::new(
-                            "fields/test/checkpoint",
-                        )
-                        .unwrap(),
-                        free_control: true,
-                        story: None,
-                        max_x: None,
-                    },
+                    until: Event::FieldReady,
                     max_updates: 120,
                 }],
                 0,
@@ -2273,12 +2259,15 @@ mod tests {
             ),
         ] {
             let mut app = App::new();
-            app.insert_resource(crate::Menu(resonance_game::TitleState {
-                selected: 1,
+            let session = resonance_game::TitleSession {
+                has_saves: true,
                 ..default()
-            }));
-            install_cursor(&mut app, steps, None);
-            assert_eq!(app.world().resource::<crate::Menu>().0.selected, selected);
+            };
+            app.insert_resource(crate::Menu(session));
+            app.insert_resource(title::selector_tests::prepared(None, None, session, &[]).unwrap());
+            install_cursor(&mut app, steps, None).unwrap();
+            let ui = app.world().resource::<title::Selector>().ui();
+            assert_eq!(ui.get("menu::title_state::selected", -1), selected);
         }
     }
 
@@ -2312,6 +2301,7 @@ mod tests {
             include_str!("../../examples/scenarios/new-game.json"),
             include_str!("../../examples/scenarios/field-route.json"),
             include_str!("../../examples/scenarios/field-menus.json"),
+            include_str!("../../examples/scenarios/title-menus.json"),
         ] {
             let spec: CheckpointReplay = serde_json::from_str(scenario).unwrap();
             spec.validate().unwrap();
@@ -2431,7 +2421,7 @@ mod tests {
         assert_eq!(markers.len(), 2);
         for (marker, tick) in markers.iter().zip([2, 4]) {
             assert_eq!(marker["updates"], tick);
-            assert_eq!(marker["scene"]["title"]["menu"]["tick"], tick);
+            assert_eq!(marker["scene"]["title"]["tick"], tick);
             assert_eq!(marker["boundary"], "fixed_post_update");
         }
     }
@@ -2531,7 +2521,8 @@ mod tests {
                         .filter(|step| !matches!(step, Step::Capture { .. }))
                         .collect(),
                     Some(pad),
-                );
+                )
+                .unwrap();
             } else {
                 install_scenario_input(&mut app, spec).unwrap();
             }

@@ -17,10 +17,8 @@ fn prepared_melee_techniques_make_contact_and_complete() -> Result<()> {
         let (mut battle, owner, files) = encounter(character, &[catalogue], true)?;
         assert!(battle.actors()[owner.index()].overlimit.is_active());
         battle.set_control_mode(owner, resonance_battle::Control::SemiAuto)?;
-        let action = battle
-            .prepared_technique(owner, technique_id(&files, catalogue)?)
-            .unwrap()
-            .action;
+        let technique = technique_id(&files, catalogue)?;
+        let action = battle.prepared_technique(owner, technique).unwrap().action;
         let mut handle = None;
         let mut contact = false;
         let mut completed = false;
@@ -28,7 +26,7 @@ fn prepared_melee_techniques_make_contact_and_complete() -> Result<()> {
         let mut interrupted = false;
         for tick in 0..900 {
             let mut control = ControlInput::neutral(owner);
-            control.technique.pressed = tick == 0;
+            control.assigned_arte = (tick == 0).then_some(technique);
             control.technique.held = tick == 0;
             let frame = battle.step(BattleInput::from(control))?;
             for cue in frame.cues {

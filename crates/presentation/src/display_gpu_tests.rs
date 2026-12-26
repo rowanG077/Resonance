@@ -3,7 +3,7 @@ use super::*;
 use resonance_content::{diagnostics::Diagnostics, library::Library, prepared::Files};
 use resonance_game::{
     field::FieldInput,
-    menu::{Menu, customize::Focus},
+    menu::{Menu, customize::DisplayPreview},
 };
 
 #[test]
@@ -109,15 +109,30 @@ fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
     checkpoint.progress.party.settings.preferences = preferences.clone();
     let mut menu = Menu::title_customize(preferences.clone(), data.document)?;
     menu.checkpoint = Some(resonance_game::Checkpoint::Field(checkpoint));
-    menu.main_fade = 0;
-    menu.customize.transition = Default::default();
-    menu.customize.row = resonance_content::menu_data::RESOLUTION_OPTION;
-    menu.customize.first = menu.customize.row - 8;
+    let row = resonance_content::menu_data::RESOLUTION_OPTION as i32;
+    menu.ui.set_instance("menu::customize_state::fade", 0);
+    menu.ui.set_instance("menu::customize_state::row", row);
+    menu.ui
+        .set_instance("menu::customize_state::first", row - 8);
+    menu.install_scripts(std::sync::Arc::new(
+        resonance_game::menu::script::Catalog::prepare(&files)?,
+    ))?;
+    menu.prime_page()?;
+    assert_eq!(menu.script_key().unwrap().as_str(), "menus/customize");
+    assert!(menu.script_frame().unwrap().themed());
     app.world_mut()
         .resource_mut::<crate::new_game::Session>()
         .field_mut()
         .menu = Some(menu);
+    // Let the restored scene's loading fade finish before the first capture.
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        resonance_game::clock::UPDATE_STEP,
+    ));
     settle(&mut app)?;
+    assert!(
+        !app.world()
+            .contains_resource::<crate::new_game::scene_fade::Fade>()
+    );
     {
         let mut session = app.world_mut().resource_mut::<crate::new_game::Session>();
         let menu = session.menu_mut().unwrap();
@@ -178,11 +193,11 @@ fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
             .menu()
             .unwrap()
             .customize
-            .focus,
-        Focus::DisplayConfirmation {
+            .display_preview,
+        Some(DisplayPreview {
             remaining_secs: 1,
             ..
-        }
+        })
     ));
     app.world_mut()
         .resource_mut::<InteractiveDisplay>()
@@ -198,8 +213,8 @@ fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
             .menu()
             .unwrap()
             .customize
-            .focus,
-        Focus::Options
+            .display_preview,
+        None
     );
     capture(&mut app, &output.join("resolution-reverted.png"))?;
     change_resolution(&mut app);
@@ -226,12 +241,11 @@ fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
         let state = &mut session.menu_mut().unwrap().customize;
         assert_eq!(state.native_resolution(), Some(native));
         assert!(state.resolution_choices().contains(&native));
-        state.focus = Focus::DisplayConfirmation {
+        state.display_preview = Some(DisplayPreview {
             previous: state.display_state(),
             remaining_secs: resonance_game::menu::customize::DISPLAY_CONFIRMATION_SECONDS,
-            keep: true,
             revision: 3,
-        };
+        });
         state.draft.display_mode = resonance_content::menu_data::DisplayMode::Fullscreen;
         state.draft.resolution = native;
     }
@@ -270,10 +284,7 @@ fn change_resolution(app: &mut App) {
         menu.step(input);
         menu.step(default());
     }
-    assert!(matches!(
-        menu.customize.focus,
-        Focus::DisplayConfirmation { .. }
-    ));
+    assert!(menu.customize.display_preview.is_some());
 }
 fn settle(app: &mut App) -> Result<()> {
     for _ in 0..40 {
