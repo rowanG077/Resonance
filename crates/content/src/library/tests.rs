@@ -680,8 +680,9 @@ fn localized_scripts_share_code_and_resolve_messages_before_mod_patches() -> Res
         let source = format!("{common}{}", messages("Changed"));
         let patch = diffy::create_patch(&source, &source.replace("Changed", "Hey")).to_string();
         fixture.write(&format!("other/{script}.patch"), patch.as_bytes());
-        let error = editable::check_mods(&base, &[fixture.0.path().join("other")], false, |_| {})
-            .unwrap_err();
+        let error =
+            editable::check_mods(&base, &[fixture.0.path().join("other")], false, |_| Ok(()))
+                .unwrap_err();
         let error = format!("{error:#}");
         assert!(
             error.contains("french") && error.contains(script),

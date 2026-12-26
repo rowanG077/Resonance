@@ -803,7 +803,7 @@ fn mod_language_patches_inherited_messages_and_named_resources() -> Result<()> {
     #[cfg(feature = "media-export")]
     {
         let base = root.join("base");
-        let error = editable::check_mods(&base, &mods, false, |_| {}).unwrap_err();
+        let error = editable::check_mods(&base, &mods, false, |_| Ok(())).unwrap_err();
         let error = format!("{error:#}");
         assert!(
             error.contains("nl") && error.contains("ui/berry.ktx2"),
@@ -815,6 +815,7 @@ fn mod_language_patches_inherited_messages_and_named_resources() -> Result<()> {
         let mut selections = Vec::new();
         editable::check_mods(&base, &mods, false, |lib| {
             selections.push(format!("{}/{}", lib.language(), lib.audio_language()));
+            Ok(())
         })?;
         assert_eq!(
             selections,
@@ -824,13 +825,14 @@ fn mod_language_patches_inherited_messages_and_named_resources() -> Result<()> {
         selections.clear();
         editable::check_mods(&base, &mods, true, |lib| {
             selections.push(format!("{}/{}", lib.language(), lib.audio_language()));
+            Ok(())
         })?;
         assert!(selections.iter().any(|pair| pair == "nl/japanese"));
 
         // A table diff must be checked even when the script has no diff of its own.
         let table = "localization/nl/scripts/shop.messages.patch";
         patch(&f, "dutch", table, "invalid diff");
-        let error = editable::check_mods(&base, &mods, false, |_| {}).unwrap_err();
+        let error = editable::check_mods(&base, &mods, false, |_| Ok(())).unwrap_err();
         assert!(format!("{error:#}").contains(table), "{error:#}");
     }
     Ok(())

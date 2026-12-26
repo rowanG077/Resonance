@@ -8,7 +8,7 @@ pub fn check_mods(
     root: &Path,
     mods: &[PathBuf],
     all_languages: bool,
-    mut checked: impl FnMut(&Library),
+    mut checked: impl FnMut(&Library) -> Result<()>,
 ) -> Result<()> {
     let mut inputs = Inputs::paths(root, mods)?;
     let pairs = inputs.choices.checks(all_languages);
@@ -23,7 +23,7 @@ pub fn check_mods(
         library
             .check_media_references()
             .with_context(|| format!("check media for text {text} and audio {audio}"))?;
-        checked(&library);
+        checked(&library).with_context(|| format!("check text {text} and audio {audio}"))?;
     }
     Ok(())
 }

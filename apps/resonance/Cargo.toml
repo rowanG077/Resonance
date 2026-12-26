@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 [dependencies]
 resonance-content = { workspace = true, features = ["media-export"] }
+resonance-game.workspace = true
 resonance-presentation.workspace = true
 resonance-persistence.workspace = true
 clap.workspace = true

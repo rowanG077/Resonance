@@ -128,7 +128,8 @@ fn save(path: &Path, base: &Path, asset: &Asset) -> Result<()> {
 
 pub(super) fn check_mods(args: &Args, requested: Option<&str>) -> Result<()> {
     let mut reported = false;
-    let mut report = |library: &Library| {
+    let mut report = |library: &Library| -> Result<()> {
+        resonance_game::menu::script::check(library)?;
         if !reported {
             for (index, (root, package)) in args.mods.iter().zip(library.manifests()).enumerate() {
                 eprintln!(
@@ -149,6 +150,7 @@ pub(super) fn check_mods(args: &Args, requested: Option<&str>) -> Result<()> {
             library.language(),
             library.audio_language(),
         );
+        Ok(())
     };
     let Some(name) = requested else {
         return editable::check_mods(&args.assets, &args.mods, args.all_languages, report);
@@ -160,7 +162,7 @@ pub(super) fn check_mods(args: &Args, requested: Option<&str>) -> Result<()> {
     let asset = Asset::open(&args.assets, &args.mods, name)?;
     let library = &asset.library;
     library.check_media_references()?;
-    report(library);
+    report(library)?;
     let path = asset.owner.as_str();
     if matches!(asset.kind, Kind::Removed) {
         eprintln!("{path} was removed by {}", asset.source);

@@ -4645,6 +4645,7 @@ dependencies = [
  "object",
  "procfs-core",
  "resonance-content",
+ "resonance-game",
  "resonance-persistence",
  "resonance-presentation",
  "scroll",
