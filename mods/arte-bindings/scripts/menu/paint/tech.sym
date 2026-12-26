@@ -1,0 +1,190 @@
+script menu;
+use game::party::Actor;
+use std::math;
+use menu::widgets;
+use menu::tech_state;
+use menu::paint::popup;
+use game::paint;
+use game::paint::WindowStyle;
+use menu::layout;
+use menu::captions;
+use game::paint::Button;
+use game::paint::BindingSource;
+use game::tech;
+use game::tech::Binding;
+use game::tech::Recording;
+use game::view;
+use menu::skin;
+use menu::tech_layout;
+use menu::tech_focus::Focus;
+use menu::viewport::TechRows;
+use std::format;
+use std::text;
+use std::text::Text;
+const White: i32 = 9;
+const Gold: i32 = 8;
+const Disabled: i32 = 7;
+const Line: i32 = 25;
+const Assigned: i32 = 1;
+fn header(focus: Focus, actor: tech::Roster) {
+    paint::frame(16.0, 60.0, 604.0, 254.0, true, false, WindowStyle::Normal);
+    if focus == Focus::Character {
+        layout::highlight(24, 64, 240, 26, 255);
+    } else if focus == Focus::Control {
+        layout::highlight(450, 64, 158, 26, 255);
+    }
+    layout::text(game::party::member(Actor::Formation(actor.formation)).name, 40, 64, 24, 24, Gold);
+    let mode = tech_layout::mode(actor.mode);
+    layout::fitted(mode, 460, 68, 18, 24, 140, skin::pick(focus == Focus::Control, Gold, White));
+}
+fn row(formation: i32, arte: tech::Arte, y: i32) {
+    let color = skin::pick(arte.learned, White, 1);
+    layout::fitted(tech::arte_text(arte.id).name, 40, y + 1, 18, 22, 252, color);
+    let binding = tech::binding(tech_state::character, formation, arte.id);
+    if binding == Binding::Empty {
+        layout::text(text::literal("-"), 310, y + 2, 14, 20, Gold);
+    } else {
+        paint::binding_icons(BindingSource::Arte(tech_state::character, formation, arte.id), text::literal("+"), 310.0, f32(y), 220.0, 24.0);
+        if binding == Binding::Conflict {
+            layout::text(text::literal("!"), 532, y, 16, 24, 2);
+        }
+    }
+    if arte.disabled {
+        layout::fitted(view::label(captions::TechAiOff), 550, y, 12, 12, 58, Disabled);
+    }
+}
+fn list(first: i32, selected: i32, focus: Focus, count: i32) -> bool {
+    let formation = tech_layout::caster();
+    let binding = focus == Focus::BindingError || focus == Focus::ReplaceBinding;
+    let forgetting = focus == Focus::CannotForget || focus == Focus::Forget;
+    let editing = binding || forgetting || focus == Focus::List || focus == Focus::Target;
+    let mut highlighted = false;
+    for index in first .. math::min(first + TechRows, count) {
+        let y = 100 +(index - first) * Line;
+        if index == selected && editing {
+            highlighted = true;
+            layout::highlight(28, y, 580, Line - 1, 255);
+        }
+        row(formation, tech::arte(formation, index), y);
+    }
+    if first > 0 {
+        widgets::arrow(false, 300.0, 86.0);
+    }
+    if first + TechRows < count {
+        widgets::arrow(true, 300.0, f32(100 + TechRows * Line));
+    }
+    return highlighted;
+}
+fn hints(focus: Focus) {
+    if focus == Focus::Character && tech_state::character < 4 {
+        layout::hint(Button::Confirm, view::label(captions::Tech), 28, 330, 160, false);
+        layout::hint(Button::Start, view::label(captions::TechControl), 200, 330, 468, false);
+    } else if focus == Focus::Control {
+        layout::hint(Button::MoveLeft, view::label(captions::TechPrevious), 28, 330, 180, false);
+        layout::hint(Button::MoveRight, view::label(captions::TechNext), 200, 330, 340, false);
+        layout::hint(Button::Confirm, view::label(captions::TechDone), 360, 330, 470, false);
+    } else {
+        layout::hint(Button::Confirm, view::label(captions::TechBind), 28, 330, 128, false);
+        layout::hint(Button::Menu, view::label(captions::TechExecute), 140, 330, 244, false);
+        layout::hint(Button::Alternate, view::label(captions::TechAi), 252, 330, 328, false);
+        layout::hint(Button::Start, view::label(captions::TechRemove), 348, 330, 470, false);
+    }
+    layout::hint(Button::Cancel, view::label(captions::KeymapBack), 490, 330, 608, false);
+}
+fn value(label: Text, number: i32) -> Text {
+    // Some translations already include the colon.
+    let length = text::length(label);
+    let mut separator = text::literal(": ");
+    if length > 0 && text::codepoint(label, length - 1) == 58 {
+        separator = text::literal(" ");
+    }
+    return text::concat(text::concat(label, separator), format::decimal(number));
+}
+fn details(focus: Focus, selected: tech_layout::Selection, capturing: bool) {
+    if capturing {
+        layout::fitted(view::label(captions::TechComboHold), 28, 330, 16, 20, 580, Gold);
+        paint::binding_icons(BindingSource::ArteCapture, text::literal("+"), 28.0, 358.0, 572.0, 28.0);
+        layout::fitted(view::label(captions::TechComboRelease), 28, 398, 14, 20, 580, White);
+        return;
+    }
+    hints(focus);
+    let status = tech_state::message;
+    if status != 0 {
+        let message = skin::pick_text(status == Assigned, view::label(captions::TechComboAssigned), view::label(captions::TechComboCleared));
+        layout::wrap(message, 28, 358, 16, 20, 576, 22, 3, White);
+        return;
+    }
+    if selected.id != 0 {
+        let info = tech::details(selected.member, selected.id);
+        layout::wrap(tech::arte_text(selected.id).description, 28, 358, 16, 20, 576, 22, 2, White);
+        if info.doll {
+            let uses = value(view::label(captions::TechUsage), info.uses);
+            layout::fitted(uses, 332, 402, 16, 20, 168, Gold);
+        }
+        let cost = value(view::label(captions::Tp), math::max(0, info.cost));
+        layout::text(cost, 520, 402, 16, 20, Gold);
+    }
+}
+fn error(focus: Focus, reason: Text) {
+    let message = paint::wrapped(reason, 24.0, 540.0);
+    let y = popup::notice(text::concat(message, text::literal("\n")), 255) - 26;
+    layout::hint(Button::Confirm, view::label(captions::ShopOk), 280, y, 400, false);
+    tech_layout::trail(280, y + 8, focus);
+}
+fn replace(member: i32, arte: i32) {
+    let message = text::replace(view::label(captions::TechComboReplace), "{arte}", tech::arte_text(arte).name);
+    let question = text::replace(message, "{name}", game::party::member(Actor::Member(member)).name);
+    popup::confirm(paint::wrapped(question, 24.0, 540.0), tech_state::yes, 255);
+}
+fn content() {
+    tech_layout::begin();
+    let focus = tech_state::focus;
+    let first = tech_state::first;
+    let selected = tech_state::row;
+    let y = 108 + math::max(0, selected - first) * Line;
+    let actor = tech::roster(tech_layout::caster());
+    header(focus, actor);
+    let highlighted = list(first, selected, focus, actor.count);
+    paint::frame(16.0, 320.0, 604.0, 108.0, true, false, WindowStyle::Normal);
+    if focus == Focus::Target {
+        tech_layout::targets(actor.members);
+        paint::cursor(24.0, f32(y), paint::Cursor::Fixed(127));
+        tech_layout::target_cursor(actor.members);
+        return;
+    }
+    let selection = tech_layout::selected(actor);
+    match tech::recording() {
+        Recording::Capturing => {
+            details(focus, selection, true);
+        },
+        Recording::Rejected(reason) => {
+            details(focus, selection, false);
+            error(focus, reason);
+            return;
+        },
+        Recording::Conflict(member, arte) => {
+            details(focus, selection, false);
+            replace(member, arte);
+            return;
+        },
+        _ => {
+            details(focus, selection, false);
+        },
+    }
+    if !view::frame().battle && !tech_layout::modal(focus) {
+        paint::plane(2);
+    }
+    if focus == Focus::Control {
+        tech_layout::trail(448, 76, focus);
+    } else if highlighted {
+        tech_layout::trail(32, y, focus);
+    } else {
+        tech_layout::trail(32, 76, focus);
+    }
+    tech_layout::prompt(focus, selection.id);
+}
+pub task run() {
+    skin::background();
+    content();
+    popup::draw();
+}

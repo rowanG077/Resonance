@@ -1,0 +1,99 @@
+script menu;
+use menu::editor::Request;
+use menu::editor::Result;
+use menu::tech_state;
+use menu::prompt;
+use game::ui;
+use game::ui::Action;
+use game::page;
+use menu::tech_editor;
+use menu::tech_focus::Focus;
+const Active: i32 = 4;
+const Navigate: i32 = 1;
+const Confirm: i32 = 2;
+fn control(action: Action) {
+    if action == Action::Cancel || action == Action::Confirm || action == Action::Down {
+        tech_editor::select(Focus::Character);
+        ui::cue(Navigate);
+    } else if action == Action::Left || action == Action::Right || action == Action::Details {
+        tech_editor::control(action);
+    }
+}
+fn character(action: Action) {
+    if action == Action::Cancel {
+        tech_editor::leave();
+    } else if action == Action::Left || action == Action::Right || tech_editor::tab(action) {
+        tech_editor::cycle(action, true);
+    } else if action == Action::Up && tech_editor::owner() < Active {
+        tech_editor::select(Focus::Control);
+    } else if action == Action::Details && tech_editor::owner() < Active {
+        tech_editor::control(action);
+        return;
+    } else if action == Action::Confirm || action == Action::Down {
+        tech_editor::select(Focus::List);
+    } else {
+        return;
+    }
+    ui::cue(Navigate);
+}
+fn list(action: Action) {
+    if action == Action::Cancel && ui::context().battle {
+        tech_editor::leave();
+        ui::cue(Confirm);
+    } else if action == Action::Cancel ||(action == Action::Up && tech_editor::row() == 0) {
+        tech_editor::select(Focus::Character);
+        ui::cue(Confirm);
+    } else if tech_editor::tab(action) {
+        tech_editor::cycle(action, false);
+        ui::cue(Confirm);
+    } else if action == Action::Confirm && !ui::context().battle && ui::button(Action::PreviousPosition).held {
+        tech_editor::ask_forget();
+    } else if action == Action::Confirm {
+        tech_editor::bind();
+    } else if action == Action::Alternate {
+        tech_editor::toggle_ai();
+    } else if action == Action::Details {
+        tech_editor::clear_binding();
+    } else if action == Action::Menu {
+        tech_editor::execute();
+    } else {
+        tech_editor::scroll(action, game::tech::roster(tech_editor::caster()).count, false);
+    }
+}
+fn update(action: Action) {
+    if tech_editor::recording() || action == Action::Idle {
+        return;
+    }
+    let focus = tech_editor::focus();
+    if focus == Focus::Character {
+        character(action);
+    } else if focus == Focus::Control {
+        control(action);
+    } else if focus == Focus::List {
+        list(action);
+    } else if focus == Focus::Target {
+        tech_editor::target(action);
+    } else {
+        tech_editor::prompt(action, false);
+    }
+}
+pub task run(request: Request) -> Result {
+    let mut first = true;
+    while true {
+        if await prompt::begin() {
+            update(ui::action());
+            if tech_editor::focus() == Focus::Closed {
+                return Result::Closed(ui::context().character);
+            }
+        } else {
+            if first {
+                tech_editor::open(request);
+                tech_state::columns = 1;
+                tech_editor::select(Focus::List);
+                first = false;
+            }
+            page::paint();
+        }
+        await ui::next_tick();
+    }
+}
