@@ -272,7 +272,7 @@ pub(super) fn cook(source: &Source, library: &Path) -> Result<BTreeMap<u16, Scen
             let motions = super::motions(&actor, &indices)?;
             let actor_key =
                 document::ModelKey::new(format!("world/models/cinematics/{}/{name}", names.name))?;
-            let (mut scene, native) = preview_model::part(
+            let (mut scene, mut native) = preview_model::part(
                 source,
                 library,
                 actor.reference(0)?.context("missing cinematic body")?,
@@ -281,6 +281,9 @@ pub(super) fn cook(source: &Source, library: &Path) -> Result<BTreeMap<u16, Scen
                 &motions,
             )
             .with_context(|| format!("world cinematic {id} actor {slot}"))?;
+            if native.uses_half_range_color() {
+                crate::battle_effects::normalize_model_color(library, &scene, &mut native)?;
+            }
             if name == "lloyd-and-washtub" {
                 thoda_washtub(&mut scene);
             }
