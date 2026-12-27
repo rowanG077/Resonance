@@ -1,0 +1,35 @@
+script menu;
+use game::page;
+use game::ui;
+use game::ui::Action;
+use journal::quests;
+use journal::quests::PinRequest;
+use journal::quests::PinResult;
+use menu::pixels;
+use std::effects::EffectId;
+pub task run(request: PinRequest) -> PinResult {
+    while true {
+        let action = ui::action();
+        if action == Action::Cancel || action == Action::Menu {
+            ui::cue(i32(EffectId::Cancel));
+            break;
+        }
+        if action == Action::Confirm {
+            ui::cue(i32(EffectId::Confirm));
+            return PinResult::Changed(!request.pinned);
+        }
+        page::paint();
+        pixels::frame(92, 136, 456, 176);
+        pixels::message(quests::title(request.quest), 120, 162, 26, 8);
+        if request.pinned {
+            pixels::message(unpin, 120, 210, 24, 9);
+        } else {
+            pixels::message(pin, 120, 210, 24, 9);
+        }
+        pixels::message(confirm_hint, 120, 264, 18, 8);
+        pixels::message(cancel_hint, 360, 264, 18, 9);
+        await ui::next_tick();
+    }
+    return PinResult::Cancelled;
+}
+// localized messages

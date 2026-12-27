@@ -1,0 +1,11 @@
+script assets;
+use assets::MenuScreen;
+use std;
+
+// Keep the installed reader and its access checks. Move only its Main link.
+pub fn patch(original: MenuScreen) -> MenuScreen {
+    let mut screen = original;
+    screen.entries = std::map::remove(screen.entries, "menus/main");
+    screen.entries = std::map::insert(screen.entries, "menus/journal", original.entries["menus/main"]);
+    return screen;
+}

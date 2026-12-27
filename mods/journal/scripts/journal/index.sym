@@ -1,0 +1,69 @@
+script menu;
+use std::math;
+use game::page;
+use game::paint;
+use menu::widgets;
+use game::ui;
+use game::ui::Action;
+use menu::common;
+use menu::party_panel;
+use menu::pixels;
+use std::effects::EffectId;
+fn draw(selected: i32, count: i32) {
+    party_panel::draw();
+    page::paint();
+    let rows = math::min(count, 8);
+    let first = math::max(0, selected + 1 - rows);
+    let top = 224 - rows * 16;
+    pixels::frame(204, top - 16, 232, rows * 32 + 32);
+    paint::clip(f32(212), f32(top), f32(216), f32(rows * 32));
+    for row in 0 .. rows {
+        let index = first + row;
+        let y = top + row * 32 + 4;
+        if index == selected {
+            pixels::highlight(234, y, 176, 24);
+        }
+        let mut color = 9;
+        if !ui::link(index).enabled {
+            color = 7;
+        }
+        pixels::label(ui::link(index).label, 244, y, 24, color);
+    }
+    paint::end_clip();
+    widgets::cursor(238.0, f32(top +(selected - first) * 32 + 4), paint::Cursor::Animated);
+}
+pub task run() {
+    let count = ui::context().links;
+    if count == 0 {
+        return;
+    }
+    // The story reader needs at least one event record.
+    let mut selected = 0;
+    for index in 0 .. count {
+        if ui::link(index).enabled {
+            selected = index;
+            break;
+        }
+    }
+    while true {
+        if page::begin() {
+            let action = ui::action();
+            if action == Action::Cancel || action == Action::Menu {
+                ui::cue(i32(EffectId::Cancel));
+                return;
+            }
+            if action == Action::Confirm {
+                if ui::link(selected).enabled {
+                    ui::cue(i32(EffectId::Confirm));
+                }
+                ui::activate(selected);
+            } else if common::delta(action) != 0 {
+                selected = common::wrap(selected, count, common::delta(action));
+                ui::cue(i32(EffectId::Navigate));
+            }
+        } else {
+            draw(selected, count);
+        }
+        await ui::next_tick();
+    }
+}

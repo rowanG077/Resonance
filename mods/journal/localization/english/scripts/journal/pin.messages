@@ -1,0 +1,4 @@
+message pin = "Pin this quest for this session?";
+message unpin = "Remove this pin?";
+message confirm_hint = "Confirm   Yes";
+message cancel_hint = "Cancel   Back";

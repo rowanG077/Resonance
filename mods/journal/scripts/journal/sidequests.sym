@@ -1,0 +1,280 @@
+script menu;
+use game::page;
+use game::paint;
+use menu::widgets;
+use game::story;
+use game::ui;
+use game::ui::Action;
+use journal::quests::Pin;
+use journal::quests::PinRequest;
+use journal::quests::PinResult;
+use journal::quests::QuestId;
+use journal::quests::title;
+use menu::pixels;
+use std::effects::EffectId;
+use std::story::GlobalId;
+use std::story::LuinRebuildingStage;
+use std::story::StoryFlag;
+use std::story::StoryStage;
+session pinned: [bool; 3] = [false, false, false];
+enum Status {
+    Undiscovered,
+    Active,
+    Complete }
+struct Quest {
+    id: QuestId,
+    icon: string,
+    status: Status,
+    score: Message,
+    summary: Message,
+    notes: Message }
+// Check the latest milestone first. The second victory has two possible routes.
+fn sword_dancer() -> Quest {
+    let story_stage = story::global(i32(GlobalId::Story));
+    let mut quest = Quest {
+        id: QuestId::SwordDancer,
+        icon: "sword",
+        status: Status::Active,
+        score: victories(0),
+        summary: dancer_unknown,
+        notes: dancer_lead };
+    if story::flag(i32(StoryFlag::ThirdSwordDancerDefeated)) {
+        quest.status = Status::Complete;
+        quest.score = victories(3);
+        quest.summary = dancer_won;
+        quest.notes = dancer_reward;
+    } else if story::flag(i32(StoryFlag::SecondSwordDancerDefeated)) {
+        quest.score = victories(2);
+        quest.summary = dancer_two;
+        quest.notes = dancer_final;
+        if story_stage <= i32(StoryStage::ThirdSwordDancerEncounterBoundary) {
+            quest.notes = dancer_wait;
+        }
+    } else if story::flag(i32(StoryFlag::FirstSwordDancerDefeated)) {
+        quest.score = victories(1);
+        quest.summary = dancer_one;
+        quest.notes = dancer_rematch;
+        if story_stage > i32(StoryStage::ThirdSwordDancerEncounterBoundary) {
+            quest.notes = dancer_gone;
+        }
+    } else {
+        quest.status = Status::Undiscovered;
+        if story_stage > i32(StoryStage::HimaPreTowerNightStarted) {
+            quest.notes = dancer_late;
+        }
+    }
+    return quest;
+}
+// Luin's field scripts cap the credited total at one goal per visit.
+fn next_goal(stage: i32) -> i32 {
+    if stage == i32(LuinRebuildingStage::ReconstructionFundActive) {
+        return 5000;
+    }
+    if stage == i32(LuinRebuildingStage::FundingGoal5000Applied) {
+        return 17000;
+    }
+    if stage == i32(LuinRebuildingStage::FundingGoal17000Applied) {
+        return 38500;
+    }
+    if stage == i32(LuinRebuildingStage::EarlyReconstructionStarted) {
+        return 53500;
+    }
+    if stage == i32(LuinRebuildingStage::FundingGoal53500Applied) {
+        return 73500;
+    }
+    if stage == i32(LuinRebuildingStage::FundingGoal73500Applied) {
+        return 98500;
+    }
+    if stage == i32(LuinRebuildingStage::FundingGoal98500Applied) {
+        return 133500;
+    }
+    if stage == i32(LuinRebuildingStage::AllDistrictsRebuilding) {
+        return 173500;
+    }
+    if stage == i32(LuinRebuildingStage::BasicFunctionsRestored) {
+        return 218500;
+    }
+    if stage == i32(LuinRebuildingStage::CityFunctionsNearlyRestored) {
+        return 268500;
+    }
+    return 0;
+}
+fn rebuilding_luin() -> Quest {
+    let stage = story::global(i32(GlobalId::LuinRebuilding));
+    let amount = story::global(i32(GlobalId::LuinDonationProgress));
+    let mut quest = Quest {
+        id: QuestId::Luin,
+        icon: "hammer",
+        status: Status::Active,
+        score: donated(amount),
+        summary: luin_fund,
+        notes: luin_method };
+    if stage >= i32(LuinRebuildingStage::CityRebuilt) {
+        quest.status = Status::Complete;
+        quest.summary = luin_rebuilt;
+        quest.notes = luin_extra;
+        if story::flag(i32(StoryFlag::LuinRebuildingCompletionThanksHeard)) {
+            quest.summary = luin_thanks;
+            quest.notes = luin_statues;
+        }
+    } else if stage < i32(LuinRebuildingStage::PietroRebuildingPledgeHeard) {
+        quest.status = Status::Undiscovered;
+        quest.summary = luin_unknown;
+        quest.notes = luin_lead;
+    } else if stage < i32(LuinRebuildingStage::ReconstructionFundActive) {
+        quest.summary = luin_pledge;
+    } else if stage == i32(LuinRebuildingStage::AllDistrictsRebuilding) && story::global(i32(GlobalId::Story)) < i32(StoryStage::SylvarantGateReturnDebriefComplete) {
+        quest.summary = luin_gate;
+    } else {
+        let goal = next_goal(stage);
+        if goal > 0 && amount >= goal {
+            quest.summary = luin_pending;
+        } else if goal > 0 && amount >= 0 {
+            quest.summary = luin_goal(goal, goal - amount);
+        }
+    }
+    return quest;
+}
+// Named flags keep this optional entry independent of the other mod's assets.
+fn glass_choir() -> Quest {
+    let mut quest = Quest {
+        id: QuestId::GlassChoir,
+        icon: "orb",
+        status: Status::Active,
+        score: seals(2),
+        summary: choir_both,
+        notes: choir_pedestal };
+    let west = story::named_flag("martel-chamber/west");
+    let east = story::named_flag("martel-chamber/east");
+    if story::named_flag("martel-chamber/lock") {
+        quest.status = Status::Complete;
+        quest.summary = choir_won;
+        quest.notes = choir_passage;
+    } else if story::named_flag("martel-chamber/orb-waiting") {
+        quest.summary = choir_orb;
+    } else if !west || !east {
+        quest.notes = choir_lead;
+        quest.score = seals(1);
+        if west {
+            quest.summary = choir_east;
+        } else if east {
+            quest.summary = choir_west;
+        } else {
+            quest.score = seals(0);
+            quest.summary = choir_start;
+            if !story::named_flag("martel-chamber/visited") {
+                quest.status = Status::Undiscovered;
+            }
+        }
+    }
+    return quest;
+}
+const Gold: i32 = 8;
+const White: i32 = 9;
+const Green: i32 = 10;
+fn right(text: Message, y: i32, size: i32, color: i32) {
+    pixels::right(text, 590, y, size, color);
+}
+fn divider(y: i32) {
+    pixels::rect(48, y, 544, 1, 245, 220, 158, 160);
+}
+fn draw_row(quest: Quest, y: i32, selected: bool) {
+    if selected {
+        pixels::highlight(98, y - 3, 494, 30);
+        widgets::cursor(58.0, f32(y), paint::Cursor::Animated);
+    }
+    paint::image(quest.icon, 64, y - 6, 36, 36, paint::Tint::Original);
+    pixels::message(title(quest.id), 110, y, 24, 9);
+    if pinned[i32(quest.id)] {
+        pixels::message(pinned_label, 322, y + 3, 18, Gold);
+    }
+    if quest.status == Status::Complete {
+        right(complete, y + 2, 20, Green);
+    } else if quest.status == Status::Active {
+        right(underway, y + 2, 20, Gold);
+    } else {
+        right(unknown, y + 2, 20, White);
+    }
+}
+fn draw_details(quest: Quest, notes: bool) {
+    pixels::frame(24, 240, 592, 192);
+    right(quest.score, 261, 22, White);
+    divider(292);
+    if notes {
+        pixels::message(field_notes, 48, 260, 24, Gold);
+        pixels::message(quest.notes, 48, 309, 22, White);
+        pixels::message(progress_hint, 198, 388, 16, Gold);
+    } else {
+        pixels::message(progress, 48, 260, 24, Gold);
+        pixels::message(quest.summary, 48, 309, 22, White);
+        pixels::message(notes_hint, 198, 388, 16, Gold);
+    }
+    divider(374);
+    pixels::message(select_hint, 48, 388, 16, White);
+    if pinned[i32(quest.id)] {
+        pixels::message(unpin_hint, 363, 388, 16, Gold);
+    } else {
+        pixels::message(pin_hint, 363, 388, 16, Gold);
+    }
+    right(close_hint, 388, 16, White);
+}
+pub task run() {
+    // Field events are paused for this visit. A new visit reads a new checkpoint.
+    let quests = [sword_dancer(), rebuilding_luin(), glass_choir()];
+    let mut count = 3;
+    if quests[2].status == Status::Undiscovered {
+        count = 2;
+    }
+    let mut finished = 0;
+    for i in 0 .. count {
+        if quests[i].status == Status::Complete {
+            finished += 1;
+        }
+    }
+    let mut selected = 0;
+    let mut notes = false;
+    while true {
+        let action = ui::action();
+        if action == Action::Cancel || action == Action::Menu {
+            ui::cue(i32(EffectId::Cancel));
+            return;
+        }
+        if action == Action::Up || action == Action::Down {
+            if action == Action::Up {
+                selected =(selected + count - 1) % count;
+            } else {
+                selected =(selected + 1) % count;
+            }
+            ui::cue(i32(EffectId::Navigate));
+        } else if action == Action::Confirm {
+            notes = !notes;
+            ui::cue(i32(EffectId::Page));
+        } else if action == Action::Details {
+            let id = quests[selected].id;
+            let request = PinRequest {
+                quest: id,
+                pinned: pinned[i32(id)] };
+            let result = await ui::push(Pin, request);
+            match result {
+                PinResult::Changed(value) => {
+                    pinned[i32(id)] = value;
+                },
+                PinResult::Cancelled => {
+                },
+            }
+        }
+        page::paint();
+        pixels::frame(24, 16, 592, 220);
+        paint::image("journal", 46, 27, 44, 44, paint::Tint::Original);
+        pixels::message(heading, 98, 34, 28, Gold);
+        right(tally(finished, count), 40, 20, White);
+        divider(78);
+        for i in 0 .. count {
+            let y = 78 +(2 * i + 1) * 70 / count;
+            draw_row(quests[i], y, selected == i);
+        }
+        draw_details(quests[selected], notes);
+        await ui::next_tick();
+    }
+}
+// localized messages

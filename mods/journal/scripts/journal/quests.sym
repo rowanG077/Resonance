@@ -1,0 +1,31 @@
+script library;
+use game::ui;
+pub enum QuestId {
+    SwordDancer,
+    Luin,
+    GlassChoir,
+}
+pub struct PinRequest {
+    quest: QuestId,
+    pinned: bool,
+}
+pub enum PinResult {
+    Cancelled,
+    Changed(bool),
+}
+pub asset Pin: ui::Screen<PinRequest, PinResult> = "menus/journal/pin";
+// Each program resolves the title in its own localized message table.
+pub fn title(id: QuestId) -> Message {
+    match id {
+        QuestId::SwordDancer => {
+            return dancer_title;
+        },
+        QuestId::Luin => {
+            return luin_title;
+        },
+        QuestId::GlassChoir => {
+            return choir_title;
+        },
+    }
+}
+// localized messages
