@@ -16,8 +16,34 @@ impl MusicPlayer {
         })
     }
 
-    pub(super) fn gain(&self, level: u8) -> f32 {
-        self.gains[usize::from(level)]
+    fn gain(&self, position: f32) -> f32 {
+        let low = position as usize;
+        let high = (low + 1).min(127);
+        self.gains[low] + (self.gains[high] - self.gains[low]) * position.fract()
+    }
+
+    pub(super) fn gains(
+        &self,
+        master: Fade,
+        fade: Fade,
+        level: u8,
+        scene: Option<(u8, Fade)>,
+    ) -> [f32; CONTROLS_PER_BLOCK] {
+        if level == 0 {
+            return [0.; CONTROLS_PER_BLOCK];
+        }
+        let fade = fade.with_ceiling(level);
+        std::array::from_fn(|quantum| {
+            let frames = (quantum * CONTROL_FRAMES) as u64;
+            let position = fade.value_at(frames) * 127.;
+            let full = self.gain(position);
+            let gain = scene.map_or(full, |(reduced, mix)| {
+                // Scale the current controller position so interrupted fades keep their attenuation.
+                let reduced = self.gain(position * f32::from(reduced) / f32::from(level));
+                full + (reduced - full) * mix.value_at(frames)
+            });
+            master.value_at(frames) * gain
+        })
     }
 
     pub(super) fn prepare(
@@ -26,7 +52,7 @@ impl MusicPlayer {
         frame: u64,
         block: &mut [[f32; 2]; BLOCK_FRAMES],
     ) -> Result<()> {
-        if frame.is_multiple_of(BLOCK_FRAMES as u64) && self.end.is_none() {
+        if self.end.is_none() {
             for (index, output) in block.iter_mut().enumerate() {
                 let Some(pcm) = self.player.next_frame()? else {
                     self.end = Some(frame + index as u64);
@@ -117,6 +143,7 @@ mod tests {
             first_recording,
             &changed.named_recordings[&music]
         ));
+        assert_eq!(changed.named_recordings[&music].gains[0], 0.);
         assert_eq!(changed.named_recordings[&music].gains[64], 0.5);
         write(root.path(), mix_path, b"invalid music mix")?;
         assert!(

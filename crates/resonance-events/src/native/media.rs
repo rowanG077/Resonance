@@ -55,6 +55,16 @@ impl NativeHost<'_> {
             return self.skit_voice(&a[0]);
         }
         let scalar = |index: usize| a[index].as_scalar();
+        if op == NativeCall::SetAudioFade
+            && scalar(0)? == 1
+            && self
+                .world
+                .party
+                .as_ref()
+                .is_some_and(|party| !party.event_voiceover())
+        {
+            return Ok(NativeResult::Continue(None));
+        }
         require(
             self.world.audio_commands.len() < 512,
             "audio command queue is not being consumed",
@@ -219,5 +229,53 @@ impl NativeHost<'_> {
         };
         self.world.audio_commands.push(command);
         Ok(NativeResult::Continue(None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{AudioCommand, EventRuntime, GameWorld, party};
+    use symphonia_script::{NativeCall, Program};
+
+    #[test]
+    fn field_music_fades_follow_the_event_voiceover_setting() -> anyhow::Result<()> {
+        let mut words = vec![4, 0, 0, 0];
+        for (selector, volume) in [(1, 35), (0, 60)] {
+            for argument in [selector, volume, 8] {
+                words.extend([argument, 0x3000, 0x4000]);
+            }
+            words.push(0x2000 | NativeCall::SetAudioFade as u16);
+        }
+        words.push(0x20ff);
+        let bytes: Vec<_> = words.into_iter().flat_map(u16::to_be_bytes).collect();
+        let program = std::sync::Arc::new(Program::decode(&bytes)?);
+        for (voiceover, expected) in [(true, &[35, 60][..]), (false, &[60][..])] {
+            let mut party = party::Party::new(&party::tests::data(), Default::default())?;
+            party.settings.preferences.event_voiceover = voiceover;
+            let world = GameWorld {
+                party: Some(party),
+                ..Default::default()
+            };
+            let events = EventRuntime::with_state(
+                program.clone(),
+                Default::default(),
+                world,
+                Default::default(),
+            )?;
+            let volumes: Vec<_> = events
+                .world
+                .audio_commands
+                .iter()
+                .map(|command| match command {
+                    AudioCommand::MusicVolume {
+                        volume,
+                        duration_ticks: 8,
+                    } => *volume,
+                    _ => panic!("unexpected field audio command {command:?}"),
+                })
+                .collect();
+            assert_eq!(volumes, expected);
+        }
+        Ok(())
     }
 }
