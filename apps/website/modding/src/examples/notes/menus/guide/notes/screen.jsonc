@@ -1,0 +1,13 @@
+{
+  "module": "guide::notes",
+  "entries": {
+    "menus/main": { "order": 55, "label": "Notes" }
+  },
+  "images": {
+    "gel": {
+      "image": "ui/menu/icons.ktx2",
+      "size": [2048, 1474],
+      "rect": [819, 1, 64, 64]
+    }
+  }
+}

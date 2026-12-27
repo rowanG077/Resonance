@@ -1,0 +1,38 @@
+script menu;
+use game::paint;
+use game::paint::WindowStyle;
+use game::ui;
+use game::ui::Action;
+message title(page: i32) = "Travel notes {page}/2";
+fn line(message_text: Message, x: f32, y: f32) {
+    paint::text(game::text::resolve(message_text), x, y, 24.0, 24.0, 9);
+}
+pub task run() {
+    let mut page = 1;
+    while true {
+        let action = ui::action();
+        if action == Action::Cancel {
+            return;
+        }
+        if action == Action::Confirm {
+            ui::set_result(page);
+            return;
+        }
+        if action == Action::Left {
+            page = 1;
+        }
+        if action == Action::Right {
+            page = 2;
+        }
+        paint::frame(24.0, 128.0, 592.0, 192.0, false, false, WindowStyle::Normal);
+        line(title(page), 48.0, 148.0);
+        paint::image("gel", 48, 196, 48, 48, paint::Tint::Original);
+        if page == 1 {
+            line("Keep an Apple Gel handy.", 112.0, 208.0);
+        } else {
+            line("Restock at the next shop.", 112.0, 208.0);
+        }
+        line("Left or Right to turn the page", 48.0, 264.0);
+        await ui::next_tick();
+    }
+}

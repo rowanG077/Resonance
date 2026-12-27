@@ -1,0 +1,6 @@
+script field;
+use game::ui;
+asset Notes: ui::Screen = "menus/guide/notes";
+pub task show_notes() {
+    let choice = await ui::open(Notes);
+}

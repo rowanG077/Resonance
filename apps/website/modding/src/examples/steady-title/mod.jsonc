@@ -1,0 +1,7 @@
+{
+  "name": "steady-title",
+  "version": "1.0.0",
+  "resonance": "0.7",
+  "title": "Steady Title",
+  "description": "The selected command on the title screen keeps a steady glow after the menu fades in."
+}

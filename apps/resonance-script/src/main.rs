@@ -15,14 +15,28 @@ struct Args {
 enum Host {
     Field,
     World,
+    /// Menu controllers and their libraries.
+    Menu,
+    /// Read-only menu painters and their libraries.
+    Paint,
     Model,
 }
 
 impl Host {
+    fn kind(self) -> ScriptKind {
+        match self {
+            Self::Menu | Self::Paint => ScriptKind::Menu,
+            Self::Field | Self::World => ScriptKind::Field,
+            Self::Model => ScriptKind::Model,
+        }
+    }
+
     fn declarations(self) -> Vec<symphonia_script::authored::NativeDeclaration> {
         match self {
             Self::Field => resonance_events::authored::native_declarations(),
             Self::World => resonance_game::overworld::scripts::native_declarations(),
+            Self::Menu => resonance_game::menu::script::native_declarations(),
+            Self::Paint => resonance_game::menu::script::paint::native_declarations(),
             Self::Model => resonance_model_behavior::native_declarations(),
         }
     }
@@ -32,7 +46,7 @@ impl Host {
 enum Command {
     /// Compile modules and their imports without starting the game.
     Check {
-        /// Select a runtime host; field/model entries otherwise use their declared mode.
+        /// Select a runtime host. Use paint for painters outside the menu::paint namespace.
         #[arg(long)]
         host: Option<Host>,
         /// Resolve std modules from this cooked asset directory.
@@ -55,7 +69,7 @@ enum Command {
         root: String,
         modules: Vec<String>,
     },
-    /// Print the selected host's actual native declarations.
+    /// Print script signatures and named data types for the selected host.
     Api { host: Host },
     /// Print optional .sym node references from a model's current GLB skeleton.
     Nodes { model: PathBuf },
@@ -91,7 +105,8 @@ fn main() -> anyhow::Result<()> {
                 let kind = script_kind(module, source)?;
                 let selected = host.or(match kind {
                     ScriptKind::Field => Some(Host::Field),
-                    ScriptKind::Menu => anyhow::bail!("menu scripts require a menu host"),
+                    ScriptKind::Menu if module.starts_with("menu::paint::") => Some(Host::Paint),
+                    ScriptKind::Menu => Some(Host::Menu),
                     ScriptKind::Model => Some(Host::Model),
                     ScriptKind::Library | ScriptKind::Scenario => None,
                     ScriptKind::Assets => anyhow::bail!(
@@ -99,20 +114,21 @@ fn main() -> anyhow::Result<()> {
                     ),
                 });
                 anyhow::ensure!(
-                    !matches!(
-                        (kind, selected),
-                        (ScriptKind::Field, Some(Host::Model))
-                            | (ScriptKind::Model, Some(Host::Field | Host::World))
-                    ),
+                    matches!(kind, ScriptKind::Library | ScriptKind::Scenario)
+                        || selected.map(Host::kind) == Some(kind),
                     "{kind} script is incompatible with the selected host"
                 );
-                let natives = match selected {
-                    Some(host) => host.declarations(),
-                    None => Vec::new(),
-                };
-                check(module, &sources, &natives)
+                let natives = selected.map(Host::declarations).unwrap_or_default();
+                let painter = matches!(selected, Some(Host::Paint));
+                if let (ScriptKind::Library, Some(host)) = (kind, selected) {
+                    symphonia_script_compiler::check_library(module, &sources, &natives, host.kind(), painter)
+                } else if kind == ScriptKind::Menu && painter {
+                    symphonia_script_compiler::compile_menu_painter(module, &sources, &natives).map(drop)
+                } else {
+                    check(module, &sources, &natives)
+                }
                     .with_context(|| if kind == ScriptKind::Library && selected.is_none() {
-                        format!("checking library '{module}' without host natives; for host services, check a field/model entry importing this library")
+                        format!("checking library '{module}' without host natives; for host services, check an entry importing this library or specify --host")
                     } else {
                         format!("checking {kind} script '{module}'")
                     })?;
@@ -137,8 +153,12 @@ fn main() -> anyhow::Result<()> {
             symphonia_script_tools::run(command, &[], &mut std::io::stdout().lock())?;
         }
         Command::Api { host } => {
-            let natives = host.declarations();
-            print!("{}", native_reference(&natives));
+            let reference = match host {
+                Host::Menu => resonance_game::menu::script::native_reference(),
+                Host::Paint => resonance_game::menu::script::paint::native_reference(),
+                _ => native_reference(&host.declarations()),
+            };
+            print!("{reference}");
         }
         Command::Nodes { model } => {
             let bytes =

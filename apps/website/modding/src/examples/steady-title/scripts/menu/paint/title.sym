@@ -1,0 +1,21 @@
+script menu;
+use game::paint;
+use game::paint::Texture;
+use game::view;
+use menu::title_state;
+pub task run() {
+    let selected = title_state::selected;
+    let opacity = f32(title_state::opacity) / 255.0;
+    for slot in 0 .. view::title_slot(0).count {
+        let art = view::title_slot(slot);
+        let mut variant = 0;
+        let mut glow = 0.0;
+        if art.row == selected {
+            variant = 1;
+            glow = 0.4 * opacity;
+        }
+        let size = art.sizes[variant];
+        let y = art.top + size[1] / 2.0;
+        paint::texture(Texture::Layer(slot, art.images[variant], opacity, glow), 320.0, y, size[0], size[1]);
+    }
+}

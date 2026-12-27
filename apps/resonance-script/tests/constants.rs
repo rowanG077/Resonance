@@ -68,6 +68,68 @@ fn checker_uses_generated_standard_definitions_and_cooked_overrides() {
 }
 
 #[test]
+fn menu_examples_and_painters_check_only_with_their_own_hosts() {
+    use resonance_content::{menu_screen::Screen, resources::Resource};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../website/modding/src/examples/notes");
+    let screen: Screen =
+        serde_json::from_slice(&fs::read(root.join("menus/guide/notes/screen.jsonc")).unwrap())
+            .unwrap();
+    screen.validate().unwrap();
+    let example = root.join("scripts");
+    let example = example.to_str().unwrap();
+    let module = screen.module.as_str();
+    run(&["fmt", "--check", example]);
+    run(&["check", example, module, "guide::caller"]);
+
+    let scripts = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts");
+    let painter = "menu::paint::main";
+    run(&["check", scripts, "menu::main", painter]);
+    run(&["check", "--host", "paint", scripts, painter, "menu::skin"]);
+    let lib = tempfile::tempdir().unwrap();
+    fs::write(
+        lib.path().join("edit.sym"),
+        "script library; instance row: i32 = 0; pub fn reset() { row = 1; }",
+    )
+    .unwrap();
+    let lib = lib.path().to_str().unwrap();
+    run(&["check", "--host", "menu", lib, "edit"]);
+    for (host, path, module, reason) in [
+        ("paint", lib, "edit", "read-only"),
+        ("field", lib, "edit", "requires a menu host"),
+        ("field", example, module, "incompatible"),
+        ("menu", scripts, painter, "import 'game::"),
+        ("paint", scripts, "menu::main", "import 'game::"),
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_resonance-script"))
+            .args(["check", "--host", host, path, module])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && error.contains(reason),
+            "{host}: {error}"
+        );
+    }
+}
+
+#[test]
+fn menu_and_paint_apis_name_parameters_and_distinguish_host_functions() {
+    let api = |host| String::from_utf8(run(&["api", host]).stdout).unwrap();
+    let menu = api("menu");
+    let paint = api("paint");
+    assert!(menu.contains("await game::ui::next_tick()"));
+    assert!(!paint.contains("game::ui::next_tick"));
+    assert!(paint.contains("game::view::label(key: game::paint::Caption) -> std::text::Text"));
+    for api in [menu, paint] {
+        assert!(api.contains("std::format::decimal(value: i32) -> std::text::Text"));
+        assert!(api.contains("game::paint::measure(label: std::text::Text, width: f32) -> f32"));
+        assert!(api.contains(
+            "game::equip::item(position: i32, slot: i32, by_parameter: bool, row: i32) -> game::equip::Candidate"
+        ));
+    }
+}
+
+#[test]
 fn node_command_reads_the_edited_model_and_emits_a_compilable_reference() {
     let root = tempfile::tempdir().unwrap();
     let model = root.path().join("body.glb");
