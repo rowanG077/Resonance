@@ -16,15 +16,33 @@ impl MusicPlayer {
         })
     }
 
-    pub(super) fn gains(&self, master: Fade, fade: Fade, level: u8) -> [f32; CONTROLS_PER_BLOCK] {
-        let master = block_gains(master);
-        let fade = block_gains(fade.with_ceiling(level));
+    fn gain(&self, position: f32) -> f32 {
+        let low = position as usize;
+        let high = (low + 1).min(127);
+        self.gains[low] + (self.gains[high] - self.gains[low]) * position.fract()
+    }
+
+    pub(super) fn gains(
+        &self,
+        master: Fade,
+        fade: Fade,
+        level: u8,
+        scene: Option<(u8, Fade)>,
+    ) -> [f32; CONTROLS_PER_BLOCK] {
+        if level == 0 {
+            return [0.; CONTROLS_PER_BLOCK];
+        }
+        let fade = fade.with_ceiling(level);
         std::array::from_fn(|quantum| {
-            let position = (fade[quantum] * 127.).clamp(0., 127.);
-            let low = position as usize;
-            let high = (low + 1).min(127);
-            master[quantum]
-                * (self.gains[low] + (self.gains[high] - self.gains[low]) * position.fract())
+            let frames = (quantum * CONTROL_FRAMES) as u64;
+            let position = fade.value_at(frames) * 127.;
+            let full = self.gain(position);
+            let gain = scene.map_or(full, |(reduced, mix)| {
+                // Scale the current controller position so interrupted fades keep their attenuation.
+                let reduced = self.gain(position * f32::from(reduced) / f32::from(level));
+                full + (reduced - full) * mix.value_at(frames)
+            });
+            master.value_at(frames) * gain
         })
     }
 

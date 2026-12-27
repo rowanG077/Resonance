@@ -3051,10 +3051,10 @@ mod tests {
             let mut owners = ActorSet::default();
             owners.insert(ActorId::from_index(0)?);
             // Preserve the track fade under both directions of the scene fade.
-            let fade = Fade::new(0., 1., 40)?;
+            let fade = Fade::new(0., 1., 90)?;
             frames.music.as_mut().unwrap().fade = fade;
             let start = frames.frame;
-            for (active, level) in [(owners, 68), (ActorSet::default(), 91)] {
+            for (active, level) in [(owners, 68), (ActorSet::default(), 91), (owners, 68)] {
                 frames.apply_battle_command(Command::SceneOwners(active))?;
                 for _ in 0..BLOCK_FRAMES * 3 {
                     frames.frame()?;
@@ -3063,6 +3063,10 @@ mod tests {
                 let expected = 12000. / 32768. * fade.value_at(at) * track.gains[level];
                 assert!((frames.music_block[0][0] - expected).abs() < 0.0001);
             }
+            // Stopping halfway through the fade-in must preserve the scene's attenuation.
+            let expected = 12000. / 32768. * fade.value_at(frames.frame - start) * track.gains[68];
+            frames.apply_battle_command(Command::Music(None, 50))?;
+            assert!((frames.frame()?.unwrap()[0] - expected).abs() < 0.0001);
             frames.apply_battle_command(Command::End(true))?;
             frames.command(AudioCommand::Music(MusicCommand::Resume))?;
             let music = frames.music.as_ref().unwrap();
@@ -3184,10 +3188,14 @@ mod tests {
             frames.frame()?;
         }
         assert!(position(&frames) > 0);
-        let fade = frames.music.as_ref().unwrap().fade.value();
+        let level = |frames: &Frames| {
+            let fade = frames.music.as_ref().unwrap().fade;
+            fade.with_ceiling(frames.levels[0]).value()
+        };
+        let before = level(&frames);
         frames.apply_battle_command(Command::Music(None, 50))?;
         assert!(frames.battle.as_ref().unwrap().stop_music);
-        assert_eq!(frames.music.as_ref().unwrap().fade.value(), fade);
+        assert_eq!(level(&frames), before);
         Ok(())
     }
 

@@ -226,14 +226,28 @@ fn recorded_music_volume_curve_survives_battle_entry_song_changes_and_return() -
         for _ in 0..BLOCK_FRAMES * 10 {
             frames.frame()?;
         }
-        let midpoint = f32::from(level) * (BLOCK_FRAMES * 10) as f32 / RATE.div_ceil(10) as f32;
-        let low = midpoint as usize;
-        let expected = 0.5
-            * std::f32::consts::FRAC_1_SQRT_2
-            * (gains[low] + (gains[low + 1] - gains[low]) * midpoint.fract());
-        assert!((frames.frame()?.unwrap()[0] - expected).abs() < 1e-6);
-        for _ in 1..BLOCK_FRAMES {
-            frames.frame()?;
+        for interrupted in [false, true] {
+            if interrupted {
+                // The scripted fade must start at the current, capped music level.
+                control.send(AudioCommand::MusicVolume {
+                    volume: 0,
+                    duration_ticks: 60,
+                })?;
+            }
+            let position = f32::from(level) * frames.frame as f32 / RATE.div_ceil(10) as f32;
+            let low = position as usize;
+            let expected = 0.5
+                * std::f32::consts::FRAC_1_SQRT_2
+                * (gains[low] + (gains[low + 1] - gains[low]) * position.fract());
+            let first = frames.frame()?.unwrap()[0];
+            assert!((first - expected).abs() < 1e-6);
+            let mut last = first;
+            for _ in 1..BLOCK_FRAMES {
+                last = frames.frame()?.unwrap()[0];
+            }
+            if interrupted && level > 0 {
+                assert!(last < first, "the scripted fade must reverse the fade-in");
+            }
         }
         for phase in 0..4 {
             match phase {

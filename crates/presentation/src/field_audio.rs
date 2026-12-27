@@ -1523,17 +1523,8 @@ impl Frames {
         if let Some(music) = &mut self.music
             && self.frame.is_multiple_of(BLOCK_FRAMES as u64)
         {
-            // Interpolate between points on the recording's gain curve. A scene
-            // leaves the user level and the track's own transition untouched.
-            let mut gains = music.player.gains(master, music.fade, levels[0]);
-            if let Some((level, fade)) = self.battle.as_ref().and_then(|b| b.scene_music(levels[0]))
-            {
-                let reduced = music.player.gains(master, music.fade, level);
-                for (quantum, gain) in gains.iter_mut().enumerate() {
-                    let mix = fade.value_at((quantum * CONTROL_FRAMES) as u64);
-                    *gain += (reduced[quantum] - *gain) * mix;
-                }
-            }
+            let scene = self.battle.as_ref().and_then(|b| b.scene_music(levels[0]));
+            let gains = music.player.gains(master, music.fade, levels[0], scene);
             music
                 .player
                 .prepare(gains, self.frame, &mut self.music_block)
