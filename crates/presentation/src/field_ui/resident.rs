@@ -1,6 +1,9 @@
 //! Fixed UI graphics. Views borrow canvases; controllers own no cache policy.
 use super::*;
 use crate::native::MeshMaterial2d;
+#[cfg(test)]
+#[path = "resident_menu_mods.rs"]
+mod menu_mods;
 #[cfg(all(test, feature = "preparation-trace"))]
 #[path = "resident_probe.rs"]
 mod probe;
