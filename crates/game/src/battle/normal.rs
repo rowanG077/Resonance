@@ -7,12 +7,13 @@ use resonance_content::{
     battle_normal::{Attack, Event, WeaponFlight},
     battle_voice::Choice,
 };
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// Prepared actor inputs shared by encounter and focused action preparation.
 pub struct Resources<'a> {
     pub voices_enabled: bool,
     pub model: Option<&'a resonance_battle::ModelDefinition>,
+    pub null_motions: &'a BTreeSet<u16>,
     pub common: &'a super::EffectResource,
     pub tints: Option<&'a resonance_content::battle_effect::Tints>,
     pub recoil: &'a super::recoil::Parameters,
@@ -26,11 +27,13 @@ impl super::encounter::resources::Resources<'_> {
         track: &Attack,
         role: NormalAttack,
         model: Option<&resonance_battle::ModelDefinition>,
+        null_motions: &BTreeSet<u16>,
     ) -> Result<ActionDefinition> {
         prepare(
             &Resources {
                 voices_enabled: self.voices.available_voices(source)?.is_some(),
                 model,
+                null_motions,
                 recoil: self.recoil,
                 common: &self.common,
                 tints: self.tints,
@@ -51,11 +54,11 @@ pub fn prepare(
     sound: &mut impl FnMut(Sound) -> Result<Option<resonance_battle::Sound>>,
 ) -> Result<ActionDefinition> {
     let mut events = Vec::new();
-    let bind_pose = |pose: resonance_content::battle_action::ActionPose| {
-        actor
-            .model
-            .filter(|m| m.motions.contains_key(&pose.clip))
-            .map(|model| model.action_pose(pose))
+    let bind_pose = |pose| {
+        let Some(model) = actor.model else {
+            return Ok(None);
+        };
+        super::model::action_pose_or_hold(model, pose, actor.null_motions.contains(&pose.clip))
     };
     if attack
         .events
@@ -77,7 +80,7 @@ pub fn prepare(
     for (at, event) in &attack.events {
         let event = match event {
             Event::Pose(source) => {
-                let Some(pose) = bind_pose(*source).transpose()? else {
+                let Some(pose) = bind_pose(*source)? else {
                     continue;
                 };
                 AttackEvent::Pose(pose)
@@ -136,7 +139,7 @@ pub fn prepare(
             events,
             chain_at: attack.chain_at,
             combo_input_until: attack.combo_input_until,
-            recovery_pose: attack.recovery_pose.and_then(bind_pose).transpose()?,
+            recovery_pose: attack.recovery_pose.map(bind_pose).transpose()?.flatten(),
             recovery: attack.recovery,
             ..resonance_battle::PreparedAttack::new(attack.duration)
         }),
@@ -409,7 +412,8 @@ mod tests {
     fn normal_track_binds_centered_contacts_and_feedback_without_a_character_role() -> Result<()> {
         let track = serde_json::from_value(serde_json::json!({
             "duration": 12, "recovery": 3,
-            "events": [[4, {"contact":{
+            "recovery_pose": {"clip": "idle"},
+            "events": [[0, {"pose": {"clip": "slot-46"}}], [4, {"contact":{
                 "duration": 3, "body_center": {}, "shape": {"kind": "box"},
                 "radius": 15., "height": 20.,
                 "hit": {"kind": "slash", "power": "normal", "sound": 9, "effect": 7}
@@ -418,6 +422,7 @@ mod tests {
         let actor = Resources {
             voices_enabled: false,
             model: None,
+            null_motions: &BTreeSet::new(),
             common: &EffectResource {
                 bank: None,
                 resource: resonance_battle::ResourceId(10),
@@ -449,6 +454,7 @@ mod tests {
         let ActionExecution::Attack(attack) = action.execution else {
             panic!()
         };
+        assert!(attack.recovery_pose.is_none());
         let [
             (
                 4,

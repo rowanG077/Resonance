@@ -88,7 +88,8 @@ fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
         if character == 5 {
             owner.equipment.base_element = Some(resonance_battle::Element::Fire);
         }
-        let (bindings, control) = super::normal_attack::resources(&files, character, &model)?;
+        let (bindings, control) =
+            super::normal_attack::resources(&files, &party.members[member_index], &model)?;
         // Contacts require a recipient with complete reaction resources.
         let enemy = prepare_enemy_fixture(&files, 36, 0, 2)?;
         let mut target = enemy.actor;

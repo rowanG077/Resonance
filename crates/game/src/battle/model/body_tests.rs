@@ -320,9 +320,54 @@ fn pose_start_must_fit_the_bound_clip_even_with_an_extended_end() -> Result<()> 
         blend: 0,
         repeat: false,
     };
-    assert_eq!(model.action_pose(pose)?.end, pose.end);
+    let bound = action_pose_or_hold(&model, pose, false)?.unwrap();
+    assert_eq!(bound.motion.model, model.resource);
+    assert_eq!(bound.motion.clip, pose.clip);
+    assert_eq!(bound.end, pose.end);
+    assert!(action_pose_or_hold(&model, pose, true).is_err());
     pose.start += 1.;
-    assert!(model.action_pose(pose).is_err());
+    assert!(action_pose_or_hold(&model, pose, false).is_err());
+    Ok(())
+}
+
+#[test]
+fn normal_attack_and_recovery_only_skip_declared_empty_slots() -> Result<()> {
+    let (files, monster, enemy) = snapshot()?;
+    let (_, model) = prepare_body(&files, &monster, &enemy, &rules(&files)?, 0, setup(7))?;
+    let track = serde_json::from_value(serde_json::json!({
+        "duration": 12, "recovery": 3,
+        "events": [[0, {"pose": {"clip": "slot-46"}}]],
+        "recovery_pose": {"clip": "slot-47"}
+    }))?;
+    let recoil = battle::recoil::Parameters::load(&files)?;
+    let prepare = |null_motions| {
+        battle::normal::prepare(
+            &battle::normal::Resources {
+                voices_enabled: false,
+                model: Some(&model),
+                null_motions: &null_motions,
+                common: &battle::EffectResource {
+                    bank: None,
+                    resource: ResourceId(10),
+                    members: vec![],
+                    models: Default::default(),
+                },
+                tints: None,
+                recoil: &recoil,
+            },
+            &track,
+            resonance_battle::NormalAttack::Neutral,
+            &mut battle::ActionResources::default(),
+            &mut |_| Ok(None),
+        )
+    };
+    assert!(prepare([46].into()).is_err());
+    assert!(prepare([47].into()).is_err());
+    let battle::ActionExecution::Attack(attack) = prepare([46, 47].into())?.execution else {
+        panic!()
+    };
+    assert!(attack.events.is_empty());
+    assert!(attack.recovery_pose.is_none());
     Ok(())
 }
 

@@ -93,6 +93,26 @@ pub(super) fn action_pose(
         .action_pose(pose)
 }
 
+/// Only an explicitly empty slot can keep the current animation running.
+pub(super) fn action_pose_or_hold(
+    model: &ModelDefinition,
+    pose: resonance_content::battle_action::ActionPose,
+    empty: bool,
+) -> Result<Option<resonance_battle::AttackPose>> {
+    if empty {
+        ensure!(
+            !model.motions.contains_key(&pose.clip),
+            "motion {} is both present and authored empty",
+            pose.clip
+        );
+        return Ok(None);
+    }
+    model
+        .action_pose(pose)
+        .map(Some)
+        .with_context(|| format!("invalid action motion {}", pose.clip))
+}
+
 /// Admit clips independently; the initial pose is required when the model is constructed.
 pub(super) fn motions(
     files: &Files,

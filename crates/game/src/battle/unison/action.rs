@@ -1,6 +1,6 @@
 //! Resolve scene participant tracks through the ordinary attack owner.
 use super::*;
-use crate::battle::normal;
+use crate::battle::{model, normal};
 use resonance_content::{
     battle_action::{ActionPose, ContactAttachments},
     battle_normal::Event,
@@ -131,13 +131,8 @@ pub(super) fn prepare(
         model.weapons.retain(|old| old.slot != weapon.slot);
         model.weapons.push(Arc::clone(weapon));
     }
-    let pose = |source: ActionPose| {
-        prepare_pose(
-            source,
-            crate::battle::model::motion(Some(&model), source.clip),
-            actor.null_motions,
-        )
-    };
+    let pose =
+        |source| model::action_pose_or_hold(&model, source, empty_pose(source, actor.null_motions));
     let events = &mut attack.events;
     if track.is_some() {
         events.push((0, AttackEvent::Braking(0.55)));
@@ -313,30 +308,6 @@ fn empty_pose(pose: ActionPose, null_motions: &BTreeSet<u16>) -> bool {
     pose.clip < 100 && null_motions.contains(&pose.clip)
 }
 
-fn prepare_pose(
-    source: ActionPose,
-    motion: Option<resonance_battle::MotionBinding>,
-    null_motions: &BTreeSet<u16>,
-) -> Result<Option<resonance_battle::AttackPose>> {
-    let null = empty_pose(source, null_motions);
-    anyhow::ensure!(
-        !null || motion.is_none(),
-        "combination motion {} is both present and authored empty",
-        source.clip
-    );
-    if null {
-        return Ok(None);
-    }
-    Ok(Some(resonance_battle::AttackPose {
-        motion: motion.with_context(|| format!("missing combination motion {}", source.clip))?,
-        start: source.start,
-        end: source.end,
-        rate: source.rate,
-        blend: source.blend,
-        repeat: source.repeat,
-    }))
-}
-
 /// Callback clocks pause for each admitted pose blend, like the action tracks.
 pub(super) fn elapsed(source: &UnisonTrack, tick: u16) -> Result<u16> {
     let mut holds = 0u16;
@@ -372,20 +343,9 @@ mod tests {
             repeat: false,
         };
         let nulls = BTreeSet::from([46, 100]);
-        assert!(prepare_pose(pose, None, &nulls)?.is_none());
-        assert!(prepare_pose(pose, None, &BTreeSet::new()).is_err());
-        let motion = resonance_battle::MotionBinding {
-            model: resonance_battle::ResourceId(1),
-            clip: 46,
-        };
-        assert!(prepare_pose(pose, Some(motion), &nulls).is_err());
-        assert_eq!(
-            prepare_pose(pose, Some(motion), &BTreeSet::new())?
-                .unwrap()
-                .motion,
-            motion
-        );
-        assert!(prepare_pose(ActionPose { clip: 100, ..pose }, None, &nulls).is_err());
+        assert!(empty_pose(pose, &nulls));
+        assert!(!empty_pose(pose, &BTreeSet::new()));
+        assert!(!empty_pose(ActionPose { clip: 100, ..pose }, &nulls));
 
         let mut track = UnisonTrack {
             duration: 169,

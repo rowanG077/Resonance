@@ -2,17 +2,24 @@ use super::*;
 
 pub(super) fn resources(
     files: &Files,
-    character: u8,
+    member: &resonance_events::party::Member,
     model: &resonance_battle::ModelDefinition,
 ) -> Result<(
     Vec<ActionDefinition>,
     Arc<resonance_battle::ControlDefinition>,
 )> {
     let mut resources = ActionResources::default();
-    let mut snapshot = files
+    let library = files
         .library()
-        .context("normal fixture requires a library")?
-        .snapshot();
+        .context("normal fixture requires a library")?;
+    let mut snapshot = library.snapshot();
+    let body = library
+        .catalogue::<resonance_content::costumes::Entry>()?
+        .get(member.costume.battle_costume(library)?)?
+        .battle
+        .as_ref()
+        .context("normal fixture requires a battle model")?;
+    let null_motions = snapshot.capture_resource(body)?.null_motions;
     let common = EffectResource {
         bank: Some(Arc::new(
             resonance_content::battle_effect::document::capture(
@@ -31,9 +38,8 @@ pub(super) fn resources(
         resonance_content::battle_effect::TINTS_PATH,
         resonance_content::preparation::JSON_LIMIT,
     )?;
-    let owner = native_key::<resonance_content::characters::Entry>(files, u32::from(character))?;
     let recoil = battle::recoil::Parameters::load(files)?;
-    let profile = profiles.member(&owner)?;
+    let profile = profiles.member(&member.character)?;
     let bindings = resonance_content::battle_normal::document::Role::ALL
         .into_iter()
         .map(|role| {
@@ -50,6 +56,7 @@ pub(super) fn resources(
                     voices_enabled: profile.profile.voices.is_some(),
                     recoil: &recoil,
                     model: Some(model),
+                    null_motions: &null_motions,
                     common: &common,
                     tints: Some(&tints),
                 },

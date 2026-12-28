@@ -79,6 +79,7 @@ pub(crate) fn prepare_host(
                         track,
                         resonance_battle::NormalAttack::Neutral,
                         Some(actor.model),
+                        actor.null_motions,
                     )?
                     .execution
             }

@@ -127,7 +127,9 @@ impl Resources<'_> {
                 .get(&normal.action)
                 .context("uncaptured normal action")?;
             let mut action = match &selected.execution {
-                Execution::Normal { track } => self.prepare_normal(&source, track, role, model)?,
+                Execution::Normal { track } => {
+                    self.prepare_normal(&source, track, role, model, null_motions)?
+                }
                 Execution::Martial(_) => {
                     self.authored(&source, &normal.action, selected, model, 0)?
                 }
