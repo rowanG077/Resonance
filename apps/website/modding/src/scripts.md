@@ -10,9 +10,15 @@ To write your own gameplay task from scratch, start with
 
 ## Locate the branch first
 
-Open `local/steam-assets/fields/iselia-0332/field.jsonc` and follow `script`
-to `fields/iselia-0332/scenario.sym`. Search for the caller, `spawned_1010`,
-and follow its `secondary_message` argument to the door message.
+Inspect the field definition.
+
+```sh
+./resonance --no-default-mods --check-mods fields/iselia-0332/field.jsonc
+```
+
+Follow `script` to `local/steam-assets/fields/iselia-0332/scenario.sym`.
+Find the caller, `spawned_1010`, and follow its `secondary_message`
+argument to the door message.
 
 Find `line_0018` in the English table at
 `localization/english/fields/iselia-0332/scenario.messages`.
@@ -25,7 +31,8 @@ the circle in this part of Iselia before your first trip to Martel Temple.
 
 ## Change a single line
 
-Create `workshop/door/localization/english/fields/iselia-0332/scenario.messages.patch`
+Run `./resonance mod init workshop/door`, then create
+`workshop/door/localization/english/fields/iselia-0332/scenario.messages.patch`
 from this template. Replace the entire placeholder after `-` with the
 `line_0018` declaration from your English table. Include its indentation
 and semicolon. Keep both signs in column one and end the file with a newline.
@@ -116,6 +123,7 @@ following shell workflow on macOS and Linux. Run it in a fresh workspace.
 Keep both working files **outside** the mod.
 
 ```sh
+./resonance mod init workshop/translation
 mkdir -p workshop/translation/localization/english/fields/iselia-0332
 cp local/steam-assets/localization/english/fields/iselia-0332/scenario.messages workshop/before.messages
 cp workshop/before.messages workshop/after.messages

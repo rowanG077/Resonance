@@ -172,6 +172,7 @@ mod tests {
         write(gate, b"task entry() { native::set_event_bit(1); end; }\n")?;
         write(script, b"shadowed base source")?;
         let layer = tempfile::tempdir()?;
+        crate::library::init_mod(layer.path())?;
         let selected = layer.path().join(script);
         std::fs::create_dir_all(selected.parent().unwrap())?;
         std::fs::write(&selected, source)?;

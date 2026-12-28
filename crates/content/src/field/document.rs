@@ -35,12 +35,16 @@ pub fn capture_scene(
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
+    #[asset_schema(as = "crate::media::links::ScriptFile")]
     pub script: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<EntryTask>,
+    #[asset_schema(as = "crate::media::links::FieldSceneFile")]
     pub scene: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[asset_schema(as = "Option<crate::media::links::MeshFile>")]
     pub collision: Option<String>,
+    #[asset_schema(as = "crate::media::links::FieldActorsFile")]
     pub actors: String,
     #[serde(
         default,
@@ -107,6 +111,13 @@ impl EntryTask {
 pub type Key = crate::resources::Key<Definition>;
 pub type Catalogue = crate::resources::Catalogue<Definition>;
 pub type ModelKey = crate::resources::Key<Model>;
+
+pub(crate) const CAMERAS: &str = "bindings/cameras.jsonc";
+
+#[derive(Deserialize, symphonia_script::AssetSchema)]
+#[serde(transparent)]
+#[asset_schema(as = "BTreeMap<u32, crate::media::links::CameraFile>")]
+pub(crate) struct CameraBindings(crate::library::Mappings);
 
 impl crate::resources::Resource for Definition {
     const FAMILY: &'static str = "field";
@@ -176,21 +187,9 @@ impl Definition {
         let path = key.entry_path();
         let namespace = snapshot.library().clone();
         let mut field = self
-            .assemble_documents(
-                key,
-                &namespace,
-                |path| {
-                    ensure!(!cancelled(), "field preparation cancelled");
-                    snapshot.read(path, 64 * 1024 * 1024)
-                },
-                common,
-            )
+            .assemble_documents(key, &namespace, snapshot.reader(&cancelled), common)
             .with_context(|| format!("assemble {path}"))?;
-        for part in field
-            .parts
-            .iter()
-            .chain(field.actors.iter().flat_map(|actor| &actor.parts))
-        {
+        for part in field.all_parts() {
             for texture in part
                 .materials
                 .iter()
@@ -203,15 +202,10 @@ impl Definition {
         }
         snapshot.read(&field.toon_ramp, 64 * 1024 * 1024)?;
         captured(snapshot, &mut field)?;
-        let mut read = |path: &str| {
-            ensure!(!cancelled(), "field preparation cancelled");
-            snapshot.read(path, 64 * 1024 * 1024)
-        };
+        use crate::media::Reader as _;
+        let mut read = snapshot.reader(&cancelled);
         prepare_clips(
-            field
-                .parts
-                .iter_mut()
-                .chain(field.actors.iter_mut().flat_map(|actor| &mut actor.parts)),
+            field.all_parts_mut(),
             &mut read,
             None,
             common,
@@ -219,17 +213,18 @@ impl Definition {
         )?;
         field.validate().with_context(|| format!("field {key}"))?;
         for resource in self.references().chain(field.references()) {
-            read(resource).with_context(|| format!("referenced by {path}"))?;
+            read.read(resource)
+                .with_context(|| format!("referenced by {path}"))?;
         }
-        read(&field.effects)?;
         let effects = &namespace
             .document::<settings::Settings>(&field.effects)?
             .effects;
         for texture in effects.references() {
-            read(texture).with_context(|| format!("referenced by {}", field.effects))?;
+            read.read(texture)
+                .with_context(|| format!("referenced by {}", field.effects))?;
         }
         for overlay in field.overlays.values() {
-            let art = crate::effect::OverlayArt::load(overlay, &mut read)?;
+            let art = crate::effect::OverlayArt::load(overlay, |p| read.read(p))?;
             art.validate().with_context(|| overlay.clone())?;
             for (index, texture) in art.textures.iter().enumerate() {
                 if overlay == crate::input_prompts::FIELD_BANK_PATH
@@ -244,10 +239,12 @@ impl Definition {
                     );
                 }
                 for path in texture.iter().flat_map(|texture| &texture.images) {
-                    read(path).with_context(|| format!("referenced by {overlay}"))?;
+                    read.read(path)
+                        .with_context(|| format!("referenced by {overlay}"))?;
                 }
             }
         }
+        drop(read);
         if field
             .overlays
             .values()
@@ -283,14 +280,11 @@ impl Definition {
         &self,
         key: &Key,
         namespace: &crate::library::Library,
-        mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
+        mut read: impl crate::media::Reader,
     ) -> Result<FieldAssets> {
         let mut field = self.assemble_documents(key, namespace, &mut read, None)?;
         prepare_clips(
-            field
-                .parts
-                .iter_mut()
-                .chain(field.actors.iter_mut().flat_map(|actor| &mut actor.parts)),
+            field.all_parts_mut(),
             &mut read,
             None,
             None,
@@ -307,23 +301,22 @@ impl Definition {
         &self,
         key: &Key,
         namespace: &crate::library::Library,
-        mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
+        mut read: impl crate::media::Reader,
         common: Option<&Common>,
     ) -> Result<FieldAssets> {
         self.validate()?;
         let mut scene: Scene = json(&mut read, &self.scene)?;
         let mut doors = Vec::new();
         for part in &mut scene.parts {
-            let mesh = read(&part.mesh)?;
+            let mesh = read.read(&part.mesh)?;
             if part.resource == 0 {
                 doors.extend(super::doors::decode(&mesh, part.translation)?);
             }
             Common::prepare_geometry(part, mesh, common).with_context(|| part.mesh.clone())?;
         }
         let collision = match &self.collision {
-            Some(path) => {
-                collision_mesh::decode(&read(path)?).with_context(|| format!("decode {path}"))?
-            }
+            Some(path) => collision_mesh::decode(&read.read(path)?)
+                .with_context(|| format!("decode {path}"))?,
             None => Collision::default(),
         };
         let bindings: Actors = json(&mut read, &self.actors)?;
@@ -332,13 +325,13 @@ impl Definition {
         let (actors, model_bindings) = bindings
             .assemble(namespace, &mut read, common)
             .with_context(|| self.actors.clone())?;
-        read(&scene.effects)?;
+        read.read(&scene.effects)?;
         let shared = namespace.document::<settings::Settings>(&scene.effects)?;
         let particles = shared.resolve_particles(scene.particles);
         let save_point = shared.resolve_save_point(scene.save_point, &model_bindings)?;
         let field = FieldAssets {
             joint_mappings: {
-                read(JOINT_MAPPINGS)?;
+                read.read(JOINT_MAPPINGS)?;
                 namespace.document_arc(JOINT_MAPPINGS)?
             },
             key: key.clone(),
@@ -359,7 +352,7 @@ impl Definition {
                     validate_path(&path)?;
                     Ok((
                         id,
-                        crate::camera_motion::CameraMotion::decode(&read(&path)?)
+                        crate::camera_motion::CameraMotion::decode(&read.read(&path)?)
                             .with_context(|| path)?,
                     ))
                 })
@@ -386,11 +379,12 @@ impl Definition {
     }
 }
 
-type Motions = BTreeMap<String, (Arc<[u8]>, Arc<crate::animation::NamedMotion>)>;
+type Motions =
+    BTreeMap<crate::animation::MotionRef, (Arc<[u8]>, Arc<crate::animation::NamedMotion>)>;
 
 fn prepare_clips<'a>(
     parts: impl Iterator<Item = &'a mut ScenePart>,
-    read: &mut impl FnMut(&str) -> Result<Arc<[u8]>>,
+    read: &mut impl crate::media::Reader,
     bank: Option<u32>,
     common: Option<&Common>,
     motions: &mut Motions,
@@ -404,29 +398,35 @@ fn prepare_clips<'a>(
         joints: &'a crate::JointMap,
         motion: Option<Arc<crate::animation::Motion>>,
     }
-    struct Job<'a> {
-        path: String,
-        bytes: Arc<[u8]>,
+    struct Request<'a> {
         named: Option<Arc<crate::animation::NamedMotion>>,
         targets: Vec<Target<'a>>,
     }
+    struct Job<'a> {
+        bytes: Arc<[u8]>,
+        clips: BTreeMap<crate::animation::MotionRef, Request<'a>>,
+    }
     impl Job<'_> {
         fn prepare(&mut self, common: Option<&Common>) -> Result<()> {
-            let named = match common {
-                Some(common) => common.decode(&self.path, &self.bytes)?,
-                None => match &self.named {
+            let mut sources = crate::MotionSources::new();
+            for (reference, request) in &mut self.clips {
+                let named = match &request.named {
                     Some(named) => named.clone(),
-                    None => Arc::new(crate::animation::NamedMotion::decode(&self.bytes)?),
-                },
-            };
-            for target in &mut self.targets {
-                target.motion = Some(
-                    named
-                        .bind_shared(target.bones, target.joints)
-                        .with_context(|| format!("decode field motion {}", self.path))?,
-                );
+                    None => match common {
+                        Some(common) => common.decode(reference, &self.bytes, &mut sources)?,
+                        None => crate::MotionSource::capture(&mut sources, reference, &self.bytes)?
+                            .named(reference)?,
+                    },
+                };
+                for target in &mut request.targets {
+                    target.motion = Some(
+                        named
+                            .bind_shared(target.bones, target.joints)
+                            .with_context(|| format!("decode field motion {reference:?}"))?,
+                    );
+                }
+                request.named = Some(named);
             }
-            self.named = Some(named);
             Ok(())
         }
     }
@@ -437,35 +437,40 @@ fn prepare_clips<'a>(
             (0..part.clips.len())
                 .map(|index| {
                     part.retained_motion(index)
-                        .map(|(bytes, motion)| (bytes.clone(), motion.clone()))
+                        .map(|(input, motion)| (input.clone(), motion.clone()))
                 })
                 .collect()
         })
         .collect();
     let mut sources = vec![Vec::new(); parts.len()];
-    let mut jobs = BTreeMap::<String, Job<'_>>::new();
+    let mut jobs = BTreeMap::<crate::media::StorageKey, Job<'_>>::new();
     for (part_index, part) in parts.iter().enumerate() {
         for (clip_index, clip) in part.clips.iter().enumerate() {
             if bank.is_some_and(|bank| clip.animation_resource != Some(bank)) {
                 continue;
             }
-            if !jobs.contains_key(&clip.motion) {
-                let bytes = read(&clip.motion)?;
-                let named = motions
-                    .get(&clip.motion)
-                    .filter(|(captured, _)| crate::same_bytes(captured, &bytes))
-                    .map(|(_, named)| named.clone());
-                jobs.insert(
-                    clip.motion.clone(),
-                    Job {
-                        path: clip.motion.clone(),
+            let reference = read.resolve(&clip.motion)?.motion()?;
+            let job = match jobs.entry(reference.source.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let bytes = read.read(&clip.motion)?;
+                    entry.insert(Job {
                         bytes,
-                        named,
-                        targets: Vec::new(),
-                    },
-                );
-            }
-            jobs.get_mut(&clip.motion).unwrap().targets.push(Target {
+                        clips: BTreeMap::new(),
+                    })
+                }
+            };
+            let request = job
+                .clips
+                .entry(reference)
+                .or_insert_with_key(|reference| Request {
+                    named: motions
+                        .get(reference)
+                        .filter(|(captured, _)| crate::same_bytes(captured, &job.bytes))
+                        .map(|(_, named)| named.clone()),
+                    targets: Vec::new(),
+                });
+            request.targets.push(Target {
                 part: part_index,
                 clip: clip_index,
                 bones: &part.bone_names,
@@ -508,16 +513,22 @@ fn prepare_clips<'a>(
         jobs.iter_mut().try_for_each(|job| job.prepare(common))?;
     }
     for job in jobs {
-        let named = job.named.unwrap();
-        let mut retained_parts = BTreeSet::new();
-        for target in job.targets {
-            results[target.part][target.clip] = Some((job.bytes.clone(), target.motion.unwrap()));
-            if common.is_some() && retained_parts.insert(target.part) {
-                sources[target.part].push(named.clone());
+        for (reference, request) in job.clips {
+            let named = request.named.unwrap();
+            let mut retained_parts = BTreeSet::new();
+            for target in request.targets {
+                let input = crate::MotionInput {
+                    reference: reference.clone(),
+                    bytes: job.bytes.clone(),
+                };
+                results[target.part][target.clip] = Some((input, target.motion.unwrap()));
+                if common.is_some() && retained_parts.insert(target.part) {
+                    sources[target.part].push(named.clone());
+                }
             }
-        }
-        if common.is_none() {
-            motions.insert(job.path, (job.bytes, named));
+            if common.is_none() {
+                motions.insert(reference, (job.bytes.clone(), named));
+            }
         }
     }
     for ((part, prepared), sources) in parts.into_iter().zip(results).zip(sources) {
@@ -531,12 +542,14 @@ fn prepare_clips<'a>(
 pub struct Scene {
     pub parts: Vec<ScenePart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[asset_schema(as = "Option<crate::media::links::ImageFile>")]
     pub panorama: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub water: Option<FieldWater>,
     #[serde(default, skip_serializing_if = "EnvironmentDocument::is_empty")]
     pub environment: EnvironmentDocument,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[asset_schema(as = "BTreeMap<u32, crate::media::links::CameraFile>")]
     pub camera_tracks: BTreeMap<u32, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub texture_animations: Vec<FieldTextureAnimation>,
@@ -545,6 +558,7 @@ pub struct Scene {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contact_shadow: Option<ContactShadow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[asset_schema(as = "Option<crate::media::links::ImageFile>")]
     pub toon_ramp: Option<String>,
     #[serde(rename = "settings")]
     pub effects: String,
@@ -553,6 +567,7 @@ pub struct Scene {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub particles: Option<BTreeMap<i32, crate::effect::FlutterRecipe>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[asset_schema(as = "BTreeMap<i32, crate::media::links::OverlayFile>")]
     pub overlays: BTreeMap<i32, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_point: Option<settings::SavePointText>,
@@ -579,6 +594,7 @@ pub struct Model {
     #[serde(flatten, with = "crate::model_parts")]
     pub parts: Vec<ScenePart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[asset_schema(as = "Option<crate::media::links::MeshFile>")]
     pub collision: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_geometry: Vec<String>,
@@ -631,7 +647,7 @@ impl Model {
             crate::resources::property(
                 format!("$[\"service_motions\"][{}]", serde_json::to_string(role)?),
                 (|| -> Result<()> {
-                    validate_path(&binding.motion)?;
+                    crate::animation::validate_reference(&binding.motion)?;
                     ensure!(
                         self.parts.first().is_some_and(|part| part
                             .clips
@@ -652,10 +668,7 @@ impl Model {
 #[cfg(test)]
 mod visibility_tests;
 
-fn json<T: DeserializeOwned>(
-    read: &mut impl FnMut(&str) -> Result<Arc<[u8]>>,
-    path: &str,
-) -> Result<T> {
+fn json<T: DeserializeOwned>(read: &mut impl crate::media::Reader, path: &str) -> Result<T> {
     validate_path(path)?;
-    crate::library::decode(&read(path)?).with_context(|| format!("decode {path}"))
+    crate::library::decode(&read.read(path)?).with_context(|| format!("decode {path}"))
 }

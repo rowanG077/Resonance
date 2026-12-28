@@ -1,6 +1,6 @@
 //! Named terrain tiles, collision and Steam water animation.
 use super::*;
-use resonance_content::{TextureAnimation, TextureInterpolation};
+use resonance_content::{TextureAnimation, TextureInterpolation, media::Binding};
 
 pub(super) fn filename(template: &str, row: u8, column: u8) -> Result<String> {
     let parts = template.split("%c").collect::<Vec<_>>();
@@ -137,10 +137,18 @@ impl Animations {
     }
 }
 
+/// A continent shares identical mip chains while every tile slot keeps its own name.
+#[derive(Default)]
+struct Textures {
+    files: BTreeMap<Vec<u8>, String>,
+    members: BTreeMap<String, Binding>,
+}
+
 fn tile(
     source: &Source,
     library: &Path,
     animations: &Animations,
+    textures: &mut Textures,
     resource: &str,
     owner: &str,
     alternate: bool,
@@ -161,6 +169,7 @@ fn tile(
         group.surface = surface(group.surface)?.index() as u32;
     }
     ensure!(!groups.is_empty(), "world tile collision is empty");
+    let (terrain, cell) = owner.rsplit_once('/').context("missing terrain owner")?;
     let prefix = if alternate { "alternate-" } else { "" };
     let path = format!("{owner}/{prefix}collision.glb");
     output::write(
@@ -172,20 +181,36 @@ fn tile(
         let Some(body) = package.reference(slot)? else {
             continue;
         };
-        let motions = package
-            .reference(slot + 1)?
-            .map(|name| vec![(0, name.to_owned())])
-            .unwrap_or_default();
-        let (mut part, native) = preview_model::part(
+        ensure!(
+            package.reference(slot + 1)?.is_none(),
+            "unexpected terrain motion"
+        );
+        let label = format!("{prefix}part-{}", parts.len());
+        let (mut part, native) = crate::model::cook_with_textures(
             source,
             library,
             body,
             owner,
-            &format!("{prefix}part-{}", parts.len()),
-            &motions,
+            &label,
+            None,
+            |index, bytes| {
+                let member = format!("{cell}-{label}-slot-{index}");
+                let page = textures.files.len();
+                let source =
+                    resonance_importer::output::shared_path(&mut textures.files, bytes, |bytes| {
+                        let path = format!("_packed/{terrain}/texture-{page}.ktx2");
+                        output::write(&library.join(&path), bytes)?;
+                        Ok(path)
+                    })?;
+                let entry = Binding::file(source);
+                ensure!(
+                    textures.members.insert(member.clone(), entry).is_none(),
+                    "duplicate terrain texture {terrain}#{member}"
+                );
+                Ok(format!("{terrain}#{member}"))
+            },
         )?;
         part.resource = slot as u16;
-        part.autoplay = !part.clips.is_empty();
         native.order_by_group(&mut part);
         for (mesh, material) in native
             .meshes
@@ -231,6 +256,7 @@ pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result
     let mut count = [0, 0];
     for (index, name) in ["sylvarant", "tethe-alla"].into_iter().enumerate() {
         let mut terrain = Vec::new();
+        let mut textures = Textures::default();
         for row in 0..world::TILE_ROWS {
             for column in 0..world::TILE_COLUMNS {
                 let owner = format!("world/{name}/terrain/column-{column:02}-row-{row:02}");
@@ -239,8 +265,16 @@ pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result
                     axis.as_bytes()[row],
                     axis.as_bytes()[column],
                 )?;
-                tile(source, library, &animations, &base, &owner, false)
-                    .with_context(|| format!("world {name} tile {column},{row}"))?;
+                tile(
+                    source,
+                    library,
+                    &animations,
+                    &mut textures,
+                    &base,
+                    &owner,
+                    false,
+                )
+                .with_context(|| format!("world {name} tile {column},{row}"))?;
                 count[0] += 1;
                 let alternate = filename(
                     templates[index * 2 + 1],
@@ -248,7 +282,15 @@ pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result
                     axis.as_bytes()[column],
                 )?;
                 let alternate = if source.contains(&alternate)? {
-                    tile(source, library, &animations, &alternate, &owner, true)?;
+                    tile(
+                        source,
+                        library,
+                        &animations,
+                        &mut textures,
+                        &alternate,
+                        &owner,
+                        true,
+                    )?;
                     count[1] += 1;
                     Some(format!("{owner}/alternate.jsonc"))
                 } else {
@@ -262,6 +304,11 @@ pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result
                 });
             }
         }
+        resonance_importer::media::write(
+            library,
+            &format!("world/{name}/terrain"),
+            &textures.members,
+        )?;
         let continent = document::Continent { terrain };
         let path = format!("world/{name}/continent.jsonc");
         continent.validate(&path)?;
@@ -288,12 +335,13 @@ mod tests {
             source,
             output.path(),
             &Animations::read(source, image)?,
+            &mut Textures::default(),
             "62.pac",
-            "terrain",
+            "terrain/ossa",
             false,
         )?;
         let terrain: document::Terrain =
-            resonance_importer::authoring::read_json(output.path(), "terrain/terrain.jsonc")?;
+            resonance_importer::authoring::read_json(output.path(), "terrain/ossa/terrain.jsonc")?;
         let mut draws: Vec<_> = terrain.parts[0].materials.iter().enumerate().collect();
         draws.sort_by_key(|(_, material)| material.draw_order);
         assert_eq!(

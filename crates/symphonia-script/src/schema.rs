@@ -49,12 +49,20 @@ pub enum Shape {
     Reference {
         family: String,
     },
+    /// String-valued fields can point to named assets while retaining ordinary
+    /// string operations and assignments in patches.
+    StringReference {
+        string: TypeId,
+        family: String,
+    },
 }
 
 impl Shape {
     fn children(&self) -> Vec<TypeId> {
         match self {
-            Shape::Option(id) | Shape::Alias(id) => vec![*id],
+            Shape::Option(id) | Shape::Alias(id) | Shape::StringReference { string: id, .. } => {
+                vec![*id]
+            }
             Shape::List { element, .. } => vec![*element],
             Shape::Tuple(items) => items.clone(),
             Shape::Map { key, value } => vec![*key, *value],
@@ -133,12 +141,12 @@ pub struct Graph {
 pub type ResourceReference = (String, String, String);
 
 /// Keep the path on the call stack; only a discovered resource key needs a formatted string.
-struct ReferencePath<'a, const COLLECT: bool> {
+struct Traversal<'a, const COLLECT: bool, const COMPACT: bool = false> {
     path: &'a dyn std::fmt::Display,
     found: &'a mut Vec<ResourceReference>,
 }
 
-impl<'a, const COLLECT: bool> ReferencePath<'a, COLLECT> {
+impl<'a, const COLLECT: bool, const COMPACT: bool> Traversal<'a, COLLECT, COMPACT> {
     fn root(found: &'a mut Vec<ResourceReference>) -> Self {
         Self { path: &"$", found }
     }
@@ -146,10 +154,10 @@ impl<'a, const COLLECT: bool> ReferencePath<'a, COLLECT> {
     fn member<R>(
         &mut self,
         suffix: std::fmt::Arguments<'_>,
-        f: impl FnOnce(&mut ReferencePath<'_, COLLECT>) -> R,
+        f: impl FnOnce(&mut Traversal<'_, COLLECT, COMPACT>) -> R,
     ) -> R {
         if COLLECT {
-            f(&mut ReferencePath {
+            f(&mut Traversal {
                 path: &format_args!("{}{suffix}", self.path),
                 found: self.found,
             })
@@ -181,7 +189,7 @@ impl Graph {
             value,
             enclosing_depth,
             None,
-            &mut ReferencePath::<true>::root(&mut found),
+            &mut Traversal::<true>::root(&mut found),
         )?;
         Ok((wire, found))
     }
@@ -243,10 +251,14 @@ impl Graph {
     pub fn contains(&self, id: TypeId) -> bool {
         id.0 < self.nodes.len()
     }
-    pub fn resolve_alias(&self, mut id: TypeId) -> TypeId {
+    pub fn resolve_alias(&self, id: TypeId) -> TypeId {
+        self.resolve_type::<false>(id)
+    }
+    fn resolve_type<const COLLECT: bool>(&self, mut id: TypeId) -> TypeId {
         for _ in 0..self.nodes.len() {
             match self.get(id).shape {
                 Shape::Alias(next) => id = next,
+                Shape::StringReference { string, .. } if !COLLECT => id = string,
                 _ => return id,
             }
         }
@@ -294,6 +306,11 @@ impl Graph {
             }
             if node.shape.children().iter().any(|id| !self.contains(*id)) {
                 return Err(format!("invalid child type in {}", node.name));
+            }
+            if let Shape::StringReference { string, .. } = node.shape
+                && !matches!(self.get(string).shape, Shape::String)
+            {
+                return Err(format!("invalid string reference in {}", node.name));
             }
         }
         for index in 0..self.nodes.len() {
@@ -639,34 +656,46 @@ impl Graph {
         self.normal(root, value, 0)
             .map_err(|error| format!("{}: {error}", self.get(root).name))
     }
+    /// Omit record fields matching their serialized Rust defaults. Callers must
+    /// check the result against the original when untagged cases can overlap.
+    pub fn omit_defaults(&self, root: TypeId, value: Value) -> Result<Value, String> {
+        self.check()?;
+        self.normal_at(
+            root,
+            value,
+            0,
+            None,
+            &mut Traversal::<false, true>::root(&mut Vec::new()),
+        )
+    }
     fn normal(&self, id: TypeId, value: Value, depth: usize) -> Result<Value, String> {
         self.normal_at(
             id,
             value,
             depth,
             None,
-            &mut ReferencePath::<false>::root(&mut Vec::new()),
+            &mut Traversal::<false>::root(&mut Vec::new()),
         )
     }
-    fn normal_at<const COLLECT: bool>(
+    fn normal_at<const COLLECT: bool, const COMPACT: bool>(
         &self,
         id: TypeId,
         value: Value,
         depth: usize,
         unused: Option<&mut Map<String, Value>>,
-        refs: &mut ReferencePath<'_, COLLECT>,
+        refs: &mut Traversal<'_, COLLECT, COMPACT>,
     ) -> Result<Value, String> {
         if depth > 128 {
             return Err("asset nesting exceeds 128 levels".into());
         }
-        let id = self.resolve_alias(id);
+        let id = self.resolve_type::<COLLECT>(id);
         let fail = || format!("expected {}", self.get(id).name);
         Ok(match &self.get(id).shape {
             Shape::Json => value,
             Shape::Unit if value.is_null() => value,
             Shape::Bool if value.is_boolean() => value,
             Shape::String if value.is_string() => value,
-            Shape::Reference { family } => {
+            Shape::Reference { family } | Shape::StringReference { family, .. } => {
                 refs.reference(family, value.as_str().ok_or_else(fail)?);
                 value
             }
@@ -738,12 +767,15 @@ impl Graph {
                     return Err(fail());
                 };
                 let mut result = Map::new();
-                let key_shape = COLLECT.then(|| &self.get(self.resolve_alias(*key)).shape);
+                let key_shape = COLLECT.then(|| &self.get(self.resolve_type::<true>(*key)).shape);
                 for (wire, value) in values {
                     let name = Self::key_text(self.decode_key(*key, &wire)?)?;
                     let value = refs
                         .member(format_args!("[{name:?}]"), |child| {
-                            if let Some(Shape::Reference { family }) = key_shape {
+                            if let Some(
+                                Shape::Reference { family } | Shape::StringReference { family, .. },
+                            ) = key_shape
+                            {
                                 child.reference(family, &name);
                             }
                             self.normal_at(*ty, value, depth + 1, None, child)
@@ -763,13 +795,14 @@ impl Graph {
                 for field in fields.iter().filter(|f| !f.flatten) {
                     let value = rest.remove(&field.name).or_else(|| field.default.clone());
                     if let Some(value) = value {
-                        result.insert(
-                            field.name.clone(),
-                            refs.member(format_args!("[{:?}]", field.name), |child| {
+                        let value = refs
+                            .member(format_args!("[{:?}]", field.name), |child| {
                                 self.normal_at(field.ty, value, depth + 1, None, child)
                             })
-                            .map_err(|e| format!("[{:?}]: {e}", field.name))?,
-                        );
+                            .map_err(|e| format!("[{:?}]: {e}", field.name))?;
+                        if !COMPACT || field.default.as_ref() != Some(&value) {
+                            result.insert(field.name.clone(), value);
+                        }
                     } else if !field.optional {
                         return Err(format!("missing field {:?}", field.name));
                     }
@@ -893,7 +926,7 @@ impl Graph {
         let enum_id = self.enum_owner(owner).ok_or("expected enum value")?;
         let mut source = self.project(owner, wire)?;
         let mut found = Vec::new();
-        let mut refs = ReferencePath::<false>::root(&mut found);
+        let mut refs = Traversal::<false>::root(&mut found);
         if owner == enum_id {
             return self.decode_enum(enum_id, source, 0, None, &mut refs);
         }
@@ -919,20 +952,20 @@ impl Graph {
         values.extend(common);
         Ok((index, Value::Object(values)))
     }
-    fn decode_enum<const COLLECT: bool>(
+    fn decode_enum<const COLLECT: bool, const COMPACT: bool>(
         &self,
         owner: TypeId,
         value: Value,
         depth: usize,
         unused: Option<&mut Map<String, Value>>,
-        refs: &mut ReferencePath<'_, COLLECT>,
+        refs: &mut Traversal<'_, COLLECT, COMPACT>,
     ) -> Result<(usize, Value), String> {
         let Shape::Enum { tag, variants } = &self.get(owner).shape else {
             return Err("expected enum".into());
         };
         let tagged = |value: Value,
                       mut unused: Option<&mut Map<String, Value>>,
-                      refs: &mut ReferencePath<'_, COLLECT>| {
+                      refs: &mut Traversal<'_, COLLECT, COMPACT>| {
             let find = |label: &str| {
                 variants
                     .iter()
@@ -996,7 +1029,7 @@ impl Graph {
                 return Err("unit variant has a payload".into());
             }
             let variant = &variants[index];
-            let normalize = |child: &mut ReferencePath<'_, COLLECT>| {
+            let normalize = |child: &mut Traversal<'_, COLLECT, COMPACT>| {
                 self.normal_at(variant.ty, payload, depth + 1, sibling_fields, child)
             };
             let payload = match tag {
@@ -1011,7 +1044,7 @@ impl Graph {
         }
         let select = |value: &Value,
                       mut unused: Option<&mut Map<String, Value>>,
-                      refs: &mut ReferencePath<'_, COLLECT>| {
+                      refs: &mut Traversal<'_, COLLECT, COMPACT>| {
             let start = refs.found.len();
             let error = if matches!(tag, Tag::Untagged) {
                 format!("no matching variant of {}", self.get(owner).name)

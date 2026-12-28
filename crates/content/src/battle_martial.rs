@@ -630,7 +630,7 @@ mod authored_tests {
             "motions": {"strike": {"file": "battle/artes/example/motion.glb", "joints": {}}},
             "execution": {
                 "kind": "martial", "duration": 20, "chain_at": 16, "recovery": 4,
-                "events": [[0, {"effect": "battle/effects/example"}], [6, {"forward": 2.0}]],
+                "events": [[0, {"effect": "battle/effects/example#main"}], [6, {"forward": 2.0}]],
                 "pose_sequence": [{"start": {"at": 0}, "pose": {"clip": "strike"}}]
             }
         })
@@ -649,7 +649,7 @@ mod authored_tests {
             ("battle/artes/example/action.jsonc", document.clone()),
             (
                 "battle/effects/example/effect.jsonc",
-                serde_json::json!({"programs":[[]]}),
+                serde_json::json!({"programs":{"main":[]}}),
             ),
         ] {
             let path = root.path().join(path);
@@ -751,7 +751,7 @@ mod authored_tests {
         )?;
         publish("characters/lloyd/learning.jsonc", serde_json::json!({}))?;
         publish(
-            "audio/sounds/speech/english/btlstr/line-0094/sound.jsonc",
+            "audio/sounds/speech/btlstr/line-0094/sound.jsonc",
             serde_json::json!({
                 "kind":"voice", "source":{"silence":{"frames":1,"sample_rate":22050,"channels":1}}
             }),
@@ -771,23 +771,37 @@ mod authored_tests {
             }),
         )?;
         let imported_artwork = [
-            "battle/arenas/tethealla-base-2/effects/color/textures/atlas-9-0.ktx2",
-            "battle/effects/common/textures/atlas-0-19.ktx2",
-            "battle/effects/common/textures/atlas-0-37.ktx2",
-            "battle/effects/techniques/textures/atlas-0-23.ktx2",
-            "battle/effects/techniques/textures/atlas-0-26.ktx2",
-            "battle/effects/techniques/textures/atlas-0-28.ktx2",
-            "battle/effects/techniques/textures/atlas-0-48.ktx2",
-            "battle/effects/techniques/textures/atlas-0-91.ktx2",
+            "battle/arenas/tethealla-base-2/effects/sprites#ray",
+            "battle/effects/common/sprites#opaque",
+            "battle/effects/common/sprites#streak",
+            "battle/effects/techniques/sprites#glint",
+            "battle/effects/techniques/sprites#halo",
+            "battle/effects/techniques/sprites#spiral",
+            "battle/effects/techniques/sprites#vapor",
+            "battle/effects/techniques/sprites#wisp",
         ];
-        let pixel = resonance_asset_writer::ktx2::encode_rgba8(1, 1, &[255; 4])?;
-        for image in imported_artwork {
-            let path = base.path().join(image);
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            std::fs::write(path, &pixel)?;
-            assert!(!root.join(image).exists());
+        // Change the sheet layout completely. Each named page occupies one pixel.
+        let sheet = "_packed/test.ktx2";
+        let mut sprites = serde_json::json!({});
+        for (x, image) in imported_artwork.iter().enumerate() {
+            sprites[*image] = serde_json::json!({"source":sheet, "region":[x,0,1,1]});
+            assert!(!root.join(crate::media::loose_path(image, "ktx2")?).exists());
         }
-        let reference_path = "battle/party/lloyd/default/animations/idle.glb";
+        publish("sprites.collection.jsonc", sprites)?;
+        std::fs::create_dir_all(base.path().join("_packed"))?;
+        std::fs::write(
+            base.path().join(sheet),
+            resonance_asset_writer::ktx2::encode_rgba8(8, 1, &[255; 32])?,
+        )?;
+        let reference_path = "_packed/lloyd.glb";
+        publish(
+            "battle/party/lloyd.collection.jsonc",
+            serde_json::json!({
+                "battle/party/lloyd/default/motions#idle": {
+                    "source": reference_path, "clip": "Reference"
+                }
+            }),
+        )?;
         let path = base.path().join(reference_path);
         std::fs::create_dir_all(path.parent().unwrap())?;
         let mut node = crate::animation::NodeTrack::new(Default::default());
@@ -808,10 +822,13 @@ mod authored_tests {
                 nodes: vec![node.into()],
             }],
         };
-        std::fs::write(
-            path,
-            reference.encode(&crate::animation::Skeleton::single("mo6-hips"))?,
+        let mut bank = crate::animation::BankWriter::default();
+        bank.push(
+            "Reference",
+            &reference,
+            &crate::animation::Skeleton::single("mo6-hips"),
         )?;
+        std::fs::write(path, bank.finish()?.remove(0))?;
         let library = Library::open_paths(base.path(), std::slice::from_ref(&root))?;
         let key = Key::new("battle/artes/ghost-wolf")?;
         let technique = library
@@ -861,7 +878,9 @@ mod authored_tests {
                 .reference
                 .as_ref()
                 .context("missing explicit reference")?;
-            assert_eq!(reference.file, reference_path);
+            assert_eq!(reference.file, "battle/party/lloyd/default/motions#idle");
+            let selected = snapshot.resolve(&reference.file)?.motion()?;
+            assert_eq!(selected.clip.as_deref(), Some("Reference"));
             assert!(snapshot.contains_key(&reference.file));
             let skeleton = crate::animation::Skeleton {
                 bones: motion
@@ -870,9 +889,10 @@ mod authored_tests {
                     .map(|name| crate::animation::Skeleton::single(name).bones.remove(0))
                     .collect(),
             };
-            let pose = crate::animation::NamedMotion::decode(
+            let pose = crate::animation::Bank::parse(
                 &snapshot.read(&reference.file, crate::preparation::ASSET_LIMIT)?,
             )?
+            .named(selected.clip.as_deref())?
             .bind(&motion.joints, &Default::default())?;
             let restored = bound.resolve_reference(&skeleton, &pose, reference.frame)?;
             let hips = motion
@@ -915,11 +935,18 @@ mod authored_tests {
                 "the authored performance and its gameplay timeline must finish together"
             );
         }
-        assert!(
-            imported_artwork
-                .iter()
-                .all(|image| snapshot.contains_key(image))
-        );
+        let pages = captured
+            .effects
+            .values()
+            .filter_map(|bank| bank.art.as_ref())
+            .flat_map(|art| art.textures.values().flatten())
+            .flat_map(|texture| &texture.images)
+            .map(|image| {
+                assert!(snapshot.contains_key(&image.path));
+                image.region.unwrap()
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(pages.len(), imported_artwork.len());
         std::fs::remove_file(base.path().join(reference_path))?;
         let error = action::capture(&mut library.snapshot(), &technique.action, &|| false)
             .err()

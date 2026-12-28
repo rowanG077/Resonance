@@ -53,6 +53,7 @@ pub(super) fn cook(
             );
             added += 1;
         }
+        rigs.write_clips()?;
         // Native null slots select member zero while retaining the requested
         // gameplay identity. Reuse those exact cooked curves without a bake.
         let fallback = bank << 16;

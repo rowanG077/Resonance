@@ -27,6 +27,7 @@ struct SurfaceUniform {
     alpha_cutoff: f32,
     // Bits 0/1: red-channel/floor clip, 2/3: vertex color/toon,
     // 4: mesh-tag fraction, 5: receives overworld shadows, 6: add ambient to vertex light.
+    // 7/8: primary/secondary UV transforms select pixel rectangles.
     flags: u32,
     @if(!WORLD_SURFACE)
     ambient_scale: vec4<f32>, // RGB: actor scale; W: enable first TEV fourfold gain.
@@ -55,6 +56,15 @@ fn surface_data(slot: u32) -> SurfaceUniform {
     return native_world_states[slot];
     @else
     return native_title_states[slot];
+}
+fn surface_uv(uv: vec2<f32>, scale: vec2<f32>, offset: vec2<f32>,
+              region: bool, image: texture_2d<f32>) -> vec2<f32> {
+    if region {
+        // Clamp after interpolation, including UVs outside the logical page.
+        let pixel = clamp(uv * scale, vec2<f32>(0.5), scale - vec2<f32>(0.5));
+        return (offset + pixel) / vec2<f32>(textureDimensions(image));
+    }
+    return uv * scale + offset;
 }
 fn sample_primary(slot: u32, uv: vec2<f32>) -> vec4<f32> {
     @if(CLAMP_COLOR && !VERTEX_ALPHA)

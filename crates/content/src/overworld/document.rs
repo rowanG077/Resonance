@@ -19,6 +19,7 @@ pub const LOCATIONS: &str = "bindings/world-locations.jsonc";
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
+    #[asset_schema(as = "crate::media::links::ScriptFile")]
     pub script: String,
     #[serde(
         default,
@@ -28,6 +29,7 @@ pub struct Definition {
     pub movement: String,
     pub encounters: String,
     pub continents: BTreeMap<World, String>,
+    #[asset_schema(as = "[crate::media::links::ImageFile; 4]")]
     pub dust: [String; 4],
     pub skies: [ModelKey; 2],
     pub sky_fog_colors: [[u8; 3]; 2],
@@ -55,6 +57,7 @@ pub struct Tile {
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Terrain {
+    #[asset_schema(as = "crate::media::links::MeshFile")]
     pub collision: String,
     pub parts: Vec<crate::ScenePart>,
 }
@@ -317,20 +320,14 @@ fn prepare_parts(
     for part in &mut parts {
         part.prepare_bones(&snapshot.read(&part.mesh, ASSET_LIMIT)?)
             .with_context(|| format!("{path} mesh {}", part.mesh))?;
-        part.validate(|_| true).with_context(|| path.to_owned())?;
         for resource in &part.textures {
             ensure!(!cancelled(), "world model preparation cancelled");
             snapshot
                 .read(resource, ASSET_LIMIT)
                 .with_context(|| format!("{path} refers to {resource}"))?;
         }
-        part.prepare_motions(
-            |motion| {
-                ensure!(!cancelled(), "world motion preparation cancelled");
-                snapshot.read(motion, ASSET_LIMIT)
-            },
-            &format!("{path} motion"),
-        )?;
+        part.validate(|_| true).with_context(|| path.to_owned())?;
+        part.prepare_motions(snapshot.reader(cancelled), &format!("{path} motion"))?;
     }
     Ok(parts)
 }
@@ -363,6 +360,7 @@ mod tests {
             std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
         let root = Path::new(&root);
         let modifications = tempfile::tempdir()?;
+        crate::library::init_mod(modifications.path())?;
         let library = Library::open_paths(root, &[modifications.path().to_owned()])?;
         let mut retained = library.snapshot();
         let before = markers(&mut retained)?;

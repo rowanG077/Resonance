@@ -273,7 +273,6 @@ mod tests {
             gltf: default(),
             scene: default(),
             layout: None,
-            clips: vec![],
             materials: vec![],
         };
         let mut actor = resonance_events::Actor::new(SCENERY_RESOURCE_BASE, [0.; 3]);

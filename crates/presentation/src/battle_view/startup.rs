@@ -59,6 +59,7 @@ impl Warm {
                     vec![bank],
                     None,
                     world.resource::<AssetServer>(),
+                    Some(&common),
                     Diagnostics::default(),
                 )
             })

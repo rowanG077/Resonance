@@ -1,18 +1,24 @@
-//! Animation names select IDs; explicit paths share media with other owners.
+//! Field animation banks declare a motion or alias another bank by ID.
 use super::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum AnimationTarget {
-    Named(String),
-    Shared { name: String, motion: String },
-    Alias { name: String, resource: u32 },
+    Shared {
+        name: String,
+        #[asset_schema(as = "crate::media::links::Motion")]
+        motion: String,
+    },
+    Alias {
+        name: String,
+        resource: u32,
+    },
 }
 
 impl AnimationTarget {
     pub fn name(&self) -> &str {
         match self {
-            Self::Named(name) | Self::Shared { name, .. } | Self::Alias { name, .. } => name,
+            Self::Shared { name, .. } | Self::Alias { name, .. } => name,
         }
     }
 }
@@ -25,9 +31,17 @@ impl<'de> Deserialize<'de> for AnimationMappings {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
-        Ok(Self(
-            crate::library::MappingValues::<AnimationTarget>::deserialize(deserializer)?.0,
-        ))
+        let mappings =
+            Self(crate::library::MappingValues::<AnimationTarget>::deserialize(deserializer)?.0);
+        let mut resolved = BTreeMap::new();
+        for (&id, target) in &mappings.0 {
+            if matches!(target, AnimationTarget::Alias { .. }) {
+                mappings
+                    .resolve(id, &mut resolved)
+                    .map_err(serde::de::Error::custom)?;
+            }
+        }
+        Ok(mappings)
     }
 }
 
@@ -55,26 +69,40 @@ impl AnimationMappings {
     }
 
     pub fn motion(&self, id: u32) -> Result<String> {
-        let target = &self.0[&self.resource(id)?];
-        validate_path(target.name())?;
-        let path = match target {
-            AnimationTarget::Named(name) => format!("animations/{name}.glb"),
-            AnimationTarget::Shared { motion, .. } => motion.clone(),
-            AnimationTarget::Alias { .. } => unreachable!(),
-        };
-        validate_path(&path)?;
-        Ok(path)
+        let (_, motion) = self.resolve(id, &mut BTreeMap::new())?;
+        crate::animation::validate_reference(motion)?;
+        Ok(motion.to_owned())
     }
 
-    pub fn resource(&self, mut id: u32) -> Result<u32> {
+    pub fn resource(&self, id: u32) -> Result<u32> {
+        Ok(self.resolve(id, &mut BTreeMap::new())?.0)
+    }
+
+    // Reuse resolved chains when checking every bank at admission.
+    fn resolve<'a>(
+        &'a self,
+        mut id: u32,
+        resolved: &mut BTreeMap<u32, (u32, &'a str)>,
+    ) -> Result<(u32, &'a str)> {
         let mut visited = BTreeSet::new();
-        loop {
-            ensure!(visited.insert(id), "animation alias cycle at {id}");
-            match self.0.get(&id).context("unmapped animation resource")? {
-                AnimationTarget::Alias { resource, .. } => id = *resource,
-                _ => return Ok(id),
+        let source = loop {
+            if let Some(&source) = resolved.get(&id) {
+                break source;
             }
-        }
+            match self
+                .0
+                .get(&id)
+                .with_context(|| format!("unmapped animation resource {id}"))?
+            {
+                AnimationTarget::Shared { motion, .. } => break (id, motion.as_str()),
+                AnimationTarget::Alias { resource, .. } => {
+                    ensure!(visited.insert(id), "animation alias cycle at {id}");
+                    id = *resource;
+                }
+            }
+        };
+        resolved.extend(visited.into_iter().map(|alias| (alias, source)));
+        Ok(source)
     }
 }
 
@@ -88,9 +116,11 @@ impl SharedBankBindings {
         models: &crate::resources::Catalogue<Model>,
         actors: &mut [ActorAssets],
     ) -> Result<()> {
-        let Some(tracks) = self.tracks.get(&motions.resource(resource)?) else {
+        let (source, motion) = motions.resolve(resource, &mut BTreeMap::new())?;
+        let Some(tracks) = self.tracks.get(&source) else {
             return Ok(());
         };
+        crate::animation::validate_reference(motion)?;
         for actor in actors {
             let model = models.key(usize::try_from(actor.resource)?)?;
             for (part_index, target) in actor.parts.iter_mut().enumerate() {
@@ -151,7 +181,7 @@ impl SharedBankBindings {
                     .map(|chain| chain.name.clone())
                     .collect();
                 let clip = SceneClip {
-                    motion: motions.motion(resource)?,
+                    motion: motion.to_owned(),
                     joints,
                     resource_slot: 12,
                     pose_chains,

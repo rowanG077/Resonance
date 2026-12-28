@@ -1,7 +1,9 @@
 //! Checked writes into a staged asset library.
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
+    animation::{BankWriter, Motion, Skeleton},
     localization::{self, Language},
+    media::Binding,
     resources::{Key, Resource},
 };
 use std::{
@@ -78,9 +80,8 @@ pub fn copy_localizations(assets: &Path, stage: &Path, path: &str) -> Result<()>
     resonance_content::library::validate_path(path)?;
     for language in Language::ALL {
         let localized = localization::path(language, path);
-        let source = checked(&assets.join(&localized))?;
-        if source.try_exists()? {
-            write(&stage.join(localized), &fs::read(source)?)?;
+        if let Some(bytes) = crate::authoring::optional_document(assets, &localized)? {
+            write(&stage.join(localized), &bytes)?;
         }
     }
     Ok(())
@@ -101,8 +102,75 @@ pub fn clip(
     }
 }
 
+/// A public motion bank can span several GLBs. Rig grouping and shared
+/// curves affect only the source recorded for each member.
+pub struct Clips {
+    bank: String,
+    members: BTreeMap<String, Binding>,
+    writer: BankWriter,
+}
+
+impl Clips {
+    pub fn new(bank: String) -> Self {
+        Self {
+            bank,
+            members: BTreeMap::new(),
+            writer: BankWriter::default(),
+        }
+    }
+
+    fn path(bank: &str, group: usize) -> String {
+        // Avoid walking a second copy of the model directory tree at startup.
+        // Bank components cannot contain dots. Always suffix the rig group so
+        // a numbered component cannot collide with another bank's second rig.
+        let stem = match bank.split_once('/') {
+            Some((family, rest)) => format!("{family}/{}", rest.replace('/', ".")),
+            None => bank.to_owned(),
+        };
+        format!("_packed/{stem}.{}.glb", group + 1)
+    }
+
+    fn member(&mut self, name: &str, entry: Binding) -> Result<String> {
+        let key = format!("{}#{name}", self.bank);
+        ensure!(
+            self.members.insert(name.into(), entry).is_none(),
+            "duplicate motion {key}"
+        );
+        Ok(key)
+    }
+
+    pub fn push(&mut self, name: &str, motion: &Motion, skeleton: &Skeleton) -> Result<String> {
+        let group = self.writer.push(name, motion, skeleton)?;
+        self.member(
+            name,
+            Binding {
+                source: Self::path(&self.bank, group).into(),
+                selector: resonance_content::media::Selector::Clip(name.into()),
+            },
+        )
+    }
+
+    /// Two native slots may carry identical bytes yet be edited separately.
+    pub fn share(&mut self, name: &str, existing: &str) -> Result<String> {
+        let entry = existing
+            .split_once('#')
+            .filter(|(bank, _)| *bank == self.bank)
+            .and_then(|(_, member)| self.members.get(member))
+            .with_context(|| format!("unknown motion {existing} in {}", self.bank))?;
+        self.member(name, entry.clone())
+    }
+
+    pub fn write(self, library: &Path) -> Result<()> {
+        crate::media::write(library, &self.bank, &self.members)?;
+        for (group, bytes) in self.writer.finish()?.into_iter().enumerate() {
+            write(&library.join(Self::path(&self.bank, group)), &bytes)?;
+        }
+        Ok(())
+    }
+}
+
 /// Reuse media only within the explicitly supplied owner's cache.
-pub(crate) fn shared_path<K: Ord>(
+pub fn shared_path<K: Ord>(
     seen: &mut BTreeMap<K, String>,
     key: K,
     create: impl FnOnce(&K) -> Result<String>,

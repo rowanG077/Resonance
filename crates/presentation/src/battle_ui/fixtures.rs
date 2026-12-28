@@ -27,11 +27,11 @@ pub(super) fn party_keys(
 pub(super) fn dialogue_font() -> Result<BitmapFont> {
     let root = asset_root();
     let mut view = resonance_content::library::Library::open_paths(&root, &[])?.snapshot();
-    let dialogue: DialogueArt = serde_json::from_slice(&view.read(
+    let dialogue: DialogueArt = view.json(
         "ui/dialogue.jsonc",
         resonance_content::preparation::JSON_LIMIT,
-    )?)?;
-    let font: BitmapFont = serde_json::from_slice(&std::fs::read(root.join(dialogue.font))?)?;
+    )?;
+    let font: BitmapFont = view.json(&dialogue.font, resonance_content::preparation::JSON_LIMIT)?;
     font.validate()?;
     Ok(font)
 }

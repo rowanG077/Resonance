@@ -41,7 +41,7 @@ pub fn register(app: &mut App) {
 }
 impl Source {
     // Retired GPU resources and outstanding Bevy loads can outlive a language
-    // switch. Give the next selection fresh paths for meshes, clips and images.
+    // switch. Give the next selection fresh paths for meshes and images.
     pub fn reset(&self) {
         let mut current = self.0.write().unwrap();
         current.revision += 1;
@@ -52,7 +52,7 @@ impl Source {
         let mut current = self.0.write().unwrap();
         current.files = Some(files);
         let revision = current.revision;
-        move |path| AssetPath::from(format!("preview://{revision}/{path}"))
+        move |path| crate::texture::model_path(&format!("{revision}/{path}")).with_source("preview")
     }
 
     pub fn prepare(
@@ -79,11 +79,8 @@ fn capture(
     let mut snapshot = library.snapshot();
     let mut model = snapshot.capture_resource(key)?;
     let path = key.entry_path();
-    document::prepare(&mut model, |path| {
-        anyhow::ensure!(!cancelled(), "preview load cancelled");
-        snapshot.read(path, preparation::ASSET_LIMIT)
-    })
-    .with_context(|| format!("prepare model {path}"))?;
+    document::prepare(&mut model, snapshot.reader(&cancelled))
+        .with_context(|| format!("prepare model {path}"))?;
     if model.parts.iter().any(|part| {
         part.scene.outline_color.is_none() && part.scene.materials.iter().any(|m| m.color.is_some())
     }) {
@@ -139,7 +136,7 @@ mod tests {
     #[test]
     fn named_preview_captures_model_edits_mod_assets_and_current_motion_timing() -> Result<()> {
         use resonance_content::{
-            animation::Motion,
+            animation::{BankWriter, Motion, Skeleton},
             library::{Library, Mod},
         };
         use std::fs;
@@ -150,10 +147,14 @@ mod tests {
         let descriptor = format!("{owner}/model.jsonc");
         let key = resonance_content::model_preview::Key::new(owner)?;
         let mesh = format!("{owner}/body.glb");
-        let texture = format!("{owner}/body.png");
-        let motion = format!("{owner}/idle.glb");
+        let texture = format!("{owner}/body.ktx2");
+        let bank = format!("{owner}/motions");
+        let motion = format!("media/{bank}/idle.glb");
+        let packed = "_packed/animations.glb";
         fs::create_dir_all(root.join(owner))?;
+        fs::create_dir_all(root.join("_packed"))?;
         fs::create_dir_all(modification.join(owner))?;
+        fs::create_dir_all(modification.join(format!("media/{bank}")))?;
         fs::write(
             root.join(resonance_content::library::DESCRIPTOR),
             &serde_json::to_vec(&resonance_content::library::Descriptor {
@@ -167,7 +168,10 @@ mod tests {
                 "resource": 0, "mesh": mesh, "textures": [texture],
                     "materials": [], "translation": [0,0,0], "autoplay": false,
                     "texture_animations": [],
-                    "clips": [{"motion": motion, "slots":[4], "duration_seconds": 99}]}
+                    "clips": [
+                        {"motion": format!("{bank}#idle"), "slots":[4], "duration_seconds": 99},
+                        {"motion": format!("{bank}#run"), "slots":[5]}
+                    ]}
             ]
         });
         fs::write(root.join(&descriptor), serde_json::to_vec(&definition)?)?;
@@ -180,13 +184,21 @@ mod tests {
         )?;
         fs::write(root.join(&mesh), &mesh_bytes)?;
         fs::write(root.join(&texture), b"original texture")?;
+        let skeleton = Skeleton::single("root");
+        let hold = |duration_frames| Motion {
+            duration_frames,
+            tracks: vec![],
+        };
+        let mut writer = BankWriter::default();
+        writer.push("run", &hold(60.), &skeleton)?;
+        writer.push("Rest", &hold(30.), &skeleton)?;
+        fs::write(root.join(packed), &writer.finish()?[0])?;
         fs::write(
-            root.join(&motion),
-            Motion {
-                duration_frames: 30.,
-                tracks: vec![],
-            }
-            .encode(&resonance_content::animation::Skeleton::single("root"))?,
+            root.join("motions.collection.jsonc"),
+            serde_json::to_vec(&serde_json::json!({
+                (format!("{bank}#idle")): {"source": packed, "clip": "Rest"},
+                (format!("{bank}#run")): {"source": packed, "clip": "run"}
+            }))?,
         )?;
         let base = Library::open(&root, &[])?;
         let first = capture(&base, &key, || false)?;
@@ -209,14 +221,7 @@ mod tests {
             serde_json::to_vec(&definition)?,
         )?;
         fs::write(modification.join(&texture), b"mod texture")?;
-        fs::write(
-            modification.join(&motion),
-            Motion {
-                duration_frames: 90.,
-                tracks: vec![],
-            }
-            .encode(&resonance_content::animation::Skeleton::single("root"))?,
-        )?;
+        fs::write(modification.join(&motion), hold(90.).encode(&skeleton)?)?;
         let library = Library::open(
             &root,
             &[Mod {
@@ -238,11 +243,10 @@ mod tests {
             let curves = part
                 .prepared_motion_snapshot()
                 .context("preview render curves")?;
-            let captured = part
-                .prepared_motion(0, &preview.files.read(&motion)?)
-                .unwrap();
+            let captured = part.motion_for_skeleton(0, preview.files.as_ref(), &skeleton)?;
             assert!(Arc::ptr_eq(&curves[0], &captured));
             assert_eq!(captured.duration_frames, frames);
+            assert_eq!(curves[1].duration_frames, 60., "shared run clip changed");
         }
         assert_eq!(
             &*second.files.read(&mesh)?,
@@ -279,7 +283,7 @@ mod tests {
             Err(error) => format!("{error:#}"),
         };
         assert!(
-            error.contains(&motion) && error.contains(&descriptor),
+            error.contains(&format!("{bank}#idle")) && error.contains(&descriptor),
             "{error}"
         );
         Ok(())

@@ -74,10 +74,11 @@ each new terminal. The shell provides Rust, Cargo and the build dependencies.
 nix develop
 ```
 
-You can check both executables without game files.
+You can check the game, importer and [texture tool](tools/media/README.md)
+without game files.
 
 ```sh
-cargo check --locked --profile release-fast --bin resonance-import --bin resonance
+cargo check --locked --profile release-fast --bin resonance --bin resonance-import --bin resonance-texture
 ```
 
 From the repository root, import once using your Steam folder, then start the game.
@@ -105,3 +106,10 @@ cargo run --locked --profile release-fast --bin resonance-import -- augment "/pa
 
 Resonance loads `local/mods/000001-gamecube-augmentation` automatically.
 To disable it, move that folder outside `local/mods` and restart the game.
+
+### Start a mod
+
+Run `resonance mod init workshop/my-mod` to create a [manifest and README](apps/website/modding/src/first-mod.md#start-a-mod).
+Use `resonance --mod workshop/my-mod --check-mods` to check the project
+against the imported game. The [example mods](mods/README.md) show how to
+edit individual assets and share a mod with other players.

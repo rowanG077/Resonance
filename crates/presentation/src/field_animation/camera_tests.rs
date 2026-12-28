@@ -61,11 +61,7 @@ fn camera_facing_preserves_affine_pose_translation_and_attachment_offsets() {
 #[test]
 #[ignore = "requires locally cooked Mana scenery; no devices"]
 fn mana_flames_stand_at_the_lamps_and_follow_camera_changes() -> anyhow::Result<()> {
-    use resonance_content::{
-        animation::{Motion, Skeleton},
-        field::document,
-        library::Library,
-    };
+    use resonance_content::{animation::Skeleton, field::document, library::Library};
     use std::path::PathBuf;
     let assets = PathBuf::from(std::env::var_os("RESONANCE_TEST_ASSETS").unwrap());
     let library = Library::open(&assets, &[])?;
@@ -89,7 +85,7 @@ fn mana_flames_stand_at_the_lamps_and_follow_camera_changes() -> anyhow::Result<
     let skeleton = Skeleton::from_glb(&bytes)?;
     let length = u32::from_le_bytes(bytes[12..16].try_into()?) as usize;
     let gltf: serde_json::Value = serde_json::from_slice(&bytes[20..20 + length])?;
-    let motion = Arc::new(Motion::decode(&files.read(&part.clips[0].motion)?)?);
+    let motion = part.motion_for_skeleton(0, files.as_ref(), &skeleton)?;
     let mut field = resonance_game::field::FieldSession::enter_prepared(
         &resonance_game::field::PreparedProgram::new((*program).clone()),
         &manifest,

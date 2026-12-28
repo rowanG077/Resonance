@@ -33,6 +33,7 @@ pub type OverlayArt = crate::physical_scene::TextureCatalogue;
 /// A textured leaf tumbling in world space, with wind expressed per gameplay tick.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct FlutterRecipe<Image = String> {
+    #[asset_schema(as = "crate::media::links::ImageFile")]
     pub texture: Image,
     pub uv: [f32; 4],
     pub aspect_ratio: f32,
@@ -65,10 +66,13 @@ impl<Image: AsRef<str>> FlutterRecipe<Image> {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct FieldEffects<Image = String> {
+    #[asset_schema(as = "crate::media::links::ImageFile")]
     pub emote_texture: Image,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub emote_placements: Vec<EmotePlacement>,
+    #[asset_schema(as = "crate::media::links::ImageFile")]
     pub status_texture: Image,
+    #[asset_schema(as = "crate::media::links::ImageFile")]
     pub flashback_mask: Image,
     #[serde(with = "sprite::named")]
     pub sprites: BTreeMap<u16, SpriteRecipe<Image>>,
@@ -167,6 +171,7 @@ pub struct SpriteFrame {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SpriteRecipe<Image = String> {
+    #[asset_schema(as = "crate::media::links::ImageFile")]
     pub texture: Image,
     pub uv: [f32; 4],
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

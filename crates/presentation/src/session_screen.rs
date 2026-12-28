@@ -294,6 +294,7 @@ mod tests {
             .document::<Art>(document::PATH)?
             .clone();
         let layer = tempfile::tempdir()?;
+        resonance_content::library::init_mod(layer.path())?;
         let path = layer.path().join(document::PATH);
         fs::create_dir_all(path.parent().unwrap())?;
         edited.caption = "Try again?".into();

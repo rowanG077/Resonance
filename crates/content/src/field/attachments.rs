@@ -3,7 +3,7 @@
 //! rigid bounds used by block interaction are.
 use crate::{
     ScenePart,
-    animation::{Motion, NamedMotion, Skeleton},
+    animation::{Motion, Skeleton},
 };
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, sync::Arc};
@@ -91,13 +91,13 @@ impl Rig {
 
 pub fn read(
     part: &ScenePart,
-    motions: &mut BTreeMap<String, (Arc<[u8]>, NamedMotion)>,
-    mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
+    motions: &mut crate::MotionSources,
+    mut read: impl crate::media::Reader,
 ) -> Result<Option<Inputs>> {
     if part.bone_names.is_empty() {
         return Ok(None);
     }
-    let bytes = read(&part.mesh)?;
+    let bytes = read.read(&part.mesh)?;
     let rig = match &part.prepared_geometry {
         Some(geometry) if geometry.matches(&bytes) => geometry.rig(),
         _ => Rig::decode(&bytes).map(Arc::new),
@@ -109,11 +109,11 @@ pub fn read(
     let mesh_bounds = rig.mesh_bounds;
     let mut clips = BTreeMap::new();
     for (index, clip) in part.clips.iter().enumerate() {
-        let bytes = read(&clip.motion)?;
-        let motion = match part.prepared_motion(index, &bytes) {
+        let input = clip.capture(&mut read)?;
+        let motion = match part.prepared_motion(index, &input) {
             Some(motion) => motion,
             None => {
-                clip.bind_captured(bytes, &part.bone_names, motions)
+                clip.bind_captured(input, &part.bone_names, motions)
                     .with_context(|| format!("field attachment motion {}", clip.motion))?
                     .1
             }
@@ -159,11 +159,15 @@ mod tests {
         }
         .encode(&Skeleton::from_glb(&mesh)?)?
         .into();
-        read(&part, &mut BTreeMap::new(), |path| match path {
-            "body.glb" => Ok(mesh.clone()),
-            "walk.glb" => Ok(motion.clone()),
-            _ => anyhow::bail!("unexpected presentation payload {path}"),
-        })?
+        read(
+            &part,
+            &mut BTreeMap::new(),
+            crate::media::plain(|path| match path {
+                "body.glb" => Ok(mesh.clone()),
+                "walk.glb" => Ok(motion.clone()),
+                _ => anyhow::bail!("unexpected presentation payload {path}"),
+            }),
+        )?
         .context("fixture has an attachment rig")
     }
 
@@ -219,26 +223,33 @@ mod tests {
         });
         let bytes: Arc<[u8]> = motion.encode(&skeleton)?.into();
         part.clips[0].duration_seconds = 12. / crate::animation::FRAME_HZ;
-        part.retain_motions(vec![Some((bytes.clone(), motion.clone()))]);
+        let input = part.clips[0].capture(crate::media::plain(|_| Ok(bytes.clone())))?;
+        part.retain_motions(vec![Some((input.clone(), motion.clone()))]);
         let mut decoded = BTreeMap::new();
         let load = |part: &ScenePart,
                     bytes: &Arc<[u8]>,
-                    decoded: &mut BTreeMap<String, (Arc<[u8]>, NamedMotion)>|
+                    decoded: &mut crate::MotionSources|
          -> Result<Inputs> {
-            read(part, decoded, |path| match path {
-                "body.glb" => Ok(mesh.clone()),
-                "walk.glb" => Ok(bytes.clone()),
-                _ => anyhow::bail!("unexpected input {path}"),
-            })?
+            read(
+                part,
+                decoded,
+                crate::media::plain(|path| match path {
+                    "body.glb" => Ok(mesh.clone()),
+                    "walk.glb" => Ok(bytes.clone()),
+                    _ => anyhow::bail!("unexpected input {path}"),
+                }),
+            )?
             .context("missing rig")
         };
         let shared = load(&part, &bytes, &mut decoded)?;
         let again = load(&part, &bytes, &mut decoded)?;
         assert!(Arc::ptr_eq(&shared.skeleton, &again.skeleton));
         assert!(
-            read(&part, &mut decoded, |_| Ok(Arc::from(
-                &b"invalid geometry"[..]
-            )))
+            read(
+                &part,
+                &mut decoded,
+                crate::media::plain(|_| Ok(Arc::from(&b"invalid geometry"[..])))
+            )
             .is_err()
         );
         assert!(decoded.is_empty(), "decoded already prepared curves");
@@ -277,7 +288,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&fresh.clips[&(None, 3)].motion, &motion));
         assert!(fresh.clips[&(None, 3)].motion.tracks.is_empty());
         part.bone_names[0] = "other".into();
-        assert!(part.prepared_motion(0, &bytes).is_none());
+        assert!(part.prepared_motion(0, &input).is_none());
         Ok(())
     }
 }

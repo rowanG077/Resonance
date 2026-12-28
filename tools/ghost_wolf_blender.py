@@ -16,8 +16,11 @@ import tempfile
 def sources(assets):
     # Use the same rig as the reference idle. Steam's field rig has extra
     # finger and hair bones and a different body root.
-    body = json.loads((assets / 'battle/party/lloyd/default/party.jsonc').read_text())
-    weapon = json.loads((assets / 'meshes/equipment/wooden-blade/equipment.jsonc').read_text())['parts']['0']
+    body, equipment = json.loads(subprocess.check_output([
+        'cargo', 'run', '--quiet', '-p', 'resonance-media-tools', '--',
+        'documents', '--library', str(assets), 'battle/party/lloyd/default/party.jsonc',
+        'meshes/equipment/wooden-blade/equipment.jsonc']))
+    weapon = equipment['parts']['0']
     body_part, sword = body['parts'][0], weapon['layers'][0]
     return [
         ('body', body_part, body_part.get('textures', body.get('shared', {}).get('textures', []))),
@@ -35,7 +38,7 @@ def preview_material(bpy, source, textures, output, label):
     material = bpy.data.materials.new(label)
     material.use_nodes = True
     shader = material.node_tree.nodes.get('Principled BSDF')
-    color = source.get('color', {})
+    color = source.get('color') or {}
     if 'texture' in color:
         shader.inputs['Roughness'].default_value = 0.8
         image_path = output / 'textures' / Path(textures[color['texture']]).with_suffix('.png').name
@@ -79,6 +82,26 @@ def read_glb(path):
     if document is None or binary is None:
         raise ValueError(f'Missing GLB chunks: {path}')
     return document, binary
+
+
+def export_idle(assets, folder):
+    subprocess.run(['cargo', 'run', '--quiet', '-p', 'resonance', '--',
+                    'mod', 'init', folder], check=True, stdout=subprocess.DEVNULL)
+    # Use the same selected clip for the preview and the delta calculation.
+    return subprocess.check_output([
+        'cargo', 'run', '--quiet', '-p', 'resonance', '--',
+        '--assets', str(assets), '--no-default-mods', 'assets', 'export',
+        'battle/party/lloyd/default/motions#idle', '--to', folder], text=True).strip()
+
+
+def write_glb(path, document, binary):
+    encoded = json.dumps(document, separators=(',', ':')).encode()
+    encoded += b' ' * (-len(encoded) % 4)
+    binary += b'\0' * (-len(binary) % 4)
+    result = struct.pack('<4sII', b'glTF', 2, 28 + len(encoded) + len(binary))
+    result += struct.pack('<II', len(encoded), 0x4E4F534A) + encoded
+    result += struct.pack('<II', len(binary), 0x004E4942) + binary
+    return Path(path).write_bytes(result)
 
 
 def accessor(document, binary, index):
@@ -159,7 +182,7 @@ def reference_pose(skeleton_path, reference_path, frame=0.0):
         pose[node['name']] = {path: tuple(node.get(path, default)) for path, default in _DEFAULTS.items()}
         pose[node['name']]['rotation'] = unit(pose[node['name']]['rotation'])
     motion, binary = read_glb(reference_path)
-    animation = motion['animations'][0]
+    animation, = motion['animations']
     for channel in animation['channels']:
         target = channel['target']
         name = motion['nodes'][target['node']]['name']
@@ -258,14 +281,8 @@ def export_reference_motion(absolute_path, skeleton_path, reference_path, output
             animation['channels'].append({'sampler': len(animation['samplers']), 'target': {'node': node_indices[index], 'path': path}})
             animation['samplers'].append({'input': time_accessors[times], 'output': output, 'interpolation': 'LINEAR'})
     document['buffers'] = [{'byteLength': len(binary)}]
-    encoded = json.dumps(document, separators=(',', ':')).encode()
-    encoded += b' ' * (-len(encoded) % 4)
-    binary += b'\0' * (-len(binary) % 4)
-    result = struct.pack('<4sII', b'glTF', 2, 28 + len(encoded) + len(binary))
-    result += struct.pack('<II', len(encoded), 0x4E4F534A) + encoded
-    result += struct.pack('<II', len(binary), 0x004E4942) + binary
-    Path(output_path).write_bytes(result)
-    return {'nodes': len(nodes), 'channels': len(animation['channels']), 'bytes': len(result)}
+    size = write_glb(output_path, document, binary)
+    return {'nodes': len(nodes), 'channels': len(animation['channels']), 'bytes': size}
 
 
 CONTROL_ALIASES = {
@@ -297,7 +314,7 @@ CONTROL_ALIASES = {
     "leg-03-right": "Foot.R",
     "leg-04-right": "Toe.R"
 }
-IDLE_MOTION = 'battle/party/lloyd/default/animations/idle.glb'
+
 
 def sanitize_blend_pose_cache(path):
     from compression import zstd
@@ -440,7 +457,7 @@ def control_name(native):
     return CONTROL_ALIASES.get(native, f'Detail · {native}')
 
 
-def build_library(assets, preview):
+def build_library(assets, preview, models, idle):
     import bpy
     from mathutils import Matrix, Quaternion, Vector
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -455,7 +472,7 @@ def build_library(assets, preview):
         obj.empty_display_size = 0.5
         datablocks.add(obj)
 
-    for kind, part, textures in sources(assets):
+    for kind, part, textures in models:
         path = assets / part['mesh']
         document, _ = read_glb(path)
         # Blender adds .001, .002, ... to repeated Steam mesh names.
@@ -529,7 +546,7 @@ def build_library(assets, preview):
             raise ValueError(f'Missing imported preview meshes: {part["mesh"]}')
     # The native reference pose lives only in this ignored library.
     before = set(bpy.data.objects)
-    bpy.ops.import_scene.gltf(filepath=str(assets / IDLE_MOTION))
+    bpy.ops.import_scene.gltf(filepath=idle)
     idle_rig = next(obj for obj in set(bpy.data.objects) - before if obj.type == 'ARMATURE')
     bpy.context.scene.frame_set(0)
     control_rig = bpy.data.objects.new('Preview reference controls', control_data)
@@ -593,30 +610,34 @@ def main():
     parser.add_argument('--destination', type=Path, default=Path('mods/ghost-wolf/battle/artes/ghost-wolf/ghost-wolf.glb'))
     parser.add_argument('--blender', default='blender')
     args = parser.parse_args(arguments)
-    assets, preview, source = args.assets.resolve(), args.preview.resolve(), args.source.resolve()
+    assets, preview, source = args.assets.absolute(), args.preview.resolve(), args.source.resolve()
     preview.mkdir(parents=True, exist_ok=True)
     if in_blender:
         if args.operation == 'prepare':
-            build_library(assets, preview)
+            build_library(assets, preview, **json.load(sys.stdin.buffer))
         else:
             export_absolute(source, preview)
         # Background Blender's audio shutdown can hang in headless environments.
         os._exit(0)
+    models = sources(assets)
     if args.operation == 'prepare':
-        for _, _, textures in sources(assets):
+        for _, _, textures in models:
             for path in textures:
                 decode_texture(assets / path, preview / 'textures' / Path(path).with_suffix('.png').name)
-    subprocess.run([args.blender, '--background', '--factory-startup', '--python-exit-code', '1',
-                    '--python', str(Path(__file__).resolve()), '--', args.operation, '--blender-stage',
-                    '--assets', str(assets), '--preview', str(preview), '--source', str(source)], check=True)
-    if args.operation == 'export':
-        sanitize_blend_pose_cache(source)
-        skeleton = sources(assets)[0][1]['mesh']
-        temporary = preview / 'delta.glb'
-        export_reference_motion(preview / 'absolute.glb', assets / skeleton,
-                                assets / IDLE_MOTION, temporary, 0.0)
-        temporary.replace(args.destination)
-        print(f'Exported authored reference-relative motion to {args.destination}')
+    with tempfile.TemporaryDirectory(dir=preview) as folder:
+        idle = export_idle(assets, folder)
+        inputs = json.dumps(dict(models=models, idle=idle)).encode() if args.operation == 'prepare' else None
+        subprocess.run([args.blender, '--background', '--factory-startup', '--python-exit-code', '1',
+                        '--python', str(Path(__file__).resolve()), '--', args.operation, '--blender-stage',
+                        '--assets', str(assets), '--preview', str(preview), '--source', str(source)],
+                       input=inputs, check=True)
+        if args.operation == 'export':
+            sanitize_blend_pose_cache(source)
+            skeleton = models[0][1]['mesh']
+            temporary = preview / 'delta.glb'
+            export_reference_motion(preview / 'absolute.glb', assets / skeleton, idle, temporary, 0.0)
+            temporary.replace(args.destination)
+            print(f'Exported authored reference-relative motion to {args.destination}')
 
 
 if __name__ == '__main__':

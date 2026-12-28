@@ -2,11 +2,23 @@
 use crate::{
     diagnostics::Diagnostics,
     library::{Override, OverrideChain, script_input},
+    media::StorageKey,
 };
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
-pub(crate) type Bytes = BTreeMap<String, Arc<[u8]>>;
+pub(crate) type Bytes = BTreeMap<StorageKey, Arc<[u8]>>;
+type Bindings = BTreeMap<String, crate::media::Binding>;
+
+#[derive(Clone)]
+pub(crate) struct Startup {
+    pub(crate) bytes: Arc<Bytes>,
+    pub(crate) bindings: Arc<Bindings>,
+    resident_recordings: Arc<BTreeSet<String>>,
+}
 
 /// Selected inputs shared by an in-progress snapshot and its prepared views.
 #[derive(Clone, Default)]
@@ -14,8 +26,12 @@ pub(crate) struct Captured {
     pub(crate) bytes: Arc<Bytes>,
     /// Only streams explicitly requested for later playback. Ordinary decoder
     /// inputs keep their own handles and expire when their snapshots close.
-    pub(crate) pinned: BTreeMap<String, crate::library::StreamReader>,
-    pub(crate) common: Option<Arc<Bytes>>,
+    pub(crate) pinned: BTreeMap<StorageKey, crate::library::StreamReader>,
+    pub(crate) bindings: Arc<Bindings>,
+    /// A song and a sound can share a FLAC. Only names read for their bytes
+    /// count as resident, even if a stream opens from the same cached file.
+    resident_recordings: Arc<BTreeSet<String>>,
+    pub(crate) common: Option<Startup>,
     pub(crate) disk_bytes: u64,
     pub(crate) overrides: Overrides,
 }
@@ -71,17 +87,64 @@ impl Overrides {
 }
 
 impl Captured {
-    pub(crate) fn get(&self, path: &str) -> Option<&Arc<[u8]>> {
-        self.bytes.get(path).or_else(|| {
+    pub(crate) fn binding(&self, name: &str) -> Option<&crate::media::Binding> {
+        self.bindings
+            .get(name)
+            .or_else(|| self.common.as_ref()?.bindings.get(name))
+    }
+
+    fn key(&self, name: &str) -> Option<StorageKey> {
+        if name.contains('#') {
+            Some(self.binding(name)?.source.clone())
+        } else {
+            Some(name.into())
+        }
+    }
+
+    fn resident_recording(&self, name: &str) -> bool {
+        self.resident_recordings.contains(name)
+            || self
+                .common
+                .as_ref()
+                .is_some_and(|c| c.resident_recordings.contains(name))
+    }
+
+    pub(crate) fn record_resident(&mut self, name: &str, key: &StorageKey) -> bool {
+        if key.layer.is_some() && key.as_str().ends_with(".flac") && !self.resident_recording(name)
+        {
+            Arc::make_mut(&mut self.resident_recordings).insert(name.into());
+            return true;
+        }
+        false
+    }
+
+    fn get_member(&self, name: &str, binding: &crate::media::Binding) -> Option<&Arc<[u8]>> {
+        if binding.extension() == "flac" && !self.resident_recording(name) {
+            return None;
+        }
+        self.get_key(&binding.source)
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<&Arc<[u8]>> {
+        if name.contains('#') {
+            self.get_member(name, self.binding(name)?)
+        } else {
+            self.get_key(&name.into())
+        }
+    }
+
+    pub(crate) fn get_key(&self, key: &StorageKey) -> Option<&Arc<[u8]>> {
+        self.bytes.get(key).or_else(|| {
             self.common
                 .as_ref()
-                .filter(|_| !script_input(path))?
-                .get(path)
+                .filter(|_| !script_input(key.as_str()))?
+                .bytes
+                .get(key)
         })
     }
 
-    pub(crate) fn record(&mut self, path: &str, bytes: Arc<[u8]>) {
-        Arc::make_mut(&mut self.bytes).insert(path.into(), bytes);
+    pub(crate) fn record(&mut self, key: &StorageKey, bytes: Arc<[u8]>) {
+        Arc::make_mut(&mut self.bytes).insert(key.clone(), bytes);
     }
 }
 
@@ -178,12 +241,16 @@ impl Files {
         self
     }
 
-    pub(crate) fn startup_bytes(&self) -> Result<Arc<Bytes>> {
+    pub(crate) fn startup_bytes(&self) -> Result<Startup> {
         ensure!(
             self.captured.common.is_none(),
             "startup inputs cannot inherit a scene"
         );
-        Ok(self.captured.bytes.clone())
+        Ok(Startup {
+            bytes: self.captured.bytes.clone(),
+            bindings: self.captured.bindings.clone(),
+            resident_recordings: self.captured.resident_recordings.clone(),
+        })
     }
 
     pub fn from_snapshot(
@@ -232,16 +299,31 @@ impl Files {
             "prepared inputs belong to different content namespaces"
         );
         self.captured.pinned.extend(other.captured.pinned.clone());
-        let selected =
-            |path: &str| other.contains_key(path) || other.captured.pinned.contains_key(path);
+        let recordings = Arc::make_mut(&mut self.captured.resident_recordings);
+        recordings.extend(other.captured.resident_recordings.iter().cloned());
+        if let Some(common) = &other.captured.common {
+            recordings.extend(common.resident_recordings.iter().cloned());
+        }
+        Arc::make_mut(&mut self.captured.bindings).extend(
+            other
+                .bindings()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        let selected = |path: &str| {
+            other.contains_key(path)
+                || other
+                    .captured
+                    .key(path)
+                    .is_some_and(|key| other.captured.pinned.contains_key(&key))
+        };
         self.captured.overrides.retain(|path| !selected(path));
         self.captured
             .overrides
             .include(&other.captured.overrides, selected);
-        for (path, bytes) in other.iter() {
+        for (path, bytes) in other.stored() {
             if self
                 .captured
-                .get(path)
+                .get_key(path)
                 .is_none_or(|held| !Arc::ptr_eq(held, bytes))
             {
                 self.captured.record(path, bytes.clone());
@@ -269,6 +351,26 @@ impl Files {
             })
             .collect()
     }
+    pub fn resolve(&self, name: &str) -> Result<crate::media::Binding> {
+        if !name.contains('#') {
+            return Ok(crate::media::Binding::file(name));
+        }
+        self.captured
+            .binding(name)
+            .cloned()
+            .with_context(|| format!("unprepared media {name}"))
+    }
+
+    pub fn bindings(&self) -> impl Iterator<Item = (&String, &crate::media::Binding)> {
+        self.captured.bindings.iter().chain(
+            self.captured
+                .common
+                .iter()
+                .flat_map(|c| c.bindings.iter())
+                .filter(|(name, _)| !self.captured.bindings.contains_key(*name)),
+        )
+    }
+
     pub fn read_optional(&self, path: &str) -> Option<Arc<[u8]>> {
         self.captured.get(path).cloned()
     }
@@ -279,18 +381,18 @@ impl Files {
     pub fn stream(&self, path: &str) -> Result<crate::library::StreamReader> {
         self.captured
             .pinned
-            .get(path)
+            .get(&self.captured.key(path).context("unknown media stream")?)
             .cloned()
             .with_context(|| format!("unprepared media stream {path}"))
     }
-    pub fn iter(&self) -> impl Iterator<Item = (&String, &Arc<[u8]>)> {
+    fn stored(&self) -> impl Iterator<Item = (&StorageKey, &Arc<[u8]>)> {
         let mut own = self.captured.bytes.iter().peekable();
         let mut common = self
             .captured
             .common
             .iter()
-            .flat_map(|bytes| bytes.iter())
-            .filter(|(path, _)| !script_input(path))
+            .flat_map(|common| common.bytes.iter())
+            .filter(|(path, _)| !script_input(path.as_str()))
             .peekable();
         std::iter::from_fn(move || match (own.peek(), common.peek()) {
             (Some((a, _)), Some((b, _))) if a <= b => {
@@ -304,6 +406,16 @@ impl Files {
             _ => None,
         })
     }
+    /// Public dependency names, including each resident alias for a shared file.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Arc<[u8]>)> {
+        self.stored()
+            .filter(|(key, _)| key.layer.is_none())
+            .map(|(key, bytes)| (&key.path, bytes))
+            .chain(self.bindings().filter_map(|(name, binding)| {
+                Some((name, self.captured.get_member(name, binding)?))
+            }))
+    }
+
     pub fn keys(&self) -> impl Iterator<Item = &String> {
         self.iter().map(|(path, _)| path)
     }
@@ -334,7 +446,7 @@ impl Files {
         self.resource(key)?.assemble(
             key,
             self.library().context("field has no metadata namespace")?,
-            |path| self.read(path),
+            self,
         )
     }
 
@@ -373,24 +485,43 @@ impl Files {
     }
     pub fn insert(&mut self, path: String, bytes: Arc<[u8]>) {
         self.edit_metadata(&path, Some(&bytes));
-        Arc::make_mut(&mut self.captured.bytes).insert(path, bytes);
+        let key = self.captured.key(&path).expect("unknown media member");
+        self.captured.record_resident(&path, &key);
+        Arc::make_mut(&mut self.captured.bytes).insert(key, bytes);
     }
     pub fn remove(&mut self, path: &str) {
         self.edit_metadata(path, None);
+        let Some(key) = self.captured.key(path) else {
+            return;
+        };
         // Explicit editing APIs materialize the inherited view locally. Runtime
         // preparations keep startup bytes shared and immutable.
         let bytes = Arc::make_mut(&mut self.captured.bytes);
         if let Some(common) = self.captured.common.take() {
-            for (path, value) in common.iter().filter(|(path, _)| !script_input(path)) {
+            Arc::make_mut(&mut self.captured.resident_recordings)
+                .extend(common.resident_recordings.iter().cloned());
+            Arc::make_mut(&mut self.captured.bindings).extend(
+                common
+                    .bindings
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+            for (path, value) in common
+                .bytes
+                .iter()
+                .filter(|(path, _)| !script_input(path.as_str()))
+            {
                 bytes.entry(path.clone()).or_insert_with(|| value.clone());
             }
         }
-        bytes.remove(path);
+        bytes.remove(&key);
     }
     pub fn clear(&mut self) {
         self.library = None;
         self.edited_metadata.clear();
         self.captured.bytes = Default::default();
+        self.captured.bindings = Default::default();
+        self.captured.resident_recordings = Default::default();
         self.captured.pinned.clear();
         self.captured.common = None;
     }

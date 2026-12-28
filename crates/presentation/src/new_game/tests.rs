@@ -1,5 +1,6 @@
 use super::super::saves::assert_checkpoint;
 use super::*;
+use resonance_content::library::init_mod;
 use resonance_events::input::{Button, Buttons};
 use resonance_game::field::FieldInput;
 use resonance_game::overworld::travel::is_airborne;
@@ -101,6 +102,7 @@ fn malformed_optional_label_is_admitted_before_startup_and_rejected_on_use() -> 
     let mut cooking = read(&bad_recipe.entry_path())?;
     cooking["text"]["description"] = false.into();
     let overrides = tempfile::tempdir()?;
+    init_mod(overrides.path())?;
     for (path, value) in [
         (resonance_content::menu_data::PRESENTATION_PATH, &document),
         (resonance_content::menu_data::WORLD_MAP_PATH, &world_map),
@@ -292,6 +294,7 @@ fn malformed_optional_label_is_admitted_before_startup_and_rejected_on_use() -> 
         assert_eq!(menu.page, Page::Main);
 
         let invalid_gameplay = tempfile::tempdir()?;
+        init_mod(invalid_gameplay.path())?;
         let path = invalid_gameplay.path().join(item.entry_path());
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(path, serde_json::to_vec(&"malformed gameplay record")?)?;
@@ -328,6 +331,7 @@ fn authored_entries_prepare_on_loading_and_refresh_the_active_field() {
         }
     }
     let source_root = tempfile::tempdir().unwrap();
+    init_mod(source_root.path()).unwrap();
     let root = asset_root();
     let field = native_field(&root, 332);
     let mut definition = resonance_content::library::Library::open(&root, &[])

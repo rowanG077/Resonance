@@ -1,5 +1,5 @@
 //! Catalogue bodies and selected idle clips use the shared model writer.
-use crate::{actor_model, model, output, source::Source};
+use crate::{actor_model, animation::Clips, model, source::Source};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     ScenePart,
@@ -34,22 +34,23 @@ pub(crate) fn part_on_rig(
     }
     let bytes = resonance_importer::output::read(&library.join(&scene.mesh))?;
     let skeleton = Skeleton::from_glb(&bytes)?;
+    let mut clips = Clips::new(format!("{owner}/motions/{label}"));
     for (slot, name) in motions {
         let source_bytes = source.require(name)?;
-        let (motion, pose_chains) = actor_model::bind_motion(
+        let (path, pose_chains) = actor_model::push_motion(
+            &mut clips,
+            &slot.to_string(),
             name.to_ascii_lowercase().ends_with(".toanmb"),
             &source_bytes,
             &native.rig,
-            &bytes,
             &skeleton,
             &scene,
         )?;
-        let path = format!("{owner}/animations/{label}-{slot}.glb");
-        output::write(&library.join(&path), &motion)?;
         let mut clip = resonance_importer::output::clip(path, *slot, None);
         clip.pose_chains = pose_chains;
         scene.clips.push(clip);
     }
+    clips.write(library)?;
     Ok((scene, native))
 }
 

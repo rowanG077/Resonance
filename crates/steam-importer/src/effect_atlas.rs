@@ -3,20 +3,20 @@
 //! The source rectangle is in the original effect's pixel coordinates. These
 //! tables locate its pixels in a packed RGBA image; they do not define the
 //! rendering style or replace the shared GameCube material contract.
-use super::{output, package::Package, pe, source::Source, texture};
+use super::{package::Package, pe, source::Source, texture};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     battle_effect::{
-        EffectOperation, EffectTexture, declaration::Declaration, document::Definition,
-        visual::ParticleTexture,
+        EffectImage, EffectOperation, EffectTexture, declaration::Declaration,
+        document::Definition, visual::ParticleTexture,
     },
     font::UiTexture,
 };
-use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) mod frames;
+mod sheets;
+pub(crate) use sheets::Sheets;
 
 // Some packages retain the particle program but omit a shared sprite strip
 // from their DDS. These are other Steam copies with the same atlas coordinates
@@ -99,35 +99,33 @@ pub(crate) fn residents(source: &Source, image: &pe::Image) -> Result<BTreeMap<u
         .collect()
 }
 
+pub(crate) enum Layer {
+    Color,
+    Opacity,
+    Portrait(UiTexture),
+}
+
 /// Repack sprite frames into the GC image/palette contract. Until this step,
 /// palette_set carries the import-only native palette stride, preventing the
 /// shared decoder from interning declarations with different image bindings.
 pub(crate) fn cook(
     source: &Source,
-    library: &Path,
+    sheets: &mut Sheets,
     bank: &mut Definition,
     name: &str,
     table: Option<&Table>,
-    owner: &str,
     slot: u8,
-) -> Result<EffectTexture> {
-    cook_with_fixed_image(source, library, bank, name, table, owner, slot, None)
-}
-
-pub(crate) fn cook_with_fixed_image(
-    source: &Source,
-    library: &Path,
-    bank: &mut Definition,
-    name: &str,
-    table: Option<&Table>,
-    owner: &str,
-    slot: u8,
-    fixed_image: Option<UiTexture>,
+    layer: Layer,
 ) -> Result<EffectTexture> {
     let decoded = decode(source, name)?;
+    let (suffix, fixed_image) = match layer {
+        Layer::Color => ("", None),
+        Layer::Opacity => ("-alpha", None),
+        Layer::Portrait(icon) => ("", Some(icon)),
+    };
     let fixed_page = fixed_image.as_ref().map(|_| 0);
     let mut texture = EffectTexture {
-        images: fixed_image.into_iter().collect(),
+        images: fixed_image.into_iter().map(Into::into).collect(),
         sampler: resonance_content::texture::Sampler {
             wrap: [resonance_content::TextureWrap::Clamp; 2],
             ..Default::default()
@@ -136,7 +134,6 @@ pub(crate) fn cook_with_fixed_image(
         // in the shared renderer. Each repacked particle selects another set.
         palette_sets: vec![vec![fixed_page; 256]],
     };
-    let mut hashes = BTreeMap::<([u32; 2], [u8; 32]), usize>::new();
     // A dual-stage draw identifies a bank with separate color and coverage.
     // Steam packs the mask into A even for draws that request color alone.
     // Both resident sheets and three actor sheets can be referenced by
@@ -175,77 +172,86 @@ pub(crate) fn cook_with_fixed_image(
             0 => 16,
             stride => u16::from(stride),
         };
-        let plan = frames::Plan::read(bank, member)
+        let mut plan = frames::Plan::read(bank, member)
             .with_context(|| format!("sprite template {member}, slot {slot}, {name}"))?;
-        // These palettes can carry half-range coverage. The older actor
-        // masks also round the midpoint up to 8/15 during compression.
-        // Selectors are reused on full-range art, so check the entire page
-        // (all frames and borders) before expanding. Scene copies use byte A.
-        let mask_limit = match (slot, stride, plan.template.state.palettes) {
-            (6, 32, [_, 9 | 11]) | (2, 32, [5, 1]) => Some(127),
-            (2, 16, [_, 4 | 15]) => Some(136),
-            _ => None,
-        };
-        let mut indices = BTreeMap::new();
-        let mut choices = Vec::with_capacity(256);
-        for selector in 0..256u16 {
-            let mut key = selector * stride / 16;
-            // Selectors without a remap all use the same original page.
-            if !table.is_some_and(|t| t.rows.iter().any(|r| r.palette == key)) {
-                key = u16::MAX;
-            }
-            if let Some(&index) = indices.get(&key) {
-                choices.push(Some(index));
-                continue;
-            }
-            let mut pixels = plan.image(image, table, key).with_context(|| {
-                format!("sprite template {member}, slot {slot}, palette {key}, {name}")
-            })?;
-            if color_only {
-                for pixel in pixels.rgba.chunks_exact_mut(4) {
-                    pixel[3] = 255;
-                }
-            } else if visual.texture.dual()
-                && visual.scene_sample.is_none()
-                && let Some(limit) = mask_limit
-                && pixels.rgba.iter().skip(3).step_by(4).all(|&a| a <= limit)
-            {
-                for pixel in pixels.rgba.chunks_exact_mut(4) {
-                    pixel[3] = pixel[3].saturating_mul(2);
-                }
-            }
-            let bytes = resonance_asset_writer::ktx2::encode_rgba8(
-                pixels.width,
-                pixels.height,
-                &pixels.rgba,
-            )?;
-            let hash: [u8; 32] = Sha256::digest(&bytes).into();
-            let index = if let Some(&index) = hashes.get(&(plan.size, hash)) {
-                index
-            } else {
-                let index = texture.images.len();
-                let path = format!("{owner}/textures/atlas-{slot}-{index}.ktx2");
-                output::write(&library.join(&path), &bytes)?;
-                texture.images.push(UiTexture {
-                    path,
-                    width: plan.size[0],
-                    height: plan.size[1],
-                });
-                hashes.insert((plan.size, hash), index);
-                index
-            };
-            indices.insert(key, index);
-            choices.push(Some(index));
-        }
-        let set = texture
-            .palette_sets
-            .iter()
-            .position(|old| *old == choices)
-            .unwrap_or_else(|| {
-                let set = texture.palette_sets.len();
-                texture.palette_sets.push(choices);
-                set
+        let choices = if sheets.bank == "battle/enemies/commander-knight-0103/effects/sprites"
+            && bank.template_names[member] == "additive-billboard-ribbon"
+        {
+            // Lightning Spear uses Kvar's purple-white fork for every selector.
+            // Each panel is 32 pixels tall and the three share a one-pixel border.
+            plan.template.state.uv[3] = 32;
+            let index = texture.images.len();
+            texture.images.push(EffectImage {
+                path: "battle/enemies/kvar-0217/effects/sprites#lightning-fork".into(),
+                size: [64, 98],
+                source: None,
+                region: None,
             });
+            vec![Some(index); 256]
+        } else {
+            // These palettes can carry half-range coverage. The older actor
+            // masks also round the midpoint up to 8/15 during compression.
+            // Selectors are reused on full-range art, so check the entire page
+            // (all frames and borders) before expanding. Scene copies use byte A.
+            let mask_limit = match (slot, stride, plan.template.state.palettes) {
+                (6, 32, [_, 9 | 11]) | (2, 32, [5, 1]) => Some(127),
+                (2, 16, [_, 4 | 15]) => Some(136),
+                _ => None,
+            };
+            let mut indices = BTreeMap::new();
+            let mut choices = Vec::with_capacity(256);
+            let member_name = sheets.name(&bank.template_names[member]);
+            let palettes = table
+                .map(|t| t.palettes(&plan))
+                .transpose()?
+                .unwrap_or_default();
+            for selector in 0..256u16 {
+                let mut key = selector * stride / 16;
+                // Selectors without a remap all use the same original page.
+                if !palettes.contains(&key) {
+                    key = u16::MAX;
+                }
+                if let Some(&index) = indices.get(&key) {
+                    choices.push(Some(index));
+                    continue;
+                }
+                let mut pixels = plan.image(image, table, key).with_context(|| {
+                    format!("sprite template {member}, slot {slot}, palette {key}, {name}")
+                })?;
+                if color_only {
+                    for pixel in pixels.rgba.chunks_exact_mut(4) {
+                        pixel[3] = 255;
+                    }
+                } else if visual.texture.dual()
+                    && visual.scene_sample.is_none()
+                    && let Some(limit) = mask_limit
+                    && pixels.rgba.iter().skip(3).step_by(4).all(|&a| a <= limit)
+                {
+                    for pixel in pixels.rgba.chunks_exact_mut(4) {
+                        pixel[3] = pixel[3].saturating_mul(2);
+                    }
+                }
+                let sprite = if selector == 0 {
+                    format!("{member_name}{suffix}")
+                } else if key == u16::MAX {
+                    format!("{member_name}{suffix}-default")
+                } else {
+                    format!("{member_name}{suffix}-palette-{selector}")
+                };
+                let index = texture.images.len();
+                texture.images.push(EffectImage {
+                    path: sheets.add(sprite, pixels)?,
+                    size: plan.size,
+                    source: None,
+                    region: None,
+                });
+                indices.insert(key, index);
+                choices.push(Some(index));
+            }
+            choices
+        };
+        let set = texture.palette_sets.len();
+        texture.palette_sets.push(choices);
         for event in bank.programs.iter_mut().flatten() {
             if let EffectOperation::Spawn {
                 particle, birth, ..
@@ -278,6 +284,15 @@ pub(crate) struct Remap {
     pub palette: u16,
     pub source: [f32; 4],
     pub packed: [f32; 4],
+}
+
+impl Remap {
+    fn matches(&self, rectangle: [f32; 4]) -> bool {
+        self.source
+            .iter()
+            .zip(rectangle)
+            .all(|(a, b)| (a - b).abs() <= 0.0001f32)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -347,6 +362,22 @@ impl Directory {
 }
 
 impl Table {
+    /// Only remaps matching a source cell of this template introduce a variant.
+    fn palettes(&self, plan: &frames::Plan) -> Result<BTreeSet<u16>> {
+        let mut palettes = BTreeSet::new();
+        for &rect in &plan.rectangles {
+            for [x, y, w, h] in plan.quads(rect)? {
+                let quad = [x, y, x + w, y + h].map(|v| v as f32);
+                for row in &self.rows {
+                    if row.matches(quad) {
+                        palettes.insert(row.palette);
+                    }
+                }
+            }
+        }
+        Ok(palettes)
+    }
+
     fn read(image: &pe::Image, address: u32) -> Result<Self> {
         let mut rows = Vec::new();
         // Largest installed table has 991 rows. Bound malformed input even
@@ -381,12 +412,7 @@ impl Table {
             }
             for quad in &mut *quads {
                 let rectangle = [quad[0][0], quad[0][1], quad[3][0], quad[3][1]];
-                if row
-                    .source
-                    .iter()
-                    .zip(rectangle)
-                    .all(|(a, b)| (a - b).abs() <= 0.0001f32)
-                {
+                if row.matches(rectangle) {
                     let [x1, y1, x2, y2] = row.packed;
                     *quad = [[x1, y1], [x2, y1], [x1, y2], [x2, y2]];
                 }

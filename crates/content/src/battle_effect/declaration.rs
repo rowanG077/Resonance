@@ -10,13 +10,14 @@ use super::{
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
-pub enum Declaration {
+#[derive(symphonia_script::TryMap)]
+pub enum Declaration<Child = u16> {
     Particle {
-        template: ParticleTemplate,
+        template: ParticleTemplate<Child>,
         visual: ParticleVisual,
     },
     ModelParticle {
-        template: ParticleTemplate,
+        template: ParticleTemplate<Child>,
         binding: ModelBinding,
         visual: ModelVisual,
     },
@@ -37,8 +38,8 @@ pub enum Declaration {
     },
 }
 
-impl Declaration {
-    pub fn template(&self) -> Result<&ParticleTemplate> {
+impl<Child> Declaration<Child> {
+    pub fn template(&self) -> Result<&ParticleTemplate<Child>> {
         match self {
             Self::Particle { template, .. } | Self::ModelParticle { template, .. } => Ok(template),
             Self::Unsupported { reason } => bail!("{reason}"),
@@ -48,7 +49,7 @@ impl Declaration {
         }
     }
 
-    pub fn template_mut(&mut self) -> Result<&mut ParticleTemplate> {
+    pub fn template_mut(&mut self) -> Result<&mut ParticleTemplate<Child>> {
         match self {
             Self::Particle { template, .. } | Self::ModelParticle { template, .. } => Ok(template),
             Self::Unsupported { reason } => bail!("{reason}"),
@@ -58,7 +59,10 @@ impl Declaration {
         }
     }
 
-    pub fn particle(&self) -> Result<ParticleTemplate> {
+    pub fn particle(&self) -> Result<ParticleTemplate<Child>>
+    where
+        Child: Clone,
+    {
         let template = self.template()?;
         template.validate()?;
         Ok(template.clone())

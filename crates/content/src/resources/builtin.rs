@@ -562,15 +562,12 @@ fn build() -> Result<(Registry, symphonia_script::schema::TypeId)> {
         "animation_targets",
         field::document::ANIMATION_BINDINGS,
     )?;
-    registry.fixed::<crate::library::Mappings>("camera_bindings", "bindings/cameras.jsonc")?;
+    registry
+        .fixed::<field::document::CameraBindings>("camera_bindings", field::document::CAMERAS)?;
     registry
         .fixed("field_settings", field::settings::PATH)?
         .validate(field::settings::Settings::validate);
     registry.fixed::<BTreeMap<u16, skit::PortraitRecipe>>("portrait_tracks", portraits::TRACKS)?;
-    registry.fixed::<BTreeMap<portraits::Key, portraits::CopySource>>(
-        "portrait_copies",
-        portraits::COPIES,
-    )?;
 
     crate::sound::register(&mut registry)?;
     registry.named_family::<crate::music::Definition>(

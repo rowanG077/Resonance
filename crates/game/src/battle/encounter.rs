@@ -343,7 +343,7 @@ mod tests {
         let mods = tempfile::tempdir()?;
         let layers = ["first", "second"].map(|name| mods.path().join(name));
         for (root, id, count) in [(&layers[0], 3, 99), (&layers[1], 4, 1)] {
-            std::fs::create_dir(root)?;
+            resonance_content::library::init_mod(root)?;
             std::fs::write(
                 root.join("overlay.sym"),
                 format!(

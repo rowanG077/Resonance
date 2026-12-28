@@ -141,13 +141,13 @@ jobs:
           cargo test --locked --profile release-fast -p resonance-asset-writer
           cargo test --locked --profile release-fast -p resonance-importer -p resonance-steam-importer --lib
           cargo test --locked --profile release-fast -p resonance-audio-cook --lib interpolation::tests::
-          cargo test --locked --profile release-fast -p resonance-import-cli
+          cargo test --locked --profile release-fast -p resonance-import-cli -p resonance-media-tools
           cargo test --locked --profile release-fast -p symphonia-constants -p symphonia-script -p symphonia-script-compiler -p symphonia-script-tools -p symphonia-script-vm --tests
           cargo test --locked --profile release-fast -p resonance-playback --lib
           cargo test --locked --profile release-fast -p resonance-audio -p resonance-media
           cargo test --locked --profile release-fast -p resonance-oracle video::tests
           cargo test --locked --profile release-fast -p resonance-persistence --test slots
-          cargo test --locked --profile release-fast -p resonance-game -p resonance-events -p resonance-simulation-memory -p resonance-content -p resonance-battle
+          cargo test --locked --profile release-fast -p resonance-game -p resonance-events -p resonance-simulation-memory -p resonance-content -p resonance-battle --features resonance-content/media-export
           cargo test --locked --profile release-fast -p resonance-presentation --lib
           cargo test --locked --profile release-fast -p resonance --bin resonance
 
@@ -220,21 +220,15 @@ jobs:
           cargo test --locked --profile release-fast -p resonance-presentation --test queue_write_order -- \
             --ignored --test-threads=1
 
-      - name: Build release executables
+      - name: Build release executables and generate debugging symbols
         if: needs.prepare.outputs.publish == 'true'
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          cargo build --locked --release -p resonance -p resonance-import-cli
-          "target/release/resonance$EXE" --help
-          "target/release/resonance-import$EXE" --help
-          test "$("target/release/resonance$EXE" --version)" = "resonance ${VERSION#v}"
-          test "$("target/release/resonance-import$EXE" --version)" = "resonance-import ${VERSION#v}"
-
-      - name: Generate release debugging symbols
-        if: needs.prepare.outputs.publish == 'true'
-        run: |
-          for BINARY in resonance resonance-import; do
+          cargo build --locked --release -p resonance -p resonance-import-cli -p resonance-media-tools
+          for BINARY in resonance resonance-import resonance-texture; do
+            "target/release/$BINARY$EXE" --help
+            test "$("target/release/$BINARY$EXE" --version)" = "$BINARY ${VERSION#v}"
             python tools/ci/crash_symbols.py --binary "target/release/$BINARY$EXE" --output "target/release/$BINARY.sym"
           done
 

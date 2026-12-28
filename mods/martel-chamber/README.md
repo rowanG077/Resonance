@@ -62,8 +62,8 @@ Glass Choir with either command. Press **V** to see the crystals from
 above and **R** to reload edited models.
 
 ```sh
-./resonance --no-default-mods --mod mods/martel-chamber --preview-effect battle/effects/martel-chamber/shatter-chime
-./resonance --no-default-mods --mod mods/martel-chamber --preview-effect battle/effects/martel-chamber/glass-choir
+./resonance --no-default-mods --mod mods/martel-chamber --preview-effect "battle/effects/martel-chamber/shatter-chime#main"
+./resonance --no-default-mods --mod mods/martel-chamber --preview-effect "battle/effects/martel-chamber/glass-choir#main"
 ```
 
 The mod includes the generated models. To rebuild them, use Python 3.10+

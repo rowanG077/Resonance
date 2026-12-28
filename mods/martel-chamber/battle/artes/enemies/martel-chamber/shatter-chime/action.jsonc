@@ -1,6 +1,6 @@
 {
   "motions": {
-    "strike": { "file": "meshes/monsters/golem-0058/animations/body-30.glb" }
+    "strike": { "file": "meshes/monsters/golem-0058/motions/body#30" }
   },
   "execution": {
     "kind": "martial",
@@ -9,7 +9,7 @@
     "events": [
       [0, { "pose": { "clip": "strike", "blend": 5, "rate": 0.1 } }],
       [0, { "reaction_armor": 50 }],
-      [0, { "effect": "battle/effects/martel-chamber/shatter-chime" }],
+      [0, { "effect": "battle/effects/martel-chamber/shatter-chime#main" }],
       [30, { "pose": { "clip": "strike", "start": 2.5, "blend": 0, "rate": 0.6 } }],
       [42, { "sound": { "cue": "audio/sounds/martel-chamber/fracture", "priority": 1 } }],
       [44, {
@@ -25,7 +25,7 @@
             "arte": true,
             "hitstun": 22,
             "recoil": 2,
-            "effect": "battle/effects/martel-chamber/glass-hit"
+            "effect": "battle/effects/martel-chamber/glass-hit#main"
           }
         }
       }]

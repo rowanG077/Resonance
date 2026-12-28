@@ -1,4 +1,4 @@
-// Ghost Wolf impact; the sole root program uses the named templates below.
+// Ghost Wolf impact uses the templates below.
 {
   "templates": {
     "impact-core": {
@@ -277,8 +277,8 @@
       }
     }
   },
-  "programs": [
-    [
+  "programs": {
+    "main": [
       {
         "kind": "spawn",
         "particle": "impact-halo"
@@ -392,25 +392,25 @@
         }
       }
     ]
-  ],
+  },
   "artwork": {
     "textures": {
       "bank-0": [
         {
           "images": [
-            {"image": "battle/effects/techniques/textures/atlas-0-23.ktx2", "size": [32, 32]},
-            {"image": "battle/arenas/tethealla-base-2/effects/color/textures/atlas-9-0.ktx2", "size": [130, 50]},
-            {"image": "battle/effects/techniques/textures/atlas-0-91.ktx2", "size": [130, 66]},
-            {"image": "battle/effects/techniques/textures/atlas-0-28.ktx2", "size": [64, 64]},
-            {"image": "battle/effects/common/textures/atlas-0-37.ktx2", "size": [66, 18]}
+            {"image": "battle/effects/techniques/sprites#glint", "size": [32, 32]},
+            {"image": "battle/arenas/tethealla-base-2/effects/sprites#ray", "size": [130, 50]},
+            {"image": "battle/effects/techniques/sprites#spiral", "size": [130, 66]},
+            {"image": "battle/effects/techniques/sprites#halo", "size": [64, 64]},
+            {"image": "battle/effects/common/sprites#streak", "size": [66, 18]}
           ],
           "sampler": {"wrap": ["clamp", "clamp"]}
         },
         // Sample opaque alpha at each sprite size. Brightness is already in its RGB.
         {
           "images": [
-            {"image": "battle/effects/common/textures/atlas-0-19.ktx2", "size": [32, 32]},
-            {"image": "battle/effects/common/textures/atlas-0-19.ktx2", "size": [130, 66]}
+            {"image": "battle/effects/common/sprites#opaque", "size": [32, 32]},
+            {"image": "battle/effects/common/sprites#opaque", "size": [130, 66]}
           ],
           "sampler": {"wrap": ["clamp", "clamp"]}
         }

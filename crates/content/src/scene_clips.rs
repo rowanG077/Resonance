@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Binding {
+    #[asset_schema(as = "crate::media::links::Motion")]
     motion: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     joints: crate::JointMap,
@@ -92,7 +93,7 @@ pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Sce
         if group.slots.is_empty() {
             return Err(D::Error::custom("animation binding has no slots"));
         }
-        crate::validate_asset_path(&group.motion).map_err(D::Error::custom)?;
+        crate::animation::validate_reference(&group.motion).map_err(D::Error::custom)?;
         let banks = if group.banks.is_empty() {
             vec![None]
         } else {

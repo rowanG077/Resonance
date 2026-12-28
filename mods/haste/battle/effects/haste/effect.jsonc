@@ -1,5 +1,5 @@
 // A brass clock and two digit wheels accelerate from 4 to 30 readings/second.
-// One root program; keyed tick sounds belong to the action, not this visual bank.
+// The action schedules the tick sounds.
 {
   "templates": {
     "clock-face": {
@@ -27,7 +27,7 @@
     "images": [{"image": "battle/effects/haste/clock.ktx2", "size": [256, 256]}],
     "sampler": {"wrap": ["clamp", "clamp"]}
   }]}},
-  "programs": [[
+  "programs": {"main": [
     {"kind": "spawn", "particle": "clock-face"},
     {"kind": "spawn", "particle": "counter-plate"},
     {"at": 0, "kind": "spawn", "particle": "clock-hand", "birth": {"lifetime": 14, "angles": [null, null, 0]}},
@@ -99,5 +99,5 @@
     {"at": 120, "kind": "spawn", "particle": "clock-hand", "birth": {"lifetime": 14, "angles": [null, null, -660], "fade": [0, 0, 0, 32], "fade_from": 6}},
     {"at": 120, "kind": "spawn", "particle": "counter-digit", "birth": {"lifetime": 14, "offset": [-7, null, null], "uv": [50, null, null, null], "fade": [0, 0, 0, 32], "fade_from": 6}},
     {"at": 120, "kind": "spawn", "particle": "counter-digit", "birth": {"lifetime": 14, "offset": [7, null, null], "uv": [50, null, null, null], "fade": [0, 0, 0, 32], "fade_from": 6}}
-  ]]
+  ]}
 }

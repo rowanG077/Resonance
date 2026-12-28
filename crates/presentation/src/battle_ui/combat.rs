@@ -82,12 +82,9 @@ impl Hud {
             if layer.is_none()
                 && let Some(icon) = &enemy.icon
             {
-                let image = load(icon, false, false);
+                let image = load(&icon.texture, false, false);
                 *layer = Some(layers.len());
-                layers.push(
-                    LayerDefinition::new(image, [icon.width, icon.height], Depth::Enemies)
-                        .nearest(),
-                );
+                layers.push(icon.layer(image, Depth::Enemies));
             }
         }
         let mut marker_layers = [None; markers::COUNT];
@@ -338,9 +335,9 @@ fn draw_enemies(
         };
         let x = 464. + column as f32 * 36.;
         let y = 388. + row as f32 * 36.;
-        if let Some(layer) = icon_layers[group] {
+        if let (Some(layer), Some(icon)) = (icon_layers[group], &enemy.icon) {
             let mut rect = [x, y, x + 32., y + 32.];
-            let mut uv = [0., 0., 32., 32.];
+            let mut uv = icon.roster_uv;
             if selected.is_some_and(|target| target == enemy.actor) {
                 let pulse =
                     |tick: u16| (4. + 4. * (f32::from(tick % 60) * 6.).to_radians().sin()) as u16;
@@ -360,7 +357,7 @@ fn draw_enemies(
                     y - shift + size,
                 ];
                 if cosine < 0. {
-                    uv = [32., 0., 0., 32.];
+                    uv.swap(0, 2);
                 }
             }
             batch[layer].quad(rect, uv, [1.; 4]);
@@ -829,19 +826,47 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the battle font; CPU enemy HUD drawing only"]
     fn enemy_icons_keep_their_slots_when_an_enemy_is_defeated() -> Result<()> {
         use resonance_battle::ActorId;
+        use resonance_content::battle_effect::EffectImage;
 
-        let font = fixtures::battle_font()?;
+        let digit = resonance_content::font::Glyph {
+            rect: [0, 0, 12, 12],
+            advance: 12,
+        };
+        let font = BitmapFont {
+            texture: String::new(),
+            width: 12,
+            height: 12,
+            line_height: 12,
+            glyphs: [('1', digit.clone()), ('2', digit)].into(),
+        };
         let mut frame = fixtures::frame(fixtures::actor(Default::default()));
         frame.actors = vec![frame.actors[0].clone(); 3];
+        let bytes = resonance_asset_writer::ktx2::encode_rgba8(128, 64, &[255; 128 * 64 * 4])?;
+        let mut page = EffectImage {
+            path: "enemy/sprites#icon".into(),
+            size: [64, 32],
+            source: None,
+            region: Some([8, 16, 96, 16]),
+        };
+        let packed = EnemyIcon::prepare(&page, &bytes)?;
+        assert_eq!(packed.layer(default(), Depth::Notice).size, [128, 64]);
+        assert_eq!(packed.notice_uv, [8., 16., 104., 32.]);
+        page.region = None;
+        let whole = EnemyIcon::prepare(&page, &bytes)?;
+        assert_eq!(whole.layer(default(), Depth::Notice).size, [64, 32]);
+        assert_eq!(whole.notice_uv, [0., 0., 64., 32.]);
         let enemies = (0..3)
             .map(|actor| EnemyHud {
                 actor: ActorId::from_index(actor).unwrap(),
                 group: if actor < 2 { 0 } else { 1 },
                 name: String::new(),
-                icon: None,
+                icon: Some(if actor < 2 {
+                    packed.clone()
+                } else {
+                    whole.clone()
+                }),
             })
             .collect::<Vec<_>>();
         let owner = ActorId::from_index(frame.actors.len())?;
@@ -867,6 +892,11 @@ mod tests {
         let all = draw(&frame, None)?;
         assert_eq!(all[1].positions.len(), 8);
         assert_eq!(all[2].positions.len(), 4);
+        assert_eq!(
+            all[1].uv[..4],
+            [[8., 16.], [56., 16.], [56., 32.], [8., 32.]]
+        );
+        assert_eq!(all[2].uv, [[0., 0.], [32., 0.], [32., 32.], [0., 32.]]);
         assert!(all[3..].iter().all(|batch| batch.indices.is_empty()));
         frame.target_selector = Some(owner);
         frame.targets[owner.index()] = Some(ActorId::from_index(1)?);

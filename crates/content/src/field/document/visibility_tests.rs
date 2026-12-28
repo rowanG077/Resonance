@@ -20,9 +20,7 @@ fn mesh(names: [&str; 3]) -> Result<Vec<u8>> {
 fn assemble(snapshot: &mut Snapshot) -> Result<Vec<ActorAssets>> {
     let actors: Actors = snapshot.json("fields/fixture/actors.jsonc", 4096)?;
     let namespace = snapshot.library().clone();
-    Ok(actors
-        .assemble(&namespace, &mut |p| snapshot.read(p, 1024 * 1024), None)?
-        .0)
+    Ok(actors.assemble(&namespace, snapshot, None)?.0)
 }
 fn selections(actors: &[ActorAssets]) -> Vec<Vec<u16>> {
     actors.iter().map(|a| a.hidden_nodes.clone()).collect()
@@ -32,6 +30,7 @@ fn selections(actors: &[ActorAssets]) -> Vec<Vec<u16>> {
 fn field_visibility_uses_named_defaults_overrides_and_current_glb_joints() -> Result<()> {
     let base = tempfile::tempdir()?;
     let modifications = tempfile::tempdir()?;
+    crate::library::init_mod(modifications.path())?;
     fs::write(
         base.path().join(crate::library::DESCRIPTOR),
         serde_json::to_vec(&json!({

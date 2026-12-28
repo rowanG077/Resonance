@@ -1,5 +1,7 @@
 //! Text selection is independent of the spoken dialogue catalogue.
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
 
 #[derive(
     Debug,
@@ -103,4 +105,40 @@ pub fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
+}
+
+/// Sparse replacements for a localization document, keyed by JSON Pointer.
+pub fn difference(base: &Value, translated: &Value) -> BTreeMap<String, Value> {
+    let mut changes = BTreeMap::new();
+    collect_changes(base, translated, "", &mut changes);
+    changes
+}
+
+// JSON Pointer addresses are relative to the base document. Replacing
+// variable-length collections as a unit also handles translated line wraps.
+fn collect_changes(
+    base: &Value,
+    translated: &Value,
+    pointer: &str,
+    changes: &mut BTreeMap<String, Value>,
+) {
+    match (base, translated) {
+        (Value::Object(a), Value::Object(b))
+            if a.len() == b.len() && a.keys().all(|k| b.contains_key(k)) =>
+        {
+            for (key, value) in b {
+                let segment = key.replace('~', "~0").replace('/', "~1");
+                collect_changes(&a[key], value, &format!("{pointer}/{segment}"), changes);
+            }
+        }
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            for (index, (old, new)) in a.iter().zip(b).enumerate() {
+                collect_changes(old, new, &format!("{pointer}/{index}"), changes);
+            }
+        }
+        _ if base != translated => {
+            changes.insert(pointer.to_owned(), translated.clone());
+        }
+        _ => {}
+    }
 }

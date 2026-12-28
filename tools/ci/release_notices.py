@@ -115,6 +115,7 @@ def cargo_packages(root, target):
             raise ValueError(f"ambiguous dependency: {key}")
         packages[key] = package
     tree = cargo("tree", "--target", target, "-p", "resonance", "-p", "resonance-import-cli",
+                 "-p", "resonance-media-tools",
                  "--edges", "normal,no-proc-macro", "--prefix", "none", "--color", "never")
     keys = {tuple(line.split()[:2]) for line in tree.splitlines() if line}
     return [packages[key] for key in sorted(keys) if packages[key]["source"]]
@@ -217,7 +218,7 @@ def third_party_notices(root, platform):
         "The full Mozilla Public License appears below.",
         *sources,
         "Licenses and acknowledgments\n\n"
-        "These notices cover the game and importer, including their embedded resources.\n"
+        "These notices cover the game, importer and texture tool, including their embedded resources.\n"
         "The list includes normal dependencies for this target even if optimized out.\n"
         "Components with identical notices share a copy of the text.",
     ]

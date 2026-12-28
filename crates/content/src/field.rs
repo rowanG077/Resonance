@@ -61,6 +61,7 @@ impl ServiceMotion {
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceMotionBinding {
+    #[asset_schema(as = "crate::media::links::Motion")]
     pub motion: String,
     pub slot: u16,
 }
@@ -275,6 +276,7 @@ pub struct Door {
 /// A soft textured ground quad, positioned from an animated actor joint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct ContactShadow<Image = String> {
+    #[asset_schema(as = "crate::media::links::ImageFile")]
     pub texture: Image,
     pub uv_size: [f32; 2],
     pub half_size: f32,
@@ -335,6 +337,18 @@ impl FieldAssets {
         self.save_point_no_gem = text.no_gem.0;
     }
 
+    fn all_parts(&self) -> impl Iterator<Item = &ScenePart> {
+        self.parts
+            .iter()
+            .chain(self.actors.iter().flat_map(|actor| &actor.parts))
+    }
+
+    fn all_parts_mut(&mut self) -> impl Iterator<Item = &mut ScenePart> {
+        self.parts
+            .iter_mut()
+            .chain(self.actors.iter_mut().flat_map(|actor| &mut actor.parts))
+    }
+
     pub fn references(&self) -> impl Iterator<Item = &str> {
         [
             &self.script,
@@ -352,17 +366,13 @@ impl FieldAssets {
         )
         .chain(self.overlays.values())
         .chain(self.particles.values().map(|recipe| &recipe.texture))
-        .chain(
-            self.parts
-                .iter()
-                .chain(self.actors.iter().flat_map(|actor| &actor.parts))
-                .flat_map(|part| {
-                    std::iter::once(&part.mesh)
-                        .chain(&part.textures)
-                        .chain(part.clips.iter().map(|clip| &clip.motion))
-                }),
-        )
         .map(String::as_str)
+        .chain(self.all_parts().flat_map(|part| {
+            std::iter::once(&part.mesh)
+                .chain(&part.textures)
+                .map(String::as_str)
+                .chain(part.clips.iter().map(|clip| clip.motion.as_str()))
+        }))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -479,11 +489,7 @@ impl FieldAssets {
         for group in self.ground.iter().chain(&self.regions) {
             group.validate()?;
         }
-        for part in self
-            .parts
-            .iter()
-            .chain(self.actors.iter().flat_map(|c| &c.parts))
-        {
+        for part in self.all_parts() {
             part.validate(|_| true)?;
         }
         for actor in &self.actors {
@@ -500,6 +506,16 @@ impl FieldAssets {
 }
 
 impl crate::ScenePart {
+    /// Preview and battle tools can prepare a part outside an admitted library.
+    /// Check the same binding as the schema without rewriting the model.
+    pub(crate) fn validate_textures(&self, mut read: impl crate::media::Reader) -> Result<()> {
+        for texture in &self.textures {
+            crate::media::validate_reference(texture)?;
+            crate::media::links::check("texture", texture, Some(&read.resolve(texture)?))?;
+        }
+        Ok(())
+    }
+
     pub fn validate(&self, available: impl Fn(&str) -> bool) -> Result<()> {
         self.validate_definition(available)?;
         self.secondary_motion.prepare(&self.bone_names)?;
@@ -521,20 +537,22 @@ impl crate::ScenePart {
     pub fn validate_definition(&self, available: impl Fn(&str) -> bool) -> Result<()> {
         self.secondary_motion.validate()?;
         for clip in &self.clips {
+            crate::animation::validate_reference(&clip.motion)?;
+            ensure!(
+                available(&clip.motion),
+                "field animation is missing from dependency inventory"
+            );
             self.secondary_motion
                 .validate_selection(&clip.pose_chains)?;
         }
-        validate_asset_path(&self.mesh)?;
+        ensure!(!self.mesh.contains('#'), "expected a model mesh path");
+        crate::media::validate_reference(&self.mesh)?;
         ensure!(
             available(&self.mesh),
             "field mesh is missing from dependency inventory"
         );
-        for texture in self
-            .textures
-            .iter()
-            .chain(self.clips.iter().map(|clip| &clip.motion))
-        {
-            validate_asset_path(texture)?;
+        for texture in &self.textures {
+            crate::media::validate_reference(texture)?;
             ensure!(
                 available(texture),
                 "field texture is missing from dependency inventory"

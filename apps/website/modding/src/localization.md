@@ -2,12 +2,12 @@
 
 You can play with Dutch menus and signs while hearing Japanese voices.
 **Text Language** controls dialogue, labels, subtitles and artwork.
-**Audio Language** controls recordings, sound and music definitions, and
-voice bindings. Scripts keep the same resource keys for every combination.
+**Audio Language** controls recordings and localized audio definitions.
+Scripts keep the same resource keys for every combination.
 
 ## Add a language
 
-Make a mod called `workshop/dutch`. Use a stable directory name such as
+Run `./resonance mod init workshop/dutch`. Use a stable directory name such as
 `nl` for the language ID. Start with a lowercase ASCII letter and use
 lowercase letters, digits, hyphens or underscores. Players see the label,
 and their preferences store the ID.
@@ -21,13 +21,25 @@ Create `workshop/dutch/localization/nl/language.jsonc`.
 Translate Apple Gel in `workshop/dutch/localization/nl/items/apple-gel/item.jsonc`.
 
 ```json
-{"/text/name":"Appelgel"}
+{
+  "/text/name": "Appelgel"
+}
 ```
 
 The key is a JSON Pointer. It selects `name` inside `text`. The item keeps
 its description, price and effects, including edits from earlier layers.
 To add a property that doesn't exist, supply the containing object instead.
 Include the other properties you want to keep in that object.
+
+To edit an existing translation, export it into your mod. This command
+writes only the fields that French changes, as JSON Pointers. The comparison
+includes ordinary mod edits and excludes translations in every language,
+including English.
+
+```sh
+./resonance mod init workshop/french-edits
+./resonance --no-default-mods assets export localization/french/items/apple-gel/item.jsonc --to workshop/french-edits
+```
 
 Check the result, then start the game with the mod.
 
@@ -40,17 +52,33 @@ Choose **Customize → Text Language → Nederlands**. Close Customize and
 check the item's name. If the menu shows `nl` instead of your label, check
 the [font's character coverage](interface.md#bitmap-fonts).
 
+To translate several items together, replace the loose translation with
+[a collection](resources.md#group-definitions-in-a-collection) at
+`workshop/dutch/items.collection.jsonc`. Include the language in each
+document path. Keep `language.jsonc` separate.
+
+```json
+{
+  "localization/nl/items/apple-gel/item.jsonc": {"/text/name": "Appelgel"},
+  "localization/nl/items/lemon-gel/item.jsonc": {"/text/name": "Citroengel"}
+}
+```
+
 ## Patch a translation
 
-Create a second mod. Save this diff with a final newline at
+A diff targets one document. For a collection entry, use the standalone
+format shown in the first Apple Gel example. Run
+`./resonance mod init workshop/spelling`, then save this diff with a final newline at
 `workshop/spelling/localization/nl/items/apple-gel/item.jsonc.patch`.
 
 ```diff
 --- a/item.jsonc
 +++ b/item.jsonc
-@@ -1 +1 @@
--{"/text/name":"Appelgel"}
-+{"/text/name":"Appelgelei"}
+@@ -1,3 +1,3 @@
+ {
+-  "/text/name": "Appelgel"
++  "/text/name": "Appelgelei"
+ }
 ```
 
 ```sh
@@ -66,7 +94,7 @@ includes one. Otherwise, make the diff against B's full item. The change
 still applies only in Dutch.
 
 Removing a pointer from a translation reveals the inherited value. After
-a typed patch, overlay or voice binding changes the document, get the full
+a typed patch or overlay changes the document, get the full
 JSON for your diff with `--check-mods` and the preceding layers enabled.
 To set a name regardless of the previous spelling, use a small translation
 file like the one in [the first mod](#add-a-language).
@@ -112,13 +140,23 @@ and its `new-game-highlighted.ktx2` companion. Keep the original rectangle
 layout for shared sheets. Field overlays also need the same texture slots,
 including empty slots, for a language change while the field is running.
 
+Field actors keep their current animations when you switch text languages
+mid-scene. To test a localized motion, select the language before entering
+the field or leave and re-enter it.
+
 ## Add a dub
 
-Keep the recording's logical path and put your new file under the audio
-language. For example, if your mod already plays `audio/sounds/market/voice.flac`,
-add `localization/nl/audio/sounds/market/voice.flac`. Restart, select
-**Audio Language → Nederlands** and leave the text language on English. Voices without an
-override keep their original recording.
+Keep the sound key and put your new recording under the audio language.
+For [Sheena's line on Ossa Trail](audio.md#replace-one-voice), put the
+Dutch take at `localization/nl/media/audio/sounds/speech/sce-021-030/line-0152.flac`
+in your mod. Restart, select **Audio Language → Nederlands** and leave
+the text language on English. Lines without a Dutch take use the base
+recording.
+
+For a standalone file such as `audio/sounds/market/voice.flac`, add
+`localization/nl/audio/sounds/market/voice.flac`. To change a sound's
+definition for Dutch only, use a sparse translation at
+`localization/nl/audio/sounds/market/sound.jsonc` as for [items](#add-a-language).
 
 An audio-only language appears in the audio selector. Include translated
 text or artwork to offer it in both selectors. To register a language for
@@ -127,9 +165,6 @@ in its `language.jsonc`. Even outside `audio/`, FLAC files follow the
 audio setting. For example, `ui/credits/credits.flac` and the captions in
 `ui/credits/credits.jsonc` can come from different languages.
 
-For a new numbered voice, assign the same unused selector to the original
-sound in `bindings/voices.patch.sym` and the dubbed sound in
-`audio/speech/<language>/bindings.patch.sym`. A patch needs an existing
-bindings file. For a new catalogue, supply `bindings.jsonc` first. The
-English speech catalogue pairs existing selectors with the original sound
-keys. To replace one take, follow [the voice example](audio.md#replace-one-voice).
+For a new numbered voice, assign an unused selector to the sound key
+once in `bindings/voices.patch.sym`. All dubs share `bindings/voices.jsonc`.
+Replacing a recording needs no binding changes.

@@ -2,12 +2,27 @@
 //! selects them; no channel is silently discarded while decoding a resource.
 use crate::pe;
 use anyhow::{Context, Result, ensure};
-use resonance_content::animation::Interpolation;
+use resonance_content::{
+    animation::{Interpolation, MotionRef},
+    media,
+};
+pub(crate) use resonance_importer::output::Clips;
 
 mod bind;
 pub(crate) use bind::Binding;
 mod dct;
 mod stream;
+
+/// Inspect a model produced by an earlier import pass, including its private
+/// clip selector when several motions share a GLB.
+pub(crate) fn resolve(library: &std::path::Path, motion: &str) -> Result<MotionRef> {
+    let binding = if motion.contains('#') {
+        resonance_importer::media::read(library, motion)?
+    } else {
+        media::Binding::file(motion)
+    };
+    binding.motion()
+}
 
 const MAX_KEYS: usize = 65536;
 const MAX_VALUES: usize = 4_000_000;

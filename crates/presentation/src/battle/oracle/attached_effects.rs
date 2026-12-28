@@ -272,10 +272,7 @@ fn transitioned_joint(
             .iter()
             .find(|candidate| u64::from(candidate.resource_slot) == clip)
             .context("missing joint controller motion")?;
-        let motion = clip.decode_for_skeleton(
-            &scene_evidence.read(&clip.motion)?,
-            &definition.rig.skeleton,
-        )?;
+        let motion = clip.read_for_skeleton(&scene_evidence, &definition.rig.skeleton)?;
         let frame = controller["frame"]
             .as_f64()
             .context("missing joint controller frame")? as f32;

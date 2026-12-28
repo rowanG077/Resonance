@@ -2,13 +2,14 @@
 //! Normalize only the record tables and reuse the GameCube motion converter.
 use crate::pe;
 use anyhow::{Result, ensure};
+use resonance_content::animation::{Motion, Skeleton};
 
 pub(crate) fn convert_with_chains(
     bytes: &[u8],
-    mesh: &[u8],
+    skeleton: &mut Skeleton,
     names: &[String],
     dynamics: &resonance_content::secondary_motion::Definition,
-) -> Result<(Vec<u8>, Vec<String>)> {
+) -> Result<(Motion, Vec<String>)> {
     let native = normalize(bytes)?;
     // Steam uppercases the rig labels while retained motions keep their
     // original case. A different skeleton order makes numeric fallback
@@ -43,11 +44,15 @@ pub(crate) fn convert_with_chains(
     } else {
         // Retained tracks bind by source ID or label. The chains refer to
         // the corresponding cooked bone names, which can differ.
-        let friendly = resonance_content::animation::joint_names_from_glb(mesh)?;
+        let friendly = skeleton
+            .bones
+            .iter()
+            .map(|b| b.name.clone())
+            .collect::<Vec<_>>();
         resonance_importer::character_pose_chains(&native, &bindings, &friendly, dynamics)?
     };
     Ok((
-        resonance_importer::convert_motion(&native, mesh, &bindings)?,
+        resonance_importer::bind_motion(&native, skeleton, &bindings)?,
         pose_chains,
     ))
 }
@@ -134,7 +139,7 @@ fn swap_record(row: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_content::animation::{Motion, Skeleton, Transform};
+    use resonance_content::animation::Transform;
     use serde_json::json;
     #[test]
     fn mixed_records_keep_gc_values_and_bind_to_the_current_glb() -> Result<()> {
@@ -166,11 +171,10 @@ mod tests {
         let normalized = normalize(&bytes)?;
         assert_eq!(&normalized[76..], &bytes[76..]);
         assert_eq!(normalize(&normalized)?, normalized);
-        let skeleton = Skeleton::single("root");
-        let motion = Motion::decode_for_skeleton(
-            &convert_with_chains(&bytes, &mesh, &["root".into()], &Default::default())?.0,
-            &skeleton,
-        )?;
+        let mut skeleton = Skeleton::from_glb(&mesh)?;
+        let (motion, _) =
+            convert_with_chains(&bytes, &mut skeleton, &["root".into()], &Default::default())?;
+        let motion = Motion::decode_for_skeleton(&motion.encode(&skeleton)?, &skeleton)?;
         assert_eq!(motion.duration_frames, 10.);
         assert_eq!(
             motion.tracks[0]

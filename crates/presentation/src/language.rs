@@ -192,7 +192,6 @@ fn recapture<T>(
     for (key, voice) in files.catalogue::<sound::Definition>()?.iter() {
         if let Some((source, _)) = voice.voice()
             && let Some(path) = source.path()
-            && files.contains_key(path)
             && files.contains_key(&key.entry_path())
             && sounds
                 .get(key)?
@@ -203,9 +202,25 @@ fn recapture<T>(
             replaced.insert(path);
         }
     }
+    for (name, previous) in files.bindings() {
+        ensure!(!cancelled(), "language preparation cancelled");
+        if !replaced.contains(name.as_str()) {
+            let selected = snapshot.resolve(name)?;
+            // Only replay resident reads. A song can share its original FLAC
+            // with a sound, then switch to a different stream below.
+            if selected.silence().is_none()
+                && (previous.silence().is_some() || files.contains_key(name))
+            {
+                snapshot.read(name, ASSET_LIMIT)?;
+            }
+        }
+    }
     for path in files.keys() {
-        if !snapshot.contains_key(path) && !replaced.contains(path.as_str()) {
-            ensure!(!cancelled(), "language preparation cancelled");
+        if path.contains('#') || snapshot.contains_key(path) {
+            continue;
+        }
+        ensure!(!cancelled(), "language preparation cancelled");
+        if !replaced.contains(path.as_str()) {
             snapshot.read(path, ASSET_LIMIT)?;
         }
     }
@@ -230,7 +245,7 @@ fn images(
     };
     let mut replacements = Vec::new();
     for path in changed_media {
-        if let Some(handle) = server.get_handle::<Image>(path.clone()) {
+        if let Some(handle) = server.get_handle::<Image>(crate::texture::model_path(path)) {
             let bytes = snapshot.read(path, ASSET_LIMIT)?;
             let replacement = crate::texture::decode(path, &default(), formats, bytes.to_vec())?;
             replacements.push((handle, replacement));
@@ -316,10 +331,7 @@ fn prepare(world: &World, previous: Library, text: String, audio: String) -> Res
             "audio language {audio} is unavailable"
         );
         ensure!(
-            previous
-                .resolved_documents()
-                .map(|(path, _)| path)
-                .eq(library.resolved_documents().map(|(path, _)| path)),
+            previous.document_paths().eq(library.document_paths()),
             "the installed content changed, restart to load the new catalogues"
         );
         let changed_media = library.changed_localized_media(&previous);
@@ -546,6 +558,58 @@ fn apply(world: &mut World, prepared: Prepared) -> Result<()> {
 }
 
 #[test]
+fn recapture_keeps_named_music_streamed_when_a_voice_changes_to_or_from_silence() -> Result<()> {
+    use resonance_content::{library, music};
+    use std::fs;
+
+    let root = tempfile::tempdir()?;
+    let root = root.path();
+    fs::write(
+        root.join(library::DESCRIPTOR),
+        serde_json::to_vec(&library::Descriptor {
+            version: library::VERSION,
+            game: library::GAME.into(),
+        })?,
+    )?;
+    fs::create_dir(root.join("_packed"))?;
+    fs::write(root.join("_packed/song.flac"), b"song")?;
+    fs::write(root.join("_packed/localized.flac"), b"localized song")?;
+    fs::write(root.join("_packed/line.flac"), b"dub")?;
+    fs::write(
+        root.join("audio.collection.jsonc"),
+        br#"{
+            "music#song":{"source":"_packed/song.flac"},
+            "effects#chime":{"source":"_packed/song.flac"},
+            "localization/japanese/music#song":{"source":"_packed/localized.flac"},
+            "takes#line":{"silence":{"frames":20,"sample_rate":32000,"channels":1}},
+            "localization/japanese/takes#line":{"source":"_packed/line.flac"}
+        }"#,
+    )?;
+    let english = Library::open(root, &[])?;
+    let japanese = Library::open_with_languages(root, &[], "english", "japanese")?;
+    let song = |snapshot: &mut Snapshot| music::capture(snapshot, "music#song", &|| false);
+    let capture = english.snapshot().concurrent();
+    capture.view().read("effects#chime", ASSET_LIMIT)?;
+    song(&mut capture.view())?;
+    let common = Files::from_snapshot(capture.finish()?, || false, default())?;
+    let mut snapshot = english.snapshot_with(&common)?;
+    assert!(snapshot.resolve("takes#line")?.silence().is_some());
+    let files = Files::from_snapshot(snapshot, || false, default())?;
+    assert!(!files.contains_key("music#song"));
+    let (dub, stream) = recapture(japanese.snapshot(), &files, &|| false, song)?;
+    assert_eq!(stream.len()?, b"localized song".len() as u64);
+    assert_eq!(&*dub.read("effects#chime")?, b"song");
+    assert_eq!(&*dub.read("takes#line")?, b"dub");
+    assert!(!dub.contains_key("music#song"));
+    let (original, _) = recapture(english.snapshot(), &dub, &|| false, song)?;
+    assert_eq!(&*original.read("effects#chime")?, b"song");
+    assert!(original.resolve("takes#line")?.silence().is_some());
+    assert!(!original.contains_key("takes#line"));
+    assert!(!original.contains_key("music#song"));
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires multilingual Steam content in RESONANCE_TEST_ASSETS"]
 fn switch_language_preserves_active_field_and_menu() -> Result<()> {
     use crate::{field_ui, field_view, new_game::Session, overworld};
@@ -554,6 +618,7 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
     use resonance_game::menu::{Menu, Page};
     let root = crate::test_support::installed_assets()?;
     let custom = tempfile::tempdir()?;
+    resonance_content::library::init_mod(custom.path())?;
     let localized = custom.path().join("localization/french/fonts/dialogue");
     std::fs::create_dir_all(&localized)?;
     std::fs::write(
@@ -614,6 +679,24 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
         custom.path().join("gel.ktx2"),
         custom.path().join("highlight.ktx2"),
     )?;
+    // Two live surfaces start with identical bytes. Only one is localized.
+    std::fs::create_dir(custom.path().join("_packed"))?;
+    std::fs::copy(
+        custom.path().join("gel.ktx2"),
+        custom.path().join("_packed/sign.ktx2"),
+    )?;
+    std::fs::copy(
+        custom.path().join("fonts/dialogue/french.ktx2"),
+        custom.path().join("_packed/french.ktx2"),
+    )?;
+    std::fs::write(
+        custom.path().join("signs.collection.jsonc"),
+        r#"{
+        "signs#north": {"source":"_packed/sign.ktx2"},
+        "signs#south": {"source":"_packed/sign.ktx2"},
+        "localization/french/signs#north": {"source":"_packed/french.ktx2"}
+    }"#,
+    )?;
     let mut options = crate::test_support::run_options(&root);
     options.mods.push(custom.path().to_owned());
     let library = Library::open_paths(&root, &options.mods)?;
@@ -649,13 +732,43 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
         .world()
         .resource::<AssetServer>()
         .load::<Image>(button.image.path.clone());
+    let mut signs = library.snapshot();
+    signs.read("signs#north", ASSET_LIMIT)?;
+    signs.read("signs#south", ASSET_LIMIT)?;
+    let _scope = app
+        .world()
+        .resource::<loading::Resident>()
+        .scope(Arc::new(Files::from_snapshot(
+            signs,
+            || false,
+            Default::default(),
+        )?));
+    let [north, south] = ["signs#north", "signs#south"].map(|name| {
+        app.world()
+            .resource::<AssetServer>()
+            .load::<Image>(crate::texture::model_path(name))
+    });
     let start = std::time::Instant::now();
-    while !app.world().resource::<Assets<Image>>().contains(&handle) {
-        ensure!(start.elapsed().as_secs() < 30, "title button did not load");
+    while [&handle, &north, &south]
+        .iter()
+        .any(|&h| !app.world().resource::<Assets<Image>>().contains(h))
+    {
+        ensure!(
+            start.elapsed().as_secs() < 30,
+            "title button or signs did not load"
+        );
         app.update();
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     let world = app.world_mut();
+    assert_eq!(
+        world
+            .resource::<Assets<Image>>()
+            .get(&north)
+            .unwrap()
+            .width(),
+        13
+    );
     let original = world
         .resource::<Assets<Image>>()
         .get(&handle)
@@ -842,6 +955,8 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
     ));
     let images = world.resource::<Assets<Image>>();
     let translated = images.get(&handle).unwrap();
+    assert_eq!(images.get(&north).unwrap().width(), 2);
+    assert_eq!(images.get(&south).unwrap().width(), 13);
     let art = world.resource::<field_ui::Artwork>();
     assert_eq!(art.input_sprite("button"), ([2, 3, 4, 5], [13, 17]));
     assert_eq!(art.font.width, 2000);

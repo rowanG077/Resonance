@@ -17,8 +17,8 @@ pub(super) use failure::update as transition_failure;
 #[path = "field_ui_fade.rs"]
 mod fade;
 pub(super) use battle_ui::{
-    ActorMarkers, Artwork as BattleHud, EnemyHud as BattleEnemyHud, HudTime, PartyHudInput,
-    RibbonInput, TransitionPrediction,
+    ActorMarkers, Artwork as BattleHud, EnemyHud as BattleEnemyHud, EnemyIcon, HudTime,
+    PartyHudInput, RibbonInput, TransitionPrediction,
 };
 #[path = "game_over_ui.rs"]
 mod game_over_ui;
@@ -52,6 +52,7 @@ pub(crate) mod pause;
 mod prompt;
 #[path = "field_ui_skit.rs"]
 mod skit;
+pub use skit::preview_skit;
 #[path = "field_ui_world.rs"]
 mod world;
 use anyhow::{Context as ContextExt, Result};
@@ -434,6 +435,20 @@ pub(super) enum TextureEffect {
     SkitPortrait,
 }
 impl Surface {
+    fn plain(image: Handle<Image>) -> Self {
+        Self {
+            source: image.clone(),
+            sampling: image.clone(),
+            frame_mask: image.clone(),
+            color_mask: image,
+            coverage: Coverage::default(),
+            interpolation: UiInterpolation::Center,
+            additive: false,
+            texture_effect: Default::default(),
+            opaque: false,
+        }
+    }
+
     /// Source, sampler source, frame mask and color mask images; the pipeline
     /// key; and the coverage table when it masks anything.
     pub(crate) fn native(&self) -> ([AssetId<Image>; 4], SurfaceKey) {
@@ -587,17 +602,7 @@ impl MenuOverlay {
     ) -> Result<Self> {
         let (dialogue, font) = dialogue_art(library, &read)?;
         let image = menu::menu_image(server, font.texture.clone(), true);
-        let surface = materials.add(Surface {
-            source: image.clone(),
-            sampling: image.clone(),
-            frame_mask: image.clone(),
-            color_mask: image,
-            coverage: Coverage::default(),
-            interpolation: UiInterpolation::Center,
-            additive: false,
-            texture_effect: Default::default(),
-            opaque: false,
-        });
+        let surface = materials.add(Surface::plain(image));
         let inputs = crate::input_icons::prepare(&read, server)?;
         let artwork = menu::MenuArtwork::load(
             read,
@@ -848,7 +853,7 @@ impl Artwork {
         let skits = skit::Artwork::new(materials, &surfaces[FONT_ATLAS], image_assets);
         let (fade_image, fade_surface) = fade::surface(materials, image_assets);
         images.push(fade_image);
-        images.push(menu.input_image());
+        images.push(menu.input_image().clone());
         Ok(Self {
             skits,
             credits: None,
@@ -1133,7 +1138,7 @@ impl Artwork {
             layers: &mut self.layers,
             head_heights: &mut self.head_heights,
             choice_trail: &mut self.choice_trail,
-            menu: &self.menu,
+            ui: DialogueUi::Menu(&self.menu),
         }
         .render(
             world,
@@ -1337,6 +1342,12 @@ struct DialogueEndpoint<'a> {
     alpha: f32,
 }
 
+enum DialogueUi<'a> {
+    Menu(&'a menu::MenuArtwork),
+    // Use the dialogue document's own cursor and motion without loading the entire menu.
+    Standalone(&'a crate::input_icons::Prepared),
+}
+
 struct DialogueDraw<'a> {
     resolution: super::Resolution,
     attached_positions: &'a BTreeMap<i32, Vec3>,
@@ -1346,7 +1357,7 @@ struct DialogueDraw<'a> {
     layers: &'a mut BTreeMap<(u8, usize), Layer>,
     head_heights: &'a mut BTreeMap<u64, f32>,
     choice_trail: &'a mut super::choice_cursor::Trail,
-    menu: &'a menu::MenuArtwork,
+    ui: DialogueUi<'a>,
 }
 impl DialogueDraw<'_> {
     #[allow(clippy::too_many_arguments)]
@@ -1362,6 +1373,10 @@ impl DialogueDraw<'_> {
 
         materials: &mut Assets<Surface>,
     ) -> Result<()> {
+        let (menu, input_atlas, input_image) = match self.ui {
+            DialogueUi::Menu(menu) => (Some(menu), menu.input_atlas(), menu.input_image()),
+            DialogueUi::Standalone(inputs) => (None, inputs.atlas.as_ref(), &inputs.image),
+        };
         let viewport = DialogueViewport {
             resolution: self.resolution,
             layout: self.spec.layout,
@@ -1472,10 +1487,11 @@ impl DialogueDraw<'_> {
             // Framed widescreen windows tile a continuous backing at one
             // texel per pixel on the 1280×720 canvas.
             let fill_scale = viewport.canvas_scale().filter(|_| window != 0);
-            let (cursor_image, cursor_size) = self.menu.choice_cursor(window).unwrap_or((
-                &self.images[layer::TEXTURES[layer::CURSOR]],
-                [self.spec.cursor.width, self.spec.cursor.height],
-            ));
+            let (cursor_image, cursor_size) =
+                menu.and_then(|m| m.choice_cursor(window)).unwrap_or((
+                    &self.images[layer::TEXTURES[layer::CURSOR]],
+                    [self.spec.cursor.width, self.spec.cursor.height],
+                ));
 
             if request.flags & flags::FRAMELESS == 0 {
                 let name_width = (!speaker.is_empty()).then(|| {
@@ -1543,8 +1559,10 @@ impl DialogueDraw<'_> {
                 let overlay = super::choice_cursor::overlay_rect;
                 let mut style = self.spec.selection.clone();
                 style.mode = window;
-                let cursor = self.menu.cursor_style(window);
-                [style.bob_amplitude, style.bob_step] = cursor.cursor_motion;
+                let cursor = menu.map(|m| m.cursor_style(window));
+                if let Some(cursor) = cursor {
+                    [style.bob_amplitude, style.bob_step] = cursor.cursor_motion;
+                }
                 style.color = preferences.map_or(style.color, |p| p.colors.selection);
                 let mut color = style.color.map(|v| f32::from(v) / 255.);
                 color[3] = f32::from(u16::from(style.color[3]) * 128 / 255) / 255.;
@@ -1575,7 +1593,7 @@ impl DialogueDraw<'_> {
                 let next = position(next_rect, next_tick);
                 let fraction = future.as_ref().map_or(0., |endpoint| endpoint.alpha);
                 let [x, y] = current.lerp(next, fraction).to_array();
-                let strength = cursor.cursor_trail_alpha;
+                let strength = cursor.map_or(0, |c| c.cursor_trail_alpha);
                 let slots = self.choice_trail.slots(
                     presentation_tick,
                     current.as_ivec2().to_array(),
@@ -1640,12 +1658,14 @@ impl DialogueDraw<'_> {
                         &*DEFAULT
                     });
                     for prompt in crate::input_icons::controller_quads(
-                        self.menu.input_atlas(),
+                        input_atlas,
                         keymap,
                         usize::from(id),
                         [x, y, x + DIALOGUE_INPUT_SIZE, y + DIALOGUE_INPUT_SIZE],
                         presentation_tick % 40 < 20,
-                        self.menu.prompt_device(),
+                        menu.map_or(crate::input_icons::PromptDevice::Keyboard, |m| {
+                            m.prompt_device()
+                        }),
                     )? {
                         batches[layer::INPUT].quad(
                             prompt.rect,
@@ -1792,7 +1812,7 @@ impl DialogueDraw<'_> {
                 };
                 let size = match index {
                     layer::FONT => [self.font.width, self.font.height],
-                    layer::INPUT => self.menu.input_atlas().size,
+                    layer::INPUT => input_atlas.size,
                     layer::CURSOR => cursor_size,
                     _ => [
                         self.spec.textures[texture_index].width,
@@ -1808,7 +1828,7 @@ impl DialogueDraw<'_> {
                     .context("dialogue layer material was removed")?;
                 let source = match index {
                     layer::CURSOR => cursor_image,
-                    layer::INPUT => &self.menu.input_image(),
+                    layer::INPUT => input_image,
                     _ => &self.images[texture_index],
                 };
                 let sampling = if index == layer::FILL && fill_scale.is_some() {
@@ -2877,6 +2897,7 @@ mod tests {
         let original_dialogue =
             std::mem::replace(&mut dialogue.textures[0].path, missing_dialogue.clone());
         let overlay = tempfile::tempdir()?;
+        resonance_content::library::init_mod(overlay.path())?;
         fs::create_dir(overlay.path().join("ui"))?;
         fs::write(overlay.path().join("ui/menu.jsonc"), menu_bytes)?;
         fs::write(
@@ -2891,21 +2912,17 @@ mod tests {
         {
             fs::copy(root.join(original), overlay.path().join(missing))?;
         }
-        // Skit 600 first displays Lloyd's state-0005. Fail that selected publication as well.
+        // Skit 600 opens with Lloyd. Fail the base texture for his neutral pose.
         let portrait_path = "portraits/lloyd/neutral/portrait.jsonc";
         let mut portrait: serde_json::Value = library
             .snapshot()
             .json(portrait_path, resonance_content::preparation::JSON_LIMIT)?;
-        let opening_state = &mut portrait["states"]["state-0005"];
+        let base = &mut portrait["images"][0]["image"];
         fs::copy(
-            root.join(
-                opening_state
-                    .as_str()
-                    .context("Lloyd opening portrait missing")?,
-            ),
+            root.join(base.as_str().context("missing portrait base")?),
             overlay.path().join("missing-active-skit.ktx2"),
         )?;
-        *opening_state = "missing-active-skit.ktx2".into();
+        *base = "missing-active-skit.ktx2".into();
         fs::create_dir_all(overlay.path().join("portraits/lloyd/neutral"))?;
         fs::write(
             overlay.path().join(portrait_path),
@@ -2983,10 +3000,8 @@ mod tests {
                 .and_then(|scene| scene.portraits.values().next())
                 .context("skit did not publish a portrait")?;
             let catalog = playback.events.resources().skits.as_ref().unwrap();
-            let selected = portrait
-                .selected_image(&catalog.portraits[&portrait.resource])?
-                .context("skit did not select a portrait state")?;
-            assert_eq!(selected.texture, "missing-active-skit.ktx2");
+            let selected = &catalog.portraits[&portrait.resource];
+            assert_eq!(selected.images[0].image, "missing-active-skit.ktx2");
             session.reload(&root, checkpoint)?;
             session.audio = None;
             let mut app = App::new();
@@ -3002,7 +3017,6 @@ mod tests {
             .init_asset::<Mesh>()
             .init_asset::<Surface>()
             .init_asset::<WorldAsset>()
-            .init_asset::<crate::sparse_animation::Clip>()
             .init_asset::<crate::materials::TitleSurface>()
             .init_asset::<crate::menu_backdrop::Material>()
             .register_asset_loader(crate::texture::Loader(

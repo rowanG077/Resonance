@@ -76,18 +76,212 @@ fn named_scenery_tracks_are_editable_in_animation_patches() -> Result<()> {
         script assets; use assets::Animation;
         pub fn patch(original: Animation) -> Animation {
             let mut bank = original;
-            bank.scenery["main"].motion = "animations/water/ripples.glb";
+            let motion = "animations/water#ripples";
+            bank.scenery["main"].motion = motion;
             return bank;
         }
     "#,
     );
-    let library = f.open(&["mod"])?;
+    let error = format!("{:#}", f.open(&["mod"]).unwrap_err());
+    assert!(
+        error.contains("animation.patch.sym")
+            && error.contains(r#"$["scenery"]["main"]["motion"]"#)
+            && error.contains("animations/water#ripples"),
+        "{error}"
+    );
+    f.write("late/media/animations/water/ripples.glb", b"unopened");
+    let library = f.open(&["mod", "late"])?;
     let bank = &library.catalogue::<Animation>()?.entry(0)?.1;
     assert_eq!(
         bank.scenery[&ScenerySection::Main].motion,
-        "animations/water/ripples.glb"
+        "animations/water#ripples"
     );
     Ok(())
+}
+
+#[test]
+fn named_recordings_use_the_selected_member_and_the_playback_role() -> Result<()> {
+    let f = Fixture::new();
+    item(&f, "base", "gel", 1, json!({"name":"review#take"}));
+    let path = "audio/sounds/review/sound.jsonc";
+    f.publish("base", path, json!({"kind":"voice","source":"review#take"}));
+    let missing = format!("{:#}", f.open(&[]).unwrap_err());
+    assert!(
+        missing.contains(r#"sound.jsonc$["source"]"#) && missing.contains("review#take"),
+        "{missing}"
+    );
+    f.write("wrong/media/review/take.glb", b"unopened");
+    let wrong = format!("{:#}", f.open(&["wrong"]).unwrap_err());
+    assert!(
+        wrong.contains("flac") && wrong.contains("media/review/take.glb"),
+        "{wrong}"
+    );
+    f.publish(
+        "silent",
+        "voices.collection.jsonc",
+        json!({
+            "review#take":{"silence":{"frames":80,"sample_rate":8000,"channels":1}}
+        }),
+    );
+    let library = f.open(&["silent"])?;
+    assert_eq!(library.asset_usage("review#take").1, [path]);
+    f.publish(
+        "effect",
+        path,
+        json!({"kind":"effect","file":"review#take"}),
+    );
+    let silent = format!("{:#}", f.open(&["silent", "effect"]).unwrap_err());
+    assert!(
+        silent.contains("silence") && silent.contains("review#take"),
+        "{silent}"
+    );
+    f.write("recorded/media/review/take.flac", b"unopened");
+    f.open(&["silent", "effect", "recorded"])?;
+    f.publish(
+        "effect",
+        "audio/sounds/review/recipe.jsonc",
+        json!({"kind":"wave", "audio":"review#take",
+            "alternatives":[{"chance_percent":50,"audio":"review#alternate"}]}),
+    );
+    let error = format!("{:#}", f.open(&["effect", "recorded"]).unwrap_err());
+    assert!(
+        error.contains(r#"["alternatives"][0]["audio"]"#) && error.contains("review#alternate"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn direct_media_checks_use_the_final_inventory_and_the_declared_role() -> Result<()> {
+    let f = Fixture::new();
+    let music = "audio/music/intro/music.jsonc";
+    f.write("base/bad.ktx2", b"unopened");
+    f.publish("base", music, json!({"file":"bad.ktx2"}));
+    let error = format!("{:#}", f.open(&[]).unwrap_err());
+    assert!(
+        error.contains(r#"music.jsonc$["file"]"#)
+            && error.contains("flac")
+            && error.contains("bad.ktx2"),
+        "{error}"
+    );
+
+    f.publish("base", music, json!({"file":"intro.flac"}));
+    f.write("base/intro.flac", b"unopened");
+    let sound = "audio/sounds/review/sound.jsonc";
+    f.publish(
+        "base",
+        sound,
+        json!({"kind":"voice","source":"missing.flac"}),
+    );
+    let error = format!("{:#}", f.open(&[])?.check_media_references().unwrap_err());
+    assert!(
+        error.contains(r#"sound.jsonc$["source"]"#) && error.contains("missing.flac"),
+        "{error}"
+    );
+    f.write("late/missing.flac", b"unopened");
+    f.open(&["late"])?.check_media_references()?;
+
+    f.publish("effect", sound, json!({"kind":"effect","file":music}));
+    assert!(f.open(&["effect"])?.check_media_references().is_err());
+    let recipe = "audio/sounds/review/recipe.jsonc";
+    f.publish("effect", sound, json!({"kind":"effect","file":recipe}));
+    f.publish("effect", recipe, json!({"kind":"wave", "audio":""}));
+    assert!(f.open(&["effect"]).is_err());
+    f.publish(
+        "effect",
+        recipe,
+        json!({"kind":"wave","audio":"intro.flac"}),
+    );
+    f.open(&["effect"])?.check_media_references()?;
+
+    let icon = |image: &str| {
+        f.publish(
+            "base",
+            "items/gel/item.jsonc",
+            json!({"category":"gel","icon":{"image":image,"size":[8,8],"rect":[0,0,8,8]}}),
+        );
+    };
+    for path in ["_packed/glint.ktx2", "media/ui/glint.ktx2", "intro.flac"] {
+        icon(path);
+        let error = format!("{:#}", f.open(&["late"]).unwrap_err());
+        assert!(
+            error.contains(r#"item.jsonc$["icon"]["image"]"#) && error.contains(path),
+            "{error}"
+        );
+    }
+    icon("glint.ktx2");
+    f.publish(
+        "base",
+        "movies/opening/movie.jsonc",
+        json!({"file":"opening.m1v","audio":"opening.flac"}),
+    );
+    for (property, path) in [
+        (r#"item.jsonc$["icon"]["image"]"#, "glint.ktx2"),
+        (r#"movie.jsonc$["file"]"#, "opening.m1v"),
+        (r#"movie.jsonc$["audio"]"#, "opening.flac"),
+    ] {
+        let error = format!(
+            "{:#}",
+            f.open(&["late"])?.check_media_references().unwrap_err()
+        );
+        assert!(error.contains(property) && error.contains(path), "{error}");
+        f.write(&format!("late/{path}"), b"unopened");
+    }
+    // Field overlays are catalogue members, unlike standalone sound recipes.
+    let overlay = "overlays/review/overlay.jsonc";
+    f.publish(
+        "base",
+        "fields/review/scene.jsonc",
+        json!({"parts":[],"settings":"fields/review/settings.jsonc","overlays":{"1":overlay}}),
+    );
+    let missing = f.open(&["late"])?.check_media_references().unwrap_err();
+    assert!(format!("{missing:#}").contains(overlay));
+    f.publish(
+        "late",
+        overlay,
+        json!([{"images":["glint.ktx2"],"size":[8,8]}]),
+    );
+    f.open(&["late"])?.check_media_references()?;
+    Ok(())
+}
+
+#[test]
+fn field_dependencies_are_checked_against_the_final_inventory() -> Result<()> {
+    let f = Fixture::new();
+    f.field("base", "review");
+    let broken = |mods: &[&str], property: &str, target: &str| -> Result<()> {
+        let error = format!("{:#}", f.open(mods)?.check_media_references().unwrap_err());
+        assert!(
+            error.contains(&format!("fields/review/field.jsonc$[{property:?}]"))
+                && error.contains(target),
+            "{error}"
+        );
+        Ok(())
+    };
+    broken(&[], "script", "fields/review/scenario.sym")?;
+    f.write("late/fields/review/scenario.sym", b"unopened");
+    broken(&["late"], "scene", "fields/review/scene.jsonc")?;
+    f.publish(
+        "late",
+        "fields/review/scene.jsonc",
+        json!({"parts":[], "settings":crate::field::settings::PATH}),
+    );
+    broken(&["late"], "actors", "fields/review/actors.jsonc")?;
+    f.publish("late", "fields/review/actors.jsonc", json!({}));
+    f.open(&["late"])?.check_media_references()?;
+
+    patch(
+        &f,
+        "wrong",
+        "fields/review/field.patch.sym",
+        r#"
+        script assets; use assets::Field;
+        pub fn patch(original: Field) -> Field {
+            let mut field = original; field.scene = field.actors; return field;
+        }
+        "#,
+    );
+    broken(&["late", "wrong"], "scene", "fields/review/actors.jsonc")
 }
 
 #[test]
@@ -469,7 +663,19 @@ fn mod_language_patches_inherited_messages_and_named_resources() -> Result<()> {
     f.publish(
         "dutch",
         "localization/nl/items/berry/item.jsonc",
-        json!({"/icon":{"image":"ui/berry.ktx2","rect":[0,0,16,16],"size":[16,16]}}),
+        json!({"/price":8, "/icon":{"image":"ui/berry.ktx2","rect":[0,0,16,16],"size":[16,16]}}),
+    );
+    // This layer's overlay sees the original price even for its own full item.
+    patch(
+        &f,
+        "dutch",
+        "overlay.sym",
+        r#"script assets; use assets::Library;
+        pub fn patch(original: Library) -> Library {
+            let mut library = original;
+            library.items["items/apple-gel"].price = original.items["items/berry"].price * 20;
+            return library;
+        }"#,
     );
     patch(&f, "base", "ui/sign.bin", "English");
     patch(
@@ -531,6 +737,11 @@ fn mod_language_patches_inherited_messages_and_named_resources() -> Result<()> {
     };
     edit("edit", original, corrected);
     let root = f.0.path();
+    for name in [
+        "dutch", "edit", "swap", "replace", "pear", "rename", "remove",
+    ] {
+        init_mod(&root.join(name))?;
+    }
     let mods = [root.join("dutch"), root.join("edit"), root.join("swap")];
     let path = "items/apple-gel/item.jsonc";
     for (id, caption, sign, gel, copy) in [
@@ -545,6 +756,7 @@ fn mod_language_patches_inherited_messages_and_named_resources() -> Result<()> {
         assert_eq!(&*snapshot.read("ui/sign.bin", 128)?, sign.as_bytes());
         let berry: Value = snapshot.json("items/berry/item.jsonc", 4096)?;
         assert_eq!(berry["text"]["name"], copy);
+        assert_eq!(berry["price"], if id == "nl" { 8 } else { 5 });
         assert_eq!(
             berry["icon"]["image"].as_str(),
             (id == "nl").then_some("ui/berry.ktx2")
@@ -588,5 +800,239 @@ fn mod_language_patches_inherited_messages_and_named_resources() -> Result<()> {
     check(&["dutch", "replace", "rename"], "Stoofpeer")?;
     edit("remove", translated, "{}");
     check(&["dutch", "replace", "remove"], "Pear")?;
+    #[cfg(feature = "media-export")]
+    {
+        let base = root.join("base");
+        let error = editable::check_mods(&base, &mods, false, |_| {}).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("nl") && error.contains("ui/berry.ktx2"),
+            "{error}"
+        );
+        f.write("dutch/ui/berry.ktx2", b"unopened");
+        f.write("base/welcome.flac", b"unopened");
+        f.write("dutch/localization/japanese/welcome.flac", b"unopened");
+        let mut selections = Vec::new();
+        editable::check_mods(&base, &mods, false, |lib| {
+            selections.push(format!("{}/{}", lib.language(), lib.audio_language()));
+        })?;
+        assert_eq!(
+            selections,
+            ["english/english", "english/japanese", "nl/english"]
+        );
+
+        selections.clear();
+        editable::check_mods(&base, &mods, true, |lib| {
+            selections.push(format!("{}/{}", lib.language(), lib.audio_language()));
+        })?;
+        assert!(selections.iter().any(|pair| pair == "nl/japanese"));
+
+        // A table diff must be checked even when the script has no diff of its own.
+        let table = "localization/nl/scripts/shop.messages.patch";
+        patch(&f, "dutch", table, "invalid diff");
+        let error = editable::check_mods(&base, &mods, false, |_| {}).unwrap_err();
+        assert!(format!("{error:#}").contains(table), "{error:#}");
+    }
     Ok(())
+}
+
+#[test]
+fn collection_members_are_independent_across_layers_and_languages() -> Result<()> {
+    let f = Fixture::new();
+    let bank = "audio/sounds/speech/battle/guy.collection.jsonc";
+    let voice = "audio/sounds/speech/battle/guy/line-498/sound.jsonc";
+    let apple = "items/apple/item.jsonc";
+    f.publish(
+        "base",
+        bank,
+        json!({
+            (voice): {"kind":"voice", "source":"audio/498.flac"},
+            "audio/sounds/speech/battle/guy/line-499/sound.jsonc": {"kind":"voice", "source":"audio/499.flac"},
+        }),
+    );
+    f.publish(
+        "base",
+        "items.collection.jsonc",
+        json!({
+            (apple): {"category":"gel","price":100,"text":{"name":"Apple","description":"Fruit"}},
+            "localization/english/items/apple/item.jsonc": {"/text/description":"Fresh fruit"},
+            "bindings/items.jsonc": {"1":"items/apple"},
+        }),
+    );
+    f.publish(
+        "base",
+        "localization/french/items.collection.jsonc",
+        json!({
+            "localization/french/items/apple/item.jsonc": {"/text/name":"Pomme"}
+        }),
+    );
+    f.publish(
+        "mod",
+        voice,
+        json!({"kind":"voice", "source":"audio/mod.flac"}),
+    );
+    patch(
+        &f,
+        "mod",
+        "items/apple/item.patch.sym",
+        r#"
+        script assets; use assets::Item;
+        pub fn patch(original: Item) -> Item {
+            let mut item = original; item.price = 250; return item;
+        }
+    "#,
+    );
+    for (base, modification) in f.layered_sources("mod")? {
+        let library = Library::from_sources_with_languages(
+            base,
+            &[("mod".into(), modification)],
+            "french",
+            "english",
+        )?;
+        let mut snapshot = library.snapshot();
+        assert!(!library.contains_key(bank));
+        assert_eq!(
+            snapshot.json::<Value>(voice, 4096)?["source"],
+            "audio/mod.flac"
+        );
+        assert_eq!(
+            snapshot.json::<Value>(&voice.replace("498", "499"), 4096)?["source"],
+            "audio/499.flac"
+        );
+        let value = snapshot.json::<Value>(apple, 4096)?;
+        assert_eq!(value["price"], 250);
+        assert_eq!(value["text"]["name"], "Pomme");
+        assert_eq!(
+            library
+                .provenance(apple, r#"$["text"]["name"]"#)
+                .unwrap()
+                .path,
+            "localization/french/items.collection.jsonc"
+        );
+        assert_eq!(
+            library.provenance(apple, r#"$["price"]"#).unwrap().path,
+            "items/apple/item.patch.sym"
+        );
+    }
+
+    // Line-based translation edits still see the standalone importer's text.
+    let before = resonance_asset_writer::json::to_vec(&json!({"/text/name":"Pomme"}))?;
+    let before = std::str::from_utf8(&before)?;
+    let after = before.replace("Pomme", "Fruit");
+    let diff = diffy::create_patch(before, &after);
+    patch(
+        &f,
+        "edit",
+        &format!("localization/french/{apple}.patch"),
+        &diff.to_string(),
+    );
+    f.publish(
+        "mod",
+        &format!("localization/english/{voice}"),
+        json!({"/source":"audio/english.flac"}),
+    );
+    let root = f.0.path();
+    init_mod(&root.join("edit"))?;
+    init_mod(&root.join("mod"))?;
+    let library = Library::open_paths_with_languages(
+        &root.join("base"),
+        &[root.join("edit"), root.join("mod")],
+        "french",
+        "english",
+    )?;
+    assert_eq!(
+        library.snapshot().json::<Value>(apple, 4096)?["text"]["name"],
+        "Fruit"
+    );
+    #[cfg(feature = "media-export")]
+    {
+        use crate::media::export::translation;
+        let base = root.join("base");
+        let mods = [root.join("edit"), root.join("mod")];
+        let names = editable::list(&base, &mods)?;
+        let french = format!("localization/french/{apple}");
+        assert!(names.contains(&french));
+        assert!(!names.contains("items/apple/item.patch.sym"));
+        // A full English export must preserve the input to an inactive French diff.
+        let early = root.join("early");
+        init_mod(&early)?;
+        let stack = [early.clone(), root.join("edit")];
+        let english = editable::Asset::open(&base, &stack, apple)?;
+        let disabled = editable::Asset::open(&base, &[], apple)?;
+        for (asset, target) in [
+            (&english, &early),
+            (&english, &mods[0]),
+            (&disabled, &mods[0]),
+        ] {
+            let conflict = asset.destination(target).unwrap_err();
+            assert!(
+                conflict.to_string().contains(&format!("{french}.patch")),
+                "{conflict}"
+            );
+        }
+
+        let item = editable::Asset::open(&base, &mods, apple)?;
+        let error = item.destination(&mods[1]).unwrap_err();
+        assert!(error.to_string().contains("item.patch.sym"));
+        let localized = editable::Asset::open(&base, &mods, &french)?;
+        assert!(localized.destination(&mods[0]).is_err());
+        assert_eq!(localized.destination(&mods[1])?, mods[1].join(&french));
+        // The French patch changes only the name. The English description
+        // and the shared price patch must not pin those fields in French.
+        assert_eq!(
+            translation(&library, apple)?.bytes.as_ref(),
+            after.as_bytes()
+        );
+        assert_eq!(
+            decode::<Value>(&translation(&library, voice)?.bytes)?,
+            json!({"/source":"audio/english.flac"})
+        );
+        let english = f.open(&["edit", "mod"])?;
+        assert_eq!(
+            decode::<Value>(&translation(&english, apple)?.bytes)?,
+            json!({"/text/description":"Fresh fruit"})
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn collections_reject_ambiguous_or_unsafe_owners() {
+    let f = Fixture::new();
+    let row = json!({"category":"gel","price":100,"text":{"name":"Apple"}});
+    f.publish(
+        "base",
+        "items.collection.jsonc",
+        json!({"items/apple/item.jsonc":row}),
+    );
+    item(&f, "base", "apple", 80, json!({"name":"Apple"}));
+    let err = format!("{:#}", f.open(&[]).unwrap_err());
+    assert!(
+        err.contains("items/apple/item.jsonc") && err.contains("items.collection.jsonc"),
+        "{err}"
+    );
+    for key in [
+        "../escape.jsonc",
+        "content.jsonc",
+        "nested.collection.jsonc",
+        "localization/french/language.jsonc",
+        "items/.hidden/item.jsonc",
+        "apple",
+    ] {
+        let f = Fixture::new();
+        f.publish("base", "items.collection.jsonc", json!({(key):row}));
+        assert!(f.open(&[]).is_err(), "{key}");
+    }
+    let f = Fixture::new();
+    f.write("base/_packed/pages.ktx2", b"unopened");
+    f.publish(
+        "base",
+        "sprites.collection.jsonc",
+        json!({
+            "sparks#blue": {"source":"_packed/pages.ktx2"},
+            "Sparks#red": {"source":"_packed/pages.ktx2"}
+        }),
+    );
+    let err = format!("{:#}", f.open(&[]).unwrap_err());
+    assert!(err.contains("case-conflicting content paths"), "{err}");
 }

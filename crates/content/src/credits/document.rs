@@ -11,6 +11,7 @@ pub const PATH: &str = "ui/credits/credits.jsonc";
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Recording {
+    #[asset_schema(as = "crate::media::links::AudioFile")]
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_rate: Option<u32>,
@@ -25,6 +26,7 @@ pub struct Definition {
     pub music: Recording,
     /// Optional MPEG-1 background. Only the separate music drives the roll.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[asset_schema(as = "Option<crate::media::links::VideoFile>")]
     pub background: Option<String>,
     pub final_hold_ticks: u32,
 }
@@ -45,6 +47,7 @@ pub enum Block {
         gap: i32,
     },
     Image {
+        #[asset_schema(as = "crate::media::links::ImageFile")]
         image: String,
         size: [u32; 2],
         #[serde(default, skip_serializing_if = "crate::defaults::is_default")]

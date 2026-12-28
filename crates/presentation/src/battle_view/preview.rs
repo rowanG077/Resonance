@@ -1,7 +1,7 @@
 //! A standalone particle stage. Use the same effect timeline, geometry and
 //! materials as an encounter, without loading a battle, title or player data.
 use super::{ActorOrder, AssetsForView, LAYER, Part, RenderInstances, effects, model_particles};
-use crate::{Resolution, materials::GeometryMesh, scene::SampledImages};
+use crate::{materials::GeometryMesh, scene::SampledImages};
 use anyhow::{Result, ensure};
 use bevy::{
     asset::io::{AssetSourceBuilder, memory::MemoryAssetReader},
@@ -14,8 +14,12 @@ use resonance_battle::{
     Effects, EquipmentAttributes, Side,
 };
 use resonance_content::{
-    battle_effect::document, diagnostics::Diagnostics, library::Library,
-    model_preview::document::TOON_RAMP, preparation::ASSET_LIMIT, prepared::Files,
+    action::{Effect, EffectRef},
+    diagnostics::Diagnostics,
+    library::Library,
+    model_preview::document::TOON_RAMP,
+    preparation::ASSET_LIMIT,
+    prepared::Files,
 };
 use resonance_game::battle::encounter;
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -49,11 +53,11 @@ impl Source {
             .remove_dir(self.revision.to_string().as_ref());
         self.revision += 1;
         let diagnostics = Diagnostics::new(true);
-        let mut files = Library::open_paths(&self.root, &self.mods)?.snapshot();
-        let path = format!("{}/effect.jsonc", self.key);
-        let source = Arc::new(document::capture(&mut files, &path, &diagnostics, &|| {
-            false
-        })?);
+        let library = Library::open_paths(&self.root, &self.mods)?;
+        let mut files = library.snapshot();
+        let reference = EffectRef::new(&self.key)?;
+        let member = reference.member(library.catalogue()?)?;
+        let source = Arc::new(Effect::capture(&mut files, &reference.bank, &|| false)?);
         let lit = source
             .actors
             .iter()
@@ -62,10 +66,10 @@ impl Source {
             files.read(TOON_RAMP, ASSET_LIMIT)?;
         }
         let files = Files::from_snapshot(files, || false, diagnostics.clone())?;
-        let (bank, render, templates) = encounter::preview_effect(&files, &source)?;
+        let (bank, render, templates) = encounter::preview_effect(&files, &source, member)?;
         let appearance = EffectAppearance {
             resource: render.resource,
-            member: 0,
+            member,
         };
         let initial = Effects::new(vec![bank], None, 1, diagnostics.clone())?;
         let mut image = |path: &str| -> Result<_> {
@@ -80,7 +84,8 @@ impl Source {
                 files.read(path)?.to_vec(),
             )?))
         };
-        let draws = effects::Effects::load_with(vec![render], None, diagnostics, &mut image)?;
+        let draws =
+            effects::Effects::load_with(vec![render], None, diagnostics, |page| image(&page.path))?;
         let toon = if lit { image(TOON_RAMP)? } else { default() };
         let mut models = model_particles::Pool::default();
         for model in templates {
@@ -209,42 +214,14 @@ pub fn preview_effect(root: PathBuf, mods: Vec<PathBuf>, key: String) -> Result<
         "effect",
         AssetSourceBuilder::new(move || Box::new(meshes.clone())),
     );
-    let size = Resolution {
-        width: 960,
-        height: 720,
-    };
-    let mut window = crate::display::window(size);
-    window.present_mode = bevy::window::PresentMode::AutoVsync;
-    let renderer = crate::renderer::plugin(&mut app, false);
-    app.add_plugins(
-        crate::render_plugins(renderer)
-            .set(WindowPlugin {
-                primary_window: Some(window),
-                ..default()
-            })
-            .disable::<bevy::log::LogPlugin>()
-            .disable::<bevy::gilrs::GilrsPlugin>(),
-    )
-    .add_plugins((
-        crate::materials::install,
-        crate::install_surface_material,
-        crate::anti_aliasing::AntiAliasingPlugin,
-        crate::battle::configure_publication,
-    ))
-    .init_resource::<GeometryMesh>()
-    .insert_resource(crate::display::Display(size))
-    .insert_resource(ClearColor(Color::srgb(0.055, 0.075, 0.12)));
+    crate::display::preview_window(&mut app);
+    app.add_plugins(crate::battle::configure_publication)
+        .init_resource::<GeometryMesh>();
     let server = app.world().resource::<AssetServer>().clone();
     let stage = source.load(
         &mut app.world_mut().resource_mut::<Assets<Image>>(),
         &server,
     )?;
-    let targets = crate::display::Targets::new(
-        &mut app.world_mut().resource_mut::<Assets<Image>>(),
-        size,
-        false,
-    );
-    app.insert_resource(targets);
     app.insert_resource(Player {
         source,
         view_offset: stage.front_view(),
@@ -256,19 +233,7 @@ pub fn preview_effect(root: PathBuf, mods: Vec<PathBuf>, key: String) -> Result<
     })
     .add_systems(
         Startup,
-        |mut commands: Commands,
-         targets: Res<crate::display::Targets>,
-         mut meshes: ResMut<Assets<Mesh>>,
-         mut outputs: ResMut<Assets<crate::TitleOutput>>| {
-            targets.spawn_output(
-                &mut commands,
-                &mut meshes,
-                &mut outputs,
-                Camera {
-                    order: 1,
-                    ..default()
-                },
-            );
+        |mut commands: Commands, targets: Res<crate::display::Targets>| {
             commands.spawn((
                 super::scene_camera(),
                 RenderLayers::layer(LAYER),

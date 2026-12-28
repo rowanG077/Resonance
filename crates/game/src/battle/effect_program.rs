@@ -14,10 +14,7 @@ use std::{
 pub(crate) mod cache;
 
 pub fn load(files: &Files, path: &str) -> Result<Option<Arc<SourceBank>>> {
-    let result =
-        resonance_content::battle_effect::document::read(path, files.diagnostics(), |path| {
-            files.read(path)
-        });
+    let result = resonance_content::battle_effect::document::read(path, files.diagnostics(), files);
     files.diagnostics().attempt(path, result.map(Arc::new))
 }
 

@@ -7,7 +7,13 @@ No step writes the merged version back to your imported files.
 ## Predict a price
 
 Keep [the first mod](first-mod.md), which sets Apple Gel's price to 200.
-Create a second folder alongside it. Save the following as
+Start a second mod alongside it.
+
+```sh
+./resonance mod init workshop/gel-fee
+```
+
+Save the following as
 `workshop/gel-fee/items/apple-gel/item.patch.sym`.
 
 ```text
@@ -45,10 +51,16 @@ The output may include defaults omitted in the original file.
 
 ## Try a full replacement
 
-1. Make a third directory, `workshop/gel-label/items/apple-gel/`.
-2. Copy the complete base `item.jsonc` into it. Change the name in `text`
-   to `Orchard Gel`. Leave the base price of 50 in the copy.
-3. Put this mod last.
+Start a third mod. [Export the original item](resources.md#export-an-edited-definition)
+with all other mods disabled.
+
+```sh
+./resonance mod init workshop/gel-label
+./resonance --no-default-mods assets export items/apple-gel/item.jsonc --to workshop/gel-label
+```
+
+Open `workshop/gel-label/items/apple-gel/item.jsonc`. Change the name
+in `text` to `Orchard Gel`. Leave the price at 50. Put this mod last.
 
 ```sh
 ./resonance --no-default-mods --mod workshop/gel-price --mod workshop/gel-label --check-mods items/apple-gel/item.jsonc
@@ -91,30 +103,36 @@ in place of the price assignment in `gel-fee`. Load it in either order with
 ## Work out the order
 
 Resonance starts with `local/steam-assets` or the library supplied to `--assets`.
-It then loads two groups of directories.
+It then loads two groups of mods. Both require a
+[manifest and README](first-mod.md#start-a-mod) in each mod root.
 
-1. **Automatic mods** come from `local/mods/`. Each visible directory
-   needs six digits, a hyphen and a name. Mods sort by the whole directory
-   name. For example, `000100-a` comes before `000100-b`, then `000200-fee`.
-   An invalid visible directory name stops discovery. Files, including ZIP
-   downloads, are ignored. To override the optional
+1. **Automatic mods** come from `local/mods/`. Resonance skips files
+   (including ZIP downloads), folders starting with `.` and folders
+   without `mod.jsonc`. A warning for a nonempty numbered folder often
+   means the ZIP unpacked into an extra folder. Move the mod contents
+   up so the manifest is directly inside the numbered folder.
+   Each mod folder needs six digits, a hyphen and a name. Mods sort by the
+   whole directory name. For example, `000100-a` comes before `000100-b`,
+   then `000200-fee`. To override the optional
    `000001-gamecube-augmentation`, give your mod a higher number.
 2. **Explicit mods** follow in the order you pass `--mod`. These directories
-   can have ordinary names. If you also name an automatic directory explicitly,
-   the game gives it its command-line position.
+   can have ordinary names. If an explicit mod has the same manifest `name`
+   as an automatic mod, the explicit copy takes its place and loads at its
+   command-line position. Other duplicate names are rejected.
 
 Use `--mods-directory` to pick a different automatic directory, or
 `--no-default-mods` to skip automatic loading. The importer's corrections
 are part of the base library in either case. A full import can install
-`local/mods/000100-ghost-wolf`. When editing a separate source copy of Ghost
-Wolf, skip automatic mods to avoid loading two copies.
+`local/mods/000100-ghost-wolf`. To test your own copy with the other
+automatic mods still enabled, run `./resonance --mod mods/ghost-wolf`.
+Both copies have the name `ghost-wolf`, so only your explicit copy loads.
 
 Keep `local/steam-assets` and `local/mods/000001-gamecube-augmentation`
 private. They contain files built from your game. When
 [packaging a mod](sharing.md#package-the-files), list any required
 layers so each player can install them.
 
-For a separate play set, copy your two complete folders to
+For a separate play set, copy the complete `gel-price` and `gel-fee` folders to
 `play-set/000100-gel-price` and `play-set/000200-gel-fee`. Verify that
 this command produces 210 again.
 
@@ -124,24 +142,25 @@ this command produces 210 again.
 
 ## Inside one layer
 
-1. **Select files.** Add new files such as `items/unison-force/item.jsonc`
-   and replace entire files at matching paths. Apply translations supplied
-   alongside those new or replacement documents.
+1. **Select files and definitions.** Each [collection entry](resources.md#group-definitions-in-a-collection)
+   supplies one definition or [named media member](resources.md#replace-one-media-member).
+   A later collection replaces only the entries it supplies, even if the
+   collection filenames match. Select recordings by
+   [audio language](localization.md#add-a-dub).
 2. **Run adjacent metadata patches.** Pass each inherited document to its
    typed patch. For example, `items/apple-gel/item.patch.sym` changes
    just the price.
 3. **Run the root `overlay.sym`.** One program receives the current
    library. It can borrow an icon for Unison Force and add it to Marble's
    stock in the same pass.
-4. **Translate inherited and newly created entries.** This includes entries
-   the overlay added. A [localized patch](localization.md#patch-a-translation)
-   works on the current version of its target.
-5. **Resolve voices.** Pair the available recordings for the
-   [selected dub](localization.md#add-a-dub).
+4. **Apply document translations.** The same rule covers inherited entries,
+   files in this mod and entries created by its overlay. A
+   [localized patch](localization.md#patch-a-translation) works on the
+   current version of its target. The next mod sees the translated values.
 
 Resonance repeats those steps for the next layer. An overlay sees the full
 documents **and** adjacent edits in its own layer. This makes the
-[two-file shop example](items.md) work. An overlay can't fetch a value from a
+[shop example](items.md) work. An overlay can't fetch a value from a
 future layer. Typed links are checked against the final library, so a
 document can still *reference* a key supplied later.
 
@@ -152,7 +171,14 @@ how to make edits that can share a file.
 
 ## Decide how to handle a collision
 
-- **Two media files at the same path.** The later file supplies all bytes.
+- **Two mods editing one bank.** Distinct named members coexist, even
+  when the originals share a file. A later replacement for the same name
+  wins in full. For example, replacing `motions#idle` leaves `motions#run`
+  intact. Keep the original media kind when replacing a member.
+- **A recording and a dub.** A later `media/` replacement overrides earlier
+  takes in every language. Within a layer, a take under
+  `localization/<language>/media/` wins for that language only.
+- **Two standalone media files at the same path.** The later file supplies all bytes.
   To give only one consumer a different image, add a new file under a unique
   path and change that consumer's reference.
 - **Two edits to one document.** Narrow each to the properties you mean to
@@ -168,10 +194,12 @@ how to make edits that can share a file.
   or redirect references to it too, including shop stock and bindings.
   Saved inventory follows the rules below.
 
-Within a **single** directory, a complete document and its adjacent patch
-for the same target are an error. The same applies to a full script and its
-diff. A patch also needs an inherited target. To add something entirely new,
-start with a full file or construct an entry in an overlay.
+Within a **single layer**, declare each document or named member once
+per language. Two collections, or a collection and a loose file, cannot
+supply the same entry. A full definition and its adjacent patch also
+conflict, as do a full script and
+its diff. A patch needs an inherited target. To add something entirely
+new, supply a complete definition or construct an entry in an overlay.
 
 ## Disable a mod and keep playing
 

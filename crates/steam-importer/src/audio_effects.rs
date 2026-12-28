@@ -8,6 +8,7 @@ use resonance_content::{
     sound,
 };
 use resonance_importer::{authoring::read_json, output};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -35,27 +36,63 @@ pub(crate) fn map_projectile_feedback(
     Ok(())
 }
 
-pub(crate) fn recording(library: &Path, key: &sound::Key, bytes: &[u8]) -> Result<()> {
-    publish(library, key, encode(library, key, bytes, 1., false)?)
+#[derive(Default)]
+pub(crate) struct Effects {
+    mappings: audio_streams::SoundBindings,
+    files: BTreeMap<[u8; 32], String>,
+    media: audio_streams::Recordings,
 }
 
-fn encode(
-    library: &Path,
-    key: &sound::Key,
-    bytes: &[u8],
-    gain: f32,
-    bank_loop: bool,
-) -> Result<Wave> {
-    let audio = format!("{key}/sound.flac");
-    let repeat = audio_streams::wave_with_bank_loop(bytes, &library.join(&audio), bank_loop)?;
-    Ok(Wave {
-        repeat: repeat.map(|range| Loop {
-            start_frame: range.start,
-            end_frame: range.end,
-        }),
-        gain,
-        ..Wave::new(audio)
-    })
+impl Effects {
+    pub(crate) fn stream(
+        &mut self,
+        library: &Path,
+        owner: &str,
+        index: u16,
+        bytes: &[u8],
+    ) -> Result<()> {
+        ensure!(index < 256, "stream effect ID exceeds selector");
+        let key = sound::Key::new(format!(
+            "audio/sounds/effects/streams/{owner}/stream-{index:04}"
+        ))?;
+        let cue = id(0x8000 | index)?;
+        ensure!(
+            self.mappings.insert(u32::from(cue), key.clone()).is_none(),
+            "duplicate streamed effect"
+        );
+        let wave = self.encode(library, &key, bytes, 1., false)?;
+        publish(library, &key, wave)
+    }
+
+    fn encode(
+        &mut self,
+        library: &Path,
+        key: &sound::Key,
+        bytes: &[u8],
+        gain: f32,
+        bank_loop: bool,
+    ) -> Result<Wave> {
+        let (flac, repeat) = audio_streams::wave(bytes, bank_loop)?;
+        // Equal recordings share storage. Each original take still has its own
+        // public name, even when other cues use it as an alternative.
+        let index = self.files.len();
+        let source = output::shared_path(&mut self.files, Sha256::digest(&flac).into(), |_| {
+            let path = format!("_packed/audio/effects/take-{index:04}.flac");
+            output::write(&library.join(&path), &flac)?;
+            Ok(path)
+        })?;
+        let audio = self
+            .media
+            .insert(key, resonance_content::media::Binding::file(source))?;
+        Ok(Wave {
+            repeat: repeat.map(|range| Loop {
+                start_frame: range.start,
+                end_frame: range.end,
+            }),
+            gain,
+            ..Wave::new(audio)
+        })
+    }
 }
 
 /// Only a one-shot with default controls can reference the FLAC directly.
@@ -279,11 +316,7 @@ pub(crate) fn bind_unused(
     Ok(mappings)
 }
 
-pub(crate) fn cook(
-    source: &Source,
-    library: &Path,
-    mut mappings: BTreeMap<u32, sound::Key>,
-) -> Result<()> {
+pub(crate) fn cook(source: &Source, library: &Path, mut effects: Effects) -> Result<()> {
     let image = source.executable.as_ref();
     let bytes = source.require("allphd.pak")?;
     let package = Package::parse(&bytes)?;
@@ -331,7 +364,7 @@ pub(crate) fn cook(
                     .unwrap_or_else(|| format!("cue-{service:04}"));
                 let key = sound::Key::new(format!("audio/sounds/effects/{name}"))?;
                 ensure!(
-                    mappings.insert(service, key.clone()).is_none(),
+                    effects.mappings.insert(service, key.clone()).is_none(),
                     "service cue collision"
                 );
                 key
@@ -346,19 +379,21 @@ pub(crate) fn cook(
                 && pe::half(&rows[index - 1], 10)? == 1
                 && pe::half(&rows[index - 1], 12)? == 0;
             let bank_loop = row[2] & 1 != 0 && !companion;
-            let mut wave = encode(
-                library,
-                &key,
-                bytes,
-                f32::from(row[4]) / full_volume,
-                bank_loop,
-            )
-            .with_context(|| format!("decode {name}:{index}"))?;
+            let mut wave = effects
+                .encode(
+                    library,
+                    &key,
+                    bytes,
+                    f32::from(row[4]) / full_volume,
+                    bank_loop,
+                )
+                .with_context(|| format!("decode {name}:{index}"))?;
             // Linked heads start with centered pan, even for mono recordings.
             // Companions have no links of their own.
             wave.start_centered = pe::half(row, 10)? != 0 && matches!(pe::half(row, 12)?, 0 | 2);
             ensure!(
-                mappings
+                effects
+                    .mappings
                     .insert(u32::from(id(native)?), key.clone())
                     .is_none(),
                 "duplicate effect ID"
@@ -372,6 +407,8 @@ pub(crate) fn cook(
             publish(library, key, wave)?;
         }
     }
+    effects.media.write(library)?;
+    let mut mappings = effects.mappings;
     ensure!(
         services.is_empty()
             && ServiceCue::ALL

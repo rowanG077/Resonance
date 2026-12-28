@@ -73,6 +73,7 @@ pub struct Entry {
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Icon {
+    #[asset_schema(as = "crate::media::links::ImageFile")]
     pub image: String,
     pub rect: [u32; 4],
     pub size: [u32; 2],

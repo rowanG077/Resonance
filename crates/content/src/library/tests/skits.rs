@@ -197,113 +197,69 @@ fn silent_skit_can_be_voiced_by_changing_only_the_shared_mapping() -> Result<()>
 }
 
 #[test]
-fn selected_dub_voices_a_silent_line_without_changing_text_or_sound_keys() -> Result<()> {
+fn skit_voice_selectors_share_localized_recordings_and_silence_clocks() -> Result<()> {
     let f = fixture()?;
     f.write("base/ui/sign.bin", b"Shop");
     f.write("base/localization/french/ui/sign.bin", b"Boutique");
-    f.publish(
-        "mod",
-        "audio/speech/japanese/bindings.jsonc",
-        serde_json::json!({"102":"audio/sounds/line"}),
-    );
-    let root = f.0.path();
-    let load = |audio| {
-        Library::open_paths_with_languages(&root.join("base"), &[root.join("mod")], "french", audio)
-    };
-    let mut original = load("english")?.snapshot();
-    let mut dubbed = load("japanese")?.snapshot();
-    assert_eq!(&*dubbed.read("ui/sign.bin", 32)?, b"Boutique");
-    assert!(voice(&capture(&mut original)?, 102).voice.is_none());
-    let skit = capture(&mut dubbed)?;
-    assert_eq!(
-        skit.voice_bindings.target(102)?.as_str(),
-        "audio/sounds/silent"
-    );
-    assert_eq!(timing(&skit, 102)?, (16, 32028));
-    assert_eq!(timing(&skit, 100)?, timing(&skit, 101)?);
-
-    // Steam also has an English catalogue. A later mod can add the shared
-    // selector after the dub without duplicating it in the English catalogue.
-    for path in [
-        "bindings/voices.jsonc",
-        "audio/speech/english/bindings.jsonc",
-    ] {
+    for name in ["line", "silent"] {
         f.publish(
             "base",
-            path,
-            serde_json::json!({"100":"audio/sounds/line","101":"audio/sounds/line"}),
+            &format!("audio/sounds/{name}/sound.jsonc"),
+            serde_json::json!({"kind":"voice","source":format!("audio/sounds#{name}")}),
         );
     }
+    f.write("base/media/audio/sounds/line.flac", &wave(32000, 16)?);
     f.write(
-        "add/bindings/voices.patch.sym",
-        br#"script assets; use assets::VoiceBindings;
-        pub fn patch(original: VoiceBindings) -> VoiceBindings {
-            let mut changed=original; changed[102]="audio/sounds/silent"; return changed;
-        }"#,
-    );
-    let updated = Library::open_paths_with_languages(
-        &root.join("base"),
-        &[root.join("mod"), root.join("add")],
-        "french",
-        "japanese",
-    )?;
-    assert_eq!(
-        timing(&capture(&mut updated.snapshot())?, 102)?,
-        (16, 32028)
-    );
-    assert_eq!(
-        updated
-            .provenance("audio/sounds/silent/sound.jsonc", r#"$["source"]"#)
-            .unwrap()
-            .path,
-        "bindings/voices.patch.sym"
-    );
-    // Patching the rate translation before dropping the dub also restores
-    // the original clock's rate.
-    let path = "localization/japanese/audio/sounds/silent/sound.jsonc";
-    f.write(&format!("rate/{path}"), b"{\"/sample_rate\":48000}\n");
-    f.write(
-        &format!("clear/{path}.patch"),
-        b"--- a/sound.jsonc\n+++ b/sound.jsonc\n@@ -1 +1 @@\n-{\"/sample_rate\":48000}\n+{}\n",
+        "base/localization/japanese/media/audio/sounds/silent.flac",
+        &wave(48000, 64)?,
     );
     f.publish(
-        "remove",
-        "audio/speech/japanese/bindings.jsonc",
-        serde_json::json!({}),
-    );
-    let selected = |mods: &[&str], selector| -> Result<(bool, u32)> {
-        let paths = mods.iter().map(|name| root.join(name)).collect::<Vec<_>>();
-        let library =
-            Library::open_paths_with_languages(&root.join("base"), &paths, "french", "japanese")?;
-        let skit = capture(&mut library.snapshot())?;
-        let line = voice(&skit, selector);
-        Ok((line.voice.is_some(), line.sample_rate))
-    };
-    assert_eq!(
-        selected(&["add", "mod", "rate", "remove"], 102)?,
-        (false, 48000)
-    );
-    assert_eq!(
-        selected(&["add", "mod", "rate", "clear", "remove"], 102)?,
-        (false, 32000)
-    );
-    // A silent dub can cover a wave. Only the rate applies to both.
-    f.publish(
-        "mute",
-        "audio/speech/japanese/bindings.jsonc",
-        serde_json::json!({"100":"audio/sounds/silent"}),
-    );
-    let path = "localization/japanese/audio/sounds/line/sound.jsonc";
-    let clock = r#"{"/source/silence/frames":500,"/sample_rate":16000}"#;
-    f.write(&format!("clock/{path}"), format!("{clock}\n").as_bytes());
-    let revised = clock.replace("16000", "12000");
-    let diff = format!("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-{clock}\n+{revised}\n");
-    f.write(&format!("revise/{path}.patch"), diff.as_bytes());
-    assert_eq!(
-        selected(&["add", "mute", "clock", "revise", "remove"], 100)?,
-        (true, 12000)
+        "base",
+        "voices.collection.jsonc",
+        serde_json::json!({
+            "audio/sounds#silent":{"silence":{"frames":1000,"sample_rate":32000,"channels":1}},
+            "localization/japanese/audio/sounds#line":{"silence":{"frames":500,"sample_rate":16000,"channels":1}}
+        }),
     );
 
+    let root = f.0.path();
+    let mods = [root.join("dub")];
+    init_mod(&mods[0])?;
+    f.write(
+        "dub/localization/japanese/media/audio/sounds/line.flac",
+        &wave(24000, 32)?,
+    );
+    f.publish(
+        "dub",
+        "localization/japanese/audio/sounds/silent/sound.jsonc",
+        serde_json::json!({"/sample_rate":16000}),
+    );
+    let load = |audio, mods: &[PathBuf]| -> Result<SkitCatalog> {
+        let library =
+            Library::open_paths_with_languages(&root.join("base"), mods, "french", audio)?;
+        let mut snapshot = library.snapshot();
+        assert_eq!(&*snapshot.read("ui/sign.bin", 32)?, b"Boutique");
+        capture(&mut snapshot)
+    };
+    let english = load("english", &mods)?;
+    let japanese = load("japanese", &[])?;
+    let dubbed = load("japanese", &mods)?;
+    for skit in [&english, &japanese, &dubbed] {
+        let bindings = &skit.voice_bindings;
+        assert_eq!(bindings.target(100)?, bindings.target(101)?);
+        assert_eq!(bindings.target(100)?.as_str(), "audio/sounds/line");
+        assert_eq!(bindings.target(102)?.as_str(), "audio/sounds/silent");
+    }
+    assert_eq!(timing(&english, 100)?, (16, 32028));
+    assert_eq!(timing(&english, 102)?, (1000, 32028));
+    assert!(voice(&english, 102).voice.is_none());
+    assert!(voice(&japanese, 100).voice.is_none());
+    assert_eq!(timing(&japanese, 101)?, (500, 16014));
+    assert_eq!(timing(&japanese, 102)?, (64, 48042));
+    assert_eq!(timing(&dubbed, 100)?, (32, 24021));
+    assert_eq!(timing(&dubbed, 102)?, (64, 16014));
+    let recording = voice(&dubbed, 102).voice.as_ref().unwrap();
+    assert_eq!(recording.source_sample_rate, 48000);
     Ok(())
 }
 

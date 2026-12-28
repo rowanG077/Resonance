@@ -40,6 +40,7 @@ pub enum ScenerySection {
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct SceneryMotion {
+    #[asset_schema(as = "crate::media::links::Motion")]
     pub motion: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub joints: crate::JointMap,
@@ -57,7 +58,7 @@ impl Resource for Animation {
             .map(|b| &b.motion)
             .chain(self.scenery.values().map(|b| &b.motion))
         {
-            validate_path(motion)?;
+            crate::animation::validate_reference(motion)?;
         }
         Ok(())
     }
@@ -66,6 +67,7 @@ impl Resource for Animation {
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Camera {
+    #[asset_schema(as = "crate::media::links::CameraFile")]
     pub motion: String,
 }
 impl Resource for Camera {
@@ -205,10 +207,7 @@ pub fn capture<'a>(
                         pose_chains: Vec::new(),
                     });
                 }
-                let mut read = |path: &str| {
-                    ensure!(!cancelled(), "field animation preparation cancelled");
-                    snapshot.read(path, ASSET_LIMIT)
-                };
+                let mut read = snapshot.reader(cancelled);
                 Actors::bind_animations(
                     BTreeSet::new(),
                     BTreeMap::from([(id, bank.bindings)]),
@@ -217,10 +216,7 @@ pub fn capture<'a>(
                     &mut read,
                 )?;
                 prepare_clips(
-                    field
-                        .parts
-                        .iter_mut()
-                        .chain(field.actors.iter_mut().flat_map(|actor| &mut actor.parts)),
+                    field.all_parts_mut(),
                     &mut read,
                     Some(id),
                     None,

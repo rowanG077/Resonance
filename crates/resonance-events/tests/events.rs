@@ -98,17 +98,19 @@ fn skit_media_ready_clock_audio_and_drain_have_separate_boundaries() {
 
 #[test]
 fn skit_portraits_move_scale_and_fade_independently_until_the_scripted_actor_arrives() {
-    use resonance_content::skit::{PortraitAsset, PortraitImage, SkitCatalog};
+    use resonance_content::skit::{PortraitAsset, SkitCatalog, document::portraits};
 
     let mut catalog = SkitCatalog::default();
-    let key =
-        resonance_content::skit::document::portraits::Key::new("portraits/test/idle").unwrap();
-    let definition = resonance_content::skit::document::portraits::Document::States {
-        size: [8; 2],
-        initial: "idle".into(),
-        states: [("idle".into(), "portrait.png".into())].into(),
+    let key = portraits::Key::new("portraits/test/idle").unwrap();
+    let definition = portraits::Document {
+        images: vec![portraits::Cutout {
+            name: "base".into(),
+            image: "portrait.ktx2".into(),
+            size: [8; 2],
+        }],
         tracks: Default::default(),
     };
+    let images = definition.images.clone();
     catalog.portrait_catalogue =
         resonance_content::resources::Catalogue::new([(key.clone(), definition)]).unwrap();
     catalog.native_portraits.portraits =
@@ -118,15 +120,8 @@ fn skit_portraits_move_scale_and_fade_independently_until_the_scripted_actor_arr
         PortraitAsset {
             size: [8; 2],
             scale: [1; 2],
-            images: vec![PortraitImage {
-                texture: "portrait.png".into(),
-                size: [8; 2],
-            }],
-            initial: Default::default(),
-            states: Default::default(),
-            native_states: Default::default(),
+            images,
             tracks: Default::default(),
-            layers: Default::default(),
         },
     );
     let calls: &[(Call, &[i32])] = &[
@@ -4359,7 +4354,7 @@ fn scene_resources_for(ids: impl IntoIterator<Item = u32>) -> ResourceLibrary {
             "sky_fog_colors":[[0,0,0],[0,0,0]]
         }))?;
         for id in [516,518] {
-            write(root,&format!("world/cinematics/scene-{id}/cinematic.jsonc"),&json!({"world":"sylvarant","camera":"world/cinematics/scene.camera","presentation":{"fade":{"end_rate":1}},"actors":{"1":"world/models/scene"}}))?;
+            write(root,&format!("world/cinematics/scene-{id}/cinematic.jsonc"),&json!({"world":"sylvarant","camera":"world/cinematics/scene.glb","presentation":{"fade":{"end_rate":1}},"actors":{"1":"world/models/scene"}}))?;
         }
         write(root,"bindings/world-cinematics.jsonc",&json!({"516":"world/cinematics/scene-516","518":"world/cinematics/scene-518"}))
     }).unwrap().1);

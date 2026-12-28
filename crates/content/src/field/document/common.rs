@@ -9,7 +9,7 @@ pub struct Common {
     pub actors: Vec<ActorAssets>,
     pub defaults: Option<Defaults>,
     motions: Motions,
-    recent: Mutex<BTreeMap<String, WeakMotion>>,
+    recent: Mutex<BTreeMap<crate::animation::MotionRef, WeakMotion>>,
     geometry: Mutex<BTreeMap<String, Weak<crate::field::attachments::Geometry>>>,
 }
 
@@ -61,10 +61,8 @@ impl Common {
         snapshot.document::<SharedBankBindings>(actors::ANIMATION_BINDINGS)?;
         let mappings = snapshot.document_arc::<ModelMappings>(MODELS)?;
         let namespace = snapshot.library().clone();
-        let mut read = |path: &str| {
-            ensure!(!cancelled(), "common field preparation cancelled");
-            snapshot.read(path, crate::preparation::ASSET_LIMIT)
-        };
+        use crate::media::Reader as _;
+        let mut read = snapshot.reader(cancelled);
         let mut actors = Vec::new();
         let mut motions = Motions::new();
         for id in PartyCharacterId::ALL {
@@ -88,7 +86,7 @@ impl Common {
                     )?;
                     for part in selected.iter().flat_map(|actor| &actor.parts) {
                         for path in &part.textures {
-                            read(path)?;
+                            read.read(path)?;
                         }
                     }
                     Ok(selected)
@@ -157,8 +155,9 @@ impl Common {
 
     pub(super) fn decode(
         &self,
-        path: &str,
+        path: &crate::animation::MotionRef,
         bytes: &Arc<[u8]>,
+        sources: &mut crate::MotionSources,
     ) -> Result<Arc<crate::animation::NamedMotion>> {
         if let Some((captured, motion)) = self.motions.get(path)
             && crate::same_bytes(captured, bytes)
@@ -173,9 +172,9 @@ impl Common {
             return Ok(motion);
         }
         drop(recent);
-        let motion = Arc::new(crate::animation::NamedMotion::decode(bytes)?);
+        let motion = crate::MotionSource::capture(sources, path, bytes)?.named(path)?;
         self.recent.lock().unwrap().insert(
-            path.into(),
+            path.clone(),
             (Arc::downgrade(bytes), Arc::downgrade(&motion)),
         );
         Ok(motion)
@@ -275,11 +274,12 @@ mod tests {
             tracks: vec![],
         };
         let bytes: Arc<[u8]> = clip.encode(&skeleton)?.into();
+        let idle = crate::media::Binding::file("idle.glb").motion()?;
         let common = Common {
             actors: vec![],
             defaults: None,
             motions: [(
-                "idle.glb".into(),
+                idle.clone(),
                 (
                     bytes.clone(),
                     Arc::new(crate::animation::NamedMotion::decode(&bytes)?),
@@ -322,8 +322,8 @@ mod tests {
         assert!(crate::library::Library::open(root.path(), &[]).is_err());
         let copied: Arc<[u8]> = bytes.to_vec().into();
         assert!(Arc::ptr_eq(
-            &common.decode("idle.glb", &copied)?,
-            &common.motions["idle.glb"].1
+            &common.decode(&idle, &copied, &mut crate::MotionSources::new())?,
+            &common.motions[&idle].1
         ));
         let changed: Arc<[u8]> = crate::animation::Motion {
             duration_frames: 24.,
@@ -331,18 +331,25 @@ mod tests {
         }
         .encode(&skeleton)?
         .into();
-        let decoded = common.decode("idle.glb", &changed)?;
-        assert!(!Arc::ptr_eq(&decoded, &common.motions["idle.glb"].1));
+        let decoded = common.decode(&idle, &changed, &mut crate::MotionSources::new())?;
+        assert!(!Arc::ptr_eq(&decoded, &common.motions[&idle].1));
         assert_eq!(
             decoded
                 .bind(&["root".into()], &BTreeMap::new())?
                 .duration_frames,
             24.
         );
-        assert!(Arc::ptr_eq(&decoded, &common.decode("idle.glb", &changed)?));
+        assert!(Arc::ptr_eq(
+            &decoded,
+            &common.decode(&idle, &changed, &mut crate::MotionSources::new())?
+        ));
         assert!(
             common
-                .decode("idle.glb", &Arc::from(&b"invalid"[..]))
+                .decode(
+                    &idle,
+                    &Arc::from(&b"invalid"[..]),
+                    &mut crate::MotionSources::new()
+                )
                 .is_err()
         );
         let retired = Arc::downgrade(&decoded);
@@ -443,15 +450,15 @@ mod tests {
             for part in shared.actors.iter().flat_map(|actor| &actor.parts) {
                 assert_eq!(
                     part.prepared_motions.as_ref().unwrap()._sources.len(),
-                    part.clips
-                        .iter()
-                        .map(|clip| &clip.motion)
+                    (0..part.clips.len())
+                        .map(|index| &part.retained_motion(index).unwrap().0.reference)
                         .collect::<BTreeSet<_>>()
                         .len(),
                     "clip aliases must retain their shared source only once"
                 );
                 for (index, clip) in part.clips.iter().enumerate() {
-                    if let Some((_, named)) = common.motions.get(&clip.motion) {
+                    let (input, _) = part.retained_motion(index).context("missing motion")?;
+                    if let Some((_, named)) = common.motions.get(&input.reference) {
                         let expected = named.bind_shared(&part.bone_names, &clip.joints)?;
                         let actual = &part
                             .prepared_motion_snapshot()
@@ -477,6 +484,7 @@ mod tests {
                 .all(|geometry| geometry.strong_count() > 0)
         );
         let overlay = tempfile::tempdir()?;
+        crate::library::init_mod(overlay.path())?;
         let mappings: ModelMappings = library
             .snapshot()
             .json(MODELS, crate::preparation::JSON_LIMIT)?;

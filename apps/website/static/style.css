@@ -124,6 +124,7 @@ img { max-width: 100%; }
 .tag { color: var(--gold); font-size: 12px; }
 .mod-card h3 { margin: 18px 0 10px; font-size: 25px; overflow-wrap: anywhere; }
 .mod-card h3 a:hover { text-decoration: underline; text-underline-offset: 5px; }
+.mod-card > code { align-self: flex-start; margin-bottom: 10px; }
 .mod-card > p { font-size: 13px; color: #dde2ec; flex-grow: 1; overflow-wrap: anywhere; }
 .card-bottom { border-top: 1px solid var(--line); padding-top: 13px; }
 .empty-state { display: flex; justify-content: space-between; align-items: center; gap: 25px; }
@@ -198,7 +199,7 @@ dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
 .checksum { display: block; padding: 10px; margin-top: 10px; word-break: break-all; }
 .download-panel .inline-link { display: block; margin-top: 20px; }
 .release-history > div { display: flex; justify-content: space-between; align-items: center; gap: 20px; border-bottom: 1px solid var(--line); padding: 15px 0; font-size: 13px; }
-.release-history span { display: block; color: var(--muted); font-size: 11px; margin-top: 4px; }
+.release-history span { display: block; color: var(--muted); font-size: 11px; margin-top: 4px; overflow-wrap: anywhere; }
 .release-history a { color: var(--gold); text-decoration: underline; text-underline-offset: 4px; }
 .error-page { max-width: 720px; padding: 50px 0 100px; }
 .error-page > .window { margin-top: 45px; padding: 30px; }

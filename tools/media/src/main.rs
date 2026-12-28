@@ -1,4 +1,4 @@
-//! Optional pixel conversion and whole-portrait comparisons; mods are ordinary files.
+//! Optional texture conversion and document inspection.
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use resonance_asset_writer::{
@@ -9,17 +9,26 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-mod portraits;
-mod review;
 
 #[derive(Parser)]
-#[command(about = "Convert editable textures and review complete skit artwork")]
+#[command(
+    name = "resonance-texture",
+    version,
+    about = "Convert textures and inspect asset documents"
+)]
 struct Args {
     #[command(subcommand)]
     command: Command,
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Print selected model or material documents as a JSON array in argument order.
+    Documents {
+        #[arg(long)]
+        library: PathBuf,
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
     /// Decode one existing mip to PNG.
     Decode {
         input: PathBuf,
@@ -40,8 +49,6 @@ enum Command {
         #[arg(long)]
         base_only: bool,
     },
-    /// Build a texture-only pack and a separate GameCube/artwork/runtime review.
-    Portraits(portraits::Args),
 }
 #[derive(Clone, Copy, Default, ValueEnum)]
 enum Format {
@@ -145,6 +152,21 @@ fn output(input: &Path, path: &Path, extension: &str, bytes: &[u8]) -> Result<()
 }
 fn main() -> Result<()> {
     match Args::parse().command {
+        Command::Documents { library, paths } => {
+            let mut snapshot = resonance_content::library::Library::open(&library, &[])?.snapshot();
+            let mut documents = Vec::new();
+            for path in paths {
+                ensure!(
+                    path.ends_with(".jsonc"),
+                    "expected a JSONC document: {path}"
+                );
+                documents.push(snapshot.json::<serde_json::Value>(
+                    &path,
+                    resonance_content::preparation::JSON_LIMIT,
+                )?);
+            }
+            println!("{}", serde_json::to_string(&documents)?);
+        }
         Command::Decode {
             input,
             output: path,
@@ -171,7 +193,6 @@ fn main() -> Result<()> {
             }
             output(&input, &path, "ktx2", &encode(&levels, format, transfer)?)?;
         }
-        Command::Portraits(args) => portraits::run(args)?,
     }
     Ok(())
 }

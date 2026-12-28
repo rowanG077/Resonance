@@ -6,14 +6,20 @@ if he connects. You'll make the particles first, build a motion on
 Lloyd's rig, then decide when the game should check for a hit.
 
 The [finished project](https://github.com/rowanG077/Resonance/tree/main/mods/prism-cross)
-is in `mods/prism-cross`. You can play it immediately. For the tutorial
-start with an empty `workshop/prism-cross` directory. Load only one
-version at a time. Both use the same keys.
+is in `mods/prism-cross`. You can play it immediately. For the tutorial,
+start a new mod. Load only one version at a time. Both use the same
+manifest name and resource keys.
+
+```sh
+./resonance mod init workshop/prism-cross
+```
 
 ## Plan the files
 
 ```text
 workshop/prism-cross/
+├── mod.jsonc
+├── README.md
 ├── battle/
 │   ├── artes/prism-cross/
 │   │   ├── arte.jsonc
@@ -35,7 +41,7 @@ and the other runtime files.
 
 Create [`battle/effects/prism-cross/flare/effect.jsonc`](https://github.com/rowanG077/Resonance/blob/main/mods/prism-cross/battle/effects/prism-cross/flare/effect.jsonc)
 inside the new directory. Here's the complete effect. For a first pass you can leave
-just the first spawn in `programs[0]` and add the other two after you
+just the first spawn in `programs.main` and add the other two after you
 see the ray.
 
 ```json
@@ -43,10 +49,10 @@ see the ray.
 ```
 
 Start the [effect preview](effects.md#preview-a-battle-effect) now.
-No arte or character patch is necessary yet.
+`#main` selects the program you just wrote.
 
 ```sh
-./resonance --no-default-mods --mod workshop/prism-cross --preview-effect battle/effects/prism-cross/flare
+./resonance --no-default-mods --mod workshop/prism-cross --preview-effect "battle/effects/prism-cross/flare#main"
 ```
 
 1. **Shape the ray.** Pause with Space and press Home for tick 0. The
@@ -98,7 +104,7 @@ Save this as [`battle/effects/prism-cross/spark/effect.jsonc`](https://github.co
 ```
 
 ```sh
-./resonance --no-default-mods --mod workshop/prism-cross --preview-effect battle/effects/prism-cross/spark
+./resonance --no-default-mods --mod workshop/prism-cross --preview-effect "battle/effects/prism-cross/spark#main"
 ```
 
 The large glint stays at the center. Four copies leave immediately along
@@ -244,8 +250,8 @@ Finally, save [`characters/lloyd/learning.patch.sym`](https://github.com/rowanG0
 {{#include ../../../../mods/prism-cross/characters/lloyd/learning.patch.sym}}
 ```
 
-The number 261000 controls list order. The arte's directory supplies
-its identity. To give a second character a version, check that their
+The number 261000 controls list order. The arte's key is
+`battle/artes/prism-cross`. To give a second character a version, check that their
 rig has the right bone names and reference pose before sharing a motion.
 [Unison placement](artes.md#put-ghost-wolf-in-unison) is a separate choice.
 

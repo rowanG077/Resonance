@@ -238,8 +238,7 @@ impl FieldPackage {
             .effects
             .clone();
         effects.include_particles(&files)?;
-        let attachments =
-            resonance_game::field::attachments::prepare(&assets, |path| files.read(path))?;
+        let attachments = resonance_game::field::attachments::prepare(&assets, &*files)?;
 
         ensure!(!cancelled(), "field preparation cancelled");
         Ok(Self {

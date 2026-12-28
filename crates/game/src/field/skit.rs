@@ -31,9 +31,7 @@ pub(crate) struct Skits {
     data: Option<Arc<SkitCatalog>>,
     control_ticks: u32,
     checked_entry: bool,
-    // Transient positions in the immutable catalogue above. Only keys leave Skits.
-    selected: Option<usize>,
-    order: Arc<[usize]>,
+    selected: Option<Key>,
     remaining: u16,
     opacity: u8,
     text_opacity: u8,
@@ -41,7 +39,6 @@ pub(crate) struct Skits {
 }
 impl Skits {
     pub(crate) fn change_language(&mut self, data: Option<Arc<SkitCatalog>>) {
-        // Catalogue positions are stable across translations.
         self.data = data;
     }
 
@@ -53,18 +50,8 @@ impl Skits {
     }
 
     pub fn new(data: Option<Arc<SkitCatalog>>) -> Self {
-        let mut order = Vec::new();
-        if let Some(catalogue) = &data {
-            for (index, definition) in catalogue.definitions.values().enumerate() {
-                if definition.notification.is_some() {
-                    order.push((definition.order, index));
-                }
-            }
-        }
-        order.sort();
         Self {
             data,
-            order: order.into_iter().map(|(_, index)| index).collect(),
             ..Default::default()
         }
     }
@@ -72,7 +59,6 @@ impl Skits {
     pub fn next_field(&self) -> Self {
         Self {
             data: self.data.clone(),
-            order: self.order.clone(),
             control_ticks: self.control_ticks,
             ..Default::default()
         }
@@ -80,7 +66,9 @@ impl Skits {
 
     pub fn prompt(&self) -> Option<SkitPrompt<'_>> {
         let data = self.data.as_ref()?;
-        let (key, skit) = data.definitions.entry(self.selected?).ok()?;
+        let key = self.selected.as_ref()?;
+        let skit = data.definitions.get(key).ok()?;
+        skit.notification.as_ref()?;
         self.visible.then_some(SkitPrompt {
             key,
             title: &skit.title,
@@ -139,11 +127,13 @@ impl Skits {
         // Only entry and refresh can select a new notice. In between, recheck
         // the active one so changes to the party or story can still hide it.
         let refresh = self.control_ticks.is_multiple_of(REFRESH_TICKS);
-        let active = self.selected;
+        let active = self.selected.as_ref();
         let candidates = if entry || refresh {
-            self.order.as_ref()
-        } else if self.remaining > 0 {
-            active.as_slice()
+            0..data.definitions.len()
+        } else if self.remaining > 0
+            && let Some(index) = active.and_then(|key| data.definitions.resolve(key).ok())
+        {
+            index..index + 1
         } else {
             self.opacity = 0;
             return Ok(());
@@ -164,7 +154,8 @@ impl Skits {
             overworld,
         };
         let mut selected_valid = false;
-        for &index in candidates {
+        let mut best = None;
+        for index in candidates {
             let (key, definition) = data.definitions.entry(index)?;
             let Some(skit) = &definition.notification else {
                 continue;
@@ -173,7 +164,7 @@ impl Skits {
                 SkitTrigger::Entry => entry,
                 SkitTrigger::Exploration => refresh,
             };
-            if (!triggered && active != Some(index))
+            if (!triggered && active != Some(key))
                 || party.viewed_skits.contains(key)
                 || skit
                     .story
@@ -201,11 +192,13 @@ impl Skits {
             }
             selected_valid = true;
             if triggered {
-                self.selected = Some(index);
-                self.remaining = HOLD_TICKS;
+                best = best.max(Some((definition.order, key)));
             }
         }
-        if !selected_valid {
+        if let Some((_, key)) = best {
+            self.selected = Some(key.clone());
+            self.remaining = HOLD_TICKS;
+        } else if !selected_valid {
             self.remaining = 0;
         }
         if self.remaining == 0 {
@@ -463,7 +456,9 @@ pub(crate) mod tests {
         later.order = 1;
         let data = from_definitions(vec![(skit(700), definition), (skit(7), later.clone())]);
         data.validate().unwrap();
-        skits = Skits::new(Some(Arc::new(data)));
+        // Changing language can add a prompt or change its priority.
+        skits.change_language(Some(Arc::new(data)));
+        skits = skits.next_field();
         skits.step(&events, Some(&field(10)), true, None).unwrap();
         assert_eq!(open(&mut skits), Some(skit(7)));
         later.notification.as_mut().unwrap().trigger = SkitTrigger::Exploration;

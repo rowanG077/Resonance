@@ -2,13 +2,77 @@
 //! uses explicit selector tables; missing entries are never filled with image 0.
 use super::EffectTexture;
 use crate::{font::UiTexture, texture::Sampler};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+
+/// A palette page. Its authored UV space is independent of the stored pixels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EffectImage {
+    #[serde(rename = "image")]
+    #[asset_schema(as = "crate::media::links::Sprite")]
+    pub path: String,
+    pub size: [u32; 2],
+    /// Shared sheet identity within the current capture. The member stays public.
+    #[serde(skip)]
+    pub source: Option<crate::media::StorageKey>,
+    /// Prepared sheet coordinates belong to the selected media layer.
+    #[serde(skip)]
+    pub region: Option<[u32; 4]>,
+}
+
+impl From<UiTexture> for EffectImage {
+    fn from(image: UiTexture) -> Self {
+        Self {
+            path: image.path,
+            size: [image.width, image.height],
+            source: None,
+            region: None,
+        }
+    }
+}
+
+impl EffectImage {
+    pub fn validate(&self) -> Result<()> {
+        crate::media::validate_reference(&self.path)?;
+        ensure!(
+            self.size.iter().all(|n| (1..=4096).contains(n)),
+            "invalid effect image size"
+        );
+        Ok(())
+    }
+
+    pub(super) fn prepare(&mut self, read: &mut impl crate::media::Reader) -> Result<()> {
+        use crate::media::Selector;
+        use resonance_asset_writer::texture;
+        let selected = read.resolve(&self.path)?;
+        ensure!(
+            selected.extension() == "ktx2"
+                && matches!(selected.selector, Selector::Whole | Selector::Region(_)),
+            "expected KTX2 sprite {}",
+            self.path
+        );
+        let bytes = read
+            .read(&self.path)
+            .with_context(|| format!("effect image {}", self.path))?;
+        let region = selected.region();
+        if let Some(region) = region {
+            texture::sheet_dimensions(&bytes)
+                .and_then(|size| texture::validate_region(size, region))
+                .with_context(|| format!("sprite {} on {}", self.path, selected.source))?;
+        } else {
+            texture::dimensions(&bytes).with_context(|| format!("effect image {}", self.path))?;
+        }
+        self.source = Some(selected.source);
+        self.region = region;
+        self.validate()
+    }
+}
 
 #[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Definition {
-    images: Vec<UiTexture>,
+    images: Vec<EffectImage>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     sampler: Sampler,
     /// Without overrides, palette selectors follow image order.
@@ -71,6 +135,9 @@ impl TryFrom<Definition> for EffectTexture {
 
     fn try_from(definition: Definition) -> Result<Self> {
         ensure!(!definition.images.is_empty(), "empty effect texture");
+        for image in &definition.images {
+            crate::media::validate_reference(&image.path)?;
+        }
         definition.sampler.validate()?;
         let palette_sets = match definition.palette_sets {
             None => vec![
@@ -133,6 +200,11 @@ mod tests {
         assert_eq!(texture.palette_image(1, 255)?, 1);
         assert!(texture.palette_image(2, 0).is_err());
         assert_eq!(serde_json::to_value(texture)?, overrides);
+
+        // A consumer cannot pin a rectangle that belongs to a different layer.
+        let mut pinned = default;
+        pinned["images"][0]["region"] = json!([0, 0, 16, 16]);
+        assert!(serde_json::from_value::<EffectTexture>(pinned).is_err());
 
         for palettes in [
             json!([[2]]),

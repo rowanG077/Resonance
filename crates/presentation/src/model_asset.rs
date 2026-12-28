@@ -303,13 +303,12 @@ mod tests;
 pub(super) struct Part {
     pub(super) spec: ScenePart,
     pub(super) has_eye_material: bool,
-    // Retain all scenes, clips, meshes and skins for the field's lifetime.
+    // Retain all scenes, meshes and skins for the field's lifetime.
     // Resolve labeled assets only after this canonical model load finishes.
     pub(super) gltf: Handle<bevy::gltf::Gltf>,
     pub layout: Option<Arc<Data>>,
     pub(super) scene: Handle<WorldAsset>,
-    pub(super) clips: Vec<Handle<super::sparse_animation::Clip>>,
-    pub(super) motions: Vec<std::sync::Arc<resonance_content::animation::Motion>>,
+    pub(super) motions: Vec<Arc<resonance_content::animation::Motion>>,
     pub(super) materials: Vec<Surface>,
 }
 pub(super) struct Surface {
@@ -325,7 +324,6 @@ pub(super) struct ModelAssets<'w> {
     pub server: Res<'w, AssetServer>,
     gltfs: Res<'w, Assets<bevy::gltf::Gltf>>,
     scenes: Res<'w, Assets<WorldAsset>>,
-    clips: Res<'w, Assets<super::sparse_animation::Clip>>,
     pub images: ResMut<'w, Assets<Image>>,
     sampled: ResMut<'w, super::scene::SampledImages>,
 }
@@ -335,7 +333,7 @@ impl Part {
         server: &AssetServer,
         loads: &super::loading::LoadTasks,
     ) -> Self {
-        Self::load_in(spec, server, loads, |path| AssetPath::from(path.to_owned()))
+        Self::load_in(spec, server, loads, crate::texture::model_path)
     }
 
     pub(super) fn load_in(
@@ -357,7 +355,6 @@ impl Part {
                 b.clone(),
             )
         };
-        let prepared = spec.prepared_motion_snapshot();
         let has_eye_material = spec
             .appearance
             .as_ref()
@@ -381,18 +378,8 @@ impl Part {
             gltf,
             layout: None,
             scene: Handle::default(),
-            clips: spec
-                .clips
-                .iter()
-                .filter(|_| prepared.is_none())
-                .map(|clip| {
-                    server
-                        .load_builder()
-                        .with_guard(loads.ticket())
-                        .load(path(&clip.motion))
-                })
-                .collect(),
-            motions: prepared.unwrap_or_default(),
+            // The CPU preparation has already selected and bound each named clip.
+            motions: spec.prepared_motion_snapshot().unwrap_or_default(),
             materials,
             has_eye_material,
             spec,
@@ -405,15 +392,18 @@ impl Part {
             server,
             gltfs,
             scenes,
-            clips,
             images,
             sampled,
         } = assets;
         if let Some(error) = self.load_error(server) {
             anyhow::bail!("{error}");
         }
+        ensure!(
+            self.motions.len() == self.spec.clips.len(),
+            "model is missing prepared animation clips: {}",
+            self.spec.mesh
+        );
         if !server.is_loaded_with_dependencies(self.gltf.id())
-            || !self.clips.iter().all(|clip| clips.contains(clip))
             || !self.materials.iter().all(|m| {
                 m.color
                     .iter()
@@ -436,16 +426,6 @@ impl Part {
                 self.spec.mesh
             );
             layout.check_bones(self.spec.bone_names.len())?;
-            if self.motions.len() != self.spec.clips.len() {
-                self.motions = self
-                    .clips
-                    .iter()
-                    .zip(&self.spec.clips)
-                    .map(|(handle, spec)| {
-                        clips.get(handle).unwrap().bind(&self.spec.bone_names, spec)
-                    })
-                    .collect::<Result<_>>()?;
-            }
             self.layout = Some(layout);
             for material in &mut self.materials {
                 for (view, binding) in material
@@ -464,7 +444,6 @@ impl Part {
 
     fn load_error(&self, server: &AssetServer) -> Option<String> {
         std::iter::once(self.gltf.id().untyped())
-            .chain(self.clips.iter().map(|c| c.id().untyped()))
             .chain(self.materials.iter().flat_map(|m| {
                 m.color
                     .iter()

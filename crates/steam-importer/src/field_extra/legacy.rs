@@ -1,5 +1,6 @@
 //! The installed port retains a few original actor and motion payloads.
 use super::*;
+use crate::animation::Clips;
 use resonance_content::{
     ScenePart,
     field::document::{AnimationBinding, ModelKey, Scene},
@@ -80,9 +81,10 @@ pub(super) fn motions(
         .native_models
         .iter()
         .chain(party.native_models.iter())
-        .map(|(_, key)| key)
-        .collect::<BTreeSet<_>>();
+        .map(|(id, key)| (key, id))
+        .collect::<BTreeMap<_, _>>();
     let mut added = 0;
+    let mut clips = BTreeMap::new();
     for slot in 1..bank.len() {
         let Some(motion) = bank.member(slot)? else {
             continue;
@@ -91,13 +93,15 @@ pub(super) fn motions(
             continue;
         }
         let resource = u32::from(pe::half(ids, (slot - 1) * 2)?);
-        let base = format!("{root}/animations/retained-{resource:08x}");
+        let name = format!("resource-{resource:08x}");
         let mut bindings = Vec::new();
-        for &actor in &targets {
+        for (&actor, &id) in &targets {
             let model: Model = read_json(library, &actor.entry_path())?;
             for (part, spec) in model.parts.iter().enumerate() {
-                let path = format!("{base}/actor-{}.glb", bindings.len());
-                if let Some(pose_chains) = bind(library, motion, spec, &path)? {
+                let bank = clips
+                    .entry(format!("actor-{id:08x}-part-{part}"))
+                    .or_insert_with_key(|key| Clips::new(format!("{root}/motions/retained-{key}")));
+                if let Some((path, pose_chains)) = bind(library, motion, spec, bank, &name)? {
                     bindings.push(AnimationBinding {
                         actors: vec![actor.clone()],
                         parts: vec![part as u16],
@@ -110,8 +114,10 @@ pub(super) fn motions(
             }
         }
         for part in &mut scene.parts {
-            let path = format!("{base}/scenery-{}.glb", part.resource);
-            if bind(library, motion, part, &path)?.is_some() {
+            let bank = clips
+                .entry(format!("scenery-{}", part.resource))
+                .or_insert_with_key(|key| Clips::new(format!("{root}/motions/retained-{key}")));
+            if let Some((path, _)) = bind(library, motion, part, bank, &name)? {
                 part.clips
                     .retain(|clip| clip.animation_resource != Some(resource));
                 part.clips.push(clip(path, 12, Some(resource)));
@@ -120,6 +126,9 @@ pub(super) fn motions(
         actors.local_animations.insert(resource, bindings);
         added += 1;
     }
+    for bank in clips.into_values() {
+        bank.write(library)?;
+    }
     Ok(added)
 }
 
@@ -127,22 +136,24 @@ fn bind(
     library: &Path,
     motion: &[u8],
     part: &ScenePart,
-    path: &str,
-) -> Result<Option<Vec<String>>> {
+    bank: &mut Clips,
+    name: &str,
+) -> Result<Option<(String, Vec<String>)>> {
     let mesh = read(&library.join(&part.mesh))?;
+    // Rigid scenery may have no indexed bones and cannot receive a motion.
     let names = resonance_content::animation::joint_names_from_glb(&mesh)?;
     let count = usize::from(pe::half(motion, 10)?);
     let start = pe::word(motion, 28)? as usize;
     for index in 0..count {
         if usize::from(pe::half(motion, start + index * 16 + 10)?) < names.len() {
-            let (bytes, chains) = crate::legacy_motion::convert_with_chains(
+            let mut skeleton = Skeleton::from_glb(&mesh)?;
+            let (clip, chains) = crate::legacy_motion::convert_with_chains(
                 motion,
-                &mesh,
+                &mut skeleton,
                 &names,
                 &part.secondary_motion,
             )?;
-            output::write(&library.join(path), &bytes)?;
-            return Ok(Some(chains));
+            return Ok(Some((bank.push(name, &clip, &skeleton)?, chains)));
         }
     }
     Ok(None)

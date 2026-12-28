@@ -138,10 +138,8 @@ def derive(reference, assets, usual, packages=None):
                     and proof["package"]["sha256"] == hashlib.sha256(package).hexdigest()
                     for proof in package_proofs),
                 "enemy package differs from independently captured evidence")
-        evidence = content.evidence(entry, package)
-        template_inputs[path] = dict(kind={"enemy": enemy}, content=evidence)
-        action_template = dict(enemy=enemy, content=evidence, index=int(trace["case"].split(":")[2]))
-        execution = content.enemy_execution(enemy, action_template["index"], package_path) or {}
+        action_index = int(trace["case"].split(":")[2])
+        execution = content.enemy_execution(enemy, action_index, package_path) or {}
         action_projectiles = [(clock, event["projectile"])
                              for clock, event in execution.get("attack", {}).get("events", [])
                              if "projectile" in event]
@@ -165,6 +163,10 @@ def derive(reference, assets, usual, packages=None):
             tables.append((raw, path, enemy_projectiles,
                            None if base is None else base + start, {**banks, 2: signature}))
             sources.append(capture.pin(package_path))
+        # Seal after the native decoder has selected its contact model inputs.
+        evidence = content.evidence(entry, package)
+        template_inputs[path] = dict(kind={"enemy": enemy}, content=evidence)
+        action_template = dict(enemy=enemy, content=evidence, index=action_index)
 
     rows_by_clock = {}
     for row in raw_rows:

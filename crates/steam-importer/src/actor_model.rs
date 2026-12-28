@@ -1,6 +1,9 @@
 //! One actor package writes its ordinary model, clips, textures and collision.
 use crate::{
-    animation::Animation, corrections::actors, field_core, model, output, package::Package,
+    animation::{Animation, Clips},
+    corrections::actors,
+    field_core, model, output,
+    package::Package,
     source::Source,
 };
 use anyhow::{Context, Result};
@@ -204,9 +207,10 @@ fn cook_clips(
 ) -> Result<()> {
     let mesh = resonance_importer::output::read(&library.join(&part.mesh))?;
     let skeleton = Skeleton::from_glb(&mesh)?;
+    let mut clips = Clips::new(format!("{owner}/motions/{label}"));
     // A PAC can give identical motions different names. Share only within
     // this rig and decoder, keeping every native slot selectable.
-    let mut motions = BTreeMap::new();
+    let mut motions = BTreeMap::<_, (String, Vec<String>)>::new();
     for slot in 2..package.len() {
         let Some(name) = package.reference(slot)? else {
             continue;
@@ -220,56 +224,63 @@ fn cook_clips(
             continue;
         }
         let resource_slot = u16::try_from(4 + slot * 4)?;
+        let member = format!("motion-{resource_slot}");
         let (path, pose_chains) = match motions.entry((extension, source.require(name)?)) {
-            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Occupied(entry) => {
+                let (existing, chains) = entry.get();
+                (clips.share(&member, existing)?, chains.clone())
+            }
             Entry::Vacant(entry) => {
                 let (extension, bytes) = entry.key();
                 if !matches!(extension.as_str(), "bin" | "toanmb") {
                     anyhow::bail!("unknown actor member {name}");
                 }
-                let (motion, pose_chains) = bind_motion(
+                let clip = push_motion(
+                    &mut clips,
+                    &member,
                     extension == "toanmb",
                     bytes,
                     &native.rig,
-                    &mesh,
                     &skeleton,
                     part,
                 )?;
-                let path = format!("{owner}/animations/{label}-motion-{resource_slot}.glb");
-                output::write(&library.join(&path), &motion)?;
-                entry.insert((path, pose_chains))
+                entry.insert(clip).clone()
             }
         };
-        let mut scene_clip = clip(path.clone(), resource_slot, None);
-        scene_clip.pose_chains = pose_chains.clone();
+        let mut scene_clip = clip(path, resource_slot, None);
+        scene_clip.pose_chains = pose_chains;
         part.clips.push(scene_clip);
     }
-    Ok(())
+    clips.write(library)
 }
 
 /// A keyed root belongs to the selected pose for this clip. Other chains
 /// continue to use the model's secondary motion.
-pub(super) fn bind_motion(
+pub(super) fn push_motion(
+    clips: &mut Clips,
+    name: &str,
     toanmb: bool,
     bytes: &[u8],
     rig: &model::Rig,
-    mesh: &[u8],
     skeleton: &Skeleton,
     part: &ScenePart,
-) -> Result<(Vec<u8>, Vec<String>)> {
+) -> Result<(String, Vec<String>)> {
     if toanmb {
         let animation = Animation::read(bytes)?;
         Ok((
-            animation.bind(rig, skeleton)?.encode(skeleton)?,
+            clips.push(name, &animation.bind(rig, skeleton)?, skeleton)?,
             crate::character_dynamics::pose_chains(&animation, rig, &part.secondary_motion),
         ))
     } else {
-        crate::legacy_motion::convert_with_chains(
+        // Retained motions can extend their rig with unbound source joints.
+        let mut skeleton = skeleton.clone();
+        let (motion, chains) = crate::legacy_motion::convert_with_chains(
             bytes,
-            mesh,
+            &mut skeleton,
             &rig.nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>(),
             &part.secondary_motion,
-        )
+        )?;
+        Ok((clips.push(name, &motion, &skeleton)?, chains))
     }
 }
 

@@ -17,7 +17,13 @@ change inside a particular cutscene, [patch the original scenario](scripts.md).
 For this example we want a task that runs when the player gains control
 after arriving. Both fields already have scenarios we can leave intact.
 
-The new mod is `workshop/cache`. It **depends on** `workshop/orchard`
+Start the quest in its own mod.
+
+```sh
+./resonance mod init workshop/cache
+```
+
+This mod **depends on** `workshop/orchard`
 for the item key. To try it independently, use `"items/apple-gel"` in
 the asset declaration instead and leave Orchard out of the launch commands.
 

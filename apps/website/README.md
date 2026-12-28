@@ -15,6 +15,8 @@ mdbook build apps/website/modding
 cargo run --locked --manifest-path apps/website/Cargo.toml
 ```
 
+The website has its own Cargo workspace and lockfile. Build from a checkout
+that includes the shared [mod manifest parser](../../crates/formats/).
 Open <http://127.0.0.1:3000>. Data lives in `apps/website/data/`.
 Restart after editing templates or static files. Without Nix, install Rust,
 a C compiler and mdBook 0.5.
@@ -108,11 +110,25 @@ manage administrators, or remove mods. The CLI also supports `list-accounts`,
 
 Authors upload ZIPs and can resume interrupted uploads by reselecting the file.
 Defaults are 64 MiB per ZIP, 256 MiB expanded, 512 MiB stored, and 2048 MiB uploaded
-per day. Administrators change these directly on the account form. ZIP contents
-are opaque; package manifest validation is deferred until its format is defined.
+per day. Administrators change these directly on the account form.
 
-Public JSON: `/api/v1/mods` and `/api/v1/mods/{id}`.
-ZIP downloads: `/api/v1/releases/{id}/download`.
+Place [`mod.jsonc`](../../mods/prism-cross/mod.jsonc) (at most 64 KiB) and
+`README.md` at the ZIP root. Use a unique manifest `name` and keep it across
+releases. The submitted version must match `version` exactly and increase
+with each release. The tested Resonance version must satisfy `resonance`.
+
+The server checks ZIP integrity, package paths and the manifest before
+submitting a release for review. It rejects symbolic links, nested mods,
+old `.json` metadata, duplicate names, case conflicts, file/directory
+conflicts and multiple loose files defining the same media member. It never extracts files or renders the README or its
+images. Public descriptions come from the upload form.
+
+The public JSON endpoints `/api/v1/mods` and `/api/v1/mods/{id}` expose
+the mod's stable `name` alongside its website `id`. Each release has a
+compatibility requirement (`resonance`) and a tested version
+(`resonance_version`). Older releases without manifest data have a null
+requirement. The mod's name stays null until a release with a manifest
+is approved. Download ZIPs from `/api/v1/releases/{id}/download`.
 
 ## Checks
 

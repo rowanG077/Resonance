@@ -3,7 +3,7 @@
 mod body_tests;
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{Actor, ModelDefinition, Playback, ReactionMotions, Side};
-use resonance_content::{animation::Motion, battle_model, prepared::Files};
+use resonance_content::{animation::Motion, battle_model, media::Reader, prepared::Files};
 use std::{collections::BTreeMap, sync::Arc};
 mod effects;
 pub(crate) use effects::{EffectCache, EffectModels};
@@ -107,9 +107,7 @@ pub(super) fn motions(
     skeleton.validate()?;
     let mut motions = BTreeMap::new();
     for (index, clip) in scene.clips.iter().enumerate() {
-        let decoded = files
-            .read(&clip.motion)
-            .and_then(|bytes| scene.motion_for_skeleton(index, &bytes, skeleton));
+        let decoded = scene.motion_for_skeleton(index, files, skeleton);
         if let Some(motion) = files.diagnostics().attempt(
             "battle motion",
             decoded.with_context(|| format!("clip {} ({})", clip.resource_slot, clip.motion)),
@@ -307,14 +305,14 @@ pub fn effect(
     resource: resonance_battle::ResourceId,
     animate_layers: bool,
 ) -> Result<resonance_battle::PreparedEffectModel> {
-    effect_from(part, resource, animate_layers, |path| files.read(path))
+    effect_from(part, resource, animate_layers, files)
 }
 
 fn effect_from(
     part: &resonance_content::battle_model::ModelPart,
     resource: resonance_battle::ResourceId,
     animate_layers: bool,
-    mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
+    mut read: impl Reader,
 ) -> Result<resonance_battle::PreparedEffectModel> {
     let primary = &part
         .layers
@@ -323,7 +321,7 @@ fn effect_from(
         .scene;
     let prepare = |layer: &resonance_content::model_preview::PreviewPart,
                    skeleton: &resonance_content::animation::Skeleton,
-                   read: &mut dyn FnMut(&str) -> Result<Arc<[u8]>>|
+                   read: &mut dyn Reader|
      -> Result<_> {
         let scene = &layer.scene;
         let mut motions = BTreeMap::new();
@@ -332,7 +330,7 @@ fn effect_from(
                 motions
                     .insert(
                         clip.resource_slot,
-                        scene.motion_for_skeleton(index, &read(&clip.motion)?, skeleton)?
+                        scene.motion_for_skeleton(index, &mut *read, skeleton)?
                     )
                     .is_none(),
                 "duplicate effect motion slot"
@@ -361,7 +359,8 @@ fn effect_from(
     for layer in &part.layers {
         let declared = part.layer_skeletons.get(&layer.scene.resource);
         let expected = declared.unwrap_or(&part.rig.skeleton);
-        let skeleton = resonance_content::animation::Skeleton::from_glb(&read(&layer.scene.mesh)?)?;
+        let skeleton =
+            resonance_content::animation::Skeleton::from_glb(&read.read(&layer.scene.mesh)?)?;
         ensure!(
             skeleton
                 .bones

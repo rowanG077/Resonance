@@ -38,6 +38,15 @@ CREATE TABLE IF NOT EXISTS releases (
     UNIQUE (mod_id, version)
 );
 CREATE INDEX IF NOT EXISTS releases_mod ON releases(mod_id);
+-- Older catalogues have releases without package manifests.
+CREATE TABLE IF NOT EXISTS mod_names (
+    mod_id TEXT PRIMARY KEY REFERENCES mods(id) ON DELETE CASCADE,
+    name TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS release_requirements (
+    release_id TEXT PRIMARY KEY REFERENCES releases(id) ON DELETE CASCADE,
+    resonance TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS site_admins (
     user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE
 );

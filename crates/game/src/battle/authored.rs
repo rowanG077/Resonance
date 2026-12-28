@@ -32,6 +32,13 @@ impl MotionBindings {
             .iter()
             .map(|bone| bone.name.clone())
             .collect::<Vec<_>>();
+        let mut sources = resonance_content::MotionSources::new();
+        let mut decode = |reference: &str| {
+            let selected = files.resolve(reference)?.motion()?;
+            let bytes = files.read(reference)?;
+            resonance_content::MotionSource::capture(&mut sources, &selected, &bytes)?
+                .named(&selected)
+        };
         for (name, motion) in &action.motions {
             let key = (model.resource, owner.clone(), name.clone());
             if let Some((slot, motion)) = self.0.get(&key) {
@@ -58,15 +65,13 @@ impl MotionBindings {
                 .max()
                 .map_or(Some(0), |slot| slot.checked_add(1))
                 .context("scene motion slots exhausted")?;
-            let decoded =
-                resonance_content::animation::NamedMotion::decode(&files.read(&motion.file)?)?;
+            let decoded = decode(&motion.file)
+                .with_context(|| format!("action {owner} motion {name} file {}", motion.file))?;
             let mut prepared = decoded.bind_shared(&bones, &motion.joints)?;
             if let Some(reference) = &motion.reference {
-                let reference_motion = resonance_content::animation::NamedMotion::decode(
-                    &files.read(&reference.file)?,
-                )
-                .with_context(|| format!("decode reference motion {}", reference.file))?
-                .bind(&bones, &Default::default())?;
+                let reference_motion = decode(&reference.file)
+                    .with_context(|| format!("decode reference motion {}", reference.file))?
+                    .bind(&bones, &Default::default())?;
                 prepared = Arc::new(
                     prepared
                         .resolve_reference(&model.skeleton, &reference_motion, reference.frame)
@@ -101,7 +106,7 @@ pub struct Context<'a> {
     pub motions: &'a MotionBindings,
     pub recoil: &'a super::recoil::Parameters,
     pub sound: &'a mut dyn FnMut(&sound::Key, sound::Role) -> Result<engine::Sound>,
-    pub effect: &'a mut dyn FnMut(&source::EffectKey) -> Result<engine::EffectAppearance>,
+    pub effect: &'a mut dyn FnMut(&source::EffectRef) -> Result<engine::EffectAppearance>,
     pub voices: bool,
 }
 impl Context<'_> {

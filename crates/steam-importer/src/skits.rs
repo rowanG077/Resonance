@@ -2,11 +2,7 @@
 use crate::{pe, script, source::Source, text::Menu};
 use anyhow::{Context, Result, ensure};
 use resonance_content::skit::{SkitTrigger, document};
-use resonance_importer::{
-    authoring::read_json,
-    output,
-    skit_assets::{self, PortraitRequests},
-};
+use resonance_importer::{authoring::read_json, output, skit_assets};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -50,7 +46,7 @@ pub(crate) fn titles(source: &Source, library: &Path, stage: &Path) -> Result<()
     Ok(())
 }
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<BTreeMap<u32, PortraitRequests>> {
+pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let menu = source.menu()?;
     let image = menu.image;
     let preview_order = preview_order(image)?;
@@ -103,7 +99,6 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<BTreeMap<u32, Port
     // package before resolving notification selectors.
     let bindings = skit_assets::bindings(packages.keys().copied())?;
     let notifications = conditions::Notifications::read(library, bindings.clone())?;
-    let mut portraits = BTreeMap::new();
     let mut effects = BTreeSet::new();
     for (id, (filename, row, range, trigger)) in packages {
         let key = bindings.target(u32::from(id))?;
@@ -142,11 +137,6 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<BTreeMap<u32, Port
             ensure!(voice.is_some(), "dynamic skit voice {id}");
         }
         script.effects(&mut effects)?;
-        skit_assets::collect_portrait_requests(
-            &mut portraits,
-            &script.analysis,
-            script.messages(),
-        )?;
         output::resource(
             library,
             key,
@@ -166,8 +156,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<BTreeMap<u32, Port
     }
     // Skits play effects on demand, but out-of-bank selectors still need named bindings.
     crate::audio_effects::bind_unused(source, library, effects)?;
-    output::json(&library.join(document::BINDINGS), &bindings)?;
-    Ok(portraits)
+    output::json(&library.join(document::BINDINGS), &bindings)
 }
 
 fn read(source: &Source, filename: &str, id: u16) -> Result<(Vec<u8>, script::TextEncoding)> {

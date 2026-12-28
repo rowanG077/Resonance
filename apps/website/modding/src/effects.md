@@ -10,12 +10,12 @@ You can open a single battle effect in its own window. Try the clock
 from [Haste](artes.md#compare-haste).
 
 ```sh
-./resonance --no-default-mods --mod mods/haste --preview-effect battle/effects/haste
+./resonance --no-default-mods --mod mods/haste --preview-effect "battle/effects/haste#main"
 ```
 
-Give the **resource key** of a standalone effect under `battle/effects/`.
-Resonance reads the selected layers and runs the first program on a
-stationary actor. The same scheduler and particle renderer run in combat.
+Give the bank's resource key followed by [`#name`](#name-several-programs-in-one-bank).
+Here the bank is `battle/effects/haste` and the program is `main`.
+The same scheduler and particle renderer run in combat.
 The preview shows the visual in isolation, with no audio, battle or save.
 
 | Key | What happens |
@@ -48,7 +48,8 @@ In `mods/moonlit-pass/fields/moonlit-pass/scenario.sym`, the declaration
 `Beacon` to `native::create_particle`. The touch trigger for the battle
 is a separate call.
 
-Create `workshop/slow-star/effects/moonlit-pass/beacon/particle.jsonc`
+Run `./resonance mod init workshop/slow-star`, then create
+`workshop/slow-star/effects/moonlit-pass/beacon/particle.jsonc`
 with the following replacement. It reuses the example's star texture.
 
 ```json
@@ -77,9 +78,9 @@ second particle key and change just its call site.
 Copy `mods/haste` to `workshop/high-clock`. Follow the three references
 starting from `battle/artes/haste/action.jsonc` in that copy.
 
-1. `execution.effects` schedules `battle/effects/haste` at update 12.
-2. `battle/effects/haste/effect.jsonc` contains a first program that spawns
-   named particles. Its `templates` define their geometry and appearance.
+1. `execution.effects` schedules `battle/effects/haste#main` at update 12.
+2. In `battle/effects/haste/effect.jsonc`, `programs.main` spawns named
+   particles. Their `templates` define the geometry and appearance.
 3. The artwork section maps `bank-0` to `battle/effects/haste/clock.ktx2`
    with a 256 × 256 coordinate grid. The face and hand select different
    rectangles in the same texture.
@@ -91,7 +92,7 @@ and digit templates from 51 to 71. Launch the edited copy and have Raine
 cast Haste.
 
 ```sh
-./resonance --no-default-mods --mod workshop/high-clock --preview-effect battle/effects/haste
+./resonance --no-default-mods --mod workshop/high-clock --preview-effect "battle/effects/haste#main"
 ./resonance --no-default-mods --mod workshop/high-clock --save-directory local/modding-player
 ```
 
@@ -127,13 +128,68 @@ reuse imported sprites and use separate keys for launch and impact.
 A hit's impact depends on contact. An effect scheduled directly on the
 action can play even if the attack misses.
 
-## Repeat an emitter
+## Name several programs in one bank
 
-For a preview experiment, replace the entire value of `programs` in your
-clock copy with this array. Keep the existing templates and artwork.
+An authored bank's `programs` map gives each schedule a name. All programs
+share the bank's templates, textures and models. Add these two entries
+alongside `main` in the Haste copy's `programs` map.
 
 ```json
-[[
+{
+  "flash": [
+    {"kind": "spawn", "particle": "clock-face", "birth": {"lifetime": 12}}
+  ],
+  "tick": [
+    {"kind": "spawn", "particle": "clock-face", "birth": {"lifetime": 30}},
+    {"kind": "spawn", "particle": "clock-hand", "birth": {"lifetime": 30}}
+  ]
+}
+```
+
+In the spell's `execution.effects`, try `[12, "battle/effects/haste#tick"]`.
+Martial actions, hit feedback and projectiles accept the same syntax.
+To try the shorter flash on its own, run
+
+```sh
+./resonance --no-default-mods --mod workshop/high-clock --preview-effect "battle/effects/haste#flash"
+```
+
+Always include the program name, even for a bank with one program.
+Names are case sensitive. Use 1–128 ASCII letters, digits, underscores
+or hyphens. Adding or reordering names keeps existing references intact.
+
+Inside a particle template, use the child program’s local name. For
+example, `"bounce_effect": "flash"` runs `flash` in the same bank each
+time a particle bounces. Use `"floor_effect": "flash"` for a single
+emission on crossing the floor, or `"periodic_effect": {"member": "flash",
+"interval": 3}` for a model particle that emits a flash every three ticks.
+Choose one of these triggers. The program name stays stable when another
+mod adds programs to the bank.
+
+Treat the bank as one resource when replacing it or placing it in a
+[collection](resources.md#group-definitions-in-a-collection). To change
+just one schedule in a later mod, put a typed patch at
+`battle/effects/haste/effect.patch.sym`. This example leaves the original
+clock and the flash alone.
+
+```sym
+script assets;
+use assets::BattleEffect;
+
+pub fn patch(original: BattleEffect) -> BattleEffect {
+    let mut bank = original;
+    bank.programs["tick"] = bank.programs["flash"];
+    return bank;
+}
+```
+
+## Repeat an emitter
+
+Replace `programs.main` in your clock copy with this array. Preview
+`battle/effects/haste#main` to see the new sequence.
+
+```json
+[
   {
     "at": 2, "repeat": 3, "every": 12,
     "events": [
@@ -147,7 +203,7 @@ clock copy with this array. Keep the existing templates and artwork.
       }}
     ]
   }
-]]
+]
 ```
 
 Press **R** in the preview. Two digits appear together at ticks 2, 14 and
@@ -179,6 +235,47 @@ programs. Preserve empty programs so later requests keep their positions.
 Texture and palette choices are local to the bank. Keep the atlas coordinate
 size when replacing pixels at a higher resolution. Preserve repeated images,
 `null` slots and the order of `palette_sets`.
+
+Each entry in `artwork.textures` can use a standalone KTX2 or a
+[named sprite](resources.md#replace-one-media-member). Prism Cross and
+Ghost Wolf both use this glint.
+
+```json
+{
+  "image": "battle/effects/techniques/sprites#glint",
+  "size": [32, 32]
+}
+```
+
+To repaint the glint everywhere, supply a single KTX2 at
+`media/battle/effects/techniques/sprites/glint.ktx2` in your mod.
+The replacement can be 64 × 64. Particle UVs still use the 32 × 32
+coordinate space in `size`. For a dual texture, check both the color
+and opacity pages.
+
+To change only Prism Cross, load a mod after it with your new KTX2 at
+`battle/effects/my-mod/spark.ktx2` and this patch at
+`battle/effects/prism-cross/spark/effect.patch.sym`. It changes only the
+glint's color image. The opacity mask still comes from
+`battle/effects/common/sprites#opaque`.
+
+```text
+script assets;
+use assets::BattleEffect;
+
+pub fn patch(original: BattleEffect) -> BattleEffect {
+    let mut effect = original;
+    match effect.artwork {
+        Some(artwork) => {
+            let mut art = artwork;
+            art.textures["bank-0"][0].images[0].image = "battle/effects/my-mod/spark.ktx2";
+            effect.artwork = Some(art);
+        },
+        None => {},
+    }
+    return effect;
+}
+```
 
 Check `visual.blend` for alpha, additive or subtractive blending. Depth
 testing defaults to on. For a gradient, `brighten_primary_only` keeps the

@@ -26,6 +26,8 @@ pub fn install_ghost_wolf(library: &Path, output: &Path) -> Result<bool> {
         };
     }
     for (path, bytes) in [
+        bundled!("mod.jsonc"),
+        bundled!("README.md"),
         bundled!("battle/artes/ghost-wolf/action.jsonc"),
         bundled!("battle/artes/ghost-wolf/arte.jsonc"),
         bundled!("battle/artes/ghost-wolf/ghost-wolf.glb"),
@@ -39,7 +41,8 @@ pub fn install_ghost_wolf(library: &Path, output: &Path) -> Result<bool> {
     ] {
         crate::output::write(&staged.path().join(path), bytes)?;
     }
-    resonance_content::library::Library::open_paths(library, &[staged.path().to_owned()])?;
+    crate::check_publication(library, &[staged.path().to_owned()])
+        .context("check bundled Ghost Wolf mod")?;
     // Windows rename requires a vacant destination. remove_dir also guards
     // against files added while the bundled mod was being validated.
     if output.try_exists()? {

@@ -1,34 +1,29 @@
 //! Scene-owned portrait actors, with names local to their declared resource.
 use super::*;
-use resonance_content::skit::{PortraitAsset, document::portraits::Document};
+use resonance_content::skit::{SkitCatalog, document::portraits::Document};
 
 const ACTOR: Type = Type::Handle("game::portraits::Actor");
 
-impl NativeHost<'_> {
-    fn portrait(
-        &mut self,
-        handle: i32,
-    ) -> Result<(&mut crate::skit::Portrait, &PortraitAsset), String> {
-        let portrait = self
-            .world
+impl<'a> NativeHost<'a> {
+    fn portrait_catalogue(&self) -> Result<&'a SkitCatalog, String> {
+        self.resources
+            .skits
+            .as_deref()
+            .ok_or_else(|| "skit catalogue missing".into())
+    }
+
+    fn portrait(&mut self, handle: i32) -> Result<&mut crate::skit::Portrait, String> {
+        self.world
             .skit
             .as_mut()
             .ok_or("portrait service outside a skit")?
             .portraits
             .values_mut()
             .find(|p| p.authored_handle == Some(handle))
-            .ok_or("portrait actor is stale")?;
-        let asset = self
-            .resources
-            .skits
-            .as_ref()
-            .ok_or("skit catalogue missing")?
-            .portraits
-            .get(&portrait.resource)
-            .ok_or("portrait is not prepared")?;
-        Ok((portrait, asset))
+            .ok_or_else(|| "portrait actor is stale".into())
     }
-    fn portrait_name(&self, index: i32) -> Result<String, String> {
+
+    fn portrait_name(&self, index: i32) -> Result<&'a str, String> {
         self.program
             .authored()
             .and_then(|module| {
@@ -36,7 +31,7 @@ impl NativeHost<'_> {
                     .ok()
                     .and_then(|index| module.strings.get(index))
             })
-            .cloned()
+            .map(String::as_str)
             .ok_or_else(|| "portrait name is missing from the authored module".into())
     }
 }
@@ -63,11 +58,7 @@ pub(super) const fn register(
             false,
             |host, args, _| {
                 let key = host.key::<Document>(&args[0])?;
-                let catalogue = host
-                    .resources
-                    .skits
-                    .as_ref()
-                    .ok_or("skit catalogue missing")?;
+                let catalogue = host.portrait_catalogue()?;
                 let resource = catalogue.portrait_handle(&key).map_err(|e| e.to_string())?;
                 let asset = catalogue
                     .portraits
@@ -85,6 +76,11 @@ pub(super) const fn register(
                     .ok_or("portrait service outside a skit or all actor slots occupied")?;
                 let handle = host.world.allocate_effect()?;
                 let mut portrait = crate::skit::Portrait::new(handle, resource, asset);
+                portrait.authored_handle = Some(handle);
+                portrait.timeline = catalogue.native_portraits.default_timeline(&key);
+                if portrait.timeline.is_some() {
+                    portrait.counters = host.world.portrait_counters();
+                }
                 portrait.position = [position[0], position[1], 0.];
                 portrait.drawn_position = position;
                 host.world
@@ -113,16 +109,12 @@ pub(super) const fn register(
             },
         )
         .function(
-            "game::portraits::state",
-            &[ACTOR, Type::String],
+            "game::portraits::talking",
+            &[ACTOR, Type::Bool],
             None,
             false,
             |host, args, _| {
-                let name = host.portrait_name(args[1])?;
-                let (portrait, asset) = host.portrait(args[0])?;
-                portrait
-                    .select_state(asset, &name)
-                    .map_err(|e| e.to_string())?;
+                host.portrait(args[0])?.set_talking(args[1] != 0);
                 Ok(NativeResult::Continue(None))
             },
         )
@@ -133,9 +125,11 @@ pub(super) const fn register(
             false,
             |host, args, _| {
                 let name = host.portrait_name(args[1])?;
-                let (portrait, asset) = host.portrait(args[0])?;
+                let catalogue = host.portrait_catalogue()?;
+                let portrait = host.portrait(args[0])?;
+                let (asset, _) = portrait.source(catalogue).map_err(|e| e.to_string())?;
                 portrait
-                    .play_track(asset, &name)
+                    .play_track(asset, name)
                     .map_err(|e| e.to_string())?;
                 Ok(NativeResult::Continue(None))
             },
@@ -153,9 +147,11 @@ pub(super) const fn register(
                     i16::try_from(args[3])
                         .map_err(|_| "portrait layer Y exceeds signed coordinates")?,
                 ];
-                let (portrait, asset) = host.portrait(args[0])?;
+                let catalogue = host.portrait_catalogue()?;
+                let portrait = host.portrait(args[0])?;
+                let (asset, recipe) = portrait.source(catalogue).map_err(|e| e.to_string())?;
                 portrait
-                    .copy_layer(asset, &name, position)
+                    .copy_layer(asset, recipe, name, position)
                     .map_err(|e| e.to_string())?;
                 Ok(NativeResult::Continue(None))
             },
@@ -167,7 +163,7 @@ pub(super) const fn register(
             false,
             |host, args, _| {
                 let position = [coordinate(args[1])?, coordinate(args[2])?];
-                let portrait = host.portrait(args[0])?.0;
+                let portrait = host.portrait(args[0])?;
                 portrait.position[..2].copy_from_slice(&position);
                 portrait.drawn_position = position;
                 Ok(NativeResult::Continue(None))

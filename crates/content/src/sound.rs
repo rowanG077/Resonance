@@ -12,6 +12,7 @@ pub type Key = ResourceKey<Definition>;
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Definition {
     Effect {
+        #[asset_schema(as = "crate::media::links::Effect")]
         file: String,
     },
     Voice {
@@ -118,14 +119,14 @@ impl Resource for Definition {
 
     fn validate(&self) -> Result<()> {
         match self {
-            Self::Effect { file } => crate::library::validate_path(file),
+            Self::Effect { file } => crate::media::validate_reference(file),
             Self::Voice {
                 source,
                 sample_rate,
             } => {
                 source.validate()?;
                 ensure!(
-                    sample_rate.is_none_or(|rate| (8000..=96000).contains(&rate)),
+                    sample_rate.is_none_or(|rate| crate::field_audio::VOICE_RATES.contains(&rate)),
                     "invalid voice playback rate"
                 );
                 Ok(())
@@ -157,7 +158,6 @@ pub fn register(registry: &mut crate::resources::Registry) -> Result<()> {
         document::SPEECH,
         Selectors::Checked(|sound| sound.require(Role::RecordedVoice)),
     )?;
-    crate::field_audio::speech::register(registry)?;
     crate::field_audio::mix::register(registry)?;
     crate::battle_audio::document::register(registry)
 }

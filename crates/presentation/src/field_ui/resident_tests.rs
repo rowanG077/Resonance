@@ -1,5 +1,6 @@
 use super::scenario::Scenario;
 use super::*;
+use resonance_content::library::init_mod;
 
 #[test]
 #[ignore = "requires RESONANCE_TEST_ASSETS and a native GPU; run serially"]
@@ -598,6 +599,7 @@ fn failed_world_ui_image_reports_selected_error_without_hanging() -> Result<()> 
         std::env::var_os("RESONANCE_TEST_ASSETS").context("assets required")?,
     );
     let overlay = tempfile::tempdir()?;
+    init_mod(overlay.path())?;
     let image = "ui/menu/sylvarant-map.ktx2";
     std::fs::create_dir_all(overlay.path().join("ui/menu"))?;
     std::fs::write(overlay.path().join(image), b"invalid unused map image")?;
@@ -626,6 +628,7 @@ fn unused_battle_gpu_failure_does_not_block_world_admission() -> Result<()> {
     let root = std::env::var_os("RESONANCE_TEST_ASSETS").context("assets required")?;
     let work = tempfile::tempdir()?;
     let overlay = work.path().join("mod");
+    init_mod(&overlay)?;
     let image = resonance_content::model_preview::document::TOON_RAMP;
     let path = overlay.join(image);
     std::fs::create_dir_all(path.parent().unwrap())?;
@@ -691,6 +694,7 @@ fn unused_world_gpu_failure_does_not_block_field_admission() -> Result<()> {
         "missing installed sky texture {image}"
     );
     let overlay = tempfile::tempdir()?;
+    init_mod(overlay.path())?;
     let path = overlay.path().join(image);
     std::fs::create_dir_all(path.parent().unwrap())?;
     std::fs::write(path, b"invalid unused world texture")?;
@@ -788,6 +792,7 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
         std::env::var_os("RESONANCE_TEST_ASSETS").context("assets required")?,
     );
     let overlay = tempfile::tempdir()?;
+    init_mod(overlay.path())?;
     let exclusive = sound::Key::new("audio/sounds/residency-cinematic-only")?;
     let wave = format!("{exclusive}/sound.flac");
     std::fs::create_dir_all(overlay.path().join(exclusive.as_str()))?;
@@ -1014,7 +1019,6 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
                 .spec
                 .prepared_motion_snapshot()
                 .context("field motions missing")?;
-            assert!(part.clips.is_empty());
             assert_eq!(motions.len(), part.motions.len());
             assert!(
                 motions

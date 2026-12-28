@@ -4728,6 +4728,7 @@ dependencies = [
  "indexmap",
  "resonance-asset-writer",
  "resonance-audio",
+ "resonance-formats",
  "serde",
  "serde_json",
  "symphonia-constants",
@@ -4755,6 +4756,16 @@ dependencies = [
  "symphonia-script-vm",
  "tempfile",
  "tracing",
+]
+
+[[package]]
+name = "resonance-formats"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "semver",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4839,11 +4850,8 @@ dependencies = [
  "clap",
  "resonance-asset-writer",
  "resonance-content",
- "resonance-importer",
  "same-file",
- "serde",
  "serde_json",
- "xxhash-rust",
 ]
 
 [[package]]
@@ -5141,6 +5149,10 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+dependencies = [
+ "serde",
+ "serde_core",
+]
 
 [[package]]
 name = "send_wrapper"

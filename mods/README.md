@@ -1,14 +1,37 @@
 # Mods
 
 The Steam library includes the [import corrections](../crates/steam-importer/src/corrections/README.md).
-The CLI installs Ghost Wolf in `local/mods/000100-ghost-wolf` if missing.
+The importer installs Ghost Wolf in `local/mods/000100-ghost-wolf` if the
+directory is missing or empty. It leaves existing files alone. To refresh
+an older example, move the folder outside `local/mods` before importing.
 The [optional GameCube mod](../docs/installation.md#optional-gamecube-visuals) loads
 before it at priority `000001`.
 
+## Enable a mod
+
+Pass `--mod mods/haste` to try Haste for one run. For automatic loading,
+copy the whole mod into a regular directory such as `local/mods/000200-haste`.
+Start the directory name with a six-digit priority and a hyphen. Resonance
+loads automatic mods in directory name order, then explicit mods in the
+order you pass `--mod`. Use `--no-default-mods` to skip automatic mods.
+
+Only one copy of each manifest `name` can be active. For example,
+`--mod mods/ghost-wolf` replaces the automatic copy for that run and keeps
+other automatic mods enabled.
+
+## Start a mod
+
+Run `resonance mod init workshop/my-mod` to create `mod.jsonc` and `README.md`
+at the root of your mod. See [Ghost Wolf's manifest](ghost-wolf/mod.jsonc)
+for an example. Keep `name` stable across releases. Set `version` to your
+mod's version and `resonance` to the compatible Resonance release series.
+Give players a `title` and a short `description`. Explain how to find
+and use the new content in the required `README.md` next to `mod.jsonc`.
+You can include screenshots in `screenshots/` and link them from the README
+with relative Markdown paths such as `![The new outfit](screenshots/outfit.png)`.
+
 ## Example mods
 
-Pass a directory with `--mod mods/<name>`, or copy it into a numbered regular
-folder under `local/mods`. Enable several by passing several `--mod` arguments.
 Each example adds resources under its own paths or edits inherited content.
 Loading a save does not give the player new items or techniques.
 

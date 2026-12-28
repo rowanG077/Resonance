@@ -31,17 +31,17 @@
       "visual": { "blend": "additive", "texture": { "kind": "atlas", "slot": "bank-0" } }
     }
   },
-  "programs": [[
+  "programs": {"main": [
     { "kind": "spawn", "particle": "ray", "birth": { "angles": [0, 0, 42] } },
     { "kind": "spawn", "particle": "ray", "at": 3, "birth": { "angles": [0, 0, -42] } },
     { "kind": "spawn", "particle": "halo", "at": 6 }
-  ]],
+  ]},
   "artwork": {
     "textures": {
       "bank-0": [{
         "images": [
-          { "image": "battle/arenas/tethealla-base-2/effects/color/textures/atlas-9-0.ktx2", "size": [130, 50] },
-          { "image": "battle/effects/techniques/textures/atlas-0-28.ktx2", "size": [64, 64] }
+          { "image": "battle/arenas/tethealla-base-2/effects/sprites#ray", "size": [130, 50] },
+          { "image": "battle/effects/techniques/sprites#halo", "size": [64, 64] }
         ],
         "sampler": { "wrap": ["clamp", "clamp"] }
       }]

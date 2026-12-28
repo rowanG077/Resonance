@@ -50,6 +50,7 @@ pub mod input_prompts;
 pub mod items;
 pub mod library;
 pub mod localization;
+pub mod media;
 pub mod menu;
 pub mod menu_data;
 pub mod model_behavior;
@@ -87,19 +88,7 @@ pub const SCENE_HEIGHT: u32 = 448;
 
 pub use startup::boot::Sequence as BootAssets;
 
-pub fn validate_asset_path(name: &str) -> anyhow::Result<()> {
-    let path = std::path::Path::new(name);
-    anyhow::ensure!(
-        !name.is_empty()
-            && !name.contains(['\\', ':', '#'])
-            && !path.is_absolute()
-            && path
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_))),
-        "unsafe asset path {name}"
-    );
-    Ok(())
-}
+pub use resonance_formats::validate_asset_path;
 
 pub type TitleAssets = Vec<startup::Artwork>;
 
@@ -107,8 +96,10 @@ pub type TitleAssets = Vec<startup::Artwork>;
 pub struct ScenePart {
     #[serde(default, skip_serializing_if = "defaults::is_default")]
     pub resource: u16,
+    #[asset_schema(as = "crate::media::links::MeshFile")]
     pub mesh: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[asset_schema(as = "Vec<crate::media::links::Texture>")]
     pub textures: Vec<String>,
     #[serde(
         default,
@@ -152,11 +143,62 @@ pub struct ScenePart {
     pub secondary_motion: secondary_motion::Definition,
 }
 
-pub(crate) type MotionSources =
-    std::collections::BTreeMap<String, (Arc<[u8]>, animation::NamedMotion)>;
-type PreparedClip = (SceneClip, Arc<[u8]>, Arc<animation::Motion>);
+/// A preparation owns parsed GLBs for as long as it needs to bind their clips.
+/// A new capture of the same path can contain different bytes.
+pub type MotionSources = std::collections::BTreeMap<media::StorageKey, MotionSource>;
 
-type BoundMotion = (Arc<[u8]>, Arc<animation::Motion>);
+pub struct MotionSource {
+    bytes: Arc<[u8]>,
+    pub bank: animation::Bank,
+    clips: std::collections::BTreeMap<Option<String>, Arc<animation::NamedMotion>>,
+}
+
+impl MotionSource {
+    pub fn capture<'a>(
+        sources: &'a mut MotionSources,
+        reference: &animation::MotionRef,
+        bytes: &Arc<[u8]>,
+    ) -> anyhow::Result<&'a mut Self> {
+        let file = &reference.source;
+        if !sources
+            .get(file)
+            .is_some_and(|source| same_bytes(&source.bytes, bytes))
+        {
+            sources.insert(
+                file.clone(),
+                Self {
+                    bytes: bytes.clone(),
+                    bank: animation::Bank::parse(bytes)?,
+                    clips: Default::default(),
+                },
+            );
+        }
+        Ok(sources.get_mut(file).unwrap())
+    }
+
+    pub fn named(
+        &mut self,
+        reference: &animation::MotionRef,
+    ) -> anyhow::Result<Arc<animation::NamedMotion>> {
+        if let Some(clip) = self.clips.get(&reference.clip) {
+            return Ok(clip.clone());
+        }
+        let clip = Arc::new(self.bank.named(reference.clip.as_deref())?);
+        self.clips.insert(reference.clip.clone(), clip.clone());
+        Ok(clip)
+    }
+}
+/// Public names stay on SceneClip for gameplay bindings. The selected clip
+/// and GLB together identify the input to a prepared motion.
+#[derive(Debug, Clone)]
+pub(crate) struct MotionInput {
+    reference: animation::MotionRef,
+    bytes: Arc<[u8]>,
+}
+
+type PreparedClip = (SceneClip, MotionInput, Arc<animation::Motion>);
+
+type BoundMotion = (MotionInput, Arc<animation::Motion>);
 
 #[derive(Debug)]
 pub struct PreparedMotions {
@@ -175,42 +217,44 @@ impl ScenePart {
     pub(crate) fn retained_motion(
         &self,
         index: usize,
-    ) -> Option<(&Arc<[u8]>, &Arc<animation::Motion>)> {
+    ) -> Option<(&MotionInput, &Arc<animation::Motion>)> {
         let prepared = self.prepared_motions.as_ref()?;
-        let (clip, bytes, motion) = prepared.clips.get(index)?.as_ref()?;
+        let (clip, input, motion) = prepared.clips.get(index)?.as_ref()?;
         (prepared.bones == self.bone_names && self.clips.get(index) == Some(clip))
-            .then_some((bytes, motion))
+            .then_some((input, motion))
     }
 
-    pub fn prepared_motion(
+    pub(crate) fn prepared_motion(
         &self,
         index: usize,
-        bytes: &Arc<[u8]>,
+        input: &MotionInput,
     ) -> Option<Arc<animation::Motion>> {
         let (captured, motion) = self.retained_motion(index)?;
-        same_bytes(captured, bytes).then(|| motion.clone())
+        (captured.reference == input.reference && same_bytes(&captured.bytes, &input.bytes))
+            .then(|| motion.clone())
     }
 
     pub fn motion_for_skeleton(
         &self,
         index: usize,
-        bytes: &Arc<[u8]>,
+        read: impl media::Reader,
         skeleton: &animation::Skeleton,
     ) -> anyhow::Result<Arc<animation::Motion>> {
+        let clip = self
+            .clips
+            .get(index)
+            .ok_or_else(|| anyhow::anyhow!("missing scene clip {index}"))?;
+        let input = clip.capture(read)?;
         if skeleton
             .bones
             .iter()
             .map(|bone| &bone.name)
             .eq(&self.bone_names)
-            && let Some(motion) = self.prepared_motion(index, bytes)
+            && let Some(motion) = self.prepared_motion(index, &input)
         {
             return Ok(motion);
         }
-        let clip = self
-            .clips
-            .get(index)
-            .ok_or_else(|| anyhow::anyhow!("missing scene clip {index}"))?;
-        Ok(Arc::new(clip.decode_for_skeleton(bytes, skeleton)?))
+        Ok(Arc::new(clip.decode_for_skeleton(&input, skeleton)?))
     }
 
     /// Rendering consumes the exact snapshot prepared with this descriptor.
@@ -226,7 +270,7 @@ impl ScenePart {
     /// Bind required motions once for both gameplay timing and rendering.
     pub(crate) fn prepare_motions(
         &mut self,
-        mut read: impl FnMut(&str) -> anyhow::Result<Arc<[u8]>>,
+        mut read: impl media::Reader,
         context: &str,
     ) -> anyhow::Result<()> {
         use anyhow::Context;
@@ -234,7 +278,8 @@ impl ScenePart {
         let mut motions = Vec::with_capacity(self.clips.len());
         for clip in &self.clips {
             let bound = clip
-                .bind_captured(read(&clip.motion)?, &self.bone_names, &mut sources)
+                .capture(&mut read)
+                .and_then(|input| clip.bind_captured(input, &self.bone_names, &mut sources))
                 .with_context(|| format!("{context} {}", clip.motion))?;
             motions.push(Some(bound));
         }
@@ -265,9 +310,9 @@ impl ScenePart {
                 .iter_mut()
                 .zip(motions)
                 .map(|(clip, data)| {
-                    data.map(|(bytes, motion)| {
+                    data.map(|(input, motion)| {
                         clip.duration_seconds = motion.duration_frames / animation::FRAME_HZ;
-                        (clip.clone(), bytes, motion)
+                        (clip.clone(), input, motion)
                     })
                 })
                 .collect(),
@@ -394,6 +439,7 @@ pub type JointMap = Arc<std::collections::BTreeMap<String, Option<String>>>;
 #[serde(deny_unknown_fields)]
 pub struct SceneClip {
     /// Shared authored curves, independent of the geometry and scene instance.
+    #[asset_schema(as = "crate::media::links::Motion")]
     pub motion: String,
     /// Overrides for model-joint -> clip-joint binding; null leaves a joint at rest.
     /// Other joints bind by name, so ordinary compatible rigs need no table.
@@ -410,46 +456,45 @@ pub struct SceneClip {
     pub pose_chains: Vec<String>,
 }
 impl SceneClip {
+    pub(crate) fn capture(&self, mut read: impl media::Reader) -> anyhow::Result<MotionInput> {
+        let reference = read.resolve(&self.motion)?.motion()?;
+        let bytes = read.read(&self.motion)?;
+        Ok(MotionInput { reference, bytes })
+    }
+
     pub(crate) fn bind_captured(
         &self,
-        bytes: Arc<[u8]>,
+        input: MotionInput,
         bones: &[String],
         sources: &mut MotionSources,
     ) -> anyhow::Result<BoundMotion> {
-        if !sources
-            .get(&self.motion)
-            .is_some_and(|(old, _)| same_bytes(old, &bytes))
-        {
-            sources.insert(
-                self.motion.clone(),
-                (bytes.clone(), animation::NamedMotion::decode(&bytes)?),
-            );
-        }
-        let motion = sources[&self.motion].1.bind_shared(bones, &self.joints)?;
-        Ok((bytes, motion))
+        let motion = MotionSource::capture(sources, &input.reference, &input.bytes)?
+            .named(&input.reference)?
+            .bind_shared(bones, &self.joints)?;
+        Ok((input, motion))
     }
 
-    pub fn decode_for_skeleton(
+    pub fn read_for_skeleton(
         &self,
-        bytes: &[u8],
+        read: impl media::Reader,
         skeleton: &animation::Skeleton,
     ) -> anyhow::Result<animation::Motion> {
-        self.decode_motion(
-            bytes,
-            &skeleton
-                .bones
-                .iter()
-                .map(|bone| bone.name.clone())
-                .collect::<Vec<_>>(),
-        )
+        self.decode_for_skeleton(&self.capture(read)?, skeleton)
     }
 
-    pub fn decode_motion(
+    fn decode_for_skeleton(
         &self,
-        bytes: &[u8],
-        bones: &[String],
+        input: &MotionInput,
+        skeleton: &animation::Skeleton,
     ) -> anyhow::Result<animation::Motion> {
-        animation::NamedMotion::decode(bytes)?.bind(bones, &self.joints)
+        let bones = skeleton
+            .bones
+            .iter()
+            .map(|bone| bone.name.clone())
+            .collect::<Vec<_>>();
+        animation::Bank::parse(&input.bytes)?
+            .named(input.reference.clip.as_deref())?
+            .bind(&bones, &self.joints)
     }
 
     fn duration_is_derived(duration: &f32) -> bool {

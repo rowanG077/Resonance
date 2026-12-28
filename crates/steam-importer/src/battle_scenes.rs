@@ -296,6 +296,7 @@ fn cook_one(
         .filter_map(|declaration| declaration.particle_visual().ok()?.texture.slot())
         .collect::<BTreeSet<_>>();
     let mut textures = BTreeMap::new();
+    let mut sheets = effect_atlas::Sheets::new(owner);
     for slot in slots {
         let resource = if slot == 6 {
             reference(&bytes, 8)?.context("scene atlas is absent")?
@@ -306,15 +307,16 @@ fn cook_one(
         };
         let texture = effect_atlas::cook(
             source,
-            library,
+            &mut sheets,
             &mut effects,
             resource,
             atlases.get(resource),
-            owner,
             slot,
+            effect_atlas::Layer::Color,
         )?;
         textures.insert(slot, vec![texture]);
     }
+    sheets.write(library)?;
     effects.artwork = Some(Artwork { textures, models });
     battle_effects::bind_scene_opacity(&mut effects)?;
     let path = format!("{owner}/effects.jsonc");

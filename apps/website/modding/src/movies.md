@@ -6,7 +6,8 @@ story subtitle independently.
 
 ## Shorten the first logo
 
-Create `workshop/intro/ui/boot/sequence.patch.sym`.
+Run `./resonance mod init workshop/intro`, then create
+`workshop/intro/ui/boot/sequence.patch.sym`.
 
 ```text
 script assets;

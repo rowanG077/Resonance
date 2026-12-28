@@ -25,6 +25,64 @@ fn definition() -> Value {
 }
 
 #[test]
+fn preview_textures_resolve_whole_images_before_publication() -> Result<()> {
+    let files = crate::library::tests::Fixture::new();
+    files.write("base/models/previews/test/body.glb", &packed(&geometry())?);
+    files.write("base/_packed/body.ktx2", b"shared");
+    files.write("base/media/paint/idle.glb", b"motion");
+    files.write("mod/media/paint/coat.ktx2", b"replacement");
+    files.publish(
+        "base",
+        "paint.collection.jsonc",
+        json!({
+            "paint#coat": {"source":"_packed/body.ktx2"},
+            "paint#shirt": {"source":"_packed/body.ktx2"},
+            "paint#sprite": {"source":"_packed/body.ktx2", "region":[0,0,1,1]}
+        }),
+    );
+    let mut source = definition();
+    source["parts"][0]["textures"] = json!(["paint#coat", "paint#shirt"]);
+    let key = Key::new("models/previews/test")?;
+    files.publish("base", &key.entry_path(), source.clone());
+    source["parts"][0]["textures"] = json!(["paint#sprite"]);
+    files.publish("crop", &key.entry_path(), source);
+    let error = format!("{:#}", files.open(&["crop"]).unwrap_err());
+    assert!(
+        error.contains("paint#sprite") && error.contains(r#"["textures"][0]"#),
+        "{error}"
+    );
+    for layers in [&[][..], &["mod"][..]] {
+        let mut snapshot = files.open(layers)?.snapshot();
+        let declaration = snapshot.capture_resource(&key)?;
+        let mut model = declaration.clone();
+        document::prepare(&mut model, &mut snapshot)?;
+        let images = &model.parts[0].scene.textures;
+        assert_eq!(images, &["paint#coat", "paint#shirt"]);
+        assert!(images.iter().all(|name| snapshot.contains_key(name)));
+        let coat = snapshot.resolve(&images[0])?;
+        assert_eq!(coat == snapshot.resolve(&images[1])?, layers.is_empty());
+        assert_eq!(&*snapshot.read(&images[1], 65536)?, b"shared");
+        if !layers.is_empty() {
+            assert_eq!(&*snapshot.read(&images[0], 65536)?, b"replacement");
+        }
+        for invalid in [
+            "paint#sprite",
+            "paint#idle",
+            "models/previews/test/body.glb",
+            "_sources/0/_packed/body.ktx2",
+        ] {
+            let mut model = declaration.clone();
+            model.parts[0].scene.textures[0] = invalid.into();
+            assert!(
+                document::prepare(&mut model, &mut snapshot).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn model_edits_use_flat_layers_and_glb_geometry_ownership_with_retained_snapshots() -> Result<()> {
     let base = tempfile::tempdir()?;
     let modification = tempfile::tempdir()?;
@@ -49,7 +107,7 @@ fn model_edits_use_flat_layers_and_glb_geometry_ownership_with_retained_snapshot
     let library = crate::library::Library::open(base.path(), &[])?;
     let mut retained = library.snapshot();
     let mut model = retained.capture_resource(&key)?;
-    document::prepare(&mut model, |p| retained.read(p, 1024 * 1024))?;
+    document::prepare(&mut model, &mut retained)?;
     assert_eq!((model.scale, model.elevation), (1., 0.));
     assert!(model.behavior.is_none() && model.hidden_geometry.is_empty());
     assert_eq!(
@@ -97,13 +155,13 @@ fn model_edits_use_flat_layers_and_glb_geometry_ownership_with_retained_snapshot
     )?;
     let mut fresh = edited.snapshot();
     let mut edited = fresh.capture_resource(&key)?;
-    document::prepare(&mut edited, |p| fresh.read(p, 1024 * 1024))?;
+    document::prepare(&mut edited, &mut fresh)?;
     assert_eq!(edited.parts[0].scene.bone_names, ["root", "cape"]);
     assert_eq!(
         edited.parts[0].scene.material_nodes,
         [vec![0], vec![0], vec![]]
     );
-    document::prepare(&mut model, |p| retained.read(p, 1024 * 1024))?;
+    document::prepare(&mut model, &mut retained)?;
     assert_eq!(
         model.parts[0].scene.material_nodes,
         [vec![1], vec![0], vec![]]

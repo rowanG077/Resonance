@@ -38,17 +38,10 @@ pub(super) fn begin(world: &mut World, common: &startup::Common) -> Result<()> {
             .flat_map(|field| &field.actors)
             .flat_map(|actor| actor.parts.iter()),
     );
-    if let Some(package) = &common.world {
-        let definition = &package.world.definition;
-        parts.extend(
-            definition
-                .worlds
-                .iter()
-                .flatten()
-                .flat_map(|tile| std::iter::once(&tile.base).chain(&tile.alternate))
-                .flat_map(|tile| tile.parts.iter()),
-        );
-        let visuals = &definition.visuals;
+    let overworld = common.world.as_ref().map(|package| package.world.as_ref());
+    if let Some(overworld) = overworld {
+        parts.extend(crate::overworld::terrain_parts(overworld));
+        let visuals = &overworld.definition.visuals;
         parts.extend(visuals.models.values().flatten());
         parts.extend(
             visuals
@@ -65,6 +58,7 @@ pub(super) fn begin(world: &mut World, common: &startup::Common) -> Result<()> {
             .map(|part| (part, false, CommonModelKind::Body)),
         textures,
         common.files.clone(),
+        crate::overworld::model_paths(overworld),
     )?;
     let battle = Batch::optional(
         world,
@@ -78,6 +72,7 @@ pub(super) fn begin(world: &mut World, common: &startup::Common) -> Result<()> {
             .flat_map(|battle| battle.render_images())
             .map(str::to_owned),
         common.files.clone(),
+        crate::texture::model_path,
     )?;
     world.insert_resource(Graphics { shared, battle });
     Ok(())
@@ -97,6 +92,7 @@ impl Batch {
                 .map(|part| (part, false, CommonModelKind::Body)),
             textures,
             files,
+            crate::texture::model_path,
         )
     }
 
@@ -105,20 +101,31 @@ impl Batch {
         parts: impl IntoIterator<Item = (&'a resonance_content::ScenePart, bool, CommonModelKind)>,
         textures: impl IntoIterator<Item = String>,
         files: Arc<Files>,
+        model_path: impl Fn(&str) -> bevy::asset::AssetPath<'static>,
     ) -> Self {
         let loads = world.resource::<Resident>().scope(files);
         let server = world.resource::<AssetServer>();
         let parts = parts
             .into_iter()
             .map(|(part, additive, kind)| Model {
-                part: Some(Part::load(geometry_only(part), server, &loads)),
+                part: Some(Part::load_in(
+                    geometry_only(part),
+                    server,
+                    &loads,
+                    &model_path,
+                )),
                 additive,
                 kind,
             })
             .collect();
         let images = textures
             .into_iter()
-            .map(|path| server.load_builder().with_guard(loads.ticket()).load(path))
+            .map(|path| {
+                server
+                    .load_builder()
+                    .with_guard(loads.ticket())
+                    .load(model_path(&path))
+            })
             .collect();
         let uploads = Arc::new(Mutex::new(gpu::Report::default()));
         world.resource::<crate::gpu_prepare::Registry>().watch(
@@ -143,6 +150,7 @@ impl Batch {
         parts: impl IntoIterator<Item = (&'a resonance_content::ScenePart, bool, CommonModelKind)>,
         textures: impl IntoIterator<Item = String>,
         files: Arc<Files>,
+        model_path: impl Fn(&str) -> bevy::asset::AssetPath<'static>,
     ) -> Result<Self> {
         let diagnostics = files.diagnostics();
         let mut prepared = Vec::new();
@@ -175,7 +183,7 @@ impl Batch {
             }
         }
         let diagnostics = diagnostics.clone();
-        let mut batch = Self::load(world, prepared, images, files);
+        let mut batch = Self::load(world, prepared, images, files, model_path);
         batch.diagnostics = Some(diagnostics);
         Ok(batch)
     }
@@ -325,7 +333,13 @@ mod tests {
     fn optional_warmup_skips_missing_and_broken_images_but_keeps_strict_errors() -> Result<()> {
         let root = tempfile::tempdir()?;
         std::fs::write(root.path().join("broken.ktx2"), b"invalid image")?;
+        // The test reader stands in for the resident's literal asset namespace.
+        std::fs::write(
+            root.path().join("sparks#flash"),
+            crate::input_icons::test_image(),
+        )?;
         let mut app = App::new();
+        crate::texture::decoded_files(&mut app, root.path());
         app.add_plugins((
             MinimalPlugins,
             AssetPlugin {
@@ -336,13 +350,13 @@ mod tests {
         ))
         .init_asset::<bevy::gltf::Gltf>()
         .init_asset::<WorldAsset>()
-        .init_asset::<crate::sparse_animation::Clip>()
         .init_resource::<crate::scene::SampledImages>()
         .init_resource::<Resident>()
         .init_resource::<crate::gpu_prepare::Registry>()
         .register_asset_loader(bevy::image::ImageLoader::new(
             bevy::image::CompressedImageFormats::NONE,
-        ));
+        ))
+        .add_plugins(crate::texture::TexturePlugin);
         app.finish();
         app.cleanup();
         let diagnostics = Diagnostics::new(false);
@@ -354,6 +368,7 @@ mod tests {
             Vec::new(),
             ["missing.ktx2".into(), "broken.ktx2".into()],
             files.clone(),
+            crate::texture::model_path,
         )?;
         assert!(
             app.world()
@@ -373,6 +388,22 @@ mod tests {
         }
         assert!(optional.images.is_empty());
         assert!(diagnostics.has_errors());
+        let mut sprite = Batch::new(
+            app.world(),
+            Vec::new(),
+            ["sparks#flash".into()],
+            files.clone(),
+        );
+        while !sprite.uploads.lock().unwrap().armed {
+            app.update();
+            sprite.update(app.world_mut())?;
+            anyhow::ensure!(since.elapsed().as_secs() < 5, "named sprite failed to load");
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            sprite.images[0].path(),
+            Some(&crate::texture::model_path("sparks#flash"))
+        );
         let mut required = Batch::new(app.world(), Vec::new(), ["broken.ktx2".into()], files);
         loop {
             app.update();

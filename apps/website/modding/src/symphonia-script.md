@@ -24,13 +24,19 @@ the operations that program can call.
 | `script model;` | A model's behavior script can look up a node by name and change its appearance. |
 | `script scenario;` | In imported scenes, an `events` table connects events to tasks that call `native::` operations. |
 
-For the trail log, create this directory beside your other
-[workshop projects](first-mod.md#start-with-a-working-installation).
-The two files below are complete. You can also save them from the links
-above their code blocks.
+To write the trail log yourself, [start a new mod](first-mod.md#start-a-mod).
+
+```sh
+./resonance mod init workshop/trail-log
+```
+
+Add the two scripts below alongside the generated files. You can also
+save the scripts from the links above their code blocks.
 
 ```text
 workshop/trail-log/
+├── mod.jsonc
+├── README.md
 ├── scripts/trail_log/journal.sym
 └── fields/ossa-trail-0350/field.patch.sym
 ```
@@ -40,7 +46,7 @@ The outer folder `trail-log` is the mod's directory. The inner
 underscores for identifiers, starting with a letter or underscore.
 Save source as UTF-8. A `//` comment runs to the end of its line.
 
-**Working from source?** Copy the
+**Working from source?** You can skip `mod init` and copy the
 [complete example folder](https://github.com/rowanG077/Resonance/tree/main/apps/website/modding/src/examples/trail-log)
 from `apps/website/modding/src/examples/trail-log` to `workshop/trail-log`.
 It includes the optional helper for the milestone exercise. The journal

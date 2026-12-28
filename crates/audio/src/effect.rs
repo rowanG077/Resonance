@@ -73,12 +73,14 @@ pub struct Loop {
 #[serde(deny_unknown_fields)]
 pub struct Alternative {
     pub chance_percent: u8,
+    #[asset_schema(as = "crate::package::RecordingReference")]
     pub audio: String,
 }
 
 #[derive(Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Wave {
+    #[asset_schema(as = "crate::package::RecordingReference")]
     pub audio: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alternatives: Vec<Alternative>,
@@ -107,13 +109,13 @@ impl Definition {
         path: &str,
         read: &mut impl FnMut(&str, usize) -> Result<Arc<[u8]>>,
     ) -> Result<Self> {
-        crate::package::relative_path(path)?;
-        if path.ends_with(".flac") {
+        crate::package::recording_path(path)?;
+        if path.ends_with(".flac") || path.contains('#') {
             Ok(Self::Wave(Wave::new(path.into())))
         } else {
             ensure!(
                 path.ends_with(".jsonc"),
-                "effect must be a FLAC or JSONC recipe"
+                "effect must be a named recording, FLAC or JSONC recipe"
             );
             Ok(serde_json::from_slice(&read(path, 16 * 1024 * 1024)?)?)
         }
@@ -299,7 +301,7 @@ impl Samples {
         remaining: usize,
         read: &mut impl FnMut(&str, usize) -> Result<Arc<[u8]>>,
     ) -> Result<Self> {
-        crate::package::relative_path(path)?;
+        crate::package::recording_path(path)?;
         let bytes =
             read(path, MAX_FLAC_BYTES).with_context(|| format!("recorded effect {path}"))?;
         ensure!(

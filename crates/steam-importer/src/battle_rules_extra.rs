@@ -1,7 +1,11 @@
 //! Encounter-wide owners not contained in actor profiles: victory clips and groups.
 //! Item-use rules already live in the ordinary item catalogue and party profiles.
 use crate::{
-    animation::Animation, battle_party_mappings, model, package::Package, pe, source::Source,
+    animation::{Animation, Clips},
+    battle_party_mappings, model,
+    package::Package,
+    pe,
+    source::Source,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
@@ -195,12 +199,12 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                     authoring::read_json(library, &owner.entry_path())?;
                 let body = party.parts.first().context("missing victory body mesh")?;
                 let skeleton = Skeleton::from_glb(&authoring::read_document(library, &body.mesh)?)?;
+                let mut bank = Clips::new(format!("{owner}/victory"));
                 let mut selections = BTreeMap::new();
                 for (selector, (animation, commands)) in clips.iter().enumerate() {
                     let motion = animation.bind(&rig, &skeleton)?;
                     let label = document::selector_name(selector as u8)?;
-                    let motion_path = format!("{owner}/victory/{label}.glb");
-                    output::write(&library.join(&motion_path), &motion.encode(&skeleton)?)?;
+                    let motion_path = bank.push(label, &motion, &skeleton)?;
                     let key = format!("celebration-{}", selector + 1);
                     let timeline = Timeline {
                         events: Some(timeline(commands, motion.duration_frames)?),
@@ -221,6 +225,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                         },
                     );
                 }
+                bank.write(library)?;
                 shared.insert(key, selections.clone());
                 selections
             };

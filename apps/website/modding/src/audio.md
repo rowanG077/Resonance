@@ -6,7 +6,8 @@ the original recording available everywhere else.
 
 ## Change the menu cursor sound
 
-Create `workshop/chime/audio/menu.patch.sym`.
+Run `./resonance mod init workshop/chime`, then create
+`workshop/chime/audio/menu.patch.sym`.
 
 ```text
 script assets;
@@ -49,6 +50,14 @@ gain, looping and variations. If the original uses a [programmed effect](#progra
 changing its sample keeps the instructions, waits and fades. Directing
 `file` to a FLAC replaces the sound produced by the whole program.
 
+For a one-file replacement, follow the Steam sound's `file` or the recipe's
+`audio` to the [named recording](resources.md#replace-one-media-member).
+For example, to replace `audio/sounds/effects#navigate`, put your FLAC at
+`media/audio/sounds/effects/navigate.flac` in your mod. Every use of that
+recording follows the change, including Haste. Other names stay independent
+even when the originals share storage. Keep any loop points within the
+length of your recording.
+
 ## Score the first Sheena battle
 
 Run the Ossa Duel example and start the first Sheena fight on Ossa Trail.
@@ -71,8 +80,8 @@ sets `music_id` for the first Sheena battle to
 `"audio/music/ossa-duel/quickstep"`. The script names the **music key**,
 while the entry names the **recording file**. Other battles
 and the music player can still use Fatalize. To replace the recording for
-every use of Fatalize instead, supply your own file at
-`audio/music/fatalize/music.flac` under a new mod root. Restart playback
+every use of Fatalize instead, run `./resonance mod init workshop/track`
+and put your file at `workshop/track/audio/music/fatalize.flac`. Restart playback
 to hear the new file. A track already playing keeps its original file open.
 
 Give a new track both a `music.jsonc` and a place that requests its key.
@@ -108,24 +117,48 @@ On Steam, open
 Sheena's voice cue in `line_0019` requests recording 152 from
 `EventScenes021Through030`. Find `line-0152` under `audio.speech` in
 `fields/ossa-trail-0350/field.jsonc` and follow its key to
-`audio/sounds/speech/english/sce-021-030/line-0152/sound.jsonc`.
+`audio/sounds/speech/sce-021-030/line-0152/sound.jsonc`.
+Use `--check-mods` with that document path to read one entry from a
+[collection of voices](resources.md#group-definitions-in-a-collection).
 
 ```json
 {
   "kind": "voice",
-  "source": "audio/sounds/speech/english/sce-021-030/line-0152/voice.flac"
+  "source": "audio/sounds/speech/sce-021-030#line-0152"
 }
 ```
 
-Put your recording at the `source` path under your mod. Export mono or
-stereo 16-bit FLAC at 8–96 kHz with a declared length of 1–32,000,000
-frames. Select English for **Audio Language** and replay the encounter.
-Listen for the next line to start. Dialogue can wait until the game has
-played the recorded frames, so trimming even a silent tail can change
-the timing.
+Run `./resonance mod init workshop/voices`. Choose where to put your
+recording inside the mod. Steam supplies English as the base recording
+and Japanese as a localized take of the same member.
 
-To try a two-second pause, put this `sound.jsonc` next to `voice.flac`
-in your mod. The silent source keeps the timing without reading a file.
+| Replace | File in your mod |
+| --- | --- |
+| All audio languages | `media/audio/sounds/speech/sce-021-030/line-0152.flac` |
+| English only | `localization/english/media/audio/sounds/speech/sce-021-030/line-0152.flac` |
+| Japanese only | `localization/japanese/media/audio/sounds/speech/sce-021-030/line-0152.flac` |
+
+Use **mono or stereo 16-bit FLAC at 8–96 kHz** with a
+declared length of 1–32,000,000 frames. Voices use this range for both
+the recording and the playback clock. For a 192 kHz recording, resample
+to 48 kHz before exporting. Changing the header or setting `sample_rate`
+alone changes the pitch and duration. Check the English and Japanese
+selections separately.
+
+```sh
+./resonance --no-default-mods --mod workshop/voices --check-mods "audio/sounds/speech/sce-021-030#line-0152"
+./resonance --no-default-mods --mod workshop/voices --check-mods "localization/japanese/audio/sounds/speech/sce-021-030#line-0152"
+```
+
+Replay the encounter with **Audio Language** set to English, then Japanese.
+Listen for the next line to start. Dialogue can wait until the game has
+played the recorded frames, so trimming even a silent tail can change the
+timing.
+
+Imported silent lines have names too. Supply a FLAC the same way to
+give one a voice. To try a two-second pause, put this definition at
+`audio/sounds/speech/sce-021-030/line-0152/sound.jsonc`
+in your mod.
 
 ```json
 {
@@ -140,7 +173,9 @@ in the field's `audio.speech` group or in `battle/audio.jsonc` under
 `speech_rates` takes precedence for that use. Resample to that rate to
 preserve pitch and speed. For example, two seconds at 32,028 Hz take
 64,056 frames. In [skits](skits.md), `media.speed` scales the playback
-rate and defaults to 1.
+rate and defaults to 1. A skit running at `1.000875` plays a 48 kHz
+recording at 48,042 Hz. The same speed would push a 96 kHz recording
+above the playback limit.
 
 ### Choose the right sound
 
@@ -152,9 +187,8 @@ rate and defaults to 1.
 
 Effects and voices have separate numbered bindings. Follow the selector
 to its key before editing. Several selectors can share a recording, and
-redirecting one leaves direct requests for the old key intact. Steam pairs
-English and Japanese recordings by selector so the same key can play a
-different take with another audio language. English skits use timed
+redirecting one leaves direct requests for the old key intact. All dubs
+share `bindings/voices.jsonc`. English skits use timed
 silence where Japanese skits play recordings. See [Add a dub](localization.md#add-a-dub)
 to supply another voice track.
 

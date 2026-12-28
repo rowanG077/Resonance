@@ -100,6 +100,7 @@ mod field_probe;
 mod field_refraction;
 mod field_rumble;
 mod field_ui;
+pub use field_ui::preview_skit;
 mod field_weapons;
 mod weapon_geometry;
 use field_ui::{credits, session_screen};

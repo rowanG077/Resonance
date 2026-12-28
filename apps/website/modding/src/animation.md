@@ -2,16 +2,33 @@
 
 Lloyd's [Traveller greeting](models.md#bind-a-greeting) lasts one second.
 Try changing his wave while keeping the moment when control returns to
-the player. All you need for the motion is one glTF 2.0 animation in a
-binary `.glb` file. Rendering and gameplay attachments read the same keys.
+the player. A binary glTF 2.0 file (`.glb`) can hold several named
+animations on the same rig. Rendering and gameplay attachments read
+the same keys.
 
 ## Find the clip
 
 Start with the model that will perform the motion. For the greeting,
 open `mods/traveller/animations/traveller/greeting/animation.jsonc`.
-Follow its `motion` path into your Steam library. You'll find
-`models/field/characters/lloyd/nobleman/animations/motion-112.glb`.
-The geometry is in the same model's `meshes/body.glb`.
+Its `motion` is the [named clip](resources.md#replace-one-media-member)
+`models/field/characters/lloyd/nobleman/motions#motion-112`. Extract
+that clip to a separate [working mod](first-mod.md#start-a-mod).
+
+```sh
+./resonance mod init local/greeting-source
+./resonance --no-default-mods assets export "models/field/characters/lloyd/nobleman/motions#motion-112" --to local/greeting-source
+```
+
+Open the exported `motion-112.glb` under
+`local/greeting-source/media/models/field/characters/lloyd/nobleman/motions/`.
+The original model's geometry is in `meshes/body.glb` under
+`models/field/characters/lloyd/nobleman/` in your Steam library.
+
+To change just the greeting, point its binding at your own single-clip
+`wave.glb`. To replace the clip everywhere, save your edited GLB at
+`media/models/field/characters/lloyd/nobleman/motions/motion-112.glb`
+under your mod root. To publish several clips in one GLB, use a
+[collection](resources.md#publish-a-shared-sheet-or-glb).
 
 | What triggers the motion | Where to look |
 | --- | --- |
@@ -25,15 +42,33 @@ Keep the first choice for automatic playback and avoid duplicate requests
 on the same part. Slot numbers are local. Nobleman Lloyd's field idle is
 slot 12 while his default battle idle is slot 0.
 
+## Follow a shared field animation
+
+In `bindings/animations.jsonc`, each bank has a `name` that fields can
+select in `actors.jsonc`. Give the bank a `motion` (a GLB path or a named
+clip) or a `resource` (another bank's numeric ID). A name alone never
+selects a file.
+
+```json
+{
+  "77": {"name": "orchard/greeting", "motion": "orchard/motions#wave"},
+  "78": {"name": "orchard/farewell", "resource": 77}
+}
+```
+
+Bank `78` uses bank `77`'s motion and tracks. An alias chain must end
+at a bank with a motion. Look up the requested ID (`78` here) in
+`bindings/animation-targets.jsonc` for actor and part overrides.
+
 **Check the receiving actor.** In `fields/iselia-0340/scenario.sym`,
 Colette plays `LloydMotionA009`. Look for `characters/lloyd/motion-a009`
 in the animation bindings, then find bank `196656` in the Steam target
-table. Colette's row selects a different GLB from Lloyd's.
+table. Colette's row selects a different motion from Lloyd's.
 
 ```json
 {
   "actors": ["models/field/characters/colette"],
-  "motion": "fields/iselia-0340/animations/resource-00030030/actor-00000002-part-0.glb",
+  "motion": "fields/iselia-0340/motions/actor-00000002-part-0#resource-00030030",
   "parts": [0, 1]
 }
 ```
@@ -51,7 +86,8 @@ redirect the second row to a new GLB.
 2. Choose **File → Import → glTF 2.0** and open `motion-112.glb`. Set
    **Bone Dir** to **Blender (best for import/export round trip)**.
    Turn off **Guess Original Bind Pose** and enable **Disable Bone Shape**.
-3. Check that **Performance** runs from frame 0 to 30. In Pose Mode,
+3. In the Action Editor select the imported action and check that it runs
+   from frame 0 to 30. In Pose Mode,
    select `wrist-right`. **Key the original rotation at frames 0 and
    30 first.** Otherwise the new pose can persist to the end of the clip.
    At frame 15, rotate the wrist slightly and insert another rotation key.
@@ -60,16 +96,30 @@ redirect the second row to a new GLB.
 4. Select the motion rig and any transform helpers or `Clip timeline`
    object. Leave reference geometry out of the selection. Choose
    **File → Export → glTF 2.0**, **glTF Binary (.glb)** and **Selected
-   Objects**. Export one action in **Actions** mode. Disable **Always
+   Objects**. Choose **Active actions merged** to export only the
+   active greeting and its helpers as one clip. Disable **Always
    Sample Animations** and **Optimize Animation Size** to keep fractional
    key times. This greeting needs no custom properties.
 5. Follow [Substitute a clip](models.md#substitute-a-clip) to save the
    export as `wave.glb` in your copy of Traveller. Restart and replay
    the entrance. Check the wrist, outline and return to walking.
 
-For a change everywhere, put the exported GLB at the original relative
-path in your mod. Existing references will pick it up after a restart.
-You can keep your saves and the original imported library.
+## Publish several animations from one GLB
+
+Save the GLB as `_packed/gestures.glb` in your mod. Name each action with
+letters A–Z or a–z, digits, hyphens or underscores. Use distinct names even
+when ignoring case. From the mod root, run the following command with the
+path to the Resonance executable on your system.
+
+```sh
+resonance assets index-glb orchard/motions _packed/gestures.glb
+```
+
+Save the printed JSON as `gestures.collection.jsonc` in the mod root.
+The command works without an imported game. A clip called `wave` becomes
+`orchard/motions#wave`. You can edit that public name or omit a row before
+publishing. Keep each `clip` value equal to its name inside the GLB.
+Another mod can replace just the wave with `media/orchard/motions/wave.glb`.
 
 ## Rig and channel rules
 
@@ -111,6 +161,8 @@ clip. Changing the editing rig's rest pose alone leaves the model unchanged.
 - A clip with visibility changes can also carry `extras.resonance_visibility`
   on individual nodes. Preserve these custom properties and verify them
   after exporting. They use stepped 0 or 1 values at times in seconds.
+  Every animation in the file shares these node properties. Use a
+  separate GLB for clips with different visibility keys.
 
 ## Reference-relative attacks
 
@@ -122,7 +174,7 @@ also supplies a `reference` in its `motions` map.
 {
   "ghost-wolf": {
     "file": "battle/artes/ghost-wolf/ghost-wolf.glb",
-    "reference": {"file":"battle/party/lloyd/default/animations/idle.glb","frame":0.0}
+    "reference": {"file":"battle/party/lloyd/default/motions#idle","frame":0.0}
   }
 }
 ```

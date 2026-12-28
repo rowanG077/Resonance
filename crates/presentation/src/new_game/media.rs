@@ -58,6 +58,55 @@ pub(super) struct SkitMedia {
 }
 
 impl PreparedSkit {
+    /// Supply the session rules, names and mixer settings normally inherited
+    /// from a field or the world. The selected skit brings its own media.
+    pub(crate) fn preview(
+        library: &resonance_content::library::Library,
+        key: &resonance_content::skit::document::Key,
+    ) -> Result<(Self, Arc<Files>)> {
+        use resonance_content::{
+            diagnostics::Diagnostics, field_audio::document, font::DialogueArt, input_prompts,
+            preparation, session,
+        };
+        let mut snapshot = library.snapshot();
+        let diagnostics = Diagnostics::new(true);
+        preparation::records(&mut snapshot, &|| false)?;
+        let spec = snapshot.document_arc::<DialogueArt>(DialogueArt::PATH)?;
+        preparation::font(&mut snapshot, &spec.font)?;
+        spec.prepare_images(|path| snapshot.read(path, preparation::ASSET_LIMIT))?;
+        input_prompts::capture(&mut snapshot)?;
+        let environment = document::Definition::default().environment(&mut snapshot)?;
+        let mut audio_inputs = document::Resolved::default();
+        if library.contains_key(document::EFFECTS) {
+            audio_inputs.bindings = document::Bindings::capture(&mut snapshot)?;
+        }
+        let audio = crate::field_audio::Cache::default().capture_resolved(
+            &environment,
+            audio_inputs,
+            &mut snapshot,
+            diagnostics.clone(),
+            &|| false,
+        )?;
+        let files = Arc::new(Files::from_snapshot(snapshot, || false, diagnostics)?);
+        let data = Arc::new(session::SessionData::load(&files)?);
+        let resources = resonance_events::ResourceLibrary {
+            library: Some(library.clone()),
+            text: Arc::new(data.game_text(files.diagnostics())?),
+            menu_data: data.rules.clone(),
+            session_data: Some(data),
+            ..Default::default()
+        };
+        let skit = Self::capture(
+            files.clone(),
+            resources,
+            key.clone(),
+            audio,
+            Vec::new(),
+            || false,
+        )?;
+        Ok((skit, files))
+    }
+
     /// The live worker and device-free tools use the same selected scene boundary.
     pub(crate) fn capture(
         files: Arc<Files>,

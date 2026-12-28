@@ -6,10 +6,10 @@ use crate::{
     battle_model::document as models,
     diagnostics::Diagnostics,
     library::Snapshot,
+    media::Reader,
     preparation::{ASSET_LIMIT, JSON_LIMIT},
     prepared::Files,
 };
-use std::sync::Arc;
 
 pub const TECHNIQUES: &str = "bindings/scenes.jsonc";
 pub const SKILLS: &str = "bindings/skills.jsonc";
@@ -122,22 +122,22 @@ impl crate::resources::Resource for Definition {
 pub fn read(
     path: &str,
     diagnostics: &Diagnostics,
-    mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
+    mut read: impl Reader,
 ) -> Result<(Scene, Option<SourceBank>)> {
     let definition = json(path, &mut read)?;
-    prepare_bank(definition, path, diagnostics, &mut read)
+    prepare_bank(definition, path, diagnostics, read)
 }
 
 fn prepare_bank(
     definition: Definition,
     path: &str,
     diagnostics: &Diagnostics,
-    read: &mut impl FnMut(&str) -> Result<Arc<[u8]>>,
+    mut read: impl Reader,
 ) -> Result<(Scene, Option<SourceBank>)> {
     let bank = definition
         .effects
         .as_ref()
-        .map(|path| effects::read(path, diagnostics, &mut *read))
+        .map(|path| effects::read(path, diagnostics, &mut read))
         .transpose()?;
     Ok((prepare(definition, path, diagnostics, read)?, bank))
 }
@@ -146,16 +146,18 @@ fn prepare(
     definition: Definition,
     path: &str,
     diagnostics: &Diagnostics,
-    read: &mut impl FnMut(&str) -> Result<Arc<[u8]>>,
+    mut read: impl Reader,
 ) -> Result<Scene> {
-    let scene =
-        definition.try_map(|weapon| models::read_weapon(weapon, diagnostics, &mut *read))?;
+    let scene = definition.try_map(|weapon| models::read_weapon(weapon, diagnostics, &mut read))?;
     scene.validate().with_context(|| path.to_owned())?;
     if let Some(cutin) = &scene.cutin {
         cutin.sampler.validate()?;
         ensure!(!cutin.images.is_empty(), "empty scene cut-in in {path}");
         for image in &cutin.images {
-            diagnostics.attempt(path, crate::ui_art::prepare_image(image, &mut *read))?;
+            diagnostics.attempt(
+                path,
+                crate::ui_art::prepare_image(image, |path| read.read(path)),
+            )?;
         }
     }
     Ok(scene)
@@ -188,10 +190,7 @@ pub fn capture_key(
 ) -> Result<(Scene, Option<SourceBank>)> {
     let definition = snapshot.capture_resource(key)?;
     let path = key.entry_path();
-    let result = prepare_bank(definition, &path, diagnostics, &mut |path| {
-        ensure!(!cancelled(), "battle scene preparation cancelled");
-        snapshot.read(path, ASSET_LIMIT)
-    });
+    let result = prepare_bank(definition, &path, diagnostics, snapshot.reader(cancelled));
     ensure!(!cancelled(), "battle scene preparation cancelled");
     let (scene, bank) = result?;
     for texture in bank
@@ -226,21 +225,17 @@ pub fn load(files: &Files, kind: Kind, id: u16) -> Result<Scene> {
 
 pub fn load_key(files: &Files, key: &Key) -> Result<Scene> {
     let path = key.entry_path();
-    let mut read = |path: &str| files.read(path);
     prepare(
         files.resource(key)?.clone(),
         &path,
         files.diagnostics(),
-        &mut read,
+        files,
     )
 }
 
-fn json<T: serde::de::DeserializeOwned>(
-    path: &str,
-    read: &mut impl FnMut(&str) -> Result<Arc<[u8]>>,
-) -> Result<T> {
+fn json<T: serde::de::DeserializeOwned>(path: &str, read: &mut impl Reader) -> Result<T> {
     crate::library::validate_path(path)?;
-    let bytes = read(path)?;
+    let bytes = read.read(path)?;
     ensure!(
         bytes.len() <= JSON_LIMIT,
         "battle scene document exceeds size limit: {path}"

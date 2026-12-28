@@ -1,6 +1,6 @@
 // Mesh draws that sample the completed scene, using the native frame's geometry.
 import resonance_presentation::native_frame::{draws, get_world_from_local, position_world_to_clip};
-import resonance_presentation::effect_color::{sample_bytes, quantize};
+import resonance_presentation::effect_color::{sample_region_bytes, quantize};
 import resonance_presentation::effect_depth::depth_coverage;
 @group(1) @binding(0) var mask: texture_2d<f32>;
 @group(2) @binding(0) var scene: texture_2d<f32>;
@@ -10,6 +10,8 @@ struct Vertex {
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) screen_uv: vec2<f32>,
+    @if(MASKED_SCENE)
+    @location(3) @interpolate(flat) mask_region: vec4<i32>,
 };
 @vertex
 fn vertex(@builtin(instance_index) index: u32, @location(0) position: vec3<f32>,
@@ -22,8 +24,10 @@ fn vertex(@builtin(instance_index) index: u32, @location(0) position: vec3<f32>,
     @if(VERTEX_COLORS)
     if draw.ids.x != 0u { tint *= color; }
     let screen = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
-    @if(MASKED_SCENE)
-    return Vertex(clip, uv, tint, screen + offset.xy / vec2<f32>(640., 448.));
+    @if(MASKED_SCENE) {
+        let region = vec4<u32>(draw.ids.zw & vec2<u32>(65535u), draw.ids.zw >> vec2<u32>(16u));
+        return Vertex(clip, uv, tint, screen + offset.xy / vec2<f32>(640., 448.), vec4<i32>(region));
+    }
     @else
     return Vertex(clip, uv, tint, screen);
 }
@@ -55,7 +59,7 @@ fn fragment(in: Vertex) -> @location(0) vec4<f32> {
     @if(MASKED_SCENE) {
         let opacity = round(in.color.a * 255.);
         let multiplier = (opacity + floor(opacity / 128.)) / 256.;
-        let first = floor(sample_bytes(mask, in.uv).a * multiplier + 0.5);
+        let first = floor(sample_region_bytes(mask, in.uv, in.mask_region).a * multiplier + 0.5);
         let alpha = floor(first * multiplier + 0.5) / 255.;
         if alpha <= 1. / 255. { discard; }
         let color = captured_scene(in.screen_uv) * in.color.rgb * 2.;

@@ -1,8 +1,8 @@
 {
   "motions": {
-    "rest": { "file": "meshes/monsters/golem-0058/animations/body-0.glb" },
-    "spin": { "file": "meshes/monsters/golem-0058/animations/body-32.glb" },
-    "wind": { "file": "meshes/monsters/golem-0058/animations/body-31.glb" }
+    "rest": { "file": "meshes/monsters/golem-0058/motions/body#0" },
+    "spin": { "file": "meshes/monsters/golem-0058/motions/body#32" },
+    "wind": { "file": "meshes/monsters/golem-0058/motions/body#31" }
   },
   "execution": {
     "kind": "martial",
@@ -17,12 +17,12 @@
       [20, {"pass_through": true}],
       [20, {"traverse_target": {"duration": 34, "clearance": 132, "max_distance": 365}}],
       [20, {"sound": { "cue": "audio/sounds/effects/btl/effect-060", "priority": 1 }}],
-      [20, {"effect": "battle/effects/martel-chamber/wake"}],
-      [27, {"effect": "battle/effects/martel-chamber/wake"}],
+      [20, {"effect": "battle/effects/martel-chamber/wake#main"}],
+      [27, {"effect": "battle/effects/martel-chamber/wake#main"}],
       [30, {"animation_rate": 0.1}],
-      [34, {"effect": "battle/effects/martel-chamber/wake"}],
-      [41, {"effect": "battle/effects/martel-chamber/wake"}],
-      [48, {"effect": "battle/effects/martel-chamber/wake"}],
+      [34, {"effect": "battle/effects/martel-chamber/wake#main"}],
+      [41, {"effect": "battle/effects/martel-chamber/wake#main"}],
+      [48, {"effect": "battle/effects/martel-chamber/wake#main"}],
       [55, {"pass_through": false}],
       [64, {"animation_rate": 0.05}],
       [69, {"turn": 4}],

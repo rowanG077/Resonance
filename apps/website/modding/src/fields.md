@@ -49,7 +49,7 @@ Ask Resonance for the document, even though there is no physical
 ./resonance --no-default-mods --mod mods/moonlit-pass --check-mods fields/moonlit-pass/field.jsonc
 ```
 
-Now open `fields/ossa-trail-0351/scene.jsonc` in your base. It links
+Now run `--check-mods fields/ossa-trail-0351/scene.jsonc` on your base. It links
 meshes, materials, texture files and [animation clips](animation.md).
 The adjacent `actors.jsonc` identifies available models. The field's
 collision GLB determines walkable ground. Sharing those files lets you
@@ -116,8 +116,9 @@ Copy `mods/moonlit-pass` to `workshop/evening-pass`. In its
 copy. Listen on entry and after taking each exit. Re-enter to test
 another edit to the selected script.
 
-For a separate visual variant, copy `fields/ossa-trail-0351/scene.jsonc`
-to `fields/moonlit-pass/scene.jsonc` inside the working mod. Add
+For a separate visual variant, [copy the JSON](resources.md#read-a-definition)
+for `fields/ossa-trail-0351/scene.jsonc` to `fields/moonlit-pass/scene.jsonc`
+inside the working mod. Add
 `pass.scene = "fields/moonlit-pass/scene.jsonc";` before the overlay's
 field insertion. In that copy, redirect a texture to your own KTX2. Keep
 the other paths pointing at their original owners. Restart and compare
@@ -216,7 +217,8 @@ one to the current value of render setting 7. Slots run from 0 to 7.
 
 ## Replace a memory circle
 
-Open `fields/ossa-trail-0349/actors.jsonc`. Change the save-point model
+Read `fields/ossa-trail-0349/actors.jsonc` with `--check-mods`. Save the
+JSON at the same path in your mod. Change the save-point model
 in both `models` and `native_models`. Keep selector `536870912` in the
 latter. It selects the notices even if your model omits `native_resource`.
 The glow belongs to the circle actor, so other actors can reuse the model

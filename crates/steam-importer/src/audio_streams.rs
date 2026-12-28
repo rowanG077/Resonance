@@ -5,7 +5,7 @@ use adx::Adx;
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     field_audio::{document, speech},
-    localization::{self, Language},
+    media::Binding,
     music,
     resources::NativeBindings,
     sound,
@@ -22,12 +22,70 @@ use symphonia_constants::MusicId;
 
 pub(crate) const RAW: &str = "P12E/Data/TOS_Server/Rawdata/WIN";
 
+pub(crate) const JAPANESE: &str = "localization/japanese/";
+
 pub(crate) type SoundBindings = BTreeMap<u32, sound::Key>;
 
-pub(crate) fn speech_key(language: &str, bank: &str, id: u16) -> Result<sound::Key> {
-    sound::Key::new(format!(
-        "audio/sounds/speech/{language}/{bank}/line-{id:04}"
-    ))
+/// Give each take a public name before deduplication or silence detection.
+/// Ordinary voices publish themselves as loose files, so only shared effects
+/// and silent voices need a collection entry.
+#[derive(Default)]
+pub(crate) struct Recordings(BTreeMap<String, BTreeMap<String, Binding>>);
+
+fn recording(key: &sound::Key) -> (&str, &str) {
+    key.as_str().rsplit_once('/').expect("sound has a parent")
+}
+
+fn name(key: &sound::Key) -> String {
+    let (bank, member) = recording(key);
+    format!("{bank}#{member}")
+}
+
+impl Recordings {
+    pub(crate) fn insert(&mut self, key: &sound::Key, entry: Binding) -> Result<String> {
+        self.insert_take("", key, entry)?;
+        Ok(name(key))
+    }
+
+    fn insert_take(&mut self, prefix: &str, key: &sound::Key, entry: Binding) -> Result<()> {
+        let (bank, member) = recording(key);
+        let members = self.0.entry(format!("{prefix}{bank}")).or_default();
+        ensure!(
+            members.insert(member.into(), entry).is_none(),
+            "duplicate recording {key}"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn clock(
+        &mut self,
+        prefix: &str,
+        key: &sound::Key,
+        silence: Option<speech::Clock>,
+    ) -> Result<()> {
+        if let Some(clock) = silence {
+            self.insert_take(
+                prefix,
+                key,
+                Binding {
+                    source: String::new().into(),
+                    selector: resonance_content::media::Selector::Silence(clock),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write(self, library: &Path) -> Result<()> {
+        for (bank, members) in self.0 {
+            resonance_importer::media::write(library, &bank, &members)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn speech_key(bank: &str, id: u16) -> Result<sound::Key> {
+    sound::Key::new(format!("audio/sounds/speech/{bank}/line-{id:04}"))
 }
 
 /// A bank has one kind of recording. Only file reads share a cursor, so the
@@ -46,7 +104,10 @@ fn record_bank<K: Send>(
     })
 }
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<(SoundBindings, [SoundBindings; 2])> {
+pub(crate) fn cook(
+    source: &Source,
+    library: &Path,
+) -> Result<(audio_effects::Effects, SoundBindings)> {
     let image = source.executable.as_ref();
     let mut speech_bases = BTreeMap::new();
     let muted = muted_slots(image)?;
@@ -81,10 +142,11 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<(SoundBindings, [S
             mode => anyhow::bail!("unsupported music mode {mode}"),
         }
     }
-    let mut voices = [SoundBindings::new(), SoundBindings::new()];
-    let mut battle_counts = [None; 2];
+    let mut voices = SoundBindings::new();
+    let mut recordings = Recordings::default();
+    let mut battle_count = None;
     let mut songs = BTreeMap::new();
-    let mut effects = BTreeMap::new();
+    let mut effects = audio_effects::Effects::default();
     let mut resources = BTreeSet::new();
     let raw = source.root.join(RAW);
     for row in image.slice(0x8acf98, 20 * 8)?.as_chunks::<8>().0 {
@@ -129,21 +191,10 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<(SoundBindings, [S
         }
         if resource == 121 {
             let (mut input, entries) = open(&raw.join(name))?;
-            let tracks = record_bank(&mut input, &entries, |id, bytes| {
-                ensure!(id < 256, "stream effect ID exceeds selector");
-                let key = sound::Key::new(format!(
-                    "audio/sounds/effects/streams/{owner}/stream-{id:04}"
-                ))?;
-                audio_effects::recording(library, &key, bytes)?;
-                Ok(key)
-            })
-            .with_context(|| format!("decode {name}"))?;
-            for (id, key) in tracks {
-                let cue = audio_effects::id(0x8000 | id)?;
-                ensure!(
-                    effects.insert(u32::from(cue), key).is_none(),
-                    "duplicate streamed effect"
-                );
+            for entry in entries {
+                effects
+                    .stream(library, &owner, entry.id, &entry.read(&mut input)?)
+                    .with_context(|| format!("decode {name}:{}", entry.id))?;
             }
             continue;
         }
@@ -153,59 +204,68 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<(SoundBindings, [S
             base.is_some() || resource == 130,
             "unbound speech bank {resource}"
         );
-        for (language, directory) in ["english", "japanese"].into_iter().enumerate() {
-            let path = if language == 1 {
-                raw.join("VOICE_JP").join(name)
-            } else {
-                raw.join(name)
-            };
-            let (mut input, entries) = open(&path)?;
-            if matches!(resource, 120 | 130) {
-                ensure!(
-                    entries
-                        .iter()
-                        .enumerate()
-                        .all(|(id, entry)| usize::from(entry.id) == id),
-                    "unordered battle stream IDs"
-                );
-                if resource == 120 {
-                    battle_counts[language] = Some(entries.len());
-                }
+        let (mut original, entries) = open(&raw.join(name))?;
+        let (mut dub, japanese) = open(&raw.join("VOICE_JP").join(name))?;
+        ensure!(
+            entries
+                .iter()
+                .map(|e| e.id)
+                .eq(japanese.iter().map(|e| e.id)),
+            "different speech rows for {name}"
+        );
+        if matches!(resource, 120 | 130) {
+            ensure!(
+                entries
+                    .iter()
+                    .enumerate()
+                    .all(|(id, entry)| usize::from(entry.id) == id),
+                "unordered battle stream IDs"
+            );
+            if resource == 120 {
+                battle_count = Some(entries.len());
             }
-            // Legacy BTLVOICE rows only extend the primary BTLSTR table.
-            let start = if resource == 130 {
-                let count =
-                    battle_counts[language].context("legacy voices precede battle streams")?;
-                ensure!(
-                    entries.len() > count,
-                    "legacy voices do not extend battle streams"
-                );
-                count
-            } else {
-                0
-            };
-            let muted = language == 0 && matches!(speech, Some((_, true)));
-            let tracks = record_bank(&mut input, &entries, |id, bytes| {
-                let key = speech_key(directory, &owner, id)?;
-                voice(library, &key, bytes, muted)?;
-                Ok(key)
+        }
+        // Legacy BTLVOICE rows only extend the primary BTLSTR table.
+        let start = if resource == 130 {
+            let count = battle_count.context("legacy voices precede battle streams")?;
+            ensure!(
+                entries.len() > count,
+                "legacy voices do not extend battle streams"
+            );
+            count
+        } else {
+            0
+        };
+        for (prefix, input, rows) in [
+            ("", &mut original, &entries),
+            (JAPANESE, &mut dub, &japanese),
+        ] {
+            let muted = prefix.is_empty() && matches!(speech, Some((_, true)));
+            let tracks = record_bank(input, rows, |id, bytes| {
+                let key = speech_key(&owner, id)?;
+                let silence = voice(library, prefix, &key, Some(bytes), muted)?;
+                Ok((key, silence))
             })
-            .with_context(|| format!("decode {directory}/{name}"))?;
-            let bindings = &mut voices[language];
-            for (id, key) in tracks {
-                if let Some(base) = base {
-                    ensure!(
-                        bindings.insert(base | u32::from(id), key.clone()).is_none(),
-                        "duplicate speech ID"
-                    );
-                }
-                if matches!(resource, 120 | 130) && usize::from(id) >= start {
-                    let alias = battle_voices::stream_id(id)?;
-                    ensure!(
-                        bindings.insert(u32::from(alias), key).is_none(),
-                        "duplicate battle voice ID"
-                    );
-                }
+            .with_context(|| format!("decode {prefix}{name}"))?;
+            for (_, (key, silence)) in tracks {
+                recordings.clock(prefix, &key, silence)?;
+            }
+        }
+        for entry in entries {
+            let id = entry.id;
+            let key = speech_key(&owner, id)?;
+            if let Some(base) = base {
+                ensure!(
+                    voices.insert(base | u32::from(id), key.clone()).is_none(),
+                    "duplicate speech ID"
+                );
+            }
+            if matches!(resource, 120 | 130) && usize::from(id) >= start {
+                let alias = battle_voices::stream_id(id)?;
+                ensure!(
+                    voices.insert(u32::from(alias), key).is_none(),
+                    "duplicate battle voice ID"
+                );
             }
         }
     }
@@ -215,63 +275,64 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<(SoundBindings, [S
         eprintln!("  Music declarations without bank recordings: {music_ids:?}");
     }
     output::json(&library.join(document::MUSIC), &NativeBindings::new(songs)?)?;
-    for mapping in &mut voices {
-        battle_voices::bind_shared_streams(image, mapping)?;
-    }
+    battle_voices::bind_shared_streams(image, &mut voices)?;
+    correct_speech(library, &voices, &mut recordings)?;
+    recordings.write(library)?;
     Ok((effects, voices))
 }
 
-pub(crate) fn publish_voices(library: &Path, mut voices: [SoundBindings; 2]) -> Result<()> {
-    correct_speech(library, &mut voices)?;
-    for (language, mapping) in ["english", "japanese"].into_iter().zip(voices) {
-        let bindings = NativeBindings::new(mapping)?;
-        let path = format!("audio/speech/{language}/bindings.jsonc");
-        output::json(&library.join(path), &bindings)?;
-        if language == "english" {
-            output::json(&library.join(document::SPEECH), &bindings)?;
-        }
-    }
-    Ok(())
-}
-
-fn correct_speech(library: &Path, voices: &mut [SoundBindings; 2]) -> Result<()> {
+fn correct_speech(
+    library: &Path,
+    voices: &SoundBindings,
+    recordings: &mut Recordings,
+) -> Result<()> {
     use symphonia_constants::VoiceArchiveReference::*;
-    let [english, japanese] = voices;
     let ossa = EventScenes021Through030.raw();
     let thoda = EventScenes031Through040.raw();
     let triet = EventScenes071Through083.raw();
-    japanese.insert(ossa + 132, ossa_reply(library)?);
 
-    // Sheena's silent Triet Ruins reply and vow have matching takes at Thoda Geyser.
-    for (line, take) in [(636, 192), (637, 200)] {
-        let sound = japanese
-            .get(&(thoda + take))
-            .context("missing Thoda voice")?;
-        japanese.insert(triet + line, sound.clone());
+    // Give each corrected cue its own recording. A mod replacing the
+    // borrowed take must not also change a different conversation.
+    let key = |id| {
+        voices
+            .get(&id)
+            .with_context(|| format!("missing speech selector {id}"))
+    };
+    let mut replace = |prefix: &str, id, bytes: &[u8]| -> Result<()> {
+        let target = key(id)?;
+        let (bank, member) = recording(target);
+        if let Some(clocks) = recordings.0.get_mut(&format!("{prefix}{bank}")) {
+            clocks.remove(member);
+        }
+        output::write(&library.join(format!("{prefix}media/{target}.flac")), bytes)
+    };
+    replace(JAPANESE, ossa + 132, &ossa_reply(library)?)?;
+    // In Luin only the first English introduction is silent. Sheena's two
+    // silent Japanese lines in Triet have matching takes at Thoda Geyser.
+    for (prefix, target, take) in [
+        ("", thoda + 480, thoda + 481),
+        (JAPANESE, triet + 636, thoda + 192),
+        (JAPANESE, triet + 637, thoda + 200),
+    ] {
+        let bytes = output::read(&library.join(format!("{prefix}media/{}.flac", key(take)?)))?;
+        replace(prefix, target, &bytes)?;
     }
-
-    // In Luin only the first English introduction is silent. Keep both
-    // catalogue entries so each still selects its own Japanese recording.
-    let first = english
-        .get(&(thoda + 480))
-        .context("missing Luin introduction")?;
-    let second = english
-        .get(&(thoda + 481))
-        .context("missing Luin alternate take")?;
-    let path = localization::path(Language::English, &first.entry_path());
-    output::json(
-        &library.join(path),
-        &serde_json::json!({"/source": format!("{second}/voice.flac")}),
-    )
+    Ok(())
 }
 
 /// Lloyd, Genis and Raine open three windows on the same update. Only Raine's
 /// final selector reaches the shared voice channel. English already supplies
 /// the group reply there. Keep each Japanese take as a separate editable sound.
-fn ossa_reply(library: &Path) -> Result<sound::Key> {
+fn ossa_reply(library: &Path) -> Result<Vec<u8>> {
     let decode = |id| -> Result<_> {
-        let key = speech_key("japanese", "sce-021-030", id)?;
-        let bytes = output::read(&library.join(format!("{key}/voice.flac")))?;
+        let key = speech_key("sce-021-030", id)?;
+        let bytes = output::read(&library.join(JAPANESE).join(format!("media/{key}.flac")))?;
+        if id == 132 {
+            output::write(
+                &library.join("media/audio/sounds/speech/sce-021-030/ossa-trail-raine.flac"),
+                &bytes,
+            )?;
+        }
         let reader = resonance_audio::flac::Reader::from_bytes(&bytes)?;
         let clock = reader.format();
         Ok((
@@ -299,13 +360,7 @@ fn ossa_reply(library: &Path) -> Result<sound::Key> {
         .into_iter()
         .map(|s| (f64::from(s) * gain).round() as i16)
         .collect();
-    let key = sound::Key::new("audio/sounds/speech/japanese/sce-021-030/ossa-trail-reply")?;
-    let path = format!("{key}/voice.flac");
-    let flac =
-        resonance_asset_writer::flac::encode(clock.channels, clock.sample_rate, &samples, None)?;
-    output::write(&library.join(&path), &flac)?;
-    publish_voice(library, &key, speech::Source::Wave(path))?;
-    Ok(key)
+    resonance_asset_writer::flac::encode(clock.channels, clock.sample_rate, &samples, None)
 }
 
 /// The native English setting mutes the three skit banks. Preserve their exact
@@ -329,37 +384,56 @@ fn muted_slots(image: &pe::Image) -> Result<std::ops::RangeInclusive<usize>> {
 }
 
 pub(crate) fn music(library: &Path, key: &music::Key, bytes: &[u8]) -> Result<()> {
-    let file = format!("{key}/music.flac");
-    wave(bytes, &library.join(&file))?;
+    let file = format!("{key}.flac");
+    let (flac, _) = wave(bytes, false)?;
+    output::write(&library.join(&file), &flac)?;
     output::resource(library, key, &music::Definition { file, reverb: None })
 }
 
-pub(crate) fn voice(library: &Path, key: &sound::Key, bytes: &[u8], muted: bool) -> Result<()> {
-    let source = if muted {
-        speech::Source::Silence {
-            silence: Adx::parse(bytes)?.clock,
-        }
-    } else {
-        let path = format!("{key}/voice.flac");
-        wave(bytes, &library.join(&path))?;
-        speech::Source::Wave(path)
-    };
-    publish_voice(library, key, source)
-}
-
-pub(crate) fn publish_voice(
-    library: &Path,
-    key: &sound::Key,
-    source: speech::Source,
-) -> Result<()> {
+fn publish_voice(library: &Path, key: &sound::Key) -> Result<()> {
     output::resource(
         library,
         key,
         &sound::Definition::Voice {
-            source,
+            source: speech::Source::Wave(name(key)),
             sample_rate: None,
         },
     )
+}
+
+pub(crate) fn voice(
+    library: &Path,
+    prefix: &str,
+    key: &sound::Key,
+    bytes: Option<&[u8]>,
+    muted: bool,
+) -> Result<Option<speech::Clock>> {
+    if prefix.is_empty() {
+        publish_voice(library, key)?;
+    }
+    // Empty actor slots have no ADX header from which to read a duration.
+    let Some(bytes) = bytes else {
+        return Ok(Some(speech::Clock {
+            frames: 1,
+            sample_rate: 48_000,
+            channels: 1,
+        }));
+    };
+    let adx = Adx::parse(bytes)?;
+    let clock = adx.clock;
+    if muted {
+        return Ok(Some(clock));
+    }
+    let repeat = adx.repeat()?;
+    let pcm = adx.decode()?;
+    if repeat.is_none() && pcm.iter().all(|&sample| sample == 0) {
+        return Ok(Some(clock));
+    }
+    let path = format!("{prefix}media/{key}.flac");
+    let flac =
+        resonance_asset_writer::flac::encode(clock.channels, clock.sample_rate, &pcm, repeat)?;
+    output::write(&library.join(&path), &flac)?;
+    Ok(None)
 }
 
 /// Movie playback follows the audio clock. Pad short soundtracks (notably
@@ -380,15 +454,7 @@ pub(crate) fn soundtrack(bytes: &[u8], path: &Path, pictures: u64) -> Result<()>
 
 /// The shared decoder preserves the authored clock. FLAC loop tags use the
 /// same sample frame offsets and exclusive end as the native ADX recording.
-pub(crate) fn wave(bytes: &[u8], path: &Path) -> Result<Option<Range<u32>>> {
-    wave_with_bank_loop(bytes, path, false)
-}
-
-pub(crate) fn wave_with_bank_loop(
-    bytes: &[u8],
-    path: &Path,
-    bank_loop: bool,
-) -> Result<Option<Range<u32>>> {
+pub(crate) fn wave(bytes: &[u8], bank_loop: bool) -> Result<(Vec<u8>, Option<Range<u32>>)> {
     let adx = Adx::parse(bytes)?;
     let clock = adx.clock;
     let repeat = adx.repeat()?.or(bank_loop.then_some(0..clock.frames));
@@ -399,8 +465,7 @@ pub(crate) fn wave_with_bank_loop(
         &pcm,
         repeat.clone(),
     )?;
-    output::write(path, &flac)?;
-    Ok(repeat)
+    Ok((flac, repeat))
 }
 
 #[cfg(test)]
@@ -421,7 +486,9 @@ mod tests {
             bytes[0x42..0x44].copy_from_slice(&[0x12, 0x30]);
             let output = tempfile::tempdir()?;
             let path = output.path().join("loop.flac");
-            assert_eq!(wave_with_bank_loop(&bytes, &path, true)?, Some(1..3));
+            let (flac, repeat) = wave(&bytes, true)?;
+            assert_eq!(repeat, Some(1..3));
+            fs::write(&path, flac)?;
             let music = resonance_audio::recording::Prepared::new(fs::File::open(&path)?)?;
             assert_eq!(
                 (music.frames(), music.sample_rate(), music.repeat()),
@@ -439,7 +506,9 @@ mod tests {
             assert!(Adx::parse(&bytes)?.repeat().is_err());
             bytes[at + 4..at + 8].fill(0);
             let path = output.path().join("whole.flac");
-            assert_eq!(wave_with_bank_loop(&bytes, &path, true)?, Some(0..3));
+            let (flac, repeat) = wave(&bytes, true)?;
+            assert_eq!(repeat, Some(0..3));
+            fs::write(&path, flac)?;
             let whole = resonance_audio::recording::Prepared::new(fs::File::open(path)?)?;
             assert_eq!(whole.repeat(), Some(0..3));
         }

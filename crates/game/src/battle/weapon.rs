@@ -118,10 +118,7 @@ fn layers(
             };
             let mut motions = BTreeMap::new();
             for (index, clip) in layer.scene.clips.iter().enumerate() {
-                let motion =
-                    layer
-                        .scene
-                        .motion_for_skeleton(index, &files.read(&clip.motion)?, skeleton)?;
+                let motion = layer.scene.motion_for_skeleton(index, files, skeleton)?;
                 ensure!(
                     motions.insert(clip.resource_slot, motion).is_none(),
                     "duplicate weapon motion slot"

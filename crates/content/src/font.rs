@@ -191,6 +191,7 @@ pub struct UiTexture {
 #[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 struct ImageDefinition {
+    #[asset_schema(as = "crate::media::links::ImageFile")]
     image: String,
     size: [u32; 2],
 }

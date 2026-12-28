@@ -12,6 +12,9 @@ use bevy::render::{
 use resonance_content::skit::document::portraits::{PixelRun as Run, pixel_runs};
 use resonance_content::skit::{MAX_PORTRAITS, PortraitAsset, PortraitTile, SkitCatalog};
 use std::sync::Arc;
+#[path = "field_ui_skit/preview.rs"]
+mod preview;
+pub use preview::preview_skit;
 
 pub(super) fn install(app: &mut App) {
     app.add_plugins(ExtractComponentPlugin::<Composition>::default());
@@ -115,7 +118,7 @@ struct Canvas {
 
 #[derive(Clone)]
 pub(super) struct Artwork {
-    images: BTreeMap<u32, BTreeMap<String, Handle<Image>>>,
+    images: BTreeMap<u32, Arc<[Handle<Image>]>>,
     shown: Option<Vec<Selection>>,
     canvases: Vec<Canvas>,
     generation: u64,
@@ -124,15 +127,11 @@ pub(super) struct Artwork {
     pub warm: Vec<Layer>,
 }
 #[derive(Clone, PartialEq, Eq)]
-enum PortraitImages {
-    State(Handle<Image>),
-    Tiles(Vec<Handle<Image>>, Vec<PortraitTile>),
-}
-#[derive(Clone, PartialEq, Eq)]
 struct Selection {
     slot: u8,
     resource: u32,
-    images: PortraitImages,
+    sources: Arc<[Handle<Image>]>,
+    tiles: Vec<PortraitTile>,
 }
 impl Artwork {
     pub fn new(
@@ -147,15 +146,8 @@ impl Artwork {
         for _ in 0..MAX_PORTRAITS {
             let image = image_assets.add(canvas_image([4; 2], TextureFormat::Rgba8Unorm));
             let surface = materials.add(Surface {
-                source: image.clone(),
-                sampling: image.clone(),
-                frame_mask: image.clone(),
-                color_mask: image.clone(),
-                coverage: Coverage::default(),
-                interpolation: UiInterpolation::Center,
-                additive: false,
                 texture_effect: TextureEffect::SkitPortrait,
-                opaque: false,
+                ..Surface::plain(image.clone())
             });
             canvases.push(Canvas {
                 image,
@@ -188,12 +180,6 @@ impl Artwork {
             .as_ref()
             .context("skit has no portrait scene")?;
         let catalog = portrait_catalog(playback)?;
-        self.images.retain(|id, _| {
-            scene
-                .portraits
-                .values()
-                .any(|portrait| portrait.resource == *id)
-        });
         let mut ready = true;
         let mut selected = Vec::with_capacity(scene.portraits.len());
         for (&slot, portrait) in &scene.portraits {
@@ -201,31 +187,21 @@ impl Artwork {
                 .portraits
                 .get(&portrait.resource)
                 .context("portrait is not prepared")?;
-            let handles = self.images.entry(portrait.resource).or_default();
-            let mut request =
-                |source: &resonance_content::skit::PortraitImage| -> Result<Handle<Image>> {
-                    let handle = handles
-                        .entry(source.texture.clone())
-                        .or_insert_with(|| load_image(server, &source.texture));
-                    ready &= crate::field_view::image_ready(server, images, handle)?;
-                    Ok(handle.clone())
-                };
-            let sources = if let Some(source) = portrait.selected_image(asset)? {
-                PortraitImages::State(request(source)?)
-            } else {
-                ensure!(
-                    !asset.images.is_empty(),
-                    "portrait has no native/layered representation"
-                );
-                PortraitImages::Tiles(
-                    asset.images.iter().map(request).collect::<Result<_>>()?,
-                    portrait.tiles.clone(),
-                )
-            };
+            let sources = self.images.entry(portrait.resource).or_insert_with(|| {
+                asset
+                    .images
+                    .iter()
+                    .map(|source| load_image(server, &source.image))
+                    .collect()
+            });
+            for handle in sources.iter() {
+                ready &= crate::field_view::image_ready(server, images, handle)?;
+            }
             selected.push(Selection {
                 slot,
                 resource: portrait.resource,
-                images: sources,
+                sources: sources.clone(),
+                tiles: portrait.tiles.clone(),
             });
         }
         Ok(ready.then_some(selected))
@@ -242,10 +218,15 @@ impl Artwork {
             self.shown = None;
             return Ok(true);
         };
-        // A newly loaded one-tick state must be drawn before its script can advance.
-        Ok(self
-            .selection(playback, images, server)?
-            .is_some_and(|next| self.shown.as_ref() == Some(&next)))
+        let Some(next) = self.selection(playback, images, server)? else {
+            return Ok(false);
+        };
+        // Live playback streams only active poses. The preview keeps the
+        // selected skit's captured images resident for backwards stepping.
+        self.images
+            .retain(|id, _| next.iter().any(|p| p.resource == *id));
+        // A newly loaded one-tick frame must be drawn before its script can advance.
+        Ok(self.shown.as_ref() == Some(&next))
     }
     pub fn prepare(&mut self, commands: &mut Commands) {
         if !self.layers.is_empty() {
@@ -276,9 +257,6 @@ impl Artwork {
         let Some(playback) = playback else {
             self.images.clear();
             self.shown = None;
-            for canvas in &mut self.canvases {
-                bind_image(materials, &canvas.surface, &canvas.image)?;
-            }
             for layer in &mut self.layers {
                 commands.entity(layer.entity).remove::<Composition>();
                 layer.show(false, commands);
@@ -365,50 +343,43 @@ impl Artwork {
         self.layers[1].show(true, commands);
         for (index, layer) in self.layers[2..].iter_mut().enumerate() {
             let Some(portrait) = scene.portraits.values().nth(index) else {
-                let canvas = &mut self.canvases[index];
-                bind_image(materials, &canvas.surface, &canvas.image)?;
                 commands.entity(layer.entity).remove::<Composition>();
                 layer.show(false, commands);
                 continue;
             };
             let selection = &selected[index];
-            let canvas = &mut self.canvases[index];
-            match &selection.images {
-                PortraitImages::State(handle) => {
-                    bind_image(materials, &canvas.surface, handle)?;
-                    commands.entity(layer.entity).remove::<Composition>();
+            if self.shown.as_ref().and_then(|shown| shown.get(index)) != Some(selection) {
+                let canvas = &mut self.canvases[index];
+                let asset = &catalog.portraits[&portrait.resource];
+                let format = source_format(asset, &selection.sources, images)?;
+                let size = std::array::from_fn(|axis| asset.size[axis] * asset.scale[axis]);
+                let runs = tile_runs(asset, &selection.tiles, format)?;
+                if canvas.layout != Some((size, format)) {
+                    // Give the new layout its own image so the material cannot
+                    // keep the previous texture bound.
+                    canvas.image = images.add(canvas_image(size, format));
+                    canvas.layout = Some((size, format));
+                    let mut surface = materials
+                        .get_mut(&canvas.surface)
+                        .context("portrait material is absent")?;
+                    surface.source = canvas.image.clone();
+                    surface.sampling = canvas.image.clone();
+                    surface.frame_mask = canvas.image.clone();
+                    surface.color_mask = canvas.image.clone();
                 }
-                PortraitImages::Tiles(sources, _)
-                    if self.shown.as_ref().and_then(|shown| shown.get(index))
-                        != Some(selection) =>
-                {
-                    let asset = &catalog.portraits[&portrait.resource];
-                    let format = source_format(asset, sources, images)?;
-                    let size = std::array::from_fn(|axis| asset.size[axis] * asset.scale[axis]);
-                    let runs = tile_runs(asset, &portrait.tiles, format)?;
-                    if canvas.layout != Some((size, format)) {
-                        // A new image, not a resized one: the material can then
-                        // never keep the previous texture bound.
-                        canvas.image = images.add(canvas_image(size, format));
-                        canvas.layout = Some((size, format));
-                    }
-                    bind_image(materials, &canvas.surface, &canvas.image)?;
-                    self.generation += 1;
-                    commands.entity(layer.entity).insert(Composition {
-                        target: canvas.image.id(),
-                        generation: self.generation,
-                        size,
-                        format,
-                        sources: sources.iter().map(Handle::id).collect(),
-                        runs: runs.into(),
-                    });
-                }
-                PortraitImages::Tiles(..) => {}
+                self.generation += 1;
+                commands.entity(layer.entity).insert(Composition {
+                    target: canvas.image.id(),
+                    generation: self.generation,
+                    size,
+                    format,
+                    sources: selection.sources.iter().map(Handle::id).collect(),
+                    runs: runs.into(),
+                });
             }
             let next = next_scene.and_then(|(s, _, a)| {
-                let id = scene.portraits.keys().nth(index)?;
                 s.portraits
-                    .get(id)
+                    .get(&selection.slot)
                     .filter(|p| p.resource == portrait.resource)
                     .map(|p| (p, a))
             });
@@ -464,34 +435,6 @@ fn load_image(server: &AssetServer, path: &str) -> Handle<Image> {
         })
         .load(path.to_owned())
 }
-fn bind_image(
-    materials: &mut Assets<Surface>,
-    surface: &Handle<Surface>,
-    image: &Handle<Image>,
-) -> Result<()> {
-    let current = materials
-        .get(surface)
-        .context("portrait material is absent")?;
-    if [
-        &current.source,
-        &current.sampling,
-        &current.frame_mask,
-        &current.color_mask,
-    ]
-    .into_iter()
-    .all(|handle| handle.id() == image.id())
-    {
-        return Ok(());
-    }
-    let mut surface = materials
-        .get_mut(surface)
-        .context("portrait material is absent")?;
-    surface.source = image.clone();
-    surface.sampling = image.clone();
-    surface.frame_mask = image.clone();
-    surface.color_mask = image.clone();
-    Ok(())
-}
 
 fn canvas_image(size: [u32; 2], format: TextureFormat) -> Image {
     let mut image = Image::new_uninit(
@@ -530,7 +473,7 @@ fn source_format(
                 == std::array::from_fn(|axis| source.size[axis] * asset.scale[axis])
                 && *format.get_or_insert(descriptor.format) == descriptor.format,
             "portrait image {} differs from its portrait's resolution or texture format",
-            source.texture
+            source.image
         );
     }
     Ok(format.unwrap())
@@ -632,23 +575,20 @@ pub(super) fn centered(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_content::skit::PortraitImage;
+    use resonance_content::skit::document::portraits::Cutout;
 
     #[test]
     fn block_maps_become_block_aligned_copies_of_adjacent_tiles() -> Result<()> {
-        let image = |size| PortraitImage {
-            texture: String::new(),
+        let image = |size| Cutout {
+            name: String::new(),
+            image: String::new(),
             size,
         };
         let asset = PortraitAsset {
             size: [24, 16],
             scale: [2; 2],
             images: vec![image([24, 16]), image([8, 8])],
-            states: Default::default(),
-            native_states: Default::default(),
-            initial: String::new(),
             tracks: Default::default(),
-            layers: Default::default(),
         };
         let tile = |image, block| PortraitTile { image, block };
         let mut tiles = vec![

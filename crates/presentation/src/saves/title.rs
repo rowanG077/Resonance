@@ -396,6 +396,7 @@ mod tests {
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
         ));
         fs::create_dir(&directory)?;
+        resonance_content::library::init_mod(&directory)?;
         let ready = format!(
             "ready.{}",
             std::path::Path::new(&dialogue.textures[0].path)
@@ -591,6 +592,7 @@ mod options_tests {
         doc.confirmations
             .insert("forget_arte_paths".into(), "Forget the other path?".into());
         let output = tempfile::tempdir()?;
+        resonance_content::library::init_mod(output.path())?;
         let physical = output.path().join(options::PATH);
         fs::create_dir_all(physical.parent().unwrap())?;
         fs::write(physical, serde_json::to_vec_pretty(&doc)?)?;

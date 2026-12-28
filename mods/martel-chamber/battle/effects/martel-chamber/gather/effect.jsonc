@@ -29,7 +29,7 @@
       "visual": {"blend": "additive", "texture": {"kind": "atlas", "slot": "bank-0"}}
     }
   },
-  "programs": [[
+  "programs": {"main": [
     {"kind": "spawn", "particle": "spark"},
     {"kind": "spawn", "particle": "light", "birth": {"offset": [195, 130, 0], "velocity": [-13, 0, 0], "angles": [-90, 53, 0]}},
     {"kind": "spawn", "particle": "light", "birth": {"offset": [98, 130, 169], "velocity": [-6.5333, 0, -11.2667], "angles": [-90, 106, 0]}},
@@ -37,7 +37,7 @@
     {"kind": "spawn", "particle": "light", "birth": {"offset": [-195, 130, 0], "velocity": [13, 0, 0], "angles": [-90, 212, 0]}},
     {"kind": "spawn", "particle": "light", "birth": {"offset": [-98, 130, -169], "velocity": [6.5333, 0, 11.2667], "angles": [-90, 265, 0]}},
     {"kind": "spawn", "particle": "light", "birth": {"offset": [98, 130, -169], "velocity": [-6.5333, 0, 11.2667], "angles": [-90, 318, 0]}}
-  ]],
+  ]},
   "artwork": {
     "models": {
       "0": {"layers": [{"mesh": "battle/effects/martel-chamber/glass-choir/shard.glb", "materials": [{"meshes": [0]}]}]}

@@ -217,7 +217,7 @@ pub(super) fn menu_image(server: &AssetServer, path: String, repeat: bool) -> Ha
                 ..ImageSamplerDescriptor::linear()
             });
         })
-        .load(path)
+        .load(crate::texture::model_path(&path))
 }
 
 fn menu_repeat(spec: &MenuArt, index: usize, repeat: bool) -> [bool; 2] {
@@ -742,7 +742,7 @@ impl MenuArtwork {
     pub(super) fn prepared_inputs(&self) -> crate::input_icons::Prepared {
         crate::input_icons::Prepared {
             atlas: self.input_atlas.clone(),
-            image: self.input_image(),
+            image: self.input_image().clone(),
         }
     }
 
@@ -1082,8 +1082,8 @@ impl MenuArtwork {
     pub(super) fn input_material(&self) -> Handle<Surface> {
         self.materials[&MaterialKey::InputIcons].material.clone()
     }
-    pub(super) fn input_image(&self) -> Handle<Image> {
-        self.materials[&MaterialKey::InputIcons].image.clone()
+    pub(super) fn input_image(&self) -> &Handle<Image> {
+        &self.materials[&MaterialKey::InputIcons].image
     }
     #[cfg(test)]
     pub(super) fn images(&self) -> impl Iterator<Item = &Handle<Image>> {

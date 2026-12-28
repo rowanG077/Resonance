@@ -64,6 +64,27 @@ fn shared_music_capture_pins_mod_streams_and_reads_only_small_playback_metadata(
     Ok(())
 }
 
+#[cfg(feature = "media-export")]
+#[test]
+fn exporting_named_music_checks_the_whole_stream_and_preserves_its_bytes() -> Result<()> {
+    let fixture = Fixture::new();
+    let path = "base/media/music/theme.flac";
+    let song = resonance_asset_writer::flac::encode(1, 32000, &[12; 8192], Some(50..500))?;
+    fixture.write(path, &song);
+    let library = fixture.open(&[])?;
+    let asset = editable::Asset::open(&fixture.0.path().join("base"), &[], "music#theme")?;
+    let mut stream = asset.reader()?;
+    let original = library.snapshot().open_stream("music#theme")?;
+    assert!(stream.identity()? == original.identity()?);
+    let mut exported = Vec::new();
+    stream.read_to_end(&mut exported)?;
+    assert_eq!(exported, song);
+    // Keep the header and first block intact, but truncate the last block.
+    fixture.write(path, &song[..song.len() - 4]);
+    assert!(asset.reader().is_err());
+    Ok(())
+}
+
 #[test]
 fn intermediate_runtime_views_keep_the_same_snapshot_while_dependencies_expand() -> Result<()> {
     let fixture = Fixture::new();

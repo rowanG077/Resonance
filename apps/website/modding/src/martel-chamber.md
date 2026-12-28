@@ -33,8 +33,13 @@ before entering. Both pads stay off until the guardian falls.
 
 ## Build a first room you can walk around
 
-Start a separate directory, `workshop/choir`, beside the game. We'll use
-the same keys as the finished version, so load just one of these mods at
+Start a separate mod beside the game.
+
+```sh
+./resonance mod init workshop/choir
+```
+
+We'll use the same keys as the finished version, so load just one of these mods at
 a time. The first version only has the floor, architecture, camera and
 a way back. This gives you a place to try changes before introducing
 the battle and story.

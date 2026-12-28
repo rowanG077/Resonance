@@ -119,10 +119,11 @@ impl Handles {
     }
 }
 
-/// Prepare the first program and its child effects for the standalone viewer.
+/// Prepare the selected program and its child effects for the standalone viewer.
 pub fn preview_effect(
     files: &resonance_content::prepared::Files,
     source: &Arc<resonance_content::battle_effect::SourceBank>,
+    member: u16,
 ) -> Result<(
     resonance_battle::EffectBank,
     super::RenderEffect,
@@ -140,7 +141,7 @@ pub fn preview_effect(
         &Default::default(),
     )?;
     let mut requests = battle::ActionResources::default();
-    requests.effect_member(&bank, 0)?;
+    requests.effect_member(&bank, member)?;
     let request = &requests.effects[&resource];
     battle::effect_program::validate_owner(request, None)
         .context("prepare effect origins for preview without a fighter")?;

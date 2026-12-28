@@ -21,6 +21,7 @@ fn publish_named_title_fields_fixture() -> Result<()> {
     let source = directory("RESONANCE_TEST_ASSETS")?;
     let output = directory("RESONANCE_NAMED_TITLE_FIELDS")?;
     fs::create_dir(&output).context("title fixture destination must be new")?;
+    resonance_content::library::init_mod(&output)?;
     let mut snapshot = resonance_content::library::Library::open(&source, &[])?.snapshot();
     for id in [474, 531] {
         let field = snapshot.field(id)?;
@@ -222,6 +223,7 @@ fn named_battle_worker_retains_mod_selection_and_rechecks_edits() -> Result<()> 
     use crate::{battle::Entry, loading, new_game};
     let root = directory("RESONANCE_TEST_ASSETS")?;
     let modification = tempfile::tempdir()?;
+    resonance_content::library::init_mod(modification.path())?;
     let owner = modification.path().join("audio/music");
     fs::create_dir_all(&owner)?;
     let base = Library::open(&root, &[])?;

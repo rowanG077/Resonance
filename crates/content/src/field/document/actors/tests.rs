@@ -32,11 +32,14 @@ fn named_rosters_aliases_and_banks_preserve_order_targets_and_mod_capture() -> R
             "native_models":{"1":"models/field/hero","2":"models/field/story"}
         }}),
     )?;
+    fs::create_dir_all(base.path().join("media/hero"))?;
+    fs::write(base.path().join("media/hero/body.ktx2"), b"body")?;
     for name in ["hero", "story", "zz-absent", "local"] {
         write(
             base.path(),
             &format!("models/field/{name}/model.jsonc"),
-            json!({"parts":[{"mesh":"body.glb","clips":[{"motion":"base.glb","slots":[12],"banks":[77]}]}]}),
+            json!({"parts":[{"mesh":"body.glb","textures":["hero#body"],
+                "clips":[{"motion":"base.glb","slots":[12],"banks":[77]}]}]}),
         )?;
     }
     fs::write(
@@ -46,11 +49,22 @@ fn named_rosters_aliases_and_banks_preserve_order_targets_and_mod_capture() -> R
             &[],
         )?,
     )?;
-    write(base.path(), ANIMATIONS, json!({"77":"greeting"}))?;
+    fs::write(base.path().join("media/hero/wave.glb"), b"unopened")?;
+    write(
+        base.path(),
+        ANIMATIONS,
+        json!({
+            "77":{"name":"greeting","resource":78},
+            "78":{"name":"Welcome: alternate","resource":79},
+            "79":{"name":"wave","motion":"hero#wave"}
+        }),
+    )?;
     write(
         base.path(),
         ANIMATION_BINDINGS,
-        json!({"joint_maps":{"hero/to/hero":{"root":"root"}},"banks":{"77":[
+        json!({"rigs":{"body.glb":[{"id":0,"name":"root"}]},
+            "tracks":{"79":[{"id":0,"name":"root"}]},
+            "joint_maps":{"hero/to/hero":{"root":"root"}},"banks":{"77":[
             {"actors":["models/field/hero","models/field/zz-absent"],"parts":[0],"motion":"hello.glb","joint_map":"hero/to/hero"},
             {"actors":["models/field/story"],"parts":[0],"motion":"story.glb","resource_slot":8},
             {"actors":["models/field/story"],"parts":[0],"motion":"story-later.glb","resource_slot":4}
@@ -67,9 +81,13 @@ fn named_rosters_aliases_and_banks_preserve_order_targets_and_mod_capture() -> R
     let assemble = |snapshot: &mut crate::library::Snapshot| -> Result<_> {
         let actors: Actors = snapshot.json("fields/fixture/actors.jsonc", 65536)?;
         let namespace = snapshot.library().clone();
-        actors.assemble(&namespace, &mut |p| snapshot.read(p, 65536), None)
+        actors.assemble(&namespace, snapshot, None)
     };
     let library = Library::open(base.path(), &[])?;
+    let mappings = library.document::<AnimationMappings>(ANIMATIONS)?;
+    assert_eq!(mappings.target(77)?, "greeting");
+    assert_eq!(mappings.resource(77)?, 79);
+    assert_eq!(mappings.motion(77)?, "hero#wave");
     let handles = library.catalogue::<Model>()?;
     let hero = u32::try_from(handles.resolve(&ModelKey::new("models/field/hero")?)?)?;
     assert_eq!(hero, 0, "catalogue handle zero is a real model");
@@ -82,8 +100,14 @@ fn named_rosters_aliases_and_banks_preserve_order_targets_and_mod_capture() -> R
         [hero, story, local]
     );
     assert_eq!(routes[&9], local);
+    let texture = &actors[0].parts[0].textures[0];
+    assert_eq!(texture, "hero#body");
+    assert_eq!(&*captured.read(texture, 65536)?, b"body");
     assert_eq!(actors[0].parts[0].clips.len(), 1);
     assert_eq!(actors[0].parts[0].clips[0].motion, "hello.glb");
+    let fallback = &actors[2].parts[0].clips[0];
+    assert_eq!(fallback.animation_resource, Some(77));
+    assert_eq!(fallback.motion, "hero#wave");
     assert_eq!(
         actors[0].parts[0].clips[0].joints.get("root"),
         Some(&Some("root".into()))
@@ -131,7 +155,7 @@ fn named_rosters_aliases_and_banks_preserve_order_targets_and_mod_capture() -> R
     // Visibility belongs to the selected model, while native routes remain explicit.
     let selected: Actors = serde_json::from_value(json!({"models":["models/field/hero",
         {"model":"models/field/hero","hidden_geometry":[]}],"native_models":{"0":"models/field/hero"}}))?;
-    let (actors, routes) = selected.assemble(&modified, &mut |p| captured.read(p, 65536), None)?;
+    let (actors, routes) = selected.assemble(&modified, &mut captured, None)?;
     assert_eq!(actors.len(), 1);
     assert_eq!(routes[&0], hero);
     Ok(())
@@ -157,6 +181,18 @@ fn actor_documents_reject_ambiguous_names_recursion_and_old_numeric_selections()
     }
     assert!(serde_json::from_value::<Actors>(json!({"models":[1]})).is_err());
     assert!(serde_json::from_value::<Actors>(json!({"animations":[77]})).is_err());
+    for invalid in [
+        json!({"77":"greeting"}),
+        json!({"77":{"name":"greeting","resource":78}}),
+        json!({"77":{"name":"greeting","resource":78},"78":{"name":"wave","resource":77}}),
+        json!({"77":{"name":"greeting","resource":78,"motion":"wave.glb"},
+               "78":{"name":"wave","motion":"wave.glb"}}),
+    ] {
+        assert!(
+            serde_json::from_value::<AnimationMappings>(invalid.clone()).is_err(),
+            "{invalid}"
+        );
+    }
     assert!(
         serde_json::from_value::<AnimationBinding>(
             json!({"actors":[1],"parts":[0],"motion":"a.glb"})

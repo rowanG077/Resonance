@@ -60,7 +60,7 @@ impl<'de> Deserialize<'de> for Unique {
     }
 }
 
-pub(crate) fn decode(bytes: &[u8]) -> anyhow::Result<Value> {
+pub fn decode(bytes: &[u8]) -> anyhow::Result<Value> {
     let mut json = bytes.to_vec();
     let mut cursor = 0;
     let mut quoted = false;

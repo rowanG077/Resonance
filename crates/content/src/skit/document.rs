@@ -20,6 +20,7 @@ mod tests;
 pub struct Definition {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
+    #[asset_schema(as = "crate::media::links::ScriptFile")]
     pub script: String,
     #[serde(default = "allow_skip", skip_serializing_if = "is_allowed")]
     pub allow_skip: bool,
@@ -230,19 +231,19 @@ impl Media {
     }
 
     pub fn playback_rate(&self, source_rate: u32) -> Result<u32> {
-        let rate = (f64::from(source_rate) * self.speed).floor();
+        let rate = (f64::from(source_rate) * self.speed).floor() as u32;
         ensure!(
-            rate.is_finite() && (8000.0..=96000.0).contains(&rate),
-            "skit media speed produces an invalid playback rate"
+            crate::field_audio::VOICE_RATES.contains(&rate),
+            "skit media speed produces a playback rate of {rate} Hz, expected 8000–96000 Hz"
         );
-        Ok(rate as u32)
+        Ok(rate)
     }
 }
 
 fn resolve_voices(
     voices: &BTreeSet<crate::sound::Key>,
     sounds: &Catalogue<crate::sound::Definition>,
-    read: &mut impl FnMut(&str, usize) -> Result<Option<Arc<[u8]>>>,
+    mut reader: impl crate::media::Reader,
 ) -> Result<BTreeMap<crate::sound::Key, SkitMedia>> {
     voices
         .iter()
@@ -259,7 +260,7 @@ fn resolve_voices(
                 unreachable!()
             };
             source.validate()?;
-            let media = match source.clone() {
+            let media = match source.resolve(&mut reader)? {
                 crate::field_audio::speech::Source::Silence { silence } => SkitMedia {
                     voice: None,
                     frames: silence.frames,
@@ -267,12 +268,9 @@ fn resolve_voices(
                         .playback_rate(sample_rate.unwrap_or(silence.sample_rate))?,
                 },
                 crate::field_audio::speech::Source::Wave(path) => {
-                    let mut voice = crate::field_audio::Voice::from_wave(
-                        &path,
-                        None,
-                        &required(read, &path, 129 << 20)?,
-                    )
-                    .with_context(|| format!("skit voice {key}: {path}"))?;
+                    let mut voice =
+                        crate::field_audio::Voice::from_wave(&path, None, &reader.read(&path)?)
+                            .with_context(|| format!("skit voice {key}: {path}"))?;
                     voice.sample_rate = Media::default()
                         .playback_rate(sample_rate.unwrap_or(voice.source_sample_rate))?;
                     SkitMedia {
@@ -285,14 +283,6 @@ fn resolve_voices(
             Ok((key.clone(), media))
         })
         .collect()
-}
-
-fn required(
-    read: &mut impl FnMut(&str, usize) -> Result<Option<Arc<[u8]>>>,
-    path: &str,
-    limit: usize,
-) -> Result<Arc<[u8]>> {
-    read(path, limit)?.with_context(|| format!("missing selected skit resource {path}"))
 }
 
 fn metadata(
@@ -311,6 +301,9 @@ fn metadata(
     preview.sort();
     for (_, key) in bindings.iter() {
         definitions.get(key)?;
+    }
+    for (_, key) in portrait_bindings.portraits.iter() {
+        portrait_catalogue.get(key)?;
     }
     // The library has admitted each definition. Preview entries come from those same keys.
     Ok(SkitCatalog {
@@ -466,7 +459,6 @@ pub fn capture_assets<'a>(
     cancelled: &impl Fn() -> bool,
 ) -> Result<()> {
     let mut voices = BTreeSet::new();
-    let mut portraits = BTreeSet::new();
     for reference in resources {
         ensure!(!cancelled(), "skit preparation cancelled");
         snapshot.library().validate_asset(reference)?;
@@ -482,19 +474,20 @@ pub fn capture_assets<'a>(
         } else if reference.family == portraits::Document::FAMILY {
             let key = portraits::Key::new(reference.key.clone())?;
             let handle = catalog.portrait_handle(&key)?;
-            if !catalog.portraits.contains_key(&handle) {
-                snapshot.capture_resource(&key)?;
-                portraits.insert(key);
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                catalog.portraits.entry(handle)
+            {
+                let pose = snapshot.capture_resource(&key)?;
+                slot.insert(pose.prepare(snapshot, cancelled)?);
             }
         }
     }
     let sounds = snapshot.catalogue::<crate::sound::Definition>()?.clone();
-    catalog
-        .voices
-        .extend(resolve_voices(&voices, &sounds, &mut |path, limit| {
-            ensure!(!cancelled(), "skit preparation cancelled");
-            snapshot.read_optional(path, limit)
-        })?);
+    catalog.voices.extend(resolve_voices(
+        &voices,
+        &sounds,
+        snapshot.reader(cancelled),
+    )?);
     let selected = catalog
         .selected
         .as_ref()
@@ -503,15 +496,5 @@ pub fn capture_assets<'a>(
     for voice in catalog.voices.values() {
         timing.playback_rate(voice.sample_rate)?;
     }
-    catalog
-        .portraits
-        .extend(catalog.native_portraits.prepare_selected(
-            &catalog.portrait_catalogue,
-            &portraits,
-            &mut |path, limit| {
-                ensure!(!cancelled(), "skit preparation cancelled");
-                snapshot.read_optional(path, limit)
-            },
-        )?);
     catalog.validate()
 }

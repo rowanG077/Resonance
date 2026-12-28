@@ -7,7 +7,7 @@ import resonance_presentation::surface_bindings::{shadow_texture, shadow_sampler
 import resonance_presentation::native_frame::position_world_to_view;
 @if(NATIVE_IMMEDIATE_SLOT)
 import resonance_presentation::native_frame::native_immediate;
-import resonance_presentation::surface_bindings::{surface_data, sample_primary, sample_secondary, tev_input};
+import resonance_presentation::surface_bindings::{surface_data, sample_primary, sample_secondary, tev_input, surface_uv, color_texture, multiply_texture};
 @if(!WORLD_SURFACE)
 import resonance_presentation::surface_bindings::sample_toon;
 @if(CLAMP_COLOR)
@@ -95,7 +95,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         var texture_color = vec4<f32>(1.0);
         @if(VERTEX_UVS_A) {
             @if(!WORLD_SURFACE || CLAMP_COLOR)
-            let primary_uv = in.uv * material.uv_scales.xy + uv_offsets.xy;
+            let primary_uv = surface_uv(in.uv, material.uv_scales.xy, uv_offsets.xy,
+                                        (material.flags & 128u) != 0u, color_texture);
             @else
             let primary_uv = in.uv;
             let primary = tev_input(sample_primary(slot, primary_uv), red_channel);
@@ -113,7 +114,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             // Gradients precede the channel branch so absent padded UVs cost
             // no texture fetch while present channels keep their mip selection.
             @if(!WORLD_SURFACE || CLAMP_COLOR)
-            let secondary_uv = in.uv_b * material.uv_scales.zw + uv_offsets.zw;
+            let secondary_uv = surface_uv(in.uv_b, material.uv_scales.zw, uv_offsets.zw,
+                                          (material.flags & 256u) != 0u, multiply_texture);
             @else
             let secondary_uv = in.uv_b;
             let secondary_dx = dpdx(secondary_uv);

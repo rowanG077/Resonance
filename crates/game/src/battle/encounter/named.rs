@@ -644,7 +644,12 @@ impl Assets {
             ensure!(!cancelled(), "action capture cancelled");
             let captured = match captured_actions.remove(&key) {
                 Some(captured) => captured,
-                None => resonance_content::action::capture(snapshot, &key, cancelled)?,
+                None => resonance_content::action::capture_additional(
+                    snapshot,
+                    &key,
+                    cancelled,
+                    |effect| authored_effects.contains_key(effect),
+                )?,
             };
             for sound in captured.sounds {
                 audio.select_key(&mut event_audio, &sound, Role::ActionVoice)?;

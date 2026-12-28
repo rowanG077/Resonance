@@ -241,7 +241,7 @@ mod tests {
                 game: GAME.into(),
             })?,
         )?;
-        std::fs::create_dir_all(&modified)?;
+        crate::library::init_mod(&modified)?;
         let first = LocationKey::new("world/locations/first")?;
         let second = LocationKey::new("world/locations/second")?;
         let other = LocationKey::new("world/locations/other")?;

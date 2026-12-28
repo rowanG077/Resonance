@@ -64,6 +64,7 @@ where
 #[serde(deny_unknown_fields)]
 pub struct Sample {
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[asset_schema(as = "crate::package::SampleReference")]
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silence: Option<Silence>,
@@ -150,7 +151,7 @@ impl Program {
                 );
                 continue;
             }
-            relative_path(&sample.path)?;
+            recording_path(&sample.path)?;
             let bytes = match captured.entry(sample.path.clone()) {
                 std::collections::btree_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
                 std::collections::btree_map::Entry::Vacant(entry) => {

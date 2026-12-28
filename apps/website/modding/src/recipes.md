@@ -10,7 +10,8 @@ Inspect `crafting/recipes/attack-ring/recipe.jsonc` in your library. Altessa's
 Shop already offers this recipe. Leave it in place and add a cheaper
 alternative using two pieces of brass and one Rune Bottle.
 
-Create `workshop/smith/crafting/recipes/smith/brass-ring/recipe.jsonc`.
+Run `./resonance mod init workshop/smith`, then create
+`workshop/smith/crafting/recipes/smith/brass-ring/recipe.jsonc`.
 
 ```json
 {
@@ -54,9 +55,15 @@ in `game/menu/crafting.jsonc`.
 
 ## Give Lloyd a different sandwich
 
-The party already knows Sandwich at the start of a new game. Copy
-`local/steam-assets/cooking/recipes/sandwich/recipe.jsonc` to
-`workshop/lunch/cooking/recipes/sandwich/recipe.jsonc`. Work in that copy.
+The party already knows Sandwich at the start of a new game. Export its
+recipe into a separate mod.
+
+```sh
+./resonance mod init workshop/lunch
+./resonance --no-default-mods assets export cooking/recipes/sandwich/recipe.jsonc --to workshop/lunch
+```
+
+Open `workshop/lunch/cooking/recipes/sandwich/recipe.jsonc`.
 Under `cooks`, replace only the value of `"characters/lloyd"` with this
 object. Keep the surrounding comma if another cook follows.
 

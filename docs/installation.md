@@ -1,13 +1,14 @@
 # Install and play Resonance
 
 Use your installed Steam copy of *Tales of Symphonia*. The download includes
-Resonance and its importer. Allow about 15 GiB for the imported files. You can
-also add [GameCube visuals](#optional-gamecube-visuals) from one disc image.
+Resonance, its importer and `resonance-texture`, an optional tool for editing
+artwork. Allow about 15 GiB for the imported files. You can also add
+[GameCube visuals](#optional-gamecube-visuals) from one disc image.
 
 ## Choose a download
 
 Extract the [release archive](https://github.com/rowanG077/Resonance/releases)
-for your system into a writable folder outside the Steam installation.
+for your system into an empty, writable folder outside the Steam installation.
 
 | Platform | Archive ending | Graphics |
 | --- | --- | --- |
@@ -25,17 +26,14 @@ sudo apt-get install libasound2t64 libdbus-1-3 libudev1 libvulkan1 \
 ```
 
 On macOS, if Gatekeeper blocks a binary you trust, use **System Settings →
-Privacy & Security → Open Anyway**. You may need to allow both executables.
+Privacy & Security → Open Anyway**. You may need to allow each executable
+you use separately.
 
 ## Import from Steam
 
 Close Resonance. In Steam, choose **Manage → Browse local files** to find
 the folder containing `TOS.exe` and `P12E`. Open a terminal in the extracted
 Resonance folder. Replace the example path with your Steam game folder.
-
-If upgrading from the old GameCube importer, move `local/mods/000100-ghost-wolf`
-outside `local/mods` before importing. This preserves your edits and lets the
-importer install the current example.
 
 Run the first command once and the second whenever you want to play.
 
@@ -56,6 +54,27 @@ Run the first command once and the second whenever you want to play.
 A full import builds a new `local/steam-assets` library before replacing the
 old one. Allow space for both copies. Keep imported game files private and
 put your edits in separate mods under `local/mods`.
+
+The [smaller asset layout](https://github.com/rowanG077/Resonance/blob/main/docs/asset-catalogues.md)
+requires a fresh import.
+The importer preserves an existing `local/mods/000100-ghost-wolf` folder.
+Move it outside `local/mods` before importing to get the current example
+and keep any edits. If you use the optional GameCube visuals, regenerate
+that mod too.
+
+## Install a mod
+
+Extract the mod into its own numbered folder such as
+`local/mods/000300-orchard/`. Open the folder and check that `mod.jsonc`
+and `README.md` are directly inside. The README explains how to try the
+mod and may include screenshots. The manifest declares its name, version
+and compatible Resonance versions. If Resonance warns that the
+numbered folder has no manifest, check for an extra folder created by
+the ZIP extractor. Move its contents up into the numbered folder.
+
+Run `./resonance --check-mods` (`.\resonance.exe --check-mods` in
+PowerShell) to see the enabled mods in load order. Move a mod out of
+`local/mods` to disable it.
 
 ## Optional GameCube visuals
 
@@ -105,8 +124,8 @@ and `config.toml` are
 - **macOS** — `~/Library/Application Support/Resonance`
 - **Linux** — `$XDG_DATA_HOME/resonance` or `~/.local/share/resonance`
 
-For a custom location, pass `--save-directory "/path/to/player-data"` to both
-executables. Choose the parent directory of `saves/`.
+For a custom location, pass `--save-directory "/path/to/player-data"` to the
+game and importer. Choose the parent directory of `saves/`.
 
 **Learn Elemental Artes** and **Both T/S Arte Paths** apply to every save.
 If you used either option, enable it in **Customize** on the title screen

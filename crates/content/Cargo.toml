@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 [dependencies]
+resonance-formats.workspace = true
 symphonia-constants = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -23,6 +24,7 @@ diffy = { version = "=0.5.2", features = ["std"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 
 [features]
+media-export = ["resonance-asset-writer/flac-encode"]
 test-support = []
 
 [dev-dependencies]

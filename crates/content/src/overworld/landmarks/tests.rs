@@ -150,6 +150,7 @@ fn location_mod_edits_remain_local() -> Result<()> {
     let root = tempfile::tempdir()?;
     let base = root.path().join("base");
     let modified = root.path().join("mod");
+    crate::library::init_mod(&modified)?;
     fixture(&base)?;
     let original = Library::open(&base, &[])?;
     let before = Landmarks::from_catalogue(original.catalogue::<Landmark>()?)?;

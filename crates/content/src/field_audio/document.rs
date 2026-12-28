@@ -41,7 +41,7 @@ impl Speech {
         ensure!(!self.ids.is_empty(), "empty speech selection");
         ensure!(
             self.sample_rate
-                .is_none_or(|rate| (8000..=96000).contains(&rate)),
+                .is_none_or(|rate| crate::field_audio::VOICE_RATES.contains(&rate)),
             "invalid speech playback rate"
         );
         Ok(())

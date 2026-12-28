@@ -99,13 +99,13 @@ fn labels(source: &Source, library: &Path, mut art: Art<String>, font: BitmapFon
 }
 
 // Steam pairs the sorted BTLSTR row numbers with a language-specific TXB
-// directory. Dub selection redirects the recording behind the English key.
+// directory. Each dub uses the same sound key.
 fn voice_subtitles(menu: &Menu<'_>) -> Result<BTreeMap<resonance_content::sound::Key, String>> {
     let directory = menu.directory(0x8e97f0)?;
     (0..235)
         .map(|index| {
             let row = menu.word(0x7eaff0 + index * 4)?;
-            let key = crate::audio_streams::speech_key("english", "btlstr", row.try_into()?)?;
+            let key = crate::audio_streams::speech_key("btlstr", row.try_into()?)?;
             Ok((key, menu.caption(directory, index)?))
         })
         .collect()

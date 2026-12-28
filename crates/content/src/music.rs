@@ -3,7 +3,7 @@ use crate::{
     field_audio::reverb,
     resources::{Key as ResourceKey, Resource},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub type Key = ResourceKey<Definition>;
@@ -11,6 +11,7 @@ pub type Key = ResourceKey<Definition>;
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
+    #[asset_schema(as = "crate::media::links::Recording")]
     pub file: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverb: Option<reverb::Parameters>,
@@ -22,7 +23,7 @@ impl Resource for Definition {
     const ENTRY: &'static str = "music.jsonc";
 
     fn validate(&self) -> Result<()> {
-        crate::library::validate_path(&self.file)?;
+        crate::media::validate_reference(&self.file)?;
         if let Some(reverb) = self.reverb {
             reverb.validate()?;
         }
@@ -37,8 +38,14 @@ pub fn capture(
     cancelled: &impl Fn() -> bool,
 ) -> Result<crate::library::StreamReader> {
     anyhow::ensure!(!cancelled(), "music preparation cancelled");
-    anyhow::ensure!(path.ends_with(".flac"), "music must reference a FLAC file");
-    let file = snapshot.open_stream(path)?;
+    let binding = snapshot.resolve(path)?;
+    anyhow::ensure!(
+        binding.extension() == "flac" && binding.silence().is_none(),
+        "music must reference a FLAC recording: {path}"
+    );
+    let file = snapshot
+        .open_stream(path)
+        .with_context(|| format!("open music recording {path}"))?;
     anyhow::ensure!(!cancelled(), "music preparation cancelled");
     Ok(file)
 }

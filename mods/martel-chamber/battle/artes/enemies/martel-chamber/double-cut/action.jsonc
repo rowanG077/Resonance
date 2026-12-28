@@ -1,8 +1,8 @@
 {
   "motions": {
-    "rest": { "file": "meshes/monsters/golem-0058/animations/body-0.glb" },
-    "spin": { "file": "meshes/monsters/golem-0058/animations/body-32.glb" },
-    "wind": { "file": "meshes/monsters/golem-0058/animations/body-31.glb" }
+    "rest": { "file": "meshes/monsters/golem-0058/motions/body#0" },
+    "spin": { "file": "meshes/monsters/golem-0058/motions/body#32" },
+    "wind": { "file": "meshes/monsters/golem-0058/motions/body#31" }
   },
   "execution": {
     "kind": "martial",
@@ -11,18 +11,18 @@
     "events": [
       [0, {"reaction_armor": 36}],
       [0, {"pose": {"clip": "wind", "rate": 0.43, "blend": 6}}],
-      [0, {"effect": "battle/effects/martel-chamber/gather"}],
+      [0, {"effect": "battle/effects/martel-chamber/gather#main"}],
       [20, {"pose": {"clip": "spin", "rate": 0.05, "blend": 4}}],
       [30, {"animation_rate": 0.1}],
       [30, {"sound": { "cue": "audio/sounds/effects/btl/effect-060", "priority": 1 }}],
       [30, {"contact": {
         "body_bone": 25, "shape": {"kind": "cylinder"}, "radius": 88, "height": 95, "duration": 15,
-        "hit": {"kind": "slash", "power": {"percent": 72}, "arte": true, "hitstun": 10, "recoil": 0, "effect": "battle/effects/martel-chamber/glass-hit"}
+        "hit": {"kind": "slash", "power": {"percent": 72}, "arte": true, "hitstun": 10, "recoil": 0, "effect": "battle/effects/martel-chamber/glass-hit#main"}
       }}],
       [50, {"sound": { "cue": "audio/sounds/effects/btl/effect-060", "priority": 1 }}],
       [50, {"contact": {
         "body_bone": 14, "shape": {"kind": "cylinder"}, "radius": 88, "height": 95, "duration": 15,
-        "hit": {"kind": "slash", "power": {"percent": 115}, "arte": true, "hitstun": 18, "recoil": 2, "effect": "battle/effects/martel-chamber/glass-hit", "guard_pressure": 2}
+        "hit": {"kind": "slash", "power": {"percent": 115}, "arte": true, "hitstun": 18, "recoil": 2, "effect": "battle/effects/martel-chamber/glass-hit#main", "guard_pressure": 2}
       }}],
       [64, {"animation_rate": 0.05}],
       [70, {"pose": {"clip": "rest", "rate": 0.5, "blend": 18, "repeat": true}}]

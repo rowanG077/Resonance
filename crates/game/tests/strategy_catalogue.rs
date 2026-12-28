@@ -48,6 +48,7 @@ fn named_mods_change_eligibility_lanes_defaults_and_keep_saved_preset_edits() ->
         .characters =
         resonance_content::items::Characters::Named(vec![colette.clone(), raine.clone()]);
     let output = tempfile::tempdir()?;
+    resonance_content::library::init_mod(output.path())?;
     common::write_mod(output.path(), resonance_content::strategy::PATH, &doc)?;
     let modified = gameplay(
         &Library::open_paths(&root, &[output.path().to_owned()])?,

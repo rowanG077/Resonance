@@ -87,18 +87,19 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             .filter_map(|declaration| declaration.particle_visual().ok()?.texture.slot())
             .collect::<BTreeSet<_>>();
         let mut textures = BTreeMap::new();
+        let mut sheets = effect_atlas::Sheets::new(&owner);
         for slot in slots {
             let resource = residents
                 .get(&slot)
                 .with_context(|| format!("unbound resident effect atlas {slot}"))?;
             let mut texture = effect_atlas::cook(
                 source,
-                library,
+                &mut sheets,
                 &mut definition,
                 resource,
                 atlases.get(resource),
-                &owner,
                 slot,
+                effect_atlas::Layer::Color,
             )?;
             if member == 2 && slot == 0 {
                 super::fixed_atlas::append(
@@ -112,6 +113,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             }
             textures.insert(slot, vec![texture]);
         }
+        sheets.write(library)?;
         let images = textures
             .values()
             .flatten()
@@ -289,11 +291,17 @@ mod tests {
                 binding.palette_set(),
                 particle.template()?.state.palettes[0],
             )?;
+            let page = resonance_importer::media::read(output.path(), &texture.images[image].path)?;
             let levels = resonance_asset_writer::texture::ktx2(&read_document(
                 output.path(),
-                &texture.images[image].path,
+                page.source.as_str(),
             )?)?;
-            let rgba = &levels[0].rgba;
+            let p = &levels[0];
+            let rgba = resonance_asset_writer::texture::rgba_region(
+                [p.width, p.height],
+                &p.rgba,
+                page.region().unwrap_or([0, 0, p.width, p.height]),
+            )?;
             assert_eq!(rgba.chunks_exact(4).all(|p| p[3] == 255), opaque, "{name}");
             assert!(rgba.chunks_exact(4).any(|p| p[3] > 128), "{name}");
         }

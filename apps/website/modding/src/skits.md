@@ -6,9 +6,40 @@ artwork. Let's change the notification title and first spoken line of
 To start with a blank script and direct the cast yourself, try
 [Just Like the Professor](just-like-the-professor.md).
 
+## Preview a skit
+
+Pass the skit key to play the conversation in a loop.
+
+```sh
+./resonance --no-default-mods --preview-skit skits/an-assassin
+```
+
+The preview uses a fresh New Game party, skips notification requirements
+and leaves your saves untouched. Add `--mod workshop/stranger` after
+creating the mod below. Use `--silent` to skip audio output.
+
+| Key | Action |
+| --- | --- |
+| Space | Pause or resume |
+| Left / Right | Pause and step back or forward one tick |
+| I | Pause and list the current poses, animation recipes, cutout paths and positions in the terminal |
+| Enter | Advance dialogue or confirm a choice |
+| Up / Down | Select a reply |
+| Backspace | Advance dialogue or cancel a choice when allowed |
+| Home | Return to the start and clear recorded choices |
+| R | Reload scripts, definitions and artwork. While paused, replay your inputs to the same tick. |
+| Escape | Close the preview |
+
+To try a different reply, step back to the choice and make a new
+selection. While paused, each dialogue key advances one tick so you can see its effect.
+Stepping stops the current audio. Resume to hear subsequent cues, or
+press Home to hear the whole exchange. Use the game to test when
+the notification appears and what happens after the skit ends.
+
 ## Change the notification title
 
-Save this as `workshop/stranger/skits/an-assassin/skit.patch.sym`.
+Run `./resonance mod init workshop/stranger`, then save this as
+`workshop/stranger/skits/an-assassin/skit.patch.sym`.
 
 ```text
 script assets;
@@ -51,8 +82,15 @@ skits already watched.
 
 ## Choose when a skit appears
 
-To try the same prompt in [Moonlit Pass](fields.md), copy
-`skits/an-assassin/skit.jsonc` into a separate mod at the same path.
+To try the same prompt in [Moonlit Pass](fields.md), export the skit
+into a separate mod.
+
+```sh
+./resonance mod init workshop/pass-skit
+./resonance --no-default-mods assets export skits/an-assassin/skit.jsonc --to workshop/pass-skit
+```
+
+Open `workshop/pass-skit/skits/an-assassin/skit.jsonc`.
 In `notification`, replace `"location": "sylvarant"` with
 `"location": {"field": "fields/moonlit-pass"}`. Enable Moonlit Pass
 and your new mod together. The story and party requirements still apply.
@@ -94,13 +132,13 @@ from `localization/english/skits/an-assassin/scenario.messages` in your library.
 ```
 
 ```sh
-./resonance --no-default-mods --mod workshop/stranger --save-directory local/modding-player
+./resonance --no-default-mods --mod workshop/stranger --preview-skit skits/an-assassin
 ```
 
-Select English text and play the skit. Watch the first subtitle and the
+Watch the first subtitle and the
 time it stays on screen. Changing the words leaves the voice, talking animation
 and media waits intact. To refine the wording, edit the existing diff
-and replay. Restart for edits to the title patch.
+and press R.
 
 Keep the timing instructions, voice cues and `media.speed` when editing
 [translated lines](localization.md#translate-dialogue). Even a
@@ -112,70 +150,114 @@ New notifications need no entry there.
 
 ## Repaint a portrait
 
-The beginning of the script loads several poses for each character.
-Follow Lloyd's neutral pose to `portraits/lloyd/neutral/portrait.jsonc`.
-The imported portrait uses `kind: "states"`, a 200 × 248 coordinate canvas
-and `initial: "state-0005"`.
+A pose uses ordinary KTX2 textures. The first entry in `images` is the
+base. The other entries are cutouts that the animation copies onto it.
+Press I in the preview when you see the frame you want. The terminal
+shows the cutouts currently on each canvas. Their coordinates are the
+ones you can pass to `portraits::layer`, even with higher-resolution art.
 
-1. Prepare a visible test edit to a copy of the image referenced by
-   `state-0005`. Preserve the alpha channel and use
-   [KTX2 with linear transfer](interface.md#replace-pixels-while-keeping-the-layout).
-2. Place the edited file at
-   `workshop/stranger/portraits/lloyd/neutral/states/state-0005.ktx2`.
-3. Restart, replay the skit and watch the eyes and mouth. If your change
-   disappears during speech or a blink, check which other states the
-   animation selects. Apply the corresponding edit to each required state.
+To see all the frames available for Lloyd's eyes, inspect his neutral
+pose in the library.
 
-A state is an assembled image. Start with `initial` to see the face
-as it first appears. The `resting` file can be a base before the eyes
-and mouth have been placed. Changing this shared pose affects other
-skits using it too. A repaint needs no metadata or binding edits.
+```sh
+./resonance --no-default-mods --check-mods portraits/lloyd/neutral/portrait.jsonc
+```
 
-### Trace the original expression
+Look under `portraits/lloyd/neutral/`. Lloyd's base is `base.ktx2`.
+The eye frames are `cutout-0001.ktx2` and `cutout-0002.ktx2`. His mouth
+uses `cutout-0003.ktx2` and `cutout-0004.ktx2`. Export the first eye
+frame into the mod and decode it to PNG.
 
-If a new face keeps the old mouth, check **both** the image and timeline
-in [`create_portrait`](just-like-the-professor.md#make-the-first-exchange-play).
-Follow the requests through these files under `bindings/`.
+```sh
+./resonance --no-default-mods assets export portraits/lloyd/neutral/cutout-0001.ktx2 --to workshop/stranger
+./resonance-texture decode workshop/stranger/portraits/lloyd/neutral/cutout-0001.ktx2 --output eyes.png
+```
 
-| File | What to look for |
-| --- | --- |
-| `portraits.jsonc` | Lloyd's selector `851968` names `portraits/lloyd/neutral`. |
-| `portrait-tracks.jsonc` | Timeline `851968` uses recipe `0`. It controls eye, mouth and body frames. |
-| `portrait-copies.jsonc` | Known combinations use the matching full state. Other tile copies still use the original cutouts. |
+Edit `eyes.png`, keeping its dimensions and alpha channel. Convert it
+back to [BC7 with linear transfer](interface.md#replace-pixels-while-keeping-the-layout)
+and check which mod supplies the texture.
 
-Check the script's talking and expression commands as well. A pose's
-filename alone won't tell you which animation is playing.
+```sh
+./resonance-texture convert eyes.png --transfer linear --output workshop/stranger/portraits/lloyd/neutral/cutout-0001.ktx2
+./resonance --no-default-mods --mod workshop/stranger --check-mods portraits/lloyd/neutral/cutout-0001.ktx2
+```
+
+The targeted check also compares the texture format and resolution scale
+with the rest of the pose. Press R in the preview. The edit follows
+Lloyd through every mouth movement
+that uses this eye frame. Repaint the second eye frame the same way
+to change his blink. A texture edit needs no changes to the portrait
+definition, script or bindings.
+
+## Make an imported portrait speak
+
+Create `workshop/stranger/skits/lookout/skit.jsonc` with
+`{"script":"skits/lookout/scene.sym"}`. Save this as `scene.sym`
+beside it.
+
+```text
+script field;
+use game::field;
+use game::portraits;
+use game::skits;
+
+asset Lloyd: portraits::Portrait = "portraits/lloyd/neutral";
+
+pub task entry() {
+    let face = portraits::create(Lloyd, 320.0, 200.0);
+    skits::subtitle("Did you hear that?");
+    portraits::talking(face, true);
+    await field::wait_ticks(120ticks);
+    portraits::talking(face, false);
+    await field::wait_ticks(90ticks);
+}
+```
+
+```sh
+./resonance --no-default-mods --mod workshop/stranger --preview-skit skits/lookout
+```
+
+Lloyd blinks automatically. Each actor has its own talking switch.
+The switch animates the mouth of an imported pose with a mouth track.
+The script supplies the words and timing separately.
+
+To hold a particular mouth frame, use
+`portraits::layer(face, "cutout-0003", 88, 176);`. A layer takes over
+the imported animation at that position. The eyes keep moving. Call
+`portraits::talking` again to hand the mouth back to its animation.
+
+### Trace the original animation
+
+The artwork and timeline are separate arguments to
+[`create_portrait`](just-like-the-professor.md#make-the-first-exchange-play).
+In `bindings/portraits.jsonc`, selector `851968` names
+`portraits/lloyd/neutral`. In `bindings/portrait-tracks.jsonc`, timeline
+`851968` uses recipe `0`. Its three tracks control the eyes, mouth and
+body. A frame with `"image": 1` copies the second entry in `images`,
+so preserve the order when editing an imported pose. In an imported
+timeline, image zero copies from the current canvas. The named
+`portraits::create` command selects the matching timeline automatically
+when the pose has one original selector and a matching recipe.
 
 ## Animate a portrait
 
-For your own pose, choose one representation in
-`portraits/<character>/<pose>/portrait.jsonc`.
-
-- **`states`** uses a canvas `size`, an `initial` name and a `states` map
-  from names to complete KTX2 files. A frame can select a whole image
-  with `"action": {"state": "eyes-closed"}`.
-- **`layered`** names a `base` from the `images` map. Each entry gives
-  an `image` path and coordinate `size`. Use a new pose key for this
-  format. Poses with original copy bindings require full states.
-
-For example, a layered pose at `portraits/scout/neutral/portrait.jsonc`
-can define a blink with two patches for the eyes.
+Create `portraits/scout/neutral/portrait.jsonc` in your mod. Name each
+image so your tracks and scripts can refer to it. This pose blinks by
+alternating two eye cutouts.
 
 ```json
 {
-  "kind": "layered",
-  "base": "face",
-  "images": {
-    "face": {"image": "portraits/scout/neutral/face.ktx2", "size": [200, 248]},
-    "open": {"image": "portraits/scout/neutral/open.ktx2", "size": [80, 24]},
-    "closed": {"image": "portraits/scout/neutral/closed.ktx2", "size": [80, 24]}
-  },
+  "images": [
+    {"name": "face", "image": "portraits/scout/neutral/face.ktx2", "size": [200, 248]},
+    {"name": "open", "image": "portraits/scout/neutral/open.ktx2", "size": [80, 24]},
+    {"name": "closed", "image": "portraits/scout/neutral/closed.ktx2", "size": [80, 24]}
+  ],
   "tracks": {
     "blink": {
       "repeat": true,
       "frames": [
-        {"duration_ticks": 180, "action": {"layer": {"image": "open", "position": [64, 128]}}},
-        {"duration_ticks": 8, "action": {"layer": {"image": "closed", "position": [64, 128]}}}
+        {"duration_ticks": 180, "layer": {"image": "open", "position": [64, 128]}},
+        {"duration_ticks": 8, "layer": {"image": "closed", "position": [64, 128]}}
       ]
     }
   }
@@ -188,8 +270,10 @@ the patch can be at most 136 × 120. Keep the same texture format and
 whole-number resolution scale across the base and patches.
 
 Frames run in order. Each needs a positive `duration_ticks`. Omit
-`action` to keep the canvas unchanged. With `repeat` off, the last
-frame stays visible. End a one-shot blink on open eyes.
+`layer` to keep the canvas unchanged. With `repeat` off, the last
+frame stays visible. End a one-shot blink on open eyes. Starting another
+named track replaces the current named track. Placing a cutout with
+`portraits::layer` leaves the named track running.
 
 ### Try the blink
 
@@ -213,6 +297,6 @@ pub task entry() {
 }
 ```
 
-Restart and play the skit from the same save. Look for two blinks
-before control returns. Remove the `skit.script` assignment to restore
+Reload `skits/an-assassin` in the preview. Look for two blinks
+in 400 ticks. Remove the `skit.script` assignment to restore
 the dialogue and the original numbered timelines.

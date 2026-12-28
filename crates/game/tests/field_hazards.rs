@@ -44,8 +44,7 @@ fn room(map: u32, position: [f32; 3]) -> FieldSession {
             .unwrap()
             .select((251..=266).map(common::original))
             .unwrap(),
-        attachments: resonance_game::field::attachments::prepare(&assets, |path| files.read(path))
-            .unwrap(),
+        attachments: resonance_game::field::attachments::prepare(&assets, &*files).unwrap(),
         menu_files: files,
         ..Default::default()
     };

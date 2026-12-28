@@ -1,5 +1,5 @@
 use super::*;
-use crate::animation::transform_point;
+use crate::{animation::transform_point, media::plain};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -171,12 +171,12 @@ fn trail_edits_follow_named_joints_and_shared_or_inline_materials() -> Result<()
         read_weapon(
             serde_json::from_value(definition.clone())?,
             diagnostics,
-            &mut |path| {
+            plain(|path| {
                 files
                     .get(path)
                     .cloned()
                     .with_context(|| format!("missing file {path}"))
-            },
+            }),
         )
     };
     let strict = Diagnostics::new(true);
@@ -266,12 +266,12 @@ fn model_edits_supply_combat_rigs_and_named_attachments_without_sidecars() -> Re
                 ("glow.glb", glow.clone().into()),
             ]
             .into();
-            serde_json::from_value::<Model>(definition.clone())?.prepare(&mut |path| {
+            serde_json::from_value::<Model>(definition.clone())?.prepare(plain(|path| {
                 files
                     .get(path)
                     .cloned()
                     .with_context(|| format!("unexpected file {path}"))
-            })
+            }))
         };
     let original = load(&definition, &geometry)?;
     assert_eq!(original.rig.attachments[&0], 1);

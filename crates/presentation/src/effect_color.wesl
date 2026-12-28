@@ -1,14 +1,19 @@
 
 fn sample_bytes(map: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
-    // Filter on the atlas's 1/128-texel grid, retaining whole color bytes.
-    let size = vec2<i32>(textureDimensions(map));
+    return sample_region_bytes(map, uv, vec4<i32>(0));
+}
+
+fn sample_region_bytes(map: texture_2d<f32>, uv: vec2<f32>, region: vec4<i32>) -> vec4<f32> {
+    // Quantize on the page's 1/128-texel grid before translating to sheet coordinates.
+    let size = select(vec2<i32>(textureDimensions(map)), region.zw, region.z != 0);
+    let last = region.xy + size - 1;
     let pixel = trunc(uv * vec2<f32>(size) * 128.) / 128. - vec2<f32>(0.5);
-    let base = vec2<i32>(floor(pixel));
+    let base = region.xy + vec2<i32>(floor(pixel));
     let weight = fract(pixel);
-    let a = round(textureLoad(map, clamp(base, vec2<i32>(0), size - 1), 0) * 255.);
-    let b = round(textureLoad(map, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), size - 1), 0) * 255.);
-    let c = round(textureLoad(map, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), size - 1), 0) * 255.);
-    let d = round(textureLoad(map, clamp(base + vec2<i32>(1, 1), vec2<i32>(0), size - 1), 0) * 255.);
+    let a = round(textureLoad(map, clamp(base, region.xy, last), 0) * 255.);
+    let b = round(textureLoad(map, clamp(base + vec2<i32>(1, 0), region.xy, last), 0) * 255.);
+    let c = round(textureLoad(map, clamp(base + vec2<i32>(0, 1), region.xy, last), 0) * 255.);
+    let d = round(textureLoad(map, clamp(base + vec2<i32>(1, 1), region.xy, last), 0) * 255.);
     return floor(mix(mix(a, b, weight.x), mix(c, d, weight.x), weight.y));
 }
 

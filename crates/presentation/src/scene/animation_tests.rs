@@ -68,7 +68,6 @@ fn title_pose_cache_reuses_endpoints_and_invalidates_for_new_predictions_and_com
                 gltf: Default::default(),
                 layout: None,
                 scene: Default::default(),
-                clips: vec![],
                 motions: vec![Arc::new(motion)],
                 materials: vec![],
             },

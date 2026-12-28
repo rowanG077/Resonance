@@ -9,8 +9,10 @@ The [costume](costumes/lloyd/traveller/costume.jsonc) selects a new field
 model and the installed Nobleman battle model. The [overlay](overlay.sym)
 derives the field model from the installed rig and clears its original
 selector. The [animation bank](animations/traveller/greeting/animation.jsonc)
-targets this model with a motion from the same rig. To use your own motion,
-place a compatible GLB in the mod and change the bank's motion path.
+targets this model with `models/field/characters/lloyd/nobleman/motions#motion-112`.
+To customize just the greeting, put a compatible single-clip GLB at
+`media/traveller/gestures/wave.glb` in this mod and change the bank's
+`motion` to `traveller/gestures#wave`.
 
 Saves keep the selected costume key. Traveller appears as **Custom** on
 Lloyd’s status screen. To keep using a save after removing the mod, open

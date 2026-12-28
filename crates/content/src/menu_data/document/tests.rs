@@ -79,6 +79,7 @@ fn current_menu_references_follow_supplied_catalogue_sizes() -> Result<()> {
     let added_item = crate::items::Key::new("items/book-added-owner")?;
     monster.drops[0] = Some(added_item.clone());
     let layer = tempfile::tempdir()?;
+    crate::library::init_mod(layer.path())?;
     let path = layer.path().join(monster_key.entry_path());
     std::fs::create_dir_all(path.parent().unwrap())?;
     std::fs::write(path, serde_json::to_vec(&monster)?)?;
@@ -177,6 +178,7 @@ fn named_menu_edits_retain_ids_order_and_independent_presets() -> Result<()> {
         .clone();
     world_map.names["sylvarant"] = "Home world".into();
     let layer = tempfile::tempdir()?;
+    crate::library::init_mod(layer.path())?;
     let write = |path: &str, value: &serde_json::Value| -> Result<()> {
         let path = layer.path().join(path);
         std::fs::create_dir_all(path.parent().unwrap())?;

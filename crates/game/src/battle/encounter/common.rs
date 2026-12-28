@@ -10,11 +10,12 @@ use resonance_content::{
     ScenePart,
     animation::Motion,
     battle_audio::Selection,
-    battle_effect::{SourceBank, TINTS_PATH, Tints, document as effects},
+    battle_effect::{EffectImage, SourceBank, TINTS_PATH, Tints, document as effects},
     battle_model::{self, document as models},
     battle_scene::document as scenes,
     diagnostics::Diagnostics,
     library::Snapshot,
+    media::StorageKey,
     preparation::{ASSET_LIMIT, JSON_LIMIT},
     sound::Role,
 };
@@ -160,6 +161,8 @@ pub struct Common {
     >,
     equipment: RwLock<BTreeMap<resonance_content::items::Key, Arc<Equipment>>>,
     pub banks: BTreeMap<String, Arc<SourceBank>>,
+    // One captured public path per layer-qualified sheet, for this language.
+    sprite_paths: BTreeMap<StorageKey, String>,
     pub scenes: BTreeMap<scenes::Key, super::EncounterScene<Option<Arc<SourceBank>>>>,
     pub rules: resonance_content::battle_rules::Captured<resonance_content::arte::Catalogue>,
     pub audio: Arc<resonance_content::battle_audio::document::Catalogue>,
@@ -306,17 +309,21 @@ impl Common {
             )
     }
 
-    pub fn render_images(&self) -> Vec<&str> {
-        self.banks
+    pub fn render_images(&self) -> impl Iterator<Item = &str> {
+        self.sprite_paths
             .values()
-            .flat_map(|bank| bank.art.iter())
-            .flat_map(|art| art.textures.values().flatten())
-            .flat_map(|texture| &texture.images)
-            .map(|image| image.path.as_str())
+            .map(String::as_str)
             .chain(std::iter::once(
                 resonance_content::model_preview::document::TOON_RAMP,
             ))
-            .collect()
+    }
+
+    /// An encounter may use only one page of a sheet that startup already loaded.
+    pub fn sprite_path<'a>(&'a self, page: &'a EffectImage) -> &'a str {
+        page.source
+            .as_ref()
+            .and_then(|key| self.sprite_paths.get(key))
+            .unwrap_or(&page.path)
     }
 
     pub fn effect_banks(&self) -> impl Iterator<Item = &Arc<SourceBank>> {
@@ -485,6 +492,7 @@ impl Common {
             alternates: Default::default(),
             equipment: Default::default(),
             banks,
+            sprite_paths: Default::default(),
             scenes,
             rules,
             audio,
@@ -508,8 +516,22 @@ impl Common {
         }
         let models = Arc::new(models);
         let mut programs = crate::battle::effect_program::cache::Cache::default();
-        for bank in self.effect_banks() {
+        for bank in self.banks.values() {
             ensure!(!cancelled(), "common effect program preparation cancelled");
+            for image in bank
+                .art
+                .iter()
+                .flat_map(|art| art.textures.values().flatten())
+                .flat_map(|texture| &texture.images)
+            {
+                let key = image
+                    .source
+                    .clone()
+                    .unwrap_or_else(|| image.path.as_str().into());
+                self.sprite_paths
+                    .entry(key)
+                    .or_insert_with(|| image.path.clone());
+            }
             let factories = bank
                 .art
                 .iter()
@@ -649,7 +671,9 @@ fn capture_actions(
     for key in assets::native_action_closure(snapshot.library(), keys)? {
         if let Some(captured) =
             diagnostics.preload(&format!("common action {key}"), cancelled, || {
-                resonance_content::action::capture(snapshot, &key, cancelled)
+                resonance_content::action::capture_additional(snapshot, &key, cancelled, |effect| {
+                    reserved.contains_key(&effect.entry_path())
+                })
             })?
         {
             for sound in captured.sounds {
@@ -984,6 +1008,7 @@ mod tests {
             "default body was evicted"
         );
         let overlay = tempfile::tempdir()?;
+        resonance_content::library::init_mod(overlay.path())?;
         let reopen = || {
             resonance_content::library::Library::open_paths(
                 std::path::Path::new(&root),

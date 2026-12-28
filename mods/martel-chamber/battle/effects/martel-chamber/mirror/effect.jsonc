@@ -61,7 +61,7 @@
       "visual": {"blend": "alpha", "cull_back": true}
     }
   },
-  "programs": [[
+  "programs": {"main": [
     {"kind": "spawn", "particle": "mark", "birth": {"color": [255, 185, 46, 213]}},
     {"kind": "spawn", "particle": "clock", "birth": {"color": [225, 253, 255, 245]}},
     {"kind": "spawn", "particle": "echo", "birth": {"angles": [-42, 0, 0]}},
@@ -74,7 +74,7 @@
     {"kind": "spawn", "particle": "spire", "at": 40, "birth": {"offset": [-110, 0, 0], "angles": [-90, 278, 0]}},
     {"kind": "spawn", "particle": "spire", "at": 40, "birth": {"offset": [-55, 0, -95], "angles": [-90, 120, 0]}},
     {"kind": "spawn", "particle": "spire", "at": 40, "birth": {"offset": [55, 0, -95], "angles": [-90, 109, 0]}}
-  ]],
+  ]},
   "artwork": {
     "models": {
       "0": {"layers": [{"mesh": "battle/effects/martel-chamber/glass-choir/cluster.glb", "materials": [{"meshes": [0]}]}]},

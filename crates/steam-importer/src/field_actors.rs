@@ -1,11 +1,11 @@
 //! Field-owned actor selections and baked motion bindings in the shared format.
 use crate::{
     actor_model,
-    animation::Animation,
+    animation::{Animation, Clips},
     field_core::Field,
     field_extra::{self, FieldActors, Scenery},
     field_models::Models,
-    model, output,
+    model,
     package::Package,
     pe,
     source::Source,
@@ -229,6 +229,7 @@ pub(crate) fn cook(
                 actors.local_animations.insert(resource, bindings);
             }
         }
+        rigs.write_clips()?;
         let mut document = FieldActors {
             root,
             actors,
@@ -311,6 +312,7 @@ pub(crate) struct EventRigs<'a> {
     library: &'a Path,
     rigs: BTreeMap<String, (model::Rig, Skeleton)>,
     parts: BTreeMap<(ModelKey, String), Vec<Part>>,
+    clips: BTreeMap<(u32, usize), Clips>,
 }
 
 impl<'a> EventRigs<'a> {
@@ -320,7 +322,17 @@ impl<'a> EventRigs<'a> {
             library,
             rigs: BTreeMap::new(),
             parts: BTreeMap::new(),
+            clips: BTreeMap::new(),
         }
+    }
+
+    /// Flush each field or party member separately. Keep the rig and path
+    /// caches so subsequent fields can reuse identical bound animations.
+    pub fn write_clips(&mut self) -> Result<()> {
+        for clips in std::mem::take(&mut self.clips).into_values() {
+            clips.write(self.library)?;
+        }
+        Ok(())
     }
 
     pub fn bind(
@@ -359,19 +371,19 @@ impl<'a> EventRigs<'a> {
                 let motion = if let Some(path) = paths.get(&key) {
                     path.clone()
                 } else {
-                    let path = match field {
-                        Some(field) => format!(
-                            "{}/animations/resource-{resource:08x}/actor-{actor:08x}-part-{part}.glb",
-                            field.key
-                        ),
-                        None => format!(
-                            "animations/party/event-{resource:08x}-model-{actor:08x}-part-{part}.glb"
-                        ),
+                    let clips = self.clips.entry((actor, part)).or_insert_with(|| {
+                        Clips::new(match field {
+                            Some(field) => {
+                                format!("{}/motions/actor-{actor:08x}-part-{part}", field.key)
+                            }
+                            None => format!("motions/party/model-{actor:08x}-part-{part}"),
+                        })
+                    });
+                    let name = match field {
+                        Some(_) => format!("resource-{resource:08x}"),
+                        None => format!("event-{resource:08x}"),
                     };
-                    output::write(
-                        &self.library.join(&path),
-                        &animation.bind(rig, skeleton)?.encode(skeleton)?,
-                    )?;
+                    let path = clips.push(&name, &animation.bind(rig, skeleton)?, skeleton)?;
                     paths.insert(key, path.clone());
                     path
                 };

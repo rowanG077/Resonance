@@ -138,6 +138,7 @@ fn gems_stats_compounds_and_save_restore() {
         .clear();
     rules.ex_skills.validate_rules(&menu.items).unwrap();
     let edits = tempfile::tempdir().unwrap();
+    resonance_content::library::init_mod(edits.path()).unwrap();
     let library = common::library();
     let mut character = library
         .catalogue::<resonance_content::characters::Entry>()

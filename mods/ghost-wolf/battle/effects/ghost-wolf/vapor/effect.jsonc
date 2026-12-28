@@ -1,4 +1,4 @@
-// Ghost Wolf vapor; the sole root program uses the named templates below.
+// Ghost Wolf vapor uses the templates below.
 {
   "templates": {
     "ground-vapor": {
@@ -126,8 +126,8 @@
       }
     }
   },
-  "programs": [
-    [
+  "programs": {
+    "main": [
       {
         "kind": "spawn",
         "particle": "ground-vapor",
@@ -221,21 +221,21 @@
         }
       }
     ]
-  ],
+  },
   "artwork": {
     "textures": {
       "bank-0": [
         {
           "images": [
-            {"image": "battle/effects/techniques/textures/atlas-0-48.ktx2", "size": [66, 66]},
-            {"image": "battle/effects/techniques/textures/atlas-0-26.ktx2", "size": [16, 32]}
+            {"image": "battle/effects/techniques/sprites#vapor", "size": [66, 66]},
+            {"image": "battle/effects/techniques/sprites#wisp", "size": [16, 32]}
           ],
           "sampler": {"wrap": ["clamp", "clamp"]}
         },
         // Sample opaque alpha at each sprite size. Brightness is already in its RGB.
         {
           "images": [
-            {"image": "battle/effects/common/textures/atlas-0-19.ktx2", "size": [66, 66]}
+            {"image": "battle/effects/common/sprites#opaque", "size": [66, 66]}
           ],
           "sampler": {"wrap": ["clamp", "clamp"]}
         }

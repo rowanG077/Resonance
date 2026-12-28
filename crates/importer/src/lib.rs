@@ -30,6 +30,7 @@ pub mod battle_unison;
 mod character_dynamics;
 pub mod character_models;
 pub mod characters;
+mod collections;
 mod compression;
 pub mod descriptor;
 mod dol;
@@ -45,6 +46,7 @@ pub mod field_settings;
 pub mod figurine_media;
 pub mod items;
 pub mod le;
+pub mod media;
 pub mod menu_monster_book;
 pub mod mesh_mappings;
 mod modding_examples;
@@ -56,7 +58,6 @@ pub mod parallel;
 
 mod rel;
 pub mod skit_assets;
-pub mod skit_portraits;
 mod text;
 pub mod world_actors;
 pub mod world_cinematics;
@@ -70,11 +71,9 @@ pub mod world_markers;
 mod world_motion;
 pub use character_models::pose_chains as character_pose_chains;
 pub use compression::decode as expand_resource;
-pub use world_motion::{encode_bound as convert_motion, source_names as motion_source_names};
+pub use world_motion::{bind as bind_motion, source_names as motion_source_names};
 pub mod world_terrain_collision;
 mod world_texture;
-
-pub use skit_portraits::{PortraitSource, compose_portrait, decode_portrait_sources};
 
 pub mod input_prompts;
 
@@ -84,6 +83,6 @@ mod script_text;
 pub use authoring::read_json as read_cooked_json;
 pub use character_dynamics::bind as bind_character_dynamics;
 pub use output::{json as write_json, write as write_asset};
-pub use publication::{cook_library, install_mod, update_library};
+pub use publication::{check_publication, cook_library, install_mod, update_library};
 pub use script_text::normalize_scenario_text;
 pub use text::decode as decode_menu_text;

@@ -3,7 +3,7 @@ use super::{float, section, signed};
 use crate::pe::word;
 use anyhow::{Context, Result, bail, ensure};
 use resonance_content::{
-    animation::Motion,
+    animation::Bank,
     battle_action::{ActionPose, EnemyEvent},
     model_preview::ModelPreview,
 };
@@ -94,7 +94,7 @@ fn duration(event: &EnemyEvent, library: &Path, name: &str) -> Result<u16> {
             library,
             &format!("models/previews/monsters/{name}/model.jsonc"),
         )?;
-        let motion = preview
+        let clip = preview
             .parts
             .iter()
             .find(|part| part.scene.resource == 0)
@@ -105,7 +105,11 @@ fn duration(event: &EnemyEvent, library: &Path, name: &str) -> Result<u16> {
                     .find(|motion| motion.resource_slot == pose.clip)
             })
             .context("missing continued enemy motion")?;
-        Motion::decode(&authoring::read_document(library, &motion.motion)?)?.duration_frames
+        let selected = crate::animation::resolve(library, &clip.motion)?;
+        let bytes = authoring::read_document(library, selected.source.as_str())?;
+        Bank::parse(&bytes)?
+            .motion(selected.clip.as_deref())?
+            .duration_frames
     };
     let frames = (end - pose.start) / pose.rate;
     ensure!(

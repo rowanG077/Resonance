@@ -521,6 +521,56 @@ pub(super) fn apply_preferences(
     applied.monitor = monitor_entity;
 }
 
+/// Standalone previews use the same scene target and output conversion as the game.
+pub(super) fn preview_window(app: &mut App) {
+    let size = Resolution {
+        width: 960,
+        height: 720,
+    };
+    let mut window = window(size);
+    window.present_mode = bevy::window::PresentMode::AutoVsync;
+    let renderer = crate::renderer::plugin(app, false);
+    app.add_plugins(
+        crate::render_plugins(renderer)
+            .set(WindowPlugin {
+                primary_window: Some(window),
+                ..default()
+            })
+            .disable::<bevy::log::LogPlugin>()
+            .disable::<bevy::gilrs::GilrsPlugin>(),
+    )
+    .add_plugins((
+        crate::materials::install,
+        crate::install_surface_material,
+        crate::anti_aliasing::AntiAliasingPlugin,
+    ))
+    .insert_resource(Display(size))
+    .insert_resource(ClearColor(Color::srgb(0.055, 0.075, 0.12)));
+    let targets = Targets::new(
+        &mut app.world_mut().resource_mut::<Assets<Image>>(),
+        size,
+        false,
+    );
+    app.insert_resource(targets);
+    app.add_systems(
+        Startup,
+        |mut commands: Commands,
+         targets: Res<Targets>,
+         mut meshes: ResMut<Assets<Mesh>>,
+         mut outputs: ResMut<Assets<crate::TitleOutput>>| {
+            targets.spawn_output(
+                &mut commands,
+                &mut meshes,
+                &mut outputs,
+                Camera {
+                    order: 1,
+                    ..default()
+                },
+            );
+        },
+    );
+}
+
 #[derive(Resource)]
 pub(super) struct Targets {
     pub source: Handle<Image>,
@@ -564,15 +614,22 @@ impl Targets {
     }
 
     pub(super) fn spawn_overlay(&self, commands: &mut Commands, order: isize) {
-        commands.spawn((
-            Camera2d,
-            Tonemapping::Linear,
-            Msaa::Off,
+        self.spawn_ui(
+            commands,
             Camera {
                 order,
                 clear_color: ClearColorConfig::None,
                 ..default()
             },
+        );
+    }
+
+    pub(super) fn spawn_ui(&self, commands: &mut Commands, camera: Camera) {
+        commands.spawn((
+            Camera2d,
+            Tonemapping::Linear,
+            Msaa::Off,
+            camera,
             crate::FieldOverlayCamera,
             crate::camera::overlay_alignment(),
             RenderTarget::Image(self.source.clone().into()),

@@ -14,6 +14,25 @@ pub struct Prepared {
     resources: Arc<ResourceLibrary>,
 }
 impl Prepared {
+    /// Standalone previews suspend the selected program as the caller. Only
+    /// Playback runs it, and each restart inherits a fresh New Game party.
+    pub fn preview_parent(&self) -> Result<EventRuntime> {
+        use resonance_events::party::Party;
+        let data = self
+            .resources
+            .session_data
+            .as_ref()
+            .context("skit preview needs session data")?;
+        let mut world = resonance_events::GameWorld::default();
+        world.party = Some(Party::new(data, Default::default())?);
+        EventRuntime::suspended(
+            self.program.clone(),
+            self.resources.clone(),
+            world,
+            Default::default(),
+        )
+    }
+
     /// The worker supplies the exact program compiled from these captured files.
     pub fn load_one(
         catalog: Arc<SkitCatalog>,

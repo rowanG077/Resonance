@@ -69,11 +69,10 @@ fn texture_animations(
 
 fn paired_sprites(
     source: &Source,
-    library: &Path,
+    sheets: &mut effect_atlas::Sheets,
     bank: &mut Effects,
     resource: &str,
     atlases: &effect_atlas::Directory,
-    owner: &str,
     slot: u8,
 ) -> Result<Vec<EffectTexture>> {
     let bytes = source.require(resource)?;
@@ -96,32 +95,30 @@ fn paired_sprites(
             })
             .collect::<Vec<_>>();
     let mut alpha_bank = bank.clone();
-    let mut color = effect_atlas::cook(
+    let color = effect_atlas::cook(
         source,
-        library,
+        sheets,
         bank,
         color_name,
         atlases.get(color_name),
-        &format!("{owner}/color"),
         slot,
+        effect_atlas::Layer::Color,
     )?;
-    let mut alpha = effect_atlas::cook(
+    let alpha = effect_atlas::cook(
         source,
-        library,
+        sheets,
         &mut alpha_bank,
         alpha_name,
         atlases.get(alpha_name),
-        &format!("{owner}/alpha"),
         slot,
+        effect_atlas::Layer::Opacity,
     )?;
     ensure!(
         bank.programs == alpha_bank.programs,
         "paired arena atlases rewrite different program UVs"
     );
-    // Image deduplication may merge different color and alpha declarations.
-    // Intern their binding pair together so both ordinary texture entries use
-    // the same palette-set selector in the shared renderer.
-    let mut pairs = vec![(vec![None; 256], vec![None; 256])];
+    // Both layers have one palette set per template even when their page
+    // layouts differ. Restore the original paired sampling flag.
     for (index, declaration) in bank.templates.iter_mut().enumerate() {
         let Declaration::Particle { template, visual } = declaration else {
             continue;
@@ -134,23 +131,17 @@ fn paired_sprites(
             template == other.template()?,
             "paired arena atlas frame layouts differ"
         );
-        let pair = (
-            color.palette_sets[usize::from(visual.texture.palette_set())].clone(),
-            alpha.palette_sets[usize::from(other.particle_visual()?.texture.palette_set())].clone(),
+        let palette_set = visual.texture.palette_set();
+        ensure!(
+            palette_set == other.particle_visual()?.texture.palette_set(),
+            "paired arena palettes differ"
         );
-        let set = if let Some(set) = pairs.iter().position(|prior| *prior == pair) {
-            set
-        } else {
-            pairs.push(pair);
-            pairs.len() - 1
-        };
         visual.texture = ParticleTexture::Atlas {
             slot,
             dual: original_dual[index],
-            palette_set: set.try_into()?,
+            palette_set,
         };
     }
-    (color.palette_sets, alpha.palette_sets) = pairs.into_iter().unzip();
     Ok(vec![color, alpha])
 }
 
@@ -173,6 +164,7 @@ fn effects(
         .filter_map(|declaration| declaration.particle_visual().ok()?.texture.slot())
         .collect::<BTreeSet<_>>();
     let mut textures = BTreeMap::new();
+    let mut sheets = effect_atlas::Sheets::new(&format!("{owner}/effects"));
     for slot in slots {
         let resource = if slot == 9 {
             package
@@ -185,28 +177,21 @@ fn effects(
                 .with_context(|| format!("unbound arena atlas {slot}"))?
         };
         let texture = if slot == 9 && resource.to_ascii_lowercase().ends_with(".pac") {
-            paired_sprites(
-                source,
-                library,
-                &mut bank,
-                resource,
-                atlases,
-                &format!("{owner}/effects"),
-                slot,
-            )?
+            paired_sprites(source, &mut sheets, &mut bank, resource, atlases, slot)?
         } else {
             vec![effect_atlas::cook(
                 source,
-                library,
+                &mut sheets,
                 &mut bank,
                 resource,
                 atlases.get(resource),
-                &format!("{owner}/effects"),
                 slot,
+                effect_atlas::Layer::Color,
             )?]
         };
         textures.insert(slot, texture);
     }
+    sheets.write(library)?;
     bank.artwork = Some(Artwork {
         textures,
         models: BTreeMap::new(),

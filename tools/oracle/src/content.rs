@@ -84,35 +84,63 @@ pub(super) fn inputs(root: &Path) -> Result<BTreeMap<String, Value>> {
 }
 pub fn observe(root: &Path, read: impl FnOnce(&mut Snapshot) -> Result<Value>) -> Result<()> {
     let before = inputs(root)?;
-    let mut snapshot = Library::open(root, &[])?.snapshot();
+    let library = Library::open(root, &[])?;
+    let mut snapshot = library.snapshot();
     let mut value = read(&mut snapshot)?;
     ensure!(
         inputs(root)? == before,
         "metadata source generation changed during observation"
     );
     let files = Files::from_snapshot(snapshot, || false, Diagnostics::new(true))?;
+    let media = files.bindings().collect::<BTreeMap<_, _>>();
     let mut pins = BTreeMap::new();
     let mut documents = BTreeMap::<_, Value>::new();
-    for (path, bytes) in files.iter() {
+    for (name, bytes) in files.iter() {
+        // The observer opens only the base layer. Members that share one file
+        // need one byte pin and an independent selector pin per public name.
+        let path = media
+            .get(name)
+            .map_or(name.as_str(), |binding| binding.source.as_str());
+        if pins.contains_key(path) {
+            continue;
+        }
         let mut pin = json!({"path":root.join(path),"sha256":super::sha256(bytes)});
         if path.ends_with(".jsonc") {
+            if let Some(source) = library.provenance(path, "$") {
+                pin["path"] = json!(root.join(source.path));
+            }
             pin["text"] = std::str::from_utf8(bytes)?.into();
             documents.insert(
                 path,
-                content::library::decode(bytes).with_context(|| path.clone())?,
+                content::library::decode(bytes).with_context(|| path.to_owned())?,
             );
         }
         pins.insert(path, pin);
     }
     value["files"] = serde_json::to_value(pins)?;
+    value["media"] = serde_json::to_value(&media)?;
     value["documents"] = serde_json::to_value(documents)?;
     value["source_inputs"] = serde_json::to_value(before)?;
     println!("{value}");
     Ok(())
 }
 pub fn document(snapshot: &mut Snapshot, path: &str) -> Result<Value> {
+    if path.contains('#') {
+        return Ok(json!({"value":snapshot.resolve(path)?}));
+    }
     ensure!(path.ends_with(".jsonc"), "metadata entry must be JSONC");
-    Ok(json!({"value": snapshot.json::<Value>(path, JSON_LIMIT)?}))
+    content::library::validate_path(path)?;
+    if !snapshot.library().contains_key(path) {
+        return Ok(json!({"value":null}));
+    }
+    let value = snapshot.json::<Value>(path, JSON_LIMIT)?;
+    if path.ends_with("/sound.jsonc")
+        && let Some(source) = value["source"].as_str().or_else(|| value["file"].as_str())
+    {
+        // Capture the clock or recording selection with the definition.
+        snapshot.resolve(source)?;
+    }
+    Ok(json!({"value":value}))
 }
 pub fn enemy(snapshot: &mut Snapshot, original: u8) -> Result<Value> {
     let key = snapshot
@@ -274,9 +302,7 @@ pub fn entry(snapshot: &mut Snapshot, kind: EntryKind, path: &str) -> Result<Val
         EntryKind::Model => {
             let key = entry_key::<content::model_preview::ModelPreview>(path)?;
             let mut model = snapshot.capture_resource(&key)?;
-            content::model_preview::document::prepare(&mut model, |path| {
-                snapshot.read(path, content::preparation::ASSET_LIMIT)
-            })?;
+            content::model_preview::document::prepare(&mut model, snapshot)?;
             normalized(&model)?
         }
         EntryKind::Arena => {

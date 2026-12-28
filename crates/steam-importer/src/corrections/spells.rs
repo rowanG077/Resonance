@@ -1,9 +1,9 @@
 //! Recover empty additive sprites from the player's Steam battle sheets.
 use crate::{source::Source, ui_images};
 use anyhow::{Context, Result, ensure};
-use image::{RgbaImage, imageops::crop_imm};
+use image::{GenericImage, RgbaImage, imageops::crop_imm};
 use resonance_asset_writer::{ktx2, texture};
-use resonance_content::battle_effect::document::Definition;
+use resonance_content::battle_effect::{EffectImage, document::Definition};
 use resonance_importer::{
     authoring::{read_document, read_json},
     output,
@@ -11,7 +11,7 @@ use resonance_importer::{
 use std::path::Path;
 
 // Page numbers depend on which images the importer could share.
-fn page<'a>(bank: &'a Definition, name: &str) -> Result<&'a str> {
+fn page<'a>(bank: &'a Definition, name: &str) -> Result<&'a EffectImage> {
     let index = bank
         .template_names
         .iter()
@@ -27,7 +27,7 @@ fn page<'a>(bank: &'a Definition, name: &str) -> Result<&'a str> {
         .context("missing spell artwork")?;
     let palette = particle.template()?.state.palettes[0];
     let image = atlas.palette_image(texture.palette_set(), palette)?;
-    Ok(&atlas.images[image].path)
+    Ok(&atlas.images[image])
 }
 
 pub(super) fn cook(source: &Source, output: &Path) -> Result<()> {
@@ -73,22 +73,27 @@ pub(super) fn cook(source: &Source, output: &Path) -> Result<()> {
         ("pow-spear-0314", "additive-billboard-quad-4", &burst),
     ] {
         let bank = read_json(output, &format!("battle/scenes/{scene}/effects.jsonc"))?;
-        let path = page(&bank, name)?;
-        let levels = texture::ktx2(&read_document(output, path)?)?;
-        let (w, h) = sprite.dimensions();
+        let image = resonance_importer::media::read(output, &page(&bank, name)?.path)?;
+        let mut levels = texture::ktx2(&read_document(output, image.source.as_str())?)?;
+        let pixels = levels.remove(0);
+        let region = image
+            .region()
+            .unwrap_or([0, 0, pixels.width, pixels.height]);
+        let [x, y, w, h] = region;
         // Summon Fire has coverage but no RGB. The other pages lack alpha.
-        if let [old] = levels.as_slice()
-            && (old.width, old.height) == (w, h)
-            && old
-                .rgba
+        if (w, h) == sprite.dimensions()
+            && texture::rgba_region([pixels.width, pixels.height], &pixels.rgba, region)?
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .all(|p| matches!(p, [_, _, _, 0] | [0, 0, 0, _]))
         {
+            let mut sheet = RgbaImage::from_raw(pixels.width, pixels.height, pixels.rgba)
+                .context("invalid sprite sheet")?;
+            sheet.copy_from(sprite, x, y)?;
             output::write(
-                &output.join(path),
-                &ktx2::encode_rgba8(w, h, sprite.as_raw())?,
+                &output.join(image.source.as_str()),
+                &ktx2::encode_rgba8(sheet.width(), sheet.height(), sheet.as_raw())?,
             )?;
         }
     }

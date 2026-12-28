@@ -957,6 +957,7 @@ fn serialized_item_prompts_fail_on_selection_and_recover_without_panicking() -> 
             document.labels.as_object_mut().unwrap().remove(key);
         }
         let layer = tempfile::tempdir()?;
+        resonance_content::library::init_mod(layer.path())?;
         let path = layer
             .path()
             .join(resonance_content::menu_data::PRESENTATION_PATH);

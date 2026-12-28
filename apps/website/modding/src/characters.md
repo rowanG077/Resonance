@@ -6,7 +6,8 @@ points in a playthrough.
 
 ## Give a new party spending money
 
-Create `workshop/starter/game/party.patch.sym`.
+Run `./resonance mod init workshop/starter`, then create
+`workshop/starter/game/party.patch.sym`.
 
 ```text
 script assets;
@@ -42,12 +43,13 @@ skills skip their extra rolls for that battle.
 
 ## Change Lloyd's growth
 
-Open `characters/lloyd/character.jsonc`. The `initial` section includes the
-default title and costume, equipment and stats. The `growth` section is
+[Inspect](resources.md#read-a-definition) `characters/lloyd/character.jsonc`.
+The `initial` section includes the default title and costume, equipment and
+stats. The `growth` section is
 used for future levels. In the imported entry, Lloyd's initial block sets 200 HP
 and his HP gain ranges from 58 to 65.
 
-For a local experiment copy the whole file to
+For a local experiment save the complete JSON value as
 `workshop/starter/characters/lloyd/character.jsonc`. Under `growth`,
 change `"hp": [58.0,65.0]` to `"hp": 70.0`. Leave `initial.stats.hp`
 alone. Keep a test save with Lloyd at level 3 for the next exercise.
@@ -97,7 +99,8 @@ menu breaks ties by title key. Equipping the title leaves the outfit alone.
 ## Change the Tetra Slash award
 
 Zelos earns Tetra Slash by linking an arte after three different types of
-normal attack. To require four types, save this as
+normal attack. To require four types, run
+`./resonance mod init workshop/chain` and save this as
 `workshop/chain/titles/zelos/tetra-slash/title.patch.sym`.
 
 ```text
@@ -149,8 +152,8 @@ When an award fails to appear, check these conditions.
 
 ## Trace an EX skill
 
-Lloyd's `ex.levels` lists `ex-skills/strong` as a level 1 choice. Find
-`ex-skills/strong/skill.jsonc` in the base and copy it to the same path
+Lloyd's `ex.levels` lists `ex-skills/strong` as a level 1 choice. Read
+`ex-skills/strong/skill.jsonc` with `--check-mods` and save it at the same path
 under `workshop/starter`. In its `stat_bonuses` list, change the strength
 bonus from 5 to 10 percent. Restart and compare the same character's stats
 with the skill equipped and unequipped.
@@ -169,7 +172,7 @@ Lloyd's `ex.compounds` lists compound skills in menu order. Follow
 `ex-skills/self-cure` to `ex-skills/self-cure/skill.jsonc`. Its
 `combinations` list pairs eligible characters with the skills they must
 equip. Lloyd shares a recipe with Presea and Sheena. To let him use Strong
-in place of Tough, copy the file to the same path under `workshop/starter`.
+in place of Tough, copy that definition to the same path under `workshop/starter`.
 Replace the value of `combinations` with this array. The first recipe
 now belongs to Lloyd alone.
 

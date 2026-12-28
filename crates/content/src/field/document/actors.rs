@@ -66,6 +66,7 @@ pub struct Actor {
 pub struct AnimationBinding {
     pub actors: Vec<ModelKey>,
     pub parts: Vec<u16>,
+    #[asset_schema(as = "crate::media::links::Motion")]
     pub motion: String,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub joints: crate::JointMap,
@@ -93,6 +94,7 @@ pub struct SharedBankBindings {
 pub struct SharedAnimationBinding {
     pub actors: Vec<ModelKey>,
     pub parts: Vec<u16>,
+    #[asset_schema(as = "crate::media::links::Motion")]
     pub motion: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joint_map: Option<String>,
@@ -181,8 +183,8 @@ impl Actors {
                 }),
             });
         }
-        let cameras = namespace.document::<crate::library::Mappings>("bindings/cameras.jsonc")?;
-        let path = cameras.target(resource)?.to_owned();
+        let cameras = namespace.document::<CameraBindings>(CAMERAS)?;
+        let path = cameras.0.target(resource)?.to_owned();
         validate_path(&path)?;
         Ok(ResourceSelection::NativeCamera { resource, path })
     }
@@ -239,10 +241,8 @@ impl Actors {
                 .collect::<Result<_>>()?,
             ..Default::default()
         };
-        let mut read = |path: &str| {
-            ensure!(!cancelled(), "script resource preparation cancelled");
-            snapshot.read(path, crate::preparation::ASSET_LIMIT)
-        };
+        use crate::media::Reader as _;
+        let mut read = snapshot.reader(cancelled);
         let (mut actors, routes) = if animation.is_some() {
             let mut actors = assets.actors.clone();
             Self::bind_animations(
@@ -278,9 +278,10 @@ impl Actors {
         for part in actors.iter().flat_map(|actor| &actor.parts) {
             for path in std::iter::once(&part.mesh)
                 .chain(&part.textures)
-                .chain(part.clips.iter().map(|clip| &clip.motion))
+                .map(String::as_str)
+                .chain(part.clips.iter().map(|clip| clip.motion.as_str()))
             {
-                read(path)?;
+                read.read(path)?;
             }
         }
         // A script can introduce the first save-point binding after field entry.
@@ -300,7 +301,7 @@ impl Actors {
     pub(super) fn assemble(
         self,
         namespace: &crate::library::Library,
-        read: &mut impl FnMut(&str) -> Result<Arc<[u8]>>,
+        read: &mut impl crate::media::Reader,
         common: Option<&Common>,
     ) -> Result<(Vec<ActorAssets>, BTreeMap<u32, u32>)> {
         if self
@@ -308,19 +309,19 @@ impl Actors {
             .iter()
             .any(|row| matches!(row, ModelBinding::Group { .. }))
         {
-            read(MODEL_GROUPS)?;
+            read.read(MODEL_GROUPS)?;
         }
         let (models, routes) = Self::expand_models(self.models, self.native_models, namespace)?;
         let catalogue = namespace.catalogue::<Model>()?;
         let mut actors = Vec::with_capacity(models.len());
         let mut selected = BTreeMap::new();
         for binding in models {
-            read(&binding.model.entry_path())?;
+            read.read(&binding.model.entry_path())?;
             let mut model = catalogue.get(&binding.model)?.clone();
             let resource = u32::try_from(catalogue.resolve(&binding.model)?)?;
             selected.insert(binding.model.clone(), resource);
             for part in &mut model.parts {
-                Common::prepare_geometry(part, read(&part.mesh)?, common)
+                Common::prepare_geometry(part, read.read(&part.mesh)?, common)
                     .with_context(|| part.mesh.clone())?;
             }
             model
@@ -340,7 +341,7 @@ impl Actors {
                 native_resource: model.native_resource,
                 parts: model.parts,
                 collision: match &model.collision {
-                    Some(path) => collision_mesh::decode_model(&read(path)?)
+                    Some(path) => collision_mesh::decode_model(&read.read(path)?)
                         .with_context(|| format!("decode {path}"))?,
                     None => ModelCollision::default(),
                 },
@@ -356,7 +357,7 @@ impl Actors {
             ),
         ] {
             if namespace.contains_key(path) {
-                read(path)?;
+                read.read(path)?;
                 for (original, key) in namespace.document::<ModelMappings>(path)?.iter() {
                     if let Some(&handle) = selected.get(key) {
                         bindings.insert(encoded | original, handle);
@@ -387,7 +388,7 @@ impl Actors {
         local_animations: BTreeMap<u32, Vec<AnimationBinding>>,
         actors: &mut [ActorAssets],
         namespace: &crate::library::Library,
-        read: &mut impl FnMut(&str) -> Result<Arc<[u8]>>,
+        read: &mut impl crate::media::Reader,
     ) -> Result<()> {
         let models = namespace.catalogue::<Model>()?;
         let indices = actors
@@ -397,8 +398,8 @@ impl Actors {
             .collect::<BTreeMap<_, _>>();
         let mut banks = local_animations;
         if !animations.is_empty() {
-            read(ANIMATIONS)?;
-            read(ANIMATION_BINDINGS)?;
+            read.read(ANIMATIONS)?;
+            read.read(ANIMATION_BINDINGS)?;
             let motions = namespace.document::<AnimationMappings>(ANIMATIONS)?;
             let definitions = namespace.document::<SharedBankBindings>(ANIMATION_BINDINGS)?;
             let mut bank_names = BTreeMap::new();
@@ -451,7 +452,7 @@ impl Actors {
         for (resource, bank) in banks {
             let mut targets = BTreeSet::new();
             for binding in bank {
-                validate_path(&binding.motion)?;
+                crate::animation::validate_reference(&binding.motion)?;
                 for name in &binding.actors {
                     let actor = u32::try_from(models.resolve(name)?)?;
                     for part in &binding.parts {
@@ -526,32 +527,40 @@ mod installed_tests {
                 .clone();
             let path = key.entry_path();
             let definition = snapshot.capture_resource(&key)?;
-            let mut reads = std::collections::BTreeMap::<String, usize>::new();
-            let field = definition.assemble(&key, &library, |path| {
-                *reads.entry(path.into()).or_default() += 1;
-                snapshot.read(path, 64 * 1024 * 1024)
-            })?;
+            let mut reads = std::collections::BTreeMap::<_, usize>::new();
+            let mut names = library.snapshot();
+            let field = definition.assemble(
+                &key,
+                &library,
+                crate::media::reader(
+                    |path| {
+                        *reads.entry(snapshot.resolve(path)?.source).or_default() += 1;
+                        snapshot.read(path, 64 * 1024 * 1024)
+                    },
+                    |name| names.resolve(name),
+                ),
+            )?;
             let mut motions = std::collections::BTreeMap::new();
             let parts = field
                 .parts
                 .iter()
                 .chain(field.actors.iter().flat_map(|actor| &actor.parts));
             let mut bindings = 0;
+            let mut motion_files = std::collections::BTreeSet::new();
             for part in parts {
-                for clip in &part.clips {
-                    assert_eq!(
-                        reads[&clip.motion], 1,
-                        "decode each shared file once per field"
-                    );
+                for index in 0..part.clips.len() {
+                    let (input, _) = part.retained_motion(index).context("missing motion")?;
+                    let file = &input.reference.source;
+                    motion_files.insert(file);
+                    assert_eq!(reads[file], 1, "read each shared file once per field");
                     bindings += 1;
                 }
-                crate::field::attachments::read(part, &mut motions, |path| {
-                    snapshot.read(path, 64 * 1024 * 1024)
-                })?;
+                crate::field::attachments::read(part, &mut motions, &mut snapshot)?;
             }
+            assert!(motion_files.len() < bindings, "expected shared motions");
             println!(
                 "{path}: {bindings} bindings, {} shared files, assembly and attachments {:.3}s",
-                motions.len(),
+                motion_files.len(),
                 started.elapsed().as_secs_f64()
             );
         }
@@ -571,12 +580,7 @@ mod installed_tests {
         for (_, key) in mappings.iter() {
             let path = key.entry_path();
             let definition: super::super::Definition = snapshot.json(&path, 1024 * 1024)?;
-            let field = definition.assemble_documents(
-                key,
-                &library,
-                |path| snapshot.read(path, 64 * 1024 * 1024),
-                None,
-            )?;
+            let field = definition.assemble_documents(key, &library, &mut snapshot, None)?;
             for part in field
                 .parts
                 .iter()

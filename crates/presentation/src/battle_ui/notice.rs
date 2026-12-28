@@ -59,15 +59,13 @@ pub(super) fn layers(
     definitions.extend_from_within(..FACES);
     definitions.extend_from_within(..ENEMIES);
     for group in 0..enemy_group_count(enemies) {
-        let definition = if let Some(texture) = enemies
+        let definition = if let Some(icon) = enemies
             .iter()
             .find(|enemy| usize::from(enemy.group) == group)
             .and_then(|enemy| enemy.icon.as_ref())
         {
-            let image = load(texture, false, true);
-            LayerDefinition::new(image, [texture.width, texture.height], Depth::Notice)
-                .nearest()
-                .offset_depth(1.)
+            let image = load(&icon.texture, false, true);
+            icon.layer(image, Depth::Notice).offset_depth(1.)
         } else {
             palette.solid.clone().at(Depth::Notice)
         };
@@ -476,10 +474,10 @@ impl Artwork {
                     .iter()
                     .find(|enemy| enemy.actor == message.actor && enemy.icon.is_some())
                 {
-                    let image = enemy.icon.as_ref().unwrap();
+                    let icon = enemy.icon.as_ref().unwrap();
                     batches[ENEMY_ICONS + usize::from(enemy.group)].quad(
                         [left + 20., top + 11., left + 52., top + 43.],
-                        [0., 0., image.width as f32, image.height as f32],
+                        icon.notice_uv,
                         hud_color([128, 128, 128, alpha]),
                     );
                 }

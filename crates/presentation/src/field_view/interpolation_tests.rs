@@ -178,7 +178,6 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
                 gltf: Handle::default(),
                 layout: Some(layout.clone()),
                 scene: Handle::default(),
-                clips: vec![],
                 materials: vec![],
                 motions: vec![],
             }],
