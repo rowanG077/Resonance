@@ -241,8 +241,9 @@ class ArchiveTests(unittest.TestCase):
             root = Path(temporary)
             binaries = root / "binaries"
             binaries.mkdir()
-            for name in ("resonance", "resonance-import", "resonance.exe", "resonance-import.exe"):
+            for name in EXECUTABLES:
                 (binaries / name).write_bytes(b"synthetic executable")
+                (binaries / f"{name}.exe").write_bytes(b"synthetic executable")
             (binaries / "private-disc.iso").write_bytes(b"must not ship")
             (binaries / "d3d10warp.dll").write_bytes(b"test-only renderer")
             (binaries / "dxcompiler.dll").write_bytes(b"test-only shader compiler")
@@ -255,7 +256,7 @@ class ArchiveTests(unittest.TestCase):
                     expected = {
                         "README.md", "LICENSE", "LICENSE-plmpeg", "LICENSE-PL_MPEG",
                         "THIRD-PARTY-NOTICES.txt",
-                        f"resonance{suffix}", f"resonance-import{suffix}",
+                        f"resonance{suffix}", f"resonance-import{suffix}", f"resonance-texture{suffix}",
                     }
                     self.check_licenses(archive, prefix)
                     if suffix:
@@ -266,7 +267,7 @@ class ArchiveTests(unittest.TestCase):
                         with tarfile.open(archive) as bundle:
                             names = {member.name for member in bundle.getmembers() if member.isfile()}
                             readme = bundle.extractfile(f"{prefix}/README.md").read()
-                            for name in ("resonance", "resonance-import"):
+                            for name in EXECUTABLES:
                                 self.assertEqual(bundle.getmember(f"{prefix}/{name}").mode, 0o755)
                     self.assertEqual(names, {f"{prefix}/{name}" for name in expected})
                     self.assertEqual(readme, (ROOT / "docs/installation.md").read_bytes())
@@ -314,21 +315,19 @@ class ArchiveTests(unittest.TestCase):
                 if platform.startswith("windows"):
                     with zipfile.ZipFile(archive) as bundle:
                         self.assertIn(b"Revision: " + b"a" * 40, bundle.read(f"{prefix}/BUILD.txt"))
-                        self.assertEqual(bundle.read(f"{prefix}/resonance.sym"), symbols)
-                        self.assertEqual(bundle.read(f"{prefix}/resonance.exe"), b"exact PE")
-                        self.assertEqual(bundle.read(f"{prefix}/resonance.pdb"), b"matching PDB")
-                        self.assertEqual(bundle.read(f"{prefix}/resonance-import.exe"), b"exact PE")
-                        self.assertEqual(bundle.read(f"{prefix}/resonance_import.pdb"), b"matching PDB")
+                        for name in EXECUTABLES:
+                            self.assertEqual(bundle.read(f"{prefix}/{name}.sym"), symbols)
+                            self.assertEqual(bundle.read(f"{prefix}/{name}.exe"), b"exact PE")
+                            self.assertEqual(bundle.read(f"{prefix}/{name.replace('-', '_')}.pdb"), b"matching PDB")
                 else:
                     with tarfile.open(archive) as bundle:
                         self.assertIn(b"Revision: " + b"a" * 40, bundle.extractfile(f"{prefix}/BUILD.txt").read())
-                        self.assertEqual(bundle.extractfile(f"{prefix}/resonance.sym").read(), symbols)
-                        self.assertEqual(bundle.extractfile(f"{prefix}/resonance").read(), b"exact ELF or Mach-O")
-                        self.assertEqual(bundle.extractfile(f"{prefix}/resonance-import").read(), b"exact ELF or Mach-O")
-                        self.assertEqual(bundle.extractfile(f"{prefix}/resonance-import.sym").read(), symbols)
-                        if platform.startswith("macos"):
-                            self.assertEqual(bundle.extractfile(f"{prefix}/resonance.dSYM/Contents/Resources/DWARF/resonance").read(), b"matching DWARF")
-                            self.assertEqual(bundle.extractfile(f"{prefix}/resonance-import.dSYM/Contents/Resources/DWARF/resonance-import").read(), b"matching DWARF")
+                        for name in EXECUTABLES:
+                            self.assertEqual(bundle.extractfile(f"{prefix}/{name}.sym").read(), symbols)
+                            self.assertEqual(bundle.extractfile(f"{prefix}/{name}").read(), b"exact ELF or Mach-O")
+                            if platform.startswith("macos"):
+                                dwarf = f"{prefix}/{name}.dSYM/Contents/Resources/DWARF/{name}"
+                                self.assertEqual(bundle.extractfile(dwarf).read(), b"matching DWARF")
 
     def test_strip_failure_does_not_publish_or_modify_build_artifacts(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -342,10 +341,13 @@ class ArchiveTests(unittest.TestCase):
             for name in EXECUTABLES:
                 self.assertEqual((root / name).read_bytes(), b"original debugging artifact")
 
-    def test_missing_importer_and_unsafe_version_do_not_create_archives(self):
+    def test_missing_tools_and_unsafe_version_do_not_create_archives(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "resonance").write_bytes(b"game")
+            with self.assertRaises(FileNotFoundError):
+                package("v1.2.3", "linux-x64", root, root / "dist")
+            (root / "resonance-import").write_bytes(b"importer")
             with self.assertRaises(FileNotFoundError):
                 package("v1.2.3", "linux-x64", root, root / "dist")
             for version in ("../escape", "v1.2", "v01.2.3", "v1.2.3-beta", "v1.2.3\n"):
@@ -358,9 +360,9 @@ class ArchiveTests(unittest.TestCase):
             root = Path(temporary)
             binaries = root / "binaries"
             binaries.mkdir()
-            for name in ("resonance", "resonance-import", "resonance.exe", "resonance-import.exe", "resonance.pdb", "resonance_import.pdb"):
-                (binaries / name).write_bytes(name.encode())
             for executable in EXECUTABLES:
+                for name in (executable, f"{executable}.exe", f"{executable.replace('-', '_')}.pdb"):
+                    (binaries / name).write_bytes(name.encode())
                 (binaries / f"{executable}.sym").write_bytes(b"exact portable symbols")
                 dwarf = binaries / f"{executable}.dSYM/Contents/Resources/DWARF/{executable}"
                 dwarf.parent.mkdir(parents=True)
@@ -369,32 +371,34 @@ class ArchiveTests(unittest.TestCase):
                 with self.subTest(platform=platform):
                     game = package("v1.2.3", platform, binaries, root / "dist")
                     symbols = package_symbols("v1.2.3", platform, binaries, root / "dist")
-                    name = "resonance.exe" if platform.startswith("windows") else "resonance"
+                    suffix = ".exe" if platform.startswith("windows") else ""
+                    tools = [f"resonance-import{suffix}", f"resonance-texture{suffix}"]
                     expected_runner = Path("runner with spaces") if platform.startswith("windows") else None
                     def check(output, executable, portable, runner=None):
                         self.assertEqual(runner, expected_runner)
-                        shipped = name.encode() if platform.startswith("windows") else b"stripped:" + name.encode()
-                        self.assertEqual(executable.read_bytes(), shipped)
+                        self.assertEqual(executable.name, f"resonance{suffix}")
+                        for name in [executable.name, *tools]:
+                            shipped = name.encode() if suffix else b"stripped:" + name.encode()
+                            self.assertEqual((executable.parent / name).read_bytes(), shipped)
                         self.assertEqual(portable.read_bytes(), b"exact portable symbols")
-                        importer = "resonance-import.exe" if platform.startswith("windows") else "resonance-import"
-                        shipped_importer = importer.encode() if platform.startswith("windows") else b"stripped:" + importer.encode()
-                        self.assertEqual((executable.parent / importer).read_bytes(), shipped_importer)
                         # Native PDB/DWARF data is retained for deeper debugging,
                         # but routine verification needs only the portable symbols.
                         self.assertEqual({path.name for path in executable.parent.iterdir()},
-                                         {name, importer, "resonance.sym"})
+                                         {executable.name, *tools, "resonance.sym"})
                     host = "darwin" if platform.startswith("macos") else "linux"
                     with patch("crash_symbols.verify", side_effect=check) as verify, \
                          patch("crash_symbols.sys.platform", host), \
                          patch("crash_symbols.subprocess.run") as help_command:
                         verify_archives(game, symbols, root / "evidence", runner=expected_runner)
                         verify.assert_called_once()
-                        command = help_command.call_args.args[0]
-                        self.assertEqual(command[-1], "--help")
-                        self.assertEqual(Path(command[-2]).name, "resonance-import.exe" if platform.startswith("windows") else "resonance-import")
-                        self.assertTrue(help_command.call_args.kwargs["check"])
-                        if expected_runner:
-                            self.assertEqual(command[0], str(expected_runner))
+                        self.assertEqual(help_command.call_count, len(tools))
+                        for call, tool in zip(help_command.call_args_list, tools):
+                            command = call.args[0]
+                            self.assertEqual(command[-1], "--help")
+                            self.assertEqual(Path(command[-2]).name, tool)
+                            self.assertTrue(call.kwargs["check"])
+                            if expected_runner:
+                                self.assertEqual(command[0], str(expected_runner))
 
     def test_crash_runner_and_paths_are_separate_arguments(self):
         with tempfile.TemporaryDirectory() as temporary:

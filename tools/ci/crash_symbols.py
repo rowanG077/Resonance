@@ -15,7 +15,7 @@ import tarfile
 import time
 import zipfile
 
-from package_release import strip_executable
+from package_release import TOOLS, strip_executable
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -335,11 +335,12 @@ def verify_archives(game, symbols, output, runner=None):
         binary, portable = root / name, root / "resonance.sym"
         unpack_file(game, name, binary)
         binary.chmod(0o755)
-        importer = root / ("resonance-import.exe" if name.endswith(".exe") else "resonance-import")
-        unpack_file(game, importer.name, importer)
-        importer.chmod(0o755)
-        command = ([str(runner)] if runner else []) + [str(importer), "--help"]
-        subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
+        for tool in TOOLS:
+            path = root / (tool + binary.suffix)
+            unpack_file(game, path.name, path)
+            path.chmod(0o755)
+            command = ([str(runner)] if runner else []) + [str(path), "--help"]
+            subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
         unpack_file(symbols, "resonance.sym", portable)
         verify(output, binary, portable, runner=runner)
 

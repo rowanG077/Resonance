@@ -15,15 +15,20 @@ git switch -c "release/v$version"
 ```
 
 Set `version` under `[workspace.package]` in `Cargo.toml` to the same `X.Y.Z`.
+Check that the `resonance` requirement in each example's `mod.jsonc`
+includes the new version, including the Ghost Wolf package embedded in
+the importer and the Trail Log sample in the modding guide. Update the
+requirements after testing the examples on the new release.
 Check that each [changelog entry](../changelog/README.md) links to its PR.
 
 ```sh
 cargo update --offline --workspace
+cargo update --offline --workspace --manifest-path apps/website/Cargo.toml
 qlog check --all
 qlog collect --version "$version" --insert CHANGELOG.md --delete
 qlog clean
 python3 tools/ci/release_notes.py "v$version"
-git diff -- Cargo.toml Cargo.lock CHANGELOG.md changelog
+git diff -- Cargo.toml Cargo.lock apps/website/Cargo.lock CHANGELOG.md changelog ':(glob)**/mod.jsonc'
 ```
 
 Review the printed release notes and diff. CI requires one nonempty section for
@@ -31,7 +36,7 @@ this version and no pending entries. Add any late changes and PR links directly
 to that section. When ready to publish, run
 
 ```sh
-git add Cargo.toml Cargo.lock CHANGELOG.md changelog
+git add Cargo.toml Cargo.lock apps/website/Cargo.lock CHANGELOG.md changelog mods/*/mod.jsonc apps/website/modding/src/examples/*/mod.jsonc
 git commit -m "Release version $version"
 git push -u origin "release/v$version"
 ```

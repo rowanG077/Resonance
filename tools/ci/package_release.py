@@ -1,4 +1,4 @@
-"""Package the two release executables without depending on platform archivers."""
+"""Package release executables without depending on platform archivers."""
 
 import argparse
 import os
@@ -15,7 +15,8 @@ from release_notices import TARGETS, license_files
 
 PLATFORMS = tuple(TARGETS)
 ROOT = Path(__file__).resolve().parents[2]
-EXECUTABLES = ("resonance", "resonance-import")
+TOOLS = ("resonance-import", "resonance-texture")
+EXECUTABLES = ("resonance", *TOOLS)
 
 
 def write_licenses(directory, platform, root):
@@ -50,12 +51,9 @@ def package(version, platform, binaries, output, root=ROOT):
     validate(version, platform)
     name = f"resonance-{version}-{platform}"
     suffix = ".exe" if platform == "windows-x64" else ""
-    files = {
-        f"resonance{suffix}": binaries / f"resonance{suffix}",
-        f"resonance-import{suffix}": binaries / f"resonance-import{suffix}",
-        "README.md": root / "docs/installation.md",
-    }
-    # Check every input before creating an archive, including both executables.
+    files = {f"{exe}{suffix}": binaries / f"{exe}{suffix}" for exe in EXECUTABLES}
+    files["README.md"] = root / "docs/installation.md"
+    # Check every input before creating an archive.
     for source in files.values():
         if not source.is_file():
             raise FileNotFoundError(source)
