@@ -29,9 +29,11 @@ pub(crate) fn continuous_camera(
         Vec2::new(pose.eye[0] - pose.focus[0], pose.eye[2] - pose.focus[2])
     };
     let (from, to) = (horizontal(a), horizontal(b));
+    // Rounding at a translated focus can leave a small determinant even for a reversal.
+    let dot = from.dot(to);
     nearby(a.eye, b.eye)
         && nearby(a.focus, b.focus)
-        && (from.dot(to) >= 0. || from.perp_dot(to) != 0.)
+        && (dot >= 0. || from.perp_dot(to).abs() > -dot * 1e-5)
 }
 struct Skeleton {
     world: MatrixEndpoint,
@@ -774,7 +776,7 @@ mod tests {
 
     #[test]
     fn steep_camera_reversal_holds_the_committed_view_at_midpoint() {
-        let from = BattleFrame {
+        let mut from = BattleFrame {
             camera: Some(resonance_battle::CameraPose {
                 eye: [0., 498., 44.],
                 focus: [0.; 3],
@@ -796,6 +798,16 @@ mod tests {
         to.frame.camera.as_mut().unwrap().eye[0] = 24.;
         let (frame, _) = cache.sample((1, 2), &from, &[], &to, 0.5);
         assert_eq!(frame.camera.unwrap().eye, [12., 498., 0.]);
+
+        // The determinant is nonzero, but the midpoint rounds onto the focus in X and Z.
+        let start = from.camera.as_mut().unwrap();
+        start.focus = [100., 0., 100.];
+        start.eye = [120., 498., 140.];
+        let end = to.frame.camera.as_mut().unwrap();
+        end.focus = start.focus;
+        end.eye = [79.99999, 498., 60.];
+        let (frame, _) = cache.sample((1, 3), &from, &[], &to, 0.5);
+        assert_eq!(frame.camera, from.camera);
     }
 
     fn particles() -> Result<Vec<ParticleFrame>> {
