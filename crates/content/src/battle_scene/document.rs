@@ -79,36 +79,7 @@ impl crate::resources::Resource for Definition {
     const ROOT: &'static str = "battle";
     const ENTRY: &'static str = "scene.jsonc";
     fn validate(&self) -> Result<()> {
-        if let Some(path) = &self.effects {
-            crate::library::validate_path(path)?;
-        }
-        if matches!(self.spell_recipe, Some(SpellRecipe::Summon(_))) {
-            for (field, present) in [
-                ("recovery", self.recovery.is_some()),
-                ("effect_paths", !self.effect_paths.is_empty()),
-            ] {
-                if present {
-                    return crate::resources::property(
-                        format!(r#"$["{field}"]"#),
-                        Err(anyhow::anyhow!("summon scenes cannot use {field}")),
-                    );
-                }
-            }
-        }
-        if let Some(recovery) = &self.recovery {
-            ensure!(
-                !recovery.benefits.is_empty(),
-                "recovery needs at least one benefit"
-            );
-            ensure!(
-                !recovery.ticks.is_empty() && recovery.duration > 0,
-                "empty recovery schedule"
-            );
-        }
-        if let Some(camera) = self.camera {
-            camera.validate()?;
-        }
-        Ok(())
+        Scene::validate(self)
     }
     fn validate_links(&self, _owner: &Key, library: &crate::library::Library) -> Result<()> {
         if let Some(cutin) = self.spell_recipe.as_ref().and_then(SpellRecipe::cutin) {

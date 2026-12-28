@@ -515,8 +515,10 @@ a heal or buff for a living ally.
 A scene with `spell_recipe.kind` set to `summon` starts its own clock
 after the spirit's entry animation. Schedule at least one contact. Tick
 0 is arrival and the last valid contact tick is the scene's `duration`.
-Collision checks start one tick after each contact. Put the effects and blessing in
-the summon recipe. Omit the scene's `recovery` and `effect_paths`.
+Collision checks start one tick after each contact. Put the effects and
+blessing in the summon recipe. Spirit entry controls the other actors.
+Omit the scene's `recovery`, `effect_paths`, `caster_protection` and
+`spell_reservation`.
 Set `rules.capabilities.summon` to true on every arte that uses this
 release. The flag excludes the arte from Unison and also applies to
 Summon Heart, which uses a fixed pattern without a spirit entry.

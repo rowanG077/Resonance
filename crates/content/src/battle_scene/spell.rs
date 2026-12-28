@@ -291,7 +291,7 @@ impl SpellRecipe {
         }
     }
 
-    pub fn validate(&self, scene: &Scene) -> Result<()> {
+    pub fn validate<W>(&self, scene: &Scene<W>) -> Result<()> {
         if let Some(cutin) = self.cutin() {
             let portrait = scene
                 .cutin
@@ -370,7 +370,7 @@ impl PatternSpell {
         }
     }
 
-    pub fn validate_scene(&self, scene: &Scene) -> Result<()> {
+    pub fn validate_scene<W>(&self, scene: &Scene<W>) -> Result<()> {
         self.validate(scene.duration)?;
         for contact in &self.contacts {
             validate_projectile(scene, contact.projectile.into(), contact.hit_variant)?;
@@ -447,7 +447,7 @@ impl PatternSpell {
     }
 }
 
-fn validate_projectile(scene: &Scene, row: usize, hit_variant: Option<u8>) -> Result<()> {
+fn validate_projectile<W>(scene: &Scene<W>, row: usize, hit_variant: Option<u8>) -> Result<()> {
     let projectile = scene
         .projectiles
         .get(row)

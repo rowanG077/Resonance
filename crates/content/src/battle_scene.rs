@@ -54,8 +54,39 @@ pub struct Scene<W = Weapon> {
     pub effect_paths: Vec<EffectPath>,
 }
 
-impl Scene {
+impl<W> Scene<W> {
     pub fn validate(&self) -> Result<()> {
+        if let Some(path) = &self.effects {
+            crate::library::validate_path(path)?;
+        }
+        if matches!(self.spell_recipe, Some(SpellRecipe::Summon(_))) {
+            for (field, present) in [
+                ("recovery", self.recovery.is_some()),
+                ("effect_paths", !self.effect_paths.is_empty()),
+                ("caster_protection", self.caster_protection.is_some()),
+                ("spell_reservation", self.spell_reservation.is_some()),
+            ] {
+                if present {
+                    return crate::resources::property(
+                        format!(r#"$["{field}"]"#),
+                        Err(anyhow::anyhow!("summon scenes cannot use {field}")),
+                    );
+                }
+            }
+        }
+        if let Some(recovery) = &self.recovery {
+            ensure!(
+                !recovery.benefits.is_empty(),
+                "recovery needs at least one benefit"
+            );
+            ensure!(
+                !recovery.ticks.is_empty() && recovery.duration > 0,
+                "empty recovery schedule"
+            );
+        }
+        if let Some(camera) = self.camera {
+            camera.validate()?;
+        }
         if let Some(recipe) = &self.spell_recipe {
             recipe.validate(self)?;
         }

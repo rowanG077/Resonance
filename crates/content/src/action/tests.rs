@@ -116,6 +116,14 @@ fn spirit_summon_checks_follow_the_linked_scene_in_the_final_layer() -> Result<(
     fixture.publish("base", path, pattern);
     fixture.publish("spirit", path, scene.clone());
     fixture.open(&["spirit"])?;
+    let mut broken = scene.clone();
+    broken["spell_recipe"]["contacts"][0]["tick"] = u16::MAX.into();
+    fixture.publish("late", path, broken);
+    let error = format!("{:#}", fixture.open(&["late"]).unwrap_err());
+    assert!(
+        error.contains(path) && error.contains("summon contact exceeds lifetime"),
+        "{error}"
+    );
     let mut ordinary = arte;
     ordinary["rules"]["capabilities"]["summon"] = false.into();
     fixture.publish("ordinary", ARTE, ordinary);
@@ -165,6 +173,11 @@ fn spirit_summon_checks_follow_the_linked_scene_in_the_final_layer() -> Result<(
             "benefits":[{"kind":"hp","percent":5,"lucky":false}]}),
         ),
         ("effect_paths", json!([{"member":1,"positions":[[0,0,0]]}])),
+        ("caster_protection", json!({"armor": 60})),
+        (
+            "spell_reservation",
+            json!({"party_protection": 10, "release_at": 20}),
+        ),
     ] {
         let mut edited = scene.clone();
         edited[field] = value;
